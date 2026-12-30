@@ -567,10 +567,7 @@ fn fill_used_columns(
         for dependency in column.dependences.snapshot() {
             let dependency_name = dependency.to_string();
             let dependency_lower = tidb_mysql::to_lowercase(&dependency_name);
-            let dependent_column = table_info
-                .columns
-                .iter_deref()
-                .find(|candidate| candidate.read().name.lowercase() == dependency_lower);
+            let dependent_column = tidb_model::find_column_info(&table_info.columns, &dependency_lower);
             let Some(dependent_column) = dependent_column else {
                 return Err(Error::DependentColumnNotFound(dependency_name));
             };

@@ -89,6 +89,18 @@ pub use worker::{executor, ExecutorStore};
 /// Go `JobWrapper`: a job, typed arguments and its ID-allocation ownership.
 pub use tidb_ddl_jobsubmit::JobSpec as JobWrapper;
 
+/// Go `sysTblMgr`: the system tables read on sessions of the DDL's pool.
+///
+/// # Errors
+/// No node has bound the pool.
+pub fn sys_tbl_mgr(
+    source: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+) -> Result<tidb_ddl_systable::SystemTableManager, tidb_ddl_systable::SystemTableManagerError> {
+    tidb_ddl_build::session_pool::sess_pool_of(source)
+        .map(tidb_ddl_systable::SystemTableManager::new)
+        .map_err(|error| tidb_ddl_systable::SystemTableManagerError::Sql(error.message))
+}
+
 /// Go `OnExist`: what creating an object does on a name collision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OnExist {
@@ -204,7 +216,8 @@ pub(crate) fn delay_for_async_commit() {
         return;
     }
     let config = tikv_client::config::get_global_config();
-    let duration = config.tikv_client.async_commit.safe_window + config.tikv_client.async_commit.allowed_clock_drift;
+    let async_commit = config.tikv_client.async_commit;
+    let duration = std::time::Duration::from_nanos((async_commit.safe_window + async_commit.allowed_clock_drift).max(0) as u64);
     tidb_ddl_logutil::ddl_logger().info(
         "sleep before DDL finishes to make async commit and 1PC safe",
         &[tidb_log::Field::duration("duration", duration)],

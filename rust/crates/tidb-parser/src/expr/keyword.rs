@@ -124,10 +124,10 @@ impl<'sql> Parser<'sql> {
 
     /// `NOT Expression`; under `HIGH_NOT_PRECEDENCE`, `NOT SimpleExpr`.
     fn parse_not(&mut self, min_prec: u8) -> PResult<Expr> {
-        let (precedence, op) = if self.high_not_precedence {
-            (prec::UNARY, UnaryOp::Not)
+        let (precedence, op) = if self.sql_mode.has_high_not_precedence_mode() {
+            (prec::UNARY, Op::NotSymbol)
         } else {
-            (prec::NOT, UnaryOp::NotKeyword)
+            (prec::NOT, Op::NotKeyword)
         };
         if min_prec > precedence {
             return Err(self.err_here("NOT not allowed at this precedence"));
@@ -179,14 +179,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_datetime_precision_func(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
         let name = tidb_ast::Name::new(&*self.bump().text);
-        let mut args = Vec::new();
-        if self.is_op("(") {
-            self.advance();
-            if self.peek().kind == TokenKind::IntLit {
-                args.push(Expr::Int(tidb_ast::Name::new(&*self.bump().text)));
-            }
-            self.expect_op(")")?;
-        }
+        let args = self.parse_precision_args(true)?;
         Ok(Expr::Func {
             name,
             args,
@@ -194,11 +187,23 @@ impl<'sql> Parser<'sql> {
         })
     }
 
+    /// The optional `([precision])` of a time function.
+    pub(crate) fn parse_precision_args(&mut self, accepts_precision: bool) -> PResult<Vec<Expr>> {
+        let mut args = Vec::new();
+        if self.is_op("(") {
+            self.advance();
+            if accepts_precision && self.peek().kind == TokenKind::IntLit {
+                args.push(Expr::Int(tidb_ast::Name::new(&*self.bump().text)));
+            }
+            self.expect_op(")")?;
+        }
+        Ok(args)
+    }
+
     /// `VALUES '(' SimpleIdent ')'`.
     fn parse_values_func(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let column = self.parse_simple_ident()?;
         self.expect_op(")")?;
         Ok(Expr::Func {
@@ -216,7 +221,7 @@ impl<'sql> Parser<'sql> {
         self.expect_op(",")?;
         let right = self.parse_expression(prec::NONE)?;
         self.expect_op(")")?;
-        Ok(Expr::Binary(BinaryOp::Mod, Box::new(left), Box::new(right)))
+        Ok(Expr::Binary(Op::Mod, Box::new(left), Box::new(right)))
     }
 
     /// The string function `INSERT(...)`, which Go names `insert_func`.
@@ -233,8 +238,7 @@ impl<'sql> Parser<'sql> {
     /// `TRANSLATE '(' Expression ',' Expression ',' Expression ')'`.
     fn parse_translate(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let mut args = vec![self.parse_expression(prec::NONE)?];
         for _ in 0..2 {
             self.expect_op(",")?;
@@ -253,15 +257,14 @@ impl<'sql> Parser<'sql> {
     fn parse_sequence_func(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
         let sets = self.is_kw(kw::SETVAL);
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let mut args = vec![Expr::TableName(self.parse_table_name()?)];
         if sets {
             self.expect_op(",")?;
             let number = self.parse_signed_num()?;
             let value = Expr::Int(tidb_ast::Name::new(number.unsigned_abs().to_string()));
             args.push(if number < 0 {
-                Expr::Unary(UnaryOp::Minus, Box::new(value))
+                Expr::Unary(Op::Minus, Box::new(value))
             } else {
                 value
             });

@@ -84,7 +84,7 @@ pub trait NativeCopStore: Send + Sync + 'static {
     ) -> Result<(), tikv_client::Error>;
 
     /// Go `bo.BackoffWithMaxSleepTxnLockFast(msBeforeExpired, err)`.
-    fn backoff_lock_fast(
+    fn backoff_with_max_sleep_txn_lock_fast(
         &self,
         backoffer: &CopBackoffer,
         max_sleep_ms: u64,
@@ -141,25 +141,6 @@ pub trait NativeCopStore: Send + Sync + 'static {
     /// Go `KVStore.CheckVisibility(startTS)`: whether data read at
     /// `start_ts` may be handed back, against the store's txn safe point.
     fn check_visibility(&self, start_ts: u64) -> Result<(), tikv_client::Error>;
-}
-
-/// Runs `future` under Go's `context.WithValue(ctx, util.RUDetailsCtxKey,
-/// ruDetails)`: client-rust's dispatch charges the trace context's
-/// `RuDetails`, as client-go's resource-control interceptor charges the ctx's.
-pub async fn with_ru_details<F: std::future::Future>(
-    ru_details: Option<&Arc<tikv_client::RuDetails>>,
-    future: F,
-) -> F::Output {
-    match ru_details {
-        Some(ru_details) => {
-            let context = tikv_client::util::context_with_ru_details(
-                &tikv_client::trace::TraceContext::new(),
-                Arc::clone(ru_details),
-            );
-            tikv_client::trace::with_trace_context(context, future).await
-        }
-        None => future.await,
-    }
 }
 
 /// Runs `future` under Go's statement ctx ([`tidb_kv::StatementKvContext::trace_context`]):
@@ -385,7 +366,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         Ok(region)
     }
 
-    fn backoff_lock_fast(
+    fn backoff_with_max_sleep_txn_lock_fast(
         &self,
         backoffer: &CopBackoffer,
         max_sleep_ms: u64,

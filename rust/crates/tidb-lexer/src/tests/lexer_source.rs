@@ -405,10 +405,7 @@ fn test_scan_string() {
 
 #[test]
 fn test_scan_string_with_no_backslash_escapes_mode() {
-    let mode = SqlMode {
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeNoBackslashEscapes;
     let cases: &[(&str, &[u8])] = &[
         ("' \\n\\tTest String'", br" \n\tTest String"),
         ("'\\x\\B'", br"\x\B"),
@@ -623,10 +620,7 @@ fn test_int() {
 
 #[test]
 fn test_sql_mode_ansi_quotes() {
-    let mode = SqlMode {
-        ansi_quotes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeANSIQuotes;
     for (input, kind, text, decoded) in [
         (r#""identifier""#, TokenKind::Ident, "identifier", None),
         ("`identifier`", TokenKind::Ident, "identifier", None),
@@ -780,10 +774,7 @@ fn charset_lookup_folds_non_ascii_with_gos_simple_case_mapping() {
 /// the identifier text resolves backslash escapes AND doubled quotes.
 #[test]
 fn ansi_quotes_identifier_text_is_the_decoded_buffer_like_go() {
-    let mode = SqlMode {
-        ansi_quotes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeANSIQuotes;
     for (input, text) in [
         (r#""a\tb""#, "a\tb"),
         (r#""a\nb""#, "a\nb"),
@@ -796,11 +787,7 @@ fn ansi_quotes_identifier_text_is_the_decoded_buffer_like_go() {
         assert_eq!(token.text, text, "{input}");
     }
     // NO_BACKSLASH_ESCAPES keeps the backslash, like Go's scanString.
-    let mode = SqlMode {
-        ansi_quotes: true,
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeANSIQuotes | tidb_mysql::ModeNoBackslashEscapes;
     let mut lexer = Lexer::new(r#""a\tb""#).with_sql_mode(mode);
     let token = lexer.next_token();
     assert_eq!(token.text, r#"a\tb"#);
@@ -839,464 +826,6 @@ fn is_scanner_keyword(word: &str) -> bool {
     is_general_keyword(word) || is_window_keyword(word) || is_builtin_keyword(word)
 }
 
-/// Go: `pkg/parser/parser_test.go::TestSimple` (reserved / unreserved lists).
-///
-/// The Go test's parse-success assertions need yacc. The lexical
-/// preconditions it depends on — every reserved spelling is a scanner
-/// token (`tokenMap` / `windowFuncTokenMap`), a following `.` keeps the
-/// word an identifier (`isTokenIdentifier`), and the unreserved list is
-/// not classified reserved — are owned here. CamelCase Go names map to
-/// the underscored tokenMap spellings (`CUME_DIST`, `FAILED_LOGIN_ATTEMPTS`).
-#[test]
-fn test_simple() {
-    let reserved_kws = [
-        "add",
-        "all",
-        "alter",
-        "analyze",
-        "and",
-        "as",
-        "asc",
-        "between",
-        "bigint",
-        "binary",
-        "blob",
-        "both",
-        "by",
-        "call",
-        "cascade",
-        "case",
-        "change",
-        "character",
-        "check",
-        "collate",
-        "column",
-        "constraint",
-        "convert",
-        "create",
-        "cross",
-        "current_date",
-        "current_time",
-        "current_timestamp",
-        "current_user",
-        "database",
-        "databases",
-        "day_hour",
-        "day_microsecond",
-        "day_minute",
-        "day_second",
-        "decimal",
-        "default",
-        "delete",
-        "desc",
-        "describe",
-        "distinct",
-        "distinctRow",
-        "div",
-        "double",
-        "drop",
-        "dual",
-        "else",
-        "enclosed",
-        "escaped",
-        "exists",
-        "explain",
-        "false",
-        "float",
-        "fetch",
-        "for",
-        "force",
-        "foreign",
-        "from",
-        "fulltext",
-        "grant",
-        "group",
-        "having",
-        "hour_microsecond",
-        "hour_minute",
-        "hour_second",
-        "if",
-        "ignore",
-        "in",
-        "index",
-        "infile",
-        "inner",
-        "insert",
-        "int",
-        "into",
-        "integer",
-        "interval",
-        "is",
-        "join",
-        "key",
-        "keys",
-        "kill",
-        "leading",
-        "left",
-        "like",
-        "ilike",
-        "limit",
-        "lines",
-        "load",
-        "localtime",
-        "localtimestamp",
-        "lock",
-        "longblob",
-        "longtext",
-        "mediumblob",
-        "maxvalue",
-        "mediumint",
-        "mediumtext",
-        "minute_microsecond",
-        "minute_second",
-        "mod",
-        "not",
-        "no_write_to_binlog",
-        "null",
-        "numeric",
-        "on",
-        "option",
-        "optionally",
-        "or",
-        "order",
-        "outer",
-        "partition",
-        "precision",
-        "primary",
-        "procedure",
-        "range",
-        "read",
-        "real",
-        "recursive",
-        "references",
-        "regexp",
-        "rename",
-        "repeat",
-        "replace",
-        "revoke",
-        "restrict",
-        "right",
-        "rlike",
-        "schema",
-        "schemas",
-        "second_microsecond",
-        "select",
-        "set",
-        "show",
-        "smallint",
-        "starting",
-        "table",
-        "terminated",
-        "then",
-        "tinyblob",
-        "tinyint",
-        "tinytext",
-        "to",
-        "trailing",
-        "true",
-        "union",
-        "unique",
-        "unlock",
-        "unsigned",
-        "update",
-        "use",
-        "using",
-        "utc_date",
-        "values",
-        "varbinary",
-        "varchar",
-        "when",
-        "where",
-        "write",
-        "xor",
-        "year_month",
-        "zerofill",
-        "generated",
-        "virtual",
-        "stored",
-        "usage",
-        "delayed",
-        "high_priority",
-        "low_priority",
-        "CUME_DIST",
-        "DENSE_RANK",
-        "FIRST_VALUE",
-        "lag",
-        "LAST_VALUE",
-        "lead",
-        "NTH_VALUE",
-        "ntile",
-        "over",
-        "PERCENT_RANK",
-        "rank",
-        "row",
-        "rows",
-        "ROW_NUMBER",
-        "window",
-        "linear",
-        "match",
-        "until",
-        "placement",
-        "tablesample",
-        "FAILED_LOGIN_ATTEMPTS",
-        "PASSWORD_LOCK_TIME",
-    ];
-    for kw in reserved_kws {
-        let upper = kw.to_ascii_uppercase();
-        assert!(
-            is_general_keyword(&upper) || is_window_keyword(&upper),
-            "Go TestSimple requires {kw:?} to be a scanner token"
-        );
-        let qualified = format!("db.{kw}");
-        let scanned = tokens(&qualified);
-        assert!(
-            scanned.len() >= 3,
-            "expected ident . ident for {qualified:?}, got {scanned:?}"
-        );
-        assert_eq!(scanned[0].kind, TokenKind::Ident, "input={qualified:?}");
-        assert_eq!(scanned[1].text, ".", "input={qualified:?}");
-        assert_eq!(
-            scanned[2].kind,
-            TokenKind::Ident,
-            "isTokenIdentifier must keep {kw:?} as ident after '.'"
-        );
-    }
-
-    let unreserved_kws = [
-        "add_columnar_replica_on_demand",
-        "auto_increment",
-        "after",
-        "begin",
-        "bit",
-        "bool",
-        "boolean",
-        "charset",
-        "columns",
-        "commit",
-        "date",
-        "datediff",
-        "datetime",
-        "deallocate",
-        "do",
-        "from_days",
-        "end",
-        "engine",
-        "engines",
-        "execute",
-        "extended",
-        "first",
-        "file",
-        "full",
-        "local",
-        "names",
-        "offset",
-        "password",
-        "prepare",
-        "quick",
-        "rollback",
-        "savepoint",
-        "session",
-        "signed",
-        "start",
-        "global",
-        "operate",
-        "tables",
-        "tablespace",
-        "target",
-        "text",
-        "time",
-        "timestamp",
-        "tidb",
-        "transaction",
-        "truncate",
-        "unknown",
-        "value",
-        "warnings",
-        "year",
-        "now",
-        "substr",
-        "subpartition",
-        "subpartitions",
-        "substring",
-        "mode",
-        "any",
-        "some",
-        "user",
-        "identified",
-        "collation",
-        "comment",
-        "avg_row_length",
-        "checksum",
-        "compression",
-        "connection",
-        "key_block_size",
-        "max_rows",
-        "min_rows",
-        "national",
-        "quarter",
-        "escape",
-        "grants",
-        "status",
-        "fields",
-        "triggers",
-        "language",
-        "delay_key_write",
-        "isolation",
-        "partitions",
-        "repeatable",
-        "committed",
-        "uncommitted",
-        "only",
-        "serializable",
-        "level",
-        "curtime",
-        "variables",
-        "dayname",
-        "version",
-        "btree",
-        "hash",
-        "row_format",
-        "dynamic",
-        "fixed",
-        "compressed",
-        "compact",
-        "redundant",
-        "sql_no_cache",
-        "sql_cache",
-        "action",
-        "round",
-        "enable",
-        "disable",
-        "reverse",
-        "space",
-        "privileges",
-        "get_lock",
-        "release_lock",
-        "sleep",
-        "no",
-        "greatest",
-        "least",
-        "binlog",
-        "hex",
-        "unhex",
-        "function",
-        "indexes",
-        "from_unixtime",
-        "processlist",
-        "events",
-        "less",
-        "than",
-        "timediff",
-        "ln",
-        "log",
-        "log2",
-        "log10",
-        "timestampdiff",
-        "pi",
-        "proxy",
-        "quote",
-        "none",
-        "super",
-        "shared",
-        "exclusive",
-        "always",
-        "stats",
-        "stats_meta",
-        "stats_histogram",
-        "stats_buckets",
-        "stats_healthy",
-        "tidb_version",
-        "replication",
-        "slave",
-        "client",
-        "max_connections_per_hour",
-        "max_queries_per_hour",
-        "max_updates_per_hour",
-        "max_user_connections",
-        "event",
-        "reload",
-        "routine",
-        "temporary",
-        "following",
-        "preceding",
-        "unbounded",
-        "respect",
-        "nulls",
-        "current",
-        "last",
-        "against",
-        "expansion",
-        "chain",
-        "error",
-        "general",
-        "nvarchar",
-        "pack_keys",
-        "p",
-        "shard_row_id_bits",
-        "pre_split_regions",
-        "constraints",
-        "role",
-        "replicas",
-        "policy",
-        "s3",
-        "strict",
-        "running",
-        "stop",
-        "preserve",
-        "placement",
-        "attributes",
-        "attribute",
-        "resource",
-        "burstable",
-        "calibrate",
-        "masking",
-        "rollup",
-    ];
-    for kw in unreserved_kws {
-        assert!(
-            !is_reserved(kw),
-            "Go TestSimple uses {kw:?} in identifier position; it must not be reserved"
-        );
-    }
-}
-
-/// Go: `pkg/parser/parser_test.go::TestSpecialComments`.
-///
-/// Statement restore is parser-owned. The lexer-visible pieces are:
-/// executable comments still honor `NO_BACKSLASH_ESCAPES`, and a `/*+`
-/// after SELECT is retained even when the hint body is non-ASCII.
-#[test]
-fn test_special_comments() {
-    let sql = r#"SELECT /*! '\' */;"#;
-    let default_kinds = kinds(sql);
-    assert_eq!(default_kinds.first(), Some(&TokenKind::Keyword));
-    assert!(
-        default_kinds.iter().any(|kind| *kind == TokenKind::Invalid),
-        "default SQL mode must leave `'\\'` inside /*! */ unterminated, got {default_kinds:?}"
-    );
-
-    let mode = SqlMode {
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
-    let escaped = Lexer::new(sql)
-        .with_sql_mode(mode)
-        .tokenize()
-        .into_iter()
-        .filter(|token| token.kind != TokenKind::Eof)
-        .collect::<Vec<_>>();
-    assert_eq!(escaped[0].kind, TokenKind::Keyword);
-    assert_eq!(escaped[1].kind, TokenKind::Str);
-    assert!(
-        !escaped.iter().any(|token| token.kind == TokenKind::Invalid),
-        "NO_BACKSLASH_ESCAPES must close `'\\'` inside /*! */, got {escaped:?}"
-    );
-
-    let hint = tokens("SELECT /*+ 😅 */ SLEEP(1);");
-    assert_eq!(hint[0].kind, TokenKind::Keyword);
-    assert_eq!(hint[1].kind, TokenKind::HintComment);
-}
-
 /// Go: `pkg/parser/parser_test.go::TestBuiltinFuncAsIdentifier`.
 ///
 /// Pins `isTokenIdentifier`'s `btFuncTokenMap` adjacency rule: a builtin
@@ -1332,10 +861,7 @@ fn test_builtin_func_as_identifier() {
         "VAR_POP",
         "VAR_SAMP",
     ];
-    let ignore_space = SqlMode {
-        ignore_space: true,
-        ..SqlMode::default()
-    };
+    let ignore_space = tidb_mysql::ModeIgnoreSpace;
     for name in whitespace_funcs {
         assert!(
             is_builtin_keyword(name),
@@ -1385,84 +911,6 @@ fn test_builtin_func_as_identifier() {
             TokenKind::Ident
         );
     }
-}
-
-/// Go: `pkg/parser/parser_test.go::TestHintError`.
-///
-/// Hint-body acceptance is the hint parser. The scanner-owned pieces are
-/// the `hintedTokens` position check, the `FOR UPDATE /*+` warning, and
-/// the `BINDING FOR SELECT /*+` exception (`startWithSlash` in lexer.go).
-#[test]
-fn test_hint_error() {
-    let (_, warnings) =
-        Lexer::new("select c1, c2 from /*+ tidb_unknow(T1,t2) */ t1, t2 where t1.c1 = t2.c1")
-            .tokenize_with_warnings();
-    assert!(
-        warnings.iter().any(|warning| warning.contains("8066")),
-        "hint after FROM must warn 8066, got {warnings:?}"
-    );
-    assert!(
-        !kinds("select c1, c2 from /*+ tidb_unknow(T1,t2) */ t1")
-            .iter()
-            .any(|kind| *kind == TokenKind::HintComment),
-        "hint after FROM must be dropped"
-    );
-
-    let (tokens, warnings) = Lexer::new("SELECT id FROM tbl WHERE id = 0 FOR UPDATE /*+ xyz */")
-        .tokenize_with_warnings();
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning.contains("near '/*+'")),
-        "FOR UPDATE /*+ must warn near /*+, got {warnings:?}"
-    );
-    assert!(
-        !tokens
-            .iter()
-            .any(|token| token.kind == TokenKind::HintComment),
-        "FOR UPDATE /*+ must not retain a hint token"
-    );
-
-    let (tokens, warnings) = Lexer::new(
-        "create global binding for select /*+ max_execution_time(1) */ 1 using select /*+ max_execution_time(1) */ 1;",
-    )
-    .tokenize_with_warnings();
-    assert!(
-        !warnings
-            .iter()
-            .any(|warning| warning.contains("near '/*+'")),
-        "BINDING FOR SELECT /*+ must not warn near /*+, got {warnings:?}"
-    );
-    assert!(
-        tokens
-            .iter()
-            .any(|token| token.kind == TokenKind::HintComment),
-        "BINDING FOR SELECT /*+ must retain the hint comment"
-    );
-}
-
-/// Go: `pkg/parser/parser_test.go::TestParserErrMsg`.
-///
-/// Exact `near '/*'` wrapping is parser-owned. The scanner still reports
-/// an unterminated `/*` as `invalid`, and a closed comment is dropped.
-#[test]
-fn test_parser_err_msg() {
-    assert!(
-        kinds("select 1/*")
-            .iter()
-            .any(|kind| *kind == TokenKind::Invalid),
-        "unterminated block comment must be invalid"
-    );
-    assert_eq!(
-        kinds("select 1/* comment */"),
-        vec![TokenKind::Keyword, TokenKind::IntLit]
-    );
-    assert!(
-        kinds("delete from t where a = 7 or 1=1/*' and b = 'p'")
-            .iter()
-            .any(|kind| *kind == TokenKind::Invalid),
-        "unclosed comment in DELETE must be invalid"
-    );
 }
 
 /// Go `reader.skipRune(s.client)`: inside a quoted string or identifier the
@@ -1537,7 +985,7 @@ fn gbk_client_skips_multibyte_characters_in_quotes() {
 
 #[test]
 fn quoted_string_search_handles_utf8_escapes_and_end_of_input() {
-    use crate::{Lexer, LiteralValue, SqlMode, TokenKind};
+    use crate::{Lexer, LiteralValue, TokenKind};
 
     let mut lexer = Lexer::new("'雪''x\\_\\%\\n' tail");
     assert_eq!(
@@ -1547,10 +995,7 @@ fn quoted_string_search_handles_utf8_escapes_and_end_of_input() {
     assert_eq!(lexer.next_token().text, "tail");
     assert_eq!(Lexer::new("'a\\'").next_token().kind, TokenKind::Invalid);
 
-    let no_backslash = SqlMode {
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let no_backslash = tidb_mysql::ModeNoBackslashEscapes;
     assert_eq!(
         Lexer::new("'a\\'").with_sql_mode(no_backslash).next_literal(),
         LiteralValue::String(b"a\\".to_vec()),

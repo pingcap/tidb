@@ -15,17 +15,16 @@
 //! Source-backed typed scalar checks for `pkg/util/codec.DecodeOne`.
 
 use tidb_codec::{
-    decode_value, encode_bytes, encode_compact_bytes, encode_float, encode_int, encode_uint,
-    encode_value, encode_varint, CodecError, RawValue, VALUE_BYTES_FLAG,
-    VALUE_COMPACT_BYTES_FLAG, VALUE_DECIMAL_FLAG, VALUE_FLOAT_FLAG, VALUE_INT_FLAG,
-    VALUE_MAX_FLAG, VALUE_NIL_FLAG, VALUE_UINT_FLAG, VALUE_UVARINT_FLAG, VALUE_VARINT_FLAG,
+    cut_one, decode_one, encode_bytes, encode_compact_bytes, encode_float, encode_int, encode_uint,
+    encode_value, encode_varint, CodecError, BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG,
+    FLOAT_FLAG, INT_FLAG, MAX_FLAG, NIL_FLAG, UINT_FLAG, UVARINT_FLAG, VARINT_FLAG,
 };
 use tidb_datatype::{BinaryJSON, Datum, Decimal, MySqlDuration, VectorFloat32};
 
 fn decode(encoded: &[u8]) -> Result<Datum, CodecError> {
-    let (remain, raw) = decode_value(encoded)?;
+    let (remain, value) = decode_one(encoded)?;
     assert!(remain.is_empty());
-    raw.decode_datum()
+    Ok(value)
 }
 
 #[test]
@@ -33,44 +32,44 @@ fn decode_one_source_scalar_rows_materialize_losslessly() {
     // Go source: pkg/util/codec/codec.go::DecodeOne (1342-1415).  The
     // schema-independent subset maps exactly to the currently ported Datum
     // variants; no temporal, JSON, vector, or enum/set conversion is guessed.
-    assert_eq!(decode(&[VALUE_NIL_FLAG]).unwrap(), Datum::Null);
+    assert_eq!(decode(&[NIL_FLAG]).unwrap(), Datum::Null);
     assert_eq!(
-        decode(&[VALUE_MAX_FLAG]),
-        Err(CodecError::UnsupportedValueTag(VALUE_MAX_FLAG))
+        decode(&[MAX_FLAG]),
+        Err(CodecError::InvalidKeyFlag(MAX_FLAG))
     );
 
-    let mut encoded = vec![VALUE_INT_FLAG];
+    let mut encoded = vec![INT_FLAG];
     encode_int(&mut encoded, -42);
     assert_eq!(decode(&encoded).unwrap(), Datum::new_int(-42));
 
-    let mut encoded = vec![VALUE_UINT_FLAG];
+    let mut encoded = vec![UINT_FLAG];
     encode_uint(&mut encoded, u64::MAX);
     assert_eq!(decode(&encoded).unwrap(), Datum::new_uint(u64::MAX));
 
-    let mut encoded = vec![VALUE_VARINT_FLAG];
+    let mut encoded = vec![VARINT_FLAG];
     encode_varint(&mut encoded, -123);
     assert_eq!(decode(&encoded).unwrap(), Datum::new_int(-123));
 
-    let encoded = vec![VALUE_UVARINT_FLAG, 0xac, 0x02];
+    let encoded = vec![UVARINT_FLAG, 0xac, 0x02];
     assert_eq!(decode(&encoded).unwrap(), Datum::new_uint(300));
 
-    let mut encoded = vec![VALUE_FLOAT_FLAG];
+    let mut encoded = vec![FLOAT_FLAG];
     encode_float(&mut encoded, 1.25);
     assert_eq!(decode(&encoded).unwrap(), Datum::new_real(1.25));
 
-    let mut encoded = vec![VALUE_BYTES_FLAG];
+    let mut encoded = vec![BYTES_FLAG];
     encode_bytes(&mut encoded, b"binary\0bytes");
     assert_eq!(
         decode(&encoded).unwrap(),
         Datum::new_bytes_datum(b"binary\0bytes")
     );
 
-    let mut encoded = vec![VALUE_COMPACT_BYTES_FLAG];
+    let mut encoded = vec![COMPACT_BYTES_FLAG];
     encode_compact_bytes(&mut encoded, b"compact");
     assert_eq!(decode(&encoded).unwrap(), Datum::new_bytes_datum(b"compact"));
 
     let decimal = Decimal::from_literal("12.340");
-    let mut encoded = vec![VALUE_DECIMAL_FLAG];
+    let mut encoded = vec![DECIMAL_FLAG];
     tidb_codec::encode_decimal_fixed(&mut encoded, &decimal, 5, 3).unwrap();
     assert_eq!(decode(&encoded).unwrap(), Datum::new_decimal(decimal));
 }
@@ -78,35 +77,15 @@ fn decode_one_source_scalar_rows_materialize_losslessly() {
 #[test]
 fn decode_one_source_rejects_malformed_typed_values() {
     assert_eq!(
-        RawValue {
-            flag: tidb_codec::VALUE_DURATION_FLAG,
-            payload: &[0; 7],
-        }
-        .decode_datum(),
+        decode(&[tidb_codec::DURATION_FLAG, 0, 0, 0, 0, 0, 0, 0]),
         Err(CodecError::InsufficientBytes)
     );
     assert_eq!(
-        RawValue {
-            flag: tidb_codec::VALUE_JSON_FLAG,
-            payload: &[],
-        }
-        .decode_datum(),
+        decode(&[tidb_codec::JSON_FLAG]),
         Err(CodecError::InsufficientBytes)
     );
     assert_eq!(
-        RawValue {
-            flag: VALUE_NIL_FLAG,
-            payload: &[1],
-        }
-        .decode_datum(),
-        Err(CodecError::InvalidEncoding("NULL value has trailing bytes"))
-    );
-    assert_eq!(
-        RawValue {
-            flag: VALUE_INT_FLAG,
-            payload: &[0; 7],
-        }
-        .decode_datum(),
+        decode(&[INT_FLAG, 0, 0, 0, 0, 0, 0, 0]),
         Err(CodecError::InsufficientBytes)
     );
 }
@@ -126,8 +105,8 @@ fn decode_one_source_materializes_duration_json_and_vector() {
     let mut remain = encoded.as_slice();
     let mut decoded = Vec::new();
     while !remain.is_empty() {
-        let (next, raw) = decode_value(remain).unwrap();
-        decoded.push(raw.decode_datum().unwrap());
+        let (next, value) = decode_one(remain).unwrap();
+        decoded.push(value);
         remain = next;
     }
 
@@ -144,8 +123,5 @@ fn decode_one_source_materializes_duration_json_and_vector() {
 
 #[test]
 fn cut_one_source_rejects_a_bare_max_sentinel() {
-    assert_eq!(
-        decode_value(&[VALUE_MAX_FLAG]),
-        Err(CodecError::UnsupportedValueTag(VALUE_MAX_FLAG))
-    );
+    assert_eq!(cut_one(&[MAX_FLAG]), Err(CodecError::InvalidKeyFlag(MAX_FLAG)));
 }

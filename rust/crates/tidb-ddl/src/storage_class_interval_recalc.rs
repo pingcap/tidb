@@ -17,6 +17,7 @@
 //! `ActionRecalculateStorageClassInterval` jobs for tables whose partitions
 //! newly cross their `less_than` time.
 
+use tidb_gocontext::GoContext as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -230,7 +231,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
 
     /// Go `isJobInHistory`.
     fn is_job_in_history(&self, job_id: i64) -> Result<bool, String> {
-        crate::real_tikv_ddl::load_history_persisted_ddl_job(Arc::clone(&self.opener), job_id)
+        crate::real_tikv_ddl::get_history_job_by_id(&*self.opener, job_id)
             .map(|job| job.is_some())
             .map_err(|error| error.to_string())
     }

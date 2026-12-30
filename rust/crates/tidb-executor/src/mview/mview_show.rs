@@ -29,7 +29,7 @@ use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
 use crate::show::exec::wrong_object;
-use super::mview_refresh::{datum_i64, datum_u64, is_table_not_exists, plain, sys_sql};
+use super::mview_refresh::{is_table_not_exists, plain, sys_sql};
 use super::MvSession;
 
 /// Go master `materializedViewTablePrivs`.
@@ -72,8 +72,8 @@ impl Catalog {
 }
 
 /// Go master `fetchShowCreateTable4MaterializedView`.
-fn show_create_materialized_view(table: &TableInfo, ansi_quotes: bool) -> String {
-    let escape = |name: &str| tidb_ddl_build::partition::escape_identifier(name, ansi_quotes);
+fn show_create_materialized_view(table: &TableInfo, sql_mode: tidb_mysql::SqlMode) -> String {
+    let escape = |name: &str| tidb_stringutil::escape(name, sql_mode);
     let Some(info) = table.materialized_view.as_ref().map(|info| info.read().clone()) else {
         return String::new();
     };
@@ -117,8 +117,8 @@ fn show_create_materialized_view(table: &TableInfo, ansi_quotes: bool) -> String
 }
 
 /// Go master `fetchShowCreateTable4MaterializedViewLog`.
-fn show_create_materialized_view_log(base: &TableInfo, mlog: &TableInfo, ansi_quotes: bool) -> String {
-    let escape = |name: &str| tidb_ddl_build::partition::escape_identifier(name, ansi_quotes);
+fn show_create_materialized_view_log(base: &TableInfo, mlog: &TableInfo, sql_mode: tidb_mysql::SqlMode) -> String {
+    let escape = |name: &str| tidb_stringutil::escape(name, sql_mode);
     let Some(info) = mlog.materialized_view_log.as_ref().map(|info| info.read().clone()) else {
         return String::new();
     };
@@ -178,7 +178,7 @@ fn materialized_view_log_target(
         MissingLog::WrongObject => wrong_object(schema, &base_name, "BASE TABLE WITH MATERIALIZED VIEW LOG"),
         MissingLog::Errorf => plain(format!("materialized view log does not exist for base table {schema}.{base_name}")),
     };
-    let mlog_id = base.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = base.mlog_id();
     if mlog_id == 0 {
         return Err(no_log());
     }
@@ -210,7 +210,7 @@ pub trait MviewShowExec: MvSession {
         let catalog = Catalog(self.with_catalog_scope(false, |catalog| Ok(Arc::new(catalog.clone())))?);
         let schema = contents.db_name.clone();
         let name = contents.table_name.clone().unwrap_or_default();
-        let ansi_quotes = self.vars().sql_mode().has_ansi_quotes_mode();
+        let sql_mode = self.vars().sql_mode();
         match contents.tp {
             ShowStmtType::MaterializedViews | ShowStmtType::MaterializedViewLogs => {
                 self.show_materialized_views_or_logs(&catalog, contents.tp, &schema, extractor)
@@ -226,7 +226,7 @@ pub trait MviewShowExec: MvSession {
                 }
                 Ok(vec![vec![
                     string(table.name.original()),
-                    string(&show_create_materialized_view(&table, ansi_quotes)),
+                    string(&show_create_materialized_view(&table, sql_mode)),
                     string(&table.charset),
                     string(&table.collate),
                 ]])
@@ -236,7 +236,7 @@ pub trait MviewShowExec: MvSession {
                 let (base, mlog) = materialized_view_log_target(&catalog, &schema, &name, MissingLog::WrongObject)?;
                 Ok(vec![vec![
                     string(base.name.original()),
-                    string(&show_create_materialized_view_log(&base, &mlog, ansi_quotes)),
+                    string(&show_create_materialized_view_log(&base, &mlog, sql_mode)),
                 ]])
             }
             ShowStmtType::MaterializedViewRemainLogs => self.fetch_show_materialized_view_remain_logs(&catalog, &schema, &name),
@@ -328,7 +328,7 @@ pub trait MviewShowExec: MvSession {
             let Some(base) = catalog.table_by_id(base_id) else {
                 return Err(plain(format!("base table does not exist for materialized view {db_name}.{view_name}")));
             };
-            let mlog_id = base.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+            let mlog_id = base.mlog_id();
             let missing = || plain(format!("materialized view log does not exist for base table {}", base.name.original()));
             if mlog_id == 0 {
                 return Err(missing());
@@ -356,7 +356,7 @@ pub trait MviewShowExec: MvSession {
                     "show materialized view remain logs: refresh info row missing for materialized view {db_name}.{view_name}"
                 )));
             };
-            let Some(last_success_read_tso) = row.first().and_then(datum_u64) else {
+            let Some(last_success_read_tso) = row.first().and_then(Datum::uint_bits) else {
                 return Err(plain(format!(
                     "show materialized view remain logs: last success read tso is null for materialized view {db_name}.{view_name}"
                 )));
@@ -367,12 +367,12 @@ pub trait MviewShowExec: MvSession {
                     sys,
                     "SELECT COUNT(*) FROM %n.%n WHERE _tidb_commit_ts > %?",
                     &[
-                        SqlArg::String(mlog_schema.as_bytes()),
-                        SqlArg::String(mlog.name.original().as_bytes()),
+                        SqlArg::string(mlog_schema.as_bytes()),
+                        SqlArg::string(mlog.name.original().as_bytes()),
                         SqlArg::Unsigned(last_success_read_tso),
                     ],
                 )?;
-                let remain = counted.first().and_then(|row| row.first()).and_then(datum_i64).unwrap_or(0);
+                let remain = counted.first().and_then(|row| row.first()).and_then(Datum::int_bits).unwrap_or(0);
                 out.push(vec![
                     Datum::Int(view.id),
                     string(view_name),
@@ -414,7 +414,7 @@ pub trait MviewShowExec: MvSession {
                     base.name.original()
                 )));
             };
-            let last_purged_tso = row.first().and_then(datum_u64);
+            let last_purged_tso = row.first().and_then(Datum::uint_bits);
             let (public, building) = super::mlog_purge::collect_dependent_mview_ids_for_mlog_purge(sys, &exec_ctx, &base, mlog.id)?;
             let safe_purge_tso = super::mlog_purge::calc_materialized_view_log_safe_purge_tso(
                 sys,
@@ -427,7 +427,7 @@ pub trait MviewShowExec: MvSession {
             )?;
             let mut wait_purge = 0;
             if safe_purge_tso > 0 && last_purged_tso.is_none_or(|last| last < safe_purge_tso) {
-                let names = [SqlArg::String(mlog_schema.as_bytes()), SqlArg::String(mlog.name.original().as_bytes())];
+                let names = [SqlArg::string(mlog_schema.as_bytes()), SqlArg::string(mlog.name.original().as_bytes())];
                 let counted = match last_purged_tso {
                     Some(last) => sys_sql(
                         sys,
@@ -440,7 +440,7 @@ pub trait MviewShowExec: MvSession {
                         &[names[0].clone(), names[1].clone(), SqlArg::Unsigned(safe_purge_tso)],
                     )?,
                 };
-                wait_purge = counted.first().and_then(|row| row.first()).and_then(datum_i64).unwrap_or(0);
+                wait_purge = counted.first().and_then(|row| row.first()).and_then(Datum::int_bits).unwrap_or(0);
             }
             Ok(vec![vec![
                 Datum::Int(mlog.id),
@@ -463,7 +463,7 @@ pub trait MviewShowExec: MvSession {
         let original = sys_sql(&mut sys, "SELECT @@SESSION.tidb_mview_enable", &[])?
             .first()
             .and_then(|row| row.first())
-            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+            .and_then(Datum::text)
             .unwrap_or_default();
         sys_sql(&mut sys, "SET @@SESSION.tidb_mview_enable = ON", &[])?;
         sys.vars_mut().in_mview_maintenance = true;
@@ -473,7 +473,7 @@ pub trait MviewShowExec: MvSession {
         });
         let _ = sys_sql(&mut sys, "ROLLBACK", &[]);
         sys.vars_mut().in_mview_maintenance = false;
-        let _ = sys_sql(&mut sys, "SET @@SESSION.tidb_mview_enable = %?", &[SqlArg::String(original.as_bytes())]);
+        let _ = sys_sql(&mut sys, "SET @@SESSION.tidb_mview_enable = %?", &[SqlArg::string(original.as_bytes())]);
         outcome
     }
 }

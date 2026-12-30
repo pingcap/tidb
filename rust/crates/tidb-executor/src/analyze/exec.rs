@@ -43,11 +43,13 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
     /// Moves the statement context's warnings onto the session.
     fn drain_context_warnings(&mut self, ctx: &crate::StmtContext);
 
+    /// Go `GetTxnInfoSchema().TableInfoByName`: the session's local temporary
+    /// table of the name, else the stored one.
+    fn table_info_by_name(&self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
+
     /// Go `AnalyzeExec.Next`'s `FLUSH STATS_DELTA` of this session's own
     /// pending deltas before sampling.
     fn publish_table_delta(&self);
-    /// Starts the statement's own warnings.
-    fn begin_routed_statement_warnings(&mut self);
     /// Appends one warning of a routed statement.
     fn append_routed_warning(&mut self, code: u16, message: String);
     /// Appends one note of a routed statement.
@@ -77,7 +79,6 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         session_tracker.attach_to(&tidb_memory::GLOBAL_ANALYZE_MEMORY_TRACKER);
         let column_task_tables = crate::real_tikv_analyze::analyze_col_task_tables(plan);
         self.flush_stats_delta_for_analyze(&column_task_tables, service)?;
-        self.begin_routed_statement_warnings();
         // The planner's warnings, appended while `Compile` built the plan.
         if let Some(build_ctx) = build_ctx {
             self.drain_context_warnings(build_ctx);
@@ -146,6 +147,8 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         if let Some(physical_ids) = report.table_and_partition_ids {
             service.update_stats_cache(&physical_ids, &local_temporary_tables)?;
         }
+        // Go `handleNoDelayExecutor`.
+        statement_context.record_statement_ru_root_eof();
         Ok(())
     }
 
@@ -305,8 +308,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
                 }
                 tidb_ast::StatsObject::Table { database, table } => {
                     let database = database.as_deref().unwrap_or(&current_database);
-                    let info = self.catalog_ignoring_poison().table_info_by_name(database, table);
-                    if let Some((_, info)) = info {
+                    if let Some(info) = self.table_info_by_name(database, table) {
                         found.push(info);
                         continue;
                     }

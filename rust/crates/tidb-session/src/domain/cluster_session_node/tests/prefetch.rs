@@ -139,7 +139,7 @@ fn text(session: &mut crate::Session, sql: &str) -> Vec<String> {
 
 fn as_text(rows: Vec<Vec<tidb_datatype::Datum>>) -> Vec<String> {
     rows.into_iter()
-        .map(|row| row.iter().map(crate::user_table::datum_text).collect::<Vec<_>>().join(" "))
+        .map(|row| row.iter().map(|datum| datum.text().unwrap_or_default()).collect::<Vec<_>>().join(" "))
         .collect()
 }
 

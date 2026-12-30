@@ -32,7 +32,7 @@ pub use charset::{
     collation_name, get_charset_info_by_id, get_collation_by_id, get_collation_by_name,
     known_charset_name,
     get_default_charset_and_collate, get_default_collation, get_default_collation_legacy,
-    get_supported_charsets, get_supported_collations, is_new_collation_supported, remove_charset,
+    get_supported_charsets, get_supported_collations, remove_charset,
     valid_charset_and_collation, Charset, CharsetError, CharsetInfo, CharsetName, Collation,
     CollationInfo, PAD_NONE, PAD_SPACE, TIFLASH_SUPPORTED_CHARSETS,
 };
@@ -40,7 +40,7 @@ pub use encoding_base::{TransformOp, TransformResult};
 pub use encoding_table::{lookup_encoding, HtmlEncoding, HtmlEncodingError};
 pub use multibyte_encoding::{
     count_valid_bytes, count_valid_bytes_decode, find_encoding, find_encoding_take_utf8_as_noop,
-    is_supported_encoding, Encoding, EncodingError, EncodingResult, EncodingType,
+    is_supported_encoding, Encoding, EncodingError, EncodingResult,
 };
 pub use utf8_encoding::{
     Utf8Encoding, Utf8Mb3StrictEncoding, Utf8Op, Utf8TransformError, Utf8TransformResult,

@@ -71,7 +71,7 @@ impl AccountState {
     /// The SUPER privilege (or any other dynamic privilege) doesn't help
     /// here. This is verified against MySQL."): without global or `mysql.*`
     /// `SELECT`, a session sees the rows of its own account.
-    pub fn user_privileges_rows(&self) -> Vec<Vec<Datum>> {
+    pub fn set_data_from_user_privileges(&self) -> Vec<Vec<Datum>> {
         let Some(registry) = &self.privileges else {
             return Vec::new();
         };
@@ -209,10 +209,10 @@ impl AccountState {
                 if row.len() != 3 || can_read_all {
                     return row.len() == 3;
                 }
-                let Some(user) = tidb_datatype::datum_text::sysvar_datum_text(&row[0]) else {
+                let Some(user) = row[0].text() else {
                     return false;
                 };
-                let Some(host) = tidb_datatype::datum_text::sysvar_datum_text(&row[1]) else {
+                let Some(host) = row[1].text() else {
                     return false;
                 };
                 let is_self = registry
@@ -357,7 +357,7 @@ impl MemTableRetriever for AccountRetriever {
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         Ok(if read.table_name.go_lower_eq("USER_PRIVILEGES") {
-            self.account.user_privileges_rows()
+            self.account.set_data_from_user_privileges()
         } else {
             self.account.set_data_for_user_attributes(&ctx.statement_memory().execution_context())?
         })

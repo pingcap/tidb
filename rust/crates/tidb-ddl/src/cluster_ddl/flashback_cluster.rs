@@ -16,7 +16,7 @@
 //! `finishFlashbackCluster`) and the checks and key ranges it runs over.
 
 use super::add_index::action_step;
-use super::recover_table::{gc_error, WorkerGcContext};
+use super::recover_table::{gc_error, get_snapshot_meta, SnapshotMeta, WorkerGcContext};
 use super::table::job_args;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -32,6 +32,13 @@ const PD_SCHEDULE_KEY: [&str; 1] = ["merge-schedule-limit"];
 
 /// Go `flashbackMaxBackoff`'s companion `flashbackGetMinSafeTimeTimeout`.
 const FLASHBACK_GET_MIN_SAFE_TIME_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn snapshot_store(sessions: &DdlStepWorker) -> Result<&dyn tidb_kv::kv_storage::Storage, DdlPlanError> {
+    sessions
+        .store
+        .as_deref()
+        .ok_or_else(|| unknown("the DDL worker has no store to read snapshots from".to_owned()))
+}
 
 fn unknown(message: String) -> DdlPlanError {
     DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(message))
@@ -313,15 +320,14 @@ fn is_flashback_supported_ddl_action(action: ActionType) -> bool {
 
 /// Go `checkSystemSchemaID` over the snapshot at the flashback timestamp.
 fn check_system_schema_id(
-    store: &dyn SnapshotMetaAt,
-    flashback_ts: u64,
+    snap_meta: &SnapshotMeta,
     schema_id: i64,
     flashback_ts_string: &str,
 ) -> Result<(), DdlPlanError> {
     if schema_id <= 0 {
         return Ok(());
     }
-    let Some(db_info) = store.database_at(flashback_ts, schema_id)? else {
+    let Some(db_info) = snap_meta.database(schema_id)? else {
         return Ok(());
     };
     if tidb_filter::is_system_schema(db_info.name.lowercase()) {
@@ -335,8 +341,7 @@ fn check_system_schema_id(
 /// Go `checkSystemSchemaDiff`: a schema diff must not modify a system
 /// schema.
 fn check_system_schema_diff(
-    store: &dyn SnapshotMetaAt,
-    flashback_ts: u64,
+    snap_meta: &SnapshotMeta,
     diff: &tidb_model::SchemaDiff,
     flashback_ts_string: &str,
 ) -> Result<(), DdlPlanError> {
@@ -348,14 +353,14 @@ fn check_system_schema_diff(
     ) {
         // The SchemaID of a masking policy diff is the policy ID, allocated
         // independently of database IDs. Check the bound table instead.
-        return check_system_schema_table_id(store, flashback_ts, diff.table_id, flashback_ts_string);
+        return check_system_schema_table_id(snap_meta, diff.table_id, flashback_ts_string);
     }
-    check_system_schema_id(store, flashback_ts, diff.schema_id, flashback_ts_string)?;
+    check_system_schema_id(snap_meta, diff.schema_id, flashback_ts_string)?;
     if diff.action_type == ActionType::ACTION_RENAME_TABLES {
         // SchemaID is the target schema of the first table only; the other
         // targets are in AffectedOpts.
         for opt in diff.affected_options.iter_deref() {
-            check_system_schema_id(store, flashback_ts, opt.read().schema_id, flashback_ts_string)?;
+            check_system_schema_id(snap_meta, opt.read().schema_id, flashback_ts_string)?;
         }
     }
     Ok(())
@@ -366,16 +371,15 @@ fn check_system_schema_diff(
 /// by a diff carrying that schema as a target, which
 /// [`check_system_schema_diff`] refuses.
 fn check_system_schema_table_id(
-    store: &dyn SnapshotMetaAt,
-    flashback_ts: u64,
+    snap_meta: &SnapshotMeta,
     table_id: i64,
     flashback_ts_string: &str,
 ) -> Result<(), DdlPlanError> {
-    for db_info in store.databases_at(flashback_ts)? {
+    for db_info in snap_meta.read(|meta| meta.databases())? {
         if !tidb_filter::is_system_schema(db_info.name.lowercase()) {
             continue;
         }
-        if store.table_at(flashback_ts, db_info.id, table_id)?.is_some() {
+        if snap_meta.table(db_info.id, table_id)?.is_some() {
             return Err(unknown(format!(
                 "Detected modified system table during [{flashback_ts_string}, now), can't do flashback"
             )));
@@ -421,13 +425,11 @@ fn check_and_set_flashback_cluster_info(
 
     let meta = txn.meta();
     let meta_error = |error| job_meta_error(&meta, error);
-    let now_schema_version = meta.schema_version().map_err(meta_error)?;
+    let now_schema_version = meta.get_schema_version().map_err(meta_error)?;
 
-    let store = sessions
-        .store
-        .as_deref()
-        .ok_or_else(|| unknown("the DDL worker has no store to read snapshots from".to_owned()))?;
-    let flashback_schema_version = store.schema_version_at(flashback_ts)?;
+    let store = snapshot_store(sessions)?;
+    let snap_meta = get_snapshot_meta(store, flashback_ts);
+    let flashback_schema_version = snap_meta.read(|meta| meta.get_schema_version())?;
 
     let flashback_ts_string = flashback_ts_string(flashback_ts);
 
@@ -447,7 +449,7 @@ fn check_and_set_flashback_cluster_info(
     let rows = pool
         .exec_restricted_sql(&format!(
             "select 1 from mysql.tidb where VARIABLE_NAME='tidb_server_version' and VARIABLE_VALUE={}",
-            String::from_utf8_lossy(version.go_bytes())
+            version.get_string()
         ))
         .map_err(DdlPlanError::from_mysql_error)?;
     if rows.is_empty() {
@@ -486,21 +488,15 @@ fn check_and_set_flashback_cluster_info(
                 diff.action_type
             )));
         }
-        check_system_schema_diff(store, flashback_ts, &diff, &flashback_ts_string)?;
+        check_system_schema_diff(&snap_meta, &diff, &flashback_ts_string)?;
         affinity_diffs.record(&diff);
     }
 
     // Go `GetAllDDLJobs`.
     let rows = pool
-        .exec_restricted_sql("select job_meta from mysql.tidb_ddl_job where 1 order by job_id")
+        .exec_restricted_sql(crate::ddl_job_scheduler::GET_ALL_DDL_JOBS_SQL)
         .map_err(DdlPlanError::from_mysql_error)?;
-    let mut jobs = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let mut job = Job::default();
-        job.decode(row[0].go_bytes())
-            .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
-        jobs.push(job);
-    }
+    let jobs = crate::ddl_job_scheduler::jobs_of_rows(&rows).map_err(DdlPlanError::from_mysql_error)?;
     // Other ddl jobs in queue, return error.
     if jobs.len() != 1 {
         let other_job = jobs.iter().find(|job| job.id != job_id).map_or(0, |job| job.id);
@@ -516,7 +512,7 @@ fn check_and_set_flashback_cluster_info(
         crate::ddl_affinity::check_flashback_affinity_groups(
             pool,
             store,
-            &crate::ddl_affinity::SnapshotMetaReader { store, ts: flashback_ts },
+            &snap_meta,
             &meta,
             flashback_ts,
             &flashback_ts_string,
@@ -524,8 +520,8 @@ fn check_and_set_flashback_cluster_info(
         )?;
     }
     check_flashback_affinity_table_groups(
-        &store.affinity_table_groups_at(flashback_ts)?,
-        &meta.affinity_table_groups().map_err(meta_error)?,
+        &snap_meta.read(|meta| meta.list_affinity_table_groups())?,
+        &meta.list_affinity_table_groups().map_err(meta_error)?,
         &flashback_ts_string,
     )
 }
@@ -579,8 +575,8 @@ fn check_flashback_materialized_views(pool: &dyn DdlSessionPool, snapshot_ts: u6
                 &opts,
                 "SELECT %n FROM mysql.%n LIMIT 1",
                 &[
-                    tidb_sqlescape::SqlArg::String(id_column.as_bytes()),
-                    tidb_sqlescape::SqlArg::String(table_name.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(id_column.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(table_name.as_bytes()),
                 ],
             )
             .map(|(rows, _)| rows)
@@ -647,8 +643,7 @@ fn get_table_data_key_ranges(mut non_flashback_table_ids: Vec<i64>) -> Vec<tidb_
 /// outside the system tables that keep their rows.
 fn get_flashback_key_ranges(
     catalog: &SessionExtendedInfoSchema,
-    store: &dyn SnapshotMetaAt,
-    flashback_ts: u64,
+    snap_meta: &SnapshotMeta,
 ) -> Result<Vec<tidb_kv::KeyRange>, DdlPlanError> {
     let schemas: Vec<_> = catalog
         .database_names()
@@ -669,7 +664,7 @@ fn get_flashback_key_ranges(
             "mock error reading the schemas at the flashback timestamp".to_owned(),
         ));
     }
-    let snapshot_schemas = store.databases_at(flashback_ts)?;
+    let snapshot_schemas = snap_meta.read(|meta| meta.databases())?;
 
     let mut schema_ids = BTreeSet::new();
     let mut exclude_schema_ids = BTreeSet::new();
@@ -776,7 +771,7 @@ pub(super) fn on_flashback_cluster(
             *args.write() = saved;
             fill_args(&mut active.job, &args)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            Ok(action_step(job_only_write(active.job.id, Vec::new())))
+            Ok(super::add_index::waiting_step(&active.job))
         }
         // Stage 2, check flashbackTS, close GC and PD schedule, get flashback key ranges.
         SchemaState::DELETE_ONLY => {
@@ -842,10 +837,8 @@ pub(super) fn on_flashback_cluster(
                 let start_ts = pool.current_version().map_err(|error| {
                     cancel_ddl_job(active, DdlPlanError::from_mysql_error(error))
                 })?;
-                let store = sessions.store.as_deref().ok_or_else(|| {
-                    unknown("the DDL worker has no store to read snapshots from".to_owned())
-                })?;
-                let key_ranges = get_flashback_key_ranges(catalog, store, flashback_ts)?;
+                let store = snapshot_store(sessions)?;
+                let key_ranges = get_flashback_key_ranges(catalog, &get_snapshot_meta(store, flashback_ts))?;
                 {
                     let mut args = args.write();
                     args.start_ts = start_ts;
@@ -894,7 +887,7 @@ pub(super) fn on_flashback_cluster(
             }
             fill_args(&mut active.job, &args)?;
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-            Ok(action_step(job_only_write(active.job.id, Vec::new())))
+            Ok(super::add_index::waiting_step(&active.job))
         }
         // Stage 4, get key ranges and send flashback RPC.
         SchemaState::WRITE_REORGANIZATION => {
@@ -903,7 +896,7 @@ pub(super) fn on_flashback_cluster(
                 async_notify_event(txn, SchemaChangeEvent::new_flashback_cluster_event(), &active.job, NO_SUB_JOB)?;
                 active.job.state = JobState::DONE;
                 active.job.schema_state = SchemaState::PUBLIC;
-                return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+                return Ok(super::add_index::waiting_step(&active.job));
             }
             let (flashback_ts, start_ts, key_ranges) = flashback_rpc_args(&args.read());
             let (commit_ts, locked_regions) = {
@@ -934,7 +927,7 @@ pub(super) fn on_flashback_cluster(
             active.job.schema_state = SchemaState::PUBLIC;
             Ok(action_step(write))
         }
-        _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
+        _ => Ok(super::add_index::waiting_step(&active.job)),
     }
 }
 
@@ -1018,7 +1011,7 @@ pub(super) fn finish_flashback_cluster(job: &mut Job, sessions: &DdlStepWorker) 
 }
 
 /// Go `executor.FlashbackCluster`: the job after the clock check.
-pub fn flashback_cluster_job(
+pub fn flashback_cluster(
     flashback_ts: u64,
     job_context: &dyn DdlSessionContext,
 ) -> tidb_ddl_jobsubmit::JobSpec {

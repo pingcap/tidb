@@ -616,28 +616,24 @@ impl SharedEncryptWriter {
     }
 }
 
+/// The writer, which [`CloseWrite::close`] takes away.
+fn open_writer<W>(writer: Option<W>) -> io::Result<W> {
+    writer.ok_or_else(|| io::Error::other("encrypted spill writer is closed"))
+}
+
 impl Write for SharedEncryptWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.lock()?
-            .as_mut()
-            .ok_or_else(|| io::Error::other("encrypted spill writer is closed"))?
-            .write(data)
+        open_writer(self.lock()?.as_mut())?.write(data)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.lock()?
-            .as_mut()
-            .ok_or_else(|| io::Error::other("encrypted spill writer is closed"))?
-            .flush()
+        open_writer(self.lock()?.as_mut())?.flush()
     }
 }
 
 impl CloseWrite for SharedEncryptWriter {
     fn close(self) -> io::Result<()> {
-        self.lock()?
-            .take()
-            .ok_or_else(|| io::Error::other("encrypted spill writer is closed"))?
-            .close()
+        open_writer(self.lock()?.take())?.close()
     }
 }
 
@@ -821,9 +817,7 @@ impl DiskFileReaderWriter {
                 ..
             } => {
                 let cipher_writer = cipher_writer.lock()?;
-                let encrypting = cipher_writer
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("encrypted spill writer is closed"))?;
+                let encrypting = open_writer(cipher_writer.as_ref())?;
                 let decrypted = encrypt::Reader::new(file, cipher);
                 let decrypted_with_cache = crate::row_in_disk::ReaderWithCache::borrowing(
                     decrypted,

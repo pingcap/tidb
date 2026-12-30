@@ -556,14 +556,11 @@ impl GoJsonTraversal<'_> {
         fields: Vec<(GoString, GoAny)>,
         work: &mut Vec<GoJsonWork>,
     ) -> Result<(), GoAnyJsonError> {
-        if let Some(reference) = &reference {
-            let seen_reference = self.enter_reference(reference)?;
-            self.schedule_go_object_after_enter(seen_reference, fields, work);
-        } else {
-            let (names, values): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
-            work.push(GoJsonWork::FinishGoObject(names));
-            work.extend(values.into_iter().rev().map(GoJsonWork::Project));
-        }
+        let seen_reference = match &reference {
+            Some(reference) => self.enter_reference(reference)?,
+            None => None,
+        };
+        self.schedule_go_object_after_enter(seen_reference, fields, work);
         Ok(())
     }
 

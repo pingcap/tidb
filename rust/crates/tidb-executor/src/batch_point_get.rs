@@ -19,7 +19,7 @@
 
 use tidb_hack::collect::CollectResults;
 use std::sync::Arc;
-use tidb_executor_internal_exec::index_usage_reporter::PointCommand;
+use tikv_client::CmdType;
 use crate::table_dual::TableDualExec;
 use tidb_hack::GoCaseCompare;
 use tidb_planner_core_operator_physicalop::BatchPointGetPlan;
@@ -179,11 +179,7 @@ impl BatchPointGetExec {
             let handles = index_values
                 .iter()
                 .filter(|values| !values.iter().any(Datum::is_null))
-                .map(|values| {
-                    self.table
-                        .common_handle_from_values(values, &zone)
-                        .map_err(|error| ExecError::unsupported(format!("common primary key encoding failed: {error:?}")))
-                })
+                .map(|values| crate::point_get::common_handle_of(&self.table, values, &zone))
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok((handles, Vec::new(), Vec::new()));
         }
@@ -221,6 +217,9 @@ impl BatchPointGetExec {
         // entry recorded), as Go's second BatchGet does.
         if self.table.partition().is_some() && found.iter().all(|(_, partition)| partition.is_some()) {
             self.partition_ids = Some(found.iter().filter_map(|(_, id)| *id).collect());
+        }
+        if let Some(lock) = &self.lock {
+            self.partition_ids.iter().flatten().for_each(|pid| lock.update_delta_for_table_id(*pid));
         }
         Ok((found.into_iter().map(|(handle, _)| handle).collect(), index_keys, missing_index_keys))
     }
@@ -387,6 +386,9 @@ impl Executor for BatchPointGetExec {
         req.reset();
         if !std::mem::replace(&mut self.initialized, true) {
             self.initialize()?;
+            if let Some(lock) = &self.lock {
+                lock.update_delta_for_table_id(self.table.table_id());
+            }
         }
         while !req.is_full() && self.index < self.handles.len() {
             let index = self.index;
@@ -522,9 +524,7 @@ pub(crate) fn prune_batch_partitions(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
-    let table = catalog
-        .physical_kv_table_ref_by_id(batch.table_id)
-        .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
+    let table = batch_table(batch, catalog)?;
     if table.partition().is_none() {
         return Ok(());
     }
@@ -586,7 +586,7 @@ pub(crate) fn batch_point_get_executor(
     let capacity = batch.ranges.len();
     let executor_meta =
         ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), capacity, capacity)
-            .with_alloc_pool(ctx.chunk_allocator());
+            .with_alloc_pool(ctx.get_chunk_allocator());
     if let Some(index_id) = batch.index_id {
         let index_values = unique_index_point_values(
             &table,
@@ -602,7 +602,7 @@ pub(crate) fn batch_point_get_executor(
             BatchPointGetExec::new_by_unique_index(
                 executor_meta,
                 std::sync::Arc::clone(&table),
-                point_store(&table, ctx),
+                point_store(&table, ctx, batch.lock),
                 index_id,
                 index_values,
                 output,
@@ -619,7 +619,7 @@ pub(crate) fn batch_point_get_executor(
             catalog,
             ctx,
             Some(index_id),
-            PointCommand::BatchGet,
+            CmdType::BatchGet,
             snapshot_stats,
         ));
     }
@@ -654,7 +654,7 @@ pub(crate) fn batch_point_get_executor(
         BatchPointGetExec::new_by_handles(
             executor_meta,
             std::sync::Arc::clone(&table),
-            point_store(&table, ctx),
+            point_store(&table, ctx, batch.lock),
             handles,
             output,
             point_row_decode_context(&table, catalog, ctx),
@@ -669,7 +669,16 @@ pub(crate) fn batch_point_get_executor(
         catalog,
         ctx,
         None,
-        PointCommand::BatchGet,
+        CmdType::BatchGet,
         snapshot_stats,
     ))
+}
+
+pub(crate) fn batch_table<'a>(
+    batch: &BatchPointGetPlan,
+    catalog: &'a SessionExtendedInfoSchema,
+) -> Result<std::borrow::Cow<'a, std::sync::Arc<TableCommon>>, DriverError> {
+    catalog
+        .physical_kv_table_ref_by_id(batch.table_id)
+        .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))
 }

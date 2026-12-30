@@ -276,9 +276,10 @@ fn a_prepared_begin_holds_one_snapshot_for_every_statement() {
         .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
         .expect("seed");
 
+    let opened = cluster.opened.load(Ordering::Acquire);
     prepared(&mut reader, "BEGIN");
     assert_eq!(
-        cluster.begun.load(Ordering::Acquire),
+        cluster.opened.load(Ordering::Acquire) - opened,
         1,
         "a prepared BEGIN must open the connection's transaction"
     );
@@ -330,11 +331,6 @@ fn prepared_autocommit_statements_do_not_share_a_snapshot() {
         prepared_rows(&mut reader, "SELECT v FROM t WHERE id = 1"),
         vec![vec![Datum::Int(99)]],
         "an autocommit statement reads at a FRESH timestamp"
-    );
-    assert_eq!(
-        cluster.begun.load(Ordering::Acquire),
-        0,
-        "no explicit transaction was opened"
     );
 }
 

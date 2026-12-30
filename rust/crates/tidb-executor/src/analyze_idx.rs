@@ -22,7 +22,7 @@ use tidb_codec::{BYTES_FLAG, MAX_FLAG, NIL_FLAG};
 use tidb_proto::tipb;
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
-use crate::cluster_analyze::sampling::{native_transport, read_policy};
+use crate::cluster_analyze::sampling::read_policy;
 use crate::cluster_analyze::AnalyzeError;
 
 /// Go `AnalyzeIndexExec` with its `baseAnalyzeExec`.
@@ -49,7 +49,6 @@ pub(crate) struct AnalyzeIndexExec<'a, S: StoreClient> {
     pub(crate) snapshot: u64,
     /// Go `SessionVars.EnableAnalyzeSnapshot`.
     pub(crate) analyze_snapshot: bool,
-    pub(crate) timeout: std::time::Duration,
     pub(crate) cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     /// Go `StmtCtx.ResourceGroupName`.
     pub(crate) resource_group: &'a str,
@@ -181,7 +180,7 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
         else {
             return Ok(());
         };
-        let transport = native_transport(self.opener, self.timeout).map_err(error)?;
+        let transport = self.opener.copr_store().transport();
         let mut runtime = tidb_distsql::InjectedQueryRuntime::new(transport);
         let (read_ts, isolation) = read_policy(self.analyze_snapshot, self.snapshot);
         let mut builder = tidb_distsql::RequestBuilder::new();

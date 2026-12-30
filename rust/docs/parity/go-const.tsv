@@ -9,7 +9,6 @@ copied	COMPRESS_SUFFIX	crates/tidb-log/src/lumberjack.rs crates/tidb-sysutil/src
 copied	DEF_NUM_HISTORY_JOBS	crates/tidb-br/src/backup/client.rs crates/tidb-ddl/src/ddl_history.rs
 copied	MASK	crates/tidb-expr/src/math_fn/go_exp_log.rs crates/tidb-expr/src/math_fn/go_trig.rs
 copied	MAX_BATCH_SIZE	crates/tidb-br/src/metautil/writer.rs crates/tidb-infoschema/src/masking_policy.rs
-copied	MAX_IDLE_WORKERS	crates/tidb-prefetch/src/lib.rs crates/tidb-timer-runtime/src/callback_workers.rs
 copied	MAX_TIMES	crates/tidb-executor/src/check_table_mv_index.rs crates/tidb-executor/src/fast_check_table.rs
 copied	NANOS_PER_MILLI	crates/tidb-infoschema-isvalidator/src/lib.rs crates/tidb-planner/src/memtable_predicate_extractor.rs
 copied	NANOS_PER_SECOND	crates/tidb-expr/src/scalar_function/builtin_time_vec/duration_constructors.rs crates/tidb-gcworker/src/gc_worker.rs

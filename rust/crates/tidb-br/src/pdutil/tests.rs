@@ -80,7 +80,7 @@ fn controller(pd: &Arc<MockPd>) -> Arc<PdController> {
     .unwrap();
     let stores = (1..=3).map(|id| tidb_proto::metapb::Store { id, ..Default::default() }).collect();
     let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap());
-    Arc::new(PdController::with_pd_client(
+    Arc::new(PdController::new_pd_controller_with_pd_client(
         Arc::new(MockPdClient::with_stores(stores)),
         http,
         tidb_go_semver::new("6.5.0"),

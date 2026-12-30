@@ -244,7 +244,7 @@ fn test_is_current_timestamp_expr_predicate() {
     ));
     assert!(!is_valid_current_timestamp_expr(
         &current_timestamp(vec![tidb_ast::Expr::Unary(
-            tidb_ast::UnaryOp::Minus,
+            tidb_ast::Op::Minus,
             Box::new(int("1")),
         )]),
         Some(&fsp3),

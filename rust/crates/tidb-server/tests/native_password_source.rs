@@ -16,7 +16,7 @@
 
 use sha1::{Digest, Sha1};
 use tidb_server::{
-    new_auth_salt, verify_candidate, NativePasswordHash, NativePasswordHashError,
+    new_auth_salt, NativePasswordHash, NativePasswordHashError,
 };
 
 const ABC_STAGE_TWO: &str = "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E";
@@ -112,8 +112,6 @@ fn challenge_verifier_matches_independent_client_scramble() {
     let response = scramble(password, &SOURCE_SALT);
 
     assert!(hash.verify(&SOURCE_SALT, &response));
-    assert!(verify_candidate(Some(&hash), &SOURCE_SALT, &response));
-    assert!(!verify_candidate(None, &SOURCE_SALT, &response));
 }
 
 /// Go `TestNewConnAuthSalt`: 7-bit bytes without NUL or `$`, matching MySQL,

@@ -616,7 +616,7 @@ fn vectorized_control_fallback_preserves_go_warnings_and_partial_rows() {
                 input.append_int64(3, negated);
             }
             let branch = if mode == "warning" {
-                crate::wrap_cast::build_cast_to(
+                crate::builtin_cast::build_cast_function(
                     &ColumnsBuildContext(&ctx),
                     column(2, &text),
                     integer.clone(),
@@ -773,7 +773,7 @@ fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
                 level,
                 warnings: RefCell::default(),
             };
-            let expression = crate::wrap_cast::build_cast_to(
+            let expression = crate::builtin_cast::build_cast_function(
                 &ColumnsBuildContext(&ctx),
                 column(0, &source),
                 integer.clone(),

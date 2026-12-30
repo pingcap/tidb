@@ -1094,13 +1094,13 @@ fn columnar_index_type_preserves_all_source_boundaries() {
 
 #[test]
 fn rename_parallel_slices_keep_source_order_and_json_boundaries() {
-    let args = get_rename_tables_args_from_v_1(
-        &[11, i64::MIN],
-        &[CiString::new("OldDB"), CiString::new("Σ")],
-        &[CiString::new("OldT"), CiString::new("İ")],
-        &[22, i64::MAX],
-        &[CiString::new("NewT"), CiString::new("")],
-        &[33, -1],
+    let args = get_rename_tables_args_from_v1(
+        &vec![11, i64::MIN].into(),
+        &vec![CiString::new("OldDB"), CiString::new("Σ")].into(),
+        &vec![CiString::new("OldT"), CiString::new("İ")].into(),
+        &vec![22, i64::MAX].into(),
+        &vec![CiString::new("NewT"), CiString::new("")].into(),
+        &vec![33, -1].into(),
     );
     assert_eq!(args.len(), 2);
     assert_eq!(args[0].old_schema_name.original(), "OldDB");
@@ -1123,7 +1123,8 @@ fn rename_parallel_slices_keep_source_order_and_json_boundaries() {
 
 #[test]
 fn rename_empty_and_mismatched_parallel_slices_match_go() {
-    assert!(get_rename_tables_args_from_v_1(&[], &[], &[], &[], &[], &[]).is_empty());
+    let (ids, names) = (GoSharedSlice::default(), GoSharedSlice::default());
+    assert!(get_rename_tables_args_from_v1(&ids, &names, &names, &ids, &names, &ids).is_empty());
     let name = CiString::new("x");
     for missing in 0..5 {
         let old_schema_names = (missing != 0)
@@ -1141,13 +1142,13 @@ fn rename_empty_and_mismatched_parallel_slices_match_go() {
             .collect::<Vec<_>>();
         let table_ids = (missing != 4).then_some(3).into_iter().collect::<Vec<_>>();
         let missing_parallel = std::panic::catch_unwind(|| {
-            get_rename_tables_args_from_v_1(
-                &[1],
-                &old_schema_names,
-                &old_table_names,
-                &new_schema_ids,
-                &new_table_names,
-                &table_ids,
+            get_rename_tables_args_from_v1(
+                &vec![1].into(),
+                &old_schema_names.clone().into(),
+                &old_table_names.clone().into(),
+                &new_schema_ids.clone().into(),
+                &new_table_names.clone().into(),
+                &table_ids.clone().into(),
             )
         });
         assert!(missing_parallel.is_err(), "parallel slice {missing}");

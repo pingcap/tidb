@@ -67,6 +67,10 @@ fn run_on_internal_session(domain: &Arc<Domain>, sql: &str, from_remote: bool) -
         .map_err(|e| e.to_string())?
 }
 
+fn running(domain: &std::sync::Weak<Domain>) -> Result<Arc<Domain>, String> {
+    domain.upgrade().ok_or_else(|| "the node's domain is stopped".to_owned())
+}
+
 impl DomainSessionSettings for Domain {
     fn peer_session_builder(
         self: &Arc<Self>,
@@ -75,7 +79,7 @@ impl DomainSessionSettings for Domain {
         static NEXT_PEER_CONNECTION_ID: AtomicU64 = AtomicU64::new(3_u64 << 61);
         let domain = Arc::downgrade(self);
         Arc::new(move || {
-            let domain = domain.upgrade().ok_or("the node's domain is stopped")?;
+            let domain = running(&domain)?;
             domain
                 .open_storage_session(NEXT_PEER_CONNECTION_ID.fetch_add(1, Ordering::Relaxed))
                 .map_err(|error| error.message)
@@ -87,7 +91,7 @@ impl DomainSessionSettings for Domain {
     ) -> Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync> {
         let domain = Arc::downgrade(self);
         Arc::new(move |query: &str| {
-            let domain = domain.upgrade().ok_or("the node's domain is stopped")?;
+            let domain = running(&domain)?;
             // Go `pbToBroadcastQuery` plans the statement with `IsFromRemote`,
             // so it runs here and is never broadcast again.
             run_on_internal_session(&domain, query, true)
@@ -107,7 +111,7 @@ impl DomainSessionSettings for Domain {
                 {
                     return Err("invalid HTTP global setting".into());
                 }
-                let domain = domain.upgrade().ok_or("the node's domain is stopped")?;
+                let domain = running(&domain)?;
                 run_on_internal_session(&domain, &format!("SET GLOBAL {name} = '{value}'"), false)
             })
     }

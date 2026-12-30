@@ -14,6 +14,7 @@
 //! The `FROM` clause: table references, `TABLESAMPLE`, and the join tree,
 //! mirroring Go's `TableSource`/`TableName`/`Join` in `pkg/parser/ast/dml.go`.
 
+use crate::util::restore_list;
 use super::*;
 
 /// Stable identity of one parsed Go `*ast.TableName` node.
@@ -148,12 +149,7 @@ impl PartialEq for TableRef {
 
 /// The names of a statement's `Tables`, one after the other.
 pub(crate) fn restore_table_names(names: &[crate::NamePath], out: &mut String, context: &RestoreContext) {
-    for (index, name) in names.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        restore_table_name(name, out, context);
-    }
+    restore_list(out, names.iter(), ", ", |out, name| restore_table_name(name, out, context));
 }
 
 /// Go `TableName.restoreName`: the name with its database, the context's
@@ -161,7 +157,7 @@ pub(crate) fn restore_table_names(names: &[crate::NamePath], out: &mut String, c
 pub(crate) fn restore_table_name(name: &[crate::Name], out: &mut String, context: &RestoreContext) {
     if let [table] = name {
         if let Some(database) = context.default_db_for_table(table, false) {
-            crate::util::push_back_quoted(out, database);
+            crate::util::write_name(out, database);
             out.push('.');
         }
     }
@@ -181,9 +177,11 @@ impl crate::IndexHint {
     /// Go `(*ast.IndexHint).Restore`.
     pub fn restore_into(&self, out: &mut String) {
         out.push_str(match self.kind {
-            IndexHintKind::Use => "USE INDEX",
-            IndexHintKind::Force => "FORCE INDEX",
-            IndexHintKind::Ignore => "IGNORE INDEX",
+            IndexHintType::Use => "USE INDEX",
+            IndexHintType::Force => "FORCE INDEX",
+            IndexHintType::Ignore => "IGNORE INDEX",
+            IndexHintType::Order => "ORDER INDEX",
+            IndexHintType::NoOrder => "NO ORDER INDEX",
         });
         out.push_str(match self.scope {
             IndexHintScope::All => "",
@@ -192,12 +190,7 @@ impl crate::IndexHint {
             IndexHintScope::GroupBy => " FOR GROUP BY",
         });
         out.push_str(" (");
-        for (i, name) in self.indexes.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&back_quote(name));
-        }
+        restore_list(out, self.indexes.iter(), ", ", |out, name| write_name(out, name));
         out.push(')');
     }
 }
@@ -219,7 +212,7 @@ impl TableRef {
         // `TableSource.Restore`.
         if let Some(a) = self.alias.as_deref().filter(|a| !a.is_empty()) {
             out.push_str(" AS ");
-            out.push_str(&back_quote(a));
+            write_name(out, a);
         }
         if let Some(ts) = &self.as_of {
             out.push_str(" AS OF TIMESTAMP ");
@@ -417,12 +410,7 @@ impl Join {
         }
         if !self.using.is_empty() {
             out.push_str(" USING (");
-            for (i, name) in self.using.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                crate::expr::restore_path_with_context(name, out, context);
-            }
+            restore_list(out, self.using.iter(), ",", |out, name| crate::expr::restore_path_with_context(name, out, context));
             out.push(')');
         }
     }
@@ -503,15 +491,10 @@ impl JoinNode {
                 if let Some(alias) = alias {
                     if !alias.is_empty() {
                         out.push_str(" AS ");
-                        out.push_str(&back_quote(alias));
+                        write_name(out, alias);
                         if !column_names.is_empty() {
                             out.push('(');
-                            for (i, c) in column_names.iter().enumerate() {
-                                if i > 0 {
-                                    out.push_str(", ");
-                                }
-                                out.push_str(&back_quote(c));
-                            }
+                            restore_list(out, column_names.iter(), ", ", |out, c| write_name(out, c));
                             out.push(')');
                         }
                     }
@@ -539,391 +522,22 @@ pub enum JoinType {
     Full,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct TableRef {
+    identity: _, name: _, partitions: _, alias: _, as_of, hints, sample,
+});
 
-impl crate::Visitable for TableRef {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            identity: _,
-            name,
-            partitions,
-            alias,
-            as_of,
-            hints,
-            sample,
-        } = self;
-        if let Some(value) = as_of.as_mut() {
-            if !crate::Visitable::accept(value.as_mut(), visitor) {
-                return false;
-            }
-        }
-        for value in hints.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = sample.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = name;
-        let _ = partitions;
-        let _ = alias;
-        let _ = as_of;
-        let _ = hints;
-        let _ = sample;
-        visitor.leave(self)
-    }
+crate::visitable!(struct TableSample { method, expr, unit, repeatable });
+crate::visitable!(leaf SampleMethod);
+crate::visitable!(leaf SampleUnit);
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            identity: _,
-            name,
-            partitions,
-            alias,
-            as_of,
-            hints,
-            sample,
-        } = self;
-        if let Some(value) = as_of.as_ref() {
-            if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
-                return false;
-            }
-        }
-        for value in hints.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = sample.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = name;
-        let _ = partitions;
-        let _ = alias;
-        let _ = as_of;
-        let _ = hints;
-        let _ = sample;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct Join {
+    left, right, tp, straight: _, on, using: _, natural: _, explicit_parens: _,
+});
 
-impl crate::Visitable for TableSample {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            method,
-            expr,
-            unit,
-            repeatable,
-        } = self;
-        if let Some(value) = method.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = expr.as_mut() {
-            if !crate::Visitable::accept(value.as_mut(), visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = unit.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = repeatable.as_mut() {
-            if !crate::Visitable::accept(value.as_mut(), visitor) {
-                return false;
-            }
-        }
-        let _ = method;
-        let _ = expr;
-        let _ = unit;
-        let _ = repeatable;
-        visitor.leave(self)
-    }
+crate::visitable!(enum JoinNode {
+    Table(child),
+    Derived { subquery, alias: _, lateral: _, column_names: _ },
+    Join(child),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            method,
-            expr,
-            unit,
-            repeatable,
-        } = self;
-        if let Some(value) = method.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = expr.as_ref() {
-            if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = unit.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = repeatable.as_ref() {
-            if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
-                return false;
-            }
-        }
-        let _ = method;
-        let _ = expr;
-        let _ = unit;
-        let _ = repeatable;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SampleMethod {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::System => {}
-            Self::Bernoulli => {}
-            Self::Region => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::System => {}
-            Self::Bernoulli => {}
-            Self::Region => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SampleUnit {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Percent => {}
-            Self::Rows => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Percent => {}
-            Self::Rows => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for Join {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            left,
-            right,
-            tp,
-            straight,
-            on,
-            using,
-            natural,
-            explicit_parens,
-        } = self;
-        if !crate::Visitable::accept(left, visitor) {
-            return false;
-        }
-        if let Some(value) = right.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(tp, visitor) {
-            return false;
-        }
-        if let Some(value) = on.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = left;
-        let _ = right;
-        let _ = tp;
-        let _ = straight;
-        let _ = on;
-        let _ = using;
-        let _ = natural;
-        let _ = explicit_parens;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            left,
-            right,
-            tp,
-            straight,
-            on,
-            using,
-            natural,
-            explicit_parens,
-        } = self;
-        if !crate::Visitable::accept_ref(left, visitor) {
-            return false;
-        }
-        if let Some(value) = right.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(tp, visitor) {
-            return false;
-        }
-        if let Some(value) = on.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = left;
-        let _ = right;
-        let _ = tp;
-        let _ = straight;
-        let _ = on;
-        let _ = using;
-        let _ = natural;
-        let _ = explicit_parens;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for JoinNode {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Derived {
-                subquery,
-                alias,
-                lateral,
-                column_names,
-            } => {
-                if !crate::Visitable::accept(subquery.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = subquery;
-                let _ = alias;
-                let _ = lateral;
-                let _ = column_names;
-            }
-            Self::Join(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Derived {
-                subquery,
-                alias,
-                lateral,
-                column_names,
-            } => {
-                if !crate::Visitable::accept_ref(subquery.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = subquery;
-                let _ = alias;
-                let _ = lateral;
-                let _ = column_names;
-            }
-            Self::Join(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for JoinType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Cross => {}
-            Self::Left => {}
-            Self::Right => {}
-            Self::Full => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Cross => {}
-            Self::Left => {}
-            Self::Right => {}
-            Self::Full => {}
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(leaf JoinType);

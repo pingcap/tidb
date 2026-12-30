@@ -345,7 +345,7 @@ impl Inspection<'_> {
     fn generate_detail(&mut self, tp: &str, item: &str) -> String {
         let rows = match self.exec(
             "select value, instance from information_schema.cluster_config where type=%? and `key`=%?;",
-            &[SqlArg::String(tp.as_bytes()), SqlArg::String(item.as_bytes())],
+            &[SqlArg::string(tp.as_bytes()), SqlArg::string(item.as_bytes())],
         ) {
             Ok(rows) => rows,
             Err(err) => {

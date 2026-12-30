@@ -305,7 +305,7 @@ impl State {
     }
 
     /// Go `newStateWithIndexHint`.
-    fn with_index_hint(&self, table_idx: usize, hint: Option<IndexHint>) -> State {
+    fn new_state_with_index_hint(&self, table_idx: usize, hint: Option<IndexHint>) -> State {
         let mut state = self.clone();
         if table_idx < state.index_hints.len() {
             state.index_hints[table_idx] = hint;
@@ -314,7 +314,7 @@ impl State {
     }
 
     /// Go `newStateWithNoDecorrelateQB`.
-    fn with_no_decorrelate_qb(&self, qb_name: &str) -> State {
+    fn new_state_with_no_decorrelate_qb(&self, qb_name: &str) -> State {
         State {
             no_decorrelate_qb: qb_name.to_owned(),
             ..self.clone()
@@ -322,7 +322,7 @@ impl State {
     }
 
     /// Go `newStateWithNewVar`.
-    fn with_new_var(&self, var_name: &str, var_val: OptVarValue) -> State {
+    fn new_state_with_new_var(&self, var_name: &str, var_val: OptVarValue) -> State {
         let mut state = self.clone();
         if let Some(i) = state.var_names.iter().position(|name| name == var_name) {
             state.var_values[i] = var_val;
@@ -331,7 +331,7 @@ impl State {
     }
 
     /// Go `newStateWithNewFix`.
-    fn with_new_fix(&self, fix_id: u64, fix_val: String) -> State {
+    fn new_state_with_new_fix(&self, fix_id: u64, fix_val: String) -> State {
         let mut state = self.clone();
         if let Some(i) = state.fix_ids.iter().position(|id| *id == fix_id) {
             state.fix_values[i] = fix_val;
@@ -414,23 +414,23 @@ fn breadth_first_plan_search(
 
         // In each step, adjust one variable, fix or join order.
         for qb_name in possible_no_decorrelate_qbs {
-            push(curr_state.with_no_decorrelate_qb(qb_name), &mut visited_states, &mut state_list);
+            push(curr_state.new_state_with_no_decorrelate_qb(qb_name), &mut visited_states, &mut state_list);
         }
         for leading2 in possible_leading2 {
             push(curr_state.with_leading2(leading2.clone()), &mut visited_states, &mut state_list);
         }
         for (table_idx, options) in index_hint_options.iter().enumerate() {
             for index_hint in options {
-                push(curr_state.with_index_hint(table_idx, index_hint.clone()), &mut visited_states, &mut state_list);
+                push(curr_state.new_state_with_index_hint(table_idx, index_hint.clone()), &mut visited_states, &mut state_list);
             }
         }
         for (i, var_name) in vars.iter().enumerate() {
             let new_var_val = adjust_var(var_name, curr_state.var_values[i])?;
-            push(curr_state.with_new_var(var_name, new_var_val), &mut visited_states, &mut state_list);
+            push(curr_state.new_state_with_new_var(var_name, new_var_val), &mut visited_states, &mut state_list);
         }
         for (i, fix_id) in fixes.iter().enumerate() {
             let new_fix_val = adjust_fix(*fix_id, &curr_state.fix_values[i])?;
-            push(curr_state.with_new_fix(*fix_id, new_fix_val), &mut visited_states, &mut state_list);
+            push(curr_state.new_state_with_new_fix(*fix_id, new_fix_val), &mut visited_states, &mut state_list);
         }
     }
 
@@ -514,7 +514,7 @@ fn gen_plan_under_state(
         }
     }
 
-    let (plan_digest, plan_hints, plan_text) = sctx.gen_brief_plan(&stmt)?;
+    let (plan_digest, plan_hints, plan_text) = sctx.gen_brief_plan_with_sctx(&stmt)?;
     Ok(GenedPlan {
         plan_digest,
         plan_hints,

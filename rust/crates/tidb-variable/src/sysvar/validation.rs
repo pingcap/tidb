@@ -89,7 +89,7 @@ pub(super) fn tiflash_compute_dispatch_policy(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
-    tidb_tiflashcompute::DispatchPolicy::parse(&validated)
+    tidb_tiflashcompute::DispatchPolicy::get_dispatch_policy_by_str(&validated)
         .map_err(ValidationError::Refused)?;
     Ok(validated)
 }
@@ -494,13 +494,7 @@ pub(super) fn tidb_disable_txn_auto_retry(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
-    if validated == "OFF" {
-        warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "'OFF' is deprecated and will be removed in a future release. Please use ON instead");
-    }
-    if validated == "OFF" {
-        return Ok("ON".to_owned());
-    }
-    Ok(validated)
+    tidb_enable_new_cost_interface(def, validated, original, scope, lookup)
 }
 
 /// Go routes connection, server, and database collations through

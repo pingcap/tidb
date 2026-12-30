@@ -121,9 +121,9 @@ pub use crate::reader::{
 /// Go `columnInfo`: the per-reader context a column factory may consult.
 pub trait ColumnInfoSource {
     /// Go `getInstanceAddr`.
-    fn instance_addr(&self) -> String;
+    fn get_instance_addr(&self) -> String;
     /// Go `getTimeLocation`.
-    fn time_location(&self) -> SessionTimeZone;
+    fn get_time_location(&self) -> SessionTimeZone;
 }
 
 /// Go `columnFactory`.
@@ -166,13 +166,13 @@ pub(crate) fn unix_seconds_in(seconds: i64, tz: &SessionTimeZone) -> DateTime<Se
 pub fn column_factory(name: &str) -> Option<ColumnFactory> {
     let factory: ColumnFactory = match name {
         CLUSTER_TABLE_INSTANCE_COLUMN_NAME_STR => {
-            |info, _| Datum::new_string_datum(info.instance_addr().as_bytes())
+            |info, _| Datum::new_string_datum(info.get_instance_addr().as_bytes())
         }
         SUMMARY_BEGIN_TIME_STR => {
-            |info, record| timestamp_datum(unix_seconds_in(record.begin, &info.time_location()))
+            |info, record| timestamp_datum(unix_seconds_in(record.begin, &info.get_time_location()))
         }
         SUMMARY_END_TIME_STR => {
-            |info, record| timestamp_datum(unix_seconds_in(record.end, &info.time_location()))
+            |info, record| timestamp_datum(unix_seconds_in(record.end, &info.get_time_location()))
         }
         STMT_TYPE_STR => |_, record| Datum::new_string_datum(record.stmt_type.as_bytes()),
         SCHEMA_NAME_STR => |_, record| opt_string_datum(convert_empty_to_nil(&record.schema_name)),
@@ -422,10 +422,10 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
             Datum::new_real(avg_float_4_uint(record.sum_affected_rows, record.exec_count))
         },
         FIRST_SEEN_STR => {
-            |info, record| timestamp_datum(record.first_seen.with_timezone(&info.time_location()))
+            |info, record| timestamp_datum(record.first_seen.with_timezone(&info.get_time_location()))
         }
         LAST_SEEN_STR => {
-            |info, record| timestamp_datum(record.last_seen.with_timezone(&info.time_location()))
+            |info, record| timestamp_datum(record.last_seen.with_timezone(&info.get_time_location()))
         }
         PLAN_IN_CACHE_STR => |_, record| bool_datum(record.plan_in_cache),
         PLAN_CACHE_HITS_STR => |_, record| Datum::new_int(record.plan_cache_hits),
@@ -533,10 +533,10 @@ mod tests {
     fn observation_batch_summary_timestamp_honors_fixed_session_offset() {
         struct FixedOffset;
         impl ColumnInfoSource for FixedOffset {
-            fn instance_addr(&self) -> String {
+            fn get_instance_addr(&self) -> String {
                 String::new()
             }
-            fn time_location(&self) -> SessionTimeZone {
+            fn get_time_location(&self) -> SessionTimeZone {
                 SessionTimeZone::Fixed {
                     name: "".into(),
                     offset_secs: 19_800,
@@ -552,11 +552,11 @@ mod tests {
     struct MockColumnInfo;
 
     impl ColumnInfoSource for MockColumnInfo {
-        fn instance_addr(&self) -> String {
+        fn get_instance_addr(&self) -> String {
             "instance_addr".to_owned()
         }
 
-        fn time_location(&self) -> SessionTimeZone {
+        fn get_time_location(&self) -> SessionTimeZone {
             // Go `time.LoadLocation("Asia/Shanghai")`.
             SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Shanghai").unwrap())
         }

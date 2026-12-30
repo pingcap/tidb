@@ -157,17 +157,12 @@ pub fn merge_continuous_selections(plan: &mut PhysicalPlan) {
 /// Go `eliminatePhysicalProjection`, the first physical post-optimization
 /// pass. It removes only strict identity projections; computed expressions,
 /// reordered columns, `CalculateNoDelay`, and schema-width changes remain.
+///
+/// `col_ref_from_update_plan` is Go's `StmtCtx.ColRefFromUpdatePlan`: the columns
+/// an UPDATE's assignments read. A projection that renames one of them is kept: the
+/// assignments live outside the plan and resolve against its output.
 #[must_use]
-pub fn eliminate_physical_projection(plan: PhysicalPlan) -> PhysicalPlan {
-    eliminate_physical_projection_for_update(plan, &std::collections::BTreeSet::new())
-}
-
-/// [`eliminate_physical_projection`] under Go's
-/// `StmtCtx.ColRefFromUpdatePlan`: the columns an UPDATE's assignments read.
-/// A projection that renames one of them is kept -- the assignments live
-/// outside the plan and resolve against its output.
-#[must_use]
-pub fn eliminate_physical_projection_for_update(
+pub fn eliminate_physical_projection(
     plan: PhysicalPlan,
     col_ref_from_update_plan: &std::collections::BTreeSet<i64>,
 ) -> PhysicalPlan {

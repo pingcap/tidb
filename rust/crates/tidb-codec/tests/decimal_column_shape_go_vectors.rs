@@ -153,14 +153,14 @@ fn decimal_column(id: i64, flen: i64, decimal: i64) -> ColumnInfo {
 fn encode(ids: &[i64], values: &[Datum]) -> Vec<u8> {
     let utc = SessionTimeZone::utc();
     let mut buffer = Vec::new();
-    encode_row(Some(&utc), ids, values, &mut buffer).unwrap();
+    encode_row(Some(&utc), ids, values, &tidb_rowcodec::RowChecksumPolicy::None, &mut buffer).unwrap();
     buffer
 }
 
 fn decode(row: &[u8], columns: &[ColumnInfo]) -> Vec<String> {
     let utc = SessionTimeZone::utc();
     let mut decoded = BTreeMap::new();
-    decode_row_to_map(row, columns, Some(&utc), &mut decoded).unwrap();
+    decode_row_to_map(row, columns.iter().map(|column| (column.id, &column.field_type)), Some(&utc), &mut decoded).unwrap();
     decoded
         .values()
         .map(|datum| datum.as_decimal().unwrap().to_string())

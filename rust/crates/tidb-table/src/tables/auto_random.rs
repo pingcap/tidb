@@ -38,24 +38,6 @@ impl AutoRandomSpec {
     }
 }
 
-/// An `AUTO_RANDOM` counter could not be rebased or redefined.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AutoRandomError {
-    /// A rebase was requested for a table without AUTO_RANDOM.
-    NotApplicable,
-    /// The requested base does not fit the increasing portion.
-    RebaseOverflow {
-        /// The requested next base.
-        base: i64,
-        /// The greatest base the layout accepts.
-        maximum: u64,
-    },
-    /// A schema change violates TiDB's AUTO_RANDOM definition rules.
-    InvalidDefinition(String),
-    /// The increasing ID source failed or exhausted its assigned bit range.
-    AutoId(AutoIdError),
-}
-
 impl TableCommon {
     /// Installs the table's persisted `AUTO_RANDOM` layout.
     pub fn set_auto_random(&mut self, spec: AutoRandomSpec) {

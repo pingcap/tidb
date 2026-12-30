@@ -97,7 +97,7 @@ impl TraceCategory {
 
     /// Go `ParseTraceCategory`: the category with this name, or the invalid
     /// zero category.
-    pub fn parse(name: &str) -> Self {
+    pub fn parse_trace_category(name: &str) -> Self {
         let mut bit = 1_u64;
         while bit < Self::SENTINEL {
             let category = Self(bit);
@@ -155,7 +155,7 @@ pub fn set_categories(categories: TraceCategory) {
 }
 
 /// Go `GetEnabledCategories`.
-pub fn enabled_categories() -> TraceCategory {
+pub fn get_enabled_categories() -> TraceCategory {
     TraceCategory(ENABLED_CATEGORIES.load(Ordering::SeqCst))
 }
 
@@ -165,7 +165,7 @@ pub fn is_enabled(category: TraceCategory) -> bool {
     if tidb_config_kerneltype::is_classic() && !in_test() {
         return false;
     }
-    enabled_categories().0 & category.0 != 0
+    get_enabled_categories().0 & category.0 != 0
 }
 
 /// Go `Phase`: an event's position in its interval.
@@ -280,11 +280,6 @@ pub trait Sink: std::any::Any + Send + Sync {
     /// Supports Go's concrete sink type assertions.
     fn as_any(&self) -> &dyn std::any::Any;
 }
-
-/// Go `FlightRecorder`, which is exactly a [`Sink`].
-pub trait FlightRecorder: Sink {}
-
-impl<T: Sink> FlightRecorder for T {}
 
 /// Go `tracing.TraceInfo`: the SQL tracing identity of a statement.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -588,16 +583,6 @@ impl Span {
             .insert(key.to_owned(), value.to_owned());
     }
 
-    /// Go `Span.BaggageItem`.
-    pub fn baggage_item(&self, key: &str) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .baggage
-            .get(key)
-            .cloned()
-    }
-
     /// Go `Span.SetTag(key, value)`, the value in its `%+v` form.
     pub fn set_tag(&self, key: &str, value: &str) {
         self.state
@@ -766,7 +751,7 @@ impl TraceContext {
     }
 
     /// Go `TraceInfoFromContext`.
-    pub fn trace_info(&self) -> Option<&TraceInfo> {
+    pub fn trace_info_from_context(&self) -> Option<&TraceInfo> {
         self.trace_info.as_deref()
     }
 
@@ -1330,16 +1315,16 @@ mod tests {
     #[test]
     fn trace_info_round_trips_through_the_context() {
         let context = TraceContext::background();
-        assert!(context.trace_info().is_none());
+        assert!(context.trace_info_from_context().is_none());
         // A nil info leaves the context untouched.
-        assert!(context.context_with_trace_info(None).trace_info().is_none());
+        assert!(context.context_with_trace_info(None).trace_info_from_context().is_none());
 
         let context = context.context_with_trace_info(Some(Arc::new(TraceInfo {
             connection_id: 12345,
             session_alias: "alias1".to_owned(),
             trace_id: Vec::new(),
         })));
-        let info = context.trace_info().unwrap();
+        let info = context.trace_info_from_context().unwrap();
         assert_eq!(info.connection_id, 12345);
         assert_eq!(info.session_alias, "alias1");
     }

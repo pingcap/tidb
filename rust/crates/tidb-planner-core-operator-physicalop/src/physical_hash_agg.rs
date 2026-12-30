@@ -106,6 +106,7 @@ pub fn get_hash_aggs(
     } else {
         &[TaskType::CopSingleRead, TaskType::CopMultiRead, TaskType::Root, TaskType::Mpp]
     };
+    // Go sizes the list by `GetAllPossibleChildTaskTypes`.
     let mut hash_aggs = Vec::with_capacity(task_types.len() + 2);
     for &task_tp in task_types {
         if task_tp == TaskType::Mpp {

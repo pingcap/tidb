@@ -32,7 +32,7 @@ use tidb_planner_core_operator_physicalop::{
     PhysicalPlan, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
     PhysicalTableReader, PhysicalTableScan, PhysicalTopN, PhysicalUnionScan, PhysicalWindow,
 };
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_base::PlanError;
 
 /// Go `ResolveIndices()` (`base.PhysicalPlan`): bind every operator's
@@ -222,7 +222,7 @@ fn bind_equalities(
 /// output columns to the merged schema of its children.
 fn resolve_join_conditions_and_output(
     base: &mut BasePhysicalPlan,
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     left_conditions: &mut [Expression],
     right_conditions: &mut [Expression],
     other_conditions: &mut [Expression],
@@ -242,7 +242,7 @@ fn resolve_join_conditions_and_output(
     // The last output column of these two joins says whether the row matched.
     let indicator = matches!(
         join_type,
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
     );
     let cols_need_resolving = output
         .len()

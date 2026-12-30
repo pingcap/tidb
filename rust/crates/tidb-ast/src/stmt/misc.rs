@@ -16,7 +16,7 @@
 
 #![allow(missing_docs)]
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{push_name_path, restore_list, write_name, write_string};
 use crate::{Expr, Stmt};
 
 /// `TRACE [FORMAT = ... | PLAN [TARGET = ...]] statement`.
@@ -139,7 +139,7 @@ pub enum CalibrateResourceOption {
     StartTime(Expr),
     EndTime(Expr),
     DurationString(String),
-    DurationInterval { value: Expr, unit: String },
+    DurationInterval { value: Expr, unit: crate::TimeUnitType },
 }
 
 /// `CALIBRATE RESOURCE` payload.
@@ -155,14 +155,14 @@ impl TraceStmt {
         if self.trace_plan {
             out.push_str("PLAN ");
             if !self.trace_plan_target.is_empty() {
-                out.push_str("TARGET = '");
-                out.push_str(&double_quotes(&self.trace_plan_target));
-                out.push_str("' ");
+                out.push_str("TARGET = ");
+                write_string(out, &self.trace_plan_target);
+                out.push_str(" ");
             }
         } else if self.format != "row" {
-            out.push_str("FORMAT = '");
-            out.push_str(&double_quotes(&self.format));
-            out.push_str("' ");
+            out.push_str("FORMAT = ");
+            write_string(out, &self.format);
+            out.push_str(" ");
         }
         self.statement.restore_into_with_context(out, context);
     }
@@ -170,18 +170,17 @@ impl TraceStmt {
 
 impl ExplainForStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str("EXPLAIN FORMAT = '");
-        out.push_str(&double_quotes(&self.format));
-        out.push_str("' FOR CONNECTION ");
+        out.push_str("EXPLAIN FORMAT = ");
+        write_string(out, &self.format);
+        out.push_str(" FOR CONNECTION ");
         out.push_str(&self.connection_id.to_string());
     }
 }
 
 impl BinlogStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str("BINLOG '");
-        out.push_str(&double_quotes(&self.value));
-        out.push('\'');
+        out.push_str("BINLOG ");
+        write_string(out, &self.value);
     }
 }
 
@@ -209,9 +208,7 @@ impl SetConfigStmt {
             SetConfigTarget::Component(component) if component.is_empty() => out.push_str("''"),
             SetConfigTarget::Component(component) => out.push_str(&component.to_ascii_uppercase()),
             SetConfigTarget::Instance(instance) => {
-                out.push('\'');
-                out.push_str(&double_quotes(instance));
-                out.push('\'');
+                write_string(out, instance);
             }
         }
         out.push(' ');
@@ -236,16 +233,14 @@ impl RecommendIndexStmt {
             Self::Run { sql, options } => {
                 out.push_str(" RUN");
                 if let Some(sql) = sql {
-                    out.push_str(" FOR '");
-                    out.push_str(&double_quotes(sql));
-                    out.push('\'');
+                    out.push_str(" FOR ");
+                    write_string(out, sql);
                 }
                 restore_recommend_options(out, " WITH ", options);
             }
             Self::ReturnResult { sql, options } => {
-                out.push_str(" RETURN RESULT FOR '");
-                out.push_str(&double_quotes(sql));
-                out.push('\'');
+                out.push_str(" RETURN RESULT FOR ");
+                write_string(out, sql);
                 restore_recommend_options(out, " WITH ", options);
             }
             Self::ShowOption => out.push_str(" SHOW OPTION"),
@@ -261,12 +256,7 @@ fn restore_recommend_options(out: &mut String, prefix: &str, options: &[Recommen
         return;
     }
     out.push_str(prefix);
-    for (index, option) in options.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        option.restore_into(out);
-    }
+    restore_list(out, options.iter(), ", ", |out, option| option.restore_into(out));
 }
 
 impl CreateStatisticsStmt {
@@ -275,7 +265,7 @@ impl CreateStatisticsStmt {
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         out.push_str(match self.stats_type {
             ExtendedStatsType::Cardinality => " (CARDINALITY) ON ",
             ExtendedStatsType::Dependency => " (DEPENDENCY) ON ",
@@ -283,12 +273,7 @@ impl CreateStatisticsStmt {
         });
         crate::select::restore_table_name(&self.table, out, context);
         out.push('(');
-        for (index, column) in self.columns.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            push_name_path(out, column);
-        }
+        restore_list(out, self.columns.iter(), ", ", |out, column| push_name_path(out, column));
         out.push(')');
     }
 }
@@ -299,9 +284,8 @@ impl ServerControlStmt {
             Self::Shutdown => out.push_str("SHUTDOWN"),
             Self::Restart => out.push_str("RESTART"),
             Self::Help(topic) => {
-                out.push_str("HELP '");
-                out.push_str(&double_quotes(topic));
-                out.push('\'');
+                out.push_str("HELP ");
+                write_string(out, topic);
             }
         }
     }
@@ -332,612 +316,67 @@ impl CalibrateResourceStmt {
                     expr.restore_into(out);
                 }
                 CalibrateResourceOption::DurationString(value) => {
-                    out.push_str("DURATION '");
-                    out.push_str(&double_quotes(value));
-                    out.push('\'');
+                    out.push_str("DURATION ");
+                    write_string(out, value);
                 }
                 CalibrateResourceOption::DurationInterval { value, unit } => {
                     out.push_str("DURATION INTERVAL ");
                     value.restore_into(out);
                     out.push(' ');
-                    out.push_str(&unit.to_ascii_uppercase());
+                    out.push_str(unit.as_str());
                 }
             }
         }
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct TraceStmt { format: _, trace_plan: _, trace_plan_target: _, statement });
+crate::visitable!(struct ExplainForStmt { format: _, connection_id: _ });
+crate::visitable!(struct BinlogStmt { value: _ });
+crate::visitable!(struct KillStmt { query: _, tidb_extension: _, target });
 
-impl crate::Visitable for TraceStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            format,
-            trace_plan,
-            trace_plan_target,
-            statement,
-        } = self;
-        if !crate::Visitable::accept(statement.as_mut(), visitor) {
-            return false;
-        }
-        let _ = format;
-        let _ = trace_plan;
-        let _ = trace_plan_target;
-        let _ = statement;
-        visitor.leave(self)
-    }
+crate::visitable!(enum KillTarget {
+    ConnectionId(_),
+    Expr(child),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            format,
-            trace_plan,
-            trace_plan_target,
-            statement,
-        } = self;
-        if !crate::Visitable::accept_ref(statement.as_ref(), visitor) {
-            return false;
-        }
-        let _ = format;
-        let _ = trace_plan;
-        let _ = trace_plan_target;
-        let _ = statement;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct SetConfigStmt { target, name: _, value });
 
-impl crate::Visitable for ExplainForStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            format,
-            connection_id,
-        } = self;
-        let _ = format;
-        let _ = connection_id;
-        visitor.leave(self)
-    }
+crate::visitable!(enum SetConfigTarget {
+    Component(_),
+    Instance(_),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            format,
-            connection_id,
-        } = self;
-        let _ = format;
-        let _ = connection_id;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct RecommendIndexOption { name: _, value });
 
-impl crate::Visitable for BinlogStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { value } = self;
-        let _ = value;
-        visitor.leave(self)
-    }
+crate::visitable!(enum RecommendIndexStmt {
+    Run { sql: _, options },
+    ReturnResult { sql: _, options },
+    ShowOption,
+    Apply(_),
+    Ignore(_),
+    Set(child),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { value } = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(leaf ExtendedStatsType);
 
-impl crate::Visitable for KillStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            query,
-            tidb_extension,
-            target,
-        } = self;
-        if !crate::Visitable::accept(target, visitor) {
-            return false;
-        }
-        let _ = query;
-        let _ = tidb_extension;
-        let _ = target;
-        visitor.leave(self)
-    }
+crate::visitable!(struct CreateStatisticsStmt {
+    if_not_exists: _, name: _, stats_type, table: _, columns: _,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            query,
-            tidb_extension,
-            target,
-        } = self;
-        if !crate::Visitable::accept_ref(target, visitor) {
-            return false;
-        }
-        let _ = query;
-        let _ = tidb_extension;
-        let _ = target;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum ServerControlStmt {
+    Shutdown,
+    Restart,
+    Help(_),
+});
 
-impl crate::Visitable for KillTarget {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::ConnectionId(field_0) => {
-                let _ = field_0;
-            }
-            Self::Expr(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(leaf CalibrateWorkload);
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::ConnectionId(field_0) => {
-                let _ = field_0;
-            }
-            Self::Expr(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum CalibrateResourceOption {
+    StartTime(child),
+    EndTime(child),
+    DurationString(_),
+    DurationInterval { value, unit: _ },
+});
 
-impl crate::Visitable for SetConfigStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            target,
-            name,
-            value,
-        } = self;
-        if !crate::Visitable::accept(target, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(value, visitor) {
-            return false;
-        }
-        let _ = target;
-        let _ = name;
-        let _ = value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            target,
-            name,
-            value,
-        } = self;
-        if !crate::Visitable::accept_ref(target, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(value, visitor) {
-            return false;
-        }
-        let _ = target;
-        let _ = name;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SetConfigTarget {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Component(field_0) => {
-                let _ = field_0;
-            }
-            Self::Instance(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Component(field_0) => {
-                let _ = field_0;
-            }
-            Self::Instance(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for RecommendIndexOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name, value } = self;
-        if !crate::Visitable::accept(value, visitor) {
-            return false;
-        }
-        let _ = name;
-        let _ = value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name, value } = self;
-        if !crate::Visitable::accept_ref(value, visitor) {
-            return false;
-        }
-        let _ = name;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for RecommendIndexStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Run { sql, options } => {
-                for value in options.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = sql;
-                let _ = options;
-            }
-            Self::ReturnResult { sql, options } => {
-                for value in options.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = sql;
-            }
-            Self::ShowOption => {}
-            Self::Apply(field_0) => {
-                let _ = field_0;
-            }
-            Self::Ignore(field_0) => {
-                let _ = field_0;
-            }
-            Self::Set(field_0) => {
-                for value in field_0.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Run { sql, options } => {
-                for value in options.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = sql;
-                let _ = options;
-            }
-            Self::ReturnResult { sql, options } => {
-                for value in options.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = sql;
-            }
-            Self::ShowOption => {}
-            Self::Apply(field_0) => {
-                let _ = field_0;
-            }
-            Self::Ignore(field_0) => {
-                let _ = field_0;
-            }
-            Self::Set(field_0) => {
-                for value in field_0.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ExtendedStatsType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Cardinality => {}
-            Self::Dependency => {}
-            Self::Correlation => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Cardinality => {}
-            Self::Dependency => {}
-            Self::Correlation => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CreateStatisticsStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            if_not_exists,
-            name,
-            stats_type,
-            table,
-            columns,
-        } = self;
-        if !crate::Visitable::accept(stats_type, visitor) {
-            return false;
-        }
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = stats_type;
-        let _ = table;
-        let _ = columns;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            if_not_exists,
-            name,
-            stats_type,
-            table,
-            columns,
-        } = self;
-        if !crate::Visitable::accept_ref(stats_type, visitor) {
-            return false;
-        }
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = stats_type;
-        let _ = table;
-        let _ = columns;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ServerControlStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Shutdown => {}
-            Self::Restart => {}
-            Self::Help(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Shutdown => {}
-            Self::Restart => {}
-            Self::Help(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CalibrateWorkload {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Tpcc => {}
-            Self::OltpReadWrite => {}
-            Self::OltpReadOnly => {}
-            Self::OltpWriteOnly => {}
-            Self::Tpch10 => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Tpcc => {}
-            Self::OltpReadWrite => {}
-            Self::OltpReadOnly => {}
-            Self::OltpWriteOnly => {}
-            Self::Tpch10 => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CalibrateResourceOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::StartTime(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::EndTime(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DurationString(field_0) => {
-                let _ = field_0;
-            }
-            Self::DurationInterval { value, unit } => {
-                if !crate::Visitable::accept(value, visitor) {
-                    return false;
-                }
-                let _ = value;
-                let _ = unit;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::StartTime(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::EndTime(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DurationString(field_0) => {
-                let _ = field_0;
-            }
-            Self::DurationInterval { value, unit } => {
-                if !crate::Visitable::accept_ref(value, visitor) {
-                    return false;
-                }
-                let _ = value;
-                let _ = unit;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CalibrateResourceStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { workload, options } = self;
-        if let Some(value) = workload.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = workload;
-        let _ = options;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { workload, options } = self;
-        if let Some(value) = workload.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = workload;
-        let _ = options;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct CalibrateResourceStmt { workload, options });

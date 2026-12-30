@@ -124,10 +124,7 @@ struct Resolver<'a> {
 impl Resolver<'_> {
     /// Go `x.Schema.L` of a name `handleTableName` visited.
     fn schema(&self, name: &[tidb_ast::Name]) -> String {
-        match name {
-            [schema, _] => schema.to_lowercase(),
-            _ => self.current_db.to_lowercase(),
-        }
+        tidb_ast::schema_and_name(name, self.current_db).0.to_lowercase()
     }
 
     /// Go `resolveCtx.GetTableName(x).DBInfo.Name.L`, or no label.
@@ -149,10 +146,7 @@ impl Resolver<'_> {
 
 /// Go `x.Schema.L` of a name the preprocessor did not visit.
 fn written_schema(name: &[tidb_ast::Name]) -> String {
-    match name {
-        [schema, _] => schema.to_lowercase(),
-        _ => String::new(),
-    }
+    tidb_ast::schema_and_name(name, "").0.to_lowercase()
 }
 
 /// Go `getStmtDbLabel`.
@@ -363,11 +357,8 @@ fn show_db_labels(x: &ShowStmt, current_db: &str) -> Vec<String> {
     };
     let mut labels = vec![db_name];
     if let Some(table) = &x.table {
-        labels.push(match table.as_slice() {
-            [schema, _] => schema.to_lowercase(),
-            _ if !x.db_name.is_empty() => x.db_name.to_lowercase(),
-            _ => current_db.to_lowercase(),
-        });
+        let default_schema = if x.db_name.is_empty() { current_db } else { x.db_name.as_str() };
+        labels.push(tidb_ast::schema_and_name(table, default_schema).0.to_lowercase());
     }
     labels
 }

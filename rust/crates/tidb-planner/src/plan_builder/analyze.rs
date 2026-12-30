@@ -27,40 +27,7 @@ use tidb_stats::analyze::{AnalyzeOptions, HistogramOptions};
 use super::PlanBuilder;
 use tidb_exprctx::Columns;
 
-/// Go `ast.AnalyzeOptionType`, in Go's order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AnalyzeOptionType {
-    /// Go `AnalyzeOptNumBuckets`.
-    NumBuckets,
-    /// Go `AnalyzeOptNumTopN`.
-    NumTopN,
-    /// Go `AnalyzeOptCMSketchDepth`.
-    CmSketchDepth,
-    /// Go `AnalyzeOptCMSketchWidth`.
-    CmSketchWidth,
-    /// Go `AnalyzeOptNumSamples`.
-    NumSamples,
-    /// Go `AnalyzeOptSampleRate`: the bits of an `f64`.
-    SampleRate,
-    /// Go `AnalyzeOptNDVRate` (f40ad1d845c): the bits of an `f64`.
-    NdvRate,
-}
-
-impl AnalyzeOptionType {
-    /// Go `ast.AnalyzeOptionString`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NumBuckets => "BUCKETS",
-            Self::NumTopN => "TOPN",
-            Self::CmSketchDepth => "CMSKETCH DEPTH",
-            Self::CmSketchWidth => "CMSKETCH WIDTH",
-            Self::NumSamples => "SAMPLES",
-            Self::SampleRate => "SAMPLERATE",
-            Self::NdvRate => "NDVRATE",
-        }
-    }
-}
+pub use tidb_ast::AnalyzeOptionType;
 
 /// Go `map[ast.AnalyzeOptionType]uint64`.
 pub type AnalyzeOpts = BTreeMap<AnalyzeOptionType, u64>;
@@ -68,33 +35,7 @@ pub type AnalyzeOpts = BTreeMap<AnalyzeOptionType, u64>;
 /// Go `map[ast.AnalyzeOptionType]struct{}`: the options given as `DEFAULT`.
 pub type AnalyzeResets = BTreeSet<AnalyzeOptionType>;
 
-/// Go `ast.ColumnChoice`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ColumnChoice {
-    /// Go `DefaultChoice`.
-    #[default]
-    Default,
-    /// Go `AllColumns`.
-    All,
-    /// Go `PredicateColumns`.
-    Predicate,
-    /// Go `ColumnList`.
-    List,
-}
-
-impl ColumnChoice {
-    /// Go `ColumnChoice.String()`, the `mysql.analyze_options.column_choice`
-    /// value.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "DEFAULT",
-            Self::All => "ALL",
-            Self::Predicate => "PREDICATE",
-            Self::List => "LIST",
-        }
-    }
-}
+pub use tidb_ast::ColumnChoice;
 
 /// Go `statistics.NonPartitionTableID`.
 pub const NON_PARTITION_TABLE_ID: i64 = -1;
@@ -267,7 +208,7 @@ impl Default for AnalyzeSettings {
         Self {
             default_num_buckets: defaults::DEF_TIDB_ANALYZE_DEFAULT_NUM_BUCKETS as u64,
             default_num_top_n: defaults::DEF_TIDB_ANALYZE_DEFAULT_NUM_TOP_N as u64,
-            default_column_choice: ColumnChoice::All,
+            default_column_choice: ColumnChoice::ALL,
             sampled_ndv_threshold: defaults::DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD,
             persist_options: defaults::DEF_TIDB_PERSIST_ANALYZE_OPTIONS,
         }
@@ -293,15 +234,15 @@ fn load_analyze_settings(global_vars: &dyn tidb_variable::GlobalVarAccessor) -> 
         // SET GLOBAL accepts mixed case and stores the original spelling in
         // mysql.global_variables.
         default_column_choice: match column_options.to_ascii_uppercase().as_str() {
-            "PREDICATE" => ColumnChoice::Predicate,
-            "ALL" => ColumnChoice::All,
+            "PREDICATE" => ColumnChoice::PREDICATE,
+            "ALL" => ColumnChoice::ALL,
             _ => {
                 // Usually, this won't happen.
                 tidb_stats_handle_logutil::stats_logger().warn(
                     "Unknown default column choice, analyze all columns",
                     &[tidb_log::Field::new("choice", tidb_log::Value::Str(column_options))],
                 );
-                ColumnChoice::All
+                ColumnChoice::ALL
             }
         },
     })
@@ -357,15 +298,7 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<(AnalyzeOp
     // its integer part's bits, which the limits then refuse.
     let uint64 = |value: &str| value.parse::<u64>().unwrap_or(0);
     for opt in opts {
-        let opt_type = match opt.kind {
-            tidb_ast::AnalyzeOptionKind::TopN => AnalyzeOptionType::NumTopN,
-            tidb_ast::AnalyzeOptionKind::Buckets => AnalyzeOptionType::NumBuckets,
-            tidb_ast::AnalyzeOptionKind::CmSketchDepth => AnalyzeOptionType::CmSketchDepth,
-            tidb_ast::AnalyzeOptionKind::CmSketchWidth => AnalyzeOptionType::CmSketchWidth,
-            tidb_ast::AnalyzeOptionKind::Samples => AnalyzeOptionType::NumSamples,
-            tidb_ast::AnalyzeOptionKind::SampleRate => AnalyzeOptionType::SampleRate,
-            tidb_ast::AnalyzeOptionKind::NdvRate => AnalyzeOptionType::NdvRate,
-        };
+        let opt_type = opt.r#type;
         let Some(value) = &opt.value else {
             opt_map.remove(&opt_type);
             reset_opts.insert(opt_type);
@@ -460,7 +393,7 @@ fn pick_column_list(
     tbl_saved_col_choice: ColumnChoice,
     tbl_saved_col_list: &[GoShared<ColumnInfo>],
 ) -> (ColumnChoice, Vec<GoShared<ColumnInfo>>) {
-    if ast_col_choice != ColumnChoice::Default {
+    if ast_col_choice != ColumnChoice::DEFAULT {
         return (ast_col_choice, ast_col_list.to_vec());
     }
     (tbl_saved_col_choice, tbl_saved_col_list.to_vec())
@@ -539,10 +472,7 @@ fn add_columns_with_virtual_exprs(table: &TableInfo, cols: &mut CalcOnceMap, vir
         let column = column.read();
         for dependency in column.dependences.snapshot() {
             let Ok(dependency) = dependency.as_utf8() else { continue };
-            let Some(base) = table
-                .columns
-                .iter_deref()
-                .find(|candidate| candidate.read().name.lowercase() == tidb_hack::go_to_lower(dependency))
+            let Some(base) = tidb_model::find_column_info(&table.columns, dependency)
             else {
                 continue;
             };
@@ -622,14 +552,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
     /// Go `resolveCtx.GetTableName(tbl)` for an `ANALYZE` target.
     fn analyze_table_name(&self, path: &[tidb_ast::Name]) -> Result<TableNameW, PlanError> {
-        let (schema, name) = match path {
-            [name] => (self.source.current_database().to_owned(), name.to_string()),
-            [schema, name] => (schema.to_string(), name.to_string()),
-            _ => return Err(errorf(format!("`{}` does not name a table", path.join(".")))),
-        };
-        if schema.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
+        let (schema, name) = tidb_infoschema::split_table_path(path, self.source.current_database())?;
+        let (schema, name) = (schema.to_owned(), name.to_owned());
         // Go `buildAnalyzeTable`'s refusals: the planner's catalog answers a
         // view and a sequence apart from the tables.
         let (schema_l, name_l) = (tidb_hack::go_to_lower(&schema), tidb_hack::go_to_lower(&name));
@@ -743,13 +667,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let all_special_global_index = self.check_is_all_special_global_index(analyze, tbl)?;
         // Get all column info which need to be analyzed.
         let (ast_col_choice, column_names) = match &analyze.target {
-            tidb_ast::AnalyzeTarget::AllColumns => (ColumnChoice::All, &[][..]),
-            tidb_ast::AnalyzeTarget::PredicateColumns => (ColumnChoice::Predicate, &[][..]),
-            tidb_ast::AnalyzeTarget::Columns(names) => (ColumnChoice::List, names.as_slice()),
+            tidb_ast::AnalyzeTarget::AllColumns => (ColumnChoice::ALL, &[][..]),
+            tidb_ast::AnalyzeTarget::PredicateColumns => (ColumnChoice::PREDICATE, &[][..]),
+            tidb_ast::AnalyzeTarget::Columns(names) => (ColumnChoice::LIST, names.as_slice()),
             // Go `buildAnalyze` never reads `HistogramOperation`: the
             // statement keeps the default choice and only its names count.
-            tidb_ast::AnalyzeTarget::Histogram { columns, .. } => (ColumnChoice::Default, columns.as_slice()),
-            _ => (ColumnChoice::Default, &[][..]),
+            tidb_ast::AnalyzeTarget::Histogram { columns, .. } => (ColumnChoice::DEFAULT, columns.as_slice()),
+            _ => (ColumnChoice::DEFAULT, &[][..]),
         };
         let ast_col_list = get_analyze_column_list(column_names, tbl)?;
 
@@ -932,21 +856,21 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     ) -> Result<(Vec<GoShared<ColumnInfo>>, Vec<GoShared<ColumnInfo>>), PlanError> {
         let table = tbl.table_info.read().clone();
         let all = || table.columns.iter_deref().collect::<Vec<_>>();
-        if must_all_columns && warning && matches!(column_choice, ColumnChoice::Predicate | ColumnChoice::List) {
+        if must_all_columns && warning && matches!(column_choice, ColumnChoice::PREDICATE | ColumnChoice::LIST) {
             self.append_analyze_warning(format!(
                 "Table {}.{} has version 1 statistics so all the columns must be analyzed to overwrite the current statistics",
                 tidb_hack::go_to_lower(&tbl.schema),
                 tidb_hack::go_to_lower(&tbl.name)
             ));
         }
-        let column_choice = if column_choice == ColumnChoice::Default { default_column_choice } else { column_choice };
+        let column_choice = if column_choice == ColumnChoice::DEFAULT { default_column_choice } else { column_choice };
         match column_choice {
-            ColumnChoice::Default | ColumnChoice::All => Ok((all(), Vec::new())),
-            ColumnChoice::Predicate => Ok((
+            ColumnChoice::ALL => Ok((all(), Vec::new())),
+            ColumnChoice::PREDICATE => Ok((
                 self.get_columns_based_on_predicate_columns(tbl, predicate_cols, must_analyzed_cols, must_all_columns)?,
                 Vec::new(),
             )),
-            ColumnChoice::List => {
+            ColumnChoice::LIST => {
                 let mut col_set = specified_cols.iter().map(|col| col.read().id).collect::<BTreeSet<_>>();
                 let must_analyzed = self.get_must_analyzed_columns(tbl, must_analyzed_cols, vars).clone();
                 if warning {
@@ -973,6 +897,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 }
                 Ok((col_list.clone(), col_list))
             }
+            // Go's switch answers no column for a choice it does not name.
+            _ => Ok((Vec::new(), Vec::new())),
         }
     }
 
@@ -1213,11 +1139,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let (mut ast_col_choice, mut ast_col_list) = (ast_col_choice, ast_col_list.to_vec());
         if !is_analyze_table
             && vars.dynamic_prune
-            && (!ast_opts.is_empty() || !ast_resets.is_empty() || ast_col_choice != ColumnChoice::Default)
+            && (!ast_opts.is_empty() || !ast_resets.is_empty() || ast_col_choice != ColumnChoice::DEFAULT)
         {
             ast_opts = AnalyzeOpts::new();
             ast_resets = AnalyzeResets::new();
-            ast_col_choice = ColumnChoice::Default;
+            ast_col_choice = ColumnChoice::DEFAULT;
             ast_col_list = Vec::new();
             self.append_analyze_warning("Ignore columns and options when analyze partition in dynamic mode".to_owned());
         }
@@ -1335,14 +1261,14 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     ) -> Result<(AnalyzeOpts, ColumnChoice, Vec<GoShared<ColumnInfo>>), PlanError> {
         let mut analyze_options = AnalyzeOpts::new();
         let Some(session) = self.session_ctx else {
-            return Ok((analyze_options, ColumnChoice::Default, Vec::new()));
+            return Ok((analyze_options, ColumnChoice::DEFAULT, Vec::new()));
         };
         let rows = session.exec_rows_in_stats_pool(
             "select sample_num,sample_rate,buckets,topn,column_choice,column_ids,ndv_rate from mysql.analyze_options where table_id = %?",
             &[tidb_sqlescape::SqlArg::Signed(physical_id)],
         )?;
         let Some(row) = rows.first() else {
-            return Ok((analyze_options, ColumnChoice::Default, Vec::new()));
+            return Ok((analyze_options, ColumnChoice::DEFAULT, Vec::new()));
         };
         let int64 = |index: usize| row.get(index).map_or(0, tidb_datatype::Datum::get_int64);
         let sample_num = int64(0);
@@ -1374,7 +1300,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             _ => b"",
         };
         match col_type {
-            b"ALL" => Ok((analyze_options, ColumnChoice::All, tbl.table_info.read().columns.iter_deref().collect())),
+            b"ALL" => Ok((analyze_options, ColumnChoice::ALL, tbl.table_info.read().columns.iter_deref().collect())),
             b"LIST" => {
                 let col_id_strs = row.get(5).and_then(tidb_datatype::Datum::as_raw_bytes).unwrap_or_default();
                 let table = tbl.table_info.read();
@@ -1385,10 +1311,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         table.columns.iter_deref().find(|col| col.read().id == col_id)
                     })
                     .collect();
-                Ok((analyze_options, ColumnChoice::List, col_list))
+                Ok((analyze_options, ColumnChoice::LIST, col_list))
             }
-            b"PREDICATE" => Ok((analyze_options, ColumnChoice::Predicate, Vec::new())),
-            _ => Ok((analyze_options, ColumnChoice::Default, Vec::new())),
+            b"PREDICATE" => Ok((analyze_options, ColumnChoice::PREDICATE, Vec::new())),
+            _ => Ok((analyze_options, ColumnChoice::DEFAULT, Vec::new())),
         }
     }
 }
@@ -1399,10 +1325,7 @@ fn get_analyze_column_list(specified_columns: &[String], tbl: &TableNameW) -> Re
     specified_columns
         .iter()
         .map(|col_name| {
-            table
-                .columns
-                .iter_deref()
-                .find(|col| col.read().name.lowercase() == tidb_hack::go_to_lower(col_name))
+            tidb_model::find_column_info(&table.columns, col_name)
                 .ok_or_else(|| {
                     PlanError::from(
                         tidb_plannererrors::ERR_ANALYZE_MISS_COLUMN
@@ -1448,8 +1371,8 @@ mod tests {
         AnalyzeOptionType, AnalyzeOpts, AnalyzeResets, CMSKETCH_SIZE_LIMIT,
     };
 
-    fn option(value: &str, kind: tidb_ast::AnalyzeOptionKind) -> tidb_ast::AnalyzeOption {
-        tidb_ast::AnalyzeOption { value: (value != "DEFAULT").then(|| value.to_owned()), kind }
+    fn option(value: &str, r#type: tidb_ast::AnalyzeOptionType) -> tidb_ast::AnalyzeOption {
+        tidb_ast::AnalyzeOption { value: (value != "DEFAULT").then(|| value.to_owned()), r#type }
     }
 
     /// Go `mergeAnalyzeOptions` then `analyzeSettings.resolve`: a statement
@@ -1508,13 +1431,13 @@ mod tests {
     /// Go `TestHandleAnalyzeOptionsWithDefault`.
     #[test]
     fn default_options_are_resets() {
-        use tidb_ast::AnalyzeOptionKind::{Buckets, SampleRate, Samples, TopN};
+        use tidb_ast::AnalyzeOptionType::{NumBuckets as Buckets, NumSamples as Samples, NumTopN as TopN, SampleRate};
         type Options = (AnalyzeOpts, AnalyzeResets);
-        let handle = |options: &[(&str, tidb_ast::AnalyzeOptionKind)]| {
+        let handle = |options: &[(&str, tidb_ast::AnalyzeOptionType)]| {
             handle_analyze_options(&options.iter().map(|(value, kind)| option(value, *kind)).collect::<Vec<_>>())
         };
         let rate = 0.1f64.to_bits();
-        let cases: [(&[(&str, tidb_ast::AnalyzeOptionKind)], Options); 6] = [
+        let cases: [(&[(&str, tidb_ast::AnalyzeOptionType)], Options); 6] = [
             (
                 &[("DEFAULT", Buckets), ("DEFAULT", Samples), ("0.1", SampleRate)],
                 (
@@ -1566,7 +1489,7 @@ mod tests {
     #[test]
     fn legacy_cms_options_keep_go_size_limit() {
         assert_eq!(CMSKETCH_SIZE_LIMIT, 6 * 1024 * 1024 / 5);
-        for kind in [tidb_ast::AnalyzeOptionKind::CmSketchWidth, tidb_ast::AnalyzeOptionKind::CmSketchDepth] {
+        for kind in [tidb_ast::AnalyzeOptionType::CmSketchWidth, tidb_ast::AnalyzeOptionType::CmSketchDepth] {
             handle_analyze_options(&[option(&CMSKETCH_SIZE_LIMIT.to_string(), kind)]).expect("the boundary is accepted");
             let error = handle_analyze_options(&[option(&(CMSKETCH_SIZE_LIMIT + 1).to_string(), kind)])
                 .expect_err("one above the boundary is refused");
@@ -1574,8 +1497,8 @@ mod tests {
         }
         assert_eq!(
             handle_analyze_options(&[
-                option("10", tidb_ast::AnalyzeOptionKind::Samples),
-                option("0.5", tidb_ast::AnalyzeOptionKind::SampleRate),
+                option("10", tidb_ast::AnalyzeOptionType::NumSamples),
+                option("0.5", tidb_ast::AnalyzeOptionType::SampleRate),
             ])
             .unwrap_err()
             .message(),

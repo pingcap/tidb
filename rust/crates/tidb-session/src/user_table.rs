@@ -76,7 +76,7 @@ impl AccountSql {
     }
 }
 
-pub(crate) use tidb_executor::simple::account_tables::{datum_text, sql_str};
+pub(crate) use tidb_executor::simple::account_tables::sql_str;
 
 impl Session {
     /// Whether the shared catalog holds `mysql.user`, which a bootstrapped

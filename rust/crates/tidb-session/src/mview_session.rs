@@ -29,15 +29,18 @@ impl Session {
     pub(crate) fn domain_handle(&self) -> Option<Arc<tidb_domain_core::domain::Domain>> {
         self.domain_services().and_then(|services| services.domain.upgrade())
     }
+
+    /// The domain whose pool Go's `BaseExecutor.GetSysSession` takes from.
+    pub(crate) fn system_session_domain(&self) -> Result<Arc<tidb_domain_core::domain::Domain>, DriverError> {
+        self.domain_handle()
+            .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))
+    }
 }
 
 impl tidb_executor::mview::MvSession for Session {
     fn open_refresh_system_session(&self) -> Result<Self, DriverError> {
         use crate::domain::cluster_session_node::DomainSessions as _;
-        let domain = self
-            .domain_handle()
-            .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
-        domain.open_system_session().map_err(tidb_driver_error::DriverError::from)
+        self.system_session_domain()?.open_system_session().map_err(tidb_driver_error::DriverError::from)
     }
 
     fn can_write_read_only_schema(&self, database: &str) -> bool {
@@ -137,6 +140,10 @@ impl tidb_executor::mview::MvSession for Session {
         Session::calculate_as_of_ts_expr(self, expr)
     }
 
+    fn validate_snapshot_read_ts(&self, read_ts: u64, is_stale_read: bool) -> Result<(), DriverError> {
+        Session::validate_snapshot_read_ts(self, read_ts, is_stale_read)
+    }
+
     fn current_database(&self) -> &str {
         Session::current_database(self)
     }
@@ -187,7 +194,7 @@ impl tidb_executor::mview::MvSession for Session {
         crate::domain::cluster_session_node::execute_internal_under(self, context, sql)
     }
 
-    fn store_current_version(&mut self) -> Result<u64, String> {
+    fn current_version(&mut self) -> Result<u64, String> {
         self.node_conn().store_current_version()
     }
 
@@ -200,6 +207,8 @@ impl tidb_executor::mview::MvSession for Session {
         sql: &str,
         stmt: &tidb_ast::Stmt,
     ) -> Result<(u64, u64), tidb_terror::MysqlError> {
+        self.node_conn().prepare_txn_ctx(stmt);
+        self.count_txn_statement(false);
         self.node_conn().run_ordinary_write(sql, stmt, None)
     }
 
@@ -221,20 +230,15 @@ impl tidb_executor::mview::MvSession for Session {
     }
 
     fn validate_snapshot_gc(&self, ts: u64) -> Result<(), DriverError> {
-        let restricted = self
-            .restricted_sql_executor()
-            .ok_or_else(|| DriverError::unsupported("the session has no restricted SQL executor to read the GC safe point"))?;
-        crate::gcutil::validate_snapshot(restricted.as_ref(), ts)
+        validate_snapshot_gc(self, ts)
     }
 
     fn fresh_timestamp(&self) -> Result<u64, String> {
-        let domain = self.domain_handle().ok_or("the session has no domain")?;
-        domain.transactions.fresh_timestamp()
+        running_domain(self)?.transactions.store().get_oracle().get_timestamp()
     }
 
-    fn snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String> {
-        let domain = self.domain_handle().ok_or("the session has no domain")?;
-        domain.get_snapshot_meta(ts)
+    fn get_snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String> {
+        Ok(running_domain(self)?.get_snapshot_meta(ts))
     }
 
     fn ddl_service(&self) -> Option<Arc<dyn tidb_executor::ddl_exec::DdlService + Send + Sync>> {
@@ -250,10 +254,7 @@ impl tidb_executor::mview::MvSession for Session {
         Box::new(move |to_ts| {
             let domain =
                 domain.as_ref().ok_or_else(|| DriverError::unsupported("the session has no domain to read a snapshot from"))?;
-            let snapshot = domain
-                .transactions
-                .open_snapshot_at(to_ts, tidb_model::DEFAULT_RESOURCE_GROUP_NAME)
-                .map_err(DriverError::unsupported)?;
+            let snapshot = domain.transactions.store().get_snapshot(to_ts);
             let store = ctx
                 .txn_store()
                 .and_then(|store| store.snapshot_reader_at(snapshot))
@@ -261,4 +262,16 @@ impl tidb_executor::mview::MvSession for Session {
             Ok(ctx.clone().with_txn_store(store))
         })
     }
+}
+
+/// Go `gcutil.ValidateSnapshot`.
+pub(crate) fn validate_snapshot_gc(session: &crate::Session, ts: u64) -> Result<(), DriverError> {
+    let restricted = session
+        .restricted_sql_executor()
+        .ok_or_else(|| DriverError::unsupported("the session has no restricted SQL executor to read the GC safe point"))?;
+    crate::gcutil::validate_snapshot(restricted.as_ref(), ts)
+}
+
+fn running_domain(session: &crate::Session) -> Result<std::sync::Arc<tidb_domain_core::domain::Domain>, String> {
+    session.domain_handle().ok_or_else(|| "the session has no domain".to_owned())
 }

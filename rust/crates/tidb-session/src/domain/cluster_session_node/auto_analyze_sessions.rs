@@ -45,13 +45,7 @@ impl DispatchingSession for ClusterStatsSessionContext {
     }
 
     fn track_proc(&self) -> Result<Arc<dyn tidb_sqlexec::TrackProc>, SqlExecError> {
-        self.with_session(|session| {
-            let process = session
-                .session
-                .system_process()
-                .ok_or_else(|| stats_session_error("system session has no process owner"))?;
-            Ok(Arc::new(process) as Arc<dyn tidb_sqlexec::TrackProc>)
-        })
+        Ok(self.state.system_process()?)
     }
 
     fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller> {

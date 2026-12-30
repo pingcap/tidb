@@ -55,7 +55,7 @@ use crate::real_tikv_analyze::{
     analyze_exec_next, AnalyzeExecReport, AnalyzeJobLifecycle,
 };
 use tidb_pdhelper::ApproximateTableCountProvider;
-use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+use tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot;
 use tidb_stats_handle_storage::real_tikv_load_stats::{
     commit_cluster_load_stats, ClusterLoadStatsCommitError, ClusterLoadStatsReport,
 };
@@ -196,24 +196,14 @@ where
     /// Every non-system table in the cluster, with the column types its
     /// stored bounds decode against.
     fn stats_targets(&self) -> Result<Vec<StatsTarget>, String> {
-        let mut transaction = self
-            .opener
-            .begin_read_only()
-            .map_err(|error| error.to_string())?;
-        let result = {
-            let mut snapshot = TransactionMetaSnapshot::new(&mut *transaction, self.timeout);
-            let catalog = load_info_schema(&mut snapshot).map_err(|error| error.to_string())?;
-            catalog
-                .stored_schemas()
-                .iter()
-                .flat_map(|database| database.read().deprecated_tables.iter_deref())
-                .flat_map(|table| StatsTarget::for_table(&table.read()))
-                .collect()
-        };
-        transaction
-            .rollback()
-            .map_err(|error| error.to_string())?;
-        Ok(result)
+        let version = tidb_kv::kv_storage::Storage::current_version(&*self.opener).map_err(|error| error.to_string())?;
+        let catalog = load_info_schema(&mut loader_snapshot(&*self.opener, version)).map_err(|error| error.to_string())?;
+        Ok(catalog
+            .stored_schemas()
+            .iter()
+            .flat_map(|database| database.read().deprecated_tables.iter_deref())
+            .flat_map(|table| StatsTarget::for_table(&table.read()))
+            .collect())
     }
 }
 
@@ -266,7 +256,6 @@ where
             &self.opener,
             stats_pool,
             json,
-            self.timeout,
             self.stats_lease,
             0,
         )

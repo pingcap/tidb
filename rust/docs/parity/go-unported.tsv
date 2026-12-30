@@ -3,7 +3,7 @@ func	pkg/bindinfo	7
 func	pkg/config/deploymode	1
 func	pkg/ddl	203
 func	pkg/ddl/ingest	5
-func	pkg/ddl/jobsubmit	3
+func	pkg/ddl/jobsubmit	2
 func	pkg/ddl/notifier	1
 func	pkg/ddl/schematracker	18
 func	pkg/distsql	8
@@ -23,7 +23,7 @@ func	pkg/dxf/importinto/taskinfo	3
 func	pkg/dxf/operator	1
 func	pkg/errctx	1
 func	pkg/errno	1
-func	pkg/executor	223
+func	pkg/executor	221
 func	pkg/executor/aggfuncs	59
 func	pkg/executor/aggregate	4
 func	pkg/executor/importer	8
@@ -31,7 +31,7 @@ func	pkg/executor/internal/builder	2
 func	pkg/executor/internal/exec	3
 func	pkg/executor/internal/util	1
 func	pkg/executor/internal/vecgroupchecker	1
-func	pkg/executor/join	67
+func	pkg/executor/join	66
 func	pkg/executor/metrics	1
 func	pkg/executor/mviewdeltamergeagg	3
 func	pkg/executor/sortexec	16
@@ -53,11 +53,11 @@ func	pkg/inference/embedding/jina	4
 func	pkg/inference/embedding/nvidia	5
 func	pkg/inference/embedding/openai	4
 func	pkg/inference/embedding/tidbcloud	5
-func	pkg/infoschema	60
+func	pkg/infoschema	59
 func	pkg/infoschema/issyncer	6
 func	pkg/ingestor/globalsort	3
 func	pkg/ingestor/ingestcli	2
-func	pkg/ingestor/ingestctrl	52
+func	pkg/ingestor/ingestctrl	51
 func	pkg/ingestor/ingestmetric	1
 func	pkg/ingestor/simplesst	3
 func	pkg/kv	7
@@ -66,7 +66,7 @@ func	pkg/lightning/backend/tidb	9
 func	pkg/lightning/common	17
 func	pkg/lightning/config	8
 func	pkg/lightning/duplicate	3
-func	pkg/lightning/metric	1
+func	pkg/lightning/metric	2
 func	pkg/lightning/mydump	47
 func	pkg/lightning/tikv	7
 func	pkg/meta	11
@@ -80,11 +80,11 @@ func	pkg/objstore/ossstore	10
 func	pkg/objstore/s3like	5
 func	pkg/objstore/s3store	15
 func	pkg/objstore/tosstore	25
-func	pkg/planner	2
+func	pkg/planner	1
 func	pkg/planner/cardinality	6
 func	pkg/planner/cascades/memo	1
 func	pkg/planner/cascades/old	114
-func	pkg/planner/core	179
+func	pkg/planner/core	177
 func	pkg/planner/core/constraint	1
 func	pkg/planner/core/generator/hash64_equals	5
 func	pkg/planner/core/generator/plan_cache	3
@@ -125,7 +125,7 @@ func	pkg/sessionctx/vardef	1
 func	pkg/sessionctx/variable	20
 func	pkg/sessiontxn	1
 func	pkg/sessiontxn/internal	1
-func	pkg/sessiontxn/isolation	9
+func	pkg/sessiontxn/isolation	7
 func	pkg/sessiontxn/staleread	4
 func	pkg/statistics	18
 func	pkg/statistics/asyncload	1
@@ -142,7 +142,6 @@ func	pkg/statistics/handle/syncload	3
 func	pkg/store	2
 func	pkg/store/copr	24
 func	pkg/store/driver	2
-func	pkg/store/driver/options	1
 func	pkg/store/driver/txn	5
 func	pkg/store/helper	3
 func	pkg/structure	5
@@ -150,7 +149,7 @@ func	pkg/table	13
 func	pkg/table/tables	44
 func	pkg/table/tblctx	2
 func	pkg/table/temptable	2
-func	pkg/tablecodec	17
+func	pkg/tablecodec	16
 func	pkg/timer/metrics	1
 func	pkg/timer/runtime	1
 func	pkg/timer/tablestore	1
@@ -180,7 +179,7 @@ func	pkg/util/gctuner	7
 func	pkg/util/generic	1
 func	pkg/util/geocodec	2
 func	pkg/util/globalconn	1
-func	pkg/util/hint	9
+func	pkg/util/hint	7
 func	pkg/util/httputil	2
 func	pkg/util/importer	30
 func	pkg/util/injectfailpoint	2
@@ -190,10 +189,11 @@ func	pkg/util/logutil	18
 func	pkg/util/mathutil	1
 func	pkg/util/memory	18
 func	pkg/util/metricsutil	1
-func	pkg/util/mvmap	1
+func	pkg/util/mvmap	3
 func	pkg/util/partialjson	1
 func	pkg/util/plancodec	5
 func	pkg/util/printer	7
+func	pkg/util/queue	1
 func	pkg/util/ranger	3
 func	pkg/util/redact	1
 func	pkg/util/regexpr-router	1
@@ -219,7 +219,7 @@ test	pkg/config/configtypes	1
 test	pkg/config/deploymode	3
 test	pkg/config/diagnosticmode	4
 test	pkg/config/kerneltype	2
-test	pkg/ddl	475
+test	pkg/ddl	474
 test	pkg/ddl/ingest	2
 test	pkg/ddl/jobsubmit	6
 test	pkg/ddl/notifier	12
@@ -247,7 +247,7 @@ test	pkg/dxf/importinto/conflictedkv	2
 test	pkg/dxf/importinto/taskinfo	6
 test	pkg/dxf/operator	1
 test	pkg/errno	3
-test	pkg/executor	344
+test	pkg/executor	343
 test	pkg/executor/aggfuncs	44
 test	pkg/executor/importer	26
 test	pkg/executor/internal/applycache	1
@@ -422,7 +422,7 @@ test	pkg/store/helper	9
 test	pkg/table/tables	24
 test	pkg/table/tblctx	5
 test	pkg/table/tblsession	1
-test	pkg/table/temptable	11
+test	pkg/table/temptable	9
 test	pkg/tablecodec/rowindexcodec	1
 test	pkg/telemetry	20
 test	pkg/ttl/cache	1
@@ -433,6 +433,7 @@ test	pkg/types	4
 test	pkg/types/parser_driver	1
 test	pkg/util	20
 test	pkg/util/admin	1
+test	pkg/util/arena	2
 test	pkg/util/chunk	13
 test	pkg/util/coldpath	1
 test	pkg/util/collate	1
@@ -457,6 +458,7 @@ test	pkg/util/logutil	1
 test	pkg/util/memory	5
 test	pkg/util/metricsutil	2
 test	pkg/util/mviewutil	1
+test	pkg/util/mvmap	2
 test	pkg/util/paging	1
 test	pkg/util/plancodec	3
 test	pkg/util/printer	2

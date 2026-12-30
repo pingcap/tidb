@@ -34,8 +34,8 @@ impl From<DdlPlanError> for ExecutorError {
     }
 }
 
-impl From<DdlAdmissionError> for ExecutorError {
-    fn from(error: DdlAdmissionError) -> Self {
+impl From<MysqlError> for ExecutorError {
+    fn from(error: MysqlError) -> Self {
         Self::Refused(error.into())
     }
 }
@@ -43,12 +43,6 @@ impl From<DdlAdmissionError> for ExecutorError {
 impl From<TerrorError> for ExecutorError {
     fn from(error: TerrorError) -> Self {
         Self::Refused(error.into())
-    }
-}
-
-impl From<MysqlError> for ExecutorError {
-    fn from(error: MysqlError) -> Self {
-        Self::Refused(DdlPlanError::from_mysql_error(error))
     }
 }
 
@@ -159,13 +153,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
 
     /// Go `executor.DoDDLJobWrapper`: the job is submitted and waited for.
     pub(crate) fn do_ddl_job_wrapper(&mut self, job: JobSpec) -> ExecutorResult {
-        self.meta()?;
-        let (mut meta, _) = self.meta.take().expect("opened above");
-        let mut jobs = [job];
-        tidb_ddl_jobsubmit::prepare_submit_batch(&mut meta.snapshot, &mut jobs, meta.start_ts, meta.upgrading)
-            .map_err(DdlPlanError::from)?;
-        drop(meta);
-        let [job] = jobs;
+        self.meta = None;
         let mut report = self
             .store
             .submit_job(self.context, job)
@@ -212,7 +200,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
         allow_materialized_view_related: bool,
     ) -> ExecutorResult {
         let mut alter = resolve_alter_table_spec(statement, self.context)?;
-        let (schema, name) = split_name(&alter.name, self.current_db, "table")?;
+        let (schema, name) = split_name(&alter.name, self.current_db)?;
         let ident = Ident {
             schema: CiString::new(schema),
             name: CiString::new(name),
@@ -311,18 +299,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                     self.create_primary_key(ident, &index_statement(ident, index, tidb_ast::IndexKind::Unique))?;
                 }
                 AlterTableAction::AddIndexConstraint(index) => {
-                    let kind = match index.kind {
-                        IndexConstraintKind::Key | IndexConstraintKind::Index => tidb_ast::IndexKind::Ordinary,
-                        IndexConstraintKind::Unique
-                        | IndexConstraintKind::UniqueKey
-                        | IndexConstraintKind::UniqueIndex
-                        | IndexConstraintKind::PrimaryKey => tidb_ast::IndexKind::Unique,
-                        IndexConstraintKind::Fulltext => tidb_ast::IndexKind::Fulltext,
-                        IndexConstraintKind::Vector => tidb_ast::IndexKind::Vector,
-                        IndexConstraintKind::Columnar => tidb_ast::IndexKind::Columnar,
-                        IndexConstraintKind::Spatial => tidb_ast::IndexKind::Spatial,
-                    };
-                    self.create_index(&index_statement(ident, index, kind))?;
+                    self.create_index(&index_statement(ident, index, index.kind.into()))?;
                 }
                 AlterTableAction::AddForeignKey(definition) => self.create_foreign_key(ident, definition)?,
                 AlterTableAction::AddCheck(definition) => {
@@ -359,12 +336,12 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 }
                 AlterTableAction::AlterColumnDefault(action) => {
                     let Some(column) = action.name.last() else {
-                        return Err(DdlAdmissionError::plain("ALTER COLUMN needs a column name").into());
+                        return Err(MysqlError::unknown("ALTER COLUMN needs a column name").into());
                     };
                     self.alter_column(ident, column.as_str(), action.default_value.as_ref())?;
                 }
                 AlterTableAction::RenameTable { new_name } => {
-                    let (schema, name) = split_name(new_name, self.current_db, "new table name")?;
+                    let (schema, name) = split_name(new_name, self.current_db)?;
                     let new_ident = Ident {
                         schema: CiString::new(schema),
                         name: CiString::new(name),
@@ -489,7 +466,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 self.truncate_table_partition(ident, *all, names)?;
             }
             AlterPartitionAction::Exchange { partition, table, with_validation } => {
-                let (schema, name) = split_name(table, self.current_db, "exchange table")?;
+                let (schema, name) = split_name(table, self.current_db)?;
                 let table = Ident {
                     schema: CiString::new(schema),
                     name: CiString::new(name),
@@ -543,18 +520,18 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 TableOption::AutoIncrement(value) | TableOption::ForceAutoIncrement(value) => self.rebase_auto_id(
                     ident,
                     uint_value(value, "AUTO_INCREMENT")? as i64,
-                    alter_table::AutoIdKind::Increment,
+                    tidb_autoid::AllocatorType::AutoIncrement,
                     matches!(option, TableOption::ForceAutoIncrement(_)),
                 )?,
                 TableOption::AutoIdCache(value) => {
                     let new_cache = i64::try_from(uint_value(value, "AUTO_ID_CACHE")?)
-                        .map_err(|_| DdlAdmissionError::plain("table option auto_id_cache overflows int64"))?;
+                        .map_err(|_| MysqlError::unknown("table option auto_id_cache overflows int64"))?;
                     self.alter_table_auto_id_cache(ident, new_cache)?;
                 }
                 TableOption::AutoRandomBase(value) | TableOption::ForceAutoRandomBase(value) => self.rebase_auto_id(
                     ident,
                     uint_value(value, "AUTO_RANDOM_BASE")? as i64,
-                    alter_table::AutoIdKind::Random,
+                    tidb_autoid::AllocatorType::AutoRandom,
                     matches!(option, TableOption::ForceAutoRandomBase(_)),
                 )?,
                 TableOption::Comment(comment) => self.alter_table_comment(ident, comment)?,
@@ -690,10 +667,10 @@ fn index_statement(ident: &Ident, index: &IndexConstraintDefinition, kind: tidb_
 }
 
 /// A table option's `UintValue`.
-fn uint_value(value: &str, option: &str) -> Result<u64, DdlAdmissionError> {
+fn uint_value(value: &str, option: &str) -> Result<u64, MysqlError> {
     value
         .parse()
-        .map_err(|_| DdlAdmissionError::plain(format!("{option} needs an integer value")))
+        .map_err(|_| MysqlError::unknown(format!("{option} needs an integer value")))
 }
 
 fn unsupported_alter_table_option() -> ExecutorError {
@@ -716,9 +693,9 @@ fn unsupported_alter_table_spec() -> ExecutorError {
 pub fn resolve_alter_table_spec(
     alter: &AlterTableStmt,
     context: &dyn DdlSessionContext,
-) -> Result<AlterTableStmt, DdlAdmissionError> {
-    use tidb_ast::{AlterTableAction, AlterTableAlgorithm};
-    let mut algorithm = AlterTableAlgorithm::Default;
+) -> Result<AlterTableStmt, MysqlError> {
+    use tidb_ast::{AlterTableAction, AlgorithmType};
+    let mut algorithm = AlgorithmType::Default;
     let mut valid_specs = Vec::with_capacity(alter.actions.len());
     for action in &alter.actions {
         match action {
@@ -824,13 +801,9 @@ pub(super) fn check_drop_column_with_partition_constraint(
     };
     let names = tidb_ddl_build::partition::get_partition_column_names(&partition.read(), info)?;
     if names.iter().any(|name| name.eq_ignore_ascii_case(col_name)) {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL,
-            format!(
-                "Column '{col_name}' has a partitioning function dependency and cannot be \
-                 dropped or renamed"
-            ),
-        ));
+        return Err(tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL
+            .gen_with_stack_by_args(&[col_name.into()])
+            .into());
     }
     Ok(())
 }
@@ -934,7 +907,7 @@ pub(crate) fn session_job(context: &dyn DdlSessionContext, action: ActionType) -
         context.ddl_query_rewrite().as_ref(),
     )
     .into();
-    job.sql_mode = context.ddl_sql_mode();
+    job.sql_mode = context.sql_mode().0;
     job.cdc_write_source = context.ddl_cdc_write_source();
     job.trace_info = Some(GoShared::new(TraceInfo {
         session_alias: context.ddl_session_alias().into(),

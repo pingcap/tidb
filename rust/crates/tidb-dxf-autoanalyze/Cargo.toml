@@ -27,11 +27,11 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-infoschema = { path = "../tidb-infoschema" }
-tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
+tidb-meta = { path = "../tidb-meta" }
 tidb-model = { path = "../tidb-model" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }

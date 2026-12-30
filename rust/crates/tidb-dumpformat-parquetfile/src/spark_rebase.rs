@@ -88,7 +88,7 @@ fn spark_version_from_metadata(info: &FileInfo<'_>) -> Option<AppVersion> {
 }
 
 /// Go `sparkJulianGregorianRebaseMicrosIndex`.
-fn rebase_index(time_zone_id: &str) -> Option<(u32, u16)> {
+fn spark_julian_gregorian_rebase_micros_index(time_zone_id: &str) -> Option<(u32, u16)> {
     if time_zone_id.is_empty() {
         return None;
     }
@@ -110,11 +110,11 @@ fn spark_rebase_time_zone_id(info: &FileInfo<'_>, cutoff: (i64, i64, i64), legac
     }
     if let Some(Some(tz)) = info.find(SPARK_TIME_ZONE_METADATA_KEY) {
         let tz = tz.trim();
-        if rebase_index(tz).is_some() {
+        if spark_julian_gregorian_rebase_micros_index(tz).is_some() {
             return tz.to_owned();
         }
     }
-    if rebase_index(fallback).is_some() {
+    if spark_julian_gregorian_rebase_micros_index(fallback).is_some() {
         return fallback.to_owned();
     }
     SPARK_REBASE_DEFAULT_TIME_ZONE_ID.to_owned()
@@ -176,7 +176,7 @@ impl SparkRebaseMicrosLookup {
 
     /// Go `newSparkRebaseMicrosLookup`.
     fn new(time_zone_id: &str) -> Result<Self, String> {
-        let (offset, length) = rebase_index(time_zone_id)
+        let (offset, length) = spark_julian_gregorian_rebase_micros_index(time_zone_id)
             .ok_or_else(|| format!("unknown Spark legacy timestamp rebase timezone {time_zone_id:?}"))?;
         let (offset, length) = (offset as usize, length as usize);
         if length == 0 {
@@ -198,7 +198,7 @@ impl SparkRebaseMicrosLookup {
             return Err(format!("empty Spark legacy timestamp rebase table for timezone {:?}", self.time_zone_id));
         }
         if micros < self.switches[0] {
-            return Ok(rebase_before_switch(micros, self.switches[0], self.diffs[0]));
+            return Ok(rebase_spark_julian_to_gregorian_micros_before_switch(micros, self.switches[0], self.diffs[0]));
         }
         let mut i = self.switches.len();
         while i > 1 && micros < self.switches[i - 1] {
@@ -209,7 +209,7 @@ impl SparkRebaseMicrosLookup {
 }
 
 /// Go `floorDivInt64`.
-pub(crate) fn floor_div(x: i64, y: i64) -> i64 {
+pub(crate) fn floor_div_int64(x: i64, y: i64) -> i64 {
     let q = x / y;
     let r = x % y;
     if r != 0 && ((r < 0) != (y < 0)) {
@@ -220,19 +220,19 @@ pub(crate) fn floor_div(x: i64, y: i64) -> i64 {
 }
 
 /// Go `floorModInt64`.
-pub(crate) fn floor_mod(x: i64, y: i64) -> i64 {
-    x - floor_div(x, y) * y
+pub(crate) fn floor_mod_int64(x: i64, y: i64) -> i64 {
+    x - floor_div_int64(x, y) * y
 }
 
 /// Go `rebaseSparkJulianToGregorianMicrosBeforeSwitch`.
-fn rebase_before_switch(micros: i64, first_switch: i64, first_diff: i64) -> i64 {
+fn rebase_spark_julian_to_gregorian_micros_before_switch(micros: i64, first_switch: i64, first_diff: i64) -> i64 {
     let julian_common_era_start_micros = SPARK_LEGACY_DATE_REBASE_SWITCH_DAYS[0] * MICROS_PER_DAY;
     let gregorian_common_era_start_micros = unix_seconds_of_date(1, 1, 1) * 1_000_000;
     let source_offset = julian_common_era_start_micros - first_switch;
     let target_offset = gregorian_common_era_start_micros - first_switch - first_diff;
     let local_micros = micros + source_offset;
-    let local_days = floor_div(local_micros, MICROS_PER_DAY);
-    let micros_of_day = floor_mod(local_micros, MICROS_PER_DAY);
+    let local_days = floor_div_int64(local_micros, MICROS_PER_DAY);
+    let micros_of_day = floor_mod_int64(local_micros, MICROS_PER_DAY);
     let (year, month, day) = julian_day_number_to_date(local_days + JULIAN_DAY_OF_UNIX_EPOCH);
     let gregorian_local_micros = unix_seconds_of_date(year, month, day) * 1_000_000 + micros_of_day;
     gregorian_local_micros - target_offset
@@ -244,11 +244,11 @@ mod tests {
 
     #[test]
     fn floor_div_matches_go() {
-        assert_eq!(floor_div(-1, MICROS_PER_DAY), -1);
-        assert_eq!(floor_div(7, 2), 3);
-        assert_eq!(floor_div(-7, 2), -4);
-        assert_eq!(floor_mod(-7, 2), 1);
-        assert_eq!(floor_div(7, -2), -4);
+        assert_eq!(floor_div_int64(-1, MICROS_PER_DAY), -1);
+        assert_eq!(floor_div_int64(7, 2), 3);
+        assert_eq!(floor_div_int64(-7, 2), -4);
+        assert_eq!(floor_mod_int64(-7, 2), 1);
+        assert_eq!(floor_div_int64(7, -2), -4);
     }
 
     #[test]

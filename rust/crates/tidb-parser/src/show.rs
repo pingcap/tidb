@@ -26,7 +26,7 @@ use tidb_ast::{
     };
 use tidb_lexer::kw;
 
-use crate::{prec, PResult, Parser};
+use crate::{prec, KwArg, PResult, Parser};
 
 /// A fresh `ShowStmt` of `tp`. Go's `showSimpleTypes` gives the four stats
 /// SHOWs the system table they read (`tableName`, set as
@@ -495,16 +495,22 @@ impl<'sql> Parser<'sql> {
         Ok(AdminStmt::Show(Box::new(show)))
     }
 
+    /// The optional `WHERE condition` that ends some SHOW statements.
+    fn parse_show_where(&mut self, show: &mut ShowStmt) -> PResult<()> {
+        if self.is_kw(kw::WHERE) {
+            self.advance();
+            show.r#where = Some(self.parse_expression(prec::NONE)?);
+        }
+        Ok(())
+    }
+
     fn parse_show_masking_policies(&mut self) -> PResult<AdminStmt> {
         self.expect_kw(kw::MASKING)?;
         self.expect_kw(kw::POLICIES)?;
         self.expect_kw(kw::FOR)?;
         let mut show = show_stmt(ShowStmtType::MaskingPolicies);
         show.table = Some(self.parse_table_name()?);
-        if self.is_kw(kw::WHERE) {
-            self.advance();
-            show.r#where = Some(self.parse_expression(prec::NONE)?);
-        }
+        self.parse_show_where(&mut show)?;
         Ok(AdminStmt::Show(Box::new(show)))
     }
 
@@ -603,9 +609,14 @@ impl<'sql> Parser<'sql> {
 
     /// Go `"SHOW" GlobalScope "VARIABLES" ShowLikeOrWhereOpt`.
     fn parse_show_variables(&mut self) -> PResult<AdminStmt> {
-        let mut show = show_stmt(ShowStmtType::Variables);
+        self.parse_show_scoped(ShowStmtType::Variables, kw::VARIABLES)
+    }
+
+    /// `"SHOW" GlobalScope keyword ShowLikeOrWhereOpt`.
+    fn parse_show_scoped(&mut self, tp: ShowStmtType, keyword: impl KwArg) -> PResult<AdminStmt> {
+        let mut show = show_stmt(tp);
         show.global_scope = self.parse_show_global_scope();
-        self.expect_kw(kw::VARIABLES)?;
+        self.expect_kw(keyword)?;
         self.parse_show_like_or_where(&mut show)?;
         Ok(AdminStmt::Show(Box::new(show)))
     }
@@ -624,11 +635,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `"SHOW" GlobalScope "STATUS" ShowLikeOrWhereOpt`.
     fn parse_show_status(&mut self) -> PResult<AdminStmt> {
-        let mut show = show_stmt(ShowStmtType::Status);
-        show.global_scope = self.parse_show_global_scope();
-        self.expect_kw(kw::STATUS)?;
-        self.parse_show_like_or_where(&mut show)?;
-        Ok(AdminStmt::Show(Box::new(show)))
+        self.parse_show_scoped(ShowStmtType::Status, kw::STATUS)
     }
 
 
@@ -639,11 +646,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("expected INDEX, INDEXES, or KEYS"));
         }
         self.advance();
-        if self.is_kw(kw::FROM) || self.is_kw(kw::IN) {
-            self.advance();
-        } else {
-            return Err(self.err_here("expected FROM or IN"));
-        }
+        self.expect_either(kw::FROM, kw::IN)?;
         let mut table = self.parse_table_name()?;
         if table.len() == 1 && (self.is_kw(kw::FROM) || self.is_kw(kw::IN)) {
             self.advance();
@@ -691,14 +694,7 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::PARTITION) {
             self.advance();
             self.expect_op("(")?;
-            loop {
-                show.table_partitions.push(self.parse_identifier()?);
-                if self.is_op(",") {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
+            show.table_partitions = self.parse_comma_list(Self::parse_identifier)?;
             self.expect_op(")")?;
         }
         if self.is_kw(kw::INDEX) {
@@ -713,10 +709,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("expected NEXT_ROW_ID, REGIONS, or DISTRIBUTIONS"));
         };
         self.advance();
-        if self.is_kw(kw::WHERE) {
-            self.advance();
-            show.r#where = Some(self.parse_expression(prec::NONE)?);
-        }
+        self.parse_show_where(&mut show)?;
         Ok(AdminStmt::Show(Box::new(show)))
     }
 
@@ -746,11 +739,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("expected COLUMNS or FIELDS"));
         }
         self.advance();
-        if self.is_kw(kw::FROM) || self.is_kw(kw::IN) {
-            self.advance();
-        } else {
-            return Err(self.err_here("expected FROM or IN"));
-        }
+        self.expect_either(kw::FROM, kw::IN)?;
         let mut show = show_stmt(ShowStmtType::Columns);
         show.full = full;
         show.extended = extended;

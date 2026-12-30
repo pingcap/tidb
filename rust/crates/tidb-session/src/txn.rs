@@ -64,9 +64,9 @@ pub type MinSafeTsProvider = dyn Fn(&str) -> u64 + Send + Sync;
 /// Go `GetOracle().GetStaleTimestamp(ctx, oracle.GlobalTxnScope, 0)`.
 pub type StaleTimestampProvider = dyn Fn() -> Result<u64, String> + Send + Sync;
 
-/// SET-time validation and schema loading, without replacing the active row snapshot.
+/// SET-time schema loading, without replacing the active row snapshot.
 pub type SnapshotSchemaProvider =
-    dyn Fn(u64, &str, bool) -> Result<SessionExtendedInfoSchema, DriverError> + Send + Sync;
+    dyn Fn(u64, &str) -> Result<SessionExtendedInfoSchema, DriverError> + Send + Sync;
 
 /// Go `SessionVars.TxnCtx` of the open transaction; `Some` is Go's `InTxn`.
 ///
@@ -580,14 +580,8 @@ impl Session {
         }
     }
 
-    /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor`'s
-    /// checks for a statement that runs as a `SimpleExec` (transaction
-    /// control).
-    pub(crate) fn assert_simple_statement_path(&mut self) {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
-            self.record_assert("assertTxnManagerInCompile");
-            self.assert_txn_manager_info_schema(None);
-        });
+    /// Go `runStmt` and `ExecStmt.buildExecutor`'s checks.
+    pub(crate) fn assert_run_statement_path(&mut self) {
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
             self.record_assert("assertTxnManagerInRunStmt");
             self.assert_txn_manager_info_schema(None);
@@ -596,6 +590,17 @@ impl Session {
             self.record_assert("assertTxnManagerAfterBuildExecutor");
             self.assert_txn_manager_info_schema(None);
         });
+    }
+
+    /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor`'s
+    /// checks for a statement that runs as a `SimpleExec` (transaction
+    /// control).
+    pub(crate) fn assert_simple_statement_path(&mut self) {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
+            self.record_assert("assertTxnManagerInCompile");
+            self.assert_txn_manager_info_schema(None);
+        });
+        self.assert_run_statement_path();
     }
 
     /// Go `ExecStmt.handlePessimisticLockError` / `AddAssertEntranceForLockError`.
@@ -697,13 +702,11 @@ impl Session {
     pub(crate) fn as_of_value_to_ts(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
         // 2013-01-01 00:00:00 UTC in milliseconds, Go's `minTSO` bound.
         const MIN_PHYSICAL_MS: i64 = 1_356_998_400_000;
-        let as_of_error = |cause: &str| {
-            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
-        };
+        use crate::dispatch::as_of_error;
         let ctx = self.statement_context(false);
         let value = self.eval_ast_expr_with_plan_ctx(expr, &ctx);
         let converted = value.map(|value| {
-            let datetime = as_datetime_ts(&value, &ctx);
+            let datetime = parse_ts_expr_as_datetime(&value, &ctx);
             (value, datetime)
         });
         self.drain_eval_warnings(&ctx);
@@ -736,15 +739,27 @@ impl Session {
         if tikv_client::oracle::extract_physical(tso) <= MIN_PHYSICAL_MS {
             return Err(as_of_error("invalid TSO timestamp: TSO is before 2013-01-01"));
         }
-        // client-go `pdOracle.ValidateReadTS`; the snapshot's opening refuses
-        // the other future timestamps.
-        if tso == u64::MAX {
-            return Err(DriverError::unsupported(tikv_client::oracle::LatestStaleReadError.to_string()));
-        }
-        if tso >= i64::MAX as u64 {
-            return Err(DriverError::unsupported(format!("MaxInt64 <= readTS < MaxUint64, readTS={tso}")));
-        }
+        self.validate_snapshot_read_ts(tso, true)?;
         Ok(tso)
+    }
+
+    /// Go `sessionctx.ValidateSnapshotReadTS(ctx, store, readTS, isStaleRead)`:
+    /// the read timestamp must not exceed the PD timestamp.
+    pub(crate) fn validate_snapshot_read_ts(&self, read_ts: u64, is_stale_read: bool) -> Result<(), DriverError> {
+        self.get_store()
+            .get_oracle()
+            .validate_read_ts(read_ts, is_stale_read)
+            .map_err(DriverError::unsupported)
+    }
+
+    /// Go `staleread.parseAndValidateAsOf`: 0 without an `AS OF`.
+    pub(crate) fn parse_and_validate_as_of(&mut self, as_of: Option<&tidb_ast::Expr>) -> Result<u64, DriverError> {
+        let Some(expr) = as_of else {
+            return Ok(0);
+        };
+        let ts = self.calculate_as_of_ts_expr(expr)?;
+        self.validate_snapshot_read_ts(ts, true)?;
+        Ok(ts)
     }
 
     /// Go `plannerutil.EvalAstExprWithPlanCtx` for a session expression.
@@ -801,8 +816,6 @@ impl Session {
         }
     }
 
-    /// Installs the store's SET-time schema loader. The boolean requests timestamp
-    /// and GC validation when a new nonzero timestamp is selected, as in Go SetExecutor.
     /// Installs the store's min SafeTS (Go `GetMinSafeTS`).
     pub fn set_min_safe_ts_provider(&mut self, provider: std::sync::Arc<MinSafeTsProvider>) {
         self.min_safe_ts_provider = Some(provider);
@@ -915,7 +928,7 @@ impl Session {
     pub(crate) fn discard_stale_statement_transaction(&mut self) {
         self.cleanup_txn_read_ts();
         if let Some((ts, _)) = self.take_txn_ctx().and_then(|txn| txn.stale) {
-            self.set_last_txn_info_started(ts);
+            self.set_last_txn_info_before_txn_end(ts);
         }
         if let Some(process) = &self.process {
             process.transaction_finished();
@@ -1020,7 +1033,7 @@ impl Session {
             // Go's stale transaction is read-only by construction; its
             // COMMIT publishes nothing, and `setLastTxnInfoBeforeTxnEnd`
             // leaves the start-only record (`pkg/session/session.go:1056`).
-            self.set_last_txn_info_started(ts);
+            self.set_last_txn_info_before_txn_end(ts);
             self.current_tso().clear();
             if let Some(process) = &self.process {
                 process.transaction_finished();
@@ -1042,7 +1055,7 @@ impl Session {
             // ends without a commit leaves the start-only record. The store
             // transaction records its own; a stale one is recorded here.
             if let Some((ts, _)) = &ctx.stale {
-                self.set_last_txn_info_started(*ts);
+                self.set_last_txn_info_before_txn_end(*ts);
             }
             self.current_tso().clear();
             // The staged writes go with the store transaction, temporary
@@ -1376,7 +1389,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         Ok(())
     }
 
-    fn leave_txn_ctx_for_commit(&mut self) {
+    fn execute_commit(&mut self) {
         self.publish_commit_max_execution_time();
         Session::leave_txn_ctx_for_commit(self);
     }
@@ -1418,7 +1431,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         let Some(ctx) = &mut self.txn_ctx else {
             return Ok(());
         };
-        ctx.savepoints.add(name, Savepoint { buffer, txn_writes });
+        ctx.savepoints.add_savepoint(name, Savepoint { buffer, txn_writes });
         Ok(())
     }
 
@@ -1442,7 +1455,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
     }
 
     fn release_savepoint(&mut self, name: &str) -> bool {
-        self.txn_ctx.as_mut().is_some_and(|ctx| ctx.savepoints.release(name))
+        self.txn_ctx.as_mut().is_some_and(|ctx| ctx.savepoints.release_savepoint(name))
     }
 }
 
@@ -1485,7 +1498,7 @@ fn empty_unshared<T: Default>(
 
 /// Go `parseTsExprAsDatetime`: `value` as a TIMESTAMP(3) in the session
 /// zone, as a timestamp; `None` when it is no such datetime.
-fn as_datetime_ts(value: &Datum, ctx: &tidb_sessionctx::StmtContext) -> Option<u64> {
+fn parse_ts_expr_as_datetime(value: &Datum, ctx: &tidb_sessionctx::StmtContext) -> Option<u64> {
     use tidb_exprctx::Columns as _;
     let mut target = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Timestamp);
     // At least the millisecond.

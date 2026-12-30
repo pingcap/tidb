@@ -157,27 +157,8 @@ impl QuerySource {
 }
 
 /// Go `hasSequenceFunc`: whether `node` calls a sequence function.
-pub fn has_sequence_func<N: tidb_ast::Visitable + Clone>(node: &N) -> bool {
-    struct SequenceFuncFinder {
-        found: bool,
-    }
-    impl tidb_ast::Visitor for SequenceFuncFinder {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if let Some(tidb_ast::Expr::Func { name, .. }) = node.downcast_ref::<tidb_ast::Expr>() {
-                if matches!(tidb_hack::go_to_lower(name).as_str(), "nextval" | "lastval" | "setval") {
-                    self.found = true;
-                }
-            }
-            self.found
-        }
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-            true
-        }
-    }
-    let mut node = node.clone();
-    let mut v = SequenceFuncFinder { found: false };
-    node.accept(&mut v);
-    v.found
+pub fn has_sequence_func(node: &impl tidb_ast::Visitable) -> bool {
+    tidb_ast::any_expr(node, tidb_ast::Expr::is_sequence_function)
 }
 
 /// Go `checkSourceTable` (17fb68617f7): rejects a source table that a

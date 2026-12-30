@@ -238,6 +238,7 @@ pub fn estimate_table_row_size<S: tikv_client::PdClient>(
     let estimate = || -> Result<i64, String> {
         let rows = exec
             .exec_restricted_sql_with(
+                &[],
                 "select AVG_ROW_LENGTH from information_schema.tables where TIDB_TABLE_ID = %?",
                 &[tidb_sqlescape::SqlArg::Signed(table_id)],
             )
@@ -278,9 +279,7 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
     store: &tidb_kv::driver::tikv_store::TikvStore<S>,
     table_id: i64,
 ) -> Result<i64, String> {
-    let pd_cli = store
-        .pd_http_client()
-        .ok_or_else(|| "pd http client is not available".to_owned())?;
+    let pd_cli = tidb_store_helper::try_get_pdhttp_client(store.pd_http_client())?;
     let (sk, ek) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
     let (start, end) = store.store().keyspace().encode_region_range(&sk, &ek);
     // We use the second region to prevent the influence of the front and back tables.
@@ -527,10 +526,7 @@ pub(crate) fn is_retryable_error(
     if tidb_lightning_common::is_retryable_error(error) {
         return true;
     }
-    let mut cause = error;
-    while let Some(source) = cause.source() {
-        cause = source;
-    }
+    let cause = tidb_terror::root_cause(error);
     // Transient PD TSO stream errors.
     if let Some(error) = cause.downcast_ref::<tikv_client::pd_errs::PdError>() {
         if error.definition() == tikv_client::pd_errs::ERR_CLIENT_CREATE_TSO_STREAM
@@ -539,15 +535,7 @@ pub(crate) fn is_retryable_error(
             return true;
         }
     }
-    let sql_error = if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
-        tidb_terror::MysqlError::from_terror(error)
-    } else if let Some(error) = cause.downcast_ref::<tidb_ddl_build::table_info_build::DdlAdmissionError>() {
-        error.to_mysql_error()
-    } else if let Some(error) = cause.downcast_ref::<tidb_terror::MysqlError>() {
-        error.clone()
-    } else {
-        return retry_unknown;
-    };
+    let sql_error = tidb_terror::MysqlError::of_cause(error);
     // Go reads the code of a `*terror.Error` only: 1105 without a class is a
     // plain error.
     if sql_error.identity.is_none() && sql_error.code == tidb_errno::errcode::ErrUnknown {

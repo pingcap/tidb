@@ -74,7 +74,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
     /// Go `clientConn.HandleStmtPrepare`.
     pub(crate) fn handle_stmt_prepare(&mut self, data: &[u8]) -> Result<(), MysqlConnectionError> {
         self.commands.stmt_prepare_commands += 1;
-        let sql = decode_client_sql(data, self.ctx().input_charset().as_ref());
+        let sql = decode_client_sql(data, self.ctx().init_input_encoder().as_ref());
         let (encoder, framing) = (self.init_result_encoder(), self.framing());
         let ctx = self.ctx.as_mut().expect("an open session");
         let statement = ctx.prepare_general(&sql)?;
@@ -148,7 +148,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
         if let Some(error) = long_data_error {
             return Err(self.annotate(statement_id, error));
         }
-        let input_charset = ctx.input_charset();
+        let input_charset = ctx.init_input_encoder();
         let execute = match packet.decode_with_owned_bound_params(bound_params, input_charset.as_ref()) {
             Ok(execute) => execute,
             Err(error) => {
@@ -228,14 +228,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
         let executed = match ctx.execute_general(general, args) {
             Ok(GeneralExecuteOutcome::Rows(mut result)) if use_cursor => execute_with_cursor(&mut result, lazy),
             Ok(GeneralExecuteOutcome::Rows(mut result)) => {
-                let options = framing.result_set_with_output(
-                    result.wire_status(),
-                    result.warning_count(),
-                    result.affected_rows(),
-                    result.last_insert_id(),
-                    result.info().to_vec(),
-                    encoder,
-                );
+                let options = framing.result_set_with_status(result.statement_status(), encoder);
                 Executed::Rows(write_result_set(result.source(), &mut self.pkt.output, options, true))
             }
             Ok(GeneralExecuteOutcome::Write(_)) => Executed::Ok,
@@ -425,7 +418,7 @@ fn execute_with_cursor(result: &mut crate::sql_node::QueryResult<'_>, lazy: bool
                     tidb_vardef::defaults::DEF_INIT_CHUNK_SIZE as usize,
                     tidb_vardef::defaults::DEF_MAX_CHUNK_SIZE as usize,
                 ),
-                |authority| (authority.init_chunk_size, authority.max_chunk_size),
+                |authority| (authority.statement.init_chunk_size, authority.statement.max_chunk_size),
             );
             return Executed::Detached(source, sizes);
         }

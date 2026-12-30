@@ -14,7 +14,7 @@
 
 //! Shared table-, column-, and `ALTER TABLE ADD` CHECK-constraint payload.
 
-use crate::util::back_quote;
+use crate::util::write_name;
 use crate::{Expr, RestoreContext};
 
 /// Go's one semantic `CHECK`-constraint payload, shared by table-level,
@@ -39,7 +39,7 @@ impl CheckConstraintDefinition {
     pub(super) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         if let Some(name) = &self.name {
             out.push_str("CONSTRAINT ");
-            out.push_str(&back_quote(name));
+            write_name(out, name);
             out.push(' ');
         }
         out.push_str("CHECK(");
@@ -53,43 +53,4 @@ impl CheckConstraintDefinition {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
-impl crate::Visitable for CheckConstraintDefinition {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            expression,
-            enforced,
-        } = self;
-        if !crate::Visitable::accept(expression, visitor) {
-            return false;
-        }
-        let _ = name;
-        let _ = expression;
-        let _ = enforced;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            expression,
-            enforced,
-        } = self;
-        if !crate::Visitable::accept_ref(expression, visitor) {
-            return false;
-        }
-        let _ = name;
-        let _ = expression;
-        let _ = enforced;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct CheckConstraintDefinition { name: _, expression, enforced: _ });

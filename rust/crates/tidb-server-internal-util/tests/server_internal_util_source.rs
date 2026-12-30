@@ -28,7 +28,7 @@ fn parse_length_encoded_bytes_matches_go_contract() {
         (&[0x00][..], (None, false, 1)),
         (
             &[0x03, b'a', b'b', b'c'][..],
-            (Some(b"abc".to_vec()), false, 4),
+            (Some(&b"abc"[..]), false, 4),
         ),
     ];
 

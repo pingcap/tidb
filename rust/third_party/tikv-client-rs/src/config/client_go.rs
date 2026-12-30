@@ -3,7 +3,6 @@
 use std::net::Ipv6Addr;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use lazy_static::lazy_static;
 use serde_derive::{Deserialize, Serialize};
@@ -11,11 +10,10 @@ use thiserror::Error;
 use url::form_urlencoded;
 
 use super::{Config, TxnLocalLatches};
-use crate::{RuDetails, SecurityManager};
+use crate::SecurityManager;
 
-pub use crate::proto::kvrpcpb::{
-    ExecDetailsV2 as ProtoExecDetailsV2, ExecutorInputs as ProtoExecutorInputs, Ruv2 as ProtoRuv2,
-};
+/// Go `time.Second`.
+const SECOND: i64 = 1_000_000_000;
 
 pub const DEF_STORES_REFRESH_INTERVAL: u64 = 60;
 pub const DEF_STORE_LIVENESS_TIMEOUT: &str = "1s";
@@ -39,8 +37,14 @@ pub const NEXT_GEN: bool = false;
 #[error("{0}")]
 pub struct ConfigError(pub String);
 
+impl From<ConfigError> for String {
+    fn from(error: ConfigError) -> Self {
+        error.0
+    }
+}
+
 impl TxnLocalLatches {
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    pub fn valid(&self) -> Result<(), ConfigError> {
         if self.enabled && self.capacity == 0 {
             return Err(ConfigError(
                 "txn-local-latches.capacity can not be 0".to_owned(),
@@ -66,7 +70,7 @@ impl Default for PdClient {
 }
 
 impl PdClient {
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    pub fn valid(&self) -> Result<(), ConfigError> {
         if self.pd_server_timeout == 0 {
             return Err(ConfigError("pd-server-timeout can not be 0".to_owned()));
         }
@@ -125,19 +129,20 @@ impl Security {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct Ruv2TiKvConfig {
+pub struct RUV2TiKVConfig {
     pub ru_scale: f64,
     pub tikv_kv_engine_cache_miss: f64,
     pub resource_manager_write_cnt_tikv: f64,
     pub executor_inputs: f64,
     pub tikv_coprocessor_executor_iterations: f64,
     pub tikv_coprocessor_response_bytes: f64,
+    #[serde(rename = "tikv-raftstore-store-write-trigger-wb-bytes")]
     pub tikv_raftstore_store_write_trigger_wb: f64,
     pub tikv_storage_processed_keys_batch_get: f64,
     pub tikv_storage_processed_keys_get: f64,
 }
 
-impl Default for Ruv2TiKvConfig {
+impl Default for RUV2TiKVConfig {
     fn default() -> Self {
         Self {
             ru_scale: 2.10,
@@ -159,8 +164,12 @@ impl Default for Ruv2TiKvConfig {
 pub struct AsyncCommit {
     pub keys_limit: u64,
     pub total_key_size_limit: u64,
-    pub safe_window: Duration,
-    pub allowed_clock_drift: Duration,
+    /// Nanoseconds, as Go's `time.Duration`.
+    #[serde(with = "gostd::toml_form::duration")]
+    pub safe_window: i64,
+    /// Nanoseconds.
+    #[serde(with = "gostd::toml_form::duration")]
+    pub allowed_clock_drift: i64,
 }
 
 impl Default for AsyncCommit {
@@ -168,8 +177,8 @@ impl Default for AsyncCommit {
         Self {
             keys_limit: 256,
             total_key_size_limit: 4 * 1024,
-            safe_window: Duration::from_secs(2),
-            allowed_clock_drift: Duration::from_millis(500),
+            safe_window: 2 * SECOND,
+            allowed_clock_drift: SECOND / 2,
         }
     }
 }
@@ -179,11 +188,11 @@ impl Default for AsyncCommit {
 #[serde(rename_all = "kebab-case")]
 pub struct CoprocessorCache {
     pub capacity_mb: f64,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "gostd::toml_form::json_hidden")]
     pub admission_max_ranges: u64,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "gostd::toml_form::json_hidden")]
     pub admission_max_result_mb: f64,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "gostd::toml_form::json_hidden")]
     pub admission_min_process_ms: u64,
 }
 
@@ -201,9 +210,13 @@ impl Default for CoprocessorCache {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct TiKvClient {
+pub struct TiKVClient {
     pub grpc_connection_count: u64,
+    /// Seconds.
+    #[serde(rename = "grpc-keepalive-time")]
     pub grpc_keep_alive_time: u64,
+    /// Seconds.
+    #[serde(rename = "grpc-keepalive-timeout")]
     pub grpc_keep_alive_timeout: f64,
     pub grpc_compression_type: String,
     pub grpc_shared_buffer_pool: bool,
@@ -214,19 +227,24 @@ pub struct TiKvClient {
     pub batch_policy: String,
     pub max_batch_size: u64,
     pub overload_threshold: u64,
-    pub max_batch_wait_time: Duration,
+    /// Nanoseconds.
+    #[serde(with = "gostd::toml_form::duration")]
+    pub max_batch_wait_time: i64,
     pub batch_wait_size: u64,
     pub enable_chunk_rpc: bool,
     pub region_cache_ttl: u64,
     pub store_limit: i64,
     pub store_liveness_timeout: String,
     pub copr_cache: CoprocessorCache,
-    pub copr_req_timeout: Duration,
+    /// Nanoseconds.
+    #[serde(with = "gostd::toml_form::duration")]
+    pub copr_req_timeout: i64,
     pub ttl_refreshed_txn_size: i64,
     pub resolve_lock_lite_threshold: u64,
     pub max_concurrency_request_limit: i64,
     pub enable_replica_selector_v2: bool,
-    pub ruv2: Ruv2TiKvConfig,
+    /// Read for compatibility; the client calculates no RU v2 cost.
+    pub ru_v2: RUV2TiKVConfig,
     pub txn_chunk_writer_addr: String,
     pub txn_chunk_writer_concurrency: u64,
     pub txn_chunk_max_size: u64,
@@ -235,7 +253,7 @@ pub struct TiKvClient {
     pub txn_file_request_source_whitelist: Vec<String>,
 }
 
-impl Default for TiKvClient {
+impl Default for TiKVClient {
     fn default() -> Self {
         Self {
             grpc_connection_count: 4,
@@ -250,19 +268,19 @@ impl Default for TiKvClient {
             batch_policy: DEF_BATCH_POLICY.to_owned(),
             max_batch_size: 128,
             overload_threshold: 200,
-            max_batch_wait_time: Duration::ZERO,
+            max_batch_wait_time: 0,
             batch_wait_size: 8,
             enable_chunk_rpc: true,
             region_cache_ttl: 600,
             store_limit: 0,
             store_liveness_timeout: DEF_STORE_LIVENESS_TIMEOUT.to_owned(),
             copr_cache: CoprocessorCache::default(),
-            copr_req_timeout: Duration::from_secs(60),
+            copr_req_timeout: 60 * SECOND,
             ttl_refreshed_txn_size: 32 * 1024 * 1024,
             resolve_lock_lite_threshold: 512,
             max_concurrency_request_limit: DEF_MAX_CONCURRENCY_REQUEST_LIMIT,
             enable_replica_selector_v2: true,
-            ruv2: Ruv2TiKvConfig::default(),
+            ru_v2: RUV2TiKVConfig::default(),
             txn_chunk_writer_addr: String::new(),
             txn_chunk_writer_concurrency: 4,
             txn_chunk_max_size: 128 * 1024 * 1024,
@@ -273,19 +291,13 @@ impl Default for TiKvClient {
     }
 }
 
-impl TiKvClient {
-    pub fn grpc_keep_alive_timeout(&self) -> Duration {
-        let nanos = self.grpc_keep_alive_timeout * 1_000_000_000.0;
-        if nanos.is_nan() || nanos <= 0.0 {
-            return Duration::ZERO;
-        }
-        if nanos >= i64::MAX as f64 {
-            return Duration::from_nanos(i64::MAX as u64);
-        }
-        Duration::from_nanos(nanos as u64)
+impl TiKVClient {
+    /// Go `GetGrpcKeepAliveTimeout`, in nanoseconds.
+    pub fn get_grpc_keep_alive_timeout(&self) -> i64 {
+        (self.grpc_keep_alive_timeout * SECOND as f64) as i64
     }
 
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    pub fn valid(&self) -> Result<(), ConfigError> {
         if self.grpc_connection_count == 0 {
             return Err(ConfigError(
                 "grpc-connection-count should be greater than 0".to_owned(),
@@ -297,16 +309,16 @@ impl TiKvClient {
                 self.grpc_compression_type
             )));
         }
-        if self.grpc_keep_alive_timeout.is_nan() || self.grpc_keep_alive_timeout < 0.05 {
+        if self.get_grpc_keep_alive_timeout() < SECOND / 20 {
             return Err(ConfigError(format!(
                 "grpc-keepalive-timeout should be at least 0.05, but got {:.6}",
                 self.grpc_keep_alive_timeout
             )));
         }
-        self.validate_txn_file()
+        self.validate_txn_file_config()
     }
 
-    fn validate_txn_file(&self) -> Result<(), ConfigError> {
+    fn validate_txn_file_config(&self) -> Result<(), ConfigError> {
         if self.txn_chunk_writer_addr.is_empty() {
             return Ok(());
         }
@@ -373,12 +385,13 @@ thread_local! {
         const { std::cell::RefCell::new((0, None)) };
 }
 
-pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
+/// Runs `f` on the current global config, which each thread keeps.
+fn with_shared_config<R>(f: impl FnOnce(&Arc<Config>) -> R) -> R {
     let gen = GLOBAL_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire);
     TLS_GLOBAL_CONFIG.with(|cell| {
         if let Ok(borrow) = cell.try_borrow() {
             if borrow.0 == gen {
-                if let Some(cfg) = borrow.1.as_deref() {
+                if let Some(cfg) = borrow.1.as_ref() {
                     return f(cfg);
                 }
             }
@@ -393,32 +406,16 @@ pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
         if let Ok(mut borrow) = cell.try_borrow_mut() {
             *borrow = (fresh_gen, Some(Arc::clone(&cfg)));
         }
-        f(cfg.as_ref())
+        f(&cfg)
     })
 }
 
+pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
+    with_shared_config(|config| f(config))
+}
+
 pub fn get_global_config() -> Arc<Config> {
-    let gen = GLOBAL_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire);
-    TLS_GLOBAL_CONFIG.with(|cell| {
-        if let Ok(borrow) = cell.try_borrow() {
-            if borrow.0 == gen {
-                if let Some(cfg) = borrow.1.as_ref() {
-                    return Arc::clone(cfg);
-                }
-            }
-        }
-        let (fresh_gen, cfg) = {
-            let guard = GLOBAL_CONFIG.read().unwrap();
-            (
-                GLOBAL_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire),
-                Arc::clone(&*guard),
-            )
-        };
-        if let Ok(mut borrow) = cell.try_borrow_mut() {
-            *borrow = (fresh_gen, Some(Arc::clone(&cfg)));
-        }
-        cfg
-    })
+    with_shared_config(Arc::clone)
 }
 
 pub fn store_global_config(config: impl Into<Arc<Config>>) {
@@ -671,53 +668,6 @@ fn valid_raw_url_host_byte(byte: u8) -> bool {
         )
 }
 
-pub fn update_tikv_ru_v2_from_exec_details_v2(
-    details: Option<&mut ProtoExecDetailsV2>,
-    read_rpc_count: i64,
-    write_rpc_count: i64,
-    ru_details: Option<&RuDetails>,
-) {
-    let (Some(details), Some(ru_details)) = (details, ru_details) else {
-        return;
-    };
-    let Some(ru) = details.ru_v2.as_mut() else {
-        return;
-    };
-    let weights = with_global_config(|config| config.tikv_client.ruv2);
-    if read_rpc_count != 0 {
-        ru.read_rpc_count = ru.read_rpc_count.wrapping_add(read_rpc_count as u64);
-    }
-    if write_rpc_count != 0 {
-        ru.write_rpc_count = ru.write_rpc_count.wrapping_add(write_rpc_count as u64);
-    }
-    ru_details.add_ru_v2(Some(ru));
-
-    let executor_inputs = ru.executor_inputs.as_ref().map_or(0, |inputs| {
-        [
-            inputs.tikv_coprocessor_executor_work_total_batch_index_scan,
-            inputs.tikv_coprocessor_executor_work_total_batch_table_scan,
-            inputs.tikv_coprocessor_executor_work_total_batch_selection,
-            inputs.tikv_coprocessor_executor_work_total_batch_top_n,
-            inputs.tikv_coprocessor_executor_work_total_batch_limit,
-            inputs.tikv_coprocessor_executor_work_total_batch_simple_aggr,
-            inputs.tikv_coprocessor_executor_work_total_batch_fast_hash_aggr,
-        ]
-        .into_iter()
-        .fold(0_u64, u64::wrapping_add)
-    });
-    let delta = ru.kv_engine_cache_miss as f64 * weights.tikv_kv_engine_cache_miss
-        + executor_inputs as f64 * weights.executor_inputs
-        + ru.coprocessor_executor_iterations as f64 * weights.tikv_coprocessor_executor_iterations
-        + ru.coprocessor_response_bytes as f64 * weights.tikv_coprocessor_response_bytes
-        + ru.raftstore_store_write_trigger_wb_bytes as f64
-            * weights.tikv_raftstore_store_write_trigger_wb
-        + ru.storage_processed_keys_batch_get as f64
-            * weights.tikv_storage_processed_keys_batch_get
-        + ru.storage_processed_keys_get as f64 * weights.tikv_storage_processed_keys_get
-        + ru.write_rpc_count as f64 * weights.resource_manager_write_cnt_tikv;
-    ru_details.add_tikv_ru_v2(delta * weights.ru_scale);
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -732,7 +682,6 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::proto::kvrpcpb::{ExecDetailsV2, ExecutorInputs, Ruv2};
 
     #[test]
     fn source_defaults_and_build_variant() {
@@ -757,7 +706,7 @@ mod tests {
         let client = config.tikv_client;
         assert_eq!(client.grpc_connection_count, 4);
         assert_eq!(client.grpc_keep_alive_time, 10);
-        assert_eq!(client.grpc_keep_alive_timeout(), Duration::from_secs(3));
+        assert_eq!(client.get_grpc_keep_alive_timeout(), 3 * SECOND);
         assert_eq!(client.grpc_compression_type, "none");
         assert!(!client.grpc_shared_buffer_pool);
         assert_eq!(client.grpc_initial_window_size, 1 << 27);
@@ -767,19 +716,19 @@ mod tests {
         assert_eq!(client.batch_policy, BATCH_POLICY_STANDARD);
         assert_eq!(client.max_batch_size, 128);
         assert_eq!(client.overload_threshold, 200);
-        assert_eq!(client.max_batch_wait_time, Duration::ZERO);
+        assert_eq!(client.max_batch_wait_time, 0);
         assert_eq!(client.batch_wait_size, 8);
         assert!(client.enable_chunk_rpc);
         assert_eq!(client.region_cache_ttl, 600);
         assert_eq!(client.store_limit, 0);
         assert_eq!(client.store_liveness_timeout, "1s");
         assert_eq!(client.copr_cache, CoprocessorCache::default());
-        assert_eq!(client.copr_req_timeout, Duration::from_secs(60));
+        assert_eq!(client.copr_req_timeout, 60 * SECOND);
         assert_eq!(client.ttl_refreshed_txn_size, 32 * 1024 * 1024);
         assert_eq!(client.resolve_lock_lite_threshold, 512);
         assert_eq!(client.max_concurrency_request_limit, i64::MAX);
         assert!(client.enable_replica_selector_v2);
-        assert_eq!(client.ruv2, Ruv2TiKvConfig::default());
+        assert_eq!(client.ru_v2, RUV2TiKVConfig::default());
         assert!(client.txn_chunk_writer_addr.is_empty());
         assert_eq!(client.txn_chunk_writer_concurrency, 4);
         assert_eq!(client.txn_chunk_max_size, 128 * 1024 * 1024);
@@ -795,65 +744,65 @@ mod tests {
             PdClient {
                 pd_server_timeout: 0
             }
-            .validate()
+            .valid()
             .unwrap_err()
             .to_string(),
             "pd-server-timeout can not be 0"
         );
-        assert!(TxnLocalLatches::default().validate().is_ok());
+        assert!(TxnLocalLatches::default().valid().is_ok());
         assert_eq!(
             TxnLocalLatches {
                 enabled: true,
                 capacity: 0
             }
-            .validate()
+            .valid()
             .unwrap_err()
             .to_string(),
             "txn-local-latches.capacity can not be 0"
         );
 
-        let mut client = TiKvClient::default();
-        assert!(client.validate().is_ok());
+        let mut client = TiKVClient::default();
+        assert!(client.valid().is_ok());
         client.grpc_connection_count = 0;
         assert_eq!(
-            client.validate().unwrap_err().to_string(),
+            client.valid().unwrap_err().to_string(),
             "grpc-connection-count should be greater than 0"
         );
         client.grpc_connection_count = 4;
         client.grpc_compression_type = "snappy".to_owned();
         assert_eq!(
-            client.validate().unwrap_err().to_string(),
+            client.valid().unwrap_err().to_string(),
             "grpc-compression-type should be none or gzip, but got snappy"
         );
         client.grpc_compression_type = "gzip".to_owned();
-        assert!(client.validate().is_ok());
+        assert!(client.valid().is_ok());
     }
 
     #[test]
     fn source_test_validate_grpc_keep_alive_timeout() {
-        let mut config = TiKvClient::default();
-        assert!(config.validate().is_ok());
-        assert_eq!(config.grpc_keep_alive_timeout(), Duration::from_secs(3));
+        let mut config = TiKVClient::default();
+        assert!(config.valid().is_ok());
+        assert_eq!(config.get_grpc_keep_alive_timeout(), 3 * SECOND);
 
         config.grpc_keep_alive_timeout = 0.05;
-        assert!(config.validate().is_ok());
-        assert_eq!(config.grpc_keep_alive_timeout(), Duration::from_millis(50));
+        assert!(config.valid().is_ok());
+        assert_eq!(config.get_grpc_keep_alive_timeout(), SECOND / 20);
 
         config.grpc_keep_alive_timeout = 0.04;
         assert_eq!(
-            config.validate().unwrap_err().to_string(),
+            config.valid().unwrap_err().to_string(),
             "grpc-keepalive-timeout should be at least 0.05, but got 0.040000"
         );
     }
 
     #[test]
     fn source_test_validate_txn_file_config() {
-        let mut disabled = TiKvClient::default();
+        let mut disabled = TiKVClient::default();
         disabled.txn_chunk_max_size = 0;
-        assert!(disabled.validate().is_ok());
+        assert!(disabled.valid().is_ok());
 
         let max_int = isize::MAX as u64;
-        let cases: [(&str, Option<fn(&mut TiKvClient)>, Option<String>); 8] = [
+        let cases: [(&str, Option<fn(&mut TiKVClient)>, Option<String>); 8] = [
             ("default", None, None),
             (
                 "zero chunk size",
@@ -909,7 +858,7 @@ mod tests {
         ];
 
         for (name, configure, expected_error) in cases {
-            let mut config = TiKvClient::default();
+            let mut config = TiKVClient::default();
             if let Some(configure) = configure {
                 configure(&mut config);
             }
@@ -917,22 +866,22 @@ mod tests {
                 Some(expected_error) => {
                     config.txn_chunk_writer_addr = "127.0.0.1".to_owned();
                     assert_eq!(
-                        config.validate().unwrap_err().to_string(),
+                        config.valid().unwrap_err().to_string(),
                         expected_error,
                         "source row {name}"
                     );
                 }
-                None => assert!(config.validate().is_ok(), "source row {name}"),
+                None => assert!(config.valid().is_ok(), "source row {name}"),
             }
         }
 
         // The two source success rows leave txn-file mode disabled. Exercise
         // their effective enabled boundaries as well.
-        let mut enabled = TiKvClient::default();
+        let mut enabled = TiKVClient::default();
         enabled.txn_chunk_writer_addr = "127.0.0.1".to_owned();
         enabled.txn_chunk_max_size = MAX_TXN_CHUNK_SIZE_IN_PARALLEL;
         enabled.txn_chunk_writer_concurrency = max_int;
-        assert!(enabled.validate().is_ok());
+        assert!(enabled.valid().is_ok());
     }
 
     #[test]
@@ -1018,20 +967,20 @@ mod tests {
     #[test]
     fn source_special_grpc_keep_alive_timeout_conversions_match_go() {
         for timeout in [f64::NAN, f64::NEG_INFINITY] {
-            let mut client = TiKvClient::default();
+            let mut client = TiKVClient::default();
             client.grpc_keep_alive_timeout = timeout;
             assert!(
-                client.validate().is_err(),
+                client.valid().is_err(),
                 "timeout {timeout:?} was accepted"
             );
         }
 
-        let mut positive_infinity = TiKvClient::default();
+        let mut positive_infinity = TiKVClient::default();
         positive_infinity.grpc_keep_alive_timeout = f64::INFINITY;
-        assert!(positive_infinity.validate().is_ok());
+        assert!(positive_infinity.valid().is_ok());
         assert_eq!(
-            positive_infinity.grpc_keep_alive_timeout(),
-            Duration::from_nanos(i64::MAX as u64)
+            positive_infinity.get_grpc_keep_alive_timeout(),
+            i64::MAX
         );
     }
 
@@ -1069,73 +1018,32 @@ mod tests {
     }
 
     #[test]
-    #[serial]
-    fn source_test_update_tikv_ru_v2_from_exec_details_v2() {
-        let original = get_global_config();
-        store_global_config(Config::default());
-        let details = &mut ExecDetailsV2 {
-            ru_v2: Some(Ruv2 {
-                kv_engine_cache_miss: 43,
-                executor_inputs: Some(ExecutorInputs {
-                    tikv_coprocessor_executor_work_total_batch_selection: 53,
-                    tikv_coprocessor_executor_work_total_batch_top_n: 59,
-                    ..Default::default()
-                }),
-                coprocessor_executor_iterations: 61,
-                coprocessor_response_bytes: 67,
-                raftstore_store_write_trigger_wb_bytes: 71,
-                storage_processed_keys_batch_get: 73,
-                storage_processed_keys_get: 79,
-                write_rpc_count: 31,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let ru_details = RuDetails::new();
-        update_tikv_ru_v2_from_exec_details_v2(Some(details), 0, 0, Some(&ru_details));
-        assert!((ru_details.tikv_ru_v2() - 57.96722001).abs() < 1e-9);
-        let drained = ru_details.drain_ru_v2().unwrap();
-        assert_eq!(drained.kv_engine_cache_miss, 43);
-        assert_eq!(
-            drained
-                .executor_inputs
-                .as_ref()
-                .unwrap()
-                .tikv_coprocessor_executor_work_total_batch_selection,
-            53
-        );
-        assert_eq!(
-            drained
-                .executor_inputs
-                .as_ref()
-                .unwrap()
-                .tikv_coprocessor_executor_work_total_batch_top_n,
-            59
-        );
-        assert_eq!(drained.write_rpc_count, 31);
-        assert!(ru_details.drain_ru_v2().is_none());
-        store_global_config(original);
+    fn source_test_ru_v2_tikv_config_compatibility() {
+        assert_eq!(TiKVClient::default().ru_v2, RUV2TiKVConfig::default());
+        let config: TiKVClient = serde_json::from_str(
+            r#"{"ru-v2": {"ru-scale": 3.5, "tikv-coprocessor-response-bytes": 0.25}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.ru_v2.ru_scale, 3.5);
+        assert_eq!(config.ru_v2.tikv_coprocessor_response_bytes, 0.25);
     }
 
+    /// The names and forms of Go's tags, where they are not the field's own.
     #[test]
-    #[serial]
-    fn source_test_update_tikv_ru_v2_patches_read_rpc_count_in_raw_ru_v2() {
-        let original = get_global_config();
-        store_global_config(Config::default());
-        let ru_details = RuDetails::new();
-        let details = &mut ExecDetailsV2 {
-            ru_v2: Some(Ruv2 {
-                storage_processed_keys_get: 7,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        update_tikv_ru_v2_from_exec_details_v2(Some(details), 1, 0, Some(&ru_details));
-        assert_eq!(details.ru_v2.as_ref().unwrap().read_rpc_count, 1);
-        let drained = ru_details.drain_ru_v2().unwrap();
-        assert_eq!(drained.read_rpc_count, 1);
-        assert_eq!(drained.storage_processed_keys_get, 7);
-        store_global_config(original);
+    fn the_settings_serialize_as_go_tags_them() {
+        let config = TiKVClient::default();
+        let json = serde_json::to_value(&config).unwrap();
+        for name in ["grpc-keepalive-time", "grpc-keepalive-timeout", "enable-replica-selector-v2", "ru-v2"] {
+            assert!(json.get(name).is_some(), "{name}");
+        }
+        assert_eq!(json["copr-req-timeout"], 60 * SECOND);
+        assert_eq!(json["async-commit"]["allowed-clock-drift"], SECOND / 2);
+        assert_eq!(json["copr-cache"], serde_json::json!({"capacity-mb": 1000.0}));
+        assert!(json["ru-v2"].get("tikv-raftstore-store-write-trigger-wb-bytes").is_some());
+        let toml = gostd::toml_form::in_toml_form(|| serde_json::to_value(&config)).unwrap();
+        assert_eq!(toml["copr-req-timeout"], "1m0s");
+        assert_eq!(toml["copr-cache"]["admission-max-ranges"], 500);
+        assert_eq!(serde_json::from_value::<TiKVClient>(toml).unwrap(), config);
     }
 
     #[test]

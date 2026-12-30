@@ -151,7 +151,7 @@ fn test_priority() {
     let tidb_ast::QueryStmt::Select(select) = query.as_ref() else {
         panic!("expected SELECT");
     };
-    assert_eq!(select.priority, tidb_ast::StatementPriority::High);
+    assert_eq!(select.priority, tidb_mysql::Priority::High);
 }
 
 /// `pkg/parser/parser_test.go::TestSQLResult`.

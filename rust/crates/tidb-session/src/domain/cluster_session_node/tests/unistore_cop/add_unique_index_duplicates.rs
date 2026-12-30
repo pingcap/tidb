@@ -68,7 +68,7 @@ fn run_all(kit: &Kit, statements: &[&str]) -> Result<(), String> {
 fn domain_index(stack: &UnistoreClusterStack) -> Option<IndexInfo> {
     let (_, table) = stack.factory.catalog.get_latest().table_info_by_name("test", "t")?;
     let table = table.read();
-    table.indices.iter_deref().find(|index| index.read().name.lowercase() == "idx").map(|index| index.read().clone())
+    table.find_index_by_name("idx").map(|index| index.read().clone())
 }
 
 /// Go `dom.Reload()`, up to schema `version`.
@@ -92,9 +92,9 @@ fn first_temp_entry(
         tidb_tablecodec::get_table_index_key_range(table_id, tidb_tablecodec::table_key::TEMP_INDEX_PREFIX | index_id);
     let mut kit = kit.lock().unwrap();
     let domain = kit.session().domain_services().unwrap().domain.upgrade().unwrap();
-    let ts = domain.transactions.fresh_timestamp().unwrap();
+    let ts = domain.transactions.store().get_oracle().get_timestamp().unwrap();
     let pairs = tidb_infoschema::cluster_catalog::MetaSnapshot::scan_range(
-        &mut domain.get_snapshot_meta(ts).unwrap(),
+        &mut domain.get_snapshot_meta(ts),
         &start,
         &end,
     )
@@ -557,7 +557,7 @@ fn mdl_off_write_only_insert_on_empty_table() {
     const PAUSE: &str = "tikvclient/beforePrewrite";
     const LONG: std::time::Duration = std::time::Duration::from_secs(10);
     let _config = tikv_client::config::update_global(|config| {
-        config.tikv_client.async_commit.safe_window = std::time::Duration::from_secs(1);
+        config.tikv_client.async_commit.safe_window = 1_000_000_000;
     });
     let fixture = Fixture::new(9750);
     run_all(&fixture.new, &["set @@tidb_enable_async_commit = 1", "set @@tidb_enable_1pc = 1"]).unwrap();

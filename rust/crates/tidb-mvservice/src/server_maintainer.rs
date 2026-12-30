@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;

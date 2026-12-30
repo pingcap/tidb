@@ -46,10 +46,12 @@ fn with_task_manager_session<T>(
 }
 
 /// Go `convertToMySQLTime`: a DATETIME at second precision in `zone`.
-fn to_mysql_time(t: chrono::DateTime<chrono::FixedOffset>, zone: &tidb_datatype::SessionTimeZone) -> Datum {
-    use chrono::Timelike;
-    let t = t.with_nanosecond(0).unwrap_or(t).with_timezone(zone);
-    tidb_datatype::Time::new(tidb_datatype::from_go_time(t), tidb_datatype::TimeType::DateTime, 0)
+fn convert_to_mysql_time(t: chrono::DateTime<chrono::FixedOffset>, zone: &tidb_datatype::SessionTimeZone) -> Datum {
+    tidb_datatype::truncate_frac(t, 0)
+        .and_then(|t| {
+            let core = tidb_datatype::from_go_time(t.with_timezone(zone));
+            tidb_datatype::Time::new(core, tidb_datatype::TimeType::DateTime, 0)
+        })
         .map_or(Datum::Null, Datum::Time)
 }
 
@@ -105,7 +107,7 @@ pub fn fill_one_import_job_info(
         return row;
     };
     row.push(match ri.update_time {
-        Some(t) => to_mysql_time(t, zone),
+        Some(t) => convert_to_mysql_time(t, zone),
         None => time_or_null(info.update_time.as_ref()),
     });
     row.push(s(&tidb_dxf::step_2_str(&tidb_dxf::IMPORT_INTO, ri.step)));
@@ -259,7 +261,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
                 .import_session_vars()
                 .get_global(tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS)
                 .unwrap_or_default(),
-            max_node_count_by_stores: tidb_dxf_importinto::import_store().map_or(0, |s| s.max_node_count_by_stores()),
+            max_node_count_by_stores: tidb_dxf_importinto::import_store().map_or(0, |s| s.calc_max_node_count_by_stores_num()),
         }
     }
 
@@ -300,7 +302,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
         // given an external ID.
         import_plan.path.clone_from(&plan.path);
         crate::tenant_storage::check_import(&mut import_plan, stmt, enable_dist_task)?;
-        let table_info = import_plan.table_info.clone().ok_or_else(|| other("import preparation requires target table metadata"))?;
+        let table_info = import_plan.target_table().map_err(other)?.clone();
         let new_collate = import_plan.get_use_new_collate_or_default(tidb_datatype::new_collation_enabled());
         let table = tidb_table::table_from_meta::table_from_meta(
             &table_info,
@@ -421,7 +423,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
                 tidb_plannererrors::ERR_NON_UPDATABLE_TABLE.gen_with_stack_by_args(&[table.name.original().to_owned().into(), "IMPORT".into()]),
             ));
         }
-        if table.materialized_view_base.as_ref().is_some_and(|base| base.read().mlog_id != 0) {
+        if table.mlog_id() != 0 {
             return Err(DriverError::from(tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[
                 "IMPORT INTO on tables with materialized view log".into(),
             ])));
@@ -463,12 +465,12 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
             }
             // Go `InitTiKVConfigs`.
             controller.plan.is_raft_kv2 =
-                tidb_dxf_importinto::job::is_raft_kv2(ctx, se).map_err(|e| import_error(&e))?;
+                tidb_ddl_util::is_raft_kv2(ctx, conn.as_ref()).map_err(other)?;
             Ok(())
         })?;
-        let (job_id, task) = self.submit_import_task(ctx, plan, controller, enable_dist_task)?;
+        let (job_id, task) = self.submit_task(ctx, plan, controller, enable_dist_task)?;
         if !controller.plan.detached {
-            self.wait_import_task(job_id, &task)?;
+            self.wait_task(job_id, &task)?;
         }
         if from_query {
             return self.fill_query_info(ctx, job_id, task.id);
@@ -503,7 +505,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
             let pre = PrecheckSession { ctx, conn: conn.as_ref(), etcd: etcd.as_deref() };
             controller.check_requirements(ctx, &pre)?;
             controller.plan.is_raft_kv2 =
-                tidb_dxf_importinto::job::is_raft_kv2(ctx, se).map_err(|e| import_error(&e))?;
+                tidb_ddl_util::is_raft_kv2(ctx, conn.as_ref()).map_err(other)?;
             Ok(())
         })?;
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockImportFromSelectSetupErr").is_some() {
@@ -620,7 +622,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
     }
 
     /// Go `ImportIntoExec.submitTask`.
-    fn submit_import_task(
+    fn submit_task(
         &self,
         ctx: &Context,
         plan: &tidb_planner::common_plans::ImportInto,
@@ -646,7 +648,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
 
     /// Go `ImportIntoExec.waitTask`: a killed statement cancels the job and
     /// waits for it.
-    fn wait_import_task(&self, job_id: i64, task: &tidb_dxf::TaskBase) -> Result<(), DriverError> {
+    fn wait_task(&self, job_id: i64, task: &tidb_dxf::TaskBase) -> Result<(), DriverError> {
         let (wait_ctx, cancel) = Context::with_cancel(&Context::background());
         let kill = self.sql_killer().get_kill_event_chan();
         let (stop, stopped) = tidb_goruntime::chan::bounded::<()>(0);
@@ -693,7 +695,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
     }
 
     /// Go `ShowExec.fetchShowImportJobs`.
-    fn show_import_jobs_rows(&self, job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_import_jobs(&self, job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
         let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_DIST_TASK);
         let (user, has_super) = (self.import_user(), self.import_has_super_priv());
         let zone = self.import_session_vars().session_time_zone();
@@ -709,7 +711,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
     }
 
     /// Go `ShowExec.fetchShowImportGroups`.
-    fn show_import_groups_rows(&self, group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_import_groups(&self, group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
         let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_DIST_TASK);
         let (user, has_super) = (self.import_user(), self.import_has_super_priv());
         let zone = self.import_session_vars().session_time_zone();
@@ -734,7 +736,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
                 let ri = tidb_dxf_importinto::runtime_info::get_runtime_info_for_job(&ctx, &keyspace, info.id)
                     .map_err(|e| import_error(&e))?;
                 update_time = match ri.update_time {
-                    Some(t) => match to_mysql_time(t, &zone) {
+                    Some(t) => match convert_to_mysql_time(t, &zone) {
                         Datum::Time(t) => Some(t),
                         _ => None,
                     },

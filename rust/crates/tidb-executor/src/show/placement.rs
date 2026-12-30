@@ -74,12 +74,9 @@ fn fetch_table_schedule_state(
     schedule_state: &mut ScheduleStates,
     entry: &TableEntry,
 ) -> Result<PlacementScheduleState, DriverError> {
-    let (id, partition_info) = match entry {
-        TableEntry::Kv(table) => (table.table_id(), table.read_meta().get_partition_info()),
-        TableEntry::View(view) => (view.read().id, None),
-        TableEntry::Sequence(sequence) => (sequence.id, None),
-    };
-    let mut state = fetch_schedule_state(schedule_state, id)?;
+    let meta = entry.meta();
+    let partition_info = meta.read().get_partition_info();
+    let mut state = fetch_schedule_state(schedule_state, meta.read().id)?;
     let definitions = partition_info.map(|pi| pi.read().definitions.snapshot());
     for definition in definitions.iter().flatten() {
         if state != PlacementScheduleState::Scheduled {

@@ -1689,14 +1689,16 @@ fn a_cached_table_sends_no_mpp_task() {
     rows(&mut session, "alter table t cache");
     rows(&mut session, "set @@session.tidb_isolation_read_engines=\"tiflash\"");
     rows(&mut session, "set @@session.tidb_enforce_mpp=ON");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !session.read_from_table_cache() {
-        assert!(std::time::Instant::now() < deadline, "the table was never cached");
-        check(&mut session, "select * from t", &[&["1", "0"], &["2", "0"]]);
-    }
+    check(&mut session, "select * from t", &[&["1", "0"], &["2", "0"]]);
+    // Every MPP task fails now, so only the cache can answer. In Go too, a
+    // read may find the cache loading once more after it was read.
     let _refused =
         tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_coordinator_execute_err", "return");
-    check(&mut session, "select * from t", &[&["1", "0"], &["2", "0"]]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Some(error) = super::sql_kit::exec_to_err(&mut session, "select * from t") {
+        assert!(error.message.contains("mock mpp error"), "{}", error.message);
+        assert!(std::time::Instant::now() < deadline, "the table was never cached");
+    }
     assert!(session.read_from_table_cache());
 }
 
@@ -2438,7 +2440,7 @@ fn test_tiflash_compute_dispatch_policy() {
     let which = "github.com/pingcap/tidb/pkg/store/copr/testWhichDispatchPolicy";
     for (connection_id, use_as) in [(2239, true), (2240, false)] {
         let _config = DisaggregatedTiFlash::update_global(use_as);
-        for p in tidb_tiflashcompute::DispatchPolicy::valid_names() {
+        for p in tidb_tiflashcompute::DispatchPolicy::get_valid_dispatch_policy() {
             rows(&mut session, &format!("set global tiflash_compute_dispatch_policy = '{p}';"));
             let mut tk1 = stack.factory.open_session(session_context(connection_id)).unwrap();
             rows(&mut tk1, "use test");

@@ -4,6 +4,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 
 use crate::error::{Error, Result};
@@ -34,15 +35,20 @@ impl LockMetaInput {
     }
 }
 
+/// The lock's owner and type, when it has them, as both `String` forms end.
+fn push_owner_fields(fields: &mut Vec<String>, owner_id: &str, lock_type: &str) {
+    if !owner_id.is_empty() {
+        fields.push(format!("owner_id: {owner_id}"));
+    }
+    if !lock_type.is_empty() {
+        fields.push(format!("lock_type: {lock_type}"));
+    }
+}
+
 impl std::fmt::Display for LockMetaInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut fields = vec![format!("hint: {}", self.hint)];
-        if !self.owner_id.is_empty() {
-            fields.push(format!("owner_id: {}", self.owner_id));
-        }
-        if !self.lock_type.is_empty() {
-            fields.push(format!("lock_type: {}", self.lock_type));
-        }
+        push_owner_fields(&mut fields, &self.owner_id, &self.lock_type);
         write!(f, "LockMetaInput({})", fields.join(", "))
     }
 }
@@ -87,12 +93,7 @@ impl std::fmt::Display for LockMeta {
             format!("pid: {}", self.locker_pid),
             format!("hint: {}", self.hint),
         ];
-        if !self.owner_id.is_empty() {
-            fields.push(format!("owner_id: {}", self.owner_id));
-        }
-        if !self.lock_type.is_empty() {
-            fields.push(format!("lock_type: {}", self.lock_type));
-        }
+        push_owner_fields(&mut fields, &self.owner_id, &self.lock_type);
         write!(f, "Locked({})", fields.join(", "))
     }
 }

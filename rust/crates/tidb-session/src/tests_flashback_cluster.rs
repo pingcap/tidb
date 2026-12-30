@@ -473,7 +473,7 @@ impl tidb_domain_affinity::PdAffinityClient for FlashbackAffinityPdClient {
     fn get_region_label_rules_by_ids(
         &self,
         _: &[String],
-    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+    ) -> Result<Vec<tidb_domain_affinity::LabelRule>, tidb_domain_affinity::PdHttpError> {
         unreachable!("GetRegionLabelRulesByIDs")
     }
 
@@ -641,17 +641,12 @@ impl AffinityFlashbackTest {
     /// Runs `f` on the meta of a new transaction on the store.
     fn in_meta_txn(
         &self,
-        f: impl FnMut(&tidb_meta::transaction::Mutator<&mut dyn tidb_meta::transaction::MetaTransaction>) -> tidb_meta::Result<()>,
+        f: impl FnMut(&tidb_meta::transaction::Mutator<tidb_meta::transaction::KvTransaction<'_>>) -> tidb_meta::Result<()>,
     ) {
         let mut f = f;
-        self.domain
-            .factory()
-            .meta_store
-            .get()
-            .unwrap()
-            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-                let meta = tidb_meta::transaction::Mutator::new(txn);
-                f(&meta)
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**self.domain.factory().store.get().unwrap(), true, |_, txn| {
+                let meta = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+                Ok(f(&meta)?)
             })
             .unwrap();
     }
@@ -705,7 +700,7 @@ fn flashback_cluster_with_affinity_table_groups_like_go() {
             let schema_version = |test: &AffinityFlashbackTest| {
                 let version = std::cell::Cell::new(0);
                 test.in_meta_txn(|meta| {
-                    version.set(meta.schema_version()?);
+                    version.set(meta.get_schema_version()?);
                     Ok(())
                 });
                 version.get()

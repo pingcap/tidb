@@ -41,7 +41,7 @@ fn session_activation_preserves_assertion_level_until_transaction_end() {
         );
         session
             .node()
-            .buffer
+            .txn.buffer()
             .stage_owned_batch([(
                 tidb_kv::Key::from_bytes(format!("activation_assertion_{attempt}").into_bytes()),
                 Some(b"value".to_vec()),
@@ -1129,7 +1129,7 @@ fn failed_explicit_statement_retains_native_transaction_and_savepoints() {
         Ok(_) => panic!("the conflicting UPDATE must fail"),
     };
     assert_eq!(error.code, 1062);
-    assert!(session.node().buffer.native_owner().is_some());
+    assert!(session.node().txn.buffer().native_owner().is_some());
     session
         .node_conn()
         .control_transaction("ROLLBACK TO keep_first")
@@ -2687,7 +2687,7 @@ fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1331)).expect("session opens");
     rows(&mut session, "CREATE TABLE test.lockcache (id int primary key, v int)");
-    rows(&mut session, "INSERT INTO test.lockcache VALUES (1, 10), (2, 20)");
+    rows(&mut session, "INSERT INTO test.lockcache VALUES (1, 10), (2, 20), (3, 30)");
     let table_id: i64 = displayed(rows(
         &mut session,
         "SELECT TIDB_TABLE_ID FROM information_schema.tables \
@@ -2726,6 +2726,7 @@ fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
         (vec![vec!["1".to_owned(), "10".to_owned()]], 0),
         "a successful statement's locked value answers the next one"
     );
+    session.node_conn().control_transaction("SAVEPOINT s").expect("savepoint");
     // Locks row 2 with its value, then fails on the duplicate key.
     let error = session
         .node_conn()
@@ -2735,6 +2736,15 @@ fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
     let (result, read) = reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 2 FOR UPDATE");
     assert_eq!(result, vec![vec!["2".to_owned(), "20".to_owned()]]);
     assert!(read > 0, "a failed statement's locked value is not cached");
+    // Go `RestoreBySavepoint` gives the transaction its savepoint's cache
+    // back; the locks stay.
+    rows(&mut session, "SELECT * FROM test.lockcache WHERE id = 3 FOR UPDATE");
+    assert_eq!(reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 3 FOR UPDATE").1, 0);
+    session.node_conn().control_transaction("ROLLBACK TO s").expect("rollback to savepoint");
+    assert_eq!(reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 1 FOR UPDATE").1, 0);
+    let (result, read) = reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 3 FOR UPDATE");
+    assert_eq!(result, vec![vec!["3".to_owned(), "30".to_owned()]]);
+    assert!(read > 0, "a value locked after the savepoint is not cached");
     stack.rpc.set_send_hook(None);
     session.node_conn().control_transaction("ROLLBACK").expect("rollback");
 }
@@ -3271,18 +3281,18 @@ fn deferred_uniqueness_batch_writes_skip_locks_and_check_at_commit() {
             .node_conn()
             .control_transaction("BEGIN PESSIMISTIC")
             .unwrap();
-        let stage = session.node().buffer.checkpoint();
+        let stage = session.node().txn.buffer().checkpoint();
         session.node_conn().execute_write(sql).unwrap();
-        let lock_keys = session.node().buffer.pessimistic_keys_since(stage);
+        let lock_keys = session.node().txn.buffer().pessimistic_keys_since(stage);
         // New record/unique-index keys defer their absence check. UPDATE
         // retains the old record lock and deletion entries as Go does.
-        let presumed = session.node().buffer.presume_not_exists_keys();
+        let presumed = session.node().txn.buffer().presume_not_exists_keys();
         assert!(!presumed.is_empty(), "{sql}");
         assert!(
             lock_keys.iter().all(|key| !presumed.contains(key)),
             "{sql}: deferred keys were locked"
         );
-        session.node().buffer.release(stage);
+        session.node().txn.buffer().release(stage);
         if sql == "INSERT INTO t VALUES (1,30)" || sql == "INSERT INTO t VALUES (3,10)" {
             let error = session
                 .node_conn()
@@ -3382,7 +3392,7 @@ fn deferred_uniqueness_batch_scope_tombstones_and_successful_commit() {
     rows(&mut session, "DELETE FROM t WHERE id=1");
     rows(&mut session, "INSERT INTO t VALUES (1,10)");
     assert!(
-        session.node().buffer.presume_not_exists_keys().is_empty(),
+        session.node().txn.buffer().presume_not_exists_keys().is_empty(),
         "local tombstones prove absence"
     );
     rows(&mut session, "INSERT INTO t VALUES (3,30),(4,NULL)");
@@ -5086,9 +5096,16 @@ fn a_non_point_pessimistic_update_retries_after_a_conflict_found_by_its_lock() {
     );
 }
 
+/// Go `w.sess.Execute` inside the job step's transaction: a statement on the step session
+/// reads at the step's start timestamp and stages its rows into the step's
+/// buffer, publishing nothing itself; the rows appear when the step commits
+/// that buffer and vanish when it does not. The INSERT's presume-not-exist
+/// flag travels with the buffer, so a duplicate the optimistic statement did
+/// not check in place is refused at the step's commit.
 #[test]
 fn a_step_session_statement_commits_with_its_step_as_go() {
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
+    use tidb_store_driver_txn::cluster_table_storage::{bind_mutation_buffer, commit_mem_buffer};
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(184)).unwrap();
     for sql in [
@@ -5100,12 +5117,12 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
     pool.bind(&stack.factory);
     let domain = &stack.factory;
-    let options = || tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars);
+    let options = tidb_domain_core::session_transaction::set_options_on_txn_active(session.vars());
     // Go's step transaction: begun first, its MemDB the step session's.
     let step_txn = || {
-        let txn = domain.transactions.begin(false, false, "", options()).unwrap();
+        let mut txn = begin(domain, options.clone());
         let buffer = MutationBuffer::new();
-        txn.bind_mutation_buffer(&buffer);
+        bind_mutation_buffer(&mut *txn, &buffer);
         (txn.start_ts(), txn, buffer)
     };
     let insert = "INSERT INTO test.st VALUES (%?, %?)";
@@ -5117,7 +5134,7 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
+        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::string(b"two")],
     )
     .unwrap();
     assert!(!buffer.is_empty());
@@ -5132,10 +5149,10 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
+        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::string(b"two")],
     )
     .unwrap();
-    txn.commit(&buffer).unwrap();
+    commit_mem_buffer(txn, &buffer, Vec::new()).unwrap();
     assert_eq!(
         displayed(rows(&mut session, select)),
         [["1", "one"], ["2", "two"]]
@@ -5146,10 +5163,10 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     exec_in_step_txn(&pool, start_ts, &buffer, "DELETE FROM test.st WHERE a = 2", &[])
         .unwrap();
     assert!(!buffer.is_empty());
-    txn.commit(&buffer).unwrap();
+    commit_mem_buffer(txn, &buffer, Vec::new()).unwrap();
     assert_eq!(displayed(rows(&mut session, select)), [["1", "one"]]);
     exec_in_step_txn(&pool, 
-        domain.transactions.fresh_timestamp().unwrap(),
+        domain.transactions.store().get_oracle().get_timestamp().unwrap(),
         &MutationBuffer::new(),
         "SELECT 1",
         &[],
@@ -5160,10 +5177,10 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
+        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::string(b"two")],
     )
     .unwrap();
-    txn.commit(&buffer).unwrap();
+    commit_mem_buffer(txn, &buffer, Vec::new()).unwrap();
 
     // A duplicate staged by the optimistic statement is refused when the
     // step commits it.
@@ -5172,15 +5189,14 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(1), tidb_sqlescape::SqlArg::String(b"dup")],
+        &[tidb_sqlescape::SqlArg::Signed(1), tidb_sqlescape::SqlArg::string(b"dup")],
     );
-    let committed = staged.map(|_| txn.commit(&buffer));
+    let committed = staged.map(|_| commit_mem_buffer(txn, &buffer, Vec::new()));
     let refused = match committed {
-        Err(error) => error.code,
-        Ok(Err(error)) => error.code,
+        Err(error) | Ok(Err(error)) => (error.code, error.message),
         Ok(Ok(_)) => panic!("the duplicate committed"),
     };
-    assert_eq!(refused, 1062);
+    assert_eq!(refused, (1062, "Duplicate entry '1' for key 'st.PRIMARY'".to_owned()));
     assert_eq!(
         displayed(rows(&mut session, select)),
         [["1", "one"], ["2", "two"]]
@@ -5194,6 +5210,7 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
 #[test]
 fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
+    use tidb_store_driver_txn::cluster_table_storage::{bind_mutation_buffer, commit_mem_buffer};
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(186)).unwrap();
     session
@@ -5203,18 +5220,10 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
     let pool = Arc::new(crate::ddl_session_pool::NodeDdlSessionPool::default());
     pool.bind(&stack.factory);
     let domain = &stack.factory;
-    let txn = domain
-        .transactions
-        .begin(
-            false,
-            false,
-            "",
-            tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars),
-        )
-        .unwrap();
+    let mut txn = begin(domain, tidb_domain_core::session_transaction::set_options_on_txn_active(session.vars()));
     let start_ts = txn.start_ts();
     let buffer = MutationBuffer::new();
-    txn.bind_mutation_buffer(&buffer);
+    bind_mutation_buffer(&mut *txn, &buffer);
     {
         let step = tidb_ddl::job_txn::StepSession {
             keyspace: stack.opener.store().store().keyspace(),
@@ -5223,9 +5232,7 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
             sql: Default::default(),
             start_mode: tidb_ddl::StartMode::Normal,
             step_ctx: Default::default(),
-            schema_ver: Arc::new(tidb_ddl::SchemaVersionManager::new(Arc::new(
-                tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::new(stack.opener.clone()), std::time::Duration::from_secs(20)),
-            ))),
+            schema_ver: Arc::new(tidb_ddl::SchemaVersionManager::new(Arc::new(stack.opener.clone()))),
             seq_allocator: Default::default(),
             check_owner: Arc::new(|| Ok(())),
         };
@@ -5239,7 +5246,7 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
             .unwrap();
         }
     }
-    txn.commit(&buffer).unwrap();
+    commit_mem_buffer(txn, &buffer, Vec::new()).unwrap();
     assert_eq!(
         displayed(rows(&mut session, "select a from test.st2 order by a")),
         [["1"], ["2"], ["3"]]
@@ -5989,11 +5996,11 @@ fn a_deleted_unique_index_key_is_locked_by_a_pessimistic_transaction() {
     rows(&mut session, "INSERT INTO t VALUES (1,10,100),(2,20,200)");
     for sql in ["DELETE FROM t WHERE id=1", "UPDATE t SET u=30, v=300 WHERE id=2"] {
         session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
-        let stage = session.node().buffer.checkpoint();
+        let stage = session.node().txn.buffer().checkpoint();
         session.node_conn().execute_write(sql).unwrap();
         let locked_indexes: std::collections::BTreeSet<i64> = session
             .node()
-            .buffer
+            .txn.buffer()
             .pessimistic_keys_since(stage)
             .iter()
             .filter_map(|key| match tidb_tablecodec::table_key::decode_key_head(logical_rpc_key(key)) {
@@ -6003,7 +6010,7 @@ fn a_deleted_unique_index_key_is_locked_by_a_pessimistic_transaction() {
             .collect();
         // uk is index 1, k index 2.
         assert_eq!(locked_indexes, [1].into(), "{sql}");
-        session.node().buffer.release(stage);
+        session.node().txn.buffer().release(stage);
         session.node_conn().control_transaction("ROLLBACK").unwrap();
     }
 }
@@ -6091,4 +6098,13 @@ fn only_a_users_dml_is_pessimistic_under_pessimistic_auto_commit() {
 
     stack.rpc.set_send_hook(None);
     assert_eq!(displayed(rows(&mut session, "SELECT id, v FROM auto_mode ORDER BY id")), [["1", "2"], ["2", "3"], ["3", "4"]]);
+}
+
+/// A begun transaction of the domain's store.
+fn begin(
+    domain: &Domain,
+    options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
+) -> Box<dyn tidb_kv::kv_storage::Transaction> {
+    let future = tidb_domain_core::cluster_transactions::TsFuture::Oracle { low_resolution: false };
+    domain.transactions.prepare_ts_future(future, "", false, None).wait(options).unwrap()
 }

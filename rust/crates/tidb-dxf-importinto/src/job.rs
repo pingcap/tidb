@@ -93,7 +93,7 @@ fn do_submit_task(
         logical.prepare_mode = tidb_dxf::PREPARE_MODE_REQUIRED;
         (thread_cnt, max_node_cnt) = (1, 1);
     }
-    let table = plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?;
+    let table = plan.target_table().map_err(plain)?;
     let parameters = plan.parameters.clone().unwrap_or_default();
     let mut job_id = 0;
     let mut task_id = 0;
@@ -272,23 +272,6 @@ fn cancel_dangling_import_job(ctx: &Context, job_id: i64) -> Result<(), Error> {
         })
     });
     result.map_err(|e| failure.take().unwrap_or_else(|| Arc::new(e)))
-}
-
-/// Go `util.IsRaftKv2`: whether any TiKV runs the `raft-kv2` engine.
-///
-/// # Errors
-/// The cluster config cannot be read.
-pub fn is_raft_kv2(ctx: &Context, se: &dyn tidb_dxf_storage::SessionContext) -> Result<bool, Error> {
-    let rows = tidb_dxf_storage::exec_sql(
-        ctx,
-        se,
-        "select `value` from information_schema.cluster_config where type = 'tikv' and `key` = 'storage.engine'",
-        &[],
-    )
-    .map_err(|e| Arc::new(e) as Error)?;
-    // All nodes have the same engine.
-    let engine = rows.first().and_then(|r| r.first()).and_then(|d| d.sql_string().ok());
-    Ok(engine.as_deref() == Some("raft-kv2"))
 }
 
 /// Go `handle.GetCloudStorageURI`.

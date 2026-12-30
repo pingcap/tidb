@@ -19,7 +19,8 @@
 
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::{column::Column, schema::Schema};
-use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalLimit, RedactMode};
+use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalLimit};
+use tidb_expr::explain::RedactionMode;
 use tidb_planner_property::SortItem;
 
 fn limit(offset: u64, count: u64, query_block_offset: i32) -> PhysicalLimit {
@@ -37,7 +38,7 @@ fn limit_plan_tree_metadata_matches_source() {
     assert_eq!(plan.base.base.tp(), "Limit");
     assert_eq!(plan.base.base.query_block_offset(), 2);
     assert_eq!(
-        plan.explain_info(RedactMode::Disable),
+        plan.explain_info(RedactionMode::Disabled),
         "offset:0, count:100"
     );
 }
@@ -46,10 +47,10 @@ fn limit_plan_tree_metadata_matches_source() {
 fn redaction_modes_preserve_source_limit_shape() {
     let plan = limit(4, 8, 0);
     assert_eq!(
-        plan.explain_info(RedactMode::Marker),
+        plan.explain_info(RedactionMode::Marker),
         "offset:‹4›, count:‹8›"
     );
-    assert_eq!(plan.explain_info(RedactMode::Enable), "offset:?, count:?");
+    assert_eq!(plan.explain_info(RedactionMode::Enabled), "offset:?, count:?");
 }
 
 #[test]
@@ -62,7 +63,7 @@ fn partition_and_prefix_metadata_are_caller_owned() {
     plan.prefix_col = Some(1);
     plan.prefix_len = 3;
     assert_eq!(
-        plan.explain_info(RedactMode::Disable),
+        plan.explain_info(RedactionMode::Disabled),
         "partition by a, offset:1, count:2, prefix_col:a, prefix_len:3"
     );
 }

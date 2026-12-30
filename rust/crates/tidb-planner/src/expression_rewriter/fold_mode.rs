@@ -77,8 +77,8 @@ impl ColumnResolver for FoldModeResolver<'_> {
         self.base.roll_expand_grouping(args)
     }
 
-    fn param_value(&self, order: usize) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
-        self.base.param_value(order)
+    fn get_param_value(&self, order: usize) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
+        self.base.get_param_value(order)
     }
 
     fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {

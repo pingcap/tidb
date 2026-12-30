@@ -42,13 +42,9 @@ fn show_restored_create_database(vars: &StmtContext, db: &DBInfo, br_comment: &s
         placement.as_deref(),
         db.read_only,
         true,
-        vars.sql_mode().ansi_quotes,
+        vars.sql_mode(),
     );
-    let text = match &rows[0][1] {
-        tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-        _ => String::new(),
-    };
-    format!("{br_comment}{text}")
+    format!("{br_comment}{}", rows[0][1].get_string())
 }
 
 /// Go `BRIECreateDatabase`: `CreateSchemaWithInfo` with `OnExistError`, a
@@ -83,19 +79,13 @@ fn show_restored_create_table(
     if table.is_view() {
         let text = crate::show::create::construct_result_of_show_create_view(
             table,
-            vars.sql_mode().ansi_quotes,
+            vars.sql_mode(),
         );
         return Ok(format!("{br_comment}{text}"));
     }
     if table.is_sequence() {
         let sequence = tidb_table::sequence::SequenceDef {
-            id: table.id,
-            name: table.name.original().to_owned(),
-            comment: table
-                .sequence
-                .as_ref()
-                .map(|s| s.read().comment.clone())
-                .unwrap_or_default(),
+            meta: tidb_model::GoShared::new(table.clone()),
             allocator: tidb_table::sequence::SequenceAllocator::new(
                 table
                     .sequence
@@ -103,11 +93,10 @@ fn show_restored_create_table(
                     .map(|s| s.read().clone())
                     .unwrap_or_default(),
             ),
-            update_ts: table.update_ts,
         };
         return Ok(format!(
             "{br_comment}{}",
-            crate::ddl_sequence::show_create_sequence(&sequence, vars.session_sql_mode())
+            crate::ddl_sequence::show_create_sequence(&sequence, vars.sql_mode())
         ));
     }
     let common = tidb_table::table_from_meta::table_from_meta(
@@ -188,7 +177,7 @@ pub fn brie_create_tables(
 }
 
 /// Go `mergeQuerys`.
-fn merge_queries(queries: &[String]) -> String {
+fn merge_querys(queries: &[String]) -> String {
     queries.iter().map(|q| format!("{q};")).collect()
 }
 
@@ -206,7 +195,7 @@ fn split_batch_create_table(
         on_exist: OnExist::Ignore,
         id_allocated,
     };
-    let batch_vars = vars.clone().with_ddl_query(merge_queries(queries));
+    let batch_vars = vars.clone().with_ddl_query(merge_querys(queries));
     let res = ddl.batch_create_table_with_info(
         schema,
         infos.iter().map(TableInfo::clone_like_go).collect(),
@@ -259,10 +248,7 @@ pub fn construct_result_of_show_create_placement_policy(policy: &PolicyInfo) -> 
         .map(|s| s.read().to_clause())
         .unwrap_or_default();
     let rows = crate::show::create_placement_policy::rows(policy.name.original(), policy.name.original(), &settings);
-    match &rows[0][1] {
-        tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-        _ => String::new(),
-    }
+    rows[0][1].get_string().into_owned()
 }
 
 /// Go `tidbGlueSession.CreatePlacementPolicy`: duplicated policies are

@@ -51,32 +51,17 @@ impl ValueExprDatum {
 impl ValueExprDatum {
     /// Go `ValueExpr.Restore` under `format.DefaultRestoreFlags`.
     fn restore(&self) -> String {
-        match &self.datum {
-            Datum::Null => "NULL".to_owned(),
-            Datum::Int(value) => value.to_string(),
-            Datum::UInt(value) => value.to_string(),
-            Datum::Real(value) => tidb_ast::Expr::Float(*value).restore(),
-            // `KindString`: the type's charset introducer, then the quoted
-            // value with `\` doubled.
-            Datum::String(value) => {
-                let charset = self.field_type.charset_name();
-                let introducer = if charset.is_empty() {
-                    String::new()
-                } else {
-                    format!("_{}", charset.to_uppercase())
-                };
-                format!("{introducer}{}", quote(value.bytes()))
-            }
-            Datum::Bytes(value) => quote(value),
-            Datum::Decimal(_) => self.datum.sql_string().unwrap_or_default(),
-            other => match other.sql_string() {
-                Ok(text) => quote(text.as_bytes()),
-                Err(_) => format!("{other:?}"),
-            },
-        }
+        let charset = match &self.datum {
+            Datum::String(_) => self.field_type.charset_name(),
+            _ => "",
+        };
+        let introducer = if charset.is_empty() { String::new() } else { format!("_{}", charset.to_uppercase()) };
+        let literal = match self.datum.restore_value_expr() {
+            Ok(literal) => String::from_utf8_lossy(&literal).into_owned(),
+            // Go's `ValueExpr` refuses these kinds.
+            Err(_) => tidb_datatype::wrap_in_single_quotes(&self.datum.text().unwrap_or_default()),
+        };
+        format!("{introducer}{literal}")
     }
 }
 
-fn quote(bytes: &[u8]) -> String {
-    tidb_datatype::wrap_str_in_single_quotes(&String::from_utf8_lossy(bytes))
-}

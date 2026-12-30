@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
@@ -29,7 +30,8 @@ use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 use crate::backpressure::TaskBackpressureController;
 use crate::executor::TaskExecutor;
 use crate::server_maintainer::{int64_key_to_binary_bytes, ServerConsistentHash, ServerDiscovery, ServerInfo};
-use crate::task_handler::{is_mv_task_canceled_manually, MVTaskHandler, MvsError, SessionPool};
+use crate::task_handler::{is_mv_task_canceled_manually, MVTaskHandler, MvsError};
+use crate::service_helper::SessionPool;
 use crate::time_proxy::{mvs_now, mvs_since, mvs_unix_milli, mvs_until, unix_milli, MvsTimer};
 use crate::utils::{Item, Lessable, Notifier, PriorityQueue};
 

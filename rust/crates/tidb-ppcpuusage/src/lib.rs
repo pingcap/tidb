@@ -55,14 +55,6 @@ pub struct SqlCpuUsages {
 }
 
 impl SqlCpuUsages {
-    /// Sets the CPU-usages value.
-    pub fn set_cpu_usages(&self, usage: CpuUsages) {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cpu_usages = usage;
-    }
-
     /// Merges TiDB CPU time into self when `sql_id` matches.
     ///
     /// The ID is checked here because TiDB CPU time can only be collected by

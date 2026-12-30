@@ -34,7 +34,8 @@ use tidb_timer::hook::{Hook, PreSchedEventResult, TimerShedEvent};
 use tidb_timer::store::{Context, OptionalVal, TimerStore, TimerUpdate};
 use tidb_timer::timer::{EventExtra, SchedEventStatus, TimerRecord};
 
-use super::{with_recover_until, NowFunc, WaitGroup};
+use super::{with_recover_until, NowFunc};
+use tidb_util::wait_group_wrapper::WaitGroupWrapper;
 
 /// Go `workerRecvChanCap`.
 pub const WORKER_RECV_CHAN_CAP: usize = 128;
@@ -579,7 +580,7 @@ pub struct UnhandledRequest {
 /// Go `newHookWorker`.
 pub fn new_hook_worker(
     ctx: &Context,
-    wg: &Arc<WaitGroup>,
+    wg: &WaitGroupWrapper,
     group_id: &str,
     hook_class: &str,
     hook_fn: Option<HookFn>,
@@ -602,7 +603,7 @@ pub fn new_hook_worker(
 #[allow(clippy::too_many_arguments)]
 pub fn new_hook_worker_with_retry(
     ctx: &Context,
-    wg: &Arc<WaitGroup>,
+    wg: &WaitGroupWrapper,
     group_id: &str,
     hook_class: &str,
     hook_fn: Option<HookFn>,

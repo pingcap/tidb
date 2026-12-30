@@ -24,7 +24,7 @@ use std::any::Any;
 use std::collections::HashSet;
 
 use tidb_ast::{
-    BinaryOp, Expr, GroupByItem, OrderItem, SelectField, SelectStmt, Stmt, TableRef, Visitable,
+    Op, Expr, GroupByItem, OrderItem, SelectField, SelectStmt, Stmt, TableRef, Visitable,
     Visitor, WithClause,
 };
 use tidb_datatype::FieldType;
@@ -268,7 +268,7 @@ pub(crate) fn collect_dnf_columns_from_query(query: &Query) -> Result<Option<Col
 fn flatten_col_eq_const(expression: &Expr) -> Option<&str> {
     match expression {
         Expr::Paren(inner) => flatten_col_eq_const(inner),
-        Expr::Binary(BinaryOp::Eq, left, right) => {
+        Expr::Binary(Op::Eq, left, right) => {
             if Expr::is_literal_or_marker(right) {
                 column_name(left)
             } else if Expr::is_literal_or_marker(left) {
@@ -294,7 +294,7 @@ fn flatten_cnf(expression: Option<&Expr>) -> Vec<&Expr> {
 fn flatten_cnf_into<'a>(expression: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expression {
         Expr::Paren(inner) => flatten_cnf_into(inner, out),
-        Expr::Binary(BinaryOp::LogicAnd, left, right) => {
+        Expr::Binary(Op::LogicAnd, left, right) => {
             flatten_cnf_into(left, out);
             flatten_cnf_into(right, out);
         }
@@ -312,7 +312,7 @@ fn flatten_dnf(expression: &Expr) -> Vec<&Expr> {
 fn flatten_dnf_into<'a>(expression: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expression {
         Expr::Paren(inner) => flatten_dnf_into(inner, out),
-        Expr::Binary(BinaryOp::LogicOr, left, right) => {
+        Expr::Binary(Op::LogicOr, left, right) => {
             flatten_dnf_into(left, out);
             flatten_dnf_into(right, out);
         }
@@ -489,7 +489,7 @@ pub(crate) fn collect_indexable_columns_from_query(
                     | Expr::InSubquery { expr, .. } => collect(expr),
                     // range predicates like `{col} > ?`
                     Expr::Binary(
-                        BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge,
+                        Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge,
                         left,
                         right,
                     ) => {

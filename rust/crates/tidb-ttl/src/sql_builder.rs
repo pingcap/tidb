@@ -113,17 +113,6 @@ fn write_value_expr<W: RestoreWriter>(
     charset: &str,
 ) -> Result<()> {
     match datum {
-        Datum::Null => ctx.write_keyword("NULL"),
-        Datum::Int(value) => ctx.write_plain(&value.to_string()),
-        Datum::UInt(value) => ctx.write_plain(&value.to_string()),
-        Datum::Float32(_) | Datum::Real(_) => {
-            let restored = datum
-                .restore_value_expr()
-                .map_err(|restore_error| error(restore_error.to_string()))?;
-            let restored = std::str::from_utf8(&restored)
-                .map_err(|_| error("value expression restore produced invalid UTF-8"))?;
-            ctx.write_plain(restored);
-        }
         Datum::String(_) => {
             // Go writes the `_charset` introducer unless the restore flags
             // suppress it.
@@ -139,22 +128,10 @@ fn write_value_expr<W: RestoreWriter>(
             let text = raw_bytes::bytes_to_str(datum.go_bytes());
             ctx.write_string(&text);
         }
-        Datum::Decimal(value) => ctx.write_plain(&value.to_string()),
-        Datum::Time(value) => ctx.write_plain(&format!("'{value}'")),
-        Datum::Duration(value) => ctx.write_plain(&format!("'{value}'")),
-        // BinaryLiteral/Bit/Enum/Set never reach Go's ValueExpr.Restore
-        // either: `writeDatum` routes bit/blob/binary-string columns to the
-        // hex branch above before an AST value expression is built, so this
-        // arm is unreachable through the same routing.
-        Datum::BinaryLiteral(_)
-        | Datum::Bit(_)
-        | Datum::Enum(_, _)
-        | Datum::Set(_, _)
-        | Datum::Json(_)
-        | Datum::Raw(_)
-        | Datum::VectorFloat32(_)
-        | Datum::MinNotNull
-        | Datum::MaxValue => return Err(error("Not implemented")),
+        _ => {
+            let restored = datum.restore_value_expr().map_err(|_| error("Not implemented"))?;
+            ctx.write_plain(&String::from_utf8_lossy(&restored));
+        }
     }
     Ok(())
 }

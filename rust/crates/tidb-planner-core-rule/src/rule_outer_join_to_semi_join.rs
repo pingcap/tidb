@@ -22,7 +22,7 @@ use tidb_expr::expr_util::extract::is_col_op_col;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalJoin, LogicalPlan, LogicalProjection};
 use tidb_planner_core_base::PlanError;
 
@@ -248,8 +248,8 @@ fn convert(
         return Ok(None);
     }
     let outer_index = match join.join_type {
-        LogicalJoinType::LeftOuter => 0,
-        LogicalJoinType::RightOuter => 1,
+        JoinType::LeftOuter => 0,
+        JoinType::RightOuter => 1,
         _ => return Ok(None),
     };
     let Expression::ScalarFunction(is_null) = &selection_conditions[0] else {
@@ -290,7 +290,7 @@ fn convert(
         return Ok(None);
     }
 
-    if join.join_type == LogicalJoinType::RightOuter {
+    if join.join_type == JoinType::RightOuter {
         for condition in &mut join.equal_conditions {
             let args = condition.args.clone();
             let expression = ctx
@@ -311,7 +311,7 @@ fn convert(
         join.base.children_mut().swap(0, 1);
         std::mem::swap(&mut join.left_conditions, &mut join.right_conditions);
     }
-    join.join_type = LogicalJoinType::AntiSemi;
+    join.join_type = JoinType::AntiSemi;
     // Go displays the converted anti-semi at the LEFT-OUTER's row count
     // (TPC-DS q78: MergeJoin 71637785.35 = the preserved side's estimate):
     // the outer join's cached stats survive the conversion, so the anti-semi

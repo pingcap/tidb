@@ -117,25 +117,7 @@ fn report_from_analyzed(
 ) -> AnalyzeReport {
     let stats = ClusterTableStats {
         table_id: physical_id,
-        version,
         snapshot: version,
-        last_analyze_version: version,
-        last_stats_hist_version: version,
-        // Go's `SaveAnalyzeResultToStorage` stores
-        // `max(curModifyCnt - results.BaseModifyCnt, 0)`: the modifications
-        // that arrived *while the analyze ran*, which its sample therefore
-        // does not describe. Go has such a window because it reads the rows
-        // at one timestamp and saves at a later one, so a `dumpStatsDelta`
-        // from another node can land in between and must be preserved.
-        //
-        // This path has no such window. It reads the rows, reads the previous
-        // `stats_meta` and writes the new one all at the single `start_ts` of
-        // one transaction, so `curModifyCnt` IS `BaseModifyCnt` and the
-        // difference is zero -- not a discarded count. A Go node's delta flush
-        // that commits after that `start_ts` writes the same `stats_meta` row
-        // and is a plain write conflict at prewrite, so exactly one of the two
-        // survives rather than one silently erasing the other.
-        modify_count: 0,
         row_count: u64::try_from(analyzed.scanned_rows).unwrap_or_default(),
         columns: analyzed
             .columns
@@ -176,7 +158,6 @@ pub(crate) fn analyze_independent_index_with_progress<S>(
     statement: &AnalyzeStatement,
     version: u64,
     concurrency: u64,
-    timeout: std::time::Duration,
     killer: &tidb_sqlkiller::SqlKiller,
     resource_group: &str,
     progress: &dyn Fn(i64),
@@ -199,14 +180,13 @@ where
             statement.options.histogram.num_buckets as i64,
             num_topn,
             statement.eval_context.push_down_flags(),
-            statement.eval_context.session_zone().dag_zone().1,
+            statement.eval_context.session_zone().zone().1,
         ),
         num_buckets: statement.options.histogram.num_buckets as usize,
         num_topn,
         concurrency,
         snapshot: version,
         analyze_snapshot: statement.analyze_snapshot,
-        timeout,
         cancellation,
         resource_group,
         in_restricted_sql: statement.auto_analyze,
@@ -217,11 +197,7 @@ where
     Ok(AnalyzeReport {
         stats: ClusterTableStats {
             table_id: physical_id,
-            version,
             snapshot: version,
-            last_analyze_version: version,
-            last_stats_hist_version: version,
-            modify_count: 0,
             row_count: u64::try_from(count).unwrap_or_default(),
             columns: Vec::new(),
             indexes: vec![ClusterStatsItem {
@@ -285,7 +261,6 @@ fn cluster_analyze_plan(
         by_offset.insert(column.offset, columns.len());
         columns.push(AnalyzedColumn {
             id: column.id,
-            name: column.name.lowercase().to_owned(),
             field_type: column.field_type.clone(),
             collation,
         });
@@ -588,7 +563,7 @@ mod tests {
         for (hours, expected) in [(0, 10), (5, 15), (-8, 2)] {
             let context = crate::StmtContext::for_query().with_time_zone(
                 tidb_datatype::SessionTimeZone::Fixed {
-                    name: String::new().into(),
+                    name: "".into(),
                     offset_secs: hours * 3600,
                 },
             );

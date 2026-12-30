@@ -269,7 +269,7 @@ impl<'a> PBPlanBuilder<'a> {
             .iter()
             .map(|expr| {
                 validate_pb_expr(expr, self.tps.len())?;
-                tidb_expr::distsql_builtin::pb_to_expr_in(expr, &self.tps, &self.zone)
+                tidb_expr::distsql_builtin::pb_to_expr(expr, &self.tps, &self.zone)
             })
             .collect()
     }

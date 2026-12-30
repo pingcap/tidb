@@ -55,8 +55,6 @@ pub enum CodecError {
     UnsupportedJoinKeyType(u8),
     /// Go `EncodeHashChunkRowIdx`: a cell of this column type has no encoding.
     UnsupportedEncodeType(u8),
-    /// The value tag needs a typed codec that has not crossed this boundary.
-    UnsupportedValueTag(u8),
 }
 
 impl fmt::Display for CodecError {
@@ -96,9 +94,6 @@ impl fmt::Display for CodecError {
             }
             Self::UnsupportedEncodeType(code) => {
                 write!(formatter, "unsupport column type for encode {code}")
-            }
-            Self::UnsupportedValueTag(flag) => {
-                write!(formatter, "unsupported encoded value tag {flag}")
             }
         }
     }

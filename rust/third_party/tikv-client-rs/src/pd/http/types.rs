@@ -733,7 +733,7 @@ pub struct LabelConstraint {
     pub key: String,
     #[serde(rename = "op", skip_serializing_if = "LabelConstraintOp::is_empty")]
     pub op: LabelConstraintOp,
-    #[serde(rename = "values", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "values", skip_serializing_if = "Vec::is_empty", deserialize_with = "gostd::json_fields::null_as_default")]
     pub values: Vec<String>,
 }
 
@@ -840,9 +840,9 @@ struct RuleJson {
     is_witness: bool,
     #[serde(rename = "count")]
     count: i64,
-    #[serde(rename = "label_constraints", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "label_constraints", skip_serializing_if = "Vec::is_empty", deserialize_with = "gostd::json_fields::null_as_default")]
     label_constraints: Vec<LabelConstraint>,
-    #[serde(rename = "location_labels", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "location_labels", skip_serializing_if = "Vec::is_empty", deserialize_with = "gostd::json_fields::null_as_default")]
     location_labels: Vec<String>,
     #[serde(rename = "isolation_level", skip_serializing_if = "String::is_empty")]
     isolation_level: String,
@@ -1024,7 +1024,7 @@ pub struct GroupBundle {
     pub index: i64,
     #[serde(rename = "group_override")]
     pub r#override: bool,
-    #[serde(rename = "rules")]
+    #[serde(rename = "rules", deserialize_with = "gostd::json_fields::null_as_default")]
     pub rules: Vec<Rule>,
 }
 
@@ -1050,7 +1050,7 @@ pub struct LabelRule {
     pub id: String,
     #[serde(rename = "index")]
     pub index: i64,
-    #[serde(rename = "labels")]
+    #[serde(rename = "labels", deserialize_with = "gostd::json_fields::null_as_default")]
     pub labels: Vec<RegionLabel>,
     #[serde(rename = "rule_type")]
     pub rule_type: String,
@@ -1222,9 +1222,9 @@ pub struct Health {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AffinityGroupKeyRange {
-    #[serde(rename = "start_key", with = "go_bytes")]
+    #[serde(rename = "start_key", with = "gostd::json_fields::bytes")]
     pub start_key: Vec<u8>,
-    #[serde(rename = "end_key", with = "go_bytes")]
+    #[serde(rename = "end_key", with = "gostd::json_fields::bytes")]
     pub end_key: Vec<u8>,
 }
 
@@ -1377,25 +1377,6 @@ pub struct UpdateAffinityGroupPeersRequest {
     pub leader_store_id: u64,
     #[serde(rename = "voter_store_ids")]
     pub voter_store_ids: Vec<u64>,
-}
-
-// Go `encoding/json` for `[]byte`: standard base64 text; `null` decodes to
-// an empty key.
-mod go_bytes {
-    use gostd::base64::{decode_string, encode_to_string};
-
-    pub fn serialize<S: serde::Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&encode_to_string(value))
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<u8>, D::Error> {
-        match <Option<String> as serde::Deserialize>::deserialize(deserializer)? {
-            None => Ok(Vec::new()),
-            Some(text) => decode_string(text.as_bytes()).map_err(serde::de::Error::custom),
-        }
-    }
 }
 
 // Go `encoding/json` forms of the gogoproto messages this package carries.

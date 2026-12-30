@@ -3,6 +3,7 @@
 //! `tests_resource_group.rs` (`rust/docs/multi-keyspace/CONTRIBUTING.md`, 5.4).
 
 use super::*;
+use tidb_ddl_pdjournal::journal::MetaStore as _;
 
 /// The PD journal through the production entry points over the mock store:
 /// the bootstrap, DDL jobs (resource groups, table placement, attributes)
@@ -10,7 +11,7 @@ use super::*;
 /// to what PD holds, so a writer that bypassed the journal shows as an
 /// object without one; and the reconciler puts back an object PD lost.
 fn journal_records(
-    store: &dyn tidb_meta::MetaStore,
+    store: &dyn tidb_ddl_pdjournal::journal::MetaStore,
 ) -> std::collections::BTreeMap<tidb_ddl_pdjournal::ObjectKey, tidb_ddl_pdjournal::Record> {
     let mut found = Default::default();
     store
@@ -43,7 +44,7 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
     let mut session = Session::new();
     let domain = crate::domain::mock_store::domain_of(&session).expect("a mock-store session");
     let syncer = domain.info_syncer();
-    let store = std::sync::Arc::clone(domain.domain().meta_store.get().expect("a meta store"));
+    let store = std::sync::Arc::clone(domain.domain().store.get().expect("a meta store"));
     let pd = tidb_ddl_pdjournal::pd::InfoSyncerPd(std::sync::Arc::clone(&syncer));
     let group = |bundle: tidb_placement::Bundle| {
         tidb_ddl_pdjournal::pd::bundle_entry(&syncer.pd_bundle(&bundle).unwrap()).0
@@ -57,7 +58,7 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
     // The bootstrap writes the keyspace's cutover (checked by
     // `journal_records`) and no PD object: since Go 32438d055a8 it leaves
     // PD's default resource group alone.
-    let bootstrapped = journal_records(store.as_ref());
+    let bootstrapped = journal_records(&store);
     assert!(
         !bootstrapped.contains_key(&tidb_ddl_pdjournal::ObjectKey::resource_group("default")),
         "{bootstrapped:?}"
@@ -87,7 +88,7 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
         tidb_ddl_pdjournal::ObjectKey::label_rule(&rule_id),
         range(tidb_placement::KEY_RANGE_GLOBAL),
     ];
-    let journaled = journal_records(store.as_ref());
+    let journaled = journal_records(&store);
     let held = tidb_ddl_pdjournal::pd::PdObjects::read(&pd, &written).unwrap();
     for key in &written {
         let record = journaled
@@ -112,7 +113,7 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
         None,
     );
     let report =
-        tidb_ddl_pdjournal::reconcile::reconcile_once(store.as_ref(), &pd, &options, &|| true)
+        tidb_ddl_pdjournal::reconcile::reconcile_once(&store, &pd, &options, &|| true)
             .unwrap();
     assert!(report.failed.is_empty(), "{report:?}");
     for key in &written {
@@ -132,7 +133,7 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
     ] {
         run(&mut session, sql);
     }
-    let journaled = journal_records(store.as_ref());
+    let journaled = journal_records(&store);
     for key in [&written[0], &written[3]] {
         assert_eq!(journaled[key].value, None, "{key}");
         assert!(

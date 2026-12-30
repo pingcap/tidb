@@ -68,7 +68,7 @@ pub(crate) fn tidb_decode_key(value: &Datum, ctx: &dyn crate::Columns) -> Result
         return Ok(Datum::Null);
     }
     let input = value
-        .sql_bytes()
+        .to_bytes()
         .map_err(|_| EvalError::IncorrectArguments("tidb_decode_key".to_owned()))?;
     let is = tidb_expropt::InfoSchemaPropReader.get_latest_info_schema(ctx).map_err(opt_prop_error)?;
     let Some(decode) = DECODE_KEY_FROM_STRING.get() else {
@@ -1482,7 +1482,7 @@ use tidb_charset::Collation;
             Datum::String(s) => String::from_utf8(s.bytes().to_vec()).unwrap(),
             other => panic!("a string, not {other:?}"),
         };
-        let record_key = tidb_tablecodec::table_key::encode_row_key_with_handle(1, &tidb_tablecodec::table_key::RecordHandle::Int(1));
+        let record_key = tidb_tablecodec::table_key::encode_row_key_with_handle(1, &tidb_tablecodec::table_key::TableHandle::Int(1));
         let mut index_key = tidb_tablecodec::table_key::encode_table_index_prefix(1, 2);
         index_key.extend_from_slice(b"\x03\x80\x00\x00\x00\x00\x00\x00\x01");
         let mut temp_key = index_key.clone();

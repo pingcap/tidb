@@ -14,6 +14,7 @@
 
 //! Go buildProjection's new ONLY_FULL_GROUP_BY validation.
 
+use tidb_expr::expr_util::check_func_in_expr;
 use tidb_expr::expression::Expression;
 use tidb_expr::simple_expr::extract_columns;
 use tidb_intset::FastIntSet;
@@ -21,16 +22,6 @@ use tidb_intset::FastIntSet;
 use super::ProjectionField;
 use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalProjection};
 use tidb_planner_core_base::PlanError;
-
-fn contains_any_value(expr: &Expression) -> bool {
-    match expr {
-        Expression::ScalarFunction(function) => {
-            function.func_name.lowercase() == "any_value"
-                || function.args.iter().any(contains_any_value)
-        }
-        _ => false,
-    }
-}
 
 pub(super) fn check(
     ctx: &dyn tidb_exprctx::Columns,
@@ -52,7 +43,7 @@ pub(super) fn check(
         let item = match expr {
             Expression::Column(column) => FastIntSet::new([column.unique_id]),
             Expression::ScalarFunction(_) => {
-                if contains_any_value(expr) {
+                if check_func_in_expr(expr, "any_value") {
                     continue;
                 }
                 let mut scratch = expr.clone();

@@ -98,7 +98,7 @@ fn exec(sctx: &mut impl AdvisorSession, template: &str, args: &[&str]) -> Result
 fn escape(sql: &str, args: &[&str]) -> Result<String> {
     let args: Vec<tidb_sqlescape::SqlArg<'_>> = args
         .iter()
-        .map(|arg| tidb_sqlescape::SqlArg::String(arg.as_bytes()))
+        .map(|arg| tidb_sqlescape::SqlArg::string(arg.as_bytes()))
         .collect();
     tidb_sqlexec::sql_with_params(sql, &args)
         .map(std::borrow::Cow::into_owned)
@@ -115,8 +115,8 @@ pub fn get_options(sctx: &mut impl AdvisorSession) -> Result<BTreeMap<String, St
     let rows = exec(sctx, &sql, &[])?;
     let mut values = BTreeMap::new();
     for row in rows {
-        let name = row.first().and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
-        let value = row.get(1).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
+        let name = row.first().and_then(Datum::text).unwrap_or_default();
+        let value = row.get(1).and_then(Datum::text).unwrap_or_default();
         values.insert(name, value);
     }
     for name in ALL_OPTIONS {
@@ -270,11 +270,11 @@ fn load_query_set_from_stmt_summary(
     let rows = exec(sctx, &sql, &[])?;
     let mut query_set = QuerySet::new();
     for row in rows {
-        let schema_name = row.first().and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
-        let text = row.get(1).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
+        let schema_name = row.first().and_then(Datum::text).unwrap_or_default();
+        let text = row.get(1).and_then(Datum::text).unwrap_or_default();
         let frequency = match row.get(2) {
             Some(Datum::Real(count)) => *count as i64,
-            Some(other) => tidb_datatype::datum_text::sysvar_datum_text(other)
+            Some(other) => other.text()
                 .and_then(|count| count.parse::<f64>().ok())
                 .map_or(0, |count| count as i64),
             None => 0,

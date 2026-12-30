@@ -21,7 +21,7 @@ use tidb_datatype::Datum;
 use tidb_proto::resource_manager as rmpb;
 use tidb_sqlescape::SqlArg;
 
-use crate::record::{gen_batch_delete_watch_by_id_stmt, gen_runaway_queries_stmt, null_time, Param};
+use crate::record::{gen_batch_delete_watch_by_id_stmt, gen_runaway_queries_stmt, null_time, time_arg};
 use crate::*;
 
 mod checker_test;
@@ -179,10 +179,11 @@ fn settings(action: rmpb::RunawayAction, processed_keys: i64) -> rmpb::RunawaySe
 /// `genInsertionStmt`: the statement text and the escaped values.
 #[test]
 fn record_statements_follow_gos_text() {
+    // A record's time is the server's clock, a watch item's is UTC.
     let start = Utc.with_ymd_and_hms(2026, 11, 5, 1, 2, 3).unwrap();
     let record = Record {
         resource_group_name: "rg1".to_owned(),
-        start_time: start,
+        start_time: Local.with_ymd_and_hms(2026, 11, 5, 1, 2, 3).unwrap(),
         match_type: "identify".to_owned(),
         action: "kill".to_owned(),
         sample_text: "select 'x'".to_owned(),
@@ -194,12 +195,12 @@ fn record_statements_follow_gos_text() {
     };
     let (sql, params) = gen_runaway_queries_stmt([&record]);
     assert_eq!(
-        tidb_sqlescape::escape_sql_text(&sql, &record::args(&params)).unwrap(),
+        tidb_sqlescape::escape_sql_text(&sql, &params).unwrap(),
         "INSERT INTO mysql.tidb_runaway_queries (resource_group_name, start_time, match_type, action, sample_sql, sql_digest, plan_digest, tidb_server, rule, repeats) VALUES ('rg1', '2026-11-05 01:02:03', 'identify', 'kill', 'select \\'x\\'', 'sd', 'pd', '127.0.0.1:4000', 'ProcessedKeys = 2(1)', 3)"
     );
     let (sql, params) = gen_batch_delete_watch_by_id_stmt([7]);
     assert_eq!(
-        tidb_sqlescape::escape_sql_text(&sql, &record::args(&params)).unwrap(),
+        tidb_sqlescape::escape_sql_text(&sql, &params).unwrap(),
         "delete from mysql.tidb_runaway_watch where id in (7)"
     );
     let watch = QuarantineRecord {
@@ -215,12 +216,12 @@ fn record_statements_follow_gos_text() {
     };
     let (sql, params) = watch.gen_insertion_stmt();
     assert_eq!(
-        tidb_sqlescape::escape_sql_text(&sql, &record::args(&params)).unwrap(),
+        tidb_sqlescape::escape_sql_text(&sql, &params).unwrap(),
         "insert into mysql.tidb_runaway_watch VALUES (null, 'rg1', '2026-11-05 01:02:03', NULL, 2, 'sd', 'manual', 4, 'rg2', 'None')"
     );
     assert_eq!(watch.get_action_string(), "SwitchGroup(rg2)");
     assert_eq!(watch.get_record_key(), "rg1/sd");
-    assert!(matches!(Param::Time(null_time()).as_arg(), SqlArg::Time(None)));
+    assert!(matches!(time_arg(null_time().naive_utc()), SqlArg::Time(None)));
 }
 
 /// Go `checkThresholds`: `return(true)` makes each response's processed keys

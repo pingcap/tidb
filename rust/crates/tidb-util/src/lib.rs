@@ -26,3 +26,4 @@ pub mod misc;
 pub mod prefix_helper;
 pub use tidb_util_serviceurl as service_url;
 pub mod split;
+pub mod wait_group_wrapper;

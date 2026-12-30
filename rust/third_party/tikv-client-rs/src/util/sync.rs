@@ -47,19 +47,28 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
     }
 }
 
+/// Whether `arc` is its allocation's only reference, so that its holder may
+/// write through it.
+fn is_unique<T: ?Sized>(arc: &mut std::sync::Arc<T>) -> bool {
+    let unique = std::sync::Arc::strong_count(arc) == 1 && std::sync::Arc::weak_count(arc) == 0;
+    if unique {
+        // The last other holder's drop (a release decrement) happens before
+        // this holder's writes, as `Arc::get_mut`'s acquire orders it.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        debug_assert!(std::sync::Arc::get_mut(arc).is_some(), "a shared Arc counted as unique");
+    }
+    unique
+}
+
 /// `Arc::get_mut` decided by two loads: a holder of `&mut Arc<T>` whose
 /// allocation has one strong reference and no `Weak` is its only holder, and
 /// no other can appear (a clone or a downgrade needs a reference this one
 /// excludes). `Arc::get_mut` proves the same with a compare-and-swap on the
 /// weak count; allocations that do have a `Weak` take it.
 pub(crate) fn unique_mut<T: ?Sized>(arc: &mut std::sync::Arc<T>) -> Option<&mut T> {
-    if std::sync::Arc::strong_count(arc) == 1 && std::sync::Arc::weak_count(arc) == 0 {
-        // The last other holder's drop (a release decrement) happens before
-        // this holder's writes, as `Arc::get_mut`'s acquire orders it.
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        debug_assert!(std::sync::Arc::get_mut(arc).is_some(), "unique_mut on a shared Arc");
-        // SAFETY: the counts above make `arc` the allocation's only
-        // reference, strong or weak, and the `&mut` borrow keeps it so.
+    if is_unique(arc) {
+        // SAFETY: `is_unique` makes `arc` the allocation's only reference,
+        // strong or weak, and the `&mut` borrow keeps it so.
         return Some(unsafe { &mut *std::sync::Arc::as_ptr(arc).cast_mut() });
     }
     std::sync::Arc::get_mut(arc)
@@ -69,9 +78,7 @@ pub(crate) fn unique_mut<T: ?Sized>(arc: &mut std::sync::Arc<T>) -> Option<&mut 
 /// writes in place with no compare-and-swap on the shared counts; a shared
 /// value is cloned by `Arc::make_mut`.
 pub(crate) fn make_mut<T: Clone>(arc: &mut std::sync::Arc<T>) -> &mut T {
-    if std::sync::Arc::strong_count(arc) == 1 && std::sync::Arc::weak_count(arc) == 0 {
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        debug_assert!(std::sync::Arc::get_mut(arc).is_some(), "make_mut on a shared Arc");
+    if is_unique(arc) {
         // SAFETY: as in `unique_mut`.
         return unsafe { &mut *std::sync::Arc::as_ptr(arc).cast_mut() };
     }

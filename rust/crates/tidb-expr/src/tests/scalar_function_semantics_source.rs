@@ -250,6 +250,12 @@ fn test_column_substitute_grouping_cleans_hash_code() {
         function.into_inner()
     }
 
+    // Go `SetMetadata`: a refused replacement leaves none.
+    let mut refused = grouping(1);
+    let two_marks = vec![BTreeSet::from([1_u64, 2])];
+    assert!(refused.set_grouping_metadata(GroupingMode::BitAnd, two_marks).is_err());
+    assert!(refused.grouping_metadata().is_err());
+
     let original = grouping(1);
     let original_hash = original.hash_code().to_vec();
     let original_canonical = original.canonical_hash_code();

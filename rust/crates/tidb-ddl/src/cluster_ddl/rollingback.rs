@@ -28,7 +28,7 @@ fn cancel_or_go_on(
         return Err(cancelled_ddl_job(active));
     }
     active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
+    Ok(super::job_control_step(&active.job))
 }
 
 /// Go `cancelOnlyNotHandledJob`: only a job no step has handled can be
@@ -158,8 +158,8 @@ fn delete_affinity_groups_of_tables_not_created(
         // CREATE TABLE with foreign keys persists the table before its last
         // step, so a cancelled job can keep the table and its groups.
         let meta = txn.meta();
-        let exists = match meta.table(job.schema_id, table.id) {
-            Ok(found) => found.is_some(),
+        let exists = match meta.check_table_exists(job.schema_id, table.id) {
+            Ok(exists) => exists,
             Err(tidb_meta::MetaError::DatabaseNotExists) => false,
             Err(error) => return Err(error.to_string()),
         };
@@ -271,18 +271,7 @@ fn delete_truncate_partition_replacement_affinity_groups(
         return Ok(());
     }
     // A previous step may already have committed some replacement partitions.
-    let committed: std::collections::HashSet<i64> = table
-        .get_partition_info()
-        .map(|partition| {
-            partition
-                .read()
-                .definitions
-                .snapshot()
-                .iter()
-                .map(|definition| definition.id)
-                .collect()
-        })
-        .unwrap_or_default();
+    let committed = super::add_index::get_partition_ids(&table);
     let unused: Vec<i64> = new_partition_ids
         .into_iter()
         .filter(|id| !committed.contains(id))
@@ -344,7 +333,7 @@ pub(super) fn rolling_back_drop_constraint(
     // Can not rollback like drop other element, so just continue to drop
     // constraint.
     active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
+    Ok(super::job_control_step(&active.job))
 }
 
 /// Go `rollingBackAlterConstraint`.

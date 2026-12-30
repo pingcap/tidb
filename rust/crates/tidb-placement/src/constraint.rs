@@ -16,7 +16,7 @@
 
 use crate::common::{ENGINE_LABEL_KEY, ENGINE_LABEL_TIFLASH};
 use crate::errors::{PlacementError, PlacementErrorKind};
-use crate::pd::{LabelConstraint, LabelConstraintOp};
+use crate::pd::{self, LabelConstraint, LabelConstraintOp};
 use tidb_hack::GoToLower;
 
 /// Go `NewConstraint`: creates a constraint from a string.
@@ -34,8 +34,8 @@ pub fn new_constraint(label: &str) -> Result<LabelConstraint, PlacementError> {
     }
 
     let op = match label.as_bytes()[0] {
-        b'+' => LabelConstraintOp::IN,
-        b'-' => LabelConstraintOp::NOT_IN,
+        b'+' => pd::IN,
+        b'-' => pd::NOT_IN,
         _ => return Err(invalid()),
     };
 
@@ -55,7 +55,7 @@ pub fn new_constraint(label: &str) -> Result<LabelConstraint, PlacementError> {
     }
 
     // Does not allow adding a rule of tiflash.
-    if op == LabelConstraintOp::IN
+    if op == pd::IN
         && key == ENGINE_LABEL_KEY
         && value.go_to_lower() == ENGINE_LABEL_TIFLASH
     {
@@ -98,9 +98,9 @@ pub fn restore_constraint(constraint: &LabelConstraint) -> Result<String, Placem
             ),
         ));
     }
-    if constraint.op == LabelConstraintOp::IN {
+    if constraint.op == pd::IN {
         builder.push('+');
-    } else if constraint.op == LabelConstraintOp::NOT_IN {
+    } else if constraint.op == pd::NOT_IN {
         builder.push('-');
     } else {
         return Err(PlacementError::wrap(
@@ -151,7 +151,7 @@ pub fn constraint_compatible_with(
     if same_op && same_val {
         ConstraintCompatibility::Duplicated
     } else if (!same_op && same_val)
-        || (same_op && !same_val && constraint.op == LabelConstraintOp::IN)
+        || (same_op && !same_val && constraint.op == pd::IN)
     {
         ConstraintCompatibility::Incompatible
     } else {
@@ -165,7 +165,7 @@ mod tests {
         constraint_compatible_with, new_constraint, restore_constraint, ConstraintCompatibility,
     };
     use crate::errors::PlacementErrorKind;
-    use crate::pd::{LabelConstraint, LabelConstraintOp};
+    use crate::pd::{self, LabelConstraint, LabelConstraintOp};
 
     /// Go `TestNewFromYaml` (`constraint_test.go`).
     #[test]
@@ -192,25 +192,25 @@ mod tests {
             TestCase {
                 name: "normal",
                 input: "+zone=bj",
-                label: ok("zone", LabelConstraintOp::IN, "bj"),
+                label: ok("zone", pd::IN, "bj"),
                 err: None,
             },
             TestCase {
                 name: "normal with spaces",
                 input: "-  dc  =  sh  ",
-                label: ok("dc", LabelConstraintOp::NOT_IN, "sh"),
+                label: ok("dc", pd::NOT_IN, "sh"),
                 err: None,
             },
             TestCase {
                 name: "not tiflash",
                 input: "-engine  =  tiflash  ",
-                label: ok("engine", LabelConstraintOp::NOT_IN, "tiflash"),
+                label: ok("engine", pd::NOT_IN, "tiflash"),
                 err: None,
             },
             TestCase {
                 name: "not tiflash_compute",
                 input: "-engine  =  tiflash_compute  ",
-                label: ok("engine", LabelConstraintOp::NOT_IN, "tiflash_compute"),
+                label: ok("engine", pd::NOT_IN, "tiflash_compute"),
                 err: None,
             },
             TestCase {
@@ -315,7 +315,7 @@ mod tests {
         tests.push(TestCase {
             name: "no values",
             input: LabelConstraint {
-                op: LabelConstraintOp::IN,
+                op: pd::IN,
                 key: "dc".to_owned(),
                 values: Vec::new(),
             },
@@ -325,7 +325,7 @@ mod tests {
         tests.push(TestCase {
             name: "multiple values",
             input: LabelConstraint {
-                op: LabelConstraintOp::IN,
+                op: pd::IN,
                 key: "dc".to_owned(),
                 values: vec!["dc1".to_owned(), "dc2".to_owned()],
             },

@@ -15,7 +15,7 @@
 //! Go `LockClause` and `AlgorithmClause`, shared by `ALTER TABLE` and the
 //! index statements.
 
-use tidb_ast::{AlterTableAction, AlterTableAlgorithm, AlterTableLock, AlterTableLockMode};
+use tidb_ast::{AlterTableAction, AlgorithmType, AlterTableLock, LockType};
 use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
@@ -32,18 +32,18 @@ pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
 
 impl Parser<'_> {
     /// Go `LockClause`, whose name may be quoted.
-    pub(crate) fn parse_lock_clause(&mut self) -> PResult<AlterTableLockMode> {
+    pub(crate) fn parse_lock_clause(&mut self) -> PResult<LockType> {
         self.expect_kw(kw::LOCK)?;
         self.accept_eq();
         if self.is_kw(kw::DEFAULT) {
             self.advance();
-            return Ok(AlterTableLockMode::Default);
+            return Ok(LockType::Default);
         }
         let name = self.parse_identifier()?;
         match tidb_hack::go_to_upper(name.clone()).as_str() {
-            "NONE" => Ok(AlterTableLockMode::None),
-            "SHARED" => Ok(AlterTableLockMode::Shared),
-            "EXCLUSIVE" => Ok(AlterTableLockMode::Exclusive),
+            "NONE" => Ok(LockType::None),
+            "SHARED" => Ok(LockType::Shared),
+            "EXCLUSIVE" => Ok(LockType::Exclusive),
             _ => Err(self.err_coded(
                 &crate::parser_errors::ERR_UNKNOWN_ALTER_LOCK,
                 &format!("Unknown LOCK type '{name}'"),
@@ -53,15 +53,15 @@ impl Parser<'_> {
 
     /// Go `AlgorithmClause`. Go names the keyword, not the unknown algorithm,
     /// in the error.
-    pub(crate) fn parse_algorithm_clause(&mut self) -> PResult<AlterTableAlgorithm> {
+    pub(crate) fn parse_algorithm_clause(&mut self) -> PResult<AlgorithmType> {
         let keyword = self.peek().text.clone().into_owned();
         self.expect_kw(kw::ALGORITHM)?;
         self.accept_eq();
         let algorithm = match self.peek().keyword {
-            kw::DEFAULT => AlterTableAlgorithm::Default,
-            kw::COPY => AlterTableAlgorithm::Copy,
-            kw::INPLACE => AlterTableAlgorithm::Inplace,
-            kw::INSTANT => AlterTableAlgorithm::Instant,
+            kw::DEFAULT => AlgorithmType::Default,
+            kw::COPY => AlgorithmType::Copy,
+            kw::INPLACE => AlgorithmType::Inplace,
+            kw::INSTANT => AlgorithmType::Instant,
             _ if self.peek().kind == TokenKind::Ident => {
                 self.advance();
                 return Err(self.err_coded(

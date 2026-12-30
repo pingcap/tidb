@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use tidb_mysql::to_lowercase as identifier_to_lower;
 
-use crate::util::{back_quote, double_quotes, redact_url};
+use crate::util::{redact_url, restore_list, write_name, write_string};
 
 /// A traffic-capture, traffic-replay, or traffic-job command.
 ///
@@ -74,7 +74,7 @@ impl TrafficStmt {
         match self {
             Self::Capture { dir, options } => {
                 out.push_str("TRAFFIC CAPTURE TO ");
-                push_plain_string(out, dir);
+                write_string(out, dir);
                 for option in options {
                     out.push(' ');
                     option.restore_into(out);
@@ -82,7 +82,7 @@ impl TrafficStmt {
             }
             Self::Replay { dir, options } => {
                 out.push_str("TRAFFIC REPLAY FROM ");
-                push_plain_string(out, dir);
+                write_string(out, dir);
                 for option in options {
                     out.push(' ');
                     option.restore_into(out);
@@ -126,11 +126,11 @@ impl TrafficCaptureOption {
         match self {
             Self::Duration(value) => {
                 out.push_str("DURATION = ");
-                push_plain_string(out, value);
+                write_string(out, value);
             }
             Self::EncryptionMethod(value) => {
                 out.push_str("ENCRYPTION_METHOD = ");
-                push_plain_string(out, value);
+                write_string(out, value);
             }
             Self::Compress(value) => {
                 out.push_str("COMPRESS = ");
@@ -145,11 +145,11 @@ impl TrafficReplayOption {
         match self {
             Self::User(value) => {
                 out.push_str("USER = ");
-                push_plain_string(out, value);
+                write_string(out, value);
             }
             Self::Password(value) => {
                 out.push_str("PASSWORD = ");
-                push_plain_string(out, value);
+                write_string(out, value);
             }
             Self::Speed(value) => {
                 out.push_str("SPEED = ");
@@ -202,12 +202,7 @@ pub enum StatsObject {
 impl RefreshStatsStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("REFRESH STATS ");
-        for (index, object) in self.objects.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            object.restore_into(out);
-        }
+        restore_list(out, self.objects.iter(), ", ", |out, object| object.restore_into(out));
         if let Some(mode) = self.mode {
             out.push(' ');
             out.push_str(match mode {
@@ -287,13 +282,13 @@ impl StatsObject {
         match self {
             Self::Table { database, table } => {
                 if let Some(database) = database {
-                    out.push_str(&back_quote(database));
+                    write_name(out, database);
                     out.push('.');
                 }
-                out.push_str(&back_quote(table));
+                write_name(out, table);
             }
             Self::Database(database) => {
-                out.push_str(&back_quote(database));
+                write_name(out, database);
                 out.push_str(".*");
             }
             Self::Global => out.push_str("*.*"),
@@ -301,265 +296,31 @@ impl StatsObject {
     }
 }
 
-fn push_plain_string(out: &mut String, value: &str) {
-    out.push('\'');
-    out.push_str(&double_quotes(value));
-    out.push('\'');
-}
+crate::visitable!(enum TrafficStmt {
+    Capture { dir: _, options },
+    Replay { dir: _, options },
+    ShowJobs,
+    CancelJobs,
+});
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum TrafficCaptureOption {
+    Duration(_),
+    EncryptionMethod(_),
+    Compress(_),
+});
 
-impl crate::Visitable for TrafficStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Capture { dir, options } => {
-                for value in options.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = dir;
-                let _ = options;
-            }
-            Self::Replay { dir, options } => {
-                for value in options.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = dir;
-                let _ = options;
-            }
-            Self::ShowJobs => {}
-            Self::CancelJobs => {}
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(enum TrafficReplayOption {
+    User(_),
+    Password(_),
+    Speed(_),
+    ReadOnly(_),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Capture { dir, options } => {
-                for value in options.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = dir;
-                let _ = options;
-            }
-            Self::Replay { dir, options } => {
-                for value in options.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = dir;
-                let _ = options;
-            }
-            Self::ShowJobs => {}
-            Self::CancelJobs => {}
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct RefreshStatsStmt { objects, mode, cluster_wide: _ });
+crate::visitable!(leaf RefreshStatsMode);
 
-impl crate::Visitable for TrafficCaptureOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Duration(field_0) => {
-                let _ = field_0;
-            }
-            Self::EncryptionMethod(field_0) => {
-                let _ = field_0;
-            }
-            Self::Compress(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Duration(field_0) => {
-                let _ = field_0;
-            }
-            Self::EncryptionMethod(field_0) => {
-                let _ = field_0;
-            }
-            Self::Compress(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for TrafficReplayOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::User(field_0) => {
-                let _ = field_0;
-            }
-            Self::Password(field_0) => {
-                let _ = field_0;
-            }
-            Self::Speed(field_0) => {
-                let _ = field_0;
-            }
-            Self::ReadOnly(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::User(field_0) => {
-                let _ = field_0;
-            }
-            Self::Password(field_0) => {
-                let _ = field_0;
-            }
-            Self::Speed(field_0) => {
-                let _ = field_0;
-            }
-            Self::ReadOnly(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for RefreshStatsStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            objects,
-            mode,
-            cluster_wide,
-        } = self;
-        for value in objects.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = mode.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = objects;
-        let _ = mode;
-        let _ = cluster_wide;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            objects,
-            mode,
-            cluster_wide,
-        } = self;
-        for value in objects.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = mode.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = objects;
-        let _ = mode;
-        let _ = cluster_wide;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for RefreshStatsMode {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Lite => {}
-            Self::Full => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Lite => {}
-            Self::Full => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for StatsObject {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table { database, table } => {
-                let _ = database;
-                let _ = table;
-            }
-            Self::Database(field_0) => {
-                let _ = field_0;
-            }
-            Self::Global => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table { database, table } => {
-                let _ = database;
-                let _ = table;
-            }
-            Self::Database(field_0) => {
-                let _ = field_0;
-            }
-            Self::Global => {}
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum StatsObject {
+    Table { database: _, table: _ },
+    Database(_),
+    Global,
+});

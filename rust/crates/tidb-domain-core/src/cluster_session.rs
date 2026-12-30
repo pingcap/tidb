@@ -242,7 +242,7 @@ fn build_cluster_session_catalog(
                 // (`infoschema.loadSequence`); SHOW TABLES lists it and
                 // NEXTVAL/LASTVAL/SETVAL resolve against it. Skipping it here
                 // is what made `SELECT nextval(...)` answer 1146 on this tier.
-                return match auto_ids.sequence_allocator_for(db_id, &table) {
+                return match auto_ids.sequence_allocator_for(db_id, source) {
                     Some(sequence) => Some(TableEntry::Sequence(sequence)),
                     None => {
                         skipped.push(SkippedTable {
@@ -421,7 +421,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
             "app",
             "copy",
             &loaded.read_meta(),
-            tidb_ast::CreateTableTemporary::None,
+            tidb_ast::TemporaryKeyword::None,
             false,
         )
         .unwrap();
@@ -523,7 +523,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
                 ..TableInfo::default()
             };
             let loaded = cluster_table(&table, &AutoIdSource::Unavailable).unwrap();
-            let [nonpublic] = &loaded.deletable_columns()[loaded.columns().len()..] else {
+            let [nonpublic] = &loaded.deletable_cols()[loaded.columns().len()..] else {
                 panic!("the {state:?} column is carried as non-public");
             };
             assert_eq!(nonpublic.read().state, state);
@@ -1227,22 +1227,8 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
         use tidb_infoschema::cluster_catalog::{
             ClusterCatalogError, normalize_diff_loaded_table_info, with_meta_reader,
         };
-        let snapshot = self
-            .transactions
-            .open_snapshot_at(ts, "default")
-            .map_err(ClusterCatalogError::Snapshot)?;
-        snapshot.set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
-            read_timeout_ms: 3000,
-            ..Default::default()
-        });
-        // Go `meta.NewReader`: `RequestSourceInternal` / `InternalTxnMeta`.
-        snapshot.set_request_source(&tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
-            ..tidb_kv::RequestSource::default()
-        });
         let mut snapshot =
-            tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot::new(snapshot);
+            tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot(self.transactions.store(), ts);
         let mut info =
             with_meta_reader(&mut snapshot, |m| m.table(db_id, table_id))?.ok_or_else(|| {
                 ClusterCatalogError::Sql(tidb_terror::MysqlError::from_terror(
@@ -1254,13 +1240,14 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
             let info = tidb_model::GoShared::new(info);
             (info.clone(), TableEntry::View(info))
         } else if info.is_sequence() {
+            let info = tidb_model::GoShared::new(info);
             let sequence = self
                 .auto_ids
                 .sequence_allocator_for(db_id, &info)
                 .ok_or_else(|| {
                     ClusterCatalogError::Decode("sequence allocator unavailable".into())
                 })?;
-            (tidb_model::GoShared::new(info), TableEntry::Sequence(sequence))
+            (info, TableEntry::Sequence(sequence))
         } else {
             let table = tidb_table::table_from_meta::table_from_owned_meta(
                 info,
@@ -1294,23 +1281,9 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
         Vec<tidb_model::GoShared<TableInfo>>,
         tidb_infoschema::cluster_catalog::ClusterCatalogError,
     > {
-        use tidb_infoschema::cluster_catalog::{ClusterCatalogError, list_tables_v2};
-        let snapshot = self
-            .transactions
-            .open_snapshot_at(ts, "default")
-            .map_err(ClusterCatalogError::Snapshot)?;
-        snapshot.set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
-            read_timeout_ms: 3000,
-            ..Default::default()
-        });
-        // Go `meta.NewReader`: `RequestSourceInternal` / `InternalTxnMeta`.
-        snapshot.set_request_source(&tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
-            ..tidb_kv::RequestSource::default()
-        });
+        use tidb_infoschema::cluster_catalog::list_tables_v2;
         let mut snapshot =
-            tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot::new(snapshot);
+            tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot(self.transactions.store(), ts);
         list_tables_v2(&mut snapshot, db_id)
             .map(|tables| tables.into_iter().map(tidb_model::GoShared::new).collect())
     }

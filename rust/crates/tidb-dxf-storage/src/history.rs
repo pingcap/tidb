@@ -23,7 +23,7 @@ use tidb_dxf::{Task, TaskBase, TaskState, TaskType, TASK_STATE_FAILED, TASK_STAT
 use tidb_sqlescape::SqlArg;
 
 use crate::converter::{get_local_time, row2_task_basic, row2_task_error, zero_time};
-use crate::task_table::{sql_args, Arg};
+
 use crate::{
     exec_sql, is_cancelled_err, task_id_to_key, Result, SessionContext, StorageError, TaskManager, BASIC_TASK_COLUMNS,
     DEFAULT_SUBTASK_KEEP_DAYS,
@@ -140,13 +140,13 @@ impl TaskManager {
     /// # Errors
     /// A statement failed.
     pub fn transfer_subtasks2_history_with_session(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, task_id: i64) -> Result<()> {
-        let args = [Arg::Str(task_id_to_key(task_id))];
-        exec_sql(ctx, se, "insert into mysql.tidb_background_subtask_history select * from mysql.tidb_background_subtask where task_key = %?", &sql_args(&args))?;
+        let args = [SqlArg::from(task_id_to_key(task_id))];
+        exec_sql(ctx, se, "insert into mysql.tidb_background_subtask_history select * from mysql.tidb_background_subtask where task_key = %?", &args)?;
         // delete taskID subtask
         exec_sql(ctx,
             se,
             "delete from mysql.tidb_background_subtask where task_key = %?",
-            &sql_args(&args),
+            &args,
         )?;
         Ok(())
     }
@@ -170,7 +170,7 @@ impl TaskManager {
             task_id_strs.push(format!("{}", task.base.id));
             task_key_strs.push(format!("'{}'", task.base.id));
             update_meta_sql.push_str(" when %? then %?");
-            update_meta_args.extend([Arg::Int(task.base.id), Arg::Bytes(task.meta.clone())]);
+            update_meta_args.extend([SqlArg::Signed(task.base.id), SqlArg::bytes(Some(&task.meta))]);
         }
         let task_id_list = task_id_strs.join(", ");
         let task_key_list = task_key_strs.join(", ");
@@ -179,7 +179,7 @@ impl TaskManager {
 		where id in(", &task_id_list, ")"].concat());
         self.with_new_txn(ctx, &mut |se| {
             // sensitive data in meta might be redacted, need update first.
-            exec_sql(ctx, se, &update_meta_sql, &sql_args(&update_meta_args))?;
+            exec_sql(ctx, se, &update_meta_sql, &update_meta_args)?;
             exec_sql(ctx, se, &["
 			insert into mysql.tidb_global_task_history
 			select * from mysql.tidb_global_task
@@ -210,7 +210,7 @@ impl TaskManager {
         let mut count_args = Vec::with_capacity(1);
         if !keyspace.is_empty() {
             where_parts.push("t.keyspace = %?");
-            count_args.push(SqlArg::String(keyspace.as_bytes()));
+            count_args.push(SqlArg::string(keyspace.as_bytes()));
         }
         let mut data_args = count_args.clone();
         if page_token > 0 {

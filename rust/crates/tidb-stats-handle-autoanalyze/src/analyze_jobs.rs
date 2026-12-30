@@ -145,18 +145,14 @@ where
                     SqlArg::from(spec.schema.as_str()),
                     SqlArg::from(spec.table.as_str()),
                     SqlArg::from(spec.partition.as_str()),
-                    SqlArg::String(job_info),
+                    SqlArg::string(job_info),
                     SqlArg::from(ANALYZE_PENDING),
                     SqlArg::from(self.instance.as_str()),
                     SqlArg::Unsigned(self.process_id),
                 ],
             )?;
             let (rows, _) = tidb_stats_handle_util::exec_rows(sctx, "SELECT LAST_INSERT_ID()", &[])?;
-            job_id = match rows.first().and_then(|row| row.first()) {
-                Some(tidb_datatype::Datum::UInt(id)) => Some(*id),
-                Some(tidb_datatype::Datum::Int(id)) => Some(*id as u64),
-                _ => Some(0),
-            };
+            job_id = Some(rows.first().and_then(|row| row.first()).map_or(0, tidb_datatype::Datum::get_uint64));
             Ok(())
         });
         match result {
@@ -249,7 +245,7 @@ where
             });
             // NULL clears the reason of a cleanup that marked the job failed while its save still ran.
             let (state, fail_reason) = match fail_reason {
-                Some(reason) => (ANALYZE_FAILED, SqlArg::String(reason)),
+                Some(reason) => (ANALYZE_FAILED, SqlArg::string(reason)),
                 None => (ANALYZE_FINISHED, SqlArg::Null),
             };
             // process_id is NULL once the job ended, so that `KILL` cannot hit another process.

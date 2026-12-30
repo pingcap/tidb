@@ -73,7 +73,7 @@ fn test_check_privilege_with_roles_role_account_lookup() {
 
     let mut exact = auth(&stack, &users, "role_acct", "127.0.0.1", 2190);
     assert_eq!(q(&mut exact, "SELECT CURRENT_ROLE()"), [["NONE"]]);
-    assert!(registry.default_roles(&("role_acct".into(), "127.0.0.1".into())).is_empty());
+    assert!(registry.get_default_roles(&("role_acct".into(), "127.0.0.1".into())).is_empty());
     for name in ["ROLE_ADMIN", "BACKUP_ADMIN"] {
         assert!(!explicit("role_acct", "127.0.0.1", name), "{name}");
         assert!(!exact.request_dynamic_verification(name, false), "{name}");

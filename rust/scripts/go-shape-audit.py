@@ -133,6 +133,8 @@ def product_sources(crates):
         if "test" in base or "generated" in base:
             continue
         text = read(path)
+        if re.search(r'^#!\[cfg\((?:all\()?test\b', text, re.M):
+            continue
         tests += test_modules(text, path)
         sources.append((path, text))
     for path, text in sources:

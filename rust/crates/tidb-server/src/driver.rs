@@ -470,7 +470,7 @@ pub trait QuerySession {
     /// Go `clientConn.initInputEncoder`: this session's
     /// `@@character_set_client`, applied to string-family binary parameters
     /// before they reach expression or storage semantics.
-    fn input_charset(&self) -> Cow<'_, str> {
+    fn init_input_encoder(&self) -> Cow<'_, str> {
         Cow::Borrowed("utf8mb4")
     }
 
@@ -590,7 +590,7 @@ pub fn should_install_connection_alive<'a>(
         Stmt::Ddl(_) => false,
         Stmt::Admin(admin) => match &**admin {
             AdminStmt::Brie(brie) => !matches!(brie.kind, BrieKind::Backup | BrieKind::Restore),
-            AdminStmt::AnalyzeTable(_) | AdminStmt::AnalyzeIncremental(_) => false,
+            AdminStmt::AnalyzeTable(_) => false,
             _ => true,
         },
         Stmt::Dml(dml) => !matches!(&**dml, DmlStmt::LoadData(_) | DmlStmt::ImportInto(_)),

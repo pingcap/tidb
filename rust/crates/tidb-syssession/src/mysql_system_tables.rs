@@ -208,24 +208,6 @@ impl<'view> SystemRow<'view> {
         self.value(column)
     }
 
-    /// Reads one projected column, keeping "absent from the row value" apart
-    /// from "stored as SQL NULL".
-    ///
-    /// `Some(&Datum::Null)` is a row that stores NULL there; `None` is a row
-    /// with no entry for the column at all, which is every row written before
-    /// an `ALTER TABLE ... ADD COLUMN` and whose read value is the column's
-    /// `OriginDefaultValue`, not NULL. The row codec records an explicit NULL
-    /// (`RawRowValue::Null`) separately from a missing column
-    /// (`RawRowValue::Missing`), which is what makes the distinction
-    /// available at all.
-    ///
-    /// [`Self::datum`] collapses the two, which is right for the `mysql.*`
-    /// readers: their columns predate every row they read.
-    pub fn stored_datum(&self, column: &str) -> Result<Option<&Datum>, SystemTableError> {
-        let id = self.view.column_id(column)?;
-        Ok(self.values.get(&id))
-    }
-
     /// Returns the decoded values keyed by stored column ID. Writers use this
     /// to edit a system row without losing columns they do not interpret.
     #[must_use]
@@ -283,30 +265,24 @@ impl<'view> SystemRow<'view> {
     /// refused rather than wrapped; use [`Self::u64`] for the columns that
     /// legitimately hold one (`mysql.stats_meta.version` is a TSO).
     pub fn i64(&self, column: &str) -> Result<Option<i64>, SystemTableError> {
-        let Some(datum) = self.value(column)? else {
-            return Ok(None);
-        };
-        match datum {
-            Datum::Int(value) => Ok(Some(*value)),
-            Datum::UInt(value) => i64::try_from(*value)
-                .map(Some)
-                .map_err(|_| self.wrong_value(column, "a signed integer", datum)),
-            other => Err(self.wrong_value(column, "an integer", other)),
-        }
+        self.integer(column, "a signed integer")
     }
 
     /// Reads an integer column as `u64`.
     pub fn u64(&self, column: &str) -> Result<Option<u64>, SystemTableError> {
+        self.integer(column, "an unsigned integer")
+    }
+
+    fn integer<T: TryFrom<i64> + TryFrom<u64>>(&self, column: &str, expected: &'static str) -> Result<Option<T>, SystemTableError> {
         let Some(datum) = self.value(column)? else {
             return Ok(None);
         };
-        match datum {
-            Datum::UInt(value) => Ok(Some(*value)),
-            Datum::Int(value) => u64::try_from(*value)
-                .map(Some)
-                .map_err(|_| self.wrong_value(column, "an unsigned integer", datum)),
-            other => Err(self.wrong_value(column, "an integer", other)),
-        }
+        let value = match datum {
+            Datum::Int(value) => T::try_from(*value).ok(),
+            Datum::UInt(value) => T::try_from(*value).ok(),
+            other => return Err(self.wrong_value(column, "an integer", other)),
+        };
+        value.map(Some).ok_or_else(|| self.wrong_value(column, expected, datum))
     }
 
     /// Reads a `DOUBLE` column as `f64`.

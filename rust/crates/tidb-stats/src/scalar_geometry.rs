@@ -112,7 +112,7 @@ fn seconds_of_day(core: CoreTime) -> i64 {
 /// (MinDatetime for date/datetime, MinTimestamp for timestamp). TIMESTAMP
 /// values outside the legal range are clamped just outside the valid scalar
 /// range so estimates stay finite and ordered.
-fn time_to_scalar(value: Time) -> f64 {
+fn convert_mysql_time_to_scalar(value: Time) -> f64 {
     let core = value.core_time();
     if value.kind() == TimeType::Timestamp {
         // Go `types.MinTimestamp` / `types.MaxTimestamp`.
@@ -155,7 +155,7 @@ pub fn convert_datum_to_scalar(value: &Datum, common_prefix_length: usize) -> f6
         Datum::UInt(value) => *value as f64,
         Datum::Duration(value) => value.nanoseconds() as f64,
         Datum::Decimal(value) => value.to_f64(),
-        Datum::Time(value) => time_to_scalar(*value),
+        Datum::Time(value) => convert_mysql_time_to_scalar(*value),
         Datum::String(value) => bytes_to_scalar(value.bytes(), common_prefix_length),
         Datum::Bytes(value) => bytes_to_scalar(value, common_prefix_length),
         Datum::MinNotNull => -f64::MAX,

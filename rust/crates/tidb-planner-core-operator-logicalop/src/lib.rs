@@ -850,10 +850,10 @@ impl LogicalPlan {
             | Self::Aggregation(_) => child(0),
             Self::MaxOneRow(_) => true,
             Self::Join(join) => match join.join_type {
-                tidb_planner_core_base::LogicalJoinType::Semi
-                | tidb_planner_core_base::LogicalJoinType::AntiSemi
-                | tidb_planner_core_base::LogicalJoinType::LeftOuterSemi
-                | tidb_planner_core_base::LogicalJoinType::AntiLeftOuterSemi => child(0),
+                tidb_planner_core_base::JoinType::Semi
+                | tidb_planner_core_base::JoinType::AntiSemi
+                | tidb_planner_core_base::JoinType::LeftOuterSemi
+                | tidb_planner_core_base::JoinType::AntiLeftOuterSemi => child(0),
                 _ => child(0) && child(1),
             },
             _ => false,
@@ -973,7 +973,7 @@ impl LogicalPlan {
         match self {
             Self::Selection(op) => op.pull_up_constant_predicates(),
             Self::Projection(projection) => {
-                if !projection.can_be_eliminated_loose() {
+                if !projection.can_projection_be_eliminated_loose() {
                     return Vec::new();
                 }
                 let Some(child) = projection.base.children().first() else {
@@ -1035,33 +1035,14 @@ impl LogicalPlan {
     /// [`fold::fold_owned`], so depth costs no host stack. Each operator's
     /// body writes its own stats, so after this returns `Ok` every node in
     /// the tree carries a profile.
-    ///
-    /// // boundary: `SCtx().GetSessionVars().TiDBOptJoinReorderThreshold` —
-    /// Go reads it ambiently inside `EstimateFullJoinRowCount`; this method
-    /// passes `DefTiDBOptJoinReorderThreshold` (`0`,
-    /// `vardef/tidb_vars.go`). A caller with live session variables uses
-    /// [`rewrite::recursive_derive_stats`] directly.
     pub fn recursive_derive_stats(
-        &mut self,
-        col_groups: &[Vec<Column>],
-        data_source_stats: &dyn rewrite::DataSourceStatsDeriver,
-    ) -> Result<(StatsInfo, bool), PlanError> {
-        let plan = std::mem::replace(self, Self::TableDual(Box::new(LogicalTableDual::default())));
-        let (plan, result) =
-            rewrite::recursive_derive_stats(plan, col_groups.to_vec(), 0, data_source_stats);
-        *self = plan;
-        result
-    }
-
-    /// Derives statistics with the same session context as the logical rules.
-    pub fn recursive_derive_stats_with_context(
         &mut self,
         col_groups: &[Vec<Column>],
         context: &crate::plan_context::RuleContext<'_>,
     ) -> Result<(StatsInfo, bool), PlanError> {
         let plan = std::mem::replace(self, Self::TableDual(Box::new(LogicalTableDual::default())));
         let (plan, result) =
-            rewrite::recursive_derive_stats_with_context(plan, col_groups.to_vec(), context);
+            rewrite::recursive_derive_stats(plan, col_groups.to_vec(), context);
         *self = plan;
         result
     }
@@ -1156,9 +1137,9 @@ impl LogicalPlan {
                 if left_keys.len() > 1
                     && matches!(
                         op.join_type,
-                        tidb_planner_core_base::LogicalJoinType::Inner
-                            | tidb_planner_core_base::LogicalJoinType::LeftOuter
-                            | tidb_planner_core_base::LogicalJoinType::RightOuter
+                        tidb_planner_core_base::JoinType::Inner
+                            | tidb_planner_core_base::JoinType::LeftOuter
+                            | tidb_planner_core_base::JoinType::RightOuter
                     )
                 {
                     left_keys.sort_by_key(|column| column.unique_id);
@@ -1170,12 +1151,12 @@ impl LogicalPlan {
                 // (`p.Children()[0].Schema()` / `p.Children()[1].Schema()`);
                 // only the schema itself may be absent.
                 let outer_schema = match op.join_type {
-                    tidb_planner_core_base::LogicalJoinType::LeftOuter
-                    | tidb_planner_core_base::LogicalJoinType::LeftOuterSemi
-                    | tidb_planner_core_base::LogicalJoinType::AntiLeftOuterSemi => {
+                    tidb_planner_core_base::JoinType::LeftOuter
+                    | tidb_planner_core_base::JoinType::LeftOuterSemi
+                    | tidb_planner_core_base::JoinType::AntiLeftOuterSemi => {
                         self.children()[0].schema()
                     }
-                    tidb_planner_core_base::LogicalJoinType::RightOuter => {
+                    tidb_planner_core_base::JoinType::RightOuter => {
                         self.children()[1].schema()
                     }
                     _ => None,

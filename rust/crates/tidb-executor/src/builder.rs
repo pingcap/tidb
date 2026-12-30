@@ -40,7 +40,6 @@ use tidb_executor_join::hash_join_v1::{HashJoinCtxV1, HashJoinKeys, HashJoinV1Bu
 use tidb_executor_join::index_lookup_hash_join::IndexNestedLoopHashJoin;
 use tidb_executor_join::index_lookup_join::{HashKeys, IndexLookUpJoin, IndexLookUpJoinBuild, InnerCtx, OuterCtx};
 use tidb_executor_join::joiner::new_joiner;
-use tidb_executor_join::joiner::JoinType as JoinerType;
 use tidb_executor_join::joiner::JoinerChunkSizes;
 use tidb_executor_join::merge_join::{MergeJoinBuild, MergeJoinExec, MergeJoinTable};
 use tidb_table::tables::RowDecodeContext;
@@ -71,7 +70,7 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_hack::GoCaseCompare;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::BatchPointGetPlan;
 use tidb_planner_core_operator_physicalop::PhysicalIndexScan;
 use tidb_planner_core_operator_physicalop::PhysicalMemTable;
@@ -83,9 +82,9 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use crate::batch_point_get::batch_point_get_executor;
 use crate::index_merge_reader::{build_partial_index_worker, build_partial_table_worker, index_merge_partition_indexes};
 use crate::internal_exec::{GoExecutorTrace, SqlKillerCheckExec, go_executor_next_region};
-use crate::mem_reader::{build_mem_index_lookup_reader, build_mem_index_merge_reader, build_mem_index_reader, build_mem_table_reader, temporary_table_snapshot, union_cache_under_buffer};
+use crate::mem_reader::{build_mem_index_lookup_reader, build_mem_index_merge_reader, build_mem_index_reader, build_mem_table_reader, temporary_table_snapshot, TxnMemBuffer};
 use crate::mem_table_retrieval::{MEMTABLE_RETRIEVER_TABLES, MEMTABLE_RETRIEVER_UNCHARGED_TABLES, MemoryTableRowsOrRetriever, cluster_table_reader_read, memory_table_rows, retrieval_error};
-use crate::point_get::{point_get_executor, register_snapshot_stats_on_close, with_select_lock};
+use crate::point_get::{point_get_executor, register_snapshot_stats_on_close};
 use tidb_ast::Stmt;
 use tidb_driver_error::DriverError;
 use tidb_planner::common_plans::Plan;
@@ -389,7 +388,7 @@ impl CteStorageMap {
     }
 
     /// Go `loadOrStoreCTEStorages`.
-    fn load_or_store(&self, id: i32) -> Arc<CteStorages> {
+    fn load_or_store_cte_storages(&self, id: i32) -> Arc<CteStorages> {
         Arc::clone(self.0.get_or_init(Arc::default).lock().unwrap().entry(id).or_default())
     }
 
@@ -636,7 +635,7 @@ impl<'a> ExecutorBuilder<'a> {
                 init_cap,
                 max_chunk_size,
             )
-            .with_alloc_pool(ctx.chunk_allocator()),
+            .with_alloc_pool(ctx.get_chunk_allocator()),
             limit.offset,
             limit.count,
             child,
@@ -716,7 +715,7 @@ impl<'a> ExecutorBuilder<'a> {
         let left_exec = self.build(left_plan)?;
         let right_exec = self.build(right_plan)?;
         let (left_types, right_types) = (left_exec.ret_field_types(), right_exec.ret_field_types());
-        let inner_is_left = join.join_type == LogicalJoinType::RightOuter;
+        let inner_is_left = join.join_type == JoinType::RightOuter;
         let default_values = if join.default_values.is_empty() {
             let inner_types = if inner_is_left { left_types } else { right_types };
             vec![tidb_datatype::Datum::Null; inner_types.len()]
@@ -727,7 +726,7 @@ impl<'a> ExecutorBuilder<'a> {
         let other_conditions = join_other_conditions(&join.other_conditions, left_exec.schema(), right_exec.schema())?;
         let joiner = new_joiner(
             ctx.clone(),
-            joiner_type(join.join_type),
+            join.join_type,
             inner_is_left,
             &default_values,
             other_conditions,
@@ -738,7 +737,7 @@ impl<'a> ExecutorBuilder<'a> {
             joiner_chunk_sizes(ctx),
         );
         let table = |child_index, child: &dyn Executor, keys: &[Column], filters: &[Expression]| {
-            let join_keys = keys.iter().cloned().map(Expression::Column).collect::<Vec<_>>();
+            let join_keys = tidb_expr::column::column_2_exprs(&keys);
             Ok::<_, DriverError>(MergeJoinTable::new(
                 child_index,
                 resolve_expressions(&join_keys, child.schema())?,
@@ -931,7 +930,7 @@ impl<'a> ExecutorBuilder<'a> {
                 dual.row_count,
                 ctx.executor_chunk_sizes().1,
             )
-            .with_alloc_pool(ctx.chunk_allocator()),
+            .with_alloc_pool(ctx.get_chunk_allocator()),
             dual.row_count,
         )) as Box<dyn Executor>)
     }
@@ -1044,16 +1043,7 @@ impl<'a> ExecutorBuilder<'a> {
                         .is_none_or(|extractor| extractor.keeps_row(&names, row))
                 })
                 .map(|row| {
-                    offsets
-                        .iter()
-                        .map(|offset| {
-                            row.get(*offset).cloned().ok_or_else(|| {
-                                DriverError::unsupported(
-                                    "a memory-table row is shorter than its declared schema",
-                                )
-                            })
-                        })
-                        .collect_results()
+                    row_columns(row, &offsets)
                 })
                 .collect_results()
         };
@@ -1238,7 +1228,7 @@ impl<'a> ExecutorBuilder<'a> {
         let worker_conditions = conditions.clone();
         let joiner = new_joiner(
             ctx.clone(),
-            joiner_type(apply.hash_join.join_type),
+            apply.hash_join.join_type,
             apply.hash_join.inner_child_idx == 0,
             &default_values,
             conditions,
@@ -1304,7 +1294,7 @@ impl<'a> ExecutorBuilder<'a> {
                     );
                     let worker_joiner = new_joiner(
                         worker_ctx.clone(),
-                        joiner_type(apply.hash_join.join_type),
+                        apply.hash_join.join_type,
                         apply.hash_join.inner_child_idx == 0,
                         &default_values,
                         worker_conditions,
@@ -1332,7 +1322,7 @@ impl<'a> ExecutorBuilder<'a> {
                         outer,
                         outer_filter,
                         workers,
-                        apply.hash_join.join_type != LogicalJoinType::Inner,
+                        apply.hash_join.join_type != JoinType::Inner,
                         apply.keep_order,
                         apply.can_use_cache,
                         worker_ctx.clone(),
@@ -1350,7 +1340,7 @@ impl<'a> ExecutorBuilder<'a> {
             inner_filter,
             apply.outer_schema.clone(),
             joiner,
-            apply.hash_join.join_type != LogicalJoinType::Inner,
+            apply.hash_join.join_type != JoinType::Inner,
             apply.can_use_cache,
             ctx.clone(),
         );
@@ -1367,7 +1357,7 @@ impl<'a> ExecutorBuilder<'a> {
         // Go `buildMaxOneRow`: `SetInitCap(2)`, `SetMaxChunkSize(2)` over
         // `newBaseExecutor`, whose `AllocPool` is the session's.
         let executor_meta = ExecutorMeta::new(plan_schema_owned(plan)?, i64::from(plan.base().base.id()), 2, 2)
-            .with_alloc_pool(ctx.chunk_allocator());
+            .with_alloc_pool(ctx.get_chunk_allocator());
         Ok(Box::new(crate::max_one_row::MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
     }
 
@@ -1485,7 +1475,7 @@ impl<'a> ExecutorBuilder<'a> {
         let children_used = join_children_used_cols(plan, join.join_type, &left_schema, &right_schema)?;
         let joiner = new_joiner(
             ctx.clone(),
-            joiner_type(join.join_type),
+            join.join_type,
             inner_is_left,
             &default_values,
             other_conditions,
@@ -1705,16 +1695,7 @@ impl<'a> ExecutorBuilder<'a> {
             let mut rows = rows
                 .iter()
                 .map(|row| {
-                    offsets
-                        .iter()
-                        .map(|offset| {
-                            row.get(*offset).cloned().ok_or_else(|| {
-                                DriverError::unsupported(
-                                    "a memory-table row is shorter than its declared schema",
-                                )
-                            })
-                        })
-                        .collect_results()
+                    row_columns(row, &offsets)
                 })
                 .collect_results()?;
             if let Some(position) = handle_position {
@@ -1799,10 +1780,7 @@ impl<'a> ExecutorBuilder<'a> {
         physical_table_id: i64,
         index_id: Option<i64>,
     ) -> Result<Box<dyn Executor>, DriverError> {
-        let table = self
-            .is
-            .physical_kv_table_by_id(physical_table_id)
-            .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
+        let table = physical_table(&self.is, physical_table_id)?;
         Ok(Box::new(CopIndexUsageExec::new(
             executor,
             table.table_id(),
@@ -1868,9 +1846,7 @@ impl<'a> ExecutorBuilder<'a> {
         // then let the index-partial sources overtake the table ones while
         // keeping their relative order inside each wave.
         let mut built: Vec<(bool, i64, Box<dyn PartialHandleSource>)> = Vec::new();
-        let client = crate::statement_store(ctx)
-            .client()
-            .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
+        let client = crate::cop_client(crate::statement_store_ref(ctx))?;
         let table_info = table.read_meta();
         // Go `v.HandleCols`.
         let handle_cols = reader
@@ -2178,47 +2154,46 @@ impl<'a> ExecutorBuilder<'a> {
 
     /// Go `buildPointGet`.
     fn build_point_get(&mut self, plan: &PhysicalPlan, point: &PointGetPlan) -> Result<Box<dyn Executor>, DriverError> {
-        let catalog = self.is;
-        self.build_point_reader(plan, point.select_lock, point.table_id, |plan, ctx, snapshot_stats| {
+        let locks_as_select = point.select_lock.is_some();
+        self.build_point_reader(plan, point.lock, locks_as_select, |ctx, catalog, snapshot_stats| {
             point_get_executor(plan, point, catalog, ctx, snapshot_stats)
         })
     }
 
     /// Go `buildBatchPointGet`.
     fn build_batch_point_get(&mut self, plan: &PhysicalPlan, batch: &BatchPointGetPlan) -> Result<Box<dyn Executor>, DriverError> {
-        let catalog = self.is;
-        self.build_point_reader(plan, batch.select_lock, batch.table_id, |plan, ctx, snapshot_stats| {
+        let locks_as_select = batch.select_lock.is_some();
+        self.build_point_reader(plan, batch.lock, locks_as_select, |ctx, catalog, snapshot_stats| {
             batch_point_get_executor(plan, batch, catalog, ctx, snapshot_stats)
         })
     }
 
     /// The part `buildPointGet` and `buildBatchPointGet` have in common: a
-    /// locking read reads in `inSelectLockStmt`, at the for-update timestamp,
-    /// under `SelectLockExec`.
+    /// locking read reads in `inSelectLockStmt`, at the for-update timestamp
+    /// (a DML's own point read is already there), and sets `hasLock`.
     fn build_point_reader(
         &mut self,
         plan: &PhysicalPlan,
-        select_lock: Option<(tidb_planner_core_operator_logicalop::SelectLockType, u64)>,
-        table_id: i64,
-        build: impl Fn(
-            &PhysicalPlan,
+        lock: bool,
+        locks_as_select: bool,
+        build: impl FnOnce(
             &crate::StmtContext,
+            &SessionExtendedInfoSchema,
             Option<Arc<tikv_client::SnapshotRuntimeStats>>,
         ) -> Result<Box<dyn Executor>, DriverError>,
     ) -> Result<Box<dyn Executor>, DriverError> {
         let reader = |b: &mut ExecutorBuilder<'_>| {
             b.get_snapshot_ts()?;
-            let ctx = b.ctx;
             let snapshot_stats = b.point_snapshot_runtime_stats();
-            with_select_lock(plan, select_lock, table_id, b.is, ctx, |plan| {
-                let executor = build(plan, ctx, snapshot_stats.clone())?;
-                Ok(register_snapshot_stats_on_close(executor, ctx, plan, snapshot_stats.as_ref()))
-            })
+            let executor = build(b.ctx, b.is, snapshot_stats.clone())?;
+            b.has_lock |= lock;
+            Ok(register_snapshot_stats_on_close(executor, b.ctx, plan, snapshot_stats.as_ref()))
         };
-        if select_lock.is_none() {
-            return reader(self);
+        if locks_as_select {
+            self.in_select_lock_stmt(reader)
+        } else {
+            reader(self)
         }
-        self.in_select_lock_stmt(reader)
     }
 
     #[inline(never)] // seldom run: kept out of its hot caller
@@ -2279,17 +2254,7 @@ impl<'a> ExecutorBuilder<'a> {
                 if column.id == tidb_model::column::EXTRA_COMMIT_TS_ID {
                     return Ok(SampleOutputColumn::ExtraCommitTs);
                 }
-                table
-                    .columns()
-                    .iter()
-                    .position(|stored| stored.read().id == column.id)
-                    .map(SampleOutputColumn::Stored)
-                    .ok_or_else(|| {
-                        DriverError::unsupported(format!(
-                            "table-sample output column {} is absent from physical table {}",
-                            column.id, table.table_id()
-                        ))
-                    })
+                stored_column_offset(table, column.id).map(SampleOutputColumn::Stored)
             })
             .collect_results()?;
         let stores = tables
@@ -2337,7 +2302,7 @@ impl<'a> ExecutorBuilder<'a> {
                 ti.use_recursive = true;
             }
         }
-        let storages = self.cte_storages.load_or_store(id_for_storage);
+        let storages = self.cte_storages.load_or_store_cte_storages(id_for_storage);
         let mut producer_slot = storages.producer.lock().unwrap();
         if let Some(producer) = producer_slot.as_ref() {
             return cte_reader(plan, cte, Arc::clone(producer), ctx);
@@ -2522,7 +2487,7 @@ pub(crate) fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: impl I
         Some(types) => ExecutorMeta::new_with_types(schema, Arc::clone(types), id, init_cap, max_chunk_size),
         None => ExecutorMeta::new_shared(schema, id, init_cap, max_chunk_size),
     }
-    .with_alloc_pool(ctx.chunk_allocator())
+    .with_alloc_pool(ctx.get_chunk_allocator())
 }
 
 fn only_child(plan: &PhysicalPlan) -> Result<&PhysicalPlan, DriverError> {
@@ -2700,10 +2665,10 @@ pub(crate) fn correlated_table_range_rebuilder(
             TableRangeHandle::Int(None) => {
                 return Err(tidb_driver_error::ExecError::internal("primary-key handle column is missing"));
             }
-            TableRangeHandle::Int(Some(pk_tp)) => tidb_ranger::ranger::build_table_range_in(&access, pk_tp, 0, &evaluate)
+            TableRangeHandle::Int(Some(pk_tp)) => tidb_ranger::ranger::build_table_range(&access, pk_tp, 0, &evaluate)
                 .map_err(|error| tidb_driver_error::ExecError::internal(format!("{error:?}")))?
                 .ranges,
-            TableRangeHandle::Common(idx_cols, idx_col_lens) => tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+            TableRangeHandle::Common(idx_cols, idx_col_lens) => tidb_ranger::detacher::detach_cond_and_build_range_for_index(
                 &access,
                 idx_cols,
                 idx_col_lens,
@@ -2736,7 +2701,7 @@ pub(crate) fn table_with_plan_index<'a>(
     let Some(hypo) = ctx.hypo_indexes().and_then(|hypo| hypo.index_by_id(index_id)) else {
         return Ok(table);
     };
-    let index = tidb_table::table_from_meta::kv_index(&tidb_model::GoShared::new(hypo.clone()), table.deletable_columns())?;
+    let index = tidb_table::table_from_meta::kv_index(&tidb_model::GoShared::new(hypo.clone()), table.deletable_cols())?;
     Arc::make_mut(table.to_mut()).add_index(index, false);
     Ok(table)
 }
@@ -3034,7 +2999,7 @@ fn attach_adaptive_limit_controller(
         let outer = index_join.outer_child_mut()?.adaptive_limit_node()?;
         let controller = if outer.is::<crate::index_lookup::IndexLookUpExecutor>() {
             let index_lookup = outer.downcast_mut::<crate::index_lookup::IndexLookUpExecutor>()?;
-            if !index_lookup.adaptive_limit_eligible() {
+            if !index_lookup.adaptive_limit_index_lookup_eligible() {
                 return None;
             }
             let mut config = lookup_config(index_lookup.index_paging());
@@ -3083,7 +3048,7 @@ fn attach_adaptive_limit_controller(
         return Some(controller);
     }
     let index_lookup = root.downcast_mut::<crate::index_lookup::IndexLookUpExecutor>()?;
-    if !index_lookup.adaptive_limit_eligible() {
+    if !index_lookup.adaptive_limit_index_lookup_eligible() {
         return None;
     }
     let mut config = lookup_config(index_lookup.index_paging());
@@ -3179,19 +3144,6 @@ pub(crate) fn embedded_table_scan(plan: &PhysicalPlan) -> Option<&PhysicalTableS
     }
 }
 
-fn joiner_type(join_type: LogicalJoinType) -> JoinerType {
-    match join_type {
-        LogicalJoinType::Inner => JoinerType::Inner,
-        LogicalJoinType::LeftOuter => JoinerType::LeftOuter,
-        LogicalJoinType::RightOuter => JoinerType::RightOuter,
-        LogicalJoinType::Semi => JoinerType::SemiJoin,
-        LogicalJoinType::AntiSemi => JoinerType::AntiSemiJoin,
-        LogicalJoinType::LeftOuterSemi => JoinerType::LeftOuterSemiJoin,
-        LogicalJoinType::AntiLeftOuterSemi => JoinerType::AntiLeftOuterSemiJoin,
-        LogicalJoinType::FullOuter => JoinerType::FullOuter,
-    }
-}
-
 /// Go `errors.Annotate(exeerrors.ErrBuildExecutor, message)`.
 fn build_executor_error(message: &'static str) -> DriverError {
     DriverError::Mysql(
@@ -3222,7 +3174,7 @@ fn join_other_conditions(
 /// Each child's columns a physical join outputs ([`mark_children_used_cols`]).
 fn join_children_used_cols(
     plan: &PhysicalPlan,
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     left_schema: &Schema,
     right_schema: &Schema,
 ) -> Result<(Vec<usize>, Vec<usize>), DriverError> {
@@ -3274,13 +3226,13 @@ fn join_output_offsets(
 /// child schema and `join_output_offsets` cannot place it.
 fn physical_join_output_offsets(
     plan: &PhysicalPlan,
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     left_schema: &Schema,
     right_schema: &Schema,
 ) -> Result<Vec<usize>, DriverError> {
     let schema = plan_schema(plan)?;
     match join_type {
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => {
             let mut offsets = schema.columns[..schema.len().saturating_sub(1)]
                 .iter()
                 .map(|output| {
@@ -3406,9 +3358,7 @@ impl DataReaderBuilder {
             }
             _ => return Ok(None),
         };
-        let table = catalog
-            .physical_kv_table_by_id(table_id)
-            .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
+        let table = physical_table(catalog, table_id)?;
         let usage_index_id = usage_index_id
             .or_else(|| tidb_executor_internal_exec::index_usage_reporter::get_cluster_index_id(&table));
         let table_info = table.read_meta();
@@ -4130,12 +4080,12 @@ impl IndexJoinInnerStats {
 /// which Go's joiner, appending the left columns before the right, cannot
 /// produce.
 fn mark_children_used_cols(
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     output_offsets: &[usize],
     left_width: usize,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let offsets = match join_type {
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => {
             &output_offsets[..output_offsets.len().saturating_sub(1)]
         }
         _ => output_offsets,
@@ -4182,7 +4132,7 @@ fn build_hash_join_from_child_execs(
     right: Box<dyn Executor>,
     ctx: &crate::StmtContext,
 ) -> Result<HashJoinV1Exec<crate::StmtContext>, DriverError> {
-    let is_full_outer_join = join.join_type == LogicalJoinType::FullOuter;
+    let is_full_outer_join = join.join_type == JoinType::FullOuter;
     if is_full_outer_join && join.use_outer_to_build {
         return Err(build_executor_error("full outer join only supports UseOuterToBuild=false"));
     }
@@ -4234,7 +4184,7 @@ fn build_hash_join_from_child_execs(
     // probe rows.
     let outer_joiner = |outer_is_left: bool, conditions: Vec<Expression>| {
         let (join_type, inner_types) =
-            if outer_is_left { (JoinerType::LeftOuter, &rhs_types) } else { (JoinerType::RightOuter, &lhs_types) };
+            if outer_is_left { (JoinType::LeftOuter, &rhs_types) } else { (JoinType::RightOuter, &lhs_types) };
         joiner(join_type, !outer_is_left, &vec![tidb_datatype::Datum::Null; inner_types.len()], conditions, false)
     };
     let joiners = (0..join.concurrency)
@@ -4245,7 +4195,7 @@ fn build_hash_join_from_child_execs(
                     full_join_build_joiner: Some(outer_joiner(left_is_build_side, other_conditions.clone())),
                 }
             } else {
-                let join_type = joiner_type(join.join_type);
+                let join_type = join.join_type;
                 let conditions = other_conditions.clone();
                 ProbeJoiners {
                     joiner: joiner(join_type, inner_is_left, &default_values, conditions, is_null_aware),
@@ -4275,7 +4225,7 @@ fn build_hash_join_from_child_execs(
             memory: ctx.statement_memory(),
             vectorized: ctx.enable_vectorized_expression(),
             concurrency: join.concurrency,
-            join_type: joiner_type(join.join_type),
+            join_type: join.join_type,
             is_null_eq: join.is_null_eq.clone(),
             is_null_aware,
             use_outer_to_build: join.use_outer_to_build,
@@ -4403,7 +4353,7 @@ fn build_hash_join_v2_from_child_execs(
         physical_join_output_offsets(plan, join.join_type, left.schema(), right.schema())?;
     let outer_semi = matches!(
         join.join_type,
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
     );
     let child_output_count = offsets.len() - usize::from(outer_semi);
     // Keep each side's requested order, as Go markChildrenUsedCols does.
@@ -4435,7 +4385,7 @@ fn build_hash_join_v2_from_child_execs(
         meta(ctx, plan, native_schema),
         HashJoinV2Plan {
             concurrency: join.concurrency,
-            join_type: joiner_type(join.join_type),
+            join_type: join.join_type,
             right_as_build_side,
             build_key_indices,
             probe_key_indices,
@@ -4528,25 +4478,40 @@ pub(crate) fn table_output_columns(
             if column.id == tidb_model::column::EXTRA_ROW_CHECKSUM_ID {
                 return Ok(HandleOutputColumn::RowChecksum);
             }
-            table
-                .columns()
-                .iter()
-                .position(|stored| stored.read().id == column.id)
-                .map(HandleOutputColumn::Stored)
-                .ok_or_else(|| {
-                    DriverError::unsupported(format!(
-                        "retained table output column {} is absent from physical table {}",
-                        column.id, table.table_id()
-                    ))
-                })
+            stored_column_offset(table, column.id).map(HandleOutputColumn::Stored)
         })
         .collect_results()
+}
+
+fn physical_table(catalog: &SessionExtendedInfoSchema, id: i64) -> Result<Arc<crate::TableCommon>, DriverError> {
+    catalog
+        .physical_kv_table_by_id(id)
+        .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))
+}
+
+/// A memory table's row as its scan reads it.
+fn row_columns(row: &[tidb_datatype::Datum], offsets: &[usize]) -> Result<Vec<tidb_datatype::Datum>, DriverError> {
+    offsets
+        .iter()
+        .map(|offset| {
+            row.get(*offset)
+                .cloned()
+                .ok_or_else(|| DriverError::unsupported("a memory-table row is shorter than its declared schema"))
+        })
+        .collect_results()
+}
+
+/// Where `table` stores the output column `id`.
+fn stored_column_offset(table: &crate::TableCommon, id: i64) -> Result<usize, DriverError> {
+    table.columns().iter().position(|stored| stored.read().id == id).ok_or_else(|| {
+        DriverError::unsupported(format!("output column {id} is absent from physical table {}", table.table_id()))
+    })
 }
 
 /// Go `PhysicalLock`'s executor (`SelectLockExec`) around an already built
 /// `child`: a locking read inside a transaction locks every row it returns.
 /// A shared lock is a no-op unless the session promotes it.
-pub(crate) fn select_lock_executor(
+fn select_lock_executor(
     lock: &tidb_planner_core_operator_physicalop::PhysicalLock,
     child: Box<dyn Executor>,
     selected: tidb_sessionctx::select_lock::SelectedLockKeys,
@@ -4611,24 +4576,14 @@ pub(crate) fn select_lock_executor(
             }));
         }
     }
-    let locker = selected
-        .lock_in_execution()
-        .then(|| {
-            lock_store.map(|store| {
-                crate::select_lock::StatementLocker::new(
-                    store,
-                    locked_table_ids,
-                    ctx.clone(),
-                    selected.lock_state(),
-                )
-            })
-        })
-        .flatten();
-    let mut executor = SelectLockExec::new(child, expressions, selected).with_wait(wait);
-    if let Some(locker) = locker {
-        executor = executor.with_locker(locker);
-    }
-    Ok(Box::new(executor) as Box<dyn Executor>)
+    // Go `SelectLockExec.Next`: "If there's no handle" it returns the
+    // child's rows and locks nothing.
+    let Some(store) = lock_store else {
+        return Ok(child);
+    };
+    let locker =
+        crate::select_lock::StatementLocker::new(store, locked_table_ids, ctx.clone(), selected.lock_state());
+    Ok(Box::new(SelectLockExec::new(child, expressions, wait, locker)))
 }
 
 /// How long a locking read waits on a held key: its clause's `NOWAIT` or
@@ -4651,7 +4606,7 @@ pub(crate) fn lock_wait_time(
 /// whether the key is one partition's physical ID: a static-pruned read
 /// names its partition, whose row keys are that partition's and whose rows
 /// carry no partition-ID column.
-pub(crate) fn locked_table(catalog: &SessionExtendedInfoSchema, table_id: i64) -> Option<(&tidb_table::tables::TableCommon, bool)> {
+fn locked_table(catalog: &SessionExtendedInfoSchema, table_id: i64) -> Option<(&tidb_table::tables::TableCommon, bool)> {
     if let Some(table) = catalog.kv_table_by_id(table_id) {
         return Some((table, false));
     }
@@ -4803,9 +4758,7 @@ pub(crate) fn build_index_scan_output_offsets(
 ) -> Result<Vec<u32>, crate::ExecError> {
     let mut output_offsets = Vec::with_capacity(p.by_items.len() + handle_len + usize::from(need_extra_output_col));
     for item in &p.by_items {
-        let tidb_expr::expression::Expression::Column(column) = &item.expr else {
-            return Err(crate::ExecError::internal("Not support non-column in orderBy pushed down"));
-        };
+        let column = by_item_column(item)?;
         let position = p
             .base
             .base
@@ -4850,21 +4803,22 @@ pub(crate) fn column_type(column: &tidb_expr::column::Column) -> FieldType {
     column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), FieldType::clone)
 }
 
+/// The column a pushed-down order orders by.
+pub(crate) fn by_item_column(
+    item: &tidb_expression_aggregation::ByItems,
+) -> Result<&tidb_expr::column::Column, crate::ExecError> {
+    match &item.expr {
+        tidb_expr::expression::Expression::Column(column) => Ok(column),
+        _ => Err(crate::ExecError::internal("Not support non-column in orderBy pushed down")),
+    }
+}
+
 /// Go `collectColIdxFromByItems`'s input: the plan column identity
-/// (`unique_id`) of each item. A
-/// non-column item is Go's "Not support non-column in orderBy pushed down".
+/// (`unique_id`) of each item.
 fn by_item_column_ids(
     items: &[tidb_expression_aggregation::ByItems],
 ) -> Result<Vec<i64>, DriverError> {
-    items
-        .iter()
-        .map(|item| match &item.expr {
-            tidb_expr::expression::Expression::Column(column) => Ok(column.unique_id),
-            _ => Err(DriverError::unsupported(
-                "Not support non-column in orderBy pushed down",
-            )),
-        })
-        .collect()
+    items.iter().map(|item| Ok(by_item_column(item)?.unique_id)).collect()
 }
 
 fn union_scan_reader(plan: &PhysicalPlan) -> Result<Option<UnionScanReader>, DriverError> {
@@ -5006,9 +4960,8 @@ struct UnionScanSource {
     reader: UnionScanReader,
     table: Arc<tidb_table::tables::TableCommon>,
     handle_offsets: Vec<usize>,
-    snapshot: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
-    cache_table: Option<Arc<tidb_kv::mem_buffer::MemBufferSnapshot>>,
-    mem_snapshot: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    cache_table: bool,
+    buffer: TxnMemBuffer,
 }
 
 /// The [`UnionScanSource`] of a union scan over `reader_plan`, or `None`
@@ -5064,19 +5017,25 @@ fn union_scan_source(
     // Go `handleCachedTable`: a cached table read inside its lease reads the
     // in-memory copy, which `getSnapIter` unions under the buffer, and its
     // reader is a dummy (`setDummy`); its schema may not hold the commit
-    // timestamp.
-    if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
-        validate_cached_table_schema(&*plan_schema(plan)?)?;
-    }
-    let cache_table = cached_table_data(&table, ctx, true);
+    // timestamp. An index merge reads the storage.
+    let cache_table = if matches!(reader_plan, PhysicalPlan::IndexMergeReader(_)) {
+        None
+    } else {
+        if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
+            validate_cached_table_schema(&*plan_schema(plan)?)?;
+        }
+        cached_table_data(&table, ctx, true)
+    };
     // Go `getSnapIter`: the session's temporary table data, when it has any,
     // or else the table's cache, read under the buffer.
     let temporary_table_data = temporary_table_snapshot(ctx, &ranges)?;
-    let mem_snapshot = match temporary_table_data.as_ref().or(cache_table.as_ref()) {
-        Some(snap_cache) => union_cache_under_buffer(snap_cache, &snapshot),
-        None => Arc::clone(&snapshot),
-    };
-    Ok(Some(UnionScanSource { reader, table, handle_offsets, snapshot, cache_table, mem_snapshot }))
+    Ok(Some(UnionScanSource {
+        reader,
+        table,
+        handle_offsets,
+        cache_table: cache_table.is_some(),
+        buffer: TxnMemBuffer { mem_buffer: snapshot, snap_cache: temporary_table_data.or(cache_table) },
+    }))
 }
 
 /// Go `buildUnionScanFromReader`: the union scan over `child`, the reader
@@ -5091,10 +5050,10 @@ fn build_union_scan_from_reader(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<crate::union_scan::UnionScanExec<crate::StmtContext>, DriverError> {
-    let UnionScanSource { reader, table, handle_offsets, snapshot, cache_table, mem_snapshot } = source;
+    let UnionScanSource { reader, table, handle_offsets, cache_table, buffer } = source;
     // Go `handleCachedTable`: the reader is a dummy that only provides its KV
     // ranges, and the mem reader reads the cache under the buffer.
-    if cache_table.is_some() {
+    if cache_table {
         set_reader_dummy(child.as_mut());
     }
     let schema = child.schema().clone();
@@ -5167,21 +5126,6 @@ fn build_union_scan_from_reader(
         .cloned()
         .collect::<Vec<_>>();
     let conditions_with_vir_col = resolve_expressions(&conditions_with_vir_col, &schema)?;
-    let columns = schema
-        .columns
-        .iter()
-        .zip(&types)
-        .map(|(column, field_type)| crate::union_scan::UnionScanColumn {
-            id: column.id,
-            name: column
-                .orig_name
-                .rsplit('.')
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
-            field_type: field_type.clone(),
-        })
-        .collect();
     // Go `us.virtualColumnIndex = x.virtualColumnIndex` (or
     // `buildVirtualColumnIndex(us.Schema(), us.columns)`): the mem reader
     // decodes the stored columns, and the union scan evaluates the virtual
@@ -5207,7 +5151,7 @@ fn build_union_scan_from_reader(
     // Go `UnionScanExec.open`'s mem reader of the reader below it.
     let build_added_rows = match reader_plan {
         PhysicalPlan::IndexMergeReader(merge) => build_mem_index_merge_reader(
-            Arc::clone(&mem_snapshot),
+            buffer.clone(),
             &table,
             merge,
             union_scan_conditions,
@@ -5217,7 +5161,7 @@ fn build_union_scan_from_reader(
             reader.keep_order,
         )?,
         PhysicalPlan::IndexLookUpReader(_) => build_mem_index_lookup_reader(
-            Arc::clone(&mem_snapshot),
+            buffer.clone(),
             table.meta(),
             reader.index_id.ok_or_else(|| DriverError::unsupported("an index lookup's union scan has no index"))?,
             union_scan_conditions,
@@ -5226,7 +5170,7 @@ fn build_union_scan_from_reader(
             reader.keep_order,
         )?,
         PhysicalPlan::IndexReader(_) => build_mem_index_reader(
-            Arc::clone(&mem_snapshot),
+            buffer.clone(),
             &table.read_meta(),
             reader.index_id.ok_or_else(|| DriverError::unsupported("an index reader's union scan has no index"))?,
             union_scan_conditions,
@@ -5235,7 +5179,7 @@ fn build_union_scan_from_reader(
             reader.keep_order,
         )?,
         _ => build_mem_table_reader(
-            Arc::clone(&mem_snapshot),
+            buffer.clone(),
             table.meta(),
             union_scan_conditions,
             &schema,
@@ -5247,16 +5191,12 @@ fn build_union_scan_from_reader(
         crate::union_scan::UnionScanSpec {
             meta: meta(ctx, plan, schema),
             child,
-            mem_buf_snap: Box::new(snapshot),
-            added_rows_iter: Box::new(crate::mem_reader::DefaultRowsIter::new(Vec::new())),
-            build_added_rows: Some(build_added_rows),
+            mem_buf_snap: buffer.mem_buffer,
+            build_added_rows,
             conditions_with_vir_col,
-            columns,
             table_record_id: reader.table_id,
             virtual_column_index,
-            cache_table: cache_table.is_some(),
-            partition_id_map: std::collections::BTreeSet::new(),
-            keep_order: reader.keep_order,
+            cache_table,
             compare_exec: crate::union_scan::CompareExec {
                 collators,
                 used_index,

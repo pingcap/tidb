@@ -879,11 +879,14 @@ fn resource_group_payload_is_typed_end_to_end() {
                     tidb_ast::ResourceGroupRunawayRule::RequestUnit(7)
                 ),
                 tidb_ast::ResourceGroupRunawayOption::Action(
-                    tidb_ast::ResourceGroupRunawayAction::SwitchGroup(name)
+                    tidb_ast::ResourceGroupRunawayActionOption {
+                        r#type: tidb_ast::RunawayActionType::SWITCH_GROUP,
+                        switch_group_name: name,
+                    }
                 ),
                 tidb_ast::ResourceGroupRunawayOption::Watch(
                     tidb_ast::ResourceGroupRunawayWatch {
-                        watch_type: tidb_ast::RunawayWatchType::Plan,
+                        watch_type: tidb_ast::RunawayWatchType::PLAN,
                         duration: None,
                     }
                 )

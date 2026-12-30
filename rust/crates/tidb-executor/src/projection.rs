@@ -58,7 +58,7 @@ impl ProjectionContext for tidb_exprctx::NoColumns {
         exec: &mut ProjectionExec<Self>,
         req: &mut Chunk,
     ) -> Option<Result<(), ExecError>> {
-        Some(exec.parallel_next(req))
+        Some(exec.parallel_execute(req))
     }
 }
 
@@ -71,7 +71,7 @@ impl ProjectionContext for crate::StmtContext {
         exec: &mut ProjectionExec<Self>,
         req: &mut Chunk,
     ) -> Option<Result<(), ExecError>> {
-        Some(exec.parallel_next(req))
+        Some(exec.parallel_execute(req))
     }
 }
 
@@ -313,7 +313,7 @@ impl ParallelProjection {
 impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
     /// Go `parallelExecute`: the next output in fetch order once its worker
     /// (or, at the end, the fetcher) reports it done.
-    fn parallel_next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+    fn parallel_execute(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.grow_and_reset(self.meta.max_chunk_size());
         self.parent_req_rows
             .store(i64::try_from(req.required_rows()).unwrap_or(i64::MAX), Ordering::SeqCst);
@@ -1223,7 +1223,7 @@ mod tests {
             None
         }
 
-        fn param_value(&self, _order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+        fn get_param_value(&self, _order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
             let call = {
                 let mut state = self.gate.state.lock().unwrap();
                 state.0 += 1;
@@ -1255,7 +1255,7 @@ mod tests {
             exec: &mut ProjectionExec<Self>,
             req: &mut Chunk,
         ) -> Option<Result<(), ExecError>> {
-            Some(exec.parallel_next(req))
+            Some(exec.parallel_execute(req))
         }
     }
 

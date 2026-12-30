@@ -17,6 +17,7 @@ tidb-timer = { path = "../tidb-timer" }
 tidb-metrics = { path = "../tidb-metrics" }
 prometheus = { version = "0.14", default-features = false }
 tidb-logutil = { path = "../tidb-logutil" }
+tidb-util = { path = "../tidb-util" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 chrono.workspace = true
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }

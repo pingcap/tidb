@@ -26,14 +26,6 @@
 //!
 //! # Boundaries
 //!
-//! - `boundary: kvproto`. Go imports `github.com/pingcap/kvproto/pkg/deadlock`
-//!   for `DeadlockResponse`. Of that generated type this package touches
-//!   exactly four scalars — `Entry.Txn`, `Entry.WaitForTxn`, `Entry.KeyHash`
-//!   and `DeadlockKeyHash` — so [`WaitForEntry`] and [`DeadlockResponse`] are
-//!   declared here as plain structs holding those four `u64`s. The protobuf
-//!   fields this package never reads (`Entry.Key`, `Entry.ResourceGroupTag`,
-//!   `WaitChain`) are not modeled, and neither is the wire encoding; when
-//!   `tidb-proto` grows the deadlock service these become type aliases.
 //! - `boundary: unistore/config`. Go takes `*config.Config` and reads one
 //!   field, `PessimisticTxn.WakeUpDelayDuration`. [`Config`] is that one field,
 //!   with [`Config::default`] carrying `config.DefaultConf`'s value of 100ms.
@@ -69,6 +61,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tidb_goruntime::chan::{bounded, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
+use tidb_proto::deadlock::DeadlockResponse;
 use std::time::{Duration, Instant};
 
 /// Go `LockNoWait`: the pessimistic-lock wait time meaning "do not wait".
@@ -99,35 +92,6 @@ impl Default for Config {
     }
 }
 
-/// `boundary: kvproto` — `deadlock.WaitForEntry`, whole. This package reads
-/// only the three scalars; the TiKV deadlock detector (`tidb_unistore_tikv::detector`) fills the diagnostic pair
-/// as well, and both share this one type rather than keeping two shapes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WaitForEntry {
-    /// The transaction that is blocked.
-    pub txn: u64,
-    /// The transaction holding the lock it is blocked on.
-    pub wait_for_txn: u64,
-    /// The hash of the locked key.
-    pub key_hash: u64,
-    /// `Key`, the locked key itself — diagnostics only.
-    pub key: Vec<u8>,
-    /// `ResourceGroupTag` — diagnostics only.
-    pub resource_group_tag: Vec<u8>,
-}
-
-/// `boundary: kvproto` — `deadlock.DeadlockResponse`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DeadlockResponse {
-    /// The wait edge that closed the cycle.
-    pub entry: WaitForEntry,
-    /// The hash of the key whose lock completes the deadlock cycle.
-    pub deadlock_key_hash: u64,
-    /// `WaitChain`: the cycle, each entry waiting for the next; the waiter's
-    /// deadlock error carries it.
-    pub wait_chain: Vec<WaitForEntry>,
-}
-
 /// Go `WakeupWaitTime`: the implementation of the variable
 /// `wake-up-delay-duration`.
 ///
@@ -147,7 +111,7 @@ pub const WAKE_UP_THIS_WAITER: WakeupWaitTime = WakeupWaitTime(0);
 pub const WAKEUP_DELAY_TIMEOUT: WakeupWaitTime = WakeupWaitTime(1);
 
 /// Go `WaitResult`: what a [`Waiter::wait`] call resolved to.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct WaitResult {
     /// Set when the deadlock detector, not the lock holder, ended the wait.
     pub deadlock_resp: Option<DeadlockResponse>,
@@ -427,7 +391,8 @@ impl Manager {
     /// answered for.
     pub fn wake_up_for_deadlock(&self, resp: &DeadlockResponse) {
         let mut waiter: Option<Arc<Waiter>> = None;
-        let wait_for_key_hash = resp.entry.key_hash;
+        let entry = resp.entry.as_ref().expect("the detector's answer names its wait");
+        let wait_for_key_hash = entry.key_hash;
         {
             let mut queues = lock(&self.waiting_queues);
             if let Some(q) = queues.get(&wait_for_key_hash).map(Arc::clone) {
@@ -435,7 +400,7 @@ impl Manager {
                     let mut waiters = lock(&q.waiters);
                     // there should be no duplicated waiters
                     let found = waiters.iter().position(|cur| {
-                        cur.start_ts == resp.entry.txn && cur.key_hash == resp.entry.key_hash
+                        cur.start_ts == entry.txn && cur.key_hash == entry.key_hash
                     });
                     if let Some(i) = found {
                         waiter = Some(waiters.remove(i));
@@ -466,6 +431,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use tidb_proto::deadlock::WaitForEntry;
     use super::*;
     use tidb_goruntime::sync::Barrier;
     use std::thread;
@@ -520,12 +486,12 @@ mod tests {
         // basic wake up for deadlock test
         let waiter = mgr.new_waiter(3, 4, key_hash, timeout);
         let resp = DeadlockResponse {
-            entry: WaitForEntry {
+            entry: Some(WaitForEntry {
                 txn: 3,
                 wait_for_txn: 4,
                 key_hash,
                 ..WaitForEntry::default()
-            },
+            }),
             deadlock_key_hash: 30192,
             ..DeadlockResponse::default()
         };
@@ -533,9 +499,10 @@ mod tests {
         let res = recv(&waiter);
         assert!(res.deadlock_resp.is_some());
         let got = res.deadlock_resp.unwrap();
-        assert_eq!(3, got.entry.txn);
-        assert_eq!(4, got.entry.wait_for_txn);
-        assert_eq!(key_hash, got.entry.key_hash);
+        let got_entry = got.entry.as_ref().unwrap();
+        assert_eq!(3, got_entry.txn);
+        assert_eq!(4, got_entry.wait_for_txn);
+        assert_eq!(key_hash, got_entry.key_hash);
         assert_eq!(30192, got.deadlock_key_hash);
         // verify queue deleted from map. Go checks key 4 — the lock TS, not the
         // key hash — which was never a map key; kept as written.
@@ -604,9 +571,12 @@ mod tests {
                 mgr.wake_up(wait_for_txn, commit_ts, &[i * 10]);
             } else {
                 resp.deadlock_key_hash = deadlock_key_hash;
-                resp.entry.txn = i;
-                resp.entry.wait_for_txn = wait_for_txn;
-                resp.entry.key_hash = i * 10;
+                resp.entry = Some(WaitForEntry {
+                    txn: i,
+                    wait_for_txn,
+                    key_hash: i * 10,
+                    ..WaitForEntry::default()
+                });
                 mgr.wake_up_for_deadlock(&resp);
             }
         }

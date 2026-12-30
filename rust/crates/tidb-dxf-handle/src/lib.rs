@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use tidb_dxf::{ExtraParams, Task, TaskBase, TaskType, TASK_STATE_FAILED, TASK_STATE_PAUSED, TASK_STATE_REVERTED, TASK_STATE_SUCCEED};
 use tidb_dxf_storage::{get_dxf_svc_task_mgr, get_task_manager, StorageError};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{Context, CtxError};
 use tidb_log::{Field, Value};
 
@@ -464,8 +465,8 @@ pub fn update_pause_scale_in_flag(ctx: &tidb_gocontext::Context, flag: &tidb_dxf
             se,
             "REPLACE INTO mysql.tidb(variable_name, variable_value) VALUES(%?, %?)",
             &[
-                tidb_sqlescape::SqlArg::String(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes()),
-                tidb_sqlescape::SqlArg::String(bytes.as_bytes()),
+                tidb_sqlescape::SqlArg::string(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes()),
+                tidb_sqlescape::SqlArg::string(bytes.as_bytes()),
             ],
         )
         .map(drop)

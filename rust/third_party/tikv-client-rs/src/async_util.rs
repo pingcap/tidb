@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+pub(crate) use gostd::context::thread_token;
 use thiserror::Error;
 use tokio::sync::Notify;
 
@@ -276,17 +277,6 @@ impl ShardedNotify {
             }
         }
     }
-}
-
-/// This thread's token: picks its shard of what threads update apart.
-pub(crate) fn thread_token() -> usize {
-    thread_local! {
-        static TOKEN: usize = {
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        };
-    }
-    TOKEN.with(|token| *token)
 }
 
 /// A scope's live children, Go `cancelCtx.children`: a cancel reaches them

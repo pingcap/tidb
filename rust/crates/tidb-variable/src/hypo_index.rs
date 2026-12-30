@@ -111,7 +111,7 @@ impl HypoIndexes {
     /// `Name.O`, their key parts re-pointed at the clone's offsets. `None`
     /// means no hidden column was needed: the table plans as it is.
     #[must_use]
-    pub fn table_info_for(
+    pub fn get_hypo_index_table_info(
         &self,
         database: &str,
         table: &tidb_model::TableInfo,

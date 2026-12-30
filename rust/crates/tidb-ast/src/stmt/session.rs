@@ -1,5 +1,6 @@
+use crate::util::restore_list;
 use crate::{
-    util::{back_quote, double_quotes},
+    util::{write_name, write_string},
     BeginStmt, CompletionType, Expr, PrepareSource, SetResourceGroupStmt, SetSessionStatesStmt,
     SetStmt, UserSpec,
 };
@@ -68,7 +69,7 @@ impl SessionStmt {
         match self {
             Self::Use(db) => {
                 out.push_str("USE ");
-                out.push_str(&back_quote(db));
+                write_name(out, db);
             }
             Self::Set(set) => set.restore_into(out, context),
             Self::SetPassword(set_password) => set_password.restore_into(out),
@@ -78,7 +79,7 @@ impl SessionStmt {
             Self::SetSessionStates(set_session_states) => set_session_states.restore_into(out),
             Self::Prepare { name, source } => {
                 out.push_str("PREPARE ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(" FROM ");
                 match source {
                     PrepareSource::Sql(sql) => {
@@ -86,32 +87,25 @@ impl SessionStmt {
                         if sql.is_empty() {
                             crate::format::note_restore_error("An error occurred while restore PrepareStmt");
                         }
-                        out.push('\'');
-                        out.push_str(&double_quotes(sql));
-                        out.push('\'');
+                        write_string(out, sql);
                     }
                     PrepareSource::Var(name) => {
                         out.push('@');
-                        out.push_str(&back_quote(name));
+                        write_name(out, name);
                     }
                 }
             }
             Self::Execute { name, using } => {
                 out.push_str("EXECUTE ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 if !using.is_empty() {
                     out.push_str(" USING ");
-                    for (i, expression) in using.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        expression.restore_into_with_context(out, context);
-                    }
+                    restore_list(out, using.iter(), ",", |out, expression| expression.restore_into_with_context(out, context));
                 }
             }
             Self::Deallocate(name) => {
                 out.push_str("DEALLOCATE PREPARE ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::Begin(begin) => begin.restore_into(out),
             Self::Commit(completion) => {
@@ -157,21 +151,22 @@ pub struct RoleIdentity {
 
 impl RoleIdentity {
     pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str(&back_quote(&self.role));
+        write_name(out, &self.role);
         if !self.host.is_empty() {
             out.push('@');
-            out.push_str(&back_quote(&self.host));
+            write_name(out, &self.host);
         }
     }
 }
 
-/// The mutually exclusive selection modes accepted by `SET ROLE`.
+/// Go `SetRoleStmtType` with its role list: what `SET ROLE` activates and
+/// what `SET DEFAULT ROLE` (never `Default` or `AllExcept`) makes default.
 ///
 /// Keeping the role lists inside their applicable variants makes invalid AST
 /// states (for example `SET ROLE ALL` with an arbitrary role list) impossible
 /// to construct.
 #[derive(Debug, Clone, PartialEq)]
-pub enum SetRoleSelection {
+pub enum SetRoleStmtType {
     /// Activate the account's default roles.
     Default,
     /// Activate no roles.
@@ -180,49 +175,44 @@ pub enum SetRoleSelection {
     All,
     /// Activate every granted role except these roles.
     AllExcept(Vec<RoleIdentity>),
-    /// Activate exactly these roles.
-    Roles(Vec<RoleIdentity>),
+    /// Go `SetRoleRegular`: exactly these roles.
+    Regular(Vec<RoleIdentity>),
 }
 
 /// The complete parser-visible payload of `SET ROLE`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetRoleStmt {
     /// The role-selection request.
-    pub selection: SetRoleSelection,
+    pub set_role_opt: SetRoleStmtType,
+}
+
+impl SetRoleStmtType {
+    fn restore_into(&self, out: &mut String) {
+        match self {
+            Self::Default => out.push_str(" DEFAULT"),
+            Self::None => out.push_str(" NONE"),
+            Self::All => out.push_str(" ALL"),
+            Self::AllExcept(roles) => {
+                out.push_str(" ALL EXCEPT");
+                restore_roles(out, roles);
+            }
+            Self::Regular(roles) => restore_roles(out, roles),
+        }
+    }
 }
 
 impl SetRoleStmt {
     fn restore_into(&self, out: &mut String) {
         out.push_str("SET ROLE");
-        match &self.selection {
-            SetRoleSelection::Default => out.push_str(" DEFAULT"),
-            SetRoleSelection::None => out.push_str(" NONE"),
-            SetRoleSelection::All => out.push_str(" ALL"),
-            SetRoleSelection::AllExcept(roles) => {
-                out.push_str(" ALL EXCEPT");
-                restore_roles(out, roles);
-            }
-            SetRoleSelection::Roles(roles) => restore_roles(out, roles),
-        }
+        self.set_role_opt.restore_into(out);
     }
-}
-
-/// The mutually exclusive assignment modes accepted by `SET DEFAULT ROLE`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DefaultRoleSelection {
-    /// Clear every default role.
-    None,
-    /// Make every granted role a default role.
-    All,
-    /// Make exactly these roles default roles.
-    Roles(Vec<RoleIdentity>),
 }
 
 /// The complete parser-visible payload of `SET DEFAULT ROLE`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetDefaultRoleStmt {
     /// The requested default-role selection.
-    pub selection: DefaultRoleSelection,
+    pub set_role_opt: SetRoleStmtType,
     /// The accounts whose defaults change.
     pub users: Vec<UserSpec>,
 }
@@ -230,11 +220,7 @@ pub struct SetDefaultRoleStmt {
 impl SetDefaultRoleStmt {
     fn restore_into(&self, out: &mut String) {
         out.push_str("SET DEFAULT ROLE");
-        match &self.selection {
-            DefaultRoleSelection::None => out.push_str(" NONE"),
-            DefaultRoleSelection::All => out.push_str(" ALL"),
-            DefaultRoleSelection::Roles(roles) => restore_roles(out, roles),
-        }
+        self.set_role_opt.restore_into(out);
         out.push_str(" TO");
         for (index, user) in self.users.iter().enumerate() {
             out.push(' ');
@@ -280,9 +266,8 @@ impl SetPasswordStmt {
             out.push_str(" FOR ");
             user.restore_into(out);
         }
-        out.push_str("='");
-        out.push_str(&double_quotes(&self.password));
-        out.push('\'');
+        out.push_str("=");
+        write_string(out, &self.password);
         if self.retain_current_password {
             out.push_str(" RETAIN CURRENT PASSWORD");
         }
@@ -309,419 +294,35 @@ impl SetPasswordStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum SessionStmt {
+    Use(_),
+    Set(child),
+    SetPassword(child),
+    SetRole(child),
+    SetDefaultRole(child),
+    SetResourceGroup(child),
+    SetSessionStates(child),
+    Prepare { name: _, source },
+    Execute { name: _, using },
+    Deallocate(_),
+    Begin(child),
+    Commit(child),
+    Rollback { savepoint: _, completion },
+    Savepoint(_),
+    ReleaseSavepoint(_),
+});
 
-impl crate::Visitable for SessionStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Use(field_0) => {
-                let _ = field_0;
-            }
-            Self::Set(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetPassword(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetRole(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetDefaultRole(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetResourceGroup(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetSessionStates(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Prepare { name, source } => {
-                if !crate::Visitable::accept(source, visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = source;
-            }
-            Self::Execute { name, using } => {
-                for value in using.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = name;
-                let _ = using;
-            }
-            Self::Deallocate(field_0) => {
-                let _ = field_0;
-            }
-            Self::Begin(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Commit(completion) => {
-                if !crate::Visitable::accept(completion, visitor) {
-                    return false;
-                }
-            }
-            Self::Rollback {
-                savepoint,
-                completion,
-            } => {
-                if !crate::Visitable::accept(completion, visitor) {
-                    return false;
-                }
-                let _ = savepoint;
-            }
-            Self::Savepoint(field_0) => {
-                let _ = field_0;
-            }
-            Self::ReleaseSavepoint(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(struct RoleIdentity { role: _, host: _ });
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Use(field_0) => {
-                let _ = field_0;
-            }
-            Self::Set(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetPassword(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetRole(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetDefaultRole(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetResourceGroup(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetSessionStates(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Prepare { name, source } => {
-                if !crate::Visitable::accept_ref(source, visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = source;
-            }
-            Self::Execute { name, using } => {
-                for value in using.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = name;
-                let _ = using;
-            }
-            Self::Deallocate(field_0) => {
-                let _ = field_0;
-            }
-            Self::Begin(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Commit(completion) => {
-                if !crate::Visitable::accept_ref(completion, visitor) {
-                    return false;
-                }
-            }
-            Self::Rollback {
-                savepoint,
-                completion,
-            } => {
-                if !crate::Visitable::accept_ref(completion, visitor) {
-                    return false;
-                }
-                let _ = savepoint;
-            }
-            Self::Savepoint(field_0) => {
-                let _ = field_0;
-            }
-            Self::ReleaseSavepoint(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum SetRoleStmtType {
+    Default,
+    None,
+    All,
+    AllExcept(child),
+    Regular(child),
+});
 
-impl crate::Visitable for RoleIdentity {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { role, host } = self;
-        let _ = role;
-        let _ = host;
-        visitor.leave(self)
-    }
+crate::visitable!(struct SetRoleStmt { set_role_opt });
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { role, host } = self;
-        let _ = role;
-        let _ = host;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SetRoleSelection {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::None => {}
-            Self::All => {}
-            Self::AllExcept(field_0) => {
-                for value in field_0.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-            Self::Roles(field_0) => {
-                for value in field_0.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::None => {}
-            Self::All => {}
-            Self::AllExcept(field_0) => {
-                for value in field_0.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-            Self::Roles(field_0) => {
-                for value in field_0.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SetRoleStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { selection } = self;
-        if !crate::Visitable::accept(selection, visitor) {
-            return false;
-        }
-        let _ = selection;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { selection } = self;
-        if !crate::Visitable::accept_ref(selection, visitor) {
-            return false;
-        }
-        let _ = selection;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for DefaultRoleSelection {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::All => {}
-            Self::Roles(field_0) => {
-                for value in field_0.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::All => {}
-            Self::Roles(field_0) => {
-                for value in field_0.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SetDefaultRoleStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { selection, users } = self;
-        if !crate::Visitable::accept(selection, visitor) {
-            return false;
-        }
-        for value in users.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = selection;
-        let _ = users;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { selection, users } = self;
-        if !crate::Visitable::accept_ref(selection, visitor) {
-            return false;
-        }
-        for value in users.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = selection;
-        let _ = users;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SetPasswordStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            user,
-            password,
-            retain_current_password,
-        } = self;
-        if let Some(value) = user.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = user;
-        let _ = password;
-        let _ = retain_current_password;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            user,
-            password,
-            retain_current_password,
-        } = self;
-        if let Some(value) = user.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = user;
-        let _ = password;
-        let _ = retain_current_password;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct SetDefaultRoleStmt { set_role_opt, users });
+crate::visitable!(struct SetPasswordStmt { user, password: _, retain_current_password: _ });

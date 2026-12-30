@@ -83,10 +83,10 @@ pub trait MutateContext: tidb_exprctx::Columns + Send + Sync {
     fn new_collation_enabled(&self) -> bool;
 
     /// Go `GetStatisticsSupport().UpdatePhysicalTableDelta`.
-    fn update_delta_for_table(&self, physical_table_id: i64, delta: i64, count: i64);
+    fn update_physical_table_delta(&self, physical_table_id: i64, delta: i64, count: i64);
 
     /// Go `GetMutateBuffers`: the transaction's staged writes.
-    fn staged_writes(&self) -> &tidb_kv::staged_writes::StagedWrites;
+    fn get_mutate_buffers(&self) -> &tidb_kv::staged_writes::StagedWrites;
 
     /// A shared handle to [`Self::staged_writes`].
     fn staged_writes_handle(&self) -> std::sync::Arc<tidb_kv::staged_writes::StagedWrites>;
@@ -104,15 +104,15 @@ pub trait MutateContext: tidb_exprctx::Columns + Send + Sync {
     fn writes_untouched_indices(&self) -> bool;
 
     /// Go `GetRowEncodingConfig`.
-    fn row_encoding_config(&self) -> RowEncodingConfig;
+    fn get_row_encoding_config(&self) -> RowEncodingConfig;
 
     /// Go `GetRowIDShardGenerator`: the shard a batch of row ids takes.
-    fn next_row_id_shard(&self, count: u64) -> u64;
+    fn get_row_id_shard_generator(&self, count: u64) -> u64;
     /// Go `GetReservedRowIDAlloc`: the statement's reserved row ids.
     fn get_reserved_row_id_alloc(&self) -> Option<&tidb_hack::go_plain::GoPlain<tidb_stmtctx::ReservedRowIdAlloc>>;
 
     /// Go `GetTemporaryTableSupport().GetTemporaryTableSizeLimit`.
-    fn tmp_table_max_size(&self) -> i64;
+    fn get_temporary_table_size_limit(&self) -> i64;
 
     /// Go `GetTemporaryTableSupport().AddTemporaryTableToTxn`: `None` when
     /// the context has no session transaction (Go's `ok == false`).

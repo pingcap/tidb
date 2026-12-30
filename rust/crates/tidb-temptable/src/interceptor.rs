@@ -39,7 +39,7 @@ pub type TemporaryTableKinds = Arc<tidb_goruntime::sync::RwLock<HashMap<i64, Tem
 /// intercepts (Go passes it to every `On*` call).
 #[derive(Debug)]
 pub struct TemporaryTableSnapshotInterceptor {
-    snap: Box<dyn ClusterSnapshot>,
+    snap: Arc<dyn ClusterSnapshot>,
     is: TemporaryTableKinds,
     session_data: Option<Arc<Mutex<TemporaryTableData>>>,
 }
@@ -49,10 +49,10 @@ pub struct TemporaryTableSnapshotInterceptor {
 /// as it is.
 #[must_use]
 pub fn session_snapshot_interceptor(
-    snap: Box<dyn ClusterSnapshot>,
+    snap: Arc<dyn ClusterSnapshot>,
     is: TemporaryTableKinds,
     session_data: Option<Arc<Mutex<TemporaryTableData>>>,
-) -> Result<TemporaryTableSnapshotInterceptor, Box<dyn ClusterSnapshot>> {
+) -> Result<TemporaryTableSnapshotInterceptor, Arc<dyn ClusterSnapshot>> {
     if is
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -67,7 +67,7 @@ impl TemporaryTableSnapshotInterceptor {
     /// Go `NewTemporaryTableSnapshotInterceptor`.
     #[must_use]
     pub fn new(
-        snap: Box<dyn ClusterSnapshot>,
+        snap: Arc<dyn ClusterSnapshot>,
         is: TemporaryTableKinds,
         session_data: Option<Arc<Mutex<TemporaryTableData>>>,
     ) -> Self {

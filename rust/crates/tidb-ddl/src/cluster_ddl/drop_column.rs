@@ -18,7 +18,7 @@
 //! indexes that go with it to the delete range. A rolling-back ADD COLUMN
 //! runs the same steps from delete-only.
 
-use super::add_index::{action_step, partition_ids};
+use super::add_index::{waiting_step, action_step, get_partition_ids};
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -81,7 +81,7 @@ fn check_drop_column_with_mlog_base_constraint(
     info: &TableInfo,
     column: &str,
 ) -> Result<(), DdlPlanError> {
-    let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = info.mlog_id();
     if mlog_id == 0 {
         return Ok(());
     }
@@ -106,7 +106,7 @@ fn check_drop_column_with_mlog_base_constraint(
 
 /// Go `checkDropColumn`. `Ok(Err((if_exists, error)))` when the column is
 /// not there (the job is cancelled).
-fn check_drop_column_in_owner(
+fn check_drop_column(
     catalog: &SessionExtendedInfoSchema,
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
@@ -182,7 +182,7 @@ pub(super) fn on_drop_column(
         column,
         indexes,
         args,
-    } = match check_drop_column_in_owner(catalog, txn, active)? {
+    } = match check_drop_column(catalog, txn, active)? {
         Ok(target) => target,
         Err((true, error)) => {
             // Go: IF EXISTS turns the error into the job's warning.
@@ -190,12 +190,7 @@ pub(super) fn on_drop_column(
                 tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.generate(error.to_sql_error().message),
             ));
             active.job.state = JobState::DONE;
-            return Ok(PersistedDdlActionStep {
-                write: job_only_write(active.job.id, Vec::new()),
-                update_raw_args: true,
-                run_error: None,
-                reorg: None,
-            });
+            return Ok(waiting_step(&active.job));
         }
         Err((false, error)) => return Err(error),
     };
@@ -284,7 +279,7 @@ pub(super) fn on_drop_column(
                 write.schema_version,
                 Some(GoShared::new(info.clone())),
             );
-            args.write().partition_ids = partition_ids(&info);
+            args.write().partition_ids = get_partition_ids(&info);
             active.job.fill_args(Some(args.clone()));
         }
     }
@@ -299,7 +294,7 @@ pub(super) fn rollingback_drop_column(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let target = check_drop_column_in_owner(catalog, txn, active)?.map_err(|(_, error)| error)?;
+    let target = check_drop_column(catalog, txn, active)?.map_err(|(_, error)| error)?;
     for index in &target.indexes {
         match index.read().state {
             SchemaState::WRITE_ONLY
@@ -307,7 +302,7 @@ pub(super) fn rollingback_drop_column(
             | SchemaState::DELETE_REORGANIZATION
             | SchemaState::NONE => {
                 active.job.state = JobState::RUNNING;
-                return Ok(job_control_step(&active.job));
+                return Ok(super::job_control_step(&active.job));
             }
             SchemaState::PUBLIC => {}
             state => {
@@ -324,5 +319,5 @@ pub(super) fn rollingback_drop_column(
         return Err(cancelled_ddl_job(active));
     }
     active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
+    Ok(super::job_control_step(&active.job))
 }

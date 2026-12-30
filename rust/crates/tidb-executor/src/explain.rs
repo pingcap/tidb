@@ -397,11 +397,7 @@ fn process_plan_info_over(
                     rows.iter()
                         .map(|row| {
                             row.iter()
-                                .map(|value| match value {
-                                    Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                                    Datum::Null => String::new(),
-                                    other => format!("{other:?}"),
-                                })
+                                .map(|value| value.text().unwrap_or_default())
                                 .collect()
                         })
                         .collect(),
@@ -412,7 +408,7 @@ fn process_plan_info_over(
     // a binary EXECUTE does not publish (`currentPlan` nil): only a row with
     // its own plan reads its tables' statistics.
     if with_brief && !explains {
-        collect_stats_info(physical, catalog, &mut info.stats_info);
+        collect_plan_stats_version(physical, catalog, &mut info.stats_info);
     }
     info
 }
@@ -449,7 +445,7 @@ pub(crate) fn register_ru_runtime_stats(statement_context: &crate::StmtContext, 
     };
     let ru_details = statement_context.ru_details();
     // Go `execdetails.SyncRUV2MetricsFromContext(ctx)`.
-    if let Some(metrics) = statement_context.ruv2_metrics() {
+    if let Some(metrics) = statement_context.ruv2_metrics_from_context() {
         tidb_execdetails::ruv2_metrics::sync_ruv_2_metrics_from_ru_details(
             Some(metrics.as_ref()),
             ru_details.as_deref(),
@@ -493,7 +489,7 @@ fn explain_ru_rows(
             ),
             full_report: false,
         };
-        let metrics = statement_context.ruv2_metrics();
+        let metrics = statement_context.ruv2_metrics_from_context();
         // Go `SyncRUV2MetricsFromContext(ctx)`.
         if let Some(metrics) = metrics {
             tidb_execdetails::ruv2_metrics::sync_ruv_2_metrics_from_ru_details(
@@ -759,10 +755,7 @@ pub fn explain_mview_complete_delta_apply(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<ExplainRows, DriverError> {
-    let mut physical = plan
-        .root
-        .clone()
-        .ok_or_else(|| DriverError::from(tidb_terror::MysqlError::unknown("MViewCompleteDeltaApply: the plan is not optimized")))?;
+    let mut physical = plan.optimized_root()?;
     crate::explain::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_physical_plan(ctx, ctx, &physical, catalog, format, false, false, &[])
 }
@@ -921,7 +914,7 @@ pub(crate) fn explain_analyze_context(ctx: &crate::StmtContext) -> crate::StmtCo
     let dist_sql_stats = tidb_distsql::select_result_stats::DistSqlStats {
         cpu_usage: ctx.sql_cpu_usages().cloned(),
         ru_details: ctx.ru_details(),
-        ruv2_metrics: ctx.ruv2_metrics().cloned(),
+        ruv2_metrics: ctx.ruv2_metrics_from_context().cloned(),
         resource_group_name: ctx.resource_group_name().into(),
         resource_controller: ctx.resource_group_runtime_state().cloned(),
         ..tidb_distsql::select_result_stats::DistSqlStats::new(std::sync::Arc::clone(&coll))

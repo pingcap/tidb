@@ -1,0 +1,83 @@
+## a_deadline_passed_before_the_locks
+create table t (id int primary key, u int unique, v int)
+insert into t values (1, 10, 100), (2, 20, 200)
+begin pessimistic
+select * from t for update
+=> ROWS 1|10|100;2|20|200
+select /*+ MAX_EXECUTION_TIME(100) */ id, sleep(0.15) from t where v > 0 for update
+=> ERR 3024 Query execution was interrupted, maximum statement execution time exceeded
+select id, sleep(0.01) from t where v > 0 for update
+=> ROWS 1|0;2|0
+select /*+ MAX_EXECUTION_TIME(100) */ id, sleep(0.3) from t where id = 1 for update
+=> ROWS 1|0
+select /*+ MAX_EXECUTION_TIME(100) */ id, sleep(0.15) from t where id in (1, 2) for update
+=> ROWS 1|0;2|0
+rollback
+begin optimistic
+select /*+ MAX_EXECUTION_TIME(100) */ id, sleep(0.15) from t where v > 0 for update
+=> ERR 3024 Query execution was interrupted, maximum statement execution time exceeded
+select /*+ MAX_EXECUTION_TIME(100) */ id, sleep(0.3) from t where id = 1 for update
+=> ROWS 1|0
+rollback
+select /*+ MAX_EXECUTION_TIME(100) */ id, sleep(0.15) from t where v > 0 for update
+=> ROWS 1|0;2|0
+select /*+ MAX_EXECUTION_TIME(100) */ id, sleep(0.15) from t where v > 0
+=> ROWS 1|0;2|0
+drop table t
+## a_locking_point_read
+create table t (id int primary key, u int unique, v int)
+insert into t values (1, 10, 100), (2, 20, 200)
+create table p (id int primary key, u int, v int) partition by range (id) (partition p0 values less than (10), partition p1 values less than (20))
+insert into p values (1, 10, 100), (11, 20, 200)
+create table c (a varchar(10), b int, v int, primary key (a, b) clustered)
+insert into c values ('x', 1, 100), ('y', 2, 200)
+begin pessimistic
+select * from t where id = 1 for update
+=> ROWS 1|10|100
+select v from t where u = 20 for update
+=> ROWS 200
+select v + 1 from t where u = 20 for update nowait
+=> ROWS 201
+select v from t where u = 30 for update
+=> ROWS 
+select id from t where id in (2, 1, 5) for update
+=> ROWS 2;1
+select v from t where u in (20, 10) for update
+=> ROWS 200;100
+select v from p where id = 11 for update
+=> ROWS 200
+select v from p where id in (11, 1) for update
+=> ROWS 200;100
+select v from p partition (p0) where id = 11 for update
+=> ROWS 
+select v from c where a = 'x' and b = 1 for update
+=> ROWS 100
+select v from c where (a, b) in (('x', 1), ('y', 2)) for update wait 1
+=> ROWS 100;200
+select v from t where id = 1 for share
+=> ERR 1235 function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+select v from t where id = 1 for update skip locked
+=> ROWS 100
+prepare s from 'select v from t where id = ? for update'
+set @a = 1
+execute s using @a
+=> ROWS 100
+set @a = 2
+execute s using @a
+=> ROWS 200
+select @@last_plan_from_cache
+=> ROWS 1
+commit
+begin optimistic
+select v from t where id = 1 for update
+=> ROWS 100
+select v from p where id in (11, 1) for update
+=> ROWS 200;100
+select v from c where a = 'x' and b = 1 for update
+=> ROWS 100
+execute s using @a
+=> ROWS 200
+commit
+select v from t where id = 1 for update
+=> ROWS 100
+drop table t, p, c

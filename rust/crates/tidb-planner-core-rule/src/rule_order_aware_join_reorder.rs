@@ -129,9 +129,7 @@ fn optimize_recursive(
                             &filters,
                         )?;
                         if child_ordered
-                            && tidb_planner_core_joinorder::try_annotate_ordered_leading_on_selection(
-                                context, selection, &choice,
-                            )
+                            && tidb_planner_core_joinorder::try_annotate_ordered_leading(context, plan, &choice)
                         {
                             return Ok((true, true));
                         }
@@ -165,9 +163,7 @@ fn optimize_recursive(
                         middle_filters,
                     )?;
                     if child_ordered
-                        && tidb_planner_core_joinorder::try_annotate_ordered_leading_on_join(
-                            context, join, &choice,
-                        )
+                        && tidb_planner_core_joinorder::try_annotate_ordered_leading(context, plan, &choice)
                     {
                         return Ok((true, true));
                     }
@@ -326,7 +322,7 @@ fn rewrite_ordering_for_projection(
 mod tests {
     use tidb_model::TableInfoHolder;
     use super::*;
-    use tidb_planner_core_base::LogicalJoinType;
+    use tidb_planner_core_base::JoinType;
     use tidb_planner_core_operator_logicalop::data_source::DataSource;
     use tidb_planner_core_operator_logicalop::join::LogicalJoin;
     use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
@@ -410,7 +406,7 @@ mod tests {
             .base
             .set_output_names(vec![field_name("t1", "a"), field_name("t2", "a")]);
         join_base.set_children(vec![left, right]);
-        let join = LogicalPlan::Join(Box::new(LogicalJoin::new(join_base, LogicalJoinType::Inner)));
+        let join = LogicalPlan::Join(Box::new(LogicalJoin::new(join_base, JoinType::Inner)));
 
         let mut topn_base = BaseLogicalPlan::new(&allocator, LogicalTopN::TYPE, 1);
         topn_base

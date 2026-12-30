@@ -133,6 +133,14 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Go `TableInfo` as the steps after planning read it.
+    ///
+    /// # Errors
+    /// The plan has none.
+    pub fn target_table(&self) -> Result<&tidb_model::TableInfo, String> {
+        self.table_info.as_ref().ok_or_else(|| "import plan has no table info".to_owned())
+    }
+
     /// Go `Plan.initDefaultOptions`; `cloud_storage_uri` is the URI returned
     /// by DXF's `handle.GetCloudStorageURI`, including its task prefix.
     pub fn init_default_options(&mut self, target_node_cpu_cnt: usize, cloud_storage_uri: &str) {
@@ -328,7 +336,7 @@ impl std::fmt::Debug for LoadDataController {
 pub fn table_vis_cols_2_field_mappings(table: &tidb_table::tables::TableCommon) -> (Vec<FieldMapping>, Vec<String>) {
     let mut mappings = Vec::new();
     let mut names = Vec::new();
-    for (_, column) in table.visible_columns() {
+    for (_, column) in table.visible_cols() {
         names.push(column.read().name.original().to_owned());
         mappings.push(FieldMapping { column: Some(column.info.clone()), user_var: None });
     }
@@ -411,7 +419,7 @@ impl LoadDataController {
             self.field_mappings = mappings;
             return Ok(names);
         }
-        let visible = self.table.visible_columns();
+        let visible = self.table.visible_cols();
         let mut names = Vec::new();
         for field in &self.ast_args.columns_and_user_vars {
             let mapping = match field {
@@ -442,7 +450,7 @@ impl LoadDataController {
 
     /// Go `LoadDataController.initLoadColumns` / `buildInsertColumns`.
     fn init_load_columns(&mut self, mut names: Vec<String>) -> Result<(), DriverError> {
-        let visible = self.table.visible_columns();
+        let visible = self.table.visible_cols();
         if names.len() != visible.len() {
             names.extend(
                 self.ast_args

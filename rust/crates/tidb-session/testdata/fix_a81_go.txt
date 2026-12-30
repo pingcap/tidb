@@ -1,0 +1,45 @@
+## only_full_group_by_follows_go_across_joins
+create table t (id int primary key, x int, y int)
+create table t2 (id int primary key, x int, y int)
+insert into t values (1, 10, 100)
+insert into t2 values (1, 11, 101)
+select `É`.x from t join t2 as `É` on t.id = `É`.id group by t.id
+=> RS 11
+select `É`.x from t left join t2 as `É` on t.id = `É`.id group by t.id
+=> RS 11
+select t.x from t left join t2 as `É` on t.id = `É`.id group by `É`.id
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.x' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select t.x from t2 as `É` right join t on t.id = `É`.id group by `É`.id
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.x' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select `É`.x from t2 as `É` right join t on t.id = `É`.id group by t.id
+=> RS 11
+select any_value(1), a.x, b.y from t a join t b where a.id = 1
+=> RS 1|10|100
+select any_value(1), b.y, a.x from t a join t b where a.id = 1
+=> ERR 8123 In aggregated query without GROUP BY, expression #2 of SELECT list contains nonaggregated column 'y'; this is incompatible with sql_mode=only_full_group_by
+select any_value(1), a.x, b.y from t a join t2 b where a.id = 1
+=> ERR 8123 In aggregated query without GROUP BY, expression #3 of SELECT list contains nonaggregated column 'y'; this is incompatible with sql_mode=only_full_group_by
+select max(1), a.x, a.y, b.y from t a join t b on a.x = b.x where a.id = 1
+=> RS 1|10|100|100
+with c as (select id, x from t) select t2.x from c left join t2 on c.id = t2.id group by c.id
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t2.x' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+with c as (select id, x from t) select t2.x from t2 left join c on c.id = t2.id group by c.id
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t2.x' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+with c as (select id, x from t) select t2.x from c right join t2 on c.id = t2.id group by c.id
+=> RS 11
+with c as (select id, x from t) select t2.x from c join t2 on c.id = t2.id group by c.id
+=> RS 11
+select t2.x from (select id, x from t) d left join t2 on d.id = t2.id group by d.id
+=> RS 11
+select t2.x from (select 1 as id) d left join t2 on d.id = t2.id group by d.id
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t2.x' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select d.x from t2 left join (select id, x from t) d on d.id = t2.id group by t2.id
+=> RS 10
+create table u (`É` int primary key, v int)
+insert into u values (1, 2)
+select v from u group by `É`
+=> RS 2
+select v from u group by `é`
+=> RS 2
+select `Ü`.v from u as `Ü` where `Ü`.`É` = 1 group by `Ü`.`é`
+=> RS 2

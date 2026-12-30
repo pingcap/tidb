@@ -124,21 +124,16 @@ fn replace_column_of_expr_inner(
     }
 }
 
-/// Go `IsColsAllFromOuterTable`.
+/// Go `IsColsAllFromOuterTable`: false for no columns.
 #[must_use]
-pub fn is_cols_all_from_outer_table(columns: &[Column], outer_ids: &BTreeSet<i64>) -> bool {
-    !columns.is_empty()
-        && columns
-            .iter()
-            .all(|column| outer_ids.contains(&column.unique_id))
+pub fn is_cols_all_from_outer_table(columns: &[Column], outer: &Schema) -> bool {
+    !columns.is_empty() && columns.iter().all(|column| outer.contains(column))
 }
 
 /// Go `IsColFromInnerTable`.
 #[must_use]
-pub fn is_col_from_inner_table(columns: &[Column], inner_ids: &BTreeSet<i64>) -> bool {
-    columns
-        .iter()
-        .any(|column| inner_ids.contains(&column.unique_id))
+pub fn is_col_from_inner_table(columns: &[Column], inner: &Schema) -> bool {
+    columns.iter().any(|column| inner.contains(column))
 }
 
 /// Go `CheckMaxOneRowCond`, including nullable unique keys.

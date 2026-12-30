@@ -60,7 +60,7 @@ use crate::expr_collation::CollationInfo;
 use crate::expression::{ConstLevel, Expression, SCALAR_FUNCTION_FLAG};
 use crate::grouping::{GroupingMetadata, GroupingMetadataError, GroupingMode};
 use crate::schema::Schema;
-use tidb_ast::{BinaryOp, CiString, UnaryOp};
+use tidb_ast::{Op, CiString, };
 use tidb_chunk::row::Row;
 use tidb_codec::{encode_compact_bytes, encode_int};
 use tidb_datatype::{Datum, EvalType, FieldType};
@@ -89,33 +89,6 @@ fn advisory_lock_name(value: Datum) -> Result<String, EvalError> {
         ));
     }
     Ok(normalized)
-}
-
-fn binary_op_for_name(name: &str) -> Option<BinaryOp> {
-    Some(match name {
-        "plus" => BinaryOp::Plus,
-        "minus" => BinaryOp::Minus,
-        "mul" => BinaryOp::Mul,
-        "div" => BinaryOp::Div,
-        "intdiv" => BinaryOp::IntDiv,
-        "mod" => BinaryOp::Mod,
-        "bitand" => BinaryOp::BitAnd,
-        "bitor" => BinaryOp::BitOr,
-        "bitxor" => BinaryOp::BitXor,
-        "leftshift" => BinaryOp::LeftShift,
-        "rightshift" => BinaryOp::RightShift,
-        "eq" => BinaryOp::Eq,
-        "nulleq" => BinaryOp::NullEq,
-        "ne" => BinaryOp::Ne,
-        "lt" => BinaryOp::Lt,
-        "le" => BinaryOp::Le,
-        "gt" => BinaryOp::Gt,
-        "ge" => BinaryOp::Ge,
-        "and" => BinaryOp::LogicAnd,
-        "or" => BinaryOp::LogicOr,
-        "xor" => BinaryOp::LogicXor,
-        _ => return None,
-    })
 }
 
 /// The eval-type family a [`Datum`] belongs to -- the inverse of the switch
@@ -240,23 +213,15 @@ pub fn is_unfoldable_function(name: &str) -> bool {
         )
 }
 
-/// The Go scalar-function name for a binary operator (inverse of
-/// [`binary_op_for_name`]); used when building a [`ScalarFunction`] from an AST
-/// operator.
-#[must_use]
-pub fn binary_op_name(op: BinaryOp) -> &'static str {
-    op.opcode().name()
-}
-
 /// The Go scalar-function name for a unary operator (inverse of
 /// [`unary_op_for_name`]). `Not`/`NotKeyword` share the `not` function.
 #[must_use]
-pub fn unary_op_name(op: UnaryOp) -> &'static str {
+pub fn unary_op_name(op: Op) -> &'static str {
     match op {
-        UnaryOp::Plus => "unaryplus",
-        UnaryOp::Minus => "unaryminus",
-        UnaryOp::BitNeg => "bitneg",
-        UnaryOp::Not | UnaryOp::NotKeyword => "not",
+        Op::Plus => "unaryplus",
+        Op::Minus => "unaryminus",
+        Op::NotSymbol => "not",
+        _ => op.name(),
     }
 }
 
@@ -424,18 +389,6 @@ pub struct ScalarFunction {
     pub(super) extra: LazyScalarFunctionExtra,
 }
 
-fn arithmetic_symbol(op: tidb_ast::BinaryOp) -> Option<&'static str> {
-    Some(match op {
-        tidb_ast::BinaryOp::Plus => "+",
-        tidb_ast::BinaryOp::Minus => "-",
-        tidb_ast::BinaryOp::Mul => "*",
-        tidb_ast::BinaryOp::Div => "/",
-        tidb_ast::BinaryOp::IntDiv => "DIV",
-        tidb_ast::BinaryOp::Mod => "%",
-        _ => return None,
-    })
-}
-
 /// Go `Expression.StringWithCtx(ctx, errors.RedactLogDisable)`: the text a
 /// signature's error names its arguments with.
 pub fn string_with_ctx(expression: &Expression, ctx: &dyn Columns) -> Option<String> {
@@ -445,87 +398,6 @@ pub fn string_with_ctx(expression: &Expression, ctx: &dyn Columns) -> Option<Str
         &[],
         crate::explain::ExpressionTextStyle::StringWithCtx(crate::explain::RedactionMode::Disabled),
     )
-}
-
-/// Renders the argument expression used by Go's math overflow signatures.
-/// These signatures report their function name and source-shaped arguments,
-/// rather than the datum-only `FloatOverflow` carrier returned by the shared
-/// math implementation.
-fn math_overflow_expression(function: &ScalarFunction, ctx: &dyn Columns) -> Option<String> {
-    fn render(expression: &Expression, ctx: &dyn Columns) -> Option<String> {
-        match expression {
-            Expression::Constant(constant) => match constant.eval_in(ctx).ok()? {
-                Datum::Int(value) => Some(value.to_string()),
-                Datum::UInt(value) => Some(value.to_string()),
-                Datum::Float32(value) => Some(tidb_datatype::format_float_g_shortest(value)),
-                Datum::Real(value) => Some(tidb_datatype::format_float_g_shortest(value)),
-                Datum::Decimal(value) => Some(value.to_string()),
-                Datum::Null => Some("NULL".to_owned()),
-                _ => None,
-            },
-            Expression::Column(column) if !column.orig_name.is_empty() => {
-                Some(column.orig_name.to_string())
-            }
-            Expression::CorrelatedColumn(column) if !column.column.orig_name.is_empty() => {
-                Some(column.column.orig_name.to_string())
-            }
-            Expression::ScalarFunction(function) => {
-                if let Some(op) = binary_op_for_name(function.func_name.lowercase()) {
-                    let symbol = arithmetic_symbol(op)?;
-                    let [left, right] = function.args.as_slice() else {
-                        return None;
-                    };
-                    return Some(format!(
-                        "({} {symbol} {})",
-                        render(left, ctx)?,
-                        render(right, ctx)?
-                    ));
-                }
-                let args = function
-                    .args
-                    .iter()
-                    .map(|expression| render(expression, ctx))
-                    .collect::<Option<Vec<_>>>()?;
-                Some(format!(
-                    "{}({})",
-                    function.func_name.lowercase(),
-                    args.join(", ")
-                ))
-            }
-            _ => None,
-        }
-    }
-
-    let args = function
-        .args
-        .iter()
-        .map(|expression| render(expression, ctx))
-        .collect::<Option<Vec<_>>>()?;
-    Some(format!(
-        "{}({})",
-        function.func_name.lowercase(),
-        args.join(", ")
-    ))
-}
-
-/// Converts the datum-only overflow carriers from math builtins into Go's
-/// function-specific 1690 diagnostics while the argument expressions remain
-/// available on the scalar-function node.
-fn math_overflow_error(
-    function: &ScalarFunction,
-    error: EvalError,
-    ctx: &dyn Columns,
-) -> EvalError {
-    let name = function.func_name.lowercase();
-    let value = match (name, &error) {
-        ("abs", EvalError::IntOverflow) => "BIGINT",
-        ("exp", EvalError::FloatOverflow) => "DOUBLE",
-        _ => return error,
-    };
-    let Some(expression) = math_overflow_expression(function, ctx) else {
-        return error;
-    };
-    EvalError::DataOutOfRange { value, expression }
 }
 
 impl ScalarFunction {
@@ -1270,14 +1142,14 @@ impl ScalarFunction {
             return Ok(Datum::Null);
         }
         let text = value
-            .sql_bytes()
+            .to_bytes()
             .map_err(|_| EvalError::Unsupported("invalid LIKE operand scalar domain"))?;
         let pattern = self.args[1].eval_arg(ctx, row)?;
         if pattern.is_null() {
             return Ok(Datum::Null);
         }
         let pattern = pattern
-            .sql_bytes()
+            .to_bytes()
             .map_err(|_| EvalError::Unsupported("invalid LIKE pattern scalar domain"))?;
         let raw_escape = self.args[2].eval_arg(ctx, row)?;
         let int_escape =
@@ -1301,7 +1173,7 @@ impl ScalarFunction {
                         })?;
                 cached.is_match(&text)
             } else {
-                crate::like::ilike_match_with_collation(
+                crate::like::ilike_match(
                     text,
                     pattern,
                     escape,
@@ -1385,7 +1257,7 @@ impl ScalarFunction {
                 return Ok(None);
             }
             let bytes = value
-                .sql_bytes()
+                .to_bytes()
                 .map_err(|_| EvalError::Unsupported("invalid REGEXP_LIKE argument"))?;
             if index == 0 {
                 Ok(Some(
@@ -1471,26 +1343,23 @@ impl ScalarFunction {
 /// Go typed GETVAR evaluation reads the live value through its already selected
 /// signature. Integer signatures read the carrier; decimal/real/string signatures
 /// apply their source conversions independently of declared display width.
-fn uservar_as_kind(kind: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn uservar_as_kind(kind: EvalType, unsigned: bool, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError> {
     use tidb_ast::CastType;
     if value.is_null() {
         return Ok(Datum::Null);
     }
     // Go builtinGetIntVarSig returns Datum.GetInt64 verbatim; unsignedness
     // belongs to the compiled result type, independently of the runtime kind.
-    if kind == "int" {
-        return Ok(Datum::Int(value.get_int64()));
-    }
-    if kind == "uint" {
-        return Ok(Datum::UInt(value.get_int64() as u64));
+    if kind == EvalType::Int {
+        let value = value.get_int64();
+        return Ok(if unsigned { Datum::UInt(value as u64) } else { Datum::Int(value) });
     }
     let target = match (kind, &value) {
-        ("real", Datum::Real(_)) => return Ok(value),
-        ("decimal", Datum::Decimal(_)) => return Ok(value),
-        ("time", Datum::Time(_)) => return Ok(value),
-        ("string", Datum::String(_) | Datum::Bytes(_)) => return Ok(value),
-        ("real", _) => CastType::Double,
-        ("decimal", _) => {
+        (EvalType::Real, Datum::Real(_)) => return Ok(value),
+        (EvalType::Decimal, Datum::Decimal(_)) => return Ok(value),
+        (EvalType::Datetime, Datum::Time(_)) => return Ok(value),
+        (EvalType::Real, _) => CastType::Double,
+        (EvalType::Decimal, _) => {
             // Go GetDecimalVar uses Datum.ToDecimal, without CAST's width/scale rounding.
             let warnings = crate::constant::ConversionWarnings(ctx);
             let zone = ctx.time_zone();
@@ -1507,12 +1376,12 @@ fn uservar_as_kind(kind: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum,
             }
             return Ok(Datum::Decimal(decimal));
         }
-        ("time", _) => return crate::cast::cast_arg_as_datetime(&value, None, ctx),
-        ("string", _) => CastType::Char {
+        (EvalType::Datetime, _) => return crate::cast::cast_arg_as_datetime(&value, None, ctx),
+        (_, Datum::String(_) | Datum::Bytes(_)) => return Ok(value),
+        _ => CastType::Char {
             len: None,
             charset: None,
         },
-        _ => return Err(EvalError::Unsupported("unknown user-variable kind")),
     };
     // No session resolver is threaded here on purpose: every target above is
     // numeric or string, so no arm reads the date modes or raises a warning.
@@ -1637,12 +1506,7 @@ fn cast_string_as_decimal(
                 crate::Level::Error => return Err(EvalError::Conversion(error)),
                 crate::Level::Warn => {
                     let warning = error.to_sql_error();
-                    ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                        tidb_context::WarningLevel::Warning,
-                        warning.code,
-                        warning.message.clone(),
-                        warning.identity,
-                    ));
+                    ctx.append_sql_warn(tidb_context::SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, &warning));
                 }
                 crate::Level::Ignore => {}
             }
@@ -1655,16 +1519,7 @@ fn cast_string_as_decimal(
     // Go `ProduceDecWithSpecifiedTp` then `ec.HandleError(err)`: its
     // overflow (1690) is in `ErrGroupTruncate`, so a read warns and keeps
     // the clamped decimal while a strict write fails.
-    let warnings = crate::constant::ConversionWarnings(ctx);
-    let zone = ctx.time_zone();
-    let context = tidb_datatype::ConversionContext::new(
-        ctx.type_flags(),
-        tidb_datatype::ConversionLocation::from_time_zone(&zone),
-        &warnings,
-    );
-    let converted = value
-        .convert_to_in_context(tp, &context, &zone)
-        .map_err(|_| EvalError::Unsupported("numeric argument conversion failed"))?;
+    let converted = convert_in_statement(&value, tp, ctx)?;
     if let Some(error) = converted.error {
         let sql_error = error.to_sql_error();
         if sql_error.code != tidb_errno::errcode::ErrDataOutOfRange {
@@ -1672,23 +1527,20 @@ fn cast_string_as_decimal(
         }
         match ctx.truncate_level() {
             crate::Level::Error => return Err(EvalError::Conversion(error)),
-            crate::Level::Warn => ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                sql_error.code,
-                sql_error.message.clone(),
-                sql_error.identity,
-            )),
+            crate::Level::Warn => ctx.append_sql_warn(tidb_context::SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, &sql_error)),
             crate::Level::Ignore => {}
         }
     }
     Ok(converted.value)
 }
 
-fn convert_numeric_datum(
-    value: Datum,
+/// `value` as `target` under the statement's flags; an error it reports is the
+/// caller's to judge.
+fn convert_in_statement(
+    value: &Datum,
     target: &FieldType,
     ctx: &dyn Columns,
-) -> Result<Datum, EvalError> {
+) -> Result<tidb_datatype::DatumConversion, EvalError> {
     let warnings = crate::constant::ConversionWarnings(ctx);
     let zone = ctx.time_zone();
     let context = tidb_datatype::ConversionContext::new(
@@ -1696,9 +1548,17 @@ fn convert_numeric_datum(
         tidb_datatype::ConversionLocation::from_time_zone(&zone),
         &warnings,
     );
-    let converted = value
+    value
         .convert_to_in_context(target, &context, &zone)
-        .map_err(|_| EvalError::Unsupported("numeric argument conversion failed"))?;
+        .map_err(|_| EvalError::Unsupported("numeric argument conversion failed"))
+}
+
+fn convert_numeric_datum(
+    value: Datum,
+    target: &FieldType,
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let converted = convert_in_statement(&value, target, ctx)?;
     if let Some(error) = converted.error {
         return Err(EvalError::Conversion(error));
     }
@@ -1718,7 +1578,7 @@ fn cast_json_argument_value(function: &ScalarFunction, value: Datum) -> Result<D
         value @ (Datum::Enum(..) | Datum::Set(..)) if field.eval_type() == EvalType::String => {
             Datum::new_bytes_datum(
                 value
-                    .sql_bytes()
+                    .to_bytes()
                     .map_err(|_| EvalError::Unsupported("hybrid JSON string conversion"))?,
             )
         }
@@ -1960,13 +1820,10 @@ mod tests {
                             Expression::Column(column)
                         })
                         .collect::<Vec<_>>();
-                    let output =
-                        crate::builtin_arithmetic::infer_arithmetic_type(name, &args[0], &args[1])
-                            .unwrap();
                     let expression = crate::new_function::new_function_base(
                         &crate::NoColumns,
                         name,
-                        output,
+                        FieldType::new(FieldTypeCode::Unspecified),
                         args,
                     ).unwrap();
                     let mut chunk = Chunk::new_chunk_with_capacity(&[field.clone(), field], 2);
@@ -2087,35 +1944,6 @@ mod tests {
 
     fn real_ft() -> FieldType {
         FieldType::new(FieldTypeCode::Double)
-    }
-
-    #[test]
-    fn binary_operator_names_delegate_to_the_opcode_authority() {
-        for operator in [
-            BinaryOp::Plus,
-            BinaryOp::Minus,
-            BinaryOp::Mul,
-            BinaryOp::Div,
-            BinaryOp::IntDiv,
-            BinaryOp::Mod,
-            BinaryOp::BitAnd,
-            BinaryOp::BitOr,
-            BinaryOp::BitXor,
-            BinaryOp::LeftShift,
-            BinaryOp::RightShift,
-            BinaryOp::Eq,
-            BinaryOp::NullEq,
-            BinaryOp::Ne,
-            BinaryOp::Lt,
-            BinaryOp::Le,
-            BinaryOp::Gt,
-            BinaryOp::Ge,
-            BinaryOp::LogicAnd,
-            BinaryOp::LogicOr,
-            BinaryOp::LogicXor,
-        ] {
-            assert_eq!(binary_op_name(operator), operator.opcode().name());
-        }
     }
 
     struct PacketColumns {

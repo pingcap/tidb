@@ -15,7 +15,6 @@
 //! Go `cross_keyspace.go`: runs the statement of a task of another keyspace.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use tidb_domain_core::domain::Domain;
 use tidb_domain_core::sys_session::{
@@ -23,9 +22,8 @@ use tidb_domain_core::sys_session::{
 };
 use tidb_dxf_storage::SessionContext;
 use tidb_gocontext::Context;
-use tidb_infoschema::cluster_catalog::{with_meta_reader, TableWithDB};
+use tidb_infoschema::cluster_catalog::TableWithDB;
 use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 use tidb_sqlexec::SqlExecError;
 use tidb_syssession::{AdvancedSessionPool, SysSessionError};
 
@@ -93,17 +91,13 @@ fn table_info_schema(
     db_id: i64,
     table_id: i64,
 ) -> Result<SessionExtendedInfoSchema, SqlExecError> {
-    /// The client's bound of one read of the meta.
-    const READ_TIMEOUT: Duration = Duration::from_secs(30);
-    let mut txn = runtime.store().begin_read_only()?;
-    let ts = txn.start_ts();
-    let (db, table, schema_version) =
-        with_meta_reader(&mut TransactionMetaSnapshot::new(txn.as_mut(), READ_TIMEOUT), |m| {
-            // `table` also fails if the database does not exist.
-            Ok((m.table(db_id, table_id)?, m.database(db_id)?, m.schema_version()?))
-        })
-        .map(|(table, db, schema_version)| (db, table, schema_version))?;
-    txn.rollback()?;
+    let store = runtime.store();
+    let ts = store.current_version()?;
+    let m = tidb_meta::transaction::new_reader(store.get_snapshot(ts));
+    // `table` also fails if the database does not exist.
+    let table = m.table(db_id, table_id)?;
+    let db = m.database(db_id)?;
+    let schema_version = m.get_schema_version()?;
     let (Some(db), Some(table)) = (db, table) else {
         return Err(format!("table {table_id} of database {db_id} doesn't exist").into());
     };

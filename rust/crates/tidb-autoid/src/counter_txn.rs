@@ -16,39 +16,23 @@
 //! calls it.
 
 use std::sync::PoisonError;
-use std::time::Duration;
 
 use tidb_gocontext::Context;
 use tidb_kv::kv_storage::{Storage, Transaction};
-use tidb_kv::{OptionKey, TxnOptionValue};
 use tidb_meta::value;
 use tidb_terror::MysqlError;
 
 use crate::AllocatorRuntimeStats;
 
-/// One attempt's transaction.
-pub(crate) struct CounterTxn {
-    transaction: Option<Box<dyn Transaction>>,
-    timeout: Duration,
-    source: tidb_kv::RequestSource,
-    written: bool,
-}
+/// The counters of one attempt's transaction.
+pub(crate) struct CounterTxn<'a>(&'a mut dyn Transaction);
 
-impl CounterTxn {
-    fn call(&self) -> Context {
-        Context::with_timeout(&Context::background(), self.timeout).0
-    }
-
-    fn transaction(&mut self) -> Result<&mut Box<dyn Transaction>, MysqlError> {
-        self.transaction.as_mut().ok_or_else(|| MysqlError::from_terror(&tidb_kv::kv_errors::ERR_INVALID_TXN))
-    }
-
+impl CounterTxn<'_> {
     /// The counter under the encoded `key`; a missing one is zero. The meta
     /// structure reads under `context.TODO()`, so without the caller's span.
     pub(crate) fn get_counter(&mut self, key: &[u8]) -> Result<i64, MysqlError> {
-        let call = self.call();
         let _untraced = tidb_tracing::with_thread_span(None);
-        match self.transaction()?.get(key, &call).map_err(|error| MysqlError::of_cause(&*error))? {
+        match self.0.get(key, &Context::background()).map_err(|error| MysqlError::of_cause(&*error))? {
             None => Ok(0),
             Some(bytes) => value::parse_int_value(&bytes).map_err(|error| MysqlError::of_cause(&error)),
         }
@@ -56,86 +40,7 @@ impl CounterTxn {
 
     /// Stores the counter under the encoded `key`.
     pub(crate) fn set_counter(&mut self, key: &[u8], value: i64) -> Result<(), MysqlError> {
-        self.transaction()?
-            .set(key.to_vec(), value::encode_int_value(value))
-            .map_err(|error| MysqlError::of_cause(&*error))?;
-        self.written = true;
-        Ok(())
-    }
-}
-
-impl tidb_kv::TxnResourceGroup for CounterTxn {
-    fn set_resource_group_name(&mut self, _name: &str) {}
-}
-
-impl tidb_kv::NewTxnTransaction for CounterTxn {
-    type Error = MysqlError;
-
-    fn start_ts(&self) -> u64 {
-        self.transaction.as_ref().map_or(0, |transaction| transaction.start_ts())
-    }
-
-    fn set_option(&mut self, option: OptionKey, value: TxnOptionValue) {
-        self.source.set_option(option, value);
-        if let Some(transaction) = &mut self.transaction {
-            transaction.set_request_source(&self.source);
-        }
-    }
-
-    fn rollback(&mut self) -> Result<(), MysqlError> {
-        match self.transaction.take() {
-            Some(transaction) => transaction.rollback().map_err(|error| MysqlError::of_cause(&*error)),
-            None => Ok(()),
-        }
-    }
-
-    /// Go commits an empty memory buffer without a request.
-    fn commit(&mut self) -> Result<(), MysqlError> {
-        if !self.written {
-            return self.rollback();
-        }
-        let call = self.call();
-        match self.transaction.take() {
-            Some(transaction) => {
-                transaction.commit(&call).map(drop).map_err(|error| MysqlError::of_cause(&*error))
-            }
-            None => Err(MysqlError::from_terror(&tidb_kv::kv_errors::ERR_INVALID_TXN)),
-        }
-    }
-}
-
-/// The store the attempts begin on.
-struct CounterTxnStorage<'a> {
-    opener: &'a dyn Storage,
-    timeout: Duration,
-    stats: Option<&'a AllocatorRuntimeStats>,
-    commit_details: Option<&'a tikv_client::util::SharedCommitDetails>,
-}
-
-impl tidb_kv::NewTxnStorage for CounterTxnStorage<'_> {
-    type Transaction = CounterTxn;
-
-    fn keyspace_id(&self) -> u32 { self.opener.keyspace_id() }
-    type Error = MysqlError;
-
-    /// Go `store.Begin()`, which knows no context, so no caller's span.
-    fn begin(&mut self) -> Result<CounterTxn, MysqlError> {
-        let _untraced = tidb_tracing::with_thread_span(None);
-        let mut transaction = self.opener.begin().map_err(|error| MysqlError::of_cause(&*error))?;
-        // Go `meta.NewMutator(txn)`.
-        transaction.set_write_level(tidb_kv::TxnWriteLevel::META_MUTATOR);
-        if let Some(stats) = self.stats {
-            transaction.set_snapshot_runtime_stats(stats.snapshot_handle());
-        }
-        if let Some(slot) = self.commit_details {
-            transaction.set_commit_details(std::sync::Arc::clone(slot));
-        }
-        Ok(CounterTxn {
-            transaction: Some(transaction),
-            timeout: self.timeout,
-            source: tidb_kv::RequestSource::default(),
-            written: false,
-        })
+        self.0.set(key.to_vec(), value::encode_int_value(value)).map_err(|error| MysqlError::of_cause(&*error))
     }
 }
 
@@ -150,27 +55,28 @@ impl tidb_kv::NewTxnStorage for CounterTxnStorage<'_> {
 ///
 /// `f`'s or the store's, as Go returns it.
 pub(crate) fn run_counter_txn<T>(
-    opener: &dyn Storage,
-    timeout: Duration,
+    store: &dyn Storage,
     stats: Option<&AllocatorRuntimeStats>,
-    mut f: impl FnMut(&mut CounterTxn) -> Result<T, MysqlError>,
+    mut f: impl FnMut(&mut CounterTxn<'_>) -> Result<T, MysqlError>,
 ) -> Result<T, MysqlError> {
     let commit_details = stats.map(|_| tikv_client::util::SharedCommitDetails::default());
-    let context = tidb_kv::RunInNewTxnContext {
-        request_source: Some(tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
-            ..tidb_kv::RequestSource::default()
-        }),
-    };
-    let mut storage = CounterTxnStorage { opener, timeout, stats, commit_details: commit_details.as_ref() };
+    let ctx = tidb_kv::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_TXN_META);
     let mut answer = None;
-    let result = tidb_kv::run_in_new_txn(&context, &mut storage, true, |txn| {
-        answer = Some(f(txn)?);
+    let result = tidb_kv::run_in_new_txn(&ctx, store, true, |_, txn| {
+        // Go `meta.NewMutator(txn)`.
+        txn.set_write_level(tidb_kv::TxnWriteLevel::META_MUTATOR);
+        if let Some(stats) = stats {
+            txn.set_snapshot_runtime_stats(stats.snapshot_handle());
+        }
+        if let Some(slot) = &commit_details {
+            txn.set_commit_details(std::sync::Arc::clone(slot));
+        }
+        answer = Some(f(&mut CounterTxn(txn))?);
         Ok(())
     });
     if let (Some(stats), Some(slot)) = (stats, &commit_details) {
         stats.merge_commit_detail(slot.lock().unwrap_or_else(PoisonError::into_inner).take().as_ref());
     }
-    result.map(|()| answer.expect("a committed attempt ran its function"))
+    result.map_err(|error| MysqlError::of_cause(&*error))?;
+    Ok(answer.expect("a committed attempt ran its function"))
 }

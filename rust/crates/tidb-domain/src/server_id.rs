@@ -394,7 +394,7 @@ impl LeaseState {
             return Err("server-ID lease expired".into());
         }
         let key = format!("{SERVER_ID_PATH}/{}", self.authority.id());
-        tidb_domain_serverinfo::serverinfo_syncer::put_kv_to_etcd(
+        tidb_ddl_util::put_kv_to_etcd(
             &tidb_gocontext::Context::background(), etcd.as_ref(), 3, &key, b"0", Some(lease),
         )
     }

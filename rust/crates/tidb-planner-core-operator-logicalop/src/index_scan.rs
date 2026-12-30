@@ -28,7 +28,7 @@
 //! * `DeriveStats` is `utilfuncp.DeriveStats4LogicalIndexScan(is, selfSchema)`.
 //! * `MatchIndexProp` needs `property.PhysicalProperty.AllSameOrder`, which
 //!   this crate's [`PhysicalProperty`] does not carry; the dependency-closed
-//!   inner half is [`matches_indices_prop`].
+//!   inner half is [`match_indices_prop`].
 
 use tidb_model::TableInfoHolder;
 use tidb_datatype::UNSPECIFIED_LENGTH;
@@ -213,7 +213,7 @@ impl LogicalIndexScan {
 /// The prefix-length test is the subtle one: a prefix index on `a(10)` orders by
 /// the first ten bytes of `a`, which is not an order on `a`.
 #[must_use]
-pub fn matches_indices_prop(
+pub fn match_indices_prop(
     idx_cols: &[Column],
     col_lens: &[i64],
     prop_items: &[SortItem],

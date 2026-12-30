@@ -14,6 +14,7 @@
 
 //! The per-statement evaluation context, which is Go's `StatementContext`.
 
+use tidb_exprctx::TruncateFlags as _;
 use tidb_hack::shared::Shared;
 use tidb_stmtctx::ProcessPlanInfo;
 use tidb_kv::keys_read::KeysReadBudget;
@@ -41,7 +42,7 @@ const DEFAULT_DIST_SQL_SCAN_CONCURRENCY: u64 =
 
 use tidb_variable::mem_quota::StatementMemory;
 use tidb_vardef::OomAction;
-use tidb_stmtctx::statement_pushdown::{init_from_pb_flags, push_down_flags, PushDownFlagsInput, StatementKind};
+use tidb_stmtctx::statement_pushdown::{init_from_pb_flags, push_down_flags, PushDownFlagsInput};
 use tidb_errctx::{ErrGroup, Level, LevelMap};
 use tidb_spill_storage::SpillStorage;
 
@@ -86,38 +87,7 @@ pub type SessionPrivilegeCheck =
 
 use tidb_variable::MdlRelatedTableRecorder;
 
-/// Which of Go's mutually exclusive `StatementContext` statement-kind
-/// booleans this statement sets (`InInsertStmt`, `InUpdateStmt`/
-/// `InDeleteStmt`, `InSelectStmt`, `InLoadDataStmt`).
-///
-/// Go keeps four independent flags and `PushDownFlags` reads them in a fixed
-/// precedence; `ResetContextOfStmt` only ever sets one, so one value says the
-/// same thing without the unreachable combinations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StatementClass {
-    /// A statement whose `ResetContextOfStmt` arm sets no kind flag -- `SHOW`,
-    /// `SET`, DDL, and the `default` arm.
-    #[default]
-    Other,
-    /// `*ast.InsertStmt`, including `INSERT ... SELECT` and `REPLACE`.
-    Insert,
-    /// `*ast.UpdateStmt`.
-    Update,
-    /// `*ast.DeleteStmt`: shares UPDATE's TiKV bit, but not all type flags.
-    Delete,
-    /// `*ast.SelectStmt` and `*ast.SetOprStmt`.
-    Select,
-    /// `*ast.LoadDataStmt`.
-    LoadData,
-}
-
-impl StatementClass {
-    /// Go `InInsertStmt || InUpdateStmt || InDeleteStmt`.
-    #[must_use]
-    pub fn is_dml(self) -> bool {
-        matches!(self, Self::Insert | Self::Update | Self::Delete)
-    }
-}
+pub use tidb_stmtctx::statement_pushdown::StatementClass;
 
 /// Go `retryInfoAutoIDs`: the ids the statement's attempts gave their rows,
 /// in order, and how far the running attempt has read them.
@@ -480,13 +450,13 @@ pub struct TiFlashServer {
 /// The TiFlash cluster as Go's fine-grained shuffle pass asks it.
 pub trait TiFlashClusterInfo: Send + Sync {
     /// Go `infoschema.GetTiFlashServerInfo`.
-    fn tiflash_server_info(&self) -> Result<Vec<TiFlashServer>, String>;
+    fn get_tiflash_server_info(&self) -> Result<Vec<TiFlashServer>, String>;
 
     /// Go `getTiFlashServerMinLogicalCores`: the fewest logical cores among
     /// `servers` (from `GlobalMPPServerInfoManager`, refreshing servers it
     /// does not know through their hardware info), or `None` when no
     /// server's count is known.
-    fn min_logical_cores(&self, servers: &[TiFlashServer]) -> Option<u64>;
+    fn get_tiflash_server_min_logical_cores(&self, servers: &[TiFlashServer]) -> Option<u64>;
 }
 
 /// Go `stmtctx.StatementContext`, in the part evaluation actually reads: the
@@ -912,7 +882,7 @@ impl ReusableStmtCells {
             warnings: Arc::default(),
             used_stats_info: Arc::default(),
             statement_priority: Arc::new(std::sync::atomic::AtomicU8::new(priority_code(
-                tidb_ast::StatementPriority::None,
+                tidb_mysql::Priority::None,
             ))),
             stmt_safe_ts: Arc::default(),
             current_insert_values: Arc::default(),
@@ -1425,6 +1395,9 @@ pub struct StmtCtxShared {
     /// successful statement does not imply this (a client can close a
     /// result set early).
     statement_ru_root_eof: AtomicBool,
+    /// Go `TxnCtx.ForUpdate`, which only an autocommit statement's retry
+    /// reads: the statement locked rows it selected.
+    for_update: AtomicBool,
     /// Go `StmtCtx.SetPlanDigest`'s value for a cached plan: the cache
     /// entry's normalized plan and digest cell, so a hit does not normalize
     /// the plan again.
@@ -1565,6 +1538,12 @@ impl StmtCtxShared {
         self.reading_rows.store(true, Ordering::Release);
     }
 
+    /// Go `TxnCtx.ForUpdate == 1`.
+    #[must_use]
+    pub fn for_update(&self) -> bool {
+        self.for_update.load(Ordering::Acquire)
+    }
+
     /// Go `ExecStmt.recordStatementRURootEOF`.
     pub fn record_statement_ru_root_eof(&self) {
         self.statement_ru_root_eof.store(true, Ordering::Release);
@@ -1589,12 +1568,14 @@ impl StmtCtxShared {
             preserve_found_rows,
             reading_rows,
             statement_ru_root_eof,
+            for_update,
             plan_digest,
             reads_masked_column,
             redact_diagnostics,
             txn_redact_diagnostics,
             masking_policy_checks,
         } = self;
+        *for_update.get_mut() = false;
         masking_policy_checks
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1631,10 +1612,6 @@ pub struct StmtContextSessionState {
     /// The session-lifetime cells and callbacks every statement context of
     /// the session shares ([`StmtSessionHandles`]).
     pub handles: Arc<StmtSessionHandles>,
-    /// Go `StmtCtx.KvExecCounter`: the statement's Top SQL KV-execution
-    /// counter, owned by its observation (a context outside a session gets
-    /// its own).
-    pub kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Current domain/server-info identity used when building MPP executors.
     pub mpp_server_id: u64,
     /// Go `StmtCtx.RunawayChecker`, derived once the statement is planned.
@@ -1665,8 +1642,8 @@ pub struct StmtContextSessionState {
     /// a foreign-key cascade's `CheckTableLock` reads; `None` with table
     /// locks disabled (`enable-table-lock`).
     pub locked_tables: Option<LockedTables>,
-    /// Complete typed SQL mode used by DDL.
-    pub ddl_sql_mode: i64,
+    /// Go `SessionVars.SQLMode`.
+    pub sql_mode: tidb_mysql::SqlMode,
     /// The session-scoped values every statement of the session shares:
     /// one handle, kept by a pooled context while it stays the same.
     pub scope: Arc<StmtSessionScope>,
@@ -1738,7 +1715,6 @@ impl Default for StmtContextSessionState {
             shared: Arc::default(),
             mpp_query_info: Arc::default(),
             handles: Arc::default(),
-            kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle::default(),
             mpp_server_id: 0,
             runaway: Arc::default(),
             staged_writes: Arc::default(),
@@ -1750,8 +1726,7 @@ impl Default for StmtContextSessionState {
             mdl_related_table: None,
             statement_handles: None,
             locked_tables: None,
-            ddl_sql_mode: tidb_mysql::get_sql_mode(tidb_mysql::DefaultSQLMode)
-                .map_or(0, |mode| mode.0),
+            sql_mode: tidb_mysql::get_sql_mode(tidb_mysql::DefaultSQLMode).unwrap_or_default(),
         }
     }
 }
@@ -2048,7 +2023,7 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
         *self.last_insert_id.write() = Some(id);
     }
 
-    fn hint_resource_group_name(&self) -> String {
+    fn get_hint_resource_group_name(&self) -> String {
         self.resource_group_name.to_string()
     }
 
@@ -2084,15 +2059,15 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
         Some((values.len(), values.get(offset).cloned()))
     }
 
-    fn update_sequence_state(&self, sequence_id: i64, value: i64) {
+    fn update_state(&self, sequence_id: i64, value: i64) {
         self.sequence_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sequence_id, value);
     }
 
-    fn sequence_last_value(&self, sequence_id: i64) -> Option<i64> {
+    fn get_last_value(&self, sequence_id: i64) -> Option<i64> {
         self.sequence_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&sequence_id).copied()
     }
 
-    fn get_or_store_stmt_safe_ts(&self, min_safe_ts: u64) -> u64 {
+    fn get_or_store_stmt_cache(&self, min_safe_ts: u64) -> u64 {
         *self.stmt_safe_ts.get_or_init(|| min_safe_ts)
     }
 
@@ -2129,7 +2104,7 @@ impl std::fmt::Debug for StmtSequenceTable {
 
 impl StmtSequenceTable {
     fn table(&self) -> Result<&dyn SequenceTable, tidb_terror::TerrorError> {
-        self.ctx.resolve_sequence(&self.path).map_err(|error| match error {
+        self.ctx.get_sequence_by_name(&self.path).map_err(|error| match error {
             tidb_exprctx::EvalError::Sequence(tidb_exprctx::SequenceEvalError::Raised(error)) => error,
             other => tidb_util::misc::syntax_error(format!("{other:?}")),
         })
@@ -2220,7 +2195,7 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
         let path: [tidb_ast::Name; 2] = [db.into(), name.into()];
         // Go `GetSequenceByName`: a missing sequence, or another kind of
         // object, fails here.
-        self.resolve_sequence(&path).map_err(tidb_expropt::ExprOptError::from_eval)?;
+        self.get_sequence_by_name(&path).map_err(tidb_expropt::ExprOptError::from_eval)?;
         Ok(Arc::new(StmtSequenceTable { ctx: self.clone(), path }))
     }
 
@@ -2630,7 +2605,7 @@ pub struct StmtVars {
     pub slow_query_file: Arc<str>,
     /// Go `SessionVars.EnableStableResultMode`
     /// (`tidb_enable_ordered_result_mode`); see
-    /// [`StmtContext::stable_result_mode`].
+    /// [`StmtContext::check_stable_result_mode`].
     pub enable_stable_result_mode: bool,
     /// Go master `EnableTiKVShortCircuitExpression` (bb80c86a127): the
     /// session's `tidb_enable_tikv_short_circuit_expression` at
@@ -3037,9 +3012,7 @@ pub struct StmtContextData {
     /// Go `StmtCtx.FTSFunctionIsUsed`: `FTS_MATCH_WORD()` appears in the
     /// statement, set where the function is built.
     fts_function_is_used: Arc<std::sync::atomic::AtomicBool>,
-    kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
-    /// Go `KvExecCounter.RPCInterceptor()`, built once per statement so every
-    /// request the statement configures runs the same interceptor.
+    /// Go `StmtCtx.KvExecCounter`, as the interceptor its requests run in.
     rpc_interceptor: tidb_kv::RpcInterceptorOption,
     keys_read: KeysReadBudget,
     /// Go `expression.DefaultExprPushDownBlacklist`, the map
@@ -3082,7 +3055,7 @@ pub struct StmtContextData {
     /// `ONLY_FULL_GROUP_BY`, `NO_UNSIGNED_SUBTRACTION`,
     /// `NO_AUTO_VALUE_ON_ZERO`, the scanner's flags, and the bitset a DDL job
     /// persists (`model.Job.SQLMode`).
-    ddl_sql_mode: i64,
+    sql_mode: tidb_mysql::SqlMode,
     /// Original DDL text persisted in Go `model.Job.Query` before submission.
     ddl_query: String,
     /// Go `SessionVars.EnableRowLevelChecksum`, captured for DDL admission.
@@ -3214,7 +3187,7 @@ impl StmtContextData {
                 .clear();
         });
         reset_arc(&mut self.statement_priority, |p| {
-            *p.get_mut() = priority_code(tidb_ast::StatementPriority::None);
+            *p.get_mut() = priority_code(tidb_mysql::Priority::None);
         });
         // The statement's pointer goes first, so the cell is unshared.
         self.statement_clock = None;
@@ -3309,9 +3282,6 @@ impl StmtContextData {
         self.staged_writes = empty_staged_writes();
         self.txn_temporary_tables = empty_temporary_tables();
         self.txn_cached_tables = empty_cached_tables();
-        // The statement's KV-execution counter is left for the next
-        // statement's to replace (`build_data`): a new default here would
-        // allocate one only to discard it, and nothing runs on its drop.
         self.rpc_interceptor = Default::default();
         self.explain_table_hints.clear();
         if let Some(m) = Arc::get_mut(&mut self.used_stats_info) {
@@ -3342,21 +3312,21 @@ impl StmtContextData {
 
     /// The session's `SQLMode` this statement runs under.
     #[must_use]
-    pub fn session_sql_mode(&self) -> tidb_mysql::SqlMode {
-        tidb_mysql::SqlMode(self.ddl_sql_mode)
+    pub fn sql_mode(&self) -> tidb_mysql::SqlMode {
+        self.sql_mode
     }
 
     /// Turns `bits` of the session `SQLMode` on or off.
     fn set_sql_mode_bits(&mut self, bits: tidb_mysql::SqlMode, on: bool) {
-        let mode = self.session_sql_mode();
-        self.ddl_sql_mode = if on { (mode | bits).0 } else { (mode & !bits).0 };
+        let mode = self.sql_mode();
+        self.sql_mode = if on { mode | bits } else { mode & !bits };
     }
 
     /// Makes `SQLMode.HasStrictMode()` answer `strict`, keeping whichever
     /// strict bit is already set.
     fn set_strict_sql_mode(&mut self, strict: bool) {
         use tidb_mysql::consts as m;
-        if strict != self.session_sql_mode().has_strict_mode() {
+        if strict != self.sql_mode().has_strict_mode() {
             if strict {
                 self.set_sql_mode_bits(m::ModeStrictTransTables, true);
             } else {
@@ -3483,22 +3453,6 @@ context_configuration! {
         self.selected_lock_keys = keys;
         self
     }
-
-    /// Attaches the session's scanner `sql_mode` flags, which every re-parse
-    /// this statement performs must lex under.
-    #[must_use]
-    pub fn with_sql_mode(mut self, sql_mode: tidb_lexer::SqlMode) -> Self {
-        use tidb_mysql::consts as m;
-        self.set_sql_mode_bits(m::ModeRealAsFloat, sql_mode.real_as_float);
-        self.set_sql_mode_bits(m::ModeNoBackslashEscapes, sql_mode.no_backslash_escapes);
-        self.set_sql_mode_bits(m::ModeANSIQuotes, sql_mode.ansi_quotes);
-        self.set_sql_mode_bits(m::ModeHighNotPrecedence, sql_mode.high_not_precedence);
-        self.set_sql_mode_bits(m::ModeIgnoreSpace, sql_mode.ignore_space);
-        self.set_sql_mode_bits(m::ModePipesAsConcat, sql_mode.pipes_as_concat);
-        self.set_strict_sql_mode(sql_mode.strict_mode);
-        self
-    }
-
 
     /// Attaches `NO_UNSIGNED_SUBTRACTION` for expression build and runtime.
     #[must_use]
@@ -3793,11 +3747,11 @@ context_configuration! {
         self
     }
 
-    /// Retains the statement counter through every execution context clone.
+    /// Go `StmtCtx.KvExecCounter`: every request the statement configures is
+    /// counted by `counter`.
     #[must_use]
     pub fn with_kv_exec_counter(mut self, counter: tidb_topsql_stmtstats::KvExecCounterHandle) -> Self {
         self.rpc_interceptor = tidb_kv::RpcInterceptorOption::new(counter.rpc_interceptor());
-        self.kv_exec_counter = counter;
         self
     }
 
@@ -4023,7 +3977,7 @@ context_configuration! {
 
     /// Go `SessionVars.ConnectionInfo`.
     #[must_use]
-    pub fn with_connection_info(mut self, info: Option<&Arc<tidb_variable::connection_info::ConnectionInfo>>) -> Self {
+    pub fn connection_info(mut self, info: Option<&Arc<tidb_variable::connection_info::ConnectionInfo>>) -> Self {
         keep_or_set(&mut self.connection_info, info);
         self
     }
@@ -4574,11 +4528,10 @@ statement_context_fields! {
             publish_brief_binary_plan: true,
             in_execute: false,
             cached_plan_digest: None,
-            kv_exec_counter: session.kv_exec_counter,
             rpc_interceptor: Default::default(),
             sequences: session.sequences,
             memory: StatementMemorySlot(Some(memory)),
-            ddl_sql_mode: session.ddl_sql_mode,
+            sql_mode: session.sql_mode,
             ddl_query: String::new(),
             ddl_enable_row_level_checksum: false,
             ddl_reorg_vars: None,
@@ -4816,7 +4769,7 @@ impl StmtContext {
     /// `ResultReorder`, and `TryFastPlan` declines because that rule has not
     /// shaped a fast plan.
     #[must_use]
-    pub fn stable_result_mode(&self) -> bool {
+    pub fn check_stable_result_mode(&self) -> bool {
         self.vars.enable_stable_result_mode
             && !matches!(
                 self.statement_class,
@@ -4852,7 +4805,7 @@ impl StmtContext {
         is_single_insert: bool,
         enable_strict_not_null_check: bool,
     ) -> Self {
-        let error = (self.session_sql_mode().has_strict_mode() || is_single_insert)
+        let error = (self.sql_mode().has_strict_mode() || is_single_insert)
             && enable_strict_not_null_check
             && !self.ignore_err;
         self.bad_null = if error {
@@ -4934,7 +4887,7 @@ impl StmtContext {
     /// allocator, handed to the session's writer. Nothing happens without an
     /// installed allocator and slot.
     pub fn new_result_write_chunk(&self, fields: &[tidb_datatype::FieldType]) {
-        let (Some(allocator), Some(slot)) = (self.chunk_allocator(), &self.result_write_chunk) else {
+        let (Some(allocator), Some(slot)) = (self.get_chunk_allocator(), &self.result_write_chunk) else {
             return;
         };
         let (init_cap, max_chunk_size) = self.executor_chunk_sizes();
@@ -4946,7 +4899,7 @@ impl StmtContext {
     /// is built: the installed allocator while valid, else none (Go's
     /// `NewEmptyAllocator`, plain `chunk.New`).
     #[must_use]
-    pub fn chunk_allocator(&self) -> Option<Arc<dyn tidb_chunk::alloc::Allocator>> {
+    pub fn get_chunk_allocator(&self) -> Option<Arc<dyn tidb_chunk::alloc::Allocator>> {
         self.chunk_allocator
             .clone()
             .filter(|_| self.is_alloc_valid())
@@ -4993,32 +4946,22 @@ impl StmtContext {
     /// `INSERT IGNORE`'s `stmt.IgnoreErr` IS modelled: [`Self::for_dml`]
     /// resolves it into `strict`, so the tolerance it buys reaches the
     /// coprocessor through the same three bits a non-strict mode does.
-    ///
-    /// NOT MODELLED, and named rather than guessed:
-    /// `StatementContext.InRestrictedSQL` (bit 11), which only internal SQL
-    /// and auto-analyze set.
     #[must_use]
     pub fn push_down_flags(&self) -> u64 {
         // `push_down_flags` reads exactly three conversion bits, so a default
         // map with those three written is the whole input rather than an
         // approximation of one.
         let type_flags = tidb_datatype::ConversionFlags::default()
-            .with_ignore_truncate_err(self.truncate == Level::Ignore)
-            .with_truncate_as_warning(self.truncate == Level::Warn)
+            .with_truncate_level(self.truncate)
             .with_ignore_zero_in_date_err(self.ignore_zero_in_date());
         let mut err_levels = LevelMap::strict();
         err_levels[ErrGroup::DividedByZero] = self.division_by_zero;
         push_down_flags(PushDownFlagsInput {
             type_flags,
             err_levels,
-            statement_kind: match self.statement_class {
-                StatementClass::Insert => StatementKind::Insert,
-                StatementClass::Update | StatementClass::Delete => StatementKind::UpdateOrDelete,
-                StatementClass::Select => StatementKind::Select,
-                StatementClass::Other | StatementClass::LoadData => StatementKind::None,
-            },
+            statement_class: self.statement_class,
             in_load_data_stmt: self.statement_class == StatementClass::LoadData,
-            in_restricted_sql: false,
+            in_restricted_sql: self.in_restricted_sql,
             enable_tikv_short_circuit_expression: self.vars.enable_tikv_short_circuit_expression,
         })
     }
@@ -5118,10 +5061,10 @@ impl StmtContext {
             .unwrap_or_else(|| self.memory.get().clone())
     }
 
-    /// Attaches the complete session SQL mode that Go persists in DDL jobs.
+    /// Sets Go `SessionVars.SQLMode`.
     #[must_use]
-    pub fn with_ddl_sql_mode(mut self, sql_mode: i64) -> Self {
-        self.ddl_sql_mode = sql_mode;
+    pub fn with_sql_mode(mut self, sql_mode: tidb_mysql::SqlMode) -> Self {
+        self.sql_mode = sql_mode;
         self
     }
 
@@ -5136,8 +5079,7 @@ impl StmtContext {
     #[must_use]
     pub fn for_system_session(&self) -> Self {
         self.clone()
-            .with_ddl_sql_mode(0)
-            .with_sql_mode(tidb_lexer::SqlMode::default())
+            .with_sql_mode(tidb_mysql::ModeNone)
             .with_strict(false)
             .with_only_full_group_by(false)
             .with_parser_config(tidb_parser::ParserConfig::default())
@@ -5252,12 +5194,6 @@ impl StmtContext {
         self.vars.range_max_count
     }
 
-    /// The scanner `sql_mode` flags for this statement's re-parses.
-    #[must_use]
-    pub fn sql_mode(&self) -> tidb_lexer::SqlMode {
-        scanner_sql_mode(self.session_sql_mode())
-    }
-
     /// The parser configuration for this statement's re-parses.
     #[must_use]
     pub fn parser_config(&self) -> tidb_parser::ParserConfig {
@@ -5271,11 +5207,6 @@ impl StmtContext {
         &self.handles.regions.0
     }
 
-    /// The complete numeric SQL mode captured for a persisted DDL job.
-    #[must_use]
-    pub fn ddl_sql_mode(&self) -> i64 {
-        self.ddl_sql_mode
-    }
 
     /// Original DDL text for the persisted job envelope.
     #[must_use]
@@ -5368,7 +5299,7 @@ impl StmtContext {
     /// Whether subtraction must use a signed result domain.
     #[must_use]
     pub fn no_unsigned_subtraction(&self) -> bool {
-        self.session_sql_mode().has_no_unsigned_subtraction_mode()
+        self.sql_mode().has_no_unsigned_subtraction_mode()
     }
 
     /// The statement snapshot of `div_precision_increment`.
@@ -5402,7 +5333,7 @@ impl StmtContext {
 
     /// Go `SessionVars.GetEnablePseudoForOutdatedStats`.
     #[must_use]
-    pub fn enable_pseudo_for_outdated_stats(&self) -> bool {
+    pub fn get_enable_pseudo_for_outdated_stats(&self) -> bool {
         self.vars.enable_pseudo_for_outdated_stats
     }
 
@@ -5433,7 +5364,7 @@ impl StmtContext {
 
     /// Go `SessionVars.GetAllowPreferRangeScan()`.
     #[must_use]
-    pub fn allow_prefer_range_scan(&self) -> bool {
+    pub fn get_allow_prefer_range_scan(&self) -> bool {
         self.vars.prefer_range_scan
     }
 
@@ -5589,7 +5520,7 @@ impl StmtContext {
     /// Go `execdetails.RUV2MetricsFromContext`: the statement's RU v2
     /// metrics, when the statement records them.
     #[must_use]
-    pub fn ruv2_metrics(&self) -> Option<&Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
+    pub fn ruv2_metrics_from_context(&self) -> Option<&Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
         self.ruv2_metrics.as_ref()
     }
 
@@ -5696,6 +5627,12 @@ impl StmtContext {
         if let Some(writes) = &self.txn_writes {
             writes.table_delta_map.update(physical_table_id, delta, count);
         }
+    }
+
+    /// Go `TxnCtx`'s pessimistic lock cache.
+    #[must_use]
+    pub fn pessimistic_lock_cache(&self) -> Option<&Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
+        self.txn_writes.as_ref().map(|writes| &writes.pessimistic_lock_cache)
     }
 
     /// Go `TxnCtx.InsertTTLRowsCount++`.
@@ -6138,12 +6075,12 @@ impl StmtContext {
     /// allocator. Go resolves sequence builtins while building the expression
     /// tree, before an executor can evaluate an earlier projection item.
     pub fn validate_sequence_path(&self, path: &[tidb_ast::Name]) -> Result<(), tidb_exprctx::EvalError> {
-        self.resolve_sequence(path).map(|_| ())
+        self.get_sequence_by_name(path).map(|_| ())
     }
 
     /// Go `infoschema.GetSequenceByName`: the sequence `path` names, or the
     /// error Go reports for a missing sequence or another kind of object.
-    fn resolve_sequence(&self, path: &[tidb_ast::Name]) -> Result<&dyn SequenceTable, tidb_exprctx::EvalError> {
+    fn get_sequence_by_name(&self, path: &[tidb_ast::Name]) -> Result<&dyn SequenceTable, tidb_exprctx::EvalError> {
         let sequences = self.sequences();
         let (database, name) = sequences.key(path);
         // Only a one- or two-part name reaches the lookup; any other names
@@ -6458,6 +6395,11 @@ impl StmtContext {
     #[must_use]
     pub fn reads_masked_column(&self) -> bool {
         self.0.shared().reads_masked_column.load(Ordering::Acquire)
+    }
+
+    /// Go `doLockKeys`'s `TxnCtx.ForUpdate = 1`.
+    pub fn set_for_update(&self) {
+        self.0.shared().for_update.store(true, Ordering::Release);
     }
 
     /// Go `StatementContext.RedactDiagnostics`.
@@ -6824,7 +6766,7 @@ impl StmtContext {
         mut plan: ProcessPlanInfo,
         execution_started: Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)>,
     ) {
-        plan.max_execution_time = self.statement_max_execution_time_ms();
+        plan.max_execution_time = self.get_max_execution_time();
         plan.execution_started = execution_started;
         // Go's slow log reads `StmtCtx.GetUsedStatsInfo(false)` and
         // `StmtCtx.IsSyncStatsFailed` after execution; planning is what
@@ -6961,7 +6903,7 @@ impl StmtContext {
     /// Whether `ONLY_FULL_GROUP_BY` is in effect for this statement.
     #[must_use]
     pub fn only_full_group_by(&self) -> bool {
-        self.session_sql_mode().has_only_full_group_by()
+        self.sql_mode().has_only_full_group_by()
     }
 
     /// Whether generated expressions may reference AUTO_INCREMENT columns.
@@ -7130,15 +7072,15 @@ impl StmtContext {
     }
 
     /// Go `SessionVars.PessimisticLockEligible`: whether the statement's
-    /// locking reads lock. They do inside a transaction, and in an autocommit
-    /// write whose transaction is pessimistic, unless a `FOR SHARE` of the
-    /// statement was accepted as a noop.
+    /// locking reads lock. They do inside a transaction and in an autocommit
+    /// write (an optimistic one's commit then conflicts on the rows they
+    /// read), unless a `FOR SHARE` of the statement was accepted as a noop.
     #[must_use]
     pub fn pessimistic_lock_eligible(&self) -> bool {
         !self.0.shared().for_share_lock_enabled_by_noop()
             && (self.pessimistic_transaction()
                 || self.optimistic_transaction()
-                || self.selected_lock_keys.is_some())
+                || self.statement_class.is_dml())
     }
 
     /// Go `TxnCtx.IsPessimistic` of the statement's current transaction.
@@ -7210,19 +7152,19 @@ impl StmtContext {
 
     /// Go `metabuild.Context.GetShardRowIDBits`.
     #[must_use]
-    pub fn shard_row_id_bits(&self) -> u64 {
+    pub fn get_shard_row_id_bits(&self) -> u64 {
         self.shard_row_id_bits
     }
 
     /// Go `metabuild.Context.GetPreSplitRegions`.
     #[must_use]
-    pub fn pre_split_regions(&self) -> u64 {
+    pub fn get_pre_split_regions(&self) -> u64 {
         self.pre_split_regions
     }
 
     /// Go `metabuild.Context.GetClusteredIndexDefMode`.
     #[must_use]
-    pub fn clustered_index_def_mode(&self) -> tidb_vardef::modes::ClusteredIndexDefMode {
+    pub fn get_clustered_index_def_mode(&self) -> tidb_vardef::modes::ClusteredIndexDefMode {
         self.clustered_index_def_mode
     }
 
@@ -7343,12 +7285,7 @@ impl StmtContext {
     #[must_use]
     pub fn init_from_pb_flag_and_tz(mut self, flags: u64, time_zone: tidb_datatype::SessionTimeZone) -> Self {
         let statement = init_from_pb_flags(flags, LevelMap::strict());
-        self.statement_class = match statement.statement_kind() {
-            StatementKind::Insert => StatementClass::Insert,
-            StatementKind::UpdateOrDelete => StatementClass::Delete,
-            StatementKind::Select => StatementClass::Select,
-            StatementKind::None => StatementClass::Other,
-        };
+        self.statement_class = statement.statement_class();
         self.division_by_zero = statement.err_levels[ErrGroup::DividedByZero];
         self.truncate = if statement.type_flags.ignore_truncate_err() {
             Level::Ignore
@@ -7387,7 +7324,7 @@ impl StmtContext {
     #[must_use]
     pub fn with_statement_priority(
         mut self,
-        statement_priority: tidb_ast::StatementPriority,
+        statement_priority: tidb_mysql::Priority,
     ) -> Self {
         let code = priority_code(statement_priority);
         // The pooled cell, set in place unless another context shares it.
@@ -7431,13 +7368,8 @@ impl StmtContext {
 
     /// Go `StmtCtx.Priority` for this statement.
     #[must_use]
-    pub fn statement_priority(&self) -> tidb_ast::StatementPriority {
-        match self.statement_priority.load(Ordering::Relaxed) {
-            1 => tidb_ast::StatementPriority::Low,
-            2 => tidb_ast::StatementPriority::High,
-            3 => tidb_ast::StatementPriority::Delayed,
-            _ => tidb_ast::StatementPriority::None,
-        }
+    pub fn statement_priority(&self) -> tidb_mysql::Priority {
+        tidb_mysql::Priority::from_enum(i32::from(self.statement_priority.load(Ordering::Relaxed)))
     }
 
     /// Go `AdviseOptimizeWithPlan`'s `if sessVars.StmtCtx.Priority ==
@@ -7445,8 +7377,8 @@ impl StmtContext {
     /// a statement optimized to read at `math.MaxUint64`.
     pub fn set_priority_high_if_no_priority(&self) {
         let _ = self.statement_priority.compare_exchange(
-            priority_code(tidb_ast::StatementPriority::None),
-            priority_code(tidb_ast::StatementPriority::High),
+            priority_code(tidb_mysql::Priority::None),
+            priority_code(tidb_mysql::Priority::High),
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
@@ -7455,9 +7387,9 @@ impl StmtContext {
     /// Go `buildExecutor`'s `if stmtCtx.Priority == mysql.NoPriority &&
     /// a.LowerPriority { stmtCtx.Priority = kv.PriorityLow }`.
     pub fn set_priority_low_if_no_priority(&self, lower_priority: impl FnOnce() -> bool) {
-        if self.statement_priority() == tidb_ast::StatementPriority::None && lower_priority() {
+        if self.statement_priority() == tidb_mysql::Priority::None && lower_priority() {
             self.statement_priority
-                .store(priority_code(tidb_ast::StatementPriority::Low), Ordering::Relaxed);
+                .store(priority_code(tidb_mysql::Priority::Low), Ordering::Relaxed);
         }
     }
 
@@ -7651,7 +7583,7 @@ impl StmtContext {
     }
 
     /// Sets the statement's transactional DML budget (see
-    /// [`Self::statement_max_execution_time_ms`]).
+    /// [`Self::get_max_execution_time`]).
     #[must_use]
     pub fn with_dml_max_execution_time(mut self, ms: u64, exempt: DmlTimeoutExempt) -> Self {
         self.dml_max_execution_time_ms = ms;
@@ -7665,7 +7597,7 @@ impl StmtContext {
     /// transactional DML; EXPLAIN ANALYZE DML commits before its result set
     /// is consumed and keeps none.
     #[must_use]
-    pub fn statement_max_execution_time_ms(&self) -> u64 {
+    pub fn get_max_execution_time(&self) -> u64 {
         if self.dml_max_execution_time_ms > 0
             && matches!(
                 self.statement_class,
@@ -7727,11 +7659,6 @@ impl StmtContext {
     #[must_use]
     pub fn is_staleness(&self) -> bool {
         self.is_staleness
-    }
-
-    /// Borrows the counter shared by every request in this execution.
-    pub fn kv_exec_counter(&self) -> tidb_topsql_stmtstats::KvExecCounterHandle {
-        self.kv_exec_counter.clone()
     }
 
     /// Go `KvExecCounter.RPCInterceptor()` as `txn.SetOption(kv.RPCInterceptor,
@@ -7950,8 +7877,9 @@ impl StmtContext {
         self.vars.apply_cache_capacity
     }
 
-    /// Sets how a truncation is reported, Go's `errctx.ErrGroupTruncate`
-    /// entry in the level map.
+    /// Sets how a truncation is reported, as `ctx_with_handle_truncate_err_level`
+    /// of `tidb-exprstatic` does for a static context: the `errctx.ErrGroupTruncate` entry of the level map and the
+    /// type flags that follow it.
     #[must_use]
     pub fn with_truncate_level(mut self, truncate: Level) -> Self {
         self.truncate = truncate;
@@ -7961,7 +7889,7 @@ impl StmtContext {
     /// The SQL mode's temporal bits; see Go `pkg/table`'s zero-date checks.
     #[must_use]
     pub fn date_modes(&self) -> tidb_datatype::DateModes {
-        self.session_sql_mode().into()
+        self.sql_mode().into()
     }
 
     /// The date modes the statement's type flags were built from.
@@ -8004,8 +7932,7 @@ impl StmtContext {
         tidb_util::misc::get_type_flags_for_insert(
             self.statement_string_flags(tidb_datatype::DEFAULT_STATEMENT_FLAGS)
                 .with_allow_negative_to_unsigned(false)
-                .with_ignore_truncate_err(self.truncate == Level::Ignore)
-                .with_truncate_as_warning(self.truncate == Level::Warn),
+                .with_truncate_level(self.truncate),
             self.type_flag_date_modes(),
             self.strict,
         )
@@ -8018,8 +7945,7 @@ impl StmtContext {
     #[must_use]
     pub fn ddl_default_conversion_flags(&self) -> tidb_datatype::ConversionFlags {
         self.statement_string_flags(tidb_datatype::DEFAULT_STATEMENT_FLAGS)
-            .with_ignore_truncate_err(false)
-            .with_truncate_as_warning(false)
+            .with_truncate_level(Level::Error)
             .with_allow_negative_to_unsigned(false)
             .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
             .with_ignore_zero_in_date_err(
@@ -8036,7 +7962,7 @@ impl StmtContext {
     pub fn for_reorg(&self) -> Self {
         let mut context = self.clone();
         context.reorg = true;
-        let mode = tidb_mysql::SqlMode(self.ddl_sql_mode);
+        let mode = self.sql_mode;
         let strict = mode.has_strict_mode();
         context.strict = strict;
         context.ignore_err = false;
@@ -8377,7 +8303,7 @@ impl StmtContext {
     /// STORED as zero, which is what `NO_AUTO_VALUE_ON_ZERO` asks for.
     #[must_use]
     pub fn auto_increment_zero_is_explicit(&self) -> bool {
-        self.session_sql_mode().has_no_auto_value_on_zero_mode()
+        self.sql_mode().has_no_auto_value_on_zero_mode()
     }
 
     /// `@@auto_increment_increment` and `@@auto_increment_offset` as the
@@ -8561,7 +8487,7 @@ impl StmtContext {
     /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of the error
     /// `error`, which keeps its identity.
     pub fn append_mysql_error(&self, level: WarningLevel, error: &tidb_terror::MysqlError) {
-        self.push_warning(sql_warn_of(level, error));
+        self.push_warning(SqlWarn::of_error(level, error));
     }
 
     /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of `err`.
@@ -8609,15 +8535,15 @@ impl StmtContext {
 
 /// Go `StmtCtx.StatsLoad`: the synchronous statistics loads one statement
 /// waits for.
-pub struct PendingStatisticsLoad {
+pub struct PendingStatisticsLoad<R = Box<dyn std::any::Any + Send>> {
     /// Go `StatsLoad.ResultCh`, whose results are `singleflight.Result`
-    /// values (`any`); the executor's `StatsStmtCtx` reads them.
-    pub receivers: Box<dyn std::any::Any + Send>,
-    /// The items requested.
+    /// values (`any`); `tidb-stats-handle`'s `StatsStmtCtx` types them.
+    pub receivers: R,
+    /// Go `StatsLoad.NeededItems`.
     pub items: Vec<tidb_model::StatsLoadItem>,
     /// Go `StatsLoad.Timeout`.
     pub timeout: std::time::Duration,
-    /// When the load was requested.
+    /// Go `StatsLoad.LoadStartTime`.
     pub started: std::time::Instant,
 }
 
@@ -8667,11 +8593,11 @@ impl tidb_tblctx::MutateContext for StmtContext {
         StmtContext::write_conversion_flags(self)
     }
 
-    fn update_delta_for_table(&self, physical_table_id: i64, delta: i64, count: i64) {
+    fn update_physical_table_delta(&self, physical_table_id: i64, delta: i64, count: i64) {
         StmtContext::update_delta_for_table(self, physical_table_id, delta, count);
     }
 
-    fn staged_writes(&self) -> &tidb_kv::staged_writes::StagedWrites {
+    fn get_mutate_buffers(&self) -> &tidb_kv::staged_writes::StagedWrites {
         StmtContext::staged_writes(self)
     }
 
@@ -8699,7 +8625,7 @@ impl tidb_tblctx::MutateContext for StmtContext {
         StmtContext::writes_untouched_indices(self)
     }
 
-    fn next_row_id_shard(&self, count: u64) -> u64 {
+    fn get_row_id_shard_generator(&self, count: u64) -> u64 {
         StmtContext::next_row_id_shard(self, count)
     }
 
@@ -8707,11 +8633,11 @@ impl tidb_tblctx::MutateContext for StmtContext {
         Some(&self.cells.reserved_row_id_alloc)
     }
 
-    fn tmp_table_max_size(&self) -> i64 {
+    fn get_temporary_table_size_limit(&self) -> i64 {
         StmtContext::tmp_table_max_size(self)
     }
 
-    fn row_encoding_config(&self) -> tidb_tblctx::RowEncodingConfig {
+    fn get_row_encoding_config(&self) -> tidb_tblctx::RowEncodingConfig {
         self.row_encoding_config
     }
 
@@ -8811,7 +8737,7 @@ impl tidb_metabuild::EvalContext for StmtContext {
     /// Go `SessionVars.SQLMode`, which this context carries whole as the
     /// mode a DDL job persists.
     fn sql_mode(&self) -> tidb_mysql::SqlMode {
-        tidb_mysql::SqlMode(self.ddl_sql_mode)
+        self.sql_mode
     }
 
     /// Go `TypeCtx().Flags()` of a statement `ResetContextOfStmt` set up as
@@ -8848,11 +8774,6 @@ fn redact_masking_warning(warning: SqlWarn, evaluated: bool) -> SqlWarn {
         },
     };
     SqlWarn { level: warning.level, err }
-}
-
-/// The warning Go's `StmtCtx` keeps for `error`.
-pub fn sql_warn_of(level: WarningLevel, error: &tidb_terror::MysqlError) -> SqlWarn {
-    SqlWarn::from_error(level, error.code, error.message.clone(), error.identity)
 }
 
 impl Columns for StmtContext {
@@ -8952,15 +8873,13 @@ impl Columns for StmtContext {
         None
     }
 
-    fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+    fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
         self.prepared_params
             .as_deref()
             .unwrap_or_default()
             .get(order)
             .cloned()
-            .ok_or(tidb_exprctx::EvalError::Unsupported(
-                "unbound prepared parameter",
-            ))
+            .ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
     }
 
     fn connection_charset_info(&self) -> (&str, &str) {
@@ -9045,7 +8964,7 @@ impl Columns for StmtContext {
 
     /// Go `SessionVars.GetUserVarVal`: names are case-insensitive, and an
     /// unset one is NULL rather than an error.
-    fn get_uservar(&self, name: &str) -> Option<Datum> {
+    fn get_user_var_val(&self, name: &str) -> Option<Datum> {
         let vars = self.user_vars.as_ref()?;
         tidb_variable::user_vars::UserVarsReader::get_user_var_val(vars, &tidb_hack::go_to_lower(name))
     }
@@ -9136,7 +9055,7 @@ impl Columns for StmtContext {
         self.vars.div_precision_increment
     }
 
-    fn windowing_use_high_precision(&self) -> bool {
+    fn get_windowing_use_high_precision(&self) -> bool {
         self.vars.windowing_use_high_precision
     }
 
@@ -9157,7 +9076,7 @@ impl Columns for StmtContext {
     }
 
     fn strict_sql_mode(&self) -> bool {
-        self.session_sql_mode().has_strict_mode()
+        self.sql_mode().has_strict_mode()
     }
 
     fn type_flags(&self) -> tidb_datatype::ConversionFlags {
@@ -9172,8 +9091,7 @@ impl Columns for StmtContext {
         // the expression context's base.
         self.string_type_flags
             .with_ignore_zero_date_err(true)
-            .with_ignore_truncate_err(self.truncate == Level::Ignore)
-            .with_truncate_as_warning(self.truncate == Level::Warn)
+            .with_truncate_level(self.truncate)
             .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
             .with_ignore_zero_in_date_err(self.ignore_zero_in_date())
             .with_allow_negative_to_unsigned(matches!(
@@ -9211,12 +9129,7 @@ impl Columns for StmtContext {
     }
 
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {
-        self.append_eval_warning(SqlWarn::from_error(
-            WarningLevel::Warning,
-            error.code,
-            error.message.clone(),
-            error.identity,
-        ));
+        self.append_eval_warning(SqlWarn::of_sql_error(WarningLevel::Warning, error));
     }
 
     fn append_note(&self, code: u16, message: &str) {
@@ -9228,12 +9141,7 @@ impl Columns for StmtContext {
     }
 
     fn append_error_note(&self, error: &tidb_mysql::errors::SqlError) {
-        self.append_eval_warning(SqlWarn::from_error(
-            WarningLevel::Note,
-            error.code,
-            error.message.clone(),
-            error.identity,
-        ));
+        self.append_eval_warning(SqlWarn::of_sql_error(WarningLevel::Note, error));
     }
 
     fn warning_count(&self) -> usize {
@@ -10103,29 +10011,9 @@ mod tests {
     }
 }
 
-/// The scanner's view of a session `SQLMode` (Go's lexer reads these bits
-/// from the same mode).
-#[must_use]
-pub const fn scanner_sql_mode(mode: tidb_mysql::SqlMode) -> tidb_lexer::SqlMode {
-    tidb_lexer::SqlMode {
-        real_as_float: mode.has_real_as_float_mode(),
-        no_backslash_escapes: mode.has_no_backslash_escapes_mode(),
-        ansi_quotes: mode.has_ansi_quotes_mode(),
-        high_not_precedence: mode.has_high_not_precedence_mode(),
-        ignore_space: mode.has_ignore_space_mode(),
-        pipes_as_concat: mode.has_pipes_as_concat_mode(),
-        strict_mode: mode.has_strict_mode(),
-    }
-}
-
 /// `StmtCtx.Priority`'s stored code.
-const fn priority_code(priority: tidb_ast::StatementPriority) -> u8 {
-    match priority {
-        tidb_ast::StatementPriority::None => 0,
-        tidb_ast::StatementPriority::Low => 1,
-        tidb_ast::StatementPriority::High => 2,
-        tidb_ast::StatementPriority::Delayed => 3,
-    }
+const fn priority_code(priority: tidb_mysql::Priority) -> u8 {
+    priority.as_enum() as u8
 }
 
 /// Sets `slot` to `next`, keeping the handle it holds when `next` is that

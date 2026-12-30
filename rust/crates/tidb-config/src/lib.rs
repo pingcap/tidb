@@ -25,7 +25,8 @@ pub mod external_workload;
 pub mod keyspace_observability;
 pub mod store;
 pub mod tiflash;
-pub mod tikvcfg;
+/// Go's import name of client-go's `config` package.
+pub use tikv_client::config as tikvcfg;
 
 /// Default sample-rate row count (Go `pkg/config/const.go`
 /// `DefRowsForSampleRate`).

@@ -474,7 +474,7 @@ fn logical_type_of(desc: &parquet::schema::types::ColumnDescriptor) -> LogicalTy
 }
 
 /// Go `validateParquetLogicalType`.
-fn validate_logical_type(lt: &LogicalType, physical: PhysicalType, type_length: i32) -> Result<(), String> {
+fn validate_parquet_logical_type(lt: &LogicalType, physical: PhysicalType, type_length: i32) -> Result<(), String> {
     match lt {
         LogicalType::List
         | LogicalType::Map
@@ -709,7 +709,7 @@ impl Parser {
             col_names.push(desc.name().to_lowercase());
             max_def_levels.push(desc.max_def_level());
             let logical_type = logical_type_of(desc);
-            validate_logical_type(&logical_type, desc.physical_type(), desc.type_length())
+            validate_parquet_logical_type(&logical_type, desc.physical_type(), desc.type_length())
                 .map_err(|e| format!("column {:?}: {e}", desc.name()))?;
             let spark_rebase_micros = match desc.physical_type() {
                 PhysicalType::INT32 if logical_type == LogicalType::Date => SparkRebaseMicrosLookup::from_metadata(

@@ -33,7 +33,7 @@ use tidb_copr::query_transport::{send_request, QueryOperation, QueryRuntimeError
 
 use crate::{
     analyze_request_source, analyze_result_metadata, checksum_result_metadata,
-    select_result_metadata, select_with_runtime_stats, RequestSource, RequestType, SelectInput,
+    select_result_metadata, select_with_runtime_stats, RequestSource, SelectInput,
     SelectResultMetadata, TransportRequest,
     WarningCollector,
 };
@@ -266,40 +266,6 @@ pub fn select_with_runtime_stats_over_client(
 
 
 impl QueryDispatch {
-    /// The dispatch a `kv.Client.Send` presents to its transport for a
-    /// request DistSQL's `Select`, `Analyze` or `Checksum` built: the
-    /// operation its request type names, with that constructor's result
-    /// metadata. `None` for a request type no DistSQL operation sends.
-    #[must_use]
-    pub fn for_request(request: &TransportRequest) -> Option<Self> {
-        let metadata = request.metadata();
-        let (operation, result) = match metadata.request_type {
-            RequestType::Dag => (
-                QueryOperation::Select,
-                select_result_metadata(select_input_from_request(
-                    request,
-                    SelectInput {
-                        in_restricted_sql: metadata.request_source.internal,
-                        ..SelectInput::default()
-                    },
-                )),
-            ),
-            RequestType::Analyze => (
-                QueryOperation::Analyze,
-                analyze_result_metadata(metadata.store_type, metadata.request_source.internal),
-            ),
-            RequestType::Checksum => (
-                QueryOperation::Checksum,
-                checksum_result_metadata(metadata.store_type),
-            ),
-            _ => return None,
-        };
-        Some(Self {
-            operation,
-            result,
-            request_source_override: None,
-        })
-    }
 }
 
 /// Go `distsql.Checksum` (`pkg/distsql/distsql.go`): sends one built

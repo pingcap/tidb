@@ -22,6 +22,7 @@
 //! conversion each datetime column goes through has no reachable counterpart
 //! (see the package header).
 
+use tidb_datatype::{Datum, DatumRow as _};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ use tidb_datatype::Time;
 
 use super::base::BaseCache;
 use super::Result;
-use crate::session::{ResultRow, Session};
+use crate::session::Session;
 
 /// Go `JobStatus`: the current status of a job.
 ///
@@ -118,7 +119,7 @@ pub struct TableStatus {
 /// MySQL datetimes are carried through unconverted and the error path `GoTime`
 /// can raise has no counterpart. All seventeen column reads, their NULL guards
 /// and the empty-status default come across exactly.
-pub fn row_to_table_status<R: ResultRow>(row: &R) -> Result<TableStatus> {
+pub fn row_to_table_status(row: &[Datum]) -> Result<TableStatus> {
     let mut status = TableStatus {
         table_id: row.get_int64(0),
         ..TableStatus::default()

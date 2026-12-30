@@ -59,60 +59,26 @@ pub use tidb_terror::root_cause as cause;
 /// Go `Is`: whether a normalized error with `is`'s ID is in `err`'s chain.
 #[must_use]
 pub fn is(err: &(dyn StdError + 'static), is: &TerrorError) -> bool {
-    let mut e = Some(err);
-    while let Some(cur) = e {
-        if cur.downcast_ref::<TerrorError>().is_some_and(|t| t.id() == is.id()) {
-            return true;
-        }
-        e = cur.source();
-    }
-    false
+    tidb_terror::error_chain(err).any(|cur| cur.downcast_ref::<TerrorError>().is_some_and(|t| t.id() == is.id()))
 }
 
 /// Go `IsContextCanceled`: `context.Canceled` or `DeadlineExceeded` in the
 /// chain.
 #[must_use]
 pub fn is_context_canceled(err: &(dyn StdError + 'static)) -> bool {
-    let mut e = Some(err);
-    while let Some(cur) = e {
-        if cur.downcast_ref::<tidb_gocontext::CtxError>().is_some() {
-            return true;
-        }
-        e = cur.source();
-    }
-    false
+    tidb_terror::error_chain(err).any(|cur| cur.is::<tidb_gocontext::CtxError>())
 }
 
 /// Go `status.Code(err)`: the gRPC code of the first gRPC status in the
 /// chain, `Unknown` without one.
 #[must_use]
 pub fn grpc_code(err: &(dyn StdError + 'static)) -> tonic::Code {
-    let mut e = Some(err);
-    while let Some(cur) = e {
-        if let Some(status) = cur.downcast_ref::<GrpcStatus>() {
-            return status.0.code();
-        }
-        if let Some(status) = cur.downcast_ref::<tonic::Status>() {
-            return status.code();
-        }
-        e = cur.source();
-    }
-    tonic::Code::Unknown
+    tidb_terror::error_chain(err)
+        .find_map(|cur| cur.downcast_ref::<GrpcStatus>().map(|status| &status.0).or_else(|| cur.downcast_ref()))
+        .map_or(tonic::Code::Unknown, tonic::Status::code)
 }
 
-/// A gRPC failure, shown as grpc-go's `status.Error` shows it
-/// (`rpc error: code = Unavailable desc = ...`): BR decides on retries by
-/// the message text too.
-#[derive(Debug, Clone)]
-pub struct GrpcStatus(pub tonic::Status);
-
-impl std::fmt::Display for GrpcStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&tikv_client::grpc_error_text(&self.0))
-    }
-}
-
-impl StdError for GrpcStatus {}
+pub use tidb_kv::pd_client::GrpcStatus;
 
 /// A gRPC status as a BR error.
 #[must_use]

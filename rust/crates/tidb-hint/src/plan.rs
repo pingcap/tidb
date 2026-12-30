@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_ast::{Hint, HintKind, LeadingElement};
+use tidb_ast::{Hint, HintKind, IndexHintType, LeadingElement};
 
 use crate::query_block::hint_tables;
-use crate::statement::{filter_restricted, should_warn_restricted};
-use crate::{HintWarning, QBHintHandler};
+use crate::statement::{filter_restricted_hints, should_warn_restricted_hint_in_parse_stmt_hints};
+use tidb_terror::MysqlError;
+
+use crate::statement::{optimizer, ordinary, raised_as};
+use crate::QBHintHandler;
 
 /// Go `HintFlagSemiJoinRewrite`.
 pub const HINT_FLAG_SEMI_JOIN_REWRITE: u64 = 1;
@@ -141,23 +144,8 @@ impl HintedTable {
     }
 }
 
-/// Go `ast.IndexHintType` values used by `HintedIndex`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IndexHintType {
-    /// USE_INDEX.
-    Use,
-    /// IGNORE_INDEX.
-    Ignore,
-    /// FORCE_INDEX.
-    Force,
-    /// ORDER_INDEX.
-    Order,
-    /// NO_ORDER_INDEX.
-    NoOrder,
-}
-
 /// Go `HintedIndex`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HintedIndex {
     /// Database name.
     pub database_name: String,
@@ -335,7 +323,7 @@ impl PlanHints {
     }
 
     /// Go `IfPreferMergeJoin`.
-    pub fn prefer_merge_join(&mut self, tables: &[Option<&HintedTable>]) -> bool {
+    pub fn if_prefer_merge_join(&mut self, tables: &[Option<&HintedTable>]) -> bool {
         Self::match_table_name(tables, &mut self.sort_merge_join)
     }
 
@@ -350,7 +338,7 @@ impl PlanHints {
     }
 
     /// Go `IfPreferHashJoin`.
-    pub fn prefer_hash_join(&mut self, tables: &[Option<&HintedTable>]) -> bool {
+    pub fn if_prefer_hash_join(&mut self, tables: &[Option<&HintedTable>]) -> bool {
         Self::match_table_name(tables, &mut self.hash_join)
     }
 
@@ -441,8 +429,8 @@ pub fn parse_plan_hints(
     handling_in_subquery: bool,
     handling_exists_subquery: bool,
     not_handling_subquery: bool,
-) -> (PlanHints, u64, Vec<HintWarning>) {
-    let (hints, mut warnings) = filter_restricted(hints, |name| !should_warn_restricted(name));
+) -> (PlanHints, u64, Vec<MysqlError>) {
+    let (hints, mut warnings) = filter_restricted_hints(hints, |name| !should_warn_restricted_hint_in_parse_stmt_hints(name));
     let mut plan = PlanHints::default();
     let mut subquery_flags = 0;
     let mut leading_count = 0;
@@ -451,7 +439,7 @@ pub fn parse_plan_hints(
         let name = hint.lower_name();
         let tables = hint_tables(hint);
         if requires_table_names(&name) && tables.is_empty() {
-            warnings.push(HintWarning::optimizer(format!(
+            warnings.push(optimizer(format!(
                 "Hint {} is inapplicable. Please specify the table names in the arguments.",
                 hint.restore_unflagged()
             )));
@@ -468,7 +456,7 @@ pub fn parse_plan_hints(
             )),
             // go `parser`'s SM_JOIN spelling is NOT supported by TiDB: the
             // hint is ignored with ErrOptimizerHintUnsupported (8061).
-            "sm_join" => warnings.push(HintWarning::of(
+            "sm_join" => warnings.push(raised_as(
                 &tidb_parser::parser_errors::ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT,
                 "Optimizer hint SM_JOIN is not supported by TiDB and is ignored".to_owned(),
             )),
@@ -504,7 +492,7 @@ pub fn parse_plan_hints(
                 current_level,
                 &mut warnings,
             )),
-            "inl_merge_join" => warnings.push(HintWarning::optimizer(
+            "inl_merge_join" => warnings.push(optimizer(
                 "The INDEX MERGE JOIN hint is deprecated for usage, try other hints.",
             )),
             "tidb_hj" | "hash_join" => plan.hash_join.extend(table_infos(
@@ -571,7 +559,7 @@ pub fn parse_plan_hints(
                     continue;
                 };
                 if !indexes.is_empty() {
-                    warnings.push(HintWarning::optimizer(
+                    warnings.push(optimizer(
                         "hint NO_INDEX_LOOKUP_PUSH_DOWN is inapplicable, only table name without indexes is supported",
                     ));
                     continue;
@@ -605,7 +593,7 @@ pub fn parse_plan_hints(
                     continue;
                 };
                 if name == "index_lookup_pushdown" && indexes.is_empty() {
-                    warnings.push(HintWarning::optimizer(
+                    warnings.push(optimizer(
                         "hint INDEX_LOOKUP_PUSH_DOWN is inapplicable, the index names should be specified",
                     ));
                     continue;
@@ -644,7 +632,7 @@ pub fn parse_plan_hints(
                     continue;
                 };
                 if indexes.is_empty() {
-                    warnings.push(HintWarning::optimizer(
+                    warnings.push(optimizer(
                         "The TIFLASH_LM_FILTER hint is not used correctly, please specify at least one column name.",
                     ));
                     continue;
@@ -690,7 +678,7 @@ pub fn parse_plan_hints(
             "limit_to_cop" => plan.prefer_limit_to_cop = true,
             "merge" => {
                 if !tables.is_empty() {
-                    warnings.push(HintWarning::optimizer(
+                    warnings.push(optimizer(
                         "The MERGE hint is not used correctly, maybe it inputs a table name.",
                     ));
                 } else {
@@ -717,14 +705,14 @@ pub fn parse_plan_hints(
                 if handling_exists_subquery || handling_in_subquery {
                     subquery_flags |= HINT_FLAG_SEMI_JOIN_REWRITE;
                 } else {
-                    warnings.push(HintWarning::optimizer(
+                    warnings.push(optimizer(
                         "The SEMI_JOIN_REWRITE hint is not used correctly, maybe it's not in a subquery or the subquery is not IN/EXISTS clause.",
                     ));
                 }
             }
             "no_decorrelate" => {
                 if not_handling_subquery {
-                    warnings.push(HintWarning::optimizer(
+                    warnings.push(optimizer(
                         "NO_DECORRELATE() is inapplicable because it's not in an IN subquery, an EXISTS subquery, an ANY/ALL/SOME subquery or a scalar subquery.",
                     ));
                 } else {
@@ -738,11 +726,11 @@ pub fn parse_plan_hints(
     if leading_count > 1 || (leading_count > 0 && straight_join_order) {
         plan.leading_join_order.clear();
         if leading_count > 1 {
-            warnings.push(HintWarning::optimizer(
+            warnings.push(optimizer(
                 "We can only use one leading hint at most, when multiple leading hints are used, all leading hints will be invalid",
             ));
         } else {
-            warnings.push(HintWarning::optimizer(
+            warnings.push(optimizer(
                 "We can only use the straight_join hint, when we use the leading hint and straight_join hint at the same time, all leading hints will be invalid",
             ));
         }
@@ -762,7 +750,7 @@ fn skip_scan_hints_match_table(a: &HintedIndex, b: &HintedIndex) -> bool {
 /// Go `skipScanHintsConflict`. Conflicting skip-scan directives discard both
 /// hint lists of the query block, while NO_SKIP_SCAN() keeps its effect; a
 /// conflict with an index selection hint discards only the hints involved.
-fn skip_scan_hints_conflict(hints: &mut PlanHints, warnings: &mut Vec<HintWarning>) {
+fn skip_scan_hints_conflict(hints: &mut PlanHints, warnings: &mut Vec<MysqlError>) {
     if has_conflicting_skip_scan_directives(hints, warnings) {
         hints.skip_scan.clear();
         hints.no_skip_scan.clear();
@@ -811,7 +799,7 @@ fn skip_scan_hints_conflict(hints: &mut PlanHints, warnings: &mut Vec<HintWarnin
                 format!("{}({})", index_hints[i].hint_type_string(), index_hints[i].index_string())
             })
             .collect();
-        warnings.push(HintWarning::optimizer(format!(
+        warnings.push(optimizer(format!(
             "skip_scan({}) conflicts with {}. The conflicting hints are ignored.",
             skip.index_string(),
             conflicting.join(", ")
@@ -823,12 +811,12 @@ fn skip_scan_hints_conflict(hints: &mut PlanHints, warnings: &mut Vec<HintWarnin
 }
 
 /// Go `hasConflictingSkipScanDirectives`.
-fn has_conflicting_skip_scan_directives(hints: &PlanHints, warnings: &mut Vec<HintWarning>) -> bool {
+fn has_conflicting_skip_scan_directives(hints: &PlanHints, warnings: &mut Vec<MysqlError>) -> bool {
     let conflict = |positive: &HintedIndex, negative: &str| {
         format!("skip_scan({}) conflicts with no_skip_scan({negative})", positive.index_string())
     };
     if let (true, Some(first)) = (hints.disable_skip_scan, hints.skip_scan.first()) {
-        warnings.push(HintWarning::optimizer(conflict(first, "")));
+        warnings.push(optimizer(conflict(first, "")));
         return true;
     }
     for (i, positive) in hints.skip_scan.iter().enumerate() {
@@ -845,7 +833,7 @@ fn has_conflicting_skip_scan_directives(hints: &PlanHints, warnings: &mut Vec<Hi
                     || negative.index_names.iter().any(|name| tidb_mysql::lowercase_equal(name, index_name)))
         });
         if let Some(negative) = negative {
-            warnings.push(HintWarning::optimizer(conflict(positive, &negative.index_string())));
+            warnings.push(optimizer(conflict(positive, &negative.index_string())));
             return true;
         }
         let other_index = hints.skip_scan[..i].iter().any(|other| {
@@ -854,7 +842,7 @@ fn has_conflicting_skip_scan_directives(hints: &PlanHints, warnings: &mut Vec<Hi
                 && skip_scan_hints_match_table(positive, other)
         });
         if other_index {
-            warnings.push(HintWarning::optimizer(format!(
+            warnings.push(optimizer(format!(
                 "conflicting SKIP_SCAN hints for {}.{}",
                 positive.database_name, positive.table_name
             )));
@@ -922,7 +910,7 @@ fn table_infos(
     tables: &[&tidb_ast::HintTable],
     query_blocks: &QBHintHandler,
     current_offset: i32,
-    warnings: &mut Vec<HintWarning>,
+    warnings: &mut Vec<MysqlError>,
 ) -> Vec<HintedTable> {
     let result = tables
         .iter()
@@ -945,7 +933,7 @@ fn table_infos(
     {
         // Go `SetHintWarningFromError(fmt.Errorf(...))`: a plain error, so
         // the client reads ErrUnknown (1105), not ErrInternal.
-        warnings.push(HintWarning::ordinary(format!(
+        warnings.push(ordinary(format!(
             "Optimizer Hint {} is inapplicable on specified partitions",
             restore_2_join_hint(hint_name, &result)
         )));
@@ -1045,8 +1033,8 @@ pub fn remove_duplicated_hints(hints: &[Hint]) -> Vec<Hint> {
 /// Go `CollectUnmatchedHintWarnings`.
 pub fn collect_unmatched_hint_warnings(plan: &PlanHints) -> Vec<String> {
     let mut warnings = Vec::new();
-    collect_unmatched_indexes(&mut warnings, &plan.index_hint_list, None);
-    collect_unmatched_indexes(&mut warnings, &plan.index_merge_hint_list, Some("use_index_merge"));
+    collect_unmatched_index_hint_warning(&mut warnings, &plan.index_hint_list, None);
+    collect_unmatched_index_hint_warning(&mut warnings, &plan.index_merge_hint_list, Some("use_index_merge"));
     warnings.extend(plan.tiflash_lm_filters.iter().filter(|hint| !hint.matched).map(|hint| {
         inapplicable_table("tiflash_lm_filter", &hint.column_string(), &hint.database_name, &hint.table_name)
     }));
@@ -1073,14 +1061,14 @@ pub fn collect_unmatched_hint_warnings(plan: &PlanHints) -> Vec<String> {
             restore_2_storage_hint(&plan.tiflash_tables, &plan.tikv_tables)
         ));
     }
-    collect_unmatched_indexes(&mut warnings, &plan.skip_scan, Some("skip_scan"));
-    collect_unmatched_indexes(&mut warnings, &plan.no_skip_scan, Some("no_skip_scan"));
+    collect_unmatched_index_hint_warning(&mut warnings, &plan.skip_scan, Some("skip_scan"));
+    collect_unmatched_index_hint_warning(&mut warnings, &plan.no_skip_scan, Some("no_skip_scan"));
     warnings
 }
 
 /// Go `collectUnmatchedIndexHintWarning`: `kind` names the hint when the
 /// index hint's own type does not.
-fn collect_unmatched_indexes(warnings: &mut Vec<String>, hints: &[HintedIndex], kind: Option<&str>) {
+fn collect_unmatched_index_hint_warning(warnings: &mut Vec<String>, hints: &[HintedIndex], kind: Option<&str>) {
     for hint in hints.iter().filter(|hint| !hint.matched) {
         let kind = kind.unwrap_or_else(|| hint.hint_type_string());
         warnings.push(inapplicable_table(kind, &hint.index_string(), &hint.database_name, &hint.table_name));

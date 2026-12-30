@@ -27,17 +27,7 @@ pub trait Parser {
     fn scanned_pos(&mut self) -> Result<i64, CsvError>;
 }
 
-/// Go `parsedef.Row`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Row {
-    /// Go `RowID`: the row id of the row. as objects of this struct is reused, this RowID is
-    /// increased when reading next row.
-    pub row_id: i64,
-    /// Go `Row`.
-    pub row: Vec<Datum>,
-    /// Go `Length`.
-    pub length: usize,
-}
+pub use tidb_dumpformat_parquetfile::Row;
 
 /// Go `mydump.Chunk`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

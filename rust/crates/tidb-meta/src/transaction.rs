@@ -22,6 +22,7 @@
 //! transaction is deterministic test infrastructure, not a second catalog
 //! implementation.
 
+use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::{StorageError, TableStorage};
 use tidb_kv::Key;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,7 +48,7 @@ use tidb_partialjson::{extract_top_level_members, JsonToken};
 
 use crate::error::{MetaError, Result};
 use crate::{key, value};
-use tidb_structure::transaction::{owned_reverse_iterator, RawKvIterator, RawRangeVisitor, RawTransaction};
+use tidb_structure::transaction::{owned_reverse_iterator, RawRangeVisitor, RawTransaction};
 use tidb_structure::{HashPair, TxStructure};
 use tidb_tablecodec::table_key::{encode_meta_key, encode_meta_key_prefix, META_PREFIX};
 
@@ -123,7 +124,7 @@ impl<T: MetaTransaction + ?Sized> MetaTransaction for &mut T {
 }
 
 /// Go `meta.NewMutator`'s `structure.NewStructure(txn, txn, mMetaPrefix)`.
-fn meta_structure<T: RawTransaction>(transaction: &mut T) -> TxStructure<'_, T> {
+pub(crate) fn meta_structure<T: RawTransaction>(transaction: &mut T) -> TxStructure<'_, T> {
     TxStructure::new(transaction, META_PREFIX)
 }
 
@@ -133,6 +134,132 @@ pub trait MetaSnapshot: MetaTransaction + Send {
     /// adapter may use this to tag requests; the in-memory source probe has no
     /// transport and therefore implements it as a no-op.
     fn mark_internal_meta_request(&mut self);
+}
+
+/// The `kv.Transaction` Go `meta.NewMutator(txn)` takes. Its reads run under
+/// Go structure's `context.TODO()`, so without the caller's span.
+pub struct KvTransaction<'a>(&'a mut dyn tidb_kv::kv_storage::Transaction);
+
+impl<'a> KvTransaction<'a> {
+    /// The transaction a [`Mutator`] reads and writes through.
+    pub fn new(txn: &'a mut dyn tidb_kv::kv_storage::Transaction) -> Self {
+        Self(txn)
+    }
+}
+
+impl MetaTransaction for KvTransaction<'_> {
+    fn start_ts(&self) -> u64 {
+        self.0.start_ts()
+    }
+
+    fn configure_meta_mutator(&mut self) {
+        self.0.set_write_level(tidb_kv::TxnWriteLevel::META_MUTATOR);
+    }
+}
+
+impl RawTransaction for KvTransaction<'_> {
+    type Error = MetaError;
+
+    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _untraced = tidb_tracing::with_thread_span(None);
+        self.0.get(key, &tidb_gocontext::Context::background()).map_err(|error| MetaError::Storage(error.to_string()))
+    }
+
+    fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        self.0.set(key, value).map_err(|error| MetaError::Storage(error.to_string()))
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<()> {
+        self.0.delete(key.to_vec()).map_err(|error| MetaError::Storage(error.to_string()))
+    }
+
+    fn iterate_range(&mut self, start: &[u8], end: &[u8], visit: &mut RawRangeVisitor<'_, MetaError>) -> Result<()> {
+        let _untraced = tidb_tracing::with_thread_span(None);
+        let pairs = self
+            .0
+            .scan(start, end, None, &tidb_gocontext::Context::background())
+            .map_err(|error| MetaError::Storage(error.to_string()))?;
+        for (key, value) in pairs {
+            visit(&key, &value)?;
+        }
+        Ok(())
+    }
+}
+
+/// The `kv.Snapshot` Go `meta.NewReader(snapshot)` takes.
+pub struct SnapshotReader(pub(crate) Arc<dyn ClusterSnapshot>);
+
+/// client-go's `defaultScanBatchSize`.
+const DEFAULT_SCAN_BATCH_SIZE: usize = 256;
+
+/// Go `structure.ErrWriteOnSnapshot`.
+fn err_write_on_snapshot() -> MetaError {
+    MetaError::Structure(tidb_structure::StructureError::WriteOnSnapshot)
+}
+
+impl MetaTransaction for SnapshotReader {
+    fn start_ts(&self) -> u64 {
+        self.0.start_ts()
+    }
+
+    /// A snapshot has no transaction options.
+    fn configure_meta_mutator(&mut self) {}
+}
+
+impl MetaSnapshot for SnapshotReader {
+    fn mark_internal_meta_request(&mut self) {
+        self.0.set_request_source(&tidb_kv::RequestSource {
+            internal: true,
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
+            ..tidb_kv::RequestSource::default()
+        });
+    }
+}
+
+impl RawTransaction for SnapshotReader {
+    type Error = MetaError;
+
+    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _untraced = tidb_tracing::with_thread_span(None);
+        self.0.get(&Key::from(key.to_vec())).map_err(|error| MetaError::Storage(error.to_string()))
+    }
+
+    fn set(&mut self, _key: Vec<u8>, _value: Vec<u8>) -> Result<()> {
+        Err(err_write_on_snapshot())
+    }
+
+    fn delete(&mut self, _key: &[u8]) -> Result<()> {
+        Err(err_write_on_snapshot())
+    }
+
+    /// A batch at a time, as client-go's scanner reads.
+    fn iterate_range(&mut self, start: &[u8], end: &[u8], visit: &mut RawRangeVisitor<'_, MetaError>) -> Result<()> {
+        let _untraced = tidb_tracing::with_thread_span(None);
+        let (mut start, end) = (Key::from(start.to_vec()), Key::from(end.to_vec()));
+        loop {
+            let batch = self
+                .0
+                .scan(&start, &end, Some(DEFAULT_SCAN_BATCH_SIZE))
+                .map_err(|error| MetaError::Storage(error.to_string()))?;
+            for (key, value) in &batch {
+                visit(key.as_ref(), value.as_ref())?;
+            }
+            match batch.last() {
+                Some((last, _)) if batch.len() == DEFAULT_SCAN_BATCH_SIZE => {
+                    let mut next = last.to_vec();
+                    next.push(0);
+                    start = Key::from(next);
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+}
+
+/// Go `meta.NewReader(snapshot)`: its reads are internal metadata requests.
+#[must_use]
+pub fn new_reader(snapshot: Arc<dyn ClusterSnapshot>) -> Mutator<SnapshotReader> {
+    Mutator::new_reader(SnapshotReader(snapshot))
 }
 
 /// A `kv.Transaction` a statement holds as its store, for [`Mutator`]: reads
@@ -188,16 +315,6 @@ impl RawTransaction for StoreTransaction<'_> {
         }
         Ok(())
     }
-}
-
-/// Go `kv.Storage.GetSnapshot` boundary used by `IterAllTables`.
-pub trait MetaSnapshotStore: Sync {
-    /// Independent snapshot type. Each worker receives its own snapshot at the
-    /// same timestamp.
-    type Snapshot: MetaSnapshot;
-
-    /// Returns a snapshot at `start_ts`. Go's `GetSnapshot` cannot fail.
-    fn snapshot(&self, start_ts: u64) -> Self::Snapshot;
 }
 
 /// A deterministic raw transaction for source-derived unit tests.
@@ -366,7 +483,7 @@ impl RawTransaction for MemoryTransaction {
         &mut self,
         prefix: &[u8],
         upper_inclusive: Option<&[u8]>,
-    ) -> Result<Box<dyn RawKvIterator<Error = MetaError>>> {
+    ) -> Result<Box<dyn tidb_kv::KvIterator<Error = MetaError>>> {
         if let Some(message) = &self.iteration_error {
             return Err(MetaError::Storage(message.clone()));
         }
@@ -446,7 +563,7 @@ pub trait LastJobIterator<J> {
 
 /// Reverse DDL-history iterator returned by Go's three iterator constructors.
 pub struct HistoryDdlJobIterator<J> {
-    iterator: Box<dyn RawKvIterator<Error = MetaError>>,
+    iterator: Box<dyn tidb_kv::KvIterator<Error = MetaError>>,
     schema_names: BTreeSet<String>,
     table_names: BTreeSet<String>,
     marker: std::marker::PhantomData<J>,
@@ -509,13 +626,7 @@ impl<J: DdlJobCodec> LastJobIterator<J> for HistoryDdlJobIterator<J> {
 pub use tidb_model::AutoIdGroup;
 
 /// Go `model.TableNameInfo` returned by the fast table-list path.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TableNameInfo {
-    /// Table ID.
-    pub id: i64,
-    /// Case-insensitive table name.
-    pub name: CiString,
-}
+pub use tidb_model::TableNameInfo;
 
 /// One Go `MustLoadFilterAttr` rule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -808,7 +919,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetPolicyID`.
-    pub fn policy_id(&self) -> Result<i64> {
+    pub fn get_policy_id(&self) -> Result<i64> {
         let mut transaction = self.lock()?;
         meta_structure(&mut *transaction).get_int64(key::POLICY_GLOBAL_ID)
     }
@@ -820,7 +931,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetSchemaVersion`.
-    pub fn schema_version(&self) -> Result<i64> {
+    pub fn get_schema_version(&self) -> Result<i64> {
         let mut transaction = self.lock()?;
         meta_structure(&mut *transaction).get_int64(key::SCHEMA_VERSION)
     }
@@ -838,7 +949,7 @@ impl<T: MetaTransaction> Mutator<T> {
 
     /// Go `Mutator.GetSchemaVersionWithNonEmptyDiff`.
     pub fn get_schema_version_with_non_empty_diff(&self) -> Result<i64> {
-        let version = self.schema_version()?;
+        let version = self.get_schema_version()?;
         if version > 0 && self.schema_diff(version)?.is_none() {
             return Ok(version - 1);
         }
@@ -928,7 +1039,7 @@ impl<T: MetaTransaction> Mutator<T> {
     pub fn create_mysql_database_if_not_exists(&self) -> Result<i64> {
         // A keyspace bootstrapped by Classic retains its mysql database ID
         // after switching to a NextGen binary (8ee91eaa0f6).
-        let existing = self.system_database_id()?;
+        let existing = self.get_system_db_id()?;
         if existing != 0 {
             return Ok(existing);
         }
@@ -964,7 +1075,7 @@ impl<T: MetaTransaction> Mutator<T> {
 
     /// Go `Mutator.GetSystemDBID`: on NextGen the reserved-ID `mysql`, else
     /// the legacy one a Classic bootstrap left.
-    pub fn system_database_id(&self) -> Result<i64> {
+    pub fn get_system_db_id(&self) -> Result<i64> {
         if tidb_config_kerneltype::is_next_gen() {
             if let Some(database) = self.database(tidb_metadef::system::SYSTEM_DATABASE_ID)? {
                 if database.name.lowercase() == "mysql" {
@@ -1014,7 +1125,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetPolicy`.
-    pub fn policy(&self, policy_id: i64) -> Result<PolicyInfo> {
+    pub fn get_policy(&self, policy_id: i64) -> Result<PolicyInfo> {
         self.hash_entry(key::POLICIES, &key::policy_key(policy_id), value::parse_policy_info)?
             .ok_or(MetaError::PolicyIdNotExists(policy_id))
     }
@@ -1134,7 +1245,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetResourceGroup`.
-    pub fn resource_group(&self, group_id: i64) -> Result<Arc<ResourceGroupInfo>> {
+    pub fn get_resource_group(&self, group_id: i64) -> Result<Arc<ResourceGroupInfo>> {
         match self.hash_entry(key::RESOURCE_GROUPS, &key::resource_group_key(group_id), value::decode_object)? {
             Some(group) => Ok(Arc::new(group)),
             None if group_id == DEFAULT_RESOURCE_GROUP_ID => Ok(default_group_meta_4_test()),
@@ -1201,7 +1312,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.ListAffinityTableGroups`.
-    pub fn affinity_table_groups(&self) -> Result<Vec<AffinityTableGroupInfo>> {
+    pub fn list_affinity_table_groups(&self) -> Result<Vec<AffinityTableGroupInfo>> {
         self.hash_entries(key::AFFINITY_TABLE_GROUPS, value::decode_object)
     }
 
@@ -1325,7 +1436,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.CheckTableExists`.
-    pub fn table_exists(&self, database_id: i64, table_id: i64) -> Result<bool> {
+    pub fn check_table_exists(&self, database_id: i64, table_id: i64) -> Result<bool> {
         self.table(database_id, table_id)
             .map(|table| table.is_some())
     }
@@ -1529,13 +1640,13 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetDDLTableVersion`.
-    pub fn ddl_table_version(&self) -> Result<DdlTableVersion> {
+    pub fn get_ddl_table_version(&self) -> Result<DdlTableVersion> {
         self.table_version(key::DDL_TABLE_VERSION)
             .map(DdlTableVersion)
     }
 
     /// Go `Mutator.GetNextGenBootTableVersion`.
-    pub fn next_gen_boot_table_version(&self) -> Result<NextGenBootTableVersion> {
+    pub fn get_next_gen_boot_table_version(&self) -> Result<NextGenBootTableVersion> {
         self.table_version(key::BOOT_TABLE_VERSION)
             .map(NextGenBootTableVersion)
     }
@@ -1694,7 +1805,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetRUStats`.
-    pub fn ru_stats(&self) -> Result<Option<RuStats>> {
+    pub fn get_ru_stats(&self) -> Result<Option<RuStats>> {
         let mut transaction = self.lock()?;
         let Some(encoded) = meta_structure(&mut *transaction).get(key::REQUEST_UNIT_STATS)?
         else {

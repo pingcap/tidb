@@ -604,7 +604,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// once the plan they were rewritten over is complete, before the block's
     /// masking projection is built and before a subquery is evaluated.
     /// Columns of an outer query are left for the enclosing block.
-    pub(crate) fn check_masking_state_writes(
+    pub(crate) fn check_masking_policy_state_write(
         &mut self,
         plan: &LogicalPlan,
         insert_target: Option<&InsertTargetColumns>,

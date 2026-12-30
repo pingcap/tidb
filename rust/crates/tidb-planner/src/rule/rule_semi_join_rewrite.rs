@@ -69,7 +69,7 @@ mod tests {
     use tidb_planner_core_operator_logicalop::plan_context::{HintWarningSink, LogicalOptRule};
     use crate::rule::rule_tests::test_context;
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalJoin, LogicalTableDual};
-    use tidb_planner_core_base::{LogicalJoinType, PlanIdAllocator};
+    use tidb_planner_core_base::{JoinType, PlanIdAllocator};
 
     use super::*;
 
@@ -105,7 +105,7 @@ mod tests {
 
     fn join(
         allocator: &PlanIdAllocator,
-        join_type: LogicalJoinType,
+        join_type: JoinType,
         prefer_join_type: u32,
     ) -> LogicalPlan {
         let left = dual(allocator, &[1]);
@@ -128,7 +128,7 @@ mod tests {
         let (plan, changed) = SemiJoinRewriter
             .optimize(
                 &context,
-                join(&allocator, LogicalJoinType::Semi, PREFER_REWRITE_SEMI_JOIN),
+                join(&allocator, JoinType::Semi, PREFER_REWRITE_SEMI_JOIN),
             )
             .expect("rewrite succeeds");
         assert!(!changed, "pinned Go keeps planChanged false");
@@ -143,7 +143,7 @@ mod tests {
         let [LogicalPlan::Join(inner_join)] = projection.base.children() else {
             panic!("expected an inner Join below the Projection");
         };
-        assert_eq!(inner_join.join_type, LogicalJoinType::Inner);
+        assert_eq!(inner_join.join_type, JoinType::Inner);
         assert_eq!(inner_join.prefer_join_type & PREFER_REWRITE_SEMI_JOIN, 0);
         let [_, LogicalPlan::Aggregation(aggregation)] = inner_join.base.children() else {
             panic!("expected a grouping Aggregation as the inner child");
@@ -165,13 +165,13 @@ mod tests {
         let context = test_context(&allocator);
         let bc_join = tidb_hint::join_hint_flags::BC_JOIN;
         let (plan, changed) = SemiJoinRewriter
-            .optimize(&context, join(&allocator, LogicalJoinType::Semi, bc_join))
+            .optimize(&context, join(&allocator, JoinType::Semi, bc_join))
             .expect("rule runs");
         assert!(!changed);
         let LogicalPlan::Join(join) = plan else {
             panic!("an unhinted semi join stays a Join");
         };
-        assert_eq!(join.join_type, LogicalJoinType::Semi);
+        assert_eq!(join.join_type, JoinType::Semi);
         assert_eq!(join.prefer_join_type, bc_join);
     }
 
@@ -202,7 +202,7 @@ mod tests {
                 &context,
                 join(
                     &allocator,
-                    LogicalJoinType::LeftOuterSemi,
+                    JoinType::LeftOuterSemi,
                     PREFER_REWRITE_SEMI_JOIN,
                 ),
             )
@@ -211,7 +211,7 @@ mod tests {
         let LogicalPlan::Join(join) = plan else {
             panic!("refusal must preserve the Join");
         };
-        assert_eq!(join.join_type, LogicalJoinType::LeftOuterSemi);
+        assert_eq!(join.join_type, JoinType::LeftOuterSemi);
         assert_eq!(join.prefer_join_type & PREFER_REWRITE_SEMI_JOIN, 0);
         assert_eq!(
             *warnings.0.lock().expect("warning lock"),

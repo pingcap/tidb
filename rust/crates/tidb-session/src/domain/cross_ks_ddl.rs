@@ -4,15 +4,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 use tidb_domain_core::sys_session::DxfSessionPool;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 use tidb_model::{AlterTableModeTarget, Job, JobArgsValue};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 /// Go `ddlClient` and its `jobsubmit.SubmitOptions` dependencies.
 pub struct DdlClient<S: StoreClient> {
     pub(crate) opener: TikvStorage<S>,
-    pub(crate) meta_store: Arc<dyn tidb_meta::MetaStore>,
+    pub(crate) store: Arc<dyn tidb_kv::kv_storage::Storage>,
     pub(crate) pool: Arc<DxfSessionPool>,
     pub(crate) server_state: Arc<dyn tidb_ddl_serverstate::Syncer>,
     pub(crate) min_job_id: Arc<tidb_ddl_systable::MinJobIdRefresher>,
@@ -30,15 +30,15 @@ impl<S: StoreClient> DdlClient<S> {
     ) -> Result<AlterTableModeTarget, String> {
         let mut database = None;
         let mut table = None;
-        self.meta_store
-            .run_in_new_txn(ctx, tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-                let reader = tidb_meta::transaction::Mutator::new(txn);
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_DDL), &*self.store, false, |_, txn| {
+                let reader = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
                 database = reader.database(req.schema_id)?;
                 if database.is_some() {
                     table = reader.table(req.schema_id, req.table_id)?;
                 }
                 Ok(())
-            })?;
+            })
+            .map_err(|error| error.to_string())?;
         let database = database.ok_or_else(|| {
             tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                 .gen_with_stack_by_args(&[format!("(Schema ID {})", req.schema_id).into()])
@@ -82,7 +82,7 @@ impl<S: StoreClient> DdlClient<S> {
                     .map_err(tidb_syssession::SysSessionError::new)?;
             tidb_ddl_jobsubmit::build_alter_table_mode_job(
                 vars.ddl_cdc_write_source(),
-                vars.ddl_sql_mode(),
+                vars.sql_mode().0,
                 target,
             )
             .map(|job| {
@@ -124,63 +124,30 @@ impl<S: StoreClient> DdlClient<S> {
         };
         self.refresh_server_state(ctx)?;
         let mut specs = [spec];
-        self.submit_batch(ctx, &mut specs)?;
-        if let Some(etcd) = &self.etcd {
-            // Go NotifyDDLOwnerByEtcd is best effort; history remains authoritative.
-            let _ = etcd.put(tidb_ddl_util::ADDING_DDL_JOB_NOTIFY_KEY.as_bytes(), b"0");
-        }
-        self.wait_ddl_finished(ctx, specs[0].job.id)
-    }
-
-    /// Go `jobsubmit.SubmitBatch` without a submit loop or owner campaign.
-    fn submit_batch(
-        &self,
-        ctx: &Context,
-        specs: &mut [tidb_ddl_jobsubmit::JobSpec],
-    ) -> Result<(), String> {
-        if let Some(error) = ctx.err() {
-            return Err(error.to_string());
-        }
-        // Go `SubmitBatch`: the flashback check precedes the start-TS read.
-        tidb_ddl::real_tikv_ddl::check_flashback_cluster_job(
-            self.ddl_pool.as_ref(),
-            self.min_job_id.get_curr_min_job_id(),
-        )
-        .map_err(|error| error.to_string())?;
-        let mut txn = tidb_kv::kv_storage::Storage::begin_read_only(&self.opener)
-            .map_err(|error| error.to_string())?;
-        let start_ts = txn.start_ts();
-        let mut snapshot =
-            TransactionMetaSnapshot::new(txn.as_mut(), tikv_client::tikv::READ_TIMEOUT_SHORT);
-        tidb_ddl_jobsubmit::prepare_submit_batch(
-            &mut snapshot,
-            specs,
-            start_ts,
-            self.server_state.is_upgrading_state(),
-        )
-        .map_err(|error| error.to_string())?;
-        txn.rollback()
-            .map_err(|error| error.to_string())?;
-        if let Some(error) = ctx.err() {
-            return Err(error.to_string());
-        }
-        tidb_ddl::real_tikv_ddl::gen_gid_and_insert_jobs_with_retry(
-            Arc::new(self.opener.clone()),
-            self.ddl_pool.as_ref(),
-            specs,
+        tidb_ddl::real_tikv_ddl::submit_batch(
+            ctx,
+            &tidb_ddl::real_tikv_ddl::SubmitOptions {
+                store: &Arc::new(self.opener.clone()),
+                sess_pool: self.ddl_pool.as_ref(),
+                min_job_id_refresher: &self.min_job_id,
+                server_state_syncer: self.server_state.as_ref(),
+            },
+            &mut specs,
             |_| None::<fn()>,
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        tidb_ddl_jobsubmit::notify_ddl_owner_by_etcd(ctx, self.etcd.as_deref());
+        self.wait_ddl_finished(ctx, specs[0].job.id)
     }
 
     /// Go `ddlClient.getHistoryJob`.
     fn get_history_job(&self, ctx: &Context, id: i64) -> Result<Option<Job>, String> {
         let mut job = None;
-        self.meta_store
-            .run_in_new_txn(ctx, tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-                job = tidb_meta::transaction::Mutator::new(txn).get_history_ddl_job::<Job>(id)?;
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_DDL), &*self.store, false, |_, txn| {
+                job = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).get_history_ddl_job::<Job>(id)?;
                 Ok(())
-            })?;
+            })
+            .map_err(|error| error.to_string())?;
         Ok(job)
     }
 

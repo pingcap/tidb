@@ -109,8 +109,8 @@ fn test_materialized_view_output_log_modify_column_runtime_dependency() {
         history.decode(&bytes).unwrap();
         let version = history.binlog_info.as_ref().unwrap().read().schema_version;
         let domain = tk.domain_services().unwrap().domain.upgrade().unwrap();
-        let ts = domain.transactions.fresh_timestamp().unwrap();
-        let mut meta = domain.get_snapshot_meta(ts).unwrap();
+        let ts = domain.transactions.store().get_oracle().get_timestamp().unwrap();
+        let mut meta = domain.get_snapshot_meta(ts);
         let diff = tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.schema_diff(version))
             .unwrap()
             .expect("the ALTER's diff");

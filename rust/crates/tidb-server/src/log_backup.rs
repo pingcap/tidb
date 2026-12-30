@@ -63,7 +63,7 @@ pub(crate) fn init_log_backup(
         timeout: std::time::Duration::from_secs(cfg.tikv_client.grpc_keep_alive_timeout as u64),
     };
     let env = ClusterEnv::tidb_env(
-        Arc::new(tidb_br::pdclient::TikvPdClient::new(store.clone())),
+        Arc::new(store.clone()),
         MetaDataClient::new(Arc::clone(&etcd) as Arc<dyn tidb_br::streamhelper::MetaStore>),
         Arc::new(TikvLockResolver::new(store)),
         keepalive,

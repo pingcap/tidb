@@ -541,34 +541,19 @@ pub fn memoize_str<F: FnMut() -> String>(function: F) -> impl fmt::Display {
     }
 }
 
-/// Quotes arbitrary identifier bytes according to `ANSI_QUOTES` mode.
-pub fn escape(identifier: &[u8], sql_mode: SqlMode) -> Vec<u8> {
-    let quote = if sql_mode.has_ansi_quotes_mode() {
-        b'"'
-    } else {
-        b'`'
-    };
-    let quotes = memchr::memchr_iter(quote, identifier);
-    let count = quotes.clone().count();
-    let mut escaped = Vec::with_capacity(identifier.len() + count + 2);
+/// Go `stringutil.Escape`: `name` as a quoted identifier, in double quotes
+/// under `ANSI_QUOTES` and in back quotes otherwise, its own quotes doubled so
+/// that the text reads back as one name.
+#[must_use]
+pub fn escape(name: &str, sql_mode: SqlMode) -> String {
+    let quote = if sql_mode.has_ansi_quotes_mode() { '"' } else { '`' };
+    let mut escaped = String::with_capacity(name.len() + 2);
     escaped.push(quote);
-    if count == 0 {
-        escaped.extend_from_slice(identifier);
-    } else if count > identifier.len() / 8 {
-        for &byte in identifier {
-            escaped.push(byte);
-            if byte == quote {
-                escaped.push(quote);
-            }
+    for (index, part) in name.split(quote).enumerate() {
+        if index > 0 {
+            escaped.extend([quote, quote]);
         }
-    } else {
-        let mut start = 0;
-        for end in quotes {
-            escaped.extend_from_slice(&identifier[start..=end]);
-            escaped.push(quote);
-            start = end + 1;
-        }
-        escaped.extend_from_slice(&identifier[start..]);
+        escaped.push_str(part);
     }
     escaped.push(quote);
     escaped
@@ -632,37 +617,24 @@ pub const fn utf8_len(first: u8) -> usize {
     }
 }
 
-/// Removes `trimmed_chars` valid UTF-8 characters from the front and returns
-/// their byte length.
-#[inline]
-pub fn trim_utf8_string(value: &mut &str, trimmed_chars: i64) -> i64 {
-    if trimmed_chars <= 0 {
-        return 0;
+/// Go `TrimUtf8String`: removes `trimmed_chars` characters from the front, each
+/// as long as its first byte says (`Utf8Len`), and returns their length in
+/// bytes; `None` where Go indexes past the end.
+pub fn trim_utf8_string(value: &mut &[u8], trimmed_chars: i64) -> Option<i64> {
+    let mut trimmed = 0;
+    for _ in 0..trimmed_chars {
+        let length = value.first()?.leading_ones().max(1) as usize;
+        *value = value.get(length..)?;
+        trimmed += length as i64;
     }
-    let count = usize::try_from(trimmed_chars).unwrap_or(usize::MAX);
-    if count >= 16 && value.as_bytes().get(..count).is_some_and(<[u8]>::is_ascii) {
-        *value = &value[count..];
-        return trimmed_chars;
-    }
-    let mut chars = value.chars();
-    let last = chars.nth(count - 1);
-    let removed = value.len() - chars.as_str().len();
-    *value = chars.as_str();
-    last.expect("cannot trim past the end of a string");
-    removed as i64
+    Some(trimmed)
 }
 
-/// Converts a zero-based UTF-8 byte index to a one-based character position.
+/// Go `ConvertPosInUtf8`: the one-based character position of a zero-based
+/// byte index.
 #[inline]
-pub fn convert_pos_in_utf8(value: &str, byte_position: i64) -> i64 {
-    let pos = usize::try_from(byte_position).expect("invalid byte position");
-    if let Some(prefix) = value.get(..pos) {
-        return prefix.chars().count() as i64 + 1;
-    }
-    // RuneCountInString counts each byte of an incomplete trailing rune once.
-    let end = value.floor_char_boundary(pos);
-    let truncated = &value.as_bytes()[end..pos];
-    (value[..end].chars().count() + truncated.len()) as i64 + 1
+pub fn convert_pos_in_utf8(value: &[u8], byte_position: usize) -> i64 {
+    tidb_goruntime::go_utf8_text(&value[..byte_position]).chars().count() as i64 + 1
 }
 
 /// Whether a byte is an uppercase ASCII letter.
@@ -1022,7 +994,7 @@ mod tests {
     fn utf8_positions_count_each_truncated_byte_as_a_rune() {
         let input = "aé界🙂";
         let positions: Vec<_> = (0..=input.len())
-            .map(|offset| convert_pos_in_utf8(input, offset as i64))
+            .map(|offset| convert_pos_in_utf8(input.as_bytes(), offset))
             .collect();
         assert_eq!(positions, [1, 2, 3, 3, 4, 5, 4, 5, 6, 7, 5]);
     }
@@ -1032,20 +1004,17 @@ mod tests {
         let input = "mostly ASCII, then é界🙂".repeat(4);
         let offsets = input.char_indices().map(|(i, _)| i).chain([input.len()]);
         for (n, offset) in offsets.enumerate() {
-            let mut rest = input.as_str();
-            assert_eq!(trim_utf8_string(&mut rest, n as i64), offset as i64);
-            assert_eq!(rest, &input[offset..]);
+            let mut rest = input.as_bytes();
+            assert_eq!(trim_utf8_string(&mut rest, n as i64), Some(offset as i64));
+            assert_eq!(rest, input[offset..].as_bytes());
         }
     }
 
     #[test]
-    fn trimming_past_the_end_consumes_the_available_characters() {
-        let mut input = "aé界🙂";
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            trim_utf8_string(&mut input, 5);
-        }))
-        .is_err());
-        assert_eq!(input, "");
+    fn trimming_stops_at_the_end() {
+        for (mut input, characters) in [("aé界🙂".as_bytes(), 5), (b"".as_slice(), 1), (b"a\xe7\x95".as_slice(), 2)] {
+            assert_eq!(trim_utf8_string(&mut input, characters), None);
+        }
     }
 
     /// Go `json.MarshalIndent(v, "", " ")` (verified against Go 1.26): nested

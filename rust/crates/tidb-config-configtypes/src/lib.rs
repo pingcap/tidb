@@ -24,7 +24,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod toml_form;
+pub use gostd::toml_form;
 
 use std::fmt;
 

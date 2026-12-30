@@ -22,11 +22,7 @@ use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::BackgroundContext;
 
 fn last_insert_id(rows: &[Vec<Datum>]) -> i64 {
-    match rows.first().and_then(|row| row.first()) {
-        Some(Datum::Int(id)) => *id,
-        Some(Datum::UInt(id)) => *id as i64,
-        _ => 0,
-    }
+    rows.first().and_then(|row| row.first()).map_or(0, Datum::get_int64)
 }
 
 /// Go `CreateSubTask`: a pending subtask in the subtask table (`None`
@@ -75,9 +71,9 @@ pub fn insert_subtask(
             &[
                 SqlArg::Signed(step.0),
                 SqlArg::Signed(task_id),
-                SqlArg::String(exec_id.as_bytes()),
-                SqlArg::Bytes(meta),
-                SqlArg::String(state.as_bytes()),
+                SqlArg::string(exec_id.as_bytes()),
+                SqlArg::bytes(meta),
+                SqlArg::string(state.as_bytes()),
                 SqlArg::Signed(type_2_int(tp) as i64),
                 SqlArg::Signed(concurrency as i64),
             ],
@@ -139,12 +135,12 @@ pub fn insert_subtask_with_summary(
             &[
                 SqlArg::Signed(step.0),
                 SqlArg::Signed(task_id),
-                SqlArg::String(exec_id.as_bytes()),
-                SqlArg::Bytes(meta),
-                SqlArg::String(state.as_bytes()),
+                SqlArg::string(exec_id.as_bytes()),
+                SqlArg::bytes(meta),
+                SqlArg::string(state.as_bytes()),
                 SqlArg::Signed(type_2_int(tp) as i64),
                 SqlArg::Signed(concurrency as i64),
-                SqlArg::Bytes(Some(&summary_bytes)),
+                SqlArg::bytes(Some(&summary_bytes)),
             ],
         )?;
         id = last_insert_id(&exec_sql(&BackgroundContext, se, "select @@last_insert_id", &[])?);

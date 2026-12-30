@@ -35,18 +35,37 @@ use tidb_model::flags::{
 };
 
 
-/// Statement kind bits composed by `StatementContext.PushDownFlags`.
+/// Which of Go's mutually exclusive `StatementContext` statement-kind
+/// booleans this statement sets (`InInsertStmt`, `InUpdateStmt`/
+/// `InDeleteStmt`, `InSelectStmt`, `InLoadDataStmt`).
+///
+/// Go keeps four independent flags and `PushDownFlags` reads them in a fixed
+/// precedence; `ResetContextOfStmt` only ever sets one, so one value says the
+/// same thing without the unreachable combinations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StatementKind {
-    /// No DML/SELECT kind bit is set.
+pub enum StatementClass {
+    /// A statement whose `ResetContextOfStmt` arm sets no kind flag -- `SHOW`,
+    /// `SET`, DDL, and the `default` arm.
     #[default]
-    None,
-    /// INSERT takes precedence over the other statement-kind booleans.
+    Other,
+    /// `*ast.InsertStmt`, including `INSERT ... SELECT` and `REPLACE`.
     Insert,
-    /// UPDATE and DELETE share one bit.
-    UpdateOrDelete,
-    /// SELECT is considered after INSERT and UPDATE/DELETE.
+    /// `*ast.UpdateStmt`.
+    Update,
+    /// `*ast.DeleteStmt`: shares UPDATE's TiKV bit, but not all type flags.
+    Delete,
+    /// `*ast.SelectStmt` and `*ast.SetOprStmt`.
     Select,
+    /// `*ast.LoadDataStmt`.
+    LoadData,
+}
+
+impl StatementClass {
+    /// Go `InInsertStmt || InUpdateStmt || InDeleteStmt`.
+    #[must_use]
+    pub fn is_dml(self) -> bool {
+        matches!(self, Self::Insert | Self::Update | Self::Delete)
+    }
 }
 
 /// Dependency-closed input to [`push_down_flags`].
@@ -56,8 +75,8 @@ pub struct PushDownFlagsInput {
     pub type_flags: ConversionFlags,
     /// Source error levels; only the divided-by-zero group is inspected.
     pub err_levels: LevelMap,
-    /// Statement kind flags before source precedence is applied.
-    pub statement_kind: StatementKind,
+    /// Which statement-kind flag is set.
+    pub statement_class: StatementClass,
     /// Whether this is a `LOAD DATA` execution.
     pub in_load_data_stmt: bool,
     /// Whether this is restricted SQL.
@@ -99,11 +118,11 @@ pub fn push_down_flags(input: PushDownFlagsInput) -> u64 {
     if input.enable_tikv_short_circuit_expression {
         flags |= FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION;
     }
-    flags |= match input.statement_kind {
-        StatementKind::None => 0,
-        StatementKind::Insert => FLAG_IN_INSERT_STMT,
-        StatementKind::UpdateOrDelete => FLAG_IN_UPDATE_OR_DELETE_STMT,
-        StatementKind::Select => FLAG_IN_SELECT_STMT,
+    flags |= match input.statement_class {
+        StatementClass::Insert => FLAG_IN_INSERT_STMT,
+        StatementClass::Update | StatementClass::Delete => FLAG_IN_UPDATE_OR_DELETE_STMT,
+        StatementClass::Select => FLAG_IN_SELECT_STMT,
+        StatementClass::Other | StatementClass::LoadData => 0,
     };
     if input.in_load_data_stmt {
         flags |= FLAG_IN_LOAD_DATA_STMT;
@@ -142,19 +161,19 @@ pub struct PbInitializedStatement {
 }
 
 impl PbInitializedStatement {
-    /// The [`StatementKind`] the reconstructed booleans produce back in
+    /// The [`StatementClass`] the reconstructed booleans produce back in
     /// [`push_down_flags`], with the source else-if precedence
     /// (INSERT, then UPDATE/DELETE, then SELECT).
     #[must_use]
-    pub const fn statement_kind(&self) -> StatementKind {
+    pub const fn statement_class(&self) -> StatementClass {
         if self.in_insert_stmt {
-            StatementKind::Insert
+            StatementClass::Insert
         } else if self.in_delete_stmt {
-            StatementKind::UpdateOrDelete
+            StatementClass::Delete
         } else if self.in_select_stmt {
-            StatementKind::Select
+            StatementClass::Select
         } else {
-            StatementKind::None
+            StatementClass::Other
         }
     }
 }
@@ -172,7 +191,7 @@ pub fn init_from_pb_flags(flags: u64, err_levels: LevelMap) -> PbInitializedStat
     let in_insert_stmt = (flags & FLAG_IN_INSERT_STMT) > 0;
     let in_select_stmt = (flags & FLAG_IN_SELECT_STMT) > 0;
     let in_delete_stmt = (flags & FLAG_IN_UPDATE_OR_DELETE_STMT) > 0;
-    let err_levels = err_levels.with_level(
+    let err_levels = err_levels.with_err_group_level(
         ErrGroup::DividedByZero,
         resolve_err_level(false, (flags & FLAG_DIVIDED_BY_ZERO_AS_WARNING) > 0),
     );

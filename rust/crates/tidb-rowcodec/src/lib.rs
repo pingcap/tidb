@@ -24,18 +24,12 @@ mod row_layout;
 mod rowcodec;
 
 pub use row_decoder::{decode_raw_int, decode_raw_uint, RawRowValue, RowDecodeError, RowDecoder};
-pub use row_encoder::{encode_raw_int, encode_raw_row, encode_raw_uint, RawRowColumn};
+pub use row_encoder::{encode_raw_int, encode_raw_uint};
 pub use row_layout::{
     is_new_format, is_row_key, ColumnLookup, RowChecksum, RowCodecError, RowHeader, RowLayout,
     CHECKSUM_FLAG_EXTRA, CHECKSUM_VERSION_MASK, ROW_CODEC_VERSION, ROW_FLAG_CHECKSUM,
     ROW_FLAG_LARGE, ROW_HEADER_LEN,
 };
 pub use rowcodec::{
-    calculate_raw_checksum, decode_chunk_datum, decode_row_to_datums, decode_row_to_map,
-    decode_row_to_old_bytes, decode_row_to_old_bytes_in_order,
-    decode_row_to_map_with_fields, decode_shared_row_to_map_with_fields, encode_row,
-    encode_row_with_checksum, encode_row_with_values,
-    field_type_from_column,
-    remove_keyspace_prefix, ColumnInfo, DatumColumn, DecodeRowOptions, DecodedRow, Handle,
-    RowChecksumPolicy, RowData, RowPackageError, MIN_SHARED_ROW_VALUE_BYTES,
+    calculate_raw_checksum, decode_chunk_datum, decode_row_to_datums, decode_row_to_map, decode_row_to_old_bytes, decode_row_to_old_bytes_in_order, decode_shared_row_to_map_with_fields, encode_row, field_type_from_column, remove_keyspace_prefix, ColumnInfo, DatumColumn, DecodeRowOptions, DecodedRow, Handle, RowChecksumPolicy, RowData, RowPackageError, MIN_SHARED_ROW_VALUE_BYTES,
 };

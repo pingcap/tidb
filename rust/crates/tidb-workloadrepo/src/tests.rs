@@ -78,7 +78,7 @@ impl RepositoryStore for MemoryStore {
 #[derive(Clone, Debug)]
 struct Capture {
     table: String,
-    args: Vec<SqlArg>,
+    args: Vec<SqlArg<'static>>,
     at: Instant,
 }
 
@@ -88,7 +88,7 @@ struct MemoryDatabase {
     tables: HashMap<String, TableInfo>,
     max_snap_id: u64,
     captures: Vec<Capture>,
-    snapshot_updates: Vec<(u64, Vec<SqlArg>)>,
+    snapshot_updates: Vec<(u64, Vec<SqlArg<'static>>)>,
 }
 
 #[derive(Clone, Default)]
@@ -115,15 +115,27 @@ fn table_after(sql: &str, marker: &str) -> Option<String> {
         .map(|token| token.trim_matches('`').to_ascii_uppercase())
 }
 
+/// The arguments of one statement, kept past it.
+fn owned(args: &[SqlArg<'_>]) -> Vec<SqlArg<'static>> {
+    args.iter()
+        .map(|arg| match arg {
+            SqlArg::Null => SqlArg::Null,
+            SqlArg::Unsigned(value) => SqlArg::Unsigned(*value),
+            SqlArg::String(value) => SqlArg::String(value.to_vec().into()),
+            other => panic!("unexpected argument {other:?}"),
+        })
+        .collect()
+}
+
 impl RepositorySession for MemorySession {
-    fn execute(&mut self, sql: &str, args: &[SqlArg]) -> Result<Vec<Vec<SqlArg>>, String> {
+    fn execute(&mut self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
         let upper = sql.to_ascii_uppercase();
         let mut database = self.database.lock().unwrap();
         if sql.starts_with("SELECT MAX") {
             return Ok(vec![vec![if database.max_snap_id == 0 {
-                SqlArg::Null
+                Datum::Null
             } else {
-                SqlArg::UInt(database.max_snap_id)
+                Datum::new_uint(database.max_snap_id)
             }]]);
         }
         if upper.starts_with("CREATE DATABASE") {
@@ -186,21 +198,21 @@ impl RepositorySession for MemorySession {
                 .ok_or_else(|| format!("cannot parse insert: {sql}"))?
                 .to_owned();
             if table == HIST_SNAPSHOTS {
-                if let Some(SqlArg::UInt(snap_id)) = args.first() {
+                if let Some(SqlArg::Unsigned(snap_id)) = args.first() {
                     database.max_snap_id = database.max_snap_id.max(*snap_id);
                 }
             } else {
                 database.captures.push(Capture {
                     table,
-                    args: args.to_vec(),
+                    args: owned(args),
                     at: Instant::now(),
                 });
             }
             return Ok(Vec::new());
         }
         if upper.starts_with("UPDATE") && upper.contains(HIST_SNAPSHOTS) {
-            if let Some(SqlArg::UInt(snap_id)) = args.last() {
-                database.snapshot_updates.push((*snap_id, args.to_vec()));
+            if let Some(SqlArg::Unsigned(snap_id)) = args.last() {
+                database.snapshot_updates.push((*snap_id, owned(args)));
             }
         }
         Ok(Vec::new())
@@ -637,7 +649,7 @@ fn test_sampling_timing_worker() {
         .all(|pair| { pair[1].at.duration_since(pair[0].at) >= Duration::from_millis(900) }));
     assert!(first
         .iter()
-        .all(|capture| { capture.args == [SqlArg::String("worker".to_owned())] }));
+        .all(|capture| { capture.args == [SqlArg::from("worker")] }));
 
     worker.change_sampling_interval("2").unwrap();
     let before = first.len();
@@ -714,8 +726,8 @@ fn test_snapshot_timing_worker() {
             assert_eq!(
                 capture.args,
                 [
-                    SqlArg::UInt((index + 1) as u64),
-                    SqlArg::String("worker".to_owned()),
+                    SqlArg::Unsigned((index + 1) as u64),
+                    SqlArg::from("worker"),
                 ]
             );
         }
@@ -742,7 +754,7 @@ fn test_multiple_worker() {
         ["worker1", "worker2"].into_iter().all(|worker| {
             database.captures.iter().any(|capture| {
                 capture.table == "HIST_MEMORY_USAGE"
-                    && capture.args == [SqlArg::String(worker.to_owned())]
+                    && capture.args == [SqlArg::from(worker)]
             })
         })
     });
@@ -941,16 +953,16 @@ fn test_comment_string_escaping_matches_go() {
 #[test]
 fn an_argument_is_escaped_and_bound_once() {
     let args = [
-        SqlArg::String("a %? 'b'\n".to_owned()),
+        SqlArg::from("a %? 'b'\n"),
         SqlArg::Null,
-        SqlArg::UInt(7),
+        SqlArg::Unsigned(7),
     ];
     assert_eq!(
-        crate::bind_params("SET e = %?, f = %? WHERE id = %?", &args).unwrap(),
+        tidb_sqlexec::sql_with_params("SET e = %?, f = %? WHERE id = %?", &args).unwrap(),
         "SET e = 'a %? \\'b\\'\\n', f = NULL WHERE id = 7"
     );
-    assert!(crate::bind_params("SELECT %?, %?", &args[..1]).is_err());
-    assert_eq!(crate::bind_params("SELECT '%?'", &[]).unwrap(), "SELECT '%?'");
+    assert!(tidb_sqlexec::sql_with_params("SELECT %?, %?", &args[..1]).is_err());
+    assert_eq!(tidb_sqlexec::sql_with_params("SELECT '%?'", &[]).unwrap(), "SELECT '%?'");
 }
 
 fn build_create_query_comment(comment: &str) -> String {

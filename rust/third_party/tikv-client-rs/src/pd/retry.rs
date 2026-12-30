@@ -13,6 +13,8 @@ use tokio::sync::RwLock;
 use crate::go::transport::sleep;
 
 use crate::async_util::Cancellation;
+use crate::pd::cluster::RegionQuery;
+use crate::pd::opt::{GetRegionOp, GetStoreOp};
 use crate::pd::Cluster;
 use crate::pd::Connection;
 use crate::proto::keyspacepb;
@@ -33,10 +35,6 @@ const RECONNECT_INTERVAL_SEC: u64 = 1;
 const MAX_REQUEST_COUNT: usize = 5;
 const LEADER_CHANGE_RETRY: usize = 10;
 
-/// Compatibility name for the complete Go PD region request options.
-/// Construct with source fields plus `..Default::default()`.
-pub type RegionScanOptions = super::opt::GetRegionOp;
-
 #[async_trait]
 pub trait RetryClientTrait {
     /// pd-client `GetClusterID`.
@@ -47,47 +45,24 @@ pub trait RetryClientTrait {
 
     // These get_* functions will try multiple times to make a request, reconnecting as necessary.
     // It does not know about encoding. Caller should take care of it.
-    async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader>;
-
-    /// Requests PD bucket metadata for a key lookup. Custom clients that do
-    /// not model PD options retain their normal region result.
-    async fn get_region_with_buckets(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
-        self.get_region(key).await
-    }
-
-    /// One cache lookup attempt. Retries must bypass follower/router metadata.
-    /// Clients supporting follower reads override this compatibility default
-    /// and honor `leader_only` independently of the process-wide option.
-    async fn get_region_for_cache(
+    /// A client that does not model the options may ignore them.
+    async fn get_region(
         self: Arc<Self>,
         key: Vec<u8>,
-        previous: bool,
-        _leader_only: bool,
-    ) -> Result<RegionWithLeader> {
-        if previous {
-            self.get_prev_region_with_buckets(key).await
-        } else {
-            self.get_region_with_buckets(key).await
-        }
-    }
+        options: GetRegionOp,
+    ) -> Result<RegionWithLeader>;
 
-    async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader>;
-
-    async fn get_prev_region_with_buckets(
+    async fn get_prev_region(
         self: Arc<Self>,
         key: Vec<u8>,
-    ) -> Result<RegionWithLeader> {
-        self.get_prev_region(key).await
-    }
+        options: GetRegionOp,
+    ) -> Result<RegionWithLeader>;
 
-    async fn get_region_by_id(self: Arc<Self>, region_id: RegionId) -> Result<RegionWithLeader>;
-
-    async fn get_region_by_id_with_buckets(
+    async fn get_region_by_id(
         self: Arc<Self>,
         region_id: RegionId,
-    ) -> Result<RegionWithLeader> {
-        self.get_region_by_id(region_id).await
-    }
+        options: GetRegionOp,
+    ) -> Result<RegionWithLeader>;
 
     /// Source `PDClient.ScanRegions`, used to refresh a contiguous region
     /// range in one request. The default keeps custom/mock clients compatible
@@ -97,13 +72,13 @@ pub trait RetryClientTrait {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: usize,
-        _options: RegionScanOptions,
+        options: GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         let mut next: crate::Key = start_key.into();
         let end: crate::Key = end_key.into();
         let mut regions = Vec::with_capacity(limit);
         while regions.len() < limit {
-            let region = self.clone().get_region(next.clone().into()).await?;
+            let region = self.clone().get_region(next.clone().into(), options).await?;
             let region_end = region.end_key();
             if !region_end.is_empty() && region_end <= next {
                 return Err(Error::StringError(
@@ -126,7 +101,7 @@ pub trait RetryClientTrait {
         self: Arc<Self>,
         _ranges: Vec<pdpb::KeyRange>,
         _limit: usize,
-        _options: RegionScanOptions,
+        _options: GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         Err(Error::Unimplemented)
     }
@@ -143,16 +118,13 @@ pub trait RetryClientTrait {
     /// Returns `None` when PD has no store for the requested ID. Client-go
     /// treats that outcome like a tombstone; retaining it explicitly avoids
     /// panicking on an empty `GetStoreResponse`.
-    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>>;
+    async fn get_store(
+        self: Arc<Self>,
+        id: StoreId,
+        options: GetStoreOp,
+    ) -> Result<Option<metapb::Store>>;
 
-    async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>>;
-
-    /// pd-client `GetAllStores(ctx, WithExcludeTombstone(),
-    /// WithAllowRouterServiceHandleStoreRequest())`, the store-list refresh's
-    /// first attempt. Clients without a router service answer from PD.
-    async fn get_all_stores_allowing_router_service(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
-        self.get_all_stores().await
-    }
+    async fn get_all_stores(self: Arc<Self>, options: GetStoreOp) -> Result<Vec<metapb::Store>>;
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp>;
 
@@ -466,7 +438,7 @@ impl RetryClient<Cluster> {
 }
 
 macro_rules! retry_core {
-    ($self: ident, $tag: literal, $call: expr) => {{
+    ($self: ident, $tag: expr, $call: expr) => {{
         let stats = pd_stats($tag);
         let request = async {
             let mut last_err = Ok(());
@@ -518,7 +490,7 @@ macro_rules! retry_core {
 /// whole wait, retries included, is charged to the statement's
 /// `ExecDetails.WaitPDRespDuration` (Go `recordPDWaitTime`).
 macro_rules! retry_recording_pd_wait {
-    ($self: ident, $tag: literal, |$cluster: ident| $call: expr) => {{
+    ($self: ident, $tag: expr, |$cluster: ident| $call: expr) => {{
         let started = std::time::Instant::now();
         let result = retry!($self, $tag, |$cluster| $call);
         crate::util::record_pd_wait_time(started);
@@ -527,7 +499,7 @@ macro_rules! retry_recording_pd_wait {
 }
 
 macro_rules! retry {
-    ($self: ident, $tag: literal, |$cluster: ident| $call: expr) => {{
+    ($self: ident, $tag: expr, |$cluster: ident| $call: expr) => {{
         retry_core!($self, $tag, {
             let request = {
                 let guard = $self.cluster.read().await;
@@ -545,7 +517,7 @@ macro_rules! retry {
 /// schedules a membership check (Go `respForErr`) and is the caller's to repeat.
 /// The calls that write go through it, since PD may have run the failed one.
 macro_rules! send_once {
-    ($self: ident, $tag: literal, |$cluster: ident| $call: expr) => {{
+    ($self: ident, $tag: expr, |$cluster: ident| $call: expr) => {{
         let stats = pd_stats($tag);
         let request = {
             let guard = $self.cluster.read().await;
@@ -721,34 +693,45 @@ impl RetryClient<Cluster> {
             .and_then(|slot| slot.cli.read().unwrap().clone())
     }
 
-    /// pd-client `GetRegion` / `GetPrevRegion` / `GetRegionByID` over the
-    /// router client: the client timeout bounds the request, and the
-    /// command's duration is observed whatever the outcome.
-    async fn get_region_from_router(
+    /// pd-client `GetRegion` / `GetPrevRegion` / `GetRegionByID`: over the
+    /// router client while there is one, where the client timeout bounds the
+    /// request and the command's duration is observed whatever the outcome.
+    async fn query_region(
         &self,
-        router: Arc<super::router::Cli>,
-        tag: &'static str,
-        query: RouterQuery,
-        options: super::opt::GetRegionOp,
+        query: RegionQuery,
+        options: GetRegionOp,
     ) -> Result<RegionWithLeader> {
-        let started = std::time::Instant::now();
-        let _stats = pd_stats(tag);
-        let result = match &query {
-            RouterQuery::Key(key) => router.get_region(key.clone(), options, self.timeout).await,
-            RouterQuery::PrevKey(key) => {
-                router
-                    .get_prev_region(key.clone(), options, self.timeout)
-                    .await
+        let command = match &query {
+            RegionQuery::Key(_) => "get_region",
+            RegionQuery::PrevKey(_) => "get_prev_region",
+            RegionQuery::Id(_) => "get_region_by_id",
+        };
+        let not_found = {
+            let query = query.clone();
+            move || match query {
+                RegionQuery::Key(key) | RegionQuery::PrevKey(key) => {
+                    Error::RegionForKeyNotFound { key }
+                }
+                RegionQuery::Id(region_id) => Error::RegionNotFoundInResponse { region_id },
             }
-            RouterQuery::Id(id) => router.get_region_by_id(*id, options, self.timeout).await,
+        };
+        let Some(router) = self.get_router_client() else {
+            return retry_recording_pd_wait!(self, command, |cluster| {
+                let not_found = not_found.clone();
+                cluster
+                    .get_region(query.clone(), options, self.timeout)
+                    .map(move |result| result.and_then(|resp| region_from_response(resp, not_found)))
+            });
+        };
+        let started = std::time::Instant::now();
+        let _stats = pd_stats(command);
+        let result = match query {
+            RegionQuery::Key(key) => router.get_region(key, options, self.timeout).await,
+            RegionQuery::PrevKey(key) => router.get_prev_region(key, options, self.timeout).await,
+            RegionQuery::Id(id) => router.get_region_by_id(id, options, self.timeout).await,
         };
         crate::util::record_pd_wait_time(started);
-        let region = result?.ok_or_else(|| match query {
-            RouterQuery::Key(key) | RouterQuery::PrevKey(key) => {
-                Error::RegionForKeyNotFound { key }
-            }
-            RouterQuery::Id(region_id) => Error::RegionNotFoundInResponse { region_id },
-        })?;
+        let region = result?.ok_or_else(not_found)?;
         let mut converted = RegionWithLeader::new(region.meta, region.leader);
         converted.buckets = region.buckets;
         converted.pending_peers = region.pending_peers;
@@ -1049,10 +1032,14 @@ impl RetryClient<Cluster> {
 
     /// Installs keyspace-aware timestamp routing before API-v2 publication.
     pub async fn set_keyspace(&self, meta: &keyspacepb::KeyspaceMeta) -> Result<()> {
+        self.refresh(0, Some(meta)).await
+    }
+
+    async fn refresh(&self, interval_sec: u64, meta: Option<&keyspacepb::KeyspaceMeta>) -> Result<()> {
         tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => Err(Error::ContextCanceled),
-            result = refresh_cluster(&self.cluster, &self.connection, &self.reconnect, self.timeout, 0, Some(meta), true) => result,
+            result = refresh_cluster(&self.cluster, &self.connection, &self.reconnect, self.timeout, interval_sec, meta, true) => result,
         }
     }
 
@@ -1209,13 +1196,6 @@ impl RetryClient<Cluster> {
             refresh: Arc::downgrade(&self.reconnect),
         })
     }
-}
-
-/// A region query of the router client.
-enum RouterQuery {
-    Key(Vec<u8>),
-    PrevKey(Vec<u8>),
-    Id(u64),
 }
 
 /// pd-client `innerClient`'s router client fields: the current router client
@@ -1391,189 +1371,28 @@ impl RetryClientTrait for RetryClient<Cluster> {
 
     // These get_* functions will try multiple times to make a request, reconnecting as necessary.
     // It does not know about encoding. Caller should take care of it.
-    async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
-        if let Some(router) = self.get_router_client() {
-            return self
-                .get_region_from_router(
-                    router,
-                    "get_region",
-                    RouterQuery::Key(key),
-                    Default::default(),
-                )
-                .await;
-        }
-        retry_recording_pd_wait!(self, "get_region", |cluster| {
-            let key = key.clone();
-            cluster
-                .get_region(key.clone(), self.timeout)
-                .map(move |result| {
-                    result.and_then(|resp| {
-                        region_from_response(resp, || Error::RegionForKeyNotFound { key })
-                    })
-                })
-        })
-    }
-
-    async fn get_region_for_cache(
+    async fn get_region(
         self: Arc<Self>,
         key: Vec<u8>,
-        previous: bool,
-        leader_only: bool,
+        options: GetRegionOp,
     ) -> Result<RegionWithLeader> {
-        if let Some(router) = self.get_router_client() {
-            // client-go `loadRegion`: buckets, and follower or router service
-            // handling on the first attempt only.
-            let options = super::opt::GetRegionOp {
-                need_buckets: true,
-                allow_follower_handle: !leader_only,
-                allow_router_service_handle: !leader_only,
-                ..Default::default()
-            };
-            let (tag, query) = if previous {
-                ("get_prev_region", RouterQuery::PrevKey(key))
-            } else {
-                ("get_region", RouterQuery::Key(key))
-            };
-            return self
-                .get_region_from_router(router, tag, query, options)
-                .await;
-        }
-        retry_recording_pd_wait!(self, "get_region_for_cache", |cluster| {
-            let key = key.clone();
-            cluster
-                .get_region_routed(key.clone(), self.timeout, true, previous, !leader_only)
-                .map(move |result| {
-                    result.and_then(|resp| {
-                        region_from_response(resp, || Error::RegionForKeyNotFound { key })
-                    })
-                })
-        })
+        self.query_region(RegionQuery::Key(key), options).await
     }
 
-    async fn get_region_with_buckets(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
-        if let Some(router) = self.get_router_client() {
-            let options = super::opt::GetRegionOp {
-                need_buckets: true,
-                ..Default::default()
-            };
-            return self
-                .get_region_from_router(router, "get_region", RouterQuery::Key(key), options)
-                .await;
-        }
-        retry_recording_pd_wait!(self, "get_region_with_buckets", |cluster| {
-            let key = key.clone();
-            cluster
-                .get_region_with_buckets(key.clone(), self.timeout, true)
-                .map(move |result| {
-                    result.and_then(|resp| {
-                        region_from_response(resp, || Error::RegionForKeyNotFound { key })
-                    })
-                })
-        })
-    }
-
-    async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
-        if let Some(router) = self.get_router_client() {
-            return self
-                .get_region_from_router(
-                    router,
-                    "get_prev_region",
-                    RouterQuery::PrevKey(key),
-                    Default::default(),
-                )
-                .await;
-        }
-        retry_recording_pd_wait!(self, "get_prev_region", |cluster| {
-            let key = key.clone();
-            cluster
-                .get_prev_region(key.clone(), self.timeout)
-                .map(move |result| {
-                    result.and_then(|resp| {
-                        region_from_response(resp, || Error::RegionForKeyNotFound { key })
-                    })
-                })
-        })
-    }
-
-    async fn get_prev_region_with_buckets(
+    async fn get_prev_region(
         self: Arc<Self>,
         key: Vec<u8>,
+        options: GetRegionOp,
     ) -> Result<RegionWithLeader> {
-        if let Some(router) = self.get_router_client() {
-            let options = super::opt::GetRegionOp {
-                need_buckets: true,
-                ..Default::default()
-            };
-            return self
-                .get_region_from_router(
-                    router,
-                    "get_prev_region",
-                    RouterQuery::PrevKey(key),
-                    options,
-                )
-                .await;
-        }
-        retry_recording_pd_wait!(self, "get_prev_region_with_buckets", |cluster| {
-            let key = key.clone();
-            cluster
-                .get_prev_region_with_buckets(key.clone(), self.timeout, true)
-                .map(move |result| {
-                    result.and_then(|resp| {
-                        region_from_response(resp, || Error::RegionForKeyNotFound { key })
-                    })
-                })
-        })
+        self.query_region(RegionQuery::PrevKey(key), options).await
     }
 
-    async fn get_region_by_id(self: Arc<Self>, region_id: RegionId) -> Result<RegionWithLeader> {
-        if let Some(router) = self.get_router_client() {
-            return self
-                .get_region_from_router(
-                    router,
-                    "get_region_by_id",
-                    RouterQuery::Id(region_id),
-                    Default::default(),
-                )
-                .await;
-        }
-        retry_recording_pd_wait!(self, "get_region_by_id", |cluster| {
-            cluster
-                .get_region_by_id(region_id, self.timeout)
-                .map(move |result| {
-                    result.and_then(|resp| {
-                        region_from_response(resp, || Error::RegionNotFoundInResponse { region_id })
-                    })
-                })
-        })
-    }
-
-    async fn get_region_by_id_with_buckets(
+    async fn get_region_by_id(
         self: Arc<Self>,
         region_id: RegionId,
+        options: GetRegionOp,
     ) -> Result<RegionWithLeader> {
-        if let Some(router) = self.get_router_client() {
-            let options = super::opt::GetRegionOp {
-                need_buckets: true,
-                ..Default::default()
-            };
-            return self
-                .get_region_from_router(
-                    router,
-                    "get_region_by_id",
-                    RouterQuery::Id(region_id),
-                    options,
-                )
-                .await;
-        }
-        retry_recording_pd_wait!(self, "get_region_by_id_with_buckets", |cluster| {
-            cluster
-                .get_region_by_id_with_buckets(region_id, self.timeout, true)
-                .map(move |result| {
-                    result.and_then(|resp| {
-                        region_from_response(resp, || Error::RegionNotFoundInResponse { region_id })
-                    })
-                })
-        })
+        self.query_region(RegionQuery::Id(region_id), options).await
     }
 
     async fn scan_regions(
@@ -1581,16 +1400,16 @@ impl RetryClientTrait for RetryClient<Cluster> {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: usize,
-        options: RegionScanOptions,
+        options: GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         retry_recording_pd_wait!(self, "scan_regions", |cluster| {
             cluster
-                .scan_regions_routed(
+                .scan_regions(
                     start_key.clone(),
                     end_key.clone(),
                     limit,
+                    options,
                     self.timeout,
-                    options.allow_follower_handle,
                 )
                 .map(|result| result.and_then(regions_from_scan_response))
         })
@@ -1600,7 +1419,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         self: Arc<Self>,
         ranges: Vec<pdpb::KeyRange>,
         limit: usize,
-        options: RegionScanOptions,
+        options: GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         retry!(self, "batch_scan_regions", |cluster| {
             cluster
@@ -1619,26 +1438,22 @@ impl RetryClientTrait for RetryClient<Cluster> {
         })
     }
 
-    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>> {
+    async fn get_store(
+        self: Arc<Self>,
+        id: StoreId,
+        options: GetStoreOp,
+    ) -> Result<Option<metapb::Store>> {
         retry_recording_pd_wait!(self, "get_store", |cluster| {
             cluster
-                .get_store(id, self.timeout)
+                .get_store(id, options, self.timeout)
                 .map(|result| result.map(|resp| resp.store))
         })
     }
 
-    async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+    async fn get_all_stores(self: Arc<Self>, options: GetStoreOp) -> Result<Vec<metapb::Store>> {
         retry!(self, "get_all_stores", |cluster| {
             cluster
-                .get_all_stores(self.timeout)
-                .map(|result| result.map(|resp| resp.stores))
-        })
-    }
-
-    async fn get_all_stores_allowing_router_service(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
-        retry!(self, "get_all_stores", |cluster| {
-            cluster
-                .get_all_stores_allowing_router_service(self.timeout)
+                .get_all_stores(options, self.timeout)
                 .map(|result| result.map(|resp| resp.stores))
         })
     }
@@ -2036,22 +1851,7 @@ fn region_from_response(
 
 fn regions_from_scan_response(resp: pdpb::ScanRegionsResponse) -> Result<Vec<RegionWithLeader>> {
     if !resp.regions.is_empty() {
-        return resp
-            .regions
-            .into_iter()
-            .map(|mut entry| {
-                let region = entry.region.take().ok_or_else(|| {
-                    Error::StringError("PD ScanRegions response has no region metadata".to_owned())
-                })?;
-                Ok(RegionWithLeader::from(crate::region::RegionWithLeaderData {
-                    region,
-                    leader: entry.leader.take(),
-                    buckets: entry.buckets.take(),
-                    pending_peers: std::mem::take(&mut entry.pending_peers),
-                    down_peers: std::mem::take(&mut entry.down_peers),
-                }))
-            })
-            .collect();
+        return regions_from_entries(resp.regions, "ScanRegions");
     }
 
     Ok(resp
@@ -2065,18 +1865,22 @@ fn regions_from_scan_response(resp: pdpb::ScanRegionsResponse) -> Result<Vec<Reg
 fn regions_from_batch_scan_response(
     resp: pdpb::BatchScanRegionsResponse,
 ) -> Result<Vec<RegionWithLeader>> {
-    resp.regions
+    regions_from_entries(resp.regions, "BatchScanRegions")
+}
+
+fn regions_from_entries(entries: Vec<pdpb::Region>, rpc: &str) -> Result<Vec<RegionWithLeader>> {
+    entries
         .into_iter()
-        .map(|mut entry| {
-            let region = entry.region.take().ok_or_else(|| {
-                Error::StringError("PD BatchScanRegions response has no region metadata".to_owned())
+        .map(|entry| {
+            let region = entry.region.ok_or_else(|| {
+                Error::StringError(format!("PD {rpc} response has no region metadata"))
             })?;
             Ok(RegionWithLeader::from(crate::region::RegionWithLeaderData {
                 region,
-                leader: entry.leader.take(),
-                buckets: entry.buckets.take(),
-                pending_peers: std::mem::take(&mut entry.pending_peers),
-                down_peers: std::mem::take(&mut entry.down_peers),
+                leader: entry.leader,
+                buckets: entry.buckets,
+                pending_peers: entry.pending_peers,
+                down_peers: entry.down_peers,
             }))
         })
         .collect()
@@ -2101,20 +1905,7 @@ impl Reconnect for RetryClient<Cluster> {
     }
 
     async fn reconnect(&self, interval_sec: u64) -> Result<()> {
-        let reconnect = refresh_cluster(
-            &self.cluster,
-            &self.connection,
-            &self.reconnect,
-            self.timeout,
-            interval_sec,
-            None,
-            true,
-        );
-        tokio::select! {
-            biased;
-            _ = self.cancellation.cancelled() => Err(Error::ContextCanceled),
-            result = reconnect => result,
-        }
+        self.refresh(interval_sec, None).await
     }
 }
 

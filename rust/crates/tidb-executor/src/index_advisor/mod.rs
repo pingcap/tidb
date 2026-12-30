@@ -228,8 +228,7 @@ impl<S: RecommendIndexExec> SessionOptimizer<'_, S> {
             },
             tidb_ast::Stmt::Admin(admin) => Err(advisor_error(match &**admin {
                 tidb_ast::AdminStmt::Explain(_) => "plan is not a physical plan: *core.Explain",
-                tidb_ast::AdminStmt::AnalyzeTable(_)
-                | tidb_ast::AdminStmt::AnalyzeIncremental(_) => {
+                tidb_ast::AdminStmt::AnalyzeTable(_) => {
                     "runtime error: invalid memory address or nil pointer dereference"
                 }
                 _ => "plan is not a physical plan: *core.Simple",
@@ -244,26 +243,13 @@ impl<S: RecommendIndexExec> SessionOptimizer<'_, S> {
 
 /// The name of the first table a statement reads.
 fn first_table_name(statement: &tidb_ast::Stmt) -> String {
-    let mut statement = statement.clone();
     let mut name = String::new();
-    let mut visitor = |node: &mut dyn std::any::Any| {
-        if name.is_empty() {
-            if let Some(table) = node.downcast_ref::<tidb_ast::TableRef>() {
-                name = table.name.last().map(ToString::to_string).unwrap_or_default();
-            }
+    tidb_ast::any_node(statement, |node| {
+        if let Some(table) = node.downcast_ref::<tidb_ast::TableRef>() {
+            name = table.name.last().map(ToString::to_string).unwrap_or_default();
         }
-        false
-    };
-    struct First<'a, F: FnMut(&mut dyn std::any::Any) -> bool>(&'a mut F);
-    impl<F: FnMut(&mut dyn std::any::Any) -> bool> tidb_ast::Visitor for First<'_, F> {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            (self.0)(node)
-        }
-        fn leave(&mut self, _: &mut dyn std::any::Any) -> bool {
-            true
-        }
-    }
-    tidb_ast::Visitable::accept(&mut statement, &mut First(&mut visitor));
+        !name.is_empty()
+    });
     name
 }
 

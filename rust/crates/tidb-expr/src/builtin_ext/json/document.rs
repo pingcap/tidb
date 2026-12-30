@@ -22,7 +22,7 @@
 use std::borrow::Cow;
 
 use super::modify::{binary_json_error, json_document, parse_json_path};
-use crate::coerce::coerce_str;
+use crate::coerce::coerce_str_bytes;
 use crate::{Datum, EvalError, JsonError};
 use tidb_datatype::{BinaryJSON, BinaryJSONError, EncodedJSONSelection, EvalType, FieldType, JSONPathExpression};
 
@@ -46,16 +46,28 @@ fn document_value<'a>(
     }
 }
 
-fn document_path(value: &Datum) -> Result<Option<JSONPathExpression>, EvalError> {
-    let bytes = match value {
-        Datum::String(path) => Some(path.bytes()),
-        Datum::Bytes(path) => Some(path.as_slice()),
-        _ => None,
-    };
-    if let Some(bytes) = bytes {
-        return parse_json_path(&String::from_utf8_lossy(bytes)).map(Some);
+/// A path argument: Go's `EvalString`, then `ParseJSONPathExpr`.
+pub(super) fn document_path(value: &Datum) -> Result<Option<JSONPathExpression>, EvalError> {
+    match value {
+        Datum::String(path) => parse_json_path(path.bytes()).map(Some),
+        Datum::Bytes(path) => parse_json_path(path).map(Some),
+        _ => coerce_str_bytes(value)?.map(|path| parse_json_path(&path)).transpose(),
     }
-    coerce_str(value)?.map(|path| parse_json_path(&path)).transpose()
+}
+
+/// The arguments of a function of one document and one optional path that
+/// selects one value; `None` when either is NULL.
+fn document_and_path<'a>(
+    vals: &'a [Datum],
+    arg_types: &[Option<FieldType>],
+) -> Result<Option<(Cow<'a, BinaryJSON>, Option<JSONPathExpression>)>, EvalError> {
+    let Some(document) = document(vals, arg_types)? else {
+        return Ok(None);
+    };
+    let Some(path) = vals.get(1) else {
+        return Ok(Some((document, None)));
+    };
+    Ok(exact_document_path(path)?.map(|path| (document, Some(path))))
 }
 
 fn exact_document_path(value: &Datum) -> Result<Option<JSONPathExpression>, EvalError> {
@@ -69,20 +81,7 @@ fn exact_document_path(value: &Datum) -> Result<Option<JSONPathExpression>, Eval
 }
 
 pub(crate) fn literal_root_path(path: &crate::expression::Expression) -> bool {
-    literal_string(path) == Some(Some(b"$"))
-}
-
-/// A strict byte-string literal, with SQL NULL distinguished from a dynamic argument.
-pub(crate) fn literal_string(arg: &crate::expression::Expression) -> Option<Option<&[u8]>> {
-    let crate::expression::Expression::Constant(constant) = arg else {
-        return None;
-    };
-    match constant.literal_value()? {
-        Datum::String(value) => Some(Some(value.bytes())),
-        Datum::Bytes(value) => Some(Some(value)),
-        Datum::Null => Some(None),
-        _ => None,
-    }
+    path.literal_string() == Some(Some(b"$"))
 }
 
 /// `JSON_EXTRACT(json_doc, path [, path] ...)`, port of
@@ -228,14 +227,10 @@ pub(super) fn json_length(
     vals: &[Datum],
     arg_types: &[Option<FieldType>],
 ) -> Result<Datum, EvalError> {
-    let Some(document) = document(vals, arg_types)? else {
+    let Some((document, path)) = document_and_path(vals, arg_types)? else {
         return Ok(Datum::Null);
     };
-    let path = vals.get(1).map(exact_document_path).transpose()?;
-    if matches!(path, Some(None)) {
-        return Ok(Datum::Null);
-    }
-    document.get_length(path.flatten().as_ref())
+    document.get_length(path.as_ref())
         .map(|count| count.map_or(Datum::Null, |count| Datum::Int(count as i64)))
         .map_err(binary_json_error)
 }
@@ -247,14 +242,10 @@ pub(super) fn json_keys(
     vals: &[Datum],
     arg_types: &[Option<FieldType>],
 ) -> Result<Datum, EvalError> {
-    let Some(document) = document(vals, arg_types)? else {
+    let Some((document, path)) = document_and_path(vals, arg_types)? else {
         return Ok(Datum::Null);
     };
-    let path = vals.get(1).map(exact_document_path).transpose()?;
-    if matches!(path, Some(None)) {
-        return Ok(Datum::Null);
-    }
-    document.get_keys(path.flatten().as_ref())
+    document.get_keys(path.as_ref())
         .map(|keys| keys.map_or(Datum::Null, Datum::Json))
         .map_err(binary_json_error)
 }
@@ -285,10 +276,10 @@ pub(crate) fn json_contains_path_row(
         };
         DocumentSource::Document(document)
     };
-    let string = |arg| {
-        literal_string(arg).or_else(|| borrow_string_argument(arg, row).map(|(bytes, _)| Some(bytes)))
-    };
-    let one = match string(mode) {
+    fn string<'a>(arg: &'a crate::expression::Expression, row: tidb_chunk::row::Row<'a>) -> Option<Option<&'a [u8]>> {
+        arg.literal_string().or_else(|| borrow_string_argument(arg, row).map(|(bytes, _)| Some(bytes)))
+    }
+    let one = match string(mode, row) {
         Some(Some(mode)) => Some(contains_path_mode(mode)?),
         Some(None) => None,
         None => contains_path_mode_value(&mode.eval_arg(ctx, row)?)?,
@@ -298,7 +289,7 @@ pub(crate) fn json_contains_path_row(
     };
     let mut contains = true;
     for path in paths {
-        let path = match string(path) {
+        let path = match string(path, row) {
             Some(Some(b"$")) => {
                 contains = true;
                 if one {
@@ -306,7 +297,7 @@ pub(crate) fn json_contains_path_row(
                 }
                 continue;
             }
-            Some(Some(path)) => Some(parse_json_path(&String::from_utf8_lossy(path))?),
+            Some(Some(path)) => Some(parse_json_path(path)?),
             Some(None) => None,
             None => document_path(&path.eval_arg(ctx, row)?)?,
         };

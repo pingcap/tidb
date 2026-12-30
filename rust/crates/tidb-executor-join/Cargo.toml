@@ -11,6 +11,7 @@ description = "TiDB pkg/executor/join (Rust)."
 workspace = true
 
 [dependencies]
+tidb-planner-core-base = { path = "../tidb-planner-core-base" }
 tidb-bitmap = { path = "../tidb-bitmap" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-variable = { path = "../tidb-variable" }

@@ -23,7 +23,7 @@ use tidb_jemalloc as _;
 use tidb_datatype::{ConversionContext, Datum, SessionTimeZone};
 use tidb_model::{ColumnInfo, GoShared, IndexInfo, TableInfo};
 use tidb_tablecodec::table_key::{
-    encode_record_key, encode_table_index_prefix, gen_table_record_prefix, RecordHandle,
+    encode_record_key, encode_table_index_prefix, gen_table_record_prefix, TableHandle,
 };
 use tidb_terror::{MysqlError, TerrorError};
 
@@ -91,15 +91,6 @@ pub fn convert_value_to_column_type(
     )))
 }
 
-/// Go `Datum.GetInt64` / `GetUint64`: an integer datum's 64 bits.
-fn int64_bits(value: &Datum) -> u64 {
-    match value {
-        Datum::Int(value) => *value as u64,
-        Datum::UInt(value) => *value,
-        _ => 0,
-    }
-}
-
 /// The encoding error as it is, when it is one a client reads.
 fn encode_error(error: tidb_table::tables::KvTableError) -> MysqlError {
     match error {
@@ -126,8 +117,8 @@ fn calculate_int_bound_value(
         && tb_info
             .get_pk_col_info()
             .is_some_and(|pk_col| tidb_mysql::has_unsigned_flag(pk_col.read().get_flag() as usize));
-    let lower_bits = lower.first().map_or(0, int64_bits);
-    let upper_bits = upper.first().map_or(0, int64_bits);
+    let lower_bits = lower.first().map_or(0, Datum::get_uint64);
+    let upper_bits = upper.first().map_or(0, Datum::get_uint64);
     let (lower_value, step) = if is_unsigned {
         if upper_bits <= lower_bits {
             return Err(split_range_err(
@@ -177,16 +168,10 @@ impl SplitHandleCols {
         &self,
         zone: &SessionTimeZone,
         row: &[Datum],
-    ) -> Result<RecordHandle, MysqlError> {
+    ) -> Result<TableHandle, MysqlError> {
         match self {
-            Self::Int => Ok(RecordHandle::Int(row.first().map_or(0, int64_bits) as i64)),
-            Self::Common(table) => match table
-                .common_handle_of_values(row, zone)
-                .map_err(encode_error)?
-            {
-                tidb_table::tables::TableHandle::Common(bytes) => Ok(RecordHandle::Common(bytes)),
-                tidb_table::tables::TableHandle::Int(value) => Ok(RecordHandle::Int(value)),
-            },
+            Self::Int => Ok(TableHandle::Int(row.first().map_or(0, Datum::get_uint64) as i64)),
+            Self::Common(table) => table.common_handle_from_values(row, zone).map_err(encode_error),
         }
     }
 
@@ -213,9 +198,9 @@ pub fn build_handle_cols_for_split(tb_info: &TableInfo) -> Result<SplitHandleCol
     .map(|table| SplitHandleCols::Common(Box::new(table)))
 }
 
-fn handle_bytes(handle: &RecordHandle) -> &[u8] {
+fn handle_bytes(handle: &TableHandle) -> &[u8] {
     match handle {
-        RecordHandle::Common(bytes) => bytes,
+        TableHandle::Common(bytes) => bytes,
         _ => &[],
     }
 }
@@ -250,7 +235,7 @@ pub fn get_split_table_keys(
         let mut record_id = low;
         for _ in 1..num {
             record_id = record_id.wrapping_add(step);
-            keys.push(encode_record_key(&record_prefix, &RecordHandle::Int(record_id)));
+            keys.push(encode_record_key(&record_prefix, &TableHandle::Int(record_id)));
         }
         return Ok(keys);
     }
@@ -313,20 +298,14 @@ pub fn get_split_index_keys(
 ) -> Result<Vec<Vec<u8>>, MysqlError> {
     let mut new_keys = keys;
     get_split_idx_physical_start_and_other_idx_keys(tb_info, &index_info.read(), physical_id, &mut new_keys);
-    let table = tidb_table::table_from_meta::table_from_meta(
-        tb_info,
-        &tidb_table::table_from_meta::AutoIdSource::Unavailable,
-    )?;
-    let index = tidb_table::table_from_meta::kv_index(index_info, table.deletable_columns())?;
+    // The smallest handle does not affect the split point.
+    let handle = tidb_table::tables::TableHandle::Int(i64::MIN);
     let gen_index_key = |values: &[Datum]| {
-        // Go `GenIndexKey` with `kv.IntHandle(math.MinInt64)`, which does not
-        // affect the split point.
-        table
-            .split_index_key(&index, values.to_vec(), physical_id, zone)
+        tidb_table::tables::gen_index_key(tb_info, &index_info.read(), physical_id, values.to_vec(), Some(&handle), zone)
             .map_err(encode_error)
     };
-    let lower_idx_key = gen_index_key(lower)?;
-    let upper_idx_key = gen_index_key(upper)?;
+    let (lower_idx_key, _) = gen_index_key(lower)?;
+    let (upper_idx_key, _) = gen_index_key(upper)?;
     if lower_idx_key >= upper_idx_key {
         return Err(split_range_err(
             split_range_error,

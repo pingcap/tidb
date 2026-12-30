@@ -514,7 +514,7 @@ pub fn save_analyze_options(
         sql.push(',');
         write_option(&mut sql, &mut args, raw, AnalyzeOptionType::NumTopN);
         sql.push_str(",%?,%?,");
-        args.push(SqlArg::from(opts.col_choice.as_str()));
+        args.push(SqlArg::from(opts.col_choice.sql()));
         args.push(SqlArg::from(col_ids[idx].as_str()));
         write_option(&mut sql, &mut args, raw, AnalyzeOptionType::NdvRate);
         sql.push(')');
@@ -1188,7 +1188,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     err = Some(error);
                     continue;
                 }
-                handle_global_stats_map(need_global_stats, global_stats_map, &results);
+                handle_global_stats(need_global_stats, global_stats_map, &results);
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults", &mut ());
                 if let Err(tidb_goruntime::chan::SendError(results)) = save_tx.send(results) {
                     self.finish(results.task, Some(&interrupted().to_string()));
@@ -1291,7 +1291,6 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     self.opener.store().pd_http_client(),
                     self.timeout,
                 ),
-                self.timeout,
                 self.killer,
                 self.resource_group,
                 progress,
@@ -1314,11 +1313,12 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         progress: &(dyn Fn(i64) + Sync),
     ) -> Result<tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats, ClusterAnalyzeError> {
         let statement = &task.statement;
-        let transaction = self
-            .opener
-            .begin_read_only()
-            .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?;
-        let start_ts = if statement.analyze_snapshot { task.snapshot } else { transaction.start_ts() };
+        let start_ts = if statement.analyze_snapshot {
+            task.snapshot
+        } else {
+            tidb_kv::kv_storage::Storage::current_version(self.opener)
+                .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?
+        };
         let index = idx.index_info.read().clone();
         let report = analyze_independent_index_with_progress(
             self.opener,
@@ -1331,15 +1331,11 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                 self.opener.store().pd_http_client(),
                 self.timeout,
             ),
-            self.timeout,
             self.killer,
             self.resource_group,
             progress,
         )
         .map_err(ClusterAnalyzeError::Analyze)?;
-        transaction
-            .rollback()
-            .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?;
         Ok(report.stats)
     }
 }
@@ -1347,7 +1343,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
 /// Go `handleGlobalStats` (analyze.go): the global merges a dynamically
 /// pruned partition's results call for, keyed by `(tableID, indexID)` with
 /// `-1` for the columns.
-fn handle_global_stats_map(
+fn handle_global_stats(
     need_global_stats: bool,
     global_stats_map: &mut std::collections::BTreeMap<(i64, i64), GlobalStatsInfo>,
     results: &AnalyzeResults,

@@ -35,39 +35,6 @@ pub const INDEX_ELEMENT_KEY: &[u8] = b"_idx_";
 /// accepts arbitrary mutable byte sequences.
 pub type ElementKeyType = Vec<u8>;
 
-/// Which valid kind of object a backfill element names.
-///
-/// Go's stored `Element.TypeKey` remains raw bytes and can carry invalid
-/// values until decode. This enum is therefore only a convenience for the two
-/// canonical values; [`Element`] itself preserves the full Go byte domain.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ElementKind {
-    /// Go `ColumnElementKey`, `_col_`.
-    Column,
-    /// Go `IndexElementKey`, `_idx_`.
-    Index,
-}
-
-impl ElementKind {
-    /// The five prefix bytes this kind writes.
-    #[must_use]
-    pub fn type_key(self) -> &'static [u8] {
-        match self {
-            Self::Column => COLUMN_ELEMENT_KEY,
-            Self::Index => INDEX_ELEMENT_KEY,
-        }
-    }
-
-    /// Builds an element with this canonical Go type key.
-    #[must_use]
-    pub fn element(self, id: i64) -> Element {
-        Element {
-            id,
-            type_key: self.type_key().to_vec(),
-        }
-    }
-}
-
 /// Go `meta.Element`: a backfill job's object kind and id.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Element {
@@ -79,7 +46,7 @@ pub struct Element {
 
 impl Element {
     /// Go `Element.EncodeElement`: the 5-byte type key then the id big-endian.
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode_element(&self) -> Vec<u8> {
         let mut bytes = vec![0; ELEMENT_LEN];
         let copied = self.type_key.len().min(ELEMENT_KEY_LEN);
         bytes[..copied].copy_from_slice(&self.type_key[..copied]);
@@ -102,7 +69,7 @@ impl Element {
     /// Go `meta.DecodeElement`.
     ///
     /// Go reads the id as a `uint64` and casts, so a negative id round-trips.
-    pub fn decode(bytes: &[u8]) -> Result<Self, ElementError> {
+    pub fn decode_element(bytes: &[u8]) -> Result<Self, ElementError> {
         if bytes.len() < ELEMENT_LEN {
             return Err(ElementError::Length(bytes.to_vec()));
         }

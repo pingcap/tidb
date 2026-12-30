@@ -41,17 +41,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             });
         }
         crate::import_into::check_import_into_input_vars(stmt)?;
-        let (database, name) = match stmt.table.as_slice() {
-            [name] if !self.source.current_database().is_empty() => {
-                (self.source.current_database(), name.as_str())
-            }
-            [database, name] => (database.as_str(), name.as_str()),
-            _ => {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                ));
-            }
-        };
+        let (database, name) = tidb_infoschema::split_table_path(&stmt.table, self.source.current_database())?;
         let table = self
             .source
             .try_find_table(database, name)?
@@ -116,7 +106,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 })
                 .collect(),
             generated: Vec::new(),
-            hidden: Vec::new(),
+            hidden: table.columns.iter().map(|column| column.read().hidden).collect(),
             offsets: Vec::new(),
             extra_handle_offset: None,
         };

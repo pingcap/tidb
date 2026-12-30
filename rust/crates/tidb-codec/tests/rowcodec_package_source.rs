@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use tidb_codec::{decode_one, encode_int, encode_value};
-use tidb_rowcodec::{calculate_raw_checksum, decode_row_to_datums, decode_row_to_map, decode_row_to_old_bytes, encode_raw_row, encode_raw_uint, encode_row, encode_row_with_checksum, is_new_format, is_row_key, remove_keyspace_prefix, ColumnInfo, DatumColumn, DecodeRowOptions, Handle, RawRowColumn, RowChecksumPolicy, RowData, RowLayout, RowPackageError};
+use tidb_rowcodec::{calculate_raw_checksum, decode_row_to_datums, decode_row_to_map, decode_row_to_old_bytes, encode_row, is_new_format, is_row_key, remove_keyspace_prefix, ColumnInfo, DatumColumn, DecodeRowOptions, Handle, RowChecksumPolicy, RowData, RowLayout, RowPackageError};
 use tidb_datatype::{BinaryJSON, BinaryLiteral, BinaryLiteralWidth, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType, VectorFloat32};
 use tidb_charset::Collation;
 
@@ -65,7 +65,7 @@ fn encode_row_from_old(
         values.push(value);
     }
     output.clear();
-    encode_row(timezone, &column_ids, &values, output)
+    encode_row(timezone, &column_ids, &values, &RowChecksumPolicy::None, output)
 }
 
 fn column(id: i64, code: FieldTypeCode) -> ColumnInfo {
@@ -80,7 +80,7 @@ fn column(id: i64, code: FieldTypeCode) -> ColumnInfo {
 fn round_trip(ids: &[i64], values: &[Datum], columns: &[ColumnInfo]) -> Vec<Datum> {
     let utc = tidb_datatype::SessionTimeZone::utc();
     let mut encoded = Vec::new();
-    encode_row(Some(&utc), ids, values, &mut encoded).unwrap();
+    encode_row(Some(&utc), ids, values, &RowChecksumPolicy::None, &mut encoded).unwrap();
     decode_row_to_datums(
         &encoded,
         columns,
@@ -94,6 +94,16 @@ fn round_trip(ids: &[i64], values: &[Datum], columns: &[ColumnInfo]) -> Vec<Datu
 }
 
 /// Source: `common_test.go::TestRemoveKeyspacePrefix`.
+/// [`decode_row_to_map`] of `columns`.
+fn row_to_map(
+    row: &[u8],
+    columns: &[ColumnInfo],
+    timezone: Option<&tidb_datatype::SessionTimeZone>,
+    output: &mut BTreeMap<i64, Datum>,
+) -> Result<(), tidb_rowcodec::RowPackageError> {
+    decode_row_to_map(row, columns.iter().map(|column| (column.id, &column.field_type)), timezone, output)
+}
+
 #[test]
 fn test_remove_keyspace_prefix() {
     let nextgen = hex("78000001748000fffffffffffe5f728000000000000002");
@@ -118,13 +128,13 @@ fn test_remove_keyspace_prefix() {
 #[test]
 fn test_encode_large_small_reuse_bug() {
     let mut buffer = Vec::new();
-    encode_row(None, &[300], &[Datum::new_bytes_datum([])], &mut buffer).unwrap();
+    encode_row(None, &[300], &[Datum::new_bytes_datum([])], &RowChecksumPolicy::None, &mut buffer).unwrap();
     assert!(RowLayout::parse(&buffer).unwrap().0.header().is_large());
 
     buffer.clear();
-    encode_row(None, &[1], &[Datum::Int(2)], &mut buffer).unwrap();
+    encode_row(None, &[1], &[Datum::Int(2)], &RowChecksumPolicy::None, &mut buffer).unwrap();
     let mut decoded = BTreeMap::new();
-    decode_row_to_map(
+    row_to_map(
         &buffer,
         &[column(1, FieldTypeCode::LongLong)],
         None,
@@ -143,6 +153,7 @@ fn encoder_uses_go_column_count_and_multi_error_semantics() {
         None,
         &[3, 2, 1],
         &[Datum::MinNotNull, Datum::MaxValue, Datum::Int(42)],
+        &RowChecksumPolicy::None,
         &mut buffer,
     )
     .unwrap_err();
@@ -156,11 +167,12 @@ fn encoder_uses_go_column_count_and_multi_error_semantics() {
         None,
         &[1],
         &[Datum::Int(2), Datum::Int(3)],
+        &RowChecksumPolicy::None,
         &mut buffer,
     )
     .unwrap();
     let mut decoded = BTreeMap::new();
-    decode_row_to_map(
+    row_to_map(
         &buffer[1..],
         &[column(1, FieldTypeCode::LongLong)],
         None,
@@ -174,7 +186,7 @@ fn encoder_uses_go_column_count_and_multi_error_semantics() {
 #[test]
 #[should_panic]
 fn encoder_panics_when_a_column_id_has_no_datum_like_go() {
-    let _ = encode_row(None, &[1, 2], &[Datum::Int(1)], &mut Vec::new());
+    let _ = encode_row(None, &[1, 2], &[Datum::Int(1)], &RowChecksumPolicy::None, &mut Vec::new());
 }
 
 /// Source: `rowcodec_test.go::TestDecodeRowWithHandle`.
@@ -192,7 +204,7 @@ fn test_decode_row_with_handle() {
             column(10, FieldTypeCode::LongLong),
         ];
         let mut encoded = Vec::new();
-        encode_row(None, &[10], &[Datum::Int(1)], &mut encoded).unwrap();
+        encode_row(None, &[10], &[Datum::Int(1)], &RowChecksumPolicy::None, &mut encoded).unwrap();
         let decoded = decode_row_to_datums(
             &encoded,
             &columns,
@@ -233,7 +245,7 @@ fn test_encode_kind_null_datum() {
 fn test_decode_decimal_fsp_not_match() {
     let decimal = Decimal::from_literal("11.9900");
     let mut encoded = Vec::new();
-    encode_row(None, &[1], &[Datum::Decimal(decimal)], &mut encoded).unwrap();
+    encode_row(None, &[1], &[Datum::Decimal(decimal)], &RowChecksumPolicy::None, &mut encoded).unwrap();
     let columns = [ColumnInfo {
         id: 1,
         is_pk_handle: false,
@@ -248,7 +260,7 @@ fn test_decode_decimal_fsp_not_match() {
         "11.990"
     );
     let mut decoded_map = BTreeMap::new();
-    decode_row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
+    row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
     assert_eq!(
         decoded_map[&1].as_decimal().unwrap().to_string(),
         "11.9900"
@@ -263,20 +275,12 @@ fn packed_time_decode_defers_calendar_validation_like_go() {
     let ymd = ((2020_u64 * 13 + 1) << 5) | 1;
     let hms = 31_u64 << 12;
     let packed = (ymd << 17 | hms) << 24;
-    let mut payload = Vec::new();
-    encode_raw_uint(&mut payload, packed);
     let mut encoded = Vec::new();
-    encode_raw_row(
-        &[RawRowColumn {
-            id: 1,
-            value: Some(&payload),
-        }],
-        &mut encoded,
-    );
+    encode_row(None, &[1], &[Datum::UInt(packed)], &RowChecksumPolicy::None, &mut encoded).unwrap();
     let columns = [column(1, FieldTypeCode::Datetime)];
 
     let mut decoded_map = BTreeMap::new();
-    decode_row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
+    row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
     let Datum::Time(map_value) = decoded_map[&1] else {
         panic!("expected time datum");
     };
@@ -396,9 +400,9 @@ fn test_nil_and_default() {
         },
     ];
     let mut encoded = Vec::new();
-    encode_row(None, &[1], &[Datum::Int(1)], &mut encoded).unwrap();
+    encode_row(None, &[1], &[Datum::Int(1)], &RowChecksumPolicy::None, &mut encoded).unwrap();
     let mut decoded_map = BTreeMap::from([(99, Datum::Int(99))]);
-    decode_row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
+    row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
     assert_eq!(
         decoded_map,
         BTreeMap::from([(1, Datum::Int(1)), (99, Datum::Int(99))])
@@ -433,6 +437,7 @@ fn test_varint_compatibility() {
         None,
         &[1, 2],
         &[Datum::Int(1), Datum::UInt(1)],
+        &RowChecksumPolicy::None,
         &mut encoded,
     )
     .unwrap();
@@ -491,6 +496,7 @@ fn test_old_row_codec() {
         None,
         &[1, 2, 3, 4],
         &[Datum::Int(1), Datum::Int(2), Datum::Int(3), Datum::Null],
+        &RowChecksumPolicy::None,
         &mut encoded,
     )
     .unwrap();
@@ -543,6 +549,7 @@ fn typed_row_promotes_offsets_after_encoding_without_reordering_ids() {
         None,
         &[-2, -1, 1],
         &[Datum::Int(i64::MAX), Datum::Null, Datum::Bytes(bytes.clone())],
+        &RowChecksumPolicy::None,
         &mut buffer,
     )
     .unwrap();
@@ -740,7 +747,8 @@ fn test_column_encode() {
         (FieldTypeCode::Timestamp, "timestamp", "types.Time"),
         (FieldTypeCode::Datetime, "datetime", "types.Time"),
         (FieldTypeCode::Date, "date", "types.Time"),
-        (FieldTypeCode::NewDate, "newdate", "types.Time"),
+        // Go's `type2Str` has no name for it.
+        (FieldTypeCode::NewDate, "", "types.Time"),
         (FieldTypeCode::NewDecimal, "decimal", "*types.MyDecimal"),
     ] {
         let error =
@@ -920,7 +928,7 @@ fn row_data_preserves_caller_order() {
 #[test]
 fn test_encode_decode_row_with_checksum() {
     let mut raw = Vec::new();
-    encode_row(None, &[], &[], &mut raw).unwrap();
+    encode_row(None, &[], &[] as &[Datum], &RowChecksumPolicy::None, &mut raw).unwrap();
     let decoded = decode_row_to_datums(&raw, &[], &DecodeRowOptions::default()).unwrap();
     assert_eq!(decoded.checksum, None);
     let mut expected = crc32fast::Hasher::new();
@@ -944,10 +952,10 @@ fn test_encode_decode_row_with_checksum() {
     );
 
     raw.clear();
-    encode_row_with_checksum(
+    encode_row(
         None,
         &[],
-        &[],
+        &[] as &[Datum],
         &RowChecksumPolicy::RawHandle(Handle::Int(1)),
         &mut raw,
     )
@@ -970,7 +978,7 @@ fn test_encode_decode_row_with_checksum() {
     );
 
     let mut prefixed = b"prefix".to_vec();
-    encode_row_with_checksum(
+    encode_row(
         None,
         &[1],
         &[Datum::new_bytes_datum(b"aaaa")],
@@ -1000,7 +1008,7 @@ fn test_encode_decode_row_with_checksum() {
     )
     .unwrap();
     let mut decoded = BTreeMap::new();
-    decode_row_to_map(
+    row_to_map(
         row,
         &[column(1, FieldTypeCode::String)],
         None,
@@ -1031,7 +1039,7 @@ fn test_encode_decode_row_with_checksum() {
 
     let common = Handle::Common(vec![b"first".to_vec(), vec![], b"last".to_vec()]);
     let mut encoded = Vec::new();
-    encode_row_with_checksum(
+    encode_row(
         None,
         &[1],
         &[Datum::Int(42)],
@@ -1068,6 +1076,7 @@ fn test_decode_with_commit_ts() {
         None,
         &[1, 2],
         &[Datum::new_bytes_datum(b"test1"), Datum::new_bytes_datum(b"test2")],
+        &RowChecksumPolicy::None,
         &mut encoded,
     )
     .unwrap();
@@ -1296,11 +1305,11 @@ fn test_types_new_row_codec_full_table_with_old_format_outputs() {
         }
 
         let mut encoded = Vec::new();
-        encode_row(Some(&utc), &case_ids, &case_inputs, &mut encoded).unwrap();
+        encode_row(Some(&utc), &case_ids, &case_inputs, &RowChecksumPolicy::None, &mut encoded).unwrap();
 
         // Decode to datum map: every ID exists, including explicit NULLs.
         let mut map = BTreeMap::new();
-        decode_row_to_map(&encoded, &case_columns, Some(&utc), &mut map).unwrap();
+        row_to_map(&encoded, &case_columns, Some(&utc), &mut map).unwrap();
         assert_eq!(map.len(), case_ids.len());
         for (index, &id) in case_ids.iter().enumerate() {
             let got = map
@@ -1360,6 +1369,7 @@ fn test_varint_compatibility_matches_encode_value_byte_for_byte() {
         None,
         &[1, 2],
         &[Datum::Int(1), Datum::UInt(1)],
+        &RowChecksumPolicy::None,
         &mut encoded,
     )
     .unwrap();
@@ -1392,7 +1402,7 @@ fn test_nil_and_default_missing_columns_take_null_or_encoded_defaults() {
         },
     ];
     let mut encoded = Vec::new();
-    encode_row(None, &[1], &[Datum::Int(1)], &mut encoded).unwrap();
+    encode_row(None, &[1], &[Datum::Int(1)], &RowChecksumPolicy::None, &mut encoded).unwrap();
 
     let decoded = decode_row_to_datums(&encoded, &columns, &DecodeRowOptions::default()).unwrap();
     assert_eq!(decoded.values, [Datum::Int(1), Datum::Null]);
@@ -1439,7 +1449,7 @@ fn test_decode_row_with_handle_materializes_typed_handle_into_old_bytes() {
             column(10, FieldTypeCode::LongLong),
         ];
         let mut encoded = Vec::new();
-        encode_row(None, &[10], &[Datum::Int(1)], &mut encoded).unwrap();
+        encode_row(None, &[10], &[Datum::Int(1)], &RowChecksumPolicy::None, &mut encoded).unwrap();
         let cache_bytes = b"cache-prefix";
         let old = decode_row_to_old_bytes(
             &encoded,
@@ -1523,7 +1533,7 @@ fn test_row_checksum_unordered_columns_sort_before_crc() {
 #[test]
 fn test_encode_from_old_row_passes_new_format_through_unchanged() {
     let mut new_format = Vec::new();
-    encode_row(None, &[1], &[Datum::Int(1)], &mut new_format).unwrap();
+    encode_row(None, &[1], &[Datum::Int(1)], &RowChecksumPolicy::None, &mut new_format).unwrap();
     let mut output = vec![0xff];
     encode_row_from_old(None, &new_format, &mut output).unwrap();
     assert_eq!(output, new_format);

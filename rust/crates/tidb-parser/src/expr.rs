@@ -32,9 +32,8 @@
 //! fields, ...).
 
 use tidb_ast::{
-    BinaryOp, BitLiteralValue, CastExpr, CastStyle, CastType, Expr, FrameBound, FrameKind,
-    GetFormatSelector, IsTarget, MatchModifier, SysVarScope, TrimDirection, UnaryOp,
-    WeightStringType, WindowDef, WindowFrame, WindowOver, WindowSpec,
+    Op, BitLiteralValue, CastExpr, CastStyle, CastType, Expr, FrameBound, FrameKind,
+    GetFormatSelector, IsTarget, MatchModifier, SysVarScope, TrimDirection, WeightStringType, WindowDef, WindowFrame, WindowOver, WindowSpec,
 };
 use tidb_lexer::kw;
 use tidb_lexer::{canonical_legacy_charset, TokenKind};
@@ -63,7 +62,7 @@ impl<'sql> Parser<'sql> {
         // predicate being no BitExpr. Under HIGH_NOT_PRECEDENCE, NOT is `!`, a
         // SimpleExpr.
         let (left, level) = match self.peek().keyword {
-            kw::NOT if !self.high_not_precedence => (self.parse_prefix_expr(min_prec)?, prec::NOT),
+            kw::NOT if !self.sql_mode.has_high_not_precedence_mode() => (self.parse_prefix_expr(min_prec)?, prec::NOT),
             kw::MATCH => (self.parse_prefix_expr(min_prec)?, prec::NOT),
             kw::INTERVAL => match self.parse_interval(min_prec >= prec::UNARY)? {
                 Interval::Call(call) => (call, u8::MAX),
@@ -180,12 +179,7 @@ impl<'sql> Parser<'sql> {
                 }
                 let unquote = self.is_op("->>");
                 self.advance();
-                if self.peek().kind != TokenKind::Str {
-                    return Err(
-                        self.err_here("-> requires a string literal JSON path on the right side")
-                    );
-                }
-                let path = Expr::String(self.bumped_string());
+                let path = Expr::String(self.parse_string_literal("-> requires a string literal JSON path on the right side")?);
                 let extract = Expr::Func {
                     name: "json_extract".into(),
                     args: vec![left, path],
@@ -234,7 +228,7 @@ impl<'sql> Parser<'sql> {
             // which `pkg/parser/expr_parser.go:216` compiles to a `CONCAT()`
             // CALL rather than a `BinaryExpr` -- at `precConcat`, well above
             // the `precOr` the same spelling carries by default.
-            if self.pipes_as_concat && self.is_op("||") {
+            if self.sql_mode.has_pipes_as_concat_mode() && self.is_op("||") {
                 if prec::CONCAT < min_prec || level < prec::CONCAT {
                     break;
                 }
@@ -278,7 +272,7 @@ impl<'sql> Parser<'sql> {
 
             // `BitExpr '+' "INTERVAL" Expression TimeUnit`, and `-`: Go's
             // DATE_ADD and DATE_SUB.
-            if matches!(op, BinaryOp::Plus | BinaryOp::Minus) && self.is_kw(kw::INTERVAL) {
+            if matches!(op, Op::Plus | Op::Minus) && self.is_kw(kw::INTERVAL) {
                 match self.parse_interval(false)? {
                     Interval::Value(interval) => {
                         left = date_arith(op, left, interval);
@@ -311,42 +305,42 @@ impl<'sql> Parser<'sql> {
     fn parse_interval_plus(&mut self, interval: Expr) -> PResult<Expr> {
         self.expect_op("+")?;
         let date = self.parse_expression(prec::ADD_SUB + 1)?;
-        Ok(date_arith(BinaryOp::Plus, date, interval))
+        Ok(date_arith(Op::Plus, date, interval))
     }
 
     /// Returns the binary operator and its precedence for the current token,
     /// mirroring `tokenPrecedence` + `tokenToOp` in `pkg/parser/prec.go`.
-    fn infix_op(&self) -> Option<(BinaryOp, u8)> {
+    fn infix_op(&self) -> Option<(Op, u8)> {
         let t = self.peek();
         match t.kind {
             TokenKind::Op => match t.text.as_ref() {
-                "|" => Some((BinaryOp::BitOr, prec::BIT_OR)),
-                "&" => Some((BinaryOp::BitAnd, prec::BIT_AND)),
-                "^" => Some((BinaryOp::BitXor, prec::BIT_XOR)),
-                "<<" => Some((BinaryOp::LeftShift, prec::SHIFT)),
-                ">>" => Some((BinaryOp::RightShift, prec::SHIFT)),
-                "+" => Some((BinaryOp::Plus, prec::ADD_SUB)),
-                "-" => Some((BinaryOp::Minus, prec::ADD_SUB)),
-                "*" => Some((BinaryOp::Mul, prec::MUL_DIV)),
-                "/" => Some((BinaryOp::Div, prec::MUL_DIV)),
-                "%" => Some((BinaryOp::Mod, prec::MUL_DIV)),
-                "=" => Some((BinaryOp::Eq, prec::COMPARISON)),
-                "<=>" => Some((BinaryOp::NullEq, prec::COMPARISON)),
-                ">=" => Some((BinaryOp::Ge, prec::COMPARISON)),
-                ">" => Some((BinaryOp::Gt, prec::COMPARISON)),
-                "<=" => Some((BinaryOp::Le, prec::COMPARISON)),
-                "<" => Some((BinaryOp::Lt, prec::COMPARISON)),
-                "!=" | "<>" => Some((BinaryOp::Ne, prec::COMPARISON)),
-                "&&" => Some((BinaryOp::LogicAnd, prec::AND)),
-                "||" => Some((BinaryOp::LogicOr, prec::OR)), // default mode: pipes-as-or
+                "|" => Some((Op::BitOr, prec::BIT_OR)),
+                "&" => Some((Op::BitAnd, prec::BIT_AND)),
+                "^" => Some((Op::BitXor, prec::BIT_XOR)),
+                "<<" => Some((Op::LeftShift, prec::SHIFT)),
+                ">>" => Some((Op::RightShift, prec::SHIFT)),
+                "+" => Some((Op::Plus, prec::ADD_SUB)),
+                "-" => Some((Op::Minus, prec::ADD_SUB)),
+                "*" => Some((Op::Mul, prec::MUL_DIV)),
+                "/" => Some((Op::Div, prec::MUL_DIV)),
+                "%" => Some((Op::Mod, prec::MUL_DIV)),
+                "=" => Some((Op::Eq, prec::COMPARISON)),
+                "<=>" => Some((Op::NullEq, prec::COMPARISON)),
+                ">=" => Some((Op::Ge, prec::COMPARISON)),
+                ">" => Some((Op::Gt, prec::COMPARISON)),
+                "<=" => Some((Op::Le, prec::COMPARISON)),
+                "<" => Some((Op::Lt, prec::COMPARISON)),
+                "!=" | "<>" => Some((Op::Ne, prec::COMPARISON)),
+                "&&" => Some((Op::LogicAnd, prec::AND)),
+                "||" => Some((Op::LogicOr, prec::OR)), // default mode: pipes-as-or
                 _ => None,
             },
             TokenKind::Keyword => match t.keyword {
-                kw::OR => Some((BinaryOp::LogicOr, prec::OR)),
-                kw::XOR => Some((BinaryOp::LogicXor, prec::XOR)),
-                kw::AND => Some((BinaryOp::LogicAnd, prec::AND)),
-                kw::DIV => Some((BinaryOp::IntDiv, prec::MUL_DIV)),
-                kw::MOD => Some((BinaryOp::Mod, prec::MUL_DIV)),
+                kw::OR => Some((Op::LogicOr, prec::OR)),
+                kw::XOR => Some((Op::LogicXor, prec::XOR)),
+                kw::AND => Some((Op::LogicAnd, prec::AND)),
+                kw::DIV => Some((Op::IntDiv, prec::MUL_DIV)),
+                kw::MOD => Some((Op::Mod, prec::MUL_DIV)),
                 _ => None,
             },
             _ => None,
@@ -534,10 +528,10 @@ impl<'sql> Parser<'sql> {
                     }
                 }
                 "{" => self.parse_odbc_escape(),
-                "+" => self.unary(UnaryOp::Plus),
-                "-" => self.unary(UnaryOp::Minus),
-                "~" => self.unary(UnaryOp::BitNeg),
-                "!" => self.unary(UnaryOp::Not),
+                "+" => self.unary(Op::Plus),
+                "-" => self.unary(Op::Minus),
+                "~" => self.unary(Op::BitNeg),
+                "!" => self.unary(Op::NotSymbol),
                 _ => Err(self.err_here("unexpected operator in expression")),
             },
             TokenKind::Ident => self.parse_ident_or_func(),
@@ -566,7 +560,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Unary `+ - ~ !` bind at `precUnary` (see `parseUnaryOp`).
-    fn unary(&mut self, op: UnaryOp) -> PResult<Expr> {
+    fn unary(&mut self, op: Op) -> PResult<Expr> {
         self.advance();
         let e = self.parse_expression(prec::UNARY)?;
         Ok(Expr::Unary(op, Box::new(e)))
@@ -574,9 +568,9 @@ impl<'sql> Parser<'sql> {
 }
 
 /// `date + INTERVAL ...` and `date - INTERVAL ...`.
-fn date_arith(op: BinaryOp, date: Expr, interval: Expr) -> Expr {
+fn date_arith(op: Op, date: Expr, interval: Expr) -> Expr {
     Expr::Func {
-        name: if op == BinaryOp::Plus { "DATE_ADD".into() } else { "DATE_SUB".into() },
+        name: if op == Op::Plus { "DATE_ADD".into() } else { "DATE_SUB".into() },
         args: vec![date, interval],
         origin_position: 0,
     }

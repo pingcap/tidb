@@ -17,6 +17,7 @@ use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
 use tidb_executor_importer::chunk_process::ChunkError;
 use tidb_executor_importer::kv_encode::TableKVEncoder;
 use tidb_executor_importer::table_import::TableImporter;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 
 type StepResult<T> = tidb_dxf_execute::Result<T>;
@@ -25,8 +26,8 @@ use tidb_ingestor_simplesst::KVPair;
 use tidb_log::{Field, Logger, Value};
 
 use crate::conflict_resolution::{conflict_collector, create_encoders, kv_store};
-use crate::proto::{self, CollectConflictsStepMeta, Checksum, TaskMeta};
-use crate::task_executor::{as_std, new_table_importer, step_err, StepImporter};
+use crate::proto::{self, BaseExternalMeta as _, CollectConflictsStepMeta, Checksum, TaskMeta};
+use crate::task_executor::{as_std, get_table_importer, step_err, StepImporter};
 use crate::{plain, Error};
 
 /// Go `collectConflictsStepExecutor`.
@@ -80,9 +81,9 @@ impl CollectConflictsStepExecutor {
             self.get_meter_recorder(),
         )?;
         let mut st_meta: CollectConflictsStepMeta = proto::unmarshal(&subtask.meta)?;
-        st_meta.read_external(ctx, recorded.store.as_ref())?;
+        st_meta.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         let res = self.get_resource();
-        let mut state = reset_for_new_subtask(&self.logger, subtask.base.id, &res, ti.key_space());
+        let mut state = reset_for_new_subtask(&self.logger, subtask.base.id, &res, ti.get_key_space());
         let concurrency = res.cpu.capacity().max(1) as usize;
         for (kv_group, ci) in st_meta.infos.infos() {
             let mut result =
@@ -135,7 +136,7 @@ impl CollectConflictsStepExecutor {
                     self.logger.clone(),
                     Arc::clone(obj_store),
                     &store,
-                    ti.key_space(),
+                    ti.get_key_space(),
                     tidb_dxf_importinto_conflictpath::new_file_name_prefix(self.task_id, state.subtask_id),
                     kv_group,
                     encoder,
@@ -151,7 +152,7 @@ impl CollectConflictsStepExecutor {
                 if let Some(local_set) = collector.take_local_set() {
                     merged.0.merge(local_set);
                 }
-                merged.1.merge(collector.collect_result());
+                merged.1.merge(collector.get_collect_result());
                 result
             })?;
             let (merged_local_set, _) = merged.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -215,7 +216,7 @@ pub(crate) fn get_kv_group_index_info(ti: &TableImporter, kv_group: &str) -> Res
     let index_id = tidb_ingestor_globalsort::kv_group_2_index_id(kv_group).map_err(crate::planner::global_sort_error)?;
     let meta = ti.controller.table.meta();
     let meta = meta.read();
-    match meta.indices.iter_deref().find(|i| i.read().id == index_id) {
+    match meta.find_index_by_id(index_id) {
         Some(index) => Ok(Some(index.read().clone())),
         // should not happen
         None => Err(plain(format!(
@@ -271,8 +272,7 @@ pub(crate) fn dispatch_mv_index_kv_pairs(
         };
         let key = tidb_dxf_importinto_conflictedkv::decode_key(keyspace, &pair.key)?;
         let handle = tidb_tablecodec::decode_index_handle(key, &pair.value, index_columns)
-            .map_err(|e| plain(e.to_string()))?
-            .ok_or_else(|| plain("no handle in index key or value"))?;
+            .map_err(|e| plain(e.to_string()))?;
         // Keep all index KVs for one row in the same handler.
         let idx = crc32fast::hash(&handle.encoded()) as usize % handler_txs.len();
         tidb_goruntime::select! {
@@ -313,7 +313,7 @@ pub(crate) fn handle_conflicted_kvs(
         if let Some((pair_rx, handler_txs)) = dispatch {
             let index_columns = target_idx.as_ref().map_or(0, |i| i.columns.len());
             scope.spawn(move || {
-                group_ref.run(move || dispatch_mv_index_kv_pairs(ctx, ti.key_space(), &pair_rx, handler_txs, index_columns));
+                group_ref.run(move || dispatch_mv_index_kv_pairs(ctx, ti.get_key_space(), &pair_rx, handler_txs, index_columns));
             });
         }
     });
@@ -323,7 +323,7 @@ pub(crate) fn handle_conflicted_kvs(
 impl StepExecutor for CollectConflictsStepExecutor {
     /// Go `Init`.
     fn init(&self, ctx: &Context) -> StepResult<()> {
-        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?;
+        let ti = get_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?;
         self.table_importer.set(ti);
         Ok(())
     }

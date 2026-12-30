@@ -81,7 +81,7 @@ fn serialize_keys_reads_shared_and_response_backed_columns() {
             })
             .collect::<Vec<_>>();
         let (expected, _) =
-            crate::serialize_keys(&rows, &indices, &types, &modes, Some(&filter)).unwrap();
+            super::reference_keys::serialize_keys(&rows, &indices, &types, &modes, Some(&filter)).unwrap();
         let serializer = crate::JoinKeyColumns {
             indices: indices.clone(),
             types,

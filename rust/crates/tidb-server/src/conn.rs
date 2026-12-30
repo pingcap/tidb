@@ -52,7 +52,7 @@ use crate::mysql_tls::{ClientStream, MysqlServerTls};
 use crate::native_password::new_auth_salt;
 use crate::packet_io::PacketIo;
 use crate::query_metrics::QuerySqlType;
-use crate::resultset::append_ok_like;
+use crate::resultset::{append_eof, append_ok_like};
 use crate::resultset_writer::{with_payload_buffer, write_result_set, ResultSetWriteError};
 use crate::secure_transport::TransportKind;
 use crate::sql_node::{ConnectionCancellation, ConnectionClose, ConnectionTracker, SessionContext};
@@ -517,7 +517,7 @@ fn auth_plugin_decision(
     if client_plugin == AuthTiDBSessionToken {
         return Ok(AuthPluginDecision::Keep);
     }
-    let Some(mut user_plugin) = users.match_identity(user, &peer.host()) else {
+    let Some(mut user_plugin) = users.auth_plugin_for_user(user, &peer.peer_host()) else {
         return Err(AuthPluginRefusal::AccessDenied);
     };
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/FakeUser") {
@@ -567,7 +567,7 @@ fn match_identity_with_variants(
 ) -> Result<(), MysqlError> {
     let log = |name: &str, value: &str| tidb_log::Field::new(name, tidb_log::Value::Str(value.to_owned()));
     for variant in policy.get_username_variants(user) {
-        if users.match_identity_account(&variant, host).is_some() {
+        if users.match_identity(&variant, host).is_some() {
             tidb_logutil::bg_logger().info(
                 "found user identity with variants",
                 &[log("user", user), log("matched-user", &variant), log("host", host)],
@@ -595,8 +595,8 @@ fn client_behind_proxy(
     info: &mut tidb_variable::connection_info::ConnectionInfo,
 ) -> Result<PeerAddress, MysqlConnectionError> {
     let client = listener.read_client_addr_behind_proxy(socket, peer).map_err(MysqlConnectionError::Io)?;
-    info.host = client.host();
-    info.client_ip = client.host();
+    info.host = client.peer_host();
+    info.client_ip = client.peer_host();
     if let PeerAddress::Tcp(address) = client {
         info.client_port = address.port().to_string();
     }
@@ -859,7 +859,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             return Err(error);
         }
         let ctx = self.ctx.as_mut().expect("an authenticated connection has a session");
-        if let Err(error) = crate::init_connect::init_connect(ctx, self.connection_id, &self.user, &self.peer.host()) {
+        if let Err(error) = crate::init_connect::init_connect(ctx, self.connection_id, &self.user, &self.peer.peer_host()) {
             let error = MysqlConnectionError::Sql(error);
             if let Err(error) = self.write_error(&error) {
                 tidb_logutil::terror_log(error);
@@ -970,7 +970,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         } else {
             TransportKind::PlainTcp
         };
-        self.tls_conn_state = gateway_tls.or_else(|| self.stream.tls_connection_state());
+        self.tls_conn_state = gateway_tls.or_else(|| self.stream.get_tls_state());
         // An insecure transport is refused before an account plugin is asked
         // for. The account verifier consumes this very decision instead of
         // reading the global again after an interactive exchange.
@@ -1059,7 +1059,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         if !self.session_checked {
             self.open_session()?;
         }
-        let host = self.peer.host();
+        let host = self.peer.peer_host();
         self.resolve_name(resp)?;
         let decision = auth_plugin_decision(
             &self.auth_plugin,
@@ -1161,7 +1161,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         if !self.session_checked {
             self.open_session()?;
         }
-        let host = self.peer.host();
+        let host = self.peer.peer_host();
         self.tracker
             .user_resource
             .check_user_connection_count(self.accounts(), &self.user, &host)?;
@@ -1288,7 +1288,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     pub(crate) fn increment_warnings(&self) {
         let Some(ctx) = &self.ctx else { return };
         for code in ctx.warning_codes() {
-            tidb_errno::infoschema::increment_warning_in(self.error_keyspace(), code, self.user_for_error_stats(), &self.peer.host());
+            tidb_errno::infoschema::increment_warning_in(self.error_keyspace(), code, self.user_for_error_stats(), &self.peer.peer_host());
         }
     }
 
@@ -1302,7 +1302,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     /// Go `clientConn.writeError`.
     fn write_error(&mut self, error: &MysqlConnectionError) -> Result<(), MysqlConnectionError> {
         let error = error.to_client_error();
-        tidb_errno::infoschema::increment_error_in(self.error_keyspace(), error.code, self.user_for_error_stats(), &self.peer.host());
+        tidb_errno::infoschema::increment_error_in(self.error_keyspace(), error.code, self.user_for_error_stats(), &self.peer.peer_host());
         self.pkt.write_packet(&error_payload(&error, self.capability & ClientProtocol41 != 0))?;
         self.flush()
     }
@@ -1335,13 +1335,12 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         if self.capability & ClientDeprecateEOF != 0 {
             return self.write_ok_with(tidb_mysql::consts::EOFHeader, status);
         }
-        let mut payload = vec![tidb_mysql::consts::EOFHeader];
-        if self.capability & ClientProtocol41 != 0 {
-            let warnings = self.ctx().warning_count();
-            payload.extend_from_slice(&warnings.to_le_bytes());
-            payload.extend_from_slice(&status.bits().to_le_bytes());
-        }
-        Ok(self.pkt.write_packet(&payload)?)
+        let protocol_41 = self.capability & ClientProtocol41 != 0;
+        let warnings_and_status = protocol_41.then(|| [self.ctx().warning_count(), status.bits()]);
+        with_payload_buffer(|payload| {
+            append_eof(payload, warnings_and_status);
+            Ok(self.pkt.write_packet(payload)?)
+        })
     }
 
     /// A packet of the login, sent at once.
@@ -1468,7 +1467,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         let could_not_reset = || MysqlError::unknown("Could not reset connection");
         let current = self.identity.as_ref().ok_or_else(could_not_reset)?;
         let identity = self.accounts().verify_reset_connection_account(current).map_err(|failure| {
-            let error = authentication_error(failure, &self.user, &self.peer.host(), b"YES");
+            let error = authentication_error(failure, &self.user, &self.peer.peer_host(), b"YES");
             self.logger.warn(
                 "account verification failed during connection reset",
                 &[
@@ -1914,7 +1913,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             consts::ComStmtExecute => self.handle_stmt_execute(data),
             consts::ComQuery => {
                 self.commands.text_query_commands += 1;
-                let sql = decode_client_sql(trim_nul(data), self.ctx().input_charset().as_ref());
+                let sql = decode_client_sql(trim_nul(data), self.ctx().init_input_encoder().as_ref());
                 self.handle_query(&sql)
             }
             _ => self.dispatch_other_command(code, data),
@@ -2116,14 +2115,9 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         let ctx = self.ctx.as_mut().expect("an open session");
         let executed = match ctx.execute_stmt(sql, stmt) {
             Ok(Some(mut result)) => {
-                let options = framing.result_set_with_output(
-                    result.wire_status().with(more_results),
-                    result.warning_count(),
-                    result.affected_rows(),
-                    result.last_insert_id(),
-                    result.info().to_vec(),
-                    encoder,
-                );
+                let mut status = result.statement_status();
+                status.status = status.status.with(more_results);
+                let options = framing.result_set_with_status(status, encoder);
                 Ok(Some(write_result_set(result.source(), &mut self.pkt.output, options, false)))
             }
             Ok(None) => Ok(None),
@@ -2803,7 +2797,7 @@ mod check_auth_plugin_tests {
     };
 
     use super::{auth_plugin_decision, AuthPluginDecision, AuthPluginRefusal};
-    use crate::auth_plugin_registry::AuthPluginRegistry;
+    use crate::auth_plugin_registry::client_plugin_name;
     use crate::configured_user_store::ConfiguredUserStore;
 
     fn tcp() -> PeerAddress {
@@ -2928,13 +2922,13 @@ mod check_auth_plugin_tests {
             matches!(&decision, Ok(AuthPluginDecision::Switch(p)) if p == "authentication_ldap_simple")
         );
         assert_eq!(plugin, "authentication_ldap_simple");
-        let extensions = AuthPluginRegistry::default();
+        let extensions = tidb_extension::SessionExtensions::default();
         assert_eq!(
-            extensions.client_plugin_name(&plugin),
+            client_plugin_name(&extensions, &plugin),
             "mysql_clear_password"
         );
         assert_eq!(
-            extensions.client_plugin_name("authentication_ldap_sasl"),
+            client_plugin_name(&extensions, "authentication_ldap_sasl"),
             "authentication_ldap_sasl_client"
         );
     }
@@ -3178,8 +3172,8 @@ impl ConnectionExtensions {
                 "TCP"
             }
             .into(),
-            host: peer.host(),
-            client_ip: peer.host(),
+            host: peer.peer_host(),
+            client_ip: peer.peer_host(),
             client_port: match peer {
                 PeerAddress::Tcp(a) => a.port().to_string(),
                 PeerAddress::Unix => String::new(),
@@ -3187,7 +3181,7 @@ impl ConnectionExtensions {
             server_id: 1,
             server_ip: local
                 .map(|a| a.ip().to_string())
-                .unwrap_or_else(|| peer.host()),
+                .unwrap_or_else(|| peer.peer_host()),
             server_port: server_port
                 .or_else(|| local.map(|a| a.port()))
                 .map(i64::from)
@@ -3224,7 +3218,7 @@ mod extension_connection_info_tests {
 
     /// Go `commontest.TestExtensionConnEvent`'s connection fields, with `clientConn.PeerHost`'s Unix branch.
     #[test]
-    fn test_extension_conn_event() {
+    fn a_unix_socket_connection_describes_itself() {
         let (socket, _client) = std::os::unix::net::UnixStream::pair().unwrap();
         let events = ConnectionExtensions::new(
             &ClientSocket::from(socket),

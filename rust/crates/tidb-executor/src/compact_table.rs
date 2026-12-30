@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use tidb_ast::{CompactReplicaKind, CompactTableStmt};
 use tidb_domain::cluster_topology::ClusterServer;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_hack::GoCaseCompare;
 use tidb_kv::tiflash_client::TiFlashClient;
@@ -51,7 +52,7 @@ pub fn build_compact_table(
     ctx: &StmtContext,
     client: Option<Arc<dyn TiFlashClient>>,
 ) -> Result<CompactTableTiFlashExec, DriverError> {
-    let (database, name) = tidb_infoschema::split_table_path_pub(&compact.table, current_db)?;
+    let (database, name) = tidb_infoschema::split_table_path(&compact.table, current_db)?;
     let entry = catalog.table_by_name(&database, &name)?;
     if compact.replica_kind == CompactReplicaKind::TiKv {
         return Err(DriverError::unsupported("compact tikv replica is not supported".to_owned()));

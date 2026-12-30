@@ -27,7 +27,7 @@ use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 
 use super::*;
 
@@ -421,7 +421,7 @@ fn clone_shallow_keeps_the_node_and_drops_the_children() {
 fn a_childless_outer_join_panics_when_extracting_fd_like_go() {
     let join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     )));
     // Go `ExtractFDForOuterJoin` reads `p.Children()[0]` and `[1]`.
     assert!(
@@ -433,7 +433,7 @@ fn a_childless_outer_join_panics_when_extracting_fd_like_go() {
 fn a_single_child_inner_join_panics_when_extracting_fd_like_go() {
     let mut base = BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0);
     base.set_children(vec![source(1, &[11])]);
-    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, JoinType::Inner)));
     // Go `ExtractFDForInnerJoin` reads `child[1]` before `child[0]`.
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { join.extract_fd(&tidb_exprctx::NoColumns, &tidb_planner_core_base::ColumnIdAllocator::new()) })).is_err()
@@ -445,7 +445,7 @@ fn a_single_child_inner_join_panics_when_extracting_fd_like_go() {
 fn a_default_join_type_answers_an_empty_fdset_without_touching_children_like_go() {
     let join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
-        LogicalJoinType::LeftOuterSemi,
+        JoinType::LeftOuterSemi,
     )));
     // Go's switch default returns the empty set before any child access.
     let fd = join.extract_fd(&tidb_exprctx::NoColumns, &tidb_planner_core_base::ColumnIdAllocator::new());
@@ -457,7 +457,7 @@ fn a_default_join_type_answers_an_empty_fdset_without_touching_children_like_go(
 fn a_childless_apply_panics_when_extracting_fd_like_go() {
     let apply = LogicalPlan::Apply(Box::new(LogicalApply::new(
         BaseLogicalPlan::with_id(1, LogicalApply::TYPE, 0),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     )));
     // Go indexes `la.Children()[1]` before its join-type switch.
     assert!(

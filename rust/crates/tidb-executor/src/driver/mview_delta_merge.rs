@@ -95,11 +95,11 @@ fn explain_info(build: &BuildResult, full_update: bool) -> String {
 /// Go `findMVFullUpdateIndexJoinTemplatePlan`: the template's IndexJoin,
 /// or the one an IndexHashJoin embeds (the Rust planner has no
 /// IndexMergeJoin).
-fn find_index_join(plan: &PhysicalPlan) -> Option<&tidb_planner_core_operator_physicalop::PhysicalIndexJoin> {
+fn find_mv_full_update_index_join_template_plan(plan: &PhysicalPlan) -> Option<&tidb_planner_core_operator_physicalop::PhysicalIndexJoin> {
     match plan {
         PhysicalPlan::IndexJoin(join) => Some(join),
         PhysicalPlan::IndexHashJoin(join) => Some(&join.physical_index_join),
-        _ => plan.children().iter().find_map(find_index_join),
+        _ => plan.children().iter().find_map(find_mv_full_update_index_join_template_plan),
     }
 }
 
@@ -109,7 +109,7 @@ fn extract_full_update_lookup_template(
     lookup_plan: &PhysicalPlan,
     build: &BuildResult,
 ) -> Result<MViewFullUpdateLookup, DriverError> {
-    let join = find_index_join(lookup_plan)
+    let join = find_mv_full_update_index_join_template_plan(lookup_plan)
         .ok_or_else(|| plain("mview full-update lookup template: expected index join plan but not found"))?;
     let inner = join
         .base
@@ -180,8 +180,8 @@ fn mlog_is_empty(plan: &PhysicalPlan) -> bool {
             // Go `base.PhysicalJoin`: every join operator, not only a hash
             // join (a log side folded to a dual can make the planner pick an
             // index or merge join).
-            _ if plan.join_type().is_some() => {
-                if plan.join_type() != Some(tidb_planner_core_base::LogicalJoinType::LeftOuter) || children.len() != 2 {
+            _ if plan.get_join_type().is_some() => {
+                if plan.get_join_type() != Some(tidb_planner_core_base::JoinType::LeftOuter) || children.len() != 2 {
                     return false;
                 }
                 plan = &children[0];

@@ -118,6 +118,18 @@ fn require_mtls(config: &tidb_config::config_tree::config::Config) -> Result<(),
     Err("client certificate invalid or missing (mTLS failure)".to_owned())
 }
 
+/// What every handler checks first: its method, then mutual TLS.
+fn admit(
+    request: &UserAdminRequest<'_>,
+    method: &str,
+    config: &tidb_config::config_tree::config::Config,
+) -> Result<(), (StatusCode, String)> {
+    if request.method != method {
+        return Err((StatusCode::METHOD_NOT_ALLOWED, format!("only {method} is supported")));
+    }
+    require_mtls(config).map_err(|error| (StatusCode::FORBIDDEN, error))
+}
+
 /// Go `session.CreateSession(h.store)` and its `ExecuteInternal`.
 struct AdminSession(tidb_session::Session);
 
@@ -153,7 +165,7 @@ impl AdminSession {
         Ok(!self
             .execute(
                 "SELECT 1 FROM mysql.user WHERE User = %? AND Host = %? LIMIT 1",
-                &[SqlArg::String(username.as_bytes()), SqlArg::String(host.as_bytes())],
+                &[SqlArg::string(username.as_bytes()), SqlArg::string(host.as_bytes())],
             )?
             .is_empty())
     }
@@ -167,7 +179,7 @@ impl AdminSession {
     /// Go `se.GetAdvisoryLock(name, timeout)`: `GET_LOCK` over the same
     /// session-owned lock; a timeout is Go's `ErrLockWaitTimeout`.
     fn get_advisory_lock(&mut self, name: &str, timeout: i64) -> Result<(), MysqlError> {
-        let rows = self.execute("SELECT GET_LOCK(%?, %?)", &[SqlArg::String(name.as_bytes()), SqlArg::Signed(timeout)])?;
+        let rows = self.execute("SELECT GET_LOCK(%?, %?)", &[SqlArg::string(name.as_bytes()), SqlArg::Signed(timeout)])?;
         if rows.first().and_then(|row| row.first()).map_or(0, tidb_datatype::Datum::get_int64) == 1 {
             return Ok(());
         }
@@ -176,7 +188,7 @@ impl AdminSession {
 
     /// Go `se.ReleaseAdvisoryLock(name)`.
     fn release_advisory_lock(&mut self, name: &str) {
-        let _ = self.execute("SELECT RELEASE_LOCK(%?)", &[SqlArg::String(name.as_bytes())]);
+        let _ = self.execute("SELECT RELEASE_LOCK(%?)", &[SqlArg::string(name.as_bytes())]);
     }
 }
 
@@ -196,11 +208,8 @@ pub(crate) fn reset_password(
         audit_user_admin_stmt(request, &audit_stmt, Some(&error));
         write_error_with_code(code, &error)
     };
-    if request.method != "POST" {
-        return fail(StatusCode::METHOD_NOT_ALLOWED, "only POST is supported".to_owned());
-    }
-    if let Err(error) = require_mtls(config) {
-        return fail(StatusCode::FORBIDDEN, error);
+    if let Err((code, error)) = admit(request, "POST", config) {
+        return fail(code, error);
     }
     if username.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "missing username".to_owned());
@@ -224,9 +233,9 @@ pub(crate) fn reset_password(
     if let Err(error) = se.execute(
         "ALTER USER %?@%? IDENTIFIED BY %?",
         &[
-            SqlArg::String(username.as_bytes()),
-            SqlArg::String(DEFAULT_USER_HOST.as_bytes()),
-            SqlArg::String(payload.new_password.as_bytes()),
+            SqlArg::string(username.as_bytes()),
+            SqlArg::string(DEFAULT_USER_HOST.as_bytes()),
+            SqlArg::string(payload.new_password.as_bytes()),
         ],
     ) {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, error.error_string());
@@ -250,11 +259,8 @@ pub(crate) fn delete_user(
         audit_user_admin_stmt(request, &audit_stmt, Some(&error));
         write_error_with_code(code, &error)
     };
-    if request.method != "DELETE" {
-        return fail(StatusCode::METHOD_NOT_ALLOWED, "only DELETE is supported".to_owned());
-    }
-    if let Err(error) = require_mtls(config) {
-        return fail(StatusCode::FORBIDDEN, error);
+    if let Err((code, error)) = admit(request, "DELETE", config) {
+        return fail(code, error);
     }
     if username.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "missing username".to_owned());
@@ -288,7 +294,7 @@ pub(crate) fn delete_user(
         }
         if let Err(error) = se.execute(
             "DROP USER %?@%?",
-            &[SqlArg::String(username.as_bytes()), SqlArg::String(DEFAULT_USER_HOST.as_bytes())],
+            &[SqlArg::string(username.as_bytes()), SqlArg::string(DEFAULT_USER_HOST.as_bytes())],
         ) {
             return fail(StatusCode::CONFLICT, error.error_string());
         }
@@ -319,11 +325,8 @@ pub(crate) fn create_user(
         audit_user_admin_stmt(request, audit_stmt, Some(&error));
         write_error_with_code(code, &error)
     };
-    if request.method != "POST" {
-        return fail(&audit_stmt, StatusCode::METHOD_NOT_ALLOWED, "only POST is supported".to_owned());
-    }
-    if let Err(error) = require_mtls(config) {
-        return fail(&audit_stmt, StatusCode::FORBIDDEN, error);
+    if let Err((code, error)) = admit(request, "POST", config) {
+        return fail(&audit_stmt, code, error);
     }
     let payload: CreateUserRequest = match decode_payload(request.body) {
         Ok(payload) => payload,
@@ -347,9 +350,9 @@ pub(crate) fn create_user(
     if let Err(error) = se.execute(
         "CREATE USER %?@%? IDENTIFIED BY %?",
         &[
-            SqlArg::String(username.as_bytes()),
-            SqlArg::String(DEFAULT_USER_HOST.as_bytes()),
-            SqlArg::String(password.as_bytes()),
+            SqlArg::string(username.as_bytes()),
+            SqlArg::string(DEFAULT_USER_HOST.as_bytes()),
+            SqlArg::string(password.as_bytes()),
         ],
     ) {
         let code = match error.code {
@@ -398,11 +401,8 @@ pub(crate) fn grant_roles(
         audit_user_admin_stmt(request, audit_stmt, Some(&error));
         write_error_with_code(code, &error)
     };
-    if request.method != "POST" {
-        return fail(&audit_stmt, StatusCode::METHOD_NOT_ALLOWED, "only POST is supported".to_owned());
-    }
-    if let Err(error) = require_mtls(config) {
-        return fail(&audit_stmt, StatusCode::FORBIDDEN, error);
+    if let Err((code, error)) = admit(request, "POST", config) {
+        return fail(&audit_stmt, code, error);
     }
     if username.is_empty() {
         return fail(&audit_stmt, StatusCode::BAD_REQUEST, "missing username".to_owned());
@@ -437,10 +437,10 @@ pub(crate) fn grant_roles(
         if let Err(error) = se.execute(
             "GRANT %?@%? TO %?@%?",
             &[
-                SqlArg::String(name.as_bytes()),
-                SqlArg::String(host.as_bytes()),
-                SqlArg::String(username.as_bytes()),
-                SqlArg::String(DEFAULT_USER_HOST.as_bytes()),
+                SqlArg::string(name.as_bytes()),
+                SqlArg::string(host.as_bytes()),
+                SqlArg::string(username.as_bytes()),
+                SqlArg::string(DEFAULT_USER_HOST.as_bytes()),
             ],
         ) {
             return fail(&stmt_text, StatusCode::INTERNAL_SERVER_ERROR, error.error_string());
@@ -497,9 +497,9 @@ fn build_alter_user_password_audit_sql(username: &str, host: &str) -> String {
     tidb_sqlescape::must_escape_sql_text(
         "ALTER USER %?@%? IDENTIFIED BY %?",
         &[
-            SqlArg::String(username.as_bytes()),
-            SqlArg::String(host.as_bytes()),
-            SqlArg::String(AUDIT_REDACTED_PASSWORD.as_bytes()),
+            SqlArg::string(username.as_bytes()),
+            SqlArg::string(host.as_bytes()),
+            SqlArg::string(AUDIT_REDACTED_PASSWORD.as_bytes()),
         ],
     )
 }
@@ -512,9 +512,9 @@ fn build_create_user_audit_sql(username: &str, host: &str) -> String {
     tidb_sqlescape::must_escape_sql_text(
         "CREATE USER %?@%? IDENTIFIED BY %?",
         &[
-            SqlArg::String(username.as_bytes()),
-            SqlArg::String(host.as_bytes()),
-            SqlArg::String(AUDIT_REDACTED_PASSWORD.as_bytes()),
+            SqlArg::string(username.as_bytes()),
+            SqlArg::string(host.as_bytes()),
+            SqlArg::string(AUDIT_REDACTED_PASSWORD.as_bytes()),
         ],
     )
 }
@@ -526,7 +526,7 @@ fn build_drop_user_audit_sql(username: &str) -> String {
     }
     tidb_sqlescape::must_escape_sql_text(
         "DROP USER %?@%?",
-        &[SqlArg::String(username.as_bytes()), SqlArg::String(DEFAULT_USER_HOST.as_bytes())],
+        &[SqlArg::string(username.as_bytes()), SqlArg::string(DEFAULT_USER_HOST.as_bytes())],
     )
 }
 
@@ -535,10 +535,10 @@ fn build_grant_role_sql(role_name: &str, role_host: &str, username: &str, user_h
     tidb_sqlescape::must_escape_sql_text(
         "GRANT %?@%? TO %?@%?",
         &[
-            SqlArg::String(role_name.as_bytes()),
-            SqlArg::String(role_host.as_bytes()),
-            SqlArg::String(username.as_bytes()),
-            SqlArg::String(user_host.as_bytes()),
+            SqlArg::string(role_name.as_bytes()),
+            SqlArg::string(role_host.as_bytes()),
+            SqlArg::string(username.as_bytes()),
+            SqlArg::string(user_host.as_bytes()),
         ],
     )
 }

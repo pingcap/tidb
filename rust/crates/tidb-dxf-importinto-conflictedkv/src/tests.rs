@@ -23,7 +23,9 @@ use tidb_ingestor_simplesst::KVPair;
 use tidb_lightning_backend_encode::EncodingConfig;
 use tidb_lightning_backend_kv::{Pairs, PanickingAllocators};
 use tidb_table::tables::TableCommon;
-use tidb_tablecodec::table_key::RecordHandle;
+use tidb_tablecodec::table_key::TableHandle;
+use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
+use tidb_kv::storage::StorageError;
 use tidb_kv::kv_storage::{Storage, Transaction};
 use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
@@ -67,11 +69,23 @@ impl Storage for SharedStore {
     fn begin(&self) -> TxnResult<Box<dyn Transaction>> {
         Ok(Box::new(self.txn()))
     }
-    fn begin_read_only(&self) -> TxnResult<Box<dyn Transaction>> {
-        Ok(Box::new(self.txn()))
+    fn current_version(&self) -> TxnResult<u64> {
+        Ok(self.0.ts.fetch_add(1, Ordering::SeqCst) + 1)
     }
-    fn begin_read_only_at(&self, start_ts: u64) -> TxnResult<Box<dyn Transaction>> {
-        Ok(Box::new(MemTxn { start_ts, ..self.txn() }))
+    fn get_snapshot(&self, _: u64) -> Arc<dyn ClusterSnapshot> {
+        Arc::new(MemSnapshot(self.0.data.lock().unwrap().clone()))
+    }
+}
+
+#[derive(Debug)]
+struct MemSnapshot(BTreeMap<Vec<u8>, Vec<u8>>);
+
+impl ClusterSnapshot for MemSnapshot {
+    fn get(&self, key: &tidb_kv::Key) -> std::result::Result<Option<Vec<u8>>, StorageError> {
+        Ok(self.0.get(key.as_bytes()).cloned())
+    }
+    fn scan(&self, _: &tidb_kv::Key, _: &tidb_kv::Key, _: Option<usize>) -> std::result::Result<SnapshotPairs, StorageError> {
+        Err(StorageError::Backend("unsupported".to_owned()))
     }
 }
 
@@ -97,14 +111,6 @@ impl Transaction for MemTxn {
         _: Option<usize>,
         _: &tidb_gocontext::Context,
     ) -> TxnResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        Err(unsupported())
-    }
-    fn scan_regions(
-        &mut self,
-        _: &[u8],
-        _: &[u8],
-        _: &tidb_gocontext::Context,
-    ) -> TxnResult<Vec<tidb_kv::kv_storage::SnapshotScanRegion>> {
         Err(unsupported())
     }
     fn stage(&mut self, mutation: BufferMutation) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -233,7 +239,7 @@ fn receiver(pairs: Vec<KVPair>) -> PairReceiver {
 }
 
 fn row_key(table_id: i64, h: i64) -> Vec<u8> {
-    tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &RecordHandle::Int(h))
+    tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &TableHandle::Int(h))
 }
 
 fn new_set(size: &Arc<AtomicI64>, limit: i64) -> BoundedKeySet {
@@ -588,7 +594,7 @@ fn collector_records_rows() {
     let ctx = Context::background();
     c.run(&ctx, &receiver(pairs)).unwrap();
     c.close(&ctx).unwrap();
-    let r = c.collect_result();
+    let r = c.get_collect_result();
     assert_eq!(r.row_count, 3);
     assert_eq!(r.filenames, ["conflicted-rows/1/2-x/data-0001.txt"]);
     assert!(r.checksum == want);

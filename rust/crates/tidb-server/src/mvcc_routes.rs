@@ -86,14 +86,31 @@ pub(crate) fn delete_key_response(r: &crate::http_status::Request<'_>) -> Result
     if r.method != "POST" {
         return Err("This api only support POST method".to_owned());
     }
-    let (schema, transactions) = (served(&r.server.schema)?, served(&r.server.transactions)?);
+    let (schema, store) = (served(&r.server.schema)?, served(&r.server.store)?);
     let index_name = r.vars.get(2).copied().unwrap_or_default();
-    handle_delete_key(schema.as_ref(), transactions, r.vars[0], r.vars[1], index_name, &parse_query(r.query)?)
+    handle_delete_key(schema.as_ref(), store, r.vars[0], r.vars[1], index_name, &parse_query(r.query)?)
+}
+
+/// The id of the index called `index_name`, and its columns.
+fn index_and_columns(
+    table: &tidb_model::TableInfo,
+    index_name: &str,
+) -> Result<(i64, Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>), String> {
+    let index = table
+        .find_index_by_name(&tidb_hack::go_to_lower(index_name))
+        .ok_or_else(|| format!("Index {index_name} not found! not found"))?;
+    let index = index.read();
+    let columns = index
+        .columns
+        .iter_deref()
+        .map(|column| table.columns.get(column.read().offset as usize).expect("index column offset").clone())
+        .collect();
+    Ok((index.id, columns))
 }
 
 fn handle_delete_key(
     schema: &Schema,
-    transactions: &std::sync::Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>,
+    store: &std::sync::Arc<dyn tidb_kv::kv_storage::Storage>,
     db_name: &str,
     table_name: &str,
     index_name: &str,
@@ -110,47 +127,20 @@ fn handle_delete_key(
     let catalog = schema();
     let table = table.read();
     let kv_table = kv_table(&catalog, &table)?;
-    let handle = get_handle(&table, kv_table, Some(&*handle_str).filter(|handle| !handle.is_empty()), values)?;
+    let handle = get_handle(&table, Some(&*handle_str).filter(|handle| !handle.is_empty()), values)?;
 
     let encoded_key = if index_name.is_empty() {
-        let record_handle = match &handle {
-            tidb_table::tables::TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-            tidb_table::tables::TableHandle::Common(bytes) => {
-                tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone())
-            }
-        };
-        tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &record_handle)
+        tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle)
     } else {
-        let mut idx_cols = Vec::new();
-        let mut idx = None;
-        for v in table.indices.iter_deref() {
-            let v = v.read();
-            if v.name.original().eq_ignore_ascii_case(index_name) {
-                for c in v.columns.iter_deref() {
-                    idx_cols.push(table.columns.get(c.read().offset as usize).expect("index column offset").clone());
-                }
-                idx = Some(v.id);
-                break;
-            }
-        }
-        let Some(idx) = idx else {
-            return Err(format!("Index {index_name} not found! not found"));
-        };
+        let (idx, idx_cols) = index_and_columns(&table, index_name)?;
         let idx_row = form_value2_datum_row(values, &idx_cols)?;
         kv_table
             .gen_index_key(idx, &idx_row, Some(&handle), physical_id, tidb_datatype::SessionTimeZone::utc_ref())
             .map_err(|error| format!("{error:?}"))?
             .0
     };
-    let context = tidb_kv::RunInNewTxnContext {
-        request_source: Some(tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_TOOLS),
-            explicit_source_type: String::new(),
-        }),
-    };
-    let mut storage = tidb_domain_core::cluster_transactions::ClusterNewTxnStorage(std::sync::Arc::clone(transactions));
-    tidb_kv::run_in_new_txn(&context, &mut storage, true, |txn| txn.delete(encoded_key.clone()))
+    let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_TOOLS);
+    tidb_kv::run_in_new_txn(&ctx, store, true, |_, txn| txn.delete(encoded_key.clone()))
         .map_err(|error| error.to_string())?;
     to_json(&RowKeyDeleteResponse {
         key: upper_hex(&encoded_key),
@@ -232,7 +222,6 @@ pub(crate) fn get_table(
 /// table's primary key from the query's column values.
 fn get_handle(
     table: &tidb_model::TableInfo,
-    kv_table: &tidb_table::tables::TableCommon,
     handle: Option<&str>,
     values: &Values,
 ) -> Result<tidb_table::tables::TableHandle, String> {
@@ -255,8 +244,7 @@ fn get_handle(
         .map(|idx_col| cols.get(idx_col.read().offset as usize).expect("primary key column offset"))
         .collect();
     let mut pk_dts = form_value2_datum_row(values, &pk_cols)?;
-    let codec = kv_table.codec_table_info();
-    tidb_tablecodec::truncate_index_values(&codec, &codec.indices[0], &mut pk_dts).map_err(|error| error.to_string())?;
+    tidb_tablecodec::truncate_index_values(&table, &pk_idx.read(), &mut pk_dts).map_err(|error| error.to_string())?;
     let handle_bytes = tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
         .encode_key(&pk_dts)
         .map_err(|error| error.to_string())?;
@@ -328,23 +316,9 @@ fn handle_mvcc_get_by_idx(
     let catalog = schema();
     let table = table.read();
     let kv_table = kv_table(&catalog, &table)?;
-    let handle = get_handle(&table, kv_table, handle, values)?;
+    let handle = get_handle(&table, handle, values)?;
 
-    let mut idx_cols = Vec::new();
-    let mut idx = None;
-    for v in table.indices.iter_deref() {
-        let v = v.read();
-        if v.name.original().eq_ignore_ascii_case(index_name) {
-            for c in v.columns.iter_deref() {
-                idx_cols.push(table.columns.get(c.read().offset as usize).expect("index column offset").clone());
-            }
-            idx = Some(v.id);
-            break;
-        }
-    }
-    let Some(idx) = idx else {
-        return Err(format!("Index {index_name} not found! not found"));
-    };
+    let (idx, idx_cols) = index_and_columns(&table, index_name)?;
     get_mvcc_by_idx_value(store, kv_table, idx, physical_id, values, &idx_cols, &handle)
 }
 
@@ -402,15 +376,10 @@ fn handle_mvcc_get_by_key(
     values: &Values,
 ) -> Result<String, String> {
     let (table, physical_id) = get_table(schema, db_name, table_name)?;
-    let catalog = schema();
     let table = table.read();
-    let handle = get_handle(&table, kv_table(&catalog, &table)?, handle, values)?;
+    let handle = get_handle(&table, handle, values)?;
 
-    let record_handle = match &handle {
-        tidb_table::tables::TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-        tidb_table::tables::TableHandle::Common(bytes) => tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone()),
-    };
-    let encoded_key = tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &record_handle);
+    let encoded_key = tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle);
     let data = store.mvcc_get_by_key(&encoded_key)?;
     let region_id = store.region_id_by_key(&encoded_key)?;
     let resp = MvccKv {
@@ -475,7 +444,7 @@ fn decode_mvcc_data(
         if let Some(c) = rs.get(&col.id) {
             let mut data = "nil".to_owned();
             if !c.is_null() {
-                (data, err) = match c.sql_bytes() {
+                (data, err) = match c.to_bytes() {
                     Ok(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), None),
                     Err(error) => (String::new(), Some(error.to_string())),
                 };
@@ -497,7 +466,7 @@ fn handle_mvcc_get_by_txn(
     let start_ts = tidb_go_strconv::parse_int(start_ts, 0, 64).map_err(|(_, error)| error.to_string())?;
     let (_, table_id) = get_table(schema, db_name, table_name)?;
     let start_key = tidb_tablecodec::table_key::encode_table_prefix(table_id);
-    let end_key = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tidb_tablecodec::table_key::RecordHandle::Int(i64::MAX));
+    let end_key = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tidb_tablecodec::table_key::TableHandle::Int(i64::MAX));
     match store.mvcc_get_by_start_ts(start_ts as u64, &start_key, &end_key)? {
         Some((key, region_id, response)) => to_json(&MvccKv {
             key: upper_hex(&key),

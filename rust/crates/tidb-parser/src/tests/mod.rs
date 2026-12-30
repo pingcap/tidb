@@ -25,7 +25,7 @@
 use super::*;
 use tidb_ast::{
     AlterTableAction, ColumnDef, ColumnOption, ColumnPosition, ColumnType, ColumnTypeArg,
-    CompactReplicaKind, DdlStmt, Expr, IndexPart, InlineKeyOption, PrimaryKeyStorage, SelectField,
+    CompactReplicaKind, DdlStmt, Expr, IndexPart, InlineKeyOption, PrimaryKeyType, SelectField,
     TableConstraint, TableOption,
 };
 

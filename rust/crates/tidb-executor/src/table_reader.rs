@@ -87,6 +87,12 @@ fn resource_group_allows_paging_size_bytes(ctx: &crate::StmtContext, resource_gr
         .is_some_and(|burst_limit| burst_limit >= 0)
 }
 
+fn scan_table(scan: &tidb_planner_core_operator_physicalop::PhysicalTableScan) -> Result<&tidb_model::GoShared<tidb_model::TableInfo>, ExecError> {
+    scan.table
+        .as_ref()
+        .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))
+}
+
 #[cfg(test)]
 mod paging_size_bytes_tests {
     use std::sync::Arc;
@@ -479,10 +485,7 @@ impl TableReaderExecutor {
 
     /// The scan's table metadata (shared, not copied).
     fn scanned_table_info(&self) -> Result<tidb_model::GoShared<tidb_model::TableInfo>, ExecError> {
-        crate::mpp_gather::only_table_scan(&self.table_plan)?
-            .table
-            .clone()
-            .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))
+        scan_table(crate::mpp_gather::get_table_scan(&self.table_plan)?).cloned()
     }
 
     /// Go's `TableReaderExecutor` over `table_plan` (a reader's
@@ -534,14 +537,10 @@ impl TableReaderExecutor {
         client: Option<Arc<dyn tidb_kv::Client>>,
         plan_memo: Arc<ReaderPlanMemo>,
     ) -> Result<Self, ExecError> {
-        let ts = crate::mpp_gather::only_table_scan(table_plan)?;
+        let ts = crate::mpp_gather::get_table_scan(table_plan)?;
         // Two facts of the table, read in place (not a copy of its metadata).
         let (is_common_handle, temporary) = {
-            let table = ts
-                .table
-                .as_ref()
-                .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))?
-                .read();
+            let table = scan_table(ts)?.read();
             (table.is_common_handle, table.temp_table_type != tidb_model::TempTableType::NONE)
         };
         let store = ctx
@@ -549,9 +548,7 @@ impl TableReaderExecutor {
             .ok_or_else(|| ExecError::Internal("the table reader has no store".into()))?;
         let client = match client {
             Some(client) => client,
-            None => store
-                .client()
-                .ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))?,
+            None => crate::cop_client(store)?,
         };
         let (virtual_column_index, virtual_column_ret_field_types) =
             crate::mpp_gather::build_virtual_column_info(meta.schema(), &ts.columns);
@@ -559,11 +556,11 @@ impl TableReaderExecutor {
             meta,
             ctx: ctx.clone(),
             store_type,
-            net_data_size: plan_memo.net_data_size(table_plan, crate::builder_utils::enable_chunk_rpc(ctx)),
+            net_data_size: plan_memo.get_net_data_size(table_plan, crate::builder_utils::enable_chunk_rpc(ctx)),
             client,
             tidb_store: None,
             table_plan: table_plan.clone(),
-            plan_ids: plan_memo.plan_ids(table_plan, store_type),
+            plan_ids: plan_memo.get_physical_plan_ids(table_plan, store_type),
             physical_table_id: ts.physical_table_id,
             is_common_handle,
             ranges: ts.ranges.clone(),
@@ -619,7 +616,7 @@ impl TableReaderExecutor {
     /// `groupedRanges` and `groupByColIdxs`: the scan's.
     #[must_use]
     pub(crate) fn with_scan_grouped_ranges(mut self) -> Self {
-        if let Ok(ts) = crate::mpp_gather::only_table_scan(&self.table_plan) {
+        if let Ok(ts) = crate::mpp_gather::get_table_scan(&self.table_plan) {
             self.group_by_col_idxs = ts.group_by_col_idxs.clone();
             self.grouped_ranges = ts.grouped_ranges.clone();
         }
@@ -709,24 +706,7 @@ impl TableReaderExecutor {
     /// Go `NewSortedSelectResults`' `buildKeyColumns` over `byItems`: each
     /// item's column at its position in the reader's schema.
     fn sort_by_items(&self) -> Result<Vec<tidb_expression_aggregation::ByItems>, ExecError> {
-        let schema = self.meta.schema();
-        self.by_items
-            .iter()
-            .map(|item| {
-                let tidb_expr::expression::Expression::Column(column) = &item.expr else {
-                    return Err(ExecError::Internal("a sorted table read orders by a non-column".into()));
-                };
-                let position = usize::try_from(schema.column_index(column))
-                    .map_err(|_| ExecError::Internal("a sorted table read's key is absent from its schema".into()))?;
-                let mut column = schema.columns[position].clone();
-                column.index = i64::try_from(position).unwrap_or(i64::MAX);
-                Ok(tidb_expression_aggregation::ByItems {
-                    expr: tidb_expr::expression::Expression::Column(column),
-                    desc: item.desc,
-                    nulls_high: item.nulls_high,
-                })
-            })
-            .collect()
+        by_items_at_output(&self.by_items, self.meta.schema())
     }
 
     /// Go `columns`.
@@ -783,7 +763,7 @@ impl TableReaderExecutor {
                 schema_version: self.schema_version,
                 keep_order: self.keep_order,
                 desc: self.desc,
-                paging: tidb_distsql::PagingConfig { enabled: self.paging, ..statement.request.paging },
+                paging: tidb_kv::Paging { enabled: self.paging, ..statement.request.paging },
                 net_data_size: self.net_data_size,
                 cop_plan_ids: self.plan_ids.clone(),
                 root_plan_id: isize::try_from(self.meta.id()).unwrap_or(0),
@@ -1168,7 +1148,7 @@ impl ReaderPlanMemo {
 
     /// Go `getPhysicalPlanIDs(e.plans)`: a list request's summaries come in
     /// `v.TablePlans` order, the scan first.
-    fn plan_ids(&self, table_plan: &PhysicalPlan, store_type: tidb_kv::store_type::StoreType) -> Arc<[isize]> {
+    fn get_physical_plan_ids(&self, table_plan: &PhysicalPlan, store_type: tidb_kv::store_type::StoreType) -> Arc<[isize]> {
         let ids = self.plan_ids.get_or_init(|| {
             if store_type == tidb_kv::store_type::StoreType::TiFlash {
                 let mut ids = Vec::new();
@@ -1192,10 +1172,34 @@ impl ReaderPlanMemo {
 
     /// Go `GetNetDataSize` (the scan's row count times its average row size
     /// from the plan's statistics), per `tidb_enable_chunk_rpc` value.
-    fn net_data_size(&self, table_plan: &PhysicalPlan, enable_chunk_rpc: bool) -> f64 {
+    fn get_net_data_size(&self, table_plan: &PhysicalPlan, enable_chunk_rpc: bool) -> f64 {
         *self.net_data_size[usize::from(enable_chunk_rpc)]
             .get_or_init(|| table_plan.cop_net_data_size(false, enable_chunk_rpc))
     }
+}
+
+/// The order keys, whose columns are read at their positions in `output`.
+pub(crate) fn by_items_at_output(
+    by_items: &[tidb_expression_aggregation::ByItems],
+    output: &tidb_expr::schema::Schema,
+) -> Result<Vec<tidb_expression_aggregation::ByItems>, ExecError> {
+    by_items
+        .iter()
+        .map(|item| {
+            let tidb_expr::expression::Expression::Column(column) = &item.expr else {
+                return Err(ExecError::Internal("a sorted read orders by a non-column".into()));
+            };
+            let position = usize::try_from(output.column_index(column))
+                .map_err(|_| ExecError::Internal("a sorted read's key is absent from its schema".into()))?;
+            let mut column = output.columns[position].clone();
+            column.index = i64::try_from(position).unwrap_or(i64::MAX);
+            Ok(tidb_expression_aggregation::ByItems {
+                expr: tidb_expr::expression::Expression::Column(column),
+                desc: item.desc,
+                nulls_high: item.nulls_high,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1212,7 +1216,7 @@ mod reader_plan_memo_tests {
         let memo = ReaderPlanMemo::of(&reader);
         assert!(std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&reader.clone())));
         for chunk_rpc in [false, true] {
-            assert_eq!(memo.net_data_size(&scan, chunk_rpc), scan.cop_net_data_size(false, chunk_rpc));
+            assert_eq!(memo.get_net_data_size(&scan, chunk_rpc), scan.cop_net_data_size(false, chunk_rpc));
         }
         let fresh = PhysicalTableReader { table_plan: Some(scan), ..Default::default() };
         assert!(!std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&fresh)));
@@ -1229,9 +1233,9 @@ mod reader_plan_memo_tests {
         let columns = scan.columns.clone();
         let plan = PhysicalPlan::TableScan(PlanBox::new(scan));
         let memo = ReaderPlanMemo::default();
-        let ids = memo.plan_ids(&plan, StoreType::TiKv);
+        let ids = memo.get_physical_plan_ids(&plan, StoreType::TiKv);
         assert_eq!(*ids, [plan.id() as isize]);
-        assert!(Arc::ptr_eq(&ids, &memo.plan_ids(&plan, StoreType::TiKv)));
+        assert!(Arc::ptr_eq(&ids, &memo.get_physical_plan_ids(&plan, StoreType::TiKv)));
         let listed = memo.columns(&columns);
         assert!(listed.len() == 1 && listed[0].ptr_eq(&columns[0]));
         assert!(Arc::ptr_eq(&listed, &memo.columns(&columns)));

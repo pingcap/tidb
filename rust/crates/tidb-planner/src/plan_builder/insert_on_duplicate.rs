@@ -34,7 +34,7 @@ use tidb_expr::schema::Schema;
 use tidb_hack::GoCaseCompare;
 
 use tidb_infoschema::table_source::TableSource;
-use super::aggregation::aggregate_anywhere;
+use super::aggregation::has_agg_flag;
 use super::insert_values::InsertTarget;
 use super::marker::MarkerKind;
 use super::{ClauseCode, PlanBuilder};
@@ -96,10 +96,10 @@ pub(crate) fn detect_select_agg(select: &SelectStmt) -> bool {
         return true;
     }
     select.fields.fields().iter().any(|field| match field {
-        SelectField::Expr { expr, .. } => aggregate_anywhere(expr),
+        SelectField::Expr { expr, .. } => has_agg_flag(expr),
         SelectField::Wildcard(_) => false,
-    }) || select.having.as_ref().is_some_and(aggregate_anywhere)
-        || select.order_by.iter().any(|item| aggregate_anywhere(&item.expr))
+    }) || select.having.as_ref().is_some_and(has_agg_flag)
+        || select.order_by.iter().any(|item| has_agg_flag(&item.expr))
 }
 
 /// Go's loose field match in `buildSelectPlanOfInsert`: a column field with
@@ -253,7 +253,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 value => value.clone(),
             };
             let (expr, lazy_error) =
-                match self.rewrite_on_duplicate_value(&value, &schema, &names, target_len, existing_row.as_ref()) {
+                match self.rewrite_insert_on_duplicate_update(&value, &schema, &names, target_len, existing_row.as_ref()) {
                     Ok(expr) => (expr, None),
                     // Go: only ErrSubqueryMoreThan1Row is kept for the row
                     // that meets a duplicate (issue 29260).
@@ -296,16 +296,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let offset = super::find_field_name(target_names, &assignment.col)
             .ok()
             .flatten()
-            .ok_or_else(|| {
-                // A hidden column is refused by its stored name.
-                let hidden = target
-                    .hidden
-                    .iter()
-                    .find(|hidden| tidb_mysql::lowercase_equal(hidden, written));
-                unknown(hidden.cloned().unwrap_or_else(|| {
-                    assignment.col.join(".")
-                }))
-            })?;
+            .ok_or_else(|| unknown(assignment.col.join(".")))?;
+        if target.hidden[offset] {
+            return Err(unknown(target.columns[offset].0.clone()));
+        }
         if target.generated[offset] {
             let same = match &assignment.value {
                 Expr::Default(None) => true,
@@ -342,7 +336,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
     /// Go `rewriteInsertOnDuplicateUpdate`: the value over
     /// `Schema4OnDuplicate`, `VALUES(col)` reading the target's columns only.
-    fn rewrite_on_duplicate_value(
+    fn rewrite_insert_on_duplicate_update(
         &mut self,
         value: &Expr,
         schema: &Schema,
@@ -383,9 +377,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 .iter()
                 .zip(&table_schema.columns)
                 .filter_map(|((name, _), column)| {
-                    info.columns
-                        .iter_deref()
-                        .find(|col| col.read().name.lowercase() == tidb_hack::go_to_lower_cow(name))
+                    tidb_model::find_column_info(&info.columns, name)
                         .map(|col_info| (column.unique_id, col_info.clone()))
                 })
                 .collect()
@@ -418,11 +410,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             let mut scratch = Self::clause_scratch(value);
             let (plan, _) =
                 self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch, &BTreeMap::new())?;
-            if !matches!(plan, LogicalPlan::TableDual(_)) {
-                return Err(PlanError::internal(
-                    "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",
-                ));
-            }
+            super::insert_values::refuse_complex_subquery(&plan)?;
             let (plan_schema, plan_names) = super::snapshot_schema_and_names(&plan);
             let mut markers = BTreeMap::new();
             markers.insert(MarkerKind::Column, plan_schema.columns.clone());
@@ -430,7 +418,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             let rewritten = self.rewrite_scalar(&scratch, &plan_schema, &plan_names, &markers);
             self.values_scope = None;
             let rewritten = rewritten?;
-            self.check_masking_state_writes(&plan, existing_row)?;
+            self.check_masking_policy_state_write(&plan, existing_row)?;
             super::check_not_multi_column_row(&rewritten)?;
             Ok(rewritten)
         })();

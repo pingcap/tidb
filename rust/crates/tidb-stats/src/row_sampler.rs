@@ -559,7 +559,7 @@ impl RowSampleCollector {
     ///
     /// Despite its name, the source deliberately leaves rows, counts, sizes,
     /// memory accounting, and sampling configuration untouched.
-    pub fn destroy(&mut self) {
+    pub fn destroy_and_put_to_pool(&mut self) {
         self.sketches.clear();
     }
 

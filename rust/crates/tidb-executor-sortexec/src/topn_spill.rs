@@ -66,6 +66,7 @@ use tidb_spill_storage::SpillStorage;
 use tidb_driver_error::ExecError;
 use tidb_variable::mem_quota::StatementMemory;
 use crate::eval_sort_key;
+use crate::sort_util::{spill_error, DataCursor};
 use tidb_expression_aggregation::ByItems;
 
 /// Go `spillChunkSize` for the TopN's `tmpSpillChunk`: rows per chunk written
@@ -165,10 +166,7 @@ impl ActionOnExceed for TopNSpillAction {
 pub struct SpilledRun {
     in_disk: DataInDiskByChunks,
     disk_tracker: Arc<disk::Tracker>,
-    // --- read cursor ---
-    chunk_index: usize,
-    chunk: Option<Chunk>,
-    row: usize,
+    cursor: DataCursor,
     /// Go `GenerateTopNResultsWhenSpillOnlyOnce`: the run is the only one, so
     /// it is read chunk by chunk with `injectTopNRandomFail(10)`.
     spill_only_once: bool,
@@ -221,9 +219,7 @@ impl SpilledRun {
         Ok(SpilledRun {
             in_disk,
             disk_tracker,
-            chunk_index: 0,
-            chunk: None,
-            row: 0,
+            cursor: DataCursor::default(),
             spill_only_once: false,
         })
     }
@@ -237,40 +233,14 @@ impl SpilledRun {
     /// Appends the cursor's row to `req` and advances past it, applying Go's
     /// TopN inline projection only at the output boundary.
     pub fn take_head_into(&mut self, req: &mut Chunk, column_idxs: Option<&[usize]>) {
-        let chunk = self.chunk.as_ref().expect("positioned chunk");
-        req.append_row_by_col_idxs(chunk.get_row(self.row), column_idxs);
-        self.row += 1;
+        req.append_row_by_col_idxs(self.cursor.current(), column_idxs);
+        self.cursor.next();
     }
 
     /// Skips the cursor's row without emitting it -- the merge's way of
     /// walking past the first `offset` rows.
     pub fn drop_head(&mut self) {
-        self.row += 1;
-    }
-
-    /// Go `dataCursor.reloadCursor`: makes sure the cursor names a real row.
-    fn position_cursor(&mut self) -> Result<bool, ExecError> {
-        loop {
-            if let Some(chunk) = &self.chunk {
-                if self.row < chunk.num_rows() {
-                    return Ok(true);
-                }
-            }
-            if self.chunk_index >= self.in_disk.num_chunks() {
-                self.chunk = None;
-                return Ok(false);
-            }
-            let chunk = self
-                .in_disk
-                .get_chunk(self.chunk_index)
-                .map_err(spill_error)?;
-            if self.spill_only_once {
-                crate::topn::inject_top_n_random_fail(10);
-            }
-            self.chunk_index += 1;
-            self.row = 0;
-            self.chunk = Some(chunk);
-        }
+        self.cursor.next();
     }
 
     /// Bytes this run occupies on disk.
@@ -282,23 +252,23 @@ impl SpilledRun {
     /// Go `close`: removes the spill file.
     pub fn close(&mut self) {
         self.in_disk.close();
-        self.chunk = None;
+        self.cursor = DataCursor::default();
     }
 }
 
 impl crate::multi_way_merge::MultiWayMergeSource for SpilledRun {
     /// Go `diskSource.next`.
     fn next_key<C: Columns>(&mut self, by_items: &[ByItems], ctx: &C) -> Result<Option<Vec<Datum>>, ExecError> {
-        if !self.position_cursor()? {
+        let read = self.cursor.chunks_read();
+        let found = self.cursor.reload_cursor(&mut self.in_disk)?;
+        if self.spill_only_once && self.cursor.chunks_read() != read {
+            crate::topn::inject_top_n_random_fail(10);
+        }
+        if !found {
             return Ok(None);
         }
-        let chunk = self.chunk.as_ref().expect("positioned chunk");
-        eval_sort_key(by_items, ctx, chunk.get_row(self.row)).map(Some)
+        eval_sort_key(by_items, ctx, self.cursor.current()).map(Some)
     }
-}
-
-fn spill_error(error: tidb_chunk::chunk_in_disk::DiskError) -> ExecError {
-    ExecError::SpillFailed(error.to_string())
 }
 
 #[cfg(test)]

@@ -432,7 +432,7 @@ pub fn new_function_internal(
 
 /// Go `ScalarFuncs2Exprs` (`scalar_function.go:341`).
 #[must_use]
-pub fn scalar_funcs_2_exprs(funcs: Vec<crate::expression::SharedScalarFunction>) -> Vec<Expression> {
+pub fn scalar_funcs_2_exprs(funcs: impl IntoIterator<Item = crate::expression::SharedScalarFunction>) -> Vec<Expression> {
     funcs.into_iter().map(Expression::ScalarFunction).collect()
 }
 
@@ -546,7 +546,7 @@ mod tests {
         };
         let funcs = vec![make(0), make(1)];
         let expected = funcs.clone();
-        let exprs = scalar_funcs_2_exprs(funcs.into_iter().map(Into::into).collect());
+        let exprs = scalar_funcs_2_exprs(funcs.into_iter().map(Into::into));
         assert_eq!(exprs.len(), expected.len());
         for (expr, func) in exprs.iter().zip(expected.iter()) {
             assert_eq!(as_func(expr).func_name, func.func_name);
@@ -761,11 +761,11 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+            fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
                 self.0
                     .get(order)
                     .cloned()
-                    .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+                    .ok_or(EvalError::ParamIndexExceedParamCounts)
             }
         }
         let mut parameter = Constant::new(Datum::Int(7), FieldType::new(FieldTypeCode::LongLong));

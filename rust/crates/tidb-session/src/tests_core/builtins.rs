@@ -693,7 +693,7 @@ fn date_time_builtins() {
             .apply_set(&format!("SET time_zone = '{zone}'"))
             .unwrap();
         match session.run("SELECT HOUR(NOW())").unwrap() {
-            StmtResult::Rows(rows) => datum_text(&rows[0][0]).unwrap().parse().unwrap(),
+            StmtResult::Rows(rows) => rows[0][0].text().unwrap().parse().unwrap(),
             other => panic!("expected rows, got {other:?}"),
         }
     };
@@ -946,7 +946,7 @@ fn like_between_case_and_builtins() {
         [["test", "test"]]
     );
     let version = match session.run("SELECT VERSION()").unwrap() {
-        StmtResult::Rows(rows) => datum_text(&rows[0][0]).unwrap(),
+        StmtResult::Rows(rows) => rows[0][0].text().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     };
     assert_eq!(version, session.vars().get_system("version").unwrap());

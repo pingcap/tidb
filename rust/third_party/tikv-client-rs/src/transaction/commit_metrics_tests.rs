@@ -554,7 +554,7 @@ async fn a_failed_send_records_its_reason() {
                 None => Ok(Box::<kvrpcpb::GetResponse>::default() as Box<dyn Any>),
             }
         })));
-        let mut transaction = Transaction::new(
+        let transaction = Transaction::new(
             Timestamp::from_version(7),
             rpc,
             TransactionOptions::new_optimistic().read_only(),

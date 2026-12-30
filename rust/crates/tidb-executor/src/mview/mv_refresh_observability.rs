@@ -26,7 +26,7 @@ use tidb_sqlescape::SqlArg;
 
 use super::mview_refresh::{
     annotate, apply_refresh_execution_session_vars, capture_refresh_execution_session_vars, plain, set_session_vars, sys_sql,
-    validate_refresh_materialized_view_stmt,
+    validate_refresh_materialized_view_stmt, RefreshImplementOptions,
 };
 use super::MvSession;
 
@@ -261,14 +261,6 @@ fn refresh_steps_output<S: MvSession>(session: &mut S, rows: Vec<String>) -> Stm
 }
 
 
-/// Go master `refreshImplementOptions`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ImplementWindow {
-    last_successful_refresh_read_tso: u64,
-    target_refresh_read_tso: u64,
-    mlog_retained_lower_tso: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,7 +385,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         self.check_refresh_materialized_view_base_table_select(&self.refresh_latest_info_schema(), &mview)?;
         let steps = build_mv_refresh_observe_steps(s.mode);
         let view_name = s.view_name.last().cloned().unwrap_or_default();
-        let view_args = [SqlArg::String(schema.as_bytes()), SqlArg::String(view_name.as_bytes())];
+        let view_args = [SqlArg::string(schema.as_bytes()), SqlArg::string(view_name.as_bytes())];
         let escape = |sql: &str| tidb_sqlescape::escape_sql_text(sql, &view_args).map_err(|error| plain(error.to_string()));
 
         let (mut delete_rows, mut insert_rows, mut delta_rows, mut load_rows, mut fast_rows) =
@@ -419,7 +411,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
             }
             // Go `buildCompleteDeltaRefreshPlanRows`.
             RefreshMaterializedViewMode::CompleteDeltaApply => {
-                delta_rows = self.render_mv_refresh_plan_rows_for_implement(s, ImplementWindow::default(), false)?;
+                delta_rows = self.render_mv_refresh_plan_rows_for_implement(s, RefreshImplementOptions::default(), false)?;
             }
             // Go `buildFastMergePlanRows`.
             RefreshMaterializedViewMode::Fast => {
@@ -480,7 +472,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         let target = match &s.as_of {
             Some(as_of) => {
                 let target = self.calculate_as_of_ts_expr(as_of)?;
-                self.validate_snapshot_read_ts(target)?;
+                self.validate_snapshot_read_ts(target, true)?;
                 target
             }
             None => 0,
@@ -501,10 +493,10 @@ pub trait MvRefreshObservabilityExec: MvSession {
         let Some(row) = rows.first() else {
             return Err(plain("refresh materialized view: refresh info row missing in mysql.tidb_mview_refresh_info"));
         };
-        let Some(last) = row.first().and_then(super::mview_refresh::datum_u64) else {
+        let Some(last) = row.first().and_then(Datum::uint_bits) else {
             return Err(plain("refresh materialized view fast: LAST_SUCCESS_READ_TSO is NULL"));
         };
-        let mut window = ImplementWindow { last_successful_refresh_read_tso: last, ..ImplementWindow::default() };
+        let mut window = RefreshImplementOptions { last_successful_refresh_read_tso: last, ..RefreshImplementOptions::default() };
         if target > 0 && target == last {
             return Ok(Vec::new());
         }
@@ -529,7 +521,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
     fn render_mv_refresh_plan_rows_for_implement(
         &self,
         s: &RefreshMaterializedViewStmt,
-        window: ImplementWindow,
+        window: RefreshImplementOptions,
         scan_user_table: bool,
     ) -> Result<Vec<Vec<String>>, DriverError> {
         let mut sys = self.open_mv_refresh_observe_internal_session()?;
@@ -557,7 +549,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         // Go's builder activates the internal session's transaction
         // (`b.ctx.Txn(true)`); with no statement provider its start TS bounds
         // the retained mlog window.
-        let start_ts = sys.store_current_version().map_err(plain)?;
+        let start_ts = sys.current_version().map_err(plain)?;
         sys.optimize_refresh_implement(&mut plan, &ctx, &|| Ok(start_ts))?;
 
         // Go renders `Explain{Format: brief}` outside an EXPLAIN statement:

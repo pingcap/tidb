@@ -19,7 +19,7 @@ use tidb_jemalloc as _;
 
 use tidb_ast::CiString;
 use tidb_tablecodec::table_key::{
-    encode_index_seek_key, encode_row_key_with_handle, RecordHandle,
+    encode_index_seek_key, encode_row_key_with_handle, TableHandle,
 };
 use tidb_codec::encode_key;
 use tidb_datatype::Datum;
@@ -104,7 +104,7 @@ fn catalog() -> SessionExtendedInfoSchema {
     catalog
 }
 
-fn record_key(table_id: i64, handle: RecordHandle) -> Vec<u8> {
+fn record_key(table_id: i64, handle: TableHandle) -> Vec<u8> {
     encode_row_key_with_handle(table_id, &handle)
 }
 
@@ -187,7 +187,7 @@ fn v2_key_lookup_loads_only_its_owning_table() {
     let mut catalog =
         SessionExtendedInfoSchema::init_with_db_infos(vec![database], Vec::new(), Vec::new(), 1);
     catalog.init_with_db_infos_v2(Arc::new(Data::new()), Arc::new(Loader), 1 << 20);
-    let decoded = decode_key(&record_key(20, RecordHandle::Int(42)), &catalog).unwrap();
+    let decoded = decode_key(&record_key(20, TableHandle::Int(42)), &catalog).unwrap();
     assert_eq!(decoded.db_name, "MiXeD");
     assert_eq!(decoded.table_name, "A_Target");
     assert_eq!(decoded.handle_value, "42");
@@ -197,7 +197,7 @@ fn v2_key_lookup_loads_only_its_owning_table() {
 fn test_decode_key() {
     let catalog = catalog();
 
-    let decoded = decode_key(&record_key(1, RecordHandle::Int(1)), &catalog).unwrap();
+    let decoded = decode_key(&record_key(1, TableHandle::Int(1)), &catalog).unwrap();
     assert_eq!(decoded.db_id, 1);
     assert_eq!(decoded.db_name, "test");
     assert_eq!(decoded.table_id, 1);
@@ -212,7 +212,7 @@ fn test_decode_key() {
     assert_eq!(decoded.index_values, None);
 
     let common =
-        RecordHandle::Common(encode_key(&[Datum::Int(100), Datum::new_string_datum("abc")]).unwrap());
+        TableHandle::Common(encode_key(&[Datum::Int(100), Datum::new_string_datum("abc")]).unwrap());
     let decoded = decode_key(&record_key(2, common), &catalog).unwrap();
     assert_eq!(decoded.db_id, 1);
     assert_eq!(decoded.db_name, "test");
@@ -245,7 +245,7 @@ fn test_decode_key() {
     assert_eq!(decoded.handle_value, "");
     assert!(!decoded.is_partition_handle);
 
-    let decoded = decode_key(&record_key(5, RecordHandle::Int(10)), &catalog).unwrap();
+    let decoded = decode_key(&record_key(5, TableHandle::Int(10)), &catalog).unwrap();
     assert_eq!(decoded.db_id, 1);
     assert_eq!(decoded.db_name, "test");
     assert_eq!(decoded.table_id, 3);
@@ -286,7 +286,7 @@ fn test_decode_key() {
     partly_invalid.extend_from_slice(b"rest-part-is-invalid");
     assert!(decode_key(&partly_invalid, &catalog).is_err());
 
-    let decoded = decode_key(&record_key(4, RecordHandle::Int(1)), &catalog).unwrap();
+    let decoded = decode_key(&record_key(4, TableHandle::Int(1)), &catalog).unwrap();
     assert_eq!(decoded.table_id, 4);
     assert_eq!(decoded.handle_type, HandleType::Int);
     assert_eq!(decoded.handle_value, "1");

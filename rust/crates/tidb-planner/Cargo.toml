@@ -89,7 +89,6 @@ tidb-size = { path = "../tidb-size" }
 tidb-stringutil = { path = "../tidb-stringutil" }
 tidb-texttree = { path = "../tidb-texttree" }
 tidb-ranger = { path = "../tidb-ranger" }
-tidb-lexer = { path = "../tidb-lexer" }
 tidb-kvcache = { path = "../tidb-kvcache" }
 tidb-fixcontrol = { path = "../tidb-fixcontrol" }
 tidb-planner-core-metrics = { path = "../tidb-planner-core-metrics" }

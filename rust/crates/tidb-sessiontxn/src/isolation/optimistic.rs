@@ -14,10 +14,10 @@
 
 //! Go `pkg/sessiontxn/isolation/optimistic.go`.
 
-use super::{txn_start_ts, ProviderSessionVars};
+use super::ProviderSessionVars;
 use crate::{EnterNewTxnType, TxnContext, TxnContextProvider};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_planner::common_plans::is_point_get_with_pk_or_unique_key_by_auto_commit;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -47,27 +47,19 @@ impl TxnContextProvider for OptimisticTxnContextProvider {
     }
 
     // Go `getStmtReadTSFunc = p.getTxnStartTS`.
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)
+    fn get_snapshot_with_stmt_read_ts(
+        &mut self,
+        _cx: &mut dyn TxnContext,
+    ) -> Result<std::sync::Arc<dyn ClusterSnapshot>, MysqlError> {
+        self.txn.snapshot().map_err(MysqlError::from)
     }
 
     // Go `getStmtForUpdateTSFunc = p.getTxnStartTS`.
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)
-    }
-
-    fn get_snapshot_with_stmt_read_ts(
-        &mut self,
-        cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::unknown)
-    }
-
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
-        cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::unknown)
+        _cx: &mut dyn TxnContext,
+    ) -> Result<std::sync::Arc<dyn ClusterSnapshot>, MysqlError> {
+        self.txn.snapshot().map_err(MysqlError::from)
     }
 
     fn plan_advisor(

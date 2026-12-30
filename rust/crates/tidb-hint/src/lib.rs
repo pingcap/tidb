@@ -29,7 +29,7 @@ pub use plan::{
     contain_different_join_types, join_hint_flags,
     collect_unmatched_hint_warnings, extract_unmatched_tables, parse_plan_hints,
     remove_duplicated_hints, restore_2_index_hint, restore_2_join_hint, restore_2_storage_hint,
-    HintedIndex, IndexHintType, HintedTable, IndexJoinHints, PlanHints, HINT_FLAG_NO_DECORRELATE,
+    HintedIndex, HintedTable, IndexJoinHints, PlanHints, HINT_FLAG_NO_DECORRELATE,
     HINT_FLAG_SEMI_JOIN_REWRITE, PREFER_HASH_AGG, PREFER_MPP_1_PHASE_AGG, PREFER_MPP_2_PHASE_AGG,
     PREFER_STREAM_AGG,
 };
@@ -43,6 +43,6 @@ pub use query_block::{
     generate_qb_name, NodeType, QBHintBuildState, QBHintHandler, ViewHintContext,
 };
 pub use statement::{
-    parse_stmt_hints, register_restricted_hint_checker, HintWarning, HypoIndexChecker,
-    RestrictedHintChecker, SetVarHintChecker, StmtHintSource, StmtHints,
+    parse_stmt_hints, HypoIndexChecker,
+    SetVarHintChecker, StmtHintSource, StmtHints,
 };

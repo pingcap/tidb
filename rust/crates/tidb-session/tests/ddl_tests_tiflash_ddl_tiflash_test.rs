@@ -762,6 +762,10 @@ fn test_tiflash_batch_kill() {
 fn test_tiflash_batch_unsupported() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
+    // The poller marks the replica available with a DDL of its own. When that
+    // one finishes inside the last statement, the statement's error is Go's
+    // `ErrInfoSchemaChanged` (`DDLExec.toErr`).
+    pause_tiflash_poller();
     tk.must_exec("create database tiflash_ddl_view");
     tk.must_exec("create table tiflash_ddl_view.t(z int)");
     tk.must_exec("insert into tiflash_ddl_view.t values (1)");

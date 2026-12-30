@@ -89,10 +89,7 @@ fn encode_key_from_row(
     let tbl_info = tbl.meta();
     let tbl_info = tbl_info.read();
     let idx_name = idx_name.to_lowercase();
-    let Some(idx_info) = tbl_info
-        .indices
-        .iter_deref()
-        .find(|index| index.read().name.lowercase() == idx_name)
+    let Some(idx_info) = tbl_info.find_index_by_name(&idx_name)
     else {
         return Err(raw("index not found"));
     };
@@ -143,31 +140,20 @@ fn find_common_or_partitioned_table(
         TableEntry::View(_) | TableEntry::Sequence(_) if !part_name.is_empty() => {
             return Err(raw("not a partitioned table"));
         }
-        TableEntry::View(view) => {
-            let id = view.read().id;
-            return Ok((entry, id));
-        }
-        TableEntry::Sequence(sequence) => {
-            let id = sequence.id;
+        TableEntry::View(_) | TableEntry::Sequence(_) => {
+            let id = entry.meta().read().id;
             return Ok((entry, id));
         }
     };
     let tbl_info = tbl.meta();
     let tbl_info = tbl_info.read();
     if !part_name.is_empty() {
-        let Some(pi) = tbl_info.get_partition_info() else {
+        if tbl_info.get_partition_info().is_none() {
             return Err(raw("not a partitioned table"));
-        };
-        // Go `tables.FindPartitionByName`.
-        let part_name = part_name.to_lowercase();
-        let pid = pi.read().definitions.snapshot().iter().find(|def| def.name.lowercase() == part_name).map(|def| def.id);
-        return match pid {
-            Some(pid) => Ok((std::sync::Arc::clone(&entry), pid)),
-            None => Err(EncodeKeyError::Eval(EvalError::Conversion(
-                tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                    .gen_with_stack_by_args(&[part_name.into(), tbl_info.name.original().to_owned().into()]),
-            ))),
-        };
+        }
+        let pid = tidb_table::partition_routing::find_partition_by_name(&tbl_info, part_name)
+            .map_err(|error| EncodeKeyError::Eval(EvalError::Conversion(error)))?;
+        return Ok((std::sync::Arc::clone(&entry), pid));
     }
     let id = tbl_info.id;
     drop(tbl_info);
@@ -220,10 +206,7 @@ fn build_handle(ctx: &dyn Columns, tbl: &TableCommon, pk_args: &[Datum]) -> Resu
     let tbl_info = tbl.meta();
     let tbl_info = tbl_info.read();
     if !tbl_info.is_common_handle {
-        let Some(arg) = pk_args.first() else {
-            return Err(raw("pk column count mismatch, expected 1, got 0"));
-        };
-        return Ok(TableHandle::Int(eval_int(ctx, Some(arg))?));
+        return Ok(TableHandle::Int(eval_int(ctx, pk_args.first())?));
     }
     let offsets = tbl.common_handle_offsets();
     if offsets.len() != pk_args.len() {
@@ -239,10 +222,6 @@ fn build_handle(ctx: &dyn Columns, tbl: &TableCommon, pk_args: &[Datum]) -> Resu
 
 /// Go `tablecodec.EncodeRecordKey(tbl.RecordPrefix(), recordID)`.
 fn record_key(physical_id: i64, handle: &TableHandle) -> Vec<u8> {
-    let handle = match handle {
-        TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-        TableHandle::Common(bytes) => tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone()),
-    };
     tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle)
 }
 

@@ -373,11 +373,11 @@ impl SessionContext for MockSession {
     fn store_keyspace(&self) -> String {
         self.keyspace.clone()
     }
-    fn get_store(&self) -> std::sync::Arc<dyn tidb_meta::MetaStore> {
+    fn get_store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
         panic!("unexpected GetStore")
     }
 
-    fn sql_server(&self) -> Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>> {
+    fn get_sql_server(&self) -> Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>> {
         Arc::clone(self.server.as_ref().expect("the session has a server"))
     }
 }

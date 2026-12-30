@@ -53,23 +53,13 @@ impl DistAggregate {
         let args = expr
             .children
             .iter()
-            .map(|arg| tidb_expr::distsql_builtin::pb_to_expr_in(arg, columns, zone))
+            .map(|arg| tidb_expr::distsql_builtin::pb_to_expr(arg, columns, zone))
             .collect::<Result<Vec<_>, _>>()?;
         let kind = tipb::ExprType::try_from(expr.tp.unwrap_or_default())
             .map_err(|_| "unknown aggregate function type".to_owned())?;
-        // PBToAggFuncDesc uses Partial1 for old senders without this field.
-        let wire_mode = tipb::AggFunctionMode::try_from(
-            expr.agg_func_mode
-                .unwrap_or(tipb::AggFunctionMode::Partial1Mode as i32),
-        )
-        .map_err(|_| "unknown aggregate function mode".to_owned())?;
-        let mode = match wire_mode {
-            tipb::AggFunctionMode::CompleteMode => AggFunctionMode::Complete,
-            tipb::AggFunctionMode::FinalMode => AggFunctionMode::Final,
-            tipb::AggFunctionMode::Partial1Mode => AggFunctionMode::Partial1,
-            tipb::AggFunctionMode::Partial2Mode => AggFunctionMode::Partial2,
-            tipb::AggFunctionMode::DedupMode => AggFunctionMode::Dedup,
-        };
+        let mode = crate::pb_agg_func_mode_to_agg_func_mode(
+            expr.agg_func_mode.and_then(|mode| tipb::AggFunctionMode::try_from(mode).ok()),
+        );
         Self::new(kind, args, mode)
     }
 

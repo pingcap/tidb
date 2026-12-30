@@ -79,7 +79,7 @@ impl AlternativeLogicalPlanSignals {
     /// Go `StatementContext.MarkAlternativeLogicalPlanGreedyOutputRows`:
     /// records that the current build found a greedy join group for the
     /// greedy-output-rows round. An active round stays active.
-    pub fn mark_greedy_output_rows(&self) {
+    pub fn mark_alternative_logical_plan_greedy_output_rows(&self) {
         let _ = self.greedy_output_rows.compare_exchange(
             AlternativeRoundState::NONE,
             AlternativeRoundState::ELIGIBLE,
@@ -375,6 +375,21 @@ pub enum JsonError {
 
 pub use tidb_errctx::Level;
 
+/// The two type flags that say how a truncation at one level is handled, as
+/// Go's `CtxWithHandleTruncateErrLevel` sets them together.
+pub trait TruncateFlags {
+    /// The same flags with truncation handled at `level`.
+    #[must_use]
+    fn with_truncate_level(self, level: Level) -> Self;
+}
+
+impl TruncateFlags for tidb_datatype::ConversionFlags {
+    fn with_truncate_level(self, level: Level) -> Self {
+        self.with_ignore_truncate_err(level == Level::Ignore)
+            .with_truncate_as_warning(level == Level::Warn)
+    }
+}
+
 /// The session `time_zone` surfaced through [`Columns::time_zone`].
 ///
 /// The type itself lives in `tidb-datatype` because the storage codecs need
@@ -588,16 +603,9 @@ pub trait Columns {
         true
     }
 
-    /// Go `ParamValues.GetParamValue`: this execution's typed prepared value.
-    /// Absence is an invalid/unbound marker, never SQL NULL or a cached value.
-    fn param_value(&self, _order: usize) -> Result<Datum, EvalError> {
-        Err(EvalError::Unsupported("unbound prepared parameter"))
-    }
-
-    /// Go `exprctx.ParamValues.GetParamValue`, used by the internal
-    /// `GETPARAM()` builtin. A resolver with no plan-cache parameter list
-    /// exposes Go's empty-list error by default; statement/session owners
-    /// carrying prepared parameters override this method.
+    /// Go `exprctx.ParamValues.GetParamValue`: this execution's typed prepared
+    /// value, which a parameter marker and `GETPARAM()` read. A context
+    /// without parameters answers Go's error for every index.
     fn get_param_value(&self, _idx: usize) -> Result<Datum, EvalError> {
         Err(EvalError::ParamIndexExceedParamCounts)
     }
@@ -717,8 +725,7 @@ pub trait Columns {
     /// flags; statement contexts supply their own statement-class policy.
     fn type_flags(&self) -> tidb_datatype::ConversionFlags {
         tidb_datatype::DEFAULT_STATEMENT_FLAGS
-            .with_ignore_truncate_err(self.truncate_level() == Level::Ignore)
-            .with_truncate_as_warning(self.truncate_level() == Level::Warn)
+            .with_truncate_level(self.truncate_level())
             .with_ignore_zero_in_date_err(true)
             .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
     }
@@ -895,7 +902,7 @@ pub trait Columns {
     }
 
     /// Reads a case-insensitive user variable.
-    fn get_uservar(&self, name: &str) -> Option<Datum> {
+    fn get_user_var_val(&self, name: &str) -> Option<Datum> {
         let _ = name;
         None
     }
@@ -927,7 +934,7 @@ pub trait Columns {
 
     /// Go `AggFuncBuildContext.GetWindowingUseHighPrecision`: floating-point
     /// window SUM/AVG refold frames when enabled instead of inverse updates.
-    fn windowing_use_high_precision(&self) -> bool {
+    fn get_windowing_use_high_precision(&self) -> bool {
         true
     }
 
@@ -980,11 +987,11 @@ impl Columns for PlanCacheParams<'_> {
         true
     }
 
-    fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+    fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
         self.0
             .get(order)
             .cloned()
-            .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+            .ok_or(EvalError::ParamIndexExceedParamCounts)
     }
 }
 

@@ -195,7 +195,7 @@ fn convert_to_partial_table_scan(
     let conditions: SharedConditions = std::mem::take(&mut ts.filter_condition)
         .into_iter()
         .filter(|condition| {
-            !tidb_expr::simple_expr::any_column(condition, &|column| schema.column_index(column) < 0)
+            !tidb_expr::expr_util::has_column_with_condition(condition, &|column| schema.column_index(column) < 0)
         })
         .collect();
     ts.base.base.set_schema(Some(schema));
@@ -293,7 +293,7 @@ fn build_index_merge_table_scan(
     ctx: &DispatchContext<'_>,
 ) -> IndexMergeTableSide {
     let mut ts = new_physical_table_scan(ds, Default::default(), ctx);
-    ts.handle_cols = index_merge_table_scan_handle_cols(ds, ctx);
+    ts.handle_cols = set_index_merge_table_scan_handle_cols(ds, ctx);
     ts.base
         .base
         .set_stats_shared(ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(total_row_count, ctx.session.scale_ndv_skew_ratio)));
@@ -347,7 +347,7 @@ fn can_build_single_mv_index_only_index_merge(ds: &DataSource, path: &AccessPath
 /// or, once column pruning dropped them, the primary key's (Go
 /// `UnMutableHandleCols`), else a fresh `_tidb_rowid`
 /// (`NewExtraHandleSchemaCol`); a cluster table without a handle has none.
-pub(super) fn index_merge_table_scan_handle_cols(
+pub(super) fn set_index_merge_table_scan_handle_cols(
     ds: &DataSource,
     ctx: &DispatchContext<'_>,
 ) -> Option<tidb_planner_util::handle_cols::HandleCols> {
@@ -597,12 +597,12 @@ mod tests {
 
     #[test]
     fn named_intersection_hint_does_not_make_other_merge_hints_wildcards() {
-        use tidb_planner_core_operator_logicalop::data_source::DataSourceIndexMergeHint;
+        use tidb_hint::HintedIndex;
 
         let ds = DataSource {
             index_merge_hints: vec![
-                DataSourceIndexMergeHint::default(),
-                DataSourceIndexMergeHint {
+                HintedIndex::default(),
+                HintedIndex {
                     index_names: vec!["idx_a".into()],
                     ..Default::default()
                 },
@@ -622,10 +622,10 @@ mod tests {
     /// is `idx`.
     #[test]
     fn index_merge_hint_names_compare_by_equal_fold() {
-        use tidb_planner_core_operator_logicalop::data_source::DataSourceIndexMergeHint;
+        use tidb_hint::HintedIndex;
 
         let hinted = |name: &str| DataSource {
-            index_merge_hints: vec![DataSourceIndexMergeHint {
+            index_merge_hints: vec![HintedIndex {
                 index_names: vec![name.into()],
                 ..Default::default()
             }],
@@ -891,7 +891,7 @@ mod tests {
         let mut logical = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(logical_source));
         let rule_context = crate::rule::rule_tests::test_context(&allocator);
         logical
-            .recursive_derive_stats_with_context(&[], &rule_context)
+            .recursive_derive_stats(&[], &rule_context)
             .unwrap();
         let tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(derived_source) = &logical else {
             unreachable!()
@@ -1002,7 +1002,7 @@ mod tests {
         }
         let mut ordinary = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(ordinary_source));
         ordinary
-            .recursive_derive_stats_with_context(&[], &rule_context)
+            .recursive_derive_stats(&[], &rule_context)
             .unwrap();
         let sctx = tidb_sessionctx::StmtContext::for_query();
         let mut ordinary_context = DispatchContext::new(&sctx, &allocator, &coster)
@@ -1065,10 +1065,10 @@ mod tests {
         table_source.set_table_indices(indexes);
         table_source.table_indices()[0].write().primary = true;
         table_source.table_indices()[0].write().unique = true;
-        table_source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, true, Some(table_source.table_indices()[0].clone())).into()];
+        table_source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, true, Some(table_source.table_indices()[0].clone())).into()];
         let mut table = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(table_source));
         table
-            .recursive_derive_stats_with_context(&[], &rule_context)
+            .recursive_derive_stats(&[], &rule_context)
             .unwrap();
         let sctx = tidb_sessionctx::StmtContext::for_query();
         let mut table_context = DispatchContext::new(&sctx, &allocator, &coster)
@@ -1185,7 +1185,7 @@ mod tests {
         let mut scan = PhysicalTableScan {
             base: scan_base,
             table: pruned_pk_ds.table_info.clone(),
-            handle_cols: index_merge_table_scan_handle_cols(&pruned_pk_ds, &ctx),
+            handle_cols: set_index_merge_table_scan_handle_cols(&pruned_pk_ds, &ctx),
             ..Default::default()
         };
         assert!(

@@ -147,8 +147,8 @@ impl LevelMap {
         self.0[group.index()]
     }
 
-    /// Returns a copy with one group's level replaced.
-    pub const fn with_level(self, group: ErrGroup, level: Level) -> Self {
+    /// Go `Context.WithErrGroupLevel`: a copy with one group's level replaced.
+    pub const fn with_err_group_level(self, group: ErrGroup, level: Level) -> Self {
         let mut levels = self.0;
         levels[group.index()] = level;
         Self(levels)
@@ -235,14 +235,6 @@ impl Context {
     pub fn with_strict_err_group_level(&self) -> Self {
         Self {
             level_map: LevelMap::strict(),
-            warn_handler: Arc::clone(&self.warn_handler),
-        }
-    }
-
-    /// Source `WithErrGroupLevel`: a copy with one group's level replaced.
-    pub fn with_err_group_level(&self, err_group: ErrGroup, level: Level) -> Self {
-        Self {
-            level_map: self.level_map.with_level(err_group, level),
             warn_handler: Arc::clone(&self.warn_handler),
         }
     }

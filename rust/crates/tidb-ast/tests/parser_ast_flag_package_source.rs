@@ -21,10 +21,9 @@
 //! the derived word against the Go expectation's bit set.
 
 use tidb_ast::{
-    BinaryOp, Expr, FLAG_CONSTANT, FLAG_HAS_AGGREGATE_FUNC, FLAG_HAS_DEFAULT, FLAG_HAS_FUNC,
+    Op, Expr, FLAG_CONSTANT, FLAG_HAS_AGGREGATE_FUNC, FLAG_HAS_DEFAULT, FLAG_HAS_FUNC,
     FLAG_HAS_PARAM_MARKER, FLAG_HAS_REFERENCE, FLAG_HAS_SUBQUERY, FLAG_HAS_VARIABLE,
-    SelectField, SelectStatementKind, SelectStmt, UnaryOp,
-};
+    SelectField, SelectStatementKind, SelectStmt, };
 
 fn column(path: &[&str]) -> Expr {
     Expr::Column(path.iter().map(|name| name.to_string()).collect())
@@ -38,7 +37,7 @@ fn string(value: &str) -> Expr {
     Expr::String(value.to_string())
 }
 
-fn binary(op: BinaryOp, l: Expr, r: Expr) -> Expr {
+fn binary(op: Op, l: Expr, r: Expr) -> Expr {
     Expr::Binary(op, Box::new(l), Box::new(r))
 }
 
@@ -66,7 +65,7 @@ fn has_agg_flag() {
 
     // FlagHasAggregateFunc | FlagHasVariable: still true.
     let aggregate_plus_variable = binary(
-        BinaryOp::Eq,
+        Op::Eq,
         Expr::Aggregate {
             written: None,
             name: "SUM".into(),
@@ -112,7 +111,7 @@ fn flag() {
     let case_with_reference = Expr::Case {
         value: Some(Box::new(int("1"))),
         when_clauses: vec![(
-            binary(BinaryOp::Gt, column(&["a"]), int("1")),
+            binary(Op::Gt, column(&["a"]), int("1")),
             int("1"),
         )],
         else_clause: Some(Box::new(int("0"))),
@@ -120,9 +119,9 @@ fn flag() {
 
     // `1 = ANY (select 1) OR exists (select 1)`
     let any_or_exists = binary(
-        BinaryOp::LogicOr,
+        Op::LogicOr,
         Expr::CompareSubquery {
-            op: BinaryOp::Eq,
+            op: Op::Eq,
             left: Box::new(int("1")),
             all: false,
             subquery: scalar_select(int("1")),
@@ -135,11 +134,11 @@ fn flag() {
 
     // `1 in (1) or 1 is true or null is null or 'abc' like 'abc' or 'abc' rlike 'abc'`
     let predicates = binary(
-        BinaryOp::LogicOr,
+        Op::LogicOr,
         binary(
-            BinaryOp::LogicOr,
+            Op::LogicOr,
             binary(
-                BinaryOp::LogicOr,
+                Op::LogicOr,
                 Expr::In {
                     expr: Box::new(int("1")),
                     list: vec![int("1")],
@@ -158,7 +157,7 @@ fn flag() {
             },
         ),
         binary(
-            BinaryOp::LogicOr,
+            Op::LogicOr,
             like(string("abc"), string("abc")),
             Expr::Regexp {
                 expr: Box::new(string("abc")),
@@ -170,16 +169,16 @@ fn flag() {
 
     // `row (1, 1) = row (1, 1)`
     let row_equality = binary(
-        BinaryOp::Eq,
+        Op::Eq,
         Expr::Row(vec![int("1"), int("1")]),
         Expr::Row(vec![int("1"), int("1")]),
     );
 
     // `(1 + a) > ?`
     let reference_with_param = binary(
-        BinaryOp::Gt,
+        Op::Gt,
         Expr::Paren(Box::new(binary(
-            BinaryOp::Plus,
+            Op::Plus,
             int("1"),
             column(&["a"]),
         ))),
@@ -193,13 +192,13 @@ fn flag() {
 
     let plain_trim = func_expr("trim", vec![string("abc ")]);
     let now_chain = binary(
-        BinaryOp::Plus,
+        Op::Plus,
         binary(
-            BinaryOp::Plus,
+            Op::Plus,
             func_expr("now", Vec::new()),
             Expr::Extract {
                 name: "EXTRACT".into(),
-                unit: "YEAR".to_string(),
+                unit: tidb_ast::TimeUnitType::Year,
                 value: Box::new(string("2009-07-02")),
             },
         ),
@@ -255,7 +254,7 @@ fn flag() {
         pattern: Box::new(string(".*")),
         not: false,
     };
-    let negated_column = Expr::Unary(UnaryOp::Minus, Box::new(column(&["a"])));
+    let negated_column = Expr::Unary(Op::Minus, Box::new(column(&["a"])));
 
     let cases: [(Expr, u64, &str); 21] = [
         (between_constants, FLAG_CONSTANT, "1 between 0 and 2"),

@@ -305,7 +305,7 @@ pub(crate) struct DecodedConnAttrs {
 
 type ParsedConnAttrs = (HashMap<WireString, WireString>, Vec<String>);
 
-pub(crate) fn parse_attrs(data: &[u8]) -> Result<ParsedConnAttrs, HandshakeError> {
+pub(crate) fn parse_attrs(data: &[u8]) -> Result<ParsedConnAttrs, std::io::Error> {
     if tidb_vardef::CONNECT_ATTRS_SIZE.load(Ordering::Relaxed) == 0 {
         return Ok((HashMap::new(), Vec::new()));
     }
@@ -316,7 +316,7 @@ pub(crate) fn parse_attrs(data: &[u8]) -> Result<ParsedConnAttrs, HandshakeError
     ))
 }
 
-pub(crate) fn decode_conn_attrs(data: &[u8]) -> Result<DecodedConnAttrs, HandshakeError> {
+pub(crate) fn decode_conn_attrs(data: &[u8]) -> Result<DecodedConnAttrs, std::io::Error> {
     let mut decoded = DecodedConnAttrs {
         items: Vec::new(),
         total_size: 0,
@@ -324,10 +324,11 @@ pub(crate) fn decode_conn_attrs(data: &[u8]) -> Result<DecodedConnAttrs, Handsha
     };
     let mut offset = 0;
     while offset < data.len() {
-        let (key, key_len) = read_lenenc_bytes(data, offset, "attribute key")?;
+        let (key, _, key_len) = tidb_server_internal_util::parse_length_encoded_bytes(&data[offset..])?;
         offset += key_len;
-        let (value, value_len) = read_lenenc_bytes(data, offset, "attribute value")?;
+        let (value, _, value_len) = tidb_server_internal_util::parse_length_encoded_bytes(&data[offset..])?;
         offset += value_len;
+        let (key, value) = (key.unwrap_or_default(), value.unwrap_or_default());
         decoded.total_size += i64::try_from(key.len() + value.len()).unwrap_or(i64::MAX);
         if !decoded.has_deprecated_underscore_attr
             && key.starts_with(b"_")
@@ -419,20 +420,6 @@ pub(crate) fn update_connect_attrs_longest_seen(total_size: i64) {
             break;
         }
     }
-}
-
-fn read_lenenc_bytes<'a>(
-    data: &'a [u8],
-    offset: usize,
-    field: &'static str,
-) -> Result<(&'a [u8], usize), HandshakeError> {
-    let (length, consumed) = read_lenenc(data, offset)?;
-    let length = length.unwrap_or(0);
-    let start = offset + consumed;
-    let length = usize::try_from(length)
-        .map_err(|_| HandshakeError::Malformed(format!("{field} length overflows usize")))?;
-    let end = checked_end(start, length, data.len(), field)?;
-    Ok((&data[start..end], consumed + length))
 }
 
 fn read_lenenc(data: &[u8], offset: usize) -> Result<(Option<u64>, usize), HandshakeError> {

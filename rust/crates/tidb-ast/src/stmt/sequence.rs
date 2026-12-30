@@ -19,7 +19,7 @@
 //! keeping those leaves here preserves source ownership even though only the
 //! three sequence statements mutate sequence metadata.
 
-use crate::util::back_quote;
+use crate::util::write_name;
 use crate::{PlacementOption, PlacementRestoreMode, TableOption};
 
 /// A `CREATE SEQUENCE [IF NOT EXISTS] name [options...]` statement.
@@ -244,7 +244,7 @@ pub struct AlterRangeStmt {
 impl AlterRangeStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("ALTER RANGE ");
-        out.push_str(&back_quote(&self.range_name));
+        write_name(out, &self.range_name);
         if let Some(placement) = &self.placement {
             out.push(' ');
             placement.restore_into(out, PlacementRestoreMode::Default);
@@ -252,255 +252,24 @@ impl AlterRangeStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct CreateSequenceStmt { if_not_exists: _, name: _, options, table_options });
+crate::visitable!(struct AlterSequenceStmt { if_exists: _, name: _, options });
+crate::visitable!(struct DropSequenceStmt { if_exists: _, names: _ });
 
-impl crate::Visitable for CreateSequenceStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            if_not_exists,
-            name,
-            options,
-            table_options,
-        } = self;
-        for value in options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in table_options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = options;
-        let _ = table_options;
-        visitor.leave(self)
-    }
+crate::visitable!(enum SequenceOption {
+    IncrementBy(_),
+    StartWith(_),
+    MinValue(_),
+    NoMinValue,
+    MaxValue(_),
+    NoMaxValue,
+    Cache(_),
+    NoCache,
+    Cycle,
+    NoCycle,
+    Restart,
+    RestartWith(_),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            if_not_exists,
-            name,
-            options,
-            table_options,
-        } = self;
-        for value in options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in table_options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = options;
-        let _ = table_options;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterSequenceStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            if_exists,
-            name,
-            options,
-        } = self;
-        for value in options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = if_exists;
-        let _ = name;
-        let _ = options;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            if_exists,
-            name,
-            options,
-        } = self;
-        for value in options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = if_exists;
-        let _ = name;
-        let _ = options;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for DropSequenceStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { if_exists, names } = self;
-        let _ = if_exists;
-        let _ = names;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { if_exists, names } = self;
-        let _ = if_exists;
-        let _ = names;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SequenceOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::IncrementBy(field_0) => {
-                let _ = field_0;
-            }
-            Self::StartWith(field_0) => {
-                let _ = field_0;
-            }
-            Self::MinValue(field_0) => {
-                let _ = field_0;
-            }
-            Self::NoMinValue => {}
-            Self::MaxValue(field_0) => {
-                let _ = field_0;
-            }
-            Self::NoMaxValue => {}
-            Self::Cache(field_0) => {
-                let _ = field_0;
-            }
-            Self::NoCache => {}
-            Self::Cycle => {}
-            Self::NoCycle => {}
-            Self::Restart => {}
-            Self::RestartWith(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::IncrementBy(field_0) => {
-                let _ = field_0;
-            }
-            Self::StartWith(field_0) => {
-                let _ = field_0;
-            }
-            Self::MinValue(field_0) => {
-                let _ = field_0;
-            }
-            Self::NoMinValue => {}
-            Self::MaxValue(field_0) => {
-                let _ = field_0;
-            }
-            Self::NoMaxValue => {}
-            Self::Cache(field_0) => {
-                let _ = field_0;
-            }
-            Self::NoCache => {}
-            Self::Cycle => {}
-            Self::NoCycle => {}
-            Self::Restart => {}
-            Self::RestartWith(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterInstanceStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            no_rollback_on_error,
-        } = self;
-        let _ = no_rollback_on_error;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            no_rollback_on_error,
-        } = self;
-        let _ = no_rollback_on_error;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterRangeStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            range_name,
-            placement,
-        } = self;
-        if let Some(value) = placement.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = range_name;
-        let _ = placement;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            range_name,
-            placement,
-        } = self;
-        if let Some(value) = placement.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = range_name;
-        let _ = placement;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct AlterInstanceStmt { no_rollback_on_error: _ });
+crate::visitable!(struct AlterRangeStmt { range_name: _, placement });

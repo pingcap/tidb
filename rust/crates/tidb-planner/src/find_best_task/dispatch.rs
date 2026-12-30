@@ -52,7 +52,7 @@ use tidb_model::TableInfoHolder;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use hashbrown::{HashMap, HashSet};
 
-use tidb_planner_core_operator_physicalop::enforce::enforce_property_in;
+use tidb_planner_core_operator_physicalop::enforce::enforce_property;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use crate::stmt_ctx::PlannerStmtCtx as _;
 use tidb_planner_core_base::PlanCacheMarker;
@@ -558,7 +558,7 @@ fn admit_index_join_inner_child_pattern(
         }
         LogicalPlan::Selection(_) | LogicalPlan::Projection(_) => multi_pattern,
         LogicalPlan::Join(join) => {
-            multi_pattern && join.join_type == tidb_planner_core_base::LogicalJoinType::Inner
+            multi_pattern && join.join_type == tidb_planner_core_base::JoinType::Inner
         }
         LogicalPlan::Aggregation(agg) => {
             if !multi_pattern {
@@ -826,7 +826,7 @@ fn find_best_task_4_logical_mem_table(
         let mut unordered_prop = direct_prop;
         unordered_prop.sort_items.clear();
         let unordered = find_best_task(logical, &unordered_prop, ctx)?;
-        return enforce_property_in(
+        return enforce_property(
             prop,
             unordered,
             ctx.allocator,
@@ -1206,7 +1206,7 @@ fn find_best_task_4_logical_data_source(
     unordered_prop.sort_items.clear();
     unordered_prop.mpp_partition_tp = tidb_planner_property::MppPartitionType::Any;
     let unordered = find_best_task_4_logical_data_source_without_enforcer(ds, &unordered_prop, ctx)?;
-    let enforced = enforce_property_in(
+    let enforced = enforce_property(
         prop,
         unordered,
         ctx.allocator,
@@ -1531,7 +1531,7 @@ mod cross_estimate_dispatch_tests {
             handle_cols: vec![Column::new(1, FieldType::new(FieldTypeCode::LongLong))],
             handle_is_int: true,
             pushed_down_conds: vec![filter].into(),
-            all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+            all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
             table_stats: Some(stats.into()),
             ..DataSource::default()
         };
@@ -2033,7 +2033,7 @@ fn enumerate_physical_plans_4_task_helper(
         // `applySkipScanHint`.
         let hint_applicable = hinted || cur_task.plan().is_some_and(super::skip_scan::has_hinted_skip_scan);
         if add_enforcer {
-            cur_task = enforce_property_in(
+            cur_task = enforce_property(
                 prop,
                 cur_task,
                 ctx.allocator,
@@ -2141,27 +2141,26 @@ fn record_index_join_hint_warnings(
     if !prop.is_sort_item_empty() && !in_enforce {
         return None;
     }
-    let canonical = join
+    let index_join = join
         .hint_info
         .as_ref()
-        .and_then(|hints| hints.canonical.as_ref())
-        .map(|canonical| canonical.read().unwrap().index_join.clone())
+        .map(|hints| hints.plan_hints.read().unwrap().index_join.clone())
         .unwrap_or_default();
     let mut message = if join.prefer_any(&[hint::LEFT_AS_INLJ_INNER, hint::RIGHT_AS_INLJ_INNER]) {
         format!(
             "Optimizer Hint {} or {} is inapplicable",
-            tidb_hint::restore_2_join_hint("inl_join", &canonical.inlj_tables),
-            tidb_hint::restore_2_join_hint("tidb_inlj", &canonical.inlj_tables),
+            tidb_hint::restore_2_join_hint("inl_join", &index_join.inlj_tables),
+            tidb_hint::restore_2_join_hint("tidb_inlj", &index_join.inlj_tables),
         )
     } else if join.prefer_any(&[hint::LEFT_AS_INLHJ_INNER, hint::RIGHT_AS_INLHJ_INNER]) {
         format!(
             "Optimizer Hint {} is inapplicable",
-            tidb_hint::restore_2_join_hint("inl_hash_join", &canonical.inlhj_tables),
+            tidb_hint::restore_2_join_hint("inl_hash_join", &index_join.inlhj_tables),
         )
     } else {
         format!(
             "Optimizer Hint {} is inapplicable",
-            tidb_hint::restore_2_join_hint("inl_merge_join", &canonical.inlmj_tables),
+            tidb_hint::restore_2_join_hint("inl_merge_join", &index_join.inlmj_tables),
         )
     };
     // "Append inapplicable reason."
@@ -2316,7 +2315,7 @@ fn apply_logical_join_hint(ctx: &DispatchContext<'_>, plan: &LogicalPlan, physic
 
 #[cfg(test)]
 mod tests {
-    use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, index_path_is_single_scan};
+    use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, is_single_scan};
     use super::super::match_property::match_property;
     // Go's coverage for this loop is planner-integration bound (casetest
     // plans); these pin the transcreated control flow over a fixture coster.
@@ -2633,7 +2632,7 @@ mod tests {
             derived_source(DataSource {
                 base,
                 physical_table_id: 42,
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -2680,7 +2679,7 @@ mod tests {
         base.base.set_schema_shared(outer.schema_shared().cloned());
         base.base.set_stats(Some(StatsInfo::new(apply_rows, [(1, outer_ndv)])));
         base.set_children(vec![outer, dual(&allocator, 10.0)]);
-        let mut apply = tidb_planner_core_operator_logicalop::LogicalApply::new(base, tidb_planner_core_base::LogicalJoinType::Inner);
+        let mut apply = tidb_planner_core_operator_logicalop::LogicalApply::new(base, tidb_planner_core_base::JoinType::Inner);
         apply.is_lateral = true;
         apply.cor_cols = vec![tidb_expr::column::CorrelatedColumn::new(column)];
         let prop = PhysicalProperty {
@@ -2871,7 +2870,7 @@ mod tests {
                 handle_is_int: true,
                 columns: vec![handle_column_info()].into(),
                 handle_cols: vec![handle],
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -2909,12 +2908,12 @@ mod tests {
             base,
             physical_table_id: 7,
             all_possible_access_paths: vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                 // Go `deriveTablePathStats` without conditions: the full
                 // integer range.
                 AccessPath {
                     ranges: tidb_ranger::points::full_int_range(false).into(),
-                    ..AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)
+                    ..AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)
                 }.into(),
             ],
             prefer_store_type: PREFER_TIFLASH,
@@ -3048,7 +3047,7 @@ mod tests {
         // Table path with pk > 5.
         let source = build(
             vec![cmp("gt", &pk, 5)],
-            vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+            vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
         );
         let task = find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
@@ -3077,7 +3076,7 @@ mod tests {
         // because it was pushed into the DataSource.
         let source = build(
             vec![cmp("eq", &b, 7)],
-            vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+            vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
         );
         let task = find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
@@ -3108,9 +3107,9 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+            fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
                 std::slice::from_ref(&self.0).get(order).cloned().ok_or(
-                    tidb_exprctx::EvalError::Unsupported("unbound prepared parameter"),
+                    tidb_exprctx::EvalError::ParamIndexExceedParamCounts,
                 )
             }
         }
@@ -3131,7 +3130,7 @@ mod tests {
                 DispatchContext::new(&sctx, &allocator, &coster).with_expression_evaluator(&evaluate);
             let source = build(
                 vec![parameter_predicate.clone()],
-                vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
             );
             let LogicalPlan::DataSource(source) = source else { unreachable!() };
             let source = LogicalPlan::DataSource(Box::new(derive_paths_in(*source, &parameters)));
@@ -3439,12 +3438,12 @@ mod tests {
         };
         let null = call("isnull", vec![Expression::Column(a.clone())]);
         assert!(
-            !index_path_is_single_scan(&ds, &index, true),
+            !is_single_scan(&ds, &index, true),
             "an unpruned nil list requires full schema coverage"
         );
         ds.cols_requiring_full_len = Some(Vec::new());
-        assert!(index_path_is_single_scan(&ds, &index, true));
-        assert!(!index_path_is_single_scan(&ds, &index, false));
+        assert!(is_single_scan(&ds, &index, true));
+        assert!(!is_single_scan(&ds, &index, false));
         ds.cols_requiring_full_len = Some(vec![b.clone()]);
         for (condition, covered) in [
             (null.clone(), true),
@@ -3468,12 +3467,12 @@ mod tests {
             );
             assert!(!index_covers_condition(&ds, &index, &condition, false));
             ds.all_conds = vec![condition].into();
-            assert_eq!(index_path_is_single_scan(&ds, &index, true), covered);
+            assert_eq!(is_single_scan(&ds, &index, true), covered);
         }
         ds.all_conds = vec![null].into();
         ds.cols_requiring_full_len = Some(vec![a]);
         assert!(
-            !index_path_is_single_scan(&ds, &index, true),
+            !is_single_scan(&ds, &index, true),
             "full parent output cannot use a prefix"
         );
 
@@ -3482,7 +3481,7 @@ mod tests {
         ds.table_stats = Some(StatsInfo::new(10.0, []).into());
         let mut plan = LogicalPlan::DataSource(Box::new(ds));
         let context = crate::rule::rule_tests::test_context(&allocator);
-        plan.recursive_derive_stats_with_context(&[], &context)
+        plan.recursive_derive_stats(&[], &context)
             .unwrap();
         let LogicalPlan::DataSource(source) = &mut plan else {
             unreachable!()
@@ -3496,7 +3495,7 @@ mod tests {
         let estimate = source.path_by_index_id(0).unwrap().row_estimate;
         assert!(estimate.is_some(), "derivation fills the index path's estimate");
         source.cols_requiring_full_len = Some(Vec::new());
-        plan.recursive_derive_stats_with_context(&[], &context)
+        plan.recursive_derive_stats(&[], &context)
             .unwrap();
         let LogicalPlan::DataSource(source) = &mut plan else {
             unreachable!()
@@ -3522,7 +3521,7 @@ mod tests {
             "a cloned datasource owns its derived state"
         );
         source.base.base.set_stats(None);
-        plan.recursive_derive_stats_with_context(&[], &context)
+        plan.recursive_derive_stats(&[], &context)
             .unwrap();
         let LogicalPlan::DataSource(source) = &mut plan else {
             unreachable!()
@@ -3540,7 +3539,7 @@ mod tests {
         source.base.base.set_stats(None);
         let mut context = context;
         context.opt_prefix_index_single_scan = false;
-        plan.recursive_derive_stats_with_context(&[], &context)
+        plan.recursive_derive_stats(&[], &context)
             .unwrap();
         let LogicalPlan::DataSource(source) = &plan else {
             unreachable!()
@@ -3617,7 +3616,7 @@ mod tests {
                         }),
                 ].into(),
                 all_possible_access_paths: vec![
-                    AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                    AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                     AccessPath { idx_cols, ..AccessPath::index_path(index_0.clone()) }.into(),
                 ],
                 ..DataSource::default()
@@ -3706,9 +3705,9 @@ mod tests {
         common.set_is_common_handle(true);
         common.common_handle_cols = vec![common.base.base.schema().unwrap().columns[0].clone()];
         common.common_handle_lens = vec![-1];
-        assert!(index_path_is_single_scan(&common, &common.table_indices()[0], true));
+        assert!(is_single_scan(&common, &common.table_indices()[0], true));
         common.common_handle_lens = vec![1];
-        assert!(!index_path_is_single_scan(
+        assert!(!is_single_scan(
             &common,
             &common.table_indices()[0],
             true
@@ -4041,7 +4040,7 @@ mod tests {
         };
         // Go `path.ConstCols` of the common-handle table path: `warehouse =
         // 1` pins its first column.
-        let mut path = tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, true, None);
+        let mut path = tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, true, None);
         path.const_cols = vec![true, false];
         path.idx_cols = source.common_handle_cols.iter().cloned().map(|column| (column, UNSPECIFIED_LENGTH)).collect();
         source.all_possible_access_paths = vec![path.into()];
@@ -4075,7 +4074,7 @@ mod tests {
             derived_source(DataSource {
                 base,
                 physical_table_id: 5,
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -4143,7 +4142,7 @@ mod tests {
                 handle_is_int: true,
                 columns: vec![handle_column_info()].into(),
                 handle_cols: vec![handle],
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -4207,7 +4206,7 @@ mod tests {
             derived_source(DataSource {
                 base,
                 physical_table_id: 5,
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -4266,7 +4265,7 @@ mod tests {
             derived_source(DataSource {
                 base,
                 physical_table_id: 5,
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -4343,7 +4342,7 @@ mod tests {
             derived_source(DataSource {
                 base,
                 physical_table_id: 5,
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -4470,7 +4469,7 @@ mod tests {
     /// Sort, Limit, TopN, Window, a non-inner Join) always refused.
     #[test]
     fn admit_index_join_inner_child_pattern_matches_go() {
-        use tidb_planner_core_base::LogicalJoinType;
+        use tidb_planner_core_base::JoinType;
         use tidb_planner_core_operator_logicalop::{
             DataSource, LogicalAggregation, LogicalJoin, LogicalSort, LogicalUnionScan,
             data_source::PREFER_TIFLASH,
@@ -4533,7 +4532,7 @@ mod tests {
         let mut inner_join_base = BaseLogicalPlan::new(&allocator, LogicalJoin::TYPE, 0);
         inner_join_base.set_children(vec![plain_ds.clone(), plain_ds.clone()]);
         let inner_join =
-            LogicalPlan::Join(Box::new(LogicalJoin::new(inner_join_base, LogicalJoinType::Inner)));
+            LogicalPlan::Join(Box::new(LogicalJoin::new(inner_join_base, JoinType::Inner)));
         assert!(!admit_index_join_inner_child_pattern(
             &inner_join,
             &prop,
@@ -4549,7 +4548,7 @@ mod tests {
         outer_join_base.set_children(vec![plain_ds.clone(), plain_ds.clone()]);
         let outer_join = LogicalPlan::Join(Box::new(LogicalJoin::new(
             outer_join_base,
-            LogicalJoinType::LeftOuter,
+            JoinType::LeftOuter,
         )));
         assert!(
             !admit_index_join_inner_child_pattern(&outer_join, &prop, true),

@@ -427,8 +427,8 @@ impl ColumnResolver for SchemaNameResolver<'_> {
     fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
         self.base.comparison_context()
     }
-    fn default_collation_for_utf8mb4(&self) -> String {
-        self.base.default_collation_for_utf8mb4()
+    fn get_default_collation_for_utf8mb4(&self) -> String {
+        self.base.get_default_collation_for_utf8mb4()
     }
     fn masking_sources(&self) -> Option<&crate::substitute_source::SubstituteSources> {
         self.base.masking_sources()
@@ -438,8 +438,8 @@ impl ColumnResolver for SchemaNameResolver<'_> {
         self.base.user_vars()
     }
 
-    fn param_value(&self, order: usize) -> Result<tidb_datatype::Datum, crate::EvalError> {
-        self.base.param_value(order)
+    fn get_param_value(&self, order: usize) -> Result<tidb_datatype::Datum, crate::EvalError> {
+        self.base.get_param_value(order)
     }
 
     fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
@@ -757,59 +757,41 @@ pub fn compose_dnf_condition(conditions: Vec<Expression>) -> Option<Expression> 
     compose_condition_with_binary_op(conditions, &|left, right| join_without_context("or", left, right))
 }
 
-/// Go `extractColumns` (`util.go:263`): the private walk both public
-/// extractors share.
-fn extract_columns_into<'a>(
-    result: &mut ColumnRefs<'a>,
+/// Gives `collect` the columns under `expr` that `filter` keeps, in walk
+/// order. Go writes this walk once for each container it fills:
+/// `extractColumns`, `extractColumnsSlices`, `extractColumnsSet` and
+/// `extractColumnSet`.
+pub fn extract_columns_into<'a>(
     expr: &'a Expression,
     filter: Option<&dyn Fn(&Column) -> bool>,
+    collect: &mut impl FnMut(&'a Column),
 ) {
     match expr {
         Expression::Column(column) => {
             if filter.is_none_or(|keep| keep(column)) {
-                result.push(column);
+                collect(column);
             }
         }
         Expression::ScalarFunction(function) => {
             for arg in function.get_args() {
-                extract_columns_into(result, arg, filter);
+                extract_columns_into(arg, filter, collect);
             }
         }
         _ => {}
     }
 }
 
-/// Returns `true` if `expr` references at least one [`Column`].
-///
-/// Equivalent to `!extract_columns(expr).is_empty()` without allocating a
-/// `BTreeMap` or cloning `Column`/`FieldType` values.
-#[must_use]
-pub fn has_any_column(expr: &Expression) -> bool {
-    match expr {
-        Expression::Column(_) => true,
-        Expression::ScalarFunction(function) => function.get_args().iter().any(has_any_column),
-        _ => false,
-    }
-}
-
-/// Whether `pred` holds for a [`Column`] under `expr`: a question about the
-/// columns, without collecting them.
-#[must_use]
-pub fn any_column(expr: &Expression, pred: &dyn Fn(&Column) -> bool) -> bool {
-    match expr {
-        Expression::Column(column) => pred(column),
-        Expression::ScalarFunction(function) => function.get_args().iter().any(|arg| any_column(arg, pred)),
-        _ => false,
-    }
-}
-
 /// [`extract_columns_from_expressions`] borrowed: the same columns in the
-/// same order, for a caller that only reads them.
+/// same order, for a caller that only reads them. Go keeps such a caller from
+/// allocating with a container of its own to fill:
+/// `ExtractColumnsMapFromExpressionsWithReusedMap`,
+/// `ExtractAllColumnsFromExpressionsInUsedSlices` and
+/// `ExtractColumnsSetFromExpressions`.
 #[must_use]
 pub fn columns_of(exprs: &[Expression]) -> ColumnRefs<'_> {
     let mut result = ColumnRefs::new();
     for expr in exprs {
-        extract_columns_into(&mut result, expr, None);
+        extract_columns_into(expr, None, &mut |column| result.push(column));
     }
     distinct_by_unique_id(&mut result);
     result
@@ -831,7 +813,7 @@ pub fn column_refs(expr: &Expression) -> ColumnRefs<'_> {
 #[must_use]
 pub fn extract_columns(expr: &Expression) -> Vec<Column> {
     let mut result = ColumnRefs::new();
-    extract_columns_into(&mut result, expr, None);
+    extract_columns_into(expr, None, &mut |column| result.push(column));
     clone_distinct(result)
 }
 
@@ -875,7 +857,7 @@ pub fn extract_columns_from_expressions(
     }
     let mut result = ColumnRefs::new();
     for expr in exprs {
-        extract_columns_into(&mut result, expr, filter);
+        extract_columns_into(expr, filter, &mut |column| result.push(column));
     }
     clone_distinct(result)
 }

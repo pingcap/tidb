@@ -38,60 +38,9 @@ use tidb_planner_core_operator_physicalop::FkTriggerNode;
 
 
 pub(crate) use defaults::{
-    column_metadata, kv_column_metadata, materialize_column_default,
+    kv_column_metadata, materialize_column_default,
     stored_column_metadata, ColumnDefaultMeta, DefaultUse, PreparedOnUpdateNow,
 };
-
-/// Parses and runs a plain `INSERT INTO t [(cols)] VALUES (...), ...` against
-/// `catalog`, returning the number of inserted rows.
-///
-/// The shared table writer supports the normal insert
-/// forms, including `REPLACE`, `IGNORE`, `ON DUPLICATE KEY UPDATE`, `SET`
-/// syntax, query sources, and `PARTITION (...)` destination validation.
-/// A `RETURNING` clause is parsed and silently ignored: Go's hand-written
-/// parser stores it on the AST but the planner and executor never read it, so
-/// the write runs normally and answers with a plain OK packet.
-pub fn run_insert_on(
-    sql: &str,
-    catalog: &mut SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-) -> Result<u64, DriverError> {
-    run_insert_in(sql, catalog, DEFAULT_DATABASE, ctx)
-}
-
-/// [`run_insert_on`] resolving unqualified names in `current_db`.
-pub fn run_insert_in(
-    sql: &str,
-    catalog: &mut SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<u64, DriverError> {
-    run_insert_reporting(sql, catalog, current_db, ctx).map(|outcome| outcome.0)
-}
-
-/// [`run_insert_in`], also reporting the first auto-increment id the statement
-/// allocated, which is what MySQL answers with as `LAST_INSERT_ID`.
-///
-/// `None` when the statement allocated nothing: an explicit auto value or a
-/// table with no auto column leaves the session's value untouched, which is
-/// the behavior captured from TiDB.
-pub fn run_insert_reporting(
-    sql: &str,
-    catalog: &mut SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<(u64, Option<u64>), DriverError> {
-    let stmt = ctx.parse(sql)?;
-
-    let insert = match &stmt {
-        Stmt::Dml(dml) => match &**dml {
-            tidb_ast::DmlStmt::Insert(insert) => insert,
-            _ => return Err(DriverError::unsupported("only INSERT is supported here")),
-        },
-        _ => return Err(DriverError::unsupported("only INSERT is supported here")),
-    };
-    run_insert_stmt(insert, catalog, current_db, ctx)
-}
 
 /// [`run_insert_reporting`], starting from an already-parsed `InsertStmt`
 /// rather than re-parsing a SQL string -- what `EXPLAIN ANALYZE INSERT`
@@ -414,7 +363,7 @@ fn run_insert_exec(
         InsertValues::new(insert, layout, Some(planned), None, catalog, ctx, &fk, &mlogs, Some(dml))?;
     let mut source = select_exec
         .map(|exec| {
-            super::DmlSourceCursor::open(exec, ctx.statement_memory(), Some(dml), ctx.chunk_allocator())
+            super::DmlSourceCursor::open(exec, ctx.statement_memory(), Some(dml), ctx.get_chunk_allocator())
         })
         .transpose()?;
     if source.is_none() {
@@ -499,7 +448,7 @@ pub(crate) fn wrap_table_with_mlog_if_exists(
     let (mlog_id, partitioned, table_id) = {
         let meta = kv.read_meta();
         (
-            meta.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id),
+            meta.mlog_id(),
             meta.get_partition_info().is_some(),
             meta.id,
         )
@@ -602,51 +551,6 @@ pub(crate) fn kv_read_error(operation: &str, error: tidb_table::tables::KvTableE
             format!("{operation}: {other:?}").into(),
         )),
     }
-}
-
-/// Runs a single-table `UPDATE`, returning MySQL's affected-row count.
-///
-/// Go `executor.UpdateExec` + `updateRecord`: each row the `WHERE` selects is
-/// re-evaluated with the `SET` assignments applied, and a row is written back
-/// only when a column actually changed. The affected-row count is the number
-/// of CHANGED rows, not the number matched -- an unchanged row is "touched"
-/// instead, and a client that negotiated `CLIENT_FOUND_ROWS` sees those
-/// successfully matched rows counted too.
-///
-/// Assignments are evaluated against the row's ORIGINAL values. Go constructs
-/// the complete replacement row before it writes any assignment, so one `SET`
-/// item cannot observe a previous item's new value.
-///
-/// Multi-table `UPDATE` lives in `multi_dml`, which reads a joined row
-/// source carrying each target's row identity.
-///
-/// A changed primary-key handle moves the row and rewrites its secondary-index
-/// entries. Single-table `ORDER BY`/`LIMIT` is supported (see
-/// the retained physical read child).
-pub fn run_update_on(
-    sql: &str,
-    catalog: &mut SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-) -> Result<u64, DriverError> {
-    run_update_in(sql, catalog, DEFAULT_DATABASE, ctx)
-}
-
-/// [`run_update_on`] resolving unqualified names in `current_db`.
-pub fn run_update_in(
-    sql: &str,
-    catalog: &mut SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<u64, DriverError> {
-    let stmt = ctx.parse(sql)?;
-    let update = match &stmt {
-        Stmt::Dml(dml) => match &**dml {
-            tidb_ast::DmlStmt::Update(update) => update,
-            _ => return Err(DriverError::unsupported("only UPDATE is supported here")),
-        },
-        _ => return Err(DriverError::unsupported("only UPDATE is supported here")),
-    };
-    run_update_stmt(update, catalog, current_db, ctx)
 }
 
 /// [`run_update_in`]'s body, taking the already-parsed AST directly so
@@ -844,46 +748,6 @@ fn mark_dml_point_source_lock(plan: &mut tidb_planner_core_operator_physicalop::
     }
 }
 
-/// Runs a single-table `DELETE`, returning the number of removed rows.
-///
-/// Go `executor.DeleteExec`: every row the `WHERE` selects is removed, and the
-/// affected-row count is simply that count.
-///
-/// `DELETE IGNORE` checks restrictions before each candidate row and
-/// downgrades violations to warnings; ordinary checks see the final buffer.
-///
-/// `QUICK` is a parser-only storage hint in Go: neither its planner nor its
-/// executor reads `DeleteStmt.Quick`, so it has the same row/count behavior
-/// as plain `DELETE` here. Single-table `ORDER BY`/`LIMIT` is supported (see
-/// the retained physical read child). A `RETURNING` clause is parsed and
-/// silently ignored, matching Go, where the planner and executor never read
-/// `DeleteStmt.Returning`.
-pub fn run_delete_on(
-    sql: &str,
-    catalog: &mut SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-) -> Result<u64, DriverError> {
-    run_delete_in(sql, catalog, DEFAULT_DATABASE, ctx)
-}
-
-/// [`run_delete_on`] resolving unqualified names in `current_db`.
-pub fn run_delete_in(
-    sql: &str,
-    catalog: &mut SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<u64, DriverError> {
-    let stmt = ctx.parse(sql)?;
-    let delete = match &stmt {
-        Stmt::Dml(dml) => match &**dml {
-            tidb_ast::DmlStmt::Delete(delete) => delete,
-            _ => return Err(DriverError::unsupported("only DELETE is supported here")),
-        },
-        _ => return Err(DriverError::unsupported("only DELETE is supported here")),
-    };
-    run_delete_stmt(delete, catalog, current_db, ctx)
-}
-
 /// [`run_delete_in`]'s body, taking the already-parsed AST directly -- see
 /// [`run_update_stmt`]'s doc for why `explain::explain_analyze_delete_stmt`
 /// needs this split.
@@ -928,30 +792,18 @@ pub fn run_delete_stmt_with_physical(
     Ok(ctx.affected_rows())
 }
 
-
 /// A one-row chunk holding `row`, so an expression can be evaluated over it.
-///
-/// `field_types` is the SCHEMA the expression was built against, and it is
-/// what decides the chunk's width. A row read straight from storage is wider
-/// than that when the table has hidden expression-index columns; those are
-/// the TAIL (see `tidb_ddl_build::expression_index`), and no expression a statement
-/// can write is able to name one, so the visible prefix is exactly the row
-/// the expression means.
+/// `field_types` is the schema the expression was built against.
 pub(crate) fn row_chunk(
     row: &[Datum],
     field_types: &[FieldType],
-) -> Result<tidb_chunk::chunk::Chunk, DriverError> {
+) -> tidb_chunk::chunk::Chunk {
+    debug_assert_eq!(row.len(), field_types.len());
     let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(field_types, 1);
-    for (i, value) in row.iter().take(field_types.len()).enumerate() {
+    for (i, value) in row.iter().enumerate() {
         chunk.append_datum(i, value);
     }
-    // A row SHORTER than the schema (a partially built one) still has to
-    // present every column, or a reference to a trailing one reads off the
-    // end.
-    for i in row.len()..field_types.len() {
-        chunk.append_datum(i, &Datum::Null);
-    }
-    Ok(chunk)
+    chunk
 }
 
 /// The integer a record handle reports as `_tidb_rowid`.
@@ -961,12 +813,5 @@ pub(crate) fn row_chunk(
 /// A common handle has no rowid at all, and the leaf never offers the column
 /// for such a table.
 pub(crate) fn extra_handle_value(handle: &tidb_table::tables::TableHandle) -> Option<i64> {
-    fn integer(handle: &tidb_tablecodec::table_key::RecordHandle) -> Option<i64> {
-        match handle {
-            tidb_tablecodec::table_key::RecordHandle::Int(value) => Some(*value),
-            tidb_tablecodec::table_key::RecordHandle::Partition { handle, .. } => integer(handle),
-            tidb_tablecodec::table_key::RecordHandle::Common(_) => None,
-        }
-    }
-    integer(&handle.record_handle())
+    handle.int_value()
 }

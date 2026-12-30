@@ -151,48 +151,17 @@ pub struct WorkloadRepositorySession {
     session: Session,
 }
 
-fn workload_arg_from_datum(
-    value: tidb_datatype::Datum,
-) -> Result<crate::SqlArg, String> {
-    match value {
-        tidb_datatype::Datum::Null => Ok(crate::SqlArg::Null),
-        tidb_datatype::Datum::UInt(value) => Ok(crate::SqlArg::UInt(value)),
-        tidb_datatype::Datum::Int(value) => u64::try_from(value)
-            .map(crate::SqlArg::UInt)
-            .map_err(|_| "negative integer in workload repository metadata".to_owned()),
-        tidb_datatype::Datum::Bytes(value) | tidb_datatype::Datum::Raw(value) => {
-            String::from_utf8(value)
-                .map(crate::SqlArg::String)
-                .map_err(|error| error.to_string())
-        }
-        tidb_datatype::Datum::String(value) => value
-            .as_utf8()
-            .map(|value| crate::SqlArg::String(value.to_owned()))
-            .map_err(|error| error.to_string()),
-        other => Err(format!(
-            "unsupported workload repository result value {other:?}"
-        )),
-    }
-}
-
 impl crate::RepositorySession for WorkloadRepositorySession {
     fn execute(
         &mut self,
         sql: &str,
-        args: &[crate::SqlArg],
-    ) -> Result<Vec<Vec<crate::SqlArg>>, String> {
-        let sql = crate::bind_params(sql, args)?;
+        args: &[tidb_sqlescape::SqlArg<'_>],
+    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, String> {
+        let sql = tidb_sqlexec::sql_with_params(sql, args).map_err(|error| error.to_string())?;
         self.session
             .node_conn()
             .execute_internal(&sql)
-            .map_err(|error| error.error_string())?
-            .into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .map(workload_arg_from_datum)
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect()
+            .map_err(|error| error.error_string())
     }
 
     fn schema_exists(&self, schema: &str) -> bool {
@@ -215,7 +184,7 @@ impl crate::RepositorySession for WorkloadRepositorySession {
             .map_err(|error| MysqlError::from_terror(&error).error_string())?;
         let columns = match entry {
             tidb_infoschema::TableEntry::Kv(table) => table
-                .visible_columns()
+                .visible_cols()
                 .into_iter()
                 .map(|(_, column)| crate::Column {
                     name: column.read().name.original().to_owned(),

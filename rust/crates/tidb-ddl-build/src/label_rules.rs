@@ -33,81 +33,30 @@
 
 use std::collections::BTreeMap;
 
-use tidb_hack::GoToLower;
 
 use tidb_ddl_label::{self as ddl_label, LabelCodec, LabelRulePatch, Rule};
 use tidb_domain_infosync::label_manager::LabelRuleManager;
-use tidb_table::tables::TableCommon;
+use tidb_model::TableInfo;
 
-/// What Go's label-rule helpers read of a `TableInfo`: its lower-case name,
-/// its ID, and its partitions' lower-case names and IDs in definition order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LabelRuleTable {
-    /// Go `tblInfo.Name.L`.
-    pub name: String,
-    /// Go `tblInfo.ID`.
-    pub id: i64,
-    /// Go `tblInfo.Partition.Definitions`' `Name.L` and `ID`.
-    pub partitions: Vec<(String, i64)>,
+use crate::partition::{get_ids, get_partition_ids};
+
+/// The lower-case names and IDs of the table's partitions, in definition order.
+#[must_use]
+pub fn partitions(table: &TableInfo) -> Vec<(String, i64)> {
+    table
+        .get_partition_info()
+        .map(|info| {
+            info.read().definitions.map_visible(|definition| (definition.name.lowercase().to_owned(), definition.id))
+        })
+        .unwrap_or_default()
 }
 
-impl LabelRuleTable {
-    /// The in-process table's names and IDs.
-    #[must_use]
-    pub fn from_kv(table: &TableCommon) -> Self {
-        Self {
-            name: table.name().go_to_lower(),
-            id: table.table_id(),
-            partitions: table.read_meta().get_partition_info().map_or_else(Vec::new, |pi| {
-                pi.read().definitions.map_visible(|definition| {
-                    (definition.name.lowercase().to_owned(), definition.id)
-                })
-            }),
-        }
-    }
-
-    /// A stored `TableInfo`'s names and IDs.
-    #[must_use]
-    pub fn from_table_info(table: &tidb_model::TableInfo) -> Self {
-        Self {
-            name: table.name.lowercase().to_owned(),
-            id: table.id,
-            partitions: table
-                .get_partition_info()
-                .map(|partition| {
-                    partition
-                        .read()
-                        .definitions
-                        .snapshot()
-                        .iter()
-                        .map(|definition| (definition.name.lowercase().to_owned(), definition.id))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        }
-    }
-
-    /// Go `getPartitionIDs`.
-    fn partition_ids(&self) -> Vec<i64> {
-        self.partitions.iter().map(|(_, id)| *id).collect()
-    }
-
-    /// Go `getIDs([]*model.TableInfo{tblInfo})`: the table's ID, then its
-    /// partitions'.
-    #[must_use]
-    pub fn ids(&self) -> Vec<i64> {
-        let mut ids = vec![self.id];
-        ids.extend(self.partition_ids());
-        ids
-    }
-
-    /// Go `getPartitionRuleIDs`.
-    fn partition_rule_ids(&self, codec: &dyn LabelCodec, schema_name: &str) -> Vec<String> {
-        self.partitions
-            .iter()
-            .map(|(name, _)| ddl_label::new_rule_id(codec, schema_name, &self.name, name))
-            .collect()
-    }
+/// Go `getPartitionRuleIDs`, of the table named `table_name`.
+fn get_partition_rule_ids(codec: &dyn LabelCodec, schema_name: &str, table_name: &str, table: &TableInfo) -> Vec<String> {
+    partitions(table)
+        .iter()
+        .map(|(name, _)| ddl_label::new_rule_id(codec, schema_name, table_name, name))
+        .collect()
 }
 
 /// One of Go's label-rule calls from a DDL job step.
@@ -187,17 +136,13 @@ fn owned_rules(rules: BTreeMap<String, Rule>, codec: &dyn LabelCodec, ids: &[i64
 pub fn get_old_label_rules(
     manager: &dyn LabelRuleManager,
     codec: &dyn LabelCodec,
-    table: &LabelRuleTable,
+    table: &TableInfo,
     owned_ids: &[i64],
     old_schema_name: &str,
     old_table_name: &str,
 ) -> Result<OldLabelRules, String> {
     let table_rule_id = ddl_label::new_rule_id(codec, old_schema_name, old_table_name, "");
-    let part_rule_ids = table
-        .partitions
-        .iter()
-        .map(|(name, _)| ddl_label::new_rule_id(codec, old_schema_name, old_table_name, name))
-        .collect::<Vec<_>>();
+    let part_rule_ids = get_partition_rule_ids(codec, old_schema_name, old_table_name, table);
     let mut old_rule_ids = vec![table_rule_id.clone()];
     old_rule_ids.extend(part_rule_ids.iter().cloned());
     let old_rules = owned_rules(manager.get_label_rules(&old_rule_ids)?, codec, owned_ids);
@@ -216,24 +161,24 @@ pub fn get_old_label_rules(
 pub fn update_label_rules(
     codec: &dyn LabelCodec,
     new_schema_name: &str,
-    table: &LabelRuleTable,
+    table: &TableInfo,
     old: &OldLabelRules,
     delete_rule_ids: &[String],
     table_id: i64,
 ) -> LabelRuleWrite {
     let mut new_rules = Vec::new();
-    for ((name, id), part_rule_id) in table.partitions.iter().zip(&old.part_rule_ids) {
+    for ((name, id), part_rule_id) in partitions(table).iter().zip(&old.part_rule_ids) {
         if let Some(rule) = old.old_rules.get(part_rule_id) {
             let mut rule = rule.clone_rule();
-            rule.reset(codec, new_schema_name, &table.name, name, &[*id]);
+            rule.reset(codec, new_schema_name, table.name.lowercase(), name, &[*id]);
             new_rules.push(rule);
         }
     }
     if let Some(rule) = old.old_rules.get(&old.table_rule_id) {
         let mut ids = vec![table_id];
-        ids.extend(table.partition_ids());
+        ids.extend(get_partition_ids(table));
         let mut rule = rule.clone_rule();
-        rule.reset(codec, new_schema_name, &table.name, "", &ids);
+        rule.reset(codec, new_schema_name, table.name.lowercase(), "", &ids);
         new_rules.push(rule);
     }
     LabelRuleWrite::Patch(ddl_label::new_rule_patch(
@@ -248,15 +193,15 @@ pub fn alter_table_label_rule(
     manager: &dyn LabelRuleManager,
     codec: &dyn LabelCodec,
     schema_name: &str,
-    table: &LabelRuleTable,
+    table: &TableInfo,
     ids: &[i64],
 ) -> Result<Option<LabelRuleWrite>, String> {
-    let table_rule_id = ddl_label::new_rule_id(codec, schema_name, &table.name, "");
+    let table_rule_id = ddl_label::new_rule_id(codec, schema_name, table.name.lowercase(), "");
     let mut old_rule = owned_rules(manager.get_label_rules(std::slice::from_ref(&table_rule_id))?, codec, ids);
     let Some(mut rule) = old_rule.remove(&table_rule_id) else {
         return Ok(None);
     };
-    rule.reset(codec, schema_name, &table.name, "", ids);
+    rule.reset(codec, schema_name, table.name.lowercase(), "", ids);
     Ok(Some(LabelRuleWrite::Put(rule)))
 }
 
@@ -284,30 +229,30 @@ pub fn update_truncate_partition_label_rules(
     manager: &dyn LabelRuleManager,
     codec: &dyn LabelCodec,
     schema_name: &str,
-    table: &LabelRuleTable,
+    table: &TableInfo,
     owned_ids: &[i64],
     new_partitions: &[(String, i64)],
 ) -> Result<LabelRuleWrite, String> {
-    let table_rule_id = ddl_label::new_rule_id(codec, schema_name, &table.name, "");
+    let table_rule_id = ddl_label::new_rule_id(codec, schema_name, table.name.lowercase(), "");
     let old_part_rules = new_partitions
         .iter()
-        .map(|(name, _)| ddl_label::new_rule_id(codec, schema_name, &table.name, name))
+        .map(|(name, _)| ddl_label::new_rule_id(codec, schema_name, table.name.lowercase(), name))
         .collect::<Vec<_>>();
     let mut rule_ids = old_part_rules.clone();
     rule_ids.push(table_rule_id.clone());
     let rules = owned_rules(manager.get_label_rules(&rule_ids)?, codec, owned_ids);
     let mut new_rules = Vec::with_capacity(new_partitions.len() + 1);
     if let Some(rule) = rules.get(&table_rule_id) {
-        let mut ids = table.partition_ids();
+        let mut ids = get_partition_ids(table);
         ids.push(table.id);
         let mut rule = rule.clone_rule();
-        rule.reset(codec, schema_name, &table.name, "", &ids);
+        rule.reset(codec, schema_name, table.name.lowercase(), "", &ids);
         new_rules.push(rule);
     }
     for ((name, id), rule_id) in new_partitions.iter().zip(&old_part_rules) {
         if let Some(rule) = rules.get(rule_id) {
             let mut rule = rule.clone_rule();
-            rule.reset(codec, schema_name, &table.name, name, &[*id]);
+            rule.reset(codec, schema_name, table.name.lowercase(), name, &[*id]);
             new_rules.push(rule);
         }
     }
@@ -323,12 +268,12 @@ pub fn update_truncate_partition_label_rules(
 pub fn drop_schema_label_rule_ids(
     codec: &dyn LabelCodec,
     schema_name: &str,
-    tables: &[LabelRuleTable],
+    tables: &[TableInfo],
 ) -> Vec<String> {
     let mut rule_ids = Vec::new();
     for table in tables {
-        rule_ids.extend(table.partition_rule_ids(codec, schema_name));
-        rule_ids.push(ddl_label::new_rule_id(codec, schema_name, &table.name, ""));
+        rule_ids.extend(get_partition_rule_ids(codec, schema_name, table.name.lowercase(), table));
+        rule_ids.push(ddl_label::new_rule_id(codec, schema_name, table.name.lowercase(), ""));
     }
     rule_ids
 }
@@ -351,11 +296,11 @@ pub fn table_attributes_rule(
     codec: &dyn LabelCodec,
     spec: &tidb_ast::AttributesSpec,
     schema_name: &str,
-    table: &LabelRuleTable,
+    table: &TableInfo,
 ) -> Result<Rule, ddl_label::LabelError> {
     let mut rule = Rule::new();
     rule.apply_attributes_spec(spec)?;
-    rule.reset(codec, schema_name, &table.name, "", &table.ids());
+    rule.reset(codec, schema_name, table.name.lowercase(), "", &get_ids([table]));
     Ok(rule)
 }
 

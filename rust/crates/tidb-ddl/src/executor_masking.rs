@@ -66,10 +66,7 @@ fn require_masking_policy_dynamic_privilege(
 ) -> Result<(), MysqlError> {
     match context.request_dynamic_verification(dynamic_priv) {
         None | Some(true) => Ok(()),
-        Some(false) => Err(MysqlError::from_terror(
-            &tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                .gen_with_stack_by_args(&[format!("SUPER or {dynamic_priv}").into()]),
-        )),
+        Some(false) => Err(MysqlError::from_terror(&tidb_plannererrors::specific_access_denied(format!("SUPER or {dynamic_priv}")))),
     }
 }
 
@@ -206,8 +203,7 @@ impl MaskingExec<'_> {
         &self,
         path: &[tidb_ast::Name],
     ) -> Result<(CiString, TableInfo), MysqlError> {
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.current_db)
-            .map_err(|error| error.to_mysql_error())?;
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.current_db)?;
         let (schema, table) = crate::executor::get_schema_and_table_by_ident(self.catalog, database, name)
             .map_err(|error| MysqlError::from_terror(&error))?;
         let schema_name = schema.read().name.clone();
@@ -237,12 +233,12 @@ impl MaskingExec<'_> {
                 }
             }
         }
-        let Some(pool) = &self.pool else {
+        let Some(pool) = self.pool.clone() else {
             return Ok(None);
         };
-        let se = pool.get().map_err(|error| MysqlError::unknown(error.to_string()))?;
+        let se = tidb_ddl_session::PooledSession::get(pool).map_err(|error| MysqlError::unknown(error.to_string()))?;
         let rows = tidb_ddl_build::session_pool::execute(
-            &tidb_ddl_session::DdlSession::new(std::sync::Arc::clone(&se)),
+            &se.session(),
             "SELECT policy_id, policy_name, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by\nFROM mysql.tidb_masking_policy\nWHERE table_id = %? AND LOWER(policy_name) = %?\nORDER BY policy_id\nLIMIT 1",
             "get-masking-policy-by-name-for-ddl",
             &[
@@ -250,7 +246,7 @@ impl MaskingExec<'_> {
                 tidb_sqlescape::SqlArg::from(name.as_str()),
             ],
         );
-        pool.put(se);
+        drop(se);
         let Some(row) = rows?.into_iter().next() else {
             return Ok(None);
         };
@@ -659,10 +655,7 @@ pub(crate) fn check_masking_policy_on_modify_column(
         .masking_policy_by_table_column(&tidb_gocontext::Context::background(), table.id, column_id)?
         .is_some();
     if masked {
-        return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-                .gen_with_stack_by_args(&["masking policy on unsupported column type".into()]),
-        ));
+        return Err(MysqlError::from_terror(&crate::cluster_ddl::masking_policy::unsupported_masking_policy_column_type()));
     }
     Ok(())
 }

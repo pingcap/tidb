@@ -2763,7 +2763,7 @@ fn index_merge_advisory_topn_dynamic_partition_common_handle() {
 /// single `AND(...)` access condition: binary-collated keys use `point.ranges`
 /// directly (matching Go's `PointGetPlan.PrunePartitions`), and non-binary
 /// collations flatten CNF items before calling
-/// `detach_cond_and_build_range_for_partition_in`.
+/// `detach_cond_and_build_range_for_partition`.
 #[test]
 fn point_get_partition_route_collapsed_dnf_common_handle() {
     let mut tk = TestKit::new();

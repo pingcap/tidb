@@ -18,7 +18,7 @@ use std::process::Command;
 
 use chrono::Utc;
 
-fn command_output(program: &str, args: &[&str]) -> Option<String> {
+fn command_output(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String> {
     Command::new(program)
         .args(args)
         .output()
@@ -71,14 +71,7 @@ fn main() {
     register_git_inputs();
     println!("cargo:rerun-if-env-changed=RUSTC");
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let version = Command::new(rustc)
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|version| version.trim().to_owned())
-        .filter(|version| !version.is_empty())
+    let version = command_output(rustc, &["--version"])
         .unwrap_or_else(|| "rustc unknown".to_owned());
     println!("cargo:rustc-env=TIDB_RUST_VERSION={version}");
 

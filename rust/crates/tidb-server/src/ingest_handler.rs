@@ -17,13 +17,18 @@ pub(crate) fn ingest_response(
     param: IngestParam,
 ) -> (u16, &'static str, String) {
     serve_http(param, r.method, r.body, |param, value| {
-        r.server
-            .transactions
-            .as_deref()
-            .ok_or_else(|| {
-                "ingest parameter metadata is unavailable from this storage owner".to_owned()
-            })?
-            .ingest_parameter(param, value)
+        let store = r.server.store.as_deref().ok_or_else(|| "the node has no store".to_owned())?;
+        let mut current = None;
+        tidb_kv::run_in_new_txn(&tidb_gocontext::Context::background(), store, value.is_some(), |_, txn| {
+            let m = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+            match value {
+                Some(value) => param.set(&m, value)?,
+                None => current = param.get(&m)?,
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+        Ok(current)
     })
 }
 /// Go `IngestConcurrencyHandler.ServeHTTP`: commit first, then publish local

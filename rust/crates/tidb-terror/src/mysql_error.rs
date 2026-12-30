@@ -198,24 +198,13 @@ impl MysqlError {
         self
     }
 
-    /// Replaces the `errors.Annotate` messages in front of this failure.
-    #[must_use]
-    pub fn with_annotation(mut self, annotation: Option<String>) -> Self {
-        self.annotation = annotation;
-        self
-    }
-
     /// `Error()` of the cause alone (Go `errors.Cause(err).Error()`).
     fn cause_error_string(&self) -> String {
         match self.identity {
+            // `pingcap/errors` prints the bare code of an error that has no
+            // class text.
             Some(identity) => {
-                // `pingcap/errors` prints the bare code where the class has no
-                // registered description.
-                if identity.class().description().is_empty() {
-                    format!("[{}]{}", identity.code().value(), self.message)
-                } else {
-                    format!("[{}]{}", identity.rfc_code(), self.message)
-                }
+                format!("[{}]{}", identity.rfc_code().trim_start_matches(':'), self.message)
             }
             None => self.message.clone(),
         }

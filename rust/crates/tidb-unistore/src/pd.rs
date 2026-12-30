@@ -31,18 +31,18 @@
 //!   resource groups other than their list, which nothing asks of it (the
 //!   controller's provider is `embedded_resource_groups`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tikv_client::proto::keyspacepb::{self, KeyspaceMeta};
 use tikv_client::proto::{metapb, pdpb, resource_manager as rmpb};
 use tikv_client::{
-    Error, RegionId, RegionScanOptions, RegionWithLeader, Result, RetryClientTrait, StoreId,
+    Error, RegionId, GetRegionOp, RegionWithLeader, Result, RetryClientTrait, StoreId,
     Timestamp,
 };
 
-use tidb_unistore_tikv::mock_pd::{GcState, GcStatesError, MockPd};
+use tidb_kv::driver::gc::GcState;
+use tidb_unistore_tikv::mock_pd::{GcStatesError, MockPd};
 use tikv_client::request::MAX_KEYSPACE_ID;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -145,7 +145,6 @@ impl MockKeyspaceManager {
 pub struct PdClient {
     mock_pd: Arc<MockPd>,
     keyspaces: MockKeyspaceManager,
-    external_timestamp: AtomicU64,
 }
 
 /// A GC-state error as client-rust carries PD's: the message, Go's text.
@@ -168,7 +167,6 @@ impl PdClient {
         Ok(Self {
             mock_pd,
             keyspaces,
-            external_timestamp: AtomicU64::new(0),
         })
     }
 
@@ -181,7 +179,7 @@ impl PdClient {
     fn gc_state(&self, keyspace_id: u32) -> GcState {
         self.mock_pd
             .gc_states()
-            .gc_states_client(keyspace_id)
+            .get_gc_states_client(keyspace_id)
             .get_gc_state(false)
     }
 }
@@ -194,7 +192,7 @@ impl RetryClientTrait for PdClient {
     }
 
     /// Go `GetRegion`.
-    async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+    async fn get_region(self: Arc<Self>, key: Vec<u8>, _: tikv_client::GetRegionOp) -> Result<RegionWithLeader> {
         self.mock_pd
             .get_region(&key)
             .map(region_with_leader)
@@ -202,7 +200,7 @@ impl RetryClientTrait for PdClient {
     }
 
     /// Go `GetPrevRegion`; an empty key is the last region.
-    async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+    async fn get_prev_region(self: Arc<Self>, key: Vec<u8>, _: tikv_client::GetRegionOp) -> Result<RegionWithLeader> {
         let found = if key.is_empty() {
             self.mock_pd.scan_regions(b"", b"", 0).pop()
         } else {
@@ -214,7 +212,7 @@ impl RetryClientTrait for PdClient {
     }
 
     /// Go `GetRegionByID`.
-    async fn get_region_by_id(self: Arc<Self>, region_id: RegionId) -> Result<RegionWithLeader> {
+    async fn get_region_by_id(self: Arc<Self>, region_id: RegionId, _: tikv_client::GetRegionOp) -> Result<RegionWithLeader> {
         self.mock_pd
             .get_region_by_id(region_id)
             .map(region_with_leader)
@@ -227,7 +225,7 @@ impl RetryClientTrait for PdClient {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: usize,
-        _options: tikv_client::RegionScanOptions,
+        _options: tikv_client::GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         Ok(self
             .mock_pd
@@ -244,7 +242,7 @@ impl RetryClientTrait for PdClient {
         self: Arc<Self>,
         ranges: Vec<pdpb::KeyRange>,
         limit: usize,
-        _options: RegionScanOptions,
+        _options: GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         let mut limit = if limit == 0 { -1 } else { limit as i64 };
         let mut regions: Vec<RegionWithLeader> = Vec::with_capacity(ranges.len());
@@ -279,12 +277,12 @@ impl RetryClientTrait for PdClient {
     }
 
     /// Go `GetStore`.
-    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>> {
+    async fn get_store(self: Arc<Self>, id: StoreId, _: tikv_client::GetStoreOp) -> Result<Option<metapb::Store>> {
         Ok(self.mock_pd.get_store(id))
     }
 
     /// Go `GetAllStores`.
-    async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+    async fn get_all_stores(self: Arc<Self>, _: tikv_client::GetStoreOp) -> Result<Vec<metapb::Store>> {
         Ok(self.mock_pd.get_all_stores())
     }
 
@@ -308,34 +306,12 @@ impl RetryClientTrait for PdClient {
     /// Go `pdClient.SetExternalTimestamp`: never past the current TSO, never
     /// backward; setting the same value again succeeds.
     async fn set_external_timestamp(self: Arc<Self>, new_timestamp: u64) -> Result<()> {
-        let current_tso = self.mock_pd.oracle().get_composed_ts();
-        if new_timestamp > current_tso {
-            return Err(Error::StringError(
-                "external timestamp is greater than global tso".to_owned(),
-            ));
-        }
-        loop {
-            let external = self.external_timestamp.load(Ordering::Acquire);
-            if external > new_timestamp {
-                return Err(Error::StringError(
-                    "cannot decrease the external timestamp".to_owned(),
-                ));
-            } else if external == new_timestamp {
-                return Ok(());
-            }
-            if self
-                .external_timestamp
-                .compare_exchange(external, new_timestamp, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
+        self.mock_pd.set_external_timestamp(new_timestamp).map_err(Error::StringError)
     }
 
     /// Go `pdClient.GetExternalTimestamp`.
     async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
-        Ok(self.external_timestamp.load(Ordering::Acquire))
+        Ok(self.mock_pd.get_external_timestamp())
     }
 
     /// Go `UpdateGCSafePoint`: whether the safe point became `safe_point`.
@@ -386,7 +362,7 @@ impl RetryClientTrait for PdClient {
         let info = self
             .mock_pd
             .gc_states()
-            .gc_states_client(keyspace_id)
+            .get_gc_states_client(keyspace_id)
             .set_gc_barrier(&barrier_id, barrier_ts, ttl)
             .map_err(gc_error)?;
         Ok(pdpb::SetGcBarrierResponse {
@@ -410,7 +386,7 @@ impl RetryClientTrait for PdClient {
         let deleted = self
             .mock_pd
             .gc_states()
-            .gc_states_client(keyspace_id)
+            .get_gc_states_client(keyspace_id)
             .delete_gc_barrier(&barrier_id);
         Ok(pdpb::DeleteGcBarrierResponse {
             header: None,
@@ -433,8 +409,7 @@ impl RetryClientTrait for PdClient {
                         state.keyspace_id,
                     )),
                 }),
-                // The simulator's `NewGCStateWithGCBarriers` never sets it.
-                is_keyspace_level_gc: false,
+                is_keyspace_level_gc: state.is_keyspace_level_gc,
                 txn_safe_point: state.txn_safe_point,
                 gc_safe_point: state.gc_safe_point,
                 gc_barriers: state
@@ -463,7 +438,7 @@ impl RetryClientTrait for PdClient {
         let res = self
             .mock_pd
             .gc_states()
-            .gc_internal_controller(keyspace_id)
+            .get_gc_internal_controller(keyspace_id)
             .advance_txn_safe_point(target)
             .map_err(gc_error)?;
         Ok(pdpb::AdvanceTxnSafePointResponse {
@@ -483,7 +458,7 @@ impl RetryClientTrait for PdClient {
         let res = self
             .mock_pd
             .gc_states()
-            .gc_internal_controller(keyspace_id)
+            .get_gc_internal_controller(keyspace_id)
             .advance_gc_safe_point(target)
             .map_err(gc_error)?;
         Ok(pdpb::AdvanceGcSafePointResponse {

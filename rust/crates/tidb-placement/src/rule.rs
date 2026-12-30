@@ -245,7 +245,7 @@ pub(crate) mod tests {
     use crate::constraint::new_constraint_direct;
     use crate::constraints::new_constraints_direct;
     use crate::errors::PlacementErrorKind;
-    use crate::pd::{LabelConstraintOp, PeerRoleType, Rule};
+    use crate::pd::{self, Rule};
 
     /// Go `matchRules` (`rule_test.go`): an order-insensitive rule-set
     /// comparison, shared with the bundle tests.
@@ -263,17 +263,17 @@ pub(crate) mod tests {
     #[test]
     fn go_builder_mutators_apply_when_returns_are_ignored() {
         RuleBuilder::new();
-        new_rule(PeerRoleType::VOTER, 1, Vec::new());
+        new_rule(pd::VOTER, 1, Vec::new());
 
         let mut builder = RuleBuilder::new();
-        builder.set_role(PeerRoleType::LEARNER);
+        builder.set_role(pd::LEARNER);
         builder.set_replicas_num(2);
         builder.set_skip_check_replicas_consistent(true);
         builder.set_constraint_str("");
 
         let rules = builder.build_rules().unwrap();
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].role, PeerRoleType::LEARNER);
+        assert_eq!(rules[0].role, pd::LEARNER);
         assert_eq!(rules[0].count, 2);
     }
 
@@ -284,7 +284,7 @@ pub(crate) mod tests {
             id: "434".to_owned(),
             ..Rule::default()
         };
-        let mut new_rule_value = rule.clone_rule();
+        let mut new_rule_value = rule.clone();
         new_rule_value.id = "121".to_owned();
 
         assert_eq!(
@@ -320,7 +320,7 @@ pub(crate) mod tests {
             input: "",
             replicas: 3,
             output: vec![new_rule(
-                PeerRoleType::VOTER,
+                pd::VOTER,
                 3,
                 new_constraints_direct(vec![]),
             )],
@@ -340,11 +340,11 @@ pub(crate) mod tests {
             input: r#"["+zone=sh", "+region=sh"]"#,
             replicas: 3,
             output: vec![new_rule(
-                PeerRoleType::VOTER,
+                pd::VOTER,
                 3,
                 new_constraints_direct(vec![
-                    new_constraint_direct("zone", LabelConstraintOp::IN, &["sh"]),
-                    new_constraint_direct("region", LabelConstraintOp::IN, &["sh"]),
+                    new_constraint_direct("zone", pd::IN, &["sh"]),
+                    new_constraint_direct("region", pd::IN, &["sh"]),
                 ]),
             )],
             err: None,
@@ -356,19 +356,19 @@ pub(crate) mod tests {
             replicas: 0,
             output: vec![
                 new_rule(
-                    PeerRoleType::VOTER,
+                    pd::VOTER,
                     2,
                     new_constraints_direct(vec![
-                        new_constraint_direct("zone", LabelConstraintOp::IN, &["sh"]),
-                        new_constraint_direct("zone", LabelConstraintOp::NOT_IN, &["bj"]),
+                        new_constraint_direct("zone", pd::IN, &["sh"]),
+                        new_constraint_direct("zone", pd::NOT_IN, &["bj"]),
                     ]),
                 ),
                 new_rule(
-                    PeerRoleType::VOTER,
+                    pd::VOTER,
                     1,
                     new_constraints_direct(vec![new_constraint_direct(
                         "zone",
-                        LabelConstraintOp::IN,
+                        pd::IN,
                         &["sh"],
                     )]),
                 ),
@@ -382,19 +382,19 @@ pub(crate) mod tests {
             replicas: 0,
             output: vec![
                 new_rule(
-                    PeerRoleType::VOTER,
+                    pd::VOTER,
                     2,
                     new_constraints_direct(vec![
-                        new_constraint_direct("zone", LabelConstraintOp::IN, &["sh"]),
-                        new_constraint_direct("zone", LabelConstraintOp::NOT_IN, &["bj"]),
+                        new_constraint_direct("zone", pd::IN, &["sh"]),
+                        new_constraint_direct("zone", pd::NOT_IN, &["bj"]),
                     ]),
                 ),
                 new_rule(
-                    PeerRoleType::VOTER,
+                    pd::VOTER,
                     1,
                     new_constraints_direct(vec![new_constraint_direct(
                         "zone",
-                        LabelConstraintOp::IN,
+                        pd::IN,
                         &["sh"],
                     )]),
                 ),
@@ -448,19 +448,19 @@ pub(crate) mod tests {
             replicas: 0,
             output: vec![
                 new_rule(
-                    PeerRoleType::VOTER,
+                    pd::VOTER,
                     2,
                     new_constraints_direct(vec![
-                        new_constraint_direct("zone", LabelConstraintOp::IN, &["sh"]),
-                        new_constraint_direct("zone", LabelConstraintOp::NOT_IN, &["bj"]),
+                        new_constraint_direct("zone", pd::IN, &["sh"]),
+                        new_constraint_direct("zone", pd::NOT_IN, &["bj"]),
                     ]),
                 ),
                 new_rule(
-                    PeerRoleType::FOLLOWER,
+                    pd::FOLLOWER,
                     1,
                     new_constraints_direct(vec![new_constraint_direct(
                         "zone",
-                        LabelConstraintOp::IN,
+                        pd::IN,
                         &["sh"],
                     )]),
                 ),
@@ -486,7 +486,7 @@ pub(crate) mod tests {
 
         for test in tests {
             let comment = format!("[{}]", test.name);
-            let result = new_rules(&PeerRoleType::VOTER, test.replicas, test.input);
+            let result = new_rules(&pd::VOTER, test.replicas, test.input);
             match test.err {
                 None => match_rules(
                     &test.output,

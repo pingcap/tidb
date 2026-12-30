@@ -143,9 +143,7 @@ fn prepared_execution_uses_the_ast_parsed_at_prepare_time() {
 #[test]
 fn a_select_over_stored_enum_and_set_columns_answers_with_their_names() {
     let (mut session, cluster) = open_session();
-    let row = tidb_tablecodec::encode_table_row(
-        None,
-        &[
+    let row = tidb_tablecodec::encode_table_row(None, &[
             Datum::new_enum(
                 tidb_datatype::MysqlEnum::new("Y", 2),
                 tidb_charset::Collation::Binary,
@@ -154,16 +152,12 @@ fn a_select_over_stored_enum_and_set_columns_answers_with_their_names() {
                 tidb_datatype::MysqlSet::new("Select,Grant", 1 | 8),
                 tidb_charset::Collation::Binary,
             ),
-        ],
-        &[2, 3],
-        true,
-        None,
-    )
+        ], &[2, 3], true, None)
     .expect("the seeded account row encodes");
     cluster.committed.lock().expect("committed").insert(
         tidb_tablecodec::table_key::encode_row_key_with_handle(
             104,
-            &tidb_tablecodec::table_key::RecordHandle::Int(1),
+            &tidb_tablecodec::table_key::TableHandle::Int(1),
         ),
         row,
     );

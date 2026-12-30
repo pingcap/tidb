@@ -12,6 +12,7 @@ use tidb_goruntime::sync::RwLock;
 use tidb_goruntime::chan::{Receiver, Sender, bounded};
 use tidb_goruntime::select_biased;
 use tidb_datatype::Datum;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_lightning_backend::EngineWriter;
 use tidb_lightning_metric::Common;
@@ -422,32 +423,6 @@ pub struct ChunkProcessor<'a> {
     logger: Logger,
 }
 
-/// What a chunk processor delivers through: Go's `logger`, `diskQuotaLock`,
-/// `dataWriter` and `indexWriter` parameters.
-pub struct DeliverTo<'a> {
-    /// Go `logger`.
-    pub logger: &'a Logger,
-    /// Go `diskQuotaLock`: held for reading around each delivery, so that the
-    /// disk quota check can stop all writes.
-    pub disk_quota_lock: &'a RwLock<()>,
-    /// Go `dataWriter`.
-    pub data_writer: &'a mut dyn EngineWriter,
-    /// Go `indexWriter`.
-    pub index_writer: &'a mut dyn EngineWriter,
-}
-
-impl<'a> DeliverTo<'a> {
-    fn deliver(self, logger: &Logger) -> DataDeliver<'a> {
-        DataDeliver {
-            logger: logger.clone(),
-            disk_quota_lock: self.disk_quota_lock,
-            data_writer: self.data_writer,
-            index_writer: self.index_writer,
-            deliver_total_dur: Duration::ZERO,
-        }
-    }
-}
-
 impl<'a> ChunkProcessor<'a> {
     /// Go `NewFileChunkProcessor`.
     pub fn new_file(
@@ -455,17 +430,18 @@ impl<'a> ChunkProcessor<'a> {
         encoder: &'a mut TableKVEncoder,
         keyspace: &'a [u8],
         chunk: &Chunk,
-        to: DeliverTo<'a>,
+        mut deliver: DataDeliver<'a>,
         collector: Option<&'a dyn tidb_dxf_execute::Collector>,
     ) -> Self {
         let key = chunk.get_key();
         let logger =
-            to.logger.with_fields(&[Field::string("key", &key), Field::new("chunkSize", Value::I64(chunk.get_size()))]);
+            deliver.logger.with_fields(&[Field::string("key", &key), Field::new("chunkSize", Value::I64(chunk.get_size()))]);
+        deliver.logger = logger.clone();
         let reader = ParserEncodeReader { parser, end_offset: chunk.end_offset, filename: key.clone() };
         Self {
             source_type: "file",
             enc: ChunkEncoder::new(key, Box::new(reader), chunk.offset, collector, encoder, keyspace),
-            deliver: to.deliver(&logger),
+            deliver,
             logger,
         }
     }
@@ -475,16 +451,17 @@ impl<'a> ChunkProcessor<'a> {
         chunk_ch: Receiver<QueryChunk>,
         encoder: &'a mut TableKVEncoder,
         keyspace: &'a [u8],
-        to: DeliverTo<'a>,
+        mut deliver: DataDeliver<'a>,
         collector: Option<&'a dyn tidb_dxf_execute::Collector>,
     ) -> Self {
         let chunk_name = "import-from-select";
-        let logger = to.logger.with_fields(&[Field::string("key", chunk_name)]);
+        let logger = deliver.logger.with_fields(&[Field::string("key", chunk_name)]);
+        deliver.logger = logger.clone();
         let reader = QueryChunkEncodeReader::new(chunk_ch);
         Self {
             source_type: "query",
             enc: ChunkEncoder::new(chunk_name.to_owned(), Box::new(reader), -1, collector, encoder, keyspace),
-            deliver: to.deliver(&logger),
+            deliver,
             logger,
         }
     }
@@ -535,15 +512,27 @@ fn context_error(ctx: &Context) -> ChunkError {
 }
 
 /// Go `dataDeliver`.
-struct DataDeliver<'a> {
+pub struct DataDeliver<'a> {
     logger: Logger,
+    /// Held for reading around each delivery, so that the disk quota check
+    /// can stop all writes.
     disk_quota_lock: &'a RwLock<()>,
     data_writer: &'a mut dyn EngineWriter,
     index_writer: &'a mut dyn EngineWriter,
     deliver_total_dur: Duration,
 }
 
-impl DataDeliver<'_> {
+impl<'a> DataDeliver<'a> {
+    /// A deliverer to the chunk's two engines.
+    pub fn new(
+        logger: &Logger,
+        disk_quota_lock: &'a RwLock<()>,
+        data_writer: &'a mut dyn EngineWriter,
+        index_writer: &'a mut dyn EngineWriter,
+    ) -> Self {
+        Self { logger: logger.clone(), disk_quota_lock, data_writer, index_writer, deliver_total_dur: Duration::ZERO }
+    }
+
     /// Go `dataDeliver.deliverLoop`.
     fn deliver_loop(&mut self, ctx: &Context, rx: &Receiver<EncodedKvGroupBatch>) -> Result<(), ChunkError> {
         let metrics = tidb_lightning_metric::get_common_metric(ctx);

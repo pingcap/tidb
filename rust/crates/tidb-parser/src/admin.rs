@@ -163,11 +163,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::CLEANUP)?;
         self.expect_kw(kw::TABLE)?;
         self.expect_kw(kw::LOCK)?;
-        let mut tables = vec![self.parse_table_name()?];
-        while self.is_op(",") {
-            self.advance();
-            tables.push(self.parse_table_name()?);
-        }
+        let tables = self.parse_comma_list(Self::parse_table_name)?;
         Ok(CleanupTableLockStmt { tables })
     }
 
@@ -177,11 +173,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::CHECK)?;
         if self.is_kw(kw::TABLE) {
             self.advance();
-            let mut tables = vec![self.parse_table_name()?];
-            while self.is_op(",") {
-                self.advance();
-                tables.push(self.parse_table_name()?);
-            }
+            let tables = self.parse_comma_list(Self::parse_table_name)?;
             return Ok(AdminCheckStmt::Table { tables });
         }
         if self.is_kw(kw::INDEX) {
@@ -193,19 +185,14 @@ impl<'sql> Parser<'sql> {
             let index = self.parse_identifier()?;
             let mut handle_ranges = Vec::new();
             if self.is_op("(") {
-                loop {
-                    self.expect_op("(")?;
-                    let begin = self.parse_int64_num()?;
-                    self.expect_op(",")?;
-                    let end = self.parse_int64_num()?;
-                    self.expect_op(")")?;
-                    handle_ranges.push(AdminCheckHandleRange { begin, end });
-                    if self.is_op(",") {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
+                handle_ranges = self.parse_comma_list(|parser| {
+                    parser.expect_op("(")?;
+                    let begin = parser.parse_int64_num()?;
+                    parser.expect_op(",")?;
+                    let end = parser.parse_int64_num()?;
+                    parser.expect_op(")")?;
+                    Ok(AdminCheckHandleRange { begin, end })
+                })?;
             }
             return Ok(AdminCheckStmt::Index {
                 table,
@@ -222,11 +209,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::ADMIN)?;
         self.expect_kw(kw::CHECKSUM)?;
         self.expect_kw(kw::TABLE)?;
-        let mut tables = vec![self.parse_table_name()?];
-        while self.is_op(",") {
-            self.advance();
-            tables.push(self.parse_table_name()?);
-        }
+        let tables = self.parse_comma_list(Self::parse_table_name)?;
         Ok(AdminChecksumStmt { tables })
     }
 
@@ -374,12 +357,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `NumList`.
     pub(crate) fn parse_num_list(&mut self) -> PResult<Vec<i64>> {
-        let mut numbers = vec![self.parse_int64_num()?];
-        while self.is_op(",") {
-            self.advance();
-            numbers.push(self.parse_int64_num()?);
-        }
-        Ok(numbers)
+        self.parse_comma_list(Self::parse_int64_num)
     }
 
     /// Parses Go's value-less `ADMIN SHOW DDL` leaf after its typed JOBS and

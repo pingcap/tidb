@@ -22,9 +22,9 @@ use std::cell::RefCell;
 use super::*;
 use tidb_datatype::{Datum, FieldType};
 use tidb_proto::{errorpb, metapb, KvrpcMutation, KvrpcOp};
-use tidb_tablecodec::table_key::{encode_row_key, encode_row_key_with_handle, RecordHandle};
+use tidb_tablecodec::table_key::{encode_row_key, encode_row_key_with_handle, TableHandle};
 use tidb_unistore_dbreader::{
-    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
+    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult,
 };
 use tidb_unistore_tikv::mvcc_store::MvccStore;
 
@@ -45,7 +45,7 @@ fn physical_key(key: &[u8]) -> Vec<u8> {
 fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
     let key = physical_key(&key);
     store
-        .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+        .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
             mutations: vec![KvrpcMutation {
                 op: KvrpcOp::Put as i32,
                 key: key.clone(),
@@ -54,14 +54,14 @@ fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
             }],
             primary_lock: key.clone(),
             start_version: 10,
-            ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+            ..tidb_proto::kvrpcpb::PrewriteRequest::default()
         })
         .expect("prewrites");
     store.commit(&[key], 10, 11).expect("commits");
 }
 
 fn row_key(handle: i64) -> Vec<u8> {
-    encode_row_key_with_handle(TABLE_ID, &RecordHandle::Int(handle))
+    encode_row_key_with_handle(TABLE_ID, &TableHandle::Int(handle))
 }
 
 fn mvcc_key(row_key: &[u8]) -> Vec<u8> {
@@ -156,7 +156,7 @@ impl<'s> RegionStore<'s> {
 }
 
 impl DbReader for RegionStore<'_> {
-    fn scan(&self, req: &ScanReq) -> Vec<KvPair> {
+    fn scan(&self, req: &tidb_proto::kvrpcpb::ScanRequest) -> Vec<KvPair> {
         self.store.scan(req)
     }
 

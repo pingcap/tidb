@@ -20,7 +20,7 @@
 //! into the timer's zone, `TimerRecord.NextEventTime` evaluates the schedule
 //! against the watermark's zone, and the upstream tests compare the zone as
 //! part of the value. Rust's `chrono::DateTime<Tz>` fixes the zone in the type,
-//! so this module pairs a UTC instant with `tidb_timeutil::TimeZone` and
+//! so this module pairs a UTC instant with `tidb_timeutil::SessionTimeZone` and
 //! reimplements exactly the `time` operations this package uses:
 //! `Now`, `Unix`, `UnixMilli`, `Date`, `IsZero`, `Add`, `Sub`, `AddDate`,
 //! `Truncate`, `In`, and the local calendar accessors the cron evaluator needs.
@@ -35,7 +35,7 @@
 use chrono::{
     DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone as _, Timelike, Utc,
 };
-use tidb_timeutil::TimeZone;
+use tidb_timeutil::SessionTimeZone;
 
 /// Nanoseconds in a second, as Go's `time.Second`.
 pub const SECOND: i64 = 1_000_000_000;
@@ -48,7 +48,7 @@ pub const HOUR: i64 = 60 * MINUTE;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoTime {
     instant: DateTime<Utc>,
-    location: TimeZone,
+    location: SessionTimeZone,
 }
 
 fn zero_instant() -> DateTime<Utc> {
@@ -72,7 +72,7 @@ impl GoTime {
     pub fn zero() -> Self {
         Self {
             instant: zero_instant(),
-            location: TimeZone::Named(tidb_go_zoneinfo::Location::UTC),
+            location: SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC),
         }
     }
 
@@ -80,7 +80,7 @@ impl GoTime {
     pub fn now() -> Self {
         Self {
             instant: Utc::now(),
-            location: TimeZone::Local,
+            location: SessionTimeZone::Local,
         }
     }
 
@@ -93,7 +93,7 @@ impl GoTime {
             + Duration::nanoseconds(nanoseconds);
         Self {
             instant,
-            location: TimeZone::Local,
+            location: SessionTimeZone::Local,
         }
     }
 
@@ -116,7 +116,7 @@ impl GoTime {
         minute: i32,
         second: i32,
         nanosecond: i64,
-        location: &TimeZone,
+        location: &SessionTimeZone,
     ) -> Self {
         let zero_based = month - 1;
         let year = year + zero_based.div_euclid(12);
@@ -136,7 +136,7 @@ impl GoTime {
 
     /// The instant `instant` seen in `location`: Go's `t.In(loc)` of a time
     /// built elsewhere.
-    pub fn from_instant(instant: DateTime<Utc>, location: &TimeZone) -> Self {
+    pub fn from_instant(instant: DateTime<Utc>, location: &SessionTimeZone) -> Self {
         Self {
             instant,
             location: location.clone(),
@@ -202,7 +202,7 @@ impl GoTime {
     }
 
     /// Go `t.In(loc)`.
-    pub fn in_location(&self, location: &TimeZone) -> Self {
+    pub fn in_location(&self, location: &SessionTimeZone) -> Self {
         Self {
             instant: self.instant,
             location: location.clone(),
@@ -210,7 +210,7 @@ impl GoTime {
     }
 
     /// Go `t.Location()`.
-    pub fn location(&self) -> &TimeZone {
+    pub fn location(&self) -> &SessionTimeZone {
         &self.location
     }
 
@@ -249,13 +249,13 @@ impl GoTime {
     /// The local wall clock in this value's location.
     pub fn naive_local(&self) -> NaiveDateTime {
         match &self.location {
-            TimeZone::Local => Local
+            SessionTimeZone::Local => Local
                 .from_utc_datetime(&self.instant.naive_utc())
                 .naive_local(),
-            TimeZone::Named(zone) => zone
+            SessionTimeZone::Named(zone) => zone
                 .from_utc_datetime(&self.instant.naive_utc())
                 .naive_local(),
-            TimeZone::Fixed { offset_secs, .. } => {
+            SessionTimeZone::Fixed { offset_secs, .. } => {
                 self.instant.naive_utc() + Duration::seconds(i64::from(*offset_secs))
             }
         }
@@ -301,11 +301,11 @@ impl GoTime {
         self.naive_local().nanosecond()
     }
 
-    fn from_local(naive: NaiveDateTime, location: &TimeZone) -> Self {
+    fn from_local(naive: NaiveDateTime, location: &SessionTimeZone) -> Self {
         let instant = match location {
-            TimeZone::Local => tidb_go_zoneinfo::date(&Local, naive).to_utc(),
-            TimeZone::Named(zone) => tidb_go_zoneinfo::date(zone, naive).to_utc(),
-            TimeZone::Fixed { offset_secs, .. } => {
+            SessionTimeZone::Local => tidb_go_zoneinfo::date(&Local, naive).to_utc(),
+            SessionTimeZone::Named(zone) => tidb_go_zoneinfo::date(zone, naive).to_utc(),
+            SessionTimeZone::Fixed { offset_secs, .. } => {
                 Utc.from_utc_datetime(&(naive - Duration::seconds(i64::from(*offset_secs))))
             }
         };
@@ -325,7 +325,7 @@ mod tests {
         assert!(GoTime::zero().is_zero());
         assert!(!GoTime::now().is_zero());
 
-        let base = GoTime::from_unix(0, 0).in_location(&TimeZone::Named(tidb_go_zoneinfo::Location::UTC));
+        let base = GoTime::from_unix(0, 0).in_location(&SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC));
         assert_eq!(base.unix(), 0);
         assert_eq!(base.add(HOUR).unix(), 3600);
         assert_eq!(base.add(HOUR).sub(&base), HOUR);
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn date_normalizes_like_go() {
-        let utc = TimeZone::Named(tidb_go_zoneinfo::Location::UTC);
+        let utc = SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC);
         // Go: time.Date(2021, 13, 1, ...) == 2022-01-01.
         let rolled = GoTime::date(2021, 13, 1, 0, 0, 0, 0, &utc);
         assert_eq!((rolled.year(), rolled.month(), rolled.day()), (2022, 1, 1));
@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn weekday_is_sunday_based() {
-        let utc = TimeZone::Named(tidb_go_zoneinfo::Location::UTC);
+        let utc = SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC);
         // 2021-11-21 was a Sunday.
         assert_eq!(GoTime::date(2021, 11, 21, 0, 0, 0, 0, &utc).weekday(), 0);
         assert_eq!(GoTime::date(2021, 11, 19, 0, 0, 0, 0, &utc).weekday(), 5);

@@ -17,8 +17,8 @@ use tidb_ingestor_engineapi::ConflictInfo;
 use tidb_log::{Field, Logger, Value};
 
 use crate::collect_conflicts::handle_conflicted_kvs;
-use crate::proto::{self, ConflictResolutionStepMeta, TaskMeta};
-use crate::task_executor::{as_std, new_table_importer, step_err, StepImporter};
+use crate::proto::{self, BaseExternalMeta as _, ConflictResolutionStepMeta, TaskMeta};
+use crate::task_executor::{as_std, get_table_importer, step_err, StepImporter};
 use crate::{plain, Error};
 
 /// Go `conflictResolutionStepExecutor`.
@@ -88,7 +88,7 @@ impl ConflictResolutionStepExecutor {
     ) -> Result<(), Error> {
         let ti = self.table_importer.get()?;
         let mut step_meta: ConflictResolutionStepMeta = proto::unmarshal(&subtask.meta)?;
-        step_meta.read_external(ctx, obj_store.as_ref())?;
+        step_meta.read_json_from_external_storage(ctx, obj_store.as_ref())?;
         let concurrency = self.get_resource().cpu.capacity().max(1) as usize;
         for (kv_group, ci) in step_meta.infos.infos() {
             let mut result = self.resolve_conflicts_of_kv_group(ctx, &ti, obj_store, concurrency, kv_group, ci);
@@ -128,7 +128,7 @@ impl ConflictResolutionStepExecutor {
                     ti.controller.table.clone(),
                     self.logger.clone(),
                     Arc::clone(&store),
-                    ti.key_space(),
+                    ti.get_key_space(),
                     kv_group,
                     encoder,
                     Some(Arc::clone(&progress)),
@@ -151,7 +151,7 @@ pub(crate) fn create_encoders(concurrency: usize, ti: &TableImporter) -> Result<
 impl StepExecutor for ConflictResolutionStepExecutor {
     /// Go `Init`.
     fn init(&self, ctx: &Context) -> StepResult<()> {
-        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?;
+        let ti = get_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?;
         self.table_importer.set(ti);
         Ok(())
     }

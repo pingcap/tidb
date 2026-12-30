@@ -22,12 +22,14 @@
 //! the next — a combination that never existed and whose row counts would not
 //! add up. Everything below is read at a single `start_ts`.
 
+use tidb_datatype::DatumRow as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_datatype::FieldType;
 use tidb_model::table_info::TableInfo;
+use tidb_stats::CopyIntent;
 use tidb_stats_handle_cache::{StatsMetaRow, StatsRefreshSource, UpdateError};
 
 use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
@@ -134,7 +136,18 @@ fn load_needed_histograms_on(
                     return Ok(());
                 }
                 if let Some(loaded) = read_item_from_storage(sctx, item.table_id, true, item.id, None, true)? {
-                    shared.update_item(item.table_id, loaded, &target.table);
+                    let Some(index) = loaded.to_index(item.table_id, &target.table) else {
+                        return Ok(());
+                    };
+                    shared.update_table(item.table_id, CopyIntent::IndexMapWritable, |table| {
+                        if index.is_analyzed() {
+                            table.hist_coll.stats_version = i32::try_from(index.stats_version).unwrap_or(i32::MAX);
+                            table.last_analyze_version =
+                                table.last_analyze_version.max(index.histogram.last_update_version);
+                        }
+                        table.hist_coll.set_index(item.id, index);
+                        Ok(())
+                    });
                 }
                 return Ok(());
             }
@@ -146,21 +159,14 @@ fn load_needed_histograms_on(
                 return Ok(());
             }
             if !analyzed {
-                let empty = ClusterStatsItem {
-                    id: item.id,
-                    is_index: false,
-                    stats_ver: 0,
-                    flag: 0,
-                    load_status: tidb_stats::StatsLoadedStatus::default(),
-                    histogram: tidb_stats::Histogram {
-                        id: item.id,
-                        ..tidb_stats::Histogram::default()
-                    },
-                    topn: None,
-                    cms: None,
-                    fm_sketch: None,
+                let Some(info) = target.table.find_column_by_id(item.id) else {
+                    return Ok(());
                 };
-                shared.update_item(item.table_id, empty, &target.table);
+                let empty = tidb_stats::empty_column(item.table_id, target.table.pk_is_handle, info);
+                shared.update_table(item.table_id, CopyIntent::ColumnMapWritable, |table| {
+                    table.hist_coll.set_column(item.id, empty);
+                    Ok(())
+                });
                 return Ok(());
             }
             if let Some(loaded) = read_item_from_storage(
@@ -171,7 +177,18 @@ fn load_needed_histograms_on(
                 Some(column_type),
                 requested.full_load,
             )? {
-                shared.update_item(item.table_id, loaded, &target.table);
+                let Some(column) = loaded.to_column(item.table_id, &target.table) else {
+                    return Ok(());
+                };
+                shared.update_table(item.table_id, CopyIntent::ColumnMapWritable, |table| {
+                    if column.is_analyzed() {
+                        table.last_analyze_version =
+                            table.last_analyze_version.max(column.histogram.last_update_version);
+                        table.hist_coll.stats_version = i32::try_from(column.stats_version).unwrap_or(i32::MAX);
+                    }
+                    table.hist_coll.set_column(item.id, column);
+                    Ok(())
+                });
             }
             Ok(())
         })();
@@ -242,7 +259,7 @@ fn read_item_from_storage<C: tidb_stats_handle_util::StatsSessionContext + ?Size
             histogram.null_count,
             histogram.tot_col_size,
             histogram.correlation,
-            read::Priority::High,
+            tidb_kv::Priority::High,
         )?;
         (cms, topn) =
             read::cm_sketch_and_top_n_from_storage_with_high_priority(sctx, table_id, is_index, id, stats_ver)?;
@@ -316,21 +333,15 @@ impl StatsRefreshSource for SessionStatsRefreshSource<'_> {
                 &[],
             )
             .map_err(|error| SystemTableError::Snapshot(error.message))?;
-        // Go `row.GetInt64`/`row.GetUint64`: one eight-byte slot either way.
-        let int = |row: &[tidb_datatype::Datum], index: usize| match row.get(index) {
-            Some(tidb_datatype::Datum::Int(value)) => *value,
-            Some(tidb_datatype::Datum::UInt(value)) => *value as i64,
-            _ => 0,
-        };
         Ok(rows
             .iter()
             .map(|row| StatsMetaRow {
-                version: int(row, 0) as u64,
-                physical_id: int(row, 1),
-                modify_count: int(row, 2),
-                count: int(row, 3),
-                snapshot: int(row, 4) as u64,
-                latest_histogram_version: int(row, 5) as u64,
+                version: row.get_uint64(0),
+                physical_id: row.get_int64(1),
+                modify_count: row.get_int64(2),
+                count: row.get_int64(3),
+                snapshot: row.get_uint64(4),
+                latest_histogram_version: row.get_uint64(5),
             })
             .collect())
     }

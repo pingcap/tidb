@@ -42,13 +42,13 @@ use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::column_refs;
 
 use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_cardinality::join::estimate_full_join_row_count;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_property::stats_info::StatsInfo;
 
 use super::fold::{Descend, OwnedRewrite, RewriteFailure, fold_owned};
-use super::plan_context::{RuleContext, add_selection, apply_predicate_simplification, conds_to_table_dual};
+use super::plan_context::{RuleContext, add_selection, apply_predicate_simplification, conds_2_table_dual};
 use super::schema_producer;
 use super::{
     BaseLogicalPlan, LogicalLimit, LogicalMaxOneRow, LogicalPlan, LogicalProjection,
@@ -73,7 +73,7 @@ fn child_schemas(node: &LogicalPlan) -> smallvec::SmallVec<[std::sync::Arc<Schem
 /// Go `BuildLogicalJoinSchema(joinType, join)` (`logical_join.go:2243`): the
 /// schema a join exposes, from its children's.
 #[must_use]
-pub fn build_logical_join_schema(join_type: LogicalJoinType, join: &LogicalPlan) -> Option<Schema> {
+pub fn build_logical_join_schema(join_type: JoinType, join: &LogicalPlan) -> Option<Schema> {
     let children = join.children();
     merge_join_schema(join_type, children[0].schema(), || children[1].schema(), || join.schema())
 }
@@ -89,15 +89,15 @@ pub fn build_logical_join_schema(join_type: LogicalJoinType, join: &LogicalPlan)
 /// Go dereferences the left schema everywhere except in the inner merge,
 /// whose `MergeSchema` takes nil: `None` is two children without a schema.
 pub fn merge_join_schema<'a>(
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     left: Option<&Schema>,
     right: impl FnOnce() -> Option<&'a Schema>,
     own: impl FnOnce() -> Option<&'a Schema>,
 ) -> Option<Schema> {
     let left_schema = || left.expect("the join's left child has a schema");
     match join_type {
-        LogicalJoinType::Semi | LogicalJoinType::AntiSemi => return Some(left_schema().clone()),
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
+        JoinType::Semi | JoinType::AntiSemi => return Some(left_schema().clone()),
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => {
             let mut schema = left_schema().clone();
             let marker = own().and_then(|own| own.columns.last()).expect("the join has its marker column");
             schema.append([marker.clone()]);
@@ -108,9 +108,9 @@ pub fn merge_join_schema<'a>(
     let mut schema = tidb_expr::schema::merge_schema(left, right())?;
     let total = schema.len();
     let nullable = match join_type {
-        LogicalJoinType::LeftOuter => left_schema().len()..total,
-        LogicalJoinType::RightOuter => 0..left_schema().len(),
-        LogicalJoinType::FullOuter => 0..total,
+        JoinType::LeftOuter => left_schema().len()..total,
+        JoinType::RightOuter => 0..left_schema().len(),
+        JoinType::FullOuter => 0..total,
         _ => return Some(schema),
     };
     tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, nullable.start, nullable.end);
@@ -146,7 +146,7 @@ fn used_column_schema(node: &LogicalPlan) -> Option<&Schema> {
 
 /// Go `getAllJoinLeaf`: DataSource, Aggregation, and Projection each start a
 /// new leaf schema; every other operator contributes the leaves of its children.
-fn all_join_leaf_schemas(node: &LogicalPlan) -> Vec<std::sync::Arc<Schema>> {
+fn get_all_join_leaf(node: &LogicalPlan) -> Vec<std::sync::Arc<Schema>> {
     match node {
         LogicalPlan::DataSource(_) | LogicalPlan::Aggregation(_) | LogicalPlan::Projection(_) => {
             vec![effective_schema(node)]
@@ -154,7 +154,7 @@ fn all_join_leaf_schemas(node: &LogicalPlan) -> Vec<std::sync::Arc<Schema>> {
         _ => node
             .children()
             .iter()
-            .flat_map(all_join_leaf_schemas)
+            .flat_map(get_all_join_leaf)
             .collect(),
     }
 }
@@ -182,12 +182,8 @@ pub fn wrap_with_projection(
         .schema_shared()
         .cloned()
         .ok_or_else(|| PlanError::internal("LogicalJoin.getProj: child has no schema"))?;
-    let expressions = schema
-        .columns
-        .iter()
-        .cloned()
-        .map(Expression::Column)
-        .collect();
+    let expressions = tidb_expr::column::column_2_exprs(&schema
+        .columns);
     let query_block_offset = child.base().base.query_block_offset();
     let owned = std::mem::replace(child, LogicalPlan::TableDual(Box::new(LogicalTableDual::default())));
     let mut projection = LogicalProjection::new(
@@ -346,7 +342,7 @@ fn update_join_equal_conditions(
     // Keep LeftOuterSemiJoin LogicalApply on its existing path: Apply
     // evaluates each outer row directly and moves any NA keys back into other
     // conditions anyway.
-    if is_apply && join.join_type == LogicalJoinType::LeftOuterSemi {
+    if is_apply && join.join_type == JoinType::LeftOuterSemi {
         return Ok(());
     }
     // If regular EqualConditions (e.g. a correlation predicate) already
@@ -354,7 +350,7 @@ fn update_join_equal_conditions(
     // mixing normal and NA keys.
     let can_use_na_keys = matches!(
         join.join_type,
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiSemi | LogicalJoinType::AntiLeftOuterSemi
+        JoinType::LeftOuterSemi | JoinType::AntiSemi | JoinType::AntiLeftOuterSemi
     );
     if !can_use_na_keys || !join.equal_conditions.is_empty() || !ctx.enable_null_aware_anti_join {
         return Ok(());
@@ -658,7 +654,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
             }
             // `LogicalApply` embeds `LogicalJoin`, whose method it inherits.
             LogicalPlan::Join(_) | LogicalPlan::Apply(_) => {
-                let all_join_leaf: Vec<_> = node.children().iter().flat_map(all_join_leaf_schemas).collect();
+                let all_join_leaf: Vec<_> = node.children().iter().flat_map(get_all_join_leaf).collect();
                 let join = match node {
                     LogicalPlan::Join(op) => &mut **op,
                     LogicalPlan::Apply(op) => &mut op.join,
@@ -870,7 +866,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     return (child, Vec::new());
                 }
                 let simplified = apply_predicate_simplification(self.ctx, ret, true, None);
-                if let Some(dual) = conds_to_table_dual(
+                if let Some(dual) = conds_2_table_dual(
                     self.ctx,
                     &simplified,
                     Some(&own_schema),
@@ -1263,7 +1259,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 let base = &node.base().base;
                 let mut projection = LogicalProjection::new(
                     BaseLogicalPlan::new(self.ctx.allocator, LogicalProjection::TYPE, base.query_block_offset()),
-                    parent_used_cols.iter().cloned().map(Expression::Column).collect(),
+                    tidb_expr::column::column_2_exprs(&parent_used_cols),
                 );
                 projection.base.base.set_stats_shared(base.stats_shared().cloned());
                 projection.base.base.set_schema(Some(Schema::new(parent_used_cols)));
@@ -1292,7 +1288,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 let join_type = match &node {
                     LogicalPlan::Join(op) => op.join_type,
                     LogicalPlan::Apply(op) => op.join.join_type,
-                    _ => LogicalJoinType::Inner,
+                    _ => JoinType::Inner,
                 };
                 let mut schema = merge_join_schema(
                     join_type,
@@ -1306,7 +1302,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                     return (node, ());
                 }
                 let mut parent_used_cols = parent_used_cols;
-                if matches!(join_type, LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi) {
+                if matches!(join_type, JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi) {
                     if let Some(last) = schema.columns.last().cloned() {
                         parent_used_cols.push(last);
                     }
@@ -1380,12 +1376,8 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                         ) {
                             return child;
                         }
-                        let expressions = schema
-                            .columns
-                            .iter()
-                            .cloned()
-                            .map(Expression::Column)
-                            .collect();
+                        let expressions = tidb_expr::column::column_2_exprs(&schema
+                            .columns);
                         let mut projection = LogicalProjection::new(
                             BaseLogicalPlan::new(
                                 self.ctx.allocator,
@@ -1462,14 +1454,14 @@ impl PushDownTopN<'_> {
         child_count: usize,
     ) -> Descend<Option<Box<LogicalTopN>>, ()> {
         let outer_idx = match op.join_type {
-            LogicalJoinType::LeftOuter
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi => Some(0usize),
-            LogicalJoinType::RightOuter => Some(1usize),
-            LogicalJoinType::Inner
-            | LogicalJoinType::Semi
-            | LogicalJoinType::AntiSemi
-            | LogicalJoinType::FullOuter => None,
+            JoinType::LeftOuter
+            | JoinType::LeftOuterSemi
+            | JoinType::AntiLeftOuterSemi => Some(0usize),
+            JoinType::RightOuter => Some(1usize),
+            JoinType::Inner
+            | JoinType::Semi
+            | JoinType::AntiSemi
+            | JoinType::FullOuter => None,
         };
         let Some(outer_idx) = outer_idx else {
             self.stash.push(match topn {
@@ -1931,10 +1923,6 @@ pub fn split_cnf(predicates: &[Expression]) -> Vec<Expression> {
 ///   the two scans that means fabricating an estimate, so they refuse until
 ///   the access-path/selectivity machinery lands. Refusing is the safe
 ///   direction.
-/// * `SessionVars.TiDBOptJoinReorderThreshold` and
-///   `SessionVars.RiskGroupNDVSkewRatio` arrive as parameters;
-///   `DefTiDBOptJoinReorderThreshold` is `0`, which is what
-///   [`LogicalPlan::recursive_derive_stats`] passes.
 /// What a `DeriveStats` walk reads off Go's `p.SCtx()`, handed to every
 /// operator's derivation and to core's [`DataSourceStatsDeriver`].
 pub struct DeriveStatsEnv<'a> {
@@ -2250,32 +2238,6 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
 /// statistics onto every node (each operator's body calls its own
 /// `set_stats`), and returns the root's `(profile, reload)` answer.
 pub fn recursive_derive_stats(
-    plan: LogicalPlan,
-    col_groups: Vec<Vec<tidb_expr::column::Column>>,
-    join_reorder_threshold: i32,
-    data_source_stats: &dyn DataSourceStatsDeriver,
-) -> (LogicalPlan, Result<(StatsInfo, bool), PlanError>) {
-    let env = DeriveStatsEnv {
-        expr_pushdown_blacklist: &Default::default(),
-        eval_context: &tidb_exprctx::NoColumns,
-        builder: &tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns),
-        estimator_options: &Default::default(),
-        join_reorder_threshold,
-        group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-        scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
-        opt_prefix_index_single_scan: true,
-        index_merge_enabled: tidb_vardef::defaults::DEF_TIDB_ENABLE_INDEX_MERGE,
-        use_plan_cache: false,
-        range_max_size: 64 * 1024 * 1024,
-        selectivity_factor: tidb_planner_core_cost::SELECTION_FACTOR,
-        range_fallback_handler: None,
-        rule_context: None,
-    };
-    derive_stats_in(plan, col_groups, env, data_source_stats, false)
-}
-
-/// Derives stats using the session settings shared by logical optimization.
-pub fn recursive_derive_stats_with_context(
     plan: LogicalPlan,
     col_groups: Vec<Vec<tidb_expr::column::Column>>,
     context: &RuleContext<'_>,

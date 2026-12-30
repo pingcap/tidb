@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use tidb_ddl::ddl_delete_range::DelRangeTask;
 use tidb_unistore::cluster::{bootstrap_with_multi_stores, Cluster};
 use tidb_unistore::mock::StorePdClient;
-use tidb_unistore_tikv::mock_pd::{AdvanceTxnSafePointResult as PdAdvanceTxnSafePointResult, GcState};
+use tidb_kv::driver::gc::GcState;
 use tikv_client::oracle::oracles::MockOracle;
 use tikv_client::proto::keyspacepb::{keyspace_meta, KeyspaceMeta};
 use tikv_client::proto::{kvrpcpb, metapb};
@@ -432,12 +432,12 @@ impl Suite {
             .map_or(NULL_KEYSPACE_ID, keyspace_id);
         self.mock_pd()
             .gc_states()
-            .gc_states_client(keyspace)
+            .get_gc_states_client(keyspace)
             .get_gc_state(false)
     }
 
     /// Go `s.pdClient.GetGCInternalController(keyspace).AdvanceTxnSafePoint`.
-    fn advance_txn_safe_point(&self, target: u64) -> PdAdvanceTxnSafePointResult {
+    fn advance_txn_safe_point(&self, target: u64) -> AdvanceTxnSafePointResult {
         let keyspace = self
             .tikv
             .keyspace_meta()
@@ -445,7 +445,7 @@ impl Suite {
             .map_or(NULL_KEYSPACE_ID, keyspace_id);
         self.mock_pd()
             .gc_states()
-            .gc_internal_controller(keyspace)
+            .get_gc_internal_controller(keyspace)
             .advance_txn_safe_point(target)
             .unwrap()
     }
@@ -869,7 +869,7 @@ fn test_prepare_gc() {
     assert_ne!(0, last_txn_safe_point);
     s.mock_pd()
         .gc_states()
-        .gc_states_client(NULL_KEYSPACE_ID)
+        .get_gc_states_client(NULL_KEYSPACE_ID)
         .set_gc_barrier("a", last_txn_safe_point, Duration::MAX)
         .unwrap();
     s.add_offset(40 * MINUTE);
@@ -2602,7 +2602,7 @@ impl GcAffinityMockPdClient {
         ids.filter_map(|id| {
             groups.get(&id).map(|count| {
                 let mut state = tidb_domain_affinity::AffinityGroupState::default();
-                state.group.id = id.clone();
+                state.affinity_group.id = id.clone();
                 state.range_count = *count as i64;
                 (id, state)
             })
@@ -2640,7 +2640,7 @@ impl tidb_domain_affinity::PdAffinityClient for GcAffinityMockPdClient {
     fn get_region_label_rules_by_ids(
         &self,
         _: &[String],
-    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+    ) -> Result<Vec<tidb_domain_affinity::LabelRule>, tidb_domain_affinity::PdHttpError> {
         unreachable!("GetRegionLabelRulesByIDs")
     }
 

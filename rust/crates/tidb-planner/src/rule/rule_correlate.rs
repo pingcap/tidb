@@ -22,7 +22,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::extract_cor_columns;
-use tidb_planner_core_base::{LogicalJoinType, PlanError};
+use tidb_planner_core_base::{JoinType, PlanError};
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::limit::LogicalLimit;
@@ -178,8 +178,8 @@ impl CorrelateSolver {
         // marker only feeds the filter. NOT IN and other scalar uses must
         // preserve UNKNOWN. Check the current schemas, including outer-join
         // null extension.
-        let can_treat_unknown_as_false = join.join_type == LogicalJoinType::Semi
-            || (join.join_type == LogicalJoinType::LeftOuterSemi && join.can_treat_unknown_as_false);
+        let can_treat_unknown_as_false = join.join_type == JoinType::Semi
+            || (join.join_type == JoinType::LeftOuterSemi && join.can_treat_unknown_as_false);
         if !can_treat_unknown_as_false && !(has_not_null_flag(left_col) && has_not_null_flag(right_col)) {
             return Ok(None);
         }

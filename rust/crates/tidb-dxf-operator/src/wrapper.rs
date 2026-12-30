@@ -244,7 +244,7 @@ impl<T: TaskMayPanic<OperatorError>, R: Send + 'static> TunableOperator for Simp
         self.inner.tune_worker_pool_size(worker_num, wait);
     }
 
-    fn worker_pool_size(&self) -> i32 {
-        self.inner.worker_pool_size()
+    fn get_worker_pool_size(&self) -> i32 {
+        self.inner.get_worker_pool_size()
     }
 }

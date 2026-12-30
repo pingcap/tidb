@@ -77,8 +77,7 @@ impl Fixture {
             column_ids: &self.column_ids,
             select_offset: 0,
             flags,
-            hints: RewriterHints::default(),
-            join_hints: std::sync::Arc::new(tidb_planner_util::misc::JoinHints::default()),
+            table_hints: std::sync::Arc::new(tidb_planner_util::misc::TableHints::default()),
             opt_flags: &self.opt_flags,
             building_cte: None,
         })
@@ -103,7 +102,7 @@ impl Fixture {
     }
 }
 
-fn join_type_of(plan: &LogicalPlan) -> LogicalJoinType {
+fn join_type_of(plan: &LogicalPlan) -> JoinType {
     match plan {
         LogicalPlan::Apply(apply) => apply.join.join_type,
         LogicalPlan::Join(join) => join.join_type,
@@ -133,7 +132,7 @@ fn exists_builds_a_semi_apply_with_no_condition() {
     let ScalarSubqueryOutcome::Applied(plan) = outcome else {
         panic!("expected an apply");
     };
-    assert_eq!(join_type_of(&plan), LogicalJoinType::Semi);
+    assert_eq!(join_type_of(&plan), JoinType::Semi);
     let LogicalPlan::Apply(apply) = &plan else {
         unreachable!()
     };
@@ -158,7 +157,7 @@ fn not_exists_builds_an_anti_semi_apply() {
     let ScalarSubqueryOutcome::Applied(plan) = outcome else {
         panic!("expected an apply");
     };
-    assert_eq!(join_type_of(&plan), LogicalJoinType::AntiSemi);
+    assert_eq!(join_type_of(&plan), JoinType::AntiSemi);
 }
 
 #[test]
@@ -175,7 +174,7 @@ fn exists_as_scalar_builds_a_left_outer_semi_apply_with_an_aux_column() {
     let ScalarSubqueryOutcome::Applied(plan) = outcome else {
         panic!("expected an apply");
     };
-    assert_eq!(join_type_of(&plan), LogicalJoinType::LeftOuterSemi);
+    assert_eq!(join_type_of(&plan), JoinType::LeftOuterSemi);
     // The aux column carrying the match answer is appended to the outer schema.
     let schema = plan.schema().expect("schema");
     assert_eq!(schema.len(), 2);
@@ -201,7 +200,7 @@ fn not_exists_as_scalar_builds_an_anti_left_outer_semi_apply() {
     let ScalarSubqueryOutcome::Applied(plan) = outcome else {
         panic!("expected an apply");
     };
-    assert_eq!(join_type_of(&plan), LogicalJoinType::AntiLeftOuterSemi);
+    assert_eq!(join_type_of(&plan), JoinType::AntiLeftOuterSemi);
 }
 
 #[test]
@@ -382,7 +381,7 @@ fn in_subquery_builds_a_semi_apply_when_the_join_rewrite_is_off() {
     let plan = er
         .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, true)
         .expect("in rewrite");
-    assert_eq!(join_type_of(&plan), LogicalJoinType::Semi);
+    assert_eq!(join_type_of(&plan), JoinType::Semi);
     let LogicalPlan::Apply(apply) = &plan else {
         unreachable!()
     };
@@ -402,7 +401,7 @@ fn not_in_subquery_builds_an_anti_semi_apply_and_marks_the_in_operand() {
         .handle_in_subquery(f.outer(), &lexpr, f.inner(), true, false, 0, true)
         .expect("not in rewrite");
     // `NOT IN` can never take the inner-join rewrite.
-    assert_eq!(join_type_of(&plan), LogicalJoinType::AntiSemi);
+    assert_eq!(join_type_of(&plan), JoinType::AntiSemi);
     let LogicalPlan::Apply(apply) = &plan else {
         unreachable!()
     };
@@ -430,7 +429,7 @@ fn in_subquery_becomes_an_inner_join_over_a_distinct_when_allowed() {
     let plan = er
         .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, true)
         .expect("in rewrite");
-    assert_eq!(join_type_of(&plan), LogicalJoinType::Inner);
+    assert_eq!(join_type_of(&plan), JoinType::Inner);
     assert!(matches!(plan, LogicalPlan::Join(_)));
     // The inner side is de-duplicated first, or the join would multiply rows.
     let LogicalPlan::Aggregation(agg) = &plan.children()[1] else {
@@ -456,7 +455,7 @@ fn incompatible_collations_forbid_the_inner_join_rewrite() {
     let plan = er
         .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, true)
         .expect("in rewrite");
-    assert_eq!(join_type_of(&plan), LogicalJoinType::Semi);
+    assert_eq!(join_type_of(&plan), JoinType::Semi);
 }
 
 #[test]
@@ -478,7 +477,7 @@ fn a_correlated_in_subquery_forbids_the_inner_join_rewrite() {
             true,
         )
         .expect("in rewrite");
-    assert_eq!(join_type_of(&plan), LogicalJoinType::Semi);
+    assert_eq!(join_type_of(&plan), JoinType::Semi);
 }
 
 #[test]
@@ -509,7 +508,7 @@ fn a_correlated_scalar_subquery_becomes_a_left_outer_apply_over_max_one_row() {
         panic!("expected an apply");
     };
     // LEFT OUTER: an outer row with no inner match reads NULL, not nothing.
-    assert_eq!(join_type_of(&plan), LogicalJoinType::LeftOuter);
+    assert_eq!(join_type_of(&plan), JoinType::LeftOuter);
     assert!(matches!(plan.children()[1], LogicalPlan::MaxOneRow(_)));
     // The apply's schema is outer ++ inner, and the pushed expression is the
     // inner column.
@@ -530,7 +529,7 @@ fn a_left_outer_apply_clears_the_inner_not_null_flags() {
     not_null.set_flag(FieldTypeFlags::NOT_NULL);
     let inner = f.source(vec![Column::new(2, not_null)], vec![name("s", "b")]);
     let plan = er
-        .build_apply_with_join_type(f.outer(), inner, LogicalJoinType::LeftOuter, false)
+        .build_apply_with_join_type(f.outer(), inner, JoinType::LeftOuter, false)
         .expect("apply");
     let schema = plan.schema().expect("schema");
     assert!(!schema.columns[1]
@@ -568,10 +567,10 @@ fn eq_any_is_rewritten_like_in() {
     let lexpr = Expression::Column(col(1));
     er.ctx_stack_append(lexpr.clone(), name("t", "a"));
     let plan = er
-        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), CompareOp::Eq, false, 0)
+        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), tidb_ast::Op::Eq, false, 0)
         .expect("= any");
     // `= any` sets asScalar, so the semi join carries an aux column.
-    assert_eq!(join_type_of(&plan), LogicalJoinType::LeftOuterSemi);
+    assert_eq!(join_type_of(&plan), JoinType::LeftOuterSemi);
 }
 
 #[test]
@@ -581,18 +580,18 @@ fn ne_all_is_rewritten_like_not_in() {
     let lexpr = Expression::Column(col(1));
     er.ctx_stack_append(lexpr.clone(), name("t", "a"));
     let plan = er
-        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), CompareOp::Ne, true, 0)
+        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), tidb_ast::Op::Ne, true, 0)
         .expect("!= all");
-    assert_eq!(join_type_of(&plan), LogicalJoinType::AntiLeftOuterSemi);
+    assert_eq!(join_type_of(&plan), JoinType::AntiLeftOuterSemi);
 }
 
 #[test]
 fn lt_any_compares_against_max_and_gt_any_against_min() {
     for (op, all, expected) in [
-        (CompareOp::Lt, false, "max"),
-        (CompareOp::Lt, true, "min"),
-        (CompareOp::Gt, false, "min"),
-        (CompareOp::Gt, true, "max"),
+        (tidb_ast::Op::Lt, false, "max"),
+        (tidb_ast::Op::Lt, true, "min"),
+        (tidb_ast::Op::Gt, false, "min"),
+        (tidb_ast::Op::Gt, true, "max"),
     ] {
         let f = Fixture::new();
         let mut er = f.rewriter(RewriterSessionFlags::default());
@@ -602,7 +601,7 @@ fn lt_any_compares_against_max_and_gt_any_against_min() {
             .handle_compare_subquery(f.outer(), &lexpr, f.inner(), op, all, 0)
             .expect("quantified compare");
         // No value needed, so the condition rides a semi apply's ON clause.
-        assert_eq!(join_type_of(&plan), LogicalJoinType::Semi);
+        assert_eq!(join_type_of(&plan), JoinType::Semi);
         let LogicalPlan::Aggregation(agg) = &plan.children()[1] else {
             panic!("expected the quantifier aggregation on the right");
         };
@@ -617,7 +616,7 @@ fn lt_any_compares_against_max_and_gt_any_against_min() {
 
 #[test]
 fn ne_any_and_eq_all_count_distinct_inner_values() {
-    for (op, all) in [(CompareOp::Ne, false), (CompareOp::Eq, true)] {
+    for (op, all) in [(tidb_ast::Op::Ne, false), (tidb_ast::Op::Eq, true)] {
         let f = Fixture::new();
         let mut er = f.rewriter(RewriterSessionFlags::default());
         let lexpr = Expression::Column(col(1));
@@ -641,7 +640,7 @@ fn null_eq_quantifiers_are_refused() {
     let lexpr = Expression::Column(col(1));
     er.ctx_stack_append(lexpr.clone(), name("t", "a"));
     let err = er
-        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), CompareOp::NullEq, true, 0)
+        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), tidb_ast::Op::NullEq, true, 0)
         .expect_err("<=> all");
     assert_eq!(err, RewriteError::NullEqQuantifierUnsupported);
 }
@@ -659,7 +658,7 @@ fn an_ordered_quantifier_refuses_a_row_on_the_left() {
         .expect("row");
     er.ctx_stack_append(lexpr.clone(), FieldName::default());
     let err = er
-        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), CompareOp::Lt, false, 0)
+        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), tidb_ast::Op::Lt, false, 0)
         .expect_err("row < any");
     assert_eq!(
         err,
@@ -675,14 +674,14 @@ fn a_scalar_quantifier_projects_the_condition_as_an_extra_column() {
     let lexpr = Expression::Column(col(1));
     er.ctx_stack_append(lexpr.clone(), name("t", "a"));
     let plan = er
-        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), CompareOp::Lt, false, 0)
+        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), tidb_ast::Op::Lt, false, 0)
         .expect("< any as a value");
     // A value is needed, so the apply is INNER and a projection appends it.
     let LogicalPlan::Projection(proj) = &plan else {
         panic!("expected a projection, got {}", plan.tp());
     };
     assert_eq!(proj.exprs.len(), 2);
-    assert_eq!(join_type_of(&plan.children()[0]), LogicalJoinType::Inner);
+    assert_eq!(join_type_of(&plan.children()[0]), JoinType::Inner);
     assert_eq!(plan.schema().expect("schema").len(), 2);
 }
 
@@ -707,7 +706,7 @@ fn row_equality_becomes_a_conjunction() {
         )
         .expect("row");
     let cond = er
-        .construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Eq)
+        .construct_binary_op_function(&l, &r, tidb_ast::Op::Eq)
         .expect("row eq");
     let items = split_cnf_items(&cond);
     assert_eq!(items.len(), 2);
@@ -738,7 +737,7 @@ fn row_ordering_becomes_a_lexicographic_disjunction() {
         )
         .expect("row");
     let cond = er
-        .construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Ge)
+        .construct_binary_op_function(&l, &r, tidb_ast::Op::Ge)
         .expect("row ge");
     // `(a0,a1) >= (b0,b1)` is `a0 > b0 or (a0 = b0 and a1 >= b1)`: the PREFIX
     // comparison is strict even though the operator is not.
@@ -765,7 +764,7 @@ fn mismatched_row_widths_are_refused() {
         .expect("row");
     let r = Expression::Column(col(3));
     let err = er
-        .construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Eq)
+        .construct_binary_op_function(&l, &r, tidb_ast::Op::Eq)
         .expect_err("width mismatch");
     assert_eq!(
         err,

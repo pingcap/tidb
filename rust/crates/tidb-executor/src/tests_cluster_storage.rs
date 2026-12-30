@@ -145,7 +145,7 @@ use tidb_kv::Key;
         assert!(snapshot.lock().unwrap().gets.is_empty());
         let key = Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
             42,
-            &tidb_tablecodec::table_key::RecordHandle::Int(2),
+            &tidb_tablecodec::table_key::TableHandle::Int(2),
         ));
         assert!(buffer.get_flags(key.as_bytes()).unwrap().has_presume_key_not_exists());
         assert_eq!(
@@ -210,7 +210,7 @@ use tidb_kv::Key;
     fn partition_record_key(id: i64, handle: i64) -> Key {
         Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
             id,
-            &tidb_tablecodec::table_key::RecordHandle::Int(handle),
+            &tidb_tablecodec::table_key::TableHandle::Int(handle),
         ))
     }
 
@@ -507,10 +507,10 @@ use tidb_kv::Key;
     fn insert_dup_check_is_in_place_eagerly_and_local_only_lazily() {
         use tidb_table::tables::TableCommon;
         use tidb_table::tables::Index;
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 
-        let record_key = Key::from_bytes(encode_row_key_with_handle(42, &RecordHandle::Int(1)));
+        let record_key = Key::from_bytes(encode_row_key_with_handle(42, &TableHandle::Int(1)));
         let mut snapshot = MockSnapshot {
             ..MockSnapshot::default()
         };

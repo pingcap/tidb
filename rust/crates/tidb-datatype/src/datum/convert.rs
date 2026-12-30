@@ -367,7 +367,7 @@ impl Datum {
     /// is not something Go ever does (`UNCOMPRESSED_LENGTH(0xAABBCCDDEEFF)`
     /// is 3721182122, not an error).
     pub fn to_bytes(&self) -> Result<Vec<u8>, DatumStringError> {
-        self.sql_bytes()
+        Ok(self.to_bytes_ref()?.into_owned())
     }
 
     /// Source `Datum.ToHashKey`.

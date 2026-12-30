@@ -68,21 +68,13 @@ pub struct InProcessStack {
 /// Builds [`InProcessStack`]; TiDB requests to peers use `security`, as Go's
 /// mock store dials them with the cluster security.
 pub fn in_process_stack(security: &ClusterSecurity) -> Result<InProcessStack, MysqlError> {
-    in_process_stack_from_image(security, None)
+    in_process_stack_from_image(security, None, None)
 }
 
 /// [`in_process_stack`] over a store that starts from `image`, a
 /// [`MvccStore::data_image`] of an earlier store (Go testkit's
 /// bootstrapped store image), or empty without one.
 pub fn in_process_stack_from_image(
-    security: &ClusterSecurity,
-    image: Option<&[u8]>,
-) -> Result<InProcessStack, MysqlError> {
-    in_process_stack_from_image_for_keyspace(security,image,None)
-}
-
-/// Go `mockstore.WithCurrentKeyspaceMeta` over the embedded store.
-pub fn in_process_stack_from_image_for_keyspace(
     security:&ClusterSecurity,
     image:Option<&[u8]>,
     keyspace:Option<tikv_client::proto::keyspacepb::KeyspaceMeta>,
@@ -99,7 +91,7 @@ pub fn in_process_stack_from_image_for_keyspace(
     }
     let handler = Arc::new(KvHandler::new(store, Arc::clone(&regions)));
     let (tikv_store, rpc) =
-        embedded_tikv_store_for_keyspace(Arc::clone(&handler), Arc::clone(&regions), &pd, security,keyspace)?;
+        embedded_tikv_store(Arc::clone(&handler), Arc::clone(&regions), &pd, security,keyspace)?;
     // The bootstrapped cluster protocol -- async commit and 1PC are both ON
     // on TiKV (`session_commit_protocol`) -- and the shared-oracle store can
     // answer both, exactly as Go's unistore does under its mock PD.
@@ -123,22 +115,6 @@ pub fn in_process_stack_from_image_for_keyspace(
 /// oracle, and loads its txn safe point from the mock PD's GC states like a
 /// real cluster's.
 pub fn embedded_tikv_store(
-    handler: Arc<KvHandler>,
-    regions: Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
-    pd: &InProcessPd,
-    security: &ClusterSecurity,
-) -> Result<
-    (
-        TikvStore<tidb_unistore::mock::StorePdClient>,
-        tidb_unistore::rpc::RpcClient,
-    ),
-    MysqlError,
-> {
-    embedded_tikv_store_for_keyspace(handler,regions,pd,security,None)
-}
-
-/// Go `mockstore.newUnistore` with `WithCurrentKeyspaceMeta`.
-pub fn embedded_tikv_store_for_keyspace(
     handler:Arc<KvHandler>,
     regions:Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
     pd:&InProcessPd,
@@ -173,29 +149,25 @@ pub fn embedded_tikv_store_for_keyspace(
 #[cfg(test)]
 mod keyspace_tests {
     use super::*;
-    use tidb_structure::transaction::RawTransaction as _;
-    use tidb_kv::{NewTxnStorage as _, NewTxnTransaction as _};
 
     /// Go `zzprobe/o15_named_split.TestSplitRegionsInKeyspace`: split and
     /// duplicate/empty retries preserve logical transaction scan keys.
     #[test]
     fn test_split_regions_in_keyspace() {
         for name in ["SYSTEM", "tenant-split"] {
-            let stack=in_process_stack_from_image_for_keyspace(&ClusterSecurity::plaintext(),None,Some(tikv_client::proto::keyspacepb::KeyspaceMeta {
+            let stack=in_process_stack_from_image(&ClusterSecurity::plaintext(),None,Some(tikv_client::proto::keyspacepb::KeyspaceMeta {
                 name:name.into(), keyspace:Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(42)), ..Default::default()
             })).unwrap();
-            let mut storage=tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(&stack.opener,IN_PROCESS_TIMEOUT);
-            let mut txn=storage.begin().unwrap();
+            let mut txn=tidb_kv::kv_storage::Storage::begin(&stack.opener).unwrap();
             for key in [b"a",b"m",b"z"] {txn.set(key.to_vec(),key.to_vec()).unwrap();}
-            txn.commit().unwrap();
+            txn.commit(&tidb_gocontext::Context::background()).unwrap();
             for keys in [vec![b"m".to_vec(),b"z".to_vec()],vec![b"m".to_vec(),b"m".to_vec()],Vec::new()] {
                 let (_,result)=stack.tikv_store.block_on(stack.tikv_store.store().split_regions(keys,false,None));
                 result.unwrap();
             }
-            let mut txn=tidb_kv::kv_storage::Storage::begin_read_only(&stack.opener).unwrap();
-            let pairs=txn.scan(b"a",b"zz",None,&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0).unwrap();
+            let version=tidb_kv::kv_storage::Storage::current_version(&stack.opener).unwrap();
+            let pairs=tidb_kv::cluster_storage::ClusterSnapshot::scan(&stack.opener.get_snapshot(version),&tidb_kv::Key::from(b"a".to_vec()),&tidb_kv::Key::from(b"zz".to_vec()),None).unwrap();
             assert_eq!(pairs,vec![(b"a".to_vec(),b"a".to_vec()),(b"m".to_vec(),b"m".to_vec()),(b"z".to_vec(),b"z".to_vec())]);
-            txn.rollback().unwrap();
         }
     }
 }

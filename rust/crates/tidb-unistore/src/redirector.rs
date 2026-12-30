@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tikv_client::tikv::{
-    Client, ClientEventListener, EndpointType, KvConnect, KvRpcClient, Request, TikvConnect,
+    Client, ClientEventListener, EndpointType, KvConnect, KvRpcClient, Request, ResourceControlPatch, TikvConnect,
 };
 use tikv_client::Result;
 
@@ -111,53 +111,16 @@ impl Client for RedirectedClient {
         }
     }
 
-    async fn dispatch_with_timeout(
+    async fn send_request(
         &self,
         req: &dyn Request,
-        timeout: Option<Duration>,
-    ) -> Result<Box<dyn Any>> {
-        match self {
-            Self::Mock(client) => client.dispatch_with_timeout(req, timeout).await,
-            Self::Rpc(client) => client.dispatch_with_timeout(req, timeout).await,
-        }
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        req: &dyn Request,
-        forwarded_host: &str,
-    ) -> Result<Box<dyn Any>> {
-        match self {
-            Self::Mock(client) => {
-                client
-                    .dispatch_with_forwarded_host(req, forwarded_host)
-                    .await
-            }
-            Self::Rpc(client) => {
-                client
-                    .dispatch_with_forwarded_host(req, forwarded_host)
-                    .await
-            }
-        }
-    }
-
-    async fn dispatch_with_timeout_and_forwarded_host(
-        &self,
-        req: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         match self {
-            Self::Mock(client) => {
-                client
-                    .dispatch_with_timeout_and_forwarded_host(req, timeout, forwarded_host)
-                    .await
-            }
-            Self::Rpc(client) => {
-                client
-                    .dispatch_with_timeout_and_forwarded_host(req, timeout, forwarded_host)
-                    .await
-            }
+            Self::Mock(client) => client.send_request(req, patch, timeout, forwarded_host).await,
+            Self::Rpc(client) => Client::send_request(client, req, patch, timeout, forwarded_host).await,
         }
     }
 

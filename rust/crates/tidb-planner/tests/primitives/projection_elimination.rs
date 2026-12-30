@@ -35,12 +35,12 @@ fn projection(expressions: Vec<Expression>) -> LogicalProjection {
 
 #[test]
 fn empty_projection_is_loosely_eliminable_when_not_expand() {
-    assert!(projection(Vec::new()).can_be_eliminated_loose());
+    assert!(projection(Vec::new()).can_projection_be_eliminated_loose());
 }
 
 #[test]
 fn direct_column_projection_is_loosely_eliminable() {
-    assert!(projection(vec![column(1), column(2), column(3)]).can_be_eliminated_loose());
+    assert!(projection(vec![column(1), column(2), column(3)]).can_projection_be_eliminated_loose());
 }
 
 #[test]
@@ -49,14 +49,14 @@ fn computed_expression_blocks_loose_elimination() {
         Datum::new_int(1),
         FieldType::new(FieldTypeCode::LongLong),
     ));
-    assert!(!projection(vec![column(1), computed]).can_be_eliminated_loose());
+    assert!(!projection(vec![column(1), computed]).can_projection_be_eliminated_loose());
 }
 
 #[test]
 fn expand_projection_blocks_even_column_only_shape() {
     let mut projection = projection(vec![column(1), column(2)]);
     projection.proj4_expand = true;
-    assert!(!projection.can_be_eliminated_loose());
+    assert!(!projection.can_projection_be_eliminated_loose());
 }
 
 #[test]

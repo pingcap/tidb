@@ -16,7 +16,7 @@
 
 use tidb_executor::compiler::PreparedAstCompile;
 use crate::{DriverError, Session};
-use tidb_ast::AdminPlanCacheScope;
+use tidb_ast::StatementScope;
 
 impl Session {
     /// Installs the hosting domain's statistics handle (Go
@@ -99,9 +99,9 @@ impl Session {
 
     pub(crate) fn execute_admin_flush_plan_cache(
         &mut self,
-        scope: AdminPlanCacheScope,
+        scope: StatementScope,
     ) -> Result<(), DriverError> {
-        if scope == AdminPlanCacheScope::Global {
+        if scope == StatementScope::Global {
             return Err(DriverError::unsupported(
                 "Do not support the 'admin flush global scope.'",
             ));
@@ -115,7 +115,7 @@ impl Session {
         }
         self.configure_session_plan_cache();
         self.plan_cache_rebuild.clear();
-        if scope == AdminPlanCacheScope::Instance {
+        if scope == StatementScope::Instance {
             self.plan_cache_invalidation.expire();
         }
         Ok(())

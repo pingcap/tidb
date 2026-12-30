@@ -37,16 +37,6 @@ impl MemRootImpl {
     pub fn current_usage(&self) -> i64 {
         self.state.read().unwrap().curr_usage
     }
-    /// Go `memRootImpl.CurrentUsageWithTag`.
-    pub fn current_usage_with_tag(&self, tag: &str) -> i64 {
-        self.state
-            .read()
-            .unwrap()
-            .struct_size
-            .get(tag)
-            .copied()
-            .unwrap_or_default()
-    }
     /// Go `memRootImpl.Consume`.
     pub fn consume(&self, size: i64) {
         self.state.write().unwrap().curr_usage += size;

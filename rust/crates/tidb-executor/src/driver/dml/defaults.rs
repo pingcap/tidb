@@ -40,16 +40,12 @@ pub(crate) enum DefaultUse {
     Expression,
 }
 
-/// Captures the default-bearing metadata once per statement. INSERT omission,
-/// INSERT's explicit `DEFAULT`, and UPDATE's explicit `DEFAULT` must all read
-/// the same facts rather than grow separate default implementations.
-pub(crate) fn column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMeta> {
+/// The default-bearing metadata of every column of the stored row, hidden ones
+/// included, in `TableInfo.Columns` order. INSERT omission, INSERT's explicit
+/// `DEFAULT`, and UPDATE's explicit `DEFAULT` all read these facts.
+pub(crate) fn stored_column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMeta> {
     match table {
-        TableEntry::Kv(kv) => kv
-            .visible_columns()
-            .into_iter()
-            .map(|(_, column)| kv_column_metadata(column))
-            .collect(),
+        TableEntry::Kv(kv) => kv.columns().iter().map(kv_column_metadata).collect(),
         // Writes through either object are refused before row evaluation.
         TableEntry::View(_) => table
             .columns()
@@ -64,16 +60,6 @@ pub(crate) fn column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMeta> {
             })
             .collect(),
         TableEntry::Sequence(_) => Vec::new(),
-    }
-}
-
-/// [`column_metadata`] over every column of the stored row, hidden ones
-/// included, in `TableInfo.Columns` order: what a write indexes by a stored
-/// offset reads.
-pub(crate) fn stored_column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMeta> {
-    match table {
-        TableEntry::Kv(kv) => kv.columns().iter().map(kv_column_metadata).collect(),
-        _ => column_metadata(table),
     }
 }
 

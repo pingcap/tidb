@@ -105,7 +105,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
     pub(crate) fn repair_table(&mut self, statement: &tidb_ast::RepairTableStmt) -> ExecutorResult {
         // Existence of DB and table has been checked in the preprocessor,
         // which hands Go's executor both through the session's values.
-        let (schema, table) = split_name(&statement.table, self.current_db, "table")?;
+        let (schema, table) = split_name(&statement.table, self.current_db)?;
         let (schema, table) = (schema.go_to_lower(), table.go_to_lower());
         let repair_fail = |message: &str| tidb_dbterror::ERR_REPAIR_TABLE_FAIL.gen_with_stack(message);
         let (old_table_info, old_db_info) = REPAIR_INFO.get_repaired_table_info_by_table_name(&schema, &table);
@@ -128,7 +128,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
     ) -> ExecutorResult<(Job, JobArgsValue)> {
         // By now only support same DB repair.
         let create = &statement.create;
-        let (create_schema, _) = split_name(&create.name, self.current_db, "table")?;
+        let (create_schema, _) = split_name(&create.name, self.current_db)?;
         if create_schema.go_to_lower() != old_db_info.name.lowercase() {
             return Err(tidb_dbterror::ERR_REPAIR_TABLE_FAIL
                 .gen_with_stack("Repaired table should in same database with the old one")
@@ -241,7 +241,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             create,
             false,
         )?;
-        check_table_info_valid_extra(self.context, &|| self.store.tiflash_store_count(), schema, &mut info)?;
+        check_table_info_valid_extra(self.context, &|| self.store.get_tiflash_store_count(), schema, &mut info)?;
         Ok(info)
     }
 }

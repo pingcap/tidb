@@ -22,11 +22,13 @@ use tidb_dxf::{
     SUBTASK_STATE_RUNNING, SUBTASK_STATE_SUCCEED,
 };
 
-use crate::task_table::{serialize_err, sql_args, Arg};
+use tidb_sqlescape::SqlArg;
+
+use crate::task_table::serialize_err;
 use crate::{exec_sql, task_id_to_key, Result, StorageError, TaskManager};
 
-fn state(state: &SubtaskState) -> Arg {
-    Arg::Str(state.to_string())
+fn state(state: &SubtaskState) -> SqlArg<'static> {
+    SqlArg::from(state.to_string())
 }
 
 impl TaskManager {
@@ -39,22 +41,22 @@ impl TaskManager {
         self.with_new_txn(ctx, &mut |se| {
             let args = [
                 state(&SUBTASK_STATE_RUNNING),
-                Arg::Int(subtask_id),
-                Arg::Str(exec_id.to_owned()),
+                SqlArg::Signed(subtask_id),
+                SqlArg::from(exec_id),
                 state(&SUBTASK_STATE_PENDING),
             ];
             exec_sql(ctx, se, "update mysql.tidb_background_subtask
 			 set state = %?, start_time = unix_timestamp(), state_update_time = unix_timestamp()
-			 where id = %? and exec_id = %? and state = %?", &sql_args(&args))?;
+			 where id = %? and exec_id = %? and state = %?", &args)?;
             if se.affected_rows() == 0 {
                 // Go master f964de317be: only a pending subtask starts; one
                 // already running is started.
-                let args = [Arg::Int(subtask_id), Arg::Str(exec_id.to_owned())];
+                let args = [SqlArg::Signed(subtask_id), SqlArg::from(exec_id)];
                 let rows = exec_sql(
                     ctx,
                     se,
                     "select state from mysql.tidb_background_subtask where id = %? and exec_id = %?",
-                    &sql_args(&args),
+                    &args,
                 )?;
                 if rows.first().is_some_and(|row| row.get_string(0) == SUBTASK_STATE_RUNNING.to_string()) {
                     return Ok(());
@@ -71,14 +73,14 @@ impl TaskManager {
     /// The session or the statement failed.
     pub fn finish_subtask(&self, ctx: &tidb_gocontext::Context, exec_id: &str, id: i64, meta: &[u8]) -> Result<()> {
         let args = [
-            Arg::Bytes(meta.to_vec()),
+            SqlArg::bytes(Some(meta)),
             state(&SUBTASK_STATE_SUCCEED),
-            Arg::Int(id),
-            Arg::Str(exec_id.to_owned()),
+            SqlArg::Signed(id),
+            SqlArg::from(exec_id),
         ];
         self.execute_sql_with_new_session(ctx, "update mysql.tidb_background_subtask
 		set meta = %?, state = %?, state_update_time = unix_timestamp(), end_time = CURRENT_TIMESTAMP()
-		where id = %? and exec_id = %?", &sql_args(&args))?;
+		where id = %? and exec_id = %?", &args)?;
         Ok(())
     }
 
@@ -93,9 +95,9 @@ impl TaskManager {
         }
         let args = [
             state(&SUBTASK_STATE_FAILED),
-            Arg::OptBytes(serialize_err(err)),
-            Arg::Str(exec_id.to_owned()),
-            Arg::Str(task_id_to_key(task_id)),
+            SqlArg::Bytes(serialize_err(err).map(Into::into)),
+            SqlArg::from(exec_id),
+            SqlArg::from(task_id_to_key(task_id)),
             state(&SUBTASK_STATE_PENDING),
             state(&SUBTASK_STATE_RUNNING),
         ];
@@ -108,7 +110,7 @@ impl TaskManager {
 		where exec_id = %? and
 		task_key = %? and
 		state in (%?, %?)
-		limit 1;", &sql_args(&args))?;
+		limit 1;", &args)?;
         Ok(())
     }
 
@@ -120,8 +122,8 @@ impl TaskManager {
     pub fn cancel_subtask(&self, ctx: &tidb_gocontext::Context, exec_id: &str, task_id: i64) -> Result<()> {
         let args = [
             state(&SUBTASK_STATE_CANCELED),
-            Arg::Str(exec_id.to_owned()),
-            Arg::Str(task_id_to_key(task_id)),
+            SqlArg::from(exec_id),
+            SqlArg::from(task_id_to_key(task_id)),
             state(&SUBTASK_STATE_PENDING),
             state(&SUBTASK_STATE_RUNNING),
         ];
@@ -132,7 +134,7 @@ impl TaskManager {
 		end_time = CURRENT_TIMESTAMP()
 		where exec_id = %? and
 		task_key = %? and
-		state in (%?, %?);", &sql_args(&args))?;
+		state in (%?, %?);", &args)?;
         Ok(())
     }
 
@@ -144,14 +146,14 @@ impl TaskManager {
     pub fn pause_subtasks(&self, ctx: &tidb_gocontext::Context, exec_id: &str, task_id: i64) -> Result<()> {
         let args = [
             state(&SUBTASK_STATE_PAUSED),
-            Arg::Str(task_id_to_key(task_id)),
+            SqlArg::from(task_id_to_key(task_id)),
             state(&SUBTASK_STATE_RUNNING),
             state(&SUBTASK_STATE_PENDING),
-            Arg::Str(exec_id.to_owned()),
+            SqlArg::from(exec_id),
         ];
         self.execute_sql_with_new_session(ctx, "update mysql.tidb_background_subtask
 		 set state = %?, state_update_time = unix_timestamp()
-		 where task_key = %? and state in (%?, %?) and exec_id = %?", &sql_args(&args))?;
+		 where task_key = %? and state in (%?, %?) and exec_id = %?", &args)?;
         Ok(())
     }
 
@@ -163,14 +165,14 @@ impl TaskManager {
     pub fn cancel_paused_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
         let args = [
             state(&SUBTASK_STATE_CANCELED),
-            Arg::Str(task_id_to_key(task_id)),
+            SqlArg::from(task_id_to_key(task_id)),
             state(&SUBTASK_STATE_PAUSED),
         ];
         self.execute_sql_with_new_session(ctx, "update mysql.tidb_background_subtask
 		 set state = %?,
 			 state_update_time = unix_timestamp(),
 			 end_time = CURRENT_TIMESTAMP()
-		 where task_key = %? and state = %?", &sql_args(&args))?;
+		 where task_key = %? and state = %?", &args)?;
         Ok(())
     }
 
@@ -179,8 +181,8 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed.
     pub fn resume_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
-        let args = [Arg::Str(task_id_to_key(task_id))];
-        self.execute_sql_with_new_session(ctx, "update mysql.tidb_background_subtask set state = \"pending\", error = null where task_key = %? and state = \"paused\"", &sql_args(&args))?;
+        let args = [SqlArg::from(task_id_to_key(task_id))];
+        self.execute_sql_with_new_session(ctx, "update mysql.tidb_background_subtask set state = \"pending\", error = null where task_key = %? and state = \"paused\"", &args)?;
         Ok(())
     }
 
@@ -198,14 +200,14 @@ impl TaskManager {
             for subtask in subtasks {
                 let args = [
                     state(&SUBTASK_STATE_PENDING),
-                    Arg::Int(subtask.id),
-                    Arg::Str(subtask.exec_id.clone()),
+                    SqlArg::Signed(subtask.id),
+                    SqlArg::from(subtask.exec_id.clone()),
                     state(&SUBTASK_STATE_RUNNING),
                 ];
                 exec_sql(ctx, se, "
 				update mysql.tidb_background_subtask
 				set state = %?, state_update_time = unix_timestamp()
-				where id = %? and exec_id = %? and state = %?", &sql_args(&args))?;
+				where id = %? and exec_id = %? and state = %?", &args)?;
             }
             Ok(())
         })
@@ -224,12 +226,12 @@ impl TaskManager {
     ) -> Result<()> {
         let args = [
             state(subtask_state),
-            Arg::OptBytes(serialize_err(sub_task_err)),
-            Arg::Int(id),
-            Arg::Str(exec_id.to_owned()),
+            SqlArg::Bytes(serialize_err(sub_task_err).map(Into::into)),
+            SqlArg::Signed(id),
+            SqlArg::from(exec_id),
         ];
         self.execute_sql_with_new_session(ctx, "update mysql.tidb_background_subtask
-		set state = %?, error = %?, state_update_time = unix_timestamp() where id = %? and exec_id = %?", &sql_args(&args))?;
+		set state = %?, error = %?, state_update_time = unix_timestamp() where id = %? and exec_id = %?", &args)?;
         Ok(())
     }
 }

@@ -32,7 +32,7 @@ use tidb_objstore_recording::AccessStats;
 use crate::metrics::METRICS_MANAGER;
 use crate::planner::build_controller_for_plan;
 use crate::proto::{
-    self, allocator_type_code, Checksum, ImportStepMeta, MergeSortStepMeta, PostProcessStepMeta, TaskMeta, WriteIngestStepMeta,
+    BaseExternalMeta as _, self, Checksum, ImportStepMeta, MergeSortStepMeta, PostProcessStepMeta, TaskMeta, WriteIngestStepMeta,
 };
 use crate::{plain, Error};
 
@@ -336,7 +336,7 @@ impl ImportStepExecutor {
             None
         };
         if let Some(recorded) = &recorded {
-            meta.read_external(ctx, recorded.store.as_ref())?;
+            meta.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         }
         let chunks = meta.chunks.take().unwrap_or_default();
         logger.info("start processing chunks", &[Field::new("chunkCount", Value::I64(chunks.len() as i64))]);
@@ -493,7 +493,7 @@ impl ImportStepExecutor {
         }
         let checksum = shared.checksum.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         meta.checksum = Some(checksum.get_inner_checksums().iter().map(|(id, c)| (*id, Checksum::from_kv_checksum(c))).collect());
-        meta.max_ids = Some(ti.max_ids().into_iter().map(|(tp, v)| (allocator_type_code(tp), v)).collect());
+        meta.max_ids = Some(ti.max_ids().into_iter().map(|(tp, v)| (tp as i32, v)).collect());
         {
             let mut sorted = shared.sorted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             meta.sorted_data_meta = Some(std::mem::take(&mut sorted.data));
@@ -503,7 +503,7 @@ impl ImportStepExecutor {
         // With global sort, the external fields go to external storage.
         if let Some(store) = shared.global_sort_store {
             meta.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
-            meta.write_external(ctx, store.as_ref())?;
+            meta.write_json_to_external_storage(ctx, store.as_ref())?;
         }
         subtask.meta = meta.marshal();
         Ok(())
@@ -539,7 +539,7 @@ impl<'a> SharedVars<'a> {
         } else {
             None
         };
-        let checksum = Mutex::new(KvGroupChecksum::with_keyspace(table_importer.key_space()));
+        let checksum = Mutex::new(KvGroupChecksum::with_keyspace(table_importer.get_key_space()));
         Ok(Self { table_importer, engines, checksum, sorted, global_sort_store })
     }
 }
@@ -641,7 +641,7 @@ impl<'a> ChunkWorker<'a> {
         let EncodeAndSortOperator { ctx, exec, shared, logger, .. } = self.op;
         let ti = shared.table_importer;
         let collector = SummaryCollector(Arc::clone(&exec.summary));
-        let mut checksum = KvGroupChecksum::with_keyspace(ti.key_space());
+        let mut checksum = KvGroupChecksum::with_keyspace(ti.get_key_space());
         if let Some((data_engine, index_engine)) = &shared.engines {
             tidb_executor_importer::engine_process::process_chunk(
                 ctx,
@@ -826,7 +826,7 @@ impl StepExecutor for ImportStepExecutor {
         let resource = self.get_resource();
         let cpu = resource.cpu.capacity().max(1) as usize;
         let table_importer =
-            Arc::new(new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?);
+            Arc::new(get_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?);
         // The importer is made with the plan's thread count, not the
         // resource's CPU.
         table_importer.ingestor().cfg.worker_concurrency.set(cpu);
@@ -919,7 +919,7 @@ impl MergeSortStepExecutor {
             &self.summary,
             self.get_meter_recorder(),
         )?;
-        sm.read_external(ctx, recorded.store.as_ref())?;
+        sm.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         let logger = self.logger.with_fields(&[
             Field::new("subtask-id", Value::I64(subtask.base.id)),
             Field::string("kv-group", &*sm.kv_group),
@@ -975,7 +975,7 @@ impl MergeSortStepExecutor {
         meta.recorded_conflict_kv_count = sorted.conflict_info.count;
         meta.sorted_kv_meta = sorted;
         meta.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
-        meta.write_external(ctx, store.as_ref())?;
+        meta.write_json_to_external_storage(ctx, store.as_ref())?;
         subtask.meta = meta.marshal();
         Ok(())
     }
@@ -1043,7 +1043,7 @@ impl WriteAndIngestStepExecutor {
             &self.summary,
             self.get_meter_recorder(),
         )?;
-        sm.read_external(ctx, recorded.store.as_ref())?;
+        sm.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         let logger = self.logger.with_fields(&[
             Field::new("subtask-id", Value::I64(subtask.base.id)),
             Field::string("kv-group", &*sm.kv_group),
@@ -1120,8 +1120,7 @@ impl WriteAndIngestStepExecutor {
     /// Go `store.CurrentVersion(GlobalTxnScope)`.
     fn current_version(&self) -> Result<u64, Error> {
         let store = crate::conflict_resolution::kv_store(self.runtime.as_ref())?;
-        let snapshot = store.begin_read_only().map_err(|e| plain(e.to_string()))?;
-        Ok(snapshot.start_ts())
+        store.current_version().map_err(|e| plain(e.to_string()))
     }
 
     /// Go `onFinished`.
@@ -1141,7 +1140,7 @@ impl WriteAndIngestStepExecutor {
         meta.recorded_conflict_kv_count = conflict_info.count;
         meta.sorted_kv_meta.conflict_info = conflict_info;
         meta.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
-        meta.write_external(ctx, store.as_ref())?;
+        meta.write_json_to_external_storage(ctx, store.as_ref())?;
         subtask.meta = meta.marshal();
         Ok(())
     }
@@ -1159,7 +1158,7 @@ fn ingest_error(e: tidb_ingestor_ingestctrl::Error) -> Error {
 impl StepExecutor for WriteAndIngestStepExecutor {
     /// Go `Init`.
     fn init(&self, ctx: &Context) -> StepResult<()> {
-        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?;
+        let ti = get_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?;
         ti.ingestor().cfg.worker_concurrency.set(self.get_resource().cpu.capacity().max(1) as usize);
         self.table_importer.set(ti);
         Ok(())
@@ -1219,7 +1218,7 @@ impl StepImporter {
 }
 
 /// Go `getTableImporter`.
-pub(crate) fn new_table_importer(
+pub(crate) fn get_table_importer(
     ctx: &Context,
     task_id: i64,
     meta: &TaskMeta,
@@ -1404,7 +1403,7 @@ impl PostProcessStepExecutor {
                 )
                 .map_err(plain)?;
             let result = table_import::verify_checksum(&ctx, plan, &final_checksum, logger, || {
-                let table = plan.table_info.as_ref().ok_or_else(|| unknown_driver_error("import plan has no table info"))?;
+                let table = plan.target_table().map_err(unknown_driver_error)?;
                 manager
                     .checksum_table(&ctx, &plan.db_name, table.name.lowercase(), table)
                     .map_err(|error| unknown_driver_error(error))

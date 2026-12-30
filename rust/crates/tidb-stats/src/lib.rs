@@ -72,13 +72,12 @@ pub use analyze_jobs::{
 };
 pub use analyze_version_policy::analyze_version_matches;
 pub use builder::{
-    build_column, build_column_hist, build_hist_and_topn, try_build_column_histogram,
-    try_build_column_histogram_in_place, try_build_hist_and_topn, build_hist_and_top_n,
-    try_build_hist_and_topn_tracked, BuilderMemoryBuffer, ComparedBytesResult,
-    HistogramAndTopN, HistogramBuildError, SampleCollector, SampleItem, SequentialRangeChecker,
+    build_column, build_column_hist, build_hist_and_top_n, try_build_column_histogram,
+    try_build_column_histogram_in_place, HistogramAndTopN, SampleCollector, SampleItem,
+    SequentialRangeChecker,
 };
 pub use cmsketch::{
-    check_empty_topns, cm_sketch_and_top_n_from_proto, decode_cmsketch,
+    cm_sketch_and_top_n_from_proto, decode_cmsketch,
     decode_cmsketch_and_embedded_topn, decode_cmsketch_and_topn, decode_topn_rows,
     encode_cmsketch_and_topn, encode_cmsketch_without_topn, find_top_n,
     get_merged_topn_from_sorted_slice, merge_topn, merge_topn_and_update_cmsketch,
@@ -89,20 +88,19 @@ pub use cmsketch::{
 pub use cmsketch::{
     query_value, query_value_with_encoder, topn_decoded_string, topn_display_string,
     CmsSketch, MergeError,
-    SharedTopNBytes, TopN, TopNEntry,
+    TopN, TopNEntry,
 };
 pub use column::{column_is_all_evicted, copy_column, empty_column, Column, ColumnInfo};
 pub use constants::{DEFAULT_HISTOGRAM_BUCKETS, DEFAULT_TOP_N_VALUE};
 pub use correlation::calc_correlation;
-pub use estimate::{estimate_global_singleton_by_sketches, estimate_ndv_by_gee};
+pub use estimate::estimate_ndv_by_gee;
 pub use existence_map::ColAndIdxExistenceMap;
 pub use fmsketch::{copy_fm_sketch, fm_sketch_ndv, merge_fm_sketch, FmSketch, NdvCounts, MAX_SKETCH_SIZE};
 pub use partition_ndv::PartitionNdvMerger;
 pub use fmsketch_codec::{
     decode_fm_sketch, encode_fm_sketch, fm_sketch_from_proto, fm_sketch_to_proto, hash_datum,
-    hash_datum_with_error_policy, hash_row, hash_row_with_error_policy, insert_encoded_row,
-    insert_encoded_value, insert_row_value, insert_row_value_with_error_policy, insert_value,
-    insert_value_with_error_policy, FmSketchCodecError, FmSketchProto,
+    hash_row, insert_encoded_value, insert_row_value, insert_value,
+    FmSketchCodecError, FmSketchProto,
 };
 pub use histogram::{Bucket, Histogram, HistogramAllocation};
 pub use analyze_index::{
@@ -135,5 +133,5 @@ pub use table::{
     PseudoStatsTable,
     pseudo_hist_coll, pseudo_table, CopyIntent, HistColl,
     SharedColumn, SharedIndex,
-    StatsInfo, Table, TableMemoryUsage, PSEUDO_ROW_COUNT, PSEUDO_VERSION, RATIO_OF_PSEUDO_ESTIMATE,
+    Table, TableMemoryUsage, PSEUDO_ROW_COUNT, PSEUDO_VERSION, RATIO_OF_PSEUDO_ESTIMATE,
 };

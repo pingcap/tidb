@@ -125,9 +125,54 @@ pub fn locale_format_style(locale: &str) -> (LocaleFormatStyle, bool) {
 }
 
 impl LocaleFormatStyle {
+    /// Go `formatByLocale`: appends `number` with `places` decimals. A number
+    /// that does not begin with a digit (NaN, infinity) reads as zero.
+    pub fn append_number(self, number: &str, places: u64, output: &mut Vec<u8>) {
+        let style = self;
+        let unsigned = number.strip_prefix('-').unwrap_or(number);
+        let first = unsigned.as_bytes()[0];
+        let (integer, rest) = match first {
+            b'.' => ("0", unsigned),
+            b'0'..=b'9' => unsigned.split_at(digit_prefix_len(unsigned)),
+            _ => ("0", ""),
+        };
+        let negative = unsigned.len() < number.len() && (first.is_ascii_digit() || first == b'.');
+        let separators = if style.indian_grouping {
+            integer.len().saturating_sub(2) / 2
+        } else {
+            (integer.len() - 1) / 3
+        };
+        let (decimal, fraction) = if places == 0 {
+            ("", &[][..])
+        } else {
+            (
+                style.decimal_point,
+                fraction_bytes(rest, integer.len() == 1, places),
+            )
+        };
+        // Go passes int(position) - len(fraction) to strings.Repeat.
+        let zeros = usize::try_from((places as isize).wrapping_sub(fraction.len() as isize))
+            .expect("negative repeat count");
+        let used = usize::from(negative)
+            + integer.len()
+            + separators * style.thousands_separator.len()
+            + decimal.len()
+            + fraction.len();
+        let len = used.checked_add(zeros).expect("formatted number too large");
+        let end = output.len() + len;
+        output.reserve(len);
+        if negative {
+            output.push(b'-');
+        }
+        style.append_grouped_integer(integer.as_bytes(), output);
+        output.extend_from_slice(decimal.as_bytes());
+        output.extend_from_slice(fraction);
+        output.resize(end, b'0');
+    }
+
     /// Appends the grouped integer digits to a prepared output buffer.
     /// Grouping counts bytes, as does Go's locale formatter.
-    pub fn append_grouped_integer(self, integer: &[u8], output: &mut Vec<u8>) {
+    fn append_grouped_integer(self, integer: &[u8], output: &mut Vec<u8>) {
         let separator = self.thousands_separator.as_bytes();
         if integer.len() <= 3 || separator.is_empty() {
             output.extend_from_slice(integer);
@@ -161,8 +206,17 @@ pub fn format_by_locale(
     precision: &str,
     locale: &str,
 ) -> Result<(Vec<u8>, bool), std::convert::Infallible> {
+    // Go first tests rune(precision[0]), then parses the complete digit run
+    // as an unsigned decimal. Non-ASCII digits in that run fail ParseUint.
+    let places = if precision.as_bytes()[0].is_ascii_digit() {
+        precision[..digit_prefix_len(precision)].parse::<u64>().unwrap_or(0)
+    } else {
+        0
+    };
     let (style, found) = locale_format_style(locale);
-    Ok((format_with_style(number, precision, style), found))
+    let mut output = Vec::new();
+    style.append_number(number, places, &mut output);
+    Ok((output, found))
 }
 
 // Scan long ASCII runs together. At the first other byte, resume at that
@@ -203,55 +257,4 @@ fn fraction_bytes(rest: &str, single_integer_byte: bool, places: u64) -> &[u8] {
         return &[];
     }
     &fraction.as_bytes()[..end.min(limit)]
-}
-
-fn format_with_style(number: &str, precision: &str, style: LocaleFormatStyle) -> Vec<u8> {
-    // Go first tests rune(precision[0]), then parses the complete digit run
-    // as an unsigned decimal. Non-ASCII digits in that run fail ParseUint.
-    let places = if precision.as_bytes()[0].is_ascii_digit() {
-        precision[..digit_prefix_len(precision)]
-            .parse::<u64>()
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let unsigned = number.strip_prefix('-').unwrap_or(number);
-    let first = unsigned.as_bytes()[0];
-    let (integer, rest) = match first {
-        b'.' => ("0", unsigned),
-        b'0'..=b'9' => unsigned.split_at(digit_prefix_len(unsigned)),
-        _ => ("0", ""),
-    };
-    let negative = unsigned.len() < number.len() && (first.is_ascii_digit() || first == b'.');
-    let separators = if style.indian_grouping {
-        integer.len().saturating_sub(2) / 2
-    } else {
-        (integer.len() - 1) / 3
-    };
-    let (decimal, fraction) = if places == 0 {
-        ("", &[][..])
-    } else {
-        (
-            style.decimal_point,
-            fraction_bytes(rest, integer.len() == 1, places),
-        )
-    };
-    // Go passes int(position) - len(fraction) to strings.Repeat.
-    let zeros = usize::try_from((places as isize).wrapping_sub(fraction.len() as isize))
-        .expect("negative repeat count");
-    let used = usize::from(negative)
-        + integer.len()
-        + separators * style.thousands_separator.len()
-        + decimal.len()
-        + fraction.len();
-    let len = used.checked_add(zeros).expect("formatted number too large");
-    let mut output = Vec::with_capacity(len);
-    if negative {
-        output.push(b'-');
-    }
-    style.append_grouped_integer(integer.as_bytes(), &mut output);
-    output.extend_from_slice(decimal.as_bytes());
-    output.extend_from_slice(fraction);
-    output.resize(len, b'0');
-    output
 }

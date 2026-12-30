@@ -272,7 +272,7 @@ impl ClientHistogram {
 struct ClientObserverVec(&'static str);
 
 impl ClientObserverVec {
-    fn with_label_values(&self, values: &[&str]) -> crate::metrics::ClientGoObserver {
+    fn with<R>(&self, values: &[&str], f: impl FnOnce(&crate::metrics::ClientGoObserver) -> R) -> R {
         RESOLVED_OBSERVERS.with(|series| {
             series.borrow_mut().with_or_resolve(
                 self.0,
@@ -293,35 +293,17 @@ impl ClientObserverVec {
                     }
                     panic!("missing client-go observer vector {}", self.0);
                 },
-                Clone::clone,
+                f,
             )
         })
     }
 
+    fn with_label_values(&self, values: &[&str]) -> crate::metrics::ClientGoObserver {
+        self.with(values, Clone::clone)
+    }
+
     fn observe_with_label_values(&self, values: &[&str], value: f64) {
-        RESOLVED_OBSERVERS.with(|series| {
-            series.borrow_mut().with_or_resolve(
-                self.0,
-                values,
-                || {
-                    let metrics = crate::metrics::global_metrics();
-                    if let Some(metric) = metrics.histogram_vec(self.0) {
-                        return crate::metrics::ClientGoObserver::Histogram(
-                            metric.with_label_values(values),
-                        );
-                    }
-                    if let Some(metric) = metrics.summary_vec(self.0) {
-                        return crate::metrics::ClientGoObserver::Summary(
-                            metric.with_label_values(values).unwrap_or_else(|error| {
-                                panic!("invalid labels for {}: {error}", self.0)
-                            }),
-                        );
-                    }
-                    panic!("missing client-go observer vector {}", self.0);
-                },
-                |observer| observer.observe(value),
-            )
-        });
+        self.with(values, |observer| observer.observe(value));
     }
 }
 
@@ -524,23 +506,6 @@ pub struct RequestStats {
 }
 
 impl RequestStats {
-    #[cfg(test)]
-    pub fn new(
-        cmd: &'static str,
-        duration: &'static crate::metrics::ShardedHistogramVec,
-        counter: &'static crate::metrics::ShardedCounterVec,
-        failed_duration: &'static crate::metrics::ShardedHistogramVec,
-        failed_counter: &'static IntCounterVec,
-    ) -> Self {
-        Self::new_with_start(
-            cmd,
-            Instant::now(),
-            duration,
-            counter,
-            failed_duration,
-            failed_counter,
-        )
-    }
 
     pub fn new_with_start(
         cmd: &'static str,
@@ -562,11 +527,6 @@ impl RequestStats {
             failed_duration,
             failed_counter,
         }
-    }
-
-    #[cfg(test)]
-    pub fn done<R>(&self, r: Result<R>) -> Result<R> {
-        self.done_with_elapsed(r, self.start.elapsed())
     }
 
     pub fn done_with_elapsed<R>(&self, r: Result<R>, elapsed: Duration) -> Result<R> {
@@ -675,15 +635,15 @@ impl Drop for PdRequestStats {
 pub fn pd_stats(cmd: &'static str) -> PdRequestStats {
     let metrics = crate::pd::metrics::global_metrics();
     let (duration, failed_duration) = match cmd {
-        "get_region" | "get_region_with_buckets" => (
+        "get_region" => (
             Some(metrics.cmd_duration_get_region.clone()),
             Some(metrics.cmd_failed_duration_get_region.clone()),
         ),
-        "get_prev_region" | "get_prev_region_with_buckets" => (
+        "get_prev_region" => (
             Some(metrics.cmd_duration_get_prev_region.clone()),
             Some(metrics.cmd_failed_duration_get_prev_region.clone()),
         ),
-        "get_region_by_id" | "get_region_by_id_with_buckets" => (
+        "get_region_by_id" => (
             Some(metrics.cmd_duration_get_region_by_id.clone()),
             Some(metrics.cmd_failed_duration_get_region_by_id.clone()),
         ),
@@ -849,9 +809,15 @@ impl Drop for TtlManagerTimer {
     }
 }
 
+/// The store label of an error counter; client-go names a store it does not
+/// know "nil".
+fn store_label(store_id: Option<u64>) -> String {
+    store_id.map_or_else(|| "nil".to_owned(), |store_id| store_id.to_string())
+}
+
 /// client-go `TiKVRPCErrorCounter`: why a send to a store failed.
 pub(crate) fn increment_rpc_error(kind: &str, store_id: Option<u64>) {
-    let store_id = store_id.map_or_else(|| "nil".to_owned(), |store_id| store_id.to_string());
+    let store_id = store_label(store_id);
     TIKV_RPC_ERROR_COUNTER.with_label_values(&[kind, &store_id]).inc();
 }
 
@@ -1235,7 +1201,7 @@ pub(crate) fn increment_store_limit_error(address: &str, store_id: u64) {
 /// Source `TiKVRegionErrorCounter`, emitted before request-sender retry
 /// classification for every region-error response.
 pub(crate) fn increment_region_error(error_type: &str, store_id: Option<u64>) {
-    let store_id = store_id.map_or_else(|| "nil".to_owned(), |store_id| store_id.to_string());
+    let store_id = store_label(store_id);
     TIKV_REGION_ERROR_COUNTER
         .with_label_values(&[error_type, &store_id])
         .inc();
@@ -1243,7 +1209,7 @@ pub(crate) fn increment_region_error(error_type: &str, store_id: Option<u64>) {
 
 #[cfg(test)]
 pub(crate) fn region_error_count(error_type: &str, store_id: Option<u64>) -> u64 {
-    let store_id = store_id.map_or_else(|| "nil".to_owned(), |store_id| store_id.to_string());
+    let store_id = store_label(store_id);
     TIKV_REGION_ERROR_COUNTER
         .with_label_values(&[error_type, &store_id])
         .get() as u64

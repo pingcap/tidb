@@ -2062,8 +2062,8 @@ impl AsyncCommitConfig {
     pub(super) fn set(safe_window: std::time::Duration, allowed_clock_drift: std::time::Duration) -> Self {
         let previous = tikv_client::config::get_global_config();
         let mut next = (*previous).clone();
-        next.tikv_client.async_commit.safe_window = safe_window;
-        next.tikv_client.async_commit.allowed_clock_drift = allowed_clock_drift;
+        next.tikv_client.async_commit.safe_window = safe_window.as_nanos() as i64;
+        next.tikv_client.async_commit.allowed_clock_drift = allowed_clock_drift.as_nanos() as i64;
         tikv_client::config::store_global_config(next);
         Self(previous)
     }
@@ -2585,7 +2585,7 @@ fn test_rc_point_write_lock_if_exists() {
     let table_id: i64 = tk.must_query("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='t1'")[0][0].parse().unwrap();
 let idx_value = tidb_codec::encode_key(&[tidb_datatype::Datum::Int(1)]).unwrap();
 let sec_idx_key1 = tidb_tablecodec::table_key::encode_index_seek_key(table_id, 1, &idx_value);
-let key1 = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tidb_tablecodec::table_key::RecordHandle::Int(1));
+let key1 = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tidb_tablecodec::table_key::TableHandle::Int(1));
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
     tk.check("select * from t1 where id1 = 1 for update", &["1 1 1"]);

@@ -87,7 +87,7 @@ pub trait SessionPlanContext {
     fn user_identity(&self) -> Option<(String, String)>;
     /// Go `GetSessionManager().GetProcessInfo(id)`: the connection's user
     /// and host.
-    fn process_info(&self, connection_id: u64) -> Option<(String, String)>;
+    fn get_process_info(&self, connection_id: u64) -> Option<(String, String)>;
     /// Go `handleutil.GlobalAutoAnalyzeProcessList.Contains(id)`.
     fn is_auto_analyze_process(&self, connection_id: u64) -> bool;
 
@@ -166,15 +166,15 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// A table name as Go's preprocessor leaves it: `(schema.L, name.L,
     /// name.O)`, the schema defaulting to the current database.
     fn qualified(&self, path: &[tidb_ast::Name]) -> (String, String, String) {
-        match path {
-            [schema, table] => (go_to_lower(schema), go_to_lower(table), table.to_string()),
-            [table] => (
-                go_to_lower(self.source.current_database()),
-                go_to_lower(table),
-                table.to_string(),
-            ),
-            _ => (String::new(), String::new(), String::new()),
-        }
+        let (schema, table) = tidb_ast::schema_and_name(path, self.source.current_database());
+        (go_to_lower(schema), go_to_lower(table), table.to_owned())
+    }
+
+    /// [`Self::qualified`], refused with Go's `ErrNoDB` when neither the name
+    /// nor the session names a database.
+    fn qualified_in_a_database(&self, path: &[tidb_ast::Name]) -> Result<(String, String, String), PlanError> {
+        let (schema, table) = tidb_infoschema::split_table_path(path, self.source.current_database())?;
+        Ok((go_to_lower(schema), go_to_lower(table), table.to_owned()))
     }
 
     /// Go `PlanBuilder.Build` for the statements that do not build an
@@ -276,11 +276,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             AdminStmt::PlanReplayer(replayer) => Plan::PlanReplayer(replayer.clone()),
             AdminStmt::Traffic(traffic) => self.build_traffic(traffic),
             AdminStmt::RefreshStats(refresh) => return self.build_refresh_stats(stmt, refresh),
-            AdminStmt::AnalyzeTable(analyze) => {
-                // Go `buildAnalyze`.
-                Plan::Analyze(Box::new(self.build_analyze(analyze)?))
-            }
-            AdminStmt::AnalyzeIncremental(analyze) => {
+            AdminStmt::AnalyzeTable(analyze) if analyze.incremental => {
                 // Go's preprocessor resolves the tables before the build.
                 for path in &analyze.tables {
                     self.require_table_exists(path)?;
@@ -288,6 +284,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 return Err(PlanError::internal(
                     "the incremental analyze feature has already been removed in TiDB v7.5.0, so this will have no effect",
                 ));
+            }
+            AdminStmt::AnalyzeTable(analyze) => {
+                // Go `buildAnalyze`.
+                Plan::Analyze(Box::new(self.build_analyze(analyze)?))
             }
             AdminStmt::CreateBinding(_) | AdminStmt::DropBinding(_) | AdminStmt::SetBinding(_) => {
                 // Go `buildCreateBindPlan` / `buildDropBindPlan` /
@@ -584,7 +584,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let Some(session) = self.session_ctx else {
             return;
         };
-        if let Some((user, host)) = session.process_info(connection_id) {
+        if let Some((user, host)) = session.get_process_info(connection_id) {
             if session.login_user().as_deref() != Some(user.as_str()) {
                 self.append_dynamic_visit_info(
                     &["CONNECTION_ADMIN"],
@@ -647,12 +647,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // This supports a local revoke SELECT on tablename, but does not add
         // dbName to the visitInfo of a *.* grant.
         if db_name.is_empty() && !is_global {
-            let current = self.source.current_database();
-            if current.is_empty() {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                ));
-            }
+            let current = tidb_infoschema::selected_database(self.source.current_database())?;
             db_name = if is_grant {
                 current.to_owned()
             } else {
@@ -745,12 +740,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         for object in objects {
             if let tidb_ast::StatsObject::Table { database, .. } = object {
                 if database.as_deref().is_none_or(str::is_empty) {
-                    let current = self.source.current_database();
-                    if current.is_empty() {
-                        return Err(PlanError::from(
-                            tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                        ));
-                    }
+                    let current = tidb_infoschema::selected_database(self.source.current_database())?;
                     *database = Some(current.to_owned());
                 }
             }
@@ -816,15 +806,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// A table, view or sequence that must exist: the lookup of Go
     /// `preprocessor.handleTableName`.
     fn require_table_exists(&self, path: &[tidb_ast::Name]) -> Result<(), PlanError> {
-        let (schema, name) = match path {
-            [name] => (tidb_hack::go_to_lower(self.source.current_database()), name),
-            [.., schema, name] => (tidb_hack::go_to_lower(schema), name),
-            [] => return Ok(()),
-        };
-        if schema.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
-        let name_l = tidb_hack::go_to_lower(name);
+        let (schema, name) = tidb_infoschema::split_table_path(path, self.source.current_database())?;
+        let (schema, name_l) = (go_to_lower(schema), go_to_lower(name));
         if self.source.try_find_table(&schema, &name_l).map_err(PlanError::from)?.is_none()
             && self.source.try_find_view(&schema, &name_l)?.is_none()
             && self.source.find_sequence(&schema, &name_l).is_none()
@@ -1205,7 +1188,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 );
             }
             DdlStmt::CreateTable(create) => {
-                let temporary = create.temporary != tidb_ast::CreateTableTemporary::None;
+                let temporary = create.temporary != tidb_ast::TemporaryKeyword::None;
                 let has_fk = create
                     .table_constraints
                     .iter()
@@ -1219,7 +1202,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 let (database, table, _) = self.qualified(&create.name);
                 // The privilege check of a LOCAL temporary table is towards
                 // the database (`VisitInfo4PrivCheck`).
-                let mut auth_err = if create.temporary == tidb_ast::CreateTableTemporary::Local {
+                let mut auth_err = if create.temporary == tidb_ast::TemporaryKeyword::Local {
                     db_denied(&database)
                 } else {
                     table_denied("CREATE", &table)
@@ -1296,10 +1279,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 if create.cols.len() != schema_len {
                     return Err(PlanError::from(tidb_dbterror::ERR_VIEW_WRONG_LIST.gen_with_stack_by_args(&[])));
                 }
-                let (database, table, _) = self.qualified(&create.view_name);
-                if database.is_empty() {
-                    return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-                }
+                let (database, table, _) = self.qualified_in_a_database(&create.view_name)?;
                 self.append_visit_info(
                     tidb_mysql::CreateViewPriv,
                     &database,
@@ -1545,18 +1525,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             }
             // Go master `buildDDL`: ALTER on the view's name.
             DdlStmt::AlterMaterializedView(alter) => {
-                let (database, table, _) = self.qualified(&alter.view_name);
-                if database.is_empty() {
-                    return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-                }
+                let (database, table, _) = self.qualified_in_a_database(&alter.view_name)?;
                 self.append_visit_info(tidb_mysql::AlterPriv, &database, &table, table_denied("ALTER", &table));
             }
             // Go master `buildDDL`: DROP on the view's name.
             DdlStmt::DropMaterializedView(drop) => {
-                let (database, table, _) = self.qualified(&drop.view_name);
-                if database.is_empty() {
-                    return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-                }
+                let (database, table, _) = self.qualified_in_a_database(&drop.view_name)?;
                 self.append_visit_info(tidb_mysql::DropPriv, &database, &table, table_denied("DROP", &table));
             }
             // Go master `buildDDL`: ALTER on the log table, and SELECT on the
@@ -1590,14 +1564,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// then `materializedViewLogNameForBaseTable`: the schema, the base
     /// table's lowercase name and the log table's name.
     fn materialized_view_log_target(&self, path: &[tidb_ast::Name]) -> Result<(String, String, tidb_ast::CiString), PlanError> {
-        let (database, table, original) = self.qualified(path);
-        if database.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
-        let written_db = match path {
-            [schema, _] => schema.to_string(),
-            _ => self.source.current_database().to_owned(),
-        };
+        let (database, table, original) = self.qualified_in_a_database(path)?;
+        let (written_db, _) = tidb_ast::schema_and_name(path, self.source.current_database());
         let base_name = match self.source.find_table(&database, &table) {
             Some(base) => base
                 .table_info
@@ -1611,7 +1579,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 Some(sequence) => tidb_ast::CiString::new(sequence.to_owned()),
                 None => {
                     return Err(PlanError::from(
-                        tidb_infoschema::err_table_not_exists(&written_db, &original),
+                        tidb_infoschema::err_table_not_exists(written_db, &original),
                     ));
                 }
             },
@@ -1627,21 +1595,15 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &mut self,
         purge: &tidb_ast::PurgeMaterializedViewLogStmt,
     ) -> Result<Plan, PlanError> {
-        let (database, table, original) = self.qualified(&purge.table);
-        if database.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
+        let (database, table, original) = self.qualified_in_a_database(&purge.table)?;
         // Go master's preprocessor `handleTableName` on the target.
         if self.source.find_table(&database, &table).is_none()
             && !matches!(self.source.try_find_view(&database, &table), Ok(Some(_)))
             && self.source.find_sequence(&database, &table).is_none()
         {
-            let written_db = match purge.table.as_slice() {
-                [schema, _] => schema.to_string(),
-                _ => self.source.current_database().to_owned(),
-            };
+            let (written_db, _) = tidb_ast::schema_and_name(&purge.table, self.source.current_database());
             return Err(PlanError::from(
-                tidb_infoschema::err_table_not_exists(&written_db, &original),
+                tidb_infoschema::err_table_not_exists(written_db, &original),
             ));
         }
         Ok(Plan::PurgeMaterializedViewLog(Box::new(purge.clone())))
@@ -1655,16 +1617,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &mut self,
         compare: &tidb_ast::CompareMaterializedViewStmt,
     ) -> Result<Plan, PlanError> {
-        let (database, table, _) = self.qualified(&compare.view_name);
-        if database.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
+        let (database, table, _) = self.qualified_in_a_database(&compare.view_name)?;
         self.append_visit_info(tidb_mysql::OperateViewPriv, &database, &table, table_denied("OPERATE VIEW", &table));
         if let Some(output) = &compare.output_table {
-            let (output_database, output_table, _) = self.qualified(output);
-            if output_database.is_empty() {
-                return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-            }
+            let (output_database, output_table, _) = self.qualified_in_a_database(output)?;
             self.append_visit_info(
                 tidb_mysql::CreatePriv,
                 &output_database,
@@ -1698,10 +1654,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 "RefreshMaterializedViewImplementStmt: unsupported mode {mode:?}"
             )));
         }
-        let (database, table, original) = self.qualified(&refresh.view_name);
-        if database.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
+        let (database, table, original) = self.qualified_in_a_database(&refresh.view_name)?;
         let info = self
             .source
             .find_table(&database, &table)
@@ -1770,10 +1723,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &mut self,
         refresh: &tidb_ast::RefreshMaterializedViewStmt,
     ) -> Result<Plan, PlanError> {
-        let (database, table, original) = self.qualified(&refresh.view_name);
-        if database.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
+        let (database, table, original) = self.qualified_in_a_database(&refresh.view_name)?;
         // Go master's preprocessor `handleTableName` on the target, except for
         // COMPLETE OUT OF PLACE, which validates its target in the executor.
         if refresh.mode != tidb_ast::RefreshMaterializedViewMode::CompleteOutOfPlace
@@ -1781,12 +1731,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             && !matches!(self.source.try_find_view(&database, &table), Ok(Some(_)))
             && self.source.find_sequence(&database, &table).is_none()
         {
-            let written_db = match refresh.view_name.as_slice() {
-                [schema, _] => schema.to_string(),
-                _ => self.source.current_database().to_owned(),
-            };
+            let (written_db, _) = tidb_ast::schema_and_name(&refresh.view_name, self.source.current_database());
             return Err(PlanError::from(
-                tidb_infoschema::err_table_not_exists(&written_db, &original),
+                tidb_infoschema::err_table_not_exists(written_db, &original),
             ));
         }
         self.append_visit_info(tidb_mysql::OperateViewPriv, &database, &table, table_denied("OPERATE VIEW", &table));
@@ -1822,11 +1769,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// preprocessor qualifies a foreign key's reference with the child
     /// table's schema: `(schema.L, name.L)`.
     fn qualified_in(&self, path: &[tidb_ast::Name], owner_db: &str) -> (String, String) {
-        match path {
-            [schema, table] => (go_to_lower(schema), go_to_lower(table)),
-            [table] => (go_to_lower(owner_db), go_to_lower(table)),
-            _ => (String::new(), String::new()),
-        }
+        let (schema, table) = tidb_ast::schema_and_name(path, owner_db);
+        (go_to_lower(schema), go_to_lower(table))
     }
 
     /// Go `buildDDL`'s REFERENCES visit for a foreign key `ALTER TABLE` adds.
@@ -1883,7 +1827,7 @@ pub fn visit_info_4_priv_check(
                 .into_iter()
                 .filter_map(|visit| {
                     if visit.privilege == tidb_mysql::CreatePriv {
-                        if create.temporary == tidb_ast::CreateTableTemporary::Local {
+                        if create.temporary == tidb_ast::TemporaryKeyword::Local {
                             // `CREATE TEMPORARY TABLE` privilege is required
                             // from the database, not the table.
                             Some(VisitInfo {
@@ -1900,7 +1844,7 @@ pub fn visit_info_4_priv_check(
                 })
                 .collect(),
             DdlStmt::DropTable(drop) => {
-                if drop.temporary == tidb_ast::DropTemporary::Local {
+                if drop.temporary == tidb_ast::TemporaryKeyword::Local {
                     // Dropping a local temporary table doesn't need any
                     // privileges.
                     Vec::new()
@@ -2008,7 +1952,7 @@ pub fn get_max_write_speed_from_expression(opt: &AlterDdlJobOpt) -> Result<i64, 
     let v = alter_ddl_job_constant(opt);
     match constant_eval_type(v) {
         tidb_parser_types::EvalType::String => {
-            let speed_str = String::from_utf8_lossy(v.value.go_bytes());
+            let speed_str = v.value.get_string();
             tidb_config_configtypes::ram_in_bytes(&speed_str)
                 .map_err(|error| format!("parse max_write_speed value error: {error}"))
         }

@@ -102,7 +102,6 @@ macro_rules! streaming_response {
             stream: Option<tonic::Streaming<$item>>,
             timeout: Duration,
             ru_details: Option<Arc<crate::RuDetails>>,
-            count_read_rpc: bool,
             bypass_ru_v2: bool,
         }
 
@@ -118,7 +117,7 @@ macro_rules! streaming_response {
                 let Some(stream) = self.stream.as_mut() else {
                     return Ok(None);
                 };
-                let mut response = crate::go::transport::timeout(self.timeout, stream.message())
+                let response = crate::go::transport::timeout(self.timeout, stream.message())
                     .await
                     .map_err(|_| {
                         Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -126,23 +125,20 @@ macro_rules! streaming_response {
                         ))
                     })?
                     .map_err(Error::from)?;
-                if let Some(response) = response.as_mut() {
-                    self.update_ru_v2(response);
+                if let Some(response) = response.as_ref() {
+                    self.add_ru_v2(response);
                 }
                 Ok(response)
             }
 
-            fn update_ru_v2(&mut self, response: &mut dyn Any) {
-                let read_rpc_count = i64::from(std::mem::take(&mut self.count_read_rpc));
+            /// Go `CopStreamResponse.Recv`: charges what the response reports.
+            fn add_ru_v2(&self, response: &dyn Any) {
                 if self.bypass_ru_v2 {
                     return;
                 }
-                crate::config::update_tikv_ru_v2_from_exec_details_v2(
-                    exec_details_v2_mut(response),
-                    read_rpc_count,
-                    0,
-                    self.ru_details.as_deref(),
-                );
+                if let Some(ru_details) = self.ru_details.as_deref() {
+                    ru_details.add_ru_v2(exec_details_v2(response).and_then(|details| details.ru_v2.as_ref()));
+                }
             }
 
             /// A mock stream whose `Recv` answers `err` once its items are
@@ -176,7 +172,6 @@ impl CoprocessorStreamResponse {
             stream: None,
             timeout: Duration::ZERO,
             ru_details: None,
-            count_read_rpc: false,
             bypass_ru_v2: true,
         }
     }
@@ -199,7 +194,6 @@ impl MppStreamResponse {
             stream: None,
             timeout: Duration::ZERO,
             ru_details: None,
-            count_read_rpc: false,
             bypass_ru_v2: true,
         }
     }
@@ -215,7 +209,6 @@ impl BatchCoprocessorStreamResponse {
             stream: None,
             timeout: Duration::ZERO,
             ru_details: None,
-            count_read_rpc: false,
             bypass_ru_v2: true,
         }
     }
@@ -353,10 +346,14 @@ fn set_region_peer(
 
 #[async_trait]
 pub trait Request: Any + Sync + Send + 'static {
+    /// Sends the request over `client`, which forwards it to
+    /// `forwarded_host` (client-go `tikvrpc.Request.ForwardedHost`) unless
+    /// that is empty.
     async fn dispatch(
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
+        forwarded_host: &str,
     ) -> Result<Box<dyn Any>>;
     fn label(&self) -> &'static str;
     /// client-go `tikvrpc.Request.Type`. Each request type's label is a
@@ -630,17 +627,6 @@ pub trait Request: Any + Sync + Send + 'static {
             .map(|request| request.tp)
     }
 
-    /// Dispatch with source `tikvrpc.Request.ForwardedHost` transport
-    /// metadata. Implementations that do not represent a TiKV RPC retain the
-    /// ordinary dispatch behavior by default.
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
-        _forwarded_host: &str,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch(client, timeout).await
-    }
 }
 
 fn request_start_timestamp(request: &dyn Any) -> u64 {
@@ -683,42 +669,8 @@ fn request_start_timestamp(request: &dyn Any) -> u64 {
     0
 }
 
-/// Returns the mutable execution details carried by a successful unary TiKV
-/// response. This is the native counterpart of client-go's protobuf
+/// The execution details a unary TiKV response carries: client-go's
 /// `getExecDetailsV2` interface assertion.
-pub(crate) fn exec_details_v2_mut(response: &mut dyn Any) -> Option<&mut kvrpcpb::ExecDetailsV2> {
-    macro_rules! detail_response {
-        ($($response:ty),+ $(,)?) => {
-            $(
-                if response.is::<$response>() {
-                    return response
-                        .downcast_mut::<$response>()
-                        .and_then(|response| response.exec_details_v2.as_deref_mut());
-                }
-            )+
-        };
-    }
-    detail_response!(
-        kvrpcpb::GetResponse,
-        kvrpcpb::PrewriteResponse,
-        kvrpcpb::PessimisticLockResponse,
-        kvrpcpb::PessimisticRollbackResponse,
-        kvrpcpb::TxnHeartBeatResponse,
-        kvrpcpb::CheckTxnStatusResponse,
-        kvrpcpb::CheckSecondaryLocksResponse,
-        kvrpcpb::CommitResponse,
-        kvrpcpb::BatchGetResponse,
-        kvrpcpb::BatchRollbackResponse,
-        kvrpcpb::ScanLockResponse,
-        kvrpcpb::ResolveLockResponse,
-        kvrpcpb::FlushResponse,
-        kvrpcpb::BufferBatchGetResponse,
-        coprocessor::Response,
-    );
-    None
-}
-
-/// Immutable companion used by source transport latency accounting.
 pub(crate) fn exec_details_v2(response: &dyn Any) -> Option<&kvrpcpb::ExecDetailsV2> {
     macro_rules! detail_response {
         ($($response:ty),+ $(,)?) => {
@@ -862,6 +814,20 @@ fn with_forwarded_host<T>(
     Ok(request)
 }
 
+/// Sends `$request` over the unary method `$method` of `$client`.
+macro_rules! send_unary {
+    ($request:expr, $client:expr, $method:ident, $timeout:expr, $forwarded_host:expr) => {{
+        let mut request = with_forwarded_host($request.into_request(), $forwarded_host)?;
+        request.set_timeout($timeout);
+        $client
+            .clone()
+            .$method(request)
+            .await
+            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
+            .map_err(Error::from)
+    }};
+}
+
 macro_rules! impl_request {
     ($name: ident, $fun: ident, $label: literal) => {
         impl_request!($name, $fun, $label, true);
@@ -873,39 +839,13 @@ macro_rules! impl_request {
                 &self,
                 client: &TikvClient<Channel>,
                 timeout: Duration,
-            ) -> Result<Box<dyn Any>> {
-                let mut wire_request = self.clone();
-                if $accepts_context {
-                    fill_context_default_request_origin(&mut wire_request.context);
-                }
-                let mut req = with_forwarded_host(wire_request.into_request(), "")?;
-                req.set_timeout(timeout);
-                client
-                    .clone()
-                    .$fun(req)
-                    .await
-                    .map(|r| Box::new(r.into_inner()) as Box<dyn Any>)
-                    .map_err(Error::from)
-            }
-
-            async fn dispatch_with_forwarded_host(
-                &self,
-                client: &TikvClient<Channel>,
-                timeout: Duration,
                 forwarded_host: &str,
             ) -> Result<Box<dyn Any>> {
                 let mut wire_request = self.clone();
                 if $accepts_context {
                     fill_context_default_request_origin(&mut wire_request.context);
                 }
-                let mut req = with_forwarded_host(wire_request.into_request(), forwarded_host)?;
-                req.set_timeout(timeout);
-                client
-                    .clone()
-                    .$fun(req)
-                    .await
-                    .map(|r| Box::new(r.into_inner()) as Box<dyn Any>)
-                    .map_err(Error::from)
+                send_unary!(wire_request, client, $fun, timeout, forwarded_host)
             }
 
             fn label(&self) -> &'static str {
@@ -1184,31 +1124,9 @@ macro_rules! impl_store_request {
                 &self,
                 client: &TikvClient<Channel>,
                 timeout: Duration,
-            ) -> Result<Box<dyn Any>> {
-                let mut request = with_forwarded_host(self.clone().into_request(), "")?;
-                request.set_timeout(timeout);
-                client
-                    .clone()
-                    .$fun(request)
-                    .await
-                    .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-                    .map_err(Error::from)
-            }
-
-            async fn dispatch_with_forwarded_host(
-                &self,
-                client: &TikvClient<Channel>,
-                timeout: Duration,
                 forwarded_host: &str,
             ) -> Result<Box<dyn Any>> {
-                let mut request = with_forwarded_host(self.clone().into_request(), forwarded_host)?;
-                request.set_timeout(timeout);
-                client
-                    .clone()
-                    .$fun(request)
-                    .await
-                    .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-                    .map_err(Error::from)
+                send_unary!(self.clone(), client, $fun, timeout, forwarded_host)
             }
 
             fn label(&self) -> &'static str {
@@ -1368,6 +1286,7 @@ impl Request for debugpb::GetRegionPropertiesRequest {
         &self,
         _client: &TikvClient<Channel>,
         _timeout: Duration,
+        _forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         Err(Error::StringError(
             "GetRegionProperties requires KvRpcClient's debug service channel".to_owned(),
@@ -1399,6 +1318,7 @@ impl Request for tikvpb::BatchCommandsEmptyRequest {
         &self,
         _client: &TikvClient<Channel>,
         _timeout: Duration,
+        _forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         Ok(Box::new(tikvpb::BatchCommandsEmptyResponse::default()))
     }
@@ -1432,31 +1352,9 @@ impl Request for kvrpcpb::CompactRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), "")?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .compact(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), forwarded_host)?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .compact(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
+        send_unary!(self.clone(), client, compact, timeout, forwarded_host)
     }
 
     fn label(&self) -> &'static str {
@@ -1492,31 +1390,9 @@ impl Request for kvrpcpb::StoreSafeTsRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), "")?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .get_store_safe_ts(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), forwarded_host)?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .get_store_safe_ts(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
+        send_unary!(self.clone(), client, get_store_safe_ts, timeout, forwarded_host)
     }
 
     fn label(&self) -> &'static str {
@@ -1569,35 +1445,11 @@ impl Request for coprocessor::Request {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        let mut wire_request = self.clone();
-        fill_context_default_request_origin(&mut wire_request.context);
-        let mut request = with_forwarded_host(wire_request.into_request(), "")?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .coprocessor(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         let mut wire_request = self.clone();
         fill_context_default_request_origin(&mut wire_request.context);
-        let mut request = with_forwarded_host(wire_request.into_request(), forwarded_host)?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .coprocessor(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
+        send_unary!(wire_request, client, coprocessor, timeout, forwarded_host)
     }
 
     fn label(&self) -> &'static str {
@@ -1733,14 +1585,6 @@ impl Request for CoprocessorStreamRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch_with_forwarded_host(client, timeout, "").await
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         let mut request = with_forwarded_host(self.wire_request().into_request(), forwarded_host)?;
@@ -1759,24 +1603,17 @@ impl Request for CoprocessorStreamRequest {
                 ))
             })?
             .map_err(Error::from)?;
-        let mut response = CoprocessorStreamResponse {
+        let response = CoprocessorStreamResponse {
             first,
             buffered: std::collections::VecDeque::new(),
             recv_err: None,
             stream: Some(stream),
             timeout,
             ru_details: self.ru_details.clone(),
-            count_read_rpc: true,
             bypass_ru_v2: crate::resource_control::RequestInfo::from_store_request(self).bypass,
         };
-        if let Some(first) = response.first.as_mut() {
-            let read_rpc_count = i64::from(std::mem::take(&mut response.count_read_rpc));
-            crate::config::update_tikv_ru_v2_from_exec_details_v2(
-                exec_details_v2_mut(first),
-                read_rpc_count,
-                0,
-                response.ru_details.as_deref(),
-            );
+        if let Some(first) = response.first.as_ref() {
+            response.add_ru_v2(first);
         }
         Ok(Box::new(response))
     }
@@ -1892,14 +1729,6 @@ impl Request for BatchCoprocessorStreamRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch_with_forwarded_host(client, timeout, "").await
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         let mut request = with_forwarded_host(self.wire_request().into_request(), forwarded_host)?;
@@ -1925,7 +1754,6 @@ impl Request for BatchCoprocessorStreamRequest {
             stream: Some(stream),
             timeout,
             ru_details: None,
-            count_read_rpc: false,
             bypass_ru_v2: true,
         }))
     }
@@ -2039,14 +1867,6 @@ impl Request for MppStreamRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch_with_forwarded_host(client, timeout, "").await
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         let mut request = with_forwarded_host(self.0.clone().into_request(), forwarded_host)?;
@@ -2072,7 +1892,6 @@ impl Request for MppStreamRequest {
             stream: Some(stream),
             timeout,
             ru_details: None,
-            count_read_rpc: false,
             bypass_ru_v2: true,
         }))
     }
@@ -2110,31 +1929,9 @@ impl Request for mpp::DispatchTaskRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), "")?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .dispatch_mpp_task(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), forwarded_host)?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .dispatch_mpp_task(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
+        send_unary!(self.clone(), client, dispatch_mpp_task, timeout, forwarded_host)
     }
 
     fn label(&self) -> &'static str {
@@ -2257,13 +2054,10 @@ mod resource_control_patch_tests {
 
     #[test]
     fn the_batch_copy_carries_the_patch() {
+        use super::batched_get;
         let get = kvrpcpb::GetRequest { key: b"key".to_vec(), ..Default::default() };
         let patch = &patches()[2];
-        let Some(crate::store::BatchCommandRequest::Get(sent)) =
-            crate::store::BatchCommandRequest::from_store_request(&get, Some(patch))
-        else {
-            panic!("a get batches");
-        };
+        let sent = batched_get(&get, Some(patch));
         let control = sent.context.and_then(|context| context.resource_control_context).expect("patched");
         assert_eq!(control.override_priority, 16);
         assert_eq!(control.penalty.map(|penalty| penalty.r_r_u), Some(1.5));
@@ -2649,15 +2443,10 @@ mod tests {
         }
 
         let get = kvrpcpb::GetRequest::default();
-        let batch = crate::store::BatchCommandRequest::from_store_request(&get, None)
-            .expect("Get is source-batchable")
-            .into_proto();
-        assert!(matches!(
-            batch.cmd,
-            Some(tikvpb::batch_commands_request::request::Cmd::Get(request))
-                if request.context.as_ref().unwrap().request_origin
-                    == kvrpcpb::RequestOrigin::TiDb as i32
-        ));
+        assert_eq!(
+            batched_get(&get, None).context.unwrap().request_origin,
+            kvrpcpb::RequestOrigin::TiDb as i32
+        );
 
         set_default_request_origin(kvrpcpb::RequestOrigin::Unknown);
         let mut explicit = kvrpcpb::GetRequest::default();
@@ -2729,7 +2518,7 @@ mod tests {
                 }),
                 ..Default::default()
             }));
-            let Some(batch) = crate::store::BatchCommandRequest::from_store_request(&*request, None)
+            let Some(batch) = crate::store::command::EncodedBatchCommand::from_store_request(&*request, None)
             else {
                 continue;
             };
@@ -2744,9 +2533,7 @@ mod tests {
                 ..Default::default()
             }));
             assert_eq!(batch.store_id(), store_id);
-            handles.push(std::thread::spawn(move || {
-                batch.into_proto().encode_to_vec()
-            }));
+            handles.push(std::thread::spawn(move || batch.framed().to_vec()));
         }
 
         assert_eq!(handles.len(), 29, "source batchable command matrix drifted");
@@ -3048,73 +2835,13 @@ mod tests {
     }
 
     #[test]
-    fn source_test_completed_tikv_ruv2_rpc_count() {
-        let details = Arc::new(crate::RuDetails::new());
-        let mut stream = CoprocessorStreamResponse {
-            first: None,
-            buffered: std::collections::VecDeque::new(),
-            recv_err: None,
-            stream: None,
-            timeout: Duration::from_secs(1),
-            ru_details: Some(details.clone()),
-            count_read_rpc: true,
-            bypass_ru_v2: false,
-        };
-        let mut first = coprocessor::Response {
+    #[allow(non_snake_case)]
+    fn source_go_tikvrpc_TestCopStreamResponseRecvBypass() {
+        let response = coprocessor::Response {
             exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                 ru_v2: Some(kvrpcpb::Ruv2 {
-                    storage_processed_keys_get: 2,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        let mut second = coprocessor::Response {
-            exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                ru_v2: Some(kvrpcpb::Ruv2 {
-                    storage_processed_keys_get: 3,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-
-        stream.update_ru_v2(&mut first);
-        stream.update_ru_v2(&mut second);
-
-        assert_eq!(
-            first.exec_details_v2.unwrap().ru_v2.unwrap().read_rpc_count,
-            1
-        );
-        assert_eq!(
-            second
-                .exec_details_v2
-                .unwrap()
-                .ru_v2
-                .unwrap()
-                .read_rpc_count,
-            0
-        );
-        let accumulated = details.drain_ru_v2().unwrap();
-        assert_eq!(accumulated.read_rpc_count, 1);
-        assert_eq!(accumulated.storage_processed_keys_get, 5);
-
-        let bypass_details = Arc::new(crate::RuDetails::new());
-        let mut bypass_stream = CoprocessorStreamResponse {
-            first: None,
-            buffered: std::collections::VecDeque::new(),
-            recv_err: None,
-            stream: None,
-            timeout: Duration::from_secs(1),
-            ru_details: Some(bypass_details.clone()),
-            count_read_rpc: true,
-            bypass_ru_v2: true,
-        };
-        let mut bypass_response = coprocessor::Response {
-            exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                ru_v2: Some(kvrpcpb::Ruv2 {
+                    kv_engine_cache_miss: 1,
+                    coprocessor_response_bytes: 4,
                     storage_processed_keys_get: 2,
                     storage_processed_keys_batch_get: 3,
                     ..Default::default()
@@ -3123,80 +2850,39 @@ mod tests {
             })),
             ..Default::default()
         };
-        bypass_stream.update_ru_v2(&mut bypass_response);
-        assert!(!bypass_stream.count_read_rpc);
-        let bypass_ru = bypass_response.exec_details_v2.unwrap().ru_v2.unwrap();
-        assert_eq!(bypass_ru.read_rpc_count, 0);
-        assert_eq!(bypass_ru.storage_processed_keys_get, 2);
-        assert_eq!(bypass_ru.storage_processed_keys_batch_get, 3);
-        assert!(bypass_details.drain_ru_v2().is_none());
+        let drained = |bypass_ru_v2| {
+            let details = Arc::new(crate::RuDetails::new());
+            let stream = CoprocessorStreamResponse {
+                first: None,
+                buffered: std::collections::VecDeque::new(),
+                recv_err: None,
+                stream: None,
+                timeout: Duration::from_secs(1),
+                ru_details: Some(details.clone()),
+                bypass_ru_v2,
+            };
+            stream.add_ru_v2(&response);
+            let drained = details.drain_ru_v2();
+            assert_eq!(details.drain_ru_v2(), None);
+            drained
+        };
+        let charged = kvrpcpb::Ruv2 {
+            coprocessor_response_bytes: 4,
+            ..Default::default()
+        };
+        assert_eq!(drained(false), Some(charged));
+        assert_eq!(drained(true), None);
     }
+}
 
-    #[test]
-    #[allow(non_snake_case)]
-    fn source_go_tikvrpc_TestCopStreamResponseRecvBypass() {
-        fn response() -> coprocessor::Response {
-            coprocessor::Response {
-                exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                    ru_v2: Some(kvrpcpb::Ruv2 {
-                        kv_engine_cache_miss: 1,
-                        storage_processed_keys_get: 2,
-                        storage_processed_keys_batch_get: 3,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }
-        }
-
-        let charged_details = Arc::new(crate::RuDetails::new());
-        let mut charged_stream = CoprocessorStreamResponse {
-            first: None,
-            buffered: std::collections::VecDeque::new(),
-            recv_err: None,
-            stream: None,
-            timeout: Duration::from_secs(1),
-            ru_details: Some(charged_details.clone()),
-            count_read_rpc: true,
-            bypass_ru_v2: false,
-        };
-        let mut charged_response = response();
-        charged_stream.update_ru_v2(&mut charged_response);
-        assert!(!charged_stream.count_read_rpc);
-        assert!(charged_details.tikv_ru_v2() > 0.0);
-        let charged_ru = charged_response.exec_details_v2.unwrap().ru_v2.unwrap();
-        assert_eq!(charged_ru.read_rpc_count, 1);
-        assert_eq!(charged_ru.kv_engine_cache_miss, 1);
-        assert_eq!(charged_ru.storage_processed_keys_get, 2);
-        assert_eq!(charged_ru.storage_processed_keys_batch_get, 3);
-        let drained = charged_details.drain_ru_v2().unwrap();
-        assert_eq!(drained.read_rpc_count, 1);
-        assert_eq!(drained.kv_engine_cache_miss, 1);
-        assert_eq!(drained.storage_processed_keys_get, 2);
-        assert_eq!(drained.storage_processed_keys_batch_get, 3);
-        assert!(charged_details.drain_ru_v2().is_none());
-
-        let bypass_details = Arc::new(crate::RuDetails::new());
-        let mut bypass_stream = CoprocessorStreamResponse {
-            first: None,
-            buffered: std::collections::VecDeque::new(),
-            recv_err: None,
-            stream: None,
-            timeout: Duration::from_secs(1),
-            ru_details: Some(bypass_details.clone()),
-            count_read_rpc: true,
-            bypass_ru_v2: true,
-        };
-        let mut bypass_response = response();
-        bypass_stream.update_ru_v2(&mut bypass_response);
-        assert!(!bypass_stream.count_read_rpc);
-        assert_eq!(bypass_details.tikv_ru_v2(), 0.0);
-        let bypass_ru = bypass_response.exec_details_v2.unwrap().ru_v2.unwrap();
-        assert_eq!(bypass_ru.read_rpc_count, 0);
-        assert_eq!(bypass_ru.kv_engine_cache_miss, 1);
-        assert_eq!(bypass_ru.storage_processed_keys_get, 2);
-        assert_eq!(bypass_ru.storage_processed_keys_batch_get, 3);
-        assert!(bypass_details.drain_ru_v2().is_none());
+/// `get` as TiKV decodes it from a batch.
+#[cfg(test)]
+fn batched_get(get: &kvrpcpb::GetRequest, patch: Option<&ResourceControlPatch>) -> kvrpcpb::GetRequest {
+    let encoded = super::command::EncodedBatchCommand::from_store_request(get, patch).expect("a get batches");
+    let batch: tikvpb::BatchCommandsRequest =
+        prost::Message::decode(encoded.framed()).expect("a batch's repeated field");
+    match batch.requests.into_iter().next().and_then(|request| request.cmd) {
+        Some(tikvpb::batch_commands_request::request::Cmd::Get(get)) => get,
+        other => panic!("a get was sent as {other:?}"),
     }
 }

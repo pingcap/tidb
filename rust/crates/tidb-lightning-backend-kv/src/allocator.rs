@@ -4,16 +4,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
-/// Go `autoid.AllocatorType`, for the three allocators Lightning keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum AllocatorType {
-    /// Go `RowIDAllocType`.
-    RowId,
-    /// Go `AutoIncrementType`.
-    AutoIncrement,
-    /// Go `AutoRandomType`.
-    AutoRandom,
-}
+use tidb_autoid::AllocatorType;
 
 /// Go `panickingAllocator`: answers `Rebase` and `Base` only.
 #[derive(Debug, Default)]

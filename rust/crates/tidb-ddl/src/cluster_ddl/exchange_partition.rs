@@ -19,7 +19,8 @@
 //! its writes must fit the partition), then, after the optional row
 //! validation, swaps the partition's and the table's physical ids.
 
-use super::add_index::{action_step, AddIndexReorg, ReorgOutcome};
+use tidb_sqlescape::SqlArg;
+use super::add_index::{reorg_step, action_step, AddIndexReorg, ReorgOutcome};
 use super::add_index::{ReorgResult, ReorgStageRequest};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::table::job_args;
@@ -60,25 +61,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             }
             check_exchange_partition(&partitioned, &standalone)?;
             // Go `tables.FindPartitionByName`.
-            let partition_id = partitioned
-                .get_partition_info()
-                .and_then(|info| {
-                    info.read()
-                        .definitions
-                        .snapshot()
-                        .into_iter()
-                        .find(|definition| definition.name.lowercase() == partition_name)
-                        .map(|definition| definition.id)
-                })
-                .ok_or_else(|| {
-                    exchange_refusal(
-                        &tidb_table::table_errors::ERR_UNKNOWN_PARTITION,
-                        format!(
-                            "Unknown partition '{partition_name}' in table '{}'",
-                            partitioned.name.original()
-                        ),
-                    )
-                })?;
+            let partition_id = tidb_table::partition_routing::find_partition_by_name(&partitioned, &partition_name)?;
             check_exchange_partition_table_def_compatible(&partitioned, &standalone)?;
             (
                 self.table_job(ActionType::ACTION_EXCHANGE_TABLE_PARTITION, &standalone_schema, &standalone),
@@ -110,37 +93,6 @@ impl<E: ExecutorStore> Executor<'_, E> {
         );
         Ok(())
     }
-}
-
-struct ExchangeArgs {
-    partition_id: i64,
-    pt_schema_id: i64,
-    pt_table_id: i64,
-    partition_name: String,
-    with_validation: bool,
-}
-
-fn exchange_args(
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) -> Result<
-    (
-        GoShared<tidb_model::ExchangeTablePartitionArgs>,
-        ExchangeArgs,
-    ),
-    DdlPlanError,
-> {
-    let args = job_args(active, tidb_model::get_exchange_table_partition_args)?;
-    let read = {
-        let args = args.read();
-        ExchangeArgs {
-            partition_id: args.partition_id.get(),
-            pt_schema_id: args.partitioned_table_schema_id.get(),
-            pt_table_id: args.partitioned_table_id.get(),
-            partition_name: args.partition_name.get().to_string(),
-            with_validation: args.with_validation.get(),
-        }
-    };
-    Ok((args, read))
 }
 
 /// Go `checkExchangePartitionPlacementPolicy`: the standalone table's policy
@@ -194,9 +146,13 @@ pub(super) fn on_exchange_table_partition(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     reorg_outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let (raw_args, args) = exchange_args(active)?;
+    let args = job_args(active, tidb_model::get_exchange_table_partition_args)?;
+    let (pt_schema_id, pt_table_id) = {
+        let args = args.read();
+        (args.partitioned_table_schema_id.get(), args.partitioned_table_id.get())
+    };
     check_schema_exist_and_cancel_not_exist_job(txn, active)?;
-    if job_schema(txn, args.pt_schema_id)?.is_none() {
+    if job_schema(txn, pt_schema_id)?.is_none() {
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::from(
@@ -204,16 +160,16 @@ pub(super) fn on_exchange_table_partition(
                     .new_std(tidb_errno::errcode::ErrBadDB)
                     .generate(format!(
                         "Unknown database '(Schema ID {})'",
-                        args.pt_schema_id
+                        pt_schema_id
                     )),
             ),
         ));
     }
     let mut standalone = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     if active.job.is_rollingback() {
-        return rollback_exchange_table_partition(txn, active, &args, standalone);
+        return rollback_exchange_table_partition(txn, active, &args.read(), standalone);
     }
-    let Some(partitioned) = stored_table_by_ids(txn, args.pt_schema_id, args.pt_table_id)?
+    let Some(partitioned) = stored_table_by_ids(txn, pt_schema_id, pt_table_id)?
     else {
         return Err(cancel_ddl_job(
             active,
@@ -222,29 +178,13 @@ pub(super) fn on_exchange_table_partition(
                     .new_std(tidb_errno::errcode::ErrNoSuchTable)
                     .generate(format!(
                         "Table '(Schema ID {}).(Table ID {})' doesn't exist",
-                        args.pt_schema_id, args.pt_table_id
+                        pt_schema_id, pt_table_id
                     )),
             ),
         ));
     };
     let mut partitioned = partitioned.read().clone();
-    // Go `getPartitionDef`.
-    let Some(definition) = partitioned.get_partition_info().and_then(|info| {
-        info.read()
-            .definitions
-            .snapshot()
-            .into_iter()
-            .find(|definition| definition.name.lowercase() == args.partition_name)
-    }) else {
-        return Err(exchange_refusal(
-            &tidb_table::table_errors::ERR_UNKNOWN_PARTITION,
-            format!(
-                "Unknown partition '{}' in table '{}'",
-                args.partition_name,
-                partitioned.name.original()
-            ),
-        ));
-    };
+    let (_, definition) = super::partition::get_partition_def(&partitioned, &args.read().partition_name.read().to_string())?;
     if active.job.schema_state == SchemaState::NONE {
         if partitioned.state != SchemaState::PUBLIC {
             return Err(cancel_ddl_job(
@@ -266,15 +206,14 @@ pub(super) fn on_exchange_table_partition(
                 )
             })
             .map_err(|error| cancel_ddl_job(active, error))?;
-        let mut args = args;
-        if args.partition_id != definition.id {
+        let partition_id = args.read().partition_id.get();
+        if partition_id != definition.id {
             tidb_ddl_logutil::ddl_logger().info(
                 "Exchange partition id changed, updating to actual id",
-                &changed_partition_fields(&active.job, args.partition_id, definition.id),
+                &changed_partition_fields(&active.job, partition_id, definition.id),
             );
-            args.partition_id = definition.id;
-            raw_args.read().partition_id.set(definition.id);
-            active.job.fill_args(Some(raw_args));
+            args.read().partition_id.set(definition.id);
+            active.job.fill_args(Some(args.clone()));
         }
         // The partitioned table carries the info only when the standalone
         // table has CHECK constraints its rows must meet.
@@ -283,14 +222,14 @@ pub(super) fn on_exchange_table_partition(
             partitioned.exchange_partition_info =
                 Some(GoShared::new(tidb_model::table::ExchangePartitionInfo {
                     exchange_partition_table_id: standalone.id,
-                    exchange_partition_def_id: args.partition_id,
+                    exchange_partition_def_id: definition.id,
                     ..tidb_model::table::ExchangePartitionInfo::default()
                 }));
         }
         standalone.exchange_partition_info =
             Some(GoShared::new(tidb_model::table::ExchangePartitionInfo {
-                exchange_partition_table_id: args.pt_table_id,
-                exchange_partition_def_id: args.partition_id,
+                exchange_partition_table_id: pt_table_id,
+                exchange_partition_def_id: definition.id,
                 ..tidb_model::table::ExchangePartitionInfo::default()
             }));
         active.job.schema_state = SchemaState::WRITE_ONLY;
@@ -301,7 +240,7 @@ pub(super) fn on_exchange_table_partition(
         }
         let mut multi_infos = Vec::new();
         if constrained {
-            multi_infos.push((args.pt_schema_id, partitioned));
+            multi_infos.push((pt_schema_id, partitioned));
         }
         let write = update_version_and_table_info_with_check(txn, active, &mut standalone, &mut multi_infos, true)?;
         return Ok(action_step(write));
@@ -312,18 +251,17 @@ pub(super) fn on_exchange_table_partition(
     if reorg_outcome.filter(|outcome| outcome.job_id == active.job.id).is_none() {
         crate::delay_for_async_commit();
     }
-    let mut args = args;
-    if args.partition_id != definition.id {
+    let partition_id = args.read().partition_id.get();
+    if partition_id != definition.id {
         // The earlier state updated it: should never happen.
         tidb_ddl_logutil::ddl_logger().error(
             "Exchange partition id changed, updating to actual id",
-            &changed_partition_fields(&active.job, args.partition_id, definition.id),
+            &changed_partition_fields(&active.job, partition_id, definition.id),
         );
-        args.partition_id = definition.id;
-        raw_args.read().partition_id.set(definition.id);
-        active.job.fill_args(Some(raw_args));
+        args.read().partition_id.set(definition.id);
+        active.job.fill_args(Some(args.clone()));
     }
-    if args.with_validation {
+    if args.read().with_validation.get() {
         // Go `checkExchangePartitionRecordValidation`, run by the owner
         // between steps.
         let outcome = reorg_outcome.filter(|outcome| outcome.job_id == active.job.id);
@@ -337,46 +275,24 @@ pub(super) fn on_exchange_table_partition(
                 let check = ExchangePartitionValidation {
                     partitioned: Box::new(partitioned.clone_like_go()),
                     standalone: Box::new(standalone.clone_like_go()),
-                    partitioned_schema: schema_name(args.pt_schema_id)?,
+                    partitioned_schema: schema_name(pt_schema_id)?,
                     standalone_schema: schema_name(active.job.schema_id)?,
-                    partition_name: args.partition_name.clone(),
+                    partition_name: args.read().partition_name.read().to_string(),
                     check_constraints: tidb_vardef::ENABLE_CHECK_CONSTRAINT
                         .load(std::sync::atomic::Ordering::Relaxed),
                 };
-                return Ok(PersistedDdlActionStep {
-                    write: job_only_write(active.job.id, Vec::new()),
-                    update_raw_args: false,
-                    run_error: None,
-                    reorg: Some(AddIndexReorg {
-                        job_id: active.job.id,
-                        schema_name: active.job.schema_name.clone(),
-                        query: active.job.query.clone(),
-                        priority: active.job.priority,
-                        stage: ReorgStageRequest::CheckExchangePartition(Box::new(check)),
-                        table: Box::new(standalone.clone_like_go()),
-                        index_ids: Vec::new(),
-                        merging: false,
-                        physical_ids: Vec::new(),
+                return Ok(reorg_step(&active.job, AddIndexReorg {
                         batch_size: 0,
                         concurrency: 1,
-                        session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-                        row_count: active.job.row_count,
-                        column: None,
                         sub_job: None,
-                        clean_up_global_index: false,
-                        partition_phase: None,
-                        schema_id: active.job.schema_id,
-                        metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
-                    }),
-                });
+                        ..AddIndexReorg::of_job(&active.job, ReorgStageRequest::CheckExchangePartition(Box::new(check)), standalone.clone_like_go())
+                    }));
             }
             Some(ReorgResult::Checked(Some(error))) => {
                 active.job.state = JobState::ROLLINGBACK;
                 return Ok(PersistedDdlActionStep {
-                    write: job_only_write(active.job.id, Vec::new()),
-                    update_raw_args: false,
                     run_error: Some(reorg_failure(error.code, &error.message, error.identity)),
-                    reorg: None,
+                    ..super::job_control_step(&active.job)
                 });
             }
             Some(ReorgResult::Checked(None)) => {}
@@ -396,7 +312,7 @@ pub(super) fn on_exchange_table_partition(
         let meta = txn.meta();
         let meta_error = |error| job_meta_error(&meta, error);
         (
-            meta.auto_ids(args.pt_schema_id, partitioned.id).get().map_err(meta_error)?,
+            meta.auto_ids(pt_schema_id, partitioned.id).get().map_err(meta_error)?,
             meta.auto_ids(database_id, original_standalone_id).get().map_err(meta_error)?,
         )
     };
@@ -455,7 +371,7 @@ pub(super) fn on_exchange_table_partition(
         let meta = txn.meta();
         let meta_error = |error| job_meta_error(&meta, error);
         meta.drop_table_or_view(database_id, original_standalone_id).map_err(meta_error)?;
-        meta.update_table(args.pt_schema_id, &mut partitioned).map_err(meta_error)?;
+        meta.update_table(pt_schema_id, &mut partitioned).map_err(meta_error)?;
         meta.create_table_or_view(database_id, &standalone).map_err(meta_error)?;
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/exchangePartitionErr").is_some_and(|val| val.bool()) {
             return Err(DdlPlanError::plain_refusal("occur an error after updating partition id"));
@@ -467,7 +383,7 @@ pub(super) fn on_exchange_table_partition(
                 .max(standalone_auto_ids.increment_id),
             random_id: partitioned_auto_ids.random_id.max(standalone_auto_ids.random_id),
         };
-        meta.auto_ids(args.pt_schema_id, partitioned.id).put(auto_ids).map_err(meta_error)?;
+        meta.auto_ids(pt_schema_id, partitioned.id).put(auto_ids).map_err(meta_error)?;
         meta.auto_ids(database_id, standalone.id).put(auto_ids).map_err(meta_error)?;
     }
     // Go: another of the worker's sessions writes the partitioned table
@@ -510,7 +426,7 @@ pub(super) fn on_exchange_table_partition(
     // The standalone table's label rule moves to the partition and the
     // partition's to the table.
     let mut label_rules = LabelRuleSteps::new();
-    let partitioned_schema = job_schema(txn, args.pt_schema_id)?
+    let partitioned_schema = job_schema(txn, pt_schema_id)?
         .map(|database| database.read().name.lowercase().to_owned())
         .unwrap_or_default();
     let swap = ExchangePartitionLabelSwap {
@@ -554,7 +470,7 @@ pub(super) fn on_exchange_table_partition(
 fn rollback_exchange_table_partition(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    args: &ExchangeArgs,
+    args: &tidb_model::ExchangeTablePartitionArgs,
     mut standalone: TableInfo,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     standalone.exchange_partition_info = None;
@@ -562,9 +478,10 @@ fn rollback_exchange_table_partition(
     active.job.schema_state = SchemaState::PUBLIC;
     let mut multi_infos = Vec::new();
     if !standalone.constraints.is_empty() {
-        let mut partitioned = get_table_info(txn, args.pt_table_id, args.pt_schema_id)?;
+        let schema_id = args.partitioned_table_schema_id.get();
+        let mut partitioned = get_table_info(txn, args.partitioned_table_id.get(), schema_id)?;
         partitioned.exchange_partition_info = None;
-        multi_infos.push((args.pt_schema_id, partitioned));
+        multi_infos.push((schema_id, partitioned));
     }
     let write = update_version_and_table_infos(txn, active, &mut standalone, &mut multi_infos, true)?;
     Ok(action_step(write))
@@ -578,38 +495,22 @@ pub(super) fn rollingback_exchange_table_partition(
     if active.job.schema_state == SchemaState::NONE {
         return Err(cancelled_ddl_job(active));
     }
-    let (_, args) = exchange_args(active)?;
+    let args = job_args(active, tidb_model::get_exchange_table_partition_args)?;
     let standalone = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
+    let args = args.read();
     rollback_exchange_table_partition(txn, active, &args, standalone)
 }
 
 
-/// One `ExecRestrictedSQL` parameter Go appends (`any`).
-enum CheckParam {
-    Text(String),
-    Unsigned(u64),
-    Signed(i64),
-}
-
-impl CheckParam {
-    fn arg(&self) -> tidb_sqlescape::SqlArg<'_> {
-        match self {
-            Self::Text(text) => tidb_sqlescape::SqlArg::String(text.as_bytes()),
-            Self::Unsigned(value) => tidb_sqlescape::SqlArg::Unsigned(*value),
-            Self::Signed(value) => tidb_sqlescape::SqlArg::Signed(*value),
-        }
-    }
-}
-
 /// Go `driver.UnwrapFromSingleQuotes` as a parameter.
-fn unquoted(value: &str) -> CheckParam {
-    CheckParam::Text(tidb_ddl_build::partition::unwrap_from_single_quotes(value))
+fn unquoted(value: &str) -> SqlArg<'static> {
+    SqlArg::from(tidb_datatype::unwrap_from_single_quotes(value).into_owned())
 }
 
 /// Go `TableCommon.WritableConstraint` over `table.LoadCheckConstraint`: the
 /// constraints whose columns are all public, enforced, and not being
 /// dropped.
-fn writable_constraint_exprs(table: &TableInfo) -> Vec<String> {
+fn writable_constraint(table: &TableInfo) -> Vec<String> {
     table
         .constraints
         .iter_deref()
@@ -658,9 +559,8 @@ pub fn check_exchange_partition_record_validation(
     pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     plan: &ExchangePartitionValidation,
 ) -> Result<(), tidb_terror::MysqlError> {
-    let verify = |sql: &str, params: &[CheckParam]| {
-        let args: Vec<_> = params.iter().map(CheckParam::arg).collect();
-        if pool.exec_restricted_sql_with(sql, &args)?.is_empty() {
+    let verify = |sql: &str, params: &[SqlArg<'_>]| {
+        if pool.exec_restricted_sql_with(&[], sql, params)?.is_empty() {
             Ok(())
         } else {
             Err(tidb_terror::MysqlError::from_terror(
@@ -675,24 +575,14 @@ pub fn check_exchange_partition_record_validation(
         ));
     };
     let pi = pi.read();
-    // Go `getPartitionDef`.
     let definitions = pi.definitions.snapshot();
-    let index = definitions
-        .iter()
-        .position(|definition| definition.name.lowercase() == plan.partition_name)
-        .ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
-                    plan.partition_name.as_str().into(),
-                    pt.name.original().into(),
-                ]),
-            )
-        })?;
+    let (index, _) = super::partition::get_partition_def(pt, &plan.partition_name)
+        .map_err(|error| tidb_terror::MysqlError::from_terror(&error))?;
 
     let mut buf = String::from("select 1 from %n.%n where ");
     let mut params = vec![
-        CheckParam::Text(plan.standalone_schema.clone()),
-        CheckParam::Text(plan.standalone.name.lowercase().to_owned()),
+        SqlArg::from(plan.standalone_schema.clone()),
+        SqlArg::from(plan.standalone.name.lowercase().to_owned()),
     ];
     let mut check_nt = true;
     match pi.partition_type {
@@ -705,14 +595,14 @@ pub fn check_exchange_partition_record_validation(
                 buf.push_str("ifnull(abs(mod(cast(");
                 buf.push_str(&pi.expr);
                 buf.push_str(" as signed), %?)), 0) != %?");
-                params.push(CheckParam::Unsigned(pi.num));
-                params.push(CheckParam::Signed(index as i64));
+                params.push(SqlArg::Unsigned(pi.num));
+                params.push(SqlArg::Signed(index as i64));
             }
             // Only a bare BIT column goes through the checked conversion to
             // BIGINT, and only BIT(64) holds a value above its maximum.
             let bare = pi.expr.strip_prefix('`').and_then(|name| name.strip_suffix('`')).unwrap_or(&pi.expr);
             let bare = bare.replace("``", "`").to_lowercase();
-            let column = pt.columns.iter_deref().find(|column| column.read().name.lowercase() == bare);
+            let column = tidb_model::find_column_info(&pt.columns, &bare);
             if let Some(column) = column {
                 let column = column.read();
                 if column.field_type.code() == tidb_datatype::FieldTypeCode::Bit && column.field_type.flen() == 64 {
@@ -720,7 +610,7 @@ pub fn check_exchange_partition_record_validation(
                         buf.push_str(" or ");
                     }
                     buf.push_str("cast(%n as signed) < 0");
-                    params.push(CheckParam::Text(column.name.lowercase().to_owned()));
+                    params.push(SqlArg::from(column.name.lowercase().to_owned()));
                     check_nt = true;
                 }
             }
@@ -757,7 +647,7 @@ pub fn check_exchange_partition_record_validation(
     }
 
     if plan.check_constraints {
-        let p_cons = writable_constraint_exprs(pt);
+        let p_cons = writable_constraint(pt);
         if !p_cons.is_empty() {
             if !check_nt {
                 check_nt = true;
@@ -775,7 +665,7 @@ pub fn check_exchange_partition_record_validation(
 
     // Check partition table records.
     if plan.check_constraints {
-        let n_cons = writable_constraint_exprs(&plan.standalone);
+        let n_cons = writable_constraint(&plan.standalone);
         if !n_cons.is_empty() {
             let sql = format!(
                 "select 1 from %n.%n partition(%n) where {} limit 1",
@@ -784,9 +674,9 @@ pub fn check_exchange_partition_record_validation(
             verify(
                 &sql,
                 &[
-                    CheckParam::Text(plan.partitioned_schema.clone()),
-                    CheckParam::Text(pt.name.lowercase().to_owned()),
-                    CheckParam::Text(plan.partition_name.clone()),
+                    SqlArg::from(plan.partitioned_schema.clone()),
+                    SqlArg::from(pt.name.lowercase().to_owned()),
+                    SqlArg::from(plan.partition_name.clone()),
                 ],
             )?;
         }
@@ -800,7 +690,7 @@ fn build_check_sql_condition_for_range_expr_partition(
     definitions: &[tidb_model::partition::PartitionDefinition],
     index: usize,
     buf: &mut String,
-    params: &mut Vec<CheckParam>,
+    params: &mut Vec<SqlArg<'static>>,
 ) {
     let less_than = |at: usize| {
         definitions[at].less_than.snapshot().first().cloned().unwrap_or_default()
@@ -836,7 +726,7 @@ fn build_check_sql_condition_for_range_columns_partition(
     definitions: &[tidb_model::partition::PartitionDefinition],
     index: usize,
     buf: &mut String,
-    params: &mut Vec<CheckParam>,
+    params: &mut Vec<SqlArg<'static>>,
 ) {
     let has_lower_bound = index > 0;
     let mut need_or = false;
@@ -858,14 +748,14 @@ fn build_check_sql_condition_for_range_columns_partition(
                         buf.push_str(" AND ");
                     }
                     buf.push_str("(%n = %?)");
-                    params.push(CheckParam::Text(columns[j].clone()));
+                    params.push(SqlArg::from(columns[j].clone()));
                     params.push(unquoted(&curr_vals[j]));
                 }
                 buf.push_str(" AND ");
             }
-            params.push(CheckParam::Text(columns[i].clone()));
+            params.push(SqlArg::from(columns[i].clone()));
             params.push(unquoted(&curr_vals[i]));
-            params.push(CheckParam::Text(columns[i].clone()));
+            params.push(SqlArg::from(columns[i].clone()));
             if next_is_max {
                 buf.push_str("(%n <= %? OR %n IS NULL)");
             } else {
@@ -897,7 +787,7 @@ fn build_check_sql_condition_for_range_columns_partition(
                 if j > 0 {
                     buf.push_str(" AND ");
                 }
-                params.push(CheckParam::Text(columns[j].clone()));
+                params.push(SqlArg::from(columns[j].clone()));
                 params.push(unquoted(&curr_vals[j]));
                 buf.push_str("(%n = %?)");
             }
@@ -908,7 +798,7 @@ fn build_check_sql_condition_for_range_columns_partition(
         } else {
             buf.push_str("(%n > %?)");
         }
-        params.push(CheckParam::Text(columns[i].clone()));
+        params.push(SqlArg::from(columns[i].clone()));
         params.push(unquoted(&curr_vals[i]));
         if i > 0 {
             buf.push(')');
@@ -967,7 +857,7 @@ fn build_check_sql_condition_for_list_columns_partition(
 }
 
 fn exchange_refusal(proto: &'static TerrorError, message: impl Into<String>) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_terror(
+    DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
         &proto.gen_with_stack(message.into()),
     ))
 }
@@ -1132,10 +1022,7 @@ fn check_exchange_partition_table_def_compatible(partitioned: &TableInfo, standa
                 ),
             ));
         }
-        let Some(target) = standalone
-            .indices
-            .iter_deref()
-            .find(|candidate| candidate.read().name.lowercase() == source.name.lowercase())
+        let Some(target) = standalone.find_index_by_name(source.name.lowercase())
         else {
             return Err(different_metadata());
         };

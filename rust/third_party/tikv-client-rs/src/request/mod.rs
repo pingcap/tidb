@@ -36,6 +36,7 @@ pub use self::plan::RetryableMultiRegion;
 pub use self::plan::RpcCancellable;
 pub(crate) use self::plan_builder::NoTarget;
 pub use self::plan_builder::PlanBuilder;
+pub(crate) use self::plan_builder::Targetted;
 pub use self::plan_builder::SingleKey;
 pub(crate) use self::shard::key_batches;
 pub use self::shard::Batchable;
@@ -277,7 +278,7 @@ mod test {
 
         #[async_trait]
         impl Request for MockKvRequest {
-            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration) -> Result<Box<dyn Any>> {
+            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration, _: &str) -> Result<Box<dyn Any>> {
                 Ok(Box::new(MockRpcResponse { region_error: None }))
             }
 
@@ -538,7 +539,7 @@ mod test {
 
         #[async_trait]
         impl Request for MockKvRequest {
-            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration) -> Result<Box<dyn Any>> {
+            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration, _: &str) -> Result<Box<dyn Any>> {
                 Ok(Box::new(MockOkResponse))
             }
 
@@ -766,7 +767,7 @@ mod test {
 
         #[async_trait]
         impl Request for MockKvRequest {
-            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration) -> Result<Box<dyn Any>> {
+            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration, _: &str) -> Result<Box<dyn Any>> {
                 Ok(Box::new(MockOkResponse))
             }
 

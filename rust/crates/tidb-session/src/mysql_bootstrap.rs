@@ -28,12 +28,11 @@
 use std::fmt;
 
 use tidb_ast::{DdlStmt, Stmt};
-use tidb_meta::{key, value};
 use tidb_metadef::BootstrapTable;
 use tidb_model::table_info::TableInfo;
 
-use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaSnapshot};
-use tidb_ddl_build::table_info_build::{build_table_info_from_ast, DdlAdmissionError};
+use tidb_infoschema::cluster_catalog::ClusterCatalogError;
+use tidb_ddl_build::table_info_build::{build_table_info_from_ast};
 use tidb_mysql::consts::{SysDB, SystemDB};
 
 /// Go `mysql.DefaultCharset` / the collation TiDB's own `mysql` schema carries.
@@ -69,7 +68,7 @@ pub enum BootstrapError {
         /// The table whose statement was refused.
         table: &'static str,
         /// The refusal.
-        error: DdlAdmissionError,
+        error: tidb_terror::MysqlError,
     },
     /// A stored value could not be decoded.
     Encode(String),
@@ -195,7 +194,7 @@ fn must_execute(
 fn bootstrap_context(sql: &str) -> tidb_sessionctx::StmtContext {
     tidb_ddl_build::table_info_build::default_ddl_statement_context()
         .with_strict(false)
-        .with_ddl_sql_mode(0)
+        .with_sql_mode(tidb_mysql::ModeNone)
         .with_clustered_index_def_mode(tidb_vardef::modes::ClusteredIndexDefMode::INT_ONLY)
         .with_ddl_query(sql)
         .configure(|ctx| {
@@ -203,28 +202,10 @@ fn bootstrap_context(sql: &str) -> tidb_sessionctx::StmtContext {
         })
 }
 
-/// Reads Go `Mutator.GetDDLTableVersion` at this snapshot.
-///
-/// A keyspace no TiDB has touched has no such key, and Go's own reader treats
-/// that absence as `InitDDLTableVersion` — zero.
-pub fn get_ddl_table_version<S: MetaSnapshot>(snapshot: &mut S) -> Result<i64, BootstrapError> {
-    match snapshot.get(&key::ddl_table_version_kv_key())? {
-        Some(stored) => value::parse_int_value(&stored)
-            .map_err(|error| BootstrapError::Encode(format!("DDLTableVersion: {error}"))),
-        None => Ok(0),
-    }
-}
-
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)` for a retried meta
 /// transaction.
-fn ddl_txn_context() -> tidb_kv::RunInNewTxnContext {
-    tidb_kv::RunInNewTxnContext {
-        request_source: Some(tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL),
-            explicit_source_type: String::new(),
-        }),
-    }
+fn ddl_txn_context() -> tidb_gocontext::Context {
+    tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL)
 }
 
 /// Go `createAndSplitTables`' meta half: writes `tables` (built at update TS
@@ -288,7 +269,6 @@ pub(crate) fn check_bootstrap_schema_deployment<T: tidb_meta::transaction::MetaT
 /// A table does not build, or the transaction failed.
 pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
-    timeout: std::time::Duration,
 ) -> Result<Vec<Vec<i64>>, String> {
     use tidb_meta::transaction::NextGenBootTableVersion;
     // Go `versionedBootstrapSchemas`: each group at its
@@ -317,12 +297,10 @@ pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreCl
         ),
     ];
     let mut batches = Vec::new();
-    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), opener, true, |_, txn| {
         batches.clear();
-        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
-        let classic_bootstrapped = check_bootstrap_schema_deployment(&mutator)
-            .map_err(|error| <tidb_store_driver_txn::meta_txn::MetaTxnError as tidb_kv::NewTxnError>::new_error(&error))?;
+        let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+        let classic_bootstrapped = check_bootstrap_schema_deployment(&mutator)?;
         if classic_bootstrapped {
             tidb_logutil::bg_logger().info(
                 "skip NextGen schema bootstrap for a cluster already bootstrapped with a non-NextGen binary",
@@ -330,7 +308,7 @@ pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreCl
             );
             return Ok(());
         }
-        let current = mutator.next_gen_boot_table_version()?.0;
+        let current = mutator.get_next_gen_boot_table_version()?.0;
         let mut largest = current;
         for (version, with_sys, tables) in &versions {
             if current >= *version {
@@ -408,7 +386,6 @@ const VERSION280: i64 = 280;
 /// The table does not build, or the transaction failed.
 pub fn init_bootstrap_dependent_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
-    timeout: std::time::Duration,
     ver: i64,
 ) -> Result<Vec<Vec<i64>>, String> {
     if !needs_bootstrap_dependent_tables(ver) {
@@ -419,10 +396,9 @@ pub fn init_bootstrap_dependent_tables<S: tidb_store_driver_txn::transaction::St
     }
     let tables = masking_policy_tables()?;
     let mut batches = Vec::new();
-    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), opener, true, |_, txn| {
         batches.clear();
-        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+        let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
         if tidb_config_kerneltype::is_next_gen() && !mutator.is_legacy_next_gen()? {
             return Ok(());
         }
@@ -467,7 +443,6 @@ fn masking_policy_tables() -> Result<Vec<TableInfo>, String> {
 /// A table does not build, or the transaction failed.
 pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
-    timeout: std::time::Duration,
     layout: BootstrapLayout,
 ) -> Result<Vec<Vec<i64>>, String> {
     use tidb_meta::transaction::DdlTableVersion;
@@ -486,11 +461,10 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
     let mut batches = Vec::new();
-    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), opener, true, |_, txn| {
         batches.clear();
-        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
-        let current = mutator.ddl_table_version()?.0;
+        let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+        let current = mutator.get_ddl_table_version()?.0;
         // Go `Mutator.CreateMySQLDatabaseIfNotExists`, under this layout.
         let database_id = match layout {
             BootstrapLayout::NextGen => {
@@ -498,7 +472,7 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
                 mutator.create_sys_database_by_id_if_not_exists(SystemDB, id)?;
                 id
             }
-            BootstrapLayout::Classic => match mutator.system_database_id()? {
+            BootstrapLayout::Classic => match mutator.get_system_db_id()? {
                 0 => {
                     let id = mutator.gen_global_id()?;
                     mutator.create_sys_database_by_id(SystemDB, id)?;
@@ -525,7 +499,7 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
         if largest > current {
             mutator.set_ddl_table_version(DdlTableVersion(largest))?;
             if current == 0 && mutator.get_bootstrap_version()? == 0 {
-                tidb_ddl::real_tikv_ddl::bootstrap_journal(transaction)?;
+                tidb_ddl::real_tikv_ddl::bootstrap_journal(&mut tidb_meta::transaction::KvTransaction::new(txn))?;
             }
         }
         Ok(())
@@ -543,13 +517,11 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
 /// The transaction failed.
 pub fn init_tidb_schema_cache_size<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
-    timeout: std::time::Duration,
     vardef: &tidb_vardef::VardefSnapshot,
 ) -> Result<(), String> {
     let mut size = 0;
-    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
-        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), opener, true, |_, txn| {
+        let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
         size = match mutator.schema_cache_size()? {
             Some(size) => size,
             None => {
@@ -663,17 +635,17 @@ fn build_bootstrap_table(
         error,
     };
     let parsed = tidb_parser::parse(table.create_sql).map_err(|error| {
-        admission(DdlAdmissionError::plain(
+        admission(tidb_terror::MysqlError::unknown(
             format!("its CREATE TABLE does not parse: {error:?}"),
         ))
     })?;
     let Stmt::Ddl(ddl) = &parsed else {
-        return Err(admission(DdlAdmissionError::plain(
+        return Err(admission(tidb_terror::MysqlError::unknown(
             "its statement is not a DDL",
         )));
     };
     let DdlStmt::CreateTable(create) = ddl.as_ref() else {
-        return Err(admission(DdlAdmissionError::plain(
+        return Err(admission(tidb_terror::MysqlError::unknown(
             "its statement is not a CREATE TABLE",
         )));
     };
@@ -693,7 +665,7 @@ fn build_bootstrap_table(
     .map_err(admission)?;
     info.id = table.id;
     info.update_ts = start_ts;
-    check_system_table_constraint(&info).map_err(|detail| admission(DdlAdmissionError::plain(detail)))?;
+    check_system_table_constraint(&info).map_err(|detail| admission(tidb_terror::MysqlError::unknown(detail)))?;
     Ok(info)
 }
 

@@ -9,6 +9,7 @@ use tidb_driver_error::DriverError;
 use tidb_executor_importer::chunk_process::QueryChunk;
 use tidb_executor_importer::query_source::{self, QuerySource, SourceTable};
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_terror::MysqlError;
 
@@ -40,7 +41,7 @@ impl Session {
         let collation = self.vars.get_system("collation_connection").unwrap_or_else(|_| "utf8mb4_bin".to_owned());
         let node = tidb_parser::parse_with_sql_mode_config_and_connection(
             sql,
-            tidb_sessionctx::scanner_sql_mode(self.vars.sql_mode()),
+            self.vars.sql_mode(),
             self.vars.build_parser_config(),
             &charset,
             &collation,
@@ -266,24 +267,7 @@ impl Session {
 /// Whether a table of `node` is read `AS OF` a time (Go
 /// `staleReadProcessor.OnSelectTable`'s stale read).
 fn has_stale_read(node: &tidb_ast::QueryStmt) -> bool {
-    struct Finder {
-        found: bool,
-    }
-    impl tidb_ast::Visitor for Finder {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if node.downcast_ref::<tidb_ast::TableRef>().is_some_and(|table| table.as_of.is_some()) {
-                self.found = true;
-            }
-            self.found
-        }
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-            !self.found
-        }
-    }
-    let mut node = node.clone();
-    let mut finder = Finder { found: false };
-    tidb_ast::Visitable::accept(&mut node, &mut finder);
-    finder.found
+    tidb_ast::any_node(node, |node| node.downcast_ref::<tidb_ast::TableRef>().is_some_and(|table| table.as_of.is_some()))
 }
 
 /// Go `CaptureQuerySource`'s loop body for a related table: memory schema

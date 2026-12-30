@@ -261,7 +261,7 @@ pub fn selectivity(
         let Some(field_type) = column.ret_type.as_deref() else {
             continue;
         };
-        let (mask, ranges) = column_mask_and_ranges(ctx, &remained, column, field_type)?;
+        let (mask, ranges) = get_mask_and_ranges(ctx, &remained, column, field_type)?;
         ctx.record_used_item(column.id, false);
         let is_handle = column_is_handle(coll, column);
         let column_stats = coll.histogram_for_estimation(column.unique_id);
@@ -301,7 +301,7 @@ pub fn selectivity(
         });
         if let Some((_, column_lengths)) = info.as_ref().filter(|(mv_index, _)| *mv_index) {
             if let Some((selectivity, mask)) =
-                mask_and_selectivity_for_mv_index(ctx, coll, index_id, column_lengths, &remained)
+                get_mask_and_selectivity_for_mv_index(ctx, coll, index_id, column_lengths, &remained)
             {
                 nodes.push(StatsNode {
                     selectivity,
@@ -409,6 +409,7 @@ pub fn selectivity(
         )?
         .est;
         nodes.push(StatsNode {
+            // Go `RowEstimate.DivideAll`; nothing reads the two bounds.
             selectivity: estimate / realtime,
             partial_cover,
             min_access_conditions_for_dnf,
@@ -546,7 +547,7 @@ pub fn selectivity(
         if function
             .get_args()
             .iter()
-            .any(|arg| tidb_expr::simple_expr::any_column(arg, &|column| !coll.has_column(column.unique_id)))
+            .any(|arg| tidb_expr::expr_util::has_column_with_condition(arg, &|column| !coll.has_column(column.unique_id)))
         {
             return true;
         }
@@ -642,11 +643,11 @@ fn is_col_eq_cor_col(expr: &Expression) -> Option<&Column> {
 /// Go `colStats.IsHandle`: the table's single integer handle (`PKIsHandle`
 /// and the column's `PriKeyFlag`, as the loader and `PseudoTable` set it).
 pub(crate) fn column_is_handle(coll: &HistColl, column: &Column) -> bool {
-    coll.column(column.unique_id).is_some_and(|stats| stats.is_handle)
+    coll.histogram(column.unique_id).is_some_and(|stats| stats.is_handle)
 }
 
 /// Go `getMaskAndRanges(..., ranger.ColumnRangeType, ...)`.
-fn column_mask_and_ranges(
+fn get_mask_and_ranges(
     ctx: &SelectivityContext<'_>,
     exprs: &[Expression],
     column: &Column,
@@ -696,7 +697,7 @@ fn detach_index_range(
     columns: &[Column],
     lengths: &[i64],
 ) -> Result<tidb_ranger::detacher::DetachRangeResult, PointBuilderError> {
-    let detached = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+    let detached = tidb_ranger::detacher::detach_cond_and_build_range_for_index(
         exprs,
         columns,
         lengths,
@@ -713,7 +714,7 @@ fn detach_index_range(
 /// partial paths the MV index would serve for `exprs`, and the mask of the
 /// conditions they cover. `None` where Go returns `ok == false`, including
 /// every error on the way.
-fn mask_and_selectivity_for_mv_index(
+fn get_mask_and_selectivity_for_mv_index(
     ctx: &SelectivityContext<'_>,
     coll: &HistColl,
     index_id: i64,
@@ -915,7 +916,7 @@ pub fn adjust_row_count_for_appended_handle_columns(
         let Some(collation) = ranges[0].collators.get(dim).cloned().or_else(|| col.ret_type.as_deref().map(|ft| ft.collation())) else {
             continue;
         };
-        let is_handle = coll.column(col.unique_id).is_some_and(|stats| stats.is_handle);
+        let is_handle = column_is_handle(coll, col);
         let stats = &*column_stats;
         let Ok(count) = get_row_count_by_column_ranges(
             Some(&stats),
@@ -1171,7 +1172,7 @@ fn const_like_pattern(ctx: &SelectivityContext<'_>, like: &ScalarFunction) -> Op
         return None;
     }
     let escape = escape.to_i64().ok()?.value;
-    Some((String::from_utf8_lossy(pattern.go_bytes()).into_owned(), escape as u8))
+    Some((pattern.get_string().into_owned(), escape as u8))
 }
 
 /// Go `likeExtraCharSelectivity`: applied for every literal character after

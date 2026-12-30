@@ -69,13 +69,8 @@ fn test_forbidden_ddl_with_non_reserved_persisted_ids() {
     // RegenerateSchemaMap forces the following reload to read those IDs back
     // from meta instead of reusing the bootstrapped schema cache."
     let mut mysql_id = 0;
-    stack
-        .factory
-        .meta_store
-        .get()
-        .unwrap()
-        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_META, false, &mut |txn| {
-            let meta = tidb_meta::transaction::Mutator::new(txn);
+    tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_META), &**stack.factory.store.get().unwrap(), false, |_, txn| {
+            let meta = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
             let ids = meta.gen_global_ids(4)?;
             move_schema_to_id(
                 &meta,

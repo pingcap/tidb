@@ -14,111 +14,6 @@
 
 //! Complete option-key and replica-read contracts from `pkg/kv/option.go`.
 
-/// Transaction and snapshot option keys.
-///
-/// The discriminants are part of TiDB's package contract because callers use
-/// raw integers through `SetOption`/`GetOption`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u8)]
-pub enum OptionKey {
-    /// Binlog data and client.
-    BinlogInfo = 1,
-    /// Schema-validity checker.
-    SchemaChecker,
-    /// Transaction isolation level.
-    IsolationLevel,
-    /// Transaction priority.
-    Priority,
-    /// Do not fill the storage cache.
-    NotFillCache,
-    /// Retained compatibility option; no longer used.
-    SyncLog,
-    /// Return keys only.
-    KeyOnly,
-    /// Pessimistic transaction marker.
-    Pessimistic,
-    /// Explicit snapshot timestamp.
-    SnapshotTs,
-    /// Replica-read policy.
-    ReplicaRead,
-    /// Statement task identifier.
-    TaskId,
-    /// InfoSchema snapshot.
-    InfoSchema,
-    /// Runtime statistics collection.
-    CollectRuntimeStats,
-    /// Pessimistic schema amender.
-    SchemaAmender,
-    /// Scan sampling step.
-    SampleStep,
-    /// Post-commit callback.
-    CommitHook,
-    /// Async-commit enablement.
-    EnableAsyncCommit,
-    /// One-phase-commit enablement.
-    Enable1Pc,
-    /// Linearizability guarantee.
-    GuaranteeLinearizability,
-    /// Transaction scope.
-    TxnScope,
-    /// Read-replica scope.
-    ReadReplicaScope,
-    /// Staleness-read-only marker.
-    IsStalenessReadOnly,
-    /// Required store labels.
-    MatchStoreLabels,
-    /// Static resource-group tag.
-    ResourceGroupTag,
-    /// Dynamic resource-group tagger.
-    ResourceGroupTagger,
-    /// In-memory KV filter.
-    KvFilter,
-    /// Snapshot interceptor.
-    SnapInterceptor,
-    /// Cached-table commit timestamp bound.
-    CommitTsUpperBoundCheck,
-    /// RPC interceptor.
-    RpcInterceptor,
-    /// Cached table-to-column maps.
-    TableToColumnMaps,
-    /// Assertion strictness.
-    AssertionLevel,
-    /// Whether the request source is internal.
-    RequestSourceInternal,
-    /// Current request source type.
-    RequestSourceType,
-    /// Explicit client request source type.
-    ExplicitRequestSourceType,
-    /// Replica-read request adjuster.
-    ReplicaReadAdjuster,
-    /// Iterator scan batch size.
-    ScanBatchSize,
-    /// Transaction source bitfield.
-    TxnSource,
-    /// Resource-group name.
-    ResourceGroupName,
-    /// Load-based replica-read threshold.
-    LoadBasedReplicaReadThreshold,
-    /// TiKV read timeout.
-    TikvClientReadTimeout,
-    /// Mem-buffer size limits.
-    SizeLimits,
-    /// Connection/session identifier.
-    SessionId,
-    /// Background-task lifecycle hooks.
-    BackgroundGoroutineLifecycleHooks,
-    /// Prewrite lock-conflict policy.
-    PrewriteEncounterLockPolicy,
-}
-
-impl OptionKey {
-    /// Returns the raw integer accepted by Go's option API.
-    #[must_use]
-    pub const fn raw(self) -> i32 {
-        self as i32
-    }
-}
-
 /// Mem-buffer entry and total-size limits.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TxnSizeLimits {
@@ -313,7 +208,7 @@ impl std::fmt::Debug for SnapshotRuntimeStatsHandle {
 pub trait StatementTagger: Send + Sync {
     /// Go `StatementContext.GetResourceGroupTagger`: the tag builder from the
     /// statement's keyspace, plan digest and SQL digest.
-    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder;
+    fn get_resource_group_tagger(&self) -> crate::ResourceGroupTagBuilder;
     /// Go `newLockCtx`'s `lockCtx.ResourceGroupTagger`
     /// (`pkg/executor/select.go`), given the key of the request's first
     /// mutation: the encoded tag, or empty (Go `nil`) when the statement has
@@ -334,7 +229,7 @@ pub struct SqlDigestTagger {
 }
 
 impl StatementTagger for SqlDigestTagger {
-    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder {
+    fn get_resource_group_tagger(&self) -> crate::ResourceGroupTagBuilder {
         let mut tagger = crate::ResourceGroupTagBuilder::new(self.keyspace_name);
         tagger.set_sql_digest(&self.sql_digest);
         tagger
@@ -350,7 +245,7 @@ pub struct KeyspaceSqlDigestTagger {
 }
 
 impl StatementTagger for KeyspaceSqlDigestTagger {
-    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder {
+    fn get_resource_group_tagger(&self) -> crate::ResourceGroupTagBuilder {
         let mut tagger = crate::ResourceGroupTagBuilder::new(self.keyspace.name_bytes());
         tagger.set_sql_digest(&self.sql_digest);
         tagger
@@ -363,7 +258,7 @@ impl StatementTagger for KeyspaceSqlDigestTagger {
 pub struct StatementTaggers {
     tagger: std::sync::Arc<dyn StatementTagger>,
     /// Go `KVTxn.SetResourceGroupTagger` / `KVSnapshot.SetResourceGroupTagger`.
-    request: tikv_client::TransactionResourceGroupTagger,
+    request: tikv_client::ResourceGroupTagger,
     /// Go `lockCtx.ResourceGroupTagger`.
     lock: tikv_client::kv::ResourceGroupTagger,
 }
@@ -375,7 +270,7 @@ impl StatementTaggers {
         let request = {
             let tagger = std::sync::Arc::clone(&tagger);
             std::sync::Arc::new(move |request: &mut dyn tikv_client::tikv::Request| {
-                tagger.tag_builder().build(Some(&mut crate::ClientRequest(request)));
+                tagger.get_resource_group_tagger().build(Some(&mut crate::ClientRequest(request)));
             })
         };
         let lock = {
@@ -393,12 +288,12 @@ impl StatementTaggers {
     /// Go `StatementContext.GetResourceGroupTagger`'s builder.
     #[must_use]
     pub fn tag_builder(&self) -> crate::ResourceGroupTagBuilder {
-        self.tagger.tag_builder()
+        self.tagger.get_resource_group_tagger()
     }
 
     /// The tagger as a transaction's or snapshot's requests take it.
     #[must_use]
-    pub fn for_requests(&self) -> tikv_client::TransactionResourceGroupTagger {
+    pub fn for_requests(&self) -> tikv_client::ResourceGroupTagger {
         std::sync::Arc::clone(&self.request)
     }
 
@@ -433,7 +328,10 @@ pub struct StatementKvContext {
     pub killed: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     /// Go `newLockCtx`: transaction lifetime expiration shared with the session.
     pub lock_expired: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
-    /// Go `newLockCtx.MaxExecutionDeadline`, for SELECT statements only.
+    /// Go `processInfo.Time`: when the statement started.
+    pub process_start: Option<tidb_goruntime::time::Instant>,
+    /// Go `getMaxExecutionDeadline`: `processInfo.Time` plus its
+    /// `MaxExecutionTime`, known once the statement's executor is built.
     pub max_execution_deadline: Option<std::time::SystemTime>,
     /// Go `ctx.Value(util.RUDetailsCtxKey)`.
     pub ru_details: Option<std::sync::Arc<tikv_client::RuDetails>>,
@@ -705,33 +603,8 @@ impl std::fmt::Debug for StatementKvContextCell {
     }
 }
 
-/// Request-origin metadata propagated to storage RPCs.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RequestSource {
-    /// Whether the request is internal to TiDB.
-    pub internal: bool,
-    /// Internal request category: a statement label or an internal
-    /// source constant, shared rather than copied per request.
-    pub source_type: std::borrow::Cow<'static, str>,
-    /// Explicit user/client category.
-    pub explicit_source_type: String,
-}
-
-impl RequestSource {
-    /// Go `kv.Transaction.SetOption` of the request-source options, the only
-    /// ones `RunInNewTxn` sets.
-    pub fn set_option(&mut self, option: OptionKey, value: crate::TxnOptionValue) {
-        use crate::TxnOptionValue;
-        match (option, value) {
-            (OptionKey::RequestSourceInternal, TxnOptionValue::Bool(internal)) => self.internal = internal,
-            (OptionKey::RequestSourceType, TxnOptionValue::String(source_type)) => self.source_type = source_type.into(),
-            (OptionKey::ExplicitRequestSourceType, TxnOptionValue::String(source_type)) => {
-                self.explicit_source_type = source_type;
-            }
-            (option, value) => unreachable!("RunInNewTxn sets no option {option:?} = {value:?}"),
-        }
-    }
-}
+/// Go `kv.RequestSource`, which is client-go's.
+pub use tikv_client::util::RequestSource;
 
 /// Returns the internal source type carried by a typed request context.
 #[must_use]
@@ -812,6 +685,20 @@ pub fn with_internal_source_type(ctx: &tidb_gocontext::Context, source: &str) ->
     tidb_gocontext::Context::with_value::<TraceContextKey, _>(
         ctx,
         tikv_client::util::with_internal_source_type(&trace, source),
+    )
+}
+
+/// Go `kv.WithInternalSourceAndTaskType(ctx, source, taskName)`.
+#[must_use]
+pub fn with_internal_source_and_task_type(
+    ctx: &tidb_gocontext::Context,
+    source: &str,
+    task_name: &str,
+) -> tidb_gocontext::Context {
+    let trace = trace_context(ctx).cloned().unwrap_or_default();
+    tidb_gocontext::Context::with_value::<TraceContextKey, _>(
+        ctx,
+        tikv_client::util::with_internal_source_and_task_type(&trace, source, task_name),
     )
 }
 

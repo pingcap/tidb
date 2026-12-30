@@ -60,12 +60,13 @@ impl KvConnect for ScriptedConnect {
 #[async_trait::async_trait]
 impl KvClient for ScriptedClient {
     async fn dispatch(&self, request: &dyn Request) -> Result<Box<dyn Any>> {
-        self.dispatch_with_timeout_and_forwarded_host(request, None, "").await
+        self.send_request(request, None, None, "").await
     }
 
-    async fn dispatch_with_timeout_and_forwarded_host(
+    async fn send_request(
         &self,
         request: &dyn Request,
+        _patch: Option<&crate::store::ResourceControlPatch>,
         _timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
@@ -365,7 +366,7 @@ async fn run(case: &Value) -> Outcome {
             .iter()
             .map(|(name, times)| format!("{name}+{times}"))
             .collect(),
-        region_is_valid: cache.get_cached_region_by_key(&KEY.to_vec().into()).is_some(),
+        region_is_valid: cache.try_locate_key(&KEY.to_vec().into()).is_some(),
         leader: leader.unwrap_or_default(),
         slow: ids(&|id| cache.store_health_status(id).unwrap().is_slow()),
         waiting: ids(&|id| cache.estimated_store_wait_at(id, now).is_some_and(|wait| !wait.is_zero())),

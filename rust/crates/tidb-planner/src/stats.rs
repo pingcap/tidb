@@ -62,9 +62,9 @@ pub(crate) fn analyzed_filter_selectivity_with_options(
 
 /// Go `derivePathStatsAndTryHeuristics`' `path.IsSingleScan`: a table path
 /// always reads once, an index path when it covers what `source` reads.
-fn is_single_scan(source: &DataSource, position: usize, opt_prefix_index_single_scan: bool) -> bool {
+fn path_is_single_scan(source: &DataSource, position: usize, opt_prefix_index_single_scan: bool) -> bool {
     source.all_possible_access_paths[position].index_info().is_none_or(|index| {
-        tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
+        tidb_planner_core_operator_logicalop::data_source::is_single_scan(
             source,
             index,
             opt_prefix_index_single_scan,
@@ -251,7 +251,7 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
 /// pass.
 fn fix_single_scan(op: &mut DataSource, position: usize, env: &DeriveStatsEnv<'_>) {
     op.all_possible_access_paths[position].is_single_scan =
-        Some(is_single_scan(op, position, env.opt_prefix_index_single_scan));
+        Some(path_is_single_scan(op, position, env.opt_prefix_index_single_scan));
 }
 
 /// Go `deriveStatsByFilter(ds, conds, filledPaths)`, set as the source's
@@ -379,14 +379,9 @@ fn derive_path_stats_and_try_heuristics(
             ds.derive_access_path(position, |ds, path| {
                 derive_index_path_stats(ds, path, context, env.opt_prefix_index_single_scan)
             })?;
-            let path = &ds.all_possible_access_paths[position];
-            path.is_single_scan.unwrap_or_else(|| {
-                tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
-                    ds,
-                    path.index.as_ref().expect("an index path reads its index"),
-                    env.opt_prefix_index_single_scan,
-                )
-            })
+            ds.all_possible_access_paths[position]
+                .is_single_scan
+                .unwrap_or_else(|| path_is_single_scan(ds, position, env.opt_prefix_index_single_scan))
         };
         // step3: the heuristic rules. An explicit locking read filters the
         // engines only at physical planning, so a TiFlash path must not prune

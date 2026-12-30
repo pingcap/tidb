@@ -96,13 +96,11 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
             self.params
                 .get(order)
                 .cloned()
-                .ok_or(tidb_exprctx::EvalError::Unsupported(
-                    "unbound prepared parameter",
-                ))
+                .ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
         }
         fn append_warning(&self, code: u16, _message: &str) {
             // ER_DIVISION_BY_ZERO, which Go's `handleDivisionByZeroError`
@@ -119,8 +117,8 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
         fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             self.table.resolve(path)
         }
-        fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
-            tidb_exprctx::Columns::param_value(self, order)
+        fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+            tidb_exprctx::Columns::get_param_value(self, order)
         }
         fn fold_constant(&self, expression: &mut Expression, mode: tidb_expr::ConstantFoldMode) {
             tidb_expr::fold_constant_in_mode(expression, self, mode);
@@ -158,7 +156,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
             |expression: &Expression| expression.eval(&ctx, tidb_chunk::row::Row::empty());
         for (expression, expected) in expressions.iter().zip(expected) {
             let conditions = split_cnf_items(expression);
-            let result = super::detacher::detach_cond_and_build_range_for_index_in(
+            let result = super::detacher::detach_cond_and_build_range_for_index(
                 &conditions,
                 &cols,
                 &lengths,
@@ -179,7 +177,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
             |expression: &Expression| expression.eval(&ctx, tidb_chunk::row::Row::empty());
         let conditions = std::slice::from_ref(&predicate);
         let tp = cols[0].ret_type.as_deref().unwrap();
-        let table = super::ranger::build_table_range_in(conditions, tp, 0, &evaluate).unwrap();
+        let table = super::ranger::build_table_range(conditions, tp, 0, &evaluate).unwrap();
         assert_eq!(
             ranges_to_go_string(&table.ranges),
             format!("[[{value},+inf]]")
@@ -192,7 +190,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
             format!("[[{value},+inf]]")
         );
         assert_eq!(column.ranges[0].high_val, vec![Datum::MaxValue]);
-        let partition = super::detacher::detach_cond_and_build_range_for_partition_in(
+        let partition = super::detacher::detach_cond_and_build_range_for_partition(
             conditions,
             &cols,
             &lengths,
@@ -222,7 +220,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
     assert_eq!(ctx.warnings.get(), 1);
     let evaluate = |expression: &Expression| expression.eval(&ctx, tidb_chunk::row::Row::empty());
     for _ in 0..7 {
-        let result = super::detacher::detach_cond_and_build_range_for_index_in(
+        let result = super::detacher::detach_cond_and_build_range_for_index(
             std::slice::from_ref(&predicate),
             &cols,
             &lengths,
@@ -268,7 +266,7 @@ fn build_ranges_for(expr_text: &str) -> Result<String, String> {
         .map(|cond| push_down_not(cond, &builder))
         .collect();
     let (access, _filters) = detach_conds_for_column(&conds, &table.a, true);
-    let result = build_table_range(&access, table.a.ret_type.as_deref().expect("typed"), 0)
+    let result = build_table_range(&access, table.a.ret_type.as_deref().expect("typed"), 0, &crate::points::evaluate_static)
         .map_err(|error| format!("build: {error:?}"))?;
     Ok(ranges_to_go_string(&result.ranges))
 }
@@ -801,7 +799,7 @@ fn build_index_ranges_for(expr_text: &str, index_pos: usize) -> Result<String, S
     let index_cols = table.index_columns(index_pos);
     let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; index_cols.len()];
     let result =
-        super::detacher::detach_cond_and_build_range_for_index(&conds, &index_cols, &lengths, 0)
+        super::detacher::detach_cond_and_build_range_for_index(&conds, &index_cols, &lengths, 0, None, &crate::points::evaluate_static, crate::detacher::RangerOptions::default())
             .map_err(|error| format!("detach: {error:?}"))?;
     Ok(ranges_to_go_string(&result.ranges))
 }
@@ -930,7 +928,7 @@ fn year_index_ranges_match_go() {
             let cols = [table.a.clone()];
             let lengths = [tidb_datatype::UNSPECIFIED_LENGTH];
             let result =
-                super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+                super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, None, &crate::points::evaluate_static, crate::detacher::RangerOptions::default())
                     .map_err(|error| format!("detach: {error:?}"))?;
             Ok(ranges_to_go_string(&result.ranges))
         })();
@@ -1085,7 +1083,7 @@ fn prefix_index_range_scan_matches_go() {
                 _ => (vec![table.a.clone(), table.b.clone()], vec![2, 2]),
             };
             let result =
-                super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+                super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, None, &crate::points::evaluate_static, crate::detacher::RangerOptions::default())
                     .map_err(|error| format!("detach: {error:?}"))?;
             Ok((
                 stringify_conds(&result.access_conds, &column_name),
@@ -1530,7 +1528,7 @@ fn index_ranges_match_go() {
                 .collect();
             let (cols, lengths) = table.index(*index_pos);
             let result =
-                super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+                super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, None, &crate::points::evaluate_static, crate::detacher::RangerOptions::default())
                     .map_err(|error| format!("detach: {error:?}"))?;
             Ok((
                 stringify_conds(&result.access_conds, &column_name),
@@ -1701,7 +1699,7 @@ fn issue_40997_dnf_ranges_match_go() {
         .collect();
     let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; 3];
     let result =
-        super::detacher::detach_cond_and_build_range_for_index(&conds, &table.columns, &lengths, 0)
+        super::detacher::detach_cond_and_build_range_for_index(&conds, &table.columns, &lengths, 0, None, &crate::points::evaluate_static, crate::detacher::RangerOptions::default())
             .expect("detaches");
     assert_eq!(
         ranges_to_go_string(&result.ranges),
@@ -1842,7 +1840,7 @@ fn min_access_conds_for_dnf_match_go() {
             let cols = table.index(*index_pos);
             let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; cols.len()];
             let result =
-                super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+                super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, None, &crate::points::evaluate_static, crate::detacher::RangerOptions::default())
                     .map_err(|error| format!("detach: {error:?}"))?;
             Ok((
                 stringify_conds(&result.access_conds, &column_name),
@@ -2058,7 +2056,7 @@ fn range_fallback_ladder_matches_go() {
     let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; 3];
 
     let detach = |quota: i64| {
-        super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, quota)
+        super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, quota, None, &crate::points::evaluate_static, crate::detacher::RangerOptions::default())
             .expect("detaches")
     };
     let check = |result: &super::detacher::DetachRangeResult,
@@ -2134,7 +2132,7 @@ fn range_quota_events_reach_shared_handler() {
     tracker.set_cache_type(PlanCacheType::SessionPrepared);
     tracker.enable_plan_cache();
     let handler = RangeFallbackHandler::new(tracker.clone(), warnings.clone());
-    let result = super::detacher::detach_cond_and_build_range_for_index_in(
+    let result = super::detacher::detach_cond_and_build_range_for_index(
         &conds,
         &cols,
         &[-1],
@@ -2169,7 +2167,7 @@ Default::default(),
     tracker.set_force_plan_cache(true);
     let handler = RangeFallbackHandler::new(tracker.clone(), warnings.clone());
     for _ in 0..2 {
-        super::detacher::detach_cond_and_build_range_for_index_in(
+        super::detacher::detach_cond_and_build_range_for_index(
             &conds,
             &cols,
             &[-1],
@@ -2224,7 +2222,7 @@ fn range_quota_events_cover_recursive_and_dnf_builds() {
         let cols = table.columns[..column_count].to_vec();
         let lengths = vec![-1; column_count];
         let full =
-            super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+            super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, None, &crate::points::evaluate_static, crate::detacher::RangerOptions::default())
                 .unwrap();
         let quota = if expect_fallback {
             super::types::ranges_mem_usage(&full.ranges) - 1
@@ -2237,7 +2235,7 @@ fn range_quota_events_cover_recursive_and_dnf_builds() {
         tracker.enable_plan_cache();
         let handler = RangeFallbackHandler::new(tracker.clone(), warnings.clone());
         // Unlimited builds must never report quota fallback, including residual DNF.
-        super::detacher::detach_cond_and_build_range_for_index_in(
+        super::detacher::detach_cond_and_build_range_for_index(
             &conds, &cols, &lengths, 0, Some(&handler),
 &super::points::evaluate_static,
 Default::default(),
@@ -2247,7 +2245,7 @@ Default::default(),
         assert_eq!(warnings.warning_count(), 0, "{predicate}");
         if expect_fallback {
             // Go falls back only above the budget, not at equality.
-            let exact = super::detacher::detach_cond_and_build_range_for_index_in(
+            let exact = super::detacher::detach_cond_and_build_range_for_index(
                 &conds,
                 &cols,
                 &lengths,
@@ -2262,7 +2260,7 @@ Default::default(),
             assert_eq!(warnings.warning_count(), 0, "{predicate}");
         }
         for _ in 0..2 {
-            let result = super::detacher::detach_cond_and_build_range_for_index_in(
+            let result = super::detacher::detach_cond_and_build_range_for_index(
                 &conds, &cols, &lengths, quota, Some(&handler),
 &super::points::evaluate_static,
 Default::default(),
@@ -2313,7 +2311,7 @@ fn build_range_fallbacks_match_go() {
     assert_eq!(conds.len(), 1);
     assert_eq!(filters.len(), 0);
     let tp = table.columns[0].ret_type.clone().expect("typed");
-    let result = super::ranger::build_table_range(&conds, &tp, 0).expect("builds");
+    let result = super::ranger::build_table_range(&conds, &tp, 0, &crate::points::evaluate_static).expect("builds");
     assert_eq!(
         ranges_to_go_string(&result.ranges),
         "[[10,10] [20,20] [30,30] [40,40] [50,50]]"
@@ -2324,7 +2322,7 @@ fn build_range_fallbacks_match_go() {
     );
     assert_eq!(stringify_conds(&result.remained_conds, &column_name), "[]");
     let quota = super::types::ranges_mem_usage(&result.ranges) - 1;
-    let fallback = super::ranger::build_table_range(&conds, &tp, quota).expect("builds");
+    let fallback = super::ranger::build_table_range(&conds, &tp, quota, &crate::points::evaluate_static).expect("builds");
     assert_eq!(ranges_to_go_string(&fallback.ranges), "[[-inf,+inf]]");
     assert_eq!(stringify_conds(&fallback.access_conds, &column_name), "[]");
     assert_eq!(
@@ -2598,7 +2596,7 @@ fn prefix_index_null_ranges_match_go() {
                 .collect();
             let (cols, lengths) = table.index(*index_pos);
             let result =
-                super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+                super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, None, &crate::points::evaluate_static, crate::detacher::RangerOptions::default())
                     .map_err(|error| format!("detach: {error:?}"))?;
             Ok((
                 stringify_conds(&result.access_conds, &column_name),
@@ -2756,12 +2754,7 @@ fn taobench_edge_dnf_index_ranges_match_go() {
             .collect();
         let index_cols = EdgesTable::columns();
         let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; index_cols.len()];
-        let result = super::detacher::detach_cond_and_build_range_for_index(
-            &conds,
-            &index_cols,
-            &lengths,
-            0,
-        )
+        let result = super::detacher::detach_cond_and_build_range_for_index(&conds, &index_cols, &lengths, 0, None, &crate::points::evaluate_static, crate::detacher::RangerOptions::default())
         .map_err(|error| format!("detach: {error:?}"))?;
         Ok(ranges_to_go_string(&result.ranges))
     };

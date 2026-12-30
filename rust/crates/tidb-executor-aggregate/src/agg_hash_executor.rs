@@ -54,7 +54,8 @@ use crate::agg_hash_base_worker::BaseHashAggWorker;
 use crate::agg_hash_final_worker::HashAggFinalWorker;
 use crate::agg_hash_partial_worker::{HashAggInput, HashAggPartialWorker, PartialWorkerSpillState};
 use crate::agg_spill::{AggSpillDiskAction, ParallelAggSpillDiskAction, ParallelHashAggSpillHelper};
-use crate::agg_util::{get_group_key, recover_hash_agg, AfFinalResult, AfterStage, GroupKeys, ShuffledMappers, WaitGroup};
+use crate::agg_util::{get_group_key, recover_hash_agg, AfFinalResult, AfterStage, GroupKeys, ShuffledMappers};
+use tidb_goruntime::wait_group::WaitGroup;
 use crate::stats::HashAggRuntimeStats;
 
 mod single_chunk;
@@ -260,7 +261,7 @@ impl<C: Columns + Send + Sync + 'static> ChunkFetcher<C> {
     fn dispatch(&mut self, input: HashAggInput, after_partial: &Arc<AfterStage>) -> bool {
         // Counted here and not when fetched: a spill waits for the chunks in
         // flight, and the first two are fetched before either is sent.
-        self.partial.inflight_chunk_sync.add();
+        self.partial.inflight_chunk_sync.add(1);
         match &mut self.workers[input.worker] {
             Some(worker) => {
                 let _ = worker.input_ch.send(input.chk);
@@ -631,7 +632,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             output: Arc::default(),
             give_back_ch,
             group_by_items: Arc::clone(&self.group_by_items),
-            inflight_chunk_sync: WaitGroup::new(0),
+            inflight_chunk_sync: Arc::new(WaitGroup::new()),
             // Go `e.NewChunkWithCapacity(e.Children(0).RetFieldTypes(), 0,
             // e.MaxChunkSize())`.
             chunks: std::iter::repeat_with(|| Some(self.meta.new_chunk_with_capacity(&self.child_field_types, 0, max_chunk_size)))
@@ -724,7 +725,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             let worker = first.map(|HashAggInput { chk, worker: id }| {
                 let (started, mut worker) = fetcher.partial.make(id, chk);
                 fetcher.workers[id] = Some(started);
-                fetcher.partial.inflight_chunk_sync.add();
+                fetcher.partial.inflight_chunk_sync.add(1);
                 worker.process_one_chunk();
                 worker
             });

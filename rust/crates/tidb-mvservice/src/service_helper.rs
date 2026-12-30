@@ -36,8 +36,7 @@ use crate::service::{
 };
 use crate::task_handler::{
     err_mv_task_canceled_manually, is_mv_task_canceled_manually, MVTaskHandler, MlogAccumulationTask, MlogAnalyzeTask,
-    MvsError, SessionPool,
-};
+    MvsError, };
 use crate::time_proxy::{mvs_now, mvs_since, mvs_unix, mvs_unix_milli};
 
 pub(crate) const HISTORY_GC_DELETE_BATCH_SIZE: u64 = 10_000;
@@ -72,7 +71,7 @@ pub trait MVServiceSessionContext: Send + Sync {
     /// Go `GetLatestISWithoutSessExt().SchemaByID(id).Name.L`.
     fn schema_name_by_id(&self, id: i64) -> Option<String>;
     /// Go `GetSessionVars().GetGlobalSystemVar(ctx, name)`.
-    fn global_system_var(&self, name: &str) -> Result<String, MvsError>;
+    fn get_global_system_var(&self, name: &str) -> Result<String, MvsError>;
     /// Go `GetSessionVars().GetSystemVar(name)`.
     fn system_var(&self, name: &str) -> Option<String>;
     /// Go `GetSessionVars().SetSystemVar(name, value)`.
@@ -84,8 +83,8 @@ pub trait MVServiceSessionContext: Send + Sync {
     fn statement_now(&self) -> chrono::DateTime<chrono::Utc>;
 }
 
-/// Go `basic.SessionPool` of system sessions as the helper borrows them.
-pub trait MVServiceSessionPool: Send + Sync {
+/// Go `basic.SessionPool` of system sessions.
+pub trait SessionPool: Send + Sync {
     /// Go `pool.Get()` .. `pool.Put(se)` around `f`.
     fn with_session(&self, f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError>;
 }
@@ -133,29 +132,13 @@ pub struct ServiceHelper {
     pub vardef: Arc<tidb_vardef::VardefSnapshot>,
 }
 
-/// The service's [`SessionPool`] over system sessions.
-pub struct SystemSessionPool(pub Arc<dyn MVServiceSessionPool>);
-
-impl SessionPool for SystemSessionPool {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-fn pool_of(pool: &dyn SessionPool) -> Result<&dyn MVServiceSessionPool, MvsError> {
-    pool.as_any()
-        .downcast_ref::<SystemSessionPool>()
-        .map(|pool| pool.0.as_ref())
-        .ok_or_else(|| MvsError::Other("mv service: the session pool is not a system session pool".to_owned()))
-}
-
 /// Go `pool.Get()` .. `pool.Put` around one call that answers a value.
 fn with_session<T>(
     pool: &dyn SessionPool,
     mut f: impl FnMut(&dyn MVServiceSessionContext) -> Result<T, MvsError>,
 ) -> Result<T, MvsError> {
     let mut out = None;
-    pool_of(pool)?.with_session(&mut |sctx| {
+    pool.with_session(&mut |sctx| {
         out = Some(f(sctx)?);
         Ok(())
     })?;
@@ -163,7 +146,7 @@ fn with_session<T>(
 }
 
 /// Go `execRCRestrictedSQLWithSession`: logs a failure.
-fn exec_rc(sctx: &dyn MVServiceSessionContext, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, MvsError> {
+fn exec_rc_restricted_sql_with_session(sctx: &dyn MVServiceSessionContext, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, MvsError> {
     sctx.exec_restricted_sql(sql, args).inspect_err(|err| {
         bg_logger().warn(
             "execute restricted SQL failed",
@@ -174,24 +157,6 @@ fn exec_rc(sctx: &dyn MVServiceSessionContext, sql: &str, args: &[SqlArg<'_>]) -
             ],
         );
     })
-}
-
-fn datum_i64(datum: &Datum) -> Option<i64> {
-    match datum {
-        Datum::Int(v) => Some(*v),
-        Datum::UInt(v) => i64::try_from(*v).ok(),
-        Datum::Null => None,
-        _ => None,
-    }
-}
-
-fn datum_u64(datum: &Datum) -> Option<u64> {
-    match datum {
-        Datum::UInt(v) => Some(*v),
-        Datum::Int(v) => Some(*v as u64),
-        Datum::Null => None,
-        _ => None,
-    }
 }
 
 /// Go `latestServerInfosByInstance`: one server per `IP:Port`, the latest
@@ -275,9 +240,9 @@ UPDATE_TIME
             "(%?, %?, %?, %?, %?, %?)",
             &[
                 SqlArg::Signed(state.mview_id),
-                SqlArg::String(state.schema_name.as_bytes()),
-                SqlArg::String(state.mview_name.as_bytes()),
-                SqlArg::String(state.alert_level.as_bytes()),
+                SqlArg::string(state.schema_name.as_bytes()),
+                SqlArg::string(state.mview_name.as_bytes()),
+                SqlArg::string(state.alert_level.as_bytes()),
                 last_success_time,
                 time_arg(updated_at),
             ],
@@ -426,7 +391,7 @@ pub fn resolve_mv_log_identity_by_id(
 
 /// Go `getGlobalSystemVarBestEffort`.
 pub(crate) fn get_global_system_var_best_effort(sctx: &dyn MVServiceSessionContext, name: &str) -> Option<String> {
-    match sctx.global_system_var(name) {
+    match sctx.get_global_system_var(name) {
         Ok(value) => Some(value),
         Err(err) => {
             bg_logger().warn(
@@ -440,7 +405,7 @@ pub(crate) fn get_global_system_var_best_effort(sctx: &dyn MVServiceSessionConte
 
 /// Go `applyMVMaintenanceSessionVarBestEffort`: sets `name` to `target`
 /// when it differs from `origin`; the restore puts `origin` back.
-fn apply_session_var_best_effort(
+fn apply_mv_maintenance_session_var_best_effort(
     sctx: &dyn MVServiceSessionContext,
     name: &str,
     origin: String,
@@ -503,7 +468,7 @@ fn apply_mv_refresh_session_vars_from_global(sctx: &dyn MVServiceSessionContext)
             continue;
         };
         let origin = sctx.system_var(name).unwrap_or_default();
-        apply_session_var_best_effort(sctx, name, origin, target, &mut restores);
+        apply_mv_maintenance_session_var_best_effort(sctx, name, origin, target, &mut restores);
     }
     restores
 }
@@ -525,7 +490,7 @@ fn apply_mv_maintenance_session_vars_from_global(sctx: &dyn MVServiceSessionCont
             continue;
         };
         let origin = sctx.system_var(name).unwrap_or_default();
-        apply_session_var_best_effort(sctx, name, origin, target, &mut restores);
+        apply_mv_maintenance_session_var_best_effort(sctx, name, origin, target, &mut restores);
     }
     restores
 }
@@ -619,11 +584,11 @@ impl ServerDiscovery for ServiceHelper {
 
 /// The rows' first column as a next schedule time: `None` for no row or NULL.
 fn next_time_of(rows: &[Vec<Datum>]) -> GoTime {
-    rows.first().and_then(|row| row.first()).and_then(datum_i64).map_or_else(GoTime::zero, |sec| mvs_unix(sec, 0))
+    rows.first().and_then(|row| row.first()).and_then(Datum::int_bits).map_or_else(GoTime::zero, |sec| mvs_unix(sec, 0))
 }
 
 /// Go `deriveMaterializedScheduleNextTimeForManualCancel`.
-fn derive_schedule_next_for_manual_cancel(
+fn derive_materialized_schedule_next_time_for_manual_cancel(
     sctx: &dyn MVServiceSessionContext,
     next_expr: &str,
     schedule_sql_mode: i64,
@@ -702,7 +667,7 @@ pub(crate) fn try_backoff_mv_task_manual_cancel(
                     &[Field::new("object_id", Value::I64(object_id)), Field::new("error", Value::Str(err.to_string()))],
                 ),
             }
-            exec_rc(sctx, update_sql, &[applied_next_arg, SqlArg::Signed(object_id)])?;
+            exec_rc_restricted_sql_with_session(sctx, update_sql, &[applied_next_arg, SqlArg::Signed(object_id)])?;
             sctx.execute_internal("COMMIT")?;
             if clear_applied_next {
                 return Ok((true, GoTime::zero(), true));
@@ -739,7 +704,7 @@ fn derive_mv_refresh_manual_cancel_next_time(
     let Some(info) = meta.materialized_view.as_ref().map(|info| info.read().clone()) else {
         return Err(MvsError::Other("materialized view metadata is invalid".to_owned()));
     };
-    let (next, should_update) = derive_schedule_next_for_manual_cancel(sctx, &info.refresh_next, info.refresh_schedule_sql_mode)?;
+    let (next, should_update) = derive_materialized_schedule_next_time_for_manual_cancel(sctx, &info.refresh_next, info.refresh_schedule_sql_mode)?;
     if should_update && next.is_none() && !info.refresh_next.trim().is_empty() {
         bg_logger().error(
             "refresh MV manual cancel backoff: automatic refresh schedule disabled because NEXT expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL",
@@ -764,7 +729,7 @@ fn derive_mlog_purge_manual_cancel_next_time(
     let Some(info) = meta.materialized_view_log.as_ref().map(|info| info.read().clone()) else {
         return Err(MvsError::Other("materialized view log metadata is invalid".to_owned()));
     };
-    let (next, should_update) = derive_schedule_next_for_manual_cancel(sctx, &info.purge_next, info.purge_schedule_sql_mode)?;
+    let (next, should_update) = derive_materialized_schedule_next_time_for_manual_cancel(sctx, &info.purge_next, info.purge_schedule_sql_mode)?;
     if should_update && next.is_none() && !info.purge_next.trim().is_empty() {
         bg_logger().error(
             "purge MV log manual cancel backoff: automatic purge schedule disabled because NEXT expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
@@ -781,7 +746,7 @@ fn derive_mlog_purge_manual_cancel_next_time(
 /// Go `reconcileMVHistoryRunningRowsInBatches` / `purgeMVHistoryByCutoffTSOInBatches`.
 fn exec_in_batches(sctx: &dyn MVServiceSessionContext, sql: &str, arg: SqlArg<'_>) -> Result<(), MvsError> {
     loop {
-        exec_rc(sctx, sql, std::slice::from_ref(&arg))?;
+        exec_rc_restricted_sql_with_session(sctx, sql, std::slice::from_ref(&arg))?;
         if sctx.affected_rows() < HISTORY_GC_DELETE_BATCH_SIZE {
             return Ok(());
         }
@@ -798,17 +763,17 @@ fn purge_mv_history_by_count_limit_in_batches(
     if max_records == 0 {
         return Ok(());
     }
-    let rows = exec_rc(sctx, count_sql, &[])?;
+    let rows = exec_rc_restricted_sql_with_session(sctx, count_sql, &[])?;
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    let Some(total_count) = row.first().and_then(datum_i64) else {
+    let Some(total_count) = row.first().and_then(Datum::int_bits) else {
         return Ok(());
     };
     if total_count <= 0 {
         return Ok(());
     }
-    let Some(min_job_id) = row.get(1).and_then(datum_u64) else {
+    let Some(min_job_id) = row.get(1).and_then(Datum::uint_bits) else {
         return Ok(());
     };
     let total_count = total_count as u64;
@@ -818,7 +783,7 @@ fn purge_mv_history_by_count_limit_in_batches(
     let mut remaining_delete = total_count - max_records;
     while remaining_delete > 0 {
         let batch_size = remaining_delete.min(HISTORY_GC_DELETE_BATCH_SIZE);
-        exec_rc(sctx, &delete_sql(batch_size), &[SqlArg::Unsigned(min_job_id)])?;
+        exec_rc_restricted_sql_with_session(sctx, &delete_sql(batch_size), &[SqlArg::Unsigned(min_job_id)])?;
         let affected_rows = sctx.affected_rows();
         if affected_rows == 0 || affected_rows < batch_size {
             return Ok(());
@@ -843,17 +808,17 @@ impl MVTaskHandler for ServiceHelper {
             names = (schema_name.clone(), mview_name.clone());
             let restores = apply_mv_refresh_session_vars_from_global(sctx);
             Self::run_with_restores(sctx, restores, || {
-                if let Err(err) = exec_rc(
+                if let Err(err) = exec_rc_restricted_sql_with_session(
                     sctx,
                     REFRESH_MV_SQL,
-                    &[SqlArg::String(schema_name.as_bytes()), SqlArg::String(mview_name.as_bytes())],
+                    &[SqlArg::string(schema_name.as_bytes()), SqlArg::string(mview_name.as_bytes())],
                 ) {
                     if is_mv_task_canceled_manually(&err) {
                         return Err(err_mv_task_canceled_manually());
                     }
                     return Err(err);
                 }
-                Ok(next_time_of(&exec_rc(sctx, FIND_NEXT_TIME_SQL, &[SqlArg::Signed(mview_id)])?))
+                Ok(next_time_of(&exec_rc_restricted_sql_with_session(sctx, FIND_NEXT_TIME_SQL, &[SqlArg::Signed(mview_id)])?))
             })
         });
         if let Err(err) = &result {
@@ -905,17 +870,17 @@ impl MVTaskHandler for ServiceHelper {
             }
             let restores = apply_mv_maintenance_session_vars_from_global(sctx);
             Self::run_with_restores(sctx, restores, || {
-                if let Err(err) = exec_rc(
+                if let Err(err) = exec_rc_restricted_sql_with_session(
                     sctx,
                     PURGE_MV_LOG_SQL,
-                    &[SqlArg::String(base_schema.as_bytes()), SqlArg::String(base_table.as_bytes())],
+                    &[SqlArg::string(base_schema.as_bytes()), SqlArg::string(base_table.as_bytes())],
                 ) {
                     if is_mv_task_canceled_manually(&err) {
                         return Err(err_mv_task_canceled_manually());
                     }
                     return Err(err);
                 }
-                Ok(next_time_of(&exec_rc(sctx, FIND_NEXT_TIME_SQL, &[SqlArg::Signed(mlog_id)])?))
+                Ok(next_time_of(&exec_rc_restricted_sql_with_session(sctx, FIND_NEXT_TIME_SQL, &[SqlArg::Signed(mlog_id)])?))
             })
         });
         if let Err(err) = &result {
@@ -991,11 +956,11 @@ impl MVTaskHandler for ServiceHelper {
                 upsert_states.push(state.clone());
             }
             for ids in resolved_ids.chunks(REFRESH_ALERT_WRITE_BATCH_SIZE) {
-                exec_rc(sctx, &build_delete_resolved_mv_refresh_alert_sql(ids), &[])?;
-                exec_rc(sctx, &build_clear_resolved_mv_refresh_alert_level_sql(updated_at, ids), &[])?;
+                exec_rc_restricted_sql_with_session(sctx, &build_delete_resolved_mv_refresh_alert_sql(ids), &[])?;
+                exec_rc_restricted_sql_with_session(sctx, &build_clear_resolved_mv_refresh_alert_level_sql(updated_at, ids), &[])?;
             }
             for chunk in upsert_states.chunks(REFRESH_ALERT_WRITE_BATCH_SIZE) {
-                exec_rc(sctx, &build_upsert_mv_refresh_alert_sql(updated_at, chunk), &[])?;
+                exec_rc_restricted_sql_with_session(sctx, &build_upsert_mv_refresh_alert_sql(updated_at, chunk), &[])?;
             }
             Ok(())
         })
@@ -1003,18 +968,18 @@ impl MVTaskHandler for ServiceHelper {
 
     fn cleanup_stale_mv_refresh_alerts(&self, _: &Context, pool: &dyn SessionPool) -> Result<(), MvsError> {
         with_session(pool, |sctx| {
-            exec_rc(sctx, build_clear_disabled_mv_refresh_alert_level_sql(), &[])?;
-            exec_rc(sctx, build_cleanup_stale_mv_refresh_alert_sql(), &[])?;
+            exec_rc_restricted_sql_with_session(sctx, build_clear_disabled_mv_refresh_alert_level_sql(), &[])?;
+            exec_rc_restricted_sql_with_session(sctx, build_cleanup_stale_mv_refresh_alert_sql(), &[])?;
             Ok(())
         })
     }
 
     fn load_all_tidb_mv_log_purge(&self, _: &Context, pool: &dyn SessionPool) -> Result<HashMap<i64, Arc<MlogPurgeTask>>, MvsError> {
         const SQL: &str = "SELECT NEXT_PURGE_UNIX_SECONDS, MLOG_ID FROM mysql.tidb_mlog_purge_info WHERE NEXT_PURGE_UNIX_SECONDS IS NOT NULL";
-        let rows = with_session(pool, |sctx| exec_rc(sctx, SQL, &[]))?;
+        let rows = with_session(pool, |sctx| exec_rc_restricted_sql_with_session(sctx, SQL, &[]))?;
         let mut new_pending = HashMap::with_capacity(rows.len());
         for row in rows {
-            let (Some(next), Some(mlog_id)) = (row.first().and_then(datum_i64), row.get(1).and_then(datum_i64)) else {
+            let (Some(next), Some(mlog_id)) = (row.first().and_then(Datum::int_bits), row.get(1).and_then(Datum::int_bits)) else {
                 continue;
             };
             if mlog_id <= 0 {
@@ -1034,10 +999,10 @@ impl MVTaskHandler for ServiceHelper {
     ) -> Result<HashMap<i64, MlogAccumulationTask>, MvsError> {
         const FETCH_SQL: &str = "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_info";
         with_session(pool, |sctx| {
-            let rows = exec_rc(sctx, FETCH_SQL, &[])?;
+            let rows = exec_rc_restricted_sql_with_session(sctx, FETCH_SQL, &[])?;
             let mut tasks = HashMap::new();
             for row in rows {
-                let Some(mlog_id) = row.first().and_then(datum_i64) else {
+                let Some(mlog_id) = row.first().and_then(Datum::int_bits) else {
                     continue;
                 };
                 if mlog_id <= 0 {
@@ -1075,15 +1040,15 @@ impl MVTaskHandler for ServiceHelper {
             let concurrency = tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY;
             let origin = sctx.system_var(concurrency).unwrap_or_default();
             let mut restores = Vec::new();
-            apply_session_var_best_effort(sctx, concurrency, origin, "1".to_owned(), &mut restores);
+            apply_mv_maintenance_session_var_best_effort(sctx, concurrency, origin, "1".to_owned(), &mut restores);
             Self::run_with_restores(sctx, restores, || {
                 let mut row_counts = HashMap::with_capacity(tasks.len());
                 for (&mlog_id, task) in tasks {
                     let (schema, name) = (task.schema_name.as_bytes(), task.mlog_name.as_bytes());
-                    let count_rows = match exec_rc(
+                    let count_rows = match exec_rc_restricted_sql_with_session(
                         sctx,
                         COUNT_SQL,
-                        &[SqlArg::String(schema), SqlArg::String(name), SqlArg::String(schema), SqlArg::String(name)],
+                        &[SqlArg::string(schema), SqlArg::string(name), SqlArg::string(schema), SqlArg::string(name)],
                     ) {
                         Ok(rows) => rows,
                         Err(MvsError::Sql { code, .. }) if code == ErrNoSuchTable => continue,
@@ -1095,7 +1060,7 @@ impl MVTaskHandler for ServiceHelper {
                             count_rows.len()
                         )));
                     }
-                    let Some(row_count) = count_rows[0].first().and_then(datum_i64) else {
+                    let Some(row_count) = count_rows[0].first().and_then(Datum::int_bits) else {
                         return Err(MvsError::Other("unexpected NULL COUNT(*) result for mvlog accumulation".to_owned()));
                     };
                     if row_count < 0 {
@@ -1124,11 +1089,11 @@ impl MVTaskHandler for ServiceHelper {
             }
             let locked_tables =
                 tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx.stats_session()).map_err(sql_exec_error)?;
-            let rows = exec_rc(sctx, FETCH_SQL, &[])?;
+            let rows = exec_rc_restricted_sql_with_session(sctx, FETCH_SQL, &[])?;
             let ratio = read_mlog_auto_analyze_ratio(sctx);
             let min_count = tidb_stats::AUTO_ANALYZE_MIN_CNT.load(std::sync::atomic::Ordering::SeqCst);
             for row in rows {
-                let Some(mlog_id) = row.first().and_then(datum_i64) else {
+                let Some(mlog_id) = row.first().and_then(Datum::int_bits) else {
                     continue;
                 };
                 if mlog_id <= 0 || locked_tables.contains(&mlog_id) {
@@ -1199,7 +1164,7 @@ impl MVTaskHandler for ServiceHelper {
                 i32::try_from(table_stats_ver).unwrap_or(i32::MAX),
                 need_version_rewrite_warn,
                 ANALYZE_MLOG_SQL,
-                &[SqlArg::String(schema_name.as_bytes()), SqlArg::String(mlog_name.as_bytes())],
+                &[SqlArg::string(schema_name.as_bytes()), SqlArg::string(mlog_name.as_bytes())],
             )
             .map(|_| ())
             .map_err(sql_exec_error)
@@ -1212,17 +1177,17 @@ FROM mysql.tidb_mview_refresh_info AS i
 LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID
 WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
         with_session(pool, |sctx| {
-            let rows = exec_rc(sctx, SQL, &[])?;
+            let rows = exec_rc_restricted_sql_with_session(sctx, SQL, &[])?;
             let mut new_pending = HashMap::with_capacity(rows.len());
             for row in rows {
-                let (Some(next), Some(mview_id)) = (row.first().and_then(datum_i64), row.get(1).and_then(datum_i64)) else {
+                let (Some(next), Some(mview_id)) = (row.first().and_then(Datum::int_bits), row.get(1).and_then(Datum::int_bits)) else {
                     continue;
                 };
                 if mview_id <= 0 {
                     continue;
                 }
                 let mut state = MViewTaskState { next_refresh: mvs_unix(next, 0), ..MViewTaskState::default() };
-                if let Some(tso) = row.get(2).and_then(datum_u64).filter(|tso| *tso > 0) {
+                if let Some(tso) = row.get(2).and_then(Datum::uint_bits).filter(|tso| *tso > 0) {
                     state.last_success_read_tso = tso;
                     state.last_success_time = mvs_unix_milli(tikv_client::oracle::extract_physical(tso));
                 }

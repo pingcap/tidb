@@ -523,7 +523,7 @@ impl BaseFuncDesc {
                     &mut self.args[i],
                     Expression::Constant(tidb_expr::constant::Constant::default()),
                 );
-                self.args[i] = wrap_cast::build_cast_to(&wrap_cast::ColumnsBuildContext(ctx), arg, tp)?;
+                self.args[i] = tidb_expr::builtin_cast::build_cast_function(&wrap_cast::ColumnsBuildContext(ctx), arg, tp)?;
             }
         }
         Ok(())
@@ -548,7 +548,7 @@ impl BaseFuncDesc {
                 &mut self.args[0],
                 Expression::Constant(tidb_expr::constant::Constant::default()),
             );
-            self.args[0] = wrap_cast::build_cast_to(&wrap_cast::ColumnsBuildContext(ctx), old, tp)?;
+            self.args[0] = tidb_expr::builtin_cast::build_cast_function(&wrap_cast::ColumnsBuildContext(ctx), old, tp)?;
         }
         let arg = self.arg0_type("max/min")?;
         self.ret_type = arg;

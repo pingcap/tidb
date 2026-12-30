@@ -376,7 +376,7 @@ impl TestKit {
     /// Go `tk.MustQueryWithContext(ctx, sql)` with a ctx carrying
     /// `util.ExecDetailsKey`: the statement's client work is charged to
     /// `exec_details`.
-    pub fn must_query_with_exec_details(
+    pub fn must_query_with_context(
         &mut self,
         exec_details: &std::sync::Arc<tikv_client::util::ExecDetails>,
         sql: &str,
@@ -588,7 +588,7 @@ pub fn go_string(datum: &Datum) -> String {
         return "<nil>".to_owned();
     }
     let bytes = datum
-        .sql_bytes()
+        .to_bytes()
         .unwrap_or_else(|error| panic!("Datum.ToString of {datum:?}: {error:?}"));
     String::from_utf8_lossy(&bytes).into_owned()
 }

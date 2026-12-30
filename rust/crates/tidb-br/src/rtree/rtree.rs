@@ -59,18 +59,15 @@ impl KeyRange {
             && (self.end_key.is_empty() || end_key <= self.end_key.as_slice())
     }
 
+}
+
     /// Go `(*KeyRange).Intersect`: the intersection with `[start, end)`.
     ///
     /// Returns `None` when the two do not intersect, mirroring Go's
     /// `isIntersect == false` (in which case Go also leaves both returned
     /// slices `nil`).
     #[must_use]
-    pub fn intersect(&self, start: &[u8], end: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        intersect_bounds(&self.start_key, &self.end_key, start, end)
-    }
-}
-
-fn intersect_bounds(
+pub fn intersect(
     lower: &[u8],
     upper: &[u8],
     start: &[u8],
@@ -528,7 +525,7 @@ impl RangeTree {
                 for (_, rg) in self.tree.range::<[u8], _>((lower, Unbounded)) {
                     if last_end < rg.start_key() {
                         if let Some((start_key, end_key)) =
-                            intersect_bounds(start_key, end_key, last_end, rg.start_key())
+                            intersect(start_key, end_key, last_end, rg.start_key())
                         {
                             incomplete.push(kvrpcpb::KeyRange { start_key, end_key });
                         }
@@ -783,22 +780,6 @@ impl ProgressRangeTree {
     }
 }
 
-/// Go `utils.SummaryFiles`: the XOR'd CRC and the summed KV and byte counts.
-///
-/// Go additionally feeds `br/pkg/summary`'s global collectors here; that is
-/// process-wide CLI reporting, not part of this package's contract.
-fn summary_files(files: &[Arc<File>]) -> (u64, u64, u64) {
-    let mut crc = 0u64;
-    let mut kvs = 0u64;
-    let mut bytes = 0u64;
-    for f in files {
-        crc ^= f.crc64xor;
-        kvs += f.total_kvs;
-        bytes += f.total_bytes;
-    }
-    (crc, kvs, bytes)
-}
-
 /// Go `(*ProgressRangeTree).collectRangeFiles`.
 fn collect_range_files(
     meta_writer: Option<&mut (dyn MetaWriter + 'static)>,
@@ -819,7 +800,7 @@ fn collect_range_files(
             .collect()
     };
     for files in files {
-        let (crc, kvs, bytes) = summary_files(&files);
+        let (crc, kvs, bytes) = crate::utils::misc::summary_files(&files);
         writer.send(&files)?;
         checksum.crc64_xor ^= crc;
         checksum.total_kvs += kvs;
@@ -833,7 +814,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use tidb_tablecodec::table_key::{encode_index_seek_key, encode_record_key, RecordHandle};
+    use tidb_tablecodec::table_key::{encode_index_seek_key, encode_record_key, TableHandle};
     use tidb_codec::encode_int;
     use tidb_tablecodec::table_key::gen_table_record_prefix;
 
@@ -1025,11 +1006,11 @@ mod tests {
                     sha256: vec![index as u8; 32],
                     start_key: encode_record_key(
                         &gen_table_record_prefix(1),
-                        &RecordHandle::Int(index),
+                        &TableHandle::Int(index),
                     ),
                     end_key: encode_record_key(
                         &gen_table_record_prefix(1),
-                        &RecordHandle::Int(index + 1),
+                        &TableHandle::Int(index + 1),
                     ),
                     start_version: 17,
                     end_version: 23,
@@ -1376,27 +1357,27 @@ mod tests {
 
         assert_eq!(
             Some((b"a".to_vec(), b"c".to_vec())),
-            rg.key_range.intersect(b"", b"")
+            intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"", b"")
         );
-        assert_eq!(None, rg.key_range.intersect(b"", b"a"));
+        assert_eq!(None, intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"", b"a"));
         assert_eq!(
             Some((b"a".to_vec(), b"b".to_vec())),
-            rg.key_range.intersect(b"", b"b")
+            intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"", b"b")
         );
         assert_eq!(
             Some((b"a".to_vec(), b"b".to_vec())),
-            rg.key_range.intersect(b"a", b"b")
+            intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"a", b"b")
         );
         assert_eq!(
             Some((b"aa".to_vec(), b"b".to_vec())),
-            rg.key_range.intersect(b"aa", b"b")
+            intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"aa", b"b")
         );
         assert_eq!(
             Some((b"b".to_vec(), b"c".to_vec())),
-            rg.key_range.intersect(b"b", b"c")
+            intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"b", b"c")
         );
-        assert_eq!(None, rg.key_range.intersect(b"", &[1]));
-        assert_eq!(None, rg.key_range.intersect(b"c", b""));
+        assert_eq!(None, intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"", &[1]));
+        assert_eq!(None, intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"c", b""));
     }
 
     /// Go `BenchmarkRangeTreeUpdate`, executed for a fixed iteration count.
@@ -1422,7 +1403,7 @@ mod tests {
     fn encode_table_record(prefix: &[u8], row_id: u64) -> Vec<u8> {
         encode_record_key(
             prefix,
-            &RecordHandle::Int(i64::try_from(row_id).expect("row id fits")),
+            &TableHandle::Int(i64::try_from(row_id).expect("row id fits")),
         )
     }
 

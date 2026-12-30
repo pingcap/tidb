@@ -112,7 +112,7 @@ impl TimeZoneSpec {
     fn resolve(&self) -> Result<tidb_datatype::SessionTimeZone, String> {
         match self {
             Self::FixedOffset(offset) => Ok(tidb_datatype::SessionTimeZone::Fixed {
-                name: "UTC".to_owned().into(),
+                name: "UTC".into(),
                 offset_secs: i32::try_from(*offset)
                     .map_err(|_| format!("invalid time zone offset {offset}"))?,
             }),
@@ -786,7 +786,7 @@ impl RegionAggregator {
             .group_by
             .iter()
             .map(|expr| {
-                tidb_expr::distsql_builtin::pb_to_expr_in(
+                tidb_expr::distsql_builtin::pb_to_expr(
                     expr,
                     &context.column_types,
                     &context.zone,
@@ -1133,7 +1133,7 @@ fn convert_shared(
     expr: &tipb::Expr,
     context: &Arc<RequestEvalContext>,
 ) -> Result<SimpleExpr, String> {
-    tidb_expr::distsql_builtin::pb_to_expr_in(expr, &context.column_types, &context.zone).map(
+    tidb_expr::distsql_builtin::pb_to_expr(expr, &context.column_types, &context.zone).map(
         |expression| {
             SimpleExpr::Shared(Arc::new(SharedExpression {
                 expression,
@@ -1183,7 +1183,7 @@ fn convert_expr_with_context(
         // UTC TIMESTAMP conversion. Keep cheap legacy leaves where their
         // representation preserves the datum, without materializing a row.
         let expression =
-            tidb_expr::distsql_builtin::pb_to_expr_in(expr, &context.column_types, &context.zone)?;
+            tidb_expr::distsql_builtin::pb_to_expr(expr, &context.column_types, &context.zone)?;
         return Ok(match expression {
             Expression::Constant(Constant {
                 value: Datum::Null, ..
@@ -1451,7 +1451,7 @@ mod tests {
         assert_eq!(
             context.time_zone.resolve().expect("fixed zone"),
             tidb_datatype::SessionTimeZone::Fixed {
-                name: "UTC".to_owned().into(),
+                name: "UTC".into(),
                 offset_secs: 3600,
             }
         );
@@ -1553,7 +1553,7 @@ mod tests {
         // in-process. The row value is the OLD row format (per-column
         // `EncodeInt(colID) ++ EncodeDatum(value)`), which
         // `decode_table_row_to_map` handles exactly as Go's decoder does.
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
 
@@ -1561,11 +1561,11 @@ mod tests {
         let table_id = 42_i64;
         // Two rows: (handle 1, b=77), (handle 2, b=88).
         for (handle, b_value) in [(1_i64, 77_i64), (2, 88)] {
-            let key = encode_row_key_with_handle(table_id, &RecordHandle::Int(handle));
+            let key = encode_row_key_with_handle(table_id, &TableHandle::Int(handle));
             let value =
                 tidb_codec::encode_value(&[Datum::Int(2), Datum::Int(b_value)]).expect("row");
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Put as i32,
                         key: key.clone(),
@@ -1574,7 +1574,7 @@ mod tests {
                     }],
                     primary_lock: key.clone(),
                     start_version: 10,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .expect("prewrites");
             store.commit(&[key], 10, 11).expect("commits");
@@ -1646,7 +1646,7 @@ mod tests {
     /// outright, and then to answer NULL for every primary-key column.
     #[test]
     fn a_clustered_primary_key_is_read_back_out_of_the_row_key() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
 
@@ -1657,10 +1657,10 @@ mod tests {
         for (a, b, c) in [(1_i64, 2_i64, 30_i64), (3, 4, 50)] {
             let handle =
                 tidb_codec::encode_key(&[Datum::Int(a), Datum::Int(b)]).expect("a common handle");
-            let key = encode_row_key_with_handle(table_id, &RecordHandle::Common(handle));
+            let key = encode_row_key_with_handle(table_id, &TableHandle::Common(handle));
             let value = tidb_codec::encode_value(&[Datum::Int(3), Datum::Int(c)]).expect("row");
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Put as i32,
                         key: key.clone(),
@@ -1669,7 +1669,7 @@ mod tests {
                     }],
                     primary_lock: key.clone(),
                     start_version: 10,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .expect("prewrites");
             store.commit(&[key], 10, 11).expect("commits");
@@ -1737,7 +1737,7 @@ mod tests {
     /// rebuilt a handle that no index entry had requested.
     #[test]
     fn a_clustered_key_column_reads_its_value_before_the_row_key() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
 
@@ -1749,7 +1749,7 @@ mod tests {
         let collator = tidb_datatype::get_collator("utf8_general_ci");
         let handle = tidb_codec::encode_key(&[Datum::Bytes(collator.key(b" A   "))])
             .expect("a common handle");
-        let key = encode_row_key_with_handle(table_id, &RecordHandle::Common(handle));
+        let key = encode_row_key_with_handle(table_id, &TableHandle::Common(handle));
         let value = tidb_codec::encode_value(&[
             Datum::Int(1),
             Datum::Bytes(b" A   ".to_vec()),
@@ -1758,7 +1758,7 @@ mod tests {
         ])
         .expect("row");
         store
-            .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+            .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                 mutations: vec![KvrpcMutation {
                     op: KvrpcOp::Put as i32,
                     key: key.clone(),
@@ -1767,7 +1767,7 @@ mod tests {
                 }],
                 primary_lock: key.clone(),
                 start_version: 10,
-                ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                ..tidb_proto::kvrpcpb::PrewriteRequest::default()
             })
             .expect("prewrites");
         store.commit(&[key], 10, 11).expect("commits");
@@ -1892,12 +1892,12 @@ mod tests {
 
     #[test]
     fn a_lock_in_the_scanned_range_answers_locked() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_proto::{KvrpcMutation, KvrpcOp};
         let mut store = MvccStore::new();
-        let key = encode_row_key_with_handle(7, &RecordHandle::Int(1));
+        let key = encode_row_key_with_handle(7, &TableHandle::Int(1));
         store
-            .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+            .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                 mutations: vec![KvrpcMutation {
                     op: KvrpcOp::Put as i32,
                     key: key.clone(),
@@ -1906,7 +1906,7 @@ mod tests {
                 }],
                 primary_lock: key,
                 start_version: 5,
-                ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                ..tidb_proto::kvrpcpb::PrewriteRequest::default()
             })
             .expect("prewrites");
         let dag = tipb::DagRequest {
@@ -1943,12 +1943,12 @@ mod tests {
     /// `OtherError`.
     #[test]
     fn a_row_decode_error_travels_in_the_select_response() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_proto::{KvrpcMutation, KvrpcOp};
         let mut store = MvccStore::new();
-        let key = encode_row_key_with_handle(9, &RecordHandle::Int(1));
+        let key = encode_row_key_with_handle(9, &TableHandle::Int(1));
         store
-            .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+            .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                 mutations: vec![KvrpcMutation {
                     op: KvrpcOp::Put as i32,
                     key: key.clone(),
@@ -1957,7 +1957,7 @@ mod tests {
                 }],
                 primary_lock: key.clone(),
                 start_version: 10,
-                ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                ..tidb_proto::kvrpcpb::PrewriteRequest::default()
             })
             .expect("prewrites");
         store.commit(&[key], 10, 11).expect("commits");
@@ -2003,16 +2003,16 @@ mod tests {
     #[test]
     fn a_limit_above_the_scan_breaks_at_the_count() {
         // Go `ce.limit`: nothing but a break during the scan.
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
         let mut store = MvccStore::new();
         for handle in 1..=3_i64 {
-            let key = encode_row_key_with_handle(9, &RecordHandle::Int(handle));
+            let key = encode_row_key_with_handle(9, &TableHandle::Int(handle));
             let value =
                 tidb_codec::encode_value(&[Datum::Int(2), Datum::Int(handle * 10)]).expect("row");
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Put as i32,
                         key: key.clone(),
@@ -2021,7 +2021,7 @@ mod tests {
                     }],
                     primary_lock: key.clone(),
                     start_version: 10,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .expect("prewrites");
             store.commit(&[key], 10, 11).expect("commits");
@@ -2084,7 +2084,7 @@ mod tests {
     fn a_selection_filters_rows_with_mysql_three_valued_logic() {
         // `SELECT id, b FROM t WHERE b = 88` over three rows — only the
         // matching row survives; a condition over NULL drops the row.
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
         let mut store = MvccStore::new();
@@ -2093,10 +2093,10 @@ mod tests {
             (2, Datum::Int(88)),
             (3, Datum::Null),
         ] {
-            let key = encode_row_key_with_handle(11, &RecordHandle::Int(handle));
+            let key = encode_row_key_with_handle(11, &TableHandle::Int(handle));
             let value = tidb_codec::encode_value(&[Datum::Int(2), b_value]).expect("row");
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Put as i32,
                         key: key.clone(),
@@ -2105,7 +2105,7 @@ mod tests {
                     }],
                     primary_lock: key.clone(),
                     start_version: 10,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .expect("prewrites");
             store.commit(&[key], 10, 11).expect("commits");
@@ -2203,7 +2203,7 @@ mod tests {
     /// wire path cannot replay verbatim.
     #[test]
     fn a_grouped_partial_aggregation_answers_per_group_rows() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
 
@@ -2218,13 +2218,13 @@ mod tests {
             (5, Datum::Int(1), Datum::Null),
         ];
         for (handle, g, v) in rows {
-            let key = encode_row_key_with_handle(table_id, &RecordHandle::Int(handle));
+            let key = encode_row_key_with_handle(table_id, &TableHandle::Int(handle));
             // The OLD row format: `EncodeInt(colID) ++ EncodeDatum(value)`
             // per column -- column 1 carries g, column 2 carries v.
             let value =
                 tidb_codec::encode_value(&[Datum::Int(1), g, Datum::Int(2), v]).expect("row");
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Put as i32,
                         key: key.clone(),
@@ -2233,7 +2233,7 @@ mod tests {
                     }],
                     primary_lock: key.clone(),
                     start_version: 10,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .expect("prewrites");
             store.commit(&[key], 10, 11).expect("commits");
@@ -2324,7 +2324,7 @@ mod tests {
     /// order, and COUNT(1) includes a row whose column is NULL.
     #[test]
     fn a_streamed_partial_aggregation_reuses_groups_in_first_seen_order() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
 
@@ -2337,13 +2337,13 @@ mod tests {
             (3, Datum::Int(5), Datum::Int(9)),
         ];
         for (handle, g, v) in rows {
-            let key = encode_row_key_with_handle(table_id, &RecordHandle::Int(handle));
+            let key = encode_row_key_with_handle(table_id, &TableHandle::Int(handle));
             // The OLD row format: `EncodeInt(colID) ++ EncodeDatum(value)`
             // per column -- column 1 carries g, column 2 carries v.
             let value =
                 tidb_codec::encode_value(&[Datum::Int(1), g, Datum::Int(2), v]).expect("row");
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Put as i32,
                         key: key.clone(),
@@ -2352,7 +2352,7 @@ mod tests {
                     }],
                     primary_lock: key.clone(),
                     start_version: 10,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .expect("prewrites");
             store.commit(&[key], 10, 11).expect("commits");
@@ -2442,15 +2442,15 @@ mod tests {
     ///
     /// `b` values 30/10/20 across handles 1/2/3.
     fn seed_three_rows(store: &mut MvccStore, table_id: i64) {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
         for (handle, b_value) in [(1_i64, 30_i64), (2, 10), (3, 20)] {
-            let key = encode_row_key_with_handle(table_id, &RecordHandle::Int(handle));
+            let key = encode_row_key_with_handle(table_id, &TableHandle::Int(handle));
             let value =
                 tidb_codec::encode_value(&[Datum::Int(2), Datum::Int(b_value)]).expect("row");
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Put as i32,
                         key: key.clone(),
@@ -2459,7 +2459,7 @@ mod tests {
                     }],
                     primary_lock: key.clone(),
                     start_version: 10,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .expect("prewrites");
             store.commit(&[key], 10, 11).expect("commits");
@@ -2580,7 +2580,7 @@ mod tests {
     /// `[5, 1, 3]` -- the order Go's `ORDER BY a LIMIT 3` answers.
     #[test]
     fn top_n_ties_never_evict_and_keep_go_heap_array_order() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
         let mut store = MvccStore::new();
@@ -2594,11 +2594,11 @@ mod tests {
             (7, 1),
             (8, 1),
         ] {
-            let key = encode_row_key_with_handle(73, &RecordHandle::Int(handle));
+            let key = encode_row_key_with_handle(73, &TableHandle::Int(handle));
             let value =
                 tidb_codec::encode_value(&[Datum::Int(2), Datum::Int(b_value)]).expect("row");
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Put as i32,
                         key: key.clone(),
@@ -2607,7 +2607,7 @@ mod tests {
                     }],
                     primary_lock: key.clone(),
                     start_version: 10,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .expect("prewrites");
             store.commit(&[key], 10, 11).expect("commits");

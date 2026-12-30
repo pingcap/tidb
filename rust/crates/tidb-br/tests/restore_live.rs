@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_br::glue::{Glue, GlueClient, Progress};
-use tidb_br::pdclient::{PdClient, TikvPdClient};
+use tidb_kv::pd_client::PdClient;
 use tidb_br::restore::import_mode_switcher::ImportModeSwitcher;
 use tidb_br::restore::snap_client::{RestoreTablesContext, SnapClient};
 use tidb_br::restore_utils::{get_rewrite_rules, CreatedTable};
@@ -62,7 +62,7 @@ impl Glue for ProgressGlue {
     fn create_session(&self) -> tidb_br::errors::Result<Box<dyn tidb_br::glue::Session>> {
         unimplemented!()
     }
-    fn open(&self) -> tidb_br::errors::Result<Arc<dyn tidb_br::glue::Storage>> {
+    fn open(&self) -> tidb_br::errors::Result<Arc<dyn tidb_kv::kv_storage::Storage>> {
         unimplemented!()
     }
     fn owns_storage(&self) -> bool {
@@ -161,21 +161,17 @@ fn restore_tables_into_new_ids_matches_source() {
     .unwrap();
     let rt = Arc::clone(store.runtime());
     let pd_http = store.pd_http_client();
-    let pd: Arc<dyn PdClient> = Arc::new(TikvPdClient::new(store));
+    let pd: Arc<dyn PdClient> = Arc::new(store);
 
     let cipher = tidb_proto::backup::CipherInfo {
         cipher_type: tidb_proto::encryptionpb::EncryptionMethod::Plaintext as i32,
         ..Default::default()
     };
-    let reader = tidb_br::task::read_backup_meta(&backup, &cipher).unwrap();
-    let (backend, _) = tidb_br::task::get_storage(
-        &ctx,
-        &backup,
-        &tidb_objstore::BackendOptions::default(),
-        false,
-        false,
-    )
-    .unwrap();
+    let mut cfg = tidb_br::task::common::default_config();
+    cfg.storage = backup.clone();
+    cfg.cipher_info = cipher.clone();
+    let (backend, storage, meta) = tidb_br::task::restore::read_backup_meta(&ctx, &cfg).unwrap();
+    let reader = tidb_br::metautil::MetaReader::new(meta, storage, cipher.clone());
     let tables = reader
         .read_schemas_files_with_options(
             &ctx,

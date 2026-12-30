@@ -16,6 +16,7 @@
 //!
 //! See the module header of [`super`] for the package's boundaries.
 
+use tidb_exprctx::TruncateFlags as _;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -186,8 +187,7 @@ pub fn ctx_with_handle_truncate_err_level(ctx: &ExprContext, level: Level) -> Ex
     let eval_ctx = ctx.get_eval_ctx();
     let original_flags = eval_ctx.type_flags();
     let flags = original_flags
-        .with_truncate_as_warning(level == Level::Warn)
-        .with_ignore_truncate_err(level == Level::Ignore);
+        .with_truncate_level(level);
     let original_levels = eval_ctx.err_level_map();
     if flags == original_flags && original_levels.get(ErrGroup::Truncate) == level {
         return ctx.apply([]);
@@ -195,7 +195,7 @@ pub fn ctx_with_handle_truncate_err_level(ctx: &ExprContext, level: Level) -> Ex
 
     let overridden = eval_ctx.apply([
         with_type_flags(flags),
-        with_err_level_map(original_levels.with_level(ErrGroup::Truncate, level)),
+        with_err_level_map(original_levels.with_err_group_level(ErrGroup::Truncate, level)),
     ]);
     ctx.apply([with_eval_ctx(Arc::new(overridden))])
 }
@@ -377,7 +377,7 @@ impl ExprContext {
     /// Go `GetLastPlanColumnID`, implementing `StaticConvertibleExprContext`.
     #[must_use]
     pub fn get_last_plan_column_id(&self) -> i64 {
-        self.state.column_id_allocator.last_plan_column_id()
+        self.state.column_id_allocator.get_last_plan_column_id()
     }
 
     /// Go `GetPlanCacheTracker`, implementing `StaticConvertibleExprContext`.
@@ -582,7 +582,7 @@ mod tests {
     use super::*;
     use crate::evalctx::with_location;
     use tidb_context::{gen_context_id, StaticWarnHandler};
-    use tidb_timeutil::TimeZone;
+    use tidb_timeutil::SessionTimeZone;
 
     // Go `checkDefaultStaticExprCtx`.
     fn check_default_static_expr_ctx(ctx: &ExprContext) {
@@ -620,8 +620,8 @@ mod tests {
     // Go `getExprCtxOptionsForTest`.
     fn expr_ctx_options_for_test() -> (Vec<ExprCtxOption>, ExprCtxOptionsTestState) {
         let state = ExprCtxOptionsTestState {
-            eval_ctx: Arc::new(EvalContext::new([with_location(TimeZone::Fixed {
-                name: "UTC+11".to_owned(),
+            eval_ctx: Arc::new(EvalContext::new([with_location(SessionTimeZone::Fixed {
+                name: "UTC+11".into(),
                 offset_secs: 11 * 3600,
             })])),
             col_id_alloc: Arc::new(SimplePlanColumnIdAllocator::new(1024)),

@@ -171,7 +171,7 @@ pub trait SessionContext: Send + Sync + 'static {
     /// Go `infosync.StoreInternalSession`.
     fn register_internal_session(&self);
     /// Go `infosync.DeleteInternalSession`.
-    fn unregister_internal_session(&self);
+    fn delete_internal_session(&self);
     /// Go `pools.Resource.Close`.
     fn close(&self);
 }
@@ -433,6 +433,59 @@ impl<C: SessionContext + ?Sized, T: ResourcePool<C> + ?Sized> ResourcePool<C> fo
 /// sessions behind `dyn SessionContext`.
 pub type DynPool = Pool<dyn SessionContext, Box<dyn ResourcePool<dyn SessionContext>>>;
 
+/// A session on loan from its pool, which gets it back when this is dropped:
+/// Go's `sessPool.Get()` with `defer sessPool.Put(sess)`.
+pub struct PooledSession {
+    pool: Arc<DynPool>,
+    context: Arc<dyn SessionContext>,
+    discarded: bool,
+}
+
+impl PooledSession {
+    /// Go `Pool.Get`.
+    ///
+    /// # Errors
+    /// The pool is closed, or its session failed to open.
+    pub fn get(pool: Arc<DynPool>) -> Result<Self> {
+        let context = pool.get()?;
+        Ok(Self { pool, context, discarded: false })
+    }
+
+    /// Go `Pool.Destroy`: the pool drops this session instead of reusing it.
+    pub fn destroy(mut self) {
+        self.discarded = true;
+    }
+
+    /// Go `sess.NewSession` over the borrowed context.
+    #[must_use]
+    pub fn session(&self) -> DdlSession {
+        Session::new(Arc::clone(&self.context))
+    }
+}
+
+impl std::ops::Deref for PooledSession {
+    type Target = dyn SessionContext;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.context
+    }
+}
+
+impl Drop for PooledSession {
+    fn drop(&mut self) {
+        // A panic leaves the session in an unknown state: no one reuses it.
+        if std::thread::panicking() {
+            return;
+        }
+        let context = Arc::clone(&self.context);
+        if self.discarded {
+            self.pool.destroy(context);
+        } else {
+            self.pool.put(context);
+        }
+    }
+}
+
 struct PoolState {
     closed: bool,
 }
@@ -484,7 +537,7 @@ impl<C: SessionContext + ?Sized, P: ResourcePool<C>> Pool<C, P> {
         context.rollback_txn(&tidb_sqlexec::BackgroundContext);
         context.clear_disk_full_option();
         self.resource_pool.put(Some(Arc::clone(&context)));
-        context.unregister_internal_session();
+        context.delete_internal_session();
     }
 
     /// Go `Destroy`.
@@ -494,7 +547,7 @@ impl<C: SessionContext + ?Sized, P: ResourcePool<C>> Pool<C, P> {
             .is_ok_and(|txn| txn.is_some_and(|txn| txn.valid())));
         context.rollback_txn(&tidb_sqlexec::BackgroundContext);
         context.clear_disk_full_option();
-        context.unregister_internal_session();
+        context.delete_internal_session();
         match self.resource_pool.destroy_mode() {
             DestroyMode::Destroyable => self.resource_pool.destroy(context),
             DestroyMode::ResourcePool => {

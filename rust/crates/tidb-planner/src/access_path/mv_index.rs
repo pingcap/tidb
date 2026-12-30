@@ -26,7 +26,7 @@
 //! `cast(x, json BINARY)` that `newBaseBuiltinFuncWithTp` wraps around a JSON
 //! function's non-JSON argument, and `unwrapJSONCast` strips it again. This
 //! port's tree holds the argument itself, so [`unwrap_json_argument`] reads a
-//! non-JSON argument as that cast's operand, and [`json_array_expr_to_exprs`]
+//! non-JSON argument as that cast's operand, and [`json_array_expr_2_exprs`]
 //! builds the cast Go would have built before evaluating it.
 
 use std::collections::{BTreeMap, HashMap};
@@ -118,7 +118,7 @@ fn unwrap_json_cast(expr: &Expression) -> Option<&Expression> {
 /// Go `jsonArrayExpr2Exprs`: `cast('[1, 2, 3]' as JSON)` as the constants
 /// `1, 2, 3` of `target_type`; a scalar is one constant. `None` when the
 /// argument is not an immutable JSON value or an element does not convert.
-fn json_array_expr_to_exprs(
+fn json_array_expr_2_exprs(
     evaluate: &ExpressionEvaluator<'_>,
     expr: &Expression,
     target_type: &FieldType,
@@ -132,16 +132,16 @@ fn json_array_expr_to_exprs(
         return None;
     };
     if json.type_code() != tidb_datatype::JSON_TYPE_CODE_ARRAY {
-        return json_value_to_expr(&json, target_type).map(|single| vec![single]);
+        return json_value_2_expr(&json, target_type).map(|single| vec![single]);
     }
     let count = json.element_count().ok()?;
     (0..count)
-        .map(|position| json_value_to_expr(&json.array_get(position).ok()??, target_type))
+        .map(|position| json_value_2_expr(&json.array_get(position).ok()??, target_type))
         .collect()
 }
 
 /// Go `jsonValue2Expr`.
-fn json_value_to_expr(
+fn json_value_2_expr(
     value: &tidb_datatype::BinaryJSON,
     target_type: &FieldType,
 ) -> Option<Expression> {
@@ -155,7 +155,7 @@ fn json_value_to_expr(
 /// Go `isSafeTypeConversion4MVIndexRange`: no conversion is trusted when
 /// building ranges over an MV index ("converting '1' to 1 to access INT
 /// MVIndex may cause some wrong result").
-fn is_safe_type_conversion_for_mv_index_range(value: &Expression, index_type: &FieldType) -> bool {
+fn is_safe_type_conversion_4_mv_index_range(value: &Expression, index_type: &FieldType) -> bool {
     value
         .static_type()
         .is_some_and(|field| field.eval_type() == index_type.eval_type())
@@ -183,7 +183,7 @@ fn mv_column_values(
             if !target_json_path.equal(function.args.first()?) {
                 return None;
             }
-            let values = json_array_expr_to_exprs(evaluate, function.args.get(1)?, json_type)?;
+            let values = json_array_expr_2_exprs(evaluate, function.args.get(1)?, json_type)?;
             (!values.is_empty()).then_some((values, AccessFilterType::MultiValuesAndOnMvCol))
         }
         // json_overlaps(a, '1') or json_overlaps('1', a)
@@ -195,7 +195,7 @@ fn mv_column_values(
             } else {
                 return None;
             };
-            let values = json_array_expr_to_exprs(evaluate, other, json_type)?;
+            let values = json_array_expr_2_exprs(evaluate, other, json_type)?;
             // Forbid an empty array for safety.
             (!values.is_empty()).then_some((values, AccessFilterType::MultiValuesOrOnMvCol))
         }
@@ -222,7 +222,7 @@ pub(crate) fn check_access_filter_4_idx_col(
         let index_type = idx_col.get_static_type()?;
         if !values
             .iter()
-            .all(|value| is_safe_type_conversion_for_mv_index_range(value, index_type))
+            .all(|value| is_safe_type_conversion_4_mv_index_range(value, index_type))
         {
             return None;
         }
@@ -371,7 +371,7 @@ pub(crate) fn collect_filters_4_mv_index(
 /// [`collect_filters_4_mv_index`], but every filter on the MV column is a
 /// separate mutation of its access slot (`(2 member of a) and (1 member of
 /// a)` can only be combined at run time by intersecting handles).
-fn collect_filters_for_mv_index_mutations(
+fn collect_filters_4_mv_index_mutations(
     evaluate: &ExpressionEvaluator<'_>,
     filters: &[Expression],
     idx_cols: &[Column],
@@ -430,7 +430,7 @@ pub(super) fn noncacheable_reason(ds: &DataSource, index_id: i64) -> Option<Stri
 
 /// Go `buildPartialPath4MVIndex`: one partial path over the MV index whose
 /// access filters must ALL become access conditions.
-fn build_partial_path_for_mv_index(
+fn build_partial_path_4_mv_index(
     ds: &DataSource,
     ctx: &AccessPathDerivationContext<'_>,
     access_filters: &[Expression],
@@ -476,7 +476,7 @@ fn build_partial_path_for_mv_index(
 /// Go `buildPartialPaths4MVIndex`: one partial path per value the MV
 /// column's access filter tests, and whether they intersect
 /// (`json_contains`) rather than unite.
-fn build_partial_paths_for_mv_index(
+fn build_partial_paths_4_mv_index(
     ds: &DataSource,
     ctx: &AccessPathDerivationContext<'_>,
     access_filters: &[Expression],
@@ -508,7 +508,7 @@ fn build_partial_paths_for_mv_index(
     };
     let mut partials = Vec::with_capacity(filter_sets.len());
     for access in filter_sets {
-        let Some(partial) = build_partial_path_for_mv_index(ds, ctx, &access, idx_cols, index)?
+        let Some(partial) = build_partial_path_4_mv_index(ds, ctx, &access, idx_cols, index)?
         else {
             return Ok(None);
         };
@@ -554,7 +554,7 @@ pub(crate) fn mv_index_partial_access_filters(
     };
     if !values
         .iter()
-        .all(|value| is_safe_type_conversion_for_mv_index_range(value, index_type))
+        .all(|value| is_safe_type_conversion_4_mv_index_range(value, index_type))
     {
         return Ok(None);
     }
@@ -633,7 +633,7 @@ pub(crate) fn calc_total_selectivity_for_mv_idx_path(
 }
 
 /// Go `buildPartialPathUp4MVIndex`.
-fn build_partial_path_up_for_mv_index(
+fn build_partial_path_up_4_mv_index(
     ds: &DataSource,
     partials: Vec<tidb_planner_util::path::SharedAccessPath>,
     is_intersection: bool,
@@ -691,7 +691,7 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
         if access_filters.is_empty() {
             continue;
         }
-        let Some((mut partials, is_intersection)) = build_partial_paths_for_mv_index(
+        let Some((mut partials, is_intersection)) = build_partial_paths_4_mv_index(
             ds,
             ctx,
             &access_filters,
@@ -710,7 +710,7 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
             partial.index_filters.extend(index_filters.iter().cloned());
         }
         let covers = mv_index_range_covers_json_predicates(ds, index, &partials);
-        let mut index_merge_path = build_partial_path_up_for_mv_index(
+        let mut index_merge_path = build_partial_path_up_4_mv_index(
             ds,
             partials,
             is_intersection,
@@ -824,7 +824,7 @@ fn generate_mv_index_merge_partial_paths_for_and(
             continue;
         };
         let (mut access_filters, mv_col_offset, mutations) =
-            collect_filters_for_mv_index_mutations(ctx.expression_evaluator, filters, &idx_cols, Some(&declared_lengths(index)));
+            collect_filters_4_mv_index_mutations(ctx.expression_evaluator, filters, &idx_cols, Some(&declared_lengths(index)));
         if access_filters.is_empty() {
             continue;
         }
@@ -839,7 +839,7 @@ fn generate_mv_index_merge_partial_paths_for_and(
             if let Some(offset) = mv_col_offset {
                 access_filters[offset] = mutation.clone();
             }
-            let Some((partials, is_intersection)) = build_partial_paths_for_mv_index(
+            let Some((partials, is_intersection)) = build_partial_paths_4_mv_index(
                 ds,
                 ctx,
                 &access_filters,
@@ -951,7 +951,7 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
         .into_iter()
         .filter(|filter| !in_index_filter.contains(&filter.hash_code_bytes()))
         .collect();
-    Ok(Some(build_partial_path_up_for_mv_index(
+    Ok(Some(build_partial_path_up_4_mv_index(
         ds,
         combined,
         true,
@@ -1013,7 +1013,7 @@ pub(crate) fn build_mv_alternative(
     if access.is_empty() {
         return Ok(None);
     }
-    let Some((partials, is_intersection)) = build_partial_paths_for_mv_index(
+    let Some((partials, is_intersection)) = build_partial_paths_4_mv_index(
         ds,
         ctx,
         &access,

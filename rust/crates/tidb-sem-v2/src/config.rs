@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::sql_rule::sql_rule_by_name;
-use super::{get_sys_var, tidb_release_version, SysVarScope};
+use super::{get_sys_var, tidb_release_version};
 
 /// Go `Config`: the configuration for SEM.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -180,7 +180,7 @@ pub fn validate_sem_config(cfg: &Config) -> Result<(), String> {
                 var_def.name
             ));
         };
-        if !var_def.value.is_empty() && sys_var.scope != SysVarScope::None {
+        if !var_def.value.is_empty() && sys_var.scope != tidb_variable::sysvar::SCOPE_NONE {
             return Err(format!(
                 "restricted variable {} has a value set, but it is not a readonly variable",
                 var_def.name

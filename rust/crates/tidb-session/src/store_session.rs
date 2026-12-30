@@ -54,9 +54,8 @@ impl<F: CatalogFollowing> TxnManagerOps for StoreTxnOps<'_, F> {
 
     fn valid_txn(&self) -> Option<(bool, std::time::Instant)> {
         let transaction = self.txn.explicit()?;
-        transaction
-            .start_ts_if_active()
-            .map(|_| (transaction.is_pessimistic(), transaction.opened_at()))
+        transaction.start_ts_if_active()?;
+        Some((transaction.is_pessimistic(), self.txn.create_time()?))
     }
 
     fn enter_new_txn_with_begin(&mut self, session: &mut Session) -> Result<(), DriverError> {

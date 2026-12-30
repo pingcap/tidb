@@ -78,36 +78,11 @@ use tidb_chunk::iterator::LendingIterator;
 use tidb_chunk::mutrow::MutRow;
 use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, FieldType};
+use tidb_planner_core_base::JoinType;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 
 use tidb_driver_error::ExecError;
-
-/// Go `plannerbase.JoinType` (`pkg/planner/core/base`). `NewJoiner` accepts
-/// all but the full outer join, whose hash join builds a left and a right
-/// outer one.
-///
-/// It is declared here rather than imported because the planner's own type is
-/// not part of this crate's dependency set; the two are kept in sync by name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JoinType {
-    /// Go `InnerJoin`.
-    Inner,
-    /// Go `LeftOuterJoin`.
-    LeftOuter,
-    /// Go `RightOuterJoin`.
-    RightOuter,
-    /// Go `FullOuterJoin`.
-    FullOuter,
-    /// Go `SemiJoin`: emit the outer row once when some inner row matches.
-    SemiJoin,
-    /// Go `AntiSemiJoin`: emit the outer row when NO inner row matches.
-    AntiSemiJoin,
-    /// Go `LeftOuterSemiJoin`: emit the outer row plus a 0/1/NULL flag.
-    LeftOuterSemiJoin,
-    /// Go `AntiLeftOuterSemiJoin`: the same with the flag negated.
-    AntiLeftOuterSemiJoin,
-}
 
 /// Go `outerRowStatusFlag`: per-outer-row verdict of `TryToMatchOuters`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -689,7 +664,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for SemiJoiner<C> {
     }
 
     fn join_type(&self) -> JoinType {
-        JoinType::SemiJoin
+        JoinType::Semi
     }
 
     fn join_row_counter(&mut self) -> &mut JoinRowCounter {
@@ -776,7 +751,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiSemiJoiner<C> 
     }
 
     fn join_type(&self) -> JoinType {
-        JoinType::AntiSemiJoin
+        JoinType::AntiSemi
     }
 
     fn join_row_counter(&mut self) -> &mut JoinRowCounter {
@@ -892,7 +867,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiSemiJoiner<C> {
     }
 
     fn join_type(&self) -> JoinType {
-        JoinType::AntiSemiJoin
+        JoinType::AntiSemi
     }
 
     fn join_row_counter(&mut self) -> &mut JoinRowCounter {
@@ -1023,7 +998,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
     }
 
     fn join_type(&self) -> JoinType {
-        JoinType::LeftOuterSemiJoin
+        JoinType::LeftOuterSemi
     }
 
     fn join_row_counter(&mut self) -> &mut JoinRowCounter {
@@ -1138,7 +1113,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareOuterSemiJoiner<C>
     }
 
     fn join_type(&self) -> JoinType {
-        if self.anti { JoinType::AntiLeftOuterSemiJoin } else { JoinType::LeftOuterSemiJoin }
+        if self.anti { JoinType::AntiLeftOuterSemi } else { JoinType::LeftOuterSemi }
     }
 
     fn join_row_counter(&mut self) -> &mut JoinRowCounter {
@@ -1269,7 +1244,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiLeftOuterSemiJoiner<C> 
     }
 
     fn join_type(&self) -> JoinType {
-        JoinType::AntiLeftOuterSemiJoin
+        JoinType::AntiLeftOuterSemi
     }
 
     fn join_row_counter(&mut self) -> &mut JoinRowCounter {
@@ -1725,11 +1700,11 @@ pub fn new_joiner<C: Columns + Clone + Send + 'static>(
         .collect();
 
     match join_type {
-        JoinType::SemiJoin => {
+        JoinType::Semi => {
             base.shallow_row = Some(Chunk::new_chunk_with_capacity(&shallow_row_type, 1));
             Box::new(SemiJoiner { base })
         }
-        JoinType::AntiSemiJoin => {
+        JoinType::AntiSemi => {
             base.shallow_row = Some(Chunk::new_chunk_with_capacity(&shallow_row_type, 1));
             if is_na {
                 Box::new(NullAwareAntiSemiJoiner { base })
@@ -1737,7 +1712,7 @@ pub fn new_joiner<C: Columns + Clone + Send + 'static>(
                 Box::new(AntiSemiJoiner { base })
             }
         }
-        JoinType::LeftOuterSemiJoin => {
+        JoinType::LeftOuterSemi => {
             base.shallow_row = Some(Chunk::new_chunk_with_capacity(&shallow_row_type, 1));
             if is_na {
                 Box::new(NullAwareOuterSemiJoiner { base, anti: false })
@@ -1745,7 +1720,7 @@ pub fn new_joiner<C: Columns + Clone + Send + 'static>(
                 Box::new(LeftOuterSemiJoiner { base })
             }
         }
-        JoinType::AntiLeftOuterSemiJoin => {
+        JoinType::AntiLeftOuterSemi => {
             base.shallow_row = Some(Chunk::new_chunk_with_capacity(&shallow_row_type, 1));
             if is_na {
                 Box::new(NullAwareOuterSemiJoiner { base, anti: true })

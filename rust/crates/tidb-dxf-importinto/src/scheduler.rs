@@ -23,7 +23,7 @@ use tidb_variable::table_delta::TableDelta;
 
 use crate::metrics::METRICS_MANAGER;
 use crate::planner::{get_step_of_encode, LogicalPlan};
-use crate::proto::{CollectConflictsStepMeta, TaskMeta};
+use crate::proto::{BaseExternalMeta as _, CollectConflictsStepMeta, TaskMeta};
 use crate::{plain, Error};
 
 /// Go `warningIndexCount`: importing into a table with more indexes is known
@@ -154,6 +154,17 @@ fn with_retry(
     new_txn: bool,
     f: &mut dyn FnMut(&dyn SessionContext) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    with_retry_while(sch, ctx, logger, new_txn, &mut |se| (true, f(se)))
+}
+
+/// [`with_retry`] whose `f` also tells whether its error may be retried.
+fn with_retry_while(
+    sch: &ImportScheduler,
+    ctx: &Context,
+    logger: &Logger,
+    new_txn: bool,
+    f: &mut dyn FnMut(&dyn SessionContext) -> (bool, Result<(), Error>),
+) -> Result<(), Error> {
     let mut backoffer = tidb_dxf_scheduler::new_retry_backoffer();
     let mut last: Option<Error> = None;
     let result = tidb_dxf_handle::run_with_retry(
@@ -162,15 +173,18 @@ fn with_retry(
         &mut backoffer,
         logger,
         |ctx| {
+            let mut retryable = true;
             let mut run = |se: &dyn SessionContext| {
-                f(se).map_err(|e| {
+                let (may_retry, result) = f(se);
+                retryable = may_retry;
+                result.map_err(|e| {
                     last = Some(e.clone());
                     storage_err(e)
                 })
             };
             let task_manager = sch.get_task_mgr_for_accessing_import_job();
             let result = if new_txn { task_manager.with_new_txn(ctx, &mut run) } else { task_manager.with_new_session(&mut run) };
-            (true, result)
+            (retryable, result)
         },
     );
     result.map_err(|e| last.take().unwrap_or_else(|| Arc::new(std::io::Error::other(e.to_string()))))
@@ -189,7 +203,7 @@ fn write_prepared_chunk_map(
         external_path: tidb_ingestor_globalsort::prepared_meta_path(task_id),
         chunk_map: Some(chunk_map),
     };
-    let result = meta.write_external(ctx, store.as_ref());
+    let result = meta.write_json_to_external_storage(ctx, store.as_ref());
     store.close();
     result.map(|()| meta.external_path)
 }
@@ -326,40 +340,21 @@ impl ImportScheduler {
         if !tidb_config_kerneltype::is_next_gen() {
             return Ok(());
         }
-        let mut backoffer = tidb_dxf_scheduler::new_retry_backoffer();
-        let mut last: Option<Error> = None;
-        let result = tidb_dxf_handle::run_with_retry(
-            ctx,
-            tidb_dxf_scheduler::retry_sql_times(),
-            &mut backoffer,
-            logger,
-            |ctx| {
-                let mut retryable = true;
-                let result = self.get_task_mgr_for_accessing_import_job().with_new_session(&mut |se| {
-                    let job = match importer_job::get_job(ctx, se.sql_executor().as_ref(), meta.job_id, "", true) {
-                        Ok(job) => job,
-                        Err(e) => {
-                            // Only if another client deleted it.
-                            let e = crate::driver(e);
-                            if tidb_exeerrors::ERR_LOAD_DATA_JOB_NOT_FOUND.equal(Some(e.as_ref() as &(dyn std::error::Error + 'static))) {
-                                retryable = false;
-                            }
-                            last = Some(e.clone());
-                            return Err(storage_err(e));
-                        }
-                    };
-                    if job.is_cancelled() {
-                        retryable = false;
-                        let e = plain(format!("import job {} cancelled by user", job.id));
-                        last = Some(e.clone());
-                        return Err(storage_err(e));
-                    }
-                    Ok(())
-                });
-                (retryable, result)
-            },
-        );
-        result.map_err(|e| last.take().unwrap_or_else(|| Arc::new(std::io::Error::other(e.to_string()))))
+        with_retry_while(self, ctx, logger, false, &mut |se| {
+            let job = match importer_job::get_job(ctx, se.sql_executor().as_ref(), meta.job_id, "", true) {
+                Ok(job) => job,
+                Err(e) => {
+                    let e = crate::driver(e);
+                    let not_found = tidb_exeerrors::ERR_LOAD_DATA_JOB_NOT_FOUND
+                        .equal(Some(e.as_ref() as &(dyn std::error::Error + 'static)));
+                    return (!not_found, Err(e));
+                }
+            };
+            if job.is_cancelled() {
+                return (false, Err(plain(format!("import job {} cancelled by user", job.id))));
+            }
+            (true, Ok(()))
+        })
     }
 
     /// Go `updatePreparedJobInfo`.
@@ -385,8 +380,8 @@ impl ImportScheduler {
 
     /// Go `checkImportTableEmpty` (`ddl.CheckImportIntoTableIsEmpty`).
     fn check_import_table_empty(&self, _ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
-        let table = meta.plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?;
-        let empty = self.store()?.table_is_empty(table).map_err(plain)?;
+        let table = meta.plan.target_table().map_err(plain)?;
+        let empty = self.store()?.check_import_into_table_is_empty(table).map_err(plain)?;
         if empty {
             return Ok(());
         }
@@ -445,7 +440,7 @@ impl ImportScheduler {
     }
 
     /// Go `switchTableMode2NormalMode`: a failure is only logged.
-    fn switch_table_mode_to_normal(&self, ctx: &Context, meta: &TaskMeta, logger: &Logger) {
+    fn switch_table_mode_2_normal_mode(&self, ctx: &Context, meta: &TaskMeta, logger: &Logger) {
         if tidb_config_kerneltype::is_next_gen() {
             return;
         }
@@ -460,7 +455,7 @@ impl ImportScheduler {
             ..Default::default()
         };
         let result = self.base.with_new_txn(ctx, &mut |se| {
-            se.sql_server()
+            se.get_sql_server()
                 .get_runtime()
                 .alter_table_mode(ctx, &target)
                 .map_err(tidb_dxf_storage::StorageError::Other)
@@ -599,7 +594,7 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
     ) -> Result<Vec<Vec<u8>>, Error> {
         let node_cnt = if tidb_config_kerneltype::is_next_gen() { task.base.max_node_count } else { node_cnt as isize };
         let mut meta = TaskMeta::from_json(&task.meta)?;
-        let table = meta.plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?;
+        let table = meta.plan.target_table().map_err(plain)?;
         let logger = self.base.get_logger().with_fields(&[
             Field::string("curr-step", step_2_str(&task.base.tp, task.base.step)),
             Field::string("next-step", step_2_str(&task.base.tp, next_step)),
@@ -714,7 +709,7 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
         done.extend(task.error.as_ref().map(zap_error));
         logger.info("task done", &done);
         let meta = TaskMeta::from_json(&task.meta)?;
-        self.switch_table_mode_to_normal(ctx, &meta, &logger);
+        self.switch_table_mode_2_normal_mode(ctx, &meta, &logger);
         if task.base.state == TASK_STATE_REVERTING {
             if let Some(error) = &task.error {
                 if tidb_dxf_storage::is_cancelled_err(Some(error.as_ref())) {

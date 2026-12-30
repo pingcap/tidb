@@ -32,7 +32,6 @@ pub mod expression_errors;
 pub mod explain;
 pub mod wrap_cast;
 mod arg_eval_type;
-mod build;
 pub mod builtin;
 pub mod builtin_arithmetic;
 #[cfg(test)]
@@ -132,15 +131,13 @@ pub use field_name::{
     NonUniqueFieldName,
 };
 
-pub use build::{BuildContext, BuiltStringLength, StringLengthFunction, StringLengthSignature};
 pub use coerce::{truthy_in, truthy_of};
 pub(crate) use tidb_exprctx::{BlockEncryptionMode, Columns, Level, EvalError, JsonError, NoColumns, SequenceEvalError};
 #[cfg(test)]
 pub(crate) use tidb_exprctx::ZonedNoColumns;
-pub use grouping::{GroupingFunction, GroupingMetadata, GroupingMetadataError, GroupingMode};
+pub use grouping::{GroupingMetadata, GroupingMetadataError, GroupingMode};
 pub use like::{ilike_match, like_match_with_collation};
-pub use regexp::regexp_match_bin_collation;
-pub use row::{compare_datums, compare_datums_with_collation};
+pub use row::compare_datums;
 pub(crate) use tidb_datatype::{Datum, Decimal};
 use tidb_mathutil::MysqlRng;
 
@@ -213,13 +210,14 @@ pub fn clock_word_value(
     let fsp = tidb_datatype::check_fsp(fsp).map_err(|error| EvalError::TruncatedWrongValue(error.to_string()))?;
     let (seconds, nanos, _) = clock.ok_or(EvalError::Unsupported("no statement clock for GetTimeValue"))?;
     let instant = chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos)
-        .ok_or(EvalError::Unsupported("statement clock is out of range"))?
+        .ok_or(EvalError::Unsupported("statement clock is out of range"))?;
+    let instant = tidb_datatype::truncate_frac(instant, fsp)
+        .map_err(|error| EvalError::TruncatedWrongValue(error.to_string()))?
         .with_timezone(zone);
     let (hour, minute, second, micro) = if word.eq_ignore_ascii_case(b"CURRENT_DATE") {
         (0, 0, 0, 0)
     } else {
-        let quantum = 10_u32.pow((9 - fsp) as u32);
-        (instant.hour(), instant.minute(), instant.second(), instant.nanosecond() / quantum * quantum / 1_000)
+        (instant.hour(), instant.minute(), instant.second(), instant.nanosecond() / 1_000)
     };
     tidb_datatype::Time::from_date_checked(
         instant.year(),

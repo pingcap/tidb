@@ -251,7 +251,7 @@ impl PlanCacheParams {
 
 /// The number of `?` markers a statement carries, which `COM_STMT_PREPARE`
 /// reports to the client.
-pub fn parameter_count(sql: &str, sql_mode: tidb_lexer::SqlMode) -> Result<usize, DriverError> {
+pub fn parameter_count(sql: &str, sql_mode: tidb_mysql::SqlMode) -> Result<usize, DriverError> {
     tidb_parser::parse_with_sql_mode(sql, sql_mode)
         .map(|stmt| parsed_parameter_count(&stmt))
         .map_err(|e| DriverError::from(tidb_util::misc::syntax_error(format!("{e:?}"))))
@@ -412,7 +412,7 @@ mod tests {
             ),
             ("SELECT o_d_id FROM orders WHERE (o_w_id, o_d_id, o_id) IN ((?,?,?),(?,?,?))", 6),
         ] {
-            assert_eq!(parameter_count(sql, tidb_lexer::SqlMode::default()).unwrap(), count);
+            assert_eq!(parameter_count(sql, tidb_mysql::SqlMode::default()).unwrap(), count);
             let values: Vec<Datum> = (1..=count as i64).map(Datum::Int).collect();
             let bound = super::bind_statement(tidb_parser::parse(sql).unwrap(), &values).unwrap();
             assert_eq!(super::bound_parameter_values(&bound).unwrap().unwrap().to_vec(), values, "{sql}");
@@ -524,6 +524,9 @@ pub struct CachedPlan {
     /// execution rebuilds it in place, copying it only if that execution's
     /// tree is still read ([`PhysicalPlan::make_unique`]).
     physical: std::sync::Arc<PhysicalPlan>,
+    /// Go `PlanCacheValue.StmtHints` of a statement planned with a binding;
+    /// `None` when they are the statement's own.
+    binding_hints: Option<crate::optimize::BindingHints>,
     generation: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
@@ -554,6 +557,13 @@ impl CachedPlan {
         self
     }
 
+    /// The entry of a statement planned with a binding's hints.
+    #[must_use]
+    fn with_binding_hints(mut self, hints: Option<&crate::optimize::BindingHints>) -> Self {
+        self.binding_hints = hints.cloned();
+        self
+    }
+
     /// An entry `generateNewPlan` just planned, not yet rebuilt.
     #[must_use]
     pub fn new(statement: tidb_ast::Stmt, physical: PhysicalPlan) -> Self {
@@ -561,6 +571,7 @@ impl CachedPlan {
             statement,
             params: None,
             physical: std::sync::Arc::new(physical),
+            binding_hints: None,
             generation: 0,
             digest: std::sync::Arc::default(),
             column_infos: std::sync::Arc::default(),
@@ -575,6 +586,7 @@ impl CachedPlan {
             statement: self.statement.clone(),
             params: None,
             physical: std::sync::Arc::new(self.physical.deep_clone()),
+            binding_hints: self.binding_hints.clone(),
             generation: self.generation,
             digest: std::sync::Arc::clone(&self.digest),
             column_infos: std::sync::Arc::clone(&self.column_infos),
@@ -633,6 +645,7 @@ impl CachedPlan {
     pub fn execution_mut(&mut self, generation: u64) -> Option<CachedPlanParts<'_>> {
         (self.generation == generation).then_some(CachedPlanParts {
             statement: &self.statement,
+            binding_hints: self.binding_hints.as_ref(),
             physical: &mut self.physical,
             digest: &self.digest,
             preprocessed: &self.preprocessed,
@@ -646,6 +659,8 @@ impl CachedPlan {
 pub struct CachedPlanParts<'a> {
     /// The cached statement.
     pub statement: &'a tidb_ast::Stmt,
+    /// The hints it was planned with when a binding rewrote it.
+    pub binding_hints: Option<&'a crate::optimize::BindingHints>,
     /// The plan rebuilt for this execution.
     pub physical: &'a mut std::sync::Arc<PhysicalPlan>,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, once computed.
@@ -673,16 +688,7 @@ pub fn cached_query_plan(
         return Ok(None);
     };
     Ok(Some((
-        CachedPlan {
-            statement: tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(query.clone())),
-            params: None,
-            physical: std::sync::Arc::new(physical),
-            generation: 0,
-            digest: std::sync::Arc::default(),
-            column_infos: std::sync::Arc::default(),
-            preprocessed: std::sync::Arc::default(),
-            masking_policy_checks: std::sync::Arc::from([]),
-        },
+        CachedPlan::new(tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(query.clone())), physical),
         cacheable,
     )))
 }
@@ -787,7 +793,7 @@ impl CacheState {
                 .add(self.plans.size() as f64 - previous_size as f64);
         }
         if self.monitor_memory && self.plans.memory_usage() != previous_memory {
-            tidb_planner_core_metrics::plan_cache_instance_memory_usage(false)
+            tidb_planner_core_metrics::get_plan_cache_instance_memory_usage(false)
                 .add((self.plans.memory_usage() - previous_memory) as f64);
         }
     }
@@ -893,7 +899,7 @@ impl PlanCacheInvalidation {
                         cache.set_limits(soft, hard);
                         tidb_planner_core_metrics::get_plan_cache_instance_num_counter(true)
                             .set(cache.size() as f64);
-                        tidb_planner_core_metrics::plan_cache_instance_memory_usage(true)
+                        tidb_planner_core_metrics::get_plan_cache_instance_memory_usage(true)
                             .set(cache.memory_usage() as f64);
                         eviction_tick = !eviction_tick;
                         if !eviction_tick {
@@ -1047,7 +1053,7 @@ impl SessionPlanCache {
         // Go captures capacity when GetSessionPlanCache first constructs the LRU.
         state.account(size, memory);
         if state.monitor_memory != monitor_memory {
-            tidb_planner_core_metrics::plan_cache_instance_memory_usage(false)
+            tidb_planner_core_metrics::get_plan_cache_instance_memory_usage(false)
                 .add(state.plans.memory_usage() as f64 * if monitor_memory { 1.0 } else { -1.0 });
             state.monitor_memory = monitor_memory;
         }
@@ -1204,42 +1210,6 @@ pub fn statement_key(database: &str, sql: &str) -> String {
 }
 
 // Go cacheable_checker.checkTable: both cache tiers refuse temporary tables.
-/// The statement's tables this transaction has written, sorted, as the logical
-/// table ids Go's `NewPlanCacheKey` appends (`TblInfo2UnionScan`).
-pub fn dirty_statement_tables(
-    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
-    keys: &[tidb_infoschema::CatalogTableKey],
-    dirty: &[i64],
-) -> Vec<i64> {
-    if dirty.is_empty() {
-        return Vec::new();
-    }
-    let mut ids = Vec::new();
-    for key in keys {
-        let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.get_by_key(key) else {
-            continue;
-        };
-        // Go `tableHasDirtyContent`: a partitioned table is dirty when any
-        // partition is; this engine's `StagedWrites` also records partition
-        // writes under the logical table id (mirroring `build_data_source`).
-        let table_id = table.table_id();
-        let is_dirty = dirty.contains(&table_id)
-            || table.read_meta().get_partition_info().is_some_and(|pi| {
-                pi.read()
-                    .definitions
-                    .map_visible(|definition| definition.id)
-                    .iter()
-                    .any(|id| dirty.contains(id))
-            });
-        if is_dirty {
-            ids.push(table.table_id());
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
 /// Go `PlanCacheStmt.tbls` with what `planCachePreprocess` and
 /// `NewPlanCacheKey` read off them: a function of the statement's names and
 /// one catalog image, so an execution that finds the image unchanged computes
@@ -1415,28 +1385,6 @@ pub struct PlanningWarnings {
     pub extra_warnings: Vec<tidb_context::SqlWarn>,
 }
 
-/// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
-/// entry it rebuilt or the plan `generateNewPlan` made.
-#[derive(Debug)]
-pub struct PlanFromCache {
-    /// This execution's parameter values.
-    pub parameters: std::sync::Arc<[Datum]>,
-    /// The plan, shared with the cache when it was admitted.
-    pub cached_plan: std::sync::Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
-    /// The rebuild generation the execution may run.
-    pub generation: u64,
-    /// Go `SessionVars.FoundInPlanCache`.
-    pub cache_hit: bool,
-    /// The schema version the entry is keyed by.
-    pub schema_version: u64,
-    /// The warnings a cache miss's planning raised.
-    pub planning_warnings: PlanningWarnings,
-    /// Go `StmtCtx.ReadsMaskedColumn` as the lookup's planning or
-    /// `checkCachedMaskingPolicyAccess` left it, for the statement context
-    /// the execution resets (Go plans and runs under one `StmtCtx`).
-    pub reads_masked_column: bool,
-}
-
 impl PlanCacheStmt {
     /// The `PlanCacheStmt` of Go `GeneratePlanCacheStmtWithAST` over a query,
     /// INSERT, UPDATE or DELETE whose names `handleTableName` pinned to
@@ -1575,8 +1523,8 @@ impl PlanCacheStmt {
     ///
     /// `generate_new_plan`'s (Go `generateNewPlan`'s optimizer error).
     #[allow(clippy::too_many_arguments)]
-    pub fn get_plan_from_plan_cache(
-        &self,
+    fn get_plan_from_plan_cache(
+        self: &Arc<Self>,
         cache: &SessionPlanCache,
         values: &[Datum],
         catalog: &SessionExtendedInfoSchema,
@@ -1588,7 +1536,7 @@ impl PlanCacheStmt {
             Stmt,
             &StmtContext,
         ) -> Result<Option<(CachedPlan, bool)>, DriverError>,
-    ) -> Result<Option<PlanFromCache>, DriverError> {
+    ) -> Result<Option<PlanCacheExecution>, DriverError> {
         let tables = self.resolve_tables(catalog);
         if tables.has_temporary {
             return Ok(None);
@@ -1674,17 +1622,18 @@ impl PlanCacheStmt {
             None => None,
         };
         if let Some((cached_plan, generation)) = rebound {
-            return Ok(Some(PlanFromCache {
+            return Ok(Some(PlanCacheExecution {
+                plan: Arc::clone(self),
                 parameters,
                 cached_plan,
                 generation,
                 cache_hit: true,
                 schema_version,
                 // The rebuild converted the parameters to the key types again.
-                planning_warnings: PlanningWarnings {
+                planning_warnings: tidb_goruntime::sync::Mutex::new(PlanningWarnings {
                     warnings: ctx.map(StmtContext::take_local_warnings).unwrap_or_default(),
                     extra_warnings: Vec::new(),
-                },
+                }),
                 reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
             }));
         }
@@ -1702,16 +1651,17 @@ impl PlanCacheStmt {
         else {
             return Ok(None);
         };
-        Ok(Some(PlanFromCache {
+        Ok(Some(PlanCacheExecution {
+            plan: Arc::clone(self),
             parameters,
             cached_plan,
             generation,
             cache_hit: false,
             schema_version,
-            planning_warnings: PlanningWarnings {
+            planning_warnings: tidb_goruntime::sync::Mutex::new(PlanningWarnings {
                 warnings: ctx.take_warnings(),
                 extra_warnings: ctx.take_extra_warnings(),
-            },
+            }),
             reads_masked_column: ctx.reads_masked_column(),
         }))
     }
@@ -1854,14 +1804,19 @@ pub fn cached_dml_physical_plan(
 /// values between admission and executor construction.
 #[derive(Debug)]
 pub struct PlanCacheExecution {
+    /// This execution's parameter values.
     parameters: Arc<[Datum]>,
     plan: Arc<PlanCacheStmt>,
+    /// The schema version the entry is keyed by.
     schema_version: u64,
+    /// Go `SessionVars.FoundInPlanCache`.
     cache_hit: bool,
+    /// The plan, shared with the cache when it was admitted.
     cached_plan: Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
+    /// The rebuild generation the execution may run.
     generation: u64,
+    /// The warnings a cache miss's planning raised.
     planning_warnings: tidb_goruntime::sync::Mutex<PlanningWarnings>,
-    /// See [`PlanFromCache::reads_masked_column`].
     reads_masked_column: bool,
 }
 
@@ -1954,6 +1909,7 @@ impl PlanCacheStmt {
         dirty_ids: &[i64],
         environment: &Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
+        binding_hints: Option<&crate::optimize::BindingHints>,
     ) -> Result<Option<PlanCacheExecution>, DriverError> {
         self.bind_inner(
             hooks,
@@ -1965,6 +1921,7 @@ impl PlanCacheStmt {
             dirty_ids,
             environment,
             statement,
+            binding_hints,
         )
     }
 
@@ -1997,6 +1954,7 @@ impl PlanCacheStmt {
             dirty_ids,
             environment,
             statement,
+            None,
         )
         .ok()
         .flatten()
@@ -2014,6 +1972,7 @@ impl PlanCacheStmt {
         dirty_ids: &[i64],
         environment: &Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
+        binding_hints: Option<&crate::optimize::BindingHints>,
     ) -> Result<Option<PlanCacheExecution>, DriverError> {
         let query = matches!(self.statement, Stmt::Query(_));
         // A query's entry is keyed by `PlanCacheStmt.StmtDB`, the
@@ -2024,7 +1983,10 @@ impl PlanCacheStmt {
             return Ok(None);
         }
         let parameter_count = self.parameter_count;
-        let Some(found) = self.get_plan_from_plan_cache(
+        let with_hints = |planned: Option<(CachedPlan, bool)>| {
+            planned.map(|(plan, cacheable)| (plan.with_binding_hints(binding_hints), cacheable))
+        };
+        self.get_plan_from_plan_cache(
             cache,
             values,
             catalog,
@@ -2049,7 +2011,8 @@ impl PlanCacheStmt {
                         current_database,
                         ctx,
                         environment.plan_cacheability(parameter_count),
-                    );
+                    )
+                    .map(with_hints);
                 }
                 let planned = cached_dml_physical_plan(
                     hooks,
@@ -2061,23 +2024,9 @@ impl PlanCacheStmt {
                 )?;
                 // Keep the marker-bearing statement beside the root just as
                 // Go keeps PreparedAst and PlanCacheValue.Plan.
-                Ok(planned
-                    .map(|(physical, cacheable)| (CachedPlan::new(bound, physical), cacheable)))
+                Ok(with_hints(planned.map(|(physical, cacheable)| (CachedPlan::new(bound, physical), cacheable))))
             },
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(PlanCacheExecution {
-            parameters: found.parameters,
-            plan: Arc::clone(self),
-            schema_version: found.schema_version,
-            cache_hit: found.cache_hit,
-            cached_plan: found.cached_plan,
-            generation: found.generation,
-            planning_warnings: tidb_goruntime::sync::Mutex::new(found.planning_warnings),
-            reads_masked_column: found.reads_masked_column,
-        }))
+        )
     }
 }
 
@@ -2088,7 +2037,9 @@ impl PlanCacheExecution {
         Arc::clone(&self.parameters)
     }
 
-    /// See [`PlanFromCache::reads_masked_column`].
+    /// Go `StmtCtx.ReadsMaskedColumn` as the lookup's planning or
+    /// `checkCachedMaskingPolicyAccess` left it, for the statement context
+    /// the execution resets (Go plans and runs under one `StmtCtx`).
     #[must_use]
     pub fn reads_masked_column(&self) -> bool {
         self.reads_masked_column

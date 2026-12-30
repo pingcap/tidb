@@ -47,10 +47,10 @@ pub trait DdlJobHistoryStore: Send + Sync {
     /// `limit` jobs.
     fn scan_history_ddl_jobs(&self, start_job_id: i64, limit: i32) -> Result<Vec<tidb_model::Job>, String>;
 
-    /// Go `GetDDLInfoWithNewTxn`: in a new transaction, the first general
+    /// Go `GetDDLInfoWithNewTxn` and its `GetDDLInfo`: in a new transaction, the first general
     /// and the first reorganization job of `mysql.tidb_ddl_job`
     /// (`get2JobsFromTable`) and the schema version with a non-empty diff.
-    fn get_ddl_info(&self) -> Result<DdlInfo, String>;
+    fn get_ddl_info_with_new_txn(&self) -> Result<DdlInfo, String>;
 }
 
 /// Go `DDLJobRetriever.initial`'s use of `InfoSchemaDDLExtractor`: which
@@ -107,20 +107,6 @@ pub fn get_2_jobs_from_table(se: &tidb_ddl_session::DdlSession) -> Result<Vec<Jo
     let mut jobs = crate::ddl_job_scheduler::get_jobs_by_sql(se, "not reorg order by job_id limit 1")?;
     jobs.extend(crate::ddl_job_scheduler::get_jobs_by_sql(se, "reorg order by job_id limit 1")?);
     Ok(jobs)
-}
-
-/// Runs `read` on a session of the DDL's pool (Go `sess.NewSession` over a
-/// pooled context). An unavailable pool is an error, as with Go Pool.Get.
-pub fn with_pool_session<T>(
-    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
-    read: impl FnOnce(&tidb_ddl_systable::DdlSession) -> Result<T, String>,
-) -> Result<T, String> {
-    let pool = sess_pool.sess_pool().ok_or_else(|| "the DDL session pool has no sessions".to_owned())?;
-    pool.get().map_err(|error| error.to_string()).and_then(|sess_ctx| {
-        let result = read(&tidb_ddl_session::Session::new(std::sync::Arc::clone(&sess_ctx)));
-        pool.put(sess_ctx);
-        result
-    })
 }
 
 /// Go `ddl.Info`, as `ADMIN SHOW DDL` reads it.

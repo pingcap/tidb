@@ -631,7 +631,7 @@ pub fn handle_allowed_packet_overflowed<C: Columns + ?Sized>(ctx: &C, expr_name:
 /// Go `handleDivisionByZeroError`: applies this statement's level to a
 /// zero divisor. The value the caller returns is `NULL` either way; only
 /// whether the statement survives differs.
-pub fn handle_division_by_zero<C: Columns + ?Sized>(ctx: &C) -> Result<(), EvalError> {
+pub fn handle_division_by_zero_error<C: Columns + ?Sized>(ctx: &C) -> Result<(), EvalError> {
     match ctx.division_by_zero_level() {
         Level::Ignore => Ok(()),
         Level::Warn => {
@@ -642,11 +642,16 @@ pub fn handle_division_by_zero<C: Columns + ?Sized>(ctx: &C) -> Result<(), EvalE
     }
 }
 
+/// Go `errIncorrectArgs.FastGenByArgs("sleep")`.
+pub(crate) fn incorrect_sleep_argument() -> EvalError {
+    EvalError::IncorrectArguments("Incorrect arguments to sleep".to_owned())
+}
+
 /// Go `builtinSleepSig`'s `ec.HandleErrorWithAlias(errBadNull, errIncorrectArgs,
 /// errIncorrectArgs.FastGenByArgs("sleep"))` for `SLEEP(NULL)` and a negative
 /// duration: the statement's `ErrGroupBadNull` level decides.
 pub fn handle_sleep_incorrect_argument<C: Columns + ?Sized>(ctx: &C) -> Result<(), EvalError> {
-    let error = EvalError::IncorrectArguments("Incorrect arguments to sleep".to_owned());
+    let error = incorrect_sleep_argument();
     match ctx.bad_null_level() {
         Level::Ignore => Ok(()),
         Level::Warn => {

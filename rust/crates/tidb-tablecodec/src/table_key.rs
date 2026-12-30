@@ -17,13 +17,9 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use tidb_datatype::Datum;
-
 use tidb_codec::{decode_bytes, decode_compact_bytes, BYTES_FLAG, COMPACT_BYTES_FLAG};
-use tidb_codec::{decode_one, encode_key, INT_FLAG};
+use tidb_codec::{decode_one, INT_FLAG};
 use tidb_codec::{decode_int, decode_uint, encode_int, encode_int_to_cmp_uint};
-use tidb_codec::CodecError;
-
 
 /// Leading byte of every encoded table record or index key.
 pub const TABLE_PREFIX: &[u8] = b"t";
@@ -143,125 +139,101 @@ pub enum KeyHead {
     },
 }
 
-/// Wire-level row handle decoded from a table record key.
+/// Go `kv.Handle` as a record key encodes it, without the column bounds and
+/// the partition a [`tidb_kv::Handle`] carries.
 ///
-/// Runtime SQL/KV code uses `tidb_kv::Handle`; this closed representation
-/// keeps dependency-leaf key diagnostics independent of the transaction crate.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RecordHandle {
-    /// Signed integer row handle.
+/// An integer handle comes from a single-column integer primary key (or the
+/// allocated `_tidb_rowid` when the table has none); a common handle is the
+/// codec encoding of a clustered primary key's columns, which is what makes a
+/// string or multi-column primary key clustered.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TableHandle {
+    /// Go `kv.IntHandle`.
     Int(i64),
-    /// Canonically encoded sequence of Datum values forming a common handle.
+    /// Go `kv.CommonHandle`, holding the encoded key datums.
     Common(Vec<u8>),
-    /// Physical partition ID paired with its underlying row handle.
-    Partition {
-        /// Physical partition identifier.
-        partition_id: i64,
-        /// Underlying integer or common handle.
-        handle: Box<RecordHandle>,
-    },
 }
 
-impl fmt::Display for RecordHandle {
+/// The logical handle of a `kv.Handle`: a partition handle's inner one.
+impl From<&tidb_kv::Handle> for TableHandle {
+    fn from(handle: &tidb_kv::Handle) -> Self {
+        match tidb_kv::HandleRef::from(handle) {
+            tidb_kv::HandleRef::Int(value) => Self::Int(value),
+            tidb_kv::HandleRef::Common(encoded) => Self::Common(encoded.to_vec()),
+        }
+    }
+}
+
+/// Go `kv.Handle.String()`.
+impl fmt::Display for TableHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Int(value) => value.fmt(f),
-            Self::Common(encoded) => {
-                f.write_str("{")?;
-                let mut separator = "";
-                let mut remaining = encoded.as_slice();
-                while !remaining.is_empty() {
-                    let (remain, datum) = decode_one(remaining).map_err(|_| fmt::Error)?;
-                    f.write_str(separator)?;
-                    f.write_str(&datum.sql_string().map_err(|_| fmt::Error)?)?;
-                    separator = ", ";
-                    remaining = remain;
-                }
-                f.write_str("}")
-            }
-            Self::Partition {
-                partition_id,
-                handle,
-            } => write!(f, "partition:{partition_id},{handle}"),
+            Self::Common(encoded) => match tidb_kv::CommonHandle::new(encoded.as_slice()) {
+                Ok(handle) => handle.fmt(f),
+                Err(error) => error.fmt(f),
+            },
         }
     }
 }
 
-impl RecordHandle {
-    /// Constructs a partition-aware handle.
-    pub fn partition(partition_id: i64, handle: Self) -> Self {
-        Self::Partition {
-            partition_id,
-            handle: Box::new(handle),
-        }
-    }
-
-    /// Returns whether the underlying handle is an integer.
+impl TableHandle {
+    /// Whether the handle is an integer.
     pub const fn is_int(&self) -> bool {
-        match self {
-            Self::Int(_) => true,
-            Self::Common(_) => false,
-            Self::Partition { handle, .. } => handle.is_int(),
-        }
+        matches!(self, Self::Int(_))
     }
 
-    /// Returns the underlying integer value.
+    /// The integer value, for the callers that only support int handles.
+    #[must_use]
     pub const fn int_value(&self) -> Option<i64> {
         match self {
             Self::Int(value) => Some(*value),
             Self::Common(_) => None,
-            Self::Partition { handle, .. } => handle.int_value(),
         }
     }
 
-    /// Returns the physical partition ID when present.
-    pub const fn partition_id(&self) -> Option<i64> {
-        match self {
-            Self::Partition { partition_id, .. } => Some(*partition_id),
-            _ => None,
-        }
+    /// The `kv.Handle` of this row, Go `NewCommonHandle`'s refusal included.
+    pub fn kv_handle(self) -> Result<tidb_kv::Handle, tidb_codec::CodecError> {
+        Ok(match self {
+            Self::Int(value) => tidb_kv::IntHandle::new(value).into(),
+            Self::Common(encoded) => tidb_kv::CommonHandle::new(encoded)?.into(),
+        })
     }
 
-    /// Returns the underlying non-partition handle.
-    pub const fn inner(&self) -> &Self {
-        match self {
-            Self::Partition { handle, .. } => handle.inner(),
-            other => other,
-        }
-    }
-
-    /// Returns the source handle's persisted encoding.
+    /// Go `Handle.Encoded`.
     pub fn encoded(&self) -> Vec<u8> {
-        encode_handle(self)
+        match self {
+            Self::Int(value) => {
+                let mut encoded = Vec::with_capacity(ID_LEN);
+                encode_int(&mut encoded, *value);
+                encoded
+            }
+            Self::Common(encoded) => {
+                let mut encoded = encoded.clone();
+                if encoded.len() < MIN_COMMON_HANDLE_LEN {
+                    encoded.resize(MIN_COMMON_HANDLE_LEN, 0);
+                }
+                encoded
+            }
+        }
     }
 
     /// Returns encoded component columns for a common handle.
     pub fn encoded_columns(&self) -> Result<Vec<Vec<u8>>, TableKeyError> {
-        match self.inner() {
+        let mut columns = Vec::new();
+        match self {
             Self::Int(value) => {
                 let mut encoded = Vec::with_capacity(ID_LEN + 1);
                 encoded.push(INT_FLAG);
                 encode_int(&mut encoded, *value);
-                Ok(vec![encoded])
+                columns.push(encoded);
             }
             Self::Common(encoded) => {
-                let mut columns = Vec::new();
-                let mut remaining = encoded.as_slice();
-                while !remaining.is_empty() {
-                    // Same stop rule as Go `kv.NewCommonHandle`: the padding
-                    // bytes are not columns.
-                    if remaining[0] == 0 {
-                        break;
-                    }
-                    let (column, tail) =
-                        tidb_codec::cut_one(remaining).map_err(|_| TableKeyError::InvalidRecordKey)?;
-                    columns.push(column.to_vec());
-                    remaining = tail;
-                }
-                Ok(columns)
+                tidb_kv::CommonHandle::scan_encoded_columns(encoded, |column| columns.push(column.to_vec()))
+                    .map_err(|_| TableKeyError::InvalidRecordKey)?;
             }
-            Self::Partition { .. } => unreachable!("inner removes partition wrappers"),
         }
+        Ok(columns)
     }
 }
 
@@ -332,11 +304,10 @@ fn append_table_index_prefix(key: &mut Vec<u8>, table_id: i64) {
 }
 
 /// Encodes a row key from a decoded source handle.
-pub fn encode_row_key_with_handle(table_id: i64, handle: &RecordHandle) -> Vec<u8> {
+pub fn encode_row_key_with_handle(table_id: i64, handle: &TableHandle) -> Vec<u8> {
     match handle {
-        RecordHandle::Int(value) => encode_int_row_key(table_id, *value).to_vec(),
-        RecordHandle::Common(encoded) => encode_row_key_with_common_handle(table_id, encoded),
-        RecordHandle::Partition { handle, .. } => encode_row_key_with_handle(table_id, handle),
+        TableHandle::Int(value) => encode_int_row_key(table_id, *value).to_vec(),
+        TableHandle::Common(encoded) => encode_row_key_with_common_handle(table_id, encoded),
     }
 }
 
@@ -346,23 +317,6 @@ pub fn encode_int_row_key(table_id: i64, handle: i64) -> [u8; RECORD_ROW_KEY_LEN
     key[..PREFIX_LEN].copy_from_slice(&record_key_prefix(table_id));
     key[PREFIX_LEN..].copy_from_slice(&encode_int_to_cmp_uint(handle).to_be_bytes());
     key
-}
-
-/// Writes a common-handle row key into a caller-provided buffer.
-/// Returns `None` if the buffer cannot hold the key.
-#[inline]
-pub fn encode_common_row_key_into<'a>(
-    table_id: i64,
-    handle: &[u8],
-    buffer: &'a mut [u8],
-) -> Option<&'a [u8]> {
-    let key = buffer.get_mut(..PREFIX_LEN + handle.len().max(MIN_COMMON_HANDLE_LEN))?;
-    let (prefix, encoded) = key.split_at_mut(PREFIX_LEN);
-    prefix.copy_from_slice(&record_key_prefix(table_id));
-    let (value, padding) = encoded.split_at_mut(handle.len());
-    value.copy_from_slice(handle);
-    padding.fill(0);
-    Some(key)
 }
 
 /// Encodes a row key from common-handle bytes, padding a short handle.
@@ -382,26 +336,20 @@ pub fn encode_row_key_with_common_handle(table_id: i64, encoded: &[u8]) -> Vec<u
 /// memcomparable encodings of `math.MinInt64` and `math.MaxInt64`.
 pub fn get_table_handle_key_range(table_id: i64) -> (Vec<u8>, Vec<u8>) {
     (
-        encode_row_key_with_handle(table_id, &RecordHandle::Int(i64::MIN)),
-        encode_row_key_with_handle(table_id, &RecordHandle::Int(i64::MAX)),
+        encode_row_key_with_handle(table_id, &TableHandle::Int(i64::MIN)),
+        encode_row_key_with_handle(table_id, &TableHandle::Int(i64::MAX)),
     )
 }
 
 /// Appends a source handle to an already encoded table-record prefix.
-pub fn encode_record_key(record_prefix: &[u8], handle: &RecordHandle) -> Vec<u8> {
-    let record_prefix = match handle {
-        RecordHandle::Partition { partition_id, .. } => {
-            return encode_row_key(*partition_id, &encode_handle(handle));
-        }
-        _ => record_prefix,
-    };
-    if let RecordHandle::Int(value) = handle {
+pub fn encode_record_key(record_prefix: &[u8], handle: &TableHandle) -> Vec<u8> {
+    if let TableHandle::Int(value) = handle {
         let mut key = Vec::with_capacity(record_prefix.len() + ID_LEN);
         key.extend_from_slice(record_prefix);
         encode_int(&mut key, *value);
         return key;
     }
-    let encoded = encode_handle(handle);
+    let encoded = handle.encoded();
     let mut key = Vec::with_capacity(record_prefix.len() + encoded.len());
     key.extend_from_slice(record_prefix);
     key.extend_from_slice(&encoded);
@@ -437,28 +385,6 @@ pub fn decode_index_id(key: &[u8]) -> Result<i64, TableKeyError> {
         .map_err(|_| TableKeyError::InvalidIndexKey)
 }
 
-/// Encodes one entry key of a non-unique secondary index over an integer handle.
-///
-/// Ported from Go `tablecodec.GenIndexKey`: the index prefix and id, then the
-/// memcomparable key encoding of the indexed column values, then — because a
-/// non-unique index must keep colliding values distinct — the row handle. Go
-/// appends `codec.IntHandleFlag` (which is exactly the memcomparable int key
-/// flag, [`INT_FLAG`]) followed by the memcomparable handle, so the suffix is
-/// the key encoding of the handle datum. A unique index (whose handle lives in
-/// the value, not the key) and a non-integer clustered handle are deliberately
-/// not represented here.
-pub fn encode_non_unique_index_key(
-    table_id: i64,
-    index_id: i64,
-    indexed_values: &[Datum],
-    handle: i64,
-) -> Result<Vec<u8>, CodecError> {
-    let mut encoded = encode_key(indexed_values)?;
-    encoded.push(INT_FLAG);
-    encode_int(&mut encoded, handle);
-    Ok(encode_index_seek_key(table_id, index_id, &encoded))
-}
-
 /// The value byte of a non-unique secondary index entry over an integer handle.
 ///
 /// Ported from Go `tablecodec.genIndexValueVersion0`: for a non-unique index
@@ -488,7 +414,7 @@ pub fn decode_key_head(key: &[u8]) -> Result<KeyHead, TableKeyError> {
 }
 
 /// Decodes a table record key into its physical table ID and row handle.
-pub fn decode_record_key(key: &[u8]) -> Result<(i64, RecordHandle), TableKeyError> {
+pub fn decode_record_key(key: &[u8]) -> Result<(i64, TableHandle), TableKeyError> {
     let KeyHead::Record { table_id } =
         decode_key_head(key).map_err(|_| TableKeyError::InvalidRecordKey)?
     else {
@@ -501,15 +427,15 @@ pub fn decode_record_key(key: &[u8]) -> Result<(i64, RecordHandle), TableKeyErro
     if encoded.len() == ID_LEN {
         let (remain, handle) = decode_int(encoded).map_err(|_| TableKeyError::InvalidRecordKey)?;
         if remain.is_empty() {
-            return Ok((table_id, RecordHandle::Int(handle)));
+            return Ok((table_id, TableHandle::Int(handle)));
         }
     }
     validate_common_handle(encoded)?;
-    Ok((table_id, RecordHandle::Common(encoded.to_vec())))
+    Ok((table_id, TableHandle::Common(encoded.to_vec())))
 }
 
 /// Decodes only the row handle portion of a table record key.
-pub fn decode_row_key(key: &[u8]) -> Result<RecordHandle, TableKeyError> {
+pub fn decode_row_key(key: &[u8]) -> Result<TableHandle, TableKeyError> {
     // Rust `tidb-rs` is a standalone SQL node, so API V2 transaction keys are
     // always decoded at this boundary. Go makes the same removal through
     // `rowcodec.RemoveKeyspacePrefix` when next-generation keyspace mode or
@@ -529,11 +455,11 @@ pub fn decode_row_key(key: &[u8]) -> Result<RecordHandle, TableKeyError> {
     if encoded.len() == ID_LEN {
         let (remaining, handle) = decode_int(encoded).map_err(|_| TableKeyError::InvalidKey)?;
         if remaining.is_empty() {
-            return Ok(RecordHandle::Int(handle));
+            return Ok(TableHandle::Int(handle));
         }
     }
     validate_common_handle(encoded).map_err(|_| TableKeyError::InvalidKey)?;
-    Ok(RecordHandle::Common(encoded.to_vec()))
+    Ok(TableHandle::Common(encoded.to_vec()))
 }
 
 /// Decodes a table index key into table/index IDs and SQL-rendered values.
@@ -613,7 +539,7 @@ fn decode_index_values<'a, T>(
             _ => {
                 let (remain, datum) =
                     decode_one(values).map_err(|_| TableKeyError::InvalidIndexKey)?;
-                let bytes = datum.sql_bytes().map_err(|_| TableKeyError::InvalidIndexKey)?;
+                let bytes = datum.to_bytes().map_err(|_| TableKeyError::InvalidIndexKey)?;
                 (remain, Cow::Owned(bytes))
             }
         };
@@ -640,23 +566,21 @@ pub fn decode_meta_key(key: &[u8]) -> Result<(Vec<u8>, Vec<u8>), TableKeyError> 
 
 /// Encodes a structure hash-data metadata key and field.
 pub fn encode_meta_key(key: &[u8], field: &[u8]) -> Vec<u8> {
-    let mut encoded = Vec::with_capacity(
-        META_PREFIX.len()
-            + tidb_codec::encoded_bytes_len(key.len())
-            + ID_LEN
-            + tidb_codec::encoded_bytes_len(field.len()),
-    );
-    encoded.extend_from_slice(META_PREFIX);
-    tidb_codec::encode_bytes(&mut encoded, key);
-    tidb_codec::encode_uint(&mut encoded, HASH_DATA_FLAG);
+    let mut encoded = meta_key_prefix(key, tidb_codec::encoded_bytes_len(field.len()));
     tidb_codec::encode_bytes(&mut encoded, field);
     encoded
 }
 
 /// Encodes the prefix shared by every field of one structure hash-data key.
 pub fn encode_meta_key_prefix(key: &[u8]) -> Vec<u8> {
-    let mut encoded =
-        Vec::with_capacity(META_PREFIX.len() + tidb_codec::encoded_bytes_len(key.len()) + ID_LEN);
+    meta_key_prefix(key, 0)
+}
+
+/// [`encode_meta_key_prefix`] with room for `field_len` more bytes.
+fn meta_key_prefix(key: &[u8], field_len: usize) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(
+        META_PREFIX.len() + tidb_codec::encoded_bytes_len(key.len()) + ID_LEN + field_len,
+    );
     encoded.extend_from_slice(META_PREFIX);
     tidb_codec::encode_bytes(&mut encoded, key);
     tidb_codec::encode_uint(&mut encoded, HASH_DATA_FLAG);
@@ -690,24 +614,6 @@ fn validate_common_handle(mut encoded: &[u8]) -> Result<(), TableKeyError> {
         encoded = remain;
     }
     Ok(())
-}
-
-fn encode_handle(handle: &RecordHandle) -> Vec<u8> {
-    match handle {
-        RecordHandle::Int(value) => {
-            let mut encoded = Vec::with_capacity(ID_LEN);
-            encode_int(&mut encoded, *value);
-            encoded
-        }
-        RecordHandle::Common(encoded) => {
-            let mut encoded = encoded.clone();
-            if encoded.len() < MIN_COMMON_HANDLE_LEN {
-                encoded.resize(MIN_COMMON_HANDLE_LEN, 0);
-            }
-            encoded
-        }
-        RecordHandle::Partition { handle, .. } => encode_handle(handle),
-    }
 }
 
 /// Renders bytes as lowercase hexadecimal without separators.

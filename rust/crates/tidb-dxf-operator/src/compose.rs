@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_goruntime::chan::{Receiver, RecvError, SendError, Sender};
+use tidb_goruntime::chan::{Receiver, RecvError, SendError};
 use tidb_resourcemanager_poolmanager::Channel;
 
 /// Go `WithSource`.
@@ -46,14 +46,6 @@ impl<T> SimpleDataChannel<T> {
     pub fn new() -> Self {
         Self {
             channel: Channel::bounded(0),
-        }
-    }
-
-    /// Native form of Go `NewSimpleDataChannel(ch)` for an already-created
-    /// channel.
-    pub fn from_channel(sender: Sender<T>, receiver: Receiver<T>) -> Self {
-        Self {
-            channel: Channel::from_parts(sender, receiver),
         }
     }
 

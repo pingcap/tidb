@@ -93,7 +93,7 @@ impl tidb_expropt::SessionVars for Vars {
         self.session.last_insert_id_calls.lock().unwrap().push(id);
     }
 
-    fn hint_resource_group_name(&self) -> String {
+    fn get_hint_resource_group_name(&self) -> String {
         self.session.resource_group_name.clone()
     }
 

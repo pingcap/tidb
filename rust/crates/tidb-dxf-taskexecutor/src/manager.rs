@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use tidb_dxf::{NodeResource, TaskBase, TASK_STATE_PAUSING, TASK_STATE_REVERTING, TASK_STATE_RUNNING};
 use tidb_dxf_storage::{StorageError, TaskExecInfo};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 
 use crate::task_executor::{as_dyn, i64_field, plain, read, retry_err};

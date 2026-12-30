@@ -9,6 +9,7 @@
 //! the bucket and key the way Go annotates SDK errors.
 
 use tidb_goruntime::proc::GoBlockOn as _;
+use futures::TryStreamExt as _;
 use std::future::IntoFuture;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, LazyLock};
@@ -162,7 +163,7 @@ impl CloudStorage {
 
     /// Go `GetBucketPrefix`.
     #[must_use]
-    pub fn bucket_prefix(&self) -> &BucketPrefix {
+    pub fn get_bucket_prefix(&self) -> &BucketPrefix {
         &self.bucket_prefix
     }
 }
@@ -227,15 +228,17 @@ impl Storage for CloudStorage {
                 format!("open file '{path}' failed, expected range: [{start},{end}), got: <empty>"),
             ));
         }
+        let body = ObjectBody { op: self.op.clone(), ctx: ctx.clone(), key, pos: start, end, stream: None, chunk: opendal::Buffer::new() };
+        // Go's Azure reader has no use for the prefetch size.
+        let prefetch_size = if self.flavor == Flavor::Azure { 0 } else { o.map_or(0, |o| o.prefetch_size) };
         Ok(Box::new(CloudReader {
-            op: self.op.clone(),
-            ctx: ctx.clone(),
-            key,
+            flavor: self.flavor,
+            name: path.to_owned(),
             pos: start,
-            end,
             size,
-            buf: Vec::new(),
-            buf_pos: 0,
+            prefetch_size,
+            reader: body.prefetched(prefetch_size),
+            body,
             access_rec: self.access_rec.clone(),
         }))
     }
@@ -375,7 +378,7 @@ impl Storage for CloudStorage {
         }
         if let CloudClient::Oss(client) = &self.client {
             check_ctx(ctx)?;
-            return client.presign(&self.key(file_name), expire);
+            return client.presign_object(&self.key(file_name), expire);
         }
         run(ctx, self.op.presign_read(&self.op_key(file_name), expire)).map(|req| req.uri().to_string())
     }
@@ -514,41 +517,102 @@ where
     }
 }
 
-/// The part size a cloud reader fetches per range request.
-const READ_CHUNK: i64 = 4 * 1024 * 1024;
-
-/// Go `s3ObjectReader`: reads `[pos, end)` of an object by range requests.
-struct CloudReader {
+/// The response body of `[pos, end)` of an object, which is asked for by the
+/// first read and again, from `pos`, after it broke off.
+struct ObjectBody {
     op: opendal::Operator,
     ctx: Context,
     key: String,
     pos: i64,
     end: i64,
+    stream: Option<opendal::BufferStream>,
+    chunk: opendal::Buffer,
+}
+
+impl ObjectBody {
+    /// The same object's `[pos, end)`, not yet asked for.
+    fn at(&self, pos: i64, end: i64) -> Self {
+        Self {
+            op: self.op.clone(),
+            ctx: self.ctx.clone(),
+            key: self.key.clone(),
+            pos,
+            end,
+            stream: None,
+            chunk: opendal::Buffer::new(),
+        }
+    }
+
+    /// Go `s3ObjectReader.setReader`: `prefetch.NewReader` over the body when
+    /// `prefetch_size > 0`.
+    fn prefetched(&self, prefetch_size: usize) -> Option<tidb_prefetch::PrefetchReader> {
+        let body = self.at(self.pos, self.end);
+        (prefetch_size > 0 && self.pos < self.end)
+            .then(|| tidb_prefetch::new_reader(body, self.end - self.pos, prefetch_size, || Ok(())))
+    }
+
+    /// The next piece of the body; an empty one at its end. A body that broke
+    /// off is asked for again from `pos`, as Go `azblobObjectReader.reopenReader`
+    /// and `s3ObjectReader.Read` do.
+    async fn next(&mut self) -> opendal::Result<opendal::Buffer> {
+        let mut retry_cnt = 0;
+        loop {
+            let read = async {
+                let stream = match &mut self.stream {
+                    Some(stream) => stream,
+                    none => none.insert(self.op.reader(&self.key).await?.into_stream(self.pos as u64..self.end as u64).await?),
+                };
+                stream.try_next().await
+            };
+            match read.await {
+                Err(error) if error.is_temporary() && retry_cnt < MAX_ERROR_RETRIES => {
+                    retry_cnt += 1;
+                    self.stream = None;
+                }
+                result => return result.map(Option::unwrap_or_default),
+            }
+        }
+    }
+}
+
+impl Read for ObjectBody {
+    fn read(&mut self, p: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.end || p.is_empty() {
+            return Ok(0);
+        }
+        if self.chunk.is_empty() {
+            let ctx = self.ctx.clone();
+            self.chunk = run(&ctx, self.next()).map_err(io::Error::from)?;
+        }
+        let n = self.chunk.read(p)?;
+        self.pos += n as i64;
+        Ok(n)
+    }
+}
+
+/// Go `s3like.maxSkipOffsetByRead`: a seek ahead by no more than this reads
+/// and drops the bytes between.
+const MAX_SKIP_OFFSET_BY_READ: i64 = 1 << 16;
+
+/// Go `s3ObjectReader`, `gcsObjectReader` and `azblobObjectReader`.
+struct CloudReader {
+    flavor: Flavor,
+    name: String,
+    pos: i64,
     size: i64,
-    buf: Vec<u8>,
-    buf_pos: usize,
+    prefetch_size: usize,
+    body: ObjectBody,
+    /// Reads `body`'s range ahead; `None` reads `body` itself.
+    reader: Option<tidb_prefetch::PrefetchReader>,
     access_rec: Option<std::sync::Arc<tidb_objstore_recording::AccessStats>>,
 }
 
 impl Read for CloudReader {
     fn read(&mut self, p: &mut [u8]) -> io::Result<usize> {
-        if self.buf_pos >= self.buf.len() {
-            if self.pos >= self.end {
-                return Ok(0);
-            }
-            let upto = (self.pos + READ_CHUNK).min(self.end);
-            let range = self.pos as u64..upto as u64;
-            self.buf = run(&self.ctx, reading_again(|| self.op.read_with(&self.key).range(range.clone())))
-                .map_err(io::Error::from)?
-                .to_vec();
-            self.buf_pos = 0;
-            if self.buf.is_empty() {
-                return Ok(0);
-            }
-        }
-        let n = p.len().min(self.buf.len() - self.buf_pos);
-        p[..n].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
-        self.buf_pos += n;
+        let n = match &mut self.reader {
+            Some(reader) => reader.read(p)?,
+            None => self.body.read(p)?,
+        };
         self.pos += n as i64;
         if let Some(rec) = &self.access_rec {
             rec.rec_read(n);
@@ -558,35 +622,55 @@ impl Read for CloudReader {
 }
 
 impl Seek for CloudReader {
-    /// Go `s3ObjectReader.Seek`: a new position within the object.
+    /// Go's `Seek` of the three readers: a new position is read from there to
+    /// the object's end.
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let refuse = |kind, message: String| Err(io::Error::other(berrors::annotate(kind, message)));
+        let s3 = matches!(self.flavor, Flavor::S3 | Flavor::Ks3);
         let target = match pos {
             SeekFrom::Start(o) => o as i64,
             SeekFrom::Current(o) => self.pos + o,
+            SeekFrom::End(o) if o > 0 && !s3 => {
+                return refuse(berrors::ERR_INVALID_ARGUMENT, format!("Seek: offset '{o}' should be negative."));
+            }
             SeekFrom::End(o) => self.size + o,
         };
-        if target < 0 {
-            return Err(io::Error::other(berrors::annotate(
-                berrors::ERR_INVALID_ARGUMENT,
-                format!("Seek: offset '{target}' out of range."),
-            )));
+        match self.flavor {
+            Flavor::S3 | Flavor::Ks3 if target < 0 => {
+                let message = format!("Seek in '{}': invalid offset to seek '{target}'.", self.name);
+                return refuse(berrors::ERR_STORAGE_UNKNOWN, message);
+            }
+            Flavor::Gcs if target < 0 => {
+                let offset = match pos {
+                    SeekFrom::Start(_) => target,
+                    SeekFrom::Current(o) | SeekFrom::End(o) => o,
+                };
+                let message = format!(
+                    "Seek: offset '{offset}' out of range. current pos is '{}'. total size is '{}'",
+                    self.pos, self.size
+                );
+                return refuse(berrors::ERR_INVALID_ARGUMENT, message);
+            }
+            Flavor::Azure if target < 0 || target > self.size => {
+                let message = format!("Seek: offset is {target}, but length of content is only {}", self.size);
+                return refuse(berrors::ERR_INVALID_ARGUMENT, message);
+            }
+            _ => {}
         }
         if target == self.pos {
             return Ok(target as u64);
         }
-        let buffered_start = self.pos - self.buf_pos as i64;
-        let buffered_end = buffered_start + self.buf.len() as i64;
-        if target >= buffered_start && target < buffered_end {
-            self.buf_pos = (target - buffered_start) as usize;
-        } else {
-            self.buf.clear();
-            self.buf_pos = 0;
+        if s3 && target > self.pos && target < self.size && target - self.pos <= MAX_SKIP_OFFSET_BY_READ {
+            let skip = (target - self.pos) as u64;
+            if io::copy(&mut self.by_ref().take(skip), &mut io::sink())? < skip {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            return Ok(target as u64);
         }
-        self.pos = target;
-        if self.end < target {
-            self.end = self.size.max(target);
-        }
-        Ok(target as u64)
+        self.pos = if s3 { target.min(self.size) } else { target };
+        self.body = self.body.at(self.pos, self.size);
+        self.reader = self.body.prefetched(self.prefetch_size);
+        Ok(self.pos as u64)
     }
 }
 

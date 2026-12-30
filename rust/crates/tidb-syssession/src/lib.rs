@@ -225,7 +225,7 @@ impl<C: SessionContext + ?Sized> InternalState<C> {
     }
 
     /// Go `checkOwnerWithoutLock`.
-    fn check_owner(&self, caller: &Owner<C>, prefix: &str) -> Result<()> {
+    fn check_owner_without_lock(&self, caller: &Owner<C>, prefix: &str) -> Result<()> {
         if self.owned_by(caller) {
             return Ok(());
         }
@@ -323,7 +323,7 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
         let mut state = self.state();
         let sequence = state.next_sequence();
         let prefix = format!("TransferOwner error, opSeq: {sequence}, ");
-        state.check_owner(from, &prefix)?;
+        state.check_owner_without_lock(from, &prefix)?;
         if from.same(&to) {
             return Ok(());
         }
@@ -346,7 +346,7 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
             state.owner = Some(to);
             return Ok(());
         }
-        let report = self.close_locked(&mut state, sequence);
+        let report = self.do_close_without_lock(&mut state, sequence);
         drop(state);
         self.report(report);
         transferred.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
@@ -356,7 +356,7 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
     fn enter(self: &Arc<Self>, caller: &Owner<C>, thread_safe: bool) -> Result<Operation<C>> {
         let mut state = self.state();
         let sequence_start = state.next_sequence();
-        if let Err(error) = state.check_owner(caller, "EnterOperation error: ") {
+        if let Err(error) = state.check_owner_without_lock(caller, "EnterOperation error: ") {
             let report = Report::new(error.to_string(), state.owner_str(), &[("seqStart", sequence_start)]);
             drop(state);
             self.report([report.with_caller(caller)]);
@@ -384,7 +384,7 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
     }
 
     /// Go `OwnerMarkAvoidReuse`.
-    fn mark_avoid_reuse(&self, caller: &Owner<C>) {
+    fn owner_mark_avoid_reuse(&self, caller: &Owner<C>) {
         let mut state = self.state();
         if state.owned_by(caller) {
             state.avoid_reuse = true;
@@ -395,7 +395,7 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
         let mut state = self.state();
         if state.owned_by(caller) {
             let sequence = state.next_sequence();
-            let report = self.close_locked(&mut state, sequence);
+            let report = self.do_close_without_lock(&mut state, sequence);
             drop(state);
             self.report(report);
         }
@@ -404,13 +404,13 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
     fn close(&self) {
         let mut state = self.state();
         let sequence = state.next_sequence();
-        let report = self.close_locked(&mut state, sequence);
+        let report = self.do_close_without_lock(&mut state, sequence);
         drop(state);
         self.report(report);
     }
 
     /// Go `doCloseWithoutLock`.
-    fn close_locked(&self, state: &mut InternalState<C>, sequence: u64) -> Option<Report> {
+    fn do_close_without_lock(&self, state: &mut InternalState<C>, sequence: u64) -> Option<Report> {
         let owner_str = state.owner_str();
         let owner = state.owner.take()?;
         if state.in_use > 0 {
@@ -418,13 +418,13 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
             let numbers = [("inUse", state.in_use), ("seq", sequence)];
             return Some(Report::new("session owner is still in use when closing", owner_str, &numbers));
         }
-        let error = self.resign_owner_and_close(&owner).err()?;
+        let error = self.resign_owner_and_close_sctx(&owner).err()?;
         let message = "error occurs when close context and resigning the owner";
         Some(Report::new(message, owner_str, &[("seq", sequence)]).with(tidb_logutil::zap_error(&error)))
     }
 
     /// Go `resignOwnerAndCloseSctx`.
-    fn resign_owner_and_close(&self, owner: &Owner<C>) -> Result<()> {
+    fn resign_owner_and_close_sctx(&self, owner: &Owner<C>) -> Result<()> {
         let context = self.context();
         let resigned = owner.hook.on_resign_owner(context.as_ref());
         (self.destroy)(context.as_ref());
@@ -467,7 +467,7 @@ impl<C: SessionContext + ?Sized + 'static> Operation<C> {
             }
             Err(payload) => payload,
         };
-        self.internal.mark_avoid_reuse(&self.caller);
+        self.internal.owner_mark_avoid_reuse(&self.caller);
         // "The panic from internal operation has higher priority to throw
         // than the one from the assertions."
         let (sequence_end, reports) = self.leave();
@@ -507,7 +507,7 @@ impl<C: SessionContext + ?Sized + 'static> Operation<C> {
             });
         };
         if close {
-            if let Err(error) = self.internal.resign_owner_and_close(&self.caller) {
+            if let Err(error) = self.internal.resign_owner_and_close_sctx(&self.caller) {
                 report("ExitOperation error: error occurs when close context and resigning the owner", None, Some(error));
             }
         }
@@ -571,7 +571,7 @@ impl<C: SessionContext + ?Sized + 'static> Session<C> {
 
     /// Prevents the session from returning to its pool.
     pub fn avoid_reuse(&self) {
-        self.internal.mark_avoid_reuse(&self.owner);
+        self.internal.owner_mark_avoid_reuse(&self.owner);
     }
 
     /// Whether the internal session is closed.

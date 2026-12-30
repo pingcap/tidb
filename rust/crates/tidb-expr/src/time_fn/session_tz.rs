@@ -62,13 +62,9 @@ pub(crate) fn time_from_epoch(
     if !(0..=MAX_UNIX_SECS).contains(&secs) {
         return None;
     }
-    let factor = 10_i64.pow((9 - fsp) as u32);
-    let nanos = (nanos + factor / 2) / factor * factor;
-    let local = instant_to_local(
-        secs + nanos / 1_000_000_000,
-        (nanos % 1_000_000_000 / 1000) as u32,
-        zone,
-    )?;
+    let instant = chrono::DateTime::<Utc>::from_timestamp(secs, u32::try_from(nanos).ok()?)?;
+    let instant = tidb_datatype::round_frac(instant, fsp).ok()?;
+    let local = instant_to_local(instant.timestamp(), instant.timestamp_subsec_micros(), zone)?;
     Time::new(
         tidb_datatype::from_go_time(local.and_utc()),
         TimeType::DateTime,

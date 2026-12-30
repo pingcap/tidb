@@ -380,7 +380,7 @@ impl<'a> MppExecBuilder<'a> {
         let mut exprs = Vec::with_capacity(proj.exprs.len());
         let mut field_types = Vec::with_capacity(proj.exprs.len());
         for pb_expr in &proj.exprs {
-            let expr = tidb_expr::distsql_builtin::pb_to_expr_in(
+            let expr = tidb_expr::distsql_builtin::pb_to_expr(
                 pb_expr,
                 ch_exec.get_field_types(),
                 &self.sctx.zone,
@@ -409,7 +409,7 @@ impl<'a> MppExecBuilder<'a> {
             .conditions
             .iter()
             .map(|pb_expr| {
-                tidb_expr::distsql_builtin::pb_to_expr_in(pb_expr, &field_types, &self.sctx.zone)
+                tidb_expr::distsql_builtin::pb_to_expr(pb_expr, &field_types, &self.sctx.zone)
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(SelExec {

@@ -15,6 +15,8 @@
 //! `PLAN REPLAYER`, mirroring Go's `PlanReplayerStmt` in
 //! `pkg/parser/ast/misc.go`.
 
+use crate::util::write_string;
+use crate::util::restore_list;
 use super::*;
 
 /// Complete parser-visible `PLAN REPLAYER` operation.
@@ -66,9 +68,8 @@ impl PlanReplayerStmt {
     pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         match self {
             Self::Load(file) => {
-                out.push_str("PLAN REPLAYER LOAD '");
-                out.push_str(&double_quotes(file));
-                out.push('\'');
+                out.push_str("PLAN REPLAYER LOAD ");
+                write_string(out, file);
             }
             Self::Capture {
                 remove,
@@ -79,11 +80,9 @@ impl PlanReplayerStmt {
                 if *remove {
                     out.push_str("REMOVE ");
                 }
-                out.push('\'');
-                out.push_str(&double_quotes(sql_digest));
-                out.push_str("' '");
-                out.push_str(&double_quotes(plan_digest));
-                out.push('\'');
+                write_string(out, sql_digest);
+                out.push(' ');
+                write_string(out, plan_digest);
             }
             Self::Dump {
                 historical_stats,
@@ -112,20 +111,13 @@ impl PlanReplayerTarget {
         match self {
             Self::Statement(statement) => statement.restore_into_with_context(out, context),
             Self::File(file) => {
-                out.push('\'');
-                out.push_str(&double_quotes(file));
-                out.push('\'');
+                write_string(out, file);
             }
             Self::Statements(statements) => {
                 out.push('(');
-                for (index, statement) in statements.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push('\'');
-                    out.push_str(&double_quotes(statement));
-                    out.push('\'');
-                }
+                restore_list(out, statements.iter(), ", ", |out, statement| {
+                    write_string(out, statement);
+                });
                 out.push(')');
             }
             Self::SlowQuery {
@@ -140,12 +132,7 @@ impl PlanReplayerTarget {
                 }
                 if !order_by.is_empty() {
                     out.push_str(" ORDER BY ");
-                    for (index, item) in order_by.iter().enumerate() {
-                        if index > 0 {
-                            out.push(',');
-                        }
-                        item.restore_into_with_context(out, &crate::RestoreContext::default());
-                    }
+                    restore_list(out, order_by.iter(), ",", |out, item| item.restore_into_with_context(out, &crate::RestoreContext::default()));
                 }
                 if let Some(limit) = limit {
                     out.push_str(" LIMIT ");
@@ -160,175 +147,15 @@ impl PlanReplayerTarget {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum PlanReplayerStmt {
+    Load(_),
+    Capture { remove: _, sql_digest: _, plan_digest: _ },
+    Dump { historical_stats, analyze: _, target },
+});
 
-impl crate::Visitable for PlanReplayerStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Load(field_0) => {
-                let _ = field_0;
-            }
-            Self::Capture {
-                remove,
-                sql_digest,
-                plan_digest,
-            } => {
-                let _ = remove;
-                let _ = sql_digest;
-                let _ = plan_digest;
-            }
-            Self::Dump {
-                historical_stats,
-                analyze,
-                target,
-            } => {
-                if let Some(value) = historical_stats.as_mut() {
-                    if !crate::Visitable::accept(value.as_mut(), visitor) {
-                        return false;
-                    }
-                }
-                if !crate::Visitable::accept(target.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = historical_stats;
-                let _ = analyze;
-                let _ = target;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Load(field_0) => {
-                let _ = field_0;
-            }
-            Self::Capture {
-                remove,
-                sql_digest,
-                plan_digest,
-            } => {
-                let _ = remove;
-                let _ = sql_digest;
-                let _ = plan_digest;
-            }
-            Self::Dump {
-                historical_stats,
-                analyze,
-                target,
-            } => {
-                if let Some(value) = historical_stats.as_ref() {
-                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
-                        return false;
-                    }
-                }
-                if !crate::Visitable::accept_ref(target.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = historical_stats;
-                let _ = analyze;
-                let _ = target;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for PlanReplayerTarget {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Statement(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::File(field_0) => {
-                let _ = field_0;
-            }
-            Self::Statements(field_0) => {
-                let _ = field_0;
-            }
-            Self::SlowQuery {
-                where_clause,
-                order_by,
-                limit,
-            } => {
-                if let Some(value) = where_clause.as_mut() {
-                    if !crate::Visitable::accept(value.as_mut(), visitor) {
-                        return false;
-                    }
-                }
-                for value in order_by.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                if let Some(value) = limit.as_mut() {
-                    if !crate::Visitable::accept(value.as_mut(), visitor) {
-                        return false;
-                    }
-                }
-                let _ = where_clause;
-                let _ = order_by;
-                let _ = limit;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Statement(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::File(field_0) => {
-                let _ = field_0;
-            }
-            Self::Statements(field_0) => {
-                let _ = field_0;
-            }
-            Self::SlowQuery {
-                where_clause,
-                order_by,
-                limit,
-            } => {
-                if let Some(value) = where_clause.as_ref() {
-                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
-                        return false;
-                    }
-                }
-                for value in order_by.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                if let Some(value) = limit.as_ref() {
-                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
-                        return false;
-                    }
-                }
-                let _ = where_clause;
-                let _ = order_by;
-                let _ = limit;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum PlanReplayerTarget {
+    Statement(child),
+    File(_),
+    Statements(_),
+    SlowQuery { where_clause, order_by, limit },
+});

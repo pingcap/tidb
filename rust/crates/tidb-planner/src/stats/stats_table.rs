@@ -62,7 +62,7 @@ pub fn get_stats_table(
     stats_table_for_session(
         table_statistics(ctx, catalog, physical_table_id)?,
         opt_objective_determinate,
-        ctx.enable_pseudo_for_outdated_stats(),
+        ctx.get_enable_pseudo_for_outdated_stats(),
     )
 }
 

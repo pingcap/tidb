@@ -177,7 +177,10 @@ fn test_autocommit_write_runaway_commit_estimates() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let _gc = enable_failpoint("github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC", "return(1)");
+    // Records are flushed at once and kept for a minute, which needs their
+    // `start_time` in the zone it is read in. Go keeps them for a millisecond,
+    // and its test must look between two rounds of the cleanup.
+    let _gc = enable_failpoint("github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC", "return(60000)");
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create resource group runaway_bulk_rg ru_per_sec=10000 query_limit=(ru=10 action=kill)");
@@ -193,8 +196,8 @@ fn test_autocommit_write_runaway_commit_estimates() {
     tk.must_exec(sql);
     let normalized = tidb_parser::normalize_digest(sql).0;
     tk.eventually_must_query_and_check(
-        "select concat_ws('|', match_type, action, sample_sql) from mysql.tidb_runaway_queries where resource_group_name='runaway_switch_rg'",
-        &[&format!("identify|switchgroup(default)|{normalized}")],
+        "select concat_ws('|', match_type, action, sample_sql, abs(timestampdiff(second, start_time, now())) < 60) from mysql.tidb_runaway_queries where resource_group_name='runaway_switch_rg'",
+        &[&format!("identify|switchgroup(default)|{normalized}|1")],
     );
     tk.must_exec("set resource group runaway_bulk_rg");
     tk.must_exec("set tidb_dml_type='bulk'");

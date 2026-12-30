@@ -11,6 +11,7 @@ description = "Go pkg/ttl/ttlworker: the TTL job manager, task manager, scan and
 workspace = true
 
 [dependencies]
+tidb-util = { path = "../tidb-util" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 chrono = { workspace = true }
 serde = { workspace = true }
@@ -37,6 +38,7 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
+tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-extworkload = { path = "../tidb-extworkload" }

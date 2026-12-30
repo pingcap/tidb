@@ -196,7 +196,7 @@ fn parse_select(sql: &str) -> SelectStmt {
     }
 }
 
-fn parse_select_with_sql_mode(sql: &str, sql_mode: tidb_lexer::SqlMode) -> SelectStmt {
+fn parse_select_with_sql_mode(sql: &str, sql_mode: tidb_mysql::SqlMode) -> SelectStmt {
     match tidb_parser::parse_with_sql_mode(sql, sql_mode).expect("the seam's SQL parses") {
         Stmt::Query(query) => match query.into_inner() {
             tidb_ast::QueryStmt::Select(select) => *select,
@@ -339,10 +339,7 @@ fn test_like_rewrite_uses_the_statement_default_escape() {
     );
     let select = parse_select_with_sql_mode(
         r"SELECT a FROM t WHERE b LIKE 'a\b'",
-        tidb_lexer::SqlMode {
-            no_backslash_escapes: true,
-            ..tidb_lexer::SqlMode::default()
-        },
+        tidb_mysql::ModeNoBackslashEscapes,
     );
     let (plan, _) = builder.build_select(&select).expect("the LIKE plan builds");
     let mut like_escape = None;
@@ -1036,7 +1033,7 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
         source
             .expect("the SELECT contains a DataSource")
             .all_possible_access_paths,
-        vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
+        vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
     );
 
     let error = build("SELECT a FROM t USE INDEX (idx_b)")
@@ -1058,7 +1055,7 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
         source
             .expect("the SELECT contains a DataSource")
             .all_possible_access_paths,
-        vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
+        vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
     );
     assert_eq!(
         take_warnings(&warnings),
@@ -1091,7 +1088,6 @@ fn test_no_index_lookup_pushdown_matches_and_overrides_positive_hint() {
     let LogicalPlan::DataSource(source) = &projection.base.children()[0] else {
         panic!("expected data source");
     };
-    assert!(source.force_no_index_lookup_push_down);
     assert!(source.all_possible_access_paths.iter().all(|path| path.index_lookup_push_down_by == tidb_planner_util::path::IndexLookUpPushDownByType::None));
     assert!(matches!(
         source.all_possible_access_paths.as_slice(),
@@ -1158,16 +1154,16 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
     use tidb_sessionctx::{IndexLookUpPushDownPolicy, IndexLookupPushDownSession};
     use crate::access_path::{apply_table_index_hints, get_possible_access_paths};
     use tidb_planner_util::path::{IndexLookUpPushDownByType};
-    use tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint;
 
-    let hint = DataSourceIndexHint {
-        kind: tidb_ast::IndexHintKind::Use,
-        index_names: vec!["idx_b".to_owned()],
-        partitions: Vec::new(),
-        push_down_lookup: true,
-        force_keep_order: false,
-        force_no_keep_order: false,
-        restored: "INDEX_LOOKUP_PUSHDOWN(t, idx_b)".to_owned(),
+    let hints = tidb_hint::PlanHints {
+        index_hint_list: vec![tidb_hint::HintedIndex {
+            database_name: "test".to_owned(),
+            table_name: "t".to_owned(),
+            index_names: vec!["idx_b".to_owned()],
+            push_down_lookup: true,
+            ..Default::default()
+        }],
+        ..Default::default()
     };
     let resolve = |table: &SourceTable, session| {
         let paths = get_possible_access_paths(table, false, None, None, true, false, &[], false).unwrap();
@@ -1176,8 +1172,9 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
             table,
             &paths,
             &[],
-            std::slice::from_ref(&hint),
-            false,
+            Some(&mut hints.clone()),
+            "test",
+            &table.table_name(),
             false,
             session,
             true,
@@ -1266,8 +1263,9 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
         &table,
         &paths,
         &[],
-        &[],
-        false,
+        None,
+        "test",
+        &table.table_name(),
         false,
         IndexLookupPushDownSession {
             policy: IndexLookUpPushDownPolicy::Force,
@@ -1286,8 +1284,9 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
         &table,
         &paths,
         &[],
-        &[],
-        false,
+        None,
+        "test",
+        &table.table_name(),
         false,
         IndexLookupPushDownSession {
             policy: IndexLookUpPushDownPolicy::AffinityForce,
@@ -1489,12 +1488,12 @@ fn test_opt_flag_accumulates_and_is_returned_beside_the_plan() {
 fn test_select_offset_follows_the_query_block_stack() {
     let harness = Harness::new();
     let mut builder = harness.builder();
-    assert_eq!(builder.select_offset(), -1);
+    assert_eq!(builder.get_select_offset(), -1);
     builder.qb_offset.push(1);
     builder.qb_offset.push(2);
-    assert_eq!(builder.select_offset(), 2);
+    assert_eq!(builder.get_select_offset(), 2);
     builder.qb_offset.pop();
-    assert_eq!(builder.select_offset(), 1);
+    assert_eq!(builder.get_select_offset(), 1);
 }
 
 #[test]
@@ -1641,7 +1640,7 @@ fn a_built_data_source_enumerates_its_access_paths() {
     assert_eq!(
         data_source.all_possible_access_paths,
         vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
             tidb_planner_util::path::AccessPath::index_path(data_source.table_indices()[0].clone()).into(),
         ]
     );
@@ -1684,7 +1683,7 @@ fn use_index_merge_keeps_its_partition_scope() {
             assert_eq!(source.index_merge_hints[0].index_names, ["idx_b"]);
             assert_eq!(source.index_merge_hints[0].partitions, ["p1"]);
             assert_eq!(
-                source.index_merge_hints[0].restored,
+                tidb_hint::restore_2_index_hint("use_index_merge", &source.index_merge_hints[0]),
                 "/*+ USE_INDEX_MERGE(x PARTITION(p1) idx_b) */"
             );
         }

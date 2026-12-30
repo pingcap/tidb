@@ -83,7 +83,7 @@ mod tests {
 
     use super::*;
     use tidb_sem_v2::{
-        Config, SysVar, SysVarRegistry, SysVarScope, TableRestriction, VariableRestriction,
+        Config, SysVar, SysVarRegistry, TableRestriction, VariableRestriction,
     };
 
     const MYSQL_TABLES: &[&str] = &[
@@ -198,7 +198,7 @@ mod tests {
                 (
                     (*name).to_owned(),
                     SysVar {
-                        scope: SysVarScope::None,
+                        scope: 0,
                         value: String::new(),
                     },
                 )
@@ -207,7 +207,7 @@ mod tests {
         variables.insert(
             "tidb_enable_enhanced_security".to_owned(),
             SysVar {
-                scope: SysVarScope::None,
+                scope: 0,
                 value: tidb_vardef::tidb_vars::OFF.to_owned(),
             },
         );

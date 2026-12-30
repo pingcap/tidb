@@ -116,6 +116,11 @@ pub struct MockPdClient {
     #[new(default)]
     /// `GetOperator`'s next answers; without one the operator is finished.
     operators: Arc<Mutex<Vec<pdpb::GetOperatorResponse>>>,
+    #[new(default)]
+    /// The peer a leader read is sent to in place of the cached leader.
+    forced_leader: Arc<Mutex<Option<metapb::Peer>>>,
+    #[new(default)]
+    switched_leaders: Arc<Mutex<Vec<(RegionVerId, metapb::Peer)>>>,
 }
 
 #[async_trait]
@@ -173,6 +178,8 @@ impl MockPdClient {
             scattered_region_ids: Arc::default(),
             operator_region_ids: Arc::default(),
             operators: Arc::default(),
+            forced_leader: Arc::default(),
+            switched_leaders: Arc::default(),
         }
     }
 
@@ -196,6 +203,16 @@ impl MockPdClient {
     #[cfg(test)]
     pub(crate) fn set_operators(&self, operators: Vec<pdpb::GetOperatorResponse>) {
         *self.operators.lock().unwrap() = operators;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_forced_leader(&self, peer: metapb::Peer) {
+        *self.forced_leader.lock().unwrap() = Some(peer);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn switched_leaders(&self) -> Vec<(RegionVerId, metapb::Peer)> {
+        self.switched_leaders.lock().unwrap().clone()
     }
 
     #[cfg(test)]
@@ -355,7 +372,11 @@ impl PdClient for MockPdClient {
                         .with_busy_threshold(config.busy_threshold_ms));
                 }
             }
-            self.map_region_to_store(region).await
+            let store = self.map_region_to_store(region).await?;
+            Ok(match self.forced_leader.lock().unwrap().clone() {
+                Some(peer) => store.with_target_peer(peer).with_force_leader_read(),
+                None => store,
+            })
         }
     }
 
@@ -477,6 +498,10 @@ impl PdClient for MockPdClient {
         _leader: metapb::Peer,
     ) -> Result<crate::pd::LeaderUpdate> {
         todo!()
+    }
+
+    async fn switch_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) {
+        self.switched_leaders.lock().unwrap().push((ver_id, leader));
     }
 
     async fn update_region_cache(&self, regions: Vec<RegionWithLeader>) -> Result<()> {

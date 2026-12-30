@@ -26,8 +26,8 @@ use std::io::Write;
 use tidb_goruntime::go_hex;
 use tidb_go_strconv::append_float;
 
-/// One dynamically typed `%?` or `%n` argument.
-#[derive(Clone, Debug)]
+/// One dynamically typed `%?` or `%n` argument, of borrowed or owned text.
+#[derive(Clone, Debug, PartialEq)]
 pub enum SqlArg<'a> {
     /// Go's nil interface.
     Null,
@@ -44,11 +44,11 @@ pub enum SqlArg<'a> {
     /// Go's zero `time.Time` when `None`, otherwise wall-clock fields.
     Time(Option<NaiveDateTime>),
     /// `json.RawMessage`, quoted without the `_binary` introducer.
-    RawJson(&'a [u8]),
+    RawJson(Cow<'a, [u8]>),
     /// A byte slice; `None` distinguishes nil from a present empty slice.
-    Bytes(Option<&'a [u8]>),
+    Bytes(Option<Cow<'a, [u8]>>),
     /// A string or named string type. Go strings may contain arbitrary bytes.
-    String(&'a [u8]),
+    String(Cow<'a, [u8]>),
     /// A comma-separated sequence of quoted strings.
     Strings(&'a [&'a [u8]]),
     /// A comma-separated sequence of float32 values.
@@ -106,13 +106,48 @@ impl From<f64> for SqlArg<'_> {
 
 impl<'a> From<&'a str> for SqlArg<'a> {
     fn from(value: &'a str) -> Self {
-        Self::String(value.as_bytes())
+        Self::string(value.as_bytes())
+    }
+}
+
+impl<'a> From<&'a String> for SqlArg<'a> {
+    fn from(value: &'a String) -> Self {
+        Self::string(value.as_bytes())
     }
 }
 
 impl<'a> From<&'a [u8]> for SqlArg<'a> {
     fn from(value: &'a [u8]) -> Self {
-        Self::String(value)
+        Self::string(value)
+    }
+}
+
+impl From<String> for SqlArg<'_> {
+    fn from(value: String) -> Self {
+        Self::String(value.into_bytes().into())
+    }
+}
+
+impl<'a> SqlArg<'a> {
+    /// A string's bytes.
+    #[must_use]
+    pub const fn string(value: &'a [u8]) -> Self {
+        Self::String(Cow::Borrowed(value))
+    }
+
+    /// A byte slice, NULL when it is nil.
+    #[must_use]
+    pub const fn bytes(value: Option<&'a [u8]>) -> Self {
+        match value {
+            Some(value) => Self::Bytes(Some(Cow::Borrowed(value))),
+            None => Self::Bytes(None),
+        }
+    }
+
+    /// A `json.RawMessage`'s bytes.
+    #[must_use]
+    pub const fn raw_json(value: &'a [u8]) -> Self {
+        Self::RawJson(Cow::Borrowed(value))
     }
 }
 
@@ -697,7 +732,7 @@ mod tests {
         let text = escape_sql_text(
             "insert into t values (%?, %?)",
             &[
-                SqlArg::Bytes(Some(&[0x1f, 0x8b, 0xff])),
+                SqlArg::bytes(Some(&[0x1f, 0x8b, 0xff])),
                 SqlArg::from("a'b"),
             ],
         )
@@ -708,7 +743,7 @@ mod tests {
 
     #[test]
     fn sql_text_replaces_invalid_utf8_and_raw_sql_keeps_it() {
-        let args = [SqlArg::String(b"x\xf0\x9f y")];
+        let args = [SqlArg::string(b"x\xf0\x9f y")];
         let sql = b"SELECT \xff, %? %%";
         assert_eq!(
             escape_sql(sql, &args).unwrap(),
@@ -738,16 +773,16 @@ mod tests {
     fn identifier_errors_format_typed_slices_like_go() {
         for (arg, want) in [
             (SqlArg::Null, "<nil>"),
-            (SqlArg::Bytes(None), "[]"),
-            (SqlArg::Bytes(Some(&[])), "[]"),
-            (SqlArg::Bytes(Some(&[0, 9, 10, 255])), "[0 9 10 255]"),
+            (SqlArg::bytes(None), "[]"),
+            (SqlArg::bytes(Some(&[])), "[]"),
+            (SqlArg::bytes(Some(&[0, 9, 10, 255])), "[0 9 10 255]"),
             (SqlArg::Strings(&[]), "[]"),
             (SqlArg::Strings(&[b"", b""]), "[ ]"),
             (SqlArg::Strings(&[b"a\xe2\x82", b"\xacb"]), "[a� �b]"),
             (SqlArg::Float32s(&[-0.0, f32::INFINITY]), "[-0 +Inf]"),
             (SqlArg::Float64s(&[f64::NAN, f64::NEG_INFINITY]), "[NaN -Inf]"),
-            (SqlArg::RawJson(b""), ""),
-            (SqlArg::RawJson(br#"{"n":1}"#), r#"{"n":1}"#),
+            (SqlArg::raw_json(b""), ""),
+            (SqlArg::raw_json(br#"{"n":1}"#), r#"{"n":1}"#),
         ] {
             let err = escape_sql("%n", &[arg]).unwrap_err();
             assert_eq!(
@@ -989,21 +1024,21 @@ mod tests {
                 input: "select %?",
                 expected: Some(b"select NULL"),
                 error_prefix: None,
-                arguments: vec![SqlArg::Bytes(None)],
+                arguments: vec![SqlArg::bytes(None)],
             },
             EscapeCase {
                 name: "empty byte slice2",
                 input: "select %?",
                 expected: Some(b"select _binary''"),
                 error_prefix: None,
-                arguments: vec![SqlArg::Bytes(Some(b""))],
+                arguments: vec![SqlArg::bytes(Some(b""))],
             },
             EscapeCase {
                 name: "byte slice",
                 input: "select %?",
                 expected: Some(b"select _binary'\x02\x03'"),
                 error_prefix: None,
-                arguments: vec![SqlArg::Bytes(Some(&[2, 3]))],
+                arguments: vec![SqlArg::bytes(Some(&[2, 3]))],
             },
             EscapeCase {
                 name: "string",
@@ -1024,7 +1059,7 @@ mod tests {
                 input: "select %?",
                 expected: Some(b"select '{\\\"h\\\": \\\"hello\\\"}'"),
                 error_prefix: None,
-                arguments: vec![SqlArg::RawJson(br#"{"h": "hello"}"#)],
+                arguments: vec![SqlArg::raw_json(br#"{"h": "hello"}"#)],
             },
             EscapeCase {
                 name: "unsupported args",
@@ -1122,7 +1157,7 @@ mod tests {
                 input: "select %?",
                 expected: Some(b"select '3'"),
                 error_prefix: None,
-                arguments: vec![SqlArg::String(b"3")],
+                arguments: vec![SqlArg::string(b"3")],
             },
         ];
 

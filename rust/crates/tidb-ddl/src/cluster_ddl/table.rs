@@ -15,12 +15,12 @@
 //! Go `ddl/table.go`: the owner steps of the ALTER TABLE actions that change
 //! the table itself, and the table write every step ends with.
 
+use tidb_autoid::AllocatorType;
 use super::add_index::action_step;
 use super::alter_table::{
     adjust_new_base_to_next_global_id, alter_temporary_table_cache, cant_reset_auto_increment,
     check_alter_table_charset, check_columnar_storage_enabled, check_tiflash_replica_count, driver_refusal,
     partition_mode_on_cache_table, rebase_auto_increment_counter,
-    AutoIdKind,
 };
 use super::*;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
@@ -171,7 +171,7 @@ pub(super) fn revertible_point(active: &mut ActiveDdlJob) -> Option<PersistedDdl
         return None;
     }
     active.job.mark_non_revertible();
-    Some(action_step(job_only_write(active.job.id, Vec::new())))
+    Some(super::add_index::waiting_step(&active.job))
 }
 
 /// [`revertible_point`] storing the table as it stands, without a version.
@@ -203,7 +203,7 @@ pub(super) fn on_rebase_auto_increment_id_type(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    on_rebase_auto_id(txn, active, AutoIdKind::Increment)
+    on_rebase_auto_id(txn, active, AllocatorType::AutoIncrement)
 }
 
 /// Go `onRebaseAutoRandomType`.
@@ -211,14 +211,14 @@ pub(super) fn on_rebase_auto_random_type(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    on_rebase_auto_id(txn, active, AutoIdKind::Random)
+    on_rebase_auto_id(txn, active, AllocatorType::AutoRandom)
 }
 
 /// Go `onRebaseAutoID`.
 fn on_rebase_auto_id(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    tp: AutoIdKind,
+    tp: AllocatorType,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_rebase_auto_id_args)?;
     let (mut new_base, force) = {
@@ -242,9 +242,10 @@ fn on_rebase_auto_id(
         }
         new_base = adjusted;
     }
-    match tp {
-        AutoIdKind::Increment => info.auto_inc_id = new_base,
-        AutoIdKind::Random => info.auto_rand_id = new_base,
+    if tp == AllocatorType::AutoRandom {
+        info.auto_rand_id = new_base;
+    } else {
+        info.auto_inc_id = new_base;
     }
     let mut counter_writes = Vec::new();
     rebase_auto_increment_counter(txn, tp, schema_id, &info, new_base, force, &mut counter_writes)
@@ -988,11 +989,11 @@ pub(super) fn on_drop_table_or_view(
         }
         SchemaState::DELETE_ONLY => {
             info.state = SchemaState::NONE;
-            let old_partition_ids = add_index::partition_ids(&info);
+            let old_partition_ids = add_index::get_partition_ids(&info);
             let old_rule_ids = label_rules::drop_schema_label_rule_ids(
                 txn.keyspace(),
                 &active.job.schema_name.to_string(),
-                &[LabelRuleTable::from_table_info(&info)],
+                std::slice::from_ref(&info),
             );
             args.write().old_partition_ids = old_partition_ids.clone();
             let mut extra_infos = materialized_view::update_materialized_view_base_info_on_drop(txn, &active.job, &info)?;
@@ -1047,20 +1048,15 @@ fn drop_table_meta(txn: &mut JobTxn<'_>, active: &ActiveDdlJob, info: &TableInfo
     }
     if info.materialized_view.is_some() {
         materialized_view::delete_create_materialized_view_refresh_info(txn, table_id)?;
-        if let Err(error) = materialized_view::delete_create_materialized_view_refresh_alert(txn, table_id) {
-            tidb_ddl_logutil::ddl_logger().warn(
-                "drop table/view: failed to delete materialized view refresh alert",
-                &[
-                    tidb_log::Field::new("schemaName", tidb_log::Value::Str(active.job.schema_name.to_string())),
-                    tidb_log::Field::new("tableName", tidb_log::Value::Str(info.name.original().to_owned())),
-                    tidb_log::Field::new("mviewID", tidb_log::Value::I64(table_id)),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                ],
-            );
-        }
+        materialized_view::delete_refresh_alert_or_warn(
+            txn,
+            &active.job,
+            info,
+            "drop table/view: failed to delete materialized view refresh alert",
+        );
     }
     if info.materialized_view_log.is_some() {
-        materialized_view::delete_materialized_view_log_purge_info(txn, table_id)?;
+        materialized_view::delete_materialized_view_log_purge_infos(txn, table_id)?;
     }
     if !info.is_sequence() && !info.is_view() {
         async_notify_event(txn, SchemaChangeEvent::new_drop_table_event(info.clone_like_go()), &active.job, NO_SUB_JOB)?;

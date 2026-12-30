@@ -32,7 +32,7 @@ fn go_string(datum: &tidb_datatype::Datum) -> String {
         return "<nil>".to_owned();
     }
     let bytes = datum
-        .sql_bytes()
+        .to_bytes()
         .unwrap_or_else(|error| panic!("Datum.ToString of {datum:?}: {error:?}"));
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -312,7 +312,7 @@ impl Tk {
     ) -> Result<Vec<Vec<String>>, String> {
         // Go `tk.ExecWithContext(interceptor.WithRPCInterceptor(ctx, ...))`.
         let context = tikv_client::with_rpc_interceptor(&tikv_client::trace::TraceContext::new(), interceptor);
-        tikv_client::trace::with_trace_context_sync(context, || self.exec(sql))
+        tikv_client::trace::with_trace_context_blocking(context, || self.exec(sql))
     }
 
     /// The statement's rows, or its error's code and Go `err.Error()` text

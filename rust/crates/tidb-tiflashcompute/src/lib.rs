@@ -19,6 +19,7 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+use tidb_model::serde_helpers::{go_json_field_matches, go_json_unmarshal, ignore_unknown, NullNoopSeed};
 
 pub mod tiflashcompute_errors;
 
@@ -39,11 +40,11 @@ pub enum DispatchPolicy {
 }
 impl DispatchPolicy {
     /// Go `GetValidDispatchPolicy`.
-    pub const fn valid_names() -> [&'static str; 2] {
+    pub const fn get_valid_dispatch_policy() -> [&'static str; 2] {
         ["consistent_hash", "round_robin"]
     }
     /// Go `GetDispatchPolicyByStr`.
-    pub fn parse(value: &str) -> Result<Self, String> {
+    pub fn get_dispatch_policy_by_str(value: &str) -> Result<Self, String> {
         match value {
             "consistent_hash" => Ok(Self::ConsistentHash),
             "round_robin" => Ok(Self::RoundRobin),
@@ -145,7 +146,7 @@ fn global() -> &'static RwLock<Option<Arc<dyn TopoFetcher>>> {
     GLOBAL.get_or_init(Default::default)
 }
 /// Go `GetGlobalTopoFetcher`.
-pub fn global_topo_fetcher() -> Option<Arc<dyn TopoFetcher>> {
+pub fn get_global_topo_fetcher() -> Option<Arc<dyn TopoFetcher>> {
     global()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -272,63 +273,34 @@ impl TopoFetcher for MockTopoFetcher {
     }
 }
 
+/// Go `resumeAndGetTopologyResult`. The first three decide nothing, as in Go;
+/// they are logged with the rest.
 #[derive(Default, Debug)]
-struct TopologyResponse {
-    has_error: Option<i64>,
-    error_info: Option<String>,
-    state: Option<String>,
-    topology: Option<Vec<Option<String>>>,
-    timestamp: Option<String>,
+struct ResumeAndGetTopologyResult {
+    has_error: i64,
+    error_info: String,
+    state: String,
+    topology: Vec<String>,
+    timestamp: String,
 }
-// encoding/json matches field names case-insensitively and leaves scalar
-// values unchanged for null, including duplicate fields. Preserve map order.
-impl<'de> serde::Deserialize<'de> for TopologyResponse {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = TopologyResponse;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("an autoscaler topology object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut result = TopologyResponse::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.to_ascii_lowercase().as_str() {
-                        "haserror" => {
-                            if let Some(value) = map.next_value::<Option<i64>>()? {
-                                result.has_error = Some(value);
-                            }
-                        }
-                        "errorinfo" => {
-                            if let Some(value) = map.next_value::<Option<String>>()? {
-                                result.error_info = Some(value);
-                            }
-                        }
-                        "state" => {
-                            if let Some(value) = map.next_value::<Option<String>>()? {
-                                result.state = Some(value);
-                            }
-                        }
-                        "timestamp" => {
-                            if let Some(value) = map.next_value::<Option<String>>()? {
-                                result.timestamp = Some(value);
-                            }
-                        }
-                        "topology" => result.topology = map.next_value()?,
-                        _ => {
-                            map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(result)
-            }
-        }
-        deserializer.deserialize_map(Visitor)
+
+tidb_model::serde_helpers::impl_go_json_merge_object!(ResumeAndGetTopologyResult, result, map, key, {
+    if go_json_field_matches(&key, "hasError") {
+        map.next_value_seed(NullNoopSeed(&mut result.has_error))?;
+    } else if go_json_field_matches(&key, "errorInfo") {
+        map.next_value_seed(NullNoopSeed(&mut result.error_info))?;
+    } else if go_json_field_matches(&key, "state") {
+        map.next_value_seed(NullNoopSeed(&mut result.state))?;
+    } else if go_json_field_matches(&key, "topology") {
+        let nodes: Option<Vec<Option<String>>> = map.next_value()?;
+        result.topology = nodes.unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
+    } else if go_json_field_matches(&key, "timestamp") {
+        map.next_value_seed(NullNoopSeed(&mut result.timestamp))?;
+    } else {
+        ignore_unknown(&mut map)?;
     }
-}
+});
+
 struct CachedTopology {
     nodes: Vec<String>,
     timestamp: i64,
@@ -362,11 +334,9 @@ impl AwsTopoFetcher {
             .nodes
             .clone()
     }
-    fn update(&self, response: TopologyResponse) -> Result<bool, TopologyError> {
+    fn update(&self, response: ResumeAndGetTopologyResult) -> Result<bool, TopologyError> {
         let timestamp = response
             .timestamp
-            .as_deref()
-            .unwrap_or_default()
             .parse::<i64>()
             .map_err(|_| {
                 TopologyError::internal("parse timestamp of tiflash_compute topology failed")
@@ -389,12 +359,7 @@ impl AwsTopoFetcher {
             return Ok(false);
         }
         cache.timestamp = timestamp;
-        cache.nodes = response
-            .topology
-            .unwrap_or_default()
-            .into_iter()
-            .map(Option::unwrap_or_default)
-            .collect();
+        cache.nodes = response.topology;
         log(
             "try update topo",
             &format!("timestamp={timestamp} topology={:?}", cache.nodes),
@@ -435,14 +400,12 @@ impl AwsTopoFetcher {
             query.append_pair("tidbclusterid", &self.cluster);
         }
         let bytes = get(&self.client, url)?;
-        let response: TopologyResponse = serde_json::from_str(&String::from_utf8_lossy(&bytes))
-            .map_err(|error| {
-                tidb_log::error(&error.to_string(), &[]);
-                http_error()
-            })?;
+        let mut response = ResumeAndGetTopologyResult::default();
+        go_json_unmarshal(&mut response, String::from_utf8_lossy(&bytes).as_bytes()).map_err(|error| {
+            tidb_log::error(&error.to_string(), &[]);
+            http_error()
+        })?;
         log("awsHTTPGetAndParseResp succeed", &format!("{response:?}"));
-        // hasError/errorInfo/state are decoded by Go but do not reject topology.
-        let _ = (&response.has_error, &response.error_info, &response.state);
         self.update(response)?;
         let cached = self.cached();
         log(
@@ -611,16 +574,16 @@ mod tests {
             .is_err());
         assert_eq!(thread.join().unwrap(), vec!["GET /fetch_topo HTTP/1.1"; 3]);
         init_global_topo_fetcher("test", "unused", "cluster", false).unwrap();
-        let previous = global_topo_fetcher().unwrap();
+        let previous = get_global_topo_fetcher().unwrap();
         assert!(previous.fetch_and_get_topo().unwrap().is_empty());
         assert!(previous
             .recovery_and_get_topo(RecoveryType::MEM_LIMIT, 1)
             .is_err());
         assert!(init_global_topo_fetcher("aws", "", "cluster", false).is_err());
         assert!(init_global_topo_fetcher("gcp", "unused", "cluster", false).is_err());
-        assert!(Arc::ptr_eq(&previous, &global_topo_fetcher().unwrap()));
+        assert!(Arc::ptr_eq(&previous, &get_global_topo_fetcher().unwrap()));
         assert!(init_global_topo_fetcher("bogus", "unused", "cluster", false).is_err());
-        assert!(global_topo_fetcher().is_none());
+        assert!(get_global_topo_fetcher().is_none());
     }
 
     #[test]
@@ -634,9 +597,9 @@ mod tests {
                 scope.spawn(move || {
                     barrier.wait();
                     fetcher
-                        .update(TopologyResponse {
-                            timestamp: Some(timestamp.to_string()),
-                            topology: Some(vec![Some(timestamp.to_string())]),
+                        .update(ResumeAndGetTopologyResult {
+                            timestamp: timestamp.to_string(),
+                            topology: vec![timestamp.to_string()],
                             ..Default::default()
                         })
                         .unwrap();
@@ -645,15 +608,17 @@ mod tests {
         });
         assert_eq!(fetcher.cached(), ["15"]);
         assert!(!fetcher
-            .update(TopologyResponse {
-                timestamp: Some("15".into()),
-                topology: Some(vec![Some("equal".into())]),
+            .update(ResumeAndGetTopologyResult {
+                timestamp: "15".into(),
+                topology: vec!["equal".into()],
                 ..Default::default()
             })
             .unwrap());
         assert_eq!(fetcher.cached(), ["15"]);
-        let response: TopologyResponse = serde_json::from_str(
-            r#"{"TiMeStAmP":"16","timestamp":null,"Topology":[null,"cn"],"unknown":{"value":1}}"#,
+        let mut response = ResumeAndGetTopologyResult::default();
+        go_json_unmarshal(
+            &mut response,
+            br#"{"TiMeStAmP":"16","timestamp":null,"Topology":[null,"cn"],"unknown":{"value":1}}"#,
         )
         .unwrap();
         fetcher.update(response).unwrap();
@@ -667,10 +632,10 @@ mod tests {
 
     #[test]
     fn compute_topology_batch_dispatch_policy() {
-        for name in DispatchPolicy::valid_names() {
-            assert_eq!(DispatchPolicy::parse(name).unwrap().as_str(), name);
+        for name in DispatchPolicy::get_valid_dispatch_policy() {
+            assert_eq!(DispatchPolicy::get_dispatch_policy_by_str(name).unwrap().as_str(), name);
         }
-        assert!(DispatchPolicy::parse("ROUND_ROBIN").is_err());
+        assert!(DispatchPolicy::get_dispatch_policy_by_str("ROUND_ROBIN").is_err());
         assert_eq!(DispatchPolicy::Invalid.as_str(), "invalid");
     }
 }

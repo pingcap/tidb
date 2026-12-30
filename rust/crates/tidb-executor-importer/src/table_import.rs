@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use tidb_datatype::DatumRow as _;
 use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_goruntime::chan::Receiver;
 use tidb_goruntime::goroutine::GoHandle;
@@ -683,18 +684,9 @@ pub fn rebase_allocator_bases(
     plan: &super::Plan,
     logger: &Logger,
 ) -> Result<(), crate::DriverError> {
-    use tidb_lightning_backend_kv::AllocatorType;
     let ids: Vec<String> = max_ids
         .iter()
-        .map(|(tp, id)| {
-            // Go `autoid.AllocatorType`'s values.
-            let code = match tp {
-                AllocatorType::RowId => 0,
-                AllocatorType::AutoIncrement => 1,
-                AllocatorType::AutoRandom => 2,
-            };
-            format!("\"{code}\":{id}")
-        })
+        .map(|(tp, id)| format!("\"{}\":{id}", *tp as u8))
         .collect();
     let logger = logger.with_fields(&[Field::new("maxIDs", Value::Reflect(format!("{{{}}}", ids.join(","))))]);
     let task = tidb_lightning_log::begin_logutil_task(logger, "rebase allocators");
@@ -831,7 +823,7 @@ impl LoadDataController {
             data_files: self.to_mydump_files(),
             ..Default::default()
         };
-        let store = self.data_store.clone().ok_or_else(|| "the import has no data store".to_owned())?;
+        let store = self.opened_data_store()?;
         let adjusted_max_engine_size = self.get_adjusted_max_engine_size();
         self.logger.info(
             "adjust max engine size",
@@ -886,10 +878,14 @@ impl LoadDataController {
         tidb_lightning_common::unique_table(&self.plan.db_name, self.table.read_meta().name.original())
     }
 
+    fn opened_data_store(&self) -> Result<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>, String> {
+        self.data_store.clone().ok_or_else(|| "the import has no data store".to_owned())
+    }
+
     /// Go `getParser`: the chunk's parser, past the ignored lines of a
     /// chunk at the start of its file, else at the chunk's offset.
     pub fn get_parser(&self, ctx: &Context, chunk: &Chunk) -> Result<Box<dyn Parser + Send>, String> {
-        let store = self.data_store.clone().ok_or_else(|| "the import has no data store".to_owned())?;
+        let store = self.opened_data_store()?;
         let file_meta = chunk.to_source_file_meta();
         let info = super::LoadDataReaderInfo {
             opener: Box::new(|ctx| {
@@ -958,7 +954,7 @@ impl TableImporter {
 
     /// Go `GetKeySpace`.
     #[must_use]
-    pub fn key_space(&self) -> &[u8] {
+    pub fn get_key_space(&self) -> &[u8] {
         &self.keyspace
     }
 
@@ -967,12 +963,9 @@ impl TableImporter {
     }
 
     /// Go `OpenIndexEngine`. The Rust local engine has no compaction, so
-    /// Go's compaction threshold is not computed.
+    /// Go's compaction threshold, all that tells the two apart, is not computed.
     pub fn open_index_engine(&self, ctx: &Context, engine_id: i32) -> Result<OpenedEngine<'_>, String> {
-        let cfg = EngineConfig { table_info: self.table_info.clone(), ..EngineConfig::default() };
-        self.engine_manager()
-            .open_engine(ctx, &cfg, &self.controller.full_table_name(), engine_id)
-            .map_err(|e| e.to_string())
+        self.open_data_engine(ctx, engine_id)
     }
 
     /// Go `OpenDataEngine`.

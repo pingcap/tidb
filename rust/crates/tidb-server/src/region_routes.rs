@@ -20,7 +20,10 @@
 //! store (`s.cfg.Store == config.StoreTypeTiKV`).
 
 use serde::Serialize;
-use tidb_kv::region_map::{PdPeer, PdRegion, RegionStore};
+use tidb_gocontext::Context;
+use tidb_kv::pd_client::{PdClient, Region};
+use tidb_kv::region_map::RegionStore;
+use tidb_proto::metapb;
 
 /// The catalog the handlers read (Go `TikvHandlerTool.Schema()`).
 pub type Schema = dyn Fn() -> tidb_infoschema::SessionExtendedInfoSchema + Send + Sync;
@@ -50,8 +53,8 @@ struct PeerJson {
     is_witness: bool,
 }
 
-impl From<&PdPeer> for PeerJson {
-    fn from(peer: &PdPeer) -> Self {
+impl From<&metapb::Peer> for PeerJson {
+    fn from(peer: &metapb::Peer) -> Self {
         Self {
             id: peer.id,
             store_id: peer.store_id,
@@ -80,25 +83,40 @@ struct RegionMeta {
 }
 
 impl RegionMeta {
-    fn of(region_id: u64, region: &PdRegion) -> Self {
+    fn of(region_id: u64, region: &Region) -> Self {
         Self {
             region_id,
             leader: region.leader.as_ref().map(PeerJson::from),
             // Go's nil `Meta.Peers` marshals as `null`.
-            peers: (!region.peers.is_empty()).then(|| region.peers.iter().map(PeerJson::from).collect()),
+            peers: (!region.meta.peers.is_empty()).then(|| region.meta.peers.iter().map(PeerJson::from).collect()),
             region_epoch: region
+                .meta
                 .region_epoch
-                .map(|(conf_ver, version)| RegionEpochJson { conf_ver, version }),
+                .as_ref()
+                .map(|epoch| RegionEpochJson { conf_ver: epoch.conf_ver, version: epoch.version }),
         }
     }
 }
 
+/// Go `RegionCache.PDClient()`.
+fn pd_client(store: &dyn RegionStore) -> Result<&dyn PdClient, String> {
+    store.pd_client().ok_or_else(|| "region cache unavailable".to_owned())
+}
+
 /// Go `TikvHandlerTool.GetRegionsMeta`.
 fn get_regions_meta(store: &dyn RegionStore, region_ids: &[u64]) -> Result<Vec<RegionMeta>, String> {
+    let pd_cli = pd_client(store)?;
     region_ids
         .iter()
         .map(|&region_id| {
-            let region = store.pd_region_by_id(region_id)?;
+            let mut region =
+                pd_cli.get_region_by_id(&Context::background(), region_id).map_err(|error| error.to_string())?;
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/server/handler/errGetRegionByIDEmpty", |val| {
+                if val.bool() {
+                    region = None;
+                }
+            });
+            let region = region.ok_or_else(|| format!("region not found for regionID {region_id}"))?;
             Ok(RegionMeta::of(region_id, &region))
         })
         .collect()
@@ -256,7 +274,7 @@ pub(crate) enum TableOp {
 
 /// Go `RegionHandler` for `RegionsMeta`: the meta regions (`[m, n)`).
 fn regions_meta(store: &dyn RegionStore) -> Result<String, String> {
-    let record_region_ids: Vec<u64> = store.pd_scan_regions(b"m", b"n")?.iter().map(|region| region.id).collect();
+    let record_region_ids = store.list_region_ids_in_key_range(b"m", b"n")?;
     to_json(&get_regions_meta(store, &record_region_ids)?)
 }
 
@@ -297,12 +315,13 @@ fn get_regions_by_id(
     id: i64,
     name: &str,
 ) -> Result<TableRegions, String> {
+    let pd_cli = pd_client(store)?;
     let metas = |start: &[u8], end: &[u8]| -> Result<Vec<RegionMeta>, String> {
-        Ok(store
-            .pd_scan_regions(start, end)?
-            .iter()
-            .map(|region| RegionMeta::of(region.id, region))
-            .collect())
+        let range = tidb_proto::pdpb::KeyRange { start_key: start.to_vec(), end_key: end.to_vec() };
+        let opts = tikv_client::GetRegionOp { allow_follower_handle: true, ..Default::default() };
+        let regions =
+            pd_cli.batch_scan_regions(&Context::background(), &[range], 0, opts).map_err(|error| error.to_string())?;
+        Ok(regions.iter().map(|region| RegionMeta::of(region.meta.id, region)).collect())
     };
     // for record
     let (start_key, end_key) = tidb_tablecodec::table_key::get_table_handle_key_range(id);
@@ -403,8 +422,7 @@ pub(crate) fn table_response(r: &crate::http_status::Request<'_>, op: TableOp) -
         },
         _ => {
             // Go `handleDiskUsageRequest`: `GetPDRegionStats(ctx, id, false).StorageSize`.
-            let client = tidb_store_helper::try_get_pdhttp_client(store)
-                .ok_or_else(|| tidb_store_helper::PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
+            let client = tidb_store_helper::try_get_pdhttp_client(store.pd_http_client())?;
             let stats = tidb_kv::driver::tikv_store::block_on_pd(tidb_store_helper::get_pd_region_stats(
                 &client,
                 store.keyspace(),
@@ -420,9 +438,8 @@ pub(crate) fn table_response(r: &crate::http_status::Request<'_>, op: TableOp) -
 /// reads, each hot region with the table or index its range covers.
 fn regions_hot(store: &dyn RegionStore, schema: &Schema) -> Result<String, String> {
     let catalog = schema();
-    let schemas = tidb_executor::memtable_retrievers::all_schemas(&catalog);
-    let hot_read = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Read, &schemas)?;
-    let hot_write = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Write, &schemas)?;
+    let hot_read = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Read, &catalog)?;
+    let hot_write = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Write, &catalog)?;
     to_json(&std::collections::BTreeMap::from([("read", hot_read), ("write", hot_write)]))
 }
 
@@ -684,7 +701,57 @@ pub(crate) mod hot_scatter_tests {
     }
 
     fn routes(store: Store, schema: impl Fn() -> tidb_infoschema::SessionExtendedInfoSchema + Send + Sync + 'static) -> StatusRoutes {
-        StatusRoutes { regions: Some(Arc::new(store)), schema: Some(Arc::new(schema)), ..StatusRoutes::default() }
+        routes_of(Arc::new(store), schema)
+    }
+
+    fn routes_of(
+        regions: Arc<dyn RegionStore>,
+        schema: impl Fn() -> tidb_infoschema::SessionExtendedInfoSchema + Send + Sync + 'static,
+    ) -> StatusRoutes {
+        StatusRoutes { regions: Some(regions), schema: Some(Arc::new(schema)), ..StatusRoutes::default() }
+    }
+
+    /// `/regions/meta` over a mock cluster with a region starting at each of
+    /// `split_keys`.
+    fn mock_cluster(split_keys: &[&[u8]]) -> (tidb_ddl::embedded_store::InProcessStack, impl Fn() -> Result<serde_json::Value, String>) {
+        let stack = tidb_ddl::embedded_store::in_process_stack(&tidb_pd_client::ClusterSecurity::plaintext()).unwrap();
+        let store = tidb_kv::tikv_region_store::TikvRegionStore::new((*stack.tikv_store).clone(), Vec::new());
+        let codec = store.keyspace();
+        stack.regions.split_arbitrary(&split_keys.iter().map(|key| codec.encode_key(key)).collect::<Vec<_>>());
+        let routes = routes_of(Arc::new(store), schema_with(table(41, "t", &[])));
+        let regions_meta =
+            move || Ok(serde_json::from_str(&route_answer("GET", "/regions/meta", "", &routes).unwrap()?).unwrap());
+        (stack, regions_meta)
+    }
+
+    /// Go `RegionHandler` for `RegionsMeta`: `ListRegionIDsInKeyRange` lists
+    /// the region holding the range's end key too.
+    #[test]
+    fn regions_meta_lists_the_end_keys_region() {
+        let (_stack, regions_meta) = mock_cluster(&[b"m", b"n"]);
+        assert_eq!(regions_meta().unwrap().as_array().unwrap().len(), 2);
+    }
+
+    /// Go `GetRegionsMeta` asks PD for each region, not the region cache.
+    #[test]
+    fn regions_meta_answers_what_pd_has_now() {
+        let (stack, regions_meta) = mock_cluster(&[b"m"]);
+        let region = regions_meta().unwrap()[0].clone();
+        assert_eq!(region["peers"].as_array().unwrap().len(), 1);
+        stack.regions.add_peer(region["region_id"].as_u64().unwrap(), 1, 1_000);
+        assert_eq!(regions_meta().unwrap()[0]["peers"].as_array().unwrap().len(), 2);
+    }
+
+    /// Go `GetRegionsMeta` of a region PD answers without its meta.
+    #[test]
+    fn regions_meta_names_the_region_pd_does_not_know() {
+        let (_stack, regions_meta) = mock_cluster(&[b"m"]);
+        let id = regions_meta().unwrap()[0]["region_id"].as_u64().unwrap();
+        let _empty = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/server/handler/errGetRegionByIDEmpty",
+            "return(true)",
+        );
+        assert_eq!(regions_meta().unwrap_err(), format!("region not found for regionID {id}"));
     }
 
     /// Go `TableHandler.ServeHTTP` drops the partition of `table(partition)`
@@ -738,5 +805,78 @@ pub(crate) mod hot_scatter_tests {
                 ("DELETE", "/pd/api/v1/schedulers/scatter-range-scheduler-t-41-idx"),
             ]
         );
+    }
+
+    /// Go `TestTikvRegionStatus`'s `TABLE_ID` cases: PD answers one region of
+    /// each prefix asked for, and no key range covers the logical prefix of a
+    /// partitioned table. Such a region has a NULL `TABLE_ID`, so a scan that
+    /// names table IDs does not list it, and one that names none does.
+    #[test]
+    fn a_table_id_filter_leaves_out_regions_without_a_table() {
+        fn hex(raw: &[u8]) -> String {
+            tidb_goruntime::go_hex::encode_to_string(raw).to_uppercase()
+        }
+        let (address, _) = pd_fixture(|_, path| {
+            let bounds = path
+                .split_once('?')
+                .map_or("", |(_, query)| query)
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(name, value)| {
+                    let raw = percent_encoding::percent_decode_str(&value.replace('+', " ")).collect::<Vec<u8>>();
+                    (name.to_owned(), hex(&raw))
+                })
+                .collect::<std::collections::HashMap<_, _>>();
+            let bound = |name: &str| bounds.get(name).cloned().unwrap_or_default();
+            let (start, end) = (bound("key"), bound("end_key"));
+            // A region of its own for each table prefix.
+            let id = (100..104)
+                .find(|id| start == hex(&encode_bytes(&tidb_tablecodec::table_key::encode_table_prefix(*id))))
+                .unwrap_or(1);
+            format!(r#"{{"count":1,"regions":[{{"id":{id},"start_key":"{start}","end_key":"{end}"}}]}}"#)
+        });
+        let store = Store {
+            pd_http: Some(
+                tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
+                    "test",
+                    &[format!("http://{address}")],
+                    Vec::new(),
+                )
+                .unwrap(),
+            ),
+            pd_addrs: Vec::new(),
+            regions: Vec::new(),
+        };
+        let mut partitioned = table(100, "t", &[]);
+        partitioned.partition = Some(tidb_model::GoShared::new(tidb_model::PartitionInfo {
+            enable: true,
+            partition_type: tidb_ast::PartitionType::HASH,
+            expr: "`a`".to_owned(),
+            num: 2,
+            definitions: [(101, "p0"), (102, "p1")]
+                .into_iter()
+                .map(|(id, name)| tidb_model::PartitionDefinition {
+                    id,
+                    name: tidb_ast::CiString::new(name),
+                    ..tidb_model::PartitionDefinition::default()
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            ..tidb_model::PartitionInfo::default()
+        }));
+        let catalog = schema_with(partitioned)();
+        let visibility = tidb_executor::infoschema_reader::SchemaVisibility::unrestricted();
+        let rows = |tables: &[i64]| {
+            let mut extractor = tidb_planner::memtable_predicate_extractor::TiKVRegionStatusExtractor::default();
+            extractor.tables_id = tables.to_vec();
+            tidb_executor::memtable_retrievers::set_data_for_tikv_region_status(Some(&extractor), &catalog, &store, &visibility)
+                .unwrap()
+                .iter()
+                .map(|row| (row[0].int_bits().unwrap(), row[3].int_bits(), row[11].text()))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(rows(&[100]), std::collections::BTreeSet::from([(101, Some(100), Some("p0".to_owned())), (102, Some(100), Some("p1".to_owned()))]));
+        // An ID that names no table is skipped.
+        assert!(rows(&[7]).is_empty());
     }
 }

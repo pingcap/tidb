@@ -19,7 +19,7 @@
 use tidb_datatype::Datum;
 use tidb_kv::storage::TableStorage;
 use tidb_kv::Key;
-use tidb_table::tables::{datum_text, Index, KvTableError, TableCommon, TableHandle};
+use tidb_table::tables::{Index, KvTableError, TableCommon, TableHandle};
 
 use crate::driver::{handle_partition_write_error, kv_write_error, DriverError};
 
@@ -43,7 +43,7 @@ impl KeyValueWithDupInfo<'_> {
             ),
             None => {
                 let text = match table.pk_handle_offset() {
-                    Some(offset) => datum_text(&row[offset]),
+                    Some(offset) => row[offset].text().unwrap_or_default(),
                     // The row's values: only the handle's copies are cut.
                     None => data_to_strings(table.common_handle_offsets().iter().map(|offset| &row[*offset])),
                 };
@@ -69,7 +69,7 @@ impl KeyValueWithDupInfo<'_> {
         Ok(handle.map(|handle| {
             (
                 handle.partition_id().unwrap_or(physical_id),
-                tidb_table::tables::index_entries::convert_handle(&handle),
+                tidb_table::tables::TableHandle::from(&handle),
             )
         }))
     }
@@ -152,7 +152,7 @@ fn get_keys_need_check_one_row<'t>(
         let handle = table.handle_of_row(row, &zone, 0, None).map_err(kv_write_error)?;
         let new_key = Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
             physical_id,
-            &handle.record_handle(),
+            &handle,
         ));
         Some((handle, KeyValueWithDupInfo { new_key, temp_key_ver: 0, index: None }))
     } else {
@@ -208,7 +208,7 @@ fn data_to_strings(values: impl Iterator<Item = impl std::borrow::Borrow<Datum>>
                 _ => None,
             };
             let Some((mut bytes, trim_zeros)) = bytes else {
-                return datum_text(value);
+                return value.text().unwrap_or_default();
             };
             if trim_zeros {
                 let kept = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1);

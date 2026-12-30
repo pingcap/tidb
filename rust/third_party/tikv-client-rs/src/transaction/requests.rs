@@ -36,7 +36,6 @@ use crate::shardable_key;
 use crate::shardable_keys;
 use crate::shardable_range;
 use crate::store::RegionStore;
-use crate::store::Request;
 use crate::store::Store;
 use crate::store::{region_stream_for_keys, region_stream_for_range};
 use crate::store::{HasKeyErrors, HasRegionError};
@@ -48,6 +47,39 @@ use crate::Key;
 use crate::KvPair;
 use crate::Result;
 use crate::Value;
+
+/// The locks a response's key errors name.
+fn take_error_locks<'a>(
+    errors: impl IntoIterator<Item = &'a mut kvrpcpb::KeyError, IntoIter: 'a>,
+) -> impl Iterator<Item = kvrpcpb::LockInfo> + 'a {
+    errors.into_iter().filter_map(|error| error.locked.take())
+}
+
+/// [`take_error_locks`], a shared lock as its members.
+fn take_member_locks(errors: &mut [kvrpcpb::KeyError]) -> Vec<kvrpcpb::LockInfo> {
+    take_error_locks(errors)
+        .flat_map(|mut lock| match std::mem::take(&mut lock.shared_lock_infos) {
+            members if members.is_empty() => vec![lock],
+            members => members,
+        })
+        .collect()
+}
+
+/// Collects the pairs of every shard's response.
+macro_rules! collect_pairs {
+    ($response:ident) => {
+        impl Merge<kvrpcpb::$response> for Collect {
+            type Out = Vec<KvPair>;
+
+            fn merge(&self, input: Vec<Result<kvrpcpb::$response>>) -> Result<Self::Out> {
+                input
+                    .into_iter()
+                    .flat_map_ok(|response| response.pairs.into_iter().map(Into::into))
+                    .collect()
+            }
+        }
+    };
+}
 
 // implement HasLocks for a response type that has a `pairs` field,
 // where locks can be extracted from both the `pairs` and `error` fields
@@ -69,11 +101,7 @@ macro_rules! pair_locks {
             }
 
             fn take_response_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
-                self.error
-                    .as_mut()
-                    .and_then(|error| error.locked.take())
-                    .into_iter()
-                    .collect()
+                take_error_locks(self.error.as_deref_mut()).collect()
             }
 
             fn take_clean_result_for_lock_retry(&mut self) -> Option<Self> {
@@ -102,11 +130,7 @@ macro_rules! error_locks {
     ($response_type:ty) => {
         impl HasLocks for $response_type {
             fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
-                self.error
-                    .as_mut()
-                    .and_then(|error| error.locked.take())
-                    .into_iter()
-                    .collect()
+                take_error_locks(self.error.as_deref_mut()).collect()
             }
 
             fn take_response_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
@@ -370,7 +394,7 @@ fn region_batches<T, S>(
 }
 
 /// Go `batched.appendBatchMutationsBySize`'s batch size.
-fn two_pc_batch_size() -> u64 {
+pub(super) fn two_pc_batch_size() -> u64 {
     if crate::util::eval_failpoint("twoPCRequestBatchSizeLimit", crate::util::FailpointValue)
         .ok()
         .flatten()
@@ -477,24 +501,11 @@ impl Shardable for kvrpcpb::BatchGetRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        self.set_busy_threshold_ms(store.busy_threshold_ms);
-        Ok(())
+        store.route(self)
     }
 }
 
-impl Merge<kvrpcpb::BatchGetResponse> for Collect {
-    type Out = Vec<KvPair>;
-
-    fn merge(&self, input: Vec<Result<kvrpcpb::BatchGetResponse>>) -> Result<Self::Out> {
-        input
-            .into_iter()
-            .flat_map_ok(|resp| resp.pairs.into_iter().map(Into::into))
-            .collect()
-    }
-}
+collect_pairs!(BatchGetResponse);
 
 pub fn new_scan_request(
     start_key: Vec<u8>,
@@ -539,16 +550,7 @@ impl_txn_v2_response!(
 reversible_range_request!(kvrpcpb::ScanRequest);
 shardable_range!(kvrpcpb::ScanRequest);
 
-impl Merge<kvrpcpb::ScanResponse> for Collect {
-    type Out = Vec<KvPair>;
-
-    fn merge(&self, input: Vec<Result<kvrpcpb::ScanResponse>>) -> Result<Self::Out> {
-        input
-            .into_iter()
-            .flat_map_ok(|resp| resp.pairs.into_iter().map(Into::into))
-            .collect()
-    }
-}
+collect_pairs!(ScanResponse);
 
 /// Scan response whose pair errors remain available to the snapshot scanner.
 /// Region retry may inspect only the response-level error; pair errors are
@@ -593,22 +595,6 @@ impl HasRegionError for ScannerBatchResponse {
 
     fn has_region_error(&self) -> bool {
         self.region_error.is_some()
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) struct CollectScannerPairs;
-
-#[cfg(test)]
-impl Merge<ScannerBatchResponse> for CollectScannerPairs {
-    type Out = Vec<kvrpcpb::KvPair>;
-
-    fn merge(&self, input: Vec<Result<ScannerBatchResponse>>) -> Result<Self::Out> {
-        input
-            .into_iter()
-            .flat_map_ok(|response| response.pairs)
-            .collect()
     }
 }
 
@@ -1026,10 +1012,7 @@ impl Shardable for kvrpcpb::PrewriteRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -1197,10 +1180,7 @@ impl Shardable for kvrpcpb::CommitRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -1298,11 +1278,7 @@ impl Shardable for kvrpcpb::BatchRollbackRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        self.set_busy_threshold_ms(store.busy_threshold_ms);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -1395,11 +1371,7 @@ impl Shardable for kvrpcpb::PessimisticRollbackRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        self.set_busy_threshold_ms(store.busy_threshold_ms);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -1600,10 +1572,7 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -1618,8 +1587,8 @@ impl Batchable for kvrpcpb::PessimisticLockRequest {
 #[derive(Clone, Copy)]
 pub(crate) struct CollectPessimisticLock;
 
+/// The results of a lock request, in request order.
 pub(crate) struct PessimisticLockOutput {
-    pub(crate) pairs: Vec<KvPair>,
     pub(crate) returned_values: Vec<(Key, crate::ReturnedValue)>,
     pub(crate) max_locked_with_conflict_ts: u64,
 }
@@ -1646,7 +1615,6 @@ pub(super) fn collect_pessimistic_lock(
         });
     }
 
-    let mut pairs = Vec::new();
     let mut returned_values = Vec::new();
     let mut max_locked_with_conflict_ts = 0;
     for ResponseWithShard(response, (mutations, wake_up_mode)) in
@@ -1670,6 +1638,7 @@ pub(super) fn collect_pessimistic_lock(
         }
         if !response.results.is_empty() {
             assert_eq!(response.results.len(), mutations.len());
+            returned_values.reserve_exact(mutations.len());
             for (mutation, result) in mutations.into_iter().zip(response.results) {
                 if result.r#type == kvrpcpb::PessimisticLockKeyResultType::LockResultFailed as i32 {
                     return Err(Error::PessimisticLockRetry);
@@ -1677,17 +1646,14 @@ pub(super) fn collect_pessimistic_lock(
                 max_locked_with_conflict_ts =
                     max_locked_with_conflict_ts.max(result.locked_with_conflict_ts);
                 returned_values.push((
-                    Key::from(mutation.key.clone()),
+                    Key::from(mutation.key),
                     crate::ReturnedValue {
-                        value: result.value.clone(),
+                        value: result.value,
                         exists: result.existence,
                         locked_with_conflict_ts: result.locked_with_conflict_ts,
                         already_locked: false,
                     },
                 ));
-                if result.existence {
-                    pairs.push(KvPair::new(Key::from(mutation.key), result.value));
-                }
             }
             continue;
         }
@@ -1700,29 +1666,27 @@ pub(super) fn collect_pessimistic_lock(
         if !response.not_founds.is_empty() {
             assert_eq!(response.not_founds.len(), mutations.len());
         }
+        returned_values.reserve_exact(mutations.len());
+        let mut values = response.values.into_iter();
         for (index, mutation) in mutations.into_iter().enumerate() {
-            let value = response.values.get(index).cloned().unwrap_or_default();
+            let value = values.next().unwrap_or_default();
             let not_found = response
                 .not_founds
                 .get(index)
                 .copied()
                 .unwrap_or_else(|| value.is_empty());
             returned_values.push((
-                Key::from(mutation.key.clone()),
+                Key::from(mutation.key),
                 crate::ReturnedValue {
-                    value: value.clone(),
+                    value,
                     exists: !not_found,
                     locked_with_conflict_ts: 0,
                     already_locked: false,
                 },
             ));
-            if !not_found {
-                pairs.push(KvPair::new(Key::from(mutation.key), value));
-            }
         }
     }
     Ok(PessimisticLockOutput {
-        pairs,
         returned_values,
         max_locked_with_conflict_ts,
     })
@@ -1743,7 +1707,9 @@ impl Merge<ResponseWithShard<kvrpcpb::PessimisticLockResponse, (Vec<kvrpcpb::Mut
             >,
         >,
     ) -> Result<Self::Out> {
-        collect_pessimistic_lock(input).map(|output| output.pairs)
+        let output = collect_pessimistic_lock(input)?;
+        let existing = output.returned_values.into_iter().filter(|(_, value)| value.exists);
+        Ok(existing.map(|(key, value)| KvPair::new(key, value.value)).collect())
     }
 }
 
@@ -1813,10 +1779,7 @@ impl Shardable for kvrpcpb::ScanLockRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -1873,10 +1836,7 @@ impl Shardable for kvrpcpb::TxnHeartBeatRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -1953,10 +1913,7 @@ impl Shardable for kvrpcpb::CheckTxnStatusRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -2033,49 +1990,19 @@ impl HasLocks for kvrpcpb::ScanLockResponse {
 
 impl HasLocks for kvrpcpb::PessimisticRollbackResponse {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
-        self.errors
-            .iter_mut()
-            .filter_map(|error| error.locked.take())
-            .flat_map(|lock| {
-                if lock.shared_lock_infos.is_empty() {
-                    vec![lock]
-                } else {
-                    lock.shared_lock_infos
-                }
-            })
-            .collect()
+        take_member_locks(&mut self.errors)
     }
 }
 
 impl HasLocks for kvrpcpb::PessimisticLockResponse {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
-        self.errors
-            .iter_mut()
-            .filter_map(|error| error.locked.take())
-            .flat_map(|lock| {
-                if lock.shared_lock_infos.is_empty() {
-                    vec![lock]
-                } else {
-                    lock.shared_lock_infos
-                }
-            })
-            .collect()
+        take_member_locks(&mut self.errors)
     }
 }
 
 impl HasLocks for kvrpcpb::PrewriteResponse {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
-        self.errors
-            .iter_mut()
-            .filter_map(|error| error.locked.take())
-            .flat_map(|lock| {
-                if lock.shared_lock_infos.is_empty() {
-                    vec![lock]
-                } else {
-                    lock.shared_lock_infos
-                }
-            })
-            .collect()
+        take_member_locks(&mut self.errors)
     }
 }
 
@@ -2306,10 +2233,7 @@ impl Shardable for kvrpcpb::FlushRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -2319,9 +2243,7 @@ fn flush_shards<'a>(
     pd_client: &'a Arc<impl PdClient>,
 ) -> BoxStream<'a, Result<(Vec<kvrpcpb::Mutation>, RegionWithLeader)>> {
     mutations.sort_by(|a, b| a.key.cmp(&b.key));
-    // Go `batched.appendBatchMutationsBySize`.
-    let batch_size = if crate::util::eval_failpoint("twoPCRequestBatchSizeLimit", crate::util::FailpointValue).ok().flatten().is_some() { 1 }
-        else { TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed) };
+    let batch_size = two_pc_batch_size();
     region_stream_for_keys(mutations.into_iter(), pd_client.as_ref())
         .flat_map(move |result| match result {
             Ok((mutations, region)) => {
@@ -2344,10 +2266,7 @@ impl Batchable for kvrpcpb::FlushRequest {
 
 impl HasLocks for kvrpcpb::FlushResponse {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
-        self.errors
-            .iter_mut()
-            .filter_map(|error| error.locked.take())
-            .collect()
+        take_error_locks(&mut self.errors).collect()
     }
 }
 
@@ -2401,25 +2320,12 @@ impl Shardable for kvrpcpb::BufferBatchGetRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        self.set_busy_threshold_ms(store.busy_threshold_ms);
-        Ok(())
+        store.route(self)
     }
 }
 pair_locks!(kvrpcpb::BufferBatchGetResponse);
 
-impl Merge<kvrpcpb::BufferBatchGetResponse> for Collect {
-    type Out = Vec<KvPair>;
-
-    fn merge(&self, input: Vec<Result<kvrpcpb::BufferBatchGetResponse>>) -> Result<Self::Out> {
-        input
-            .into_iter()
-            .flat_map_ok(|response| response.pairs.into_iter().map(Into::into))
-            .collect()
-    }
-}
+collect_pairs!(BufferBatchGetResponse);
 
 pub fn new_physical_scan_lock_request(
     max_ts: u64,
@@ -2599,10 +2505,7 @@ impl_txn_v2_only_response!(
 
 impl HasLocks for kvrpcpb::SplitRegionResponse {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
-        self.errors
-            .iter_mut()
-            .filter_map(|error| error.locked.take())
-            .collect()
+        take_error_locks(&mut self.errors).collect()
     }
 }
 

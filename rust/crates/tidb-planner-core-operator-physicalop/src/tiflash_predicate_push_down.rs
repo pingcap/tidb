@@ -163,7 +163,7 @@ fn with_heavy_cost_function_for_tiflash_prefetch(cond: &Expression) -> bool {
 
 /// Go `splitForcedLateMaterializationConds`: the conditions whose columns are
 /// all forced, but for those the scan's inverted indexes serve.
-fn forced_late_materialization_conds(
+fn split_forced_late_materialization_conds(
     conds: &[Expression],
     ts: &PhysicalTableScan,
     forced_column_ids: &[i64],
@@ -202,7 +202,7 @@ fn predicate_push_down_to_table_scan(
     }
     // A forced column list is exclusive from cost-based filter selection.
     if !forced_column_ids.is_empty() {
-        let forced = forced_late_materialization_conds(conds, ts, forced_column_ids);
+        let forced = split_forced_late_materialization_conds(conds, ts, forced_column_ids);
         if !forced.is_empty() {
             // Go `calcLateMaterializationSelectivity`.
             ts.late_materialization_selectivity =
@@ -310,7 +310,7 @@ pub fn handle_tiflash_predicate_push_down(
             continue;
         }
         match hint.kind {
-            tidb_ast::IndexHintKind::Use => {
+            tidb_ast::IndexHintType::Use => {
                 for name in &hint.indexes {
                     let count = index_map.entry(tidb_hack::go_to_lower(name)).or_insert(0);
                     if *count != i64::MAX {
@@ -318,7 +318,7 @@ pub fn handle_tiflash_predicate_push_down(
                     }
                 }
             }
-            tidb_ast::IndexHintKind::Ignore => {
+            tidb_ast::IndexHintType::Ignore => {
                 for name in &hint.indexes {
                     let count = index_map.entry(tidb_hack::go_to_lower(name)).or_insert(0);
                     if *count != i64::MAX {
@@ -326,11 +326,12 @@ pub fn handle_tiflash_predicate_push_down(
                     }
                 }
             }
-            tidb_ast::IndexHintKind::Force => {
+            tidb_ast::IndexHintType::Force => {
                 for name in &hint.indexes {
                     index_map.insert(tidb_hack::go_to_lower(name), i64::MAX);
                 }
             }
+            tidb_ast::IndexHintType::Order | tidb_ast::IndexHintType::NoOrder => {}
         }
     }
     let hinted = |name: &str| index_map.get(name).copied().unwrap_or(0);

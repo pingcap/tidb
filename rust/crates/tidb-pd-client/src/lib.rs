@@ -9,7 +9,6 @@ use tidb_jemalloc as _;
 
 mod etcd;
 mod etcd_rpc;
-mod model;
 pub mod rm_client;
 mod security;
 
@@ -19,5 +18,4 @@ pub use etcd::{
     ETCD_RANGE_PATH, ETCD_WATCH_PATH, KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT,
     KEY_OP_RETRY_INTERVAL, PRIVILEGE_UPDATE_KEY, SYSVAR_UPDATE_KEY,
 };
-pub use model::{PdNodeState, PdStore, PdStoreState};
 pub use security::{secure_endpoint, ClusterSecurity, TlsConfigError};

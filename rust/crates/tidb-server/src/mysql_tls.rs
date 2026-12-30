@@ -291,7 +291,7 @@ impl MysqlServerTls {
 
 /// Go `util.LoadTLSCertificates`: all inbound TLS settings from the startup
 /// configuration.
-pub fn resolve_server_tls(
+pub fn load_tls_certificates(
     config: &crate::NodeConfig,
 ) -> Result<Option<MysqlServerTls>, MysqlTlsError> {
     let logger = tidb_logutil::bg_logger();
@@ -428,7 +428,7 @@ impl MysqlTlsManager {
     pub(crate) fn new(config: &crate::NodeConfig) -> Result<Arc<Self>, MysqlTlsError> {
         Ok(Arc::new(Self {
             config: config.clone(),
-            current: tidb_goruntime::sync::RwLock::new(resolve_server_tls(config)?),
+            current: tidb_goruntime::sync::RwLock::new(load_tls_certificates(config)?),
         }))
     }
 
@@ -471,7 +471,7 @@ impl MysqlTlsManager {
     }
 
     fn load(&self) -> Result<Option<MysqlServerTls>, MysqlTlsError> {
-        resolve_server_tls(&self.config)
+        load_tls_certificates(&self.config)
     }
 
     pub(crate) fn automatic(&self) -> bool {
@@ -712,7 +712,7 @@ impl ClientStream {
     }
 
     /// Go `clientConn.getTLSState`: snapshot the negotiated state and peer certificates.
-    pub fn tls_connection_state(&self) -> Option<tidb_variable::vars::TlsConnectionState> {
+    pub fn get_tls_state(&self) -> Option<tidb_variable::vars::TlsConnectionState> {
         let guard = self.inner.lock().expect("client stream lock");
         let ClientStreamInner::Tls(stream, _) = &*guard else {
             return None;
@@ -1048,10 +1048,10 @@ mod account_tls_batch_tests {
         );
         let mut config = config.clone();
         config.global_config.security.rsa_key_size = -1;
-        assert!(resolve_server_tls(&config).is_err());
+        assert!(load_tls_certificates(&config).is_err());
         config.global_config.security.rsa_key_size = 2048;
         config.spill_storage.path = path.join("missing");
-        assert!(resolve_server_tls(&config).is_err());
+        assert!(load_tls_certificates(&config).is_err());
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -1123,9 +1123,9 @@ mod account_tls_batch_tests {
         let mut config = generated_config();
         config.ssl_cert = Some(PathBuf::from("unused.pem"));
         config.auto_tls = false;
-        assert!(resolve_server_tls(&config).unwrap().is_none());
+        assert!(load_tls_certificates(&config).unwrap().is_none());
         config.auto_tls = true;
-        assert!(resolve_server_tls(&config).unwrap().is_some());
+        assert!(load_tls_certificates(&config).unwrap().is_some());
         fs::remove_dir_all(&config.spill_storage.path).unwrap();
     }
 
@@ -1134,7 +1134,7 @@ mod account_tls_batch_tests {
         let mut config = generated_config();
         config.ssl_ca = Some(PathBuf::from("/nonexistent-tidb-ca.pem"));
         config.min_tls_version = "TLSv1.3".into();
-        let result = resolve_server_tls(&config);
+        let result = load_tls_certificates(&config);
         fs::remove_dir_all(&config.spill_storage.path).unwrap();
         assert!(
             result.is_err(),
@@ -1221,7 +1221,7 @@ mod account_tls_batch_handshake_tests {
                 assert!(stream.verified_tls_peer().is_none());
             }
             // Go AuthenticateRequest.ConnState.PeerCertificates (x01_extension Go probe).
-            let state = stream.tls_connection_state().unwrap();
+            let state = stream.get_tls_state().unwrap();
             assert_eq!(state.peer_certificates.is_empty(), !trust_clients || client_kind == 0);
             for cert in &state.peer_certificates {
                 assert!(x509_parser::parse_x509_certificate(cert).is_ok());
@@ -1569,7 +1569,7 @@ mod go_accepted_material_tests {
         let (cert, key) = files.write("server", server);
         (config.ssl_cert, config.ssl_key) = (Some(cert), Some(key));
         config.ssl_ca = ca.map(|ca| files.write("ca", ca).0);
-        resolve_server_tls(&config).unwrap().unwrap()
+        load_tls_certificates(&config).unwrap().unwrap()
     }
 
     /// Go `Server.Stats` reads the certificate `GetCertificate` answers with,
@@ -1671,7 +1671,7 @@ mod go_accepted_material_tests {
             let peer = stream.verified_tls_peer().unwrap();
             assert_eq!((peer.subject.as_str(), peer.issuer.as_str()), ("/CN=user", "/CN=ca"));
             assert_eq!(
-                stream.tls_connection_state().unwrap().peer_certificates[0],
+                stream.get_tls_state().unwrap().peer_certificates[0],
                 user.chain[0].to_der().unwrap()
             );
         }
@@ -1770,14 +1770,14 @@ mod go_accepted_material_tests {
         config.auto_tls = true;
         config.global_config.security.rsa_key_size = 1024;
         config.spill_storage.path = files.0.clone();
-        let tls = resolve_server_tls(&config).unwrap().unwrap();
+        let tls = load_tls_certificates(&config).unwrap().unwrap();
         assert_eq!(cipher(&Client::new().connect(&tls, 10).unwrap()).1, "1.3");
 
         let first = files.write("first", &certificate("first", 0, 1024, None));
         let second = files.write("second", &certificate("second", 0, 1024, None));
         let mut load = |cert: &Path, key: &Path| {
             (config.ssl_cert, config.ssl_key) = (Some(cert.to_owned()), Some(key.to_owned()));
-            resolve_server_tls(&config).unwrap_err().to_string()
+            load_tls_certificates(&config).unwrap_err().to_string()
         };
         assert_eq!(load(&first.0, &second.1), "tls: private key does not match public key");
         let missing = files.0.join("missing.pem");

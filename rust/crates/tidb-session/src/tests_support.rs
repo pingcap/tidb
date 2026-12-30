@@ -6,33 +6,21 @@ use crate::*;
 /// The single value a one-column, one-row query returns, as text.
 pub(crate) fn scalar_text(session: &mut Session, sql: &str) -> Option<String> {
     match session.run(sql).unwrap() {
-        StmtResult::Rows(rows) => datum_text(&rows[0][0]),
+        StmtResult::Rows(rows) => rows[0][0].text(),
         other => panic!("expected rows, got {other:?}"),
     }
 }
 
 /// One result cell as the text a client reads off the wire.
 ///
-/// This is deliberately NOT [`crate::variables::datum_text`], which is the
-/// *system variable* text function: its `_ => None` arm answers `None` for
-/// every temporal datum, and a `None` here is indistinguishable from SQL
-/// NULL. A `DATE`/`DATETIME`/`TIMESTAMP`/`TIME` column read through that
-/// helper therefore printed `"NULL"` for a value that is stored, non-NULL,
-/// and matched by `WHERE i_date = '2020-01-01'` -- so an assertion written
-/// against it would have pinned the wrong answer. The wire path
-/// (`tidb_server::resultset_writer::format_datum`) renders a row cell with
-/// `Datum::to_bytes`, and that is what this uses, so NULL is the only value
-/// that can produce `"NULL"`.
+/// NULL is the only value that can produce `"NULL"`.
 pub(crate) fn cell_text(value: &Datum) -> String {
     if value.is_null() {
         return "NULL".to_owned();
     }
-    match value.to_bytes() {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        // A datum the wire cannot render either (MinNotNull / MaxValue) is a
-        // bug at the producing site, not something to paper over as NULL.
-        Err(error) => panic!("cannot render {value:?} as a result cell: {error}"),
-    }
+    // A datum the wire cannot render (MinNotNull / MaxValue) is a bug at the
+    // producing site, not something to paper over as NULL.
+    value.text().unwrap_or_else(|| panic!("cannot render {value:?} as a result cell"))
 }
 
 /// The MySQL error code a refused statement answers with, which is what Go's
@@ -154,7 +142,7 @@ pub(crate) fn show_create_policy(session: &mut Session, policy: &str) -> String 
         .run_with_columns(&format!("SHOW CREATE PLACEMENT POLICY {policy}"))
         .unwrap()
     {
-        StmtOutput::Rows { rows, .. } => datum_text(&rows[0][1]).unwrap(),
+        StmtOutput::Rows { rows, .. } => rows[0][1].text().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     }
 }
@@ -164,7 +152,7 @@ pub(crate) fn show_create(session: &mut Session, table: &str) -> String {
         .run_with_columns(&format!("SHOW CREATE TABLE {table}"))
         .unwrap()
     {
-        StmtOutput::Rows { rows, .. } => datum_text(&rows[0][1]).unwrap(),
+        StmtOutput::Rows { rows, .. } => rows[0][1].text().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     }
 }
@@ -224,7 +212,7 @@ pub(crate) fn query_text(session: &mut Session, sql: &str) -> (Vec<String>, Vec<
                     .map(|value| match value {
                         Datum::Null => "<nil>".to_owned(),
                         Datum::Int(v) => v.to_string(),
-                        other => datum_text(other).unwrap_or_default(),
+                        other => other.text().unwrap_or_default(),
                     })
                     .collect()
             })
@@ -448,13 +436,6 @@ mod tests {
     use super::*;
 
     /// A stored temporal value must never read back as the text `NULL`.
-    ///
-    /// This guards the helper itself: [`cell_text`]'s predecessor delegated to
-    /// `variables::datum_text`, whose `_ => None` arm covers `Datum::Time` and
-    /// `Datum::Duration`, so every `DATE`, `DATETIME`, `TIMESTAMP` and `TIME`
-    /// column in every session test rendered as `"NULL"`. `COUNT(d) = 1` and
-    /// the matching `WHERE` below are the proof the value was there all
-    /// along -- the reader was lying, not the storage.
     #[test]
     fn a_temporal_column_renders_its_value_not_null() {
         let mut session = Session::new();

@@ -21,7 +21,10 @@ use tidb_ast::{
     LeadingElement, QueryStmt, SetOprTermBody, Stmt, TableRef, Visitable as _, Visitor,
 };
 
-use crate::{generate_qb_name, HintWarning, NodeType, QBHintHandler};
+use tidb_terror::MysqlError;
+
+use crate::statement::err_warn_conflicting_hint;
+use crate::{generate_qb_name, NodeType, QBHintHandler};
 
 /// Go `HintsSet`: table optimizer hints and index hints in AST traversal
 /// order. The representation is intentionally opaque outside this package.
@@ -32,14 +35,16 @@ pub struct HintsSet {
 }
 
 impl HintsSet {
-    /// Go `HintsSet.GetStmtHints`.
-    pub fn stmt_hints(&self) -> Vec<&Hint> {
-        let mut result = Vec::new();
-        if let Some(first) = self.table_hints.first() {
-            result.extend(first);
-        }
-        for block in self.table_hints.iter().skip(1) {
-            result.extend(block.iter().filter(|hint| is_stmt_hint(hint)));
+    /// Go `HintsSet.GetStmtHints`: every hint of the first block, and the
+    /// statement-level ones of the blocks after it.
+    #[must_use]
+    pub fn get_stmt_hints(&self) -> HintList {
+        let Some((first, rest)) = self.table_hints.split_first() else {
+            return HintList::default();
+        };
+        let mut result = first.clone();
+        for hint in rest.iter().flatten().filter(|hint| is_stmt_hint(hint)) {
+            result.push(hint.clone());
         }
         result
     }
@@ -173,7 +178,7 @@ pub fn bind_hint(statement: &mut Stmt, hints: &HintsSet) {
 }
 
 /// Go `ExtractTableHintsFromStmtNode`.
-pub fn extract_table_hints_from_stmt_node(statement: &Stmt) -> (Vec<Hint>, Vec<HintWarning>) {
+pub fn extract_table_hints_from_stmt_node(statement: &Stmt) -> (Vec<Hint>, Vec<MysqlError>) {
     (stmt_node_table_hints(statement).to_vec(), check_insert_stmt_hint_duplicated(statement))
 }
 
@@ -226,7 +231,7 @@ fn query_table_hints(query: &QueryStmt) -> Cow<'_, HintList> {
 
 /// Go `checkInsertStmtHintDuplicated`: a `MEMORY_QUOTA` hint both the INSERT
 /// and its source write.
-pub fn check_insert_stmt_hint_duplicated(statement: &Stmt) -> Vec<HintWarning> {
+pub fn check_insert_stmt_hint_duplicated(statement: &Stmt) -> Vec<MysqlError> {
     let Stmt::Dml(dml) = statement else { return Vec::new() };
     let DmlStmt::Insert(insert) = &**dml else { return Vec::new() };
     let memory_quota = |hints: &[Hint]| hints.iter().find(|hint| hint.lower_name() == "memory_quota").cloned();
@@ -235,7 +240,7 @@ pub fn check_insert_stmt_hint_duplicated(statement: &Stmt) -> Vec<HintWarning> {
     };
     memory_quota(&query_table_hints(source))
         .map(|inner| {
-            HintWarning::err_warn_conflicting_hint(format!("{}(`{}`)", inner.written_name(), hint_scalar_value(&inner)))
+            err_warn_conflicting_hint(format!("{}(`{}`)", inner.written_name(), hint_scalar_value(&inner)))
         })
         .into_iter()
         .collect()

@@ -617,3 +617,20 @@ fn gb_binary_collations_follow_go_on_invalid_groups() {
         Ordering::Greater
     );
 }
+
+/// Go `utf8.RuneCount`: every byte that starts no valid sequence is one rune.
+#[test]
+fn invalid_bytes_count_as_one_rune_each() {
+    for (raw, count) in [
+        (&b""[..], 0),
+        (b"a\0b", 3),
+        ("CAF\u{c9}".as_bytes(), 4),
+        ("\u{4f60}\u{597d}".as_bytes(), 2),
+        (&[0xff], 1),
+        (&[0xf0, 0x28, 0x8c, 0x28], 4),
+        (&[b'a', 0xe4, 0xbd], 3),
+        (&[b'a', 0xe4, 0xb8, 0xad, 0xff], 3),
+    ] {
+        assert_eq!(crate::go_rune_count(raw), count, "{raw:?}");
+    }
+}

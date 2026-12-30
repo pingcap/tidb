@@ -640,6 +640,12 @@ pub fn must_nil(
     process::exit(1);
 }
 
+/// `error` and what it was raised from, outermost first: the walk of Go's
+/// `errors.Is` and `errors.As`.
+pub fn error_chain<'a>(error: &'a (dyn Error + 'static)) -> impl Iterator<Item = &'a (dyn Error + 'static)> {
+    std::iter::successors(Some(error), |error: &&'a (dyn Error + 'static)| (*error).source())
+}
+
 /// `github.com/pingcap/errors.Cause`: the innermost error a chain wraps.
 pub fn root_cause<'a>(mut error: &'a (dyn Error + 'static)) -> &'a (dyn Error + 'static) {
     while let Some(source) = error.source() {

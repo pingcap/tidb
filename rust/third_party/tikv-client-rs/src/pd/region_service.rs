@@ -209,7 +209,8 @@ impl RegionService {
         enabled: bool,
         allowed: bool,
     ) -> RegionTarget {
-        self.select_with_forwarding(leader, urls, enabled, allowed, false)
+        let by_kind = enabled && allowed;
+        self.select_with_forwarding(leader, urls, by_kind, !by_kind, false)
     }
 
     /// Select the region API first, then Go's ordinary service fallback. If
@@ -219,8 +220,8 @@ impl RegionService {
         &self,
         leader: &str,
         urls: &[String],
-        enabled: bool,
-        allowed: bool,
+        by_kind: bool,
+        must_leader: bool,
         forwarding: bool,
     ) -> RegionTarget {
         self.update_members(leader, urls);
@@ -228,7 +229,7 @@ impl RegionService {
         // GetServiceClient is the source fallback when the universal ring has no
         // available member. Region-only eligibility must not hide that leader.
         let mut candidate = None;
-        if enabled && allowed {
+        if by_kind {
             for _ in 0..state.candidates.len() {
                 let selected = state.candidates[state.next].clone();
                 state.next = (state.next + 1) % state.candidates.len();
@@ -249,7 +250,7 @@ impl RegionService {
             follower: candidate.member.follower,
             forwarded_host: (!region_feedback
                 && candidate.member.follower
-                && !(enabled && allowed))
+                && must_leader)
                 .then(|| state.leader.clone()),
             region_feedback,
             candidate,
@@ -464,7 +465,7 @@ mod availability_tests {
             .network_failure
             .store(true, Ordering::Release);
         assert_eq!(service.forwarding_target("leader", false).0, "leader");
-        let region = service.select_with_forwarding("leader", &urls(), true, true, true);
+        let region = service.select_with_forwarding("leader", &urls(), true, false, true);
         assert_eq!(region.endpoint, "follower");
         assert!(
             region
@@ -478,7 +479,7 @@ mod availability_tests {
             !region.region_feedback,
             "fallback uses the forward API's error policy"
         );
-        let leader_required = service.select_with_forwarding("leader", &urls(), true, false, true);
+        let leader_required = service.select_with_forwarding("leader", &urls(), false, true, true);
         assert_eq!(leader_required.forwarded_host.as_deref(), Some("leader"));
         let (physical, mut metadata) = service.forwarding_target("leader", true);
         assert_eq!(

@@ -331,7 +331,7 @@ pub fn value_to_string(
     timezone: Option<&SessionTimeZone>,
 ) -> Result<Vec<u8>, DatumStringError> {
     if idx_cols == 0 {
-        return value.sql_bytes();
+        return value.to_bytes();
     }
     let (mut decoded_values, remainder) =
         match tidb_codec::decode_range(value.go_bytes(), idx_cols, idx_column_types, timezone) {

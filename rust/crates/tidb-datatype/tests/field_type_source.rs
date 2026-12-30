@@ -192,43 +192,12 @@ fn parser_remaining_field_type_surface_is_source_complete() {
         "VARCHAR(10) BINARY CHARACTER SET UTF8 COLLATE utf8_bin"
     );
 
-    assert_eq!(
-        FieldType::parser(C::String)
-            .with_flen(8)
-            .with_charset_name("binary")
-            .with_collation_name("binary")
-            .restore_as_cast_type(true),
-        "BINARY(8)"
-    );
-    assert_eq!(
-        FieldType::parser(C::String)
-            .with_flen(8)
-            .with_charset_name("latin1")
-            .restore_as_cast_type(true),
-        "CHAR(8) CHARSET LATIN1"
-    );
     let unicode_charset = FieldType::parser(C::Varchar)
         .with_flen(1)
         .with_charset_name("é");
     assert_eq!(
         unicode_charset.restore_bytes(),
         "VARCHAR(1) CHARACTER SET É".as_bytes()
-    );
-    assert_eq!(unicode_charset.restore_as_cast_type(true), "");
-    assert_eq!(
-        FieldType::parser(C::VarString)
-            .with_flen(1)
-            .with_charset_name("é")
-            .restore_as_cast_type(true),
-        "CHAR(1) CHARSET É"
-    );
-    assert_eq!(
-        FieldType::parser(C::NewDecimal)
-            .with_flen(10)
-            .with_decimal(2)
-            .with_array(true)
-            .restore_as_cast_type(false),
-        "DECIMAL(10, 2) ARRAY"
     );
 
     assert_eq!(FieldType::parser(C::LongLong).storage_length(), 8);

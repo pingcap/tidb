@@ -22,6 +22,7 @@
 //! A statement this node runs is never Go's internal (scheduled) SQL, so the
 //! purge method is `manual` and the next purge time is not derived here.
 
+use tidb_gocontext::GoContext as _;
 use std::time::{Duration, Instant};
 
 use tidb_ast::PurgeMaterializedViewLogStmt;
@@ -33,7 +34,7 @@ use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
 use super::mview_refresh::{
-    annotate, datum_i64, datum_u64, driver_message, format_duration_seconds_between, hist_time, is_table_not_exists,
+    annotate, driver_message, format_duration_seconds_between, hist_time, is_table_not_exists,
     plain, session_current_tso, sys_sql, sys_sql_ctx,
 };
 use super::mview_task::{read_hist_cancel_request, start_mv_task_monitor, MvTaskCancelController, MvTaskMonitor};
@@ -181,7 +182,7 @@ fn log_runtime_materialized_view_log_purge_next_unix_seconds_update_null(schema:
     }
     // Go `parser.Normalize(nextExpr, errors.RedactLogEnable)`: pingcap/errors'
     // constant `"ON"`, so the expression's literals never reach the log.
-    let redact = tidb_parser::RedactMode::Enabled;
+    let redact = tidb_parser::RedactionMode::Enabled;
     tidb_logutil::bg_logger().error(
         "purge materialized view log: automatic purge schedule disabled because NEXT expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
         &[
@@ -316,13 +317,13 @@ fn apply_mlog_purge_delete_tiflash_threads<S: MvSession>(
 }
 
 fn set_var<S: MvSession>(session: &mut S, name: &str, value: &str) -> Result<(), DriverError> {
-    sys_sql(session, &format!("SET @@SESSION.{name} = %?"), &[SqlArg::String(value.as_bytes())]).map(|_| ())
+    sys_sql(session, &format!("SET @@SESSION.{name} = %?"), &[SqlArg::string(value.as_bytes())]).map(|_| ())
 }
 
 fn read_vars<S: MvSession>(session: &mut S, names: &[&str]) -> Result<Vec<String>, DriverError> {
     let select = format!("SELECT {}", names.iter().map(|name| format!("@@SESSION.{name}")).collect::<Vec<_>>().join(", "));
     let rows = sys_sql(session, &select, &[])?;
-    Ok(rows.first().map(|row| row.iter().map(|datum| tidb_datatype::datum_text::sysvar_datum_text(datum).unwrap_or_default()).collect()).unwrap_or_default())
+    Ok(rows.first().map(|row| row.iter().map(|datum| datum.text().unwrap_or_default()).collect()).unwrap_or_default())
 }
 
 /// A session variable's value before the purge changed it.
@@ -376,9 +377,9 @@ fn acquire_materialized_view_log_purge_lock<S: MvSession>(
     };
     let next = row
         .get(1)
-        .and_then(datum_i64)
+        .and_then(Datum::int_bits)
         .and_then(|seconds| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0));
-    let Some(last) = row.first().and_then(datum_i64) else {
+    let Some(last) = row.first().and_then(Datum::int_bits) else {
         return Ok((None, next));
     };
     let last = u64::try_from(last).map_err(|_| plain(format!("invalid LAST_PURGED_TSO {last} for mlog id {mlog_id}")))?;
@@ -468,7 +469,7 @@ pub fn calc_materialized_view_log_safe_purge_tso<S: MvSession>(
             &[],
         )
         .map_err(refresh_info_missing)?;
-        let count = rows.first().and_then(|row| row.first()).and_then(datum_i64).unwrap_or(0);
+        let count = rows.first().and_then(|row| row.first()).and_then(Datum::int_bits).unwrap_or(0);
         if count != i64::try_from(public.len()).unwrap_or(i64::MAX) {
             return Err(plain(format!(
                 "materialized view refresh info is missing for some dependent materialized views on base table {base_schema}.{base_table} (expected {}, got {count})",
@@ -490,7 +491,7 @@ pub fn calc_materialized_view_log_safe_purge_tso<S: MvSession>(
         &[],
     )
     .map_err(refresh_info_missing)?;
-    if let Some(value) = rows.first().and_then(|row| row.first()).and_then(datum_u64) {
+    if let Some(value) = rows.first().and_then(|row| row.first()).and_then(Datum::uint_bits) {
         safe_purge_tso = safe_purge_tso.min(value);
     }
     Ok(safe_purge_tso)
@@ -506,10 +507,10 @@ fn build_purge_materialized_view_log_delete_sql(
     batch_size: i64,
 ) -> Result<String, DriverError> {
     let names = [
-        SqlArg::String(schema.as_bytes()),
-        SqlArg::String(mlog_name.as_bytes()),
-        SqlArg::String(schema.as_bytes()),
-        SqlArg::String(mlog_name.as_bytes()),
+        SqlArg::string(schema.as_bytes()),
+        SqlArg::string(mlog_name.as_bytes()),
+        SqlArg::string(schema.as_bytes()),
+        SqlArg::string(mlog_name.as_bytes()),
     ];
     let mut arguments: Vec<SqlArg<'_>> = names.to_vec();
     let mut filter = String::new();
@@ -591,10 +592,10 @@ fn read_mlog_purge_pending_row_stats_on_tiflash<S: MvSession>(
             set_var(session, name, if *name == "tidb_isolation_read_engines" { "tiflash" } else { "" })?;
         }
         let names = [
-            SqlArg::String(schema.as_bytes()),
-            SqlArg::String(mlog_name.as_bytes()),
-            SqlArg::String(schema.as_bytes()),
-            SqlArg::String(mlog_name.as_bytes()),
+            SqlArg::string(schema.as_bytes()),
+            SqlArg::string(mlog_name.as_bytes()),
+            SqlArg::string(schema.as_bytes()),
+            SqlArg::string(mlog_name.as_bytes()),
         ];
         let mut arguments: Vec<SqlArg<'_>> = names.to_vec();
         let filter = match last_purged_tso {
@@ -634,11 +635,11 @@ fn read_mlog_purge_pending_row_stats_on_tiflash<S: MvSession>(
     let Some(row) = rows.first() else {
         return Ok(MLogPurgePendingRowStats::default());
     };
-    let Some(pending_rows) = row.first().and_then(datum_i64) else {
+    let Some(pending_rows) = row.first().and_then(Datum::int_bits) else {
         return Ok(MLogPurgePendingRowStats::default());
     };
     let mut stats = MLogPurgePendingRowStats { pending_rows, ..MLogPurgePendingRowStats::default() };
-    let (Some(min), Some(max)) = (row.get(1).and_then(datum_i64), row.get(2).and_then(datum_i64)) else {
+    let (Some(min), Some(max)) = (row.get(1).and_then(Datum::int_bits), row.get(2).and_then(Datum::int_bits)) else {
         return Ok(stats);
     };
     if stats.pending_rows <= 0 {
@@ -876,7 +877,7 @@ fn read_latest_mlog_purge_cutoff_fence_tso<S: MvSession>(session: &mut S, kctx: 
             error
         }
     })?;
-    Ok(rows.first().and_then(|row| row.first()).and_then(datum_u64))
+    Ok(rows.first().and_then(|row| row.first()).and_then(Datum::uint_bits))
 }
 
 /// Go master `insertMLogPurgeHistRunning`.
@@ -899,14 +900,14 @@ fn insert_mlog_purge_hist_running<S: MvSession>(
         &[
             SqlArg::Unsigned(purge_job_id),
             SqlArg::Signed(mlog_id),
-            SqlArg::String(base_schema.as_bytes()),
-            SqlArg::String(base_table.as_bytes()),
-            SqlArg::String(method.as_bytes()),
-            SqlArg::String(start.as_bytes()),
+            SqlArg::string(base_schema.as_bytes()),
+            SqlArg::string(base_table.as_bytes()),
+            SqlArg::string(method.as_bytes()),
+            SqlArg::string(start.as_bytes()),
             SqlArg::Signed(0),
-            SqlArg::String(MV_TASK_HIST_STATUS_RUNNING.as_bytes()),
+            SqlArg::string(MV_TASK_HIST_STATUS_RUNNING.as_bytes()),
             SqlArg::Unsigned(cutoff_tso),
-            SqlArg::String(start.as_bytes()),
+            SqlArg::string(start.as_bytes()),
         ],
     )
     .map(|_| ())
@@ -935,15 +936,15 @@ fn insert_mlog_purge_hist_failed<S: MvSession>(
         &[
             SqlArg::Unsigned(purge_job_id),
             SqlArg::Signed(mlog_id),
-            SqlArg::String(base_schema.as_bytes()),
-            SqlArg::String(base_table.as_bytes()),
-            SqlArg::String(method.as_bytes()),
-            SqlArg::String(start_text.as_bytes()),
-            SqlArg::String(end_text.as_bytes()),
+            SqlArg::string(base_schema.as_bytes()),
+            SqlArg::string(base_table.as_bytes()),
+            SqlArg::string(method.as_bytes()),
+            SqlArg::string(start_text.as_bytes()),
+            SqlArg::string(end_text.as_bytes()),
             SqlArg::Signed(rows),
-            SqlArg::String(duration.as_bytes()),
-            SqlArg::String(MV_TASK_HIST_STATUS_FAILED.as_bytes()),
-            SqlArg::String(reason.as_bytes()),
+            SqlArg::string(duration.as_bytes()),
+            SqlArg::string(MV_TASK_HIST_STATUS_FAILED.as_bytes()),
+            SqlArg::string(reason.as_bytes()),
         ],
     )
     .map(|_| ())
@@ -967,11 +968,11 @@ fn finalize_mlog_purge_hist<S: MvSession>(
         session,
         "UPDATE mysql.tidb_mlog_purge_hist\nSET PURGE_END_TIME = %?, PURGE_ROWS = %?, PURGE_DURATION_SEC = %?, PURGE_STATUS = %?, PURGE_FAILED_REASON = %?\nWHERE PURGE_JOB_ID = %?",
         &[
-            SqlArg::String(end_text.as_bytes()),
+            SqlArg::string(end_text.as_bytes()),
             SqlArg::Signed(rows),
-            SqlArg::String(duration.as_bytes()),
-            SqlArg::String(status.as_bytes()),
-            reason.map_or(SqlArg::Null, |reason| SqlArg::String(reason.as_bytes())),
+            SqlArg::string(duration.as_bytes()),
+            SqlArg::string(status.as_bytes()),
+            reason.map_or(SqlArg::Null, |reason| SqlArg::string(reason.as_bytes())),
             SqlArg::Unsigned(purge_job_id),
         ],
     );
@@ -1511,18 +1512,8 @@ pub trait MlogPurgeExec: MvSession {
     /// latest schema.
     fn resolve_purge_materialized_view_log_meta(&self, stmt: &PurgeMaterializedViewLogStmt) -> Result<PurgeTarget, DriverError> {
         let catalog = self.refresh_latest_info_schema();
-        let (schema, table) = match stmt.table.as_slice() {
-            [schema, table] if !schema.is_empty() => (schema.to_string(), table.to_string()),
-            [.., table] => {
-                if self.current_database().is_empty() {
-                    return Err(DriverError::Mysql(MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                    )));
-                }
-                (self.current_database().to_owned(), table.to_string())
-            }
-            [] => return Err(plain("purge materialized view log: missing table name")),
-        };
+        let (schema, table) = tidb_infoschema::split_table_path(&stmt.table, self.current_database())?;
+        let (schema, table) = (schema.to_owned(), table.to_owned());
         if catalog.schema_by_name(&schema).is_none() {
             return Err(DriverError::Mysql(MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema.into()]),
@@ -1604,8 +1595,8 @@ pub trait MlogPurgeExec: MvSession {
         // needed by cutover. The later transaction cleanup runs before this
         // advisory lock is released."
         let advisory_lock_name = tidb_mviewutil::purge_advisory_lock_name(target.mlog_id);
-        let locked = match sys_sql(&mut purge, "SELECT GET_LOCK(%?, 1)", &[SqlArg::String(advisory_lock_name.as_bytes())]) {
-            Ok(rows) => rows.first().and_then(|row| row.first()).and_then(super::mview_refresh::datum_i64) == Some(1),
+        let locked = match sys_sql(&mut purge, "SELECT GET_LOCK(%?, 1)", &[SqlArg::string(advisory_lock_name.as_bytes())]) {
+            Ok(rows) => rows.first().and_then(|row| row.first()).and_then(Datum::int_bits) == Some(1),
             Err(error) => {
                 restore_vars(&mut purge, &restore_purge);
                 return Err(error);
@@ -1623,7 +1614,7 @@ pub trait MlogPurgeExec: MvSession {
             )));
         }
         let release_advisory_lock = |purge: &mut Self| {
-            let _ = sys_sql(purge, "SELECT RELEASE_LOCK(%?)", &[SqlArg::String(advisory_lock_name.as_bytes())]);
+            let _ = sys_sql(purge, "SELECT RELEASE_LOCK(%?)", &[SqlArg::string(advisory_lock_name.as_bytes())]);
         };
         let mut delete = match self.open_system_session_writing(&target.schema) {
             Ok(delete) => delete,

@@ -24,7 +24,8 @@ use tidb_vardef::OomAction;
 use tidb_variable::mem_quota::StatementMemory;
 
 use super::{HashJoinCtxV1, HashJoinKeys, HashJoinV1Build, HashJoinV1Exec, ProbeJoiners};
-use crate::joiner::{new_joiner, JoinType, JoinerChunkSizes};
+use crate::joiner::{new_joiner, JoinerChunkSizes};
+use tidb_planner_core_base::JoinType;
 use crate::test_kit::{
     as_multiset, compare_on, eq_on, equal_keys, fixture, in_eq_residual, long, nested_loop, run, schema_of, NoColumns,
     RowSource, CHUNK,
@@ -83,8 +84,8 @@ impl HashJoin {
     fn children(self, children: [RowSource; 2], width: usize) -> HashJoinV1Exec<NoColumns> {
         let is_full = self.join_type == JoinType::FullOuter;
         let output_width = match self.join_type {
-            JoinType::SemiJoin | JoinType::AntiSemiJoin => width,
-            JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => width + 1,
+            JoinType::Semi | JoinType::AntiSemi => width,
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => width + 1,
             _ => 2 * width,
         };
         let types = vec![long(); width];
@@ -154,7 +155,7 @@ impl HashJoin {
                 use_outer_to_build: self.use_outer_to_build,
                 is_outer_join: !matches!(
                     self.join_type,
-                    JoinType::Inner | JoinType::SemiJoin | JoinType::AntiSemiJoin
+                    JoinType::Inner | JoinType::Semi | JoinType::AntiSemi
                 ),
                 outer_filter,
                 full_outer_join_build_filter: build_filter,
@@ -178,8 +179,8 @@ const SHAPES: [(JoinType, bool); 8] = [
     (JoinType::LeftOuter, true),
     (JoinType::RightOuter, false),
     (JoinType::RightOuter, true),
-    (JoinType::SemiJoin, false),
-    (JoinType::AntiSemiJoin, false),
+    (JoinType::Semi, false),
+    (JoinType::AntiSemi, false),
     (JoinType::FullOuter, false),
 ];
 
@@ -289,11 +290,11 @@ fn null_aware_joins_answer_not_in() {
         (ints(&[[-1]]), vec![], [-1, -1, -1]),
     ] {
         let join = |join_type| HashJoin { na_keys: vec![(0, 0)], ..HashJoin::serial(join_type, &[]) };
-        let anti = run(&mut join(JoinType::AntiSemiJoin).rows(probe.clone(), set.clone(), 1));
+        let anti = run(&mut join(JoinType::AntiSemi).rows(probe.clone(), set.clone(), 1));
         assert_eq!(anti, kept.iter().map(|&x| vec![x]).collect::<Vec<_>>(), "NOT IN {set:?}");
-        let marked = run(&mut join(JoinType::LeftOuterSemiJoin).rows(probe.clone(), set.clone(), 1));
+        let marked = run(&mut join(JoinType::LeftOuterSemi).rows(probe.clone(), set.clone(), 1));
         assert_eq!(marked.iter().map(|row| row[1]).collect::<Vec<_>>(), marks, "IN {set:?}");
-        let marked = run(&mut join(JoinType::AntiLeftOuterSemiJoin).rows(probe.clone(), set.clone(), 1));
+        let marked = run(&mut join(JoinType::AntiLeftOuterSemi).rows(probe.clone(), set.clone(), 1));
         let not_marks = marks.map(|mark| if mark == -1 { -1 } else { 1 - mark });
         assert_eq!(marked.iter().map(|row| row[1]).collect::<Vec<_>>(), not_marks, "value of NOT IN {set:?}");
     }
@@ -305,7 +306,7 @@ fn null_aware_joins_answer_not_in() {
 fn a_null_aware_row_compares_the_keys_it_has() {
     let probe = ints(&[[1, -1], [2, -1], [1, 5], [3, 6]]);
     let set = ints(&[[1, 4], [3, -1]]);
-    let mut join = HashJoin { na_keys: vec![(0, 0), (1, 1)], ..HashJoin::serial(JoinType::AntiSemiJoin, &[]) }
+    let mut join = HashJoin { na_keys: vec![(0, 0), (1, 1)], ..HashJoin::serial(JoinType::AntiSemi, &[]) }
         .rows(probe, set, 2);
     // (1, NULL) may be (1, 4); (3, 6) may be (3, NULL).
     assert_eq!(run(&mut join), [[2, -1], [1, 5]]);
@@ -319,7 +320,7 @@ fn a_null_aware_joins_unknown_condition_is_a_miss() {
     let mut join = HashJoin {
         na_keys: vec![(0, 0)],
         other_conditions: vec![in_eq_residual(1, 1, 2)],
-        ..HashJoin::on(JoinType::AntiSemiJoin, &[])
+        ..HashJoin::on(JoinType::AntiSemi, &[])
     }
     .rows(ints(&[[1, -1]]), ints(&[[1, 5]]), 2);
     assert_eq!(run(&mut join), [[1, -1]]);
@@ -336,8 +337,8 @@ fn an_outer_semi_join_marks_null_for_an_unknown_in() {
         [(in_eq_residual(1, 1, 2), [-1, 1, -1, 0]), (compare_on("eq", 1, 1, 2), [0, 1, 0, 0])]
     {
         for (join_type, expected) in [
-            (JoinType::LeftOuterSemiJoin, marks),
-            (JoinType::AntiLeftOuterSemiJoin, marks.map(|mark| if mark == -1 { -1 } else { 1 - mark })),
+            (JoinType::LeftOuterSemi, marks),
+            (JoinType::AntiLeftOuterSemi, marks.map(|mark| if mark == -1 { -1 } else { 1 - mark })),
         ] {
             let mut join =
                 HashJoin { other_conditions: vec![condition.clone()], ..HashJoin::serial(join_type, &[(0, 0)]) }
@@ -347,7 +348,7 @@ fn an_outer_semi_join_marks_null_for_an_unknown_in() {
         }
     }
     // `select a in (select b ...)`: no key at all.
-    let mut join = HashJoin { other_conditions: vec![in_eq_residual(0, 0, 1)], ..HashJoin::on(JoinType::LeftOuterSemiJoin, &[]) }
+    let mut join = HashJoin { other_conditions: vec![in_eq_residual(0, 0, 1)], ..HashJoin::on(JoinType::LeftOuterSemi, &[]) }
         .rows(ints(&[[-1]]), ints(&[[5]]), 1);
     assert_eq!(run(&mut join), [[-1, -1]]);
 }
@@ -359,8 +360,8 @@ fn an_empty_build_side_ends_an_inner_or_semi_join() {
     const ROWS: usize = 4 * CHUNK;
     for (join_type, skips) in [
         (JoinType::Inner, true),
-        (JoinType::SemiJoin, true),
-        (JoinType::AntiSemiJoin, false),
+        (JoinType::Semi, true),
+        (JoinType::AntiSemi, false),
         (JoinType::LeftOuter, false),
         (JoinType::FullOuter, false),
     ] {

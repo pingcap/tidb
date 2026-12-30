@@ -156,27 +156,21 @@ impl<'a> Subject<'a> {
         &self.bytes[byte(range.start)..byte(range.end)]
     }
 
-    /// Splits the value before character `pos`, counted from one. As Go's
-    /// `stringutil.TrimUtf8String` does, a character is as long as its first
-    /// byte says.
+    /// Splits the value before character `pos`, counted from one.
     fn split_at(bytes: &'a [u8], pos: i64) -> Result<(&'a [u8], Self), EvalError> {
         let invalid = || err_regexp(INVALID_INDEX);
-        let skip = pos.checked_sub(1).and_then(|skip| usize::try_from(skip).ok()).ok_or_else(invalid)?;
+        let skip = pos.checked_sub(1).filter(|skip| *skip >= 0).ok_or_else(invalid)?;
         // Position one is valid even for the empty string.
         if skip == 0 {
             return Ok((b"", Self::new(bytes)));
         }
-        let mut at = 0;
-        for _ in 0..skip {
-            let first = *bytes.get(at).ok_or_else(invalid)?;
-            at += first.leading_ones().max(1) as usize;
-        }
         // Go counts the characters of the whole value for this check.
-        if at > bytes.len() || skip >= go_utf8_text(bytes).chars().count() {
+        if skip >= tidb_datatype::go_rune_count(bytes) as i64 {
             return Err(invalid());
         }
-        let (head, tail) = bytes.split_at(at);
-        Ok((head, Self::new(tail)))
+        let mut tail = bytes;
+        let trimmed = tidb_stringutil::trim_utf8_string(&mut tail, skip).ok_or_else(invalid)?;
+        Ok((&bytes[..trimmed as usize], Self::new(tail)))
     }
 }
 
@@ -197,7 +191,7 @@ pub(crate) fn find_ascii_literal(text: &[u8], pattern: &[u8], position: bool) ->
         memchr::memmem::find(&text[first..], pattern).map(|offset| first + offset)
     });
     Some(match (found, position) {
-        (Some(byte), true) => Datum::Int(1 + go_utf8_text(&text[..byte]).chars().count() as i64),
+        (Some(byte), true) => Datum::Int(tidb_stringutil::convert_pos_in_utf8(text, byte)),
         (Some(_), false) => Datum::new_string_datum(pattern),
         (None, true) => Datum::Int(0),
         (None, false) => Datum::Null,
@@ -360,7 +354,7 @@ pub(crate) fn replacement_parts(bytes: &[u8]) -> Vec<ReplacementPart> {
 
 /// Go `copyReplacement`: `capture` answers the bytes of a group, or `None`
 /// for a group the pattern does not have.
-fn render_replacement<'a>(
+fn copy_replacement<'a>(
     output: &mut Vec<u8>,
     matched: &'a [u8],
     capture: impl Fn(usize) -> Option<&'a [u8]>,
@@ -423,7 +417,7 @@ fn replace_iter(
     for matched in matches.skip(skip).take(count) {
         output.extend_from_slice(subject.source(copied_until..matched.start));
         copied_until = matched.end;
-        render_replacement(&mut output, subject.source(matched), |_| None, parts)?;
+        copy_replacement(&mut output, subject.source(matched), |_| None, parts)?;
     }
     output.extend_from_slice(subject.source(copied_until..subject.text.len()));
     Ok(output)
@@ -464,7 +458,7 @@ fn replace_captures(
         }
         output.extend_from_slice(subject.source(copied_until..matched.start()));
         copied_until = matched.end();
-        render_replacement(
+        copy_replacement(
             &mut output,
             subject.source(matched.range()),
             |group| locations.get(group).map(|(lo, hi)| subject.source(lo..hi)),

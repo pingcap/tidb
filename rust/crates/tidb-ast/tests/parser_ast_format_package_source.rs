@@ -15,8 +15,7 @@
 //! Behavioral tests retained from the Go source inventory.
 
 use tidb_ast::{
-    BinaryOp, BitLiteralValue, CastExpr, CastStyle, CastType, Expr, TrimDirection, UnaryOp,
-    WeightStringType,
+    Op, BitLiteralValue, CastExpr, CastStyle, CastType, Expr, TrimDirection, WeightStringType,
 };
 
 fn column(path: &[&str]) -> Expr {
@@ -31,7 +30,7 @@ fn string(value: &str) -> Expr {
     Expr::String(value.to_string())
 }
 
-fn binary(op: BinaryOp, l: Expr, r: Expr) -> Expr {
+fn binary(op: Op, l: Expr, r: Expr) -> Expr {
     Expr::Binary(op, Box::new(l), Box::new(r))
 }
 
@@ -118,12 +117,12 @@ fn ast_format() {
             "`f` NOT BETWEEN 30 AND 50",
         ),
         (
-            binary(BinaryOp::Plus, int("345"), string("  hello  ")),
+            binary(Op::Plus, int("345"), string("  hello  ")),
             "345 + \"  hello  \"",
         ),
         (
             binary(
-                BinaryOp::Ge,
+                Op::Ge,
                 string("hello world"),
                 string("hello world"),
             ),
@@ -240,26 +239,26 @@ fn ast_format() {
             },
             "\"abc\" NOT REGEXP \".*bc?\"",
         ),
-        (Expr::Unary(UnaryOp::Minus, Box::new(int("4"))), "-4"),
+        (Expr::Unary(Op::Minus, Box::new(int("4"))), "-4"),
         (
-            Expr::Unary(UnaryOp::Minus, Box::new(Expr::Paren(Box::new(Expr::Unary(UnaryOp::Minus, Box::new(int("4"))))))),
+            Expr::Unary(Op::Minus, Box::new(Expr::Paren(Box::new(Expr::Unary(Op::Minus, Box::new(int("4"))))))),
             "-(-4)",
         ),
-        (binary(BinaryOp::Mod, column(&["a"]), column(&["b"])), "`a` % `b`"),
+        (binary(Op::Mod, column(&["a"]), column(&["b"])), "`a` % `b`"),
         (
             binary(
-                BinaryOp::Plus,
-                binary(BinaryOp::Mod, column(&["a"]), column(&["b"])),
+                Op::Plus,
+                binary(Op::Mod, column(&["a"]), column(&["b"])),
                 int("6"),
             ),
             "`a` % `b` + 6",
         ),
         (
             binary(
-                BinaryOp::Mod,
+                Op::Mod,
                 column(&["a"]),
                 Expr::Paren(Box::new(binary(
-                    BinaryOp::Plus,
+                    Op::Plus,
                     column(&["b"]),
                     int("6"),
                 ))),
@@ -290,7 +289,7 @@ fn ast_format() {
     assert_eq!(
         Expr::TimestampDiff {
             name: "TIMESTAMPDIFF".into(),
-            unit: "MONTH".to_string(),
+            unit: tidb_ast::TimeUnitType::Month,
             expr1: Box::new(string("2001-01-01")),
             expr2: Box::new(string("2001-02-02 12:03:05.123")),
         }
@@ -330,7 +329,7 @@ fn ast_format() {
         when_clauses: vec![
             (
                 Expr::Paren(Box::new(binary(
-                    BinaryOp::Eq,
+                    Op::Eq,
                     column(&["c0"]),
                     int("0"),
                 ))),
@@ -338,12 +337,12 @@ fn ast_format() {
             ),
             (
                 Expr::Paren(Box::new(binary(
-                    BinaryOp::Gt,
+                    Op::Gt,
                     column(&["c0"]),
                     int("0"),
                 ))),
                 Expr::Paren(Box::new(binary(
-                    BinaryOp::Div,
+                    Op::Div,
                     column(&["c1"]),
                     column(&["c0"]),
                 ))),
@@ -473,6 +472,6 @@ fn plain_func(name: &str, args: Vec<Expr>) -> Expr {
 fn interval(value: Expr, unit: &str) -> Expr {
     Expr::Interval {
         value: Box::new(value),
-        unit: unit.to_string(),
+        unit: tidb_ast::TimeUnitType::from_name(unit).expect("a time unit"),
     }
 }

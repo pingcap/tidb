@@ -1,0 +1,98 @@
+## a_hex_literal_is_vector_text
+create table t (a int primary key, v vector, v2 vector(2), b blob, c bit(24))
+insert into t values (2, '[1,2]', '[1,2]', x'5b312c325d', b'1')
+select vec_dims(x'5b312c325d')
+=> RS 2
+select vec_dims(b'0101101100110001001011000011001001011101')
+=> RS 2
+select vec_as_text(x'5b312c325d')
+=> RS [1,2]
+select vec_l2_norm(x'5b332c345d')
+=> RS 5
+select cast(x'5b312c325d' as vector)
+=> RS [1,2]
+select cast(x'5b312c325d' as vector(2))
+=> RS [1,2]
+select cast(x'5b312c325d' as vector(3))
+=> ERR 1105 vector has 2 dimensions, does not fit VECTOR(3)
+select cast(b'01' as vector)
+=> ERR 1105 Invalid vector text: 
+select cast('[1,2]' as vector(3))
+=> ERR 1105 vector has 2 dimensions, does not fit VECTOR(3)
+select vec_l2_distance(v, x'5b312c335d') from t
+=> RS 1
+select a from t where v = x'5b312c325d'
+=> RS 2
+select vec_dims(x'')
+=> ERR 1105 Invalid vector text: 
+select vec_dims(b) from t
+=> RS 2
+select vec_dims(c) from t
+=> ERR 1105 cannot cast from bit to vector
+select cast(c as vector) from t
+=> ERR 1105 cannot cast from bit to vector
+select cast(b as vector) from t
+=> RS [1,2]
+select vec_dims(null)
+=> RS NULL
+select vec_dims(1)
+=> ERR 1105 cannot cast from bigint to vector
+select cast(1 as vector)
+=> ERR 1105 cannot cast from bigint to vector
+insert into t values (3, x'5b312c325d', '[1,2]', '', b'1')
+=> ERR 1105 cannot convert datum from bit/hex literal to type vector
+insert into t values (4, vec_from_text(x'5b312c325d'), '[1,2]', '', b'1')
+select a, v from t
+=> RS 2|[1,2];4|[1,2]
+## padding_stops_at_the_widest_result
+select length(lpad('a', 4194304, 'b')), length(rpad('a', 4194304, 'b'))
+=> RS 4194304|4194304
+select length(lpad('a', 4194305, 'b')), length(rpad('a', 4194305, 'b'))
+=> RS NULL|NULL
+select length(lpad(x'61', 4500000, 'b')), length(rpad(x'61', 16777216, 'b'))
+=> RS 4500000|16777216
+select length(lpad(x'61', 16777217, 'b'))
+=> RS NULL
+select lpad(null, 100000000, 'b')
+=> RS NULL
+show warnings
+=> RS 
+select lpad('a', 100000000, 'b')
+=> RS NULL
+show warnings
+=> RS Warning|1301|Result of lpad() was larger than max_allowed_packet (67108864) - truncated
+create table t (id int primary key, n bigint, s varchar(10))
+insert into t values (1, 4194304, 'a'), (2, 4194305, 'a'), (3, -1, 'a'), (4, 3, null)
+select id, length(lpad(s, n, 'b')), length(rpad(s, n, 'b')) from t
+=> RS 1|4194304|4194304;2|NULL|NULL;3|NULL|NULL;4|NULL|NULL
+select id, length(lpad(s, 4194305, 'b')) from t where id = 1
+=> RS 1|NULL
+## text_that_is_not_utf_8
+select json_extract('{}', x'ff')
+=> ERR 3143 Invalid JSON path expression. The error is around character position 0.
+select json_extract('{"a":1}', x'242e22ff22')
+=> ERR 3143 Invalid JSON path expression. The error is around character position 0.
+select json_contains_path('{}', 'one', x'24ff')
+=> ERR 3143 Invalid JSON path expression. The error is around character position 0.
+select json_length('{}', x'ff')
+=> ERR 3143 Invalid JSON path expression. The error is around character position 0.
+select json_set('{}', x'ff', 1)
+=> ERR 3143 Invalid JSON path expression. The error is around character position 0.
+select json_remove('{}', x'ff')
+=> ERR 3143 Invalid JSON path expression. The error is around character position 0.
+select json_array_append('[]', x'ff', 1)
+=> ERR 3143 Invalid JSON path expression. The error is around character position 0.
+select json_contains('{}', '{}', x'ff')
+=> ERR 3143 Invalid JSON path expression. The error is around character position 0.
+select json_extract('{}', '$x')
+=> ERR 3143 Invalid JSON path expression. The error is around character position 1.
+select json_search('["a"]', 'one', 'a', x'ff')
+=> RS "$[0]"
+select json_search('["a%"]', 'one', x'61ff25', x'ff')
+=> RS NULL
+select json_search('["a"]', 'one', 'a', 'xx')
+=> ERR 1210 Incorrect arguments to ESCAPE
+select 'x' regexp x'4142ff43'
+=> ERR 1139 Got error 'error parsing regexp: invalid UTF-8: `�C`' from regexp
+select 'x' regexp x'e4b8'
+=> ERR 1139 Got error 'error parsing regexp: invalid UTF-8: `�`' from regexp

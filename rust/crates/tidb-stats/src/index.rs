@@ -48,6 +48,16 @@ impl Index {
         copied
     }
 
+    /// Go `len(idx.Info.Columns)`.
+    pub fn column_count(&self) -> usize {
+        self.info.as_ref().map_or(0, |info| info.read().columns.len())
+    }
+
+    /// Go `idx.Info.Unique`.
+    pub fn is_unique(&self) -> bool {
+        self.info.as_ref().is_some_and(|info| info.read().unique)
+    }
+
     pub fn item_id(&self) -> i64 {
         self.info.as_ref().expect("index has no metadata").read().id
     }

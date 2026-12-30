@@ -60,15 +60,14 @@ fn is_logic_or(e: &Expression) -> bool {
 fn test_filter_keeps_exactly_the_predicate_matches() {
     // Same three conditions as util_test.go:334-338:
     // eq(a,b), eq(b,c), or(1,a).
-    let conditions = vec![
+    let mut remained = vec![
         func("eq", vec![col(0), col(1)]),
         func("eq", vec![col(1), col(2)]),
         func("or", vec![longlong_const(1), col(0)]),
     ];
 
     // `filtered` carries what Go's Filter would append into `result`.
-    let (remained, filtered) =
-        crate::expr_util::extract::filter_out_in_place(conditions, &is_logic_or);
+    let filtered = crate::expr_util::extract::filter_out_in_place(&mut remained, is_logic_or);
 
     assert_eq!(filtered.len(), 1);
     let Expression::ScalarFunction(kept) = &filtered[0] else {

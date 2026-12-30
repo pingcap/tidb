@@ -23,7 +23,7 @@
 //! reverse later physical-join choices.
 
 use tidb_planner_core_operator_logicalop::base_arms;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_base::PlanError;
 use tidb_datatype::{Datum, FieldType, FieldTypeFlags};
 use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode};
@@ -201,8 +201,8 @@ fn check_can_convert_agg_to_proj(agg: &LogicalAggregation, child: &LogicalPlan) 
         return true;
     };
     let may_null_child = match join.join_type {
-        LogicalJoinType::LeftOuter => &join.base.children()[1],
-        LogicalJoinType::RightOuter => &join.base.children()[0],
+        JoinType::LeftOuter => &join.base.children()[1],
+        JoinType::RightOuter => &join.base.children()[0],
         _ => return true,
     };
     let may_null_schema = may_null_child.schema_or_empty();
@@ -323,10 +323,10 @@ impl OwnedRewrite for AggregationEliminate<'_, '_> {
         if let LogicalPlan::Apply(apply) = &mut node {
             let semi = matches!(
                 apply.join.join_type,
-                LogicalJoinType::Semi
-                    | LogicalJoinType::AntiSemi
-                    | LogicalJoinType::LeftOuterSemi
-                    | LogicalJoinType::AntiLeftOuterSemi
+                JoinType::Semi
+                    | JoinType::AntiSemi
+                    | JoinType::LeftOuterSemi
+                    | JoinType::AntiLeftOuterSemi
             );
             if semi
                 && apply

@@ -16,6 +16,7 @@
 //! (`TransactionContext.UpdateDeltaForTable`); the statistics usage collector
 //! accumulates the same map per session.
 
+use tidb_kv::pessimistic_lock_cache::{PessimisticLockCache, PessimisticLockCacheSavepoint};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -117,14 +118,16 @@ impl TableDeltaMap {
     }
 }
 
-/// What a transaction's written rows add to Go's `TransactionContext`: its
-/// `TableDeltaMap` and `InsertTTLRowsCount`.
+/// What a transaction's statements add to Go's `TransactionContext`: its
+/// `TableDeltaMap`, `InsertTTLRowsCount` and pessimistic lock cache.
 #[derive(Default)]
 pub struct TxnWrites {
     /// Go `TableDeltaMap`.
     pub table_delta_map: TableDeltaMap,
     /// Go `InsertTTLRowsCount`: how many rows were inserted into TTL tables.
     insert_ttl_rows_count: AtomicU64,
+    /// Go `pessimisticLockCache` and `CurrentStmtPessimisticLockCache`.
+    pub pessimistic_lock_cache: Arc<PessimisticLockCache>,
 }
 
 /// [`TxnWrites`] at one savepoint (Go `TxnCtxNeedToRestore`).
@@ -132,6 +135,7 @@ pub struct TxnWrites {
 pub struct TxnWritesSavepoint {
     table_delta_map: TableDeltaSavepoint,
     insert_ttl_rows_count: u64,
+    pessimistic_lock_cache: PessimisticLockCacheSavepoint,
 }
 
 impl TxnWrites {
@@ -152,6 +156,7 @@ impl TxnWrites {
     pub fn reset(&self) {
         self.table_delta_map.reset();
         self.insert_ttl_rows_count.store(0, Ordering::Relaxed);
+        self.pessimistic_lock_cache.reset();
     }
 
     /// Go `TransactionContext.GetCurrentSavepoint`.
@@ -159,6 +164,7 @@ impl TxnWrites {
         TxnWritesSavepoint {
             table_delta_map: self.table_delta_map.snapshot(),
             insert_ttl_rows_count: self.insert_ttl_rows_count.load(Ordering::Relaxed),
+            pessimistic_lock_cache: self.pessimistic_lock_cache.snapshot(),
         }
     }
 
@@ -166,5 +172,6 @@ impl TxnWrites {
     pub fn restore_by_savepoint(&self, savepoint: TxnWritesSavepoint) {
         self.table_delta_map.restore(savepoint.table_delta_map);
         self.insert_ttl_rows_count.store(savepoint.insert_ttl_rows_count, Ordering::Relaxed);
+        self.pessimistic_lock_cache.restore(savepoint.pessimistic_lock_cache);
     }
 }

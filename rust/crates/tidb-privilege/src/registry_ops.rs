@@ -370,7 +370,7 @@ impl PrivilegeRegistry {
             .then(|| self.match_exact_user(name, host).or_else(|| self.matching_account(name, host)))
             .flatten()
             .unwrap_or_else(|| (name.to_owned(), host.to_owned()));
-        let roles = self.default_roles(&account);
+        let roles = self.get_default_roles(&account);
         (account, roles)
     }
 
@@ -1070,7 +1070,7 @@ impl PrivilegeRegistry {
     /// `mysql.default_roles` rows, sorted -- the roles a fresh session
     /// activates and the ones `SET ROLE DEFAULT` restores.
     #[must_use]
-    pub fn default_roles(&self, account: &Account) -> Vec<Account> {
+    pub fn get_default_roles(&self, account: &Account) -> Vec<Account> {
         let rows = self.lock_default_roles();
         let roles: BTreeSet<&Account> = rows
             .iter()
@@ -1520,18 +1520,6 @@ impl PrivilegeRegistry {
         self.global_priv.lock().unwrap().clone()
     }
 
-    /// Checks the independently matched global_priv host pattern, as Go does.
-    pub fn admits_account_tls(
-        &self,
-        user: &str,
-        host: &str,
-        is_tls: bool,
-        verified_client: bool,
-    ) -> bool {
-        let _view = self.read_view();
-        self.admits_account_tls_peer(user, host, is_tls, verified_client, None)
-    }
-
     /// Compares specified properties only with evidence from a verified socket.
     pub fn admits_account_tls_peer(
         &self,
@@ -1663,26 +1651,6 @@ impl PrivilegeRegistry {
             })
     }
 
-    /// [`Self::has_table_priv`] over the account and every role it reaches,
-    /// which is the identity list Go's `RequestVerification` walks.
-    #[must_use]
-    pub fn has_table_priv_with_roles(
-        &self,
-        user: &str,
-        host: &str,
-        active_roles: &[Account],
-        database: &str,
-        table: &str,
-        global_priv: PrivilegeType,
-    ) -> bool {
-        let _view = self.read_view();
-        self.identities_for_check(user, host, active_roles)
-            .into_iter()
-            .any(|(role_user, role_host)| {
-                self.has_table_priv(&role_user, &role_host, database, table, global_priv)
-            })
-    }
-
     /// Sets every bit in `mask` on the account's `(database, table, column)`
     /// row, appending the row if this is that column's first grant (Go's
     /// `checkAndInitColumnPriv` followed by `grantColumnLevel`).
@@ -1752,10 +1720,7 @@ impl PrivilegeRegistry {
         }
         // Every identity whose rows fold into this output. Go reads the
         // account's own row and each effective role's, ORing the masks.
-        let quote = |value: &str| {
-            String::from_utf8(tidb_stringutil::escape(value.as_bytes(), sql_mode))
-                .expect("quoting UTF-8 preserves UTF-8")
-        };
+        let quote = |value: &str| tidb_stringutil::escape(value, sql_mode);
         // Go `formatAccountName`: user and host each escaped as an
         // identifier under the session's SQL mode, as roles are.
         let account = format!("{}@{}", quote(user), quote(host));
@@ -2137,13 +2102,13 @@ mod tests {
             })
         };
         for _ in 0..20_000 {
-            assert!(live.has_table_priv_with_roles(
+            assert!(live.has_priv_mask_with_roles(
                 "u",
                 "%",
                 &roles,
                 "app",
                 "t",
-                tidb_mysql::SelectPriv
+                tidb_mysql::SelectPriv.bit()
             ));
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);

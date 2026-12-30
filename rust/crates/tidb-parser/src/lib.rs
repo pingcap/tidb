@@ -30,7 +30,6 @@ use tidb_lexer::kw;
 mod admin;
 mod analyze;
 pub mod parser_errors;
-pub mod arena;
 pub mod auth;
 mod binding;
 mod brie;
@@ -70,10 +69,11 @@ use tidb_ast::{
     PlanReplayerStmt, PlanReplayerTarget, StatsLockStmt, StatsLockTable, Stmt, Visitable, Visitor,
 };
 
+pub use tidb_mysql::errors::RedactionMode;
 #[allow(deprecated)]
 pub use digest::{
     digest_hash, digest_normalized, normalize, normalize_digest, normalize_digest_for_binding,
-    normalize_for_binding, normalize_keep_hint, Digest, RedactMode,
+    normalize_for_binding, normalize_keep_hint, Digest,
 };
 pub use duration::{parse_config_duration, ConfigDurationError};
 pub use select::{parse_hint, HintDiagnostic, HintParseResult};
@@ -99,7 +99,7 @@ pub enum ParseParam {
 }
 use tidb_charset::{Encoding, TransformOp};
 use tidb_hack::raw_bytes;
-use tidb_lexer::SqlMode;
+use tidb_mysql::SqlMode;
 use tidb_lexer::{
     is_reserved, BorrowedToken, Lexer, TokenKind,
 };
@@ -238,16 +238,6 @@ pub fn parse_with_warnings(sql: &str) -> PResult<ParseOutput> {
     })
 }
 
-/// [`parse_with_warnings`] under the SESSION's SQL mode.
-pub fn parse_with_sql_mode_and_warnings(sql: &str, sql_mode: SqlMode) -> PResult<ParseOutput> {
-    let mut parser = Parser::new_with_configuration(sql, false, sql_mode);
-    let statement = parse_one_with_parser(sql, &mut parser)?;
-    Ok(ParseOutput {
-        statement,
-        warnings: std::mem::take(&mut parser.warnings),
-    })
-}
-
 /// [`parse_with_sql_mode_and_warnings`] under a session's [`ParserConfig`].
 pub fn parse_with_sql_mode_config_and_warnings(
     sql: &str,
@@ -255,22 +245,6 @@ pub fn parse_with_sql_mode_config_and_warnings(
     config: ParserConfig,
 ) -> PResult<ParseOutput> {
     let mut parser = Parser::new_with_parser_config(sql, sql_mode, config);
-    let statement = parse_one_with_parser(sql, &mut parser)?;
-    Ok(ParseOutput {
-        statement,
-        warnings: std::mem::take(&mut parser.warnings),
-    })
-}
-
-/// Parses one statement with connection charset/collation metadata without
-/// discarding recoverable parser warnings.
-pub fn parse_with_connection_and_warnings(
-    sql: &str,
-    charset: &str,
-    collation: &str,
-) -> PResult<ParseOutput> {
-    let mut parser =
-        Parser::new_with_full_configuration(sql, false, SqlMode::default(), charset, collation);
     let statement = parse_one_with_parser(sql, &mut parser)?;
     Ok(ParseOutput {
         statement,
@@ -396,22 +370,7 @@ pub fn parse_with_config_and_connection(
     charset: &str,
     collation: &str,
 ) -> PResult<Stmt> {
-    let encodings = ParserConfig {
-        charset_client: ParserConfig::default().charset_client,
-        charset_connection: ParserConfig::default().charset_connection,
-        ..config
-    };
-    let mut parser = Parser::new_with_all_configuration(
-        sql,
-        false,
-        SqlMode::default(),
-        charset,
-        collation,
-        config.enable_window_function,
-        encodings,
-    );
-    parser.strict_double_type_check = config.enable_strict_double_type_check;
-    parse_one_with_parser(sql, &mut parser)
+    parse_with_sql_mode_config_and_connection(sql, SqlMode::default(), config, charset, collation)
 }
 
 /// Go `parser.New()`, `SetParserConfig(config)`, `SetSQLMode(sql_mode)`,
@@ -492,10 +451,9 @@ fn parse_one_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Stmt> {
         p.peek().offset
     };
     if end > start {
-        let (encoding, text) = p.source_text(&sql[start..end]);
-        stmt.set_text(encoding, text);
+        p.set_node_text(stmt.node_text_mut(), &sql[start..end]);
     }
-    let stmt = within_ast_depth(stmt, p.toks.len()).ok_or_else(|| ast_depth_error(p))?;
+    let stmt = within_ast_depth(stmt, p.toks.len()).ok_or_else(|| ast_depth_error(p.peek()))?;
     p.skip_semicolons();
     if !p.at_eof() {
         // go's parser parses the WHOLE input as a statement list: the
@@ -674,14 +632,13 @@ fn parse_multi_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Vec<Stm
             p.peek().offset
         };
         if end > source_start {
-            let (encoding, text) = p.source_text(&sql[source_start..end]);
-            statement.set_text(encoding, text);
+            p.set_node_text(statement.node_text_mut(), &sql[source_start..end]);
         }
         // Use this statement's tokens, including an EOF-equivalent token, just
         // as the single-statement entry point does. A large batch of shallow
         // statements does not need a new large-stack thread for each one.
         let statement_tokens = p.pos - token_start + 1;
-        let statement = within_ast_depth(statement, statement_tokens).ok_or_else(|| ast_depth_error(p))?;
+        let statement = within_ast_depth(statement, statement_tokens).ok_or_else(|| ast_depth_error(p.peek()))?;
         statements.push(statement);
         if !had_delimiter && !p.at_eof() {
             return Err(p.err_here("expected ';' between statements"));
@@ -743,24 +700,13 @@ struct Parser<'sql> {
     string_projection_offset: Option<usize>,
     connection_charset: &'sql str,
     connection_collation: &'sql str,
-    real_as_float: bool,
-    /// `NO_BACKSLASH_ESCAPES`: a backslash in a string literal is an
-    /// ordinary character, so `Parser::decode_string` leaves it alone.
-    /// `sql_mode` ANSI_QUOTES, which the hint scanner heeds too.
-    ansi_quotes: bool,
-    no_backslash_escapes: bool,
-    high_not_precedence: bool,
-    ignore_space: bool,
-    /// `PIPES_AS_CONCAT`: `||` builds `CONCAT(a, b)` at [`prec::CONCAT`]
-    /// instead of a boolean `OR`.
-    pipes_as_concat: bool,
+    /// Go `Parser.lexer.sqlMode`.
+    sql_mode: SqlMode,
     strict_double_type_check: bool,
     /// Go `Scanner.client`: the encoding the SQL bytes are in.
     charset_client: Encoding,
     /// Go `Scanner.connection`: the encoding string literals convert to.
     charset_connection: Encoding,
-    /// Go `sqlMode.HasStrictMode()` as the scanner reads it.
-    strict_mode: bool,
     warnings: Vec<HintDiagnostic>,
     paren_depth_error: Option<ParseError>,
     recursive_ast_depth_error: Option<ParseError>,
@@ -855,10 +801,7 @@ fn recursive_ast_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
         if is_unary {
             unary_depth += 1;
             if unary_depth > MAX_AST_DEPTH {
-                return Some(depth_limit_error(
-                    format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"),
-                    token,
-                ));
+                return Some(ast_depth_error(token));
             }
         } else {
             unary_depth = 0;
@@ -867,10 +810,7 @@ fn recursive_ast_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
         if token.kind == TokenKind::Keyword && token.text.eq_ignore_ascii_case("CASE") {
             case_depth += 1;
             if case_depth > MAX_AST_DEPTH {
-                return Some(depth_limit_error(
-                    format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"),
-                    token,
-                ));
+                return Some(ast_depth_error(token));
             }
         } else if token.kind == TokenKind::Keyword
             && token.text.eq_ignore_ascii_case("END")
@@ -929,8 +869,8 @@ fn within_ast_depth(stmt: Stmt, tokens: usize) -> Option<Stmt> {
         .expect("AST depth checker thread panicked")
 }
 
-fn ast_depth_error(p: &Parser) -> ParseError {
-    depth_limit_error(format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"), p.peek())
+fn ast_depth_error(token: &BorrowedToken<'_>) -> ParseError {
+    depth_limit_error(format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"), token)
 }
 
 /// Go `ErrParse.GenWithStackByArgs(message, maxDepth)`: the client reads the
@@ -1022,16 +962,10 @@ impl<'sql> Parser<'sql> {
             string_projection_offset: None,
             connection_charset: charset,
             connection_collation: collation,
-            real_as_float: sql_mode.real_as_float,
-            ansi_quotes: sql_mode.ansi_quotes,
-            no_backslash_escapes: sql_mode.no_backslash_escapes,
-            high_not_precedence: sql_mode.high_not_precedence,
-            ignore_space: sql_mode.ignore_space,
-            pipes_as_concat: sql_mode.pipes_as_concat,
+            sql_mode,
             strict_double_type_check: true,
             charset_client: encodings.charset_client,
             charset_connection: encodings.charset_connection,
-            strict_mode: sql_mode.strict_mode,
             warnings: lexer_warnings
                 .into_iter()
                 .map(|message| match message.strip_prefix("[parser:8066]") {
@@ -1056,7 +990,7 @@ impl<'sql> Parser<'sql> {
     /// here, so `NO_BACKSLASH_ESCAPES` cannot be honored by one production
     /// and dropped by the next.
     fn decode_string(&self, raw: &str) -> String {
-        let lit = decode_string_with_mode(raw, self.no_backslash_escapes, self.charset_client);
+        let lit = decode_string_with_mode(raw, self.sql_mode.has_no_backslash_escapes_mode(), self.charset_client);
         self.convert2_connection(lit).0
     }
 
@@ -1083,10 +1017,10 @@ impl<'sql> Parser<'sql> {
         let (utf8_lit, error) = client
             .transform(&source, TransformOp::DECODE_REPLACE)
             .into_parts();
-        let same_encoding = client.encoding_type() == self.charset_connection.encoding_type();
+        let same_encoding = client == self.charset_connection;
         let error = error.map(|error| LiteralConversionError {
             error,
-            refused: self.strict_mode && same_encoding,
+            refused: self.sql_mode.has_strict_mode() && same_encoding,
         });
         if error.as_ref().is_some_and(|error| error.refused) {
             return (lit, error);
@@ -1144,7 +1078,7 @@ impl<'sql> Parser<'sql> {
                     let offset = token.offset;
                     let lit = decode_string_with_mode(
                         &token.text,
-                        self.no_backslash_escapes,
+                        self.sql_mode.has_no_backslash_escapes_mode(),
                         self.charset_client,
                     );
                     let Some(conversion) = self.convert2_connection(lit).1 else {
@@ -1190,12 +1124,13 @@ impl<'sql> Parser<'sql> {
         self.charset_client
     }
 
-    /// The arguments of Go's `node.SetText(p.connectionEncoding, text)` for a
-    /// slice of this parser's source: the client's exact bytes, which the
-    /// node's `Text()` decodes with the client encoding (spelling a
-    /// non-printable string literal in hex) and `OriginalText()` returns.
-    fn source_text<'t>(&self, text: &'t str) -> (Option<Encoding>, Cow<'t, [u8]>) {
-        (Some(self.text_encoding()), raw_bytes::str_to_bytes(text))
+    /// Go `Parser.setNodeText`: `text`, a slice of this parser's source, is
+    /// the node's text. `OriginalText()` returns the client's exact bytes and
+    /// `Text()` decodes them with the client encoding, spelling a non-printable
+    /// string literal in hex; `NO_BACKSLASH_ESCAPES` says how it reads one.
+    fn set_node_text(&self, node: &mut tidb_ast::NodeText, text: &str) {
+        node.set_text(Some(self.text_encoding()), raw_bytes::str_to_bytes(text));
+        node.set_no_backslash_escapes(self.sql_mode.has_no_backslash_escapes_mode());
     }
 
     /// Consumes the next token and decodes it as a string literal. The
@@ -1239,7 +1174,7 @@ impl<'sql> Parser<'sql> {
         match rest.as_bytes().first() {
             // Go's `singleAtIdentifier` keeps its literal unconverted.
             Some(b'\'') | Some(b'"') => {
-                decode_string_with_mode(rest, self.no_backslash_escapes, self.charset_client)
+                decode_string_with_mode(rest, self.sql_mode.has_no_backslash_escapes_mode(), self.charset_client)
             }
             Some(b'`') => {
                 tidb_lexer::unquote_backticks(rest, self.charset_client).into_owned()
@@ -1300,16 +1235,10 @@ impl<'sql> Parser<'sql> {
             string_projection_offset: None,
             connection_charset: tidb_mysql::DefaultCharset,
             connection_collation: tidb_mysql::DefaultCollationName,
-            real_as_float: false,
-            ansi_quotes: sql_mode.ansi_quotes,
-            no_backslash_escapes: sql_mode.no_backslash_escapes,
-            high_not_precedence: false,
-            ignore_space: false,
-            pipes_as_concat: false,
+            sql_mode,
             strict_double_type_check: true,
             charset_client: tidb_charset::find_encoding(tidb_mysql::DefaultCharset),
             charset_connection: tidb_charset::find_encoding(tidb_mysql::DefaultCharset),
-            strict_mode: false,
             warnings: Vec::new(),
             paren_depth_error: None,
             recursive_ast_depth_error: None,
@@ -1394,7 +1323,7 @@ impl<'sql> Parser<'sql> {
     fn scanned_offset(&self, token: &BorrowedToken) -> usize {
         let end = token.end_offset;
         let word = &self.source.as_bytes()[token.offset..end];
-        if !self.ignore_space || !word.first().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$')) {
+        if !self.sql_mode.has_ignore_space_mode() || !word.first().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$')) {
             return end;
         }
         let rest = &self.source[end..];
@@ -1546,12 +1475,14 @@ impl<'sql> Parser<'sql> {
     /// has been parsed.
     fn parse_do_stmt(&mut self) -> PResult<Vec<Expr>> {
         self.expect_kw(kw::DO)?;
-        let mut exprs = vec![self.parse_expression(prec::NONE)?];
-        while self.is_op(",") {
-            self.advance();
-            exprs.push(self.parse_expression(prec::NONE)?);
-        }
-        Ok(exprs)
+        self.parse_expr_list()
+    }
+
+    /// The function name as written, and its `(`.
+    pub(crate) fn parse_call_name(&mut self) -> PResult<tidb_ast::Name> {
+        let name = tidb_ast::Name::new(&*self.bump().text);
+        self.expect_op("(")?;
+        Ok(name)
     }
 
     /// Shared string-literal primitive. Source-owned callers choose the
@@ -1561,6 +1492,30 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here(message));
         }
         Ok(self.bumped_string())
+    }
+
+    /// `item [, item ...]`.
+    pub(crate) fn parse_comma_list<T>(&mut self, item: impl FnMut(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
+        self.parse_comma_list_of(0, item)
+    }
+
+    /// [`Self::parse_comma_list`] of `len` items, 0 when the length is unknown.
+    pub(crate) fn parse_comma_list_of<T>(
+        &mut self,
+        len: usize,
+        mut item: impl FnMut(&mut Self) -> PResult<T>,
+    ) -> PResult<Vec<T>> {
+        let first = item(self)?;
+        let mut items = Vec::with_capacity(match len {
+            0 if self.is_op(",") => 4,
+            len => len.max(1),
+        });
+        items.push(first);
+        while self.is_op(",") {
+            self.advance();
+            items.push(item(self)?);
+        }
+        Ok(items)
     }
 
     /// True if the token `n` positions ahead is the operator `op`.
@@ -1576,6 +1531,14 @@ impl<'sql> Parser<'sql> {
         } else {
             Err(self.err_here(&format!("expected '{op}'")))
         }
+    }
+
+    fn expect_either(&mut self, one: impl KwArg + Copy, other: impl KwArg + Copy) -> PResult<()> {
+        if !self.is_kw(one) && !self.is_kw(other) {
+            return Err(self.err_here(&format!("expected {} or {}", one.spelling(), other.spelling())));
+        }
+        self.advance();
+        Ok(())
     }
 
     fn expect_kw(&mut self, kw: impl KwArg) -> PResult<()> {
@@ -1618,11 +1581,7 @@ impl<'sql> Parser<'sql> {
             let target = tables
                 .last_mut()
                 .expect("LOCK STATS requires its first table before partitions");
-            target.partitions.push(self.parse_identifier()?);
-            while self.is_op(",") {
-                self.advance();
-                target.partitions.push(self.parse_identifier()?);
-            }
+            target.partitions = self.parse_comma_list(Self::parse_identifier)?;
             if parenthesized {
                 self.expect_op(")")?;
             }
@@ -1710,8 +1669,7 @@ impl<'sql> Parser<'sql> {
         let start = self.peek().offset;
         let mut statement = Stmt::Query(tidb_ast::NodeBox::new(self.parse_query_term()?.1));
         let end = if self.at_eof() { self.source.len() } else { self.peek().offset };
-        let (encoding, text) = self.source_text(self.source[start..end].trim());
-        statement.set_text(encoding, text);
+        self.set_node_text(statement.node_text_mut(), self.source[start..end].trim());
         Ok(explain_stmt(
             analyze,
             String::new(),
@@ -1850,14 +1808,7 @@ impl<'sql> Parser<'sql> {
             }
         } else if self.is_op("(") && self.peek_n(1).kind == TokenKind::Str {
             self.advance();
-            let mut statements = Vec::new();
-            loop {
-                statements.push(self.parse_string_lit()?);
-                if !self.is_op(",") {
-                    break;
-                }
-                self.advance();
-            }
+            let statements = self.parse_comma_list(Self::parse_string_lit)?;
             self.expect_op(")")?;
             PlanReplayerTarget::Statements(statements)
         } else if self.is_kw(kw::SLOW) {
@@ -1871,8 +1822,7 @@ impl<'sql> Parser<'sql> {
                 self.peek().offset
             };
             if end > start {
-                let (encoding, text) = self.source_text(&self.source[start..end]);
-                statement.set_text(encoding, text);
+                self.set_node_text(statement.node_text_mut(), &self.source[start..end]);
             }
             PlanReplayerTarget::Statement(Box::new(statement))
         };
@@ -1935,8 +1885,12 @@ impl<'sql> Parser<'sql> {
 
     /// Go `Identifier`: an identifier or a keyword that is not reserved.
     fn parse_identifier(&mut self) -> PResult<String> {
+        Ok(normalize_identifier(self.bump_identifier()?.text))
+    }
+
+    fn bump_identifier(&mut self) -> PResult<BorrowedToken<'sql>> {
         if is_identifier(self.peek()) && !self.is_full_outer_join_at(0) {
-            Ok(normalize_identifier(self.bump().text))
+            Ok(self.bump())
         } else {
             Err(self.err_here("expected identifier"))
         }
@@ -1945,11 +1899,7 @@ impl<'sql> Parser<'sql> {
     /// [`Parser::parse_identifier`] as a [`tidb_ast::Name`], without a heap
     /// copy for a short name.
     fn parse_identifier_name(&mut self) -> PResult<tidb_ast::Name> {
-        if is_identifier(self.peek()) && !self.is_full_outer_join_at(0) {
-            Ok(normalize_name(&self.bump().text))
-        } else {
-            Err(self.err_here("expected identifier"))
-        }
+        Ok(normalize_name(&self.bump_identifier()?.text))
     }
 
     /// Go `StringName`: a string literal or an `Identifier`.
@@ -2019,12 +1969,7 @@ impl<'sql> Parser<'sql> {
 
     /// A comma-separated list of Go `Identifier`s.
     fn parse_identifier_list(&mut self) -> PResult<Vec<String>> {
-        let mut names = vec![self.parse_identifier()?];
-        while self.is_op(",") {
-            self.advance();
-            names.push(self.parse_identifier()?);
-        }
-        Ok(names)
+        self.parse_comma_list(Self::parse_identifier)
     }
 
     /// Whether Go's `CharsetKw` starts here.

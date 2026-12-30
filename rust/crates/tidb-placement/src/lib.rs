@@ -24,13 +24,6 @@
 //! - `errors.rs` <- `errors.go`
 //!
 //! Narrowings, each named at its own definition site:
-//! - [`pd`] redeclares the `github.com/tikv/pd/client/http` value types
-//!   (`pd.Rule`, `pd.LabelConstraint`, `pd.PeerRoleType`,
-//!   `pd.LabelConstraintOp`) as local JSON DTOs with byte-identical field
-//!   names and `omitempty` behavior. Go imports that client purely for these
-//!   types; no call in this package speaks to PD, so no client comes across.
-//!   Go's `pd.GroupBundle` is not redeclared separately: Go's own
-//!   `type Bundle pd.GroupBundle` is transcreated directly as [`Bundle`].
 //! - The private `yaml_lite` module replaces `gopkg.in/yaml.v2`'s
 //!   `UnmarshalStrict` for the only two decode targets this package uses,
 //!   `[]string` and `map[string]int`. No YAML crate is reachable from this
@@ -44,11 +37,6 @@
 //! - Go's `failpoint.Inject("MockMarshalFailure")` in `(*Bundle).String`
 //!   becomes a test-only thread-local in `bundle.rs`: serializing [`Bundle`]
 //!   cannot fail, so there is nothing for a failpoint registry to flip.
-//!
-//! `pd.Rule`'s Go `Clone` is a shallow struct copy that shares the constraint
-//! slices; the Rust clone is deep. No caller mutates a shared element in place
-//! — every mutation replaces the whole slice — so the two are observationally
-//! identical.
 //!
 //! Go's `newRulesWithDictConstraints` iterates a `map[string]int`, so the rules
 //! it emits arrive in a random order; the Rust port keeps the source order of
@@ -64,9 +52,11 @@ mod common;
 mod constraint;
 mod constraints;
 mod errors;
-pub mod pd;
 mod rule;
 mod yaml_lite;
+
+/// Go's import name of PD's `client/http` package.
+pub use tikv_client::pd_http as pd;
 
 pub use bundle::{
     get_range_start_and_end_key_hex, new_bundle, new_bundle_from_constraints_options,

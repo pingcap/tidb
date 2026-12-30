@@ -245,19 +245,17 @@ impl JobArgs for RenameTablesArgs {
         } else {
             old_table_names.get()
         };
-        let infos = (0..old_schema_ids.len())
-            .map(|index| {
-                Some(GoShared::new(RenameTableArgs {
-                    old_schema_id: old_schema_ids.get(index),
-                    old_schema_name: old_schema_names.read().get(index),
-                    old_table_name: old_table_names.get(index),
-                    new_schema_id: new_schema_ids.read().get(index),
-                    new_table_name: new_table_names.read().get(index),
-                    table_id: table_ids.read().get(index),
-                    ..Default::default()
-                }))
-            })
-            .collect();
+        let infos = get_rename_tables_args_from_v1(
+            &old_schema_ids,
+            &old_schema_names.get(),
+            &old_table_names,
+            &new_schema_ids.get(),
+            &new_table_names.get(),
+            &table_ids.get(),
+        )
+        .into_iter()
+        .map(|info| Some(GoShared::new(info)))
+        .collect();
         Ok(Some(GoShared::new(Self {
             rename_table_infos: GoField::new(GoSharedPointerSlice::from_handles(infos)),
         })))

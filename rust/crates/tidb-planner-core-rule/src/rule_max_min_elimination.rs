@@ -25,7 +25,7 @@ use tidb_expr::simple_expr::extract_columns;
 use tidb_planner_core_operator_logicalop::aggregation::{AGG_FUNC_MAX, AGG_FUNC_MIN};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::{build_logical_join_schema, BaseLogicalPlan, LogicalAggregation, LogicalJoin, LogicalLimit, LogicalPlan, LogicalSelection, LogicalSort};
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_base::PlanError;
 
 fn check_column_can_use_index(
@@ -39,7 +39,7 @@ fn check_column_can_use_index(
             opt_prefix_index_single_scan: ctx.opt_prefix_index_single_scan,
             ..ctx.estimator_options.ranger_options()
         };
-        tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+        tidb_ranger::detacher::detach_cond_and_build_range_for_index(
             &conditions,
             columns,
             lengths,
@@ -273,9 +273,9 @@ fn compose_by_inner_join(
     for aggregation in aggregations {
         let right = LogicalPlan::Aggregation(Box::new(aggregation));
         let base = BaseLogicalPlan::new(ctx.allocator, LogicalJoin::TYPE, query_block_offset);
-        let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
+        let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, JoinType::Inner)));
         join.set_children(vec![plan, right]);
-        let schema = build_logical_join_schema(LogicalJoinType::Inner, &join);
+        let schema = build_logical_join_schema(JoinType::Inner, &join);
         join.base_mut().base.set_schema(schema);
         plan = join;
     }
@@ -410,7 +410,7 @@ mod tests {
         let mut base = BaseLogicalPlan::new(&allocator, DataSource::TYPE, 0);
         base.base
             .set_schema(Some(Schema::new(vec![handle.clone(), other.clone()])));
-        let table = AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
+        let table = AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
         let mut source = DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { indices: tidb_model::GoSharedPointerSlice::from_handles((vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
                 id: 11,

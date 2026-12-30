@@ -148,8 +148,11 @@ pub(crate) fn catalog_tables<S: MetaSnapshot>(
             tables
                 .iter()
                 .map(|info| {
-                    let names = tidb_ddl_build::label_rules::LabelRuleTable::from_table_info(info);
-                    tidb_ddl_pdjournal::owner::CatalogTable { name: names.name, id: names.id, partitions: names.partitions }
+                    tidb_ddl_pdjournal::owner::CatalogTable {
+                        name: info.name.lowercase().to_owned(),
+                        id: info.id,
+                        partitions: tidb_ddl_build::label_rules::partitions(info),
+                    }
                 })
                 .collect(),
         ));

@@ -128,26 +128,6 @@ pub fn lock_table(
     Ok(next)
 }
 
-/// [`lock_table`] applied in one step, for a catalog without Go's lock job:
-/// the lock lands on the `public` state `onLockTables` ends in, `TS` the
-/// writing transaction's start.
-///
-/// # Errors
-///
-/// As [`lock_table`].
-pub fn lock_table_in_one_step(
-    table: &str,
-    lock: Option<&TableLockInfo>,
-    tp: TableLockType,
-    info: &SessionInfo,
-    ts: u64,
-) -> Result<TableLockInfo, MysqlError> {
-    let mut next = lock_table(table, lock, tp, info)?;
-    next.state = TableLockState::PUBLIC;
-    next.ts = ts;
-    Ok(next)
-}
-
 /// Go `ddl.unlockTable`: the lock after `info` lets go of it (or after
 /// `ADMIN CLEANUP TABLE LOCK`, `is_cleanup`), `None` when nothing changes
 /// (Go's `needUpdateTableInfo == false`).

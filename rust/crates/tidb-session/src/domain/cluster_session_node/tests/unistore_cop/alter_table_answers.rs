@@ -57,13 +57,8 @@ fn widen_legacy_zero_length_column() {
         .write()
         .set_origin_default_value(tidb_model::ColumnDefaultValue::string_bytes("a"))
         .unwrap();
-    stack
-        .factory
-        .meta_store
-        .get()
-        .unwrap()
-        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-            tidb_meta::transaction::Mutator::new(txn).update_table(schema_id, &mut legacy.clone_like_go())
+    tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**stack.factory.store.get().unwrap(), true, |_, txn| {
+            Ok(tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).update_table(schema_id, &mut legacy.clone_like_go())?)
         })
         .unwrap();
     tk.must_exec("alter table t comment = 'reload'");

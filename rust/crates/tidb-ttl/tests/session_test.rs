@@ -47,42 +47,14 @@ use tidb_jemalloc as _;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use tidb_datatype::{CoreTime, Datum, Time, TimeType};
+
 use tidb_sqlkiller::{KillSignal, SqlKiller};
-use tidb_timeutil::TimeZone;
+use tidb_timeutil::SessionTimeZone;
 
 use tidb_ttl::session::{
-    ResultRow, Session, SessionContext, SessionError, TtlSession, TxnMode,
+    Session, SessionContext, SessionError, TtlSession, TxnMode,
 };
 use tidb_ttl_metrics::{new_phase_tracer, PhaseTracer, PhaseTracerExt};
-
-/// A row that is never read: these tests exercise statement flow, not results.
-#[derive(Debug, Clone)]
-struct NoRow;
-
-impl From<Vec<Datum>> for NoRow {
-    fn from(_datums: Vec<Datum>) -> Self {
-        NoRow
-    }
-}
-
-impl ResultRow for NoRow {
-    fn is_null(&self, _col_idx: usize) -> bool {
-        true
-    }
-    fn get_int64(&self, _col_idx: usize) -> i64 {
-        0
-    }
-    fn get_string(&self, _col_idx: usize) -> String {
-        String::new()
-    }
-    fn get_bytes(&self, _col_idx: usize) -> Vec<u8> {
-        Vec::new()
-    }
-    fn get_time(&self, _col_idx: usize) -> Time {
-        Time::new(CoreTime::default(), TimeType::DateTime, 0).unwrap()
-    }
-}
 
 /// The scripted stand-in for `sessionctx.Context`.
 struct MockContext {
@@ -92,7 +64,7 @@ struct MockContext {
     statement_job_ids: Mutex<Vec<String>>,
     /// SQL text that must fail, with the error it fails with.
     fail_on: Option<(String, String)>,
-    session_time_zone: Option<TimeZone>,
+    session_time_zone: Option<SessionTimeZone>,
     global_time_zone_var: String,
     session_time_zone_var: String,
     killer: SqlKiller,
@@ -123,12 +95,11 @@ impl MockContext {
 }
 
 /// `Asia/Shanghai`, resolved the way `GlobalTimeZone` resolves it.
-fn shanghai() -> TimeZone {
+fn shanghai() -> SessionTimeZone {
     tidb_timeutil::parse_time_zone("Asia/Shanghai").unwrap()
 }
 
 impl SessionContext for MockContext {
-    type Row = NoRow;
     type Store = ();
     type InfoSchema = ();
     type SessionVars = SessionHandle;
@@ -155,13 +126,13 @@ impl SessionContext for MockContext {
         Ok(self.session_time_zone_var.clone())
     }
 
-    fn time_zone(&self) -> Option<TimeZone> {
+    fn time_zone(&self) -> Option<SessionTimeZone> {
         self.session_time_zone.clone()
     }
 
-    fn location(&self) -> TimeZone {
-        self.session_time_zone.clone().unwrap_or(TimeZone::Fixed {
-            name: String::new(),
+    fn location(&self) -> SessionTimeZone {
+        self.session_time_zone.clone().unwrap_or(SessionTimeZone::Fixed {
+            name: "".into(),
             offset_secs: 0,
         })
     }
@@ -371,8 +342,8 @@ fn test_session_global_time_zone() {
     let se = TtlSession::new(sctx, Box::new(|| {}));
     assert_eq!(
         se.global_time_zone(&tidb_gocontext::Context::background()).unwrap(),
-        TimeZone::Fixed {
-            name: String::new(),
+        SessionTimeZone::Fixed {
+            name: "".into(),
             offset_secs: 2 * 3600,
         }
     );

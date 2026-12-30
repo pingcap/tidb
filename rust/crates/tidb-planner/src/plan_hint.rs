@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use tidb_ast::{Hint, HintKind, HintTable, LeadingElement};
 use tidb_hint::{generate_qb_name, remove_duplicated_hints, NodeType};
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::store_type::StoreType;
 
@@ -31,23 +31,6 @@ pub trait HintCatalog {
 
     /// Go `TableInfo.PKIsHandle || TableInfo.IsCommonHandle`.
     fn has_clustered_primary_key(&self, table_id: i64) -> bool;
-}
-
-/// Go's `flatOperator.StoreType`: root operators run in TiDB.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Store {
-    TiDb,
-    TiKv,
-    TiFlash,
-}
-
-impl Store {
-    fn of_reader(store: StoreType) -> Self {
-        match store {
-            StoreType::TiFlash => Self::TiFlash,
-            _ => Self::TiKv,
-        }
-    }
 }
 
 /// Go `GenHintsFromFlatPlan`.
@@ -78,7 +61,7 @@ pub fn gen_hints_from_physical_plan(
     };
     let mut flat = Vec::new();
     let mut ctes = Vec::new();
-    flatten(select_plan, Store::TiDb, &mut flat, &mut ctes);
+    flatten(select_plan, StoreType::TiDb, &mut flat, &mut ctes);
 
     let context = HintContext {
         catalog,
@@ -91,8 +74,8 @@ pub fn gen_hints_from_physical_plan(
     let mut visited_join_ids = HashSet::new();
     for (operator, store) in &flat {
         context.gen_hints_from_single(operator, *store, &mut hints);
-        if operator.join_type().is_some() {
-            if let Some(hint) = context.gen_join_order_hint(operator, &mut visited_join_ids) {
+        if operator.get_join_type().is_some() {
+            if let Some(hint) = context.gen_join_order_hint_from_root_physical_join(operator, &mut visited_join_ids) {
                 hints.push(hint);
             }
         }
@@ -104,13 +87,13 @@ pub fn gen_hints_from_physical_plan(
             .into_iter()
             .flatten()
         {
-            flatten(part, Store::TiDb, &mut cte_flat, &mut nested);
+            flatten(part, StoreType::TiDb, &mut cte_flat, &mut nested);
         }
         // The definition itself and every coprocessor operator are skipped.
-        for (operator, store) in cte_flat.iter().filter(|(_, store)| *store == Store::TiDb) {
+        for (operator, store) in cte_flat.iter().filter(|(_, store)| *store == StoreType::TiDb) {
             context.gen_hints_from_single(operator, *store, &mut hints);
-            if operator.join_type().is_some() {
-                if let Some(hint) = context.gen_join_order_hint(operator, &mut visited_join_ids) {
+            if operator.get_join_type().is_some() {
+                if let Some(hint) = context.gen_join_order_hint_from_root_physical_join(operator, &mut visited_join_ids) {
                     hints.push(hint);
                 }
             }
@@ -123,47 +106,47 @@ pub fn gen_hints_from_physical_plan(
 /// operator's store type.
 fn flatten<'a>(
     plan: &'a PhysicalPlan,
-    store: Store,
-    out: &mut Vec<(&'a PhysicalPlan, Store)>,
+    store: StoreType,
+    out: &mut Vec<(&'a PhysicalPlan, StoreType)>,
     ctes: &mut Vec<&'a tidb_planner_core_operator_physicalop::PhysicalCTE>,
 ) {
     out.push((plan, store));
     match plan {
         PhysicalPlan::TableReader(reader) => {
             if let Some(table_plan) = reader.table_plan.as_ref() {
-                flatten(table_plan, Store::of_reader(reader.store_type), out, ctes);
+                flatten(table_plan, reader.store_type, out, ctes);
             }
         }
         PhysicalPlan::IndexReader(reader) => {
             if let Some(index_plan) = reader.index_plan.as_ref() {
-                flatten(index_plan, Store::TiKv, out, ctes);
+                flatten(index_plan, StoreType::TiKv, out, ctes);
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
             if let Some(index_plan) = reader.index_plan.as_ref() {
-                flatten(index_plan, Store::TiKv, out, ctes);
+                flatten(index_plan, StoreType::TiKv, out, ctes);
             }
             if let Some(table_plan) = reader.table_plan.as_ref() {
-                flatten(table_plan, Store::TiKv, out, ctes);
+                flatten(table_plan, StoreType::TiKv, out, ctes);
             }
         }
         PhysicalPlan::IndexMergeReader(reader) => {
             for partial in &reader.partial_plans_raw {
-                flatten(partial, Store::TiKv, out, ctes);
+                flatten(partial, StoreType::TiKv, out, ctes);
             }
             if let Some(table_plan) = reader.table_plan.as_ref() {
-                flatten(table_plan, Store::TiKv, out, ctes);
+                flatten(table_plan, StoreType::TiKv, out, ctes);
             }
         }
         PhysicalPlan::ShuffleReceiver(receiver) => {
             // The receiver's data source is rendered below it, outside the
             // workers.
-            flatten(&receiver.data_source, Store::TiDb, out, ctes);
+            flatten(&receiver.data_source, StoreType::TiDb, out, ctes);
         }
         PhysicalPlan::CTE(cte) => {
             // Only a CTE executed in TiDB is flattened separately.
             let id_for_storage = cte.cte.read().unwrap().id_for_storage;
-            if store == Store::TiDb
+            if store == StoreType::TiDb
                 && !ctes.iter().any(|seen| seen.cte.read().unwrap().id_for_storage == id_for_storage)
             {
                 ctes.push(cte);
@@ -222,14 +205,14 @@ impl HintContext<'_> {
         match scan {
             PhysicalPlan::TableScan(scan) => Some(ScanNames {
                 db: scan.db_name.to_string(),
-                table: self.table_display_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
+                table: self.get_table_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
                 keep_order: scan.keep_order,
                 index_name: None,
                 table_id: scan.physical_table_id,
             }),
             PhysicalPlan::IndexScan(scan) => Some(ScanNames {
                 db: scan.db_name.to_string(),
-                table: self.table_display_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
+                table: self.get_table_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
                 keep_order: scan.keep_order,
                 index_name: Some(scan.index_name.to_string()),
                 table_id: scan.physical_table_id,
@@ -239,7 +222,7 @@ impl HintContext<'_> {
     }
 
     /// Go `getTableName`: the alias when there is one.
-    fn table_display_name(&self, table_id: i64, as_name: Option<&str>) -> Option<String> {
+    fn get_table_name(&self, table_id: i64, as_name: Option<&str>) -> Option<String> {
         match as_name {
             Some(name) if !name.is_empty() => Some(name.to_owned()),
             _ => self.catalog.table_name(table_id),
@@ -251,14 +234,14 @@ impl HintContext<'_> {
     }
 
     /// Go `genHintsFromSingle`.
-    fn gen_hints_from_single(&self, plan: &PhysicalPlan, store: Store, res: &mut Vec<Hint>) {
+    fn gen_hints_from_single(&self, plan: &PhysicalPlan, store: StoreType, res: &mut Vec<Hint>) {
         let Some(qb_name) = self.qb_name(plan.query_block_offset()) else {
             return;
         };
         let qb = || Some(qb_name.clone());
         match plan {
             PhysicalPlan::Limit(_) | PhysicalPlan::TopN(_) => {
-                if store == Store::TiKv {
+                if store == StoreType::TiKv {
                     res.push(hint("LIMIT_TO_COP", HintKind::Nullary { qb_name: qb() }));
                 }
             }
@@ -341,13 +324,13 @@ impl HintContext<'_> {
             }
             PhysicalPlan::HashAgg(_) => {
                 res.push(hint("HASH_AGG", HintKind::Nullary { qb_name: qb() }));
-                if store == Store::TiKv {
+                if store == StoreType::TiKv {
                     res.push(hint("AGG_TO_COP", HintKind::Nullary { qb_name: qb() }));
                 }
             }
             PhysicalPlan::StreamAgg(_) => {
                 res.push(hint("STREAM_AGG", HintKind::Nullary { qb_name: qb() }));
-                if store == Store::TiKv {
+                if store == StoreType::TiKv {
                     res.push(hint("AGG_TO_COP", HintKind::Nullary { qb_name: qb() }));
                 }
             }
@@ -370,7 +353,7 @@ impl HintContext<'_> {
                 }
             }
             PhysicalPlan::MergeJoin(_) => {
-                if let Some(join_hint) = self.gen_join_method_hint(
+                if let Some(join_hint) = self.gen_join_method_hint_for_single_physical_join(
                     "MERGE_JOIN",
                     plan.query_block_offset(),
                     false,
@@ -383,7 +366,7 @@ impl HintContext<'_> {
                 let children = plan.children();
                 // Semi joins do not support hash_join_[build|probe].
                 if join.join_type.is_semi_join() {
-                    if let Some(join_hint) = self.gen_join_method_hint(
+                    if let Some(join_hint) = self.gen_join_method_hint_for_single_physical_join(
                         "HASH_JOIN",
                         plan.query_block_offset(),
                         false,
@@ -403,14 +386,14 @@ impl HintContext<'_> {
                 } else {
                     (&children[0], &children[1])
                 };
-                if let Some(join_hint) = self.gen_join_method_hint(
+                if let Some(join_hint) = self.gen_join_method_hint_for_single_physical_join(
                     "HASH_JOIN_BUILD",
                     plan.query_block_offset(),
                     true,
                     &[build, probe],
                 ) {
                     res.push(join_hint);
-                } else if let Some(join_hint) = self.gen_join_method_hint(
+                } else if let Some(join_hint) = self.gen_join_method_hint_for_single_physical_join(
                     "HASH_JOIN_PROBE",
                     plan.query_block_offset(),
                     true,
@@ -427,7 +410,7 @@ impl HintContext<'_> {
                     "INL_JOIN"
                 };
                 let children = plan.children();
-                if let Some(join_hint) = self.gen_join_method_hint(
+                if let Some(join_hint) = self.gen_join_method_hint_for_single_physical_join(
                     name,
                     plan.query_block_offset(),
                     true,
@@ -475,7 +458,7 @@ impl HintContext<'_> {
     }
 
     /// Go `genJoinMethodHintForSinglePhysicalJoin`.
-    fn gen_join_method_hint(
+    fn gen_join_method_hint_for_single_physical_join(
         &self,
         name: &str,
         parent_qb_offset: i32,
@@ -485,7 +468,7 @@ impl HintContext<'_> {
         if parent_qb_offset == -1 {
             return None;
         }
-        let (tables, hint_qb_name) = self.gen_hint_tables_for_join_nodes(children, parent_qb_offset);
+        let (tables, hint_qb_name) = self.gen_hint_tbl_for_join_nodes(children, parent_qb_offset);
         let first = tables.iter().flatten().next()?.clone();
         if only_first_table && tables.first().is_none_or(Option::is_none) {
             return None;
@@ -500,7 +483,7 @@ impl HintContext<'_> {
     }
 
     /// Go `genHintTblForJoinNodes`.
-    fn gen_hint_tables_for_join_nodes(
+    fn gen_hint_tbl_for_join_nodes(
         &self,
         joined_nodes: &[&PhysicalPlan],
         parent_qb_offset: i32,
@@ -510,7 +493,7 @@ impl HintContext<'_> {
         let mut guessed = HashSet::new();
         for plan in joined_nodes {
             let Some((offset, guess, table)) =
-                self.gen_hint_table_for_single_join_node(plan, parent_qb_offset)
+                self.gen_hint_tbl_for_single_join_node(plan, parent_qb_offset)
             else {
                 offsets.push(-1);
                 tables.push(None);
@@ -557,7 +540,7 @@ impl HintContext<'_> {
     }
 
     /// Go `genHintTblForSingleJoinNode`.
-    fn gen_hint_table_for_single_join_node(
+    fn gen_hint_tbl_for_single_join_node(
         &self,
         join_node: &PhysicalPlan,
         parent_offset: i32,
@@ -614,7 +597,7 @@ impl HintContext<'_> {
     }
 
     /// Go `genJoinOrderHintFromRootPhysicalJoin`.
-    fn gen_join_order_hint(
+    fn gen_join_order_hint_from_root_physical_join(
         &self,
         plan: &PhysicalPlan,
         visited: &mut HashSet<i32>,
@@ -622,13 +605,13 @@ impl HintContext<'_> {
         if visited.contains(&plan.id()) {
             return None;
         }
-        let group = extract_ordered_join_group(plan, visited, 1);
+        let group = extract_ordered_physical_join_group(plan, visited, 1);
         // Two tables need no join order hint.
         if group.len() <= 2 {
             return None;
         }
         let (tables, hint_qb_name) =
-            self.gen_hint_tables_for_join_nodes(&group, plan.query_block_offset());
+            self.gen_hint_tbl_for_join_nodes(&group, plan.query_block_offset());
         if tables.iter().any(Option::is_none) {
             return None;
         }
@@ -647,7 +630,7 @@ impl HintContext<'_> {
 }
 
 /// Go `extractOrderedPhysicalJoinGroup`.
-fn extract_ordered_join_group<'a>(
+fn extract_ordered_physical_join_group<'a>(
     plan: &'a PhysicalPlan,
     visited: &mut HashSet<i32>,
     depth: usize,
@@ -661,8 +644,8 @@ fn extract_ordered_join_group<'a>(
     }
     // The only join types join reorder supports.
     if !matches!(
-        plan.join_type(),
-        Some(LogicalJoinType::Inner | LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter)
+        plan.get_join_type(),
+        Some(JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter)
     ) {
         return Vec::new();
     }
@@ -670,14 +653,14 @@ fn extract_ordered_join_group<'a>(
     if children.len() < 2 {
         return Vec::new();
     }
-    let child0_is_join = children[0].join_type().is_some();
-    let child1_is_join = children[1].join_type().is_some();
+    let child0_is_join = children[0].get_join_type().is_some();
+    let child1_is_join = children[1].get_join_type().is_some();
     let mut child_group = Vec::new();
     if child0_is_join {
-        child_group = extract_ordered_join_group(&children[0], visited, depth + 1);
+        child_group = extract_ordered_physical_join_group(&children[0], visited, depth + 1);
     }
     if child1_is_join {
-        child_group = extract_ordered_join_group(&children[1], visited, depth + 1);
+        child_group = extract_ordered_physical_join_group(&children[1], visited, depth + 1);
     }
     // A bushy join is not supported.
     if child0_is_join && child1_is_join {

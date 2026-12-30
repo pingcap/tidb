@@ -136,7 +136,7 @@ fn histogram_to_json(
         let bound = |value: &Datum| {
             if column_bounds {
                 value
-                    .sql_bytes()
+                    .to_bytes()
                     .map(|bytes| encode_to_string(&bytes))
                     .map_err(|error| LoadStatsError::Convert(error.to_string()))
             } else {
@@ -177,10 +177,9 @@ fn cmsketch_to_json(
     let top_n = topn.map(|topn| {
         topn.entries()
             .iter()
-            .enumerate()
-            .map(|(index, entry)| {
+            .map(|entry| {
                 Some(JsonCmSketchTopN {
-                    data: Some(topn.with_resolved_bytes(index, encode_to_string)),
+                    data: Some(encode_to_string(&entry.encoded)),
                     count: entry.count,
                 })
             })

@@ -102,12 +102,12 @@ impl AutoPreSplitPlanner<'_> {
         idx_info: &IndexInfo,
         boundary_cache: &mut HashMap<i64, AutoPreSplitBoundary>,
     ) -> Result<AutoPreSplitPlan, DdlPlanError> {
-        let (stats, leading_col) = match self.check_eligibility(idx_info) {
+        let (stats, leading_col) = match self.check_auto_pre_split_eligibility(idx_info) {
             Ok(eligible) => eligible,
             Err(reason) => return Ok(AutoPreSplitPlan::Skipped(reason)),
         };
         let boundary = boundary_cache.entry(leading_col.read().id).or_insert_with(|| {
-            match self.plan_boundaries(ctx, &stats, &leading_col) {
+            match self.plan_auto_pre_split_boundaries(ctx, &stats, &leading_col) {
                 Ok(boundary) => boundary,
                 Err(error) => AutoPreSplitBoundary::Failed(error),
             }
@@ -132,7 +132,7 @@ impl AutoPreSplitPlanner<'_> {
 
     /// Go `checkAutoPreSplitEligibility`: the table's statistics and the
     /// index's leading column, or why the index is not split.
-    fn check_eligibility(
+    fn check_auto_pre_split_eligibility(
         &self,
         idx_info: &IndexInfo,
     ) -> Result<(std::sync::Arc<tidb_stats::Table>, GoShared<ColumnInfo>), String> {
@@ -185,7 +185,7 @@ impl AutoPreSplitPlanner<'_> {
     }
 
     /// Go `planAutoPreSplitBoundaries`.
-    fn plan_boundaries(
+    fn plan_auto_pre_split_boundaries(
         &self,
         ctx: &Context,
         stats: &tidb_stats::Table,
@@ -231,11 +231,11 @@ impl AutoPreSplitPlanner<'_> {
             })?);
         }
         if let Some(top_n) = &column.top_n {
-            values.extend(self.build_top_n_values(top_n, &leading_col).map_err(|error| {
+            values.extend(self.build_auto_pre_split_top_n_values(top_n, &leading_col).map_err(|error| {
                 failed(format!("failed to build TopN auto pre-split values: {error}"))
             })?);
         }
-        values.extend(self.build_histogram_values(&column.histogram, &leading_col).map_err(|error| {
+        values.extend(self.build_auto_pre_split_histogram_values(&column.histogram, &leading_col).map_err(|error| {
             failed(format!("failed to build Histogram auto pre-split values: {error}"))
         })?);
 
@@ -252,7 +252,7 @@ impl AutoPreSplitPlanner<'_> {
 
     /// Go `newAutoPreSplitValue`.
     fn new_value(&self, value: Datum, count: u64, col_info: &ColumnInfo) -> Result<AutoPreSplitValue, String> {
-        let value = self.normalize_datum(value, col_info)?;
+        let value = self.normalize_auto_pre_split_datum(value, col_info)?;
         let encoded = tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
             .encode_key_in_timezone(self.zone, std::slice::from_ref(&value))
             .map_err(|error| error.to_string())?;
@@ -262,7 +262,7 @@ impl AutoPreSplitPlanner<'_> {
     /// Go `normalizeAutoPreSplitDatum`: the value in the column's type. A
     /// string's statistics are already its comparison bytes, which the index
     /// key must not collate again.
-    fn normalize_datum(&self, value: Datum, col_info: &ColumnInfo) -> Result<Datum, String> {
+    fn normalize_auto_pre_split_datum(&self, value: Datum, col_info: &ColumnInfo) -> Result<Datum, String> {
         if matches!(value, Datum::Null)
             || (col_info.field_type.code().is_string() && matches!(value, Datum::Bytes(_)))
         {
@@ -279,7 +279,7 @@ impl AutoPreSplitPlanner<'_> {
     }
 
     /// Go `buildAutoPreSplitTopNValues`.
-    fn build_top_n_values(&self, top_n: &TopN, col_info: &ColumnInfo) -> Result<Vec<AutoPreSplitValue>, String> {
+    fn build_auto_pre_split_top_n_values(&self, top_n: &TopN, col_info: &ColumnInfo) -> Result<Vec<AutoPreSplitValue>, String> {
         let field_type = &col_info.field_type;
         top_n
             .entries()
@@ -298,7 +298,7 @@ impl AutoPreSplitPlanner<'_> {
 
     /// Go `buildAutoPreSplitHistogramValues`: each bucket's upper bound with
     /// the bucket's own row count.
-    fn build_histogram_values(
+    fn build_auto_pre_split_histogram_values(
         &self,
         histogram: &Histogram,
         col_info: &ColumnInfo,

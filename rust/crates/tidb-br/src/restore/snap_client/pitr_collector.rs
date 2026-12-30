@@ -25,13 +25,14 @@ use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use prost::Message as _;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_objstore::storeapi::{CopySpec, Storage};
 use tidb_proto::backup::{File, IngestedSsTs, RewrittenTableId, StorageBackend};
 
 use crate::errors::{self, Result, ERR_INVALID_ARGUMENT, ERR_UNSUPPORTED_OPERATION};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 use crate::restore::restorer::BackupFileSet;
 use crate::streamhelper::MetaDataClient;
 use crate::utils::worker_pool::{ErrGroup, WorkerPool};

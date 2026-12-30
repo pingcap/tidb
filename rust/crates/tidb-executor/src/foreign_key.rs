@@ -538,21 +538,31 @@ impl FKCheckExec {
         Ok(())
     }
 
+    /// Runs `check`, reporting its runtime statistics when the statement
+    /// collects them.
+    fn with_runtime_stats(
+        &mut self,
+        ctx: &crate::StmtContext,
+        check: impl FnOnce(&mut Self) -> Result<(), DriverError>,
+    ) -> Result<(), DriverError> {
+        let source = ctx.executor_runtime_stats_source().cloned();
+        if source.is_some() {
+            self.stats = Some(FKCheckRuntimeStats::default());
+        }
+        let result = check(self);
+        if let (Some(source), Some(stats)) = (source, self.stats.take()) {
+            source.register_stats(i64::from(self.plan.id), Box::new(stats));
+        }
+        result
+    }
+
     /// Go `doCheck`, run once the statement wrote all its rows.
     fn do_check(
         &mut self,
         catalog: &SessionExtendedInfoSchema,
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
-        let source = ctx.executor_runtime_stats_source().cloned();
-        if source.is_some() {
-            self.stats = Some(FKCheckRuntimeStats::default());
-        }
-        let result = self.check(catalog, ctx);
-        if let (Some(source), Some(stats)) = (source, self.stats.take()) {
-            source.register_stats(i64::from(self.plan.id), Box::new(stats));
-        }
-        result
+        self.with_runtime_stats(ctx, |fkc| fkc.check(catalog, ctx))
     }
 
     fn check(
@@ -638,7 +648,7 @@ impl FKCheckExec {
             let handle = self.build_handle_from_fk_values(tbl, &vals, ctx)?;
             let key = Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 tbl.table_id(),
-                &handle.record_handle(),
+                &handle,
             ));
             return Ok((key, !self.plan.idx_is_exclusive));
         }
@@ -765,7 +775,7 @@ impl FKCheckExec {
                 self.to_be_locked_keys.push(Key::from_bytes(
                     tidb_tablecodec::table_key::encode_row_key_with_handle(
                         tbl.table_id(),
-                        &handle.record_handle(),
+                        &handle,
                     ),
                 ));
             }
@@ -783,15 +793,7 @@ impl FKCheckExec {
         rows: &mut [ToBeCheckedRow<'_>],
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
-        let source = ctx.executor_runtime_stats_source().cloned();
-        if source.is_some() {
-            self.stats = Some(FKCheckRuntimeStats::default());
-        }
-        let result = self.check_rows_inner(catalog, store, rows, ctx);
-        if let (Some(source), Some(stats)) = (source, self.stats.take()) {
-            source.register_stats(i64::from(self.plan.id), Box::new(stats));
-        }
-        result
+        self.with_runtime_stats(ctx, |fkc| fkc.check_rows_inner(catalog, store, rows, ctx))
     }
 
     fn check_rows_inner(
@@ -1102,7 +1104,7 @@ pub(crate) fn gen_cascade_delete_ast(
     tidb_ast::DeleteStmt {
         with: None,
         hints: Default::default(),
-        priority: tidb_ast::StatementPriority::default(),
+        priority: tidb_mysql::Priority::default(),
         quick: false,
         ignore: false,
         kind: tidb_ast::DeleteKind::Single(gen_table_refs_ast(schema, table, idx)),
@@ -1147,7 +1149,7 @@ pub(crate) fn gen_cascade_update_ast(
     tidb_ast::UpdateStmt {
         with: None,
         hints: Default::default(),
-        priority: tidb_ast::StatementPriority::default(),
+        priority: tidb_mysql::Priority::default(),
         ignore: false,
         kind: tidb_ast::UpdateKind::Single(gen_table_refs_ast(schema, table, idx)),
         assignments,
@@ -1180,7 +1182,7 @@ fn gen_table_refs_ast(schema: &str, table: &str, idx: Option<&str>) -> tidb_ast:
         hints: idx
             .filter(|idx| !idx.is_empty())
             .map(|idx| tidb_ast::IndexHint {
-                kind: tidb_ast::IndexHintKind::Use,
+                kind: tidb_ast::IndexHintType::Use,
                 scope: tidb_ast::IndexHintScope::All,
                 indexes: vec![idx.to_owned()],
             })

@@ -16,6 +16,7 @@ name = "gostd"
 base64-simd = "0.8"
 itoa = "1"
 memchr = "2"
+serde = "1"
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 utf8_iter = "1"
 

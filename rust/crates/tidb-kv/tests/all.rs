@@ -20,7 +20,6 @@
 use tidb_jemalloc as _;
 mod gc_safe_point_realtikv_source;
 mod gc_safe_point_source;
-mod interface_source;
 mod kv_package_source;
 mod primitives;
 mod resource_group_tag_source;

@@ -175,7 +175,7 @@ impl CteProducer {
 }
 
 /// Go `getCorColHashCode`: `codec.HashCode` of the bound value.
-fn cor_col_hash_code(column: &tidb_expr::column::CorrelatedColumn) -> Vec<u8> {
+fn get_cor_col_hash_code(column: &tidb_expr::column::CorrelatedColumn) -> Vec<u8> {
     let value = column.data.as_ref().map_or(Datum::Null, |data| {
         data.read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -200,7 +200,7 @@ impl CteProducer {
         cor_cols: Vec<tidb_expr::column::CorrelatedColumn>,
     ) -> Self {
         let key_col_idx = (0..output_types.len()).collect();
-        let cor_col_hash_codes = cor_cols.iter().map(cor_col_hash_code).collect();
+        let cor_col_hash_codes = cor_cols.iter().map(get_cor_col_hash_code).collect();
         Self {
             seed,
             recursive,
@@ -229,7 +229,7 @@ impl CteProducer {
     fn check_and_update_cor_col_hash_code(&mut self) -> bool {
         let mut changed = false;
         for (column, code) in self.cor_cols.iter().zip(&mut self.cor_col_hash_codes) {
-            let new_code = cor_col_hash_code(column);
+            let new_code = get_cor_col_hash_code(column);
             if new_code != *code {
                 changed = true;
                 *code = new_code;

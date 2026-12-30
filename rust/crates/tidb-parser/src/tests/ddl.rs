@@ -222,8 +222,8 @@ fn drop_index_leaf_grammar_preserves_typed_options() {
     assert!(statement.if_exists);
     assert_eq!(statement.name, "idx_a");
     assert_eq!(statement.table, vec!["app", "orders"]);
-    assert_eq!(statement.online.algorithm, Some(tidb_ast::IndexAlgorithm::Inplace));
-    assert_eq!(statement.online.lock, Some(tidb_ast::IndexLock::Exclusive));
+    assert_eq!(statement.online.algorithm, tidb_ast::AlgorithmType::Inplace);
+    assert_eq!(statement.online.lock, tidb_ast::LockType::Exclusive);
     assert!(!statement.is_hypo);
 
     let hypo = parse("drop hypo index hypo_idx on app.orders").expect("parse DROP HYPO INDEX");
@@ -245,8 +245,8 @@ fn drop_index_leaf_grammar_preserves_typed_options() {
         .parse_drop_index()
         .expect("parse Go-supported default options");
     assert!(default_options.at_eof());
-    assert_eq!(statement.online.algorithm, None);
-    assert_eq!(statement.online.lock, None);
+    assert_eq!(statement.online.algorithm, tidb_ast::AlgorithmType::Default);
+    assert_eq!(statement.online.lock, tidb_ast::LockType::Default);
 
     let mut invalid_algorithm = Parser::new("drop index idx_a on t algorithm unknown");
     assert!(invalid_algorithm.parse_drop_index().is_err());

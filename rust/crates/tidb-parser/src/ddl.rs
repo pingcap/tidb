@@ -17,8 +17,8 @@
 use tidb_ast::{
     AdminStmt, AlterOrderItem, AlterPartitionAction, AlterTableAction,
     AlterTableStmt, AnalyzeTableStmt, ColumnOption, ColumnPosition, CompactReplicaKind,
-    CreateTableTemporary, CreateViewStmt, DatabaseOption, DdlStmt, 
-    DropIndexStmt, DropTableStmt, DropTemporary, Expr, FlashbackDatabaseStmt,
+    TemporaryKeyword, CreateViewStmt, DatabaseOption, DdlStmt, 
+    DropIndexStmt, DropTableStmt, Expr, FlashbackDatabaseStmt,
     FlashbackTableStmt, FlashbackToTimestampStmt, OptimizeTableStmt,
     RecoverTableStmt, RenameTableStmt, RepairTableStmt, SplitOption, SplitRegionStmt,
     Stmt, TableConstraint, TableLock, TableLockType, UserSpec, ViewAlgorithm, ViewCheckOption, ViewSecurity,
@@ -114,11 +114,7 @@ impl<'sql> Parser<'sql> {
             if self.starts_flashback_point() {
                 return Err(self.err_at(1, "expected a table name"));
             }
-            let mut tables = vec![self.parse_table_name()?];
-            while self.is_op(",") {
-                self.advance();
-                tables.push(self.parse_table_name()?);
-            }
+            let mut tables = self.parse_comma_list(Self::parse_table_name)?;
             if tables.len() > 1 || self.starts_flashback_point() {
                 return self.parse_flashback_to_point(tables, String::new());
             }
@@ -191,11 +187,7 @@ impl<'sql> Parser<'sql> {
         } else {
             return Err(self.err_here("expected TABLE"));
         }
-        let mut tables = vec![self.parse_table_name()?];
-        while self.is_op(",") {
-            self.advance();
-            tables.push(self.parse_table_name()?);
-        }
+        let tables = self.parse_comma_list(Self::parse_table_name)?;
         Ok(OptimizeTableStmt {
             no_write_to_binlog,
             tables,
@@ -217,11 +209,7 @@ impl<'sql> Parser<'sql> {
     /// same `CreateDatabaseStmt` and restores as `CREATE DATABASE`.
     pub(crate) fn parse_create_database_stmt(&mut self) -> PResult<(bool, String, Vec<DatabaseOption>)> {
         self.expect_kw(kw::CREATE)?;
-        if self.is_kw(kw::DATABASE) || self.is_kw(kw::SCHEMA) {
-            self.advance();
-        } else {
-            return Err(self.err_here("expected DATABASE or SCHEMA"));
-        }
+        self.expect_either(kw::DATABASE, kw::SCHEMA)?;
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_identifier()?;
         let options = self.parse_database_options()?;
@@ -234,11 +222,7 @@ impl<'sql> Parser<'sql> {
         &mut self,
     ) -> PResult<(Option<String>, Vec<DatabaseOption>)> {
         self.expect_kw(kw::ALTER)?;
-        if self.is_kw(kw::DATABASE) || self.is_kw(kw::SCHEMA) {
-            self.advance();
-        } else {
-            return Err(self.err_here("expected DATABASE or SCHEMA"));
-        }
+        self.expect_either(kw::DATABASE, kw::SCHEMA)?;
         let named =
             self.is_kw(kw::CHARSET) || self.is_kw(kw::ENCRYPTION) || !self.starts_alter_database_option();
         let name = if named { Some(self.parse_identifier()?) } else { None };
@@ -329,11 +313,7 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::LOCATION) {
             self.advance();
             self.expect_kw(kw::LABELS)?;
-            labels.push(self.parse_string_lit()?);
-            while self.is_op(",") {
-                self.advance();
-                labels.push(self.parse_string_lit()?);
-            }
+            labels = self.parse_comma_list(Self::parse_string_lit)?;
         }
         Ok(labels)
     }
@@ -347,12 +327,7 @@ impl<'sql> Parser<'sql> {
             self.expect_kw(kw::TABLE)?;
         }
 
-        let mut locks = vec![self.parse_table_lock()?];
-        while self.is_op(",") {
-            self.advance();
-            locks.push(self.parse_table_lock()?);
-        }
-        Ok(locks)
+        self.parse_comma_list(Self::parse_table_lock)
     }
 
     /// Go `TableLock`: a table name and `READ [LOCAL]` or `WRITE [LOCAL]`.
@@ -471,20 +446,16 @@ impl<'sql> Parser<'sql> {
             return self.parse_split_between();
         }
         self.advance();
-        let mut points = vec![self.parse_row_value()?];
-        while self.is_op(",") {
-            self.advance();
-            points.push(self.parse_row_value()?);
-        }
+        let points = self.parse_comma_list(|parser| parser.parse_row_value(0))?;
         Ok(SplitOption::By(points))
     }
 
     /// Go `SplitOptionBetween`.
     fn parse_split_between(&mut self) -> PResult<SplitOption> {
         self.expect_kw(kw::BETWEEN)?;
-        let lower = self.parse_row_value()?;
+        let lower = self.parse_row_value(0)?;
         self.expect_kw(kw::AND)?;
-        let upper = self.parse_row_value()?;
+        let upper = self.parse_row_value(0)?;
         self.expect_kw(kw::REGIONS)?;
         let regions = self.parse_int64_num()?;
         Ok(SplitOption::Between {
@@ -509,21 +480,6 @@ impl<'sql> Parser<'sql> {
         Ok((target, self.parse_split_between()?))
     }
 
-    /// Go `RowValue`: a parenthesized list of values, possibly empty.
-    pub(crate) fn parse_row_value(&mut self) -> PResult<Vec<tidb_ast::Expr>> {
-        self.expect_op("(")?;
-        let mut values = Vec::new();
-        if !self.is_op(")") {
-            values.push(self.parse_expr_or_default()?);
-            while self.is_op(",") {
-                self.advance();
-                values.push(self.parse_expr_or_default()?);
-            }
-        }
-        self.expect_op(")")?;
-        Ok(values)
-    }
-
     /// Go `CreateViewSelectOpt`: the view query with its source text.
     pub(crate) fn parse_create_view_select(&mut self) -> PResult<tidb_ast::NodeBox<tidb_ast::QueryStmt>> {
         let query_start = self.peek().offset;
@@ -539,8 +495,7 @@ impl<'sql> Parser<'sql> {
         let query_end = self.peek().offset;
         let mut query = tidb_ast::NodeBox::new(query);
         if query_end > query_start {
-            let (encoding, text) = self.source_text(self.source[query_start..query_end].trim());
-            query.set_text(encoding, text);
+            self.set_node_text(query.node_text_mut(), self.source[query_start..query_end].trim());
         }
         Ok(query)
     }
@@ -608,14 +563,7 @@ impl<'sql> Parser<'sql> {
         let mut columns = Vec::new();
         if self.is_op("(") {
             self.advance();
-            loop {
-                columns.push(self.parse_identifier()?);
-                if self.is_op(",") {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
+            columns = self.parse_comma_list(Self::parse_identifier)?;
             self.expect_op(")")?;
         }
         self.expect_kw(kw::AS)?;
@@ -659,7 +607,7 @@ impl<'sql> Parser<'sql> {
     /// whether the rows go at commit.
     fn parse_global_temporary_on_commit(
         &mut self,
-        temporary: CreateTableTemporary,
+        temporary: TemporaryKeyword,
     ) -> PResult<bool> {
         let on_commit = if self.is_kw(kw::ON) {
             self.advance();
@@ -674,7 +622,7 @@ impl<'sql> Parser<'sql> {
         } else {
             None
         };
-        if on_commit.is_some() != (temporary == CreateTableTemporary::Global) && self.at_statement_end() {
+        if on_commit.is_some() != (temporary == TemporaryKeyword::Global) && self.at_statement_end() {
             return Err(self.err_action(
                 "GLOBAL TEMPORARY and ON COMMIT DELETE ROWS must appear together",
             ));
@@ -732,6 +680,7 @@ impl<'sql> Parser<'sql> {
                 tables: vec![table],
                 partitions,
                 no_write_to_binlog: false,
+                incremental: false,
                 target,
                 options,
             })),
@@ -1142,7 +1091,7 @@ impl<'sql> Parser<'sql> {
             }
             _ if self.peek().kind == TokenKind::Ident => AlterTableAction::SetAffinityPolicy {
                 policy: self.parse_affinity_policy_literal()?,
-                no_backslash_escapes: self.no_backslash_escapes,
+                no_backslash_escapes: self.sql_mode.has_no_backslash_escapes_mode(),
             },
             _ => {
                 let mut options = Vec::new();
@@ -1167,10 +1116,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             return Ok(None);
         }
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here(expected));
-        }
-        Ok(Some(self.bumped_string()))
+        Ok(Some(self.parse_string_literal(expected)?))
     }
 
     /// `CONVERT TO CharsetKw {CharsetName | DEFAULT}`; `None` is `DEFAULT`.
@@ -1201,18 +1147,11 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_rename_table_stmt(&mut self) -> PResult<RenameTableStmt> {
         self.expect_kw(kw::RENAME)?;
         self.expect_kw(kw::TABLE)?;
-        let mut pairs = Vec::new();
-        loop {
-            let old = self.parse_table_name()?;
-            self.expect_kw(kw::TO)?;
-            let new = self.parse_table_name()?;
-            pairs.push((old, new));
-            if self.is_op(",") {
-                self.advance();
-                continue;
-            }
-            break;
-        }
+        let pairs = self.parse_comma_list(|parser| {
+            let old = parser.parse_table_name()?;
+            parser.expect_kw(kw::TO)?;
+            Ok((old, parser.parse_table_name()?))
+        })?;
         Ok(RenameTableStmt { pairs })
     }
 
@@ -1226,12 +1165,12 @@ impl<'sql> Parser<'sql> {
         let temporary = if self.is_kw(kw::GLOBAL) {
             self.advance();
             self.expect_kw(kw::TEMPORARY)?;
-            DropTemporary::Global
+            TemporaryKeyword::Global
         } else if self.is_kw(kw::TEMPORARY) {
             self.advance();
-            DropTemporary::Local
+            TemporaryKeyword::Local
         } else {
-            DropTemporary::None
+            TemporaryKeyword::None
         };
         if self.is_kw(kw::TABLE) || self.is_kw(kw::TABLES) {
             self.advance();
@@ -1245,15 +1184,7 @@ impl<'sql> Parser<'sql> {
         } else {
             false
         };
-        let mut names = Vec::new();
-        loop {
-            names.push(self.parse_table_name()?);
-            if self.is_op(",") {
-                self.advance();
-                continue;
-            }
-            break;
-        }
+        let names = self.parse_comma_list(Self::parse_table_name)?;
         if self.is_kw(kw::RESTRICT) || self.is_kw(kw::CASCADE) {
             self.advance();
         }

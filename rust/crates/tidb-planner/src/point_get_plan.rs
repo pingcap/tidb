@@ -120,7 +120,7 @@ impl<'a> PointGetTable<'a> {
         ctx: &tidb_sessionctx::StmtContext,
         locks: bool,
     ) -> Result<Option<Self>, DriverError> {
-        let Some(table_ref) = sole_table_ref(&select.from) else {
+        let Some(table_ref) = get_single_table_name_and_alias(&select.from) else {
             return Ok(None);
         };
         // Go looks at no TABLESAMPLE clause here: a point read answers it whole.
@@ -388,7 +388,7 @@ pub fn try_fast_plan(
     };
     // Go `maybeApplyPointGetMasking`, only for a real SELECT. Fail-closed:
     // when masking cannot be applied, the normal planner builds the statement.
-    if apply_point_get_masking(&mut plan, &target, catalog, ctx).is_err()
+    if maybe_apply_point_get_masking(&mut plan, &target, catalog, ctx).is_err()
         || !target.passes(catalog, ctx, &[tidb_mysql::SelectPriv])
     {
         return Ok(None);
@@ -457,7 +457,7 @@ fn fast_plan_is_allowed(select: &tidb_ast::SelectStmt, ctx: &tidb_sessionctx::St
             return false;
         }
     }
-    !ctx.stable_result_mode()
+    !ctx.check_stable_result_mode()
         && !ctx
             .optimizer_fix_control()
             .get_bool_with_default(tidb_fixcontrol::FIX_52592, false)
@@ -476,32 +476,9 @@ fn fast_point_lock_of_warnings(
     let Some(lock) = select.lock.as_ref().filter(|lock| !lock.of.is_empty()) else {
         return Some(Vec::new());
     };
-    let table_ref = sole_table_ref(&select.from)?;
-    let (database, name) = split_table_path(&table_ref.name, current_db).ok()?;
-    let mut warned = std::collections::BTreeSet::new();
+    let table_ref = get_single_table_name_and_alias(&select.from)?;
     let mut warnings = Vec::new();
-    for target in &lock.of {
-        let (target_database, target_table) = match target.as_slice() {
-            [table] => (None, table),
-            [target_database, table] => (Some(target_database), table),
-            _ => return None,
-        };
-        if target_database.is_some_and(|target| !target.go_lower_eq(database)) {
-            return None;
-        }
-        match table_ref.alias.as_deref() {
-            Some(alias) if alias.go_lower_eq(target_table) => {}
-            Some(alias) if name.go_lower_eq(target_table) => {
-                if warned.insert(target.clone()) {
-                    warnings.push(format!(
-                        "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{alias}' in OF to make the lock target explicit."
-                    ));
-                }
-            }
-            None if name.go_lower_eq(target_table) => {}
-            _ => return None,
-        }
-    }
+    crate::plan_builder::lock_targets(lock, &[table_ref], current_db, &mut |warning| warnings.push(warning.to_owned())).ok()?;
     Some(warnings)
 }
 
@@ -519,7 +496,7 @@ pub(crate) fn get_lock_wait_time(
 
 /// Go `maybeApplyPointGetMasking` (and `tryWhereIn2BatchPointGet`'s twin):
 /// builds and assigns the masking expressions of a point plan's output columns.
-fn apply_point_get_masking(
+fn maybe_apply_point_get_masking(
     plan: &mut PhysicalPlan,
     target: &PointGetTable<'_>,
     catalog: &SessionExtendedInfoSchema,
@@ -568,7 +545,7 @@ fn build_masking_exprs_for_point_get(
     if cols.is_empty() || cols.len() != names.len() {
         return Ok(None);
     }
-    let mut replace_exprs: Vec<Expression> = cols.iter().cloned().map(Expression::Column).collect();
+    let mut replace_exprs: Vec<Expression> = tidb_expr::column::column_2_exprs(&cols);
     let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
     let builder = tidb_expr::expr_util::RealFunctionBuilder::new(ctx);
     let opts = tidb_expr::expr_util::SubstituteOptions::new(&builder);
@@ -643,7 +620,7 @@ fn build_masking_exprs_for_point_get(
 
 /// Go `getSingleTableNameAndAlias`: the one table a `FROM` names, whether or not
 /// the statement narrowed it with `PARTITION (...)`.
-pub fn sole_table_ref(from: &Option<tidb_ast::Join>) -> Option<&tidb_ast::TableRef> {
+pub fn get_single_table_name_and_alias(from: &Option<tidb_ast::Join>) -> Option<&tidb_ast::TableRef> {
     let join = from.as_ref()?;
     if join.right.is_some() {
         return None;
@@ -943,9 +920,9 @@ fn get_name_value_pairs(
     pairs: &mut Vec<NameValuePair>,
     expr: &tidb_ast::Expr,
 ) -> Option<bool> {
-    use tidb_ast::{BinaryOp, Expr};
+    use tidb_ast::{Op, Expr};
     match expr {
-        Expr::Binary(BinaryOp::LogicAnd, lhs, rhs) => {
+        Expr::Binary(Op::LogicAnd, lhs, rhs) => {
             let is_table_dual =
                 get_name_value_pairs(ctx, target, pairs, lhs)? || get_name_value_pairs(ctx, target, pairs, rhs)?;
             if is_table_dual {
@@ -953,7 +930,7 @@ fn get_name_value_pairs(
             }
             Some(is_table_dual)
         }
-        Expr::Binary(BinaryOp::Eq, lhs, rhs) => {
+        Expr::Binary(Op::Eq, lhs, rhs) => {
             let (path, constant) = match (&**lhs, &**rhs) {
                 (Expr::Column(path), other) | (other, Expr::Column(path)) => (path, other),
                 _ => return None,
@@ -971,7 +948,7 @@ fn get_name_value_pairs(
                     // Go reads the constant's integer field whatever its type,
                     // so `_tidb_rowid = '1'` looks for handle 0.
                     let handle = FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
-                    (PairColumn::RowId, crate::point_get_value::point_get_value(&handle, &value)?)
+                    (PairColumn::RowId, crate::point_get_value::convert_constant_without_statement(&handle, &value)?.ok()?)
                 } else {
                     (PairColumn::Unknown, value)
                 };

@@ -32,7 +32,7 @@ use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::{compose_cnf_condition, extract_columns, extract_cor_columns};
 use tidb_exprctx::NoColumns;
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 
 use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
@@ -108,7 +108,7 @@ impl DecorrelateSolver {
         };
         if !matches!(
             apply.join.join_type,
-            LogicalJoinType::LeftOuter | LogicalJoinType::LeftOuterSemi
+            JoinType::LeftOuter | JoinType::LeftOuterSemi
         ) || apply.is_lateral
         {
             return None;
@@ -138,7 +138,7 @@ impl DecorrelateSolver {
                 // Apply(LeftOuterSemiJoin) -> Apply(SemiJoin).
                 if !matches!(
                     next.join.join_type,
-                    LogicalJoinType::LeftOuter | LogicalJoinType::LeftOuterSemi
+                    JoinType::LeftOuter | JoinType::LeftOuterSemi
                 ) {
                     return None;
                 }
@@ -213,10 +213,10 @@ impl DecorrelateSolver {
         let opts = SubstituteOptions::new(ctx.builder);
         let semi_family = matches!(
             apply.join.join_type,
-            LogicalJoinType::Semi
-                | LogicalJoinType::LeftOuterSemi
-                | LogicalJoinType::AntiSemi
-                | LogicalJoinType::AntiLeftOuterSemi
+            JoinType::Semi
+                | JoinType::LeftOuterSemi
+                | JoinType::AntiSemi
+                | JoinType::AntiLeftOuterSemi
         );
         // Each arm either lifts the operator out and returns, or hands the inner
         // plan back for Go's `NoOptimize`.
@@ -241,7 +241,7 @@ impl DecorrelateSolver {
             }
             LogicalPlan::Projection(mut proj) => {
                 let outer_columns = schema_of(&outer_plan)?;
-                let skipped = apply.join.join_type == LogicalJoinType::LeftOuter
+                let skipped = apply.join.join_type == JoinType::LeftOuter
                     && skip_decorrelate_projection_for_left_outer_apply(ctx, outer_columns, &proj);
                 let proj_schema = proj.base.base.schema().cloned().unwrap_or_default();
                 if skipped || apply.join.column_substitute_all(&proj_schema, &proj.exprs, outer_columns, &opts) {
@@ -341,7 +341,7 @@ impl DecorrelateSolver {
         agg: &mut LogicalAggregation,
     ) -> Result<LogicalPlan, PlanError> {
         let inner_plan = only_child(&mut agg.base)?;
-        apply.join.join_type = LogicalJoinType::LeftOuter;
+        apply.join.join_type = JoinType::LeftOuter;
         agg.base.base.set_schema(apply.base().base.schema().cloned());
         agg.group_by_items = column_2_exprs(&outer_columns.pk_or_uk[0]).into();
         let mut new_agg_funcs = Vec::with_capacity(outer_columns.len() + agg.agg_funcs.len());
@@ -399,7 +399,7 @@ impl DecorrelateSolver {
         outer_columns: &Schema,
         inner_plan: &mut LogicalPlan,
     ) -> Result<Option<UnmatchedGroups>, PlanError> {
-        if apply.join.join_type != LogicalJoinType::LeftOuter {
+        if apply.join.join_type != JoinType::LeftOuter {
             return Ok(None);
         }
         let Some(sel) = selection_below_aggregation(inner_plan) else {
@@ -551,10 +551,7 @@ impl DecorrelateSolver {
             .collect();
         let having_expr = compose_cnf_condition(having_items)
             .ok_or_else(|| PlanError::internal("the moved conditions are not empty"))?;
-        let having_type = having_expr
-            .static_type()
-            .cloned()
-            .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+        let having_type = having_expr.static_type_or_bigint();
         let having_col = Column::new(ctx.column_allocator.alloc(), having_type);
         let mut default_schema = schema.clone();
         default_schema.append(std::iter::once(having_col.clone()));

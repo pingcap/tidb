@@ -90,7 +90,7 @@ impl SlowLogChecker {
     }
 
     /// Go `slowLogMayOverlapTimeRangeWithTolerance`.
-    fn may_overlap(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+    fn slow_log_may_overlap_time_range_with_tolerance(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
         self.time_ranges.iter().any(|(range_start, range_end)| {
             let range_start = *range_start - SLOW_LOG_TIME_RANGE_INTERNAL_TOLERANCE;
             let range_end = *range_end + SLOW_LOG_TIME_RANGE_INTERNAL_TOLERANCE;
@@ -145,7 +145,7 @@ fn go_open_error(path: &str, error: &std::io::Error) -> String {
 
 /// Go `getFileStartTime`: the first `# Time:` among the file's first 128
 /// lines.
-fn file_start_time(path: &str, compressed: bool) -> Result<Option<DateTime<FixedOffset>>, String> {
+fn get_file_start_time(path: &str, compressed: bool) -> Result<Option<DateTime<FixedOffset>>, String> {
     let mut reader = open_reader(path, compressed)?;
     for _ in 0..128 {
         let Some(line) = get_one_line(reader.as_mut())? else {
@@ -216,7 +216,7 @@ fn split_slow_log_lines(s: &str) -> Vec<String> {
 }
 
 /// Go `getFileEndTime`: the last `# Time:` among the file's last 128 lines.
-fn file_end_time(path: &str) -> Result<DateTime<FixedOffset>, String> {
+fn get_file_end_time(path: &str) -> Result<DateTime<FixedOffset>, String> {
     let mut file = std::fs::File::open(path).map_err(|error| go_open_error(path, &error))?;
     let mut end_cursor = file.metadata().map_err(|error| error.to_string())?.len();
     let mut tried = 0usize;
@@ -286,7 +286,7 @@ fn get_all_files_counted(
         }
         *total_file_num += 1;
         let compressed = path.ends_with(".gz");
-        let start = match file_start_time(&path, compressed) {
+        let start = match get_file_start_time(&path, compressed) {
             Ok(Some(start)) => start.with_timezone(&Utc),
             Ok(None) => continue,
             Err(error) => {
@@ -306,14 +306,14 @@ fn get_all_files_counted(
         // Go reads a plain file's end time; a compressed one would need the
         // whole file inflated.
         if !compressed {
-            let end = match file_end_time(&path) {
+            let end = match get_file_end_time(&path) {
                 Ok(end) => end.with_timezone(&Utc),
                 Err(error) => {
                     warnings.push(error);
                     continue;
                 }
             };
-            if checker.enable_time_check && !checker.may_overlap(start, end) {
+            if checker.enable_time_check && !checker.slow_log_may_overlap_time_range_with_tolerance(start, end) {
                 continue;
             }
         }
@@ -333,7 +333,7 @@ fn get_all_files_counted(
             kept.push(index);
             continue;
         }
-        if checker.may_overlap(file.start, log_files[index + 1].start) {
+        if checker.slow_log_may_overlap_time_range_with_tolerance(file.start, log_files[index + 1].start) {
             kept.push(index);
         }
     }

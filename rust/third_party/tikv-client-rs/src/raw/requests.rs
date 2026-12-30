@@ -184,6 +184,24 @@ impl KvRequest for kvrpcpb::RawBatchGetRequest {
     }
 }
 
+/// `keys` by region, in client-go's raw batches.
+fn raw_key_shards(
+    mut keys: Vec<Vec<u8>>,
+    pd_client: &Arc<impl PdClient>,
+) -> BoxStream<'_, Result<(Vec<Vec<u8>>, RegionWithLeader)>> {
+    keys.sort();
+    region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
+        .flat_map(|result| match result {
+            Ok((keys, region)) => {
+                stream::iter(key_batches(keys, RAW_KV_REQUEST_KEY_BATCH_LIMIT))
+                    .map(move |batch| Ok((batch, region.clone())))
+                    .boxed()
+            }
+            Err(error) => stream::iter([Err(error)]).boxed(),
+        })
+        .boxed()
+}
+
 impl Shardable for kvrpcpb::RawBatchGetRequest {
     type Shard = Vec<Vec<u8>>;
 
@@ -191,18 +209,7 @@ impl Shardable for kvrpcpb::RawBatchGetRequest {
         &self,
         pd_client: &'a Arc<impl PdClient>,
     ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
-        let mut keys = self.keys.clone();
-        keys.sort();
-        region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
-            .flat_map(|result| match result {
-                Ok((keys, region)) => {
-                    stream::iter(key_batches(keys, RAW_KV_REQUEST_KEY_BATCH_LIMIT))
-                        .map(move |batch| Ok((batch, region.clone())))
-                        .boxed()
-                }
-                Err(error) => stream::iter([Err(error)]).boxed(),
-            })
-            .boxed()
+        raw_key_shards(self.keys.clone(), pd_client)
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
@@ -210,10 +217,7 @@ impl Shardable for kvrpcpb::RawBatchGetRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -398,10 +402,7 @@ impl Shardable for kvrpcpb::RawBatchPutRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -468,18 +469,7 @@ impl Shardable for kvrpcpb::RawBatchDeleteRequest {
         &self,
         pd_client: &'a Arc<impl PdClient>,
     ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
-        let mut keys = self.keys.clone();
-        keys.sort();
-        region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
-            .flat_map(|result| match result {
-                Ok((keys, region)) => {
-                    stream::iter(key_batches(keys, RAW_KV_REQUEST_KEY_BATCH_LIMIT))
-                        .map(move |batch| Ok((batch, region.clone())))
-                        .boxed()
-                }
-                Err(e) => stream::iter([Err(e)]).boxed(),
-            })
-            .boxed()
+        raw_key_shards(self.keys.clone(), pd_client)
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
@@ -499,10 +489,7 @@ impl Shardable for kvrpcpb::RawBatchDeleteRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -580,10 +567,7 @@ impl Shardable for kvrpcpb::RawChecksumRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -693,10 +677,7 @@ impl Shardable for kvrpcpb::RawBatchScanRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
-        Ok(())
+        store.route(self)
     }
 }
 
@@ -791,19 +772,9 @@ impl Request for RawCoprocessorRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        self.inner.dispatch(client, timeout).await
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        self.inner
-            .dispatch_with_forwarded_host(client, timeout, forwarded_host)
-            .await
+        self.inner.dispatch(client, timeout, forwarded_host).await
     }
 
     fn label(&self) -> &'static str {
@@ -889,9 +860,7 @@ impl Shardable for RawCoprocessorRequest {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.set_region_from_store(store)?;
-        self.set_replica_read(store.is_replica_read());
-        self.set_stale_read(store.stale_read);
+        store.route(self)?;
         self.inner.data = (self.data_builder)(
             store.region_with_leader.region.clone(),
             self.inner.ranges.clone(),

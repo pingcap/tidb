@@ -151,7 +151,7 @@ impl Session {
         else {
             return Ok(());
         };
-        execution.skip_reason = self.prepared_plan_cache_refusal(prepared.statement(), &execution.statement);
+        execution.skip_reason = self.prepared_plan_cache_refusal(&execution.statement, execution.binding.as_ref());
         if execution.skip_reason.is_some() || !current {
             return Ok(());
         }
@@ -241,7 +241,7 @@ impl Session {
 
     /// [`Self::run_prepared`] for a front end that owns session teardown.
     pub(crate) fn open_prepared(&mut self, execution: &mut PreparedExecution<'_>) -> Result<OpenedStatement, DriverError> {
-        self.begin_statement_execution(execution.prepared.sql())?;
+        self.begin_statement_execution(execution.prepared.sql());
         let result = self.run_prepared(execution);
         self.return_opened_record_set(result)
     }

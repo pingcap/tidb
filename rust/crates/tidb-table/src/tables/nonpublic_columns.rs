@@ -18,7 +18,7 @@
 //! `checkDataForModifyColumn`.
 //!
 //! A write row holds each column at its Go `Offset` in `TableCommon.Columns`
-//! ([`TableCommon::deletable_columns`]); Go's DDL keeps the non-public columns
+//! ([`TableCommon::deletable_cols`]); Go's DDL keeps the non-public columns
 //! after the public ones, so a public row is its prefix. Go's planner scans
 //! `WritableCols` for an UPDATE
 //! and `DeletableCols` for a DELETE; this tier's readers produce public rows,
@@ -39,7 +39,7 @@ impl TableCommon {
     /// Appends a column a DDL is adding, dropping or changing to a table
     /// built from columns: its `ColumnInfo` carries the state (and, for a
     /// MODIFY COLUMN's changing column, `ChangeStateInfo`), and both
-    /// `TableInfo.Columns` and [`Self::deletable_columns`] list it last, as
+    /// `TableInfo.Columns` and [`Self::deletable_cols`] list it last, as
     /// Go's DDL places it.
     pub fn add_nonpublic_column(&mut self, column: crate::column::Column) {
         debug_assert_ne!(column.read().state, tidb_model::SchemaState::PUBLIC);
@@ -50,65 +50,23 @@ impl TableCommon {
         self.columns_mut().push(column);
     }
 
-    /// Records Go `ColumnInfo.ChangingFieldType` for the public column at
-    /// `offset`.
-    pub fn set_changing_field_type(&mut self, offset: usize, field_type: FieldType) {
-        self.changing_field_types.insert(offset, field_type);
-    }
-
-    /// Records the key parts of index `index_id` that use their column's
-    /// changing type (Go `IndexColumn.UseChangingType`).
-    pub fn set_changing_index_parts(&mut self, index_id: i64, parts: Vec<usize>) {
-        if !parts.is_empty() {
-            self.changing_index_parts.insert(index_id, parts);
-        }
-    }
-
-    /// Go `model.GetIdxChangingFieldType`: the type key part `position` of
-    /// index `index_id` encodes, the column's changing type when the part
-    /// uses it.
-    #[must_use]
-    pub(crate) fn get_idx_changing_field_type(
-        &self,
-        index_id: i64,
-        position: usize,
-        offset: usize,
-    ) -> Option<FieldType> {
-        if self
-            .changing_index_parts
-            .get(&index_id)
-            .is_some_and(|parts| parts.contains(&position))
-        {
-            if let Some(changing) = self.changing_field_types.get(&offset) {
-                return Some(changing.clone());
-            }
-        }
-        self.columns.get(offset).map(|column| column.read().field_type.clone())
-    }
-
     /// Go `index.castIndexValuesToChangingTypes`: a key part using its
     /// column's changing type casts the value with strict flags. The rows
     /// reaching an index were already admitted by
     /// [`Self::check_data_for_modify_column`] under the same cast, so a
     /// failure leaves the original value available to the caller.
     pub(crate) fn cast_index_values_to_changing_types(
-        &self,
-        index_id: i64,
-        position: usize,
-        offset: usize,
+        part: &tidb_model::IndexColumn,
+        column: &tidb_model::ColumnInfo,
         value: &Datum,
     ) -> Option<Datum> {
-        if !self
-            .changing_index_parts
-            .get(&index_id)
-            .is_some_and(|parts| parts.contains(&position))
-        {
+        if !part.use_changing_type {
             return None;
         }
-        let changing = self.changing_field_types.get(&offset)?;
+        let changing = column.changing_field_type.as_ref()?.read();
         // Go `CastColumnValueWithStrictMode`: `strictCtx`.
         match value.convert_to_in_context(
-            changing,
+            &changing,
             &tidb_datatype::ConversionContext::strict(),
             SessionTimeZone::utc_ref(),
         ) {
@@ -152,10 +110,12 @@ impl TableCommon {
         row: &[Datum],
         ctx: Option<&dyn tidb_tblctx::MutateContext>,
     ) -> Result<(), KvTableError> {
-        for (offset, changing) in &self.changing_field_types {
-            let Some(data) = row.get(*offset) else {
+        for (column, data) in self.columns().iter().zip(row) {
+            let column = column.read();
+            let Some(changing) = &column.changing_field_type else {
                 continue;
             };
+            let changing = &*changing.read();
             let value = match ctx {
                 Some(ctx) => crate::column::cast_table_value_with_flags(
                     data.clone(),
@@ -181,7 +141,7 @@ impl TableCommon {
             };
             // Even strict casts can trim trailing spaces without an error, but
             // the row encoder stores the original value.
-            if changing.code().is_type_char() && datum_text(&value) != datum_text(data) {
+            if changing.code().is_type_char() && value.to_bytes_ref().ok() != data.to_bytes_ref().ok() {
                 return Err(KvTableError::Mysql(tidb_terror::MysqlError::unknown(
                     "data truncation error during modify column",
                 )));
@@ -225,7 +185,7 @@ impl TableCommon {
         Ok(Some(write_row))
     }
 
-    /// A write row over [`Self::deletable_columns`] holding `row`'s public
+    /// A write row over [`Self::deletable_cols`] holding `row`'s public
     /// values; the non-public slots start NULL.
     fn public_write_row(&self, row: &[Datum]) -> Vec<Datum> {
         let public = self.public_columns.len();
@@ -279,21 +239,29 @@ impl TableCommon {
             .map(|(offset, column)| {
                 let value = match stored.get(&column.read().id) {
                     Some(value) => Ok(value.clone()),
-                    None => match dependency_column_offset(column) {
-                        Some(dependency) => Self::cast_into_column(
-                            old.get(dependency).cloned().unwrap_or(Datum::Null),
-                            column,
-                            Some(ctx),
-                            flags,
-                            zone,
-                        ),
-                        None => column
-                            .origin_default_value(flags, zone, ctx),
-                    },
+                    None => Self::get_changing_col_val(old, column, ctx, flags, zone),
                 };
                 value.map(|value| (offset, value))
             })
             .collect()
+    }
+
+    /// Go `GetChangingColVal`, or `GetColDefaultValue` for a column that
+    /// replaces no other.
+    fn get_changing_col_val(
+        row: &[Datum],
+        column: &crate::column::Column,
+        ctx: &dyn tidb_tblctx::MutateContext,
+        flags: ConversionFlags,
+        zone: &SessionTimeZone,
+    ) -> Result<Datum, KvTableError> {
+        match dependency_column_offset(column) {
+            Some(dependency) => {
+                let value = row.get(dependency).cloned().unwrap_or(Datum::Null);
+                Self::cast_into_column(value, column, Some(ctx), flags, zone)
+            }
+            None => column.origin_default_value(flags, zone, ctx),
+        }
     }
 
     /// Go `updateRecord`'s rows: the old and new write rows of an UPDATE,
@@ -397,11 +365,3 @@ fn dependency_column_offset(column: &crate::column::Column) -> Option<usize> {
     usize::try_from(offset).ok()
 }
 
-/// A value's text for the VARCHAR -> CHAR comparison (Go `GetString`).
-fn datum_text(value: &Datum) -> Vec<u8> {
-    match value {
-        Datum::String(text) => text.bytes().to_vec(),
-        Datum::Bytes(bytes) => bytes.clone(),
-        other => other.to_bytes().unwrap_or_default(),
-    }
-}

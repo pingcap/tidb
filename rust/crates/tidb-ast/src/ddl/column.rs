@@ -14,8 +14,10 @@
 
 //! Shared `CREATE`/`ALTER TABLE` column-definition AST and restore boundary.
 
-use crate::util::{back_quote, double_quotes, escape_string_literal};
-use crate::{Expr, PrimaryKeyStorage, RestoreContext, RestoreFlags};
+use crate::util::restore_list;
+use crate::util::{escape_string_literal, write_name, write_string};
+use crate::{Expr, PrimaryKeyType, RestoreContext};
+use super::field_type::{ColumnTypeArg, RestoreMember};
 
 use super::{CheckConstraintDefinition, ColumnType, ReferenceDef};
 
@@ -41,15 +43,11 @@ impl ColumnDef {
     /// single leading space, in the order they were parsed (matching the Go
     /// AST, which has no canonical option order of its own).
     fn restore_into(&self, out: &mut String) {
-        self.restore_into_with_name_path(out, &self.qualifier, &RestoreContext::default());
+        self.restore_into_with_context(out, &RestoreContext::default());
     }
 
     pub(super) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
-        if context.flags() == RestoreFlags::DEFAULT {
-            self.restore_into(out);
-            return;
-        }
-        self.restore_into_with_name_path(out, &self.qualifier, context);
+        self.restore_with_members(out, context, &mut ColumnTypeArg::restore_text);
     }
 
     /// Restores this column definition (`\`name\` TYPE ... [OPTION ...]`),
@@ -69,56 +67,20 @@ impl ColumnDef {
         out
     }
 
-    /// Restores a column definition whose source name had a qualifier path,
-    /// as accepted by Go's qualified CREATE/ALTER column productions.
-    pub(crate) fn restore_into_with_name_path(
+    /// Go `ColumnDef.Restore`, with `member` writing the type's ENUM or SET
+    /// members.
+    pub(super) fn restore_with_members(
         &self,
         out: &mut String,
-        qualifier: &[crate::Name],
         context: &RestoreContext,
+        member: &mut RestoreMember<'_>,
     ) {
-        for (index, part) in qualifier
-            .iter()
-            .map(crate::Name::as_str)
-            .chain(std::iter::once(self.name.as_str()))
-            .enumerate()
-        {
-            if index > 0 {
-                out.push('.');
-            }
-            out.push_str(&back_quote(part));
-        }
+        restore_list(out, self.qualifier.iter() .map(crate::Name::as_str) .chain(std::iter::once(self.name.as_str())), ".", |out, part| write_name(out, part));
         out.push(' ');
-        self.ty.restore_into(out);
+        self.ty.restore_into(out, member);
         for opt in &self.options {
             out.push(' ');
             opt.restore_into_with_context(out, context);
-        }
-    }
-
-    /// Restores this column into a byte-preserving sink. The normal option
-    /// payloads are UTF-8 strings today; the declared type owns the only
-    /// parser path that can contain arbitrary member bytes.
-    pub(crate) fn restore_into_bytes(&self, out: &mut Vec<u8>, context: &RestoreContext) {
-        for (index, part) in self
-            .qualifier
-            .iter()
-            .map(crate::Name::as_str)
-            .chain(std::iter::once(self.name.as_str()))
-            .enumerate()
-        {
-            if index > 0 {
-                out.push(b'.');
-            }
-            out.extend_from_slice(back_quote(part).as_bytes());
-        }
-        out.push(b' ');
-        self.ty.restore_into_bytes(out);
-        for opt in &self.options {
-            out.push(b' ');
-            let mut text = String::new();
-            opt.restore_into_with_context(&mut text, context);
-            out.extend_from_slice(text.as_bytes());
         }
     }
 }
@@ -264,8 +226,8 @@ pub enum InlineKeyKind {
     /// `PRIMARY KEY` (or its Go-compatible `KEY` spelling), with the
     /// optional TiDB storage layout that only this key class accepts.
     Primary {
-        /// Explicit `CLUSTERED` or `NONCLUSTERED`; absent for the Go default.
-        storage: Option<PrimaryKeyStorage>,
+        /// Go `ColumnOption.PrimaryKeyTp`.
+        primary_key_tp: PrimaryKeyType,
     },
     /// `UNIQUE` or `UNIQUE KEY`; Go restores either spelling as `UNIQUE KEY`.
     Unique,
@@ -284,9 +246,9 @@ pub struct InlineKeyOption {
 
 impl InlineKeyOption {
     /// Constructs an inline primary-key option.
-    pub fn primary(storage: Option<PrimaryKeyStorage>, global: bool) -> Self {
+    pub fn primary(primary_key_tp: PrimaryKeyType, global: bool) -> Self {
         Self {
-            kind: InlineKeyKind::Primary { storage },
+            kind: InlineKeyKind::Primary { primary_key_tp },
             global,
         }
     }
@@ -311,11 +273,11 @@ impl InlineKeyOption {
 
     fn restore_into(&self, out: &mut String) {
         match self.kind {
-            InlineKeyKind::Primary { storage } => {
+            InlineKeyKind::Primary { primary_key_tp } => {
                 out.push_str("PRIMARY KEY");
-                if let Some(storage) = storage {
+                if primary_key_tp != PrimaryKeyType::Default {
                     out.push(' ');
-                    out.push_str(storage.sql());
+                    out.push_str(primary_key_tp.sql());
                 }
             }
             InlineKeyKind::Unique => out.push_str("UNIQUE KEY"),
@@ -329,18 +291,16 @@ impl InlineKeyOption {
 
     fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         match self.kind {
-            InlineKeyKind::Primary {
-                storage: Some(storage),
-            } => {
+            InlineKeyKind::Primary { primary_key_tp } if primary_key_tp != PrimaryKeyType::Default => {
                 out.push_str("PRIMARY KEY ");
                 context.write_with_tidb_special_comment(out, "clustered_index", |out| {
-                    out.push_str(storage.sql());
+                    out.push_str(primary_key_tp.sql());
                 });
+                if self.global {
+                    out.push_str(" GLOBAL");
+                }
             }
             _ => self.restore_into(out),
-        }
-        if matches!(self.kind, InlineKeyKind::Primary { storage: Some(_) }) && self.global {
-            out.push_str(" GLOBAL");
         }
     }
 }
@@ -419,9 +379,8 @@ impl ColumnOption {
             }
             ColumnOption::AutoRandom(option) => restore_auto_random(out, option),
             ColumnOption::SecondaryEngineAttribute(value) => {
-                out.push_str("SECONDARY_ENGINE_ATTRIBUTE = '");
-                out.push_str(&double_quotes(value));
-                out.push('\'');
+                out.push_str("SECONDARY_ENGINE_ATTRIBUTE = ");
+                write_string(out, value);
             }
             ColumnOption::Srid(srid) => {
                 out.push_str("SRID ");
@@ -493,371 +452,36 @@ fn restore_column_default_expression(expression: &Expr, out: &mut String) {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct ColumnDef { qualifier: _, name: _, ty, options });
 
-impl crate::Visitable for ColumnDef {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            qualifier,
-            name,
-            ty,
-            options,
-        } = self;
-        if !crate::Visitable::accept(ty, visitor) {
-            return false;
-        }
-        for value in options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = qualifier;
-        let _ = name;
-        let _ = ty;
-        let _ = options;
-        visitor.leave(self)
-    }
+crate::visitable!(enum ColumnOption {
+    InlineKey(child),
+    NotNull,
+    Null,
+    AutoIncrement,
+    Default(child),
+    Generated { expression, stored: _, .. },
+    OnUpdate(child),
+    Comment(_),
+    Collate(_),
+    Check(child),
+    Reference(child),
+    ColumnFormat(child),
+    Storage(child),
+    AutoRandom(child),
+    SecondaryEngineAttribute(_),
+    Srid(_),
+    MariaDbRowStart,
+    MariaDbRowEnd,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            qualifier,
-            name,
-            ty,
-            options,
-        } = self;
-        if !crate::Visitable::accept_ref(ty, visitor) {
-            return false;
-        }
-        for value in options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = qualifier;
-        let _ = name;
-        let _ = ty;
-        let _ = options;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(leaf ColumnFormat);
+crate::visitable!(leaf ColumnStorage);
+crate::visitable!(struct AutoRandomOption { shard_bits: _, range_bits: _ });
 
-impl crate::Visitable for ColumnOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::InlineKey(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::NotNull => {}
-            Self::Null => {}
-            Self::AutoIncrement => {}
-            Self::Default(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Generated {
-                expression, stored, ..
-            } => {
-                if !crate::Visitable::accept(expression, visitor) {
-                    return false;
-                }
-                let _ = expression;
-                let _ = stored;
-            }
-            Self::OnUpdate(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Comment(field_0) => {
-                let _ = field_0;
-            }
-            Self::Collate(field_0) => {
-                let _ = field_0;
-            }
-            Self::Check(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Reference(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ColumnFormat(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Storage(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AutoRandom(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SecondaryEngineAttribute(field_0) => {
-                let _ = field_0;
-            }
-            Self::Srid(field_0) => {
-                let _ = field_0;
-            }
-            Self::MariaDbRowStart => {}
-            Self::MariaDbRowEnd => {}
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(enum InlineKeyKind {
+    Primary { primary_key_tp },
+    Unique,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::InlineKey(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::NotNull => {}
-            Self::Null => {}
-            Self::AutoIncrement => {}
-            Self::Default(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Generated {
-                expression, stored, ..
-            } => {
-                if !crate::Visitable::accept_ref(expression, visitor) {
-                    return false;
-                }
-                let _ = expression;
-                let _ = stored;
-            }
-            Self::OnUpdate(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Comment(field_0) => {
-                let _ = field_0;
-            }
-            Self::Collate(field_0) => {
-                let _ = field_0;
-            }
-            Self::Check(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Reference(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ColumnFormat(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Storage(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AutoRandom(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SecondaryEngineAttribute(field_0) => {
-                let _ = field_0;
-            }
-            Self::Srid(field_0) => {
-                let _ = field_0;
-            }
-            Self::MariaDbRowStart => {}
-            Self::MariaDbRowEnd => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ColumnFormat {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::Fixed => {}
-            Self::Dynamic => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::Fixed => {}
-            Self::Dynamic => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ColumnStorage {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::Disk => {}
-            Self::Memory => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::Disk => {}
-            Self::Memory => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AutoRandomOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            shard_bits,
-            range_bits,
-        } = self;
-        let _ = shard_bits;
-        let _ = range_bits;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            shard_bits,
-            range_bits,
-        } = self;
-        let _ = shard_bits;
-        let _ = range_bits;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for InlineKeyKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Primary { storage } => {
-                if let Some(value) = storage.as_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = storage;
-            }
-            Self::Unique => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Primary { storage } => {
-                if let Some(value) = storage.as_ref() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = storage;
-            }
-            Self::Unique => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for InlineKeyOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { kind, global } = self;
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = global;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { kind, global } = self;
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = global;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct InlineKeyOption { kind, global: _ });

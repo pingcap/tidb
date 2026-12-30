@@ -30,7 +30,6 @@ use crate::DriverError;
 use tidb_privilege::PrivilegeTypeExt;
 use tidb_hack::GoCaseCompare;
 use tidb_password_validation::{self as password_validation, GlobalVarAccessor, PasswordUser, PwdError};
-use tidb_expr::ToTerror;
 
 struct SessionPasswordGlobals<'a>(&'a SessionVars);
 
@@ -74,6 +73,16 @@ const MATERIALIZED_VIEW_TABLE_PRIVS: [tidb_mysql::PrivilegeType; 5] = [
     tidb_mysql::DropPriv,
     tidb_mysql::OperateViewPriv,
 ];
+
+/// The session's own account identity. A session with no authenticated
+/// identity is an in-process one with no front end, which has no account
+/// to name.
+pub(super) fn own_account(identity: Option<(&str, &str)>) -> Result<(String, String), DriverError> {
+    let (user, host) = identity.ok_or_else(|| {
+        DriverError::unsupported("CURRENT_USER requires a session with an authenticated identity")
+    })?;
+    Ok((user.to_owned(), host.to_owned()))
+}
 
 /// Go master `tablePrivsForGrantTarget`: the table and column privileges
 /// `GRANT ALL` stores for the target.
@@ -319,10 +328,7 @@ pub fn tls_policy_of(
     for option in options {
         if !seen.insert(std::mem::discriminant(option)) {
             let kind = match option {
-                T::Cipher(_) => "CIPHER",
-                T::Issuer(_) => "ISSUER",
-                T::Subject(_) => "SUBJECT",
-                T::San(_) => "SAN",
+                T::Cipher(_) | T::Issuer(_) | T::Subject(_) | T::San(_) => option.name(),
                 _ => "",
             };
             return Err(invalid(format!("Duplicate require {kind} clause")));
@@ -412,15 +418,6 @@ pub fn max_user_connections_option(
         .map(|option| option.count.min(i64::from(i16::MAX)))
 }
 
-/// Go folds the ATTRIBUTE text into `{"metadata": <text>}` and stores the whole
-/// document in the `User_attributes` JSON column, so a malformed text is that
-/// column's `Invalid JSON text` (3140).
-pub fn invalid_user_attribute_json() -> DriverError {
-    DriverError::Mysql(crate::MysqlError::from_terror(
-        &tidb_exprctx::JsonError::InvalidText.to_terror(),
-    ))
-}
-
 /// Go `containsNonDynamicPriv`.
 fn contains_non_dynamic_priv(privileges: &[tidb_ast::GrantPrivilege]) -> bool {
     privileges.iter().any(|privilege| !privilege.dynamic)
@@ -496,10 +493,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             return Ok(());
         }
         let denied = role.map_or(user_text, |(_, text)| text);
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                .gen_with_stack_by_args(&[denied.to_owned().into()]),
-        ))
+        Err(DriverError::from(tidb_plannererrors::specific_access_denied(denied.to_owned())))
     }
 
     /// Go's shared `SYSTEM_USER` guard on `DROP USER`/`ALTER USER`
@@ -517,10 +511,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         if self.enforces_account_privileges()
             && !(privileges.0 || privileges.1)
             && self.target_has_dynamic_privilege(user, host, "SYSTEM_USER") {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["SYSTEM_USER or SUPER".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("SYSTEM_USER or SUPER")));
         }
         Ok(())
     }
@@ -535,10 +526,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             && tidb_sem_compat::is_enabled()
             && self.target_has_dynamic_privilege(user, host, "RESTRICTED_USER_ADMIN")
         {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["RESTRICTED_USER_ADMIN".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("RESTRICTED_USER_ADMIN")));
         }
         Ok(())
     }
@@ -945,10 +933,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             )
             && !self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv)
         {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["CREATE USER".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("CREATE USER")));
         }
         // Only after the authorization gate does Go disclose whether a
         // non-current target or explicit role exists.
@@ -961,11 +946,11 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // the ordinary target-existence check for `@`.
         let mut accounts: Vec<tidb_privilege::Account> =
             set_default.users.iter().map(|spec| (spec.user.clone(), spec.host.clone())).collect();
-        let mut named_roles: Vec<tidb_privilege::Account> = match &set_default.selection {
-            tidb_ast::DefaultRoleSelection::Roles(roles) => roles.iter().map(role_identity).collect(),
+        let mut named_roles: Vec<tidb_privilege::Account> = match &set_default.set_role_opt {
+            tidb_ast::SetRoleStmtType::Regular(roles) => roles.iter().map(role_identity).collect(),
             _ => Vec::new(),
         };
-        if matches!(&set_default.selection, tidb_ast::DefaultRoleSelection::None) {
+        if matches!(&set_default.set_role_opt, tidb_ast::SetRoleStmtType::None) {
             // Go `setDefaultRoleNone` only looks for the stored spelling.
             if tidb_config_deploymode::is_starter() {
                 for (user, host) in &mut accounts {
@@ -984,10 +969,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // an earlier account's default roles before the statement fails.
         let mut replacements = Vec::with_capacity(accounts.len());
         for account in &accounts {
-            let roles = match &set_default.selection {
-                tidb_ast::DefaultRoleSelection::None => Vec::new(),
-                tidb_ast::DefaultRoleSelection::All => registry.granted_roles(account),
-                tidb_ast::DefaultRoleSelection::Roles(_) => {
+            let roles = match &set_default.set_role_opt {
+                tidb_ast::SetRoleStmtType::None => Vec::new(),
+                tidb_ast::SetRoleStmtType::All => registry.granted_roles(account),
+                _ => {
                     // Go's skip-grant manager makes `FindEdge` return false:
                     // an explicit role therefore reports 3530 even when the
                     // storage row exists. `ALL` and `NONE` remain storage
@@ -1012,8 +997,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // Go `setDefaultRoleNone` / `setDefaultRoleRegular` /
         // `setDefaultRoleAll`.
         for (account, roles) in accounts.iter().zip(&replacements) {
-            let roles = match &set_default.selection {
-                tidb_ast::DefaultRoleSelection::All => None,
+            let roles = match &set_default.set_role_opt {
+                tidb_ast::SetRoleStmtType::All => None,
                 _ => Some(roles.as_slice()),
             };
             self.mirror_default_roles(&account.0, &account.1, roles)?;
@@ -1188,19 +1173,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         spec: &tidb_ast::UserSpec,
     ) -> Result<(String, String), DriverError> {
         if spec.current_user {
-            return self.own_account();
+            return own_account(self.current_identity());
         }
         Ok((spec.user.clone(), spec.host.clone()))
-    }
-
-    /// The session's own account identity. A session with no authenticated
-    /// identity is an in-process one with no front end, which has no account
-    /// to name.
-    fn own_account(&self) -> Result<(String, String), DriverError> {
-        let (user, host) = self.current_identity().ok_or(DriverError::unsupported(
-            "CURRENT_USER requires a session with an authenticated identity",
-        ))?;
-        Ok((user.to_owned(), host.to_owned()))
     }
 
     /// `DROP USER` / `DROP ROLE` at the GLOBAL scope this tier models. Go's
@@ -1436,7 +1411,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     ) -> Result<Vec<tidb_ast::CreateUserSpec>, DriverError> {
         let mut users = users.to_vec();
         for spec in users.iter_mut().filter(|spec| spec.user.current_user) {
-            let (user, host) = self.own_account()?;
+            let (user, host) = own_account(self.current_identity())?;
             spec.user = tidb_ast::UserSpec { current_user: false, user, host };
         }
         Ok(users)
@@ -1637,12 +1612,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     ) -> Result<String, DriverError> {
         match database {
             Some(database) => Ok(database.to_owned()),
-            None if !self.session_vars().current_db.is_empty() => {
-                Ok(self.session_vars().current_db.clone())
-            }
-            None => Err(DriverError::from(
-                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-            )),
+            None => Ok(tidb_infoschema::selected_database(&self.session_vars().current_db)?.to_owned()),
         }
     }
 
@@ -1963,7 +1933,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 tidb_mysql::SelectPriv,
             )
         {
-            let (caller, caller_host) = self.own_account()?;
+            let (caller, caller_host) = own_account(self.current_identity())?;
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
                     caller.into(),

@@ -16,7 +16,8 @@
 //! the statement scanner's raw tokens.
 
 use tidb_ast::{Hint, HintKind, HintTable, LeadingElement};
-use tidb_lexer::{BorrowedToken, Lexer, SqlMode, TokenKind};
+use tidb_lexer::{BorrowedToken, Lexer, TokenKind};
+use tidb_mysql::SqlMode;
 
 use crate::{
     advance_line_column, go_line_column, near_excerpt, parentheses_depth_error, parser_errors,
@@ -76,28 +77,17 @@ pub struct HintParseResult {
     pub hints: Vec<Hint>,
     /// Recoverable hint diagnostics, in source order.
     pub diagnostics: Vec<HintDiagnostic>,
+    /// A nesting too deep to parse, which refuses the statement.
+    pub depth_error: Option<ParseError>,
 }
 
 /// Go `ParseHint`: parses one complete `/*+ ... */` comment that starts at
-/// `initial_line` and `initial_column`. A syntax error drops every hint of the
+/// the line and column `init_pos`. A syntax error drops every hint of the
 /// comment.
-pub fn parse_hint(
-    input: &str,
-    ansi_quotes: bool,
-    initial_line: usize,
-    initial_column: usize,
-) -> HintParseResult {
-    let sql_mode = SqlMode {
-        ansi_quotes,
-        ..SqlMode::default()
-    };
-    let start = (initial_line, initial_column);
-    let mut parser = HintParser::new(input, sql_mode, start);
-    let (hints, mut diagnostics) = parser.parse();
-    if let Some(error) = parser.depth_error {
-        diagnostics.insert(0, HintDiagnostic::plain(error.message));
-    }
-    HintParseResult { hints, diagnostics }
+pub fn parse_hint(input: &str, sql_mode: SqlMode, init_pos: (usize, usize)) -> HintParseResult {
+    let mut parser = HintParser::new(input, sql_mode, init_pos);
+    let (hints, diagnostics) = parser.parse();
+    HintParseResult { hints, diagnostics, depth_error: parser.depth_error }
 }
 
 impl Parser<'_> {
@@ -109,19 +99,13 @@ impl Parser<'_> {
             return Ok(Vec::new());
         }
         let token = self.bump();
-        let sql_mode = SqlMode {
-            ansi_quotes: self.ansi_quotes,
-            no_backslash_escapes: self.no_backslash_escapes,
-            ..SqlMode::default()
-        };
         let start = go_line_column(self.source, token.offset);
-        let mut parser = HintParser::new(&token.text, sql_mode, start);
-        let (hints, diagnostics) = parser.parse();
-        if let Some(error) = parser.depth_error {
+        let parsed = parse_hint(&token.text, self.sql_mode, start);
+        if let Some(error) = parsed.depth_error {
             return Err(error);
         }
-        self.warnings.extend(diagnostics);
-        Ok(hints)
+        self.warnings.extend(parsed.diagnostics);
+        Ok(parsed.hints)
     }
 }
 
@@ -575,29 +559,29 @@ impl<'sql> HintParser<'sql> {
             }
             HintShape::UnsupportedNullary => {
                 self.query_block_opt();
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::UnsupportedJoinOrder => {
                 self.query_block_opt();
                 self.parse_table_list()?;
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::UnsupportedTables => {
                 self.parse_table_list_opt()?;
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::UnsupportedIndex => {
                 self.parse_index_list()?;
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::UnsupportedSubquery => {
                 self.query_block_opt();
                 self.skip_subquery_strategies()?;
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::Unknown => {
                 self.skip_unknown_arguments()?;
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::Bare | HintShape::Storage | HintShape::Reserved => {
                 unreachable!("handled by the caller")
@@ -610,7 +594,7 @@ impl<'sql> HintParser<'sql> {
     }
 
     /// Go `warnUnsupportedHint`.
-    fn unsupported(&mut self, written: &str) -> Option<HintKind> {
+    fn warn_unsupported_hint(&mut self, written: &str) -> Option<HintKind> {
         self.warnings.push(HintDiagnostic::classed(
             &parser_errors::ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT,
             format!("Optimizer hint {written} is not supported by TiDB and is ignored"),

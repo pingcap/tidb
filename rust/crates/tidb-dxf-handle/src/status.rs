@@ -61,7 +61,7 @@ pub fn get_busy_nodes(
 ) -> Result<Vec<tidb_dxf::schstatus::Node>> {
     let mut owner_id = String::new();
     manager.with_new_session(&mut |se| {
-        let owner = se.sql_server().get_ddl_owner_mgr()
+        let owner = se.get_sql_server().get_ddl_owner_mgr()
             .ok_or_else(|| tidb_dxf_storage::StorageError::Other("DDL owner manager is not initialized".into()))?;
         owner_id = owner.get_owner_id(ctx).map_err(tidb_dxf_storage::StorageError::Other)?;
         Ok(())
@@ -196,7 +196,7 @@ fn get_pause_scale_in_flag(ctx: &tidb_gocontext::Context, manager: &TaskManager)
     let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let rs = manager.execute_sql_with_new_session(&ctx,
         "SELECT VARIABLE_VALUE from mysql.tidb WHERE VARIABLE_NAME = %?",
-        &[tidb_sqlescape::SqlArg::String(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes())],
+        &[tidb_sqlescape::SqlArg::string(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes())],
     )?;
     let mut flag = match rs.first().and_then(|row| row.first()) {
         // not set before, use default
@@ -297,10 +297,10 @@ pub fn get_schedule_tune_factors(ctx: &tidb_gocontext::Context, keyspace: &str) 
     let manager = get_dxf_svc_task_mgr()?;
     let mut factors = None;
     manager.with_new_session(&mut |session| {
-        session.get_store().run_in_new_txn(&ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
-            factors = tidb_meta::transaction::Mutator::new(txn).get_dxf_schedule_tune_factors(keyspace)?;
+        tidb_kv::run_in_new_txn(&ctx, &*session.get_store(), true, |_, txn| {
+            factors = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).get_dxf_schedule_tune_factors(keyspace)?;
             Ok(())
-        }).map_err(tidb_dxf_storage::StorageError::Other)
+        }).map_err(|error| tidb_dxf_storage::StorageError::Other(error.to_string()))
     })?;
     Ok(match factors {
         Some(factors) if factors.ttl_info.expire_time >= chrono::Local::now() => factors.tune_factors,

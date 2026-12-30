@@ -11,7 +11,7 @@ use tidb_domain_serverinfo::serverinfo_syncer::{
 };
 use tidb_infoschema_issyncer::catalog_watch::{InfoCache, Syncer as InfoSchemaSyncer};
 use tidb_infoschema_issyncer::real_tikv_catalog::{
-    note_reload, ReloadedCatalogAt, TransactionMetaSnapshot,
+    loader_snapshot, note_reload, ReloadedCatalogAt,
 };
 use tidb_infoschema_isvalidator::{SchemaValidator, Validator as _};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
@@ -94,7 +94,7 @@ impl<S: StoreClient> Drop for InitializationGuard<S> {
 
 impl<S: StoreClient + Send + 'static> SessionManager<S> {
     /// Go `Manager.createSessionManager`: the caller opens the target store,
-    /// supplies its scoped etcd handle and its store-owned KV/MPP clients.
+    /// supplies its scoped etcd handle and its MPP client.
     /// `instance_vars` are the variables of this instance, which answer what
     /// a session reads from it and not from the target keyspace.
     pub fn create_session_manager(
@@ -103,7 +103,6 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
         info: tidb_domain_serverinfo::serverinfo::ServerInfo,
         schema_lease: Duration,
-        kv_client: Option<Arc<dyn tidb_kv::Client>>,
         mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
         instance_vars: tidb_domain::global_sysvars::GlobalSysvars,
     ) -> Result<Arc<Self>, String> {
@@ -152,26 +151,19 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         server_state
             .get_global_state(&tidb_gocontext::Context::background())
             .map_err(|error| error.to_string())?;
-        let timeout = Duration::from_secs(3); // Go Loader.LoadWithTS's TiKVClientReadTimeout.
         let transaction_timeout = tikv_client::tikv::READ_TIMEOUT_SHORT; // Go client.ReadTimeoutShort.
-        let mut txn = tidb_kv::kv_storage::Storage::begin_read_only(&opener)
-            .map_err(|error| error.to_string())?;
-        let startup_ts = txn.start_ts();
+        let startup_ts =
+            tidb_kv::kv_storage::Storage::current_version(&opener).map_err(|error| error.to_string())?;
         // Go `Loader.LoadWithTS`: the first load reads `legacyNextGen`.
         let legacy_next_gen = std::sync::OnceLock::new();
         let loaded = {
-            let mut snapshot = TransactionMetaSnapshot::new(txn.as_mut(), timeout);
+            let mut snapshot = loader_snapshot(&opener, startup_ts);
             tidb_infoschema_issyncer::cross_ks::init_legacy_next_gen(&mut snapshot, &legacy_next_gen)
                 .and_then(|_| tidb_infoschema_issyncer::cross_ks::load_info_schema(&mut snapshot))
                 .map_err(|error| error.to_string())?
         };
-        txn.rollback()
-            .map_err(|error| error.to_string())?;
         let auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
-            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
-                opener.clone(),
-                transaction_timeout,
-            ),
+            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone()),
         );
         let catalog = Arc::new(InfoCache::new_for_cross_ks(loaded));
         if let Some(legacy) = legacy_next_gen.get() {
@@ -196,7 +188,6 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             None,
         );
         let pins = Arc::new(tidb_ddl::schema_sync::SchemaPinRegistry::default());
-        let kv_client = Some(kv_client.unwrap_or_else(|| store_kv_client(opener.store().clone())));
         let mpp_client = Some(mpp_client.unwrap_or_else(|| {
             let cache = catalog.clone();
             Arc::new(tidb_copr::mpp_client::MPPClient::new(
@@ -211,14 +202,10 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
                 opener.clone(),
                 transaction_timeout,
             )) as Arc<dyn ClusterTransactions>,
-            meta_store: Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(
-                Arc::new(opener.clone()),
-                transaction_timeout,
-            )),
+            store: Arc::new(opener.clone()),
             info_cache: catalog.clone(),
             schema_validator: validator.clone(),
             schema_pins: pins.clone(),
-            kv_client,
             mpp_client,
             global_vars: Arc::new(tidb_domain_crossks::GlobalVarCache::new(
                 ctx,
@@ -245,17 +232,14 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             catalog.clone(),
             schema_lease / 2,
             Box::new(move |current| {
-                let mut txn = tidb_kv::kv_storage::Storage::begin_read_only(&reload_opener)
+                let ts = tidb_kv::kv_storage::Storage::current_version(&reload_opener)
                     .map_err(|error| error.to_string())?;
-                let ts = txn.start_ts();
                 let reloaded = tidb_infoschema_issyncer::catalog_reload::reload_cross_ks_catalog(
-                    &mut TransactionMetaSnapshot::new(txn.as_mut(), timeout),
+                    &mut loader_snapshot(&reload_opener, ts),
                     current,
                     reload_catalog.legacy_next_gen_cell(),
                 )
                 .map_err(|error| error.to_string())?;
-                txn.rollback()
-                    .map_err(|error| error.to_string())?;
                 Ok(note_reload(
                     &reload_catalog,
                     &reload_validator,
@@ -286,12 +270,12 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         workers.info_schema = Some(reloader);
         let ddl_client = super::cross_ks_ddl::DdlClient {
             opener: opener.clone(),
-            meta_store: resources.meta_store.clone(),
+            store: resources.store.clone(),
             pool: pool.clone(),
             server_state,
             min_job_id: min_job_id.clone(),
             etcd,
-            ddl_pool,
+            ddl_pool: Arc::clone(&ddl_pool),
         };
         let mut run_min_job_id = true;
         tidb_failpoint::inject_call(
@@ -301,18 +285,9 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         if run_min_job_id {
             let (stop, stopped) = tidb_goruntime::chan::unbounded();
             workers.min_job_stop = Some(stop);
-            let min_job_pool = pool.clone();
+            let sys_tbl_mgr = tidb_ddl::sys_tbl_mgr(&*ddl_pool).map_err(|error| error.to_string())?;
             workers.min_job_thread=Some(tidb_goruntime::proc::spawn_thread(std::thread::Builder::new().name("cross-ks-min-job-id".into()), move || {
-            min_job_id.start(&stopped,|previous| {
-                let session=min_job_pool.get().map_err(|error|error.to_string())?;
-                let result=session.with_session_context(|context| -> tidb_syssession::Result<i64> {
-                    let sql=format!("select min(job_id) from mysql.tidb_ddl_job where job_id >= {previous}");
-                    let rows=tidb_domain_core::sys_session::exec_sql(context,"ddl",&sql,&[]).map_err(tidb_syssession::SysSessionError::new)?;
-                    Ok(rows.first().and_then(|row|row.first()).map_or(0,tidb_datatype::Datum::get_int64))
-                });
-                min_job_pool.put(&session);
-                result.map_err(|error|error.to_string())
-            });
+                min_job_id.start(&stopped, |previous| tidb_ddl_systable::Manager::get_min_job_id(&sys_tbl_mgr, previous));
         }).map_err(|error|error.to_string())?);
         }
         let global_vars = resources.global_vars.clone();
@@ -433,37 +408,6 @@ impl<S: StoreClient> Drop for SessionManager<S> {
     }
 }
 
-/// Go `store.GetClient`: the coprocessor client of a store that is not this
-/// node's own.
-pub fn store_kv_client<S: StoreClient>(store: tidb_kv::driver::tikv_store::TikvStore<S>) -> Arc<dyn tidb_kv::Client> {
-    Arc::new(tidb_copr::cop_client::CopClient::new(Arc::new(TargetReadSessionFactory { store: Arc::new(store) })))
-}
-
-/// Go `store.GetClient`: coprocessor requests use the target's own store.
-struct TargetReadSessionFactory<S: StoreClient> {
-    store: Arc<tidb_kv::driver::tikv_store::TikvStore<S>>,
-}
-impl<S: StoreClient> tidb_copr::cop_client::RealTiKvSessionTransportFactory
-    for TargetReadSessionFactory<S>
-{
-    type Transport =
-        tidb_copr::cop_paging::NativeCopTransport<tidb_kv::driver::tikv_store::TikvStore<S>>;
-    /// Go `store.GetClient` for the target keyspace.
-    fn open_session_transport(&self) -> Result<Self::Transport, String> {
-        Ok(tidb_copr::cop_paging::NativeCopTransport::new(
-            self.store.clone(),
-            tidb_copr::cop_paging::CopRuntimeConfig::default(),
-        ))
-    }
-    /// Go `store.GetClient().Send` for batched target coprocessor requests.
-    fn send_batch(
-        &self,
-        request: &tidb_kv::TransportRequest,
-    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        tidb_copr::batch_coprocessor::send_batch(&self.store, request)
-    }
-}
-
 /// Go `getOrCreateStore`: SYSTEM is retained outside individual runtimes. Every
 /// keyspace of the process shares it, so only the process closes it.
 struct StoreFactory {
@@ -545,7 +489,6 @@ impl StoreFactory {
             client.map(Arc::new),
             info,
             self.config.schema_lease,
-            None,
             None,
             self.instance_vars.clone(),
         )

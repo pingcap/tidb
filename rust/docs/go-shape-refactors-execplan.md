@@ -24,13 +24,14 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 ### Order of work (user, 2026-12-26: "a plan to fix the structural divergence and remove duplicated implementations")
 
 This section orders the lettered items below; their details stay there.
-Measured on 2026-12-29 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
+Measured on 2026-12-30 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
 
-- Copies: 1,495 known: 253 idle ports, and 1,242 others, including the helper names
-  and messages that several crates repeat, and look-alikes.
-- Shape: 56 known. 20 functions over twice Go's length: arms of one `match` over the
-  expression nodes, wiring, generated code in Go, or code P3 rewrites. 36 Go functions
-  that two Rust functions name, all layers of one port. No merged function.
+- Copies: 1,181 known, each kept with its reason in the ledger: idle ports, the
+  helper names and messages that several crates repeat, and look-alikes.
+- Shape: 55 known. 20 functions over twice Go's length: arms of one `match` over the
+  expression nodes, wiring, generated code in Go, or code P3 rewrites. 35 Go functions
+  that two Rust functions name: halves of one port, thin adapters, or two
+  functions in Go too; each was read and none is a second copy. No merged function.
 - Layers: a transaction has four layers (Go two); statement state is copied
   through `StmtContext`'s 240 setters and three snapshot types; cancellation has
   `CancelHandle`, the client's `Cancellation` and `TraceContext` beside Go's one
@@ -69,21 +70,6 @@ Steps:
   written outside its shared crate (strconv, URLs, hex, base64, JSON). Open:
   configuration defaults written as constants beside the setting; the Go commit
   ledger; reading the 3,900 Go tests Rust never names, package by package; random plans in the pre-gate (F7).
-- [ ] P1 Copies between crates (G6), bugs first. It starts by rechecking the 36
-  groups found by reading (12 already lost at least one copy) and listing the
-  open ones here:
-  a. the 280 idle ports, those with a live twin first;
-  b. statement semantics written twice between planner, executor and DDL;
-  c. standard-library behaviour still written in place: quoting, times, varints;
-  d. autoid, statistics, import and task-framework helpers;
-  e. messages and records declared twice; the missing log messages, one Go file at a
-     time, with the product `eprintln!` lines that bypass the logger.
-  Merged so far: the etcd session and its keepalive (8 copies), autoid's
-  `RunInNewTxn` loops, the statement count of a transaction, the plan decoding of
-  the statement summary, panic texts, log-field constructors, request-source
-  options, the etcd watch and its error, partition definitions, region-split keys, strconv,
-  URL forms, hex, base64, the JSON null rules, the timer's JSON decoder.
-  Done: every entry between crates is merged or has its reason.
 - [ ] P1b Finish the audit's open packets and the areas the search for duplicates did not reach (ranges, cost and selectivity, partition pruning, chunk, spill and sort, BR and
   ingest, object stores, PD access, status routes, collation, histogram blobs).
   A wrong answer there matters more than the shape of a function.
@@ -97,14 +83,10 @@ Steps:
   copies inside one crate that are still in the ledger.
   Not here: functions P3 removes or rewrites (`execute_general`,
   `plan_and_execute_parsed_statement`).
-  An INSERT's row holds the visible columns only until its hidden generated ones are
-  computed (`InsertTarget`), where Go's holds every column of `TableInfo2SchemaAndNames`.
-  So `ON DUPLICATE KEY UPDATE b = VALUES(hidden)` is refused, and a hidden column in an
-  INSERT's expression is reported unknown in lower case.
 - [ ] P3 Statement state (E2-E5): one `StmtCtx` per statement, session variables
-  read instead of copied, one `ExecuteStmt` and one `Compile`.
+  read instead of copied, one `context.Context`.
   Two halves that touch different files: the statement context and the session
-  variables (E2, E4), and the one `ExecuteStmt`/`Compile` (E3, E5).
+  variables (E2, E4), and Go's `context.Context` of a statement (E5).
   Order of the first half:
   a. what a statement writes into its context although only a `SET`, a `USE` or
      a login changes it moves to one shared value the context points at. This is
@@ -119,12 +101,9 @@ Steps:
      the context does not hold; both run only after a `SET`, so this is for
      maintenance, not speed;
   c. (done) `PlanBuilder` reads the statement context.
-- [ ] P4 Transactions and cancellation (R2b-5, R2e, R3, B2.3): `LazyTxn` over
+- [ ] P4 Transactions and cancellation (R2b-6, R2e, R3, B2.3): `LazyTxn` over
   `tikvTxn`, one `kv.Transaction`, one `context.Context`, client-go's `KVStore`
   in the coprocessor and transaction code. Client changes go upstream together.
-  A locking point read is wrapped in `SelectLockExec` over a widened schema
-  (`point_get.rs`, `with_select_lock`); Go's `PointGetExecutor` locks its own key, also
-  in an optimistic transaction, where it flags it.
 - With P3 and P4: the remaining assert sites (R5-47) and testkit (E6, R4). In every
   step: the failpoints of the Go functions it touches (R5). F7 belongs to P0.
 - [ ] P5 Read everything P1-P4 changed against Go once more, until a pass finds
@@ -164,51 +143,11 @@ of this plan.
 
 ### C. Commit error path (R2 continued, after B)
 
-- Held (2026-12-01): fair locking starts at the first lock of a
-  statement (the provider sets the switch; the driver arms it), not in
-  `OnPessimisticStmtStart` itself: Rust runs that hook before the executor
-  build that activates the transaction, while Go runs it after (so Go's
-  `p.txn != nil` always holds there). Equivalent; moving the hook after the
-  build is part of the adapter's restructure.
-- [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
-  `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
-  Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710
-  lines: Go `LazyTxn`'s pending state) -> `dyn OpenClusterTransaction`
-  (domain-core) -> `SessionTransaction` (store-driver-txn, Mutex'd
-  `Optimistic | Pessimistic{lock_values} | Finished`) -> `TikvTxn`; Go is
-  `LazyTxn` -> `tikvTxn{*KVTxn}`. `OpenClusterTransaction` (34 methods:
-  activation, snapshot, commit / rollback, the lock family,
-  for-update-ts, option setters) is a second Go `kv.Transaction` beside
-  `tidb_kv::kv_storage::Transaction`. Order: (1) one `kv.Transaction`
-  trait in `tidb-kv` with Go's method names, the lock family as Go's
-  `LockKeys(ctx, lockCtx, keys)` with `LockCtx`; (2) `TikvTxn` implements
-  it (Go `tikvTxn`), and `SessionTransaction`'s per-state fields
-  (`lock_values` = `LockCtx.Values`, fair locking, assertion level) move to
-  where Go keeps them; (3) `LazyClusterTransaction` holds it as `LazyTxn`
-  holds `kv.Transaction`, and `SessionTransaction` goes.
-  Step 1b (recon 2026-12-01): Go `newLockCtx` (`executor/select.go:339`)
-  is built in `TikvTxn::acquire` from the applied `StatementKvContext`
-  (killed, lock_expired, lock_wait_start, max_execution_deadline, tagger)
-  and the transaction's own `for_update_ts` / `check_existence`. In Go the
-  executor builds it from `sessionVars` and
-  `TxnManager.GetStmtForUpdateTS()`, and `OnDeadlock` pushes the deadlock
-  history (Rust records it in `acquire_statement_locks`). Order: (i)
-  `new_lock_ctx` in `tidb-executor` from the statement's inputs, the
-  session's `lock_txn_keys` / `lock_pessimistic_statement_with` call one
-  `OpenClusterTransaction::lock_keys(lock_ctx, keys)`; (ii) the statement's
-  `for_update_ts` moves to the txn provider (session), where Go's
-  `GetStmtForUpdateTS` reads it; (iii) `StatementKvContext` splits into
-  ctx values (R3-5) and the session vars `newLockCtx` reads. Found after
-  1b-1: (ii) comes first. The two live lock sites are the session's
-  statement lock (`lock_txn_keys`) and the executor's in-execution lock
-  (`TableStorage::lock_keys_for_read`, `access_path.rs`, Go
-  `PointGetExecutor.lockKeyIfNeeded`); the executor cannot build a
-  `LockCtx` until it can read the statement's `for_update_ts`, which today
-  only `TikvTxn` holds.
+- [ ] R2b-6 `StatementKvContext` splits into ctx values (R3-5) and the
+  session vars Go's `newLockCtx` reads.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
-  `Commit(ctx)` takes no mutations. Left: `Storage::begin_read_only`
-  (Go `GetSnapshot` returns a `Snapshot`, not a transaction). After R3:
+  `Commit(ctx)` takes no mutations. After R3:
   the reads take Go's `ctx`; the generic
   `kv_api::Snapshot` (associated types, not object-safe) is the Go
   interface the object-safe one should become; `scan` / `scan_regions`
@@ -224,15 +163,6 @@ of this plan.
   the pre-gate is open.
 - [ ] G5 Files: `tidb-sessionctx/src/stmt_context.rs`, then `tidb-session`: one Rust
   file per Go file.
-- [ ] G7 ADD INDEX reads its rows as Go does. Go's `tableScanWorker` sends a
-  coprocessor table scan (`buildTableScan`, `buildDAGPB`) with the index condition
-  and the generated columns' cheap expressions pushed down
-  (`pkg/ddl/copr/projection.go`), and its ingest worker encodes the chunk. Rust
-  scans whole rows as KV pairs (`table_backfill.rs`, `fetch_ingest_rows`) and
-  decodes them on the node; `tidb-ddl-copr` holds an older `CopContext` that
-  nothing uses. `buildOneRowTableScan` (`reorg.go`) belongs to it.
-- [ ] G6 The copies `go-copy-audit.py --list` reports between crates, each moved
-  to the lowest crate its callers share, a wrong copy replaced by the right one.
 - [ ] H4 Read again what the fixes changed; repeat until a pass finds nothing.
 
 ### D. Continuous
@@ -262,7 +192,7 @@ of this plan.
   the Go tests that enable them.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
-  `scripts/go-failpoint-audit.py --list` names the 118 of 858 failpoints without
+  `scripts/go-failpoint-audit.py --list` names the 106 of 858 failpoints without
   a Rust site; the count only falls.
 
 ### E. Statement spine (new, 2026-12-05; after the calc-found-rows port)
@@ -278,10 +208,7 @@ Root cause: Rust inverts Go's crate direction (`tidb-sessionctx` depends on
 copy-on-write `Arc` (~298 fields, 216 `with_*` setters; Go has 142 fields), so
 per-statement state lives in session-owned cells. Session variables are copied
 through `StatementVarSnapshot` (~130 fields), `StmtSessionVars`,
-`StmtCtxSession` (105 methods). Go's `ExecuteStmt` →
-`ResetContextOfStmt` → `Compile` → `runStmt` runs as two orchestrators
-(`dispatch.rs` and the cluster node's `run_statement`), three compile
-functions and about 20 entry points.
+`StmtCtxSession` (105 methods).
 Deferred: stable AST node ids. The marker scheme covers Go's pointer-keyed
 maps.
 
@@ -292,20 +219,12 @@ maps.
   - `StmtCtxShared` (Go `stmtCtxMu` plus the atomics) is fresh at the
     `ResetContextOfStmt` boundary (`begin_statement_execution`). Move the
     remaining cells into it, one per slice: plan-cache-unqualified, related table ids, affected rows, statement kind,
-    `in_set_session_states_stmt` (a Go StmtCtx field; set by SimpleExec, read
-    at other statements' boundaries, so it waits for E3). Each slice deletes
+    `in_set_session_states_stmt` (a Go StmtCtx field, set by SimpleExec). One
+    `ResetContextOfStmt` before `Compile` sets each. Each slice deletes
     the session field, the session-state field, the accessor and the manual
     reset.
   - Then typed sysvars behind one copy-on-write `Arc`, one family per slice,
     with a sysbench ladder before and after.
-- [ ] E3 One `ExecuteStmt`/`Compile`:
-  - Go's one `ExecStmt` stays two types: `identity::CompiledStmt` (a statement
-    that is no query or DML) and `dispatch::ExecStmt` (a query or write). They
-    share no field but the plan, and no function takes both.
-  - The node's `run_statement` follows `executeStmtImpl`'s order; the client's
-    file request and the body of a text EXECUTE are still decided in it.
-  - Done: a text EXECUTE and `COM_STMT_EXECUTE` are one `PreparedExecution`
-    (`execute_prepared.rs`) inside the statement lifecycle of every statement.
 - [ ] E4 One `planner.Optimize` entry. Done: a query (`optimize_query_stmt`), a write (`optimize_dml`, `optimize_insert`) and any other statement (`optimize_stmt`) are planned by one function each. Each checks privileges, table locks and table modes between the build and `DoOptimize`. Left: one entry over them.
 - [ ] E5 Statement `context.Context` (with R3): the StmtCtx owns a cancel
   context; `Executor::open/next` take it; port Go's `ctx.Err()` sites and
@@ -314,7 +233,7 @@ maps.
   `ExecWithContext`, `MockSessionManager`, the instance-plan-cache key.
 
 Gates: one revertable commit per slice, with nextest on its crates. Each phase
-ends with the scoped gate and replay; E2 and E3 also run the realtikv
+ends with the scoped gate and replay; E2 also runs the realtikv
 transaction runners and sysbench. Sharing changes pass the stress rule.
 
 ## Surprises & Discoveries

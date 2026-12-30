@@ -30,7 +30,6 @@
 //! and append TiDB's corruption warnings to the statement context.
 //!
 
-use std::borrow::Cow;
 
 use flate2::{Decompress, FlushDecompress, Status};
 use md5::{Digest as Md5Digest, Md5};
@@ -39,6 +38,7 @@ use sha2::{Sha224, Sha256, Sha384, Sha512};
 use tidb_encrypt::AES_BLOCK_SIZE;
 use tidb_goruntime::go_hex;
 
+use crate::coerce::{borrow_str_bytes, coerce_str_bytes};
 use crate::{BlockEncryptionMode, Columns, Datum, EvalError};
 
 /// Dispatches this family's builtins; `None` if `name` isn't one of them.
@@ -72,7 +72,7 @@ pub(crate) fn dispatch(
 /// a stream ending in ASCII space from being changed by SQL trailing-space
 /// handling, matching TiDB's public format.
 pub(crate) fn compress(arg: &Datum) -> Result<Datum, EvalError> {
-    let Some(payload) = compression_input(arg)? else {
+    let Some(payload) = borrow_str_bytes(arg)? else {
         return Ok(Datum::Null);
     };
     if payload.is_empty() {
@@ -92,14 +92,6 @@ pub(crate) fn compress_bytes<'a>(
         framed.push(b'.');
     }
     framed
-}
-
-fn compression_input(value: &Datum) -> Result<Option<Cow<'_, [u8]>>, EvalError> {
-    match value {
-        Datum::String(value) => Ok(Some(Cow::Borrowed(value.bytes()))),
-        Datum::Bytes(value) => Ok(Some(Cow::Borrowed(value))),
-        _ => Ok(sql_string_bytes(value)?.map(Cow::Owned)),
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,7 +250,7 @@ fn warn_corrupt_zlib(ctx: &dyn Columns) {
 /// payload, an undecodable stream, or a stored length below the decompressed
 /// length all yield NULL and append the same statement warning as Go.
 pub(crate) fn uncompress(arg: &Datum, ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    let Some(payload) = compression_input(arg)? else {
+    let Some(payload) = borrow_str_bytes(arg)? else {
         return Ok(Datum::Null);
     };
     let mut inflater = ZlibInflater::new();
@@ -273,7 +265,7 @@ pub(crate) fn uncompress(arg: &Datum, ctx: &dyn Columns) -> Result<Datum, EvalEr
 /// prefix as the original length. NULL yields NULL; empty or too-short/corrupted
 /// input yields 0.
 pub(crate) fn uncompressed_length(arg: &Datum, ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    let Some(payload) = compression_input(arg)? else {
+    let Some(payload) = borrow_str_bytes(arg)? else {
         return Ok(Datum::Null);
     };
     Ok(Datum::Int(uncompressed_length_bytes(&payload, ctx)))
@@ -300,10 +292,10 @@ pub(crate) fn aes(
     mut eval: impl FnMut(usize) -> Result<Datum, EvalError>,
     ctx: &dyn Columns,
 ) -> Result<Datum, EvalError> {
-    let Some(input) = sql_string_bytes(&eval(0)?)? else {
+    let Some(input) = coerce_str_bytes(&eval(0)?)? else {
         return Ok(Datum::Null);
     };
-    let Some(password) = sql_string_bytes(&eval(1)?)? else {
+    let Some(password) = coerce_str_bytes(&eval(1)?)? else {
         return Ok(Datum::Null);
     };
     if arg_count == 3 {
@@ -322,13 +314,13 @@ pub(crate) fn aes_iv(
     mode: BlockEncryptionMode,
     mut eval: impl FnMut(usize) -> Result<Datum, EvalError>,
 ) -> Result<Datum, EvalError> {
-    let Some(input) = sql_string_bytes(&eval(0)?)? else {
+    let Some(input) = coerce_str_bytes(&eval(0)?)? else {
         return Ok(Datum::Null);
     };
-    let Some(password) = sql_string_bytes(&eval(1)?)? else {
+    let Some(password) = coerce_str_bytes(&eval(1)?)? else {
         return Ok(Datum::Null);
     };
-    let Some(iv) = sql_string_bytes(&eval(2)?)? else {
+    let Some(iv) = coerce_str_bytes(&eval(2)?)? else {
         return Ok(Datum::Null);
     };
     eval_aes_bytes(function, &input, &password, Some(&iv), mode)
@@ -410,7 +402,7 @@ pub(crate) fn password_hash(value: &Datum, ctx: &dyn Columns) -> Result<Datum, E
     // go `builtinPasswordSig.evalString`: an empty password is '' without a
     // word; any other spelling warns ErrDeprecatedSyntaxNoReplacement (1681)
     // and still hashes.
-    let Some(bytes) = hash_input(value)? else {
+    let Some(bytes) = borrow_str_bytes(value)? else {
         return Ok(Datum::Null);
     };
     if bytes.is_empty() {
@@ -429,10 +421,10 @@ pub(crate) fn password_hash(value: &Datum, ctx: &dyn Columns) -> Result<Datum, E
 /// `ENCODE(str, password)` function. The byte algorithm is owned once by
 /// `tidb_encrypt`, the direct transcreation of `pkg/util/encrypt`.
 pub(crate) fn sql_encode(data: &Datum, password: &Datum) -> Result<Datum, EvalError> {
-    let Some(data) = sql_string_bytes(data)? else {
+    let Some(data) = coerce_str_bytes(data)? else {
         return Ok(Datum::Null);
     };
-    let Some(password) = sql_string_bytes(password)? else {
+    let Some(password) = coerce_str_bytes(password)? else {
         return Ok(Datum::Null);
     };
     Ok(Datum::new_string_datum(tidb_encrypt::sql_encode(
@@ -442,39 +434,15 @@ pub(crate) fn sql_encode(data: &Datum, password: &Datum) -> Result<Datum, EvalEr
 
 /// `DECODE(str, password)`, the inverse stream operation of [`sql_encode`].
 pub(crate) fn sql_decode(data: &Datum, password: &Datum) -> Result<Datum, EvalError> {
-    let Some(data) = sql_string_bytes(data)? else {
+    let Some(data) = coerce_str_bytes(data)? else {
         return Ok(Datum::Null);
     };
-    let Some(password) = sql_string_bytes(password)? else {
+    let Some(password) = coerce_str_bytes(password)? else {
         return Ok(Datum::Null);
     };
     Ok(Datum::new_string_datum(tidb_encrypt::sql_decode(
         &data, &password,
     )))
-}
-
-/// The Go `EvalString` byte boundary used by ENCODE/DECODE.  Unlike
-/// `coerce_str`, this deliberately accepts arbitrary string/bytes payloads;
-/// SQL's deprecated stream functions operate on bytes, not Unicode scalar
-/// values. Numeric values use their ordinary SQL decimal rendering.
-fn sql_string_bytes(value: &Datum) -> Result<Option<Vec<u8>>, EvalError> {
-    Ok(match value {
-        Datum::Null => None,
-        Datum::String(value) => Some(value.bytes().to_vec()),
-        Datum::Bytes(value) => Some(value.clone()),
-        Datum::Int(value) => Some(value.to_string().into_bytes()),
-        Datum::UInt(value) => Some(value.to_string().into_bytes()),
-        Datum::Decimal(value) => Some(value.to_string().into_bytes()),
-        Datum::Real(value) => Some(value.to_string().into_bytes()),
-        Datum::MinNotNull | Datum::MaxValue => {
-            return Err(EvalError::Unsupported("range sentinel string argument"));
-        }
-        other => Some(
-            other
-                .to_bytes()
-                .map_err(|_| EvalError::Unsupported("datum string argument"))?,
-        ),
-    })
 }
 
 /// Go `SessionVars.GlobalVarsAccessor`.
@@ -507,7 +475,7 @@ pub(crate) fn validate_password_strength(value: &Datum, ctx: &dyn Columns) -> Re
     let vars = tidb_expropt::SessionVarsPropReader
         .get_session_vars(ctx)
         .map_err(crate::builtin_ext::misc::opt_prop_error)?;
-    let Some(password) = sql_string_bytes(value)? else {
+    let Some(password) = coerce_str_bytes(value)? else {
         return Ok(Datum::Null);
     };
     if tidb_goruntime::GoString::from_bytes(password).to_utf8_lossy_go().chars().count() < 4 {
@@ -548,7 +516,7 @@ pub(crate) fn validate_password_strength_with_user(
     user: Option<&tidb_password_validation::PasswordUser>,
 ) -> Result<Datum, EvalError> {
     use tidb_password_validation as password_validation;
-    let Some(password) = sql_string_bytes(value)? else { return Ok(Datum::Null); };
+    let Some(password) = coerce_str_bytes(value)? else { return Ok(Datum::Null); };
     let password = tidb_goruntime::GoString::from_bytes(password);
     let warning =
         password_validation::validate_user_name_in_password(&password, user, globals)
@@ -584,7 +552,7 @@ pub(crate) fn hash_unary<const N: usize>(
     v: &Datum,
     digest: impl FnOnce(&[u8]) -> [u8; N],
 ) -> Result<Datum, EvalError> {
-    match hash_input(v)? {
+    match borrow_str_bytes(v)? {
         Some(bytes) => Ok(Datum::new_string_datum(go_hex::encode_to_string(&digest(&bytes)))),
         None => Ok(Datum::Null),
     }
@@ -624,32 +592,6 @@ pub(crate) fn random_bytes(length: &Datum) -> Result<Datum, EvalError> {
     Ok(Datum::new_string_datum(bytes))
 }
 
-/// Returns the exact bytes consumed by Go's `EvalString` at the hash
-/// boundary. String and binary datums are already byte payloads (a TiDB Go
-/// string is not required to be UTF-8), while scalar numerics use their
-/// decimal text representation. Keeping this boundary byte-oriented lets
-/// binary/GBK values reach the digest unchanged instead of rejecting them as
-/// invalid UTF-8 in the shared human-text coercion helper.
-fn hash_input(value: &Datum) -> Result<Option<Cow<'_, [u8]>>, EvalError> {
-    Ok(match value {
-        Datum::String(value) => Some(Cow::Borrowed(value.bytes())),
-        Datum::Bytes(value) => Some(Cow::Borrowed(value)),
-        Datum::Int(value) => Some(Cow::Owned(value.to_string().into_bytes())),
-        Datum::UInt(value) => Some(Cow::Owned(value.to_string().into_bytes())),
-        Datum::Decimal(value) => Some(Cow::Owned(value.to_string().into_bytes())),
-        Datum::Real(value) => Some(Cow::Owned(value.to_string().into_bytes())),
-        Datum::Null => None,
-        Datum::MinNotNull | Datum::MaxValue => {
-            return Err(EvalError::Unsupported("range sentinel hash argument"));
-        }
-        other => Some(Cow::Owned(
-            other
-                .to_bytes()
-                .map_err(|_| EvalError::Unsupported("datum hash argument"))?,
-        )),
-    })
-}
-
 /// `SHA2(str, n)`: the SHA-2 family digest as lowercase hex. Port of
 /// `builtinSHA2Sig.evalString` (`pkg/expression/builtin_encryption.go`):
 /// `NULL` in either argument propagates; the switch over `n` maps
@@ -658,7 +600,7 @@ fn hash_input(value: &Datum) -> Result<Option<Cow<'_, [u8]>>, EvalError> {
 /// the Go code returns as `NULL` (not an error). Its function class
 /// casts the second argument to `ETInt`.
 pub(crate) fn sha2_hash(arg: &Datum, len: &Datum) -> Result<Datum, EvalError> {
-    let Some(bytes) = hash_input(arg)? else {
+    let Some(bytes) = borrow_str_bytes(arg)? else {
         return Ok(Datum::Null);
     };
     let Some(n) = crate::arg_eval_type::eval_int(len)? else {

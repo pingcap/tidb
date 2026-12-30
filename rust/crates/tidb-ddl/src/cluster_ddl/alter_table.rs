@@ -16,6 +16,7 @@
 //! step. The owner's steps are in [`super::table`], [`super::index`],
 //! [`super::column`], [`super::engine_attribute`] and [`super::ttl`].
 
+use tidb_autoid::AllocatorType;
 use super::executor_alter::{Executor, ExecutorResult};
 use super::table::{is_column_affected_by_charset_conversion, verify_no_overflow_shard_bits};
 use super::*;
@@ -354,7 +355,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         &mut self,
         ident: &Ident,
         new_base: i64,
-        tp: AutoIdKind,
+        tp: AllocatorType,
         force: bool,
     ) -> ExecutorResult {
         let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
@@ -362,7 +363,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         let (job, new_base) = {
             let table = table.read();
             let action = match tp {
-                AutoIdKind::Random => {
+                AllocatorType::AutoRandom => {
                     if table.auto_random_bits == 0 || table.get_pk_col_info().is_none() {
                         return Err(tidb_dbterror::ERR_INVALID_AUTO_RANDOM
                             .gen_with_stack_by_args(&["alter auto_random_base of a non auto_random table".into()])
@@ -384,7 +385,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                     }
                     ActionType::ACTION_REBASE_AUTO_RANDOM_BASE
                 }
-                AutoIdKind::Increment => ActionType::ACTION_REBASE_AUTO_ID,
+                _ => ActionType::ACTION_REBASE_AUTO_ID,
             };
             let adjusted = if force {
                 new_base
@@ -495,7 +496,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         for option in options {
             match option {
                 tidb_ast::TableOption::PlacementPolicy(name) => policy = Some(name),
-                _ => return Err(DdlAdmissionError::plain("unknown partition option").into()),
+                _ => return Err(tidb_terror::MysqlError::unknown("unknown partition option").into()),
             }
         }
         match policy {
@@ -542,7 +543,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 &self.store.store_keyspace(),
                 attributes,
                 schema.read().name.lowercase(),
-                &LabelRuleTable::from_table_info(&table),
+                &table,
             )
             .map_err(invalid_attributes_spec)?;
             (self.table_job(ActionType::ACTION_ALTER_TABLE_ATTRIBUTES, &schema, &table), rule)
@@ -662,13 +663,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         target: &tidb_ast::SplitTarget,
         option: &tidb_ast::SplitOption,
     ) -> ExecutorResult {
-        use tidb_ddl_build::split_region::SplitPolicyTarget;
         let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
-        let target = match target {
-            tidb_ast::SplitTarget::Table => SplitPolicyTarget::Table,
-            tidb_ast::SplitTarget::PrimaryKey => SplitPolicyTarget::PrimaryKey,
-            tidb_ast::SplitTarget::Index(name) => SplitPolicyTarget::Index(name),
-        };
         let (job, index_name, policy) = {
             let table = table.read();
             let (index_name, policy) = tidb_ddl_build::split_region::normalize_split_policy(
@@ -722,7 +717,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                     );
                     return Ok(());
                 }
-                check_tiflash_replica_count(count, &|| self.store.tiflash_store_count())?;
+                check_tiflash_replica_count(count, &|| self.store.get_tiflash_store_count())?;
                 if count > 0 {
                     check_columnar_storage_enabled(&|name| self.context.get_global_var(name))?;
                 }
@@ -883,7 +878,7 @@ pub(super) fn check_alter_table_charset(
                 column.name.original(),
                 to_charset,
             )
-            .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_terror(&error)))?;
+            .map_err(|error| DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(&error)))?;
         }
         let charset = column.field_type.charset_name();
         if charset == "binary" || charset.is_empty() {
@@ -1046,40 +1041,23 @@ pub(super) fn cant_reset_auto_increment(requested: i64, adjusted: i64) -> String
     )
 }
 
-/// Go's `autoid.AllocatorType` for the counters a rebase moves.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AutoIdKind {
-    /// `AutoIncrementType`.
-    Increment,
-    /// `AutoRandomType`.
-    Random,
+/// The counter key a rebase of `tp` moves.
+fn counter_key(tp: AllocatorType, db_id: i64, info: &TableInfo) -> Vec<u8> {
+    if tp == AllocatorType::AutoRandom {
+        key::auto_random_table_id_kv_key(db_id, info.id)
+    } else {
+        tidb_autoid::cluster_auto_id::auto_id_key_for(db_id, info)
+    }
 }
 
-impl AutoIdKind {
-    fn counter_key(self, db_id: i64, info: &TableInfo) -> Vec<u8> {
-        match self {
-            Self::Increment => tidb_autoid::cluster_auto_id::auto_id_key_for(db_id, info),
-            Self::Random => key::auto_random_table_id_kv_key(db_id, info.id),
-        }
-    }
-
-    fn unsigned(self, info: &TableInfo) -> bool {
-        match self {
-            Self::Increment => info.is_auto_inc_col_unsigned(),
-            Self::Random => info.is_auto_random_bit_col_unsigned(),
-        }
-    }
-
-    /// Whether Go `NewAllocatorsFromTblInfo` gives the table an allocator
-    /// that `Allocators.Get` answers for this kind.
-    fn has_allocator(self, info: &TableInfo) -> bool {
-        match self {
-            Self::Increment => {
-                (!info.sep_auto_inc() && !info.pk_is_handle && !info.is_common_handle)
-                    || info.get_auto_increment_col_info().is_some()
-            }
-            Self::Random => info.contains_auto_random_bits(),
-        }
+/// Whether Go `NewAllocatorsFromTblInfo` gives the table an allocator that
+/// `Allocators.Get` answers for `tp`.
+fn has_allocator(tp: AllocatorType, info: &TableInfo) -> bool {
+    if tp == AllocatorType::AutoRandom {
+        info.contains_auto_random_bits()
+    } else {
+        (!info.sep_auto_inc() && !info.pk_is_handle && !info.is_common_handle)
+            || info.get_auto_increment_col_info().is_some()
     }
 }
 
@@ -1087,11 +1065,11 @@ impl AutoIdKind {
 /// (`AUTO_ID_CACHE 1`); otherwise the counter lives in the meta keys.
 fn auto_increment_service<S: MetaSnapshot>(
     snapshot: &S,
-    kind: AutoIdKind,
+    tp: AllocatorType,
     db_id: i64,
     info: &TableInfo,
 ) -> Option<tidb_autoid::cluster_auto_id::SinglePointAlloc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>> {
-    if kind != AutoIdKind::Increment {
+    if tp != AllocatorType::AutoIncrement {
         return None;
     }
     let client = snapshot.auto_id_client().filter(|_| info.sep_auto_inc())?;
@@ -1112,18 +1090,18 @@ fn auto_increment_service<S: MetaSnapshot>(
 /// `GetInt64`).
 fn auto_increment_counter<S: MetaSnapshot>(
     snapshot: &mut S,
-    kind: AutoIdKind,
+    tp: AllocatorType,
     db_id: i64,
     info: &TableInfo,
 ) -> Result<i64, DdlPlanError> {
-    if let Some(service) = auto_increment_service(snapshot, kind, db_id, info) {
+    if let Some(service) = auto_increment_service(snapshot, tp, db_id, info) {
         let call = tidb_autoid::AutoIdCall::background();
         return service
             .alloc(&call, 0, 1, 1)
             .map(|(_, end)| end)
             .map_err(|error| DdlPlanError::Encode(error.to_string()));
     }
-    let key = kind.counter_key(db_id, info);
+    let key = counter_key(tp, db_id, info);
     match snapshot.get(&key)? {
         Some(value) => {
             value::parse_int_value(&value).map_err(|error| DdlPlanError::Encode(error.to_string()))
@@ -1136,15 +1114,15 @@ fn auto_increment_counter<S: MetaSnapshot>(
 /// would hand out (`NextGlobalAutoID`), compared unsigned.
 pub(super) fn adjust_new_base_to_next_global_id<S: MetaSnapshot>(
     snapshot: &mut S,
-    kind: AutoIdKind,
+    tp: AllocatorType,
     db_id: i64,
     info: &TableInfo,
     new_base: i64,
 ) -> Result<i64, DdlPlanError> {
-    if !kind.has_allocator(info) {
+    if !has_allocator(tp, info) {
         return Ok(new_base);
     }
-    let next_global = (auto_increment_counter(snapshot, kind, db_id, info)? as u64).wrapping_add(1);
+    let next_global = (auto_increment_counter(snapshot, tp, db_id, info)? as u64).wrapping_add(1);
     Ok(u64::max(new_base as u64, next_global) as i64)
 }
 
@@ -1152,14 +1130,14 @@ pub(super) fn adjust_new_base_to_next_global_id<S: MetaSnapshot>(
 /// `alloc.ForceRebase(newBase-1)` (sets exactly).
 pub(super) fn rebase_auto_increment_counter<S: MetaSnapshot>(
     snapshot: &mut S,
-    kind: AutoIdKind,
+    tp: AllocatorType,
     db_id: i64,
     info: &TableInfo,
     new_base: i64,
     force: bool,
     mutations: &mut Vec<BufferMutation>,
 ) -> Result<(), DdlPlanError> {
-    if !kind.has_allocator(info) {
+    if !has_allocator(tp, info) {
         return Ok(());
     }
     if force && new_base == 0 {
@@ -1169,7 +1147,7 @@ pub(super) fn rebase_auto_increment_counter<S: MetaSnapshot>(
         ));
     }
     let new_end = new_base.wrapping_sub(1);
-    if let Some(service) = auto_increment_service(snapshot, kind, db_id, info) {
+    if let Some(service) = auto_increment_service(snapshot, tp, db_id, info) {
         let call = if force {
             tidb_autoid::AutoIdCall::with_timeout(std::time::Duration::from_secs(30))
         } else {
@@ -1179,15 +1157,20 @@ pub(super) fn rebase_auto_increment_counter<S: MetaSnapshot>(
             .rebase(&call, new_end, force)
             .map_err(|error| DdlPlanError::Encode(error.to_string()));
     }
-    let current = auto_increment_counter(snapshot, kind, db_id, info)?;
-    let grows = if kind.unsigned(info) {
+    let current = auto_increment_counter(snapshot, tp, db_id, info)?;
+    let unsigned = if tp == AllocatorType::AutoRandom {
+        info.is_auto_random_bit_col_unsigned()
+    } else {
+        info.is_auto_inc_col_unsigned()
+    };
+    let grows = if unsigned {
         (new_end as u64) > (current as u64)
     } else {
         new_end > current
     };
     if force || grows {
         mutations.push(BufferMutation::set(
-            kind.counter_key(db_id, info),
+            counter_key(tp, db_id, info),
             value::encode_int_value(new_end),
         )?);
     }

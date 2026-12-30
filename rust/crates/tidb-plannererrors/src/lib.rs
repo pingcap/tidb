@@ -274,6 +274,12 @@ pub static ERR_TABLEACCESS_DENIED: LazyLock<TerrorError> =
 pub static ERR_SPECIFIC_ACCESS_DENIED: LazyLock<TerrorError> =
     LazyLock::new(|| tidb_dbterror::ErrClass(TerrorClass::Optimizer).new_std(1227));
 
+/// Go `plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(privilege)`.
+#[must_use]
+pub fn specific_access_denied(privilege: impl Into<tidb_mysql::errors::FormatArg>) -> TerrorError {
+    ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&[privilege.into()])
+}
+
 /// Go `plannererrors.ErrAccessDeniedToMaskedColumn`
 /// (`ClassOptimizer.NewStd(errno.ErrAccessDeniedToMaskedColumn)`).
 pub static ERR_ACCESS_DENIED_TO_MASKED_COLUMN: LazyLock<TerrorError> =

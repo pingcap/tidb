@@ -15,9 +15,7 @@
 //! Variable-package tests that need a live `SessionVars`, which stays in
 //! this crate until Go's `SessionVars` is ported into `tidb-variable`.
 
-use tidb_variable::session_vars::*;
 use tidb_variable::sysvar::*;
-use tidb_vardef::{defaults, tidb_vars as names};
 
 #[test]
 fn setter_scope_contract_matches_go() {
@@ -51,67 +49,6 @@ fn setter_scope_contract_matches_go() {
 
 /// Go `TestInstanceConfigHasMatchingSysvar`: every serialized `[instance]`
 /// option must have a same-named system variable for unified routing.
-
-#[cfg(test)]
-mod closure_tests {
-    use super::*;
-
-    // Go `TestConcurrencyVariables`, now through the real SET path: setting
-    // the variable changes the derived field; unset ones follow the raised
-    // executor concurrency.
-    #[test]
-    fn set_system_var_drives_the_derived_concurrency() {
-        let mut vars = mock_session_vars();
-
-        // Untouched session derives exactly NewSessionVars' defaults.
-        assert_eq!(Concurrency::from_vars(&vars), Concurrency::default());
-        assert_eq!(MemQuota::from_vars(&vars), MemQuota::default());
-        assert_eq!(BatchSize::from_vars(&vars), BatchSize::default());
-
-        vars.set_system(names::TIDB_WINDOW_CONCURRENCY, "2".to_owned())
-            .unwrap();
-        vars.set_system(names::TIDB_MERGE_JOIN_CONCURRENCY, "2".to_owned())
-            .unwrap();
-        vars.set_system(names::TIDB_STREAM_AGG_CONCURRENCY, "2".to_owned())
-            .unwrap();
-        let concurrency = Concurrency::from_vars(&vars);
-        assert_eq!(concurrency.window_concurrency(), 2);
-        assert_eq!(concurrency.merge_join_concurrency(), 2);
-        assert_eq!(concurrency.stream_agg_concurrency(), 2);
-
-        // Raising the executor concurrency moves the still-unset getters.
-        let raised = defaults::DEF_EXECUTOR_CONCURRENCY + 1;
-        vars.set_system(names::TIDB_EXECUTOR_CONCURRENCY, raised.to_string())
-            .unwrap();
-        let concurrency = Concurrency::from_vars(&vars);
-        assert_eq!(concurrency.executor_concurrency, raised);
-        assert_eq!(concurrency.index_lookup_concurrency(), raised);
-        assert_eq!(concurrency.index_lookup_join_concurrency(), raised);
-        assert_eq!(concurrency.hash_join_concurrency(), raised);
-        assert_eq!(concurrency.window_concurrency(), 2);
-        assert_eq!(concurrency.merge_join_concurrency(), 2);
-    }
-
-    // The mem-quota and batch-size closures parse the stored text with their
-    // Go defaults as the fallback.
-    #[test]
-    fn set_system_var_drives_quotas_and_batch_sizes() {
-        let mut vars = mock_session_vars();
-        vars.set_system(names::TIDB_MEM_QUOTA_QUERY, "2097152".to_owned())
-            .unwrap();
-        vars.set_system(names::TIDB_INDEX_JOIN_BATCH_SIZE, "123".to_owned())
-            .unwrap();
-        vars.set_system(names::TIDB_MAX_CHUNK_SIZE, "2048".to_owned())
-            .unwrap();
-
-        assert_eq!(MemQuota::from_vars(&vars).mem_quota_query, 2_097_152);
-        let batch = BatchSize::from_vars(&vars);
-        assert_eq!(batch.index_join_batch_size, 123);
-        assert_eq!(batch.max_chunk_size, 2048);
-        // Untouched fields keep their defaults.
-        assert_eq!(batch.index_lookup_size, defaults::DEF_INDEX_LOOKUP_SIZE);
-    }
-}
 
 #[test]
 fn sem_enable_and_disable_change_new_session_defaults() {

@@ -32,7 +32,7 @@ fn a_check_constraint_is_accepted_discarded_and_warned_about() {
         .run_with_columns(&format!("SHOW CREATE TABLE {name}"))
         .unwrap()
     {
-        StmtOutput::Rows { rows, .. } => datum_text(&rows[0][1]).unwrap(),
+        StmtOutput::Rows { rows, .. } => rows[0][1].text().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     };
     let warnings = |session: &Session| {
@@ -254,7 +254,7 @@ fn altering_check_constraints_is_discarded_and_warned_about_while_the_variable_i
     let is_off = || (1105u16, "tidb_enable_check_constraint is off".to_owned());
     let create_table_text =
         |session: &mut Session| match session.run_with_columns("SHOW CREATE TABLE t3").unwrap() {
-            StmtOutput::Rows { rows, .. } => datum_text(&rows[0][1]).unwrap(),
+            StmtOutput::Rows { rows, .. } => rows[0][1].text().unwrap(),
             other => panic!("expected rows, got {other:?}"),
         };
 

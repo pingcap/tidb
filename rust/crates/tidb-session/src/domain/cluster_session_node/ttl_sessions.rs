@@ -17,8 +17,8 @@
 
 use std::sync::Arc;
 
-use tidb_timeutil::TimeZone;
-use tidb_ttl_ttlworker::{InfoSchemaRef, Row, SessionVars, Store, TtlSessionContext};
+use tidb_timeutil::SessionTimeZone;
+use tidb_ttl_ttlworker::{InfoSchemaRef, SessionVars, Store, TtlSessionContext};
 
 use super::sessions::{ClusterStatsSessionContext, ClusterStatsSessionState, ClusterStatsSqlExecutor};
 use super::Domain;
@@ -62,10 +62,10 @@ pub(super) fn write_system(state: &ClusterStatsSessionState, name: &str, value: 
     })
 }
 
-fn location_of(state: &ClusterStatsSessionState) -> TimeZone {
+fn location_of(state: &ClusterStatsSessionState) -> SessionTimeZone {
     state
         .with_session(|session| Ok(session.session.vars().session_time_zone().into()))
-        .unwrap_or(TimeZone::Named(tidb_go_zoneinfo::Location::UTC))
+        .unwrap_or(SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC))
 }
 
 impl tidb_timer_tablestore::store::SessionContext for ClusterStatsSessionContext {
@@ -81,7 +81,7 @@ impl tidb_timer_tablestore::store::SessionContext for ClusterStatsSessionContext
         );
     }
 
-    fn location(&self) -> TimeZone {
+    fn location(&self) -> SessionTimeZone {
         location_of(&self.state)
     }
 
@@ -151,7 +151,6 @@ impl tidb_ttl_ttlworker::InfoSchema for CatalogInfoSchema {
 
 /// Go `%?` arguments as `ExecuteInternal` binds them.
 impl tidb_ttl::session::SessionContext for TtlClusterSessionContext {
-    type Row = Row;
     type Store = Store;
     type InfoSchema = InfoSchemaRef;
     type SessionVars = dyn SessionVars;
@@ -204,11 +203,11 @@ impl tidb_ttl::session::SessionContext for TtlClusterSessionContext {
         read_system(&self.state, name).map_err(tidb_ttl::session::SessionError)
     }
 
-    fn time_zone(&self) -> Option<TimeZone> {
+    fn time_zone(&self) -> Option<SessionTimeZone> {
         Some(location_of(&self.state))
     }
 
-    fn location(&self) -> TimeZone {
+    fn location(&self) -> SessionTimeZone {
         location_of(&self.state)
     }
 
@@ -231,7 +230,7 @@ impl SessionVars for TtlClusterSessionContext {
             .unwrap_or_default()
     }
 
-    fn location(&self) -> TimeZone {
+    fn location(&self) -> SessionTimeZone {
         location_of(&self.state)
     }
 

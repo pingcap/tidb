@@ -106,10 +106,10 @@ pub trait ImportStore: Send + Sync {
     ///
     /// # Errors
     /// The snapshot could not be read.
-    fn table_is_empty(&self, table: &tidb_model::TableInfo) -> Result<bool, String>;
+    fn check_import_into_table_is_empty(&self, table: &tidb_model::TableInfo) -> Result<bool, String>;
     /// Go `CalcMaxNodeCountByStoresNum`: `max(3, stores / 3)`, or 0 when
     /// PD cannot list the stores.
-    fn max_node_count_by_stores(&self) -> usize;
+    fn calc_max_node_count_by_stores_num(&self) -> usize;
     /// Go `importer.GetRegionSplitSizeKeys`: TiKV's
     /// `coprocessor.region-split-size` and `region-split-keys`, from the
     /// first store that answers.

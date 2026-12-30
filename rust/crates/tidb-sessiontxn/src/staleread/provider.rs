@@ -14,9 +14,8 @@
 
 //! Go `pkg/sessiontxn/staleread/provider.go`.
 
-use crate::isolation::txn_start_ts;
 use crate::{TxnContext, TxnContextProvider};
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_terror::MysqlError;
 
@@ -43,27 +42,17 @@ impl TxnContextProvider for StalenessTxnContextProvider {
         self.txn
     }
 
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)
-    }
-
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        Err(MysqlError::unknown(
-            "GetForUpdateTS not supported for stalenessTxnProvider",
-        ))
-    }
-
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         _cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        self.txn.snapshot().map_err(MysqlError::unknown)
+    ) -> Result<std::sync::Arc<dyn ClusterSnapshot>, MysqlError> {
+        self.txn.snapshot().map_err(MysqlError::from)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         _cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+    ) -> Result<std::sync::Arc<dyn ClusterSnapshot>, MysqlError> {
         Err(MysqlError::unknown(
             "GetSnapshotWithStmtForUpdateTS not supported for stalenessTxnProvider",
         ))

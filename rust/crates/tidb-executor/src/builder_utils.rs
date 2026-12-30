@@ -23,7 +23,7 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_proto::tipb;
 
 /// Go `ctx.GetBuildPBCtx()`.
-fn build_pb_ctx<'a>(
+fn get_build_pb_ctx<'a>(
     ctx: &'a crate::StmtContext,
     statement: &tidb_distsql::remote_scan::PushdownStatementContext,
 ) -> tidb_planner_core_operator_physicalop::to_pb::BuildPbContext<'a> {
@@ -60,7 +60,7 @@ pub(crate) fn construct_dag_req(
     plans: &[&PhysicalPlan],
     store_type: tidb_kv::store_type::StoreType,
 ) -> Result<tipb::DagRequest, tidb_planner_core_base::PlanError> {
-    let (time_zone_name, time_zone_offset) = statement.location.dag_zone();
+    let (time_zone_name, time_zone_offset) = statement.location.zone();
     let mut dag_req = tipb::DagRequest {
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),
@@ -72,7 +72,7 @@ pub(crate) fn construct_dag_req(
             .then_some(statement.div_precision_increment),
         ..Default::default()
     };
-    let pb_ctx = build_pb_ctx(ctx, statement);
+    let pb_ctx = get_build_pb_ctx(ctx, statement);
     if store_type == tidb_kv::store_type::StoreType::TiFlash {
         // Go `ConstructTreeBasedDistExec`.
         dag_req.root_executor = Some(plans[0].to_pb(&pb_ctx, store_type)?);

@@ -242,7 +242,7 @@ fn process_admin_batch_processlist_reads_target_statement_state() {
         ts,
         "target_group".into(),
         "target_alias".into(),
-        tidb_parser::RedactMode::Disabled,
+        tidb_parser::RedactionMode::Disabled,
         Default::default(),
     );
     registry.statement_affected_rows(4, 17);
@@ -318,7 +318,7 @@ fn show_processlist_lists_this_session() {
         .iter()
         .map(|row| {
             row.iter()
-                .map(|v| datum_text(v).unwrap_or_else(|| "NULL".to_owned()))
+                .map(|v| v.text().unwrap_or_else(|| "NULL".to_owned()))
                 .collect()
         })
         .collect();
@@ -529,7 +529,7 @@ fn kill_answers_ok_and_reaches_only_live_connections() {
     // KILL answers with an affected-row count, which the wire front turns
     // into the OK packet Go sends.
     assert_eq!(
-        session.statement_kind("kill 999999").unwrap(),
+        session.statement_kind(&session.parse("kill 999999").unwrap()),
         StmtKind::Write
     );
     assert_eq!(session.run("kill 999999").unwrap(), StmtResult::Affected(0));

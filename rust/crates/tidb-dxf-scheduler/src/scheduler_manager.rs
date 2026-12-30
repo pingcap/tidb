@@ -25,6 +25,7 @@ use tidb_dxf::{
     get_max_concurrent_task, Task, TaskBase, TaskState, TaskType, MAX_CONCURRENT_TASK_UPPER_BOUND, TASK_STATE_FAILED,
     TASK_STATE_MODIFYING, TASK_STATE_PENDING, TASK_STATE_RESUMING, TASK_STATE_RUNNING,
 };
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 
@@ -61,7 +62,7 @@ pub struct Manager {
     ctx: Context,
     cancel: CancelFunc,
     /// Go `store`, which the daemons get.
-    store: Option<Arc<dyn crate::daemon::DaemonStore>>,
+    store: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
     task_mgr: Arc<dyn TaskManager>,
     wg: Mutex<Vec<JoinHandle<()>>>,
     scheduler_wg: Mutex<Vec<JoinHandle<()>>>,
@@ -93,7 +94,7 @@ impl Manager {
     #[must_use]
     pub fn new(
         ctx: &Context,
-        store: Option<Arc<dyn crate::daemon::DaemonStore>>,
+        store: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
         task_mgr: Arc<dyn TaskManager>,
         server_id: &str,
         node_res: tidb_dxf::NodeResource,

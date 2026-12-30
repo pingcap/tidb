@@ -14,13 +14,13 @@
 
 //! Go `pkg/ttl/client/notification.go`.
 
+use tidb_gocontext::GoContext as _;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
-use tidb_log::{Field, Value};
 use tidb_pd_client::{
-    EtcdClient, WatchChan, WatchOptions, WatchResponse, KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL,
+    EtcdClient, WatchChan, WatchOptions, WatchResponse,
 };
 
 use crate::command::{EtcdCommandClient, MockClient};
@@ -47,32 +47,7 @@ impl NotificationClient for EtcdCommandClient {
     /// Go `util.PutKVToEtcd(ctx, c.etcdCli, 1, ttlNotificationPrefix+typ, data)`.
     fn notify(&self, ctx: &Context, typ: &str, data: &str) -> Result<(), String> {
         let key = format!("{TTL_NOTIFICATION_PREFIX}{typ}");
-        let mut last = String::new();
-        for i in 0..1 {
-            if let Some(error) = ctx.err() {
-                return Err(error.to_string());
-            }
-            match self
-                .etcd_cli
-                .put_with_timeout(key.as_bytes(), data.as_bytes(), KEY_OP_DEFAULT_TIMEOUT)
-            {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    tidb_logutil::bg_logger().warn(
-                        "etcd-cli put kv failed",
-                        &[
-                            Field::new("key", Value::Str(key.clone())),
-                            Field::new("value", Value::Str(data.to_owned())),
-                            Field::new("error", Value::Str(error.to_string())),
-                            Field::new("retryCnt", Value::I64(i)),
-                        ],
-                    );
-                    last = error.to_string();
-                    tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
-                }
-            }
-        }
-        Err(last)
+        tidb_ddl_util::put_kv_to_etcd(ctx, self.etcd_cli.as_ref(), 1, &key, data.as_bytes(), None)
     }
 
     fn watch_notification(&self, ctx: &Context, typ: &str) -> WatchChan {

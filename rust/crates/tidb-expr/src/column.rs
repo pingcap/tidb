@@ -79,6 +79,17 @@ pub struct Column {
     pub correlated_col_unique_id: i64,
 }
 
+/// Go `Column.String`, but for a hidden column's virtual expression.
+impl std::fmt::Display for Column {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.orig_name.is_empty() {
+            write!(f, "Column#{}", self.unique_id)
+        } else {
+            f.write_str(&self.orig_name)
+        }
+    }
+}
+
 impl Column {
     /// Go `cap(col.hashcode)`, for `MemoryUsage`.
     pub(crate) fn hashcode_capacity(&self) -> usize {
@@ -116,6 +127,13 @@ impl Column {
             info.field_type = ret_type.clone().into_inner();
         }
         info
+    }
+
+    /// Go `RetType`, which is never nil there; bigint for a column without one.
+    pub fn ret_type_or_bigint(&self) -> tidb_datatype::SharedFieldType {
+        self.ret_type.clone().unwrap_or_else(|| {
+            tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
+        })
     }
 
     /// Go `GetStaticType` / `GetType` (the latter ignores its `EvalContext`),
@@ -612,7 +630,7 @@ impl CorrelatedColumn {
             (EvalType::Int, Datum::UInt(value)) => Ok(Datum::Int(value as i64)),
             (EvalType::Real, Datum::Real(value) | Datum::Float32(value)) => Ok(Datum::Real(value)),
             (EvalType::String, value) => Ok(Datum::String(StringDatum::new(
-                value.sql_bytes().map_err(|_| {
+                value.to_bytes().map_err(|_| {
                     EvalError::Unsupported("correlated value cannot be converted to string")
                 })?,
                 field

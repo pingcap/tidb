@@ -24,30 +24,7 @@ use crate::charset::{CaseRange, GB18030_BY_BYTES, GB18030_BY_RUNE, GB18030_CASES
 use crate::encoding_base::{TransformOp, TransformPolicy, TransformResult};
 use crate::utf8_encoding::{UTF8_ENCODING, UTF8_MB3_STRICT_ENCODING};
 
-/// Source `EncodingTp` values.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[repr(i8)]
-pub enum EncodingType {
-    /// No encoding.
-    #[default]
-    None = 0,
-    /// Four-byte UTF-8.
-    Utf8,
-    /// Strict three-byte UTF-8.
-    Utf8Mb3Strict,
-    /// ASCII.
-    Ascii,
-    /// TiDB-compatible Latin-1.
-    Latin1,
-    /// Binary.
-    Binary,
-    /// GBK.
-    Gbk,
-    /// GB18030-2022.
-    Gb18030,
-}
-
-/// A stateless supported encoding implementation.
+/// Go `charset.Encoding`, whose `Tp()` is the variant itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
     /// Four-byte UTF-8.
@@ -152,19 +129,6 @@ impl Encoding {
             Self::Binary => "binary",
             Self::Gbk => "gbk",
             Self::Gb18030 => "gb18030",
-        }
-    }
-
-    /// Returns the source encoding type.
-    pub const fn encoding_type(self) -> EncodingType {
-        match self {
-            Self::Utf8 => EncodingType::Utf8,
-            Self::Utf8Mb3Strict => EncodingType::Utf8Mb3Strict,
-            Self::Ascii => EncodingType::Ascii,
-            Self::Latin1 => EncodingType::Latin1,
-            Self::Binary => EncodingType::Binary,
-            Self::Gbk => EncodingType::Gbk,
-            Self::Gb18030 => EncodingType::Gb18030,
         }
     }
 
@@ -405,7 +369,7 @@ pub fn find_encoding(charset: &str) -> Encoding {
 /// Finds an encoding while treating UTF-8 as byte-preserving binary.
 pub fn find_encoding_take_utf8_as_noop(charset: &str) -> Encoding {
     let encoding = find_encoding(charset);
-    if encoding.encoding_type() == EncodingType::Utf8 {
+    if encoding == Encoding::Utf8 {
         Encoding::Binary
     } else {
         encoding

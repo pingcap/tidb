@@ -20,6 +20,7 @@ use std::collections::HashMap;
 
 use tidb_datatype::Datum;
 use tidb_planner::common_plans::DistributeTable;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Logger, Value};
 use tidb_kv::region_map::RegionStore;
@@ -197,17 +198,7 @@ fn get_key_ranges(p: &DistributeTable, store: &dyn RegionStore, scope: &Schedule
         Some(pi) => {
             let definitions = pi.read().definitions.snapshot();
             for name in &p.partition_names {
-                // Go `tables.FindPartitionByName`.
-                let definition = definitions
-                    .iter()
-                    .find(|definition| definition.name.lowercase() == name.lowercase())
-                    .ok_or_else(|| {
-                        DriverError::from(tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
-                            name.lowercase().to_owned().into(),
-                            info.name.original().to_owned().into(),
-                        ]))
-                    })?;
-                physical_ids.push(definition.id);
+                physical_ids.push(tidb_table::partition_routing::find_partition_by_name(&info, name.lowercase())?);
             }
             if physical_ids.is_empty() {
                 physical_ids.extend(definitions.iter().map(|definition| definition.id));

@@ -293,6 +293,15 @@ pub struct GetRegionOp {
     pub output_must_contain_all_key_range: bool,
     pub allow_router_service_handle: bool,
 }
+/// The part of a store request's policy that picks who answers it.
+impl From<GetStoreOp> for GetRegionOp {
+    fn from(options: GetStoreOp) -> Self {
+        Self {
+            allow_router_service_handle: options.allow_router_service_handle,
+            ..Default::default()
+        }
+    }
+}
 /// Reusable per-region request configuration.
 pub type GetRegionOption = Box<dyn Fn(&mut GetRegionOp) + Send + Sync>;
 /// Request region bucket metadata.

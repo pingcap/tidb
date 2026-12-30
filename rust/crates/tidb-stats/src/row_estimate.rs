@@ -95,13 +95,6 @@ impl RowEstimate {
         self.max_est *= value;
     }
 
-    /// Divides every estimate field by one scalar.
-    pub fn divide_all(&mut self, value: f64) {
-        self.est /= value;
-        self.min_est /= value;
-        self.max_est /= value;
-    }
-
     /// Clamps all fields and preserves the source min/default/max ordering.
     pub fn clamp(&mut self, lower: f64, upper: f64) {
         self.est = clamp(self.est, lower, upper);

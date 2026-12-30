@@ -60,12 +60,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tidb_goruntime::sync::Mutex;
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_goruntime::chan::Receiver;
 use tidb_log::{Field, Value};
 use tidb_logutil::{bg_logger, zap_error};
 pub use tidb_util::etcd::LeaseClient;
-use tidb_pd_client::KEY_OP_RETRY_INTERVAL;
 use tidb_util::etcd::{
     new_session, new_session_with_metric_label, Session, NEW_SESSION_DEFAULT_RETRY_CNT,
 };
@@ -79,7 +79,7 @@ use crate::status_endpoint_claim::{
     StatusEndpointClaim, StatusEndpointClaimCreate, StatusEndpointClaimResult,
 };
 
-use tidb_ddl_util::DDL_OWNER_KEY;
+use tidb_ddl_util::{put_kv_to_etcd, EtcdPut, DDL_OWNER_KEY};
 
 /// Go `infosync.globalInfoSyncer`'s server-info half: the syncer of the
 /// process's node domain, installed as Go's `GlobalInfoSyncerInit` does.
@@ -234,62 +234,20 @@ pub fn delete_keys_with_prefix_from_etcd(
     )
 }
 
-/// Go `ddl/util.PutKVToEtcd`: puts `key` under `lease` unless that is `None`,
-/// up to `retry_cnt` times.
-pub fn put_kv_to_etcd(
-    ctx: &Context,
-    etcd: &dyn EtcdOps,
-    retry_cnt: usize,
-    key: &str,
-    value: &[u8],
-    lease: Option<i64>,
-) -> Result<(), String> {
-    let mut result = Ok(());
-    for i in 0..retry_cnt {
-        if let Some(error) = ctx.err() {
-            return Err(error.to_string());
-        }
-
-        // Mock error for test
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/util/PutKVToEtcdError").is_some_and(|val| val.bool())
-            && key.contains("all_schema_versions")
-        {
-            continue;
-        }
-
-        result = match lease {
-            Some(lease) => etcd.put_with_lease(key, value, lease),
-            None => etcd.put(key, value),
-        };
-        let Err(error) = &result else {
-            return result;
-        };
-        tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[error]).inc();
-        log_put_kv_failed(key, value, error, i);
-        tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
-    }
-    result
-}
-
 /// Go `etcd.KeyOpDefaultTimeout`, what `owner/manager.go` cleans up under.
 const OWNER_KEY_OP_TIMEOUT: Duration = Duration::from_secs(2);
 
-
-/// The line of Go `PutKVToEtcd` and `PutKVToEtcdMono` for one failed attempt.
-pub fn log_put_kv_failed(key: &str, value: &[u8], error: &str, retry_cnt: usize) {
-    tidb_ddl_logutil::ddl_logger().warn(
-        "etcd-cli put kv failed",
-        &[
-            tidb_log::Field::string("key", key),
-            tidb_log::Field::string("value", String::from_utf8_lossy(value)),
-            zap_error(error),
-            Field::new("retryCnt", Value::I64(retry_cnt as i64)),
-        ],
-    );
-}
-
 /// Go `pkg/ddl/util.SessionTTL`: the server-info session's TTL, seconds.
 pub const SESSION_TTL_SECONDS: i64 = tidb_ddl_util::SESSION_TTL;
+
+impl EtcdPut for dyn EtcdOps {
+    fn put(&self, key: &str, value: &[u8], lease: Option<i64>, _timeout: Duration) -> Result<(), String> {
+        match lease {
+            Some(lease) => self.put_with_lease(key, value, lease),
+            None => EtcdOps::put(self, key, value),
+        }
+    }
+}
 
 /// The etcd calls this syncer makes, as a seam, beside those of its sessions.
 ///
@@ -428,7 +386,7 @@ impl Syncer {
 
     /// Go `InfoSyncer.getEtcdClientForMinStartTS`: unified GC uses the
     /// unprefixed handle; keyspace-level GC uses the domain's namespaced handle.
-    pub fn with_min_start_ts_etcd(mut self, client: Option<Arc<dyn EtcdOps>>) -> Self {
+    pub fn get_etcd_client_for_min_start_ts(mut self, client: Option<Arc<dyn EtcdOps>>) -> Self {
         self.min_start_ts_etcd = client;
         self
     }
@@ -1958,7 +1916,7 @@ mod tests {
             info.static_info.id = "minimum".into();
             let client: Arc<dyn EtcdOps> = if keyspace_level { scoped.clone() } else { unprefixed.clone() };
             let syncer = Syncer::new_with_status_endpoint_claim(info, Some(scoped.clone()), false)
-                .with_min_start_ts_etcd(Some(client));
+                .get_etcd_client_for_min_start_ts(Some(client));
             syncer.new_session_and_store_server_info().unwrap();
             syncer.store_min_start_ts(123).unwrap();
             let key = "/tidb/server/minstartts/minimum";

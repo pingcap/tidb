@@ -28,7 +28,7 @@ pub(crate) struct SessionTiFlashCluster {
 }
 
 impl TiFlashClusterInfo for SessionTiFlashCluster {
-    fn tiflash_server_info(&self) -> Result<Vec<TiFlashServer>, String> {
+    fn get_tiflash_server_info(&self) -> Result<Vec<TiFlashServer>, String> {
         if tidb_config::config_tree::config::get_global_config().disaggregated_tiflash {
             return Err("operation not supported".to_owned());
         }
@@ -45,7 +45,7 @@ impl TiFlashClusterInfo for SessionTiFlashCluster {
             .collect())
     }
 
-    fn min_logical_cores(&self, servers: &[TiFlashServer]) -> Option<u64> {
+    fn get_tiflash_server_min_logical_cores(&self, servers: &[TiFlashServer]) -> Option<u64> {
         let manager = tidb_copr::mpp_probe::global_mpp_server_info_manager();
         let mut min_logical_cores: Option<u64> = None;
         let mut keep_min = |cores: u64| {
@@ -80,10 +80,7 @@ impl TiFlashClusterInfo for SessionTiFlashCluster {
                 &mut warnings,
             );
             for row in rows {
-                let text = |index: usize| match row.get(index) {
-                    Some(tidb_datatype::Datum::Bytes(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                    _ => None,
-                };
+                let text = |index: usize| row.get(index).and_then(tidb_datatype::Datum::text);
                 if text(4).as_deref() != Some("cpu-logical-cores") {
                     continue;
                 }

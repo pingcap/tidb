@@ -92,8 +92,6 @@ pkg/ddl/ingest	mock.go	Info	mock backend mgr register
 pkg/ddl/ingest	mock.go	Info	mock engine info create writer
 pkg/ddl/ingest	mock.go	Info	mock writer write row
 pkg/ddl/jobsubmit	submit.go	Debug	add job to mysql.tidb_ddl_job table
-pkg/ddl/jobsubmit	submit.go	Info	pause user DDL by system successful
-pkg/ddl/jobsubmit	submit.go	Warn	pause user DDL by system failed
 pkg/ddl/notifier	subscribe.go	Error	panic in ddl notifier
 pkg/ddl/notifier	subscribe.go	Warn	Slow process event
 pkg/ddl/schematracker	checker.go	Warn	failed to init schema tracker from info schema

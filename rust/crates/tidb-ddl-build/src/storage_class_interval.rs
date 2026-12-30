@@ -18,6 +18,7 @@
 //! domain.
 
 use chrono::{DateTime, NaiveDateTime, Timelike, Utc};
+use tidb_ast::TimeUnitType;
 use tidb_datatype::{CoreTime, FieldTypeCode, Time, TimeType};
 use tidb_model::partition::PartitionInfo;
 use tidb_model::TableInfo;
@@ -31,28 +32,7 @@ use tidb_model::StorageClassDef;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageClassInterval {
     count: i64,
-    unit: StorageClassIntervalUnit,
-}
-
-/// The units of Go `storageClassIntervalUnits`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StorageClassIntervalUnit {
-    Year,
-    Quarter,
-    Month,
-    Week,
-    Day,
-}
-
-fn storage_class_interval_unit(unit: &str) -> Option<StorageClassIntervalUnit> {
-    Some(match unit.to_uppercase().as_str() {
-        "YEAR" => StorageClassIntervalUnit::Year,
-        "QUARTER" => StorageClassIntervalUnit::Quarter,
-        "MONTH" => StorageClassIntervalUnit::Month,
-        "WEEK" => StorageClassIntervalUnit::Week,
-        "DAY" => StorageClassIntervalUnit::Day,
-        _ => return None,
-    })
+    unit: TimeUnitType,
 }
 
 /// Go `ErrStorageClassInvalidSpec` with its message.
@@ -95,7 +75,15 @@ pub fn parse_storage_class_interval(value: &str) -> Result<Option<StorageClassIn
         Ok(count) if count > 0 => count,
         _ => return Err(invalid()),
     };
-    let unit = storage_class_interval_unit(unit).ok_or_else(invalid)?;
+    let unit = TimeUnitType::from_name(unit)
+        .filter(|unit| {
+            // Go `storageClassIntervalUnits`.
+            matches!(
+                unit,
+                TimeUnitType::Year | TimeUnitType::Quarter | TimeUnitType::Month | TimeUnitType::Week | TimeUnitType::Day
+            )
+        })
+        .ok_or_else(invalid)?;
     Ok(Some(StorageClassInterval { count, unit }))
 }
 
@@ -114,21 +102,21 @@ impl StorageClassInterval {
         let out_of_range = || invalid_spec("'less_than' interval is out of range");
         let (mut years, mut months, mut days) = (0, 0, 0);
         match self.unit {
-            StorageClassIntervalUnit::Year => years = self.count,
-            StorageClassIntervalUnit::Quarter => {
+            TimeUnitType::Year => years = self.count,
+            TimeUnitType::Quarter => {
                 if self.count > i64::MAX / 3 {
                     return Err(out_of_range());
                 }
                 months = self.count * 3;
             }
-            StorageClassIntervalUnit::Month => months = self.count,
-            StorageClassIntervalUnit::Week => {
+            TimeUnitType::Month => months = self.count,
+            TimeUnitType::Week => {
                 if self.count > i64::MAX / 7 {
                     return Err(out_of_range());
                 }
                 days = self.count * 7;
             }
-            StorageClassIntervalUnit::Day => days = self.count,
+            _ => days = self.count,
         }
         let now = now.naive_utc().with_nanosecond(0).expect("zero nanoseconds is valid");
         let core = tidb_datatype::from_go_time(now.and_utc());
@@ -425,16 +413,13 @@ pub fn check_storage_class_interval_compatibility(engine_attribute: &str) -> Res
     // member serving only another keyspace never evaluates this table.
     let servers =
         tidb_domain_infosync::info_syncer::get_all_server_info().map_err(MysqlError::unknown)?;
-    let unsupported = |message: &str| {
-        MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message))
-    };
     if servers.is_empty() {
-        return Err(unsupported(
+        return Err(tidb_dbterror::unsupported_ddl(
             "cannot determine whether all TiDB nodes support storage class interval selectors",
         ));
     }
     if servers.values().any(|server| !server.static_info.storage_class_interval) {
-        return Err(unsupported(
+        return Err(tidb_dbterror::unsupported_ddl(
             "some TiDB nodes do not support storage class interval selectors; finish upgrading all nodes before using them",
         ));
     }
@@ -486,12 +471,12 @@ mod tests {
     #[test]
     fn parse_storage_class_interval_follows_go() {
         for (value, count, unit) in [
-            ("INTERVAL 3 YEAR", 3, StorageClassIntervalUnit::Year),
-            ("interval 1 quarter", 1, StorageClassIntervalUnit::Quarter),
-            ("  Interval   12  Month ", 12, StorageClassIntervalUnit::Month),
-            ("INTERVAL 2 WEEK", 2, StorageClassIntervalUnit::Week),
-            ("INTERVAL 90 DAY", 90, StorageClassIntervalUnit::Day),
-            ("INTERVAL 3650000 DAY", 3_650_000, StorageClassIntervalUnit::Day),
+            ("INTERVAL 3 YEAR", 3, TimeUnitType::Year),
+            ("interval 1 quarter", 1, TimeUnitType::Quarter),
+            ("  Interval   12  Month ", 12, TimeUnitType::Month),
+            ("INTERVAL 2 WEEK", 2, TimeUnitType::Week),
+            ("INTERVAL 90 DAY", 90, TimeUnitType::Day),
+            ("INTERVAL 3650000 DAY", 3_650_000, TimeUnitType::Day),
         ] {
             assert_eq!(interval(value), StorageClassInterval { count, unit }, "{value}");
         }

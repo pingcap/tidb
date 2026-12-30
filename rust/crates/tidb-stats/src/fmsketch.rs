@@ -57,15 +57,8 @@ pub struct NdvCounts {
 }
 
 impl FmSketch {
-    /// Go `NewFMSketch`, retaining its signed `int` allocation boundary.
-    ///
-    /// A negative map capacity panics in Go before a sketch is returned.
-    pub fn new_fm_sketch(max_size: isize) -> Self {
-        assert!(max_size >= 0, "FM sketch capacity cannot be negative");
-        Self::new(max_size as usize)
-    }
 
-    /// Creates an empty sketch with the source hash-set threshold.
+    /// Go `NewFMSketch`: an empty sketch that keeps at most `max_size` hashes.
     #[must_use]
     pub fn new(max_size: usize) -> Self {
         Self {

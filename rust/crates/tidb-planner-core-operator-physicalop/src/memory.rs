@@ -762,59 +762,6 @@ fn mpp_scan_infos_usage(table_plan: Option<&PhysicalPlan>) -> i64 {
 }
 
 impl PhysicalPlan {
-    /// One row of [`Self::memory_breakdown`].
-    ///
-    /// Diagnostic: the same walk Go's probe prints (`MEMOP depth type usage
-    /// own`), so each operator's bytes can be compared with Go's one by one.
-    #[must_use]
-    pub fn memory_breakdown(&self) -> Vec<(usize, String, i64, i64)> {
-        fn walk(node: &PhysicalPlan, depth: usize, out: &mut Vec<(usize, String, i64, i64)>) {
-            let usage = node.memory_usage();
-            let own = usage
-                - node
-                    .children()
-                    .iter()
-                    .map(PhysicalPlan::memory_usage)
-                    .sum::<i64>();
-            let name = node.base().base.tp().to_owned();
-            out.push((depth, name, usage, own));
-            for child in node.children() {
-                walk(child, depth + 1, out);
-            }
-            match node {
-                PhysicalPlan::TableReader(reader) => {
-                    if let Some(plan) = reader.table_plan.as_ref() {
-                        walk(plan, depth + 1, out);
-                    }
-                }
-                PhysicalPlan::IndexReader(reader) => {
-                    if let Some(plan) = reader.index_plan.as_ref() {
-                        walk(plan, depth + 1, out);
-                    }
-                }
-                PhysicalPlan::IndexLookUpReader(reader) => {
-                    if let Some(plan) = reader.index_plan.as_ref() {
-                        walk(plan, depth + 1, out);
-                    }
-                    if let Some(plan) = reader.table_plan.as_ref() {
-                        walk(plan, depth + 1, out);
-                    }
-                }
-                PhysicalPlan::IndexMergeReader(reader) => {
-                    if let Some(plan) = reader.table_plan.as_ref() {
-                        walk(plan, depth + 1, out);
-                    }
-                    for plan in &reader.partial_plans_raw {
-                        walk(plan, depth + 1, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut out = Vec::new();
-        walk(self, 0, &mut out);
-        out
-    }
 }
 
 #[cfg(test)]

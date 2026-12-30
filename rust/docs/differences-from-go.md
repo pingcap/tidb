@@ -40,6 +40,9 @@ Rules for performance work:
   timestamp.
 - Statement summary: Go names no table for a fast batch point get (an `IN` list
   over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
+- `SELECT ... FOR UPDATE OF p` of a partitioned table `p` locks no row unless it is
+  a point get: `filterLockTableKeys` looks the partition's ID of a key up among the
+  IDs of the named tables. Rust locks the rows it reads.
 - `SELECT COUNT(DISTINCT s)` over TiFlash, with a string column `s` and
   `tidb_hash_exchange_with_new_collation = OFF`, panics: `attach2TaskForMpp`
   attaches the aggregate to the invalid task of the refused hash exchange. Rust
@@ -51,6 +54,10 @@ Rules for performance work:
   the index is on `a` and its name is part of `_Idx$_`, or is spelled in another
   case than the stored one: `renameIndexes` replaces the first match in the whole
   name of the index that MODIFY COLUMN builds. Rust replaces the index's part.
+- The table locks of a dead server stay for ever: `cleanDeadTableLock` submits an
+  UNLOCK TABLES job that names no table, which `SubmitBatch` refuses with
+  "InvolvingSchemaInfo must involve only one type of object ...". Rust names the
+  tables, and the locks go.
 - A CREATE VIEW whose name another job takes first fails with "Table '%s' already
   exists": `onCreateView` returns `ErrTableExists` without its argument. Rust names
   the view.

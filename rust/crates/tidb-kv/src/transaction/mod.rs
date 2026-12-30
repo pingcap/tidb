@@ -15,14 +15,12 @@
 //! TiDB transaction adapters over the native client transaction engine.
 
 mod mutation;
-mod mutation_plan;
 mod pessimistic;
 mod schema_lease;
 
 pub use mutation::{BufferMutation, BufferMutationOp, MutationSetError};
-pub use mutation_plan::MutationPlan;
 pub use pessimistic::{
-    AcquiredLocks, LockWaitTime,
+    LockWaitTime,
 };
-pub use schema_lease::{SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
+pub use schema_lease::{SchemaLeaseChecker, SchemaLeaseError};
 

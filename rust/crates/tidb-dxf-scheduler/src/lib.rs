@@ -41,7 +41,7 @@ pub use interface::{
 };
 pub use nodes::NodeManager;
 pub use scheduler_manager::{Manager, CHECK_TASK_RUNNING_INTERVAL, DEFAULT_CLEAN_UP_INTERVAL};
-pub use daemon::{register_daemon, run_periodic, Daemon, DaemonFactory, DaemonParam, DaemonPdClient, DaemonStore};
+pub use daemon::{register_daemon, run_periodic, Daemon, DaemonFactory, DaemonParam};
 pub use scheduler::{
     get_live_exec_ids, is_cancelled_err, BaseScheduler, Scheduler, ServerInfoSource, CHECK_TASK_FINISHED_INTERVAL, RETRY_SQL_INTERVAL, RETRY_SQL_MAX_INTERVAL,
     RETRY_SQL_TIMES, retry_sql_times, new_retry_backoffer,

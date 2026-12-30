@@ -28,7 +28,7 @@ use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::*;
 use tidb_planner_core_operator_physicalop::physical_hash_agg::get_hash_aggs;
 use tidb_kv::store_type::StoreType;
-use tidb_planner_core_base::{BasePlan, LogicalJoinType, PlanIdAllocator};
+use tidb_planner_core_base::{BasePlan, JoinType, PlanIdAllocator};
 use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_property::{MppPartitionType, PhysicalProperty, TaskType};
 
@@ -750,7 +750,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
     ]);
     let template = PhysicalPlan::IndexJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexJoin {
         base,
-        join_type: LogicalJoinType::Inner,
+        join_type: JoinType::Inner,
         inner_child_idx: 1,
         ranges: vec![point_range(0)].into(),
         range_rebuild: Some(PointRangeRebuild::Index(IndexRangeRebuild::new(
@@ -869,13 +869,6 @@ fn stats_propagate_and_stats_count_reads_the_row_count() {
     assert!(tree.stats_count().is_none());
     tree.set_stats(Some(StatsInfo::new(17.0, [(1_i64, 4.0)])));
     assert_eq!(tree.stats_count(), Some(17.0));
-    // With no probe parents the display count is the raw count.
-    assert_eq!(tree.get_est_row_count_for_display(), Some(17.0));
-    assert_eq!(tree.actual_probe_cnt(), Some(1));
-
-    tree.set_probe_parents(vec![99]);
-    assert!(tree.get_est_row_count_for_display().is_none());
-    assert!(tree.actual_probe_cnt().is_none());
     tree.dismantle();
 }
 
@@ -930,12 +923,12 @@ fn to_pb_refuses_exactly_as_the_go_base_body_does() {
 #[test]
 fn join_accessors_answer_only_for_a_physical_join() {
     let tree = hash_join(3, scan(1, &[1]), scan(2, &[2]));
-    assert_eq!(tree.join_type(), Some(LogicalJoinType::Inner));
-    assert_eq!(tree.inner_child_idx(), Some(1));
+    assert_eq!(tree.get_join_type(), Some(JoinType::Inner));
+    assert_eq!(tree.get_inner_child_idx(), Some(1));
 
     let scan_only = scan(5, &[1]);
-    assert!(scan_only.join_type().is_none());
-    assert!(scan_only.inner_child_idx().is_none());
+    assert!(scan_only.get_join_type().is_none());
+    assert!(scan_only.get_inner_child_idx().is_none());
     tree.dismantle();
 }
 
@@ -987,7 +980,7 @@ fn clone_shallow_keeps_the_node_and_drops_the_children() {
     let tree = hash_join(3, scan(1, &[1]), scan(2, &[2]));
     let shallow = tree.clone_shallow();
     assert_eq!(shallow.id(), 3);
-    assert_eq!(shallow.join_type(), Some(LogicalJoinType::Inner));
+    assert_eq!(shallow.get_join_type(), Some(JoinType::Inner));
     assert_eq!(shallow.children().len(), 0);
     assert_eq!(tree.children().len(), 2);
     tree.dismantle();
@@ -2080,7 +2073,7 @@ fn a_childless_physical_join_panics_when_building_its_schema_like_go() {
     }));
     // Go `BuildPhysicalJoinSchema` indexes `join.Children()[0]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        build_physical_join_schema(LogicalJoinType::Inner, &join)
+        build_physical_join_schema(JoinType::Inner, &join)
     }))
     .is_err());
 }
@@ -2097,7 +2090,7 @@ fn a_single_child_physical_join_panics_on_the_missing_right_child_like_go() {
     join.base_mut().set_children(vec![scan(1, &[11])]);
     // Go indexes `join.Children()[1]` in the merge arm.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        build_physical_join_schema(LogicalJoinType::Inner, &join)
+        build_physical_join_schema(JoinType::Inner, &join)
     }))
     .is_err());
 }
@@ -2110,7 +2103,7 @@ fn a_childless_projection_panics_when_post_eliminating_like_go() {
     }));
     // Go `canProjectionBeEliminatedStrict` indexes `p.Children()[0]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        eliminate_physical_projection(projection)
+        eliminate_physical_projection(projection, &std::collections::BTreeSet::new())
     }))
     .is_err());
 }
@@ -2156,7 +2149,7 @@ fn index_join_compare_filters_weigh_what_gos_manager_allocates() {
         target_col: target_col.clone(),
         target_index_offset: 0,
         col_length: tidb_datatype::UNSPECIFIED_LENGTH,
-        ops: vec![IndexJoinCompareOp::Gt, IndexJoinCompareOp::Le],
+        ops: vec!["gt", "le"],
         args: vec![
             tidb_expr::expression::Expression::Column(outer.clone()),
             tidb_expr::expression::Expression::Column(outer.clone()),
@@ -2266,7 +2259,7 @@ fn shuffle_keeps_source_projection_alive_across_post_optimization() {
         by_item_arrays: vec![vec![]],
         ..Default::default()
     }));
-    let mut plan = eliminate_physical_projection(plan);
+    let mut plan = eliminate_physical_projection(plan, &std::collections::BTreeSet::new());
     let ids = PlanIdAllocator::new();
     for _ in 0..103 {
         ids.alloc();

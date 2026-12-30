@@ -28,10 +28,7 @@ use super::command::{
     BatchStreamProgress,
 };
 use super::priority_queue::{PriorityItem, PriorityQueue};
-#[cfg(test)]
-use super::BatchCommandRequest;
 use super::command::EncodedBatchCommand;
-use super::BatchCommandResponse;
 use crate::async_util::Cancellation;
 use crate::retry::{RetryBackoffer, BO_TIKV_RPC};
 use crate::stats::{
@@ -270,12 +267,12 @@ struct BatchCollectionPolicy {
 
 impl BatchCollectionPolicy {
     #[inline(never)]
-    fn from_config(config: &crate::config::TiKvClient) -> Self {
+    fn from_config(config: &crate::config::TiKVClient) -> Self {
         let (trigger, _) = TurboBatchTrigger::from_policy(&config.batch_policy);
         Self {
             max_batch_size: usize::try_from(config.max_batch_size).unwrap_or(usize::MAX),
             batch_wait_size: usize::try_from(config.batch_wait_size).unwrap_or(usize::MAX),
-            max_batch_wait_time: config.max_batch_wait_time,
+            max_batch_wait_time: Duration::from_nanos(u64::try_from(config.max_batch_wait_time).unwrap_or(0)),
             overload_threshold: config.overload_threshold,
             turbo_wait_time: trigger.turbo_wait_time(),
             trigger,
@@ -498,6 +495,10 @@ impl BatchRequestStageMetrics {
     }
 }
 
+fn nanos_between(start: Instant, end: Instant) -> u64 {
+    u64::try_from(end.duration_since(start).as_nanos()).unwrap_or(u64::MAX).max(1)
+}
+
 struct BatchRequestSendState {
     batch_size: usize,
     send_started_at: Instant,
@@ -507,12 +508,14 @@ struct BatchRequestSendState {
 
 impl BatchRequestSendState {
     fn mark_sent(&self, now: Instant) {
-        let elapsed = u64::try_from(now.duration_since(self.send_started_at).as_nanos())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let _ = self.sent_after_start_ns.compare_exchange(
+        self.stamp(&self.sent_after_start_ns, now);
+    }
+
+    /// Records in `slot` how long after the send's start `now` is, once.
+    fn stamp(&self, slot: &AtomicU64, now: Instant) {
+        let _ = slot.compare_exchange(
             0,
-            elapsed,
+            nanos_between(self.send_started_at, now),
             Ordering::AcqRel,
             Ordering::Acquire,
         );
@@ -524,6 +527,13 @@ struct BatchRequestPublishedState {
     request_id: u64,
     forwarded_host: String,
     progress: Arc<BatchStreamProgress>,
+}
+
+/// Nanoseconds after a request's arrival; 0 for what has not happened.
+struct BatchRequestTimes {
+    sent_ns: u64,
+    first_response_ns: u64,
+    received_ns: u64,
 }
 
 /// Shared timing state follows a command from collector arrival through its
@@ -639,15 +649,7 @@ impl BatchRequestTelemetry {
             .ok();
         if let Some(published) = self.published.get() {
             let state = &published.send_state;
-            let elapsed = u64::try_from(now.duration_since(state.send_started_at).as_nanos())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            let _ = state.first_response_after_start_ns.compare_exchange(
-                0,
-                elapsed,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            state.stamp(&state.first_response_after_start_ns, now);
         }
     }
 
@@ -669,6 +671,31 @@ impl BatchRequestTelemetry {
         out
     }
 
+    /// When the batch was sent and answered, for a request put in it at
+    /// `batched_ns`. An answer seen before its send was recorded bounds the
+    /// send.
+    fn times(&self, batched_ns: u64) -> BatchRequestTimes {
+        let received_ns = self.received_after_arrival_ns.load(Ordering::Acquire);
+        let (mut sent_ns, first_response_ns) = self.published.get().map_or((0, 0), |published| {
+            let state = &published.send_state;
+            let start_ns = nanos_between(self.arrived_at, state.send_started_at);
+            let after_arrival = |slot: &AtomicU64| match slot.load(Ordering::Acquire) {
+                0 => 0,
+                after_start => start_ns.saturating_add(after_start),
+            };
+            (after_arrival(&state.sent_after_start_ns), after_arrival(&state.first_response_after_start_ns))
+        });
+        let boundary_ns = if received_ns != 0 { received_ns } else { first_response_ns };
+        if boundary_ns != 0 {
+            if sent_ns == 0 {
+                sent_ns = batched_ns.saturating_add(1);
+            } else if sent_ns > boundary_ns {
+                sent_ns = boundary_ns.saturating_sub(1).max(1);
+            }
+        }
+        BatchRequestTimes { sent_ns, first_response_ns, received_ns }
+    }
+
     fn for_each_observation(
         &self,
         terminal: BatchRequestOutcome,
@@ -686,46 +713,7 @@ impl BatchRequestTelemetry {
             return;
         }
 
-        let received_ns = self.received_after_arrival_ns.load(Ordering::Acquire);
-        let (batch_size, mut sent_ns, first_response_ns) = self
-            .published
-            .get()
-            .map(|published| {
-                let state = &published.send_state;
-                let start_ns = u64::try_from(
-                    state
-                        .send_started_at
-                        .duration_since(self.arrived_at)
-                        .as_nanos(),
-                )
-                .unwrap_or(u64::MAX)
-                .max(1);
-                let sent = state.sent_after_start_ns.load(Ordering::Acquire);
-                let first = state.first_response_after_start_ns.load(Ordering::Acquire);
-                (
-                    state.batch_size,
-                    (sent != 0)
-                        .then(|| sent.saturating_add(start_ns))
-                        .unwrap_or(0),
-                    (first != 0)
-                        .then(|| first.saturating_add(start_ns))
-                        .unwrap_or(0),
-                )
-            })
-            .unwrap_or((0, 0, 0));
-        let _ = batch_size; // retained in state for source progress diagnostics.
-        let boundary_ns = if received_ns != 0 {
-            received_ns
-        } else {
-            first_response_ns
-        };
-        if boundary_ns != 0 {
-            if sent_ns == 0 {
-                sent_ns = batched_ns.saturating_add(1);
-            } else if sent_ns > boundary_ns {
-                sent_ns = boundary_ns.saturating_sub(1).max(1);
-            }
-        }
+        let BatchRequestTimes { sent_ns, first_response_ns, received_ns } = self.times(batched_ns);
 
         emit(BatchRequestObservation {
             stage: BatchRequestStage::BatchWait,
@@ -807,44 +795,9 @@ impl BatchRequestTelemetry {
             out.push('}');
             return;
         }
-        let received_ns = self.received_after_arrival_ns.load(Ordering::Acquire);
+        let BatchRequestTimes { sent_ns, first_response_ns, received_ns } = self.times(batched_ns);
         let published = self.published.get();
-        let (batch_size, mut sent_ns, first_response_ns) = published
-            .map(|published| {
-                let state = &published.send_state;
-                let start_ns = u64::try_from(
-                    state
-                        .send_started_at
-                        .duration_since(self.arrived_at)
-                        .as_nanos(),
-                )
-                .unwrap_or(u64::MAX)
-                .max(1);
-                let sent = state.sent_after_start_ns.load(Ordering::Acquire);
-                let first = state.first_response_after_start_ns.load(Ordering::Acquire);
-                (
-                    state.batch_size,
-                    (sent != 0)
-                        .then(|| start_ns.saturating_add(sent))
-                        .unwrap_or(0),
-                    (first != 0)
-                        .then(|| start_ns.saturating_add(first))
-                        .unwrap_or(0),
-                )
-            })
-            .unwrap_or((0, 0, 0));
-        let boundary_ns = if received_ns != 0 {
-            received_ns
-        } else {
-            first_response_ns
-        };
-        if boundary_ns != 0 {
-            if sent_ns == 0 {
-                sent_ns = batched_ns.saturating_add(1);
-            } else if sent_ns > boundary_ns {
-                sent_ns = boundary_ns.saturating_sub(1).max(1);
-            }
-        }
+        let batch_size = published.map_or(0, |published| published.send_state.batch_size);
         let received_by_tikv = published.is_some_and(|published| {
             published.request_id != 0
                 && published.request_id <= published.progress.max_response_id()
@@ -1336,7 +1289,7 @@ pub(crate) struct BatchQueue {
 }
 
 impl BatchQueue {
-    pub(crate) fn new(config: &crate::config::TiKvClient) -> Self {
+    pub(crate) fn new(config: &crate::config::TiKVClient) -> Self {
         let capacity =
             usize::try_from(config.max_batch_size).expect("enabled batch size fits usize");
         let (sender, receiver) = mpsc::channel(capacity);
@@ -1380,7 +1333,7 @@ impl BatchCommandsWorker {
     /// `storeMetrics.batchReqStage`).
     /// Synchronous non-blocking fast path for submitting a batch command when
     /// the bounded queue has capacity, avoiding `tokio::select!` and timer
-    /// registration on the send path and keeping `BatchCommandRequest` out of
+    /// registration on the send path and keeping the encoded command out of
     /// caller async state machines.
     pub(crate) fn try_submit_with_stage_metrics(
         &self,
@@ -1632,10 +1585,10 @@ fn receive_batch_response_logged(
                        summary: &mut BatchReceiveSummary,
                        log_context: &mut BatchRecvLog<'_>| {
         summary.highest_request_id = Some(summary.highest_request_id.map_or(id, |max| max.max(id)));
-        let cmd_type = BatchCommandResponse::go_cmd_type(resp.cmd.as_ref());
+        let cmd_type = super::command::go_cmd_type(resp.cmd.as_ref());
         let disposition = BatchPendingResponses::deliver_entry(
             entry,
-            BatchCommandResponse::from_proto(resp),
+            super::command::from_batch_commands_response(resp),
             response_received_at,
             |telemetry| {
                 if let Some(context) = telemetry.client_spans() {
@@ -2413,7 +2366,7 @@ impl BatchCommandsDispatcher {
     /// enable batching for the configured `max-batch-size`.
     pub(crate) fn from_config(
         client: KvRpcClient,
-        config: &crate::config::TiKvClient,
+        config: &crate::config::TiKVClient,
     ) -> Option<Self> {
         let queue_capacity = usize::try_from(config.max_batch_size).ok()?;
         (queue_capacity != 0).then(|| {
@@ -2430,7 +2383,7 @@ impl BatchCommandsDispatcher {
     /// dispatcher/stream registry.
     pub(crate) fn spawn_worker(
         self: Arc<Self>,
-        config: &crate::config::TiKvClient,
+        config: &crate::config::TiKVClient,
     ) -> BatchCommandsWorker {
         self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, false, None)
     }
@@ -2440,7 +2393,7 @@ impl BatchCommandsDispatcher {
     /// on other threads wake it as a goroutine is woken.
     pub(crate) fn spawn_local_worker(
         self: Arc<Self>,
-        config: &crate::config::TiKvClient,
+        config: &crate::config::TiKVClient,
         queue: Option<BatchQueue>,
     ) -> BatchCommandsWorker {
         self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, true, queue)
@@ -2448,7 +2401,7 @@ impl BatchCommandsDispatcher {
 
     fn spawn_worker_with_idle_timeout(
         self: Arc<Self>,
-        config: &crate::config::TiKvClient,
+        config: &crate::config::TiKVClient,
         idle_timeout: Duration,
         local: bool,
         queue: Option<BatchQueue>,
@@ -3215,6 +3168,7 @@ impl BatchCommandsBuilder {
 #[cfg(test)]
 mod encoded_frame_tests {
     use super::*;
+    use crate::proto::tikvpb::batch_commands_request::request::Cmd;
     use crate::proto::{coprocessor, kvrpcpb};
     use prost::Message as _;
 
@@ -3235,36 +3189,70 @@ mod encoded_frame_tests {
     }
 
     /// Every command a batch carries, with a context and with none, some
-    /// with payload beyond the context.
-    fn requests(origin: kvrpcpb::RequestOrigin) -> Vec<Box<dyn crate::store::Request>> {
-        let mut all: Vec<Box<dyn crate::store::Request>> = Vec::new();
+    /// with payload beyond the context; and what TiKV is to decode for it
+    /// once `patch` and the process's origin are in its context.
+    fn requests(
+        origin: kvrpcpb::RequestOrigin,
+        patch: Option<&crate::store::ResourceControlPatch>,
+    ) -> Vec<(Box<dyn crate::store::Request>, Cmd)> {
+        let mut all: Vec<(Box<dyn crate::store::Request>, Cmd)> = Vec::new();
+        macro_rules! add {
+            ($variant:ident, $request:expr) => {{
+                let request = $request;
+                let mut sent = request.clone();
+                if let Some(patch) = patch {
+                    crate::store::Request::apply_resource_control_patch(&mut sent, patch);
+                }
+                crate::store::request::fill_context_default_request_origin(&mut sent.context);
+                all.push((Box::new(request), Cmd::$variant(sent)));
+            }};
+        }
         macro_rules! both {
-            ($($type:ty),+ $(,)?) => {$(
-                all.push(Box::new(<$type>::default()));
+            ($($variant:ident($type:ty)),+ $(,)?) => {$(
+                add!($variant, <$type>::default());
                 let mut with_context = <$type>::default();
                 with_context.context = Some(context(origin));
-                all.push(Box::new(with_context));
+                add!($variant, with_context);
             )+};
         }
         both!(
-            kvrpcpb::GetRequest, kvrpcpb::ScanRequest, kvrpcpb::PrewriteRequest, kvrpcpb::CommitRequest,
-            kvrpcpb::CleanupRequest, kvrpcpb::BatchGetRequest, kvrpcpb::BatchRollbackRequest,
-            kvrpcpb::ScanLockRequest, kvrpcpb::ResolveLockRequest, kvrpcpb::GcRequest,
-            kvrpcpb::DeleteRangeRequest, kvrpcpb::RawGetRequest, kvrpcpb::RawBatchGetRequest,
-            kvrpcpb::RawPutRequest, kvrpcpb::RawBatchPutRequest, kvrpcpb::RawDeleteRequest,
-            kvrpcpb::RawBatchDeleteRequest, kvrpcpb::RawDeleteRangeRequest, kvrpcpb::RawScanRequest,
-            coprocessor::Request, kvrpcpb::PessimisticLockRequest, kvrpcpb::PessimisticRollbackRequest,
-            kvrpcpb::CheckTxnStatusRequest, kvrpcpb::CheckSecondaryLocksRequest, kvrpcpb::TxnHeartBeatRequest,
-            kvrpcpb::FlashbackToVersionRequest, kvrpcpb::PrepareFlashbackToVersionRequest,
-            kvrpcpb::FlushRequest, kvrpcpb::BufferBatchGetRequest,
+            Get(kvrpcpb::GetRequest),
+            Scan(kvrpcpb::ScanRequest),
+            Prewrite(kvrpcpb::PrewriteRequest),
+            Commit(kvrpcpb::CommitRequest),
+            Cleanup(kvrpcpb::CleanupRequest),
+            BatchGet(kvrpcpb::BatchGetRequest),
+            BatchRollback(kvrpcpb::BatchRollbackRequest),
+            ScanLock(kvrpcpb::ScanLockRequest),
+            ResolveLock(kvrpcpb::ResolveLockRequest),
+            Gc(kvrpcpb::GcRequest),
+            DeleteRange(kvrpcpb::DeleteRangeRequest),
+            RawGet(kvrpcpb::RawGetRequest),
+            RawBatchGet(kvrpcpb::RawBatchGetRequest),
+            RawPut(kvrpcpb::RawPutRequest),
+            RawBatchPut(kvrpcpb::RawBatchPutRequest),
+            RawDelete(kvrpcpb::RawDeleteRequest),
+            RawBatchDelete(kvrpcpb::RawBatchDeleteRequest),
+            RawDeleteRange(kvrpcpb::RawDeleteRangeRequest),
+            RawScan(kvrpcpb::RawScanRequest),
+            Coprocessor(coprocessor::Request),
+            PessimisticLock(kvrpcpb::PessimisticLockRequest),
+            PessimisticRollback(kvrpcpb::PessimisticRollbackRequest),
+            CheckTxnStatus(kvrpcpb::CheckTxnStatusRequest),
+            CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksRequest),
+            TxnHeartBeat(kvrpcpb::TxnHeartBeatRequest),
+            FlashbackToVersion(kvrpcpb::FlashbackToVersionRequest),
+            PrepareFlashbackToVersion(kvrpcpb::PrepareFlashbackToVersionRequest),
+            Flush(kvrpcpb::FlushRequest),
+            BufferBatchGet(kvrpcpb::BufferBatchGetRequest),
         );
-        all.push(Box::new(kvrpcpb::GetRequest {
+        add!(Get, kvrpcpb::GetRequest {
             context: Some(context(origin)),
             key: b"k1".to_vec(),
             version: 42,
             need_commit_ts: true,
-        }));
-        all.push(Box::new(kvrpcpb::PrewriteRequest {
+        });
+        add!(Prewrite, kvrpcpb::PrewriteRequest {
             context: Some(context(origin)),
             mutations: vec![kvrpcpb::Mutation { op: 1, key: b"k".to_vec(), value: b"v".to_vec(), ..Default::default() }],
             primary_lock: b"k".to_vec(),
@@ -3272,23 +3260,27 @@ mod encoded_frame_tests {
             lock_ttl: 3000,
             secondaries: vec![b"s".to_vec()],
             ..Default::default()
-        }));
-        all.push(Box::new(kvrpcpb::CommitRequest {
+        });
+        add!(Commit, kvrpcpb::CommitRequest {
             context: Some(context(origin)),
             start_version: 5,
             keys: vec![b"k".to_vec(), b"l".to_vec()],
             commit_version: 6,
             ..Default::default()
-        }));
-        all.push(Box::new(tikvpb::BatchCommandsEmptyRequest { test_id: 9, delay_time: 1 }));
-        all.push(Box::new(kvrpcpb::GetHealthFeedbackRequest::default()));
-        all.push(Box::new(kvrpcpb::BroadcastTxnStatusRequest::default()));
+        });
+        macro_rules! add_plain {
+            ($variant:ident, $request:expr) => {
+                all.push((Box::new($request), Cmd::$variant($request)));
+            };
+        }
+        add_plain!(Empty, tikvpb::BatchCommandsEmptyRequest { test_id: 9, delay_time: 1 });
+        add_plain!(GetHealthFeedback, kvrpcpb::GetHealthFeedbackRequest::default());
+        add_plain!(BroadcastTxnStatus, kvrpcpb::BroadcastTxnStatusRequest::default());
         all
     }
 
-    /// The frame bytes the typed path sent (the request copied, patched and
-    /// converted, then the generated message encoded) and the encoded path's,
-    /// for every batch command, without and with a resource-control patch,
+    /// The bytes of the generated message, encoded by prost from a patched copy
+    /// of the request, and the submitted encoding's, for every batch command, without and with a resource-control patch,
     /// with the request's own origin and with the process default filling it.
     #[test]
     fn encoded_frames_match_the_typed_frames_byte_for_byte() {
@@ -3303,15 +3295,11 @@ mod encoded_frame_tests {
         ] {
             crate::store::request::set_default_request_origin(default);
             for patch in [None, Some(&patch)] {
-                let requests = requests(origin);
+                let (requests, commands): (Vec<_>, Vec<_>) = requests(origin, patch).into_iter().unzip();
                 let typed = tikvpb::BatchCommandsRequest {
-                    requests: requests
-                        .iter()
-                        .map(|request| {
-                            BatchCommandRequest::from_store_request(&**request, patch)
-                                .expect("a batch command")
-                                .into_proto()
-                        })
+                    requests: commands
+                        .into_iter()
+                        .map(|cmd| tikvpb::batch_commands_request::Request { cmd: Some(cmd) })
                         .collect(),
                     request_ids: (1..=requests.len() as u64).collect(),
                     client_send_time_ns: 1_700_000_000_000_000_000,
@@ -3571,11 +3559,12 @@ mod tests {
         }
     }
 
-    fn empty(id: u64) -> BatchCommandRequest {
-        BatchCommandRequest::Empty(tikvpb::BatchCommandsEmptyRequest {
-            test_id: id,
-            delay_time: 0,
-        })
+    fn encoded(request: &dyn crate::store::Request) -> EncodedBatchCommand {
+        EncodedBatchCommand::from_store_request(request, None).expect("a batch command")
+    }
+
+    fn empty(id: u64) -> EncodedBatchCommand {
+        encoded(&tikvpb::BatchCommandsEmptyRequest { test_id: id, delay_time: 0 })
     }
 
     fn queued_entry(builder: &mut BatchCommandsBuilder, id: u64) -> Box<BatchCommandEntry> {
@@ -3697,10 +3686,10 @@ mod tests {
             sender.send(delayed).await.unwrap();
         });
 
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 4;
         config.batch_wait_size = 2;
-        config.max_batch_wait_time = Duration::from_millis(20);
+        config.max_batch_wait_time = 20_000_000;
         config.overload_threshold = 0;
         let mut policy = BatchCollectionPolicy::from_config(&config);
         let mut collector = BatchRequestCollector::new();
@@ -3772,10 +3761,10 @@ mod tests {
 
     #[test]
     fn source_collection_policy_prioritizes_overload_then_turbo_wait() {
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 8;
         config.batch_wait_size = 3;
-        config.max_batch_wait_time = Duration::from_millis(5);
+        config.max_batch_wait_time = 5_000_000;
         config.overload_threshold = 200;
         let mut policy = BatchCollectionPolicy::from_config(&config);
         assert_eq!(
@@ -3787,7 +3776,7 @@ mod tests {
             None
         );
 
-        config.max_batch_wait_time = Duration::ZERO;
+        config.max_batch_wait_time = 0;
         let mut policy = BatchCollectionPolicy::from_config(&config);
         // The first short positive interval establishes the source moving
         // average and activates the standard turbo policy.
@@ -4285,7 +4274,7 @@ mod tests {
             Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
         )];
         let client = KvRpcClient::new(clients, Duration::from_secs(1));
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 0;
         assert!(BatchCommandsDispatcher::from_config(client.clone(), &config).is_none());
 
@@ -4306,7 +4295,7 @@ mod tests {
             Duration::from_secs(1),
         );
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(client, 4));
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 4;
         let worker = dispatcher.clone().spawn_worker(&config);
         let mut first = worker.submit(empty(1), 0, "invalid\nforward-1").await;
@@ -4347,10 +4336,7 @@ mod tests {
         let _first = builder.push(empty(1), 0, "");
         let _second = builder.push(empty(2), 0, "store-2");
         let _third = builder.push(
-            BatchCommandRequest::Get(kvrpcpb::GetRequest {
-                key: b"key".to_vec(),
-                ..Default::default()
-            }),
+            encoded(&kvrpcpb::GetRequest { key: b"key".to_vec(), ..Default::default() }),
             0,
             "",
         );
@@ -4615,7 +4601,7 @@ mod tests {
         assert_eq!(
             pending.complete(
                 1,
-                BatchCommandResponse::Empty(tikvpb::BatchCommandsEmptyResponse { test_id: 1 })
+                Box::new(tikvpb::BatchCommandsEmptyResponse { test_id: 1 })
             ),
             BatchResponseDisposition::Delivered
         );
@@ -4642,7 +4628,7 @@ mod tests {
         assert_eq!(
             pending.complete(
                 2,
-                BatchCommandResponse::Empty(tikvpb::BatchCommandsEmptyResponse { test_id: 2 })
+                Box::new(tikvpb::BatchCommandsEmptyResponse { test_id: 2 })
             ),
             BatchResponseDisposition::Outdated
         );
@@ -4687,7 +4673,7 @@ mod tests {
         );
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(client, 2));
         let published = dispatcher.pending.register(1, "");
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         let worker = dispatcher.clone().spawn_worker(&config);
 
@@ -4715,7 +4701,7 @@ mod tests {
         .with_connection_info("127.0.0.1:1".to_owned(), 1);
         let cached = client.clone();
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(client, 2));
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         let worker = dispatcher
             .clone()
@@ -4743,7 +4729,7 @@ mod tests {
             )
             .with_connection_info("127.0.0.1:1".to_owned(), 1)
         };
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         let queue = BatchQueue::new(&config);
         let first = Arc::new(BatchCommandsDispatcher::new(pool(), 2));
@@ -4797,10 +4783,10 @@ mod tests {
             2,
         ));
         dispatcher.transport_layer_load.store(1, Ordering::Release);
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         config.batch_wait_size = 2;
-        config.max_batch_wait_time = Duration::from_millis(30);
+        config.max_batch_wait_time = 30_000_000;
         config.overload_threshold = 0;
         let worker = dispatcher
             .clone()
@@ -5188,7 +5174,7 @@ mod tests {
         dispatcher
             .panic_next_send_loop
             .store(true, Ordering::Release);
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         let worker = dispatcher.spawn_worker(&config);
 
@@ -5233,7 +5219,7 @@ mod tests {
             KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1)),
             4,
         ));
-        let worker = dispatcher.clone().spawn_worker(&crate::config::TiKvClient::default());
+        let worker = dispatcher.clone().spawn_worker(&crate::config::TiKVClient::default());
         let before = LOCAL_SPAWNS.load(Ordering::SeqCst);
         let mut submission = worker.submit(empty(1), 0, "").await;
         assert!(matches!(
@@ -5264,7 +5250,7 @@ mod tests {
         dispatcher
             .panic_after_collect
             .store(true, Ordering::Release);
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 4;
         let worker = dispatcher.clone().spawn_worker(&config);
 
@@ -5438,7 +5424,7 @@ mod tests {
             KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1)),
             8,
         ));
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 8;
         let worker = dispatcher.clone().spawn_worker(&config);
         // The server closes this stream after its answer. The epoch keeps
@@ -5535,7 +5521,7 @@ mod tests {
             Duration::from_secs(1),
         );
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(client, 8));
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 8;
         let worker = dispatcher.clone().spawn_worker(&config);
         let mut direct = worker.submit(empty(11), 0, "").await;

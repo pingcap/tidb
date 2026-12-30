@@ -22,7 +22,7 @@ use tidb_ranger::types::Range;
 
 /// A locking point read's lock (Go `PointGetExecutor.lock` with its
 /// `LockWaitTime`), taken inside `Next`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct PointLock {
     /// How long the lock request waits on a held key.
     pub(crate) wait: tidb_kv::transaction::LockWaitTime,
@@ -32,44 +32,39 @@ pub(crate) struct PointLock {
     pub(crate) read_committed: bool,
     /// The transaction-state publisher, when the session has one.
     pub(crate) lock_state: Option<tidb_sessionctx::select_lock::LockStateObserver>,
-    /// Go `TxnCtx.TemporaryTables`, whose keys `doLockKeys` skips.
-    pub(crate) temporary_tables: tidb_tblctx::temporary_table::TemporaryTables,
-    /// The session's statement ctx values `newLockCtx` reads.
-    pub(crate) kv_context: Option<tidb_kv::StatementKvContextCell>,
+    /// The statement (Go `e.Ctx()`).
+    pub(crate) ctx: crate::StmtContext,
 }
 
 impl PointLock {
-    /// Go `doLockKeys` for a point read, publishing the lock wait around it.
+    /// Go `UpdateDeltaForTableID` of a locking point read: the transaction's
+    /// commit checks the table's schema, whether or not it writes.
+    pub(crate) fn update_delta_for_table_id(&self, id: i64) {
+        self.ctx.update_delta_for_table(id, 0, 0);
+    }
+
+    /// Go `lockKeyBase` / `LockKeys` for a point read, publishing the lock
+    /// wait around it.
     pub(crate) fn lock(
         &self,
         store: &dyn tidb_kv::storage::TableStorage,
         keys: &[tidb_kv::Key],
         only_if_exists: bool,
     ) -> Result<(), ExecError> {
-        // Go `doLockKeys`: "Skip the temporary table keys."
-        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(&self.temporary_tables, keys);
-        if keys.is_empty() {
-            return Ok(());
-        }
-        if let Some(state) = &self.lock_state {
-            state.set(true);
-        }
+        crate::select_lock::check_max_execution_time_exceeded(&self.ctx)?;
         // Go `lockKeyBase`: `newLockCtx`, `InitReturnValues`, read
         // committed's `LockOnlyIfExists`, then `doLockKeys`.
-        let locked = store
-            .stmt_for_update_ts()
-            .and_then(|for_update_ts| {
-                let mut lock_ctx =
-                    crate::select_lock::new_lock_ctx(for_update_ts, self.kv_context.as_ref(), self.wait, false);
-                lock_ctx.init_return_values(keys.len());
-                lock_ctx.lock_only_if_exists = only_if_exists;
-                store.lock_keys(&mut lock_ctx, &keys)
-            })
-            .map_err(tidb_table::tables::KvTableError::from);
-        if let Some(state) = &self.lock_state {
-            state.set(false);
+        let locked = crate::select_lock::do_lock_keys(&self.ctx, store, self.lock_state.as_ref(), keys, self.wait, |lock_ctx, count| {
+            lock_ctx.init_return_values(count);
+            lock_ctx.lock_only_if_exists = only_if_exists;
+        })?;
+        // Go: `lockCtx.IterateValuesNotLocked(TxnCtx.SetPessimisticLockCache)`.
+        if let (Some(mut lock_ctx), Some(cache)) = (locked, self.ctx.pessimistic_lock_cache()) {
+            for (key, value) in lock_ctx.take_values_not_locked() {
+                cache.set_pessimistic_lock_cache(key, value);
+            }
         }
-        locked.map_err(ExecError::from)
+        Ok(())
     }
 }
 
@@ -82,6 +77,10 @@ pub enum StatementReadShape {
     /// locking read needs a current statement snapshot in a pessimistic
     /// transaction, even when an older snapshot would find no rows to lock.
     LockingRead,
+    /// A statement no lock step runs for, but whose build may lock: Go
+    /// `EvalSubqueryFirstRow` runs a subquery's `FOR UPDATE` while a SET, an
+    /// EXPLAIN or a PREPARE is built, at the for-update timestamp.
+    LockingBuild,
     /// Nothing is claimed.
     #[default]
     Unknown,
@@ -95,19 +94,7 @@ pub enum StatementReadShape {
 /// operation's terms', a CTE's or a subquery's.
 #[must_use]
 pub fn has_lock_clause(stmt: &tidb_ast::Stmt) -> bool {
-    struct Finder(bool);
-    impl tidb_ast::VisitorRef for Finder {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            self.0 = self.0 || node.is::<tidb_ast::SelectLock>();
-            self.0
-        }
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            true
-        }
-    }
-    let mut finder = Finder(false);
-    tidb_ast::Visitable::accept_ref(stmt, &mut finder);
-    finder.0
+    tidb_ast::any_node(stmt, |node| node.is::<tidb_ast::SelectLock>())
 }
 
 /// The shape of a query with or without a locking clause. Go
@@ -144,9 +131,23 @@ pub fn statement_read_shape(stmt: &tidb_ast::Stmt) -> StatementReadShape {
                 .map_or(StatementReadShape::Unknown, statement_read_shape),
             // Go `executeAdminSetBDRRole` writes in `e.Ctx().Txn(true)`.
             tidb_ast::AdminStmt::SetBdrRole(_) | tidb_ast::AdminStmt::UnsetBdrRole => StatementReadShape::Write,
-            _ => StatementReadShape::Unknown,
+            _ => build_shape(stmt),
         },
-        _ => StatementReadShape::Unknown,
+        // The text it prepares is not parsed yet.
+        tidb_ast::Stmt::Session(session) if matches!(session.as_ref(), tidb_ast::SessionStmt::Prepare { .. }) => {
+            StatementReadShape::LockingBuild
+        }
+        _ => build_shape(stmt),
+    }
+}
+
+/// The shape of a statement that is built and not run as a query or a DML.
+#[must_use]
+pub fn build_shape(stmt: &tidb_ast::Stmt) -> StatementReadShape {
+    if has_lock_clause(stmt) {
+        StatementReadShape::LockingBuild
+    } else {
+        StatementReadShape::Unknown
     }
 }
 
@@ -174,6 +175,19 @@ mod statement_read_shape_tests {
         assert_eq!(shape("EXPLAIN UPDATE t SET v = 1"), StatementReadShape::Unknown);
     }
 
+    #[test]
+    fn a_locking_subquery_of_another_statement_locks_in_its_build() {
+        for sql in [
+            "SET @v = (SELECT a FROM t FOR UPDATE)",
+            "DO (SELECT a FROM t FOR UPDATE)",
+            "EXPLAIN SELECT (SELECT a FROM t FOR UPDATE)",
+            "PREPARE s FROM @text",
+        ] {
+            assert_eq!(shape(sql), StatementReadShape::LockingBuild, "{sql}");
+        }
+        assert_eq!(shape("SET @v = (SELECT a FROM t)"), StatementReadShape::Unknown);
+    }
+
     /// Go `buildSelectLock`: a locking clause anywhere in the query.
     #[test]
     fn a_lock_clause_anywhere_makes_a_locking_read() {
@@ -190,9 +204,8 @@ mod statement_read_shape_tests {
         ] {
             assert_eq!(shape(sql), StatementReadShape::LockingRead, "{sql}");
         }
-        for sql in ["SELECT * FROM t", "EXPLAIN SELECT * FROM t FOR UPDATE"] {
-            assert_eq!(shape(sql), StatementReadShape::Unknown, "{sql}");
-        }
+        assert_eq!(shape("EXPLAIN SELECT * FROM t FOR UPDATE"), StatementReadShape::LockingBuild);
+        assert_eq!(shape("SELECT * FROM t"), StatementReadShape::Unknown);
     }
 }
 

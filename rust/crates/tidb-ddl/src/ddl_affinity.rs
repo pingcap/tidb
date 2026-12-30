@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::cluster_ddl::recover_table::{get_snapshot_meta, snapshot_error, SnapshotMeta};
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_ddl_label::LabelCodec;
 use tidb_domain_affinity::{AffinityGroupKeyRange, AffinityGroups, PdHttpError};
@@ -671,9 +672,9 @@ fn unknown(message: String) -> DdlPlanError {
 /// on the metadata at the flashback timestamp and on the current one.
 pub(crate) trait FlashbackMetaReader {
     /// Go `IterDatabases`.
-    fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError>;
+    fn iter_databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError>;
     /// Go `IterTables(dbID)`.
-    fn tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError>;
+    fn iter_tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError>;
     /// Go `GetDatabase(dbID)`.
     fn database(&self, schema_id: i64) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError>;
 }
@@ -684,37 +685,31 @@ pub(crate) trait FlashbackCurrentMeta: FlashbackMetaReader {
     /// Go `GetSchemaDiff`.
     fn schema_diff(&self, version: i64) -> Result<Option<tidb_model::SchemaDiff>, DdlPlanError>;
     /// Go `GetHistoryDDLJob`.
-    fn history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError>;
+    fn get_history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError>;
     /// Go `currentMeta.(*meta.Mutator).StartTS`.
     fn start_ts(&self) -> u64;
 }
 
-/// Go `meta.NewReader(store.GetSnapshot(kv.NewVersion(ts)))`.
-pub(crate) struct SnapshotMetaReader<'a> {
-    pub store: &'a dyn crate::cluster_ddl::SnapshotMetaAt,
-    pub ts: u64,
-}
-
-impl FlashbackMetaReader for SnapshotMetaReader<'_> {
-    fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
-        self.store.databases_at(self.ts)
+impl FlashbackMetaReader for SnapshotMeta {
+    fn iter_databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+        self.read(|meta| meta.databases())
     }
 
-    fn tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
-        self.store.tables_at(self.ts, schema_id)
+    fn iter_tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
+        self.read(|meta| meta.tables(schema_id))
     }
 
     fn database(&self, schema_id: i64) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError> {
-        self.store.database_at(self.ts, schema_id)
+        SnapshotMeta::database(self, schema_id)
     }
 }
 
 impl FlashbackMetaReader for crate::job_txn::JobMeta<'_, '_> {
-    fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+    fn iter_databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
         self.databases().map_err(|error| crate::job_txn::job_meta_error(self, error))
     }
 
-    fn tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
+    fn iter_tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
         let mut tables = Vec::new();
         self.iter_tables(schema_id, |table| {
             tables.push(table.clone());
@@ -734,7 +729,7 @@ impl FlashbackCurrentMeta for crate::job_txn::JobMeta<'_, '_> {
         self.schema_diff(version).map_err(|error| crate::job_txn::job_meta_error(self, error))
     }
 
-    fn history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError> {
+    fn get_history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError> {
         self.get_history_ddl_job::<tidb_model::Job>(job_id)
             .map_err(|error| crate::job_txn::job_meta_error(self, error))
     }
@@ -772,7 +767,7 @@ fn collect_database_affinity_groups(
     db_name: &str,
     groups: &mut BTreeMap<String, String>,
 ) -> Result<(), DdlPlanError> {
-    for table in meta.tables(db_id)? {
+    for table in meta.iter_tables(db_id)? {
         if table.affinity.is_none() {
             continue;
         }
@@ -791,7 +786,7 @@ fn collect_database_affinity_groups(
 /// each group.
 fn expected_affinity_groups(meta: &dyn FlashbackMetaReader) -> Result<BTreeMap<String, String>, DdlPlanError> {
     let mut groups = BTreeMap::new();
-    for db in meta.databases()? {
+    for db in meta.iter_databases()? {
         collect_database_affinity_groups(meta, db.id, db.name.original(), &mut groups)?;
     }
     Ok(groups)
@@ -804,15 +799,13 @@ fn gc_delete_range_job_ids(
     pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     ts: u64,
 ) -> Result<BTreeSet<i64>, DdlPlanError> {
-    let ctx = tikv_client::util::with_internal_source_type(
-        &tikv_client::trace::TraceContext::new(),
-        tidb_kv::INTERNAL_TXN_DDL,
-    );
-    let opts = [tidb_sqlexec::exec_option_with_snapshot(ts)];
-    let (rows, _) = pool
-        .restricted_sql_executor()
-        .exec_restricted_sql(&ctx, &opts, "select distinct job_id from mysql.gc_delete_range", &[])
-        .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::of_cause(&*error)))?;
+    let rows = pool
+        .exec_restricted_sql_with(
+            &[tidb_sqlexec::exec_option_with_snapshot(ts)],
+            "select distinct job_id from mysql.gc_delete_range",
+            &[],
+        )
+        .map_err(DdlPlanError::from_mysql_error)?;
     Ok(rows
         .iter()
         .map(|row| row.first().map_or(0, tidb_datatype::Datum::get_int64))
@@ -828,11 +821,11 @@ fn is_recoverable_ddl_job_type(tp: tidb_model::ActionType) -> bool {
 /// Go `droppedSchemaBeforeCommitMeta`: the metadata snapshot immediately
 /// before a finished DROP DATABASE job's final schema diff committed, and
 /// the database in it.
-fn dropped_schema_before_commit_meta<'a>(
-    store: &'a dyn crate::cluster_ddl::SnapshotMetaAt,
+fn dropped_schema_before_commit_meta(
+    store: &dyn tidb_kv::kv_storage::Storage,
     current_meta: &dyn FlashbackCurrentMeta,
     job: &tidb_model::Job,
-) -> Result<(SnapshotMetaReader<'a>, tidb_model::db::DBInfo), DdlPlanError> {
+) -> Result<(SnapshotMeta, tidb_model::db::DBInfo), DdlPlanError> {
     let version = match job.binlog_info.as_ref().map(|info| info.read().schema_version) {
         Some(version) if version > 0 => version,
         _ => return Err(unknown(format!("dropped database job {} has no final schema version", job.id))),
@@ -849,14 +842,14 @@ fn dropped_schema_before_commit_meta<'a>(
             job.id
         )));
     }
-    let commit_ts = store.schema_diff_commit_ts(version, current_meta.start_ts())?;
+    let commit_ts = tidb_meta::transaction::get_schema_diff_commit_ts(store, version, current_meta.start_ts()).map_err(snapshot_error)?;
     if commit_ts <= 1 || commit_ts <= job.start_ts {
         return Err(unknown(format!(
             "invalid commit timestamp {commit_ts} for dropped database job {}",
             job.id
         )));
     }
-    let snap_meta = SnapshotMetaReader { store, ts: commit_ts - 1 };
+    let snap_meta = get_snapshot_meta(store, commit_ts - 1);
     let Some(db_info) = snap_meta.database(job.schema_id)? else {
         return Err(unknown(format!(
             "schema metadata missing before drop database job {} commit",
@@ -870,7 +863,7 @@ fn dropped_schema_before_commit_meta<'a>(
 /// names that a finished DROP DATABASE job retired, read from the metadata
 /// snapshot immediately before its final schema diff committed.
 fn dropped_schema_affinity_groups(
-    store: &dyn crate::cluster_ddl::SnapshotMetaAt,
+    store: &dyn tidb_kv::kv_storage::Storage,
     current_meta: &dyn FlashbackCurrentMeta,
     job: &tidb_model::Job,
 ) -> Result<BTreeMap<String, String>, DdlPlanError> {
@@ -889,7 +882,7 @@ fn dropped_schema_affinity_groups(
 /// treat `ApiNotSupported` as empty on older PD versions while failing
 /// closed if pre-drop metadata had affinity tables or cannot be verified.
 fn drop_schema_requires_strict_pd(
-    store: &dyn crate::cluster_ddl::SnapshotMetaAt,
+    store: &dyn tidb_kv::kv_storage::Storage,
     current_meta: &dyn FlashbackCurrentMeta,
     job: &tidb_model::Job,
 ) -> Result<bool, DdlPlanError> {
@@ -905,14 +898,14 @@ fn drop_schema_requires_strict_pd(
         return Ok(has_affinity_tables);
     }
     let (snap_meta, _) = dropped_schema_before_commit_meta(store, current_meta, job)?;
-    Ok(snap_meta.tables(job.schema_id)?.iter().any(|table| table.affinity.is_some()))
+    Ok(snap_meta.iter_tables(job.schema_id)?.iter().any(|table| table.affinity.is_some()))
 }
 
 /// Go `expectedRecoveredRecycleBinGroups`: the exact affinity group IDs and
 /// owning table names that a recoverable job in `mysql.gc_delete_range` at
 /// flashbackTS held when it retired its objects.
 fn expected_recovered_recycle_bin_groups(
-    store: &dyn crate::cluster_ddl::SnapshotMetaAt,
+    store: &dyn tidb_kv::kv_storage::Storage,
     flashback_meta: &dyn FlashbackMetaReader,
     current_meta: &dyn FlashbackCurrentMeta,
     job: &tidb_model::Job,
@@ -1005,7 +998,7 @@ fn cannot_verify(error: &PdHttpError) -> DdlPlanError {
 #[allow(clippy::too_many_arguments)]
 fn reconcile_flashback_delete_range_affinity_groups(
     pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
-    store: &dyn crate::cluster_ddl::SnapshotMetaAt,
+    store: &dyn tidb_kv::kv_storage::Storage,
     flashback_meta: &dyn FlashbackMetaReader,
     current_meta: &dyn FlashbackCurrentMeta,
     flashback_ts: u64,
@@ -1028,7 +1021,7 @@ fn reconcile_flashback_delete_range_affinity_groups(
             continue;
         }
         // GC cannot clean up the groups of a job without history either.
-        let Some(mut job) = current_meta.history_ddl_job(*id)? else {
+        let Some(mut job) = current_meta.get_history_ddl_job(*id)? else {
             continue;
         };
         let (ids, dropped_schema_ids) = inspect_retired_affinity_targets(&codec, &mut job).map_err(unknown)?;
@@ -1077,7 +1070,7 @@ fn reconcile_flashback_delete_range_affinity_groups(
             continue;
         }
         // A job without history retires no affinity target.
-        let Some(mut job) = current_meta.history_ddl_job(*id)? else {
+        let Some(mut job) = current_meta.get_history_ddl_job(*id)? else {
             continue;
         };
         let (ids, dropped_schema_ids) = inspect_retired_affinity_targets(&codec, &mut job).map_err(unknown)?;
@@ -1172,7 +1165,7 @@ fn reconcile_flashback_delete_range_affinity_groups(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_flashback_affinity_groups(
     pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
-    store: &dyn crate::cluster_ddl::SnapshotMetaAt,
+    store: &dyn tidb_kv::kv_storage::Storage,
     flashback_meta: &dyn FlashbackMetaReader,
     current_meta: &dyn FlashbackCurrentMeta,
     flashback_ts: u64,
@@ -1530,14 +1523,14 @@ mod tests {
     }
 
     impl FlashbackMetaReader for StubFlashbackMetaReader {
-        fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+        fn iter_databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
             match &self.iter_err {
                 Some(error) => Err(unknown(error.clone())),
                 None => Ok(self.dbs.clone()),
             }
         }
 
-        fn tables(&self, _: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
+        fn iter_tables(&self, _: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
             Ok(Vec::new())
         }
 
@@ -1551,7 +1544,7 @@ mod tests {
             Ok(self.schema_diffs.get(&version).cloned().flatten())
         }
 
-        fn history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError> {
+        fn get_history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError> {
             match self.history_errs.get(&job_id) {
                 Some(error) => Err(unknown(error.clone())),
                 None => Ok(self.history_jobs.get(&job_id).cloned()),
@@ -1627,29 +1620,11 @@ mod tests {
     /// Go `mockStoreWithCodec`: the snapshot reads these cases never reach.
     struct UnreachedStore;
 
-    impl crate::cluster_ddl::SnapshotMetaAt for UnreachedStore {
-        fn table_at(&self, _: u64, _: i64, _: i64) -> Result<Option<TableInfo>, DdlPlanError> {
+    impl tidb_kv::kv_storage::Storage for UnreachedStore {
+        fn begin(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
             unreachable!()
         }
-        fn auto_ids_at(&self, _: u64, _: i64, _: i64) -> Result<tidb_model::AutoIdGroup, DdlPlanError> {
-            unreachable!()
-        }
-        fn database_at(&self, _: u64, _: i64) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError> {
-            unreachable!()
-        }
-        fn tables_at(&self, _: u64, _: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
-            unreachable!()
-        }
-        fn schema_version_at(&self, _: u64) -> Result<i64, DdlPlanError> {
-            unreachable!()
-        }
-        fn schema_diff_commit_ts(&self, _: i64, _: u64) -> Result<u64, DdlPlanError> {
-            unreachable!()
-        }
-        fn databases_at(&self, _: u64) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
-            unreachable!()
-        }
-        fn affinity_table_groups_at(&self, _: u64) -> Result<Vec<tidb_model::AffinityTableGroupInfo>, DdlPlanError> {
+        fn get_snapshot(&self, _: u64) -> std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
             unreachable!()
         }
     }

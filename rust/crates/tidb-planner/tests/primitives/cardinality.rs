@@ -22,8 +22,8 @@ use tidb_planner_cardinality::{
     ndv::{estimate_cols_ndv_with_matched_len, scale_ndv},
     pseudo::{
         pseudo_avg_count_per_value, pseudo_between_count, pseudo_equal_count, pseudo_less_count,
-        pseudo_row_count_by_column_ranges, pseudo_row_count_by_index_ranges,
-        pseudo_row_count_by_signed_int_ranges, pseudo_row_count_by_unsigned_int_ranges, PSEUDO_BETWEEN_RATE,
+        get_pseudo_row_count_by_column_ranges, get_pseudo_row_count_by_index_ranges,
+        get_pseudo_row_count_by_signed_int_ranges, get_pseudo_row_count_by_unsigned_int_ranges, PSEUDO_BETWEEN_RATE,
         PSEUDO_EQUAL_RATE, PSEUDO_LESS_RATE,
     },
 };
@@ -319,8 +319,8 @@ fn test_pseudo_rates_and_integer_ranges() {
         (int(-3, 7), 10.0, 250.0),
     ] {
         let bounds = || std::iter::once((&range.0, &range.1));
-        assert_eq!(pseudo_row_count_by_signed_int_ranges(bounds(), table_rows), signed, "{range:?}");
-        assert_eq!(pseudo_row_count_by_unsigned_int_ranges(bounds(), table_rows), unsigned, "{range:?}");
+        assert_eq!(get_pseudo_row_count_by_signed_int_ranges(bounds(), table_rows), signed, "{range:?}");
+        assert_eq!(get_pseudo_row_count_by_unsigned_int_ranges(bounds(), table_rows), unsigned, "{range:?}");
     }
 }
 
@@ -343,7 +343,7 @@ fn test_pseudo_column_and_index_ranges() {
         (Datum::UInt(u64::MAX - 1), Datum::UInt(u64::MAX), 250.0),
     ] {
         let bounds = std::iter::once((&low, &high, Collation::Utf8Mb4GeneralCi));
-        let actual = pseudo_row_count_by_column_ranges(bounds, table_rows).unwrap();
+        let actual = get_pseudo_row_count_by_column_ranges(bounds, table_rows).unwrap();
         assert_eq!(actual, expected, "{low:?} {high:?}");
     }
 
@@ -354,6 +354,6 @@ fn test_pseudo_column_and_index_ranges() {
         low_exclude: false,
         high_exclude: false,
     };
-    assert_eq!(pseudo_row_count_by_index_ranges(&[range([3, 3], [3, 3])], table_rows, Some(2)).unwrap(), 1.0);
-    assert_eq!(pseudo_row_count_by_index_ranges(&[range([3, 0], [3, 10])], table_rows, None).unwrap(), 2.5);
+    assert_eq!(get_pseudo_row_count_by_index_ranges(&[range([3, 3], [3, 3])], table_rows, Some(2)).unwrap(), 1.0);
+    assert_eq!(get_pseudo_row_count_by_index_ranges(&[range([3, 0], [3, 10])], table_rows, None).unwrap(), 2.5);
 }

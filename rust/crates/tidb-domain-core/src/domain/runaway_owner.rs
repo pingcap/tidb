@@ -24,7 +24,7 @@ use super::Domain;
 use crate::sys_session::{DomainSysSession, DomainSysSessionPool};
 
 /// Go `do.sysSessionPool` as the runaway package runs SQL on it.
-struct RunawaySessions(Arc<DomainSysSessionPool>);
+pub(super) struct RunawaySessions(pub(super) Arc<DomainSysSessionPool>);
 
 /// One pooled internal session: Go's `ExecuteInternal` and
 /// `ExecRestrictedSQL(ExecOptionUseCurSession)` both run on it.

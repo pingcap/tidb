@@ -75,12 +75,12 @@ impl ImportStore for CountingImportStore {
         None
     }
 
-    fn table_is_empty(&self, _table: &tidb_model::TableInfo) -> Result<bool, String> {
+    fn check_import_into_table_is_empty(&self, _table: &tidb_model::TableInfo) -> Result<bool, String> {
         self.called();
         Ok(true)
     }
 
-    fn max_node_count_by_stores(&self) -> usize {
+    fn calc_max_node_count_by_stores_num(&self) -> usize {
         self.called();
         0
     }

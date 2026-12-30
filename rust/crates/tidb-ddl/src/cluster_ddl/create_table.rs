@@ -46,16 +46,16 @@ impl<E: ExecutorStore> Executor<'_, E> {
 
     /// Go `executor.CreateTable`.
     pub(crate) fn create_table(&mut self, statement: &CreateTableStmt) -> ExecutorResult {
-        if statement.temporary == tidb_ast::CreateTableTemporary::Local {
+        if statement.temporary == tidb_ast::TemporaryKeyword::Local {
             return Err(MysqlError::unknown("LOCAL temporary-table DDL belongs to the session catalog").into());
         }
-        let (schema_name, name) = split_name(&statement.name, self.current_db, "table")?;
+        let (schema_name, name) = split_name(&statement.name, self.current_db)?;
         let catalog = self.info_schema()?;
         // Go's preprocessor finds the LIKE source before the executor looks
         // for the database.
         let like = match &statement.like_table {
             Some(source) => {
-                let (source_schema, source) = split_name(source, self.current_db, "table")?;
+                let (source_schema, source) = split_name(source, self.current_db)?;
                 let table = resolve_like_source(&catalog, &source_schema, &source)?;
                 Some((source_schema, source, table))
             }
@@ -196,7 +196,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 _ => return Err(exists.into()),
             }
         }
-        check_table_info_valid_extra(self.context, &|| self.store.tiflash_store_count(), db_name, &mut info)?;
+        check_table_info_valid_extra(self.context, &|| self.store.get_tiflash_store_count(), db_name, &mut info)?;
         alter_table::check_columnar_storage_enabled_for_new_table(&info, &|name| self.context.get_global_var(name))?;
         let mut job = session_job(
             self.context,
@@ -470,7 +470,7 @@ pub fn build_session_temporary_table_info(
     )
     .map_err(DdlPlanError::Admission)?;
     tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
-        .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error)))?;
+        .map_err(|error| DdlPlanError::Admission(error))?;
     // Go hands `e.store` over; `isTableTiFlashSupported` refuses a temporary
     // table before the store is read.
     check_table_info_valid_extra(context, &|| Ok(0), database.name.original(), &mut info)?;
@@ -546,7 +546,7 @@ pub(super) fn create_table(
         || info.partition.as_ref().is_some_and(|partition| partition_has_placement(&partition.read()))
     {
         tidb_placement::new_full_table_bundles(&load_policies(txn)?, info).map_err(|error| {
-            cancel_ddl_job(active, DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())))
+            cancel_ddl_job(active, DdlPlanError::Admission(MysqlError::unknown(error.to_string())))
         })?
     } else {
         Vec::new()

@@ -44,11 +44,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             let mut tables = Vec::new();
             if is_identifier(self.peek()) || self.is_op("*") {
-                tables.push(self.parse_table_name_path()?);
-                while self.is_op(",") {
-                    self.advance();
-                    tables.push(self.parse_table_name_path()?);
-                }
+                tables = self.parse_comma_list(Self::parse_table_name_path)?;
             }
             let read_lock = if self.is_kw(kw::WITH) {
                 self.advance();

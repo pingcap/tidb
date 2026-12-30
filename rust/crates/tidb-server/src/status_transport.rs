@@ -279,7 +279,7 @@ mod tests {
             }
         };
         install("server");
-        let server = crate::http_status::start_status_listener_with_routes(
+        let server = crate::http_status::start_status_listener(
             "127.0.0.1",
             0,
             Arc::new(crate::sql_node::ConnectionTracker::default()),
@@ -336,7 +336,7 @@ mod tests {
             } else {
                 ClusterSecurity::default()
             };
-            let server = crate::http_status::start_status_listener_with_routes(
+            let server = crate::http_status::start_status_listener(
                 "127.0.0.1",
                 0,
                 Arc::new(crate::sql_node::ConnectionTracker::default()),
@@ -401,7 +401,7 @@ mod tests {
                 dir.join("server.key").display().to_string(),
                 names,
             );
-            let server = crate::http_status::start_status_listener_with_routes(
+            let server = crate::http_status::start_status_listener(
                 "127.0.0.1",
                 0,
                 Arc::new(crate::sql_node::ConnectionTracker::default()),

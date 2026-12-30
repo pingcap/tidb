@@ -54,12 +54,13 @@ tests under the NextGen kernel. Run it before the gate.
 Five checks compare the source with Go's; each has a baseline in
 `docs/parity/` that may only shrink. `go-shape-audit.py`: a Rust function much
 longer than its Go function, one that merges several, a Go function ported twice.
-`go-copy-audit.py`: code, helpers, messages and types written more than once, and
-ports that Go calls and Rust does not. `go-metric-audit.py`: metric families Go
+`go-copy-audit.py`: code, helpers, messages and types written more than once, two
+functions whose names say the same, ports that Go calls and no Rust program
+reaches, and dead code. `go-metric-audit.py`: metric families Go
 has and Rust lacks. `go-log-audit.py`: Go's log messages, and the names of its recovered panics, Rust
 lacks. `go-unported-audit.py`: Go functions and tests whose names no Rust source
 mentions; `--list REGEX --texts` is the best place to look for missing behaviour.
-`go-idle-ports.py` prints each port nothing calls beside Go's callers.
+`go-idle-ports.py` prints each port no program reaches beside Go's callers.
 
 With a Go master server and a Rust server running, `difftests/` compares them:
 

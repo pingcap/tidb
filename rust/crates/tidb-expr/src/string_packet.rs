@@ -120,53 +120,56 @@ pub(crate) fn space_output_len(
     }
     Ok(Some(width as usize))
 }
-/// `LPAD(str, len, pad)` / `RPAD(str, len, pad)`: pad (or truncate) `str` to
-/// `len` characters using `pad` on the left/right. Ported from
-/// `builtinLpadUTF8Sig`/`builtinRpadUTF8Sig` in `pkg/expression/
-/// builtin_string.go` (rune-based, the default for non-binary strings): a
-/// NEGATIVE `len` yields `NULL` (not the empty string); `len == 0` yields
-/// the empty string; truncation keeps the first `len` chars; an empty `pad`
-/// that can't reach `len` yields the empty string. `NULL` if any argument is
-/// `NULL` or `len` exceeds TiDB's `mysql.MaxBlobWidth`. A `len` whose result
-/// could not fit `max_allowed_packet` is NULL with warning 1301.
+/// The length `LPAD`/`RPAD` make: `None` for a negative one, one above
+/// `max_allowed_packet` (with warning 1301) and one whose result is longer
+/// than the function's `flen`. The binary signatures count bytes, the others
+/// characters of `mysql.MaxBytesOfCharacter` bytes each.
+pub(crate) fn pad_output_len(
+    len: i64,
+    binary: bool,
+    flen: i64,
+    left: bool,
+    ctx: &dyn crate::Columns,
+) -> Result<Option<usize>, EvalError> {
+    let unit = if binary { 1 } else { MAX_BYTES_OF_CHARACTER };
+    // Go multiplies `uint64(targetLength)`, which wraps.
+    if (len as u64).wrapping_mul(unit) > ctx.max_allowed_packet() {
+        crate::expression_errors::handle_allowed_packet_overflowed(ctx, if left { "lpad" } else { "rpad" })?;
+        return Ok(None);
+    }
+    let limit = if binary { flen } else { MaxBlobWidth.min(flen.div_euclid(unit as i64)) };
+    Ok(usize::try_from(len).ok().filter(|_| len <= limit))
+}
+
+/// `LPAD(str, len, pad)` / `RPAD(str, len, pad)` of `builtinLpadSig`,
+/// `builtinLpadUTF8Sig`, `builtinRpadSig` and `builtinRpadUTF8Sig` in
+/// `pkg/expression/builtin_string.go`: pad or truncate `str` to `len` using
+/// `pad` on the left/right. `NULL` for any `NULL` argument and for a `len`
+/// [`pad_output_len`] refuses; an empty `pad` that can't reach `len` yields
+/// the empty string.
 pub(crate) fn pad(
     vals: &[Datum],
     left: bool,
     binary: bool,
+    flen: i64,
     ctx: &dyn crate::Columns,
 ) -> Result<Datum, EvalError> {
     if vals.len() != 3 {
         return Err(EvalError::Unsupported("bad LPAD/RPAD arguments"));
     }
+    // Go reads `str`, then `len`, and only then can warn.
+    let Some(text) = StrUnits::of(&vals[0], binary)? else {
+        return Ok(Datum::Null);
+    };
     let Some(len) = crate::arg_eval_type::eval_int(&vals[1])? else {
         return Ok(Datum::Null);
     };
-    // The packet check comes FIRST in both signatures, before the negative /
-    // MaxBlobWidth rejections, and is the only one of the three that warns.
-    // The byte signature compares the target length itself; the rune one
-    // compares it times `mysql.MaxBytesOfCharacter`, because that many bytes
-    // is the widest the result can become.
-    let requested = if binary {
-        u64::try_from(len).unwrap_or(u64::MAX)
-    } else {
-        u64::try_from(len)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(MAX_BYTES_OF_CHARACTER)
-    };
-    if requested > ctx.max_allowed_packet() {
-        crate::expression_errors::handle_allowed_packet_overflowed(ctx, if left { "lpad" } else { "rpad" })?;
-        return Ok(Datum::Null);
-    }
-    if !(0..=MaxBlobWidth).contains(&len) {
-        return Ok(Datum::Null);
-    }
-    let (Some(text), Some(pad)) = (
-        StrUnits::of(&vals[0], binary)?,
-        StrUnits::of(&vals[2], binary)?,
-    ) else {
+    let Some(len) = pad_output_len(len, binary, flen, left, ctx)? else {
         return Ok(Datum::Null);
     };
-    let len = len as usize;
+    let Some(pad) = StrUnits::of(&vals[2], binary)? else {
+        return Ok(Datum::Null);
+    };
     let Some(need) = len.checked_sub(text.len()).filter(|need| *need > 0) else {
         return Ok(text.pack(text.slice(0, len).to_vec()));
     };
@@ -309,6 +312,7 @@ pub(crate) fn to_base64(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datu
 }
 #[cfg(test)]
 mod space_tests {
+    use tidb_mysql::consts::MaxBlobWidth;
     use super::{pad, space, to_base64};
     use crate::{Columns, Datum, Decimal, EvalError, NoColumns};
 
@@ -406,12 +410,12 @@ mod space_tests {
             ]
         };
         let ctx = Packet::new(1_000);
-        assert!(pad(&lpad_args(250), true, false, &ctx).unwrap() != Datum::Null);
+        assert!(pad(&lpad_args(250), true, false, MaxBlobWidth, &ctx).unwrap() != Datum::Null);
         assert!(ctx.warnings().is_empty());
         let ctx = Packet::new(1_000);
-        over("lpad", pad(&lpad_args(251), true, false, &ctx).unwrap(), &ctx);
+        over("lpad", pad(&lpad_args(251), true, false, MaxBlobWidth, &ctx).unwrap(), &ctx);
         let ctx = Packet::new(1_000);
-        over("rpad", pad(&lpad_args(251), false, false, &ctx).unwrap(), &ctx);
+        over("rpad", pad(&lpad_args(251), false, false, MaxBlobWidth, &ctx).unwrap(), &ctx);
 
         // `base64NeededEncodedLength` is the 4/3 expansion plus one newline
         // per 76 output characters: 741 input bytes need exactly 1000 and fit,
@@ -485,30 +489,36 @@ mod space_tests {
         };
         // Truncation: the target length wins over the source.
         assert_eq!(
-            pad(&args("hi", 1, "??"), true, false, &ctx).unwrap(),
+            pad(&args("hi", 1, "??"), true, false, MaxBlobWidth, &ctx).unwrap(),
             Datum::new_string_datum("h".to_string())
         );
         assert_eq!(
-            pad(&args("hi", 1, "??"), false, false, &ctx).unwrap(),
+            pad(&args("hi", 1, "??"), false, false, MaxBlobWidth, &ctx).unwrap(),
             Datum::new_string_datum("h".to_string())
         );
         // Padding: `??` repeats left/right to the target length.
         assert_eq!(
-            pad(&args("hi", 5, "??"), true, false, &ctx).unwrap(),
+            pad(&args("hi", 5, "??"), true, false, MaxBlobWidth, &ctx).unwrap(),
             Datum::new_string_datum("???hi".to_string())
         );
         assert_eq!(
-            pad(&args("hi", 5, "??"), false, false, &ctx).unwrap(),
+            pad(&args("hi", 5, "??"), false, false, MaxBlobWidth, &ctx).unwrap(),
             Datum::new_string_datum("hi???".to_string())
         );
         // The rune signature counts CHARACTERS: `好` is one character even
         // though it is three bytes.
         assert_eq!(
-            pad(&args("好", 2, "xy"), true, false, &ctx).unwrap(),
+            pad(&args("好", 2, "xy"), true, false, MaxBlobWidth, &ctx).unwrap(),
             Datum::new_string_datum("x好".to_string())
         );
+        // Go `targetLength*4 > b.tp.GetFlen()`: a character is four bytes
+        // wide, so `mysql.MaxBlobWidth` holds a quarter as many of them.
+        let widest = MaxBlobWidth / 4;
+        let ctx = Packet::new(64 << 20);
+        assert!(pad(&args("hi", widest, "?"), true, false, MaxBlobWidth, &ctx).unwrap() != Datum::Null);
+        assert_eq!(pad(&args("hi", widest + 1, "?"), true, false, MaxBlobWidth, &ctx).unwrap(), Datum::Null);
         // A negative target length yields NULL (Go's out-of-range arm).
-        assert_eq!(pad(&args("hi", -1, "??"), true, false, &ctx).unwrap(), Datum::Null);
+        assert_eq!(pad(&args("hi", -1, "??"), true, false, MaxBlobWidth, &ctx).unwrap(), Datum::Null);
     }
 }
 #[cfg(test)]

@@ -21,7 +21,8 @@
 //! when it has one) by its diff op.
 
 use tidb_datatype::{Datum, FieldType};
-use tidb_executor_mviewdeltamergeagg::{TargetColumn, TargetTable as _};
+use tidb_executor_mviewdeltamergeagg::TargetTable as _;
+use tidb_model::{ColumnInfo, GoShared};
 use tidb_planner::common_plans::MViewCompleteDeltaApply;
 use tidb_planner::mview::{DIFF_OP_DELETE, DIFF_OP_INSERT, DIFF_OP_UPDATE};
 use tidb_planner_util::handle_cols::HandleCols;
@@ -253,7 +254,7 @@ pub fn run_mview_complete_delta_apply(
 ) -> Result<DeltaApplyWriterStats, DriverError> {
     // Go `ExecStmt`: the statement's plan is the operator over its diff
     // source, published with the runtime stats its executors collect.
-    let mut root = plan.root.clone().ok_or_else(|| plain("MViewCompleteDeltaApply: the plan is not optimized"))?;
+    let mut root = plan.optimized_root()?;
     crate::explain::publish_physical_process_info(ctx, &root, catalog)?;
     crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
     let dml = crate::adapter::exec_stmt::DmlExec::new(&root, ctx);
@@ -323,7 +324,7 @@ fn build_mview_complete_delta_apply<'a>(
         &diff.recomputed_row_offsets,
     );
     Ok(MViewCompleteDeltaApplyExec {
-        source: super::DmlSourceCursor::open(source, ctx.statement_memory(), None, ctx.chunk_allocator())?,
+        source: super::DmlSourceCursor::open(source, ctx.statement_memory(), None, ctx.get_chunk_allocator())?,
         target_table,
         target_handle_cols: &diff.current_handle_cols,
         op_col_id: diff.op_col_offset,
@@ -332,7 +333,7 @@ fn build_mview_complete_delta_apply<'a>(
         old_row: vec![Datum::Null; writable_cols.len()],
         new_row: vec![Datum::Null; writable_cols.len()],
         touched: vec![false; writable_cols.len()],
-        writable_field_types: writable_cols.into_iter().map(|col| col.field_type).collect(),
+        writable_field_types: writable_cols.iter().map(|col| tidb_datatype::FieldType::clone(&col.read().field_type)).collect(),
         update_touched_stride: compare_columns.len().div_ceil(8),
         compare_columns,
         update_rows: Vec::new(),
@@ -344,7 +345,7 @@ fn build_mview_complete_delta_apply<'a>(
 /// Go master `buildMViewCompleteDeltaWritableInputColIDs`: row buffers and
 /// touched flags use writable ordinals as physical column offsets, so the
 /// view's row offsets are the writable columns' input columns unchanged.
-fn check_mview_complete_delta_writable_cols(writable_cols: &[TargetColumn], public_len: usize) -> Result<(), DriverError> {
+fn check_mview_complete_delta_writable_cols(writable_cols: &[GoShared<ColumnInfo>], public_len: usize) -> Result<(), DriverError> {
     if writable_cols.is_empty() {
         return Err(plain("MViewCompleteDeltaApply target table has no writable columns"));
     }
@@ -352,10 +353,11 @@ fn check_mview_complete_delta_writable_cols(writable_cols: &[TargetColumn], publ
         return Err(plain("MViewCompleteDeltaApply does not support target table with non-public writable columns"));
     }
     for (i, col) in writable_cols.iter().enumerate() {
-        if col.offset != i {
+        let col = col.read();
+        if col.offset != i as i64 {
             return Err(plain(format!(
                 "MViewCompleteDeltaApply target writable column `{}` offset {} != writable ordinal {i}",
-                col.name, col.offset
+                col.name.original(), col.offset
             )));
         }
     }
@@ -365,7 +367,7 @@ fn check_mview_complete_delta_writable_cols(writable_cols: &[TargetColumn], publ
 /// Go master `buildMViewCompleteDeltaCompareMappings`: every column outside
 /// the group key is compared for an UPDATE.
 fn build_mview_complete_delta_compare_mappings(
-    writable_cols: &[TargetColumn],
+    writable_cols: &[GoShared<ColumnInfo>],
     group_key_offsets: &[usize],
     current_ids: &[usize],
     recomputed_ids: &[usize],
@@ -373,28 +375,29 @@ fn build_mview_complete_delta_compare_mappings(
     writable_cols
         .iter()
         .enumerate()
-        .filter(|(_, col)| !group_key_offsets.contains(&col.offset))
+        .filter(|(_, col)| !group_key_offsets.contains(&(col.read().offset as usize)))
         .map(|(writable_idx, col)| CompareColumn {
             writable_idx,
             current_input_col_id: current_ids[writable_idx],
             recomputed_input_col_id: recomputed_ids[writable_idx],
-            not_null: tidb_mysql::types::has_not_null_flag(col.field_type.flags() as usize),
+            not_null: tidb_mysql::types::has_not_null_flag(col.read().field_type.flags() as usize),
         })
         .collect()
 }
 
 /// Go master `validateMViewCompleteDeltaWritableInputColTypes`.
 fn validate_mview_complete_delta_writable_input_col_types(
-    writable_cols: &[TargetColumn],
+    writable_cols: &[GoShared<ColumnInfo>],
     child_types: &[FieldType],
     writable_input_col_ids: &[usize],
 ) -> Result<(), DriverError> {
     for (col, &input_col_id) in writable_cols.iter().zip(writable_input_col_ids) {
+        let col = col.read();
         let input_tp = &child_types[input_col_id];
         if !tidb_executor_mviewdeltamergeagg::matches_output_type(&col.field_type, input_tp) {
             return Err(plain(format!(
                 "MViewCompleteDeltaApply writable input col id {input_col_id} type mismatch, target col `{}` expects {} but input is {input_tp}",
-                col.name, col.field_type
+                col.name.original(), col.field_type
             )));
         }
     }

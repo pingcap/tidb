@@ -30,7 +30,7 @@
 use super::*;
 use tidb_datatype::Datum;
 use tidb_proto::{KvrpcMutation, KvrpcOp};
-use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
 use tidb_unistore_tikv::mvcc_store::MvccStore;
 
 const TABLE_ID: i64 = 90;
@@ -38,7 +38,7 @@ const INDEX_ID: i64 = 1;
 
 fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
     store
-        .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+        .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
             mutations: vec![KvrpcMutation {
                 op: KvrpcOp::Put as i32,
                 key: key.clone(),
@@ -47,14 +47,14 @@ fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
             }],
             primary_lock: key.clone(),
             start_version: 10,
-            ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+            ..tidb_proto::kvrpcpb::PrewriteRequest::default()
         })
         .expect("prewrites");
     store.commit(&[key], 10, 11).expect("commits");
 }
 
 fn row_key(handle: i64) -> Vec<u8> {
-    encode_row_key_with_handle(TABLE_ID, &RecordHandle::Int(handle))
+    encode_row_key_with_handle(TABLE_ID, &TableHandle::Int(handle))
 }
 
 /// The `KEY(b)` entry prefix for `values`.

@@ -18,6 +18,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context, CtxError};
 use tidb_goruntime::chan::Receiver;
 use tidb_log::{Field, Value};

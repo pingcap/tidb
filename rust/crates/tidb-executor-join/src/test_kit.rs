@@ -27,7 +27,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 pub(crate) use tidb_exprctx::NoColumns;
 
-use crate::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 
 pub(crate) const CHUNK: usize = 1024;
 
@@ -194,9 +194,9 @@ pub(crate) fn nested_loop(
     for left_row in &left {
         let matched: Vec<_> = (0..right.len()).filter(|&i| matches(left_row, &right[i])).collect();
         match join_type {
-            JoinType::SemiJoin if !matched.is_empty() => out.push(left_row.clone()),
-            JoinType::AntiSemiJoin if matched.is_empty() => out.push(left_row.clone()),
-            JoinType::SemiJoin | JoinType::AntiSemiJoin => {}
+            JoinType::Semi if !matched.is_empty() => out.push(left_row.clone()),
+            JoinType::AntiSemi if matched.is_empty() => out.push(left_row.clone()),
+            JoinType::Semi | JoinType::AntiSemi => {}
             JoinType::LeftOuter | JoinType::FullOuter if matched.is_empty() => {
                 out.push([left_row.clone(), nulls.clone()].concat());
             }

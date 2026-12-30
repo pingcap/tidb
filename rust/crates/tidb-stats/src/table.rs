@@ -20,8 +20,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{
-    CacheItemMemoryUsage, CmsSketch, ColAndIdxExistenceMap, Column, ColumnMemUsage, FmSketch, Histogram, Index,
-    IndexMemUsage, StatsLoadedStatus, TopN,
+    CacheItemMemoryUsage, ColAndIdxExistenceMap, Column, ColumnMemUsage, Histogram, Index,
+    IndexMemUsage, StatsLoadedStatus,
 };
 
 pub const PSEUDO_VERSION: u64 = 0;
@@ -101,89 +101,6 @@ impl TableMemoryUsage {
     pub fn total_tracking_mem_usage(&self) -> i64 {
         self.total_index_tracking_mem_usage()
             .wrapping_add(self.total_column_tracking_mem_usage())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct OwnedStatsInfo {
-    histogram: Histogram,
-    cmsketch: Option<CmsSketch>,
-    top_n: Option<TopN>,
-    fm_sketch: Option<FmSketch>,
-}
-
-/// The successful result of Go `GetStatsInfo`. Shared variants retain the
-/// source cache item; `Owned` is the independent `needCopy` result.
-#[derive(Clone, Debug)]
-pub enum StatsInfo {
-    SharedColumn(SharedColumn),
-    SharedIndex(SharedIndex),
-    Owned(Arc<RwLock<OwnedStatsInfo>>),
-}
-
-impl StatsInfo {
-    pub fn with_components<R>(
-        &self,
-        visit: impl FnOnce(&Histogram, Option<&CmsSketch>, Option<&TopN>, Option<&FmSketch>) -> R,
-    ) -> R {
-        match self {
-            Self::SharedColumn(column) => {
-                let column: &Column = column;
-                visit(
-                    &column.histogram,
-                    column.cmsketch.as_ref(),
-                    column.top_n.as_ref(),
-                    column.fm_sketch.as_ref(),
-                )
-            }
-            Self::SharedIndex(index) => {
-                let index: &Index = index;
-                visit(
-                    &index.histogram,
-                    index.cmsketch.as_ref(),
-                    index.top_n.as_ref(),
-                    index.fm_sketch.as_ref(),
-                )
-            }
-            Self::Owned(info) => {
-                let info = read(info);
-                visit(
-                    &info.histogram,
-                    info.cmsketch.as_ref(),
-                    info.top_n.as_ref(),
-                    info.fm_sketch.as_ref(),
-                )
-            }
-        }
-    }
-
-    pub fn with_components_mut<R>(
-        &self,
-        visit: impl FnOnce(
-            &mut Histogram,
-            &mut Option<CmsSketch>,
-            &mut Option<TopN>,
-            &mut Option<FmSketch>,
-        ) -> R,
-    ) -> R {
-        match self {
-            // A cache alias (Go `needCopy == false`) is read-only: published
-            // statistics are immutable, and Go's callers that change the
-            // components ask for a copy.
-            Self::SharedColumn(_) | Self::SharedIndex(_) => {
-                panic!("statistics from the cache are read-only; request a copy (need_copy) to change them")
-            }
-            Self::Owned(info) => {
-                let mut info = write(info);
-                let OwnedStatsInfo {
-                    histogram,
-                    cmsketch,
-                    top_n,
-                    fm_sketch,
-                } = &mut *info;
-                visit(histogram, cmsketch, top_n, fm_sketch)
-            }
-        }
     }
 }
 
@@ -663,14 +580,17 @@ impl Table {
         table
     }
 
+    /// `StatsVer` follows the newest of the items.
+    fn raise_stats_version(&mut self, version: i64) {
+        let version = i32::try_from(version).unwrap_or(i32::MAX);
+        self.hist_coll.stats_version = self.hist_coll.stats_version.max(version);
+    }
+
     /// Go `HistColl.SetCol` of an analyzed, fully loaded column, recorded in
     /// `ColAndIdxExistenceMap` as analyzed; `StatsVer` follows the item's.
     pub fn set_col(&mut self, id: i64, mut column: Column) {
         column.stats_loaded_status = StatsLoadedStatus::full_load();
-        self.hist_coll.stats_version = self
-            .hist_coll
-            .stats_version
-            .max(i32::try_from(column.stats_version).unwrap_or(i32::MAX));
+        self.raise_stats_version(column.stats_version);
         write(self.col_and_idx_existence_map()).insert_column(id, true);
         self.hist_coll.set_column(id, column);
     }
@@ -679,10 +599,7 @@ impl Table {
     /// `ColAndIdxExistenceMap` as analyzed; `StatsVer` follows the item's.
     pub fn set_idx(&mut self, id: i64, mut index: Index) {
         index.stats_loaded_status = StatsLoadedStatus::full_load();
-        self.hist_coll.stats_version = self
-            .hist_coll
-            .stats_version
-            .max(i32::try_from(index.stats_version).unwrap_or(i32::MAX));
+        self.raise_stats_version(index.stats_version);
         write(self.col_and_idx_existence_map()).insert_index(id, true);
         self.hist_coll.set_index(id, index);
     }
@@ -889,38 +806,10 @@ impl Table {
             && self.hist_coll.modify_count as f64 / row_count > RATIO_OF_PSEUDO_ESTIMATE.load()
     }
 
-    /// Go `GetStatsInfo`. `need_copy == false` returns an alias to the cache
-    /// item; `true` deep-copies every returned component.
+    /// Go `Table.IndexStartWithColumn`: the first index whose first column is
+    /// `name`.
     #[must_use]
-    pub fn stats_info(&self, id: i64, is_index: bool, need_copy: bool) -> Option<StatsInfo> {
-        if is_index {
-            let index = self.hist_coll.get_index(id)?;
-            if !need_copy {
-                return Some(StatsInfo::SharedIndex(index));
-            }
-            let index: &Index = &index;
-            return Some(StatsInfo::Owned(Arc::new(RwLock::new(OwnedStatsInfo {
-                histogram: index.histogram.clone(),
-                cmsketch: index.cmsketch.clone(),
-                top_n: index.top_n.clone(),
-                fm_sketch: index.fm_sketch.clone(),
-            }))));
-        }
-        let column = self.hist_coll.get_column(id)?;
-        if !need_copy {
-            return Some(StatsInfo::SharedColumn(column));
-        }
-        let column: &Column = &column;
-        Some(StatsInfo::Owned(Arc::new(RwLock::new(OwnedStatsInfo {
-            histogram: column.histogram.clone(),
-            cmsketch: column.cmsketch.clone(),
-            top_n: column.top_n.clone(),
-            fm_sketch: column.fm_sketch.clone(),
-        }))))
-    }
-
-    #[must_use]
-    pub fn index_starting_with_column(&self, name: &str) -> Option<SharedIndex> {
+    pub fn index_start_with_column(&self, name: &str) -> Option<SharedIndex> {
         read(&self.hist_coll.indices).values().find_map(|shared| {
             let index: &Index = shared;
             let info = index.info.as_ref().expect("index has no metadata").read();

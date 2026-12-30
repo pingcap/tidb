@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use tidb_ast::CiString;
 use tidb_datatype::Datum;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_model::TableInfo;
@@ -296,35 +297,33 @@ fn lookup_registration<'a>(
     info: &'a RegistrationInfo,
     filter_hash_input: &'a str,
 ) -> (&'static str, Vec<SqlArg<'a>>) {
-    if info.route_strings.is_empty() {
-        return (
-            LEGACY_LOOKUP_REGISTRATION_SQL,
-            vec![
-                str_arg(filter_hash_input),
-                SqlArg::Unsigned(info.start_ts),
-                SqlArg::Unsigned(info.restored_ts),
-                SqlArg::Unsigned(info.upstream_cluster_id),
-                SqlArg::Bool(info.with_sys_table),
-                str_arg(&info.cmd),
-            ],
-        );
+    let sql = if info.route_strings.is_empty() { LEGACY_LOOKUP_REGISTRATION_SQL } else { LOOKUP_REGISTRATION_SQL };
+    (sql, registration_args(info, filter_hash_input, Some(info.restored_ts)))
+}
+
+/// What the statements match or store a registration by, in the order their
+/// columns are written: the route hash only with routes.
+fn registration_args<'a>(
+    info: &'a RegistrationInfo,
+    filter_hash_input: &'a str,
+    restored_ts: Option<u64>,
+) -> Vec<SqlArg<'a>> {
+    let mut args = vec![str_arg(filter_hash_input)];
+    if !info.route_strings.is_empty() {
+        args.push(str_arg(&info.route_hash));
     }
-    (
-        LOOKUP_REGISTRATION_SQL,
-        vec![
-            str_arg(filter_hash_input),
-            str_arg(&info.route_hash),
-            SqlArg::Unsigned(info.start_ts),
-            SqlArg::Unsigned(info.restored_ts),
-            SqlArg::Unsigned(info.upstream_cluster_id),
-            SqlArg::Bool(info.with_sys_table),
-            str_arg(&info.cmd),
-        ],
-    )
+    args.push(SqlArg::Unsigned(info.start_ts));
+    args.extend(restored_ts.map(SqlArg::Unsigned));
+    args.extend([
+        SqlArg::Unsigned(info.upstream_cluster_id),
+        SqlArg::Bool(info.with_sys_table),
+        str_arg(&info.cmd),
+    ]);
+    args
 }
 
 fn str_arg(s: &str) -> SqlArg<'_> {
-    SqlArg::String(s.as_bytes())
+    SqlArg::string(s.as_bytes())
 }
 
 /// Go `hasRestoreRegistryRouteSchema`: the route columns are public and
@@ -343,10 +342,7 @@ pub fn has_restore_registry_route_schema(table: &TableInfo) -> bool {
         return false;
     }
     let find_index = |name: &str| {
-        table
-            .indices
-            .iter_deref()
-            .find(|i| i.read().name.lowercase() == name)
+        table.find_index_by_name(&name)
     };
     if find_index(RESTORE_REGISTRY_LEGACY_INDEX_NAME).is_some() {
         return false;
@@ -573,40 +569,16 @@ impl Registry {
                 ));
             }
             let now = tidb_goruntime::time::unix_now();
-            let (insert_sql, insert_args) = if info.route_strings.is_empty() {
-                (
-                    LEGACY_CREATE_NEW_TASK_SQL,
-                    vec![
-                        str_arg(&filter_strings),
-                        str_arg(&filter_hash_input),
-                        SqlArg::Unsigned(info.start_ts),
-                        SqlArg::Unsigned(info.restored_ts),
-                        SqlArg::Unsigned(info.upstream_cluster_id),
-                        SqlArg::Bool(info.with_sys_table),
-                        str_arg(&info.cmd),
-                        SqlArg::Signed(now),
-                        SqlArg::Signed(now),
-                    ],
-                )
+            let mut insert_args = registration_args(&info, &filter_hash_input, Some(info.restored_ts));
+            let insert_sql = if info.route_strings.is_empty() {
+                insert_args.insert(0, str_arg(&filter_strings));
+                LEGACY_CREATE_NEW_TASK_SQL
             } else {
-                (
-                    CREATE_NEW_TASK_SQL,
-                    vec![
-                        str_arg(LEGACY_ROUTED_FILTER_STRINGS),
-                        str_arg(&filter_hash_input),
-                        str_arg(&filter_strings),
-                        str_arg(&route_strings),
-                        str_arg(&info.route_hash),
-                        SqlArg::Unsigned(info.start_ts),
-                        SqlArg::Unsigned(info.restored_ts),
-                        SqlArg::Unsigned(info.upstream_cluster_id),
-                        SqlArg::Bool(info.with_sys_table),
-                        str_arg(&info.cmd),
-                        SqlArg::Signed(now),
-                        SqlArg::Signed(now),
-                    ],
-                )
+                insert_args.splice(1..1, [str_arg(&filter_strings), str_arg(&route_strings)]);
+                insert_args.insert(0, str_arg(LEGACY_ROUTED_FILTER_STRINGS));
+                CREATE_NEW_TASK_SQL
             };
+            insert_args.extend([SqlArg::Signed(now), SqlArg::Signed(now)]);
             se.exec_restricted_sql(ctx, insert_sql, &insert_args)
             .map_err(|e| errors::annotate(e, "failed to create new registration"))?;
             let last = se
@@ -919,30 +891,12 @@ impl Registry {
         user_specified: bool,
     ) -> Result<u64> {
         let filter_hash_input = registration_filter_hash_input(info);
-        let (check_sql, check_args) = if info.route_strings.is_empty() {
-            (
-                LEGACY_SELECT_CONFLICTING_TASK_SQL,
-                vec![
-                    str_arg(&filter_hash_input),
-                    SqlArg::Unsigned(info.start_ts),
-                    SqlArg::Unsigned(info.upstream_cluster_id),
-                    SqlArg::Bool(info.with_sys_table),
-                    str_arg(&info.cmd),
-                ],
-            )
+        let check_sql = if info.route_strings.is_empty() {
+            LEGACY_SELECT_CONFLICTING_TASK_SQL
         } else {
-            (
-                SELECT_CONFLICTING_TASK_SQL,
-                vec![
-                    str_arg(&filter_hash_input),
-                    str_arg(&info.route_hash),
-                    SqlArg::Unsigned(info.start_ts),
-                    SqlArg::Unsigned(info.upstream_cluster_id),
-                    SqlArg::Bool(info.with_sys_table),
-                    str_arg(&info.cmd),
-                ],
-            )
+            SELECT_CONFLICTING_TASK_SQL
         };
+        let check_args = registration_args(info, &filter_hash_input, None);
         let rows = self
             .rows(ctx, check_sql, &check_args)
             .map_err(|e| {

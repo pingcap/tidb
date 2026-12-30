@@ -198,7 +198,7 @@ fn seed_process_settings(config: &NodeConfig) {
     tidb_datatype::set_strict_integer_display_width(source.deprecate_integer_display_width);
     tidb_chunk::alloc::init_chunk_alloc_size(source.tidb_max_reuse_chunk, source.tidb_max_reuse_column);
     tidb_vardef::GLOBAL_LOG_MAX_DAYS.store(source.log.file.max_days as i32, std::sync::atomic::Ordering::SeqCst);
-    if let Ok(timeout) = source.tikv_client.store_liveness_timeout_duration() {
+    if let Ok(timeout) = source.store_liveness_timeout() {
         tikv_client::set_store_liveness_timeout(timeout);
     }
     let instance = &config.global_config.instance;

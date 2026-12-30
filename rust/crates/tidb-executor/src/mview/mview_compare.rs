@@ -96,12 +96,12 @@ fn build_compare_materialized_view_select_sql(schema: &str, table: &str, visible
     };
     let mut columns = Vec::with_capacity(visible.len());
     for column in visible {
-        columns.push(escape("%n", &[SqlArg::String(column.name.original().as_bytes())])?);
+        columns.push(escape("%n", &[SqlArg::string(column.name.original().as_bytes())])?);
     }
     Ok(format!(
         "SELECT {} FROM {}",
         columns.join(", "),
-        escape("%n.%n", &[SqlArg::String(schema.as_bytes()), SqlArg::String(table.as_bytes())])?
+        escape("%n.%n", &[SqlArg::string(schema.as_bytes()), SqlArg::string(table.as_bytes())])?
     ))
 }
 
@@ -116,7 +116,7 @@ fn resolve_compare_materialized_view_output_writer_batch_bytes() -> usize {
 /// the same value of the output column's type.
 fn datum_sql_literal(datum: &Datum) -> Result<String, DriverError> {
     let quoted = |bytes: &[u8]| {
-        tidb_sqlescape::escape_sql_text("%?", &[SqlArg::String(bytes)]).map_err(|error| plain(error.to_string()))
+        tidb_sqlescape::escape_sql_text("%?", &[SqlArg::string(bytes)]).map_err(|error| plain(error.to_string()))
     };
     Ok(match datum {
         Datum::Null => "NULL".to_owned(),
@@ -125,7 +125,7 @@ fn datum_sql_literal(datum: &Datum) -> Result<String, DriverError> {
         Datum::Real(value) | Datum::Float32(value) => format!("{value:?}"),
         Datum::Decimal(value) => value.to_string(),
         Datum::String(value) => quoted(value.bytes())?,
-        Datum::Bytes(value) => tidb_sqlescape::escape_sql_text("%?", &[SqlArg::Bytes(Some(value))])
+        Datum::Bytes(value) => tidb_sqlescape::escape_sql_text("%?", &[SqlArg::bytes(Some(value))])
             .map_err(|error| plain(error.to_string()))?,
         Datum::BinaryLiteral(value) | Datum::Bit(value) => {
             format!("x'{}'", tidb_goruntime::go_hex::encode_to_string(&value.as_bytes()))
@@ -165,7 +165,7 @@ impl<S: MvSession> CompareOutputWriter<S> {
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/beforeCompareOutputWriteTxn", &mut ());
         let prefix = tidb_sqlescape::escape_sql_text(
             "INSERT INTO %n.%n VALUES ",
-            &[SqlArg::String(self.schema.as_bytes()), SqlArg::String(self.table.as_bytes())],
+            &[SqlArg::string(self.schema.as_bytes()), SqlArg::string(self.table.as_bytes())],
         )
         .map_err(|error| plain(error.to_string()))?;
         let rows = std::mem::take(&mut self.pending);
@@ -221,7 +221,7 @@ fn warn_output_cleanup(schema: &str, table: &str, error: &DriverError) {
 /// Go master `cleanupCompareMaterializedViewOutputTable`.
 fn drop_compare_materialized_view_output_table<S: MvSession>(ddl: &mut S, schema: &str, table: &str) {
     if let Err(error) =
-        sys_sql(ddl, "DROP TABLE IF EXISTS %n.%n", &[SqlArg::String(schema.as_bytes()), SqlArg::String(table.as_bytes())])
+        sys_sql(ddl, "DROP TABLE IF EXISTS %n.%n", &[SqlArg::string(schema.as_bytes()), SqlArg::string(table.as_bytes())])
     {
         warn_output_cleanup(schema, table, &error);
     }
@@ -286,8 +286,8 @@ fn build_compare_materialized_view_output_create_table_sql<S: MvSession>(
     let ctx = ddl.statement_context(false);
     let table_def =
         crate::show::create::construct_result_of_show_create_table(output_schema, output_table, &common, &ctx, false, &[])?;
-    let ansi_quotes = ctx.sql_mode().ansi_quotes;
-    let escape = |name: &str| crate::show::create::escape_name(name, ansi_quotes);
+    let sql_mode = ctx.sql_mode();
+    let escape = |name: &str| tidb_stringutil::escape(name, sql_mode);
     let prefix = format!("CREATE TABLE {}", escape(output_table));
     let Some(rest) = table_def.strip_prefix(&prefix) else {
         return Err(plain(format!("compare materialized view: invalid output table DDL {table_def:?}")));
@@ -420,17 +420,8 @@ pub trait MviewCompareExec: MvSession {
         let Some(output) = &s.output_table else {
             return Ok(None);
         };
-        let (schema, name) = match output.as_slice() {
-            [schema, name] => (schema.to_string(), name.to_string()),
-            [name] if self.current_database().is_empty() => {
-                let _ = name;
-                return Err(DriverError::Mysql(MysqlError::from_terror(
-                    &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                )));
-            }
-            [name] => (self.current_database().to_owned(), name.to_string()),
-            _ => return Err(plain("compare materialized view: missing output table name")),
-        };
+        let (schema, name) = tidb_infoschema::split_table_path(output, self.current_database())?;
+        let (schema, name) = (schema.to_owned(), name.to_owned());
         let catalog = self.refresh_latest_info_schema();
         if catalog.schema_by_name(&schema).is_none() {
             return Err(DriverError::Mysql(MysqlError::from_terror(
@@ -472,7 +463,7 @@ pub trait MviewCompareExec: MvSession {
     fn open_compare_materialized_view_snapshot_session(&self, snapshot_ts: u64) -> Result<Self, DriverError> {
         let mut sys = self.open_refresh_system_session()?;
         let snapshot = if snapshot_ts == 0 { String::new() } else { snapshot_ts.to_string() };
-        sys_sql(&mut sys, "SET @@tidb_snapshot = %?", &[SqlArg::String(snapshot.as_bytes())])?;
+        sys_sql(&mut sys, "SET @@tidb_snapshot = %?", &[SqlArg::string(snapshot.as_bytes())])?;
         Ok(sys)
     }
 
@@ -615,6 +606,9 @@ pub trait MviewCompareExec: MvSession {
         mview: &tidb_model::table::MaterializedViewInfo,
         visible: &[ColumnInfo],
     ) -> Result<CompareOutputWriter<Self>, DriverError> {
+        let location = mview.definition_time_zone.get_location().map_err(|error| {
+            annotate(&DriverError::Mysql(tidb_terror::MysqlError::unknown(error)), "compare materialized view: invalid definition timezone")
+        })?;
         let diff_type_column = choose_compare_materialized_view_differ_type_column_name(visible);
         let mut ddl = self.open_system_session_writing(output_schema)?;
         let create = build_compare_materialized_view_output_create_table_sql(&ddl, output_schema, output_table, info, visible, &diff_type_column)?;
@@ -628,10 +622,7 @@ pub trait MviewCompareExec: MvSession {
         };
         // The query rows use the view's definition time zone, TIMESTAMP
         // values included.
-        let zone = [(
-            "time_zone".to_owned(),
-            tidb_ddl::cluster_ddl::materialized_view::definition_time_zone_value(&mview.definition_time_zone),
-        )];
+        let zone = [("time_zone".to_owned(), tidb_timeutil::zone_name(&location.read()))];
         if let Err(error) = set_session_vars(&mut session, &zone) {
             drop_compare_materialized_view_output_table(&mut ddl, output_schema, output_table);
             return Err(annotate(&error, "compare materialized view: invalid definition timezone"));

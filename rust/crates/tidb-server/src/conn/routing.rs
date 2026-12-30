@@ -49,7 +49,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
     }
 
     fn route_error(&self, auth: &[u8]) -> MysqlError {
-        login_error(ErrAccessDenied, *b"28000", access_denied_message(&self.user, &self.peer.host(), auth))
+        login_error(ErrAccessDenied, *b"28000", access_denied_message(&self.user, &self.peer.peer_host(), auth))
     }
 
     pub(super) fn keyspace_name(&self) -> &str {
@@ -82,7 +82,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
         if (multi || tidb_config_deploymode::is_starter()) && !token {
             let policy = self.route.keyspace.as_ref().expect("routed connection").username_policy();
             let users = self.route.selected.as_ref().map_or(self.users, |r| r.1.as_ref());
-            match_identity_with_variants(users, &policy, &mut self.user, &self.peer.host())?;
+            match_identity_with_variants(users, &policy, &mut self.user, &self.peer.peer_host())?;
         }
         Ok(())
     }

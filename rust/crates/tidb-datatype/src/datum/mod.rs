@@ -33,7 +33,7 @@ use tidb_goruntime::GoString;
 
 use crate::{
     BinaryJSON, BinaryJSONError, BinaryLiteral, Charset, Collation, CollationCollator,
-    ConversionFlags, Converted, Decimal, Encoding, EncodingResult, EncodingType, MySqlDuration,
+    ConversionFlags, Converted, Decimal, Encoding, EncodingResult, MySqlDuration,
     MysqlEnum, MysqlSet, Time, TransformOp, VectorFloat32,
 };
 
@@ -44,7 +44,7 @@ mod stringify;
 
 pub use stringify::{
     datums_to_bytes, datums_to_string, datums_to_str_no_err, datums_to_str_no_err_smart, is_printable,
-    unwrap_from_single_quotes, unwrap_from_single_quotes_ref, wrap_in_single_quotes, wrap_str_in_single_quotes,
+    unwrap_from_single_quotes, wrap_in_single_quotes, wrap_key_in_single_quotes,
 };
 
 /// Go TiDB's complete datum-kind domain.
@@ -724,6 +724,11 @@ impl Datum {
         }
     }
 
+    /// [`Self::get_uint64`] of an integer, `None` for every other kind.
+    pub fn uint_bits(&self) -> Option<u64> {
+        self.int_bits().map(|value| value as u64)
+    }
+
     /// Go `Datum.GetUint64`: the same carrier, unsigned.
     pub fn get_uint64(&self) -> u64 {
         self.get_int64() as u64
@@ -809,6 +814,12 @@ impl Datum {
             Self::Set(value, _) => value.name().as_bytes(),
             _ => &[],
         }
+    }
+
+    /// Go `Datum.GetString`: [`Self::go_bytes`] as text, a byte that is not
+    /// UTF-8 as U+FFFD.
+    pub fn get_string(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(self.go_bytes())
     }
 
     /// Go `Datum.GetBytes` of every kind: a JSON or vector datum holds its
@@ -1009,8 +1020,8 @@ const SIZE_OF_MYSQL_TIME: usize = 8;
 
 fn datum_encoding(flags: ConversionFlags, charset: &str) -> Option<Encoding> {
     let mut encoding = crate::find_encoding(charset);
-    if (encoding.encoding_type() == EncodingType::Utf8 && flags.skip_utf8_check())
-        || (encoding.encoding_type() == EncodingType::Ascii && flags.skip_ascii_check())
+    if (encoding == Encoding::Utf8 && flags.skip_utf8_check())
+        || (encoding == Encoding::Ascii && flags.skip_ascii_check())
     {
         return None;
     }

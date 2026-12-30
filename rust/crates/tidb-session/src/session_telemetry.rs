@@ -64,15 +64,7 @@ impl tidb_telemetry::Session for Session {
     }
 
     fn info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
-        match &self.node {
-            Some(node) => node.latest_info_schema(),
-            None => std::sync::Arc::new(
-                self.shared_catalog()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-            ),
-        }
+        tidb_executor::mview::MvSession::refresh_latest_info_schema(self)
     }
 }
 
@@ -85,7 +77,7 @@ impl Session {
     /// The statement-level half of Go's executor build: `setTelemetryInfo`
     /// for a DDL and the account-lock count of CREATE/ALTER USER.
     pub(crate) fn set_statement_telemetry_info(&self, stmt: &tidb_ast::Stmt) {
-        tidb_executor::builder_telemetry::set_telemetry_info(
+        tidb_executor::builder_telemetry::record_statement_telemetry(
             &mut self.telemetry_info.write(),
             stmt,
         );
@@ -198,6 +190,16 @@ impl Session {
     #[must_use]
     pub fn compile_failed(&self) -> bool {
         self.statement_handles.compile_failed
+    }
+
+    /// Whether Go `Compile` has answered an `ExecStmt` for the running
+    /// statement.
+    pub(crate) fn statement_compiled(&self) -> bool {
+        !self.compile_failed()
+            && self.statement_observation.as_ref().is_none_or(|observation| {
+                let phases = observation.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                phases.compile_finished || phases.execution_started
+            })
     }
 
     /// The running statement's compile failed: Go `ExecuteStmt` returns its

@@ -92,10 +92,10 @@ fn dag(root: tipb::Executor) -> coprocessor::Request {
 }
 
 fn put(store: &mut MvccStore, handle: i64, b: i64) {
-    let key = tidb_tablecodec::table_key::encode_row_key_with_handle(90, &tidb_tablecodec::table_key::RecordHandle::Int(handle));
+    let key = tidb_tablecodec::table_key::encode_row_key_with_handle(90, &tidb_tablecodec::table_key::TableHandle::Int(handle));
     let value = tidb_codec::encode_value(&[Datum::Int(2), Datum::Int(b)]).unwrap();
     store
-        .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+        .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
             mutations: vec![tidb_proto::KvrpcMutation {
                 op: tidb_proto::KvrpcOp::Put as i32,
                 key: key.clone(),

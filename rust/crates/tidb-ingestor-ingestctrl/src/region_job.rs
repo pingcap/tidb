@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tidb_br::logutil;
 pub use tidb_br::restore::split::RegionInfo;
-use tidb_br::restore::split::SplitAndScatter;
+use tidb_br::restore::split::{SplitAndScatter, SplitClient as _};
 use tidb_driver_error::panic_recovery::{as_std_error, ErrorGroupWithRecover};
 use tidb_goruntime::sync::Mutex;
 use tidb_ingestor_engineapi::{IngestData, Range};
 use tidb_log::Field;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_proto::{errorpb, import_sstpb as sst, kvrpcpb, metapb};
 use tikv_client::request::{EncodeKeyspace, KeyMode, Keyspace};
@@ -19,7 +20,7 @@ use tikv_client::request::{EncodeKeyspace, KeyMode, Keyspace};
 /// before it is closed gives up the write.
 pub trait WriteStream {
     /// Go `SendMsg`.
-    fn send(&mut self, ctx: &Context, request: sst::WriteRequest) -> Result<()>;
+    fn send_msg(&mut self, ctx: &Context, request: sst::WriteRequest) -> Result<()>;
     /// Go `CloseAndRecv`.
     fn close_and_recv(self: Box<Self>, ctx: &Context) -> Result<sst::WriteResponse>;
 }
@@ -30,7 +31,7 @@ struct BufferedWriteStream<'a> {
     write: Box<dyn FnOnce(Vec<sst::WriteRequest>) -> Result<sst::WriteResponse> + 'a>,
 }
 impl WriteStream for BufferedWriteStream<'_> {
-    fn send(&mut self, _: &Context, request: sst::WriteRequest) -> Result<()> {
+    fn send_msg(&mut self, _: &Context, request: sst::WriteRequest) -> Result<()> {
         self.requests.push(request);
         Ok(())
     }
@@ -50,7 +51,7 @@ struct RemoteWriteStream<'a, S: tikv_client::PdClient> {
 }
 impl<S: tikv_client::PdClient> RemoteWriteStream<'_, S> {
     /// Go `RecvMsg`.
-    fn recv(&mut self, ctx: &Context) -> Result<sst::WriteResponse> {
+    fn recv_msg(&mut self, ctx: &Context) -> Result<sst::WriteResponse> {
         let call = &mut self.call;
         self.store.block_on(under_ctx(ctx, async move {
             match call.await {
@@ -61,7 +62,7 @@ impl<S: tikv_client::PdClient> RemoteWriteStream<'_, S> {
     }
 }
 impl<S: tikv_client::PdClient> WriteStream for RemoteWriteStream<'_, S> {
-    fn send(&mut self, ctx: &Context, request: sst::WriteRequest) -> Result<()> {
+    fn send_msg(&mut self, ctx: &Context, request: sst::WriteRequest) -> Result<()> {
         if self.response.is_some() {
             return Ok(());
         }
@@ -69,7 +70,7 @@ impl<S: tikv_client::PdClient> WriteStream for RemoteWriteStream<'_, S> {
         let sent = self.store.block_on(under_ctx(ctx, async move { Ok(requests.send(request).await.is_ok()) }))?;
         if !sent {
             // Go: if it's EOF, need RecvMsg to get the error.
-            self.response = Some(self.recv(ctx)?);
+            self.response = Some(self.recv_msg(ctx)?);
         }
         Ok(())
     }
@@ -77,7 +78,7 @@ impl<S: tikv_client::PdClient> WriteStream for RemoteWriteStream<'_, S> {
         self.requests = None;
         match self.response.take() {
             Some(response) => Ok(response),
-            None => self.recv(ctx),
+            None => self.recv_msg(ctx),
         }
     }
 }
@@ -194,6 +195,8 @@ pub trait ImportClient: Send + Sync + SplitAndScatter {
 /// `BackendConfig.RegionSplitBatchSize` of every backend TiDB opens.
 const DEFAULT_REGION_SPLIT_BATCH_SIZE: usize = 4096;
 
+type ImportSstClient = sst::import_sst_client::ImportSstClient<tonic::transport::Channel>;
+
 /// Go `importClientFactory`, over the connected store's PD client and runtime,
 /// and `Backend.splitCli`.
 pub struct RemoteImportClient<S: tikv_client::PdClient> {
@@ -201,10 +204,21 @@ pub struct RemoteImportClient<S: tikv_client::PdClient> {
     store: tidb_kv::driver::tikv_store::TikvStore<S>,
     security: tidb_pd_client::ClusterSecurity,
     support_multi_ingest: std::sync::OnceLock<bool>,
-    clients:
-        Mutex<HashMap<u64, sst::import_sst_client::ImportSstClient<tonic::transport::Channel>>>,
+    clients: Mutex<HashMap<u64, ImportSstClient>>,
 }
+
+/// Go `local.pdHTTPCli`, which a store without PD's HTTP addresses has none
+/// of.
+pub(crate) fn available_pd_http<C>(client: Option<C>) -> Result<C> {
+    client.ok_or_else(|| Error::Other("pd http client is not available".into()))
+}
+
 impl<S: tikv_client::PdClient> RemoteImportClient<S> {
+    /// Go `local.pdHTTPCli`.
+    fn pd_http_cli(&self) -> Result<tikv_client::pd_http::Client> {
+        available_pd_http(self.store.pd_http_client())
+    }
+
     /// Go `newImportClientFactory`.
     pub fn new(
         store: tidb_kv::driver::tikv_store::TikvStore<S>,
@@ -213,7 +227,7 @@ impl<S: tikv_client::PdClient> RemoteImportClient<S> {
         // Go `split.NewCodecAwareClient(..., config.RegionSplitBatchSize,
         // config.RegionSplitConcurrency)`, the latter GOMAXPROCS.
         let split_cli = tidb_br::restore::split::new_client(
-            Arc::new(tidb_br::pdclient::TikvPdClient::new(store.clone())),
+            Arc::new(store.clone()),
             store.pd_http_client(),
             security.clone(),
             Arc::clone(store.runtime()),
@@ -229,45 +243,35 @@ impl<S: tikv_client::PdClient> RemoteImportClient<S> {
             clients: Mutex::new(HashMap::new()),
         }
     }
-    /// Go `importClientFactoryImpl.create`.
-    fn client(
-        &self,
-        store_id: u64,
-    ) -> Result<sst::import_sst_client::ImportSstClient<tonic::transport::Channel>> {
+    /// Go `importClientFactoryImpl.create` over `GRPCConns.GetGrpcConn`: a
+    /// store's one connection, which HTTP/2 shares between its calls.
+    fn create(&self, ctx: &Context, store_id: u64) -> Result<ImportSstClient> {
         if let Some(client) = self.clients.lock().unwrap().get(&store_id) {
             return Ok(client.clone());
         }
-        let stores = self
-            .store
-            .get_all_stores(false)
-            .map_err(|e| Error::Source(std::sync::Arc::new(e)))?;
-        let address = stores
-            .into_iter()
-            .find(|s| s.id == store_id)
-            .ok_or_else(|| Error::Other(format!("store {store_id} not found")))?
-            .address;
-        let client = self.connect(&address)?;
-        self.clients
-            .lock()
-            .unwrap()
-            .insert(store_id, client.clone());
+        let client = self.make_conn(ctx, store_id)?;
+        self.clients.lock().unwrap().insert(store_id, client.clone());
         Ok(client)
     }
-}
-impl<S: tikv_client::PdClient> RemoteImportClient<S> {
-    /// An ImportSST client of the store at `address`.
-    fn connect(&self, address: &str) -> Result<sst::import_sst_client::ImportSstClient<tonic::transport::Channel>> {
-        let endpoint = tidb_pd_client::secure_endpoint(address, &self.security)
-            .map_err(|e| Error::Source(std::sync::Arc::new(e)))?
-            .connect_timeout(Duration::from_secs(30))
-            // Go `gRPCKeepAliveTime` and `gRPCKeepAliveTimeout`.
+    /// Go `importClientFactoryImpl.makeConn`.
+    fn make_conn(&self, ctx: &Context, store_id: u64) -> Result<ImportSstClient> {
+        let store = self.split_cli.get_store(ctx, store_id).map_err(Error::Source)?;
+        // TiFlash imports at its peer address; TiKV has none.
+        let addr = if store.peer_address.is_empty() { store.address } else { store.peer_address };
+        self.dial(ctx, &addr)
+    }
+    /// An ImportSST client of the service at `addr`.
+    fn dial(&self, ctx: &Context, addr: &str) -> Result<ImportSstClient> {
+        let endpoint = tidb_pd_client::secure_endpoint(addr, &self.security)
+            .map_err(|e| Error::Source(Arc::new(e)))?
+            // Go `dialTimeout`, `gRPCKeepAliveTime` and `gRPCKeepAliveTimeout`.
+            .connect_timeout(Duration::from_secs(5 * 60))
             .http2_keep_alive_interval(Duration::from_secs(10 * 60))
             .keep_alive_timeout(Duration::from_secs(5 * 60));
         let channel = self
             .store
-            .block_on(endpoint.connect())
-            .map_err(|e| Error::Source(std::sync::Arc::new(e)))?;
-        Ok(sst::import_sst_client::ImportSstClient::new(channel).max_decoding_message_size(usize::MAX))
+            .block_on(under_ctx(ctx, async move { endpoint.connect().await.map_err(|e| Error::Source(Arc::new(e))) }))?;
+        Ok(ImportSstClient::new(channel).max_decoding_message_size(usize::MAX))
     }
 }
 impl<S: tikv_client::PdClient> tidb_br::restore::split::ScanRegions for RemoteImportClient<S> {
@@ -279,7 +283,7 @@ impl<S: tikv_client::PdClient> tidb_br::restore::split::ScanRegions for RemoteIm
         let regions = self
             .store
             .block_on(under_ctx(ctx, async move {
-                pd.batch_scan_regions(ranges, limit, tikv_client::RegionScanOptions::default())
+                pd.batch_scan_regions(ranges, limit, tikv_client::GetRegionOp::default())
                     .await
                     .map_err(|e| Error::Source(Arc::new(e)))
             }))
@@ -308,10 +312,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     }
     /// Go `pdHTTPCli.GetStores`.
     fn stores_info(&self) -> Result<Vec<tikv_client::pd_http::StoreInfo>> {
-        let pd = self
-            .store
-            .pd_http_client()
-            .ok_or_else(|| Error::Other("pd http client is not available".into()))?;
+        let pd = self.pd_http_cli()?;
         let stores = self
             .store
             .block_on(async move { pd.get_stores().await })
@@ -320,17 +321,14 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     }
     /// Go `pdHTTPCli.GetStore`.
     fn store_info(&self, ctx: &Context, store_id: u64) -> Result<tikv_client::pd_http::StoreInfo> {
-        let pd = self
-            .store
-            .pd_http_client()
-            .ok_or_else(|| Error::Other("pd http client is not available".into()))?;
+        let pd = self.pd_http_cli()?;
         self.store.block_on(under_ctx(ctx, async move {
             pd.get_store(store_id).await.map_err(|e| Error::Source(Arc::new(e)))
         }))
     }
     /// Go `tikv.SwitchMode` over a new connection to the store.
     fn switch_mode(&self, address: &str, request: sst::SwitchModeRequest) -> Result<()> {
-        let mut client = self.connect(address)?;
+        let mut client = self.dial(&Context::background(), address)?;
         match self.store.block_on(async move { client.switch_mode(request).await }) {
             Ok(_) => Ok(()),
             // Go `ignoreUnimplementedError`: a TiFlash store.
@@ -388,7 +386,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
         store_id: u64,
         request: sst::AddPartitionRangeRequest,
     ) -> Result<()> {
-        let mut client = self.client(store_id)?;
+        let mut client = self.create(&Context::background(), store_id)?;
         self.store
             .block_on(async move { client.add_force_partition_range(request).await })
             .map(|_| ())
@@ -400,7 +398,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
         store_id: u64,
         request: sst::RemovePartitionRangeRequest,
     ) -> Result<()> {
-        let mut client = self.client(store_id)?;
+        let mut client = self.create(&Context::background(), store_id)?;
         self.store
             .block_on(async move { client.remove_force_partition_range(request).await })
             .map(|_| ())
@@ -420,7 +418,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     }
     /// Go `ImportSST.Write`.
     fn write(&self, id: u64, requests: Vec<sst::WriteRequest>) -> Result<sst::WriteResponse> {
-        let mut client = self.client(id)?;
+        let mut client = self.create(&Context::background(), id)?;
         self.store
             .block_on(async move { client.write(tokio_stream::iter(requests)).await })
             .map(|r| r.into_inner())
@@ -428,8 +426,8 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     }
     /// Go `ImportSST.Write`: the call runs beside the sender, which it holds
     /// back by one request.
-    fn open_write<'a>(&'a self, _: &Context, store_id: u64) -> Result<Box<dyn WriteStream + 'a>> {
-        let mut client = self.client(store_id)?;
+    fn open_write<'a>(&'a self, ctx: &Context, store_id: u64) -> Result<Box<dyn WriteStream + 'a>> {
+        let mut client = self.create(ctx, store_id)?;
         let (requests, received) = tokio::sync::mpsc::channel(1);
         let call = self.store.block_on(async move {
             tokio::spawn(async move {
@@ -465,14 +463,14 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
         id: u64,
         request: sst::MultiIngestRequest,
     ) -> Result<sst::IngestResponse> {
-        let mut client = self.client(id)?;
+        let mut client = self.create(ctx, id)?;
         self.store.block_on(under_ctx(ctx, async move {
             client.multi_ingest(request).await.map(|r| r.into_inner()).map_err(|e| Error::Source(std::sync::Arc::new(e)))
         }))
     }
     /// Go `ImportSST.Ingest`.
     fn ingest(&self, ctx: &Context, id: u64, request: sst::IngestRequest) -> Result<sst::IngestResponse> {
-        let mut client = self.client(id)?;
+        let mut client = self.create(ctx, id)?;
         self.store.block_on(under_ctx(ctx, async move {
             client.ingest(request).await.map(|r| r.into_inner()).map_err(|e| Error::Source(std::sync::Arc::new(e)))
         }))
@@ -484,7 +482,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
         request: sst::DuplicateDetectRequest,
         consume: &mut (dyn FnMut(sst::DuplicateDetectResponse) -> Result<()> + Send),
     ) -> Result<()> {
-        let mut client = self.client(id)?;
+        let mut client = self.create(&Context::background(), id)?;
         self.store.block_on(async move {
             let mut stream = client
                 .duplicate_detect(request)
@@ -592,7 +590,7 @@ impl<'a> PeerStreams<'a> {
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockWritePeerErr").is_some() {
                 return Err(annotate_err(Error::Other("mock write peer error".into()), "when open write stream"));
             }
-            stream.send(ctx, request.clone()).map_err(|error| annotate_err(error, "when send meta"))?;
+            stream.send_msg(ctx, request.clone()).map_err(|error| annotate_err(error, "when send meta"))?;
             streams.push(stream);
         }
         Ok(Self { ingestor, region, commit_ts: 0, context: request.context, streams })
@@ -612,7 +610,7 @@ impl<'a> PeerStreams<'a> {
         });
         for (stream, peer) in self.streams.iter_mut().zip(&self.region.peers) {
             self.ingestor.write_limiter.wait_n(ctx, peer.store_id, size)?;
-            stream.send(ctx, batch.clone()).map_err(|error| annotate_err(error, self.region, peer, "when send data"))?;
+            stream.send_msg(ctx, batch.clone()).map_err(|error| annotate_err(error, self.region, peer, "when send data"))?;
         }
         let collector = self.ingestor.collector.lock().unwrap().clone();
         if let Some(collector) = collector {
@@ -1083,6 +1081,50 @@ fn get_ingest_failed_msg(error: &errorpb::Error) -> String {
     }
 }
 #[cfg(test)]
+mod import_client_tests {
+    use super::*;
+
+    /// Go `importClientFactoryImpl.makeConn`: a TiFlash store takes imports
+    /// at its peer address, a TiKV store, which has none, at its address.
+    #[test]
+    fn a_store_is_dialed_at_its_peer_address() {
+        let (_rpc, cluster, pd) = tikv_client::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
+        // A channel per store: a dial that was hung up on is retried.
+        let (tiflash, tiflash_dials) = std::sync::mpsc::channel();
+        let (tikv, tikv_dials) = std::sync::mpsc::channel();
+        let listen = |dialed: &std::sync::mpsc::Sender<&'static str>, name: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let dialed = dialed.clone();
+            std::thread::spawn(move || listener.incoming().for_each(|_| dialed.send(name).unwrap_or_default()));
+            addr
+        };
+        cluster.update_store_addr(1, listen(&tiflash, "tiflash address"), Vec::new());
+        cluster.update_store_peer_addr(1, listen(&tiflash, "tiflash peer address"), Vec::new());
+        cluster.update_store_addr(2, listen(&tikv, "tikv address"), Vec::new());
+        cluster.update_store_peer_addr(2, "", Vec::new());
+
+        let runtime = tidb_kv::driver::tikv_store::store_runtime().unwrap();
+        let store = tidb_kv::driver::tikv_store::TikvStore::new(
+            Arc::clone(&runtime),
+            runtime
+                .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+                    Arc::new(pd),
+                    Arc::new(tikv_client::tikv::MockSafePointKv::new()),
+                    tikv_client::Config::default(),
+                ))
+                .unwrap(),
+        );
+        let client = RemoteImportClient::new(store, tidb_pd_client::ClusterSecurity::default());
+        for (store_id, dials, want) in [(1, tiflash_dials, "tiflash peer address"), (2, tikv_dials, "tikv address")] {
+            // The listeners hang up on every caller.
+            let error = client.add_force_partition_range(store_id, sst::AddPartitionRangeRequest::default()).unwrap_err();
+            let dialed = dials.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("no dial: {error:?}"));
+            assert_eq!(dialed, want);
+        }
+    }
+}
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::Engine;
@@ -1236,7 +1278,7 @@ mod tests {
     /// A stream that logs each message as it is sent.
     struct LoggedStream<'a>(u64, &'a Mutex<Vec<(u64, &'static str)>>, Vec<sst::SstMeta>);
     impl WriteStream for LoggedStream<'_> {
-        fn send(&mut self, _: &Context, request: sst::WriteRequest) -> Result<()> {
+        fn send_msg(&mut self, _: &Context, request: sst::WriteRequest) -> Result<()> {
             let message = match request.chunk {
                 Some(sst::write_request::Chunk::Meta(meta)) => {
                     self.2.push(meta);

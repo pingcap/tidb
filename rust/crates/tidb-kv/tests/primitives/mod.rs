@@ -14,10 +14,8 @@
 
 //! Source-derived transaction cases owned by this crate.
 
-mod counter;
 mod handle;
 mod iteration;
 mod key_helpers;
 mod key_version;
 mod retry;
-mod txn_scope;

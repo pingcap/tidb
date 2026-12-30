@@ -55,11 +55,7 @@ pub(super) fn parse_partition_options(parser: &mut Parser) -> PResult<TableParti
         if parser.is_op(")") {
             return Err(parser.err_here("partition definitions list cannot be empty"));
         }
-        definitions.push(parse_partition_definition(parser)?);
-        while parser.is_op(",") {
-            parser.bump();
-            definitions.push(parse_partition_definition(parser)?);
-        }
+        definitions = parser.parse_comma_list(parse_partition_definition)?;
         parser.expect_op(")")?;
     }
 
@@ -219,9 +215,7 @@ fn parse_partition_method(parser: &mut Parser, subpartition: bool) -> PResult<Pa
                     maxvalue_partition,
                 });
                 if interval_end > interval_start {
-                    let (encoding, text) =
-                        parser.source_text(&parser.source[interval_start..interval_end]);
-                    interval.set_text(encoding, text);
+                    parser.set_node_text(interval.node_text_mut(), &parser.source[interval_start..interval_end]);
                 }
                 interval.set_origin_text_position(interval_start);
                 method.interval = Some(interval);
@@ -262,11 +256,7 @@ fn parse_partition_columns(parser: &mut Parser, non_empty: bool) -> PResult<Vec<
     parser.expect_op("(")?;
     let mut columns = Vec::new();
     if non_empty || !parser.is_op(")") {
-        columns.push(parser.parse_column_name()?);
-        while parser.is_op(",") {
-            parser.bump();
-            columns.push(parser.parse_column_name()?);
-        }
+        columns = parser.parse_comma_list(Parser::parse_column_name)?;
     }
     parser.expect_op(")")?;
     Ok(columns)
@@ -306,7 +296,7 @@ fn parse_bound_with_source(
     let end = parser.peek().offset;
     let mut bound = NodeBox::new(expr);
     if end > start && end <= parser.source.len() {
-        bound.set_text(None, &parser.source.as_bytes()[start..end]);
+        parser.set_node_text(bound.node_text_mut(), &parser.source[start..end]);
     }
     bound.set_origin_text_position(start);
     Ok(bound)
@@ -420,7 +410,7 @@ fn parse_alter_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
         return Ok(AlterPartitionAction::SetAffinityPolicy {
             partition,
             policy: parser.parse_affinity_policy_literal()?,
-            no_backslash_escapes: parser.no_backslash_escapes,
+            no_backslash_escapes: parser.sql_mode.has_no_backslash_escapes_mode(),
         });
     }
     if parser.is_kw(kw::ATTRIBUTES) {
@@ -452,11 +442,7 @@ fn parse_alter_add_partition(parser: &mut Parser) -> PResult<AlterPartitionActio
         AddPartitionSpec::Count(parser.parse_length_num()?)
     } else if parser.is_op("(") {
         parser.bump();
-        let mut definitions = vec![parse_partition_definition(parser)?];
-        while parser.is_op(",") {
-            parser.bump();
-            definitions.push(parse_partition_definition(parser)?);
-        }
+        let definitions = parser.parse_comma_list(parse_partition_definition)?;
         parser.expect_op(")")?;
         AddPartitionSpec::Definitions(definitions)
     } else {
@@ -554,11 +540,7 @@ fn parse_alter_reorganize(parser: &mut Parser) -> PResult<AlterPartitionAction> 
     let names = parse_partition_name_list(parser)?;
     parser.expect_kw(kw::INTO)?;
     parser.expect_op("(")?;
-    let mut definitions = vec![parse_partition_definition(parser)?];
-    while parser.is_op(",") {
-        parser.bump();
-        definitions.push(parse_partition_definition(parser)?);
-    }
+    let definitions = parser.parse_comma_list(parse_partition_definition)?;
     parser.expect_op(")")?;
     Ok(AlterPartitionAction::Reorganize {
         no_write_to_binlog,
@@ -603,11 +585,7 @@ fn parse_partition_definition(parser: &mut Parser) -> PResult<PartitionDefinitio
                 vec![PartitionValue::MaxValue]
             } else {
                 parser.expect_op("(")?;
-                let mut values = vec![parse_partition_less_than_value(parser)?];
-                while parser.is_op(",") {
-                    parser.bump();
-                    values.push(parse_partition_less_than_value(parser)?);
-                }
+                let values = parser.parse_comma_list(parse_partition_less_than_value)?;
                 parser.expect_op(")")?;
                 values
             };
@@ -615,11 +593,7 @@ fn parse_partition_definition(parser: &mut Parser) -> PResult<PartitionDefinitio
         } else if parser.is_kw(kw::IN) {
             parser.bump();
             parser.expect_op("(")?;
-            let mut values = vec![parse_partition_value(parser)?];
-            while parser.is_op(",") {
-                parser.bump();
-                values.push(parse_partition_value(parser)?);
-            }
+            let values = parser.parse_comma_list(parse_partition_value)?;
             parser.expect_op(")")?;
             if matches!(values.as_slice(), [PartitionValue::Default]) {
                 PartitionDefinitionClause::Default
@@ -647,19 +621,15 @@ fn parse_partition_definition(parser: &mut Parser) -> PResult<PartitionDefinitio
     let mut sub_partitions = Vec::new();
     if parser.is_op("(") {
         parser.bump();
-        loop {
+        sub_partitions = parser.parse_comma_list(|parser| {
             parser.expect_kw(kw::SUBPARTITION)?;
             let name = parser.parse_identifier()?;
             let mut options = Vec::new();
             while let Some(option) = parser.parse_part_def_option()? {
                 options.push(option);
             }
-            sub_partitions.push(SubPartitionDefinition { name, options });
-            if !parser.is_op(",") {
-                break;
-            }
-            parser.bump();
-        }
+            Ok(SubPartitionDefinition { name, options })
+        })?;
         parser.expect_op(")")?;
     }
     Ok(PartitionDefinition {

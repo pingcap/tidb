@@ -1,0 +1,20 @@
+## test_get_param_in_a_prepared_statement
+set @a = 'xy', @b = 7, @c = null
+prepare s from 'select getparam(0), getparam(1), ?, ?'
+execute s using @a, @b
+=> ROWS xy|7|xy|7
+execute s using @b, @c
+=> ROWS 7||7|NULL
+prepare past from 'select getparam(2), ?, ?'
+execute past using @a, @b
+=> ERR 1105 Param index exceed param counts
+prepare none from 'select getparam(0)'
+execute none
+=> ERR 1105 Param index exceed param counts
+create table t (i int, v varchar(10))
+insert into t values (0, 'a'), (1, 'b'), (null, 'c')
+prepare rows1 from 'select v, getparam(i) from t where v <> ? and v <> ? order by v'
+execute rows1 using @a, @b
+=> ROWS a|xy;b|7;c|NULL
+execute rows1 using @b, @a
+=> ROWS a|7;b|xy;c|NULL

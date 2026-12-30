@@ -24,14 +24,16 @@
 
 use std::sync::Arc;
 
-use chrono::{Datelike, NaiveDateTime, Timelike};
+
+use tidb_datatype::{Datum, DatumRow as _, Time};
 use tidb_kv::INTERNAL_TIMER;
-use tidb_timeutil::{parse_time_zone, system_location, TimeZone};
+use tidb_sqlescape::SqlArg;
+use tidb_timeutil::{parse_time_zone, system_location, SessionTimeZone};
 
 use tidb_timer::error::{Result, TimerError};
 use tidb_timer::go_time::GoTime;
 use tidb_timer::mem_store::new_mem_timer_watch_event_notifier;
-use crate::notifier::new_etcd_timer_watch_event_notifier;
+use crate::notifier::new_etcd_notifier;
 use tidb_timer::store::{
     Cond, Context, TimerStore, TimerStoreCore, TimerUpdate, TimerWatchEventNotifier,
     WatchTimerChan, WatchTimerEventType,
@@ -45,126 +47,20 @@ use tidb_vardef::sysvar::TIME_ZONE;
 
 use super::sql::{
     build_delete_timer_sql, build_insert_timer_sql, build_select_timer_sql, build_update_timer_sql,
-    indent_string, EventExtObj, ManualRequestObj, SqlArg, TimerExt,
+    indent_string, EventExtObj, ManualRequestObj, TimerExt,
 };
 
-
-
-/// `boundary:` one column of `pkg/util/chunk.Row`, restricted to the types
-/// `listWithSctx` reads.
-///
-/// Go's `types.Time` is a zone-less wall clock that `GoTime(loc)` resolves in
-/// the session's location, so [`Datum::Time`] carries a `NaiveDateTime` and
-/// [`Row::get_time`] returns it unresolved.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Datum {
-    /// A SQL `NULL`.
-    Null,
-    /// A string column.
-    Str(String),
-    /// A binary column.
-    Bytes(Vec<u8>),
-    /// A signed integer column.
-    Int64(i64),
-    /// An unsigned integer column.
-    Uint64(u64),
-    /// A `DATETIME`/`TIMESTAMP` column's wall clock.
-    Time(NaiveDateTime),
-    /// A `JSON` column, as its text form (Go's `row.GetJSON(i).String()`).
-    Json(String),
-}
-
-/// `boundary:` Go `pkg/util/chunk.Row`.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Row {
-    values: Vec<Datum>,
-}
-
-impl Row {
-    /// Builds a row from its columns.
-    pub fn new(values: Vec<Datum>) -> Self {
-        Self { values }
-    }
-
-    /// Go `row.Len()`.
-    pub fn len(&self) -> usize {
-        self.values.len()
-    }
-
-    /// Whether the row has no columns.
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
-
-    /// Go `row.IsNull(i)`; a missing column reads as null.
-    pub fn is_null(&self, index: usize) -> bool {
-        !matches!(self.values.get(index), Some(value) if value != &Datum::Null)
-    }
-
-    /// Go `row.GetString(i)`.
-    pub fn get_string(&self, index: usize) -> String {
-        match self.values.get(index) {
-            Some(Datum::Str(text)) => text.clone(),
-            Some(Datum::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
-            _ => String::new(),
-        }
-    }
-
-    /// Go `row.GetBytes(i)`.
-    pub fn get_bytes(&self, index: usize) -> Vec<u8> {
-        match self.values.get(index) {
-            Some(Datum::Bytes(bytes)) => bytes.clone(),
-            Some(Datum::Str(text)) => text.clone().into_bytes(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Go `row.GetInt64(i)`.
-    pub fn get_int64(&self, index: usize) -> i64 {
-        match self.values.get(index) {
-            Some(Datum::Int64(value)) => *value,
-            Some(Datum::Uint64(value)) => *value as i64,
-            _ => 0,
-        }
-    }
-
-    /// Go `row.GetUint64(i)`.
-    pub fn get_uint64(&self, index: usize) -> u64 {
-        match self.values.get(index) {
-            Some(Datum::Uint64(value)) => *value,
-            Some(Datum::Int64(value)) => *value as u64,
-            _ => 0,
-        }
-    }
-
-    /// Go `row.GetTime(i)`, before its `GoTime(loc)` resolution.
-    pub fn get_time(&self, index: usize) -> Option<NaiveDateTime> {
-        match self.values.get(index) {
-            Some(Datum::Time(value)) => Some(*value),
-            _ => None,
-        }
-    }
-
-    /// Go `row.GetJSON(i).String()`.
-    pub fn get_json(&self, index: usize) -> String {
-        match self.values.get(index) {
-            Some(Datum::Json(text)) => text.clone(),
-            Some(Datum::Str(text)) => text.clone(),
-            _ => String::new(),
-        }
-    }
-}
-
-/// Go `types.Time.GoTime(loc)`: resolves a stored wall clock in `location`.
-pub fn wall_clock_go_time(wall: NaiveDateTime, location: &TimeZone) -> GoTime {
+/// Go `types.Time.GoTime(loc)`: a stored wall clock resolved in `location`.
+pub fn mysql_time_to_go(time: Time, location: &SessionTimeZone) -> GoTime {
+    let core = time.core_time();
     GoTime::date(
-        wall.year(),
-        wall.month() as i32,
-        wall.day() as i32,
-        wall.hour() as i32,
-        wall.minute() as i32,
-        wall.second() as i32,
-        i64::from(wall.nanosecond()),
+        core.year(),
+        i32::from(core.month()),
+        i32::from(core.day()),
+        i32::from(core.hour()),
+        i32::from(core.minute()),
+        i32::from(core.second()),
+        i64::from(core.microsecond()) * 1000,
         location,
     )
 }
@@ -174,63 +70,14 @@ pub fn wall_clock_go_time(wall: NaiveDateTime, location: &TimeZone) -> GoTime {
 pub fn execute_sql(
     exec: &dyn tidb_sqlexec::SqlExecutor,
     sql: &str,
-    args: &[SqlArg],
-) -> Result<Vec<Row>> {
+    args: &[SqlArg<'_>],
+) -> Result<Vec<Vec<Datum>>> {
     // Go `clitutil.WithInternalSourceType(ctx, kv.InternalTimer)`.
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
         INTERNAL_TIMER,
     );
-    let arguments = args.iter().map(sql_argument).collect::<Vec<_>>();
-    tidb_sqlexec::exec_sql(&ctx, exec, sql, &arguments)
-        .map_err(|error| TimerError::message(error.to_string()))?
-        .into_iter()
-        .map(result_row)
-        .collect()
-}
-
-fn sql_argument(argument: &SqlArg) -> tidb_sqlescape::SqlArg<'_> {
-    match argument {
-        SqlArg::Null => tidb_sqlescape::SqlArg::Null,
-        SqlArg::Str(value) => tidb_sqlescape::SqlArg::String(value.as_bytes()),
-        SqlArg::Bytes(value) => tidb_sqlescape::SqlArg::Bytes(Some(value)),
-        SqlArg::Bool(value) => tidb_sqlescape::SqlArg::Bool(*value),
-        SqlArg::Int64(value) => tidb_sqlescape::SqlArg::Signed(*value),
-        SqlArg::Uint64(value) => tidb_sqlescape::SqlArg::Unsigned(*value),
-        SqlArg::Json(value) => tidb_sqlescape::SqlArg::RawJson(value.as_bytes()),
-    }
-}
-
-fn result_row(values: Vec<tidb_datatype::Datum>) -> Result<Row> {
-    values
-        .into_iter()
-        .map(result_datum)
-        .collect::<Result<Vec<_>>>()
-        .map(Row::new)
-}
-
-fn result_datum(value: tidb_datatype::Datum) -> Result<Datum> {
-    match value {
-        tidb_datatype::Datum::Null => Ok(Datum::Null),
-        tidb_datatype::Datum::Int(value) => Ok(Datum::Int64(value)),
-        tidb_datatype::Datum::UInt(value) => Ok(Datum::Uint64(value)),
-        tidb_datatype::Datum::String(value) => Ok(Datum::Str(
-            String::from_utf8_lossy(value.bytes()).into_owned(),
-        )),
-        tidb_datatype::Datum::Bytes(value) => Ok(Datum::Bytes(value)),
-        tidb_datatype::Datum::Time(value) => {
-            let date = value
-                .core_time()
-                .naive_datetime()
-                .map_err(|_| TimerError::message(format!("invalid timer result time: {value}")))?;
-            Ok(Datum::Time(date))
-        }
-        tidb_datatype::Datum::Json(value) => Ok(Datum::Json(value.to_string())),
-        value => Err(TimerError::message(format!(
-            "unexpected timer result datum kind: {:?}",
-            value.kind()
-        ))),
-    }
+    tidb_sqlexec::exec_sql(&ctx, exec, sql, args).map_err(|error| TimerError::message(error.to_string()))
 }
 
 /// `boundary:` Go `pkg/sessionctx.Context`, restricted to the session
@@ -241,7 +88,7 @@ pub trait SessionContext: tidb_syssession::SessionContext {
     /// Go `sessVars.SetEnableIndexMerge(v)`.
     fn set_enable_index_merge(&self, enable: bool);
     /// Go `sessVars.Location()`.
-    fn location(&self) -> TimeZone;
+    fn location(&self) -> SessionTimeZone;
     /// Go `sessVars.GetGlobalSystemVar(ctx, name)`.
     fn get_global_system_var(&self, name: &str) -> Result<String>;
 }
@@ -386,11 +233,7 @@ impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
 
         let mut timers = Vec::with_capacity(rows.len());
         for row in &rows {
-            let timer_data = if row.is_null(3) {
-                Vec::new()
-            } else {
-                row.get_bytes(3)
-            };
+            let timer_data = row.get_bytes(3).to_vec();
 
             let tz = row.get_string(4);
             // handling value "TIDB" is for compatibility of version 7.3.0
@@ -402,42 +245,31 @@ impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
 
             let loc = parse_time_zone(&tz_parse).unwrap_or_else(|_| system_location());
 
-            let watermark = match row.get_time(8) {
-                Some(wall) if !row.is_null(8) => wall_clock_go_time(wall, &se_tz).in_location(&loc),
-                _ => GoTime::zero(),
+            let go_time = |index: usize| {
+                if row.is_null(index) {
+                    return Ok(GoTime::zero());
+                }
+                let time = row.get_time(index);
+                match time.core_time().naive_datetime() {
+                    Ok(_) => Ok(mysql_time_to_go(time, &se_tz).in_location(&loc)),
+                    Err(_) => Err(TimerError::message(format!("invalid timer result time: {time}"))),
+                }
             };
+            let watermark = go_time(8)?;
 
             let ext = if row.is_null(10) {
                 TimerExt::default()
             } else {
-                TimerExt::unmarshal(&row.get_json(10))?
+                TimerExt::unmarshal(&row[10].text().unwrap_or_default())?
             };
 
-            let event_data = if row.is_null(13) {
-                Vec::new()
-            } else {
-                row.get_bytes(13)
-            };
+            let event_data = row.get_bytes(13).to_vec();
 
-            let event_start = match row.get_time(14) {
-                Some(wall) if !row.is_null(14) => {
-                    wall_clock_go_time(wall, &se_tz).in_location(&loc)
-                }
-                _ => GoTime::zero(),
-            };
+            let event_start = go_time(14)?;
 
-            let summary_data = if row.is_null(15) {
-                Vec::new()
-            } else {
-                row.get_bytes(15)
-            };
+            let summary_data = row.get_bytes(15).to_vec();
 
-            let create_time = match row.get_time(16) {
-                Some(wall) if !row.is_null(16) => {
-                    wall_clock_go_time(wall, &se_tz).in_location(&loc)
-                }
-                _ => GoTime::zero(),
-            };
+            let create_time = go_time(16)?;
 
             timers.push(TimerRecord {
                 id: row.get_uint64(0).to_string(),
@@ -481,7 +313,7 @@ impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
                 indent_string(&self.db_name, &self.tbl_name),
             );
 
-            let rows = execute_sql(se, &get_check_cols_sql, &[SqlArg::str(timer_id)])?;
+            let rows = execute_sql(se, &get_check_cols_sql, &[SqlArg::from(timer_id)])?;
             if rows.is_empty() {
                 return Err(TimerError::TimerNotExist);
             }
@@ -538,7 +370,7 @@ impl<C: SessionContext + ?Sized + 'static> Drop for RestoreGuard<'_, C> {
         if let Err(err) = execute_sql(
             self.session,
             "SET @@time_zone=%?",
-            &[SqlArg::str(&self.original_time_zone)],
+            &[SqlArg::from(&self.original_time_zone)],
         ) {
             tidb_logutil::terror_log(&err);
             self.session.avoid_reuse();
@@ -684,7 +516,7 @@ pub fn new_table_timer_store<C: SessionContext + ?Sized + 'static>(
     etcd: Option<Arc<EtcdClient>>,
 ) -> TimerStore {
     let notifier: Arc<dyn TimerWatchEventNotifier> = match etcd {
-        Some(etcd) => new_etcd_timer_watch_event_notifier(cluster_id, etcd),
+        Some(etcd) => new_etcd_notifier(cluster_id, etcd),
         None => new_mem_timer_watch_event_notifier(),
     };
     TimerStore::new(Arc::new(TableTimerStoreCore::with_notifier(

@@ -481,7 +481,8 @@ impl LazyPlannerSchema {
             }
             TableEntry::View(view) => LazySource::View(source_view(db.clone(), view)),
             TableEntry::Sequence(sequence) => {
-                LazySource::Sequence(sequence.name.clone(), sequence.id)
+                let info = sequence.meta.read();
+                LazySource::Sequence(info.name.original().to_owned(), info.id)
             }
         };
         self.converted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -699,7 +700,7 @@ impl crate::table_source::TableSource for PlannerCatalog {
         let Some(info) = self.find_table(db_name, table_name).and_then(|table| table.table_info.clone()) else {
             return Vec::new();
         };
-        let (_, indexes) = hypo.table_info_for(db_name, &info.read());
+        let (_, indexes) = hypo.get_hypo_index_table_info(db_name, &info.read());
         indexes.into_iter().map(tidb_model::GoShared::new).collect()
     }
 
@@ -710,7 +711,7 @@ impl crate::table_source::TableSource for PlannerCatalog {
     ) -> Option<crate::table_source::SourceTable> {
         let hypo = self.hypo_indexes.as_deref()?;
         let info = table.table_info.as_ref()?;
-        let (hypo_info, _) = hypo.table_info_for(db_name, &info.read());
+        let (hypo_info, _) = hypo.get_hypo_index_table_info(db_name, &info.read());
         let common = tidb_table::table_from_meta::table_from_meta(
             &hypo_info?,
             &tidb_table::table_from_meta::AutoIdSource::Unavailable,
@@ -719,7 +720,7 @@ impl crate::table_source::TableSource for PlannerCatalog {
         Some(kv_source_table(&std::sync::Arc::new(common), db_name, table.db_info.clone()?))
     }
 
-    fn uses_hypo_tiflash_replicas(&self, db_name: &str, table_name: &str) -> bool {
+    fn used_hypo_tiflash_replicas(&self, db_name: &str, table_name: &str) -> bool {
         self.hypo_tiflash_replicas
             .as_deref()
             .is_some_and(|replicas| replicas.contains(db_name, table_name))
@@ -918,7 +919,8 @@ impl SessionExtendedInfoSchema {
                         );
                     }
                     TableEntry::Sequence(sequence) => {
-                        sequences.insert(key(), (sequence.name.clone(), sequence.id));
+                        let info = sequence.meta.read();
+                        sequences.insert(key(), (info.name.original().to_owned(), info.id));
                     }
                 }
             }

@@ -59,17 +59,7 @@ fn to_pd_label_rule(rule: &Rule) -> pd_http::LabelRule {
     pd_http::LabelRule {
         id: rule.id.clone(),
         index: rule.index,
-        labels: rule
-            .labels
-            .snapshot()
-            .into_iter()
-            .map(|label| pd_http::RegionLabel {
-                key: label.key,
-                value: label.value,
-                ttl: label.ttl,
-                start_at: label.start_at,
-            })
-            .collect(),
+        labels: rule.labels.snapshot(),
         rule_type: rule.rule_type.clone(),
         data: rule
             .data

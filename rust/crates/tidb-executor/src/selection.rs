@@ -300,12 +300,7 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
             },
         );
         injected?;
-        let child_chunk = self.child.new_chunk();
-        self.tracker.replace_bytes_used(child_chunk.memory_usage())?;
-        self.child_chunk = Some(child_chunk);
-        self.input_row = 0;
-        self.selected.clear();
-        Ok(())
+        self.open_self()
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
@@ -490,7 +485,7 @@ mod tests {
             None
         }
 
-        fn get_uservar(&self, name: &str) -> Option<Datum> {
+        fn get_user_var_val(&self, name: &str) -> Option<Datum> {
             self.0.get(&name.to_ascii_lowercase())
         }
 
@@ -676,7 +671,7 @@ mod tests {
                 selection.next(&mut result).unwrap();
                 assert_eq!(result.num_rows(), usize::from(is_null));
                 assert_eq!(
-                    selection.ctx.get_uservar("v"),
+                    selection.ctx.get_user_var_val("v"),
                     (!fast_first || is_null).then_some(Datum::Int(1)),
                     "fast_first={fast_first}, is_null={is_null}"
                 );
@@ -957,7 +952,7 @@ mod tests {
             selection.next(&mut req).unwrap();
             assert_eq!(req.num_rows(), 1);
             assert_eq!(req.get_row(0).get_int64(0), expected);
-            assert_eq!(selection.ctx.get_uservar("v"), Some(Datum::Int(expected)));
+            assert_eq!(selection.ctx.get_user_var_val("v"), Some(Datum::Int(expected)));
         }
         selection.next(&mut req).unwrap();
         assert_eq!(req.num_rows(), 0);

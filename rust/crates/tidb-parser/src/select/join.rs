@@ -170,13 +170,13 @@ impl<'sql> Parser<'sql> {
     fn parse_index_hint(&mut self) -> PResult<tidb_ast::IndexHint> {
         let kind = if self.is_kw(kw::USE) {
             self.advance();
-            tidb_ast::IndexHintKind::Use
+            tidb_ast::IndexHintType::Use
         } else if self.is_kw(kw::FORCE) {
             self.advance();
-            tidb_ast::IndexHintKind::Force
+            tidb_ast::IndexHintType::Force
         } else {
             self.advance(); // IGNORE
-            tidb_ast::IndexHintKind::Ignore
+            tidb_ast::IndexHintType::Ignore
         };
         if self.is_kw(kw::INDEX) || self.is_kw(kw::KEY) {
             self.advance();
@@ -443,11 +443,7 @@ impl<'sql> Parser<'sql> {
             let mut column_names = Vec::new();
             if self.is_op("(") {
                 self.advance();
-                column_names.push(self.parse_identifier()?);
-                while self.is_op(",") {
-                    self.advance();
-                    column_names.push(self.parse_identifier()?);
-                }
+                column_names = self.parse_comma_list(Self::parse_identifier)?;
                 self.expect_op(")")?;
             }
             return Ok(JoinNode::Derived {
@@ -628,11 +624,7 @@ impl<'sql> Parser<'sql> {
         } else if self.is_kw(kw::USING) {
             self.advance();
             self.expect_op("(")?;
-            let mut names = vec![self.parse_column_name()?];
-            while self.is_op(",") {
-                self.advance();
-                names.push(self.parse_column_name()?);
-            }
+            let names = self.parse_comma_list(Self::parse_column_name)?;
             self.expect_op(")")?;
             Ok((None, names))
         } else {

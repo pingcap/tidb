@@ -23,8 +23,6 @@ use tidb_infoschema::cluster_catalog::ClusterCatalogError;
 use tidb_terror::TerrorError;
 use tidb_kv::transaction::MutationSetError;
 
-use crate::table_info_build::DdlAdmissionError;
-
 /// Why a planned catalog change cannot be built from the observed snapshot.
 #[derive(Clone, Debug)]
 pub enum DdlPlanError {
@@ -43,7 +41,7 @@ pub enum DdlPlanError {
     /// lowering time; without this the exact refusals -- 1067 for a bad
     /// default, 1171 for a NULL default on a primary key -- would all
     /// flatten to the generic 1105.
-    Admission(crate::table_info_build::DdlAdmissionError),
+    Admission(tidb_terror::MysqlError),
     /// Go `GenGlobalIDs`' own limit: the user ID space is exhausted.
     GlobalIdExhausted {
         /// The ID the allocation would have reached.
@@ -61,7 +59,7 @@ impl fmt::Display for DdlPlanError {
             Self::Source(error) => fmt::Display::fmt(error, formatter),
             Self::Meta(error) => write!(formatter, "{error}"),
             Self::Unsupported(reason) => formatter.write_str(reason),
-            Self::Admission(error) => formatter.write_str(&error.reason),
+            Self::Admission(error) => formatter.write_str(&error.message),
             Self::GlobalIdExhausted { wanted } => write!(
                 formatter,
                 "global id:{wanted} exceeds the limit:{MAX_USER_GLOBAL_ID}"
@@ -78,10 +76,7 @@ impl DdlPlanError {
     /// and code; any other error is a plain one carrying its own message.
     #[must_use]
     pub fn from_cause(error: &(dyn std::error::Error + 'static)) -> Self {
-        let mut cause = error;
-        while let Some(source) = cause.source() {
-            cause = source;
-        }
+        let cause = tidb_terror::root_cause(error);
         match cause.downcast_ref::<TerrorError>() {
             Some(terror) => Self::Source(terror.clone()),
             None => Self::Encode(error.to_string()),
@@ -90,12 +85,12 @@ impl DdlPlanError {
 
     /// A refusal carrying an already classified driver-tier failure.
     pub fn from_mysql_error(error: tidb_terror::MysqlError) -> Self {
-        Self::Admission(DdlAdmissionError::from_mysql_error(error))
+        Self::Admission(error)
     }
 
     /// A refusal Go raises as a plain `errors.Errorf` (1105, no class).
     pub fn plain_refusal(message: impl Into<String>) -> Self {
-        Self::Admission(DdlAdmissionError::plain(message))
+        Self::Admission(tidb_terror::MysqlError::unknown(message))
     }
 
     /// The existing SQL contract is owned with the error, so direct execution
@@ -244,12 +239,6 @@ impl From<TerrorError> for DdlPlanError {
     }
 }
 
-impl From<DdlAdmissionError> for DdlPlanError {
-    fn from(error: DdlAdmissionError) -> Self {
-        Self::Admission(error)
-    }
-}
-
 impl From<ClusterCatalogError> for DdlPlanError {
     fn from(error: ClusterCatalogError) -> Self {
         Self::Meta(error)
@@ -281,7 +270,7 @@ impl From<tidb_ddl_jobsubmit::JobSubmitError> for DdlPlanError {
             JobSubmitError::GlobalIdExhausted { wanted } => Self::GlobalIdExhausted { wanted },
             JobSubmitError::Sql(error) => Self::from_mysql_error(error),
             refusal => match refusal.to_terror() {
-                Some(go) => Self::Admission(DdlAdmissionError::from_terror(&go)),
+                Some(go) => Self::Admission(tidb_terror::MysqlError::from_terror(&go)),
                 None => Self::plain_refusal(refusal.to_string()),
             },
         }

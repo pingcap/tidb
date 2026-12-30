@@ -14,7 +14,7 @@
 
 //! Describe, statistics-lock, and explain statement payloads.
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{push_name_path, restore_list, write_name, write_string};
 use crate::Stmt;
 
 /// One table target of `LOCK STATS` or `UNLOCK STATS`. Go attaches an
@@ -43,22 +43,14 @@ impl StatsLockStmt {
         } else {
             "UNLOCK STATS "
         });
-        for (index, table) in self.tables.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
+        restore_list(out, self.tables.iter(), ", ", |out, table| {
             crate::select::restore_table_name(&table.name, out, context);
             if !table.partitions.is_empty() {
                 out.push_str(" PARTITION(");
-                for (partition_index, partition) in table.partitions.iter().enumerate() {
-                    if partition_index > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&back_quote(partition));
-                }
+                restore_list(out, table.partitions.iter(), ", ", |out, partition| write_name(out, partition));
                 out.push(')');
             }
-        }
+        });
     }
 }
 
@@ -165,169 +157,25 @@ impl ExplainStmt {
 /// empty digest or file restores as nothing.
 fn restore_string_unless_empty(out: &mut String, value: &str) {
     if !value.is_empty() {
-        out.push('\'');
-        out.push_str(&double_quotes(value));
-        out.push('\'');
+        write_string(out, value);
     }
 }
 
 fn restore_format(out: &mut String, format: &str) {
-    out.push_str("FORMAT = '");
-    out.push_str(&double_quotes(format));
-    out.push_str("' ");
+    out.push_str("FORMAT = ");
+    write_string(out, format);
+    out.push_str(" ");
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct StatsLockTable { name: _, partitions: _ });
+crate::visitable!(struct StatsLockStmt { tables });
 
-impl crate::Visitable for StatsLockTable {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name, partitions } = self;
-        let _ = name;
-        let _ = partitions;
-        visitor.leave(self)
-    }
+crate::visitable!(enum ExplainTarget {
+    Statement(child),
+    PlanDigest(_),
+    ExploreDigest(_),
+    ExploreReplayer(_),
+    ExploreStatement(child),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name, partitions } = self;
-        let _ = name;
-        let _ = partitions;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for StatsLockStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { tables } = self;
-        for value in tables.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = tables;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { tables } = self;
-        for value in tables.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = tables;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ExplainTarget {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Statement(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::PlanDigest(field_0) => {
-                let _ = field_0;
-            }
-            Self::ExploreDigest(field_0) => {
-                let _ = field_0;
-            }
-            Self::ExploreReplayer(field_0) => {
-                let _ = field_0;
-            }
-            Self::ExploreStatement(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Statement(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::PlanDigest(field_0) => {
-                let _ = field_0;
-            }
-            Self::ExploreDigest(field_0) => {
-                let _ = field_0;
-            }
-            Self::ExploreReplayer(field_0) => {
-                let _ = field_0;
-            }
-            Self::ExploreStatement(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ExplainStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            analyze,
-            format,
-            target,
-        } = self;
-        if !crate::Visitable::accept(target, visitor) {
-            return false;
-        }
-        let _ = analyze;
-        let _ = format;
-        let _ = target;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            analyze,
-            format,
-            target,
-        } = self;
-        if !crate::Visitable::accept_ref(target, visitor) {
-            return false;
-        }
-        let _ = analyze;
-        let _ = format;
-        let _ = target;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct ExplainStmt { analyze: _, format: _, target });

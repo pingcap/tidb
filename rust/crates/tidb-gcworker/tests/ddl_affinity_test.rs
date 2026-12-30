@@ -9,7 +9,7 @@ use tidb_session::testkit::TestKit;
 fn affinity_policies(ids: &[String]) -> Vec<String> {
     let groups = tidb_domain_affinity::get_groups(ids).unwrap();
     ids.iter()
-        .map(|id| groups.get(id).map_or_else(|| "missing".to_owned(), |group| group.group.balance_policy.clone()))
+        .map(|id| groups.get(id).map_or_else(|| "missing".to_owned(), |group| group.balance_policy.clone()))
         .collect()
 }
 

@@ -15,7 +15,7 @@
 //! Statement admission: the checks that refuse a statement before it
 //! compiles or runs -- Go `session.ExecuteStmt`'s `validateStatementInTxn`
 //! and `validateStatementReadOnlyInStaleness`, `PlanBuilder.checkSEMStmt`,
-//! the stale transaction's refusal of an EXPLAINed write, and the pinned
+//! and the pinned
 //! historical read's refusal. Their callers in [`crate::dispatch`] and the
 //! cluster node's compile keep their own order.
 
@@ -211,7 +211,7 @@ impl Session {
         if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Batch(_))) {
             return Ok(());
         }
-        if self.staleness_requires_read_only() && !self.running_as_of {
+        if self.staleness_requires_read_only() {
             // Go master: COMPARE reads its snapshots on its own; only its
             // OUTPUT table is a write.
             if let Stmt::Admin(admin) = stmt {
@@ -253,36 +253,8 @@ impl Session {
         Ok(())
     }
 
-    /// Go `buildExplain` builds the EXPLAIN's target executor; for an INSERT,
-    /// UPDATE or DELETE that is `updateForUpdateTS`, which a stale
-    /// transaction's provider refuses (`StalenessTxnContextProvider
-    /// .GetStmtForUpdateTS`). A SELECT ... FOR UPDATE is refused before this
-    /// (`validateStatementReadOnlyInStaleness`).
-    pub(crate) fn check_explain_target_for_update_ts(&self, stmt: &Stmt) -> Result<(), DriverError> {
-        if !self.is_staleness_txn() {
-            return Ok(());
-        }
-        let Stmt::Admin(admin) = stmt else {
-            return Ok(());
-        };
-        let tidb_ast::AdminStmt::Explain(explain) = admin.as_ref() else {
-            return Ok(());
-        };
-        if matches!(
-            explain.statement(),
-            Some(Stmt::Dml(dml)) if matches!(
-                dml.as_ref(),
-                tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
-            )
-        ) {
-            return Err(DriverError::unsupported("GetForUpdateTS not supported for stalenessTxnProvider"));
-        }
-        Ok(())
-    }
-
     pub(crate) fn refuse_pinned_historical_read(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
         if self.historical_read_provider.is_some() {
-            self.validate_statement_read_only_in_staleness(stmt)?;
             return tidb_executor::adapter::check_no_delay_snapshot_writes(self, stmt);
         }
 

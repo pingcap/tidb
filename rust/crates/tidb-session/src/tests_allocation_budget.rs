@@ -61,48 +61,48 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where id = 3", &[])],
         cost: [
-            cost(152, 17519, 115, 45408, "Get 1"),
-            cost(157, 17571, 119, 45408, "Get 1"),
+            cost(146, 16534, 114, 45408, "Get 1"),
+            cost(151, 16599, 118, 45408, "Get 1"),
         ],
     },
     // A wide row.
     Shape {
         steps: &[("select * from w where id = 1", &[])],
         cost: [
-            cost(657, 123783, 115, 45408, "Get 1"),
-            cost(662, 123848, 119, 45408, "Get 1"),
+            cost(651, 121598, 114, 45408, "Get 1"),
+            cost(656, 121663, 118, 45408, "Get 1"),
         ],
     },
     // An index lookup.
     Shape {
         steps: &[("select c1 from t where c2 = 3", &[])],
         cost: [
-            cost(573, 109555, 294, 45160, "Cop 2, TSO 1"),
-            cost(592, 110097, 310, 45160, "Cop 2, TSO 1"),
+            cost(562, 105778, 286, 40656, "Cop 2, TSO 1"),
+            cost(581, 106320, 302, 40656, "Cop 2, TSO 1"),
         ],
     },
     // An index range count.
     Shape {
         steps: &[("select count(*) from t where c2 between 1 and 4", &[])],
         cost: [
-            cost(1022, 209234, 337, 111072, "Cop 1, TSO 1"),
-            cost(1062, 211004, 349, 111072, "Cop 1, TSO 1"),
+            cost(1008, 204371, 329, 105376, "Cop 1, TSO 1"),
+            cost(1048, 206141, 341, 105376, "Cop 1, TSO 1"),
         ],
     },
     // A write as text.
     Shape {
         steps: &[("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", &[])],
         cost: [
-            cost(499, 73553, 244, 71248, "BatchGet 1, Prewrite 1, TSO 1"),
-            cost(630, 84815, 293, 71248, "BatchGet 1, PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(482, 69066, 227, 70312, "BatchGet 1, Prewrite 1, TSO 1"),
+            cost(602, 79023, 268, 70312, "BatchGet 1, PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_point_select`.
     Shape {
         steps: &[("select c1 from t where id = ?", &[3])],
         cost: [
-            cost(97, 9924, 121, 44656, "Get 1"),
-            cost(102, 9989, 125, 44656, "Get 1"),
+            cost(93, 8987, 120, 44656, "Get 1"),
+            cost(98, 9052, 124, 44656, "Get 1"),
         ],
     },
     // `oltp_read_only`'s ranges. A cached range is rebuilt in place (Go
@@ -111,37 +111,37 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where id between ? and ?", &[3, 12])],
         cost: [
-            cost(530, 119610, 177, 108304, "Cop 1, TSO 1"),
-            cost(550, 120846, 187, 108304, "Cop 1, TSO 1"),
+            cost(520, 113003, 168, 102544, "Cop 1, TSO 1"),
+            cost(540, 114239, 178, 102544, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select sum(c2) from t where id between ? and ?", &[3, 12])],
         cost: [
-            cost(464, 115949, 195, 110384, "Cop 1, TSO 1"),
-            cost(492, 117275, 207, 110384, "Cop 1, TSO 1"),
+            cost(453, 110292, 186, 104624, "Cop 1, TSO 1"),
+            cost(481, 111618, 198, 104624, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select c1 from t where id between ? and ? order by c1", &[3, 12])],
         cost: [
-            cost(554, 130065, 203, 115936, "Cop 1, TSO 1"),
-            cost(583, 131460, 215, 115936, "Cop 1, TSO 1"),
+            cost(544, 123434, 194, 110096, "Cop 1, TSO 1"),
+            cost(573, 124829, 206, 110096, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select distinct c1 from t where id between ? and ? order by c1", &[3, 12])],
         cost: [
-            cost(598, 138674, 271, 118288, "Cop 1, TSO 1"),
-            cost(627, 140068, 285, 118288, "Cop 1, TSO 1"),
+            cost(586, 131930, 262, 112416, "Cop 1, TSO 1"),
+            cost(615, 133324, 276, 112416, "Cop 1, TSO 1"),
         ],
     },
     // `select_random_points`: a lookup through the index.
     Shape {
         steps: &[("select id, c1, c2, c3 from t use index(k2) where c2 in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &[1, 2, 3, 4, 5, 6, 0, 1, 2, 3])],
         cost: [
-            cost(220, 50549, 171, 35648, "Cop 2, TSO 1"),
-            cost(231, 51002, 185, 35648, "Cop 2, TSO 1"),
+            cost(215, 45556, 162, 35648, "Cop 2, TSO 1"),
+            cost(226, 46009, 176, 35648, "Cop 2, TSO 1"),
         ],
     },
     // `select_random_ranges`: a count over index ranges.
@@ -149,24 +149,24 @@ const SHAPES: &[Shape] = &[
         steps: &[("select count(c2) from t where c2 between ? and ? or c2 between ? and ? or c2 between ? and ? \
              or c2 between ? and ? or c2 between ? and ?", &[0, 1, 10, 11, 20, 21, 30, 31, 40, 41])],
         cost: [
-            cost(615, 139534, 232, 114032, "Cop 1, TSO 1"),
-            cost(649, 141098, 246, 114032, "Cop 1, TSO 1"),
+            cost(601, 132095, 223, 108336, "Cop 1, TSO 1"),
+            cost(635, 133659, 237, 108336, "Cop 1, TSO 1"),
         ],
     },
     // `oltp_update_non_index`.
     Shape {
         steps: &[("update t set c1 = c1 + 1 where id = ?", &[4])],
         cost: [
-            cost(245, 35580, 247, 60176, "Get 1, Prewrite 1, TSO 1"),
-            cost(357, 45657, 289, 59536, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(228, 32554, 227, 60176, "Get 1, Prewrite 1, TSO 1"),
+            cost(337, 41700, 265, 59536, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_update_index`.
     Shape {
         steps: &[("update t set c2 = c2 + 1 where id = ?", &[5])],
         cost: [
-            cost(305, 38958, 257, 60176, "Get 1, Prewrite 1, TSO 1"),
-            cost(426, 49550, 299, 59536, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(287, 35729, 237, 60176, "Get 1, Prewrite 1, TSO 1"),
+            cost(405, 45398, 275, 59536, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_insert`. A cached INSERT reuses its plan's value expressions (Go
@@ -174,8 +174,8 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("insert into t values (?, ?, ?, ?, ?, ?)", &[NEXT, NEXT, 1, NEXT, NEXT, NEXT])],
         cost: [
-            cost(229, 30931, 221, 56928, "Prewrite 1, TSO 1"),
-            cost(352, 42022, 264, 56928, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(213, 27690, 204, 56928, "Prewrite 1, TSO 1"),
+            cost(336, 38572, 243, 56928, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_write_only`.
@@ -189,8 +189,8 @@ const SHAPES: &[Shape] = &[
             ("commit", &[]),
         ],
         cost: [
-            cost(975, 100995, 927, 59536, "PessimisticLock 3, Prewrite 1, TSO 2"),
-            cost(1009, 99099, 939, 59536, "PessimisticLock 3, Prewrite 1, TSO 2"),
+            cost(901, 87590, 888, 59536, "PessimisticLock 3, Prewrite 1, TSO 2"),
+            cost(935, 85653, 914, 59536, "PessimisticLock 3, Prewrite 1, TSO 2"),
         ],
     },
     // `oltp_read_write` with `--db-ps-mode=disable`: its ranges and writes
@@ -199,29 +199,29 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select sum(c2) from t where id between 3 and 12", &[])],
         cost: [
-            cost(979, 223057, 358, 111136, "Cop 1, TSO 1"),
-            cost(1007, 224382, 370, 111136, "Cop 1, TSO 1"),
+            cost(962, 214703, 350, 105392, "Cop 1, TSO 1"),
+            cost(990, 216028, 362, 105392, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select distinct c1 from t where id between 3 and 12 order by c1", &[])],
         cost: [
-            cost(1053, 229855, 396, 119040, "Cop 1, TSO 1"),
-            cost(1082, 231248, 410, 119040, "Cop 1, TSO 1"),
+            cost(1034, 220686, 388, 113184, "Cop 1, TSO 1"),
+            cost(1063, 222079, 402, 113184, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("update t set c2 = c2 + 1 where id = 5", &[])],
         cost: [
-            cost(444, 62443, 254, 61232, "Get 1, Prewrite 1, TSO 1"),
-            cost(566, 73031, 304, 60592, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(405, 54532, 232, 61232, "Get 1, Prewrite 1, TSO 1"),
+            cost(512, 63259, 271, 60592, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("delete from t where id = 9", &[]), ("insert into t values (9, 9, 2, 9, 9, 9)", &[])],
         cost: [
-            cost(667, 94847, 452, 60624, "Get 1, Prewrite 2, TSO 2"),
-            cost(908, 116202, 549, 59984, "PessimisticLock 2, Prewrite 2, TSO 2"),
+            cost(638, 88796, 420, 60520, "Get 1, Prewrite 2, TSO 2"),
+            cost(854, 107177, 499, 59984, "PessimisticLock 2, Prewrite 2, TSO 2"),
         ],
     },
     // `bulk_insert`'s many rows in one statement. Rolled back: a delete after
@@ -233,8 +233,8 @@ const SHAPES: &[Shape] = &[
             ("rollback", &[]),
         ],
         cost: [
-            cost(580, 79035, 427, 34656, "TSO 1"),
-            cost(582, 79391, 437, 34656, "TSO 1"),
+            cost(574, 72305, 425, 30160, "TSO 1"),
+            cost(576, 72661, 435, 30160, "TSO 1"),
         ],
     },
 ];

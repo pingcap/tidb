@@ -104,8 +104,7 @@ impl<'sql> Parser<'sql> {
     /// functions.
     pub(super) fn parse_window_func(&mut self) -> PResult<Expr> {
         let keyword = self.peek().keyword;
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let args = match keyword {
             kw::NTILE => vec![self.parse_expression(prec::UNARY)?],
             kw::FIRST_VALUE | kw::LAST_VALUE => vec![self.parse_expression(prec::NONE)?],
@@ -326,12 +325,7 @@ impl<'sql> Parser<'sql> {
         let order_by = self.parse_order_by_clause()?;
         let separator = if self.is_kw(kw::SEPARATOR) {
             self.advance();
-            let t = self.peek().clone();
-            if t.kind != TokenKind::Str {
-                return Err(self.err_here("expected a string literal after SEPARATOR"));
-            }
-            self.advance();
-            tidb_ast::Name::from(self.decode_string(&t.text))
+            tidb_ast::Name::from(self.parse_string_literal("expected a string literal after SEPARATOR")?)
         } else {
             tidb_ast::Name::new_inline(",")
         };

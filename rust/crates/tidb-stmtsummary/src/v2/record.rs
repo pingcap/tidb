@@ -548,7 +548,7 @@ pub fn new_stmt_record(info: &StmtExecInfo) -> StmtRecord {
     let mut plan_digest = info.plan_digest.to_string();
     if plan_digest.is_empty() {
         // It comes here only when the plan is 'Point_Get'.
-        plan_digest = info.lazy_info.plan_digest();
+        plan_digest = info.lazy_info.get_plan_digest();
     }
     // sampleSQL / authUsers(sampleUser) / samplePlan / prevSQL / indexNames
     // store the values shown at the first time, because it compacts performance
@@ -561,11 +561,11 @@ pub fn new_stmt_record(info: &StmtExecInfo) -> StmtRecord {
     if sample_plan.len() > limit {
         sample_plan = PLAN_DISCARDED_ENCODED.to_owned();
     }
-    let mut bin_plan = info.lazy_info.binary_plan();
+    let mut bin_plan = info.lazy_info.get_binary_plan();
     if bin_plan.len() > limit {
         bin_plan = BINARY_PLAN_DISCARDED_ENCODED.clone();
     }
-    let (binding_sql, binding_digest) = info.lazy_info.binding_sql_and_digest();
+    let (binding_sql, binding_digest) = info.lazy_info.get_binding_sql_and_digest();
     // The sample stays unredacted in memory; the log writer redacts its
     // output copy (Go `marshalStmtRecordWithEvicted`).
     let sample_sql = match (&info.sensitive_stmt, &info.sample_params) {
@@ -1170,7 +1170,7 @@ fn is_zero(value: &u32) -> bool {
 pub struct MockLazyInfo;
 
 impl StmtExecLazyInfo for MockLazyInfo {
-    fn original_sql(&self) -> String {
+    fn get_original_sql(&self) -> String {
         String::new()
     }
 
@@ -1178,15 +1178,15 @@ impl StmtExecLazyInfo for MockLazyInfo {
         Ok((String::new(), String::new()))
     }
 
-    fn binary_plan(&self) -> String {
+    fn get_binary_plan(&self) -> String {
         String::new()
     }
 
-    fn plan_digest(&self) -> String {
+    fn get_plan_digest(&self) -> String {
         String::new()
     }
 
-    fn binding_sql_and_digest(&self) -> (String, String) {
+    fn get_binding_sql_and_digest(&self) -> (String, String) {
         (String::new(), String::new())
     }
 }
@@ -1357,9 +1357,9 @@ mod tests {
         assert_eq!(record1.is_internal, info.is_internal);
         assert_eq!(
             record1.sample_sql,
-            format_sql(&info.lazy_info.original_sql())
+            format_sql(&info.lazy_info.get_original_sql())
         );
-        let (binding_sql, binding_digest) = info.lazy_info.binding_sql_and_digest();
+        let (binding_sql, binding_digest) = info.lazy_info.get_binding_sql_and_digest();
         assert_eq!(record1.binding_sql, binding_sql);
         assert_eq!(record1.binding_digest, binding_digest);
         assert_eq!(record1.charset, info.charset);

@@ -45,7 +45,7 @@ use super::data_source::{DataSource};
 use super::expand::LogicalExpand;
 use tidb_expr::GroupingMode;
 use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
-use super::index_scan::{matches_indices_prop, LogicalIndexScan};
+use super::index_scan::{match_indices_prop, LogicalIndexScan};
 use super::join::{is_eq_cond_from_in, LogicalJoin, OnConditionSplit};
 use super::limit::LogicalLimit;
 use super::lock::{
@@ -60,7 +60,7 @@ use super::mem_table::{
 use tidb_variable::slow_log::SLOW_LOG_TIME_STR;
 use super::projection::LogicalProjection;
 use super::schema_producer;
-use super::selection::{is_valid_compare_constant_predicate, LogicalSelection, SELECTION_FACTOR};
+use super::selection::{valid_compare_constant_predicate, LogicalSelection, SELECTION_FACTOR};
 use super::sequence::LogicalSequence;
 use super::show::{
     extract_stats_meta_filter_values, extract_stats_meta_filters, find_show_column_ids,
@@ -68,7 +68,7 @@ use super::show::{
 };
 use super::show_ddl_jobs::LogicalShowDDLJobs;
 use super::sort::{
-    get_possible_property_from_by_items, prune_by_items, LogicalSort, SortTopNPushDown,
+    get_possible_property_from_by_items, prune_by_items, LogicalSort,
 };
 use super::table_dual::LogicalTableDual;
 use super::table_scan::LogicalTableScan;
@@ -80,7 +80,7 @@ use super::window::{
     BoundType, FrameBound, FrameType, LogicalWindow, RangeCmpDataType, WindowFrame,
 };
 use super::{BaseLogicalPlan, LogicalPlan};
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_base::{PlanIdAllocator, PossiblePropertiesInfo};
 use tidb_planner_property::stats_info::StatsInfo;
 
@@ -341,12 +341,12 @@ fn selection_derive_stats_scales_by_the_selection_factor() {
 /// `LogicalSelection.PullUpConstantPredicates` (`logical_selection.go:212`).
 #[test]
 fn selection_pulls_up_only_compare_constant_predicates() {
-    assert!(is_valid_compare_constant_predicate(&eq(col_expr(1), one())));
-    assert!(!is_valid_compare_constant_predicate(&eq(
+    assert!(valid_compare_constant_predicate(&eq(col_expr(1), one())));
+    assert!(!valid_compare_constant_predicate(&eq(
         col_expr(1),
         col_expr(2)
     )));
-    assert!(!is_valid_compare_constant_predicate(
+    assert!(!valid_compare_constant_predicate(
         &Expression::ScalarFunction(call(
             "and",
             vec![eq(col_expr(1), one()), eq(col_expr(2), one())]
@@ -382,11 +382,11 @@ fn projection_reports_the_columns_it_reads() {
 #[test]
 fn projection_elimination_needs_pure_column_refs_and_no_expand() {
     let mut plain = LogicalProjection::new(BaseLogicalPlan::default(), vec![col_expr(1)]);
-    assert!(plain.can_be_eliminated_loose());
+    assert!(plain.can_projection_be_eliminated_loose());
     plain.proj4_expand = true;
-    assert!(!plain.can_be_eliminated_loose());
+    assert!(!plain.can_projection_be_eliminated_loose());
     let computed = LogicalProjection::new(BaseLogicalPlan::default(), vec![eq(col_expr(1), one())]);
-    assert!(!computed.can_be_eliminated_loose());
+    assert!(!computed.can_projection_be_eliminated_loose());
 }
 
 /// Go `LogicalProjection.PruneColumns` (`logical_projection.go:105`).
@@ -776,14 +776,14 @@ fn aggregation_identity_covers_funcs_and_group_items() {
 fn join_explain_info_opens_with_the_join_type() {
     let mut join = LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     );
     assert_eq!(join.explain_info(), "left outer join");
     join.equal_conditions
         .push(call("eq", vec![col_expr(1), col_expr(2)]).into());
     assert!(join.explain_info().starts_with("left outer join, equal:1"));
     assert_eq!(
-        LogicalJoinType::AntiLeftOuterSemi.string(),
+        JoinType::AntiLeftOuterSemi.string(),
         "anti left outer semi join"
     );
 }
@@ -791,7 +791,7 @@ fn join_explain_info_opens_with_the_join_type() {
 /// Go `AppendJoinConds` (`logical_join.go:1148`): new conditions go in FRONT.
 #[test]
 fn join_append_conds_prepends() {
-    let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+    let mut join = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Inner);
     join.other_conditions.push(eq(col_expr(9), one()));
     join.append_join_conds(OnConditionSplit {
         equal: vec![call("eq", vec![col_expr(1), col_expr(2)]).into()],
@@ -813,7 +813,7 @@ fn join_append_conds_prepends() {
 /// Go `GetJoinKeys` / `ExtractJoinKeys` (`logical_join.go:1011`, `:1203`).
 #[test]
 fn join_keys_come_from_the_equal_conditions() {
-    let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+    let mut join = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Inner);
     join.equal_conditions = vec![
         call("eq", vec![col_expr(1), col_expr(11)]).into(),
         call("nulleq", vec![col_expr(2), col_expr(12)]).into(),
@@ -852,7 +852,7 @@ fn join_extract_used_cols_routes_by_child_schema() {
     };
     let mut base = BaseLogicalPlan::default();
     base.set_children(vec![side(1, &[1, 2, 3]), side(2, &[11, 12])]);
-    let mut join = LogicalJoin::new(base, LogicalJoinType::Inner);
+    let mut join = LogicalJoin::new(base, JoinType::Inner);
     join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)]).into()];
     join.other_conditions = vec![eq(col_expr(2), col_expr(12))];
     let (left, right) = join.extract_used_cols(&[column(3)]);
@@ -876,18 +876,18 @@ fn join_push_down_const_expr_follows_the_join_type() {
         LogicalJoin::new(BaseLogicalPlan::default(), join_type).push_down_const_expr(&one(), &mut split, filter_cond);
         (split.left.len(), split.right.len(), split.join.len())
     };
-    assert_eq!(split(LogicalJoinType::Inner, false), (1, 1, 0));
+    assert_eq!(split(JoinType::Inner, false), (1, 1, 0));
     // A left outer join from the ON clause: only the inner (right) side.
-    assert_eq!(split(LogicalJoinType::LeftOuter, false), (0, 1, 0));
+    assert_eq!(split(JoinType::LeftOuter, false), (0, 1, 0));
     // From a filter: the left side, plus a condition of the join's own.
-    assert_eq!(split(LogicalJoinType::LeftOuter, true), (1, 0, 1));
-    assert_eq!(split(LogicalJoinType::AntiSemi, false), (0, 1, 0));
+    assert_eq!(split(JoinType::LeftOuter, true), (1, 0, 1));
+    assert_eq!(split(JoinType::AntiSemi, false), (0, 1, 0));
 
     // That condition is the null-supplying side's.
     let builder = tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns);
     let opts = tidb_expr::expr_util::substitute::SubstituteOptions::new(&builder);
     let (left, right) = (schema(&[1]), schema(&[2]));
-    for (join_type, own) in [(LogicalJoinType::LeftOuter, (0, 1)), (LogicalJoinType::RightOuter, (1, 0))] {
+    for (join_type, own) in [(JoinType::LeftOuter, (0, 1)), (JoinType::RightOuter, (1, 0))] {
         let mut join = LogicalJoin::new(BaseLogicalPlan::default(), join_type);
         let _ = join.extract_on_condition(&[one()], &left, &right, true, true, &opts);
         assert_eq!((join.left_conditions.len(), join.right_conditions.len()), own);
@@ -901,7 +901,7 @@ fn join_build_key_info_semi_keeps_the_left_keys() {
     let mut left = schema(&[1, 2]);
     left.set_keys(vec![vec![column(1)]]);
     let right = schema(&[11]);
-    let join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Semi);
+    let join = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Semi);
     let mut output = schema(&[1, 2]);
     join.build_key_info(&mut output, &[std::sync::Arc::new(left), std::sync::Arc::new(right)]);
     assert_eq!(output.pk_or_uk.len(), 1);
@@ -917,7 +917,7 @@ fn join_build_key_info_inner_needs_a_covered_key() {
     let mut right = schema(&[11]);
     right.set_keys(vec![vec![column(11)]]);
 
-    let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+    let mut join = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Inner);
     join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)]).into()];
     let mut output = schema(&[1, 11]);
     join.build_key_info(&mut output, &[std::sync::Arc::new(left.clone()), std::sync::Arc::new(right.clone())]);
@@ -925,13 +925,13 @@ fn join_build_key_info_inner_needs_a_covered_key() {
     assert_eq!(output.pk_or_uk.len(), 2);
 
     // With NO equal condition the cartesian product destroys uniqueness.
-    let bare = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+    let bare = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Inner);
     let mut output = schema(&[1, 11]);
     bare.build_key_info(&mut output, &[std::sync::Arc::new(left.clone()), std::sync::Arc::new(right.clone())]);
     assert!(output.pk_or_uk.is_empty());
 
     // A LEFT OUTER join may not carry the RIGHT child's keys.
-    let mut outer = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::LeftOuter);
+    let mut outer = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::LeftOuter);
     outer.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)]).into()];
     let mut output = schema(&[1, 11]);
     outer.build_key_info(&mut output, &[std::sync::Arc::new(left), std::sync::Arc::new(right)]);
@@ -948,7 +948,7 @@ fn join_derive_stats_by_join_type() {
 
     let mut semi = LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
-        LogicalJoinType::Semi,
+        JoinType::Semi,
     );
     let (stats, _) = semi
         .derive_stats(&[left.clone(), right.clone()], &output, 300.0, &[true])
@@ -957,7 +957,7 @@ fn join_derive_stats_by_join_type() {
 
     let mut inner = LogicalJoin::new(
         BaseLogicalPlan::with_id(2, LogicalJoin::TYPE, 0),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     );
     let (stats, _) = inner
         .derive_stats(&[left.clone(), right.clone()], &output, 30.0, &[true])
@@ -971,7 +971,7 @@ fn join_derive_stats_by_join_type() {
     // A LEFT OUTER join emits at least the preserved side's rows.
     let mut outer = LogicalJoin::new(
         BaseLogicalPlan::with_id(3, LogicalJoin::TYPE, 0),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     );
     let (stats, _) = outer
         .derive_stats(&[left.clone(), right.clone()], &output, 30.0, &[true])
@@ -981,7 +981,7 @@ fn join_derive_stats_by_join_type() {
     // A left-outer-SEMI join adds a two-valued marker column.
     let mut marker = LogicalJoin::new(
         BaseLogicalPlan::with_id(4, LogicalJoin::TYPE, 0),
-        LogicalJoinType::LeftOuterSemi,
+        JoinType::LeftOuterSemi,
     );
     let (stats, _) = marker
         .derive_stats(&[left, right], &output, 30.0, &[true])
@@ -1002,7 +1002,7 @@ fn join_possible_properties_drop_the_null_filled_side() {
         orders: vec![vec![column(11)]],
         has_tiflash: true,
     };
-    let mut inner = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+    let mut inner = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Inner);
     assert_eq!(
         inner
             .prepare_possible_properties(&left, &right)
@@ -1010,13 +1010,13 @@ fn join_possible_properties_drop_the_null_filled_side() {
             .len(),
         2
     );
-    let mut outer = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::LeftOuter);
+    let mut outer = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::LeftOuter);
     let props = outer.prepare_possible_properties(&left, &right);
     assert_eq!(props.orders.len(), 1);
     assert_eq!(props.orders[0][0].unique_id, 1);
     assert!(outer.base.has_tiflash());
     // Both children must report TiFlash for the join to.
-    let mut mixed = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+    let mut mixed = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Inner);
     let no_tiflash = tidb_planner_core_base::PossiblePropertiesInfo::default();
     assert!(
         !mixed
@@ -1044,7 +1044,7 @@ fn eq_cond_from_in_needs_an_in_operand_column() {
 /// (`logical_join.go:796`, `:818`).
 #[test]
 fn join_redundant_column_mapping_round_trips() {
-    let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+    let mut join = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Inner);
     let output = schema(&[1, 2]);
     let redundant = column(99);
     assert!(join.register_redundant_column_mapping(&redundant, &column(2), &output));
@@ -1054,7 +1054,7 @@ fn join_redundant_column_mapping_round_trips() {
     assert_eq!(resolved.unique_id, 2);
 
     // The hidden side of an outer join keeps its own values.
-    join.join_type = LogicalJoinType::LeftOuter;
+    join.join_type = JoinType::LeftOuter;
     assert!(join.resolve_redundant_column(&redundant, &output, &[]).is_none());
 
     // A type mismatch is refused, so no wrong value is ever read back.
@@ -1068,14 +1068,14 @@ fn join_redundant_column_mapping_round_trips() {
 #[test]
 fn join_identity_covers_type_and_conditions() {
     let output = schema(&[1]);
-    let mut base = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+    let mut base = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Inner);
     base.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)]).into()];
     let same = base.clone();
     assert_eq!(base.hash64(Some(&output)), same.hash64(Some(&output)));
     assert!(base.equals(Some(&output), &same, Some(&output)));
 
     let mut other_type = base.clone();
-    other_type.join_type = LogicalJoinType::LeftOuter;
+    other_type.join_type = JoinType::LeftOuter;
     assert_ne!(base.hash64(Some(&output)), other_type.hash64(Some(&output)));
     assert!(!base.equals(Some(&output), &other_type, Some(&output)));
 
@@ -1414,7 +1414,7 @@ fn enum_dispatch_reaches_every_ported_operator() {
         ))),
         LogicalPlan::Join(Box::new(LogicalJoin::new(
             BaseLogicalPlan::with_id(3, LogicalJoin::TYPE, 0),
-            LogicalJoinType::Inner,
+            JoinType::Inner,
         ))),
         LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
             BaseLogicalPlan::with_id(4, LogicalAggregation::TYPE, 0),
@@ -1445,7 +1445,7 @@ fn clone_shallow_keeps_operator_state_and_drops_children() {
         base: BaseLogicalPlan::with_id(1, "TableDual", 0),
         row_count: 1,
     }))]);
-    let mut join = LogicalJoin::new(base, LogicalJoinType::AntiSemi);
+    let mut join = LogicalJoin::new(base, JoinType::AntiSemi);
     join.straight_join = true;
     join.equal_cond_out_cnt = 12.5;
     let plan = LogicalPlan::Join(Box::new(join));
@@ -1456,7 +1456,7 @@ fn clone_shallow_keeps_operator_state_and_drops_children() {
     let LogicalPlan::Join(cloned) = &shallow else {
         panic!("the variant must be preserved");
     };
-    assert_eq!(cloned.join_type, LogicalJoinType::AntiSemi);
+    assert_eq!(cloned.join_type, JoinType::AntiSemi);
     assert!(cloned.straight_join);
     assert!((cloned.equal_cond_out_cnt - 12.5).abs() < 1e-9);
     // The deep clone still reproduces the whole subtree.
@@ -1584,23 +1584,6 @@ fn sort_extracts_correlated_cols_from_every_by_item() {
     assert_eq!(sort.extract_correlated_cols().len(), 1);
     // The enum dispatches to it.
     assert_eq!(LogicalPlan::Sort(Box::new(sort)).extract_correlated_cols().len(), 1);
-}
-
-/// Go `LogicalSort.PushDownTopN` (`logical_sort.go:84`)'s three outcomes.
-#[test]
-fn sort_push_down_topn_decision_matches_gos_three_branches() {
-    assert_eq!(
-        LogicalSort::push_down_topn_decision(None),
-        SortTopNPushDown::KeepSort
-    );
-    assert_eq!(
-        LogicalSort::push_down_topn_decision(Some(true)),
-        SortTopNPushDown::AdoptByItemsAndDropSort
-    );
-    assert_eq!(
-        LogicalSort::push_down_topn_decision(Some(false)),
-        SortTopNPushDown::DropSort
-    );
 }
 
 /// Go `LogicalLimit.BuildKeyInfo` (`logical_limit.go:98`): only `LIMIT 1` is
@@ -1990,7 +1973,7 @@ fn partition_union_all_embeds_the_union_and_is_wired_into_the_enum() {
 
 // ***** LogicalApply *****
 
-fn apply(join_type: LogicalJoinType) -> LogicalApply {
+fn apply(join_type: JoinType) -> LogicalApply {
     LogicalApply::new(
         BaseLogicalPlan::with_id(1, LogicalApply::TYPE, 0),
         join_type,
@@ -2008,7 +1991,7 @@ fn cor(unique_id: i64) -> tidb_expr::column::CorrelatedColumn {
 /// because it breaks the max-one-row guarantee the rewrite depends on.
 #[test]
 fn apply_elimination_is_vetoed_by_lateral() {
-    let mut la = apply(LogicalJoinType::LeftOuter);
+    let mut la = apply(JoinType::LeftOuter);
     assert!(la.can_eliminate_apply(true, true));
     // The fix-control switch is off.
     assert!(!la.can_eliminate_apply(false, true));
@@ -2017,8 +2000,8 @@ fn apply_elimination_is_vetoed_by_lateral() {
     la.is_lateral = true;
     assert!(!la.can_eliminate_apply(true, true));
     // Only LEFT OUTER may be eliminated.
-    assert!(!apply(LogicalJoinType::Inner).can_eliminate_apply(true, true));
-    assert!(!apply(LogicalJoinType::Semi).can_eliminate_apply(true, true));
+    assert!(!apply(JoinType::Inner).can_eliminate_apply(true, true));
+    assert!(!apply(JoinType::Semi).can_eliminate_apply(true, true));
 }
 
 /// Go `LogicalApply.ExtractCorrelatedCols` (`logical_apply.go:250`): a
@@ -2026,7 +2009,7 @@ fn apply_elimination_is_vetoed_by_lateral() {
 /// travel further out.
 #[test]
 fn apply_hides_the_correlated_cols_its_outer_child_resolves() {
-    let mut la = apply(LogicalJoinType::Inner);
+    let mut la = apply(JoinType::Inner);
     la.join.other_conditions = vec![
         Expression::CorrelatedColumn(cor(1)),
         Expression::CorrelatedColumn(cor(9)),
@@ -2058,7 +2041,7 @@ fn apply_hides_the_correlated_cols_its_outer_child_resolves() {
 /// row count is the OUTER child's, and every inner column's NDV becomes it.
 #[test]
 fn apply_derive_stats_keeps_the_outer_row_count_for_a_scalar_subquery() {
-    let mut la = apply(LogicalJoinType::LeftOuter);
+    let mut la = apply(JoinType::LeftOuter);
     let output = schema(&[1, 2, 30]);
     let (stats, derived) = la
         .derive_stats(
@@ -2083,7 +2066,7 @@ fn apply_derive_stats_keeps_the_outer_row_count_for_a_scalar_subquery() {
 /// undecorrelatable `EXISTS` is scaled by the selection factor.
 #[test]
 fn apply_derive_stats_scales_a_semi_apply_by_the_selection_factor() {
-    let mut la = apply(LogicalJoinType::Semi);
+    let mut la = apply(JoinType::Semi);
     let output = schema(&[1]);
     let (stats, _) = la
         .derive_stats(
@@ -2104,7 +2087,7 @@ fn apply_derive_stats_scales_a_semi_apply_by_the_selection_factor() {
 /// is two-valued, not row-count-valued.
 #[test]
 fn apply_derive_stats_marks_a_left_outer_semi_marker_at_two() {
-    let mut la = apply(LogicalJoinType::LeftOuterSemi);
+    let mut la = apply(JoinType::LeftOuterSemi);
     let output = schema(&[1, 2, 99]);
     let (stats, _) = la
         .derive_stats(
@@ -2133,7 +2116,7 @@ fn apply_derive_stats_takes_the_lateral_estimate_and_floors_it() {
         StatsInfo::new(3.0, [(50_i64, 3.0)]),
     ];
 
-    let mut la = apply(LogicalJoinType::Inner);
+    let mut la = apply(JoinType::Inner);
     la.is_lateral = true;
     la.join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(2)]).into()];
     let (stats, _) = la
@@ -2143,7 +2126,7 @@ fn apply_derive_stats_takes_the_lateral_estimate_and_floors_it() {
     assert!((la.join.equal_cond_out_cnt - 500.0).abs() < 1e-9);
 
     // A left outer apply never drops below its outer count.
-    let mut la = apply(LogicalJoinType::LeftOuter);
+    let mut la = apply(JoinType::LeftOuter);
     la.is_lateral = true;
     let (stats, _) = la
         .derive_stats(&children, &output, 1, Some(5.0), &[true])
@@ -2152,7 +2135,7 @@ fn apply_derive_stats_takes_the_lateral_estimate_and_floors_it() {
 
     // No explicit key but a correlated inner: Go's product bound, because
     // the right profile already includes the pushed correlated predicate.
-    let mut la = apply(LogicalJoinType::Inner);
+    let mut la = apply(JoinType::Inner);
     la.is_lateral = true;
     la.cor_cols = vec![cor(1)];
     let (stats, _) = la
@@ -2166,7 +2149,7 @@ fn apply_derive_stats_takes_the_lateral_estimate_and_floors_it() {
 /// the product fallback.
 #[test]
 fn apply_reports_when_the_lateral_estimate_is_mandatory() {
-    let mut la = apply(LogicalJoinType::Inner);
+    let mut la = apply(JoinType::Inner);
     // Not lateral at all.
     assert!(!la.needs_lateral_row_count_estimate());
     la.is_lateral = true;
@@ -2178,7 +2161,7 @@ fn apply_reports_when_the_lateral_estimate_is_mandatory() {
     la.join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(2)]).into()];
     assert!(la.needs_lateral_row_count_estimate());
     // A semi apply is never on the lateral path.
-    la.join.join_type = LogicalJoinType::Semi;
+    la.join.join_type = JoinType::Semi;
     assert!(!la.needs_lateral_row_count_estimate());
 }
 
@@ -2189,16 +2172,16 @@ fn apply_can_pull_up_agg_only_with_a_keyed_unconditional_outer() {
     let mut keyed = schema(&[1]);
     keyed.pk_or_uk = vec![vec![column(1)]];
 
-    let la = apply(LogicalJoinType::Inner);
+    let la = apply(JoinType::Inner);
     assert!(la.can_pull_up_agg(&keyed));
     // No key on the outer side.
     assert!(!la.can_pull_up_agg(&schema(&[1])));
 
-    let mut la = apply(LogicalJoinType::Inner);
+    let mut la = apply(JoinType::Inner);
     la.join.other_conditions = vec![one()];
     assert!(!la.can_pull_up_agg(&keyed));
 
-    assert!(!apply(LogicalJoinType::Semi).can_pull_up_agg(&keyed));
+    assert!(!apply(JoinType::Semi).can_pull_up_agg(&keyed));
 }
 
 /// Go `LogicalApply.ExtractColGroups` (`logical_apply.go:228`): only an
@@ -2206,11 +2189,11 @@ fn apply_can_pull_up_agg_only_with_a_keyed_unconditional_outer() {
 /// "Apply doesn't have RightOuterJoin".
 #[test]
 fn apply_passes_col_groups_only_through_a_preserved_outer_side() {
-    assert!(apply(LogicalJoinType::LeftOuter).col_groups_outer_side());
-    assert!(apply(LogicalJoinType::LeftOuterSemi).col_groups_outer_side());
-    assert!(apply(LogicalJoinType::AntiLeftOuterSemi).col_groups_outer_side());
-    assert!(!apply(LogicalJoinType::Inner).col_groups_outer_side());
-    assert!(!apply(LogicalJoinType::Semi).col_groups_outer_side());
+    assert!(apply(JoinType::LeftOuter).col_groups_outer_side());
+    assert!(apply(JoinType::LeftOuterSemi).col_groups_outer_side());
+    assert!(apply(JoinType::AntiLeftOuterSemi).col_groups_outer_side());
+    assert!(!apply(JoinType::Inner).col_groups_outer_side());
+    assert!(!apply(JoinType::Semi).col_groups_outer_side());
 }
 
 /// Go `LogicalApply.DeCorColFromEqExpr` (`logical_apply.go:316`): both
@@ -2218,7 +2201,7 @@ fn apply_passes_col_groups_only_through_a_preserved_outer_side() {
 /// that does not resolve is refused.
 #[test]
 fn apply_decorrelates_an_equality_in_either_argument_order() {
-    let la = apply(LogicalJoinType::Inner);
+    let la = apply(JoinType::Inner);
     let resolvable = schema(&[7]);
     for expr in [
         eq(col_expr(3), Expression::CorrelatedColumn(cor(7))),
@@ -2261,7 +2244,7 @@ fn apply_decorrelates_an_equality_in_either_argument_order() {
 fn find_child_full_schema_sees_through_on_clause_selections() {
     let mut join = LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     );
     join.full_schema = Some(schema(&[1, 2, 3]));
     let wrapped = LogicalPlan::Selection(Box::new(LogicalSelection::new(
@@ -2301,7 +2284,7 @@ fn find_child_full_schema_sees_through_on_clause_selections() {
 /// (`logical_apply.go:130`).
 #[test]
 fn apply_widens_the_outer_used_set_by_its_correlated_cols() {
-    let mut la = apply(LogicalJoinType::Inner);
+    let mut la = apply(JoinType::Inner);
     la.cor_cols = vec![cor(11), cor(12)];
     let mut left_cols = vec![column(1)];
     la.widen_outer_used_cols(&mut left_cols);
@@ -3408,11 +3391,11 @@ fn index_prop_matching_rejects_prefix_indexes_and_short_indexes() {
         tidb_planner_property::SortItem::from_unique_id(1, false),
         tidb_planner_property::SortItem::from_unique_id(2, false),
     ];
-    assert!(matches_indices_prop(&idx, &full, &prop));
+    assert!(match_indices_prop(&idx, &full, &prop));
     // A prefix length on the first column breaks it.
-    assert!(!matches_indices_prop(&idx, &[10, -1], &prop));
+    assert!(!match_indices_prop(&idx, &[10, -1], &prop));
     // A different column order breaks it.
-    assert!(!matches_indices_prop(
+    assert!(!match_indices_prop(
         &idx,
         &full,
         &[
@@ -3421,9 +3404,9 @@ fn index_prop_matching_rejects_prefix_indexes_and_short_indexes() {
         ]
     ));
     // Fewer index columns than required attributes.
-    assert!(!matches_indices_prop(&idx[..1], &full[..1], &prop));
+    assert!(!match_indices_prop(&idx[..1], &full[..1], &prop));
     // An empty requirement is always satisfied.
-    assert!(matches_indices_prop(&idx, &full, &[]));
+    assert!(match_indices_prop(&idx, &full, &[]));
 }
 
 /// Go `LogicalIndexScan.ExplainInfo()` (`logical_index_scan.go:58`): the index
@@ -4148,7 +4131,7 @@ fn the_last_operators_are_wired_into_the_enum() {
 fn join_extract_col_groups_panics_on_a_childless_left_outer_join_like_go() {
     let join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     )));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         join.extract_col_groups(&[vec![column(1)]])
@@ -4165,7 +4148,7 @@ fn join_extract_col_groups_panics_on_a_single_child_right_outer_join_like_go() {
         base: BaseLogicalPlan::with_id(2, "TableDual", 0),
         row_count: 1,
     }))]);
-    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::RightOuter)));
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, JoinType::RightOuter)));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         join.extract_col_groups(&[vec![column(1)]])
     }))
@@ -4179,7 +4162,7 @@ fn join_extract_col_groups_panics_on_a_single_child_right_outer_join_like_go() {
 fn apply_extract_col_groups_panics_on_a_childless_apply_like_go() {
     let apply = LogicalPlan::Apply(Box::new(LogicalApply::new(
         BaseLogicalPlan::with_id(1, LogicalApply::TYPE, 0),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     )));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         apply.extract_col_groups(&[vec![column(1)]])

@@ -236,7 +236,7 @@ pub fn group_concat_bytes(value: &Datum) -> Result<Vec<u8>, ExecError> {
     if let Datum::BinaryLiteral(value) | Datum::Bit(value) = value {
         return Ok(value.to_string().into_bytes());
     }
-    value.sql_bytes().map_err(|_| {
+    value.to_bytes().map_err(|_| {
         ExecError::unsupported("GROUP_CONCAT over this datum kind is not yet supported")
     })
 }

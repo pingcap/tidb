@@ -133,7 +133,7 @@ pub(crate) fn ingest_counter(reorg: &AddIndexReorg, physical_table_id: i64) -> p
     let names: Vec<_> = reorg
         .index_ids
         .iter()
-        .filter_map(|id| reorg.table.indices.iter_deref().find(|index| index.read().id == *id))
+        .filter_map(|id| reorg.table.find_index_by_id(*id))
         .map(|index| index.read().name.original().to_owned())
         .collect();
     get_backfill_total_by_table_id(

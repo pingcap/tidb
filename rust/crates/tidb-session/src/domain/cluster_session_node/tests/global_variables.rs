@@ -278,7 +278,7 @@ fn session_plan_cache_instance_flush_uses_factory_lifetime() {
     let mut peer = factory.open_session(session_context(62)).unwrap();
     let mut other = other_factory.open_session(session_context(63)).unwrap();
     for session in [&mut first, &mut peer, &mut other] {
-        session.node_conn().select_database("app").unwrap();
+        session.node_conn().execute_internal("USE app").unwrap();
     }
     first
         .node_conn()
@@ -384,7 +384,7 @@ fn instance_plan_cache_shares_factory_schema_versions_across_rebuilt_catalogs() 
         .execute_write("SET GLOBAL tidb_enable_instance_plan_cache = ON")
         .unwrap();
     for session in [&mut first, &mut peer] {
-        session.node_conn().select_database("app").unwrap();
+        session.node_conn().execute_internal("USE app").unwrap();
     }
     first
         .node_conn()

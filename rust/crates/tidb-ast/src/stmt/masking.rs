@@ -15,7 +15,9 @@
 //! Typed payload and canonical restore for the grammar owned by Go's
 //! `ddl_masking_parser.go` source domain.
 
-use crate::{util::back_quote, Expr};
+use crate::util::write_name;
+use crate::util::restore_list;
+use crate::Expr;
 
 /// Whether the optional policy state was absent, `ENABLE`, or `DISABLE`.
 ///
@@ -113,12 +115,7 @@ impl MaskingPolicyRestrictOps {
             return;
         }
         out.push_str("RESTRICT ON (");
-        for (index, name) in self.names().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(name);
-        }
+        restore_list(out, self.names(), ", ", |out, name| out.push_str(name));
         out.push(')');
     }
 }
@@ -192,11 +189,11 @@ impl CreateMaskingPolicyStmt {
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         out.push_str(" ON ");
         crate::select::restore_table_name(&self.table, out, context);
         out.push_str(" (");
-        out.push_str(&back_quote(&self.column));
+        write_name(out, &self.column);
         out.push_str(") AS ");
         self.expr.restore_into(out);
         restore_optional_restrict_and_state(out, self.restrict_ops, self.state);
@@ -214,34 +211,34 @@ impl AlterMaskingPolicyAction {
                 state,
             } => {
                 out.push_str("ADD MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(" ON (");
-                out.push_str(&back_quote(column));
+                write_name(out, column);
                 out.push_str(") AS ");
                 expr.restore_into(out);
                 restore_optional_restrict_and_state(out, *restrict_ops, *state);
             }
             Self::Enable(name) => {
                 out.push_str("ENABLE MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::Disable(name) => {
                 out.push_str("DISABLE MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::Drop(name) => {
                 out.push_str("DROP MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::ModifyExpression { name, expr } => {
                 out.push_str("MODIFY MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(" SET EXPRESSION = ");
                 expr.restore_into(out);
             }
             Self::ModifyRestrict { name, restrict_ops } => {
                 out.push_str("MODIFY MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(" SET ");
                 restrict_ops.restore_into(out, true);
             }
@@ -265,234 +262,21 @@ fn restore_optional_restrict_and_state(
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(leaf MaskingPolicyState);
+crate::visitable!(struct MaskingPolicyRestrictOps(_));
 
-impl crate::Visitable for MaskingPolicyState {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::ImplicitEnabled => {}
-            Self::Enabled => {}
-            Self::Disabled => {}
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(struct CreateMaskingPolicyStmt {
+    or_replace: _, if_not_exists: _, name: _, table: _, column: _, expr, restrict_ops, state,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::ImplicitEnabled => {}
-            Self::Enabled => {}
-            Self::Disabled => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for MaskingPolicyRestrictOps {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(field_0) = self;
-        let _ = field_0;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(field_0) = self;
-        let _ = field_0;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CreateMaskingPolicyStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            or_replace,
-            if_not_exists,
-            name,
-            table,
-            column,
-            expr,
-            restrict_ops,
-            state,
-        } = self;
-        if !crate::Visitable::accept(expr, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(restrict_ops, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(state, visitor) {
-            return false;
-        }
-        let _ = or_replace;
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = table;
-        let _ = column;
-        let _ = expr;
-        let _ = restrict_ops;
-        let _ = state;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            or_replace,
-            if_not_exists,
-            name,
-            table,
-            column,
-            expr,
-            restrict_ops,
-            state,
-        } = self;
-        if !crate::Visitable::accept_ref(expr, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(restrict_ops, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(state, visitor) {
-            return false;
-        }
-        let _ = or_replace;
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = table;
-        let _ = column;
-        let _ = expr;
-        let _ = restrict_ops;
-        let _ = state;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterMaskingPolicyAction {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Add {
-                name,
-                column,
-                expr,
-                restrict_ops,
-                state,
-            } => {
-                if !crate::Visitable::accept(expr, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept(restrict_ops, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept(state, visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = column;
-                let _ = expr;
-                let _ = restrict_ops;
-                let _ = state;
-            }
-            Self::Enable(field_0) => {
-                let _ = field_0;
-            }
-            Self::Disable(field_0) => {
-                let _ = field_0;
-            }
-            Self::Drop(field_0) => {
-                let _ = field_0;
-            }
-            Self::ModifyExpression { name, expr } => {
-                if !crate::Visitable::accept(expr, visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = expr;
-            }
-            Self::ModifyRestrict { name, restrict_ops } => {
-                if !crate::Visitable::accept(restrict_ops, visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = restrict_ops;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Add {
-                name,
-                column,
-                expr,
-                restrict_ops,
-                state,
-            } => {
-                if !crate::Visitable::accept_ref(expr, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept_ref(restrict_ops, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept_ref(state, visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = column;
-                let _ = expr;
-                let _ = restrict_ops;
-                let _ = state;
-            }
-            Self::Enable(field_0) => {
-                let _ = field_0;
-            }
-            Self::Disable(field_0) => {
-                let _ = field_0;
-            }
-            Self::Drop(field_0) => {
-                let _ = field_0;
-            }
-            Self::ModifyExpression { name, expr } => {
-                if !crate::Visitable::accept_ref(expr, visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = expr;
-            }
-            Self::ModifyRestrict { name, restrict_ops } => {
-                if !crate::Visitable::accept_ref(restrict_ops, visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = restrict_ops;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum AlterMaskingPolicyAction {
+    Add { name: _, column: _, expr, restrict_ops, state },
+    Enable(_),
+    Disable(_),
+    Drop(_),
+    ModifyExpression { name: _, expr },
+    ModifyRestrict { name: _, restrict_ops },
+});
 
 #[cfg(test)]
 mod source_width_tests {

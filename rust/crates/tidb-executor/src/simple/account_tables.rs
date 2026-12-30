@@ -147,17 +147,6 @@ fn delete_from_set(set: &mut Vec<String>, value: &str) {
     }
 }
 
-/// A privilege-table cell as text (Go `Row.GetString`, "" for NULL).
-pub fn datum_text(value: &Datum) -> String {
-    if value.is_null() {
-        return String::new();
-    }
-    value
-        .to_bytes()
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default()
-}
-
 /// Go `alterUserPasswordLocking`.
 #[allow(missing_docs)]
 #[derive(Debug, Default)]
@@ -228,7 +217,7 @@ fn get_valid_time(password_reuse: &PasswordReuseInfo) -> String {
 /// Go `checkPasswordsMatch`: true when no stored hash is of `old_pwd`.
 fn check_passwords_match(rows: &[Vec<Datum>], old_pwd: &str, auth_plugin: &str) -> Result<bool, DriverError> {
     for row in rows.iter().filter(|row| !row[0].is_null()) {
-        let pwd = datum_text(&row[0]);
+        let pwd = row[0].text().unwrap_or_default();
         let auth_ok = tidb_parser::auth::check_hashing_password(pwd.as_bytes(), old_pwd.as_bytes(), auth_plugin).map_err(|error| {
             let error = error.to_string();
             tidb_logutil::bg_logger().error("Failed to check caching_sha2_password", &[tidb_logutil::zap_error(&error)]);
@@ -266,7 +255,7 @@ pub trait UserTableExec: AccountSession {
             sql_str(user),
             sql_str(&host.to_lowercase())
         ))?;
-        Ok(rows.first().map(|row| (datum_text(&row[0]), datum_text(&row[1]))))
+        Ok(rows.first().map(|row| (row[0].text().unwrap_or_default(), row[1].text().unwrap_or_default())))
     }
 
     /// Go `userExistsWithRetryVariants`: [`Self::user_exists`], which first
@@ -355,7 +344,7 @@ pub trait UserTableExec: AccountSession {
         ))?;
         let row = rows.first().cloned().unwrap_or_else(|| vec![Datum::Null; 3]);
         let parse = |datum: &Datum| -> Result<i64, DriverError> {
-            datum_text(datum)
+            datum.text().unwrap_or_default()
                 .parse::<i64>()
                 .map_err(|error| DriverError::Exec(crate::ExecError::internal(error.to_string())))
         };
@@ -379,7 +368,7 @@ pub trait UserTableExec: AccountSession {
             Datum::Null => true,
             Datum::Int(value) => *value == 0,
             Datum::UInt(value) => *value == 0,
-            other => datum_text(other) == "0",
+            other => other.text().unwrap_or_default() == "0",
         };
         Ok(info)
     }
@@ -435,11 +424,11 @@ pub trait UserTableExec: AccountSession {
         ))? {
             res.password_history = match &row[0] {
                 Datum::Null => self.global_int("password_history")?,
-                value => datum_text(value).parse().unwrap_or(0),
+                value => value.text().unwrap_or_default().parse().unwrap_or(0),
             };
             res.password_reuse_interval = match &row[1] {
                 Datum::Null => self.global_int("password_reuse_interval")?,
-                value => datum_text(value).parse().unwrap_or(0),
+                value => value.text().unwrap_or_default().parse().unwrap_or(0),
             };
         }
         // If the user specifies a default, the global variable needs to be re-read.
@@ -471,7 +460,7 @@ pub trait UserTableExec: AccountSession {
                 "`{user}`@`{host}` is not unique, please confirm the mysql.password_history table structure"
             ))));
         }
-        Ok(datum_text(&rows[0][0]).parse().unwrap_or(0))
+        Ok(rows[0][0].text().unwrap_or_default().parse().unwrap_or(0))
     }
 
     /// The `switch authPlugin` of Go's three history checks: a native
@@ -481,7 +470,7 @@ pub trait UserTableExec: AccountSession {
         match auth_plugin {
             tidb_mysql::consts::AuthNativePassword | "" => {
                 let rows = self.user_table_rows(count_sql)?;
-                Ok(rows.first().and_then(|row| row.first()).is_none_or(|count| datum_text(count) == "0"))
+                Ok(rows.first().and_then(|row| row.first()).is_none_or(|count| count.text().unwrap_or_default() == "0"))
             }
             tidb_mysql::consts::AuthCachingSha2Password | tidb_mysql::consts::AuthTiDBSM3Password => {
                 check_passwords_match(&self.user_table_rows(password_sql)?, user_detail.auth_string, auth_plugin)
@@ -656,61 +645,6 @@ pub trait UserTableExec: AccountSession {
             sql_str(user),
             sql_str(host)
         ))
-    }
-
-    /// Mirrors one freshly created account into `mysql.user` -- Go
-    /// `executeCreateUser`'s `INSERT INTO mysql.user (Host, User,
-    /// authentication_string, plugin, user_attributes, Account_locked,
-    /// Token_issuer, Password_expired, Password_lifetime,
-    /// Max_user_connections, Password_reuse_time, Password_reuse_history)`,
-    /// with the columns this tier's `CREATE USER` can actually produce.
-    /// Columns Go omits take their `CreateUserTable` defaults, including
-    /// `Password_last_changed`'s `CURRENT_TIMESTAMP()`.
-    ///
-    /// `user_attributes_json` is Go's `userAttributesStr` -- `{}` for a
-    /// statement with no COMMENT/ATTRIBUTE clause, which is why a plain
-    /// account reads back `{}` rather than NULL (captured in
-    /// `privilege/privileges`: `SELECT User_attributes ...` prints `{}`),
-    /// while the BOOTSTRAP root row is NULL (`doDMLWorks` writes `null`).
-    #[allow(clippy::too_many_arguments)]
-    fn mirror_create_user_row(
-        &mut self,
-        user: &str,
-        host: &str,
-        auth_string: &str,
-        plugin: &str,
-        user_attributes_json: &str,
-        account_locked: bool,
-        password_expired: bool,
-        password_lifetime: Option<i64>,
-        max_user_connections: i64,
-    ) -> Result<(), DriverError> {
-        if !self.user_table_present() {
-            return Ok(());
-        }
-        let lifetime = match password_lifetime {
-            // Go's `plOptions.passwordLifetime` starts nil for CREATE USER,
-            // and PASSWORD EXPIRE NEVER / INTERVAL n DAY store 0 / n.
-            None => "null".to_owned(),
-            Some(days) => days.to_string(),
-        };
-        let sql = format!(
-            "INSERT INTO mysql.user (Host, User, authentication_string, plugin, \
-             user_attributes, Account_locked, Token_issuer, Password_expired, \
-             Password_lifetime, Max_user_connections, Password_reuse_time, \
-             Password_reuse_history) VALUES ({host}, {user}, {auth}, {plugin}, {attrs}, \
-             {locked}, '', {expired}, {lifetime}, {max_user_connections}, null, null)",
-            // Go lowercases the stored Host (`hostName :=
-            // strings.ToLower(spec.User.Hostname)`).
-            host = sql_str(&go_to_lower(host)),
-            user = sql_str(user),
-            auth = sql_str(auth_string),
-            plugin = sql_str(plugin),
-            attrs = sql_str(user_attributes_json),
-            locked = if account_locked { "'Y'" } else { "'N'" },
-            expired = if password_expired { "'Y'" } else { "'N'" },
-        );
-        self.run_user_table_write(&sql)
     }
 
     /// Mirrors the account GRANT creates without `NO_AUTO_CREATE_USER` --
@@ -931,8 +865,8 @@ pub trait UserTableExec: AccountSession {
         }
         let (mut table_privs, mut column_privs) = match rows.first() {
             Some(row) => (
-                set_from_string(&datum_text(&row[0])),
-                set_from_string(&datum_text(&row[1])),
+                set_from_string(&row[0].text().unwrap_or_default()),
+                set_from_string(&row[1].text().unwrap_or_default()),
             ),
             None if grant => {
                 self.run_user_table_write(&format!(
@@ -1016,7 +950,7 @@ pub trait UserTableExec: AccountSession {
                 "SELECT Column_priv FROM mysql.columns_priv WHERE {key}"
             ))?;
             let mut column_privs = match rows.first() {
-                Some(row) => set_from_string(&datum_text(&row[0])),
+                Some(row) => set_from_string(&row[0].text().unwrap_or_default()),
                 None if grant => {
                     self.run_user_table_write(&format!(
                         "INSERT INTO mysql.columns_priv (Host, User, DB, Table_name, \

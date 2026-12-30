@@ -15,6 +15,7 @@
 //! Complete source cases from `pkg/parser/hintparser_test.go::TestParseHint`.
 
 use tidb_ast::{Hint, HintKind, HintTable, LeadingElement};
+use tidb_mysql::SqlMode;
 use tidb_parser::{parse_hint, parse_with_warnings};
 
 fn table(table: &HintTable) -> String {
@@ -106,7 +107,8 @@ fn signature(hint: &Hint) -> String {
 }
 
 fn assert_hints(input: &str, ansi_quotes: bool, expected: &[&str]) {
-    let result = parse_hint(&format!("/*+{input}*/"), ansi_quotes, 1, 0);
+    let sql_mode = if ansi_quotes { tidb_mysql::ModeANSIQuotes } else { tidb_mysql::ModeNone };
+    let result = parse_hint(&format!("/*+{input}*/"), sql_mode, (1, 0));
     assert!(
         result.diagnostics.is_empty(),
         "{input}: diagnostics={:?}, hints={:?}",
@@ -121,7 +123,7 @@ fn assert_hints(input: &str, ansi_quotes: bool, expected: &[&str]) {
 }
 
 fn assert_errors(input: &str, expected: &[&str]) {
-    let result = parse_hint(&format!("/*+{input}*/"), false, 1, 0);
+    let result = parse_hint(&format!("/*+{input}*/"), SqlMode::default(), (1, 0));
     assert!(result.hints.is_empty(), "{input}: {:?}", result.hints);
     assert_eq!(result.diagnostics.len(), expected.len(), "{input}");
     for (actual, expected) in result.diagnostics.iter().zip(expected) {
@@ -360,13 +362,14 @@ fn test_max_optimizer_hint_parentheses_depth() {
         "(".repeat(10_000),
         ")".repeat(10_000)
     );
-    let result = parse_hint(&input, false, 1, 0);
+    let result = parse_hint(&input, SqlMode::default(), (1, 0));
     assert!(
-        result.diagnostics.iter().any(|diagnostic| diagnostic
-            .message
-            .contains("parentheses nesting depth exceeds maximum 10000")),
-        "unexpected diagnostics: {:?}",
-        result.diagnostics
+        result
+            .depth_error
+            .as_ref()
+            .is_some_and(|error| error.message.contains("parentheses nesting depth exceeds maximum 10000")),
+        "unexpected error: {:?}",
+        result.depth_error
     );
 }
 
@@ -414,7 +417,7 @@ fn a_hint_error_drops_every_hint() {
             )],
         ),
     ] {
-        let result = parse_hint(&format!("/*+{input}*/"), false, 1, 0);
+        let result = parse_hint(&format!("/*+{input}*/"), SqlMode::default(), (1, 0));
         assert!(result.hints.is_empty(), "{input}: {:?}", result.hints);
         let messages: Vec<_> = result.diagnostics.iter().map(|d| d.message.as_str()).collect();
         assert_eq!(messages, expected, "{input}");
@@ -479,7 +482,7 @@ fn bare_parenthesized_hint_reports_go_eof_location() {
         ("SEMI_JOIN_REWRITE", 22),
         ("USE_PLAN_CACHE", 19),
     ] {
-        let result = parse_hint(&format!("/*+{input}*/"), false, 1, 0);
+        let result = parse_hint(&format!("/*+{input}*/"), SqlMode::default(), (1, 0));
         assert!(result.hints.is_empty());
         assert_eq!(result.diagnostics.len(), 1);
         assert_eq!(

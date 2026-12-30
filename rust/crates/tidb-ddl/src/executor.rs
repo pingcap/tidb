@@ -8,10 +8,9 @@ use crate::cluster_ddl::Executor;
 use super::*;
 use crate::cluster_ddl::split_name;
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot};
-use crate::real_tikv_ddl::{check_flashback_cluster_job, ddl_transaction_options};
+use crate::real_tikv_ddl::ddl_transaction_options;
 use tidb_ddl_build::session_context::DdlSessionContext;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
-use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
 
 /// Go `executor.CreateTable`.
 pub fn create_table<E: ExecutorStore>(
@@ -51,7 +50,7 @@ pub fn truncate_table<E: ExecutorStore>(
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, MysqlError> {
     Executor::run(executor, current_db, context, |executor| {
-        let (schema, table) = split_name(name, current_db, "table")?;
+        let (schema, table) = split_name(name, current_db)?;
         executor.truncate_table(&ident_of(&schema, &table))
     })
 }
@@ -439,10 +438,6 @@ pub(crate) fn note_of_job_error(
 pub struct StatementMeta<Snapshot> {
     /// The metadata snapshot.
     pub snapshot: Snapshot,
-    /// The transaction's start timestamp.
-    pub start_ts: u64,
-    /// Whether the cluster is upgrading.
-    pub upgrading: bool,
     /// The transaction the snapshot reads through, dropped after it.
     pub transaction: Option<Box<dyn std::any::Any>>,
 }
@@ -520,7 +515,7 @@ pub trait ExecutorStore {
     }
 
     /// Go `infoschema.GetTiFlashStoreCount`.
-    fn tiflash_store_count(&self) -> Result<u64, String>;
+    fn get_tiflash_store_count(&self) -> Result<u64, String>;
 
     /// Go `checkForNullValue` over the executor's session pool: whether the
     /// column holds a NULL.
@@ -597,8 +592,6 @@ impl<'a, S: MetaSnapshot> ExecutorStore for JobCapture<'a, S> {
     fn open_meta(&self) -> Result<StatementMeta<Self::Snapshot>, MysqlError> {
         Ok(StatementMeta {
             snapshot: CaptureSnapshot(std::rc::Rc::clone(&self.snapshot)),
-            start_ts: self.start_ts,
-            upgrading: false,
             transaction: None,
         })
     }
@@ -606,8 +599,10 @@ impl<'a, S: MetaSnapshot> ExecutorStore for JobCapture<'a, S> {
     fn submit_job(
         &self,
         _context: &dyn DdlSessionContext,
-        job: crate::JobWrapper,
+        mut job: crate::JobWrapper,
     ) -> Result<ClusterDdlReport, MysqlError> {
+        tidb_ddl_jobsubmit::prepare_spec_for_submit(&mut job, self.start_ts, b"", false)
+            .map_err(|error| self.refuse(error.into()))?;
         *self.job.borrow_mut() = Some(job);
         Ok(ClusterDdlReport::AlreadySatisfied {
             detail: "the job is kept for its caller".to_owned(),
@@ -623,7 +618,7 @@ impl<'a, S: MetaSnapshot> ExecutorStore for JobCapture<'a, S> {
         0
     }
 
-    fn tiflash_store_count(&self) -> Result<u64, String> {
+    fn get_tiflash_store_count(&self) -> Result<u64, String> {
         Ok(0)
     }
 
@@ -649,23 +644,19 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
     }
 
     fn open_meta(&self) -> Result<StatementMeta<SnapshotMetaSnapshot>, MysqlError> {
-        let transaction = SessionTransaction::begin(
-            Arc::clone(&self.opener),
-            ddl_transaction_options(),
-        )
-        .map_err(crate::real_tikv_ddl::ClusterDdlError::from)
-        .map_err(cluster_ddl_error)?;
+        let mut transaction = self
+            .opener
+            .begin()
+            .map_err(crate::real_tikv_ddl::ClusterDdlError::from)
+            .map_err(cluster_ddl_error)?;
+        ddl_transaction_options().apply(&mut transaction);
         let snapshot = SnapshotMetaSnapshot::new(
-            transaction
-                .snapshot()
-                .map_err(|error| MysqlError::unknown(error.to_string()))?,
+            transaction.snapshot() as Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>,
         )
         .with_auto_ids_opt(self.auto_ids.as_ref())
         .with_latest_info_schema(self.latest_schema());
         Ok(StatementMeta {
             snapshot,
-            start_ts: transaction.start_ts(),
-            upgrading: self.server_state.is_upgrading_state(),
             transaction: Some(Box::new(transaction)),
         })
     }
@@ -699,13 +690,6 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
             &job,
         )
         .map_err(cluster_ddl_error)?;
-        // Go `SubmitBatch`: only a statement that submits a job is
-        // refused, after its own checks.
-        check_flashback_cluster_job(
-            self.scheduler.session_pool.as_ref(),
-            self.min_job_id_refresher.get_curr_min_job_id(),
-        )
-        .map_err(cluster_ddl_error)?;
         self.deliver_job_and_wait(context, job)
     }
 
@@ -718,19 +702,11 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
     ) -> Result<(), MysqlError> {
         if self.scheduler.start_mode() == crate::StartMode::Br {
             // BR applies its own split strategy while restoring table data.
-            let store =
-                tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&self.opener), self.timeout);
-            return tidb_meta::MetaStore::run_in_new_txn(
-                &store,
-                &tidb_gocontext::Context::background(),
-                tidb_kv::INTERNAL_TXN_DDL,
-                true,
-                &mut |txn| {
-                    let meta = tidb_meta::transaction::Mutator::new(txn);
-                    crate::cluster_ddl::handle_auto_inc_id(&meta, schema_id, table)
-                },
-            )
-            .map_err(MysqlError::unknown);
+            return tidb_kv::run_in_new_txn(&crate::job_ctx::internal_ddl_ctx(), &self.opener, true, |_, txn| {
+                let meta = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+                Ok(crate::cluster_ddl::handle_auto_inc_id(&meta, schema_id, table)?)
+            })
+            .map_err(|error| MysqlError::of_cause(&*error));
         }
         if let Some(regions) = self.scheduler.region_store.get() {
             crate::pre_split::pre_split_and_scatter_table(
@@ -755,7 +731,7 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
             .map_or(0, |stores| stores.len())
     }
 
-    fn tiflash_store_count(&self) -> Result<u64, String> {
+    fn get_tiflash_store_count(&self) -> Result<u64, String> {
         self.opener.store().get_tiflash_store_count()
     }
 
@@ -857,8 +833,8 @@ pub fn rename_table<E: ExecutorStore>(
     Executor::run(executor, current_db, context, |executor| {
         let mut pairs = Vec::with_capacity(statement.pairs.len());
         for (from, to) in &statement.pairs {
-            let (from_schema, from_table) = split_name(from, current_db, "renamed table")?;
-            let (to_schema, to_table) = split_name(to, current_db, "new table name")?;
+            let (from_schema, from_table) = split_name(from, current_db)?;
+            let (to_schema, to_table) = split_name(to, current_db)?;
             pairs.push((ident_of(&from_schema, &from_table), ident_of(&to_schema, &to_table)));
         }
         match pairs.as_slice() {
@@ -1048,7 +1024,7 @@ pub fn drop_index<E: ExecutorStore>(
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, MysqlError> {
     Executor::run(executor, current_db, context, |executor| {
-        let (schema, table) = split_name(&statement.table, current_db, "table")?;
+        let (schema, table) = split_name(&statement.table, current_db)?;
         executor.drop_index(&ident_of(&schema, &table), &statement.name, statement.if_exists, statement.is_hypo)
     })
 }
@@ -1067,13 +1043,13 @@ pub(super) fn recover_table<S: StoreClient>(
     Executor::run(executor, current_db, context, |executor| {
         let table = table
             .as_ref()
-            .map(|path| split_name(path, current_db, "table"))
+            .map(|path| split_name(path, current_db))
             .transpose()?;
         let catalog = executor.info_schema()?;
         let source = recover_table::RecoverSource {
             catalog: &catalog,
             gc_safe_point: &|| recover_table::get_gc_safe_point(session_pool),
-            at: &crate::real_tikv_ddl::StoreSnapshotMeta { opener },
+            store: &*opener,
         };
         let snapshot = executor.snapshot()?;
         let job = match &table {
@@ -1105,7 +1081,7 @@ pub(super) fn recover_schema<S: StoreClient>(
             &new_name.to_owned(),
             context,
             safe_point,
-            &crate::real_tikv_ddl::StoreSnapshotMeta { opener },
+            &*opener,
         )?;
         executor.do_ddl_job_wrapper(job)
     })
@@ -1311,8 +1287,6 @@ mod concurrent_if_not_exists_tests {
         fn open_meta(&self) -> Result<StatementMeta<Self::Snapshot>, MysqlError> {
             Ok(StatementMeta {
                 snapshot: SchemaSnapshot(self.latest_schema()),
-                start_ts: 1,
-                upgrading: false,
                 transaction: None,
             })
         }
@@ -1357,7 +1331,7 @@ mod concurrent_if_not_exists_tests {
             1
         }
 
-        fn tiflash_store_count(&self) -> Result<u64, String> {
+        fn get_tiflash_store_count(&self) -> Result<u64, String> {
             Ok(0)
         }
 

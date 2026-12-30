@@ -68,13 +68,13 @@ impl Store {
             .tikv_store
             .block_on(self.tikv_store.store().begin_with_options(options))
             .unwrap();
-        tidb_store_driver_txn::transaction::client::TikvTxn::new_tikv_txn(&self.tikv_store, transaction)
+        tidb_store_driver_txn::transaction::client::TikvTxn::new_tikv_txn(&self.tikv_store, transaction, 0)
     }
     fn facade(&self) -> Box<tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient>> {
         tidb_store_driver_txn::transaction::client::TikvTxn::new_opened(
             &self.tikv_store,
             self.timestamp(),
-            false,
+            None,
             self.tikv_store.authority_id(),
         )
         .unwrap()
@@ -307,24 +307,6 @@ fn shared_engine_statement_cleanup_retains_ordinary_pessimistic_locks() {
 }
 
 #[test]
-fn shared_engine_fair_statement_cancel_keeps_prior_locks() {
-    let store = Store::new();
-    let mut txn = store.begin(true);
-    let prior = Key::from(b"a".to_vec());
-    let current = Key::from(b"b".to_vec());
-    txn.lock_keys(
-        &mut tikv_client::kv::LockContext::new(txn.start_ts(), i64::MAX, std::time::SystemTime::now()),
-        &[prior.clone()].map(|key| key.as_bytes().to_vec()),
-    ).unwrap();
-    txn.start_statement_locking();
-    txn.lock_statement_keys(&[current], false, txn.start_ts(), -1, None)
-        .unwrap();
-    txn.cancel_statement_locking().unwrap();
-    assert_eq!(txn.locked_keys(), vec![prior.as_bytes().to_vec()]);
-    txn.kv_rollback().unwrap();
-}
-
-#[test]
 fn store_facade_preserves_snapshot_and_commit_timestamps() {
     use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
@@ -347,16 +329,11 @@ fn store_facade_preserves_snapshot_and_commit_timestamps() {
 
 #[test]
 fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
-    use tidb_kv::transaction::{BufferMutation, SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
+    use tidb_kv::transaction::{BufferMutation, SchemaLeaseChecker, SchemaLeaseError};
     struct Changed;
     impl SchemaLeaseChecker for Changed {
-        fn check_by_schema_ver(
-            &self,
-            check_ts: u64,
-            table_ids: &[i64],
-        ) -> Result<(), SchemaLeaseError> {
+        fn check_by_schema_ver(&self, check_ts: u64) -> Result<(), SchemaLeaseError> {
             assert!(check_ts > 0);
-            assert_eq!(table_ids, &[42]);
             Err(SchemaLeaseError {
                 error: tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED
                     .gen_with_stack("schema changed"),
@@ -365,10 +342,7 @@ fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
     }
     let store = Store::new();
     let mut txn = store.facade();
-    txn.set_schema_lease(SchemaLease {
-        checker: Arc::new(Changed),
-        related_physical_table_ids: vec![42],
-    });
+    txn.set_schema_lease_checker(Arc::new(Changed));
     let outcome = txn
         .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"invalid".to_vec()).unwrap()],
@@ -389,33 +363,40 @@ fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
 fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
     use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
+    if tidb_config_kerneltype::is_next_gen() {
+        // Go `tikvTxn.StartFairLocking`.
+        let refused = pessimistic(&store).start_fair_locking().unwrap_err();
+        assert!(refused.to_string().contains("not implemented"), "{refused}");
+        return;
+    }
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
     let mut txn = pessimistic(&store);
     lock_keys_plain(&mut txn, &[b"prior".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap();
-    txn.set_fair_locking(true);
+    txn.start_fair_locking().unwrap();
     lock_keys_plain(&mut txn, &[b"stale".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap();
-    update_for_update_ts(&store, &mut txn);
-    lock_keys_plain(&mut txn, &[b"wanted".to_vec()], LockWaitTime::NoWait, &call)
+    let retry_ts = update_for_update_ts(&store, &mut txn);
+    lock_keys_at(&mut txn, retry_ts, &[b"wanted".to_vec()], LockWaitTime::NoWait, &call, false)
         .unwrap();
-    txn.finish_statement(true).unwrap();
+    txn.done_fair_locking().unwrap();
     assert_eq!(
         txn.locked_keys(),
         vec![b"prior".to_vec(), b"wanted".to_vec()]
     );
+    txn.start_fair_locking().unwrap();
     lock_keys_plain(&mut txn,
         &[b"cancelled".to_vec()],
         LockWaitTime::NoWait,
         &call,
     )
     .unwrap();
-    txn.finish_statement(false).unwrap();
+    txn.cancel_fair_locking().unwrap();
     assert_eq!(
         txn.locked_keys(),
         vec![b"prior".to_vec(), b"wanted".to_vec()]
     );
-    txn.rollback_statement_and_txn(&call).unwrap();
+    txn.rollback().unwrap();
 }
 
 #[test]
@@ -430,49 +411,21 @@ fn store_facade_lock_values_distinguish_missing_and_previously_locked_keys() {
             &call,
         )
         .unwrap();
-    assert_eq!(result.values.get(b"missing".as_slice()), Some(&None));
+    assert_eq!(result.get(b"missing".as_slice()), Some(&None));
     let result = lock_keys_rv(&mut txn,
             &[b"missing".to_vec()],
             LockWaitTime::NoWait,
             &call,
         )
         .unwrap();
-    assert!(result.values.is_empty(), "a held key returns no value");
-    txn.rollback_statement_and_txn(&call).unwrap();
-}
-
-#[test]
-fn store_facade_scan_regions_uses_actual_serving_responses() {
-    let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
-    let mut writer = store.begin(false);
-    writer
-        .set(Key::from(b"a".to_vec()), b"one".to_vec())
-        .unwrap();
-    writer
-        .set(Key::from(b"b".to_vec()), b"two".to_vec())
-        .unwrap();
-    writer.kv_commit().unwrap();
-    let mut txn = store.facade();
-    let regions = txn.snapshot_scan_regions(b"a", b"z", &call).unwrap();
-    assert_eq!(regions.len(), 1);
-    assert_eq!(
-        regions[0].pairs,
-        vec![
-            (b"a".to_vec(), b"one".to_vec()),
-            (b"b".to_vec(), b"two".to_vec())
-        ]
-    );
-    // Go's `MockRegionManager` bootstraps store 1, region 2, peer 3.
-    assert_eq!(regions[0].region.id, 2);
+    assert!(result.is_empty(), "a held key returns no value");
     txn.rollback().unwrap();
 }
 
 /// A scan pair that met a lock is resolved and read again by a point Get
-/// (Go `scanner.go` `getData`); that answer serves the row, so the region
-/// fragments still hold it.
+/// (Go `scanner.go` `getData`); that answer serves the row.
 #[test]
-fn store_facade_scan_regions_serves_a_row_its_scan_found_locked() {
+fn a_scan_serves_a_row_it_found_locked() {
     let store = Store::new();
     // A committed transaction whose secondary still holds its lock, as a
     // reader meets one while client-go commits secondaries after returning.
@@ -511,11 +464,9 @@ fn store_facade_scan_regions_serves_a_row_its_scan_found_locked() {
     );
 
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
-    let mut txn = store.facade();
-    let regions = txn.snapshot_scan_regions(b"a", b"z", &call).unwrap();
-    assert_eq!(regions.len(), 1);
+    let txn = store.facade();
     assert_eq!(
-        regions[0].pairs,
+        txn.snapshot().scan(b"a", b"z", None, &call).unwrap(),
         vec![
             (b"a".to_vec(), b"one".to_vec()),
             (b"b".to_vec(), b"two".to_vec())
@@ -606,6 +557,9 @@ fn resource_group(context: Option<&kvrpcpb::Context>) -> Option<String> {
         .map(|resource| resource.resource_group_name.clone())
 }
 
+/// Go `lockCtx.Values` of the keys a lock newly took.
+type LockedValues = std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
 /// Go `onTxnActiveFunc`: the session's transaction in pessimistic mode.
 /// Go `txn.LockKeys(ctx, kv.NewLockCtx(forUpdateTS, wait, now), keys)`,
 /// with `InitReturnValues` when `return_values`.
@@ -615,12 +569,25 @@ fn lock_keys_with(
     wait: tidb_kv::transaction::LockWaitTime,
     call: &tidb_gocontext::Context,
     return_values: bool,
-) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
-    let mut lock_ctx = tidb_kv::LockCtx::new(txn.for_update_ts(), wait.lock_wait_time(), std::time::SystemTime::now());
+) -> Result<LockedValues, Box<dyn std::error::Error + Send + Sync>> {
+    lock_keys_at(txn, txn.start_ts(), keys, wait, call, return_values)
+}
+
+/// [`lock_keys_with`] of a statement retried at `for_update_ts`.
+fn lock_keys_at(
+    txn: &mut tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient>,
+    for_update_ts: u64,
+    keys: &[Vec<u8>],
+    wait: tidb_kv::transaction::LockWaitTime,
+    call: &tidb_gocontext::Context,
+    return_values: bool,
+) -> Result<LockedValues, Box<dyn std::error::Error + Send + Sync>> {
+    let mut lock_ctx = tidb_kv::LockCtx::new(for_update_ts, wait.lock_wait_time(), std::time::SystemTime::now());
     if return_values {
         lock_ctx.init_return_values(keys.len());
     }
-    txn.lock_keys_in_statement(&mut lock_ctx, keys, call)
+    txn.lock_keys_in_statement(&mut lock_ctx, keys, call)?;
+    Ok(if return_values { lock_ctx.take_values_not_locked().collect() } else { LockedValues::new() })
 }
 
 fn lock_keys_plain(
@@ -628,7 +595,7 @@ fn lock_keys_plain(
     keys: &[Vec<u8>],
     wait: tidb_kv::transaction::LockWaitTime,
     call: &tidb_gocontext::Context,
-) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<LockedValues, Box<dyn std::error::Error + Send + Sync>> {
     lock_keys_with(txn, keys, wait, call, false)
 }
 
@@ -637,7 +604,7 @@ fn lock_keys_rv(
     keys: &[Vec<u8>],
     wait: tidb_kv::transaction::LockWaitTime,
     call: &tidb_gocontext::Context,
-) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<LockedValues, Box<dyn std::error::Error + Send + Sync>> {
     lock_keys_with(txn, keys, wait, call, true)
 }
 
@@ -648,8 +615,9 @@ fn update_for_update_ts(
     txn: &mut tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient>,
 ) -> u64 {
     let timestamp = store.timestamp();
-    txn.retry_fair_locking().unwrap();
-    txn.set_for_update_ts(timestamp).unwrap();
+    if txn.is_in_fair_locking_mode() {
+        txn.retry_fair_locking().unwrap();
+    }
     timestamp
 }
 
@@ -766,7 +734,6 @@ fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
 #[test]
 fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
     use tidb_kv::transaction::BufferMutation;
-    use tidb_kv::TxnResourceGroup;
     let store = Store::new();
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
     let (sent, recorder) = record_requests();
@@ -797,7 +764,6 @@ fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
 #[test]
 fn txn_resource_group_is_attached_to_pessimistic_lock_rpc_context() {
     use tidb_kv::transaction::LockWaitTime;
-    use tidb_kv::TxnResourceGroup;
     let store = Store::new();
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
     let (sent, recorder) = record_requests();
@@ -871,8 +837,6 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
     )
     .unwrap();
     let lock_for_update_ts = sent.lock().unwrap().locks[0].for_update_ts;
-    let statement_ts = update_for_update_ts(&store, &mut txn);
-    assert!(statement_ts > lock_for_update_ts);
     let outcome_start_ts = txn.start_ts();
     let outcome = txn
         .commit_mutations(
@@ -939,12 +903,11 @@ fn a_returning_value_lock_carries_the_rows_answer() {
         )
         .unwrap();
     assert_eq!(
-        acquired.values.get(b"row".as_slice()).map(|v| v.as_deref()),
+        acquired.get(b"row".as_slice()).map(|v| v.as_deref()),
         Some(Some(b"row-value".as_slice()))
     );
     assert_eq!(
         acquired
-            .values
             .get(b"absent".as_slice())
             .map(|v| v.as_deref()),
         Some(None)
@@ -1037,9 +1000,9 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
     txn.snapshot_get(b"stats-a", &call).unwrap();
     txn.snapshot_batch_get(&[b"stats-b".to_vec(), b"stats-c".to_vec()], &call)
         .unwrap();
-    assert_eq!(stats.rpc_count(tikv_client::SnapshotRpcCommand::Get), 1);
+    assert_eq!(stats.rpc_count(tikv_client::CmdType::Get), 1);
     assert_eq!(
-        stats.rpc_count(tikv_client::SnapshotRpcCommand::BatchGet),
+        stats.rpc_count(tikv_client::CmdType::BatchGet),
         1
     );
     let text = stats.to_string();
@@ -1051,7 +1014,7 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
     assert_eq!(txn.snapshot_point_rpc_counts(), (0, 0));
     txn.snapshot_get(b"stats-d", &call).unwrap();
     assert_eq!(txn.snapshot_point_rpc_counts(), (1, 0));
-    assert_eq!(stats.rpc_count(tikv_client::SnapshotRpcCommand::Get), 1);
+    assert_eq!(stats.rpc_count(tikv_client::CmdType::Get), 1);
     txn.rollback().unwrap();
 }
 
@@ -1071,7 +1034,7 @@ fn a_statements_own_statistics_leave_the_read_rules_in_force() {
         runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(stats))),
         ..Default::default()
     };
-    let gets = || [0, 1, 2].map(|i: usize| stats[i].rpc_count(tikv_client::SnapshotRpcCommand::Get));
+    let gets = || [0, 1, 2].map(|i: usize| stats[i].rpc_count(tikv_client::CmdType::Get));
     let read = |txn: &mut tidb_store_driver_txn::transaction::TikvTxn<StorePdClient>, key: &[u8]| {
         txn.snapshot_get(key, &call).unwrap();
         resource_group(sent.lock().unwrap().gets.last().unwrap().context.as_ref())
@@ -1082,7 +1045,7 @@ fn a_statements_own_statistics_leave_the_read_rules_in_force() {
     txn.set_snapshot_read_options(&options("one", &stats[1]));
     assert_eq!(read(&mut txn, b"b").as_deref(), Some("one"));
     assert_eq!(gets(), [1, 1, 0]);
-    txn.clear_snapshot_runtime_stats();
+    txn.set_runtime_stats(None);
     assert_eq!(read(&mut txn, b"c").as_deref(), Some("one"));
     assert_eq!(gets(), [1, 1, 0]);
     txn.set_snapshot_read_options(&options("two", &stats[2]));
@@ -1111,8 +1074,8 @@ fn nowait_fails_immediately_rather_than_queueing_behind_a_live_owner() {
         "{failure}"
     );
     assert!(started.elapsed() < Duration::from_secs(1));
-    waiter.rollback_statement_and_txn(&call).unwrap();
-    owner.rollback_statement_and_txn(&call).unwrap();
+    waiter.rollback().unwrap();
+    owner.rollback().unwrap();
 }
 
 /// A statement's lock-wait budget ends in a lock-wait timeout while the
@@ -1134,8 +1097,8 @@ fn an_exhausted_lock_wait_budget_reports_a_timeout() {
         .unwrap_err();
     // Go `ToTiDBErr`'s `ErrLockWaitTimeout`.
     assert!(tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.equal(Some(&*failure)), "{failure}");
-    waiter.rollback_statement_and_txn(&call).unwrap();
-    owner.rollback_statement_and_txn(&call).unwrap();
+    waiter.rollback().unwrap();
+    owner.rollback().unwrap();
 }
 
 /// A commit newer than the statement's `for_update_ts` is a statement-scoped
@@ -1157,14 +1120,14 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
     let failure = lock_keys_rv(&mut txn, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*failure)), "{failure}");
-    update_for_update_ts(&store, &mut txn);
-    let acquired = lock_keys_rv(&mut txn, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
+    let retry_ts = update_for_update_ts(&store, &mut txn);
+    let acquired = lock_keys_at(&mut txn, retry_ts, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call, true)
         .unwrap();
     assert_eq!(
-        acquired.values.get(b"k".as_slice()).map(|v| v.as_deref()),
+        acquired.get(b"k".as_slice()).map(|v| v.as_deref()),
         Some(Some(b"newer".as_slice()))
     );
-    txn.rollback_statement_and_txn(&call).unwrap();
+    txn.rollback().unwrap();
 }
 
 /// TiKV's deadlock detector proves the cycle two transactions form; the
@@ -1202,14 +1165,14 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
         tikv_client::error::chain(&*failure).any(|e| e.is::<tikv_client::DeadlockError>()),
         "{failure}"
     );
-    second.rollback_statement_and_txn(&call).unwrap();
+    second.rollback().unwrap();
     let (mut first, result) = waiter.join().unwrap();
     let woken = result.unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*woken)), "{woken}");
-    update_for_update_ts(&store, &mut first);
-    lock_keys_plain(&mut first, &[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call)
+    let retry_ts = update_for_update_ts(&store, &mut first);
+    lock_keys_at(&mut first, retry_ts, &[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call, false)
         .unwrap();
-    first.rollback_statement_and_txn(&call).unwrap();
+    first.rollback().unwrap();
 }
 
 /// Go `SetTxnOption` / `prepareTxn`: a transaction's requests carry the
@@ -1309,12 +1272,15 @@ fn store_facade_requests_carry_the_published_resource_group() {
 /// statement's later locks are ordinary ones.
 #[test]
 fn a_cancelled_fair_locking_releases_the_statement_locks() {
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(20)).0;
     let mut txn = pessimistic(&store);
     lock_keys_plain(&mut txn, &[b"prior".to_vec()], LockWaitTime::NoWait, &call).unwrap();
-    txn.set_fair_locking(true);
+    txn.start_fair_locking().unwrap();
     lock_keys_plain(&mut txn, &[b"taken".to_vec()], LockWaitTime::NoWait, &call).unwrap();
     txn.cancel_fair_locking().unwrap();
     assert!(!txn.is_in_fair_locking_mode());
@@ -1323,14 +1289,14 @@ fn a_cancelled_fair_locking_releases_the_statement_locks() {
     let mut other = pessimistic(&store);
     // unistore answers a waiter that a release wakes with a write conflict,
     // at which the statement asks again.
-    while let Err(error) = lock_keys_plain(&mut other, &[b"taken".to_vec()], LockWaitTime::AlwaysWait, &call) {
+    let mut ts = other.start_ts();
+    while let Err(error) = lock_keys_at(&mut other, ts, &[b"taken".to_vec()], LockWaitTime::AlwaysWait, &call, false) {
         assert!(format!("{error:?}").starts_with("WriteConflict"), "{error:?}");
-        update_for_update_ts(&store, &mut other);
+        ts = update_for_update_ts(&store, &mut other);
     }
-    other.rollback_statement_and_txn(&call).unwrap();
+    other.rollback().unwrap();
     lock_keys_plain(&mut txn, &[b"later".to_vec()], LockWaitTime::NoWait, &call).unwrap();
-    assert!(!txn.is_statement_locking());
-    txn.finish_statement(true).unwrap();
+    assert!(!txn.is_in_fair_locking_mode());
     assert_eq!(txn.locked_keys(), vec![b"later".to_vec(), b"prior".to_vec()]);
-    txn.rollback_statement_and_txn(&call).unwrap();
+    txn.rollback().unwrap();
 }

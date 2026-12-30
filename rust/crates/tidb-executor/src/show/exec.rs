@@ -131,7 +131,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             &[tidb_sqlescape::SqlArg::from(go_to_lower(database).as_str())],
         )?;
         rows.retain(|row| {
-            let name = go_to_lower(tidb_datatype::datum_text::sysvar_datum_text(&row[0]).unwrap_or_default());
+            let name = go_to_lower(row[0].text().unwrap_or_default());
             crate::show::extractor_admits(extractor, &name, &name)
         });
         Ok(rows)
@@ -200,7 +200,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// Go `fetchShowSessionStates` over `EncodeStates`.
     fn fetch_show_session_states(&self) -> Result<Vec<Vec<Datum>>, DriverError>;
     /// Go `fetchShowClusterConfigs`.
-    fn fetch_cluster_config(
+    fn fetch_show_cluster_configs(
         &mut self,
         filters: &[tidb_planner::memtable_predicate_extractor::ClusterTableFilter],
     ) -> Result<Vec<Vec<Datum>>, DriverError>;
@@ -325,16 +325,15 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     text(&info.table),
                     info.partition.as_deref().map_or(Datum::Null, text),
                     state
-                        .filter(|state| state.group.leader_store_id != 0)
+                        .filter(|state| state.leader_store_id != 0)
                         .map_or(Datum::Null, |state| {
-                            Datum::UInt(state.group.leader_store_id)
+                            Datum::UInt(state.leader_store_id)
                         }),
                     state
-                        .filter(|state| !state.group.voter_store_ids.is_empty())
+                        .filter(|state| !state.voter_store_ids.is_empty())
                         .map_or(Datum::Null, |state| {
                             text(
                                 &state
-                                    .group
                                     .voter_store_ids
                                     .iter()
                                     .map(u64::to_string)
@@ -354,7 +353,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     state.map_or(Datum::Null, |state| Datum::Int(state.affinity_region_count)),
                     // Go dae13f380e6: PD's policy, `auto` when PD reports none.
                     state.map_or(Datum::Null, |state| {
-                        text(match state.group.balance_policy.as_str() {
+                        text(match state.balance_policy.as_str() {
                             "" => tidb_ast::TABLE_AFFINITY_POLICY_AUTO,
                             policy => policy,
                         })
@@ -389,7 +388,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             placement.as_deref(),
             read_only,
             contents.if_not_exists,
-            self.session_vars().sql_mode().has_ansi_quotes_mode(),
+            self.session_vars().sql_mode(),
         ))
     }
 
@@ -584,7 +583,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             T::Charset => Ok(crate::show::fetch_show_charset(self)),
             T::Collation => Ok(crate::show::fetch_show_collation(self, extractor)),
             T::Columns => self.fetch_show_columns(contents, extractor),
-            T::Config => self.fetch_cluster_config(&[Default::default()]),
+            T::Config => self.fetch_show_cluster_configs(&[Default::default()]),
             T::CreateTable => self.fetch_show_create_table(contents),
             T::CreateSequence => self.fetch_show_create_sequence(contents),
             T::CreateUser => {
@@ -763,11 +762,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         let Some(stored_name) = self
             .lock_catalog()?
             .table_in(database, table_name)
-            .map(|entry| match entry {
-                crate::TableEntry::Kv(table) if !table.name().is_empty() => table.name().to_owned(),
-                crate::TableEntry::View(view) => view.read().name.original().to_owned(),
-                _ => table_name.to_owned(),
-            })
+            .map(crate::TableEntry::stored_name)
         else {
             return Ok(());
         };
@@ -1075,40 +1070,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// alone.
     fn fetch_show_process_list(&self, full: bool) -> Vec<Vec<Datum>> {
         let rows = self.viewer_state().visible_process_rows(full);
-        let nullable_text = |value: String| {
-            if value.is_empty() {
-                Datum::Null
-            } else {
-                Datum::Bytes(value.into_bytes())
-            }
-        };
         rows.into_iter()
-            .map(|row| {
-                vec![
-                    Datum::UInt(row.id),
-                    Datum::Bytes(row.user.into_bytes()),
-                    Datum::Bytes(row.host.into_bytes()),
-                    // Go reports an unselected schema as SQL NULL.
-                    nullable_text(row.db),
-                    Datum::Bytes(row.command.into_bytes()),
-                    Datum::Int(i64::try_from(row.time).unwrap_or(i64::MAX)),
-                    Datum::Bytes(row.state.into_bytes()),
-                    // Go reports an idle connection's statement as NULL,
-                    // and truncates a running one to 100 runes without
-                    // FULL.
-                    // The text carries a byte that is not UTF-8 as its
-                    // `raw_bytes` escape; Go's string holds the byte.
-                    match row.info {
-                        Some(info) => Datum::Bytes(
-                            tidb_hack::raw_bytes::str_to_bytes(
-                                &tidb_sessmgr::truncate_process_info(&info, full),
-                            )
-                            .into_owned(),
-                        ),
-                        None => Datum::Null,
-                    },
-                ]
-            })
+            .map(|mut row| crate::memtable_reader::to_row_for_show(&mut row, full))
             .collect()
     }
 
@@ -1205,7 +1168,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
 }
 
 fn create_view_row(view: &tidb_model::TableInfo, sql_mode: tidb_mysql::SqlMode) -> Vec<Datum> {
-    let text = crate::show::create::construct_result_of_show_create_view(view, sql_mode.has_ansi_quotes_mode());
+    let text = crate::show::create::construct_result_of_show_create_view(view, sql_mode);
     vec![
         Datum::new_string_datum(view.name.original()),
         Datum::new_string_datum(text),
@@ -1216,7 +1179,7 @@ fn create_view_row(view: &tidb_model::TableInfo, sql_mode: tidb_mysql::SqlMode) 
 
 fn create_sequence_row(sequence: &tidb_table::sequence::SequenceDef, sql_mode: tidb_mysql::SqlMode) -> Vec<Datum> {
     vec![
-        Datum::new_string_datum(sequence.name.as_str()),
+        Datum::new_string_datum(sequence.meta.read().name.original()),
         Datum::new_string_datum(crate::show_create_sequence(sequence, sql_mode)),
     ]
 }

@@ -42,7 +42,6 @@ tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-autoid = { path = "../tidb-autoid" }
-tidb-lexer = { path = "../tidb-lexer" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
 tidb-variable = { path = "../tidb-variable" }
@@ -65,6 +64,7 @@ tidb-expr = { path = "../tidb-expr" }
 tidb-model = { path = "../tidb-model" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-mysql = { path = "../tidb-mysql" }
+tidb-stringutil = { path = "../tidb-stringutil" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-ttl = { path = "../tidb-ttl" }
 tidb-util = { path = "../tidb-util" }

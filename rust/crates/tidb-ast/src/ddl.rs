@@ -14,7 +14,7 @@
 //! `CREATE`/`ALTER`/`RENAME`/`DROP TABLE` statements and their restore.
 
 use crate::expr::restore_keyword;
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{push_name_path, restore_list, write_name, write_string};
 use crate::{CiString, Expr, RestoreContext};
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,7 @@ pub use alter::drop_check::DropCheck;
 pub use alter::drop_foreign_key::DropForeignKey;
 pub use alter::drop_primary_key::DropPrimaryKey;
 pub use alter::index_visibility::AlterIndexVisibility;
-pub use alter::lock::{AlterTableLock, AlterTableLockMode};
+pub use alter::lock::{AlterTableLock, LockType};
 pub use alter::rename_column::RenameColumn;
 pub use alter::rename_index::RenameIndex;
 pub use alter::ttl::AlterTableRemoveTtl;
@@ -116,7 +116,7 @@ impl From<&IndexOptions> for IndexOption {
                 Some(crate::IndexVisibility::Visible) => 1,
                 Some(crate::IndexVisibility::Invisible) => Self::INVISIBLE,
             },
-            primary_key_tp: options.primary_key_storage.map_or(0, crate::PrimaryKeyStorage::tp),
+            primary_key_tp: options.primary_key_tp.tp(),
             global: options.global,
             secondary_engine_attr: options.secondary_engine_attribute.clone().unwrap_or_default(),
             add_columnar_replica_on_demand: options.add_columnar_replica_on_demand,
@@ -131,13 +131,13 @@ impl IndexOption {
     /// Go `IndexOption.FillLegacyFullTextParserName`: names the parser for an
     /// older owner of the job, which knows STANDARD and MULTILINGUAL only.
     pub fn fill_legacy_full_text_parser_name(&mut self) {
-        use crate::index_full_text::{full_text_parser_sql_name, full_text_parser_type};
+        use crate::index_full_text::{sql_name, full_text_parser_type};
         let Some(parser) = &self.full_text_parser else {
             return;
         };
         self.parser_name = match parser.parser_type.as_str() {
             known @ (full_text_parser_type::STANDARD_V1 | full_text_parser_type::MULTILINGUAL_V1) => {
-                CiString::from(full_text_parser_sql_name(known))
+                CiString::from(sql_name(known))
             }
             _ => CiString::default(),
         };
@@ -277,7 +277,7 @@ pub use create_split::CreateTableSplit;
 #[path = "ddl/create.rs"]
 mod create;
 pub use create::{
-    CreateTableAsQuery, OnDuplicateKeyHandlingType, CreateTableStmt, CreateTableTemporary,
+    CreateTableAsQuery, OnDuplicateKeyHandlingType, CreateTableStmt, TemporaryKeyword,
 };
 
 // Partition payloads are shared by CREATE/ALTER table grammar, but their
@@ -297,8 +297,8 @@ pub use partition::{
 #[path = "ddl_index.rs"]
 mod index;
 pub use index::{
-    ForeignKeyConstraintDefinition, MatchType, ReferenceDef, IndexAlgorithm,
-    IndexConstraintDefinition, IndexConstraintKind, IndexKind, IndexLock, IndexOnlineDdl,
+    ForeignKeyConstraintDefinition, MatchType, ReferenceDef,
+    IndexConstraintDefinition, IndexConstraintKind, IndexKind, IndexOnlineDdl,
     IndexOptions, IndexPreSplitRegions, IndexVisibility,
 };
 
@@ -340,7 +340,7 @@ impl DropIndexStmt {
                 out.push_str("IF EXISTS ");
             });
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         out.push_str(" ON ");
         crate::select::restore_table_name(&self.table, out, context);
         if self.online != IndexOnlineDdl::default() {
@@ -364,14 +364,11 @@ pub struct RenameTableStmt {
 impl RenameTableStmt {
     pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("RENAME TABLE ");
-        for (i, (old, new)) in self.pairs.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
+        restore_list(out, self.pairs.iter(), ", ", |out, (old, new)| {
             crate::select::restore_table_name(old, out, context);
             out.push_str(" TO ");
             crate::select::restore_table_name(new, out, context);
-        }
+        });
     }
 }
 
@@ -384,7 +381,7 @@ impl RenameTableStmt {
 pub struct DropTableStmt {
     /// The `TEMPORARY` / `GLOBAL TEMPORARY` modifier (restored before
     /// `TABLE`). Execution splits session-local targets from persisted ones.
-    pub temporary: DropTemporary,
+    pub temporary: TemporaryKeyword,
     /// Suppresses the "table doesn't exist" error for any name in `names`
     /// that isn't in the catalog — each name is still checked
     /// independently, so a mix of existing and missing names still drops
@@ -395,25 +392,12 @@ pub struct DropTableStmt {
     pub names: Vec<crate::NamePath>,
 }
 
-/// The temporary-ness of a `DROP ... TABLE` (`DROP TABLE` vs `DROP
-/// TEMPORARY TABLE` vs `DROP GLOBAL TEMPORARY TABLE`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DropTemporary {
-    /// A plain `DROP TABLE`.
-    #[default]
-    None,
-    /// `DROP TEMPORARY TABLE`.
-    Local,
-    /// `DROP GLOBAL TEMPORARY TABLE`.
-    Global,
-}
-
 impl DropTableStmt {
     pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str(match self.temporary {
-            DropTemporary::None => "DROP TABLE ",
-            DropTemporary::Local => "DROP TEMPORARY TABLE ",
-            DropTemporary::Global => "DROP GLOBAL TEMPORARY TABLE ",
+            TemporaryKeyword::None => "DROP TABLE ",
+            TemporaryKeyword::Local => "DROP TEMPORARY TABLE ",
+            TemporaryKeyword::Global => "DROP GLOBAL TEMPORARY TABLE ",
         });
         if self.if_exists {
             out.push_str("IF EXISTS ");
@@ -480,10 +464,10 @@ impl IndexPart {
                 parsers,
             } => {
                 for part in qualifier {
-                    out.push_str(&back_quote(part));
+                    write_name(out, part);
                     out.push('.');
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 if let Some(prefix_len) = prefix_len.filter(|prefix_len| *prefix_len > 0) {
                     out.push('(');
                     out.push_str(&prefix_len.to_string());
@@ -494,12 +478,7 @@ impl IndexPart {
                 }
                 if !parsers.is_empty() {
                     out.push_str(" WITH (");
-                    for (index, parser) in parsers.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
-                        parser.restore_into(out);
-                    }
+                    restore_list(out, parsers.iter(), ", ", |out, parser| parser.restore_into(out));
                     out.push(')');
                 }
             }
@@ -549,7 +528,7 @@ impl CreateIndexStmt {
                 out.push_str("IF NOT EXISTS ");
             });
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         out.push_str(" ON ");
         crate::select::restore_table_name(&self.table, out, context);
         out.push(' ');
@@ -569,12 +548,7 @@ impl CreateIndexStmt {
 
 fn push_index_parts(out: &mut String, parts: &[IndexPart]) {
     out.push('(');
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        part.restore_into(out);
-    }
+    restore_list(out, parts.iter(), ", ", |out, part| part.restore_into(out));
     out.push(')');
 }
 
@@ -616,12 +590,7 @@ impl SplitOption {
         match self {
             Self::By(points) => {
                 out.push_str("BY ");
-                for (point_index, point) in points.iter().enumerate() {
-                    if point_index != 0 {
-                        out.push(',');
-                    }
-                    push_split_tuple(out, point);
-                }
+                restore_list(out, points.iter(), ",", |out, point| push_split_tuple(out, point));
             }
             Self::Between {
                 lower,
@@ -658,7 +627,7 @@ impl SplitTarget {
             Self::PrimaryKey => out.push_str("PRIMARY KEY "),
             Self::Index(name) => {
                 out.push_str("INDEX ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push(' ');
             }
         }
@@ -699,17 +668,12 @@ impl SplitRegionStmt {
         crate::select::restore_table_name(&self.table, out, context);
         if !self.partitions.is_empty() {
             out.push_str(" PARTITION(");
-            for (index, partition) in self.partitions.iter().enumerate() {
-                if index != 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&back_quote(partition));
-            }
+            restore_list(out, self.partitions.iter(), ", ", |out, partition| write_name(out, partition));
             out.push(')');
         }
         if let Some(index) = &self.index {
             out.push_str(" INDEX ");
-            out.push_str(&back_quote(index));
+            write_name(out, index);
         }
         out.push(' ');
         self.option.restore_into(out);
@@ -721,12 +685,7 @@ impl SplitRegionStmt {
 /// `ROW(...)`, even when a tuple contains multiple values.
 fn push_split_tuple(out: &mut String, values: &[Expr]) {
     out.push('(');
-    for (index, value) in values.iter().enumerate() {
-        if index != 0 {
-            out.push(',');
-        }
-        value.restore_into(out);
-    }
+    restore_list(out, values.iter(), ",", |out, value| value.restore_into(out));
     out.push(')');
 }
 
@@ -835,9 +794,7 @@ impl AttributesSpec {
         out.push_str("ATTRIBUTES=");
         match &self.attributes {
             Some(attributes) => {
-                out.push('\'');
-                out.push_str(&double_quotes(attributes));
-                out.push('\'');
+                write_string(out, attributes);
             }
             None => out.push_str("DEFAULT"),
         }
@@ -853,10 +810,11 @@ pub struct StatsOptionsSpec {
     pub options: Option<String>,
 }
 
-/// Online DDL algorithm selected by `ALTER TABLE ... ALGORITHM`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlterTableAlgorithm {
+/// Go `AlgorithmType`: the algorithm of a DDL operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AlgorithmType {
     /// Let TiDB select the algorithm.
+    #[default]
     Default,
     /// Copy the table.
     Copy,
@@ -866,8 +824,9 @@ pub enum AlterTableAlgorithm {
     Instant,
 }
 
-impl AlterTableAlgorithm {
-    fn sql(self) -> &'static str {
+impl AlgorithmType {
+    /// Go `AlgorithmType.String`.
+    pub fn sql(self) -> &'static str {
         match self {
             Self::Default => "DEFAULT",
             Self::Copy => "COPY",
@@ -882,9 +841,7 @@ impl StatsOptionsSpec {
         out.push_str("STATS_OPTIONS=");
         match &self.options {
             Some(options) => {
-                out.push('\'');
-                out.push_str(&double_quotes(options));
-                out.push('\'');
+                write_string(out, options);
             }
             None => out.push_str("DEFAULT"),
         }
@@ -1044,15 +1001,15 @@ impl AlterTableAction {
                         out.push_str("IF EXISTS ");
                     });
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             AlterTableAction::DropForeignKey(action) => {
                 out.push_str("DROP FOREIGN KEY ");
-                out.push_str(&back_quote(&action.name));
+                write_name(out, &action.name);
             }
             AlterTableAction::DropCheck(action) => {
                 out.push_str("DROP CHECK ");
-                out.push_str(&back_quote(&action.name));
+                write_name(out, &action.name);
             }
             AlterTableAction::Lock(action) => {
                 out.push_str("LOCK = ");
@@ -1060,13 +1017,13 @@ impl AlterTableAction {
             }
             AlterTableAction::AlterIndexVisibility(action) => {
                 out.push_str("ALTER INDEX ");
-                out.push_str(&back_quote(&action.name));
+                write_name(out, &action.name);
                 out.push(' ');
                 out.push_str(action.visibility.sql());
             }
             AlterTableAction::AlterCheck(action) => {
                 out.push_str("ALTER CHECK ");
-                out.push_str(&back_quote(&action.name));
+                write_name(out, &action.name);
                 out.push_str(if action.enforced {
                     " ENFORCED"
                 } else {
@@ -1090,15 +1047,15 @@ impl AlterTableAction {
             }
             AlterTableAction::RenameIndex(action) => {
                 out.push_str("RENAME INDEX ");
-                out.push_str(&back_quote(&action.from));
+                write_name(out, &action.from);
                 out.push_str(" TO ");
-                out.push_str(&back_quote(&action.to));
+                write_name(out, &action.to);
             }
             AlterTableAction::RenameColumn(action) => {
                 out.push_str("RENAME COLUMN ");
-                out.push_str(&back_quote(&action.from));
+                write_name(out, &action.from);
                 out.push_str(" TO ");
-                out.push_str(&back_quote(&action.to));
+                write_name(out, &action.to);
             }
             AlterTableAction::ModifyColumn {
                 if_exists,
@@ -1133,12 +1090,7 @@ impl AlterTableAction {
             }
             AlterTableAction::OrderByColumns { items } => {
                 out.push_str("ORDER BY ");
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    item.restore_into(out);
-                }
+                restore_list(out, items.iter(), ",", |out, item| item.restore_into(out));
             }
             AlterTableAction::RenameTable { new_name } => {
                 out.push_str("RENAME AS ");
@@ -1251,19 +1203,14 @@ impl AlterTableAction {
                 if *if_not_exists {
                     out.push_str("IF NOT EXISTS ");
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push(' ');
                 out.push_str(match stats_type {
                     crate::ExtendedStatsType::Cardinality => "CARDINALITY(",
                     crate::ExtendedStatsType::Dependency => "DEPENDENCY(",
                     crate::ExtendedStatsType::Correlation => "CORRELATION(",
                 });
-                for (index, column) in columns.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    crate::util::push_name_path(out, column);
-                }
+                restore_list(out, columns.iter(), ", ", |out, column| crate::util::push_name_path(out, column));
                 out.push(')');
             }
             AlterTableAction::DropStatistics { if_exists, name } => {
@@ -1271,7 +1218,7 @@ impl AlterTableAction {
                 if *if_exists {
                     out.push_str("IF EXISTS ");
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             AlterTableAction::WithValidation => out.push_str("WITH VALIDATION"),
             AlterTableAction::WithoutValidation => out.push_str("WITHOUT VALIDATION"),
@@ -1296,14 +1243,9 @@ impl AlterTableAction {
                 out.push_str(&count.to_string());
                 if !labels.is_empty() {
                     out.push_str(" LOCATION LABELS ");
-                    for (index, label) in labels.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
-                        out.push('\'');
-                        out.push_str(&double_quotes(label));
-                        out.push('\'');
-                    }
+                    restore_list(out, labels.iter(), ", ", |out, label| {
+                        write_string(out, label);
+                    });
                 }
             }
             AlterTableAction::SplitRegion { target, option } => {
@@ -1360,7 +1302,7 @@ pub enum AlterTableAction {
     /// node and visitor boundary.
     SetStatsOptions(StatsOptionsSpec),
     /// `ALGORITHM [=] {DEFAULT|COPY|INPLACE|INSTANT}`.
-    Algorithm(AlterTableAlgorithm),
+    Algorithm(AlgorithmType),
     /// `READ ONLY` when true and `READ WRITE` when false.
     ReadOnly(bool),
     /// Bare `FORCE`; FORCE auto-ID options remain typed table options.
@@ -1600,12 +1542,7 @@ impl CompactTableStmt {
         out.push_str(" COMPACT");
         if !self.partition_names.is_empty() {
             out.push_str(" PARTITION ");
-            for (index, partition) in self.partition_names.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&back_quote(partition));
-            }
+            restore_list(out, self.partition_names.iter(), ",", |out, partition| write_name(out, partition));
         }
         match self.replica_kind {
             CompactReplicaKind::All => {}
@@ -1615,27 +1552,7 @@ impl CompactTableStmt {
     }
 }
 
-impl crate::Visitable for CompactTableStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        if !crate::Visitable::accept(&mut self.replica_kind, visitor) {
-            return false;
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        if !crate::Visitable::accept_ref(&self.replica_kind, visitor) {
-            return false;
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct CompactTableStmt { replica_kind, .. });
 
 /// Go's `CompactReplicaKind` enum used by `ALTER TABLE ... COMPACT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1737,1211 +1654,103 @@ impl TableConstraint {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct DropIndexStmt { is_hypo: _, if_exists: _, name: _, table: _, online });
+crate::visitable!(struct RenameTableStmt { pairs: _ });
+crate::visitable!(struct DropTableStmt { temporary, if_exists: _, names: _ });
 
-impl crate::Visitable for DropIndexStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            is_hypo,
-            if_exists,
-            name,
-            table,
-            online,
-        } = self;
-        if !crate::Visitable::accept(online, visitor) {
-            return false;
-        }
-        let _ = is_hypo;
-        let _ = if_exists;
-        let _ = name;
-        let _ = table;
-        let _ = online;
-        visitor.leave(self)
-    }
+crate::visitable!(enum IndexPart {
+    Column { qualifier: _, name: _, prefix_len: _, desc: _, parsers: _ },
+    Expr { expr, desc: _ },
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            is_hypo,
-            if_exists,
-            name,
-            table,
-            online,
-        } = self;
-        if !crate::Visitable::accept_ref(online, visitor) {
-            return false;
-        }
-        let _ = is_hypo;
-        let _ = if_exists;
-        let _ = name;
-        let _ = table;
-        let _ = online;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct CreateIndexStmt {
+    kind, if_not_exists: _, name: _, table: _, parts, options, online,
+});
 
-impl crate::Visitable for RenameTableStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { pairs } = self;
-        let _ = pairs;
-        visitor.leave(self)
-    }
+crate::visitable!(struct AlterTableStmt { name: _, actions });
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { pairs } = self;
-        let _ = pairs;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum SplitOption {
+    By(child),
+    Between { lower, upper, regions: _ },
+});
 
-impl crate::Visitable for DropTableStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            temporary,
-            if_exists,
-            names,
-        } = self;
-        if !crate::Visitable::accept(temporary, visitor) {
-            return false;
-        }
-        let _ = temporary;
-        let _ = if_exists;
-        let _ = names;
-        visitor.leave(self)
-    }
+crate::visitable!(enum SplitTarget {
+    Table,
+    PrimaryKey,
+    Index(_),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            temporary,
-            if_exists,
-            names,
-        } = self;
-        if !crate::Visitable::accept_ref(temporary, visitor) {
-            return false;
-        }
-        let _ = temporary;
-        let _ = if_exists;
-        let _ = names;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct SplitRegionStmt {
+    region_for: _, partition_syntax: _, table: _, partitions: _, index: _, option,
+});
 
-impl crate::Visitable for DropTemporary {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Local => {}
-            Self::Global => {}
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(struct AttributesSpec { attributes: _ });
+crate::visitable!(struct StatsOptionsSpec { options: _ });
+crate::visitable!(leaf AlgorithmType);
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Local => {}
-            Self::Global => {}
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum AlterTableAction {
+    RemoveTtl(child),
+    Cache(child),
+    SetTableOptions { options },
+    ConvertCharacterSet { charset: _, collation: _ },
+    SetAttributes(child),
+    SetAffinityPolicy { policy: _, no_backslash_escapes: _ },
+    SetStatsOptions(child),
+    Algorithm(child),
+    ReadOnly(_),
+    SecondaryLoad(_),
+    TablespaceImport(_),
+    Force,
+    AddStatistics { if_not_exists: _, name: _, stats_type, columns: _ },
+    DropStatistics { if_exists: _, name: _ },
+    WithValidation,
+    WithoutValidation,
+    SetKeysEnabled(_),
+    AddColumn { if_not_exists: _, column, position },
+    AddColumns { if_not_exists: _, columns, constraints },
+    DropColumn { if_exists: _, name: _ },
+    DropPrimaryKey(child),
+    DropIndex { if_exists: _, name: _ },
+    DropForeignKey(child),
+    DropCheck(child),
+    Lock(child),
+    AlterIndexVisibility(child),
+    AlterCheck(child),
+    AlterColumnDefault(child),
+    RenameIndex(child),
+    RenameColumn(child),
+    ModifyColumn { if_exists: _, column, position },
+    ChangeColumn { if_exists: _, old_name: _, column, position },
+    OrderByColumns { items },
+    RenameTable { new_name: _ },
+    AddIndexConstraint(child),
+    AddForeignKey(child),
+    AddCheck(child),
+    Partition(child),
+    SetTiFlashReplica { hypo: _, count: _, labels: _ },
+    SplitRegion { target, option },
+    MaskingPolicy(child),
+});
 
-impl crate::Visitable for IndexPart {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Column {
-                qualifier,
-                name,
-                prefix_len,
-                desc,
-                parsers,
-            } => {
-                let _ = parsers;
-                let _ = qualifier;
-                let _ = name;
-                let _ = prefix_len;
-                let _ = desc;
-            }
-            Self::Expr { expr, desc } => {
-                if !crate::Visitable::accept(expr, visitor) {
-                    return false;
-                }
-                let _ = expr;
-                let _ = desc;
-            }
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(struct AlterOrderItem { column: _, desc: _ });
+crate::visitable!(leaf CompactReplicaKind);
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Column {
-                qualifier,
-                name,
-                prefix_len,
-                desc,
-                parsers,
-            } => {
-                let _ = parsers;
-                let _ = qualifier;
-                let _ = name;
-                let _ = prefix_len;
-                let _ = desc;
-            }
-            Self::Expr { expr, desc } => {
-                if !crate::Visitable::accept_ref(expr, visitor) {
-                    return false;
-                }
-                let _ = expr;
-                let _ = desc;
-            }
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum ColumnPosition {
+    Default,
+    First,
+    After(_),
+});
 
-impl crate::Visitable for CreateIndexStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            kind,
-            if_not_exists,
-            name,
-            table,
-            parts,
-            options,
-            online,
-        } = self;
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        for value in parts.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(options, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(online, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = table;
-        let _ = parts;
-        let _ = options;
-        let _ = online;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            kind,
-            if_not_exists,
-            name,
-            table,
-            parts,
-            options,
-            online,
-        } = self;
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        for value in parts.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(options, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(online, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = table;
-        let _ = parts;
-        let _ = options;
-        let _ = online;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterTableStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name, actions } = self;
-        for value in actions.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = name;
-        let _ = actions;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name, actions } = self;
-        for value in actions.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = name;
-        let _ = actions;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SplitOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::By(field_0) => {
-                for value in field_0.iter_mut() {
-                    for value in value.iter_mut() {
-                        if !crate::Visitable::accept(value, visitor) {
-                            return false;
-                        }
-                    }
-                }
-                let _ = field_0;
-            }
-            Self::Between {
-                lower,
-                upper,
-                regions,
-            } => {
-                for value in lower.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in upper.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = lower;
-                let _ = upper;
-                let _ = regions;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::By(field_0) => {
-                for value in field_0.iter() {
-                    for value in value.iter() {
-                        if !crate::Visitable::accept_ref(value, visitor) {
-                            return false;
-                        }
-                    }
-                }
-                let _ = field_0;
-            }
-            Self::Between {
-                lower,
-                upper,
-                regions,
-            } => {
-                for value in lower.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in upper.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = lower;
-                let _ = upper;
-                let _ = regions;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SplitTarget {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table => {}
-            Self::PrimaryKey => {}
-            Self::Index(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table => {}
-            Self::PrimaryKey => {}
-            Self::Index(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SplitRegionStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            region_for,
-            partition_syntax,
-            table,
-            partitions,
-            index,
-            option,
-        } = self;
-        if !crate::Visitable::accept(option, visitor) {
-            return false;
-        }
-        let _ = region_for;
-        let _ = partition_syntax;
-        let _ = table;
-        let _ = partitions;
-        let _ = index;
-        let _ = option;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            region_for,
-            partition_syntax,
-            table,
-            partitions,
-            index,
-            option,
-        } = self;
-        if !crate::Visitable::accept_ref(option, visitor) {
-            return false;
-        }
-        let _ = region_for;
-        let _ = partition_syntax;
-        let _ = table;
-        let _ = partitions;
-        let _ = index;
-        let _ = option;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AttributesSpec {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { attributes } = self;
-        let _ = attributes;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { attributes } = self;
-        let _ = attributes;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for StatsOptionsSpec {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { options } = self;
-        let _ = options;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { options } = self;
-        let _ = options;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterTableAlgorithm {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterTableAction {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::RemoveTtl(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Cache(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetTableOptions { options } => {
-                for value in options.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = options;
-            }
-            Self::ConvertCharacterSet { charset, collation } => {
-                let _ = charset;
-                let _ = collation;
-            }
-            Self::SetAttributes(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetAffinityPolicy {
-                policy,
-                no_backslash_escapes,
-            } => {
-                let _ = policy;
-                let _ = no_backslash_escapes;
-            }
-            Self::SetStatsOptions(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Algorithm(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ReadOnly(field_0)
-            | Self::SecondaryLoad(field_0)
-            | Self::TablespaceImport(field_0) => {
-                let _ = field_0;
-            }
-            Self::Force => {}
-            Self::AddStatistics {
-                if_not_exists,
-                name,
-                stats_type,
-                columns,
-            } => {
-                if !crate::Visitable::accept(stats_type, visitor) {
-                    return false;
-                }
-                let _ = if_not_exists;
-                let _ = name;
-                let _ = stats_type;
-                let _ = columns;
-            }
-            Self::DropStatistics { if_exists, name } => {
-                let _ = if_exists;
-                let _ = name;
-            }
-            Self::WithValidation => {}
-            Self::WithoutValidation => {}
-            Self::SetKeysEnabled(field_0) => {
-                let _ = field_0;
-            }
-            Self::AddColumn {
-                if_not_exists,
-                column,
-                position,
-            } => {
-                if !crate::Visitable::accept(column, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept(position, visitor) {
-                    return false;
-                }
-                let _ = if_not_exists;
-                let _ = column;
-                let _ = position;
-            }
-            Self::AddColumns {
-                if_not_exists,
-                columns,
-                constraints,
-            } => {
-                for value in columns.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in constraints.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = if_not_exists;
-                let _ = columns;
-                let _ = constraints;
-            }
-            Self::DropColumn { if_exists, name } => {
-                let _ = if_exists;
-                let _ = name;
-            }
-            Self::DropPrimaryKey(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropIndex { if_exists, name } => {
-                let _ = if_exists;
-                let _ = name;
-            }
-            Self::DropForeignKey(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropCheck(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Lock(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterIndexVisibility(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterCheck(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterColumnDefault(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RenameIndex(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RenameColumn(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ModifyColumn {
-                if_exists,
-                column,
-                position,
-            } => {
-                if !crate::Visitable::accept(column, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept(position, visitor) {
-                    return false;
-                }
-                let _ = if_exists;
-                let _ = column;
-                let _ = position;
-            }
-            Self::ChangeColumn {
-                if_exists,
-                old_name,
-                column,
-                position,
-            } => {
-                if !crate::Visitable::accept(column, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept(position, visitor) {
-                    return false;
-                }
-                let _ = if_exists;
-                let _ = old_name;
-                let _ = column;
-                let _ = position;
-            }
-            Self::OrderByColumns { items } => {
-                for value in items.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = items;
-            }
-            Self::RenameTable { new_name } => {
-                let _ = new_name;
-            }
-            Self::AddIndexConstraint(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AddForeignKey(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AddCheck(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Partition(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetTiFlashReplica {
-                hypo,
-                count,
-                labels,
-            } => {
-                let _ = hypo;
-                let _ = count;
-                let _ = labels;
-            }
-            Self::SplitRegion { target, option } => {
-                if !crate::Visitable::accept(target, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept(option, visitor) {
-                    return false;
-                }
-                let _ = target;
-                let _ = option;
-            }
-            Self::MaskingPolicy(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::RemoveTtl(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Cache(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetTableOptions { options } => {
-                for value in options.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = options;
-            }
-            Self::ConvertCharacterSet { charset, collation } => {
-                let _ = charset;
-                let _ = collation;
-            }
-            Self::SetAttributes(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetAffinityPolicy {
-                policy,
-                no_backslash_escapes,
-            } => {
-                let _ = policy;
-                let _ = no_backslash_escapes;
-            }
-            Self::SetStatsOptions(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Algorithm(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ReadOnly(field_0)
-            | Self::SecondaryLoad(field_0)
-            | Self::TablespaceImport(field_0) => {
-                let _ = field_0;
-            }
-            Self::Force => {}
-            Self::AddStatistics {
-                if_not_exists,
-                name,
-                stats_type,
-                columns,
-            } => {
-                if !crate::Visitable::accept_ref(stats_type, visitor) {
-                    return false;
-                }
-                let _ = if_not_exists;
-                let _ = name;
-                let _ = stats_type;
-                let _ = columns;
-            }
-            Self::DropStatistics { if_exists, name } => {
-                let _ = if_exists;
-                let _ = name;
-            }
-            Self::WithValidation => {}
-            Self::WithoutValidation => {}
-            Self::SetKeysEnabled(field_0) => {
-                let _ = field_0;
-            }
-            Self::AddColumn {
-                if_not_exists,
-                column,
-                position,
-            } => {
-                if !crate::Visitable::accept_ref(column, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept_ref(position, visitor) {
-                    return false;
-                }
-                let _ = if_not_exists;
-                let _ = column;
-                let _ = position;
-            }
-            Self::AddColumns {
-                if_not_exists,
-                columns,
-                constraints,
-            } => {
-                for value in columns.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in constraints.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = if_not_exists;
-                let _ = columns;
-                let _ = constraints;
-            }
-            Self::DropColumn { if_exists, name } => {
-                let _ = if_exists;
-                let _ = name;
-            }
-            Self::DropPrimaryKey(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropIndex { if_exists, name } => {
-                let _ = if_exists;
-                let _ = name;
-            }
-            Self::DropForeignKey(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropCheck(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Lock(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterIndexVisibility(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterCheck(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterColumnDefault(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RenameIndex(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RenameColumn(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ModifyColumn {
-                if_exists,
-                column,
-                position,
-            } => {
-                if !crate::Visitable::accept_ref(column, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept_ref(position, visitor) {
-                    return false;
-                }
-                let _ = if_exists;
-                let _ = column;
-                let _ = position;
-            }
-            Self::ChangeColumn {
-                if_exists,
-                old_name,
-                column,
-                position,
-            } => {
-                if !crate::Visitable::accept_ref(column, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept_ref(position, visitor) {
-                    return false;
-                }
-                let _ = if_exists;
-                let _ = old_name;
-                let _ = column;
-                let _ = position;
-            }
-            Self::OrderByColumns { items } => {
-                for value in items.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = items;
-            }
-            Self::RenameTable { new_name } => {
-                let _ = new_name;
-            }
-            Self::AddIndexConstraint(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AddForeignKey(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AddCheck(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Partition(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetTiFlashReplica {
-                hypo,
-                count,
-                labels,
-            } => {
-                let _ = hypo;
-                let _ = count;
-                let _ = labels;
-            }
-            Self::SplitRegion { target, option } => {
-                if !crate::Visitable::accept_ref(target, visitor) {
-                    return false;
-                }
-                if !crate::Visitable::accept_ref(option, visitor) {
-                    return false;
-                }
-                let _ = target;
-                let _ = option;
-            }
-            Self::MaskingPolicy(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterOrderItem {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { column, desc } = self;
-        let _ = column;
-        let _ = desc;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { column, desc } = self;
-        let _ = column;
-        let _ = desc;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CompactReplicaKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::All => {}
-            Self::TiFlash => {}
-            Self::TiKv => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::All => {}
-            Self::TiFlash => {}
-            Self::TiKv => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ColumnPosition {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::First => {}
-            Self::After(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::First => {}
-            Self::After(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for TableConstraint {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Index(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Check(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ForeignKey(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Index(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Check(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ForeignKey(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum TableConstraint {
+    Index(child),
+    Check(child),
+    ForeignKey(child),
+});
 
 #[cfg(test)]
 mod tests {
     use super::DropIndexStmt;
-    use crate::{IndexAlgorithm, IndexLock, IndexOnlineDdl};
+    use crate::{AlgorithmType, IndexOnlineDdl, LockType};
 
     fn restore(statement: DropIndexStmt) -> String {
         let mut sql = String::new();
@@ -2958,8 +1767,8 @@ mod tests {
                 name: "idx`name".to_owned(),
                 table: crate::name_path(["app", "orders"]),
                 online: IndexOnlineDdl {
-                    algorithm: Some(IndexAlgorithm::Inplace),
-                    lock: Some(IndexLock::Exclusive),
+                    algorithm: AlgorithmType::Inplace,
+                    lock: LockType::Exclusive,
                 },
             }),
             "DROP INDEX IF EXISTS `idx``name` ON `app`.`orders` ALGORITHM = INPLACE LOCK = EXCLUSIVE"
@@ -2971,8 +1780,8 @@ mod tests {
                 name: "idx".to_owned(),
                 table: crate::name_path(["t"]),
                 online: IndexOnlineDdl {
-                    algorithm: None,
-                    lock: Some(IndexLock::Shared),
+                    algorithm: AlgorithmType::Default,
+                    lock: LockType::Shared,
                 },
             }),
             "DROP INDEX `idx` ON `t` LOCK = SHARED"

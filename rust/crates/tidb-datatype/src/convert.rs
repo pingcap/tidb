@@ -22,8 +22,8 @@ use tidb_goruntime::go_unicode::trim_space;
 use crate::datum_convert::diagnostics::Diagnostics;
 
 use crate::{
-    parse_mysql_duration, parse_time_from_num, round_float, BinaryJSON, BinaryLiteral,
-    ConversionFlags, Decimal, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType,
+    parse_mysql_duration, parse_time_from_num, round_float, BinaryJSON,
+    ConversionFlags, Decimal, FieldTypeCode, MySqlDuration, Time, TimeType,
     JSON_LITERAL_FALSE, JSON_LITERAL_NULL, JSON_TYPE_CODE_ARRAY, JSON_TYPE_CODE_DATE,
     JSON_TYPE_CODE_DATETIME, JSON_TYPE_CODE_DURATION, JSON_TYPE_CODE_FLOAT64, JSON_TYPE_CODE_INT64,
     JSON_TYPE_CODE_LITERAL, JSON_TYPE_CODE_OBJECT, JSON_TYPE_CODE_OPAQUE, JSON_TYPE_CODE_STRING,
@@ -580,88 +580,50 @@ pub fn float_string_to_integer_string(
     }
 }
 
-/// `getValidIntPrefix`.
-///
-/// `truncate_as_warning` mirrors the source `Context` truncation flag, and it
-/// is a parameter rather than a caller-side policy because the two policies
-/// return DIFFERENT VALUES. Go returns early with the *float* prefix when
-/// `HandleTruncate` turns the truncation into a statement error, and otherwise
-/// falls through to `floatStrToIntStr` and returns the *integer* prefix beside
-/// a warning: `"123..34"` is `"123."` in strict mode and `"123"` in warning
-/// mode. Handing the caller one prefix plus an error would make one of those
-/// two answers unreachable.
-pub fn valid_integer_prefix(
-    input: &str,
-    is_function_cast: bool,
-    truncate_as_warning: bool,
-) -> Result<Converted<String>, (String, ScalarConversionError)> {
-    if !is_function_cast {
-        let float = valid_float_prefix(input, false);
-        if float.truncated && !truncate_as_warning {
-            return Err((
-                float.value,
-                ScalarConversionError::InvalidUnsignedInteger(input.to_owned()),
-            ));
-        }
-        let event = float.truncated.then_some(ScalarConversionEvent::Truncated);
-        return float_string_to_integer_string(float.value(), input)
-            .map(|value| Converted { value, event });
-    }
-
-    let mut valid_len = 0;
-    for (index, byte) in input.bytes().enumerate() {
-        if matches!(byte, b'+' | b'-') && index == 0 {
-            continue;
-        }
-        if byte.is_ascii_digit() {
-            valid_len = index + 1;
-            continue;
-        }
-        break;
-    }
-    let value = if valid_len == 0 {
-        "0".to_owned()
-    } else {
-        input[..valid_len].to_owned()
-    };
-    if valid_len == 0 || valid_len != input.len() {
-        if truncate_as_warning {
-            return Ok(Converted::truncated(value));
-        }
-        return Err((
-            value,
-            ScalarConversionError::InvalidUnsignedInteger(input.to_owned()),
-        ));
-    }
-    Ok(Converted::exact(value))
+/// What Go `getValidIntPrefix` answers.
+pub struct IntPrefix {
+    /// The prefix, `"0"` when there is none.
+    pub value: String,
+    /// The text goes on past the prefix, which Go hands to
+    /// `Context.HandleTruncate`.
+    pub truncated: bool,
+    /// `floatStrToIntStr`'s range error, beside its saturated prefix.
+    pub error: Option<ScalarConversionError>,
 }
 
-/// `getValidIntPrefix`'s `isFuncCast` arm, byte for byte.
-///
-/// Go advances the valid length ONLY on a digit, so a leading `+`/`-` that no
-/// digit follows leaves the length at zero and the prefix becomes `"0"` -- the
-/// sign is never the accepted prefix on its own. Returns the prefix and
-/// whether the scan consumed the whole input, which is the `validLen == 0 ||
-/// validLen != len(str)` condition Go hands to `Context.HandleTruncate`.
-fn function_cast_integer_prefix(input: &[u8]) -> (String, bool) {
-    let mut valid_len = 0;
-    for (index, byte) in input.iter().copied().enumerate() {
-        if matches!(byte, b'+' | b'-') && index == 0 {
-            continue;
-        }
-        if byte.is_ascii_digit() {
-            valid_len = index + 1;
-            continue;
-        }
-        break;
+/// Go `getValidIntPrefix`'s `isFuncCast` arm: the sign and digits `input`
+/// starts with, `"0"` when no digit follows the sign, and whether the text
+/// goes on past them.
+pub fn func_cast_int_prefix(input: &[u8]) -> (&str, bool) {
+    let sign = usize::from(matches!(input.first(), Some(b'+' | b'-')));
+    let digits = input[sign..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if digits == 0 {
+        return ("0", true);
     }
-    let consumed_all = valid_len != 0 && valid_len == input.len();
-    let prefix = if valid_len == 0 {
-        "0".to_owned()
-    } else {
-        std::str::from_utf8(&input[..valid_len]).expect("a numeric prefix is ASCII").to_owned()
-    };
-    (prefix, consumed_all)
+    let valid = std::str::from_utf8(&input[..sign + digits]).expect("a numeric prefix is ASCII");
+    (valid, valid.len() != input.len())
+}
+
+/// Go `getValidIntPrefix`.
+///
+/// `truncate_as_warning` is `Context.HandleTruncate`'s answer: where the
+/// truncation is the statement's error Go returns the FLOAT prefix, else it
+/// goes on to `floatStrToIntStr`: `"123..34"` is `"123."` under strict mode
+/// and `"123"` beside a warning.
+pub fn get_valid_int_prefix(input: &[u8], is_function_cast: bool, truncate_as_warning: bool) -> IntPrefix {
+    if is_function_cast {
+        let (value, truncated) = func_cast_int_prefix(input);
+        return IntPrefix { value: value.to_owned(), truncated, error: None };
+    }
+    let float = valid_float_prefix(input, false);
+    let truncated = float.truncated();
+    if truncated && !truncate_as_warning {
+        return IntPrefix { value: float.value, truncated, error: None };
+    }
+    match float_string_to_integer_string(float.value(), input) {
+        Ok(value) => IntPrefix { value, truncated, error: None },
+        Err((value, error)) => IntPrefix { value, truncated, error: Some(error) },
+    }
 }
 
 /// `StrToInt`, preserving the best-effort value and truncation/overflow event.
@@ -695,29 +657,14 @@ pub(crate) fn str_to_int_reported(
     diagnostics: &mut crate::datum_convert::diagnostics::Diagnostics<'_, '_>,
 ) -> Converted<i64> {
     let input = trim_space(input);
-    let float = valid_float_prefix(input, is_function_cast);
-    if float.truncated() {
+    let IntPrefix { value: integer, truncated, error } =
+        get_valid_int_prefix(input, is_function_cast, truncate_as_warning);
+    if truncated && !is_function_cast {
         diagnostics.truncated_numeric_input(input);
     }
-    let mut function_cast_consumed_all = true;
-    let mut prefix_error = None;
-    let integer = if is_function_cast {
-        let (prefix, consumed_all) = function_cast_integer_prefix(input);
-        function_cast_consumed_all = consumed_all;
-        prefix
-    } else if float.truncated() && !truncate_as_warning {
-        float.value().to_owned()
-    } else {
-        match float_string_to_integer_string(float.value(), input) {
-            Ok(value) => value,
-            Err((value, error)) => {
-                // Go still ParseInts the bounded prefix. If that fails, its
-                // overflow replaces floatStrToIntStr's original-input error.
-                prefix_error = Some(ScalarConversionEvent::Overflow(error));
-                value
-            }
-        }
-    };
+    // Go still ParseInts the bounded prefix. If that fails, its overflow
+    // replaces floatStrToIntStr's original-input error.
+    let prefix_error = error.map(ScalarConversionEvent::Overflow);
     match integer.parse::<i64>() {
         Ok(value) if prefix_error.is_some() => {
             diagnostics.parsed_integer(prefix_error.as_ref());
@@ -726,7 +673,7 @@ pub(crate) fn str_to_int_reported(
                 event: prefix_error,
             }
         }
-        Ok(value) if float.truncated() || (is_function_cast && !function_cast_consumed_all) => {
+        Ok(value) if truncated => {
             Converted::truncated(value)
         }
         Ok(value) => Converted::exact(value),
@@ -774,31 +721,18 @@ pub(crate) fn str_to_uint_reported(
     diagnostics: &mut crate::datum_convert::diagnostics::Diagnostics<'_, '_>,
 ) -> Converted<u64> {
     let input = trim_space(input);
-    let float = valid_float_prefix(input, is_function_cast);
-    if float.truncated() {
+    let IntPrefix { value: integer, truncated, error } =
+        get_valid_int_prefix(input, is_function_cast, truncate_as_warning);
+    if truncated && !is_function_cast {
         diagnostics.truncated_numeric_input(input);
     }
-    let mut function_cast_consumed_all = true;
-    let mut prefix_error = None;
-    let integer = if is_function_cast {
-        let (prefix, consumed_all) = function_cast_integer_prefix(input);
-        function_cast_consumed_all = consumed_all;
-        prefix
-    } else if float.truncated() && !truncate_as_warning {
-        float.value().to_owned()
-    } else {
-        match float_string_to_integer_string(float.value(), input) {
-            Ok(value) => value,
-            Err((value, error)) => {
-                diagnostics.error(|| {
-                    crate::types_errors::ERR_OVERFLOW
-                        .generate(crate::types_errors::overflow_text("BIGINT", String::from_utf8_lossy(input)))
-                });
-                prefix_error = Some(ScalarConversionEvent::Overflow(error));
-                value
-            }
-        }
-    };
+    if error.is_some() {
+        diagnostics.error(|| {
+            crate::types_errors::ERR_OVERFLOW
+                .generate(crate::types_errors::overflow_text("BIGINT", String::from_utf8_lossy(input)))
+        });
+    }
+    let prefix_error = error.map(ScalarConversionEvent::Overflow);
     let unsigned = integer.strip_prefix('+').unwrap_or(&integer);
     if let Some(magnitude) = unsigned.strip_prefix('-') {
         if magnitude.bytes().any(|byte| byte != b'0') {
@@ -813,14 +747,14 @@ pub(crate) fn str_to_uint_reported(
                 ))),
             };
         }
-        return if float.truncated() {
+        return if truncated {
             Converted::truncated(0)
         } else {
             Converted::exact(0)
         };
     }
     match unsigned.parse::<u64>() {
-        Ok(value) if float.truncated() || (is_function_cast && !function_cast_consumed_all) => {
+        Ok(value) if truncated => {
             Converted {
                 value,
                 event: prefix_error.or(Some(ScalarConversionEvent::Truncated)),
@@ -901,18 +835,6 @@ pub fn str_to_datetime<TZ: chrono::TimeZone>(
             Converted::exact(parsed.time)
         }
     })
-}
-
-/// Go ParseDuration's value and truncation result with the caller's date policy.
-/// Unlike StrToDuration, this always produces TIME and rounds after extracting
-/// a datetime fallback's clock. The caller owns warning/error and NULL policy.
-pub fn parse_duration_with_flags<TZ: chrono::TimeZone>(
-    input: impl AsRef<[u8]>,
-    fsp: i64,
-    flags: ConversionFlags,
-    timezone: &TZ,
-) -> Result<Converted<MySqlDuration>, crate::DurationValueError> {
-    parse_duration_in_context(input, fsp, flags, timezone, |_| {})
 }
 
 /// Go `types.ParseDuration(ctx, str, fsp)` with the warning its datetime
@@ -1070,6 +992,20 @@ pub fn json_to_int(
     json_to_int_reported(json, unsigned, target, flags, &mut Diagnostics::new(None))
 }
 
+/// The check `ConvertJSONToInt` and `ConvertJSONToFloat` begin with: a JSON
+/// null, array, object, opaque or temporal value is no number.
+fn refuse_non_numeric_json(json: &BinaryJSON, target: &str, diagnostics: &mut Diagnostics<'_, '_>) -> bool {
+    let refused = json_non_numeric(json.type_code())
+        || (json.type_code() == JSON_TYPE_CODE_LITERAL && json.value().first() == Some(&JSON_LITERAL_NULL));
+    if refused {
+        diagnostics.truncate(|| {
+            tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
+                .generate(crate::types_errors::truncated_wrong_value_text(target, &json))
+        });
+    }
+    refused
+}
+
 pub(crate) fn json_to_int_reported(
     json: &BinaryJSON,
     unsigned: bool,
@@ -1077,14 +1013,7 @@ pub(crate) fn json_to_int_reported(
     flags: ConversionFlags,
     diagnostics: &mut Diagnostics<'_, '_>,
 ) -> Converted<i64> {
-    if json_non_numeric(json.type_code())
-        || (json.type_code() == JSON_TYPE_CODE_LITERAL
-            && json.value().first() == Some(&JSON_LITERAL_NULL))
-    {
-        diagnostics.truncate(|| {
-            tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                .generate(crate::types_errors::truncated_wrong_value_text("INTEGER", &json))
-        });
+    if refuse_non_numeric_json(json, "INTEGER", diagnostics) {
         return Converted::truncated(0);
     }
     let converted = match json.type_code() {
@@ -1190,14 +1119,7 @@ pub(crate) fn json_to_float_reported(
     json: &BinaryJSON,
     diagnostics: &mut Diagnostics<'_, '_>,
 ) -> Converted<f64> {
-    if json_non_numeric(json.type_code())
-        || (json.type_code() == JSON_TYPE_CODE_LITERAL
-            && json.value().first() == Some(&JSON_LITERAL_NULL))
-    {
-        diagnostics.truncate(|| {
-            tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                .generate(crate::types_errors::truncated_wrong_value_text("FLOAT", &json))
-        });
+    if refuse_non_numeric_json(json, "FLOAT", diagnostics) {
         return Converted::truncated(0.0);
     }
     match json.type_code() {
@@ -1331,63 +1253,28 @@ pub(crate) fn decimal_conversion_error(
     }
 }
 
-/// Typed replacement for Go `ToString(any)`.
-pub enum ScalarStringValue<'a> {
-    /// Boolean renders as `1` or `0`.
-    Bool(bool),
-    /// Signed integer.
-    Int(i64),
-    /// Unsigned integer.
-    Uint(u64),
-    /// Source float32 formatting.
-    Float32(f32),
-    /// Source float64 formatting.
-    Float64(f64),
-    /// UTF-8 string.
-    String(&'a str),
-    /// Raw byte string.
-    Bytes(&'a [u8]),
-    /// MySQL temporal.
-    Time(Time),
-    /// MySQL duration.
-    Duration(MySqlDuration),
-    /// Exact decimal.
-    Decimal(&'a Decimal),
-    /// Binary literal.
-    BinaryLiteral(&'a BinaryLiteral),
-    /// MySQL enum.
-    Enum(&'a MysqlEnum),
-    /// MySQL set.
-    Set(&'a MysqlSet),
-    /// Binary JSON.
-    Json(&'a BinaryJSON),
-}
-
-/// `ToString`.
-pub fn scalar_to_string(value: ScalarStringValue<'_>) -> Result<String, std::str::Utf8Error> {
-    match value {
-        ScalarStringValue::Bool(value) => Ok(if value { "1" } else { "0" }.to_owned()),
-        ScalarStringValue::Int(value) => Ok(value.to_string()),
-        ScalarStringValue::Uint(value) => Ok(value.to_string()),
-        ScalarStringValue::Float32(value) => Ok(value.to_string()),
-        ScalarStringValue::Float64(value) => Ok(value.to_string()),
-        ScalarStringValue::String(value) => Ok(value.to_owned()),
-        ScalarStringValue::Bytes(value) => std::str::from_utf8(value).map(str::to_owned),
-        ScalarStringValue::Time(value) => Ok(value.to_string()),
-        ScalarStringValue::Duration(value) => Ok(value.to_string()),
-        ScalarStringValue::Decimal(value) => Ok(value.storage_string()),
-        ScalarStringValue::BinaryLiteral(value) => {
-            std::str::from_utf8(value.as_bytes()).map(str::to_owned)
-        }
-        ScalarStringValue::Enum(value) => value.name().as_utf8().map(str::to_owned),
-        ScalarStringValue::Set(value) => value.name().as_utf8().map(str::to_owned),
-        ScalarStringValue::Json(value) => Ok(value.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BinaryLiteral, Datum};
+
+    /// Go `TestStrToInt`: the bounds of BIGINT, and the bound beside the
+    /// overflow past them.
+    #[test]
+    fn test_str_to_int() {
+        for (input, output, overflows) in [
+            ("9223372036854775806", 9_223_372_036_854_775_806, false),
+            ("9223372036854775807", i64::MAX, false),
+            ("9223372036854775808", i64::MAX, true),
+            ("-9223372036854775807", -9_223_372_036_854_775_807, false),
+            ("-9223372036854775808", i64::MIN, false),
+            ("-9223372036854775809", i64::MIN, true),
+        ] {
+            let actual = str_to_int(input, false);
+            assert_eq!(actual.value, output, "{input}");
+            assert_eq!(matches!(actual.event, Some(ScalarConversionEvent::Overflow(_))), overflows, "{input}");
+        }
+    }
 
     #[test]
     fn source_integer_bounds_and_conversions() {
@@ -1603,14 +1490,10 @@ mod tests {
             ("123e+", "123", true, true),
             ("123de", "123", true, true),
         ] {
-            let actual = valid_integer_prefix(input, false, true)
-                .unwrap_or_else(|error| panic!("{input:?} must not error: {error:?}"));
+            let actual = get_valid_int_prefix(input.as_bytes(), false, true);
+            assert!(actual.error.is_none(), "{input:?} must not error");
             assert_eq!(actual.value, expected, "{input:?}");
-            assert_eq!(
-                actual.event == Some(ScalarConversionEvent::Truncated),
-                warned,
-                "{input:?}"
-            );
+            assert_eq!(actual.truncated, warned, "{input:?}");
             if signed {
                 assert!(actual.value.parse::<i64>().is_ok(), "{input:?}");
             } else {
@@ -1624,7 +1507,7 @@ mod tests {
     /// same inputs under `DefaultStmtFlags`, where a truncation IS the
     /// statement error. Go stops at the float prefix, so `"123..34"` answers
     /// `"123."` here and `"123"` above -- the reason the policy is a parameter
-    /// of `valid_integer_prefix` rather than something its caller applies.
+    /// of `get_valid_int_prefix` rather than something its caller applies.
     ///
     /// The Rust helper keeps the source value boundary while representing the
     /// numeric error as a typed event. Caller-level tests separately verify
@@ -1652,17 +1535,9 @@ mod tests {
             ("123e+", "123", true),
             ("123de", "123", true),
         ] {
-            match valid_integer_prefix(input, false, false) {
-                Ok(prefix) => {
-                    assert!(!errored, "{input:?} must error");
-                    assert_eq!(prefix.value, expected, "{input:?}");
-                    assert_eq!(prefix.event, None, "{input:?}");
-                }
-                Err((value, _)) => {
-                    assert!(errored, "{input:?} must not error");
-                    assert_eq!(value, expected, "{input:?}");
-                }
-            }
+            let actual = get_valid_int_prefix(input.as_bytes(), false, false);
+            assert!(actual.error.is_none(), "{input:?}");
+            assert_eq!((actual.value.as_str(), actual.truncated), (expected, errored), "{input:?}");
         }
     }
 
@@ -2053,29 +1928,9 @@ mod tests {
         }
     }
 
+    /// Go `TestConvertToString`.
     #[test]
     fn source_to_string_rows() {
-        for (value, expected) in [
-            (ScalarStringValue::String("0"), "0"),
-            (ScalarStringValue::Bool(true), "1"),
-            (ScalarStringValue::String("false"), "false"),
-            (ScalarStringValue::Int(0), "0"),
-            (ScalarStringValue::Uint(0), "0"),
-            (ScalarStringValue::Float32(1.6), "1.6"),
-            (ScalarStringValue::Float64(-0.6), "-0.6"),
-        ] {
-            assert_eq!(scalar_to_string(value).unwrap(), expected);
-        }
-        assert_eq!(
-            scalar_to_string(ScalarStringValue::Bytes(&[1])).unwrap(),
-            "\u{1}"
-        );
-
-        let mysql = BinaryLiteral::from_uint(0x004d_7953_514c, None);
-        assert_eq!(
-            scalar_to_string(ScalarStringValue::BinaryLiteral(&mysql)).unwrap(),
-            "MySQL"
-        );
         let time = crate::parse_time(
             "2011-11-10 11:11:11.999999",
             TimeType::Timestamp,
@@ -2087,20 +1942,24 @@ mod tests {
         )
         .unwrap()
         .time;
-        assert_eq!(
-            scalar_to_string(ScalarStringValue::Time(time)).unwrap(),
-            "2011-11-10 11:11:11.999999"
-        );
         let duration = MySqlDuration::new(11, 11, 11, 999_999, 6).unwrap();
-        assert_eq!(
-            scalar_to_string(ScalarStringValue::Duration(duration)).unwrap(),
-            "11:11:11.999999"
-        );
-        let decimal = Decimal::from_literal("3.14159");
-        assert_eq!(
-            scalar_to_string(ScalarStringValue::Decimal(&decimal)).unwrap(),
-            "3.14159"
-        );
+        for (value, expected) in [
+            (Datum::new_string_datum("0"), "0"),
+            (Datum::new_int(1), "1"),
+            (Datum::new_string_datum("false"), "false"),
+            (Datum::new_int(0), "0"),
+            (Datum::UInt(0), "0"),
+            (Datum::Float32(1.6), "1.6"),
+            (Datum::Real(-0.6), "-0.6"),
+            (Datum::new_bytes_datum(vec![1]), "\u{1}"),
+            (Datum::new_binary_literal(BinaryLiteral::from_uint(0x004d_7953_514c, None)), "MySQL"),
+            (Datum::new_binary_literal(BinaryLiteral::from_uint(0x41, None)), "A"),
+            (Datum::Time(time), "2011-11-10 11:11:11.999999"),
+            (Datum::Duration(duration), "11:11:11.999999"),
+            (Datum::Decimal(Decimal::from_literal("3.14159")), "3.14159"),
+        ] {
+            assert_eq!(value.to_bytes().unwrap(), expected.as_bytes(), "{value:?}");
+        }
     }
 }
 

@@ -76,9 +76,6 @@ pub struct SessionTransactionOptions {
     /// a timestamp before prewrite; off, the transaction is causally
     /// consistent only (`KVTxn.SetCausalConsistency(true)`).
     pub guarantee_linearizability: bool,
-    /// Go `newOracleFuture`'s `UseLowResolutionTSO`: the transaction's start
-    /// timestamp is the oracle's cached one.
-    pub low_resolution_tso: bool,
     /// Go `SessionVars.KVVars` (`txn.SetVars`): `tidb_backoff_lock_fast`
     /// and `tidb_backoff_weight`, which scale the client's backoffs.
     pub backoff_lock_fast: i32,
@@ -261,15 +258,6 @@ impl SessionTransactionOptions {
         self
     }
 
-    /// Go `txn.SetOption(kv.BackgroundGoroutineLifecycleHooks, ...)` over the
-    /// session's commit wait group (`GetCommitWaitGroup`).
-    #[must_use]
-    pub fn with_commit_wait_group(mut self, group: &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>) -> Self {
-        self.background_goroutine_lifecycle_hooks =
-            Some(Self::lifecycle_hooks_for_wait_group(group));
-        self
-    }
-
     /// Go `txn.SetOption(kv.CommitHook, hook)` (`isolation/base.go`).
     #[must_use]
     pub fn with_commit_hook(mut self, hook: CommitHook) -> Self {
@@ -305,13 +293,6 @@ impl SessionTransactionOptions {
     #[must_use]
     pub fn with_guarantee_linearizability(mut self, guarantee: bool) -> Self {
         self.guarantee_linearizability = guarantee;
-        self
-    }
-
-    /// Go `newOracleFuture`'s `UseLowResolutionTSO`.
-    #[must_use]
-    pub fn with_low_resolution_tso(mut self, low_resolution: bool) -> Self {
-        self.low_resolution_tso = low_resolution;
         self
     }
 
@@ -408,7 +389,6 @@ impl From<CommitProtocol> for SessionTransactionOptions {
             temporary_tables: None,
             entry_size_limit: 0,
             guarantee_linearizability: true,
-            low_resolution_tso: false,
             backoff_lock_fast: tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
             backoff_weight: tikv_client::kv::DEF_BACKOFF_WEIGHT,
             disable_txn_file: false,
@@ -483,7 +463,7 @@ mod tests {
         let record = |id: i64| {
             tidb_tablecodec::table_key::encode_row_key_with_handle(
                 id,
-                &tidb_tablecodec::table_key::RecordHandle::Int(1),
+                &tidb_tablecodec::table_key::TableHandle::Int(1),
             )
         };
         let flags = tikv_client::MutationFlags::default();

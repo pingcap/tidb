@@ -431,10 +431,9 @@ fn test_the_agg_marker_round_trips_through_build_aggregation() {
     let plan = builder
         .build_table_refs(select.from.as_ref())
         .expect("FROM");
-    let (schema, names) = super::snapshot_schema_and_names(&plan);
 
     let mut fields =
-        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::unfold_wild_star(&select.fields, &plan).unwrap();
     let aggs = builder.extract_agg_funcs_in_select_fields(&mut fields);
     assert_eq!(aggs.len(), 2, "both calls are extracted separately");
     // Rule 2: the marker occupies the WHOLE field expression.
@@ -485,9 +484,9 @@ fn test_a_having_column_reference_becomes_a_column_marker() {
     let plan = builder
         .build_table_refs(select.from.as_ref())
         .expect("FROM");
-    let (schema, names) = super::snapshot_schema_and_names(&plan);
+    let (_, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::unfold_wild_star(&select.fields, &plan).unwrap();
 
     let mut having = select.having.clone().expect("a HAVING clause");
     let gby_exprs = builder
@@ -522,9 +521,9 @@ fn test_a_having_group_by_column_resolves_through_the_source_plan() {
     let plan = builder
         .build_table_refs(select.from.as_ref())
         .expect("FROM");
-    let (schema, names) = super::snapshot_schema_and_names(&plan);
+    let (_, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::unfold_wild_star(&select.fields, &plan).unwrap();
     let old_len = fields.len();
 
     let mut having = select.having.clone().expect("a HAVING clause");
@@ -567,7 +566,7 @@ fn test_a_correlated_aggregate_is_lifted_into_the_outer_select_list() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::unfold_wild_star(&select.fields, &plan).unwrap();
     let before = fields.len();
 
     let lifted = builder
@@ -608,7 +607,7 @@ fn test_an_aggregate_over_the_subquerys_own_columns_is_not_lifted() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::unfold_wild_star(&select.fields, &plan).unwrap();
     let lifted = builder
         .resolve_correlated_aggregates(&mut fields, None, &mut Vec::new(), &names, &schema)
         .expect("correlated aggregates resolve");
@@ -1021,13 +1020,11 @@ fn test_add_alias_name_gives_every_field_an_explicit_alias() {
     // under `AsViewSchema` a repeated anonymous name is renamed.
     let mut select = parse_select("SELECT t.b, 1, 1, (b), b+1 AS x FROM t");
     select.as_view_schema = true;
-    let mut fields = PlanBuilder::<TestCatalog>::expand_fields(
-        &select.fields,
-        &Schema::new(Vec::new()),
-        &[],
-    );
     let harness = Harness::new();
-    harness.builder().add_alias_name(&select, &mut fields);
+    let mut builder = harness.builder();
+    let plan = builder.build_table_refs(select.from.as_ref()).expect("FROM");
+    let mut fields = PlanBuilder::<TestCatalog>::unfold_wild_star(&select.fields, &plan).unwrap();
+    builder.add_alias_name(&select, &mut fields);
     let aliases: Vec<_> = fields.iter().map(|field| field.alias.as_deref()).collect();
     assert_eq!(
         aliases,
@@ -1096,9 +1093,8 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
     let plan = builder
         .build_table_refs(select.from.as_ref())
         .expect("FROM");
-    let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::unfold_wild_star(&select.fields, &plan).unwrap();
     assert_eq!(fields.len(), 2, "two select fields before ORDER BY");
     builder.resolve_order_by(&plan, &mut select.order_by.clone(), &mut fields).expect("ORDER BY resolves");
     assert_eq!(

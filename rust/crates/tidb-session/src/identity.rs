@@ -363,10 +363,7 @@ impl Session {
 
     pub(crate) fn require_sem_visible_sysvar(&self, name: &str) -> Result<(), DriverError> {
         if self.sem_hides_sysvar(name) {
-            Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["RESTRICTED_VARIABLES_ADMIN".into()]),
-            ))
+            Err(DriverError::from(tidb_plannererrors::specific_access_denied("RESTRICTED_VARIABLES_ADMIN")))
         } else {
             Ok(())
         }
@@ -763,7 +760,7 @@ impl Session {
         if self.vars.in_set_session_states_stmt {
             return;
         }
-        self.vars.prev_row_count = if self.statement_kind == crate::classify::StatementKind::Select { -1 } else { 0 };
+        self.vars.prev_row_count = if self.statement_class == crate::classify::StatementClass::Select { -1 } else { 0 };
     }
 
     /// Go `Compile` for a statement that is not a query or DML: the
@@ -1255,10 +1252,7 @@ fn check_privilege_requests(
                 continue;
             }
             if let Some(denial) = request.specific_denial {
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                        .gen_with_stack_by_args(&[denial.to_owned().into()]),
-                ));
+                return Err(DriverError::from(tidb_plannererrors::specific_access_denied(denial.to_owned())));
             }
             if !request.dynamic_privileges.is_empty() {
                 // Go `ErrPrivilegeCheckFail.GenWithStackByArgs(v.dynamicPrivs)`
@@ -1375,6 +1369,10 @@ impl Session {
         guard.set_process_plan_info(std::sync::Arc::clone(&self.process_plan_info));
         guard.set_sql_cpu_usage(std::sync::Arc::clone(&self.sql_cpu_usages));
         guard.set_cursor_tracker(self.cursor_tracker.clone());
+        let transaction = guard.transaction_updater();
+        self.selected_lock_keys.set_lock_state_observer(tidb_sessionctx::select_lock::LockStateObserver::new(
+            move |waiting| transaction.transaction_lock_waiting(waiting),
+        ));
         self.process = Some(guard);
     }
 
@@ -1404,6 +1402,14 @@ impl Session {
         self.process.as_ref().map(|guard| {
             guard.statement_started(&text, &self.vars.current_db, self.server_status_2_str_static())
         })
+    }
+
+    /// Keeps the statement [`Self::reset_context_of_stmt`] published in the
+    /// process list until its result set ends.
+    pub(crate) fn hold_process_statement(&self) -> Option<process::ProcessStatementGuard> {
+        self.process
+            .as_ref()
+            .map(|guard| guard.hold_statement(&self.vars.current_db, self.server_status_2_str_static()))
     }
 
     /// Marks the statements that follow as a binary-protocol EXECUTE (or
@@ -1493,21 +1499,12 @@ impl Session {
                 // Go `GetDefaultRoles`' `ensureActiveUser`.
                 registry.log_ensure_active_user(user);
                 self.vars.active_roles =
-                    Arc::new(registry.default_roles(&(user.to_owned(), host.to_owned())));
+                    Arc::new(registry.get_default_roles(&(user.to_owned(), host.to_owned())));
                 // Go `Auth`: with resource control on, the account's
                 // `User_attributes->$.resource_group` (the privilege
                 // cache's `ResourceGroup`) becomes the session's group.
                 if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
-                    let group = registry
-                        .user_attributes(user, host)
-                        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-                        .and_then(|attributes| {
-                            attributes
-                                .get("resource_group")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .filter(|group| !group.is_empty());
+                    let group = registry.user_resource_group(user, host);
                     if let Some(group) = group {
                         self.vars.resource_group = group;
                     }
@@ -1699,24 +1696,16 @@ impl Session {
         self.vars.sandbox_mode = true;
     }
 
-    /// Go's `TiDBContext.checkSandBoxMode` (`pkg/server/driver_tidb.go`): a
-    /// sandboxed session may run `SET PASSWORD` and `ALTER USER` and nothing
-    /// else; everything else reports 1820. Go gates on the PARSED statement
-    /// (its front end hands `ExecuteStmt` an `ast.StmtNode`), so a syntax
-    /// error still surfaces as a syntax error -- which is why this parses
-    /// first and lets a parse failure fall through to the normal path that
-    /// reports it. The extra parse is paid only while sandboxed, a state one
-    /// statement ends.
-    pub(crate) fn check_sandbox_mode(&self, sql: &str) -> Result<(), DriverError> {
-        if !self.vars.sandbox_mode {
+    /// Go `TiDBContext.checkSandBoxMode`: a sandboxed session may run `SET
+    /// PASSWORD` and `ALTER USER` and nothing else, an EXECUTE (`None`)
+    /// included.
+    pub(crate) fn check_sandbox_mode(&self, stmt: Option<&Stmt>) -> Result<(), DriverError> {
+        if !self.vars.sandbox_mode || self.vars.restricted_sql {
             return Ok(());
         }
-        let Ok(stmt) = self.parse(sql) else {
-            return Ok(());
-        };
         match stmt {
-            Stmt::Session(session) if matches!(*session, SessionStmt::SetPassword(_)) => Ok(()),
-            Stmt::Admin(admin) if matches!(*admin, tidb_ast::AdminStmt::AlterUser(_)) => Ok(()),
+            Some(Stmt::Session(session)) if matches!(**session, SessionStmt::SetPassword(_)) => Ok(()),
+            Some(Stmt::Admin(admin)) if matches!(**admin, tidb_ast::AdminStmt::AlterUser(_)) => Ok(()),
             _ => Err(DriverError::from(
                 tidb_exeerrors::ERR_MUST_CHANGE_PASSWORD
                     .gen_with_stack_by_args(&[]),
@@ -1843,11 +1832,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         &self,
         path: &[tidb_ast::Name],
     ) -> Result<bool, tidb_planner_core_base::PlanError> {
-        let (db, name) = match path {
-            [name] => (self.vars.current_db.as_str(), name.as_str()),
-            [db, name] => (db.as_str(), name.as_str()),
-            _ => return Ok(false),
-        };
+        let (db, name) = tidb_ast::schema_and_name(path, &self.vars.current_db);
         if self.is_local_temporary_table(db, name) {
             return Ok(true);
         }
@@ -1883,8 +1868,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
 
     fn table_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {
         use tidb_planner_core_base::PlanError;
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
-            .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.vars.current_db)?;
         let (database, name) = (tidb_hack::go_to_lower(database), name.to_owned());
         // The session's infoschema Go resolves through carries its LOCAL
         // temporary tables (`AttachLocalTemporaryTableInfoSchema`).
@@ -1916,8 +1900,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         use tidb_planner_core_base::PlanError;
         use tidb_util::misc::SequenceSchema;
         self.table_by_name(path, verb)?;
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
-            .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.vars.current_db)?;
         let shared = self.lock_catalog().map_err(|error| PlanError::internal(error.to_string()))?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         tidb_infoschema::SequenceSnapshot::new(catalog, None)
@@ -1931,8 +1914,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         path: &[tidb_ast::Name],
     ) -> Result<Option<tidb_model::GoShared<tidb_model::TableInfo>>, tidb_planner_core_base::PlanError> {
         use tidb_planner_core_base::PlanError;
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
-            .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.vars.current_db)?;
         let shared = self.lock_catalog().map_err(|error| PlanError::internal(error.to_string()))?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         match catalog.table_by_name(database, name)? {
@@ -1941,7 +1923,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         }
     }
 
-    fn read_only_schema(&self, db: &str) -> Option<String> {
+    fn schema_by_name(&self, db: &str) -> Option<String> {
         let shared = self.lock_catalog().ok()?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         let database = catalog.schema_by_name(db)?;
@@ -1963,7 +1945,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
     }
 
     fn resolved_table(&self, path: &[tidb_ast::Name]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db).ok()?;
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.vars.current_db).ok()?;
         let shared = self.lock_catalog().ok()?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         let stored = catalog.schema_by_name(database)?.read().name.original().to_owned();

@@ -83,7 +83,7 @@ impl MysqlTimeTarget<'_> {
 
     fn dst_transition(&self, text: &str) -> TerrorError {
         crate::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
-            .fast_gen_by_args(&[text.into(), self.zone.dag_zone().0.into()])
+            .fast_gen_by_args(&[text.into(), self.zone.zone().0.into()])
     }
 
     /// `KindMysqlTime`.
@@ -459,7 +459,7 @@ impl Datum {
             FieldTypeCode::Set => self.convert_to_set(target, flags, diagnostics),
             FieldTypeCode::Bit => self.convert_to_bit(target, flags, diagnostics),
             FieldTypeCode::Json => diagnostics.unreported(self.convert_to_json_target()),
-            FieldTypeCode::VectorFloat32 => self.convert_to_vector(target, diagnostics),
+            FieldTypeCode::VectorFloat32 => self.convert_to_vector_float32(target, diagnostics),
             other => Err(DatumValueError::Unsupported(
                 self.kind(),
                 field_target_name(other),
@@ -1297,16 +1297,16 @@ impl Datum {
     }
 
     /// Go `Datum.convertToVectorFloat32`.
-    fn convert_to_vector(
+    fn convert_to_vector_float32(
         &self,
         target: &FieldType,
         diagnostics: &mut Diagnostics<'_, '_>,
     ) -> Result<Converted<Self>, DatumValueError> {
         let value = match self {
             Self::VectorFloat32(value) => value.clone(),
-            Self::String(value) => VectorFloat32::parse(value.as_utf8()?)
+            Self::String(value) => VectorFloat32::parse(&String::from_utf8_lossy(value.bytes()))
                 .map_err(|error| DatumValueError::Comparison(error.to_string()))?,
-            Self::Bytes(value) => VectorFloat32::parse(std::str::from_utf8(value)?)
+            Self::Bytes(value) => VectorFloat32::parse(&String::from_utf8_lossy(value))
                 .map_err(|error| DatumValueError::Comparison(error.to_string()))?,
             _ => {
                 if !diagnostics.enabled() {
@@ -1921,6 +1921,30 @@ mod go_tests;
 
 #[cfg(test)]
 mod tests {
+    /// Go `ProduceStrWithSpecifiedTp` for a CHAR column: its length counts
+    /// characters, and white space past it is cut without an error.
+    #[test]
+    fn a_char_column_admits_its_length_in_characters() {
+        let mut char_type = FieldType::new(FieldTypeCode::String);
+        char_type.set_charset_name("utf8mb4");
+        char_type.set_collation_name("utf8mb4_bin");
+        for (value, flen, expected, too_long) in [
+            ("abc", 5, "abc", false),
+            ("abcde", 5, "abcde", false),
+            ("", 0, "", false),
+            ("€€€", 3, "€€€", false),
+            ("€€€€", 3, "€€€", true),
+            ("abcdef", 5, "abcde", true),
+            ("abc   ", 3, "abc", false),
+            ("abc\t\n\r", 3, "abc", false),
+            ("abc  x", 3, "abc", true),
+        ] {
+            char_type.set_flen(flen);
+            let produced = produce_string_with_type(value.as_bytes().to_vec(), &char_type, false).unwrap();
+            assert_eq!(produced.value, expected.as_bytes(), "{value:?} in CHAR({flen})");
+            assert_eq!(produced.event.is_some(), too_long, "{value:?} in CHAR({flen})");
+        }
+    }
 
     #[test]
     fn calendar_batch_date_conversion_clears_clock_for_supported_sources() {

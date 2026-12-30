@@ -16,6 +16,7 @@
 //! with the executor methods that queue those jobs (`CreateSchemaWithInfo`,
 //! `AlterSchema`, `DropSchema`).
 
+use tidb_gocontext::GoContext as _;
 use super::add_index::action_step;
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::table::job_args;
@@ -410,7 +411,7 @@ pub(super) fn on_modify_schema_charset_and_collate(
             0,
             Some(GoShared::new(database.read().clone())),
         );
-        return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+        return Ok(super::add_index::waiting_step(&active.job));
     }
     // Go: `UpdateDatabase`, then `updateSchemaVersion`.
     let meta = txn.meta();
@@ -439,13 +440,13 @@ pub fn schema_tiflash_replica_tables<'catalog>(
     name: &str,
 ) -> Result<(GoShared<DBInfo>, Vec<GoShared<TableInfo>>), DdlPlanError> {
     let Some(database) = catalog.schema_by_name(name) else {
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
+        return Err(DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                 .gen_with_stack_by_args(&[name.into()]),
         )));
     };
     if tidb_metadef::is_mem_or_sys_db(database.read().name.lowercase()) {
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
+        return Err(DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_SYS_OR_MEM_TABLE
                 .gen_with_stack_by_args(&[]),
         )));
@@ -455,7 +456,7 @@ pub fn schema_tiflash_replica_tables<'catalog>(
         .schema_table_infos(database.read().name.original())
         .map_err(DdlPlanError::Meta)?;
     if tables.is_empty() {
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
+        return Err(DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_EMPTY_DATABASE
                 .gen_with_stack(format!("Empty database '{name}'")),
         )));
@@ -563,7 +564,7 @@ fn get_uncommitted_txn_ids(
         let txn_id = row.get(1).map_or(0, tidb_datatype::Datum::get_int64);
         let related_table_ids = row
             .first()
-            .map(|datum| String::from_utf8_lossy(datum.go_bytes()).into_owned())
+            .map(|datum| datum.get_string().into_owned())
             .unwrap_or_default();
         if related_table_ids.is_empty() {
             continue;
@@ -612,7 +613,7 @@ pub(super) fn on_modify_schema_read_only(
 
     if active.job.schema_state == SchemaState::NONE && info.read_only == read_only {
         active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, 0, Some(GoShared::new(info)));
-        return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+        return Ok(super::add_index::waiting_step(&active.job));
     }
     // A failed step discards its metadata writes but persists job progress.
     // Retry publication if that happened before the flag became effective.
@@ -719,7 +720,7 @@ pub(super) fn on_modify_schema_read_only(
             active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, write.schema_version, Some(GoShared::new(info)));
             Ok(action_step(write))
         }
-        _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
+        _ => Ok(super::add_index::waiting_step(&active.job)),
     }
 }
 
@@ -865,10 +866,7 @@ pub(super) fn on_drop_schema(
     match db_info.state {
         SchemaState::PUBLIC => {
             // public -> write only
-            let tables = job_schema_tables(txn, active.job.schema_id)?
-                .iter()
-                .map(LabelRuleTable::from_table_info)
-                .collect::<Vec<_>>();
+            let tables = job_schema_tables(txn, active.job.schema_id)?;
             let rule_ids = label_rules::drop_schema_label_rule_ids(txn.keyspace(), &active.job.schema_name.to_string(), &tables);
             let mut label_rules = LabelRuleSteps::new();
             let mut rule_ids = existing_label_rule_ids(label_rules.manager(), &rule_ids)
@@ -945,7 +943,7 @@ fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBIn
         );
     }
     for table in tables.iter().filter(|table| table.materialized_view_log.is_some()) {
-        materialized_view::delete_materialized_view_log_purge_info(txn, table.id)?;
+        materialized_view::delete_materialized_view_log_purge_infos(txn, table.id)?;
     }
 
     // Split tables into multiple jobs to avoid too big records in the
@@ -968,11 +966,7 @@ fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBIn
         sub_job_id += 1;
     }
 
-    // Go `appendPhysicalTableIDs`: each table's ID, then its partitions'.
-    let dropped_ids: Vec<i64> = tables
-        .iter()
-        .flat_map(|table| std::iter::once(table.id).chain(add_index::partition_ids(table)))
-        .collect();
+    let dropped_ids = tidb_ddl_build::partition::get_ids(&tables);
     active.job.fill_finished_args(Some(GoShared::new(tidb_model::DropSchemaArgs {
         all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec(dropped_ids)),
         has_affinity_tables: GoField::new(Some(has_affinity_tables)),
@@ -988,7 +982,7 @@ fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBIn
 pub fn database_charset_collation(
     options: &[DatabaseOption],
     context: &dyn DdlSessionContext,
-) -> Result<(String, String), DdlAdmissionError> {
+) -> Result<(String, String), tidb_terror::MysqlError> {
     let vars = context.ddl_reorg_vars();
     let default_utf8mb4 = context.default_collation_for_utf8mb4();
     let mut charset = vars.server_charset.as_str();
@@ -1020,7 +1014,7 @@ pub fn database_charset_collation(
     }
     if !collate.is_empty() {
         let owner = tidb_datatype::get_collation_by_name(collate)
-            .map_err(|error| DdlAdmissionError::from_terror(&error))?
+            .map_err(|error| tidb_terror::MysqlError::from_terror(&error))?
             .charset_name;
         if owner != charset {
             if explicit_collation && !explicit_charset {
@@ -1039,7 +1033,6 @@ pub fn database_charset_collation(
         }
     }
     resolve_charset_collation(&[(charset, collate)], default_utf8mb4)
-        .map_err(DdlAdmissionError::from_mysql_error)
 }
 
 #[cfg(test)]

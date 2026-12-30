@@ -165,7 +165,7 @@ impl ClusterTopology {
     /// Go `infoschema.GetPDServerInfo`: the PD servers whose status answers.
     /// A node without PD discovery (Go's `GetPDAddrs` lists no member)
     /// answers none.
-    pub fn pd_servers(&self, warnings: &mut Vec<String>) -> Result<Vec<ClusterServer>, String> {
+    pub fn get_pd_server_info(&self, warnings: &mut Vec<String>) -> Result<Vec<ClusterServer>, String> {
         match &self.discovery {
             Some(discovery) => discovery.pd_servers(warnings),
             None => Ok(Vec::new()),

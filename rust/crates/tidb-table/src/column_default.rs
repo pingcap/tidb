@@ -407,9 +407,7 @@ fn build_deferred_expression(
 ) -> Result<Result<Expression, tidb_exprctx::EvalError>, MysqlError> {
     match rewrite_expr_resolved(expr, &NoResolver) {
         Ok(expression) => Ok(Ok(expression)),
-        Err(tidb_exprctx::EvalError::Unsupported(_)) => Err(MysqlError::unknown(
-            "a DEFAULT expression this node cannot evaluate",
-        )),
+        Err(tidb_exprctx::EvalError::Unsupported(_)) => Err(cannot_evaluate()),
         Err(error) => Ok(Err(error)),
     }
 }
@@ -418,7 +416,11 @@ fn build_deferred_expression(
 /// storing a default whose expression this tier cannot evaluate.
 fn build_expression(expr: &Expr) -> Result<Expression, MysqlError> {
     rewrite_expr_resolved(expr, &NoResolver)
-        .map_err(|_| MysqlError::unknown("a DEFAULT expression this node cannot evaluate"))
+        .map_err(|_| cannot_evaluate())
+}
+
+fn cannot_evaluate() -> MysqlError {
+    MysqlError::unknown("a DEFAULT expression this node cannot evaluate")
 }
 
 /// Go `SetDefaultValue` -> `getDefaultValue` for one written `DEFAULT`.

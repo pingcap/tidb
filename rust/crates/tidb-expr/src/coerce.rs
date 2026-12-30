@@ -160,86 +160,27 @@ pub fn truthy_in(value: &Datum, ctx: &dyn crate::Columns) -> Result<Option<bool>
     truthy_of(value)
 }
 
-/// Coerces a scalar to text, preserving NULL. Go strings are byte strings:
-/// an invalid UTF-8 value reaches the parsing builtins unchanged and simply
-/// fails to parse, so invalid bytes become U+FFFD here (which no parser
-/// accepts) instead of aborting the statement.
+/// [`coerce_str_bytes`] as text, for the builtins that parse ASCII forms: an
+/// invalid byte becomes U+FFFD, which none of their parsers accepts. A builtin
+/// that keeps, compares or reports its argument takes the bytes instead.
 pub(crate) fn coerce_str(value: &Datum) -> Result<Option<String>, EvalError> {
-    match value {
-        Datum::String(value) => Ok(Some(
-            String::from_utf8_lossy(value.bytes()).into_owned(),
-        )),
-        Datum::Bytes(value) => Ok(Some(String::from_utf8_lossy(value).into_owned())),
-        Datum::Int(value) => Ok(Some(value.to_string())),
-        Datum::UInt(value) => Ok(Some(value.to_string())),
-        Datum::Decimal(value) => Ok(Some(value.to_string())),
-        Datum::Real(value) => Ok(Some(value.to_string())),
-        Datum::Float32(value) => Ok(Some((*value as f32).to_string())),
-        Datum::BinaryLiteral(value) | Datum::Bit(value) => Ok(Some(
-            String::from_utf8_lossy(value.as_bytes()).into_owned(),
-        )),
-        Datum::Duration(value) => Ok(Some(value.to_string())),
-        Datum::Enum(value, _) => value
-            .name()
-            .as_utf8()
-            .map(|text| Some(text.to_owned()))
-            .map_err(|_| EvalError::Unsupported("invalid UTF-8 ENUM name")),
-        Datum::Set(value, _) => value
-            .name()
-            .as_utf8()
-            .map(|text| Some(text.to_owned()))
-            .map_err(|_| EvalError::Unsupported("invalid UTF-8 SET name")),
-        Datum::Time(value) => Ok(Some(value.to_string())),
-        Datum::Json(value) => Ok(Some(value.to_string())),
-        Datum::Raw(value) => std::str::from_utf8(value)
-            .map(|text| Some(text.to_owned()))
-            .map_err(|_| EvalError::Unsupported("invalid UTF-8 raw datum")),
-        Datum::VectorFloat32(value) => Ok(Some(value.to_string())),
-        Datum::Null => Ok(None),
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err(EvalError::Unsupported("range sentinel string coercion"))
-        }
-    }
+    Ok(coerce_str_bytes(value)?.map(|bytes| {
+        String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    }))
 }
 
-/// Coerces a scalar through Go TiDB's `EvalString` byte boundary.
-///
-/// `CONCAT` and `CONCAT_WS` operate on Go strings, which are byte sequences
-/// rather than UTF-8 values.  Their source signatures therefore preserve an
-/// invalid UTF-8 suffix from a binary argument instead of raising the checked
-/// decoding error used by character-semantic functions.  Keep this helper
-/// separate from [`coerce_str`] so callers that actually need Unicode text do
-/// not silently acquire replacement or lossy-decoding behavior.
+/// Go `EvalString` of a value: its bytes, which need not be UTF-8, or `None`
+/// for NULL. [`coerce_str`] is for the callers that need text.
 pub(crate) fn coerce_str_bytes(value: &Datum) -> Result<Option<Vec<u8>>, EvalError> {
-    Ok(match value {
-        Datum::String(value) => Some(value.bytes().to_vec()),
-        Datum::Bytes(value) => Some(value.clone()),
-        Datum::Int(value) => Some(value.to_string().into_bytes()),
-        Datum::UInt(value) => Some(value.to_string().into_bytes()),
-        Datum::Decimal(value) => Some(value.to_string().into_bytes()),
-        Datum::Real(value) => Some(value.to_string().into_bytes()),
-        Datum::Float32(value) => Some((*value as f32).to_string().into_bytes()),
-        Datum::BinaryLiteral(value) | Datum::Bit(value) => Some(value.as_bytes().to_vec()),
-        Datum::Duration(value) => Some(value.to_string().into_bytes()),
-        Datum::Enum(value, _) => Some(value.name_bytes().to_vec()),
-        Datum::Set(value, _) => Some(value.name_bytes().to_vec()),
-        Datum::Time(value) => Some(value.to_string().into_bytes()),
-        Datum::Json(value) => Some(value.to_string().into_bytes()),
-        Datum::Raw(value) => Some(value.clone()),
-        Datum::VectorFloat32(value) => Some(value.to_string().into_bytes()),
-        Datum::Null => None,
-        Datum::MinNotNull | Datum::MaxValue => {
-            return Err(EvalError::Unsupported("range sentinel byte coercion"));
-        }
-    })
+    Ok(borrow_str_bytes(value)?.map(Cow::into_owned))
 }
 
-/// Borrows an existing byte payload or uses the ordinary string conversion.
+/// [`coerce_str_bytes`] which borrows the bytes the value holds.
 pub(crate) fn borrow_str_bytes(value: &Datum) -> Result<Option<Cow<'_, [u8]>>, EvalError> {
-    if let Some(bytes) = value.as_raw_bytes() {
-        return Ok(Some(Cow::Borrowed(bytes)));
+    if value.is_null() {
+        return Ok(None);
     }
-    Ok(coerce_str_bytes(value)?.map(Cow::Owned))
+    value.to_bytes_ref().map(Some).map_err(|_| EvalError::Unsupported("the value has no text form"))
 }
 
 pub(crate) fn binary_literal_value(value: &tidb_datatype::BinaryLiteral) -> u64 {

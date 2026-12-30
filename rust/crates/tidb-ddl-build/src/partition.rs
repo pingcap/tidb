@@ -339,10 +339,7 @@ pub fn check_columns_partition_type(tb_info: &TableInfo) -> Result<(), MysqlErro
 
 /// Go `findColumnByName`.
 pub(crate) fn find_column_by_name(name_l: &str, table: &TableInfo) -> Option<GoShared<ColumnInfo>> {
-    table
-        .columns
-        .iter_deref()
-        .find(|column| column.read().name.lowercase() == name_l)
+    tidb_model::find_column_info(&table.columns, &name_l)
 }
 
 /// Go `buildPartitionDefinitionsInfo`: the stored form of `definitions` for
@@ -402,7 +399,7 @@ fn rebuild_storage_class_for_partition_definitions(
 /// range already, so copying would freeze a snapshot and break the cascade
 /// when the policy is altered. Only a policy written on this definition is
 /// recorded.
-pub fn partition_definition_placement(
+pub fn set_partition_placement_from_options(
     definition: &PartitionDefinition,
 ) -> Option<tidb_model::PolicyRefInfo> {
     // The ID is left at zero here and stamped where the catalog is in reach
@@ -459,7 +456,7 @@ fn build_hash_partition_definitions(
                 Some(definition) => StoredDefinition {
                     name: tidb_ast::CiString::from(definition.name.as_str()),
                     comment: partition_definition_comment(definition).to_owned(),
-                    placement_policy_ref: partition_definition_placement(definition).map(GoShared::new),
+                    placement_policy_ref: set_partition_placement_from_options(definition).map(GoShared::new),
                     ..StoredDefinition::default()
                 },
                 None => StoredDefinition {
@@ -572,7 +569,7 @@ fn build_list_partition_definitions(
                 name: tidb_ast::CiString::from(definition.name.as_str()),
                 // Only RANGE checks the comment's length.
                 comment: partition_definition_comment(definition).to_owned(),
-                placement_policy_ref: partition_definition_placement(definition).map(GoShared::new),
+                placement_policy_ref: set_partition_placement_from_options(definition).map(GoShared::new),
                 in_values: in_values.into(),
                 ..StoredDefinition::default()
             })
@@ -645,7 +642,7 @@ fn build_range_partition_definitions(
             Ok(StoredDefinition {
                 name: tidb_ast::CiString::from(definition.name.as_str()),
                 comment,
-                placement_policy_ref: partition_definition_placement(definition).map(GoShared::new),
+                placement_policy_ref: set_partition_placement_from_options(definition).map(GoShared::new),
                 less_than: less_than.into(),
                 ..StoredDefinition::default()
             })
@@ -939,7 +936,7 @@ pub(crate) fn parse_and_eval_bool_expr(
     if left.is_null() || right.is_null() {
         return Ok(-1);
     }
-    let order = tidb_expr::compare_datums_with_collation(&left, &right, tp.collation())
+    let order = tidb_expr::compare_datums(&left, &right, tp.collation())
         .map_err(|_| refuse(&tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE))?;
     Ok(order as i32)
 }
@@ -1026,7 +1023,7 @@ fn format_list_partition_value(
                         key.extend_from_slice(&bytes);
                     }
                     EvalType::String => {
-                        key.extend_from_slice(&tidb_datatype::wrap_in_single_quotes(&tp.collation().key(&bytes)));
+                        key.extend_from_slice(&tidb_datatype::wrap_key_in_single_quotes(&tp.collation().key(&bytes)));
                     }
                     _ => key.extend_from_slice(&bytes),
                 }
@@ -1222,6 +1219,21 @@ pub fn check_partition_keys_constraint(
     Ok(check_unique_key_include_part_key(&part_cols, index_columns))
 }
 
+/// Go `getPartitionIDs`.
+#[must_use]
+pub fn get_partition_ids(table: &TableInfo) -> Vec<i64> {
+    table
+        .get_partition_info()
+        .map(|info| info.read().definitions.map_visible(|definition| definition.id))
+        .unwrap_or_default()
+}
+
+/// Go `getIDs`: each table's ID, then its partitions'.
+#[must_use]
+pub fn get_ids<'a>(tables: impl IntoIterator<Item = &'a TableInfo>) -> Vec<i64> {
+    tables.into_iter().flat_map(|table| std::iter::once(table.id).chain(get_partition_ids(table))).collect()
+}
+
 /// Go `PartitionedTable.GetPartitionColumnNames`: the lower-case names of the
 /// columns the table is partitioned by.
 ///
@@ -1326,17 +1338,17 @@ fn check_partition_expr_allowed(
         Expr::Paren(inner) => check_partition_expr_allowed(inner, table),
         Expr::Extract { value, .. } => check_partition_expr_allowed(value, table),
         // Go `AllowedPartition4UnaryOpMap`.
-        Expr::Unary(tidb_ast::UnaryOp::Plus | tidb_ast::UnaryOp::Minus, inner) => {
+        Expr::Unary(tidb_ast::Op::Plus | tidb_ast::Op::Minus, inner) => {
             no_timestamp_args(&[inner.as_ref()])?;
             check_partition_expr_allowed(inner, table)
         }
         // Go `AllowedPartition4BinaryOpMap`.
         Expr::Binary(
-            tidb_ast::BinaryOp::Plus
-            | tidb_ast::BinaryOp::Minus
-            | tidb_ast::BinaryOp::Mul
-            | tidb_ast::BinaryOp::IntDiv
-            | tidb_ast::BinaryOp::Mod,
+            tidb_ast::Op::Plus
+            | tidb_ast::Op::Minus
+            | tidb_ast::Op::Mul
+            | tidb_ast::Op::IntDiv
+            | tidb_ast::Op::Mod,
             left,
             right,
         ) => {
@@ -1384,7 +1396,7 @@ fn check_partition_expr_args(
         }
         Expr::Extract { unit, value, .. } => check_partition_call_args(
             "extract",
-            Some(unit.as_str()),
+            Some(*unit),
             &[value.as_ref()],
             table,
         ),
@@ -1451,7 +1463,7 @@ fn check_no_timestamp_args(
 /// `Expr::Func` and `Expr::Extract` spellings of a call.
 fn check_partition_call_args(
     name: &str,
-    extract_unit: Option<&str>,
+    extract_unit: Option<tidb_ast::TimeUnitType>,
     args: &[&Expr],
     table: &TableInfo,
 ) -> Result<(), MysqlError> {
@@ -1495,17 +1507,20 @@ fn check_partition_call_args(
         // Go's `case ast.Extract:` switches on the UNIT, and its `default:`
         // is an unconditional 1486 -- so `EXTRACT(WEEK FROM d)` is refused
         // however good the argument is.
-        "extract" => match extract_unit.unwrap_or_default() {
-            "YEAR" | "YEAR_MONTH" | "QUARTER" | "MONTH" | "DAY" => ok(has_date),
-            "DAY_MICROSECOND" | "DAY_HOUR" | "DAY_MINUTE" | "DAY_SECOND" => ok(has_datetime),
-            "HOUR" | "HOUR_MINUTE" | "HOUR_SECOND" | "MINUTE" | "MINUTE_SECOND" | "SECOND"
-            | "MICROSECOND" | "HOUR_MICROSECOND" | "MINUTE_MICROSECOND" | "SECOND_MICROSECOND" => {
+        "extract" => {
+            use tidb_ast::TimeUnitType;
+            match extract_unit.unwrap_or_default() {
+            TimeUnitType::Year | TimeUnitType::YearMonth | TimeUnitType::Quarter | TimeUnitType::Month | TimeUnitType::Day => ok(has_date),
+            TimeUnitType::DayMicrosecond | TimeUnitType::DayHour | TimeUnitType::DayMinute | TimeUnitType::DaySecond => ok(has_datetime),
+            TimeUnitType::Hour | TimeUnitType::HourMinute | TimeUnitType::HourSecond | TimeUnitType::Minute | TimeUnitType::MinuteSecond | TimeUnitType::Second
+            | TimeUnitType::Microsecond | TimeUnitType::HourMicrosecond | TimeUnitType::MinuteMicrosecond | TimeUnitType::SecondMicrosecond => {
                 ok(has_time)
             }
             _ => Err(tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_WRONG_EXPR_IN_PARTITION_FUNC
                     .gen_with_stack_by_args(&[]),
             )),
+        }
         },
         // Go raises 1486 for a TIMESTAMP argument to these, because their
         // value depends on the session time zone.
@@ -1585,7 +1600,7 @@ pub fn hex_if_non_print(value: &str) -> String {
     }
     // Go unwraps the single quotes first, so the hex covers the VALUE and not
     // the quoting around it.
-    let unwrapped = unwrap_from_single_quotes(value);
+    let unwrapped = tidb_datatype::unwrap_from_single_quotes(value);
     // Go `hex.EncodeToString` emits LOWERCASE digits, so the literal reads
     // `0x7f` and not `0x7F`. Captured against a recorded TiDB catalog read.
     format!("0x{}", tidb_goruntime::go_hex::encode_to_string(unwrapped.as_bytes()))
@@ -1601,39 +1616,11 @@ pub fn partition_comment_text(comment: &str) -> String {
     format!(" COMMENT '{}'", tidb_parser_format::output_format(comment))
 }
 
-/// Go `driver.UnwrapFromSingleQuotes` (`types/parser_driver/value_expr.go:196`).
-///
-/// It is not a quote strip: inside the quotes it also collapses the doubled
-/// backslash and the doubled single quote that the stored spelling escaped
-/// with. Removing only the outer quotes hexed the escape characters as well
-/// as the value.
-///
-/// The guard is Go's own: a string shorter than two characters, or one that
-/// is not quoted at BOTH ends, is returned untouched.
-pub fn unwrap_from_single_quotes(value: &str) -> String {
-    String::from_utf8(tidb_datatype::unwrap_from_single_quotes(value.as_bytes()))
-        .expect("removing ASCII escape bytes preserves UTF-8")
-}
-
-/// Go `stringutil.Escape(def.Name.O, sqlMode)` (`ddl/partition.go:5201`):
-/// the partition name as an escaped identifier.
-///
-/// The doubling is what makes the output re-parseable -- a partition named
-/// ``p`0`` printed as ``` `p`0` ``` reads as three tokens, and reloading the
-/// dump fails. Go doubles the quote character it chose: a double quote under
-/// `ANSI_QUOTES`, a backtick otherwise.
-#[must_use]
-pub fn escape_identifier(name: &str, ansi_quotes: bool) -> String {
-    let quote = if ansi_quotes { '"' } else { '`' };
-    let doubled: String = [quote, quote].iter().collect();
-    format!("{quote}{}{quote}", name.replace(quote, &doubled))
-}
-
 /// Go `AppendPartitionInfo`: the `PARTITION BY ...` clause as SHOW CREATE TABLE
 /// prints it, starting with a newline. HASH and KEY print `PARTITIONS n` while
 /// every partition is still the one that generates.
 #[must_use]
-pub fn append_partition_info(pi: &PartitionInfo, ansi_quotes: bool) -> String {
+pub fn append_partition_info(pi: &PartitionInfo, sql_mode: tidb_mysql::SqlMode) -> String {
     let definitions = pi.definitions.snapshot();
     // Go `writeColumnListToBuffer`: nothing for KEY (), so that it reads back
     // as written and resolves the key again.
@@ -1644,7 +1631,7 @@ pub fn append_partition_info(pi: &PartitionInfo, ansi_quotes: bool) -> String {
         let names = pi.columns.snapshot();
         names
             .iter()
-            .map(|column| escape_identifier(column.original(), ansi_quotes))
+            .map(|column| tidb_stringutil::escape(column.original(), sql_mode))
             .collect::<Vec<_>>()
             .join(",")
     };
@@ -1665,7 +1652,7 @@ pub fn append_partition_info(pi: &PartitionInfo, ansi_quotes: bool) -> String {
     if generated {
         return format!("{head} PARTITIONS {}", pi.num);
     }
-    format!("{head}{}", append_partition_defs(&definitions, pi.partition_type, ansi_quotes))
+    format!("{head}{}", append_partition_defs(&definitions, pi.partition_type, sql_mode))
 }
 
 /// Go `AppendPartitionDefs` (`ddl/partition.go:5196`): the whole definition
@@ -1687,7 +1674,7 @@ pub fn append_partition_info(pi: &PartitionInfo, ansi_quotes: bool) -> String {
 pub fn append_partition_defs(
     definitions: &[StoredDefinition],
     partition_type: PartitionType,
-    ansi_quotes: bool,
+    sql_mode: tidb_mysql::SqlMode,
 ) -> String {
     let mut out = String::from("\n(");
     for (ordinal, definition) in definitions.iter().enumerate() {
@@ -1702,7 +1689,7 @@ pub fn append_partition_defs(
             .map(|tuple| tuple.snapshot())
             .collect::<Vec<_>>();
         out.push_str("PARTITION ");
-        out.push_str(&escape_identifier(definition.name.original(), ansi_quotes));
+        out.push_str(&tidb_stringutil::escape(definition.name.original(), sql_mode));
         match partition_type {
             PartitionType::RANGE => {
                 out.push_str(" VALUES LESS THAN (");
@@ -1754,7 +1741,7 @@ pub fn append_partition_defs(
             .placement_policy_ref
             .as_ref()
             .map(|reference| reference.read().clone());
-        out.push_str(&partition_placement_text(placement.as_ref(), ansi_quotes));
+        out.push_str(&partition_placement_text(placement.as_ref(), sql_mode));
     }
     out.push(')');
     out
@@ -1770,7 +1757,7 @@ pub fn append_partition_defs(
 #[must_use]
 pub fn partition_placement_text(
     reference: Option<&tidb_model::PolicyRefInfo>,
-    ansi_quotes: bool,
+    sql_mode: tidb_mysql::SqlMode,
 ) -> String {
     let Some(reference) = reference else {
         return String::new();
@@ -1779,7 +1766,7 @@ pub fn partition_placement_text(
     // round-trips.
     format!(
         " /*T![placement] PLACEMENT POLICY={} */",
-        escape_identifier(reference.name.original(), ansi_quotes)
+        tidb_stringutil::escape(reference.name.original(), sql_mode)
     )
 }
 
@@ -1997,24 +1984,6 @@ fn contains_drop_partition_names(
     })
 }
 
-/// Go `clonePartitionDefinitions`.
-fn clone_partition_definitions(definitions: &[StoredDefinition]) -> Vec<StoredDefinition> {
-    definitions
-        .iter()
-        .map(|definition| {
-            let mut cloned = definition.clone_like_go();
-            cloned.in_values = definition
-                .in_values
-                .snapshot()
-                .iter()
-                .map(|tuple| tuple.snapshot().into())
-                .collect::<Vec<GoSharedSlice<String>>>()
-                .into();
-            cloned
-        })
-        .collect()
-}
-
 /// Go `checkAndNormalizePartitionDefinitions`: the table's definitions
 /// checked as one list and folded, with their storage classes; the answer is
 /// the `count` ones from `offset`. The table is left as it was.
@@ -2030,7 +1999,7 @@ pub(crate) fn check_and_normalize_partition_definitions(
 ) -> Result<Vec<StoredDefinition>, MysqlError> {
     let mut checked = tb_info.clone();
     let mut partition = partition_of(tb_info);
-    partition.definitions = clone_partition_definitions(&partition.definitions.snapshot()).into();
+    partition.definitions = crate::table_info_build::clone_partition_definitions(&partition.definitions);
     checked.partition = Some(GoShared::new(partition));
     check_partition_definition_constraints(ctx, &checked)?;
     let mut definitions = partition_of(&checked).definitions.snapshot();
@@ -2094,7 +2063,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            append_partition_defs(&definitions, PartitionType::RANGE, false),
+            append_partition_defs(&definitions, PartitionType::RANGE, tidb_mysql::ModeNone),
             "\n(PARTITION `p0` VALUES LESS THAN (10),\n PARTITION `p1` VALUES LESS THAN (20),\n \
              PARTITION `pm` VALUES LESS THAN (MAXVALUE))"
         );
@@ -2112,7 +2081,6 @@ mod tests {
             false,
         )
         .map(|info| partition_of(&info))
-        .map_err(|error| error.to_mysql_error())
     }
 
     /// The stored bounds of a table partitioned by `column` RANGE, or the

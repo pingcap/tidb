@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use tidb_kv::Key;
 use tidb_store_driver_txn::txn_error::extract_key_exists_err_from_index;
 
-use tidb_table::tables::index_entries::{convert_handle, handle_of_index_value};
+use tidb_table::tables::index_entries::handle_of_index_value;
 use tidb_table::tables::{Index, TableCommon, KvTableError, RowDecodeContext, TableHandle};
 use tidb_tablecodec::{TEMP_INDEX_KEY_TYPE_DELETE, TEMP_INDEX_KEY_TYPE_MERGE};
 
@@ -50,17 +50,51 @@ pub fn get_range_end_key(
     Ok(Key::from(last.as_deref().unwrap_or(start)).next().into_bytes())
 }
 
+/// Go `getTableRange`: the first record key of `physical_id` and the key past
+/// its largest handle, at this storage's snapshot. `None` for an empty
+/// physical table.
+pub fn get_table_range(
+    store: &dyn tidb_kv::storage::TableStorage,
+    table: &str,
+    physical_id: i64,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, tidb_terror::MysqlError> {
+    let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(physical_id);
+    let upper = Key::from_bytes(prefix.clone()).prefix_next();
+    let start = {
+        let mut iter = store
+            .iter(Some(&Key::from_bytes(prefix.clone())), Some(&upper))
+            .map_err(|error| index_backfill_error(error.into()))?;
+        let first = iter.valid().then(|| iter.key().as_bytes().to_vec());
+        iter.close();
+        first
+    };
+    let Some(start) = start else {
+        tidb_ddl_logutil::ddl_logger().info(
+            "get noop table range",
+            &[
+                tidb_log::Field::string("table", table),
+                tidb_log::Field::new("table/partition ID", tidb_log::Value::I64(physical_id)),
+                tidb_log::Field::string("start key", ""),
+                tidb_log::Field::string("end key", ""),
+                tidb_log::Field::new("is empty table", tidb_log::Value::Bool(true)),
+            ],
+        );
+        return Ok(None);
+    };
+    let last = {
+        let mut iter = store
+            .iter_reverse(Some(&upper), Some(&Key::from_bytes(prefix)))
+            .map_err(|error| index_backfill_error(error.into()))?;
+        let last = iter.valid().then(|| iter.key().as_bytes().to_vec());
+        iter.close();
+        last
+    };
+    let end = Key::from(last.as_ref().unwrap_or(&start).as_slice()).next().into_bytes();
+    Ok(Some((start, end)))
+}
+
 /// Go's DDL backfill (`addIndexTxnWorker.BackfillData`, the column and temp-index workers) over a [`TableCommon`].
 pub trait KvTableBackfill {
-    /// Go `getTableRange`: the first record key of `physical_id` and the key
-    /// past its largest handle, at this storage's snapshot. `None` for an
-    /// empty physical table.
-    fn physical_record_range(
-        &mut self,
-        store: &dyn tidb_kv::storage::TableStorage,
-        physical_id: i64,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvTableError>;
-
     /// Go `cleanUpIndexWorker.BackfillData` for one batch of a dropped
     /// partition `physical_id`'s rows in `[start, end)`: each row's entry in
     /// every global index of `index_ids` is deleted, unless a unique entry
@@ -213,15 +247,16 @@ struct TemporaryIndexRecord {
 fn indexes_by_id(table: &TableCommon, index_ids: &[i64]) -> Result<Vec<Index>, KvTableError> {
     index_ids
         .iter()
-        .map(|index_id| {
-            table
-                .indexes()
-                .iter()
-                .find(|index| index.read().id == *index_id)
-                .cloned()
-                .ok_or_else(|| KvTableError::Decode(format!("index {index_id} is not on the table")))
-        })
+        .map(|index_id| index_by_id(table, *index_id).cloned())
         .collect()
+}
+
+fn index_by_id(table: &TableCommon, index_id: i64) -> Result<&Index, KvTableError> {
+    table
+        .indexes()
+        .iter()
+        .find(|index| index.read().id == index_id)
+        .ok_or_else(|| KvTableError::Decode(format!("index {index_id} is not on the table")))
 }
 
 /// Go `baseIndexWorker.fetchRowColVals`' scan: the rows whose records of
@@ -337,7 +372,7 @@ fn check_handle_exists(
 ) -> Result<(), KvTableError> {
     let stored = handle_of_index_value(value)?;
     let has_been_back_filled =
-        convert_handle(&stored) == *handle && stored.partition_id().unwrap_or(physical_id) == physical_id;
+        tidb_table::tables::TableHandle::from(&stored) == *handle && stored.partition_id().unwrap_or(physical_id) == physical_id;
     if has_been_back_filled {
         return Ok(());
     }
@@ -378,8 +413,7 @@ fn fetch_temp_index_vals(
             if element.handle.is_none() {
                 element.handle = Some(
                     tidb_tablecodec::decode_index_handle(key.as_bytes(), element.value, index.column_offsets.len())
-                        .map_err(decode_error)?
-                        .ok_or_else(|| KvTableError::Decode("temporary entry names no row".to_owned()))?,
+                        .map_err(decode_error)?,
                 );
             }
         }
@@ -492,7 +526,7 @@ fn check_temp_index_key(
     // The inequality means multiple modifications happened in the same key. We
     // use the handle in origin index value to check if the row exists: Go
     // `EncodeRecordKey` reads a partition handle's row in its own partition.
-    let row_key = table.record_key_of(owner.partition_id().unwrap_or(physical_id), &convert_handle(&owner));
+    let row_key = table.record_key_of(owner.partition_id().unwrap_or(physical_id), &tidb_table::tables::TableHandle::from(&owner));
     record.skip = match store.get(&Key::from_bytes(row_key)) {
         Ok(_) => true,
         // The row is deleted, so we can merge the delete operation to the
@@ -504,34 +538,6 @@ fn check_temp_index_key(
 }
 
 impl KvTableBackfill for TableCommon {
-    fn physical_record_range(
-        &mut self,
-        store: &dyn tidb_kv::storage::TableStorage,
-        physical_id: i64,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvTableError> {
-        let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(physical_id);
-        let upper = Key::from_bytes(prefix.clone()).prefix_next();
-        let start = {
-            let mut iter = store
-                .iter(Some(&Key::from_bytes(prefix.clone())), Some(&upper))?;
-            let first = iter.valid().then(|| iter.key().as_bytes().to_vec());
-            iter.close();
-            first
-        };
-        let Some(start) = start else {
-            return Ok(None);
-        };
-        let last = {
-            let mut iter = store
-                .iter_reverse(Some(&upper), Some(&Key::from_bytes(prefix)))?;
-            let last = iter.valid().then(|| iter.key().as_bytes().to_vec());
-            iter.close();
-            last
-        };
-        let end = Key::from(last.as_ref().unwrap_or(&start).as_slice()).next().into_bytes();
-        Ok(Some((start, end)))
-    }
-
     fn clean_up_global_index_batch(
         &mut self,
         store: &dyn tidb_kv::storage::TableStorage,
@@ -648,12 +654,6 @@ impl KvTableBackfill for TableCommon {
     }
 
     fn record_key_of(&self, physical_id: i64, handle: &TableHandle) -> Vec<u8> {
-        let handle = match handle {
-            TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-            TableHandle::Common(bytes) => {
-                tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone())
-            }
-        };
         tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle)
     }
 
@@ -670,7 +670,7 @@ impl KvTableBackfill for TableCommon {
         cast_context: &dyn tidb_tblctx::MutateContext,
     ) -> Result<ReorgBatch, KvTableError> {
         let target = self
-            .deletable_columns()
+            .deletable_cols()
             .get(changing)
             .filter(|column| column.read().state != tidb_model::SchemaState::PUBLIC)
             .ok_or_else(|| {
@@ -690,7 +690,7 @@ impl KvTableBackfill for TableCommon {
         let zone = decode_context.zone().clone();
         let decoder = self.row_decoder_writable(decode_context)?;
         let types: std::collections::BTreeMap<i64, tidb_datatype::FieldType> = self
-            .deletable_columns()
+            .deletable_cols()
             .iter()
             .filter(|column| column.read().state != tidb_model::SchemaState::PUBLIC)
             .map(|column| (column.read().id, column.read().field_type.clone()))
@@ -790,9 +790,9 @@ impl KvTableBackfill for TableCommon {
             // `rowMap` holds only the existing columns), so it keeps reading
             // its origin default.
             let mut write_row = public_row;
-            write_row.resize(self.deletable_columns().len(), tidb_datatype::Datum::Null);
+            write_row.resize(self.deletable_cols().len(), tidb_datatype::Datum::Null);
             let mut absent = Vec::new();
-            for (offset, column) in self.deletable_columns().iter().enumerate() {
+            for (offset, column) in self.deletable_cols().iter().enumerate() {
                 if column.read().state == tidb_model::SchemaState::PUBLIC {
                     continue;
                 }
@@ -809,7 +809,7 @@ impl KvTableBackfill for TableCommon {
             // the worker started.
             let row_encoding = tidb_tblctx::RowEncodingConfig {
                 is_row_level_checksum_enabled: checksum_needed,
-                row_format_v2: cast_context.row_encoding_config().row_format_v2,
+                row_format_v2: cast_context.get_row_encoding_config().row_format_v2,
             };
             let encoded = self.encode_row_value_omitting(&write_row, &absent, &zone, row_encoding, &handle)?;
             store.set(Key::from_bytes(key), encoded)?;
@@ -867,20 +867,9 @@ pub fn encode_index_kvs(
     zone: &tidb_datatype::SessionTimeZone,
     entries: &mut Vec<IndexKV>,
 ) -> Result<(), KvTableError> {
-    let row_id = match handle {
-        TableHandle::Int(value) => {
-            let mut bytes = Vec::new();
-            tidb_codec::encode_int(&mut bytes, *value);
-            bytes
-        }
-        TableHandle::Common(bytes) => bytes.clone(),
-    };
+    let row_id = handle.encoded();
     for index_id in index_ids {
-        let index = table
-            .indexes()
-            .iter()
-            .find(|index| index.read().id == *index_id)
-            .ok_or_else(|| KvTableError::Decode(format!("index {index_id} is not on the table")))?;
+        let index = index_by_id(table, *index_id)?;
         if !skip_conditions && !table.index_condition_holds(index, row, zone)? {
             continue;
         }

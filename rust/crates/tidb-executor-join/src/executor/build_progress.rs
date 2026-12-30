@@ -78,7 +78,7 @@ impl Executor for Child {
 #[test]
 fn build_progress_on_probe_error() {
     proc::spawn(STACK, || {
-        let key = FieldType::new(FieldTypeCode::LongLong);
+        let key = FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
         let meta =
             |id| ExecutorMeta::new(Schema::new(vec![Column::new(id, key.clone())]), id, 32, 32);
         let (started, ready) = chan::bounded(1);

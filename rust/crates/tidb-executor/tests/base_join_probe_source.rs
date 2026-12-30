@@ -29,15 +29,15 @@ use tidb_codec::{JoinKeyColumns, SerializeMode};
 use tidb_datatype::{FieldType, FieldTypeCode};
 
 use tidb_executor_join::base_join_probe::{
-    common_init_for_scan_row_table, is_key_matched, new_join_probe, BaseJoinProbe, BuildRowSource,
+    common_init_for_scan_row_table, is_key_matched, new_join_probe, BuildRowSource,
     MatchedRowInfo, OffsetAndLength, ProbeContext, ProbeError, RowBytesMap, BATCH_BUILD_ROW_SIZE,
 };
 use tidb_executor_join::hash_table_v2::HashTableV2;
-use tidb_executor_join::join_row_table::{RowLayoutMeta, RowTable, RowTableSegment, SIZE_OF_NEXT_PTR};
-use tidb_executor_join::join_table_meta::KeyMode;
+use tidb_executor_join::join_row_table::{RowTable, RowTableSegment, SIZE_OF_NEXT_PTR};
+use tidb_executor_join::join_table_meta::{new_table_meta, JoinTableMeta, KeyMode};
 use tidb_executor_join::row_table_builder::{fnv64, BuildContext, PartitionInfo, RowTableBuilder};
 use tidb_executor_join::tagged_ptr::TagPtrHelper;
-use tidb_executor_join::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -48,23 +48,18 @@ fn int_fields(width: usize) -> Vec<FieldType> {
 }
 
 /// A row layout with one inlined fixed-width integer key and no null map.
-fn one_int_key_layout() -> RowLayoutMeta {
-    RowLayoutMeta {
+fn one_int_key_layout() -> JoinTableMeta {
+    let key = [FieldType::new(FieldTypeCode::LongLong)];
+    JoinTableMeta {
         null_map_length: 0,
-        col_offset_in_null_map: 0,
-        row_columns_order: vec![0],
-        columns_size: vec![Some(8)],
-        is_join_keys_inlined: true,
-        is_join_keys_fixed_length: true,
-        join_keys_length: 8,
-        fake_key_byte: vec![0_u8; 8],
-        key_mode: KeyMode::OneInt64,
+        row_data_offset: Some(SIZE_OF_NEXT_PTR),
+        ..new_table_meta(&[0], &key, &key, &key, None, Some(&[0]), false)
     }
 }
 
 /// Builds a single-partition row table over `keys`, plus the tag width every
 /// segment agrees on.
-fn build_side(keys: &[i64], layout: &RowLayoutMeta) -> (RowTable, u8) {
+fn build_side(keys: &[i64], layout: &JoinTableMeta) -> (RowTable, u8) {
     let partition = PartitionInfo::new(1);
     let mut builder = RowTableBuilder::new(
         vec![0],
@@ -100,7 +95,7 @@ fn build_side(keys: &[i64], layout: &RowLayoutMeta) -> (RowTable, u8) {
 
 struct Fixture {
     hash_table: HashTableV2,
-    layout: RowLayoutMeta,
+    layout: JoinTableMeta,
     tag_helper: TagPtrHelper,
 }
 
@@ -127,8 +122,6 @@ fn context<'a>(fixture: &'a Fixture, right_as_build_side: bool) -> ProbeContext<
         spill: None,
         hash_table: &fixture.hash_table,
         meta: &fixture.layout,
-        column_count_needed_for_other_condition: 0,
-        total_column_number: 1,
         tag_helper: fixture.tag_helper,
         partition_number: 1,
         partition_mask_offset: 64,
@@ -167,18 +160,8 @@ fn row_with_key(mode: KeyMode, key: &[u8]) -> Vec<u8> {
     row
 }
 
-fn layout_for(mode: KeyMode, key_length: usize) -> RowLayoutMeta {
-    RowLayoutMeta {
-        null_map_length: 0,
-        col_offset_in_null_map: 0,
-        row_columns_order: Vec::new(),
-        columns_size: Vec::new(),
-        is_join_keys_inlined: true,
-        is_join_keys_fixed_length: mode != KeyMode::VariableSerializedKey,
-        join_keys_length: key_length,
-        fake_key_byte: Vec::new(),
-        key_mode: mode,
-    }
+fn layout_for(mode: KeyMode, key_length: usize) -> JoinTableMeta {
+    JoinTableMeta { key_mode: mode, join_keys_length: key_length as isize, ..one_int_key_layout() }
 }
 
 #[test]
@@ -487,15 +470,7 @@ fn build_rows_are_reconstructed_from_their_packed_bytes() {
     // the probe columns, i.e. at offset len(lUsed).
     let mut out = Chunk::new(&int_fields(2), 8, 1024);
     for &address in &addresses {
-        probe.append_build_row_to_cached_build_rows_v1(
-            &ctx,
-            &fixture.hash_table,
-            0,
-            address,
-            &mut out,
-            0,
-            false,
-        );
+        probe.append_build_row_to_cached_build_rows_v1(&ctx, &fixture.hash_table, 0, address, None, &mut out, 0, false);
     }
     // Fewer than BATCH_BUILD_ROW_SIZE staged rows, so nothing has flushed yet.
     assert_eq!(out.column(1).rows(), 0);
@@ -533,15 +508,7 @@ fn staged_build_rows_flush_at_the_batch_size() {
             0,
             "no flush before the batch is full (row {index})"
         );
-        probe.append_build_row_to_cached_build_rows_v1(
-            &ctx,
-            &fixture.hash_table,
-            0,
-            segment.get_row_pointer(index),
-            &mut out,
-            0,
-            false,
-        );
+        probe.append_build_row_to_cached_build_rows_v1(&ctx, &fixture.hash_table, 0, segment.get_row_pointer(index), None, &mut out, 0, false);
     }
     assert_eq!(
         out.column(1).rows(),
@@ -570,15 +537,7 @@ fn an_unused_build_column_is_stepped_over_rather_than_appended() {
 
     let segment = &fixture.hash_table.sub_table(0).row_data.segments[0];
     let mut out = Chunk::new(&int_fields(1), 8, 1024);
-    probe.append_build_row_to_cached_build_rows_v1(
-        &ctx,
-        &fixture.hash_table,
-        0,
-        segment.get_row_pointer(0),
-        &mut out,
-        0,
-        false,
-    );
+    probe.append_build_row_to_cached_build_rows_v1(&ctx, &fixture.hash_table, 0, segment.get_row_pointer(0), None, &mut out, 0, false);
     probe.batch_construct_build_rows(&ctx, &fixture.hash_table, &mut out, 0, false);
 
     assert_eq!(out.column(0).rows(), 0, "no column data is appended");
@@ -620,7 +579,7 @@ fn a_bucket_chain_walks_every_row_that_shares_a_hash_bucket() {
         } else {
             probe.record_probe_collision();
         }
-        current = BaseJoinProbe::get_next_row_address(row, &fixture.tag_helper, hash_value);
+        current = next_row_of(row, &fixture.tag_helper, hash_value);
     }
     assert_eq!(matched, 3, "every duplicate key is reachable from the head");
     assert_eq!(probe.get_probe_collision(), 0);
@@ -713,7 +672,7 @@ fn reconstruction_reads_rows_from_any_build_row_source() {
 
     let mut out = Chunk::new(&int_fields(2), 8, 1024);
     for index in 0..2 {
-        probe.append_build_row_to_cached_build_rows_v_2(
+        probe.append_build_row_to_cached_build_rows_v2(
             &ctx,
             &rows,
             MatchedRowInfo {
@@ -721,6 +680,7 @@ fn reconstruction_reads_rows_from_any_build_row_source() {
                 build_row_start: 0x2000 + index,
                 build_row_offset: 0,
             },
+            None,
             &mut out,
             0,
             false,
@@ -759,7 +719,7 @@ fn new_join_probe_records_the_join_type_and_nullable_key_flag() {
 fn new_join_probe_rejects_a_semi_join_that_uses_build_columns() {
     let fixture = fixture(&[1]);
     let ctx = context(&fixture, true);
-    let _ = new_join_probe(&ctx, 0, JoinType::SemiJoin, vec![0], &[false], true);
+    let _ = new_join_probe(&ctx, 0, JoinType::Semi, vec![0], &[false], true);
 }
 
 #[test]
@@ -771,7 +731,7 @@ fn new_join_probe_rejects_a_left_outer_semi_join_built_on_the_left() {
     let _ = new_join_probe(
         &ctx,
         0,
-        JoinType::LeftOuterSemiJoin,
+        JoinType::LeftOuterSemi,
         vec![0],
         &[false],
         false,
@@ -784,4 +744,10 @@ fn key_columns(code: FieldTypeCode) -> JoinKeyColumns {
         types: vec![FieldType::new(code)],
         modes: vec![SerializeMode::Normal],
     }
+}
+
+/// Go `getNextRowAddress`, reading the link at the row's start.
+fn next_row_of(row: &[u8], tag_helper: &TagPtrHelper, hash_value: u64) -> usize {
+    let raw = usize::from_le_bytes(row[..size_of::<usize>()].try_into().unwrap());
+    tidb_executor_join::join_row_table::get_next_row_address(raw, tag_helper, hash_value)
 }

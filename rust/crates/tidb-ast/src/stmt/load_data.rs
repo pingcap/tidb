@@ -14,23 +14,8 @@
 
 //! `LOAD DATA` payloads translated from `pkg/parser/ast/dml.go`.
 
-use crate::util::{back_quote, double_quotes, push_name_path};
-use crate::{Assignment, Expr};
-
-/// TiDB's duplicate-key action in `LOAD DATA`.
-///
-/// This is deliberately not an `INSERT` option: local-file loads gain an
-/// AST-visible implicit `IGNORE` action in Go's parser, whereas ordinary
-/// server-side loads retain the error action when neither modifier is written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoadDataOnDuplicate {
-    /// No modifier was written for a server-side load.
-    Error,
-    /// `REPLACE`.
-    Replace,
-    /// Explicit `IGNORE`, or Go's implicit `LOCAL` default.
-    Ignore,
-}
+use crate::util::{push_name_path, restore_list, write_name, write_string};
+use crate::{Assignment, Expr, OnDuplicateKeyHandlingType};
 
 /// A target-column or source user-variable in a file-load mapping.
 ///
@@ -51,7 +36,7 @@ impl ColumnOrUserVar {
             Self::Column(name) => push_name_path(out, name),
             Self::UserVar(name) => {
                 out.push('@');
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
         }
     }
@@ -113,22 +98,22 @@ impl LoadDataFields {
         out.push_str(" FIELDS");
         if let Some(value) = &self.terminated {
             out.push_str(" TERMINATED BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
         }
         if let Some(value) = &self.enclosed {
             if self.optionally_enclosed {
                 out.push_str(" OPTIONALLY");
             }
             out.push_str(" ENCLOSED BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
         }
         if let Some(value) = &self.escaped {
             out.push_str(" ESCAPED BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
         }
         if let Some(value) = &self.defined_null_by {
             out.push_str(" DEFINED NULL BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
             if self.null_optionally_enclosed {
                 out.push_str(" OPTIONALLY ENCLOSED");
             }
@@ -153,11 +138,11 @@ impl LoadDataLines {
         out.push_str(" LINES");
         if let Some(value) = &self.starting {
             out.push_str(" STARTING BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
         }
         if let Some(value) = &self.terminated {
             out.push_str(" TERMINATED BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
         }
     }
 }
@@ -179,7 +164,7 @@ pub struct LoadDataStmt {
     /// Optional decoded `FORMAT` string.
     pub format: Option<String>,
     /// Duplicate-key action, including LOCAL's parser default.
-    pub on_duplicate: LoadDataOnDuplicate,
+    pub on_duplicate: OnDuplicateKeyHandlingType,
     /// Target table name path.
     pub table: crate::NamePath,
     /// Optional canonical charset name.
@@ -208,15 +193,15 @@ impl LoadDataStmt {
             out.push_str("LOCAL ");
         }
         out.push_str("INFILE ");
-        restore_load_string(out, &self.path);
+        write_string(out, &self.path);
         if let Some(format) = &self.format {
             out.push_str(" FORMAT ");
-            restore_load_string(out, format);
+            write_string(out, format);
         }
         match self.on_duplicate {
-            LoadDataOnDuplicate::Error => {}
-            LoadDataOnDuplicate::Replace => out.push_str(" REPLACE"),
-            LoadDataOnDuplicate::Ignore => out.push_str(" IGNORE"),
+            OnDuplicateKeyHandlingType::Error => {}
+            OnDuplicateKeyHandlingType::Replace => out.push_str(" REPLACE"),
+            OnDuplicateKeyHandlingType::Ignore => out.push_str(" IGNORE"),
         }
         out.push_str(" INTO TABLE ");
         crate::select::restore_table_name(&self.table, out, context);
@@ -233,324 +218,41 @@ impl LoadDataStmt {
         }
         if !self.columns_and_user_vars.is_empty() {
             out.push_str(" (");
-            for (index, column) in self.columns_and_user_vars.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                column.restore_into(out);
-            }
+            restore_list(out, self.columns_and_user_vars.iter(), ",", |out, column| column.restore_into(out));
             out.push(')');
         }
         if !self.column_assignments.is_empty() {
             out.push_str(" SET");
-            for (index, assignment) in self.column_assignments.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.column_assignments.iter(), ",", |out, assignment| {
                 out.push(' ');
                 assignment.restore_into(out);
-            }
+            });
         }
         if !self.options.is_empty() {
             out.push_str(" WITH");
-            for (index, option) in self.options.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.options.iter(), ",", |out, option| {
                 out.push(' ');
                 option.restore_into(out);
-            }
+            });
         }
     }
 }
 
-fn restore_load_string(out: &mut String, value: &str) {
-    out.push('\'');
-    out.push_str(&double_quotes(value));
-    out.push('\'');
-}
+crate::visitable!(enum ColumnOrUserVar {
+    Column(_),
+    UserVar(_),
+});
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct LoadDataOption { name: _, value });
 
-impl crate::Visitable for LoadDataOnDuplicate {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Error => {}
-            Self::Replace => {}
-            Self::Ignore => {}
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(struct LoadDataFields {
+    terminated: _, enclosed: _, optionally_enclosed: _, escaped: _, defined_null_by: _,
+    null_optionally_enclosed: _,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Error => {}
-            Self::Replace => {}
-            Self::Ignore => {}
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct LoadDataLines { starting: _, terminated: _ });
 
-impl crate::Visitable for ColumnOrUserVar {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Column(field_0) => {
-                let _ = field_0;
-            }
-            Self::UserVar(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Column(field_0) => {
-                let _ = field_0;
-            }
-            Self::UserVar(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for LoadDataOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name, value } = self;
-        if let Some(value) = value.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = name;
-        let _ = value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name, value } = self;
-        if let Some(value) = value.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = name;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for LoadDataFields {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            terminated,
-            enclosed,
-            optionally_enclosed,
-            escaped,
-            defined_null_by,
-            null_optionally_enclosed,
-        } = self;
-        let _ = terminated;
-        let _ = enclosed;
-        let _ = optionally_enclosed;
-        let _ = escaped;
-        let _ = defined_null_by;
-        let _ = null_optionally_enclosed;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            terminated,
-            enclosed,
-            optionally_enclosed,
-            escaped,
-            defined_null_by,
-            null_optionally_enclosed,
-        } = self;
-        let _ = terminated;
-        let _ = enclosed;
-        let _ = optionally_enclosed;
-        let _ = escaped;
-        let _ = defined_null_by;
-        let _ = null_optionally_enclosed;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for LoadDataLines {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            starting,
-            terminated,
-        } = self;
-        let _ = starting;
-        let _ = terminated;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            starting,
-            terminated,
-        } = self;
-        let _ = starting;
-        let _ = terminated;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for LoadDataStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            low_priority,
-            local,
-            path,
-            format,
-            on_duplicate,
-            table,
-            charset,
-            fields,
-            lines,
-            ignore_lines,
-            columns_and_user_vars,
-            column_assignments,
-            options,
-        } = self;
-        if !crate::Visitable::accept(on_duplicate, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(fields, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(lines, visitor) {
-            return false;
-        }
-        for value in columns_and_user_vars.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in column_assignments.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = low_priority;
-        let _ = local;
-        let _ = path;
-        let _ = format;
-        let _ = on_duplicate;
-        let _ = table;
-        let _ = charset;
-        let _ = fields;
-        let _ = lines;
-        let _ = ignore_lines;
-        let _ = columns_and_user_vars;
-        let _ = column_assignments;
-        let _ = options;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            low_priority,
-            local,
-            path,
-            format,
-            on_duplicate,
-            table,
-            charset,
-            fields,
-            lines,
-            ignore_lines,
-            columns_and_user_vars,
-            column_assignments,
-            options,
-        } = self;
-        if !crate::Visitable::accept_ref(on_duplicate, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(fields, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(lines, visitor) {
-            return false;
-        }
-        for value in columns_and_user_vars.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in column_assignments.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = low_priority;
-        let _ = local;
-        let _ = path;
-        let _ = format;
-        let _ = on_duplicate;
-        let _ = table;
-        let _ = charset;
-        let _ = fields;
-        let _ = lines;
-        let _ = ignore_lines;
-        let _ = columns_and_user_vars;
-        let _ = column_assignments;
-        let _ = options;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct LoadDataStmt {
+    low_priority: _, local: _, path: _, format: _, on_duplicate, table: _, charset: _, fields,
+    lines, ignore_lines: _, columns_and_user_vars, column_assignments, options,
+});

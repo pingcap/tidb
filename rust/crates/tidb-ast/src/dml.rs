@@ -14,26 +14,11 @@
 //! `INSERT`/`UPDATE`/`DELETE` statements and their restore.
 
 use crate::select::restore_partition_clause;
-use crate::util::{back_quote, double_quotes, push_name_path, redact_url};
+use crate::util::{push_name_path, redact_url, restore_list, write_name, write_string};
 use crate::{
     ColumnOrUserVar, Expr, Hint, Join, Limit, LoadDataOption, OrderItem, QueryStmt, RestoreContext,
     SelectField, TableRef, WithClause,
 };
-
-/// MySQL statement priority shared by SELECT, INSERT/REPLACE, UPDATE, and
-/// DELETE. Go stores this as `mysql.PriorityEnum`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StatementPriority {
-    /// No explicit priority.
-    #[default]
-    None,
-    /// `LOW_PRIORITY`.
-    Low,
-    /// `HIGH_PRIORITY`.
-    High,
-    /// `DELAYED`.
-    Delayed,
-}
 
 /// TiDB physical table distribution request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,22 +48,18 @@ impl DistributeTableStmt {
             if !value.is_empty() {
                 out.push(' ');
                 out.push_str(name);
-                out.push_str(" = '");
-                out.push_str(&double_quotes(value));
-                out.push('\'');
+                out.push_str(" = ");
+                write_string(out, value);
             }
         }
     }
 }
 
-impl StatementPriority {
-    pub(crate) fn restore_into(self, out: &mut String) {
-        out.push_str(match self {
-            Self::None => "",
-            Self::Low => "LOW_PRIORITY ",
-            Self::High => "HIGH_PRIORITY ",
-            Self::Delayed => "DELAYED ",
-        });
+/// Writes a statement's priority modifier with the space after it.
+pub(crate) fn restore_priority(priority: tidb_mysql::Priority, out: &mut String) {
+    if priority != tidb_mysql::Priority::None {
+        out.push_str(priority.restore());
+        out.push(' ');
     }
 }
 
@@ -88,7 +69,7 @@ pub struct InsertStmt {
     /// Optimizer hints immediately after `INSERT` or `REPLACE`.
     pub hints: crate::HintList,
     /// Optional MySQL priority modifier.
-    pub priority: StatementPriority,
+    pub priority: tidb_mysql::Priority,
     /// Whether `IGNORE` was specified: a row that conflicts with an existing
     /// `PRIMARY KEY` value is silently skipped (the existing row is kept
     /// unchanged) rather than raising a duplicate-key error.
@@ -159,7 +140,7 @@ impl InsertStmt {
             out.push_str("INSERT ");
         }
         restore_dml_hints(out, &self.hints, context);
-        self.priority.restore_into(out);
+        restore_priority(self.priority, out);
         if self.ignore {
             out.push_str("IGNORE ");
         }
@@ -171,25 +152,17 @@ impl InsertStmt {
             // single row's values. No leading column-list parens.
             out.push_str(" SET ");
             let row = self.rows.first().expect("SET-form insert has one row");
-            for (i, (c, v)) in self.set_columns.iter().zip(row).enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.set_columns.iter().zip(row), ",", |out, (c, v)| {
                 push_name_path(out, c);
                 out.push('=');
                 v.restore_into_with_context(out, context);
-            }
+            });
             restore_insert_tail(self, out, context);
             return;
         }
         if self.columns_specified {
             out.push_str(" (");
-            for (i, c) in self.columns.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                push_name_path(out, c);
-            }
+            restore_list(out, self.columns.iter(), ",", |out, c| push_name_path(out, c));
             out.push(')');
         }
         if let Some(source) = &self.source {
@@ -200,19 +173,11 @@ impl InsertStmt {
             source.restore_into_with_context(out, context);
         } else {
             out.push_str(" VALUES ");
-            for (i, row) in self.rows.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.rows.iter(), ",", |out, row| {
                 out.push('(');
-                for (j, e) in row.iter().enumerate() {
-                    if j > 0 {
-                        out.push(',');
-                    }
-                    e.restore_into_with_context(out, context);
-                }
+                restore_list(out, row.iter(), ",", |out, e| e.restore_into_with_context(out, context));
                 out.push(')');
-            }
+            });
         }
         restore_insert_tail(self, out, context);
     }
@@ -259,22 +224,12 @@ impl ImportIntoStmt {
         crate::select::restore_table_name(&self.table, out, context);
         if !self.columns_and_user_vars.is_empty() {
             out.push_str(" (");
-            for (index, column) in self.columns_and_user_vars.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                column.restore_into(out);
-            }
+            restore_list(out, self.columns_and_user_vars.iter(), ",", |out, column| column.restore_into(out));
             out.push(')');
         }
         if !self.column_assignments.is_empty() {
             out.push_str(" SET ");
-            for (index, assignment) in self.column_assignments.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                assignment.restore_into(out);
-            }
+            restore_list(out, self.column_assignments.iter(), ", ", |out, assignment| assignment.restore_into(out));
         }
         out.push_str(" FROM ");
         match &self.source {
@@ -282,26 +237,17 @@ impl ImportIntoStmt {
                 // `ImportIntoStmt.Path` is restored with Go's raw
                 // `WriteString` path, unlike a normal expression string
                 // literal (which gains `_UTF8MB4`).
-                out.push('\'');
-                out.push_str(&double_quotes(path));
-                out.push('\'');
+                write_string(out, path);
                 if let Some(format) = format {
                     out.push_str(" FORMAT ");
-                    out.push('\'');
-                    out.push_str(&double_quotes(format));
-                    out.push('\'');
+                    write_string(out, format);
                 }
             }
             ImportSource::Select(query) => query.restore_into(out),
         }
         if !self.options.is_empty() {
             out.push_str(" WITH ");
-            for (index, option) in self.options.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                option.restore_into(out);
-            }
+            restore_list(out, self.options.iter(), ", ", |out, option| option.restore_into(out));
         }
     }
 
@@ -343,7 +289,7 @@ pub struct UpdateStmt {
     /// Optimizer hints immediately after `UPDATE`.
     pub hints: crate::HintList,
     /// Optional MySQL priority modifier.
-    pub priority: StatementPriority,
+    pub priority: tidb_mysql::Priority,
     /// Whether `UPDATE IGNORE` was written — a row whose update would raise
     /// an error (e.g. a duplicate-key or data-conversion error) is skipped
     /// (with a warning in real MySQL) rather than aborting the statement.
@@ -398,7 +344,7 @@ impl UpdateStmt {
         };
         out.push_str("UPDATE ");
         restore_dml_hints(out, &self.hints, context);
-        self.priority.restore_into(out);
+        restore_priority(self.priority, out);
         if self.ignore {
             out.push_str("IGNORE ");
         }
@@ -407,12 +353,7 @@ impl UpdateStmt {
             UpdateKind::Multi { from, .. } => from.restore_into_with_context(out, context),
         }
         out.push_str(" SET ");
-        for (i, a) in self.assignments.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            a.restore_into_with_context(out, context);
-        }
+        restore_list(out, self.assignments.iter(), ", ", |out, a| a.restore_into_with_context(out, context));
         if let Some(w) = &self.where_clause {
             out.push_str(" WHERE ");
             w.restore_into_with_context(out, context);
@@ -431,7 +372,7 @@ pub struct DeleteStmt {
     /// Optimizer hints immediately after `DELETE`.
     pub hints: crate::HintList,
     /// Optional MySQL priority modifier.
-    pub priority: StatementPriority,
+    pub priority: tidb_mysql::Priority,
     /// Whether `QUICK` was written.
     pub quick: bool,
     /// Whether `DELETE IGNORE` was written — an error that would abort a
@@ -489,7 +430,7 @@ impl DeleteStmt {
         };
         out.push_str("DELETE ");
         restore_dml_hints(out, &self.hints, context);
-        self.priority.restore_into(out);
+        restore_priority(self.priority, out);
         if self.quick {
             out.push_str("QUICK ");
         }
@@ -534,12 +475,7 @@ fn restore_dml_hints(out: &mut String, hints: &[Hint], context: &RestoreContext)
         return;
     }
     out.push_str("/*+ ");
-    for (index, hint) in hints.iter().enumerate() {
-        if index > 0 {
-            out.push(' ');
-        }
-        hint.restore_into_with_context(out, context);
-    }
+    restore_list(out, hints.iter(), " ", |out, hint| hint.restore_into_with_context(out, context));
     out.push_str("*/ ");
 }
 
@@ -556,37 +492,22 @@ fn restore_dml_order_limit(out: &mut String, order_by: &[OrderItem], limit: &Opt
 /// Restores a multi-table `DELETE` target list: comma-joined (no space),
 /// each a back-quoted name path — `` `t1`,`t2` ``.
 fn restore_target_list(out: &mut String, targets: &[crate::NamePath], context: &RestoreContext) {
-    for (i, t) in targets.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        crate::select::restore_table_name(t, out, context);
-    }
+    restore_list(out, targets.iter(), ",", |out, t| crate::select::restore_table_name(t, out, context));
 }
 
 fn restore_insert_tail(statement: &InsertStmt, out: &mut String, context: &RestoreContext) {
     if let Some(alias) = &statement.row_alias {
         out.push_str(" AS ");
-        out.push_str(&back_quote(alias));
+        write_name(out, alias);
         if !statement.column_aliases.is_empty() {
             out.push('(');
-            for (index, column) in statement.column_aliases.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&back_quote(column));
-            }
+            restore_list(out, statement.column_aliases.iter(), ", ", |out, column| write_name(out, column));
             out.push(')');
         }
     }
     if !statement.on_duplicate.is_empty() {
         out.push_str(" ON DUPLICATE KEY UPDATE ");
-        for (index, assignment) in statement.on_duplicate.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            assignment.restore_into_with_context(out, context);
-        }
+        restore_list(out, statement.on_duplicate.iter(), ",", |out, assignment| assignment.restore_into_with_context(out, context));
     }
     restore_returning(out, &statement.returning, context);
 }
@@ -596,12 +517,7 @@ fn restore_returning(out: &mut String, fields: &[SelectField], context: &Restore
         return;
     }
     out.push_str(" RETURNING ");
-    for (index, field) in fields.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        field.restore_into_with_context(out, context);
-    }
+    restore_list(out, fields.iter(), ", ", |out, field| field.restore_into_with_context(out, context));
 }
 
 /// A single `col = value` assignment in `UPDATE ... SET`.
@@ -633,737 +549,43 @@ impl Assignment {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(leaf tidb_mysql::Priority);
 
-impl crate::Visitable for StatementPriority {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Low => {}
-            Self::High => {}
-            Self::Delayed => {}
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(struct DistributeTableStmt {
+    table: _, partitions: _, rule: _, engine: _, timeout: _,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Low => {}
-            Self::High => {}
-            Self::Delayed => {}
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct InsertStmt {
+    hints, priority, ignore: _, table: _, partitions: _, columns: _, columns_specified: _,
+    set_columns: _, rows, source, on_duplicate, row_alias: _, column_aliases: _, returning,
+    set_syntax: _, replace: _,
+});
 
-impl crate::Visitable for DistributeTableStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            table,
-            partitions,
-            rule,
-            engine,
-            timeout,
-        } = self;
-        let _ = table;
-        let _ = partitions;
-        let _ = rule;
-        let _ = engine;
-        let _ = timeout;
-        visitor.leave(self)
-    }
+crate::visitable!(enum ImportSource {
+    File { path: _, format: _ },
+    Select(child),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            table,
-            partitions,
-            rule,
-            engine,
-            timeout,
-        } = self;
-        let _ = table;
-        let _ = partitions;
-        let _ = rule;
-        let _ = engine;
-        let _ = timeout;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct ImportIntoStmt {
+    table: _, columns_and_user_vars, column_assignments, source, options,
+});
 
-impl crate::Visitable for InsertStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            hints,
-            priority,
-            ignore,
-            table,
-            partitions,
-            columns,
-            columns_specified,
-            set_columns,
-            rows,
-            source,
-            on_duplicate,
-            row_alias,
-            column_aliases,
-            returning,
-            set_syntax,
-            replace,
-        } = self;
-        for value in hints.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(priority, visitor) {
-            return false;
-        }
-        for value in rows.iter_mut() {
-            for value in value.iter_mut() {
-                if !crate::Visitable::accept(value, visitor) {
-                    return false;
-                }
-            }
-        }
-        if let Some(value) = source.as_mut() {
-            if !crate::Visitable::accept(value.as_mut(), visitor) {
-                return false;
-            }
-        }
-        for value in on_duplicate.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in returning.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = hints;
-        let _ = priority;
-        let _ = ignore;
-        let _ = table;
-        let _ = partitions;
-        let _ = columns;
-        let _ = columns_specified;
-        let _ = set_columns;
-        let _ = rows;
-        let _ = source;
-        let _ = on_duplicate;
-        let _ = row_alias;
-        let _ = column_aliases;
-        let _ = returning;
-        let _ = set_syntax;
-        let _ = replace;
-        visitor.leave(self)
-    }
+crate::visitable!(struct UpdateStmt {
+    with, hints, priority, ignore: _, kind, assignments, where_clause, order_by, limit, returning,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            hints,
-            priority,
-            ignore,
-            table,
-            partitions,
-            columns,
-            columns_specified,
-            set_columns,
-            rows,
-            source,
-            on_duplicate,
-            row_alias,
-            column_aliases,
-            returning,
-            set_syntax,
-            replace,
-        } = self;
-        for value in hints.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(priority, visitor) {
-            return false;
-        }
-        for value in rows.iter() {
-            for value in value.iter() {
-                if !crate::Visitable::accept_ref(value, visitor) {
-                    return false;
-                }
-            }
-        }
-        if let Some(value) = source.as_ref() {
-            if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
-                return false;
-            }
-        }
-        for value in on_duplicate.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in returning.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = hints;
-        let _ = priority;
-        let _ = ignore;
-        let _ = table;
-        let _ = partitions;
-        let _ = columns;
-        let _ = columns_specified;
-        let _ = set_columns;
-        let _ = rows;
-        let _ = source;
-        let _ = on_duplicate;
-        let _ = row_alias;
-        let _ = column_aliases;
-        let _ = returning;
-        let _ = set_syntax;
-        let _ = replace;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum UpdateKind {
+    Single(child),
+    Multi { from, comma_join: _ },
+});
 
-impl crate::Visitable for ImportSource {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::File { path, format } => {
-                let _ = path;
-                let _ = format;
-            }
-            Self::Select(query) => {
-                if !crate::Visitable::accept(query.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = query;
-            }
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(struct DeleteStmt {
+    with, hints, priority, quick: _, ignore: _, kind, where_clause, order_by, limit, returning,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::File { path, format } => {
-                let _ = path;
-                let _ = format;
-            }
-            Self::Select(query) => {
-                if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = query;
-            }
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum DeleteKind {
+    Single(child),
+    Multi { targets: _, using: _, from },
+});
 
-impl crate::Visitable for ImportIntoStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            table,
-            columns_and_user_vars,
-            column_assignments,
-            source,
-            options,
-        } = self;
-        for value in columns_and_user_vars.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in column_assignments.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(source, visitor) {
-            return false;
-        }
-        for value in options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = table;
-        let _ = columns_and_user_vars;
-        let _ = column_assignments;
-        let _ = source;
-        let _ = options;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            table,
-            columns_and_user_vars,
-            column_assignments,
-            source,
-            options,
-        } = self;
-        for value in columns_and_user_vars.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in column_assignments.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(source, visitor) {
-            return false;
-        }
-        for value in options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = table;
-        let _ = columns_and_user_vars;
-        let _ = column_assignments;
-        let _ = source;
-        let _ = options;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for UpdateStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            with,
-            hints,
-            priority,
-            ignore,
-            kind,
-            assignments,
-            where_clause,
-            order_by,
-            limit,
-            returning,
-        } = self;
-        if let Some(value) = with.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in hints.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(priority, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        for value in assignments.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = where_clause.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in order_by.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = limit.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in returning.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = with;
-        let _ = hints;
-        let _ = priority;
-        let _ = ignore;
-        let _ = kind;
-        let _ = assignments;
-        let _ = where_clause;
-        let _ = order_by;
-        let _ = limit;
-        let _ = returning;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            with,
-            hints,
-            priority,
-            ignore,
-            kind,
-            assignments,
-            where_clause,
-            order_by,
-            limit,
-            returning,
-        } = self;
-        if let Some(value) = with.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in hints.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(priority, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        for value in assignments.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = where_clause.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in order_by.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = limit.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in returning.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = with;
-        let _ = hints;
-        let _ = priority;
-        let _ = ignore;
-        let _ = kind;
-        let _ = assignments;
-        let _ = where_clause;
-        let _ = order_by;
-        let _ = limit;
-        let _ = returning;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for UpdateKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Single(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Multi { from, comma_join } => {
-                if !crate::Visitable::accept(from.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = from;
-                let _ = comma_join;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Single(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Multi { from, comma_join } => {
-                if !crate::Visitable::accept_ref(from.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = from;
-                let _ = comma_join;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for DeleteStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            with,
-            hints,
-            priority,
-            quick,
-            ignore,
-            kind,
-            where_clause,
-            order_by,
-            limit,
-            returning,
-        } = self;
-        if let Some(value) = with.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in hints.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(priority, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        if let Some(value) = where_clause.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in order_by.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = limit.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in returning.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = with;
-        let _ = hints;
-        let _ = priority;
-        let _ = quick;
-        let _ = ignore;
-        let _ = kind;
-        let _ = where_clause;
-        let _ = order_by;
-        let _ = limit;
-        let _ = returning;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            with,
-            hints,
-            priority,
-            quick,
-            ignore,
-            kind,
-            where_clause,
-            order_by,
-            limit,
-            returning,
-        } = self;
-        if let Some(value) = with.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in hints.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(priority, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        if let Some(value) = where_clause.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in order_by.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = limit.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in returning.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = with;
-        let _ = hints;
-        let _ = priority;
-        let _ = quick;
-        let _ = ignore;
-        let _ = kind;
-        let _ = where_clause;
-        let _ = order_by;
-        let _ = limit;
-        let _ = returning;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for DeleteKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Single(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Multi {
-                targets,
-                using,
-                from,
-            } => {
-                if !crate::Visitable::accept(from.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = targets;
-                let _ = using;
-                let _ = from;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Single(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Multi {
-                targets,
-                using,
-                from,
-            } => {
-                if !crate::Visitable::accept_ref(from.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = targets;
-                let _ = using;
-                let _ = from;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for Assignment {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { col, value } = self;
-        if !crate::Visitable::accept(value, visitor) {
-            return false;
-        }
-        let _ = col;
-        let _ = value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { col, value } = self;
-        if !crate::Visitable::accept_ref(value, visitor) {
-            return false;
-        }
-        let _ = col;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct Assignment { col: _, value });

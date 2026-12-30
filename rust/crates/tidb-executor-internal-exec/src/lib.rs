@@ -107,7 +107,7 @@ pub trait Executor: Send {
     /// NO input row, and therefore owes its single output row entirely to the
     /// aggregates' default values.
     ///
-    /// Only `tidb_executor::apply::ApplyExec` asks, and only of its outer child --
+    /// Only `tidb_executor::apply::NestedLoopApplyExec` asks, and only of its outer child --
     /// see the rule quoted there. Go's walk recurses through a SINGLE-child
     /// operator, stops at a join (`false`) and needs every branch of a union
     /// to be empty; the default here is Go's leaf answer, so an operator that

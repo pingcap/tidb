@@ -358,7 +358,7 @@ fn dynamic_partition_access(plan: &PhysicalPlan) -> Option<AccessObject> {
 /// Answers the inner child and those rows.
 fn propagate_probe_parents(plan: &PhysicalPlan) -> Option<(&PhysicalPlan, f64)> {
     let inner = match plan {
-        PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => plan.inner_child_idx()?,
+        PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => plan.get_inner_child_idx()?,
         PhysicalPlan::Apply(apply) => apply.hash_join.inner_child_idx,
         _ => return None,
     };
@@ -942,7 +942,7 @@ pub fn collect_executor_process_fields(
 /// Go `CollectPlanStatsVersion`: each scan's `StatsInfo().StatsVersion`, which
 /// `initStats` takes from the table `GetStatsTable` planned it from --
 /// `statistics.PseudoVersion` (zero) for a pseudo table.
-pub fn collect_stats_info(
+pub fn collect_plan_stats_version(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     stats_info: &mut std::collections::HashMap<String, u64>,
@@ -951,25 +951,25 @@ pub fn collect_stats_info(
         stats.map_or(tidb_stats::PSEUDO_VERSION, tidb_planner_property::stats_info::StatsInfo::stats_version)
     };
     for child in plan.children() {
-        collect_stats_info(child, catalog, stats_info);
+        collect_plan_stats_version(child, catalog, stats_info);
     }
     match plan {
         PhysicalPlan::ShuffleReceiver(receiver) => {
-            collect_stats_info(&receiver.data_source, catalog, stats_info);
+            collect_plan_stats_version(&receiver.data_source, catalog, stats_info);
         }
         PhysicalPlan::TableReader(reader) => {
             if let Some(inner) = reader.table_plan.as_ref() {
-                collect_stats_info(inner, catalog, stats_info);
+                collect_plan_stats_version(inner, catalog, stats_info);
             }
         }
         PhysicalPlan::IndexReader(reader) => {
             if let Some(inner) = reader.index_plan.as_ref() {
-                collect_stats_info(inner, catalog, stats_info);
+                collect_plan_stats_version(inner, catalog, stats_info);
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
             if let Some(inner) = reader.index_plan.as_ref() {
-                collect_stats_info(inner, catalog, stats_info);
+                collect_plan_stats_version(inner, catalog, stats_info);
             }
         }
         PhysicalPlan::IndexScan(scan) => {
@@ -982,7 +982,7 @@ pub fn collect_stats_info(
         }
         PhysicalPlan::Dml(root) => {
             if let Some(select) = root.select_plan.as_ref() {
-                collect_stats_info(select, catalog, stats_info);
+                collect_plan_stats_version(select, catalog, stats_info);
             }
         }
         _ => {}

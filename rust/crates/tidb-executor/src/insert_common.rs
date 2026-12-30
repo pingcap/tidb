@@ -48,7 +48,7 @@ use crate::driver::write_cast::{
     materialize_generated_for_write, CastShape, GeneratedWrite,
 };
 use crate::driver::{
-    column_metadata, kv_column_metadata, kv_read_error, kv_write_error,
+    kv_column_metadata, kv_read_error, kv_write_error,
     materialize_column_default, planner_bridge, planner_error_to_driver,
     update_record, ColumnDefaultMeta, DefaultUse, DmlSourceCursor, MLogTables, PlannedInsert,
 };
@@ -70,14 +70,6 @@ pub(crate) fn get_pessimistic_lazy_check_mode(ctx: &StmtContext) -> PessimisticL
     } else {
         PessimisticLazyDupKeyCheckMode::InAcquireLock
     }
-}
-
-/// The AUTO_INCREMENT column's place among the visible columns and in the
-/// stored row.
-#[derive(Clone, Copy)]
-struct AutoIncrementColumn {
-    visible: usize,
-    stored: usize,
 }
 
 /// Go `InsertValues`.
@@ -131,11 +123,12 @@ pub(crate) struct InsertValues<'a> {
     /// Go `partitionTableWithGivenSets`: the partitions the statement names.
     pub(crate) selected_partitions: Option<Vec<i64>>,
     exchange_check: Option<ExchangePartitionCheck>,
-    auto_increment: Option<AutoIncrementColumn>,
+    /// The AUTO_INCREMENT column.
+    auto_increment: Option<usize>,
     /// The statement's allocator calls, made while its `Next` collects their
     /// runtime stats.
     auto_id_call: std::cell::OnceCell<tidb_autoid::AutoIdCall>,
-    /// The AUTO_RANDOM column among the visible columns.
+    /// The AUTO_RANDOM column.
     auto_random: Option<usize>,
     is_ttl_table: bool,
     /// Go `StmtCtx.RecordRows`, `CopiedRows` and `DeletedRows`.
@@ -190,13 +183,6 @@ impl<'a> InsertValues<'a> {
                 layout.column_meta.iter().map(|meta| meta.field_type.clone()).collect();
             tidb_chunk::mutrow::MutRow::mut_row_from_types(&field_types)
         });
-        // A row holds the visible columns until its hidden generated ones are
-        // computed.
-        let visible_position =
-            |stored: usize| layout.visible_offsets.iter().position(|offset| *offset == stored);
-        let auto_increment = table.auto_increment_offset().and_then(|stored| {
-            visible_position(stored).map(|visible| AutoIncrementColumn { visible, stored })
-        });
         Ok(Self {
             ctx,
             layout,
@@ -237,9 +223,9 @@ impl<'a> InsertValues<'a> {
             })),
             selected_partitions,
             exchange_check,
-            auto_increment,
+            auto_increment: table.auto_increment_offset(),
             auto_id_call: std::cell::OnceCell::new(),
-            auto_random: table.auto_random().and_then(|spec| visible_position(spec.offset)),
+            auto_random: table.auto_random().map(|spec| spec.offset),
             is_ttl_table: table.read_meta().ttl_info.is_some(),
             record_rows: 0,
             copied_rows: 0,
@@ -466,14 +452,14 @@ impl<'a> InsertValues<'a> {
     /// does not write, and the ids of the auto columns.
     fn fill_col_value(&mut self, value: &mut Datum, offset: usize) -> Result<(), DriverError> {
         let has_value = self.has_value[offset];
-        if self.auto_increment.is_some_and(|column| column.visible == offset) {
+        if self.auto_increment == Some(offset) {
             let meta = &self.layout.column_meta[offset];
             // An omitted column whose default was dropped, which IGNORE does
             // not forgive.
             if !has_value && meta.no_default_value {
                 let error = tidb_table::table_errors::ERR_NO_DEFAULT_VALUE
                     .gen_with_stack_by_args(&[meta.name.original().into()]);
-                if self.ctx.session_sql_mode().has_strict_mode() {
+                if self.ctx.sql_mode().has_strict_mode() {
                     return Err(DriverError::from(error));
                 }
                 self.ctx.append_sql_warn(SqlWarn::raised(WarningLevel::Warning, error));
@@ -538,12 +524,11 @@ impl<'a> InsertValues<'a> {
                 continue;
             }
             self.fill_col_value(value, offset)?;
-            if !self.lazy_fill_auto_id || self.auto_increment.is_none_or(|column| column.visible != offset) {
+            if !self.lazy_fill_auto_id || self.auto_increment != Some(offset) {
                 self.handle_bad_null(value, offset)?;
             }
         }
-        // The extra handle stays the row's last value, after the hidden
-        // columns the generation appends.
+        // The extra handle is no column of the table.
         let extra_handle = layout.extra_handle_offset.and_then(|_| row.pop());
         materialize_generated_for_write(
             &layout.table,
@@ -648,10 +633,9 @@ impl<'a> InsertValues<'a> {
     /// Go `InsertValues.lazyAdjustAutoIncrementDatum`: the ids of a VALUES
     /// insert's batch. Each run of rows that ask for one is allocated at once.
     fn lazy_adjust_auto_increment_datum(&mut self, rows: &mut [Vec<Datum>]) -> Result<(), DriverError> {
-        let Some(column) = self.auto_increment.filter(|_| self.lazy_fill_auto_id) else {
+        let Some(idx) = self.auto_increment.filter(|_| self.lazy_fill_auto_id) else {
             return Ok(());
         };
-        let (offset, idx) = (column.visible, column.stored);
         let ctx = self.ctx;
         let mut processed = 0;
         while processed < rows.len() {
@@ -662,7 +646,7 @@ impl<'a> InsertValues<'a> {
                 continue;
             }
             if !self.is_auto_null(&rows[processed][idx]) {
-                self.set_datum_auto_id_and_cast(&mut rows[processed][idx], record_id, offset)?;
+                self.set_datum_auto_id_and_cast(&mut rows[processed][idx], record_id, idx)?;
                 ctx.add_auto_increment_id(record_id);
                 processed += 1;
                 continue;
@@ -670,7 +654,7 @@ impl<'a> InsertValues<'a> {
             // A replay takes the failed attempt's ids first, for the rows that
             // follow too.
             while let Some(next_id) = ctx.get_curr_auto_increment_id() {
-                self.set_datum_auto_id_and_cast(&mut rows[processed][idx], next_id, offset)?;
+                self.set_datum_auto_id_and_cast(&mut rows[processed][idx], next_id, idx)?;
                 processed += 1;
                 if processed == rows.len() {
                     return Ok(());
@@ -699,7 +683,7 @@ impl<'a> InsertValues<'a> {
             }
             for (nth, row) in rows[start..processed].iter_mut().enumerate() {
                 let id = min.wrapping_add((nth as u64).wrapping_mul(increment));
-                self.set_datum_auto_id_and_cast(&mut row[idx], id, offset)?;
+                self.set_datum_auto_id_and_cast(&mut row[idx], id, idx)?;
                 ctx.add_auto_increment_id(id);
             }
         }
@@ -1081,7 +1065,10 @@ impl<'a> InsertValues<'a> {
                     ],
                 );
             })?;
-        let identical = update_record::equal_datums_as_binary(&old_row, row)?;
+        // Go's new row still ends with the `_tidb_rowid` the statement names,
+        // which no stored row does.
+        let identical =
+            layout.extra_handle_offset.is_none() && update_record::equal_datums_as_binary(&old_row, row)?;
         if identical {
             let mut key_set = update_record::LOCK_ROW_KEY;
             if ctx.lock_unchanged_keys() {
@@ -1179,7 +1166,7 @@ fn prefetch_conflicted_old_rows(
             let handle = index_entries::handle_of_index_value(value).map_err(kv_write_error)?;
             keys.push(Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 handle.partition_id().unwrap_or(r.physical_id),
-                &index_entries::convert_handle(&handle).record_handle(),
+                &tidb_table::tables::TableHandle::from(&handle),
             )));
         }
     }
@@ -1312,14 +1299,15 @@ pub(crate) struct InsertTargetLayout {
     pub(crate) table: Arc<TableCommon>,
     pub(crate) database: String,
     pub(crate) table_name: String,
+    /// Go `Table.Cols()`, the columns of a row the statement builds, then
+    /// `_tidb_rowid` when it names that.
     pub(crate) column_list: Vec<(String, FieldType)>,
     pub(crate) target_offsets: Vec<usize>,
     pub(crate) generated_targets: Vec<bool>,
+    /// What fills each of `column_list`.
     pub(crate) column_meta: Vec<ColumnDefaultMeta>,
-    /// Every column of the stored row, which ON DUPLICATE offsets address.
+    /// Every column of the stored row, those not public yet included.
     pub(crate) stored_meta: Vec<ColumnDefaultMeta>,
-    /// The stored offsets of the visible columns, in order.
-    pub(crate) visible_offsets: Vec<usize>,
     /// Where `_tidb_rowid` sits in `column_list`, when the statement named
     /// it. Go appends the same pseudo-column at `len(tCols)` in `fillRow`
     /// and widens the row buffer by one (`initEvalBuffer`), so the value
@@ -1438,7 +1426,7 @@ pub(crate) fn resolve_insert_target(
     // Go `initInsertColumns`: `_tidb_rowid` is writable only under
     // `tidb_opt_write_row_id`.
     refuse_row_id_write(extra_handle_offset, ctx)?;
-    let mut column_meta = column_metadata(table);
+    let mut column_meta: Vec<_> = kv.logical_columns().iter().map(kv_column_metadata).collect();
     // The pseudo-column carries the same shape as a stored one so every
     // per-target lookup below stays indexed the same way. It is never
     // generated, and its "default" is the NULL that means "allocate a
@@ -1469,7 +1457,6 @@ pub(crate) fn resolve_insert_target(
     Ok(InsertTargetLayout {
         table: Arc::clone(kv),
         stored_meta: kv.columns().iter().map(kv_column_metadata).collect(),
-        visible_offsets: kv.visible_offsets().to_vec(),
         database,
         table_name,
         column_list,

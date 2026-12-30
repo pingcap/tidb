@@ -126,8 +126,6 @@ pub trait DdlExec {
     fn ddl_target_checks(&mut self, stmt: &Stmt) -> Result<(), DriverError>;
     /// Go's preprocessor resolving one named table (1146 / 1046).
     fn require_table_exists(&mut self, path: &[tidb_ast::Name]) -> Result<(), DriverError>;
-    /// Starts the statement's own warnings.
-    fn begin_routed_statement_warnings(&mut self);
     /// Appends the DDL build context's warnings to the statement's.
     fn drain_context_warnings(&mut self, ctx: &crate::StmtContext);
     /// Go `dropLocalTemporaryTables`.
@@ -249,7 +247,6 @@ pub trait DdlExec {
             | DdlStmt::DropPlacementPolicy(..)
             | DdlStmt::AlterPlacementPolicy(..) => {
                 self.ddl_target_checks(stmt).map_err(MysqlError::from)?;
-                self.begin_routed_statement_warnings();
                 self.run_executor_statement(sql, stmt).map_err(MysqlError::from)
             }
             _ => Err(unplanned_ddl()),
@@ -260,7 +257,6 @@ pub trait DdlExec {
     /// temporary tables the statement also names.
     fn execute_drop_table(&mut self, sql: &str, stmt: &Stmt, ddl: &DdlStmt) -> Result<(), MysqlError> {
         let Some((persistent, local)) = self.drop_table_job(ddl) else {
-            self.begin_routed_statement_warnings();
             return self.run_executor_statement(sql, stmt).map_err(MysqlError::from);
         };
         let persistent = Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::DropTable(Box::new(persistent))));
@@ -276,18 +272,15 @@ pub trait DdlExec {
         stmt: &Stmt,
         flashback: &tidb_ast::FlashbackToTimestampStmt,
     ) -> Result<(), MysqlError> {
-        let unsupported = |message: &str| {
-            MysqlError::from(DriverError::from(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message)))
-        };
         // Go's preprocessor resolves the named tables first.
         for table in &flashback.tables {
             self.require_table_exists(table).map_err(MysqlError::from)?;
         }
         if !flashback.tables.is_empty() {
-            return Err(unsupported("Unsupported FLASHBACK table TO TIMESTAMP"));
+            return Err(tidb_dbterror::unsupported_ddl("Unsupported FLASHBACK table TO TIMESTAMP"));
         }
         if !flashback.database_name.is_empty() {
-            return Err(unsupported("Unsupported FLASHBACK database TO TIMESTAMP"));
+            return Err(tidb_dbterror::unsupported_ddl("Unsupported FLASHBACK database TO TIMESTAMP"));
         }
         let job = self.flashback_cluster_job(flashback, sql)?;
         self.run_ddl_job_wrapper(sql, stmt, job).map_err(MysqlError::from)
@@ -355,7 +348,6 @@ pub trait DdlExec {
         let context = self.ddl_statement_context();
         let resolved = tidb_ddl::cluster_ddl::schema::resolve_schema_options(options, &context)
             .map_err(|error| MysqlError::from(ddl_error(&error)))?;
-        self.begin_routed_statement_warnings();
         let modify_schema = |exec: &mut Self, options: Vec<DatabaseOption>| {
             let part = DdlStmt::AlterDatabase { name: name.clone(), options };
             exec.run_executor_statement(sql, &Stmt::Ddl(tidb_ast::NodeBox::new(part))).map_err(MysqlError::from)
@@ -517,7 +509,7 @@ pub trait DdlExec {
             if (succeeded + failed) % CHECK_PENDING_TABLES_LIMIT == 0 || force_check {
                 let (finished, killed);
                 (finished, origin_version, pending_count, force_check, killed) = self
-                    .wait_pending_tiflash_table_threshold(
+                    .wait_pending_table_threshold(
                         &killer,
                         (database_id, table.id),
                         origin_version,
@@ -573,7 +565,7 @@ pub trait DdlExec {
     /// version). Answers whether the session is done, the version and count
     /// seen, whether the wait timed out (a forced check next time), and the
     /// kill flag.
-    fn wait_pending_tiflash_table_threshold(
+    fn wait_pending_table_threshold(
         &self,
         killer: &tidb_sqlkiller::SqlKiller,
         (schema_id, table_id): (i64, i64),
@@ -693,11 +685,9 @@ pub trait TemporaryTableDdlExec:
     /// [`Self::has_local_temporary_table`] for a written name path, an
     /// unqualified one in the current database.
     fn local_temporary_path(&self, path: &[tidb_ast::Name]) -> bool {
-        match path {
-            [table] => self.has_local_temporary_table(&self.session_vars().current_db, table),
-            [schema, table] => self.has_local_temporary_table(schema, table),
-            _ => false,
-        }
+        let vars = self.session_vars();
+        let (schema, table) = tidb_ast::schema_and_name(path, &vars.current_db);
+        self.has_local_temporary_table(schema, table)
     }
 
     /// Go `DDLExec.Next`'s statement switch: where it takes `ddl`, judged
@@ -709,7 +699,7 @@ pub trait TemporaryTableDdlExec:
         };
         let next = match ddl {
             DdlStmt::CreateTable(create)
-                if create.temporary == tidb_ast::CreateTableTemporary::Local =>
+                if create.temporary == tidb_ast::TemporaryKeyword::Local =>
             {
                 Some(DdlExecNext::CreateSessionTemporaryTable(create))
             }
@@ -738,7 +728,7 @@ pub trait TemporaryTableDdlExec:
         let (persistent, local) = tidb_ddl_build::table_lifecycle::split_drop_table_targets(drop, |path| {
             self.local_temporary_path(path)
         });
-        if drop.temporary == tidb_ast::DropTemporary::Local && !persistent.names.is_empty() {
+        if drop.temporary == tidb_ast::TemporaryKeyword::Local && !persistent.names.is_empty() {
             return DdlExecNext::DropTemporaryNonLocal {
                 names: persistent.names,
                 if_exists: drop.if_exists,
@@ -765,11 +755,11 @@ pub trait TemporaryTableDdlExec:
             return Ok(());
         };
         let check = |path: &[tidb_ast::Name]| {
-            let (schema, _) = tidb_infoschema::split_table_path_pub(path, &self.session_vars().current_db)?;
+            let (schema, _) = tidb_infoschema::split_table_path(path, &self.session_vars().current_db)?;
             self.check_latest_schema_read_only(schema)
         };
         match &**ddl {
-            DdlStmt::CreateTable(create) if create.temporary == tidb_ast::CreateTableTemporary::Local => check(&create.name),
+            DdlStmt::CreateTable(create) if create.temporary == tidb_ast::TemporaryKeyword::Local => check(&create.name),
             DdlStmt::DropTable(drop) => {
                 drop.names.iter().filter(|path| self.local_temporary_path(path)).try_for_each(|path| check(path))
             }
@@ -802,7 +792,7 @@ pub trait TemporaryTableDdlExec:
                 let names = names
                     .iter()
                     .map(|path| {
-                        tidb_infoschema::split_table_path_pub(path, &current_db)
+                        tidb_infoschema::split_table_path(path, &current_db)
                             .map(|(schema, name)| format!("{schema}.{name}"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -821,7 +811,7 @@ pub trait TemporaryTableDdlExec:
             DdlExecNext::TruncateLocalTemporaryTable(path) => {
                 let current_db = self.session_vars().current_db.clone();
                 let (schema, table) =
-                    tidb_infoschema::split_table_path_pub(path, &current_db)?;
+                    tidb_infoschema::split_table_path(path, &current_db)?;
                 tidb_temptable::get_temporary_table_ddl(self)
                     .truncate_local_temporary_table(schema, table)?;
             }
@@ -844,7 +834,7 @@ pub trait TemporaryTableDdlExec:
     ) -> Result<(), DriverError> {
         let current_db = self.session_vars().current_db.clone();
         for path in local {
-            let (schema, name) = tidb_infoschema::split_table_path_pub(path, &current_db)?;
+            let (schema, name) = tidb_infoschema::split_table_path(path, &current_db)?;
             tidb_temptable::get_temporary_table_ddl(self)
                 .drop_local_temporary_table(schema, name)?;
         }
@@ -858,7 +848,7 @@ pub trait TemporaryTableDdlExec:
     ) -> Result<(), DriverError> {
         let current_db = self.session_vars().current_db.clone();
         let (schema, table) =
-            tidb_infoschema::split_table_path_pub(&create.name, &current_db)?;
+            tidb_infoschema::split_table_path(&create.name, &current_db)?;
         let info_schema = self.session_info_schema().ok_or_else(|| {
             DriverError::unsupported("a LOCAL temporary table needs the session's infoschema")
         })?;
@@ -866,7 +856,7 @@ pub trait TemporaryTableDdlExec:
         let like = match &create.like_table {
             Some(source) => {
                 let (source_schema, source_table) =
-                    tidb_infoschema::split_table_path_pub(source, &current_db)?;
+                    tidb_infoschema::split_table_path(source, &current_db)?;
                 let source = tidb_ddl::cluster_ddl::create_table::resolve_like_source(
                     &info_schema,
                     source_schema,

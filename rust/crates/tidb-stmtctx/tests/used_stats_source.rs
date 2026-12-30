@@ -21,6 +21,12 @@ use std::collections::BTreeMap;
 
 use tidb_stmtctx::used_stats::UsedStatsInfoForTable;
 
+/// [`UsedStatsInfoForTable::format_for_explain`] with these names by ID.
+fn explained(stats: &UsedStatsInfoForTable, columns: &BTreeMap<i64, String>, indexes: &BTreeMap<i64, String>) -> String {
+    let name = |names: &BTreeMap<i64, String>, id| names.get(&id).cloned().map(std::borrow::Cow::Owned);
+    stats.format_for_explain(&|id| name(columns, id), &|id| name(indexes, id))
+}
+
 #[test]
 fn used_stats_slow_log_matches_source_cases() {
     // Source: pkg/sessionctx/stmtctx/stmtctx_test.go:592-636 and
@@ -113,7 +119,7 @@ fn used_stats_explain_matches_source_status_order_and_truncation() {
     ]);
     let index_names = BTreeMap::from([(7, "idx".to_owned())]);
     assert_eq!(
-        stats.format_for_explain(&column_names, &index_names),
+        explained(&stats, &column_names, &index_names),
         "stats:partial[idx:allEvicted, a:allEvicted, b:onlyCmsEvicted...(more: 1 allEvicted, 1 onlyHistRemained)]"
     );
 }
@@ -122,7 +128,7 @@ fn used_stats_explain_matches_source_status_order_and_truncation() {
 fn used_stats_explain_uses_source_pseudo_and_missing_name_rules() {
     let pseudo = UsedStatsInfoForTable::default();
     assert_eq!(
-        pseudo.format_for_explain(&BTreeMap::new(), &BTreeMap::new()),
+        explained(&pseudo, &BTreeMap::new(), &BTreeMap::new()),
         "stats:pseudo"
     );
 
@@ -134,7 +140,7 @@ fn used_stats_explain_uses_source_pseudo_and_missing_name_rules() {
         ..UsedStatsInfoForTable::default()
     };
     assert_eq!(
-        stats.format_for_explain(&BTreeMap::new(), &BTreeMap::new()),
+        explained(&stats, &BTreeMap::new(), &BTreeMap::new()),
         "stats:partial[ID 8:missing]"
     );
 }

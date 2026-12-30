@@ -44,7 +44,6 @@ use tidb_session::domain::real_tikv_node::{node_accounts, RunConfiguredNodeError
 pub(crate) const TRANSACTION_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 use tidb_terror::MysqlError;
 
-use tidb_session::domain::cluster_session_node::CONTROL_PLANE_TIMEOUT;
 use tidb_domain_core::domain::Domain;
 
 /// The coprocessor read deadline is a statement-runtime budget, not the
@@ -301,7 +300,6 @@ fn domain_options<'a>(
             .map_err(engine_error)?,
         ),
         region_store,
-        kv_client: Arc::new(tidb_copr::cop_client::CopClient::new(authority.transport_factory())),
         discovery: Arc::new(
             tidb_domain::cluster_discovery::PdClusterDiscovery::new(
                 store.clone(),
@@ -344,27 +342,25 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
     // Load before any bootstrap, upgrade, normal, or diagnostic domain can
     // start.
     tidb_session::bootstrap::init_legacy_ecdsa_session_token(
-        &tidb_session::bootstrap::TxnUpgradeStore::new(&opener, COPROCESSOR_QUERY_TIMEOUT),
+        &opener,
         false,
     )
     .map_err(engine_error)?;
-    let splits = tidb_session::bootstrap_publish::init_system_tables(&opener, COPROCESSOR_QUERY_TIMEOUT)
+    let splits = tidb_session::bootstrap_publish::init_system_tables(&opener)
         .map_err(engine_error)?;
     split_bootstrap_tables(process, &splits);
     tidb_session::mysql_bootstrap::init_tidb_schema_cache_size(
-        &opener, CONTROL_PLANE_TIMEOUT, &process.options.users.global_vars().vardef(),
+        &opener, &process.options.users.global_vars().vardef(),
     )
         .map_err(engine_error)?;
     // Go `getStoreBootstrapVersionWithCache`.
-    let upgrade_store =
-        tidb_session::bootstrap::TxnUpgradeStore::new(&opener, COPROCESSOR_QUERY_TIMEOUT);
-    let ver = tidb_session::upgrade_run::must_get_store_bootstrap_version(&upgrade_store)
+    let ver = tidb_session::upgrade_run::must_get_store_bootstrap_version(&opener)
         .map_err(engine_error)?;
     if ver < tidb_session::upgrade_def::CURRENT_BOOTSTRAP_VERSION {
         run_in_bootstrap_session(process, ver)?;
         // Another node may have completed fresh bootstrap while this node
         // waited.
-        tidb_session::bootstrap::init_legacy_ecdsa_session_token(&upgrade_store, false)
+        tidb_session::bootstrap::init_legacy_ecdsa_session_token(&opener, false)
             .map_err(engine_error)?;
     } else {
         tidb_logutil::bg_logger().info(
@@ -375,13 +371,14 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
     // The temporary upgrade domain can enable persisted MDL during the legacy
     // migration. Reload it after that domain closes and before the final
     // domain starts (Go 35599163cae).
-    tidb_session::domain::real_tikv_node::init_mdl_variable(&opener, CONTROL_PLANE_TIMEOUT)?;
+    tidb_session::upgrade_run::init_mdl_variable(&opener, tidb_session::upgrade_run::MdlInitPolicy::EnableOnNull)
+        .map_err(engine_error)?;
     tidb_session::domain::real_tikv_node::init_global_var_from_system_db(&opener)?;
     // Initialize persisted collation and time zone before starter SQL starts a full domain.
     if tidb_config_deploymode::is_starter() {
         tidb_session::starter_bootstrap_file::upgrade_starter_bootstrap(&ServerStarterStore {
             process,
-            upgrade_store: tidb_session::bootstrap::TxnUpgradeStore::new(&opener, CONTROL_PLANE_TIMEOUT),
+            store: &opener,
         })
         .map_err(engine_error)?;
     }
@@ -392,12 +389,12 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
 /// PD HTTP clients, the etcd owner lock, and a normal-mode domain.
 struct ServerStarterStore<'a, 'p> {
     process: &'a NodeProcess<'p>,
-    upgrade_store: tidb_session::bootstrap::TxnUpgradeStore<'a, tikv_client::PdRpcClient>,
+    store: &'a dyn tidb_kv::kv_storage::Storage,
 }
 
 impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStarterStore<'_, '_> {
-    fn upgrade_store(&self) -> &dyn tidb_session::bootstrap::UpgradeStore {
-        &self.upgrade_store
+    fn storage(&self) -> &dyn tidb_kv::kv_storage::Storage {
+        self.store
     }
 
     fn codec_keyspace_meta(&self) -> Option<tidb_session::starter_bootstrap_file::KeyspaceMetaView> {
@@ -411,12 +408,13 @@ impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStart
         Option<tidb_session::starter_bootstrap_file::KeyspaceMetaView>,
         tidb_session::starter_bootstrap_file::PdKeyspaceLoadError,
     > {
-        let store = self.process.authority.tikv_store();
-        let pd = store.store().pd_client();
-        store
-            .block_on(async move { tikv_client::PdClient::load_keyspace(pd.as_ref(), name).await })
+        use tidb_session::starter_bootstrap_file::PdKeyspaceLoadError;
+        self.store
+            .get_pd_client()
+            .ok_or(PdKeyspaceLoadError::NoPdClient)?
+            .load_keyspace(&tidb_gocontext::Context::background(), name)
             .map(|meta| Some(keyspace_meta_view(&meta)))
-            .map_err(|error| tidb_session::starter_bootstrap_file::PdKeyspaceLoadError::Load(error.to_string()))
+            .map_err(|error| PdKeyspaceLoadError::Load(error.to_string()))
     }
 
     fn set_keyspace_config(
@@ -454,7 +452,7 @@ impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStart
             .expect("a started DDL has its state syncer");
         let result = tidb_session::domain::cluster_session_node::with_starter_session(
             &domain.factory,
-            &self.upgrade_store,
+            self.store,
             state_syncer.as_ref(),
             f,
         );
@@ -493,7 +491,7 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
             .map_err(|error| engine_error(format!("[upgrade] get owner lock failed: {error}")))?,
         );
         let curr_ver = tidb_session::upgrade_run::must_get_store_bootstrap_version(
-            &tidb_session::bootstrap::TxnUpgradeStore::new(&opener, COPROCESSOR_QUERY_TIMEOUT),
+            &opener,
         )
         .map_err(engine_error)?;
         if curr_ver >= tidb_session::upgrade_def::CURRENT_BOOTSTRAP_VERSION {
@@ -508,7 +506,6 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
             // upgrade lock so only one TiDB creates the tables.
             let global_batches = tidb_session::mysql_bootstrap::init_bootstrap_dependent_tables(
                 &opener,
-                COPROCESSOR_QUERY_TIMEOUT,
                 curr_ver,
             )
             .map_err(engine_error)?;
@@ -524,7 +521,7 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
     // The scheduler can run as soon as the domain starts. Initialize runtime
     // MDL first and remember whether the upgrade needs the legacy migration.
     let mdl_migration = tidb_session::upgrade_run::init_mdl_for_bootstrap(
-        &tidb_session::bootstrap::TxnUpgradeStore::new(&opener, CONTROL_PLANE_TIMEOUT),
+        &opener,
         start_mode,
     )
     .map_err(|error| {
@@ -557,9 +554,8 @@ fn run_bootstrap_mode(
     mdl_migration: tidb_session::upgrade_run::LegacyMdlMigration,
 ) -> Result<(), RunConfiguredNodeError> {
     let opener = process.authority.transaction_opener();
-    let upgrade_store = tidb_session::bootstrap::TxnUpgradeStore::new(&opener, CONTROL_PLANE_TIMEOUT);
     match start_mode {
-        tidb_ddl::StartMode::Bootstrap => bootstrap(process, domain, &upgrade_store)?,
+        tidb_ddl::StartMode::Bootstrap => bootstrap(process, domain, &opener)?,
         tidb_ddl::StartMode::Upgrade => {
             // below sleep is used to mitigate https://github.com/pingcap/tidb/issues/57003,
             // to let the older owner have time to notice that it's already retired.
@@ -568,18 +564,18 @@ fn run_bootstrap_mode(
                     .load(std::sync::atomic::Ordering::Acquire)
                     .max(0) as u64,
             ));
-            upgrade(domain, &upgrade_store, mdl_migration)?;
+            upgrade(domain, &opener, mdl_migration)?;
         }
         tidb_ddl::StartMode::Normal | tidb_ddl::StartMode::Br => {}
     }
-    tidb_session::upgrade_run::finish_bootstrap(&upgrade_store).map_err(engine_error)
+    tidb_session::upgrade_run::finish_bootstrap(&opener).map_err(engine_error)
 }
 
 /// Go `checkBootstrapped(s)` on a new internal session of the bootstrap
 /// domain.
 fn check_bootstrapped(
     domain: &StartedDomain<tikv_client::PdRpcClient>,
-    store: &dyn tidb_session::bootstrap::UpgradeStore,
+    store: &dyn tidb_kv::kv_storage::Storage,
 ) -> Result<bool, RunConfiguredNodeError> {
     // Go `domain.GetDomain(s).DDL().StateSyncer()`.
     let state_syncer = domain
@@ -594,7 +590,7 @@ fn check_bootstrapped(
 /// Go `upgrade(s)` on a new internal session of the bootstrap domain.
 fn upgrade(
     domain: &StartedDomain<tikv_client::PdRpcClient>,
-    store: &dyn tidb_session::bootstrap::UpgradeStore,
+    store: &dyn tidb_kv::kv_storage::Storage,
     mdl_migration: tidb_session::upgrade_run::LegacyMdlMigration,
 ) -> Result<(), RunConfiguredNodeError> {
     // Go `domain.GetDomain(s).DDL().StateSyncer()`.
@@ -613,7 +609,7 @@ fn upgrade(
 fn bootstrap(
     process: &NodeProcess<'_>,
     domain: &StartedDomain<tikv_client::PdRpcClient>,
-    upgrade_store: &dyn tidb_session::bootstrap::UpgradeStore,
+    store: &dyn tidb_kv::kv_storage::Storage,
 ) -> Result<(), RunConfiguredNodeError> {
     let start_time = std::time::Instant::now();
     let opener = process.authority.transaction_opener();
@@ -621,12 +617,12 @@ fn bootstrap(
     let boot_logger =
         tidb_logutil::sample_logger_factory(std::time::Duration::from_secs(30), 1, Vec::new())();
     loop {
-        let b = check_bootstrapped(domain, upgrade_store)?;
+        let b = check_bootstrapped(domain, store)?;
         // For rolling upgrade, we can't do upgrade only in the owner.
         if b {
             // Bootstrap initialization has already persisted and enabled MDL
             // before the domain started, so no legacy MDL migration is needed.
-            upgrade(domain, upgrade_store, tidb_session::upgrade_run::LegacyMdlMigration::Skip)?;
+            upgrade(domain, store, tidb_session::upgrade_run::LegacyMdlMigration::Skip)?;
             tidb_logutil::bg_logger().info(
                 "upgrade successful in bootstrap",
                 &[tidb_log::Field::duration("take time", start_time.elapsed())],
@@ -637,7 +633,7 @@ fn bootstrap(
         // Actually only one server need to do the bootstrap. So we chose DDL owner to do this.
         if owner.as_ref().is_some_and(|owner| owner.is_owner()) {
             if let Err(error) = tidb_session::bootstrap::init_legacy_ecdsa_session_token(
-                &tidb_session::bootstrap::TxnUpgradeStore::new(&opener, COPROCESSOR_QUERY_TIMEOUT),
+                &opener,
                 true,
             ) {
                 tidb_logutil::bg_logger().fatal(
@@ -653,7 +649,7 @@ fn bootstrap(
                 .expect("a started DDL has its state syncer");
             tidb_session::domain::cluster_session_node::do_dml_works(
                 &domain.factory,
-                upgrade_store,
+                store,
                 state_syncer.as_ref(),
             )
             .map_err(engine_error)?;
@@ -757,7 +753,7 @@ impl tidb_variable::vars::PdRegionPolicy for ProcessPdRegionPolicy {
     }
     fn set_low_resolution_tso_update_interval(&self, interval: Duration) {
         self.1
-            .set_low_resolution_timestamp_update_interval(interval)
+            .set_low_resolution_tso_update_interval(interval)
             .expect("validated low-resolution TSO update interval");
     }
     fn set_enable_router_client(&self, enabled: bool) {

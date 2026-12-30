@@ -43,8 +43,8 @@ use tidb_infoschema::table_source::TableSource;
 use tidb_infoschema::table_source::SourceTable;
 use tidb_infoschema::table_source::SourceColumn;
 use super::window::{
-    all_by_items, bound_type_of, compare_items,
-    un_bounded, merge_window_spec, spec_equal, window_name, NamedWindowSpec,
+    get_all_by_items, bound_type_of, compare_items,
+    un_bounded, merge_window_spec, spec_equal, get_window_name, NamedWindowSpec,
 };
 use super::PlanBuilder;
 use tidb_planner_core_base::ColumnIdAllocator;
@@ -852,8 +852,8 @@ fn test_a_non_window_field_is_passed_through_by_index() {
 
 #[test]
 fn test_window_name_reports_an_unnamed_window() {
-    assert_eq!(window_name(""), "<unnamed window>");
-    assert_eq!(window_name("w"), "w");
+    assert_eq!(get_window_name(""), "<unnamed window>");
+    assert_eq!(get_window_name("w"), "w");
 }
 
 #[test]
@@ -932,7 +932,7 @@ fn test_all_by_items_is_partition_then_order() {
             end: AstFrameBound::CurrentRow,
         }),
     };
-    let items = all_by_items(&spec);
+    let items = get_all_by_items(&spec);
     assert_eq!(items.len(), 2);
     assert!(!items[0].desc, "a PARTITION BY item is never descending");
     assert!(items[1].desc);

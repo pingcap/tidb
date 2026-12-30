@@ -289,14 +289,14 @@ pub(crate) fn restore_typed_literal(keyword: &str, expr: &Expr, out: &mut String
 /// type` form, [`CastStyle::Convert`]'s `, type` form, and
 /// [`CastStyle::JsonSumCrc32`]'s own `AS type` form.
 pub(crate) fn restore_cast_type(ty: &CastType, array: bool, out: &mut String) {
-    restore_cast_type_kw(ty, array, false, out);
+    restore_as_cast_type(ty, array, false, out);
 }
 
-/// [`restore_cast_type`] with Go `RestoreKeyWordLowercase` semantics: every
+/// Go `FieldType.RestoreAsCastType`: [`restore_cast_type`] with Go `RestoreKeyWordLowercase` semantics: every
 /// type keyword prints in lower case (and the charset value with it), exactly
 /// what a generated column's stored expression carries in Go
 /// (`format.RestoreKeyWordLowercase` in `pkg/ddl/add_column.go`).
-pub(crate) fn restore_cast_type_kw(ty: &CastType, array: bool, lowercase: bool, out: &mut String) {
+pub(crate) fn restore_as_cast_type(ty: &CastType, array: bool, lowercase: bool, out: &mut String) {
     let kw = |name: &str, out: &mut String| {
         if lowercase {
             out.push_str(&name.to_ascii_lowercase());
@@ -393,173 +393,22 @@ pub(crate) fn restore_cast_type_kw(ty: &CastType, array: bool, lowercase: bool, 
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(leaf CastStyle);
+crate::visitable!(struct CastExpr { expr, cast_type, style, array: _ });
 
-impl crate::Visitable for CastStyle {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Cast => {}
-            Self::Convert => {}
-            Self::BinaryOperator => {}
-            Self::DateLiteral => {}
-            Self::TimeLiteral => {}
-            Self::TimestampLiteral => {}
-            Self::JsonSumCrc32 => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Cast => {}
-            Self::Convert => {}
-            Self::BinaryOperator => {}
-            Self::DateLiteral => {}
-            Self::TimeLiteral => {}
-            Self::TimestampLiteral => {}
-            Self::JsonSumCrc32 => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CastExpr {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            expr,
-            cast_type,
-            style,
-            array,
-        } = self;
-        if !crate::Visitable::accept(expr.as_mut(), visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(cast_type, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(style, visitor) {
-            return false;
-        }
-        let _ = expr;
-        let _ = cast_type;
-        let _ = style;
-        let _ = array;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            expr,
-            cast_type,
-            style,
-            array,
-        } = self;
-        if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(cast_type, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(style, visitor) {
-            return false;
-        }
-        let _ = expr;
-        let _ = cast_type;
-        let _ = style;
-        let _ = array;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CastType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Signed => {}
-            Self::Unsigned => {}
-            Self::Char { len, charset } => {
-                let _ = len;
-                let _ = charset;
-            }
-            Self::Binary { len } => {
-                let _ = len;
-            }
-            Self::Decimal { flen, scale } => {
-                let _ = flen;
-                let _ = scale;
-            }
-            Self::Date => {}
-            Self::DateTime { fsp } => {
-                let _ = fsp;
-            }
-            Self::Time { fsp } => {
-                let _ = fsp;
-            }
-            Self::Year => {}
-            Self::Double => {}
-            Self::Float => {}
-            Self::Vector { dimensions } => {
-                let _ = dimensions;
-            }
-            Self::Json => {}
-            Self::Geometry(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Signed => {}
-            Self::Unsigned => {}
-            Self::Char { len, charset } => {
-                let _ = len;
-                let _ = charset;
-            }
-            Self::Binary { len } => {
-                let _ = len;
-            }
-            Self::Decimal { flen, scale } => {
-                let _ = flen;
-                let _ = scale;
-            }
-            Self::Date => {}
-            Self::DateTime { fsp } => {
-                let _ = fsp;
-            }
-            Self::Time { fsp } => {
-                let _ = fsp;
-            }
-            Self::Year => {}
-            Self::Double => {}
-            Self::Float => {}
-            Self::Vector { dimensions } => {
-                let _ = dimensions;
-            }
-            Self::Json => {}
-            Self::Geometry(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum CastType {
+    Signed,
+    Unsigned,
+    Char { len: _, charset: _ },
+    Binary { len: _ },
+    Decimal { flen: _, scale: _ },
+    Date,
+    DateTime { fsp: _ },
+    Time { fsp: _ },
+    Year,
+    Double,
+    Float,
+    Vector { dimensions: _ },
+    Json,
+    Geometry(_),
+});

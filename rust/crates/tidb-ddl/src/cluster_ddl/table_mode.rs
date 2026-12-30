@@ -62,7 +62,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         };
         let built = tidb_ddl_jobsubmit::build_alter_table_mode_job(
             self.context.ddl_cdc_write_source(),
-            self.context.ddl_sql_mode(),
+            self.context.sql_mode().0,
             &tidb_model::AlterTableModeTarget {
                 schema_id,
                 schema_name,
@@ -127,7 +127,7 @@ pub(super) fn on_alter_table_mode(
         | tidb_model::TableMode::RESTORE => {
             if info.mode == target {
                 active.job.state = JobState::DONE;
-                return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+                return Ok(super::add_index::waiting_step(&active.job));
             }
             // Go `alterTableMode`: directly to the target mode.
             if !info.mode.can_transition_to(target) {

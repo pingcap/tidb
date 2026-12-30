@@ -51,7 +51,7 @@ pub(super) struct OneJobStep {
 impl OneJobStep {
     /// A step that wrote nothing.
     fn unwritten(job: &Job, update_raw_args: bool, err: Option<DdlPlanError>) -> Self {
-        Self::written(job_control_step(job), update_raw_args, err)
+        Self::written(super::job_control_step(job), update_raw_args, err)
     }
 
     fn written(step: PersistedDdlActionStep, update_raw_args: bool, err: Option<DdlPlanError>) -> Self {
@@ -188,7 +188,7 @@ fn run_recoverable_job_step(
             let job = active.job.clone();
             let checked = run_in_job_txn(snapshot, ctx, |txn| {
                 schema::check_schema_read_only_before_job(txn, ctx.catalog, &job)?;
-                Ok(job_control_step(&job))
+                Ok(super::job_control_step(&job))
             });
             if let Err(error) = checked {
                 if error.mysql_error_code() == Some(tidb_errno::errcode::ErrSchemaInReadOnlyMode) {
@@ -249,7 +249,7 @@ fn split_error(
             let error = step.run_error.take();
             (step, error)
         }
-        Err(error) => (job_control_step(job), Some(error)),
+        Err(error) => (super::job_control_step(job), Some(error)),
     }
 }
 

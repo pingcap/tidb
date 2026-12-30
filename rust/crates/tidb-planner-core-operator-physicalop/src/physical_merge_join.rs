@@ -19,7 +19,7 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_hint::join_hint_flags;
 use tidb_intset::FastIntSet;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::{LogicalJoin, LogicalPlan};
 use tidb_planner_property::{PhysicalProperty, SortItem, TaskType};
 use tidb_planner_util::misc::get_max_sort_prefix;
@@ -33,7 +33,7 @@ pub struct PhysicalMergeJoin {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `BasePhysicalJoin.JoinType`.
-    pub join_type: LogicalJoinType,
+    pub join_type: JoinType,
     /// Go `BasePhysicalJoin.LeftJoinKeys`, in merge order.
     pub left_join_keys: Vec<Column>,
     /// Go `BasePhysicalJoin.RightJoinKeys`, in merge order.
@@ -59,7 +59,7 @@ impl Default for PhysicalMergeJoin {
     fn default() -> Self {
         Self {
             base: BasePhysicalPlan::default(),
-            join_type: LogicalJoinType::Inner,
+            join_type: JoinType::Inner,
             left_join_keys: Vec::new(),
             right_join_keys: Vec::new(),
             is_null_eq: Vec::new(),
@@ -131,8 +131,8 @@ impl PhysicalMergeJoin {
             let match_left = compatible(&self.left_join_keys);
             let match_right = compatible(&self.right_join_keys);
             if (!match_left && !match_right)
-                || (match_right && self.join_type == LogicalJoinType::LeftOuter)
-                || (match_left && self.join_type == LogicalJoinType::RightOuter)
+                || (match_right && self.join_type == JoinType::LeftOuter)
+                || (match_left && self.join_type == JoinType::RightOuter)
             {
                 return None;
             }
@@ -237,7 +237,7 @@ pub fn get_merge_join(
             // ordered children take the ordering penalty even when the parent
             // (a bare LIMIT) requires no order.
             let apply_ordering_penalty = !prop.is_sort_item_empty()
-                || matches!(p.join_type, LogicalJoinType::Semi | LogicalJoinType::AntiSemi);
+                || matches!(p.join_type, JoinType::Semi | JoinType::AntiSemi);
             for (req_prop, child) in req_props.iter_mut().zip(p.base.children()) {
                 req_prop.expected_cnt = calc_child_expected_cnt(
                     ctx,
@@ -287,8 +287,8 @@ fn get_enforced_merge_join(p: &LogicalJoin, prop: &PhysicalProperty, ctx: &Exhau
             .zip(&right_join_keys)
             .position(|(left, right)| is_item(left) || is_item(right))?;
         // If the output wants the order of the inner side. We should reject it since we might add null-extend rows of that side.
-        if (p.join_type == LogicalJoinType::LeftOuter && is_item(&right_join_keys[position]))
-            || (p.join_type == LogicalJoinType::RightOuter && is_item(&left_join_keys[position]))
+        if (p.join_type == JoinType::LeftOuter && is_item(&right_join_keys[position]))
+            || (p.join_type == JoinType::RightOuter && is_item(&left_join_keys[position]))
         {
             return None;
         }

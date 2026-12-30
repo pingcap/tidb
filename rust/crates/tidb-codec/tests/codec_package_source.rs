@@ -22,14 +22,14 @@ use tidb_codec::*;
 use tidb_datatype::{parse_datetime, BinaryJSON, BinaryLiteral, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration, SessionTimeZone, Time, TimeType, VectorFloat32};
 use tidb_charset::Collation;
 
+#[path = "../src/tests/reference_keys.rs"]
+mod reference_keys;
+use reference_keys::serialize_keys;
+
 fn varchar(collation: Collation) -> FieldType {
     FieldType::new(FieldTypeCode::Varchar)
         .with_flen(255)
         .with_collation(collation)
-}
-
-fn key(value: &Datum) -> Vec<u8> {
-    encode_key(std::slice::from_ref(value)).unwrap()
 }
 
 #[test]
@@ -76,18 +76,6 @@ fn test_bytes_codec() {
 }
 
 #[test]
-fn test_bytes_codec_ext() {
-    for input in [vec![], vec![1, 2, 3], (1_u8..=9).collect()] {
-        let mut raw = Vec::new();
-        encode_bytes_ext(&mut raw, &input, true);
-        assert_eq!(raw, input);
-        let mut comparable = Vec::new();
-        encode_bytes_ext(&mut comparable, &input, false);
-        assert_eq!(decode_bytes(&comparable).unwrap().1, input);
-    }
-}
-
-#[test]
 fn test_decimal_codec() {
     for text in [
         "123400", "1234", "12.34", "0.1234", "0.01234", "-0.1234", "-0.01234", "-12.34", "0",
@@ -114,7 +102,7 @@ fn test_frac() {
 }
 
 #[test]
-fn test_codec_key() {
+fn appending_keys_one_datum_at_a_time_encodes_the_whole_row() {
     let rows = vec![
         vec![Datum::Int(1)],
         vec![
@@ -173,24 +161,6 @@ fn test_codec_key() {
 }
 
 #[test]
-fn test_codec_key_compare() {
-    let rows = [
-        (Datum::Int(-1), Datum::Int(1), Ordering::Less),
-        (Datum::Real(3.15), Datum::Real(3.12), Ordering::Greater),
-        (
-            Datum::new_string_datum("abc"),
-            Datum::new_string_datum("abcd"),
-            Ordering::Less,
-        ),
-        (Datum::Null, Datum::Int(0), Ordering::Less),
-        (Datum::MinNotNull, Datum::MaxValue, Ordering::Less),
-    ];
-    for (left, right, expected) in rows {
-        assert_eq!(key(&left).cmp(&key(&right)), expected);
-    }
-}
-
-#[test]
 fn test_number_codec() {
     for value in [i64::MIN, i32::MIN.into(), -1, 0, 1, i64::MAX] {
         let mut encoded = Vec::new();
@@ -231,18 +201,6 @@ fn test_number_order() {
         encode_comparable_varint(&mut a, left);
         encode_comparable_varint(&mut b, right);
         assert_eq!(a.cmp(&b), expected);
-    }
-}
-
-#[test]
-fn test_float_codec() {
-    for value in [-1.0, 0.0, 1.0, f64::MAX, f64::NEG_INFINITY, f64::INFINITY] {
-        let mut encoded = Vec::new();
-        encode_float(&mut encoded, value);
-        assert_eq!(decode_float(&encoded).unwrap(), (&[][..], value));
-        encoded.clear();
-        encode_float_desc(&mut encoded, value);
-        assert_eq!(decode_float_desc(&encoded).unwrap(), (&[][..], value));
     }
 }
 

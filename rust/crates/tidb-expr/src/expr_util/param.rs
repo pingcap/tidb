@@ -75,23 +75,6 @@ pub fn param_marker_expression(
     constant
 }
 
-/// `// boundary:` Go `ast.PositionExpr`, the `ORDER BY <n>` / `GROUP BY <n>`
-/// node. `tidb-ast` does not carry it yet, so this is the two-field view
-/// `ConstructPositionExpr` and `PosFromPositionExpr` use.
-#[derive(Clone, Debug)]
-pub struct PositionExpr {
-    /// Go `N`: the literal position, used when `p` is absent.
-    pub n: i32,
-    /// Go `P`: the parameter marker the position came from, if any.
-    pub p: Option<ParamMarkerValue>,
-}
-
-/// Go `ConstructPositionExpr` (`util.go:1428`).
-#[must_use]
-pub fn construct_position_expr(p: ParamMarkerValue) -> PositionExpr {
-    PositionExpr { n: 0, p: Some(p) }
-}
-
 /// Go `GetStringFromConstant` (`util.go:1449`): the string value of a constant
 /// expression.
 ///
@@ -109,19 +92,13 @@ pub fn get_string_from_constant(
     let Expression::Constant(_) = value else {
         return Err(ConstantReadError::NotAConstant);
     };
-    let datum = super::substitute::eval_once(value, ctx)?;
+    let datum = crate::eval_expression_once(value, ctx)?;
     if datum.is_null() {
         return Ok(None);
     }
-    // Go's `EvalString` converts through the constant's own type; this reads
-    // the already-evaluated datum's string form, which agrees for every kind a
-    // string-valued constant can hold.
-    match datum {
-        Datum::Bytes(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-        Datum::Int(v) => Ok(Some(v.to_string())),
-        Datum::UInt(v) => Ok(Some(v.to_string())),
-        other => Ok(Some(format!("{other:?}"))),
-    }
+    // Go's `EvalString` converts through the constant's own type; this is the
+    // evaluated value's string form.
+    Ok(datum.sql_string().ok())
 }
 
 /// Go `GetIntFromConstant` (`util.go:1463`): the integer value of a constant,
@@ -141,36 +118,11 @@ pub fn get_string_from_constant(
 pub fn get_int_from_constant(
     value: &Expression,
     ctx: &impl Columns,
-) -> Result<Option<i32>, ConstantReadError> {
+) -> Result<Option<i64>, ConstantReadError> {
     let Some(text) = get_string_from_constant(value, ctx)? else {
         return Ok(None);
     };
-    Ok(text.parse::<i32>().ok())
-}
-
-/// Go `PosFromPositionExpr` (`util.go:1433`): the position a `PositionExpr`
-/// denotes.
-///
-/// Returns `(position, is_null)`. A literal position is never null; a
-/// parameter-backed one is null when the parameter does not read as an
-/// integer.
-///
-/// # Errors
-///
-/// Returns [`ConstantReadError`] when the parameter's constant cannot be read.
-pub fn pos_from_position_expr(
-    v: &PositionExpr,
-    ctx: &impl Columns,
-    inferred_type: Option<FieldType>,
-) -> Result<(i32, bool), ConstantReadError> {
-    let Some(marker) = v.p.as_ref() else {
-        return Ok((v.n, false));
-    };
-    let value = param_marker_expression(marker, false, false, inferred_type);
-    match get_int_from_constant(&Expression::Constant(value), ctx)? {
-        Some(pos) => Ok((pos, false)),
-        None => Ok((0, true)),
-    }
+    Ok(text.parse::<i64>().ok())
 }
 
 /// A failure reading a value out of a constant expression.

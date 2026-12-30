@@ -43,3 +43,22 @@ pub fn table_by_name<'a>(
 ) -> Option<&'a TableCommon> {
     position(tables, schema, name).map(|index| &tables[index].2)
 }
+
+/// Go `SessionTables.AddTable`.
+///
+/// # Errors
+///
+/// `ErrTableExists` when the schema has a table of the name.
+pub fn add_table(tables: &mut SessionTables, db: &tidb_model::db::DBInfo, tbl: TableCommon) -> Result<(), tidb_terror::TerrorError> {
+    let (name, id) = {
+        let meta = tbl.read_meta();
+        (meta.name.clone(), meta.id)
+    };
+    if table_by_name(tables, db.name.lowercase(), name.lowercase()).is_some()
+        || tables.iter().any(|(_, _, table)| table.table_id() == id)
+    {
+        return Err(crate::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[name.original().into()]));
+    }
+    tables.push((db.name.lowercase().to_owned(), name.lowercase().to_owned(), tbl));
+    Ok(())
+}

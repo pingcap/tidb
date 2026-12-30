@@ -265,7 +265,6 @@ use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
 
 /// The cluster's BDR role, Go's meta key `BDRRole`, where a front end keeps
 /// it in a shared store rather than in its own catalog.
-use tidb_domain_core::domain::GlobalIdGenerator;
 
 
 use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
@@ -589,9 +588,6 @@ pub struct Session {
     pub(crate) statement_detached: bool,
     /// Go `StmtCtx.IsStaleness`, cleared by FinishExecuteStmt.
     statement_is_staleness: bool,
-    /// The statement runs in the stale transaction opened for it alone; its
-    /// read-only checks came before that transaction, as Go's do.
-    running_as_of: bool,
     /// Go `sessiontxn.AssertLockErr` failpoint assertion data.
     assert_lock_errors: Option<std::collections::BTreeMap<String, usize>>,
     /// Go `sctx.Value(sessiontxn.AssertRecordsKey)`.
@@ -616,7 +612,7 @@ pub struct Session {
     /// The outer routed statement's kind, for Go `ResetContextOfStmt`'s
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
-    routed_statement_kind: Option<crate::classify::StatementKind>,
+    routed_statement_class: Option<crate::classify::StatementClass>,
     /// The `PlanCacheStmt.UncacheableReason` of the prepared statement a
     /// routed EXECUTE runs, while it runs.
     routed_uncacheable_reason: Option<String>,
@@ -714,7 +710,7 @@ pub struct Session {
     /// Go `session.lockedTables`: the tables this session holds a
     /// `LOCK TABLES` lock on, by table ID ([`crate::table_lock`]).
     locked_tables: tidb_sessionctx::SessionTableLocks,
-    selected_lock_keys: Option<tidb_sessionctx::select_lock::SelectedLockKeys>,
+    selected_lock_keys: tidb_sessionctx::select_lock::SessionLockKeys,
     /// Go `TxnCtx.IsPessimistic` for an autocommit statement whose implicit
     /// transaction `decideTxnMode` made pessimistic, set by the storage owner
     /// for the statement attempt it runs.
@@ -748,9 +744,9 @@ pub struct Session {
     /// `InInsertStmt` / `InUpdateStmt` / `InDeleteStmt` bits, read by
     /// `ResetContextOfStmt`). It is recorded even for a statement that ends
     /// in an error, because Go's bits survive the failure too.
-    statement_kind: StatementKind,
+    statement_class: StatementClass,
     /// Go `StmtCtx.IsReadOnly` (`core.IsReadOnly`), set beside
-    /// [`Self::statement_kind`] by `ResetContextOfStmt`.
+    /// [`Self::statement_class`] by `ResetContextOfStmt`.
     statement_read_only: bool,
     /// Go `StmtCtx.InSelectStmt` for the running statement, which
     /// `GetMaxKeysRead` reads: a SELECT or set operation, EXPLAIN unwrapped.
@@ -758,9 +754,9 @@ pub struct Session {
     /// The running statement's processed keys, shared by every context it
     /// builds (Go `DistSQLContext.MaxKeysReadCounter`).
     statement_keys_read: Arc<std::sync::atomic::AtomicU64>,
-    /// Go `SessionVars.TxnCtx.forUpdateTS` as the cluster tier last published
-    /// it for a pessimistic statement. A value older than the open
-    /// transaction's start is stale and `GetForUpdateTS` answers the start.
+    /// Go `SessionVars.TxnCtx.forUpdateTS`, which the transaction's provider
+    /// advances: zero from the transaction's start until a statement takes
+    /// one of its own (`GetForUpdateTS` answers the start timestamp then).
     current_for_update_ts: tidb_exprctx::CurrentTso,
     /// The running statement's own `TxnCtx.StartTS` when its tier tore the
     /// autocommit transaction down (clearing [`Self::current_tso`]) before
@@ -871,9 +867,8 @@ pub struct Session {
         std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider>,
     /// Pinned Go's fresh information-schema table-size reader.
     table_storage_stats: Option<std::sync::Arc<dyn TableStorageStatsProvider>>,
-    /// The session's store's meta global-id allocator, installed by the node
-    /// that opened the session (Go's `sctx.GetStore()`).
-    global_ids: Option<std::sync::Arc<dyn GlobalIdGenerator>>,
+    /// Go `session.store`, installed by the node that opened the session.
+    store: Option<std::sync::Arc<dyn tidb_kv::kv_storage::Storage>>,
     /// The session's store's regions (Go `sctx.GetStore()` as
     /// `kv.SplittableStore` and the region cache), installed by the node; a
     /// session with no store behind it keeps one in-process region map.
@@ -1010,10 +1005,9 @@ pub struct Session {
     /// boundary for the same statement would reset the counts the first one
     /// snapshotted.
     statement_boundary_open: bool,
-    /// Whether a binary EXECUTE already ran THIS statement's
-    /// `ResetContextOfStmt` before it looked its plan up in the cache
-    /// ([`Self::reset_context_of_prepared_stmt`]); the execution that follows
-    /// runs under that context.
+    /// Whether THIS statement's `ResetContextOfStmt` ran before it compiled
+    /// ([`Self::reset_context_of_stmt`]); the execution that follows runs
+    /// under that context.
     context_of_stmt_reset: bool,
     /// Privilege requests derived once per prepared text -- Go's
     /// `PlanCacheStmt.VisitInfos`, checked on every EXECUTE without
@@ -1243,7 +1237,6 @@ impl Session {
             statement_observation: None,
             statement_detached: false,
             statement_is_staleness: false,
-            running_as_of: false,
             assert_lock_errors: None,
             assert_records: None,
             assert_txn_info_schema: None,
@@ -1255,7 +1248,7 @@ impl Session {
             txn_statement_count: Default::default(),
             ctx_exec_details: None,
             routed_statement_observation_depth: 0,
-            routed_statement_kind: None,
+            routed_statement_class: None,
             routed_uncacheable_reason: None,
             previous_summary_statement: None,
             statement_stats: tidb_topsql_stmtstats::create_statement_stats(),
@@ -1286,7 +1279,7 @@ impl Session {
             in_show_warning: false,
             advisory_locks: tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::default(),
             locked_tables: tidb_sessionctx::SessionTableLocks::default(),
-            selected_lock_keys: None,
+            selected_lock_keys: tidb_sessionctx::select_lock::SessionLockKeys::default(),
             autocommit_pessimistic_statement: false,
             statement_message: String::new(),
             statement_affected_rows: 0,
@@ -1295,7 +1288,7 @@ impl Session {
             plan_replayer_load_info: None,
             local_infile_accepted: false,
             set_var_hint_restore: Vec::new(),
-            statement_kind: StatementKind::Other,
+            statement_class: StatementClass::Other,
             statement_read_only: false,
             statement_in_select: false,
             statement_keys_read: Arc::default(),
@@ -1346,7 +1339,7 @@ impl Session {
                 tidb_pdhelper::NoPdApproximateTableCounts::default(),
             ),
             table_storage_stats: None,
-            global_ids: None,
+            store: None,
             regions: std::sync::Arc::new(tidb_kv::region_map::LocalRegionStore::default()),
             ddl_job_history_store: None,
             statement_handles: StatementHandles::default(),
@@ -1610,12 +1603,10 @@ mod user_table;
 mod variables;
 mod warnings;
 pub(crate) use classify::{
-    statement_kind_of, StatementKind,
+    statement_class_of, StatementClass,
 };
 pub use classify::StmtKind;
 pub use prepared_ast::PreparedAst;
-#[cfg(test)]
-pub(crate) use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 use tidb_context::SqlWarn;
 use tidb_context::WarningLevel;
 // The crate's unit-test modules, one sorted list (`test_modules.rs`).
@@ -1770,8 +1761,8 @@ impl Session {
         self.phase_durations.clone()
     }
 
-    /// Where the cluster tier publishes the open pessimistic transaction's
-    /// for-update timestamp (Go `TransactionContext.SetForUpdateTS`).
+    /// Go `SessionVars.TxnCtx.forUpdateTS`; see the field.
+    #[must_use]
     pub fn current_for_update_ts(&self) -> &tidb_exprctx::CurrentTso {
         &self.current_for_update_ts
     }
@@ -1816,19 +1807,12 @@ impl Session {
         );
     }
 
-    /// Enters or leaves Go's `TxnLockAcquiring` state around one synchronous
-    /// pessimistic `LockKeys` call.
-    /// [`Self::publish_transaction_lock_waiting`] as an observer a statement's
-    /// executors can hold (Go `LazyTxn.LockKeys`'s state updates).
-    pub fn transaction_lock_state_observer(
-        &self,
-    ) -> Option<tidb_sessionctx::select_lock::LockStateObserver> {
-        let process = self.process.as_ref()?.transaction_updater();
-        Some(tidb_sessionctx::select_lock::LockStateObserver::new(
-            move |waiting| {
-                process.transaction_lock_waiting(waiting);
-            },
-        ))
+    /// Installs what the locking operators of the next statement attempt take
+    /// from the session, the lock wait above all (Go `getLockWaitTime`).
+    pub(crate) fn begin_selected_lock_keys(&mut self, pessimistic: bool) {
+        let default_wait = tidb_kv::transaction::LockWaitTime::Timeout(self.lock_wait_timeout());
+        let read_committed = pessimistic && self.is_read_committed();
+        self.selected_lock_keys.begin(default_wait, read_committed);
     }
 
     /// Publishes whether the transaction waits on a lock to the process list.
@@ -2036,12 +2020,12 @@ impl Session {
         self.commit_wait_group.lifecycle_hooks.clone()
     }
 
-    /// [`Self::set_last_txn_info_started`] for the store transaction a server
+    /// [`Self::set_last_txn_info_before_txn_end`] for the store transaction a server
     /// owns: Go `setLastTxnInfoBeforeTxnEnd` runs at the start of both
     /// `CommitTxn` and `RollbackTxn`, and only for a transaction that was
     /// activated.
     pub fn record_started_txn_info(&mut self, start_ts: u64) {
-        self.set_last_txn_info_started(start_ts);
+        self.set_last_txn_info_before_txn_end(start_ts);
     }
 
     /// Go `setLastTxnInfoBeforeTxnEnd` (`pkg/session/session.go:1056-1069`):
@@ -2052,7 +2036,7 @@ impl Session {
     /// Kept as its start timestamp and rendered when read: Go marshals the
     /// JSON at every statement that ends a transaction, though only a read of
     /// `@@tidb_last_txn_info` sees it.
-    pub(crate) fn set_last_txn_info_started(&mut self, start_ts: u64) {
+    pub(crate) fn set_last_txn_info_before_txn_end(&mut self, start_ts: u64) {
         self.vars.last_txn_info.set_started(start_ts);
     }
 
@@ -2235,21 +2219,18 @@ impl Session {
         std::sync::Arc::clone(&self.regions)
     }
 
-    /// Installs the session's store's global-id allocator.
-    pub fn set_global_id_generator(&mut self, ids: std::sync::Arc<dyn GlobalIdGenerator>) {
-        self.global_ids = Some(ids);
+    /// Installs the session's store.
+    pub fn set_store(&mut self, store: std::sync::Arc<dyn tidb_kv::kv_storage::Storage>) {
+        self.store = Some(store);
     }
 
-    /// Go `meta.Mutator.GenGlobalID` in a new transaction on the session's
-    /// store.
+    /// Go `session.GetStore`.
     ///
     /// # Panics
-    /// On a session no store installed an allocator in, as Go's nil store.
-    pub(crate) fn gen_global_id(&self) -> Result<i64, DriverError> {
-        self.global_ids
-            .as_ref()
-            .expect("the session's store is installed by the node that opened it")
-            .gen_global_id()
+    /// On a session no node opened.
+    #[must_use]
+    pub fn get_store(&self) -> &std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
+        self.store.as_ref().expect("the session's store is installed by the node that opened it")
     }
 
     /// Installs the cluster store `ADMIN SHOW DDL JOBS` and
@@ -2375,7 +2356,7 @@ impl Session {
     /// The `use test` the ported Go tests begin with (Go's `CurrentDB` starts
     /// empty): this harness's sessions select the bootstrapped `test` schema.
     fn use_test_database(&mut self) {
-        self.select_database("test")
+        self.use_db("test")
             .unwrap_or_else(|error| panic!("use test: {error:?}"));
     }
 
@@ -2400,8 +2381,8 @@ impl Session {
     /// The process-list row is refreshed for the same reason a statement
     /// refreshes it: a peer's `SHOW PROCESSLIST` reports the schema now
     /// selected.
-    pub fn select_database(&mut self, name: &str) -> Result<(), DriverError> {
-        self.use_database(name)?;
+    pub fn use_db(&mut self, name: &str) -> Result<(), DriverError> {
+        self.execute_use(name)?;
         if let Some(guard) = &self.process {
             guard
                 .registry()
@@ -2504,7 +2485,7 @@ impl Session {
     }
 
     /// Go `SimpleExec.executeUse` over this session and its schema.
-    fn use_database(&mut self, name: &str) -> Result<(), DriverError> {
+    fn execute_use(&mut self, name: &str) -> Result<(), DriverError> {
         let catalog = self.shared_catalog();
         let catalog = catalog.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         tidb_executor::simple::execute_use(self, &catalog, name)
@@ -2703,15 +2684,14 @@ impl Session {
         self.session_memory.set_spill_storage(storage);
     }
 
-    /// Installs the server-owned process memory arbitrator for statements this
-    /// session starts after the authority becomes available.
     /// Go `ResetContextOfStmt`'s OOM log hook: the domain's
     /// `ExpensiveQueryHandle().LogOnQueryExceedMemQuota`.
     pub fn set_oom_log_hook(&mut self, hook: tidb_variable::mem_quota::OomLogHook) {
         self.session_memory.set_log_hook(hook);
     }
 
-    /// Attaches the session's memory to the node's arbitrator.
+    /// Installs the server-owned process memory arbitrator for statements this
+    /// session starts after the authority becomes available.
     pub fn set_mem_arbitrator(&mut self, arbitrator: Arc<tidb_memory::MemArbitrator>) {
         self.session_memory.set_mem_arbitrator(arbitrator);
     }
@@ -2738,22 +2718,16 @@ impl Session {
         sql: &str,
         compiled: Option<&mut crate::identity::CompiledStmt>,
     ) -> Result<StmtOutput, DriverError> {
-        self.run_with_columns_using(sql, false, move |session| {
-            session.begin_text_statement_boundary(&stmt);
-            session.execute_parsed_statement(sql, stmt, None, compiled.into())
-        })
-        .map(|(output, _)| output)
+        self.begin_statement(sql, &stmt);
+        let result = self.execute_parsed_statement(sql, stmt, None, compiled.into());
+        self.finish_statement_execution(result)
     }
 
     /// [`Session::run`] over the statement a front end already parsed from
     /// `sql`: Go's `ExecuteStmt` takes the one `ast.StmtNode` `ParseSQL`
     /// produced, so a command's text is lexed and parsed exactly once.
     pub fn run_parsed(&mut self, stmt: Stmt, sql: &str) -> Result<StmtResult, DriverError> {
-        Ok(match self.run_with_columns_parsed(stmt, sql)? {
-            StmtOutput::Rows { rows, .. } => StmtResult::Rows(rows),
-            StmtOutput::Affected(count) => StmtResult::Affected(count),
-            StmtOutput::Done(created) => StmtResult::Done(created),
-        })
+        self.run_with_columns_parsed(stmt, sql).map(StmtResult::from)
     }
 
     /// [`Session::run_with_columns`] over an already-parsed statement.
@@ -2835,7 +2809,7 @@ impl Session {
 
     /// Go `GetTxnWriteThroughputSLI`: returns the session's transaction-wide
     /// SLI accumulator.
-    pub fn txn_write_throughput_sli(&mut self) -> &mut tidb_sli::TxnWriteThroughputSli {
+    pub fn get_txn_write_throughput_sli(&mut self) -> &mut tidb_sli::TxnWriteThroughputSli {
         &mut self.write_sli
     }
 
@@ -3115,21 +3089,6 @@ impl Session {
         self.node().put_key_for_test(key, value)
     }
 
-    fn run_with_columns_using(
-        &mut self,
-        sql: &str,
-        capture_result_authority: bool,
-        execute: impl FnOnce(&mut Self) -> Result<StmtOutput, DriverError>,
-    ) -> Result<(StmtOutput, Option<ResultMaterializationAuthority>), DriverError> {
-        self.begin_statement_execution(sql)?;
-        let result = execute(self);
-        let result_authority = (capture_result_authority
-            && matches!(&result, Ok(StmtOutput::Rows { .. })))
-        .then(|| self.result_materialization_authority());
-        self.finish_statement_execution(result)
-            .map(|output| (output, result_authority))
-    }
-
     /// A `clientConn` writes this session's results: an executor that takes
     /// the writer's chunk itself (Go `ExplainExec`) takes it from the
     /// allocator.
@@ -3228,15 +3187,20 @@ impl Session {
     // Go resets statement state before executor construction. Keep this
     // boundary separate from completion, which belongs to record-set close
     // for queries and to execution itself for statements without results.
-    fn begin_statement_execution(&mut self, sql: &str) -> Result<(), DriverError> {
-        if std::mem::take(&mut self.context_of_stmt_reset) {
-            return Ok(());
+    fn begin_statement_execution(&mut self, sql: &str) {
+        if !std::mem::take(&mut self.context_of_stmt_reset) && self.new_stmt_ctx(sql) {
+            self.publish_statement_start(sql);
         }
+    }
+
+    /// The new `StmtCtx` of Go `ResetContextOfStmt`; false when the statement
+    /// keeps its own because it is being retried.
+    fn new_stmt_ctx(&mut self, sql: &str) -> bool {
         self.reset_for_retry();
         if std::mem::take(&mut self.retrying_statement) {
             self.statement_message.clear();
             self.statement_affected_rows = 0;
-            return Ok(());
+            return false;
         }
         self.mdl_tables_recorded_by_plan_cache = false;
         self.vars.stmt_ctx_task_id += 1;
@@ -3258,21 +3222,10 @@ impl Session {
         self.begin_process_plan_info();
         // Go's fresh `StmtCtx.StaleTSOProvider` per statement.
         self.stale_tso_now = None;
-        self.check_sandbox_mode(sql)?;
         self.begin_statement_observation(sql);
-        self.publish_statement_start(sql);
-        // Go `session.ExecuteStmt`, after `LazyTxn.onStmtStart`.
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/mockStmtSlow", |value| {
-            if sql.contains("/* sleep */") {
-                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(
-                    value.as_int().unwrap_or_default().max(0) as u64,
-                ));
-            }
-        });
         // Go's `ResetContextOfStmt` promotes the PRECEDING statement's
         // publication into the `Prev*` fields the next statement reads, so
         // the promotion happens at the boundary, once, for every statement.
-        // A routed statement opened its boundary with its observation.
         if self.routed_statement_observation_depth == 0 {
             self.promote_plan_origin();
         }
@@ -3280,7 +3233,18 @@ impl Session {
         self.vars.pre_use_chunk_alloc =
             self.use_chunk_alloc.swap(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_chunk_allocator();
-        Ok(())
+        true
+    }
+
+    /// [`Self::begin_statement_execution`] and the statement's warnings, for a
+    /// text statement whose context [`Self::reset_context_of_stmt`] did not
+    /// reset yet.
+    pub(crate) fn begin_statement(&mut self, sql: &str, stmt: &Stmt) {
+        if std::mem::take(&mut self.context_of_stmt_reset) {
+            return;
+        }
+        self.begin_statement_execution(sql);
+        self.begin_text_statement_boundary(stmt);
     }
 
     /// Go `StmtCtx.TaskID`: another one once a statement has begun.
@@ -3297,20 +3261,22 @@ impl Session {
         self.vars.prev_found_in_binding = std::mem::take(&mut self.vars.found_in_binding);
     }
 
-    /// Go `ExecuteStmt`'s `ResetContextOfStmt` for a binary EXECUTE: it runs
-    /// once, before `Compile` looks the statement's plan up in the plan
-    /// cache, and the execution that follows opens no second boundary. A
-    /// boundary the sandbox refuses stays closed, and the statement's
-    /// lifecycle reports the refusal.
+    /// Go `ExecuteStmt`'s `ResetContextOfStmt`: it runs once, before
+    /// `Compile`, and the execution that follows opens no second context.
     /// `retained` is the statement PREPARE kept when `stmt` is it: its
     /// observation defers the binding normalization to the summary.
-    pub fn reset_context_of_prepared_stmt(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
-        self.close_context_of_prepared_stmt();
-        if self.begin_statement_execution(sql).is_ok() {
+    pub fn reset_context_of_stmt(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
+        self.context_of_stmt_reset = false;
+        if retained.is_some() {
+            self.statement_boundary_open = false;
+            self.new_stmt_ctx(sql);
             self.begin_prepared_statement_boundary_retained(stmt, None, retained);
-            self.context_of_stmt_reset = true;
             self.statement_boundary_open = true;
+        } else {
+            self.new_stmt_ctx(sql);
+            self.begin_text_statement_boundary(stmt);
         }
+        self.context_of_stmt_reset = true;
     }
 
     /// Go `ExecuteStmt`'s `ExecBinaryParam` under the statement context of
@@ -3339,12 +3305,13 @@ impl Session {
         Ok(params?)
     }
 
-    /// The end of the statement [`Self::reset_context_of_prepared_stmt`]
-    /// opened: a statement that failed before its execution began leaves no
-    /// boundary open for the next one.
-    pub fn close_context_of_prepared_stmt(&mut self) {
+    /// The end of the statement [`Self::reset_context_of_stmt`] began: one
+    /// that failed before its execution leaves no context open for the next,
+    /// and there is no `ExecStmt` to finish.
+    pub fn close_context_of_stmt(&mut self) {
         self.context_of_stmt_reset = false;
         self.statement_boundary_open = false;
+        self.abandon_statement_observation();
     }
 
     /// Go `StatementContext.ResetForRetry`: what one execution of the
@@ -3365,16 +3332,18 @@ impl Session {
         }
         self.stmt_hints = tidb_hint::StmtHints::default();
         self.hints_from_cached_plan = false;
-        self.statement_kind = StatementKind::Other;
+        self.statement_handles.binding_hints = None;
+        self.statement_class = StatementClass::Other;
         self.vars.in_set_session_states_stmt = false;
         *self
             .published_last_insert_id
             .write() = None;
     }
 
-    /// Go `ExecStmt.Exec`'s `SetProcessInfo`: the statement a peer's
-    /// `SHOW PROCESSLIST` sees.
-    fn publish_statement_start(&mut self, sql: &str) {
+    /// Go `executeStmtImpl`'s `SetProcessInfo` and `LazyTxn.onStmtStart`: the
+    /// statement a peer's `SHOW PROCESSLIST` and `TIDB_TRX` see. A statement
+    /// its checks refused is neither.
+    pub(crate) fn publish_statement_start(&mut self, sql: &str) {
         // A statement is visible to a peer's SHOW PROCESSLIST for exactly as
         // long as it runs, which is why the process list is updated here --
         // the one door every statement of this session goes through -- rather
@@ -3404,7 +3373,6 @@ impl Session {
             let snapshot = self.statement_var_snapshot();
             // The connection's own entry: the registry's map stays unlocked.
             guard.publish_statement_start_with_metadata(
-                self.routed_statement_observation_depth == 0,
                 &text,
                 digest,
                 self.server_status_2_str_static(),
@@ -3973,7 +3941,7 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
             .map(|(user, host)| (user.to_owned(), host.to_owned()))
     }
 
-    fn process_info(&self, connection_id: u64) -> Option<(String, String)> {
+    fn get_process_info(&self, connection_id: u64) -> Option<(String, String)> {
         let row = self.process.as_ref().and_then(|guard| {
             guard
                 .registry()
@@ -4101,7 +4069,7 @@ impl tidb_executor::sessionctx::PrivilegeManager for Session {
     fn get_default_roles(&self, user: &str, host: &str) -> Vec<(String, String)> {
         self.privileges.as_ref().map_or_else(Vec::new, |registry| {
             registry.log_ensure_active_user(user);
-            registry.default_roles(&(user.to_owned(), host.to_owned()))
+            registry.get_default_roles(&(user.to_owned(), host.to_owned()))
         })
     }
 
@@ -4376,7 +4344,7 @@ impl PipelinedDmlDecision {
             bulk_dml_enabled: this.vars.bulk_dml_enabled(),
             config: this.vars.pipelined_dml_config(),
             read_only: this.statement_read_only,
-            in_dml_stmt: this.statement_kind == StatementKind::Dml,
+            in_dml_stmt: this.statement_class.is_dml(),
             batch_dml: (batch_commit || this.vars.batch_insert() || batch_delete)
                 && dml_batch_size > 0
                 && tidb_vardef::ENABLE_BATCH_DML.load(std::sync::atomic::Ordering::SeqCst),
@@ -4501,6 +4469,9 @@ pub(crate) struct StatementHandles {
     /// carries, and the statement with its own
     /// ([`Session::hand_over_prepared_binding`]); taken there.
     pub(crate) prepared_binding: Option<Box<(tidb_planner::optimize::SqlBinding, Stmt)>>,
+    /// The hints of the binding that rewrote the statement about to run, taken
+    /// when its hints apply.
+    pub(crate) binding_hints: Option<tidb_planner::optimize::BindingHints>,
     /// The last statement's per-statement state, which the next statement
     /// resets in place where nothing else holds it.
     pub(crate) spent_observation: Option<SpentObservation>,
@@ -4707,6 +4678,7 @@ impl Default for StatementHandles {
             mdl_recorder: std::cell::RefCell::new(None),
             staged_preprocess: None,
             prepared_binding: None,
+            binding_hints: None,
             spent_observation: None,
             duration_compile: std::time::Duration::ZERO,
             extra_warnings: Vec::new(),
@@ -4744,6 +4716,7 @@ impl StatementHandles {
 pub(crate) struct SpentObservation {
     pub(crate) phases: std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
     pub(crate) cop_stats: std::sync::Arc<tidb_execdetails::exec_details::SyncExecDetails>,
+    pub(crate) kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// The details of its ctx, which the server's retry of it reads.
     pub(crate) ctx: crate::user_table::StatementCtxDetails,
 }

@@ -34,14 +34,6 @@ impl TikvImportStore {
         self.storage.store()
     }
 
-    /// Go `store.GetClient()`: the store's coprocessor client.
-    fn kv_client(&self) -> Result<Arc<dyn tidb_kv::Client>, String> {
-        if !self.other_keyspace {
-            return self.domain.kv_client.clone().ok_or_else(|| "this instance has no coprocessor client".to_owned());
-        }
-        Ok(tidb_session::domain::cross_ks::store_kv_client(self.store().clone()))
-    }
-
     /// Go `store.NewEtcdCli(store)`: a client under the store's keyspace
     /// namespace.
     fn etcd_client(&self) -> Result<Option<Arc<EtcdClient>>, String> {
@@ -65,10 +57,7 @@ impl TikvImportStore {
         )
         .map_err(|e| e.to_string())?;
         Ok(Arc::new(
-            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
-                self.storage.clone(),
-                crate::cluster_stack::TRANSACTION_RPC_TIMEOUT,
-            )
+            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(self.storage.clone())
             .with_service(Arc::new(service)),
         ))
     }
@@ -173,7 +162,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         Some(self.store().cluster_id())
     }
 
-    fn table_is_empty(&self, table: &tidb_model::TableInfo) -> Result<bool, String> {
+    fn check_import_into_table_is_empty(&self, table: &tidb_model::TableInfo) -> Result<bool, String> {
         let mut mocked = None;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/checkImportIntoTableIsEmpty", |val| {
             mocked = match val.as_string().as_deref() {
@@ -189,12 +178,12 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         if let Some(partition) = &table.partition {
             ids = partition.read().definitions.snapshot().iter().map(|d| d.id).collect();
         }
-        let mut snapshot = tidb_kv::kv_storage::Storage::begin_read_only(&self.storage).map_err(|e| e.to_string())?;
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(60)).0;
+        let version = tidb_kv::kv_storage::Storage::current_version(&self.storage).map_err(|e| e.to_string())?;
+        let snapshot = tidb_kv::kv_storage::Storage::get_snapshot(&self.storage, version);
         for id in ids {
-            let start = tidb_tablecodec::table_key::gen_table_record_prefix(id);
-            let end = tidb_kv::Key::from(start.clone()).prefix_next().into_bytes();
-            if !snapshot.scan(&start, &end, Some(1), &call).map_err(|e| e.to_string())?.is_empty() {
+            let start = tidb_kv::Key::from(tidb_tablecodec::table_key::gen_table_record_prefix(id));
+            let end = start.prefix_next();
+            if !snapshot.scan(&start, &end, Some(1)).map_err(|e| e.to_string())?.is_empty() {
                 return Ok(false);
             }
         }
@@ -221,7 +210,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         backoff_weight: i32,
     ) -> Result<tidb_ingestor_ingestctrl::checksum::TiKVChecksumManager, String> {
         Ok(tidb_ingestor_ingestctrl::checksum::TiKVChecksumManager::for_import_into(
-            self.kv_client()?,
+            self.storage.copr_store().get_client(),
             Arc::new(self.store().clone()),
             task_id,
             dist_sql_scan_concurrency,
@@ -230,7 +219,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         ))
     }
 
-    fn max_node_count_by_stores(&self) -> usize {
+    fn calc_max_node_count_by_stores_num(&self) -> usize {
         match self.store().get_all_stores(false) {
             Ok(stores) => (stores.len() / 3).max(3),
             Err(error) => {

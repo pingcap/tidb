@@ -16,7 +16,6 @@
 
 use crate::column::Column;
 use crate::expression::Expression;
-use tidb_datatype::Datum;
 
 /// Go `ast.FTSMatchWord`.
 const FTS_MATCH_WORD: &str = "fts_match_word";
@@ -56,14 +55,8 @@ pub fn interpret_full_text_search_expr(expr: &Expression) -> Option<FtsInfo> {
     let [Expression::Constant(query), Expression::Column(column)] = x.args.as_slice() else {
         return None;
     };
-    // Go `Datum.GetString`: the datum's bytes, whatever its kind.
-    let query = match &query.value {
-        Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        _ => String::new(),
-    };
     Some(FtsInfo {
-        query,
+        query: query.value.get_string().into_owned(),
         column: column.clone(),
     })
 }

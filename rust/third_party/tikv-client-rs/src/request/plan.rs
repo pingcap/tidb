@@ -365,6 +365,18 @@ pub(crate) struct DispatchEnv<Req: KvRequest> {
     pub(crate) response_codec: Option<super::keyspace::ApiV2Codec>,
 }
 
+impl<Req: KvRequest> DispatchEnv<Req> {
+    /// Fills in the request of one send: the caller's fields, then the trace
+    /// fields, which client-go `SendReqCtx` writes into the request it sends.
+    fn prepare(&self, request: &mut Req) -> Result<()> {
+        if let Some(prepare) = &self.request_preparer {
+            prepare(request)?;
+        }
+        crate::store::edit_request_context(request, |context| self.trace_context.stamp(context));
+        Ok(())
+    }
+}
+
 impl<Req: KvRequest> Clone for DispatchEnv<Req> {
     fn clone(&self) -> Self {
         Self {
@@ -445,6 +457,23 @@ pub(crate) struct ReadTimestampValidation {
     pub(crate) read_timestamp: u64,
     pub(crate) stale_read: bool,
     pub(crate) option: OracleOption,
+}
+
+impl ReadTimestampValidation {
+    /// The answer of the oracle's cached timestamp; `None` when PD must be
+    /// asked ([`Self::validate`]).
+    fn validate_cached(&self) -> Option<Result<()>> {
+        self.validator
+            .validate_read_timestamp_cached(self.read_timestamp, self.stale_read, &self.option)
+            .map(|result| result.map_err(Error::Oracle))
+    }
+
+    async fn validate(&self) -> Result<()> {
+        self.validator
+            .validate_read_timestamp(self.read_timestamp, self.stale_read, &self.option)
+            .await
+            .map_err(Error::Oracle)
+    }
 }
 
 impl<Req: KvRequest> Dispatch<Req> {
@@ -607,10 +636,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
     async fn execute(&self) -> Result<Self::Result> {
         let _store_token = self.acquire_dispatch_token().await?;
         let mut request = self.request.clone();
-        if let Some(prepare) = &self.env.request_preparer {
-            prepare(&mut request)?;
-        }
-        stamp_dispatch_context(&self.env.trace_context, &mut request);
+        self.env.prepare(&mut request)?;
         self.send_physical(request).await
     }
 
@@ -622,13 +648,8 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             // sends, in place, before each `SendReq`: the attempt owns the
             // plan, so its request is prepared where it is rather than in a
             // copy. The preparer recomputes every field it writes.
-            if let Some(prepare) = &self.env.request_preparer {
-                prepare(&mut self.request)?;
-            }
+            self.env.prepare(&mut self.request)?;
             let mut dispatched_target = None;
-            // client-go `SendReqCtx` writes the trace fields into the request
-            // it sends, where they stay.
-            stamp_dispatch_context(&self.env.trace_context, &mut self.request);
             // client-go's interceptor writes the penalty and the priority
             // into the request it sends; the attempt owns its request, so
             // they are written there and the transport encodes it once, as
@@ -639,10 +660,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             if admission.waits {
                 Box::pin(self.admit_wait(&self.request, &mut admission)).await;
             }
-            if let Some(patch) = admission.patch.take() {
-                self.request.apply_resource_control_patch(&patch);
-                admission.applied = true;
-            }
+            admission.write_patch(&mut self.request);
             let result = self.send_admitted(&self.request, &mut admission, Some(&mut dispatched_target)).await;
             if let Some(target) = dispatched_target {
                 self.last_dispatched_target = Some(target);
@@ -692,6 +710,16 @@ struct Admission {
     stats: crate::stats::RequestStats,
 }
 
+impl Admission {
+    /// Makes the interceptor's writes into the request it admitted.
+    fn write_patch<Req: KvRequest>(&mut self, request: &mut Req) {
+        if let Some(patch) = self.patch.take() {
+            request.apply_resource_control_patch(&patch);
+            self.applied = true;
+        }
+    }
+}
+
 /// A response whose tokens its throttled group waits for
 /// ([`Dispatch::wait_for_response_tokens`]).
 struct UnpaidResponse {
@@ -704,33 +732,13 @@ struct UnpaidResponse {
 /// response's size if that measured it.
 type SettledSend = (crate::interceptor::RpcDispatchResult, Option<u64>);
 
-/// The trace fields of a dispatch's context, in the context of the request it
-/// sends.
-fn stamp_dispatch_context<Req: KvRequest>(trace: &crate::trace::TraceContext, request: &mut Req) {
-    crate::store::edit_request_context(request, |context| trace.stamp(context));
-}
-
 impl<Req: KvRequest> Dispatch<Req> {
     async fn acquire_dispatch_token(&self) -> Result<Option<crate::store::StoreToken>> {
         if let Some(validation) = &self.env.read_timestamp_validation {
-            match validation.validator.validate_read_timestamp_cached(
-                validation.read_timestamp,
-                validation.stale_read,
-                &validation.option,
-            ) {
-                Some(result) => result,
-                None => {
-                    validation
-                        .validator
-                        .validate_read_timestamp(
-                            validation.read_timestamp,
-                            validation.stale_read,
-                            &validation.option,
-                        )
-                        .await
-                }
+            match validation.validate_cached() {
+                Some(result) => result?,
+                None => validation.validate().await?,
             }
-            .map_err(Error::Oracle)?;
         }
         self.acquire_store_token()
     }
@@ -771,34 +779,19 @@ impl<Req: KvRequest> Dispatch<Req> {
         // client-go `SendReqCtx`'s `validateReadTS`: a check against the
         // oracle's cached timestamp, which parks only when it must ask PD.
         if let Some(validation) = &self.env.read_timestamp_validation {
-            match validation.validator.validate_read_timestamp_cached(
-                validation.read_timestamp,
-                validation.stale_read,
-                &validation.option,
-            ) {
-                Some(result) => result,
-                None => crate::go::block_on(validation.validator.validate_read_timestamp(
-                    validation.read_timestamp,
-                    validation.stale_read,
-                    &validation.option,
-                )),
+            match validation.validate_cached() {
+                Some(result) => result?,
+                None => crate::go::block_on(validation.validate())?,
             }
-            .map_err(Error::Oracle)?;
         }
         let _store_token = self.acquire_store_token()?;
-        if let Some(prepare) = &self.env.request_preparer {
-            prepare(&mut self.request)?;
-        }
+        self.env.prepare(&mut self.request)?;
         let mut dispatched_target = None;
-        stamp_dispatch_context(&self.env.trace_context, &mut self.request);
         let mut admission = self.admit(&self.request);
         if admission.waits {
             crate::go::block_on(ctx.scope(self.admit_wait(&self.request, &mut admission)));
         }
-        if let Some(patch) = admission.patch.take() {
-            self.request.apply_resource_control_patch(&patch);
-            admission.applied = true;
-        }
+        admission.write_patch(&mut self.request);
         let result = self.send_admitted_blocking(ctx, &self.request, &mut admission, Some(&mut dispatched_target));
         if let Some(target) = dispatched_target {
             self.last_dispatched_target = Some(target);
@@ -884,10 +877,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         if admission.waits {
             Box::pin(self.admit_wait(&request, &mut admission)).await;
         }
-        if let Some(patch) = admission.patch.take() {
-            request.apply_resource_control_patch(&patch);
-            admission.applied = true;
-        }
+        admission.write_patch(&mut request);
         self.send_admitted(&request, &mut admission, None).await
     }
 
@@ -1093,7 +1083,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             let started = snapshot_read.and_then(|hook| hook.start(request));
             let dispatch = crate::trace::with_rpc_send_async(
                 async_first_send,
-                client.dispatch_patched(request, None, self.env.request_timeout, &self.forwarded_host),
+                client.send_request(request, None, self.env.request_timeout, &self.forwarded_host),
             );
             let result = match execution_details_trace_handler.clone() {
                 Some(handler) => crate::trace::with_trace_exec_details(handler, dispatch).await,
@@ -1352,23 +1342,11 @@ impl<Req: KvRequest> Dispatch<Req> {
         }
         // client-go's own client times the RPC inside the interceptor.
         let result = stats.done_with_elapsed(result, rpc_duration.saturating_sub(admission.token_wait));
-        result.and_then(|mut response| {
-            let exec_details = crate::store::exec_details_v2_mut(response.as_mut());
-            if let Some(details) = exec_details.filter(|_| {
-                self.physical_endpoint_type == crate::store::EndpointType::TiKv
-                    && !crate::resource_control::should_bypass(&self.request)
-            }) {
-                let (read_rpc_count, write_rpc_count) = if self.request.is_resource_control_write() {
-                    (0, 1)
-                } else {
-                    (1, 0)
-                };
-                crate::config::update_tikv_ru_v2_from_exec_details_v2(
-                    Some(details),
-                    read_rpc_count,
-                    write_rpc_count,
-                    self.ru_details().map(Arc::as_ref),
-                );
+        result.and_then(|response| {
+            // client-go `collectRUV2FromExecDetails`.
+            if let Some(ru_details) = self.ru_details().filter(|_| !crate::resource_control::should_bypass(&self.request)) {
+                let details = crate::store::exec_details_v2(response.as_ref());
+                ru_details.add_ru_v2(details.and_then(|details| details.ru_v2.as_ref()));
             }
             let mut response = self.request.typed_response(response);
             self.request
@@ -1723,6 +1701,17 @@ fn idle_owner_span_slot(owner: &Arc<Mutex<RetryBackoffer>>) -> Option<crate::tra
 }
 
 impl SnapshotRegionBackoff {
+    /// The state of a retry owner that starts as `backoff`.
+    fn owning(&self, backoff: RetryBackoffer) -> Self {
+        let backoff = Arc::new(Mutex::new(backoff));
+        Self {
+            client_spans: idle_owner_span_slot(&backoff),
+            backoff,
+            stats: self.stats.clone(),
+            disabled: self.disabled,
+        }
+    }
+
     pub(crate) fn new(
         legacy_backoff: Backoff,
         stats: Option<Arc<SnapshotRuntimeStats>>,
@@ -1798,21 +1787,12 @@ impl RegionRetryState for SnapshotRegionBackoff {
     }
 
     fn fork(&self) -> (Self, Cancellation) {
-        let backoff = self
+        let (backoff, cancellation) = self
             .backoff
             .try_lock()
-            .expect("snapshot retry owner must be idle while it is forked");
-        let (backoff, cancellation) = backoff.fork();
-        let backoff = Arc::new(Mutex::new(backoff));
-        (
-            Self {
-                client_spans: idle_owner_span_slot(&backoff),
-                backoff,
-                stats: self.stats.clone(),
-                disabled: self.disabled,
-            },
-            cancellation,
-        )
+            .expect("snapshot retry owner must be idle while it is forked")
+            .fork();
+        (self.owning(backoff), cancellation)
     }
 
     fn clone_for_snapshot_sibling(&self) -> Self {
@@ -1821,13 +1801,7 @@ impl RegionRetryState for SnapshotRegionBackoff {
             .try_lock()
             .expect("snapshot retry owner must be idle while it is cloned")
             .clone();
-        let backoff = Arc::new(Mutex::new(backoff));
-        Self {
-            client_spans: idle_owner_span_slot(&backoff),
-            backoff,
-            stats: self.stats.clone(),
-            disabled: self.disabled,
-        }
+        self.owning(backoff)
     }
 
     fn sleep_and_types(&self) -> Option<(u64, Vec<&'static str>)> {
@@ -1875,6 +1849,121 @@ impl RegionRetryState for SnapshotRegionBackoff {
     }
 }
 
+/// What a transaction's write retries on: client-go's Backoffer, or a schedule
+/// that a Rust caller set in its place (`TransactionOptions::retry_options`).
+#[derive(Clone)]
+pub(crate) enum WriteBackoff {
+    Source(SnapshotRegionBackoff),
+    Legacy(ScheduledBackoff),
+}
+
+/// A caller's own retry schedule under the write's cancellation: a batch that
+/// failed for good stops the others here too.
+#[derive(Clone)]
+pub(crate) struct ScheduledBackoff {
+    schedule: Backoff,
+    cancellation: Cancellation,
+}
+
+impl ScheduledBackoff {
+    pub(crate) fn new(schedule: Backoff, cancellation: Cancellation) -> Self {
+        Self { schedule, cancellation }
+    }
+}
+
+impl RegionRetryState for ScheduledBackoff {
+    async fn backoff(&mut self, config: RetryConfig, reason: String) -> Result<bool> {
+        let cancellation = self.cancellation.clone();
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(cancellation.err().unwrap_or(Error::ContextCanceled)),
+            backed_off = self.schedule.backoff(config, reason) => backed_off,
+        }
+    }
+
+    fn fork(&self) -> (Self, Cancellation) {
+        let cancellation = self.cancellation.child();
+        (Self::new(self.schedule.clone(), cancellation.clone()), cancellation)
+    }
+
+    fn update_using_forked(&mut self, _forked: &Self) {}
+
+    fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    fn request_cancellation(&self) -> Option<Cancellation> {
+        Some(self.cancellation.clone())
+    }
+}
+
+macro_rules! either_backoff {
+    ($backoff:expr, $state:ident => $call:expr) => {
+        match $backoff {
+            WriteBackoff::Source($state) => $call,
+            WriteBackoff::Legacy($state) => $call,
+        }
+    };
+}
+
+impl RegionRetryState for WriteBackoff {
+    async fn backoff(&mut self, config: RetryConfig, reason: String) -> Result<bool> {
+        either_backoff!(self, state => state.backoff(config, reason).await)
+    }
+
+    fn fork(&self) -> (Self, Cancellation) {
+        match self {
+            Self::Source(state) => {
+                let (state, cancellation) = state.fork();
+                (Self::Source(state), cancellation)
+            }
+            Self::Legacy(state) => {
+                let (state, cancellation) = state.fork();
+                (Self::Legacy(state), cancellation)
+            }
+        }
+    }
+
+    fn clone_for_snapshot_sibling(&self) -> Self {
+        match self {
+            Self::Source(state) => Self::Source(state.clone_for_snapshot_sibling()),
+            Self::Legacy(state) => Self::Legacy(state.clone_for_snapshot_sibling()),
+        }
+    }
+
+    fn update_using_forked(&mut self, forked: &Self) {
+        match (self, forked) {
+            (Self::Source(state), Self::Source(forked)) => state.update_using_forked(forked),
+            (Self::Legacy(state), Self::Legacy(forked)) => state.update_using_forked(forked),
+            _ => unreachable!("a fork has its parent's kind"),
+        }
+    }
+
+    fn sleep_and_types(&self) -> Option<(u64, Vec<&'static str>)> {
+        either_backoff!(self, state => state.sleep_and_types())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        either_backoff!(self, state => state.is_cancelled())
+    }
+
+    fn request_cancellation(&self) -> Option<Cancellation> {
+        either_backoff!(self, state => state.request_cancellation())
+    }
+
+    async fn check_killed(&self) -> Result<()> {
+        either_backoff!(self, state => state.check_killed().await)
+    }
+
+    fn snapshot_retry_owner(&self) -> Option<Arc<Mutex<RetryBackoffer>>> {
+        either_backoff!(self, state => state.snapshot_retry_owner())
+    }
+
+    async fn client_span_slot(&self) -> Option<crate::trace::BoSpanSlot> {
+        either_backoff!(self, state => state.client_span_slot().await)
+    }
+}
+
 /// Snapshot lock waits use a source-shaped cumulative backoffer. client-go
 /// caps each `txnLockFast` sleep at the remaining lock TTL. Mutations retain
 /// their legacy [`Backoff`] handling in [`ResolveLock`].
@@ -1907,75 +1996,22 @@ impl SnapshotLockBackoff {
         self.stats = None;
     }
 
-    async fn backoff_with_max_sleep_txn_lock_fast(
-        &mut self,
-        max_sleep_ms: u64,
-        reason: String,
-    ) -> Result<()> {
-        let mut backoff = self.backoff.lock().await;
-        let before_count = backoff
-            .times_by_type()
-            .get("txnLockFast")
-            .copied()
-            .unwrap_or_default();
-        let before_sleep = backoff
-            .sleep_by_type()
-            .get("txnLockFast")
-            .copied()
-            .unwrap_or_default();
-        let result = backoff
-            .backoff_with_max_sleep_txn_lock_fast(max_sleep_ms, reason)
-            .await;
-        let after_count = backoff
-            .times_by_type()
-            .get("txnLockFast")
-            .copied()
-            .unwrap_or_default();
-        let after_sleep = backoff
-            .sleep_by_type()
-            .get("txnLockFast")
-            .copied()
-            .unwrap_or_default();
-        if after_count > before_count {
-            if let Some(stats) = &self.stats {
-                stats.record_backoff(
-                    "txnLockFast",
-                    Duration::from_millis(after_sleep.saturating_sub(before_sleep)),
-                );
-            }
+    /// Sleeps as `txnLockFast`, at most `max_sleep_ms` if given.
+    async fn backoff_txn_lock_fast(&mut self, max_sleep_ms: Option<u64>, reason: String) -> Result<()> {
+        fn times_and_sleep(backoff: &RetryBackoffer) -> (u64, u64) {
+            let of = |by_type: &std::collections::BTreeMap<&'static str, u64>| by_type.get(BO_TXN_LOCK_FAST.name).copied().unwrap_or_default();
+            (of(backoff.times_by_type()), of(backoff.sleep_by_type()))
         }
-        result.map_err(Error::from)
-    }
-
-    async fn backoff_on_reported_lock_hint(&mut self, reason: String) -> Result<()> {
         let mut backoff = self.backoff.lock().await;
-        let before_count = backoff
-            .times_by_type()
-            .get(BO_TXN_LOCK_FAST.name)
-            .copied()
-            .unwrap_or_default();
-        let before_sleep = backoff
-            .sleep_by_type()
-            .get(BO_TXN_LOCK_FAST.name)
-            .copied()
-            .unwrap_or_default();
-        let result = backoff.backoff(BO_TXN_LOCK_FAST, reason).await;
-        let after_count = backoff
-            .times_by_type()
-            .get(BO_TXN_LOCK_FAST.name)
-            .copied()
-            .unwrap_or_default();
-        let after_sleep = backoff
-            .sleep_by_type()
-            .get(BO_TXN_LOCK_FAST.name)
-            .copied()
-            .unwrap_or_default();
-        if after_count > before_count {
+        let (times_before, sleep_before) = times_and_sleep(&backoff);
+        let result = match max_sleep_ms {
+            Some(max_sleep_ms) => backoff.backoff_with_max_sleep_txn_lock_fast(max_sleep_ms, reason).await,
+            None => backoff.backoff(BO_TXN_LOCK_FAST, reason).await,
+        };
+        let (times, sleep) = times_and_sleep(&backoff);
+        if times > times_before {
             if let Some(stats) = &self.stats {
-                stats.record_backoff(
-                    BO_TXN_LOCK_FAST.name,
-                    Duration::from_millis(after_sleep.saturating_sub(before_sleep)),
-                );
+                stats.record_backoff(BO_TXN_LOCK_FAST.name, Duration::from_millis(sleep.saturating_sub(sleep_before)));
             }
         }
         result.map_err(Error::from)
@@ -2451,7 +2487,6 @@ where
         one_region: Option<bool>,
         snapshot_region_scope: Option<bool>,
         snapshot_async_batch_get: bool,
-        relocated: bool,
     ) -> Result<<Self as Plan>::Result> {
         let shards = current_plan.take_shards(pd_client).collect::<Vec<_>>().await;
         let (mut shards, shards_len, record_async_batch_get_metric) = Self::grouped_shards(
@@ -2460,15 +2495,10 @@ where
             one_region,
             snapshot_region_scope,
             snapshot_async_batch_get,
-            relocated,
+            false,
         )?;
         if shards_len == 0 {
             return Ok(Vec::new());
-        }
-        if relocated {
-            // client-go `batchKeys.relocate`: a batch still in one region
-            // goes on in its loop, one that split starts over as new batches.
-            current_plan.start_round(shards_len > 1);
         }
         if shards_len == 1 {
             let (shard, region) = shards
@@ -2493,64 +2523,99 @@ where
             )
             .await;
         }
-        if let Some(primary) = Self::primary_shard(current_plan, &shards) {
-            return Box::pin(Self::primary_first_handler(
-                pd_client,
-                current_plan,
-                shards,
-                primary,
-                backoff,
-                permits,
-                in_flight,
-                preserve_region_results,
-                one_region,
-            ))
-            .await;
-        }
-        let permits = permits.cloned().or_else(|| in_flight.tokens());
-        let (forked, cancel) = backoff.fork();
-        let snapshot = snapshot_region_scope.is_some();
-        let cancels_others = !snapshot && current_plan.failure_cancels_others();
-        let mut backoffs = ShardBackoffs { forked: Some(forked), shards_len, snapshot };
-        let mut join_set = GoSet::new();
-        for (idx, shard) in shards.into_iter().enumerate() {
-            let (shard, region) = shard.expect("all shard lookups were validated before fanout");
-            let mut backoff = backoffs.next(idx);
-            let mut clone = Self::fanout_plan(current_plan, shard, &backoff, record_async_batch_get_metric);
-            let pd_client = Arc::clone(pd_client);
-            let permits = permits.clone();
-            let cancel = cancel.clone();
-            // The shard's work goes to the heap once, before the context
-            // wrappers and the spawn: each of them moves what it is given,
-            // and by value that was this ~5 KB future four more times per
-            // shard.
-            join_set.spawn(crate::trace::inherit_trace_context(
-                crate::async_util::inherit_background_rpc_context(
-                    crate::trace::inherit_client_spans(Box::pin(async move {
-                        let result = Self::traced_single_shard_handler(
-                            &pd_client,
-                            &mut clone,
-                            region,
-                            &mut backoff,
-                            permits.as_ref(),
-                            in_flight,
-                            preserve_region_results,
-                            one_region,
-                            record_async_batch_get_metric,
-                            None,
-                        )
-                        .await;
-                        Self::shard_done(idx, &clone, result, backoff, &cancel, cancels_others)
-                    })),
-                ),
-            ));
-        }
+        Self::fan_out(
+            pd_client,
+            current_plan,
+            shards,
+            backoff,
+            permits,
+            in_flight,
+            preserve_region_results,
+            one_region,
+            snapshot_region_scope,
+            record_async_batch_get_metric,
+        )
+        .await
+    }
 
-        let mut state = Self::shard_results(shards_len, snapshot_region_scope);
-        while let Some(joined) = join_set.join_next().await {
-            Self::record_shard_result(&mut state, current_plan, joined?);
-        }
-        Self::finish_shard_results(state, backoff, &cancel, preserve_region_results)
+    /// Runs each of `shards` on a goroutine of its own (client-go
+    /// `doActionOnGroupMutations`).
+    ///
+    /// Boxed behind its signature: a shard that splits later fans out again.
+    #[allow(clippy::too_many_arguments)]
+    fn fan_out<'a>(
+        pd_client: &'a Arc<PdC>,
+        current_plan: &'a mut P,
+        shards: Vec<Result<(P::Shard, RegionWithLeader)>>,
+        backoff: &'a mut R,
+        permits: Option<&'a Arc<BatchTokens>>,
+        in_flight: InFlight,
+        preserve_region_results: bool,
+        one_region: Option<bool>,
+        snapshot_region_scope: Option<bool>,
+        record_async_batch_get_metric: bool,
+    ) -> futures::future::BoxFuture<'a, Result<<Self as Plan>::Result>> {
+        Box::pin(async move {
+            let shards_len = shards.len();
+            if let Some(primary) = Self::primary_shard(current_plan, &shards) {
+                return Box::pin(Self::primary_first_handler(
+                    pd_client,
+                    current_plan,
+                    shards,
+                    primary,
+                    backoff,
+                    permits,
+                    in_flight,
+                    preserve_region_results,
+                    one_region,
+                ))
+                .await;
+            }
+            let permits = permits.cloned().or_else(|| in_flight.tokens());
+            let (forked, cancel) = backoff.fork();
+            let snapshot = snapshot_region_scope.is_some();
+            let cancels_others = !snapshot && current_plan.failure_cancels_others();
+            let mut backoffs = ShardBackoffs { forked: Some(forked), shards_len, snapshot };
+            let mut join_set = GoSet::new();
+            for (idx, shard) in shards.into_iter().enumerate() {
+                let (shard, region) = shard.expect("all shard lookups were validated before fanout");
+                let mut backoff = backoffs.next(idx);
+                let mut clone = Self::fanout_plan(current_plan, shard, &backoff, record_async_batch_get_metric);
+                let pd_client = Arc::clone(pd_client);
+                let permits = permits.clone();
+                let cancel = cancel.clone();
+                // The shard's work goes to the heap once, before the context
+                // wrappers and the spawn: each of them moves what it is given,
+                // and by value that was this ~5 KB future four more times per
+                // shard.
+                join_set.spawn(crate::trace::inherit_trace_context(
+                    crate::async_util::inherit_background_rpc_context(
+                        crate::trace::inherit_client_spans(Box::pin(async move {
+                            let result = Self::traced_single_shard_handler(
+                                &pd_client,
+                                &mut clone,
+                                region,
+                                &mut backoff,
+                                permits.as_ref(),
+                                in_flight,
+                                preserve_region_results,
+                                one_region,
+                                record_async_batch_get_metric,
+                                None,
+                            )
+                            .await;
+                            Self::shard_done(idx, &clone, result, backoff, &cancel, cancels_others)
+                        })),
+                    ),
+                ));
+            }
+
+            let mut state = Self::shard_results(shards_len, snapshot_region_scope);
+            while let Some(joined) = join_set.join_next().await {
+                Self::record_shard_result(&mut state, current_plan, joined?);
+            }
+            Self::finish_shard_results(state, backoff, &cancel, preserve_region_results)
+        })
     }
 
     /// [`Self::single_plan_handler`] on the caller's goroutine (Part F): client-go's
@@ -2857,39 +2922,31 @@ where
         if async_send {
             count_async_send_req(&result);
         }
-        let mut response = match result {
+        let response = match result {
             Ok(response) if !response.has_region_error() => response,
             result => {
                 return ShardFirst::Answered(FirstAttempt { region_store, result, hints: None, started_at, attempt_token });
             }
         };
         crate::stats::observe_send_req_ctx(1, stale_read);
-        if !backoff.answers_whole_response() {
-            if let Some(errors) = response.key_errors() {
-                return ShardFirst::Done(Ok(vec![Err(Error::MultipleKeyErrors(errors))]));
-            }
-        }
-        // client-go `replicaSelector.onSendSuccess`.
-        if let Some(leader) = region_store.successful_forced_leader_peer() {
-            crate::go::block_on(pd_client.switch_leader(region_store.region_with_leader.ver_id(), leader));
-        }
-        ShardFirst::Done(Ok(vec![Ok(response)]))
+        crate::go::block_on(region_store.on_send_success(&**pd_client));
+        ShardFirst::Done(Ok(vec![Self::answer(backoff, response)]))
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn traced_single_shard_handler(
         pd_client: &Arc<PdC>,
         plan: &mut P,
-        region: RegionWithLeader,
+        mut region: RegionWithLeader,
         backoff: &mut R,
         permits: Option<&Arc<BatchTokens>>,
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
-        async_send: bool,
-        first: Option<FirstAttempt<P::Result>>,
+        mut async_send: bool,
+        mut first: Option<FirstAttempt<P::Result>>,
     ) -> Result<<Self as Plan>::Result> {
-        let trace = plan.transaction_batch_trace(region.id());
+        let mut trace = plan.transaction_batch_trace(region.id());
         if let Some(trace) = &trace {
             trace.emit_start();
         }
@@ -2898,42 +2955,47 @@ where
         // BatchGet path sends its first attempt with `SendReqAsync`, which
         // opens no span.
         let slot = Self::bo_span_slot(backoff, plan).await;
-        let shard = Self::single_shard_handler(
-            pd_client,
-            plan,
-            region,
-            backoff,
-            permits.map(Arc::as_ref),
-            async_send,
-            first,
-        );
-        let outcome = if async_send {
-            crate::trace::send_req_ctx(
-                slot.clone(),
-                false,
-                crate::trace::with_async_first_send(shard),
-            )
-            .await
-        } else {
-            crate::trace::send_req_ctx(slot.clone(), true, shard).await
-        };
-        let result = match outcome {
-            SendReqOutcome::Done(result) => result,
-            SendReqOutcome::Resplit { region_miss } => {
-                crate::trace::with_bo_span_slot(
-                    slot,
-                    Self::resplit(
-                        pd_client,
-                        plan,
-                        backoff,
-                        region_miss,
-                        permits,
-                        in_flight,
-                        preserve_region_results,
-                        one_region,
-                    ),
-                )
-                .await
+        // client-go `handleSingleBatch`'s loop: a batch that one region still
+        // holds is sent again from here.
+        let result = loop {
+            let shard = Self::single_shard_handler(
+                pd_client,
+                plan,
+                region,
+                backoff,
+                permits.map(Arc::as_ref),
+                async_send,
+                first.take(),
+            );
+            let outcome = if std::mem::take(&mut async_send) {
+                crate::trace::send_req_ctx(slot.clone(), false, crate::trace::with_async_first_send(shard)).await
+            } else {
+                crate::trace::send_req_ctx(slot.clone(), true, shard).await
+            };
+            let region_miss = match outcome {
+                SendReqOutcome::Done(result) => break result,
+                SendReqOutcome::Resplit { region_miss } => region_miss,
+            };
+            // Boxed: only this cold path pays for its state.
+            let relocated = Box::pin(Self::relocate(
+                pd_client,
+                plan,
+                backoff,
+                region_miss,
+                permits,
+                in_flight,
+                preserve_region_results,
+                one_region,
+            ));
+            match crate::trace::with_bo_span_slot(slot.clone(), relocated).await {
+                Ok(ControlFlow::Continue(same)) => {
+                    if let Some(trace) = &mut trace {
+                        trace.region_id = same.id();
+                    }
+                    region = same;
+                }
+                Ok(ControlFlow::Break(responses)) => break Ok(responses),
+                Err(error) => break Err(error),
             }
         };
         if let Some(trace) = &trace {
@@ -2948,62 +3010,63 @@ where
         result
     }
 
-    /// The caller's side of a terminal region miss from one `SendReqCtx`:
-    /// back off on it, unless the sender already did, then re-split the
-    /// request against fresh regions.
-    ///
-    /// Boxed behind its signature: the re-split runs this request's handler
-    /// again, and only this cold path pays for the allocation.
+    /// The caller's side of a terminal region miss from one `SendReqCtx`: back
+    /// off on it, unless the sender already did, then group the request
+    /// against fresh regions, as client-go's `batchMutations.relocate`. A
+    /// request that one region still holds goes on there; one that split is
+    /// run as new batches, whose result is the outcome.
     #[allow(clippy::too_many_arguments)]
-    fn resplit<'a>(
-        pd_client: &'a Arc<PdC>,
-        plan: &'a mut P,
-        backoff: &'a mut R,
+    async fn relocate(
+        pd_client: &Arc<PdC>,
+        plan: &mut P,
+        backoff: &mut R,
         region_miss: Option<(RetryConfig, String, Error)>,
-        permits: Option<&'a Arc<BatchTokens>>,
+        permits: Option<&Arc<BatchTokens>>,
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
-    ) -> futures::future::BoxFuture<'a, Result<<Self as Plan>::Result>> {
-        Box::pin(async move {
-            if let Some((config, reason, error)) = region_miss {
-                // client-go `MayBackoffForRegionError`: "for the real
-                // EpochNotMatch error, don't backoff and retry immediately."
-                let moved = matches!(&error, Error::RegionError(error)
-                    if error.epoch_not_match.is_some() && !crate::retry::is_fake_region_error(Some(error)));
-                let backed_off = if moved && plan.follows_moved_region_at_once() {
-                    Ok(true)
-                } else {
-                    backoff.backoff(config, reason).await
-                };
-                match backed_off {
-                    // Before the shards are cut: a retried prewrite's carry
-                    // no transaction size (`actionPrewrite.retry`).
-                    Ok(true) => plan.start_round(false),
-                    Ok(false) => return Err(error),
-                    Err(backoff_error) => return Err(backoff_error),
-                }
+    ) -> Result<ControlFlow<<Self as Plan>::Result, RegionWithLeader>> {
+        if let Some((config, reason, error)) = region_miss {
+            // client-go `MayBackoffForRegionError`: "for the real
+            // EpochNotMatch error, don't backoff and retry immediately."
+            let moved = matches!(&error, Error::RegionError(error)
+                if error.epoch_not_match.is_some() && !crate::retry::is_fake_region_error(Some(error)));
+            let backed_off = if moved && plan.follows_moved_region_at_once() {
+                true
+            } else {
+                backoff.backoff(config, reason).await?
+            };
+            if !backed_off {
+                return Err(error);
             }
-            // Each re-split batch gets a fresh selector, as client-go builds a
-            // new RegionRequestSender per batch. Carrying the old attempts over
-            // keeps an exhausted selector exhausted, so every retry re-splits
-            // again (nesting another level of this recursive handler) instead
-            // of trying the refreshed Region's replicas.
-            plan.reset_replica_selector_state();
-            Self::single_plan_handler(
-                pd_client,
-                plan,
-                backoff,
-                permits,
-                in_flight,
-                preserve_region_results,
-                one_region,
-                None,
-                false,
-                true,
-            )
+            // Before the shards are cut: a retried prewrite's carry
+            // no transaction size (`actionPrewrite.retry`).
+            plan.start_round(false);
+        }
+        // Each re-split batch gets a fresh selector, as client-go builds a
+        // new RegionRequestSender per batch: an exhausted selector carried
+        // over stays exhausted, so every retry would miss again instead of
+        // trying the refreshed Region's replicas.
+        plan.reset_replica_selector_state();
+        let shards = plan.take_shards(pd_client).collect::<Vec<_>>().await;
+        let (mut shards, _, _) = Self::grouped_shards(plan, shards, one_region, None, false, true)?;
+        if shards.is_empty() {
+            return Ok(ControlFlow::Break(Vec::new()));
+        }
+        // client-go `batchKeys.relocate`: a batch still in one region
+        // goes on in its loop, one that split starts over as new batches.
+        plan.start_round(shards.len() > 1);
+        if shards.len() == 1 {
+            let (shard, region) = shards
+                .pop()
+                .expect("single shard must exist")
+                .expect("all shard lookups were validated before dispatch");
+            Self::apply_only_shard(plan, shard, backoff);
+            return Ok(ControlFlow::Continue(region));
+        }
+        Self::fan_out(pd_client, plan, shards, backoff, permits, in_flight, preserve_region_results, one_region, None, false)
             .await
-        })
+            .map(ControlFlow::Break)
     }
 
     /// client-go `RegionRequestSender.SendReqCtx`: sends the request on the
@@ -3317,16 +3380,7 @@ where
         // its send error handled; a region error is the next pass's.
         drop(attempt_token);
 
-        let key_errors = if backoff.answers_whole_response() {
-            None
-        } else {
-            resp.key_errors()
-        };
-        if let Some(e) = key_errors {
-            ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Err(
-                Error::MultipleKeyErrors(e),
-            )])))
-        } else if let Some(e) = resp.region_error() {
+        if let Some(e) = resp.region_error() {
             // client-go `RegionRequestSender.onRegionError`: its span becomes
             // the Backoffer's ctx, so its backoff, its cache loads and the
             // retry that follows report under it.
@@ -3647,28 +3701,20 @@ where
                 }
             }
         } else {
-            if !region_store.forwarded_host.is_empty() {
-                if let Some(proxy_store_id) = region_store.physical_store_id {
-                    pd_client
-                        .record_forwarding_proxy(
-                            region_store.region_with_leader.ver_id(),
-                            proxy_store_id,
-                        )
-                        .await;
-                }
-            }
-            if let Some(leader) = region_store.successful_forced_leader_peer() {
-                // Source `onSendSuccess` updates its cached working leader
-                // after a forced follower leader-read succeeds. Cache update
-                // failure is advisory and must not turn a successful user RPC
-                // into an error.
-                // client-go logs nothing here.
-                pd_client
-                    .switch_leader(region_store.region_with_leader.ver_id(), leader)
-                    .await;
-            }
-            ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Ok(resp)])))
+            region_store.on_send_success(&**pd_client).await;
+            ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Self::answer(backoff, resp)])))
         }
+    }
+
+    /// What a response without a region error is to the caller: its key
+    /// errors, unless the caller reads those itself.
+    fn answer(backoff: &R, mut response: P::Result) -> Result<P::Result> {
+        if !backoff.answers_whole_response() {
+            if let Some(errors) = response.key_errors() {
+                return Err(Error::MultipleKeyErrors(errors));
+            }
+        }
+        Ok(response)
     }
 
     /// A region error the sender leaves to its caller. client-go's `SendReqCtx`
@@ -4429,7 +4475,6 @@ where
                             self.one_region,
                             self.snapshot_region_scope,
                             self.snapshot_async_batch_get,
-                            false,
                         ),
                     )
                     .await
@@ -5053,6 +5098,13 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
     }
 }
 
+/// Names the locks `context`'s snapshot has resolved in the request of `inner`.
+fn set_read_locks<P: Plan>(context: Option<&ReadLockContext>, inner: &mut P) -> Option<ReadLockHintsInRequest> {
+    let (resolved_locks, committed_locks, hints) = context?.snapshot_for_request();
+    inner.set_read_lock_context(resolved_locks, committed_locks);
+    Some(hints)
+}
+
 fn async_batch_get_result(response: &dyn std::any::Any) -> Option<&'static str> {
     let (region_error, key_error, pairs) =
         if let Some(response) = response.downcast_ref::<kvrpcpb::BatchGetResponse>() {
@@ -5117,87 +5169,27 @@ where
     type Result = P::Result;
 
     async fn execute(&self) -> Result<Self::Result> {
-        let (mut result, request_lock_hints) = match self.execute_inner().await {
-            Ok(result) => result,
-            Err(error) => {
-                if self.record_async_batch_get_metric {
-                    crate::stats::increment_async_batch_get("other_error");
-                }
-                return Err(error);
-            }
-        };
-        if self.record_async_batch_get_metric {
-            record_async_batch_get_result(&result);
-        }
-        let locks = self.take_result_locks(&mut result);
-        if locks.is_empty() {
-            return Ok(result);
-        }
-        // client-go sends the request it was given and copies nothing unless
-        // the response reports a lock. Boxed: lock resolution is the cold
-        // path, and inline its future is most of every request's plan future.
-        let this = self;
-        crate::async_util::box_built(move || {
-            this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
-        })
-        .await
+        let (first, request_lock_hints) = self.execute_inner().await;
+        self.resolve_first(first, request_lock_hints).await
     }
 
     fn execute_attempt(&mut self) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
         Box::pin(async move {
-            let (mut result, request_lock_hints) = match self.execute_inner_attempt().await {
-                Ok(result) => result,
-                Err(error) => {
-                    if self.record_async_batch_get_metric {
-                        crate::stats::increment_async_batch_get("other_error");
-                    }
-                    return Err(error);
-                }
-            };
-            if self.record_async_batch_get_metric {
-                record_async_batch_get_result(&result);
-            }
-            let locks = self.take_result_locks(&mut result);
-            if locks.is_empty() {
-                return Ok(result);
-            }
-            let this: &Self = self;
-            crate::async_util::box_built(move || {
-                this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
-            })
-            .await
+            let request_lock_hints = set_read_locks(self.read_lock_context.as_ref(), &mut self.inner);
+            let first = self.inner.execute_attempt().await;
+            self.resolve_first(first, request_lock_hints).await
         })
     }
 
     fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
-        let request_lock_hints = if let Some(read_lock_context) = &self.read_lock_context {
-            let (resolved_locks, committed_locks, hints) = read_lock_context.snapshot_for_request();
-            self.inner.set_read_lock_context(resolved_locks, committed_locks);
-            Some(hints)
-        } else {
-            None
-        };
-        let mut result = match self.inner.execute_attempt_blocking(ctx) {
-            Ok(result) => result,
-            Err(error) => {
-                if self.record_async_batch_get_metric {
-                    crate::stats::increment_async_batch_get("other_error");
-                }
-                return Err(error);
-            }
-        };
-        if self.record_async_batch_get_metric {
-            record_async_batch_get_result(&result);
-        }
-        let locks = self.take_result_locks(&mut result);
+        let request_lock_hints = set_read_locks(self.read_lock_context.as_ref(), &mut self.inner);
+        let first = self.inner.execute_attempt_blocking(ctx);
+        let (result, locks) = self.settle_first(first)?;
         if locks.is_empty() {
             return Ok(result);
         }
         // Lock resolution, the cold path, as the async call under `ctx`.
-        let this: &Self = self;
-        crate::go::block_on(ctx.scope(crate::async_util::box_built(move || {
-            this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
-        })))
+        crate::go::block_on(ctx.scope(self.resolve_locks_and_resend(result, locks, request_lock_hints)))
     }
 
     fn resume_attempt(
@@ -5205,29 +5197,7 @@ where
         first: Result<Self::Result>,
         request_lock_hints: Option<ReadLockHintsInRequest>,
     ) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
-        Box::pin(async move {
-            let mut result = match first {
-                Ok(result) => result,
-                Err(error) => {
-                    if self.record_async_batch_get_metric {
-                        crate::stats::increment_async_batch_get("other_error");
-                    }
-                    return Err(error);
-                }
-            };
-            if self.record_async_batch_get_metric {
-                record_async_batch_get_result(&result);
-            }
-            let locks = self.take_result_locks(&mut result);
-            if locks.is_empty() {
-                return Ok(result);
-            }
-            let this: &Self = self;
-            crate::async_util::box_built(move || {
-                this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
-            })
-            .await
-        })
+        Box::pin(self.resolve_first(first, request_lock_hints))
     }
 
     fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
@@ -5243,6 +5213,54 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC>
 where
     P::Result: HasLocks + 'static,
 {
+    /// The first response, counted, and the locks it reports.
+    fn settle_first(&self, first: Result<P::Result>) -> Result<(P::Result, Vec<kvrpcpb::LockInfo>)> {
+        match first {
+            Ok(mut result) => {
+                if self.record_async_batch_get_metric {
+                    record_async_batch_get_result(&result);
+                }
+                let locks = self.take_result_locks(&mut result);
+                Ok((result, locks))
+            }
+            Err(error) => {
+                if self.record_async_batch_get_metric {
+                    crate::stats::increment_async_batch_get("other_error");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The answer after the first response: that response, unless it reports
+    /// locks to resolve first.
+    async fn resolve_first(
+        &self,
+        first: Result<P::Result>,
+        request_lock_hints: Option<ReadLockHintsInRequest>,
+    ) -> Result<P::Result> {
+        let (result, locks) = self.settle_first(first)?;
+        if locks.is_empty() {
+            return Ok(result);
+        }
+        self.resolve_locks_and_resend(result, locks, request_lock_hints).await
+    }
+
+    /// [`Self::resolve_locks_and_resend_from`] a copy of this plan. client-go
+    /// sends the request it was given and copies nothing unless the response
+    /// reports a lock. Boxed: lock resolution is the cold path, and inline its
+    /// future is most of every request's plan future.
+    fn resolve_locks_and_resend(
+        &self,
+        result: P::Result,
+        locks: Vec<kvrpcpb::LockInfo>,
+        request_lock_hints: Option<ReadLockHintsInRequest>,
+    ) -> futures::future::BoxFuture<'_, Result<P::Result>> {
+        crate::async_util::box_built(move || {
+            self.resolve_locks_and_resend_from(self.clone(), result, locks, request_lock_hints)
+        })
+    }
+
     /// The locks `result` reports, which this plan resolves before it sends
     /// the request again.
     fn take_result_locks(&self, result: &mut P::Result) -> Vec<kvrpcpb::LockInfo> {
@@ -5256,7 +5274,7 @@ where
     /// The caller loop of client-go's `SendReqCtx` once a response reported
     /// `locks`: resolve them and send again on the same Backoffer until a
     /// response reports none. `clone` is the retry owner, a copy of this plan.
-    async fn resolve_locks_and_resend(
+    async fn resolve_locks_and_resend_from(
         &self,
         mut clone: Self,
         mut result: P::Result,
@@ -5380,7 +5398,7 @@ where
             }) {
                 if let Some(backoff) = &mut clone.snapshot_lock_backoff {
                     backoff
-                        .backoff_on_reported_lock_hint(format!(
+                        .backoff_txn_lock_fast(None, format!(
                             "lock {} was reported despite being included in the request's {} locks",
                             lock.lock_version, hint_type
                         ))
@@ -5474,8 +5492,8 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
         } else if let Some(backoff) = self.snapshot_lock_backoff.as_mut() {
             if let Some(ttl) = ttl_ms.filter(|ttl| *ttl > 0) {
                 backoff
-                    .backoff_with_max_sleep_txn_lock_fast(
-                        ttl as u64,
+                    .backoff_txn_lock_fast(
+                        Some(ttl as u64),
                         "key is locked during snapshot read".to_owned(),
                     )
                     .await?;
@@ -5492,38 +5510,6 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
             }
         }
         Ok(())
-    }
-
-    async fn execute_inner(&self) -> Result<(P::Result, Option<ReadLockHintsInRequest>)> {
-        let mut inner = self.inner.clone();
-        let request_lock_hints = if let Some(read_lock_context) = &self.read_lock_context {
-            let (resolved_locks, committed_locks, hints) = read_lock_context.snapshot_for_request();
-            inner.set_read_lock_context(resolved_locks, committed_locks);
-            Some(hints)
-        } else {
-            None
-        };
-        inner
-            .execute()
-            .await
-            .map(|result| (result, request_lock_hints))
-    }
-
-    async fn execute_inner_attempt(
-        &mut self,
-    ) -> Result<(P::Result, Option<ReadLockHintsInRequest>)> {
-        let request_lock_hints = if let Some(read_lock_context) = &self.read_lock_context {
-            let (resolved_locks, committed_locks, hints) = read_lock_context.snapshot_for_request();
-            self.inner
-                .set_read_lock_context(resolved_locks, committed_locks);
-            Some(hints)
-        } else {
-            None
-        };
-        self.inner
-            .execute_attempt()
-            .await
-            .map(|result| (result, request_lock_hints))
     }
 }
 
@@ -5585,7 +5571,15 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
             };
             self.inner.apply_store(&store)?;
         }
-        self.execute_inner().await
+        let (result, request_lock_hints) = self.execute_inner().await;
+        Ok((result?, request_lock_hints))
+    }
+
+    /// Sends a copy of the inner plan.
+    async fn execute_inner(&self) -> (Result<P::Result>, Option<ReadLockHintsInRequest>) {
+        let mut inner = self.inner.clone();
+        let request_lock_hints = set_read_locks(self.read_lock_context.as_ref(), &mut inner);
+        (inner.execute().await, request_lock_hints)
     }
 }
 
@@ -5670,6 +5664,16 @@ impl<P: Plan + Shardable> Clone for PreserveShard<P> {
     }
 }
 
+impl<P: Plan + Shardable> PreserveShard<P> {
+    fn with_shard(&self, response: P::Result) -> ResponseWithShard<P::Result, P::Shard> {
+        let shard = self
+            .shard
+            .clone()
+            .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard");
+        ResponseWithShard(response, shard)
+    }
+}
+
 #[async_trait]
 impl<P> Plan for PreserveShard<P>
 where
@@ -5679,34 +5683,19 @@ where
 
     async fn execute(&self) -> Result<Self::Result> {
         let res = self.inner.execute().await?;
-        let shard = self
-            .shard
-            .as_ref()
-            .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
-            .clone();
-        Ok(ResponseWithShard(res, shard))
+        Ok(self.with_shard(res))
     }
 
     fn execute_attempt(&mut self) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
         Box::pin(async move {
             let res = self.inner.execute_attempt().await?;
-            let shard = self
-                .shard
-                .as_ref()
-                .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
-                .clone();
-            Ok(ResponseWithShard(res, shard))
+            Ok(self.with_shard(res))
         })
     }
 
     fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
         let res = self.inner.execute_attempt_blocking(ctx)?;
-        let shard = self
-            .shard
-            .as_ref()
-            .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
-            .clone();
-        Ok(ResponseWithShard(res, shard))
+        Ok(self.with_shard(res))
     }
 
     fn resume_attempt(
@@ -5716,12 +5705,7 @@ where
     ) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
         Box::pin(async move {
             let res = self.inner.resume_attempt(first.map(|response| response.0), hints).await?;
-            let shard = self
-                .shard
-                .as_ref()
-                .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
-                .clone();
-            Ok(ResponseWithShard(res, shard))
+            Ok(self.with_shard(res))
         })
     }
 
@@ -6982,7 +6966,7 @@ mod test {
             Ok(Box::new(kvrpcpb::GetResponse {
                 exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                     ru_v2: Some(kvrpcpb::Ruv2 {
-                        storage_processed_keys_get: 4,
+                        coprocessor_response_bytes: 4,
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -7011,117 +6995,84 @@ mod test {
         })
         .await;
 
-        let accumulated = details.drain_ru_v2().unwrap();
-        assert_eq!(accumulated.read_rpc_count, 1);
-        assert_eq!(accumulated.storage_processed_keys_get, 4);
+        assert_eq!(details.drain_ru_v2().unwrap().coprocessor_response_bytes, 4);
     }
 
+    /// client-go `TestSendRequestAsyncCollectsCoprocessorResponseBytes`.
     #[tokio::test]
-    async fn source_test_send_request_async_update_tikv_ruv2() {
-        let client = MockKvClient::with_dispatch_hook(|request| {
-            assert!(request.is::<kvrpcpb::GetRequest>());
-            Ok(Box::new(kvrpcpb::GetResponse {
-                exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                    ru_v2: Some(kvrpcpb::Ruv2 {
-                        storage_processed_keys_get: 3,
+    async fn a_response_charges_its_coprocessor_response_bytes_unless_bypassed() {
+        let sent = kvrpcpb::Ruv2 {
+            coprocessor_response_bytes: 11,
+            kv_engine_cache_miss: 7,
+            ..Default::default()
+        };
+        for (request_source, charged) in [("", Some(11)), ("xxx_internal_others", None)] {
+            let answer = sent.clone();
+            let client = MockKvClient::with_dispatch_hook(move |request| {
+                assert!(request.is::<kvrpcpb::PrewriteRequest>());
+                Ok(Box::new(kvrpcpb::PrewriteResponse {
+                    exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
+                        ru_v2: Some(answer.clone()),
                         ..Default::default()
+                    })),
+                    ..Default::default()
+                }))
+            });
+            let details = Arc::new(crate::RuDetails::new());
+            let request = kvrpcpb::PrewriteRequest {
+                context: Some(kvrpcpb::Context {
+                    request_source: request_source.to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let response = PlanBuilder::new(Arc::new(MockPdClient::default()), Keyspace::Disable, request)
+                .ru_details(details.clone())
+                .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
+                .await
+                .unwrap()
+                .plan()
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(response.exec_details_v2.unwrap().ru_v2.unwrap(), sent);
+            let drained = details.drain_ru_v2();
+            assert_eq!(
+                drained,
+                charged.map(|coprocessor_response_bytes| kvrpcpb::Ruv2 {
+                    coprocessor_response_bytes,
+                    ..Default::default()
+                })
+            );
+            assert!(details.drain_ru_v2().is_none());
+        }
+    }
+
+    /// client-go `sendReqState.next` calls `onSendSuccess` for every response
+    /// without a region error: a peer that answered a leader read with a key
+    /// error is the leader as well.
+    #[tokio::test]
+    async fn a_peer_that_answers_with_a_key_error_becomes_the_leader() {
+        for key_error in [false, true] {
+            let client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |_| {
+                Ok(Box::new(kvrpcpb::GetResponse {
+                    error: key_error.then(|| {
+                        Box::new(kvrpcpb::KeyError { abort: "aborted".to_owned(), ..Default::default() })
                     }),
                     ..Default::default()
-                })),
-                ..Default::default()
-            }))
-        });
-        let details = Arc::new(crate::RuDetails::new());
-        let response = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            kvrpcpb::GetRequest::default(),
-        )
-        .ru_details(details.clone())
-        .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
-        .await
-        .unwrap()
-        .plan()
-        .execute()
-        .await
-        .unwrap();
-
-        let response_ru = response.exec_details_v2.unwrap().ru_v2.unwrap();
-        assert_eq!(response_ru.read_rpc_count, 1);
-        assert_eq!(response_ru.write_rpc_count, 0);
-        let accumulated = details.drain_ru_v2().unwrap();
-        assert_eq!(accumulated.read_rpc_count, 1);
-        assert_eq!(accumulated.storage_processed_keys_get, 3);
-
-        let client = MockKvClient::with_dispatch_hook(|request| {
-            assert!(request.is::<kvrpcpb::PrewriteRequest>());
-            Ok(Box::new(kvrpcpb::PrewriteResponse {
-                exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                    ru_v2: Some(kvrpcpb::Ruv2::default()),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }))
-        });
-        let details = Arc::new(crate::RuDetails::new());
-        let response = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            kvrpcpb::PrewriteRequest::default(),
-        )
-        .ru_details(details.clone())
-        .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
-        .await
-        .unwrap()
-        .plan()
-        .execute()
-        .await
-        .unwrap();
-        let response_ru = response.exec_details_v2.unwrap().ru_v2.unwrap();
-        assert_eq!(response_ru.read_rpc_count, 0);
-        assert_eq!(response_ru.write_rpc_count, 1);
-        assert_eq!(details.drain_ru_v2().unwrap().write_rpc_count, 1);
-    }
-
-    #[tokio::test]
-    async fn source_ru_v2_skips_non_tikv_endpoints() {
-        let client = MockKvClient::with_dispatch_hook(|request| {
-            assert!(request.is::<kvrpcpb::GetRequest>());
-            Ok(Box::new(kvrpcpb::GetResponse {
-                exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                    ru_v2: Some(kvrpcpb::Ruv2::default()),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }))
-        });
-        let details = Arc::new(crate::RuDetails::new());
-        let store = RegionStore::new(MockPdClient::region1(), Arc::new(client))
-            .with_physical_store(41, crate::store::EndpointType::TiFlash);
-        let response = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            kvrpcpb::GetRequest::default(),
-        )
-        .ru_details(details.clone())
-        .single_region_with_store(store)
-        .await
-        .unwrap()
-        .plan()
-        .execute()
-        .await
-        .unwrap();
-
-        assert_eq!(
-            response
-                .exec_details_v2
-                .unwrap()
-                .ru_v2
-                .unwrap()
-                .read_rpc_count,
-            0
-        );
-        assert!(details.drain_ru_v2().is_none());
+                }) as Box<dyn std::any::Any>)
+            })));
+            let peer = crate::proto::metapb::Peer { id: 9, store_id: 42, ..Default::default() };
+            client.set_forced_leader(peer.clone());
+            let result = PlanBuilder::new(client.clone(), Keyspace::Disable, kvrpcpb::GetRequest::default())
+                .retry_multi_region(Backoff::no_jitter_backoff(0, 0, 1))
+                .plan()
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(result[0].is_err(), key_error);
+            assert_eq!(client.switched_leaders(), [(MockPdClient::region1().ver_id(), peer)], "key error: {key_error}");
+        }
     }
 
     /// client-go's caller backs off once more on the region error of a store
@@ -7147,55 +7098,6 @@ mod test {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "tikv disk full");
-    }
-
-    #[tokio::test]
-    async fn source_ru_v2_skips_internal_bypass_requests() {
-        let client = MockKvClient::with_dispatch_hook(|request| {
-            assert!(request.is::<kvrpcpb::GetRequest>());
-            Ok(Box::new(kvrpcpb::GetResponse {
-                exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                    ru_v2: Some(kvrpcpb::Ruv2 {
-                        storage_processed_keys_get: 3,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }))
-        });
-        let details = Arc::new(crate::RuDetails::new());
-        let request = kvrpcpb::GetRequest {
-            context: Some(kvrpcpb::Context {
-                request_source: "internal_others".to_owned(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let response = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            request,
-        )
-        .ru_details(details.clone())
-        .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
-        .await
-        .unwrap()
-        .plan()
-        .execute()
-        .await
-        .unwrap();
-
-        assert_eq!(
-            response
-                .exec_details_v2
-                .unwrap()
-                .ru_v2
-                .unwrap()
-                .read_rpc_count,
-            0
-        );
-        assert!(details.drain_ru_v2().is_none());
     }
 
     #[tokio::test]
@@ -8825,7 +8727,8 @@ mod test {
         let stats = Arc::new(SnapshotRuntimeStats::new());
         let mut lock =
             SnapshotLockBackoff::new(Some(Arc::clone(&stats)), Arc::new(Variables::default()));
-        lock.backoff_on_reported_lock_hint(
+        lock.backoff_txn_lock_fast(
+            None,
             "lock 42 was reported despite being included in the request's resolved locks"
                 .to_owned(),
         )

@@ -34,12 +34,13 @@ use std::time::Duration;
 
 use serde_json::Value as Json;
 use tidb_go_semver::Version;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tikv_client::pd_http;
 
 use crate::errors::{self, Result, ERR_PD_UPDATE_FAILED};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 
 /// Go `pauseTimeout`.
 pub const PAUSE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -156,7 +157,7 @@ pub struct PdController {
 }
 
 fn pd_err(err: tikv_client::Error) -> errors::Error {
-    crate::pdclient::from_client_error(err)
+    tidb_kv::pd_client::from_client_error(err)
 }
 
 /// Go `parseVersion`: v0.0.0 for an unparsable version.
@@ -197,12 +198,12 @@ impl PdController {
         ));
         let http = pd_http.clone();
         let version_str = runtime.go_block_on(async move { http.get_pd_version().await }).map_err(pd_err)?;
-        Ok(Self::with_pd_client(pd_client, pd_http, parse_version(&version_str), runtime))
+        Ok(Self::new_pd_controller_with_pd_client(pd_client, pd_http, parse_version(&version_str), runtime))
     }
 
     /// Go `NewPdControllerWithPDClient`.
     #[must_use]
-    pub fn with_pd_client(
+    pub fn new_pd_controller_with_pd_client(
         pd_client: Arc<dyn PdClient>,
         pd_http: pd_http::Client,
         version: Version,

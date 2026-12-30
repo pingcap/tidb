@@ -24,7 +24,7 @@
 
 use std::any::Any;
 
-use tidb_ast::{Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, BinaryOp, DeleteKind, Expr, Join, JoinNode, QueryStmt, TableRef, UpdateKind, Visitable, Visitor};
+use tidb_ast::{Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, Op, ColumnName, DeleteKind, Expr, Join, JoinNode, QueryStmt, TableRef, UpdateKind, Visitable, Visitor};
 use tidb_parser_format::RestoreFlags;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::DriverError;
@@ -69,48 +69,6 @@ impl Job {
     }
 }
 
-/// Go `*ast.ColumnName`: `[schema.][table.]name` as Go splits it.
-#[derive(Clone, Debug, Default)]
-struct ColumnName {
-    schema: String,
-    table: String,
-    name: String,
-}
-
-impl ColumnName {
-    fn from_path(path: &[tidb_ast::Name]) -> Self {
-        match path {
-            [name] => Self {
-                name: name.to_string(),
-                ..Self::default()
-            },
-            [table, name] => Self {
-                table: table.to_string(),
-                name: name.to_string(),
-                ..Self::default()
-            },
-            [schema, table, name, ..] => Self {
-                schema: schema.to_string(),
-                table: table.to_string(),
-                name: name.to_string(),
-            },
-            [] => Self::default(),
-        }
-    }
-
-    fn to_path(&self) -> tidb_ast::NamePath {
-        [&self.schema, &self.table, &self.name]
-            .into_iter()
-            .skip_while(|part| part.is_empty())
-            .map(String::as_str)
-            .collect()
-    }
-
-    fn expr(&self) -> Expr {
-        Expr::Column(self.to_path())
-    }
-}
-
 /// The shard column Go keeps as `*model.ColumnInfo`; `None` is
 /// `_tidb_rowid`.
 #[derive(Clone)]
@@ -129,11 +87,8 @@ struct TableSource {
 
 impl TableSource {
     fn from_ref(table: &TableRef) -> Option<Self> {
-        let (schema, name) = match table.name.as_slice() {
-            [schema, name] => (schema.to_string(), name.to_string()),
-            [name] => (String::new(), name.to_string()),
-            _ => return None,
-        };
+        let (schema, name) = tidb_ast::schema_and_name(&table.name, "");
+        let (schema, name) = (schema.to_owned(), name.to_owned());
         Some(Self {
             schema,
             name,
@@ -388,7 +343,7 @@ impl Session {
         self.check_non_transactional_constraint(stmt)?;
 
         let (table_name, select_sql, shard_column_info, table_sources) =
-            self.build_non_transactional_select_sql(stmt)?;
+            self.build_select_sql(stmt)?;
         self.check_constraint_with_shard_column(
             stmt,
             &table_name,
@@ -399,7 +354,7 @@ impl Session {
 
         let max_chunk_size = self.max_chunk_size_for_non_transactional_dml();
         if stmt.dry_run == BatchDmlDryRun::Query {
-            return Ok(NonTransactionalStep::Done(dry_run_results(
+            return Ok(NonTransactionalStep::Done(build_dry_run_results(
                 stmt.dry_run,
                 vec![select_sql],
             )));
@@ -601,11 +556,7 @@ impl Session {
             return Ok(());
         }
         let tbl_info = self.non_transactional_table(&schema, &table_name.name)?.meta();
-        let Some(col_info) = tbl_info
-            .read()
-            .columns
-            .iter_deref()
-            .find(|col| col.read().name.lowercase() == column)
+        let Some(col_info) = tidb_model::find_column_info(&tbl_info.read().columns, &column)
         else {
             return Ok(());
         };
@@ -672,18 +623,18 @@ impl Session {
         let table_schema = lower(&table_name.schema);
         for assignment in assignments {
             let column = ColumnName::from_path(&assignment.col);
-            let column_schema = lower(&column.schema);
+            let column_schema = column.schema.lowercase();
             let same_db = column_schema == table_schema
                 || (column_schema.is_empty() && table_schema == self.current_database());
             if !same_db {
                 continue;
             }
-            let same_table = lower(&column.table) == aliased_table_name
+            let same_table = column.table.lowercase() == aliased_table_name
                 || (is_update && table_sources.len() == 1);
             if !same_table {
                 continue;
             }
-            if lower(&column.name) == lower(&shard_column_info.name) {
+            if column.name.lowercase() == lower(&shard_column_info.name) {
                 return Err(plain_error(
                     "Non-transactional DML, shard column cannot be updated",
                 ));
@@ -694,7 +645,7 @@ impl Session {
 
     /// Go `buildSelectSQL`: the leftmost table, the SELECT reading its shard
     /// column (NULL values first), and the shard column itself.
-    fn build_non_transactional_select_sql(
+    fn build_select_sql(
         &mut self,
         stmt: &mut BatchDmlStmt,
     ) -> Result<
@@ -751,7 +702,7 @@ impl Session {
             let (indexed, info) = match &stmt.shard_column {
                 None => select_shard_column_automatically(stmt, &table, left_most)?,
                 Some(path) => {
-                    let name = lower(&ColumnName::from_path(path).name);
+                    let name = ColumnName::from_path(path).name.lowercase().to_owned();
                     select_shard_column_by_given_name(&name, &table)?
                 }
             };
@@ -766,14 +717,14 @@ impl Session {
                     (indexed, info, left_most.clone())
                 }
                 Some(column)
-                    if !column.schema.is_empty()
-                        && !column.table.is_empty()
-                        && !column.name.is_empty() =>
+                    if !column.schema.original().is_empty()
+                        && !column.table.original().is_empty()
+                        && !column.name.original().is_empty() =>
                 {
                     let (db, table, name) = (
-                        lower(&column.schema),
-                        lower(&column.table),
-                        lower(&column.name),
+                        column.schema.lowercase(),
+                        column.table.lowercase(),
+                        column.name.lowercase(),
                     );
                     // The specified table must be in the join.
                     let chosen = table_sources.iter().find(|source| {
@@ -789,7 +740,7 @@ impl Session {
                             "Non-transactional DML, shard column {db}.{table}.{name} is not in the tables involved in the join"
                         )));
                     };
-                    let kv = self.non_transactional_table(&column.schema, &chosen.name)?;
+                    let kv = self.non_transactional_table(column.schema.original(), &chosen.name)?;
                     let (indexed, info) = select_shard_column_by_given_name(&name, &kv)?;
                     (indexed, info, chosen)
                 }
@@ -809,7 +760,7 @@ impl Session {
                 .name;
             return Err(plain_error(format!(
                 "Non-transactional DML, shard column {} is not indexed",
-                lower(&name)
+                name.lowercase()
             )));
         }
         Ok((shard_column_info, selected))
@@ -854,10 +805,10 @@ impl Session {
         let shard_column_type = match table
             .columns()
             .iter()
-            .find(|column| lower(column.read().name.original()) == lower(&shard_column.name))
+            .find(|column| lower(column.read().name.original()) == shard_column.name.lowercase())
         {
             Some(column) => column.read().field_type.clone(),
-            None if lower(&shard_column.name) == EXTRA_HANDLE_NAME => {
+            None if shard_column.name.lowercase() == EXTRA_HANDLE_NAME => {
                 FieldType::new(FieldTypeCode::LongLong)
             }
             None => {
@@ -964,7 +915,7 @@ impl Session {
             }
         }
         if dml.stmt.dry_run == BatchDmlDryRun::SplitDml {
-            return Ok(NonTransactionalStep::Done(dry_run_results(
+            return Ok(NonTransactionalStep::Done(build_dry_run_results(
                 dml.stmt.dry_run,
                 std::mem::take(&mut run.split_statements),
             )));
@@ -1250,9 +1201,9 @@ fn select_shard_column_automatically(
     };
     stmt.shard_column = Some(
         ColumnName {
-            schema: table_name.schema.clone(),
-            table: output_table_name,
-            name: shard_column_name,
+            schema: table_name.schema.as_str().into(),
+            table: output_table_name.as_str().into(),
+            name: shard_column_name.as_str().into(),
         }
         .to_path(),
     );
@@ -1269,7 +1220,7 @@ fn do_one_job(
     shard_column_type: &FieldType,
     original_condition: Option<&Expr>,
 ) -> Option<String> {
-    let column = || Box::new(shard_column.expr());
+    let column = || Box::new(Expr::Column(shard_column.to_path()));
     let value = |datum: &Datum| value_expr(datum, shard_column_type);
     let restored = (|| {
         let condition = if job.start.is_null() {
@@ -1284,9 +1235,9 @@ fn do_one_job(
             } else {
                 // `where (x <= job.end) || (x is null)`
                 Expr::Binary(
-                    BinaryOp::LogicOr,
+                    Op::LogicOr,
                     Box::new(Expr::Binary(
-                        BinaryOp::Le,
+                        Op::Le,
                         column(),
                         Box::new(value(&job.end)?),
                     )),
@@ -1305,7 +1256,7 @@ fn do_one_job(
         let condition = match original_condition {
             None => condition,
             Some(original) => Expr::Binary(
-                BinaryOp::LogicAnd,
+                Op::LogicAnd,
                 Box::new(condition),
                 Box::new(original.clone()),
             ),
@@ -1321,6 +1272,20 @@ fn do_one_job(
     restored
 }
 
+/// Go `driver.ValueExpr.Restore` of a job bound; `None` is its "Not
+/// implemented". `RestoreStringWithoutCharset` leaves the charset out.
+fn restore_value_expr(datum: &Datum, field_type: &FieldType) -> Option<String> {
+    Some(match datum {
+        Datum::Int(value) if field_type.has_flag(tidb_datatype::FieldTypeFlags::IS_BOOLEAN) => {
+            if *value > 0 { "TRUE" } else { "FALSE" }.to_owned()
+        }
+        Datum::BinaryLiteral(value) if field_type.is_unsigned() => {
+            format!("x'{}'", tidb_goruntime::go_hex::encode_to_string(value.as_bytes()))
+        }
+        _ => String::from_utf8_lossy(&datum.restore_value_expr().ok()?).into_owned(),
+    })
+}
+
 /// Go's `driver.ValueExpr` of a job bound: the shard value itself, typed as
 /// the shard column, and its text.
 fn value_expr(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
@@ -1330,55 +1295,13 @@ fn value_expr(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
             field_type: field_type.clone(),
             system_variable: false,
         }),
-        restored: value_literal(datum, field_type)?.restore_with_flags(restore_flags()),
+        restored: restore_value_expr(datum, field_type)?,
     }))
-}
-
-/// The literal Go `driver.ValueExpr.Restore` writes for a job bound. `None`
-/// is Go's "Not implemented" for the kinds it cannot restore.
-fn value_literal(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
-    Some(match datum {
-        Datum::Null => Expr::Null,
-        Datum::Int(value) => {
-            if field_type.has_flag(tidb_datatype::FieldTypeFlags::IS_BOOLEAN) {
-                Expr::Bool(*value > 0)
-            } else {
-                Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
-            }
-        }
-        Datum::UInt(value) => Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value)),
-        Datum::Real(value) => Expr::Float(*value),
-        // Go `strconv.FormatFloat(n.GetFloat64(), 'e', -1, 32)`: the shortest
-        // text of the 32-bit value, which that text's 64-bit value prints as.
-        Datum::Float32(value) => Expr::Float((*value as f32).to_string().parse().ok()?),
-        Datum::String(value) => {
-            Expr::RawString(String::from_utf8_lossy(value.bytes()).into_owned())
-        }
-        Datum::Bytes(value) => Expr::RawString(String::from_utf8_lossy(value).into_owned()),
-        Datum::Decimal(value) => Expr::Decimal(tidb_ast::ToSmolStr::to_smolstr(&value)),
-        Datum::BinaryLiteral(value) => {
-            if field_type.is_unsigned() {
-                Expr::Hex(tidb_goruntime::go_hex::encode_to_string(value.as_bytes()).into())
-            } else {
-                Expr::Decimal(value.to_bit_literal_string(true).into())
-            }
-        }
-        Datum::Duration(value) => Expr::RawString(value.to_string()),
-        Datum::Time(value) => Expr::RawString(value.to_string()),
-        Datum::Enum(..)
-        | Datum::Bit(_)
-        | Datum::Set(..)
-        | Datum::Json(_)
-        | Datum::Raw(_)
-        | Datum::MinNotNull
-        | Datum::MaxValue
-        | Datum::VectorFloat32(_) => return None,
-    })
 }
 
 
 /// Go `buildDryRunResults`.
-fn dry_run_results(dry_run: BatchDmlDryRun, results: Vec<String>) -> StmtOutput {
+fn build_dry_run_results(dry_run: BatchDmlDryRun, results: Vec<String>) -> StmtOutput {
     let field_name = if dry_run == BatchDmlDryRun::SplitDml {
         "split statement examples"
     } else {
@@ -1418,6 +1341,10 @@ enum JoinView<'a> {
     Join(&'a Join),
 }
 
+fn table_name_not_found() -> DriverError {
+    plain_error("Non-transactional DML, table name not found in join")
+}
+
 /// Go `collectTableSourcesInJoin`.
 fn collect_table_sources_in_join(
     node: JoinView<'_>,
@@ -1426,9 +1353,7 @@ fn collect_table_sources_in_join(
     match node {
         JoinView::Table(table) => {
             let Some(source) = TableSource::from_ref(table) else {
-                return Err(plain_error(
-                    "Non-transactional DML, table name not found in join",
-                ));
+                return Err(table_name_not_found());
             };
             table_sources.push(source);
         }
@@ -1451,9 +1376,7 @@ fn collect_join_node(
             collect_table_sources_in_join(JoinView::Table(table), table_sources)
         }
         JoinNode::Join(join) => collect_table_sources_in_join(JoinView::Join(join), table_sources),
-        _ => Err(plain_error(
-            "Non-transactional DML, table name not found in join",
-        )),
+        _ => Err(table_name_not_found()),
     }
 }
 

@@ -16,6 +16,7 @@
 //! mirroring Go's `GrantStmt`, `RevokeStmt`, and `GrantLevel` in
 //! `pkg/parser/ast/misc.go`.
 
+use crate::util::restore_list;
 use super::*;
 
 /// TiDB's standard privilege-revoke statement, transliterated from Go's
@@ -36,28 +37,10 @@ pub struct RevokeStmt {
 impl RevokeStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("REVOKE ");
-        for (index, privilege) in self.privileges.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            privilege.restore_into(out);
-        }
-        out.push_str(" ON ");
-        if let Some(object_type) = self.object_type {
-            out.push_str(match object_type {
-                ObjectTypeType::Table => "TABLE ",
-                ObjectTypeType::Function => "FUNCTION ",
-                ObjectTypeType::Procedure => "PROCEDURE ",
-            });
-        }
-        self.level.restore_into(out);
+        restore_list(out, self.privileges.iter(), ", ", |out, privilege| privilege.restore_into(out));
+        restore_grant_level(out, self.object_type, &self.level);
         out.push_str(" FROM ");
-        for (index, user) in self.users.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            user.restore_into(out);
-        }
+        restore_list(out, self.users.iter(), ", ", |out, user| user.restore_into(out));
     }
 }
 
@@ -96,12 +79,7 @@ impl GrantProxyStmt {
         out.push_str("GRANT PROXY ON ");
         self.local_user.restore_into(out);
         out.push_str(" TO ");
-        for (index, user) in self.external_users.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            user.restore_into(out);
-        }
+        restore_list(out, self.external_users.iter(), ", ", |out, user| user.restore_into(out));
         if self.with_grant {
             out.push_str(" WITH GRANT OPTION");
         }
@@ -111,36 +89,13 @@ impl GrantProxyStmt {
 impl GrantStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("GRANT ");
-        for (index, privilege) in self.privileges.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            privilege.restore_into(out);
-        }
-        out.push_str(" ON ");
-        if let Some(object_type) = self.object_type {
-            out.push_str(match object_type {
-                ObjectTypeType::Table => "TABLE ",
-                ObjectTypeType::Function => "FUNCTION ",
-                ObjectTypeType::Procedure => "PROCEDURE ",
-            });
-        }
-        self.level.restore_into(out);
+        restore_list(out, self.privileges.iter(), ", ", |out, privilege| privilege.restore_into(out));
+        restore_grant_level(out, self.object_type, &self.level);
         out.push_str(" TO ");
-        for (index, user) in self.users.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            user.restore_into(out);
-        }
+        restore_list(out, self.users.iter(), ", ", |out, user| user.restore_into(out));
         if !self.tls_options.is_empty() {
             out.push_str(" REQUIRE ");
-            for (index, option) in self.tls_options.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(" AND ");
-                }
-                option.restore_into(out);
-            }
+            restore_list(out, self.tls_options.iter(), " AND ", |out, option| option.restore_into(out));
         }
         if self.with_grant {
             out.push_str(" WITH GRANT OPTION");
@@ -167,12 +122,7 @@ impl GrantPrivilege {
         out.push_str(&self.name);
         if !self.columns.is_empty() {
             out.push_str(" (");
-            for (index, column) in self.columns.iter().enumerate() {
-                if index != 0 {
-                    out.push(',');
-                }
-                crate::util::push_name_path(out, column);
-            }
+            restore_list(out, self.columns.iter(), ",", |out, column| crate::util::push_name_path(out, column));
             out.push(')');
         }
     }
@@ -211,323 +161,45 @@ impl GrantLevel {
             Self::Global => out.push_str("*.*"),
             Self::Database(None) => out.push('*'),
             Self::Database(Some(database)) => {
-                out.push_str(&crate::util::back_quote(database));
+                write_name(out, database);
                 out.push_str(".*");
             }
             Self::Table { database, table } => {
                 if let Some(database) = database {
-                    out.push_str(&crate::util::back_quote(database));
+                    write_name(out, database);
                     out.push('.');
                 }
-                out.push_str(&crate::util::back_quote(table));
+                write_name(out, table);
             }
         }
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct RevokeStmt { privileges, object_type, level, users });
 
-impl crate::Visitable for RevokeStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            privileges,
-            object_type,
-            level,
-            users,
-        } = self;
-        for value in privileges.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = object_type.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(level, visitor) {
-            return false;
-        }
-        for value in users.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = privileges;
-        let _ = object_type;
-        let _ = level;
-        let _ = users;
-        visitor.leave(self)
-    }
+crate::visitable!(struct GrantStmt {
+    privileges, object_type, level, users, tls_options, with_grant: _,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            privileges,
-            object_type,
-            level,
-            users,
-        } = self;
-        for value in privileges.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = object_type.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(level, visitor) {
-            return false;
-        }
-        for value in users.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = privileges;
-        let _ = object_type;
-        let _ = level;
-        let _ = users;
-        visitor.leave(self)
+crate::visitable!(struct GrantProxyStmt { local_user, external_users, with_grant: _ });
+crate::visitable!(struct GrantPrivilege { name: _, columns: _, dynamic: _ });
+crate::visitable!(leaf ObjectTypeType);
+
+crate::visitable!(enum GrantLevel {
+    Global,
+    Database(_),
+    Table { database: _, table: _ },
+});
+
+/// ` ON [object type] level` of GRANT and REVOKE.
+fn restore_grant_level(out: &mut String, object_type: Option<ObjectTypeType>, level: &GrantLevel) {
+    out.push_str(" ON ");
+    if let Some(object_type) = object_type {
+        out.push_str(match object_type {
+            ObjectTypeType::Table => "TABLE ",
+            ObjectTypeType::Function => "FUNCTION ",
+            ObjectTypeType::Procedure => "PROCEDURE ",
+        });
     }
+    level.restore_into(out);
 }
-
-impl crate::Visitable for GrantStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            privileges,
-            object_type,
-            level,
-            users,
-            tls_options,
-            with_grant,
-        } = self;
-        for value in privileges.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = object_type.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(level, visitor) {
-            return false;
-        }
-        for value in users.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in tls_options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = privileges;
-        let _ = object_type;
-        let _ = level;
-        let _ = users;
-        let _ = tls_options;
-        let _ = with_grant;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            privileges,
-            object_type,
-            level,
-            users,
-            tls_options,
-            with_grant,
-        } = self;
-        for value in privileges.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = object_type.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(level, visitor) {
-            return false;
-        }
-        for value in users.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in tls_options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = privileges;
-        let _ = object_type;
-        let _ = level;
-        let _ = users;
-        let _ = tls_options;
-        let _ = with_grant;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for GrantProxyStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            local_user,
-            external_users,
-            with_grant,
-        } = self;
-        if !crate::Visitable::accept(local_user, visitor) {
-            return false;
-        }
-        for value in external_users.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = local_user;
-        let _ = external_users;
-        let _ = with_grant;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            local_user,
-            external_users,
-            with_grant,
-        } = self;
-        if !crate::Visitable::accept_ref(local_user, visitor) {
-            return false;
-        }
-        for value in external_users.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = local_user;
-        let _ = external_users;
-        let _ = with_grant;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for GrantPrivilege {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            columns,
-            dynamic,
-        } = self;
-        let _ = name;
-        let _ = columns;
-        let _ = dynamic;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            columns,
-            dynamic,
-        } = self;
-        let _ = name;
-        let _ = columns;
-        let _ = dynamic;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ObjectTypeType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table => {}
-            Self::Function => {}
-            Self::Procedure => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table => {}
-            Self::Function => {}
-            Self::Procedure => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for GrantLevel {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Global => {}
-            Self::Database(field_0) => {
-                let _ = field_0;
-            }
-            Self::Table { database, table } => {
-                let _ = database;
-                let _ = table;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Global => {}
-            Self::Database(field_0) => {
-                let _ = field_0;
-            }
-            Self::Table { database, table } => {
-                let _ = database;
-                let _ = table;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS

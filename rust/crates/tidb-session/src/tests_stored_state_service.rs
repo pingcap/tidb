@@ -268,8 +268,9 @@ mod analyze {
             .run_analyze_statements(&planned, None, &service)
             .expect_err("the service's failure reaches the client");
         assert_eq!(error.to_mysql_error().message, "sampling failed");
-        // Nothing to flush: an empty target list would mean every table.
-        assert_eq!(*service.0.borrow(), ["execute an_tmp"]);
+        // Go's `GetTxnInfoSchema` holds the session's temporary tables, so the
+        // flush finds this one too.
+        assert_eq!(*service.0.borrow(), ["flush 1", "execute an_tmp"]);
     }
 
     /// Go `collectStatsDeltaFlushObjectsForAnalyze` flushes the whole table

@@ -33,10 +33,10 @@ use crate::Key;
 /// not invent a client or require any transaction protocol.
 pub trait CounterStorage {
     /// The implementation's storage failure type.
-    type Error: Error + Send + Sync + 'static;
+    type Error;
 
     /// Gets the raw value for a key, or `None` when the key is absent.
-    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, Self::Error>;
+    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, Self::Error>;
 
     /// Stores the raw value for a key.
     fn set(&mut self, key: &Key, value: &[u8]) -> Result<(), Self::Error>;
@@ -109,7 +109,7 @@ pub fn inc_int64<S: CounterStorage>(
 ///
 /// Missing keys return zero without mutating the store, matching Go's
 /// `GetInt64` contract.
-pub fn get_int64<S: CounterStorage>(storage: &S, key: &Key) -> Result<i64, CounterError<S::Error>> {
+pub fn get_int64<S: CounterStorage>(storage: &mut S, key: &Key) -> Result<i64, CounterError<S::Error>> {
     match storage.get(key).map_err(CounterError::Storage)? {
         None => Ok(0),
         Some(value) => parse_int64(value),
@@ -144,7 +144,7 @@ mod tests {
     impl CounterStorage for MockMap {
         type Error = TestStorageError;
 
-        fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, Self::Error> {
+        fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, Self::Error> {
             if self.fail_get {
                 return Err(TestStorageError);
             }
@@ -194,9 +194,9 @@ mod tests {
         let mut storage = MockMap::default();
         let key = Key::from_bytes(b"key".as_slice());
 
-        assert_eq!(get_int64(&storage, &key).expect("missing is zero"), 0);
+        assert_eq!(get_int64(&mut storage, &key).expect("missing is zero"), 0);
         inc_int64(&mut storage, &key, 15).expect("counter initializes");
-        assert_eq!(get_int64(&storage, &key).expect("created value reads"), 15);
+        assert_eq!(get_int64(&mut storage, &key).expect("created value reads"), 15);
     }
 
     #[test]
@@ -207,7 +207,7 @@ mod tests {
             .values
             .insert(key.clone(), b"9223372036854775808".to_vec());
 
-        let error = get_int64(&storage, &key).expect_err("overflow is invalid");
+        let error = get_int64(&mut storage, &key).expect_err("overflow is invalid");
         assert!(matches!(error, CounterError::InvalidInteger { .. }));
         let error = inc_int64(&mut storage, &key, 1).expect_err("overflow is invalid");
         assert!(matches!(error, CounterError::InvalidInteger { .. }));
@@ -217,7 +217,7 @@ mod tests {
         );
 
         storage.fail_get = true;
-        let error = get_int64(&storage, &key).expect_err("get failure propagates");
+        let error = get_int64(&mut storage, &key).expect_err("get failure propagates");
         assert!(matches!(error, CounterError::Storage(TestStorageError)));
         storage.fail_get = false;
         storage

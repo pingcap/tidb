@@ -204,7 +204,7 @@ impl RuleContext<'_> {
 /// hints.
 pub trait AccessPathResolver {
     /// Resolves `public_paths` under the table-syntax `hints` and the
-    /// comment-style `comment_hints`.
+    /// query block's `table_hints` for the table.
     ///
     /// # Errors
     ///
@@ -215,9 +215,10 @@ pub trait AccessPathResolver {
         table: &tidb_infoschema::table_source::SourceTable,
         public_paths: &[tidb_planner_util::path::SharedAccessPath],
         hints: &[tidb_ast::IndexHint],
-        comment_hints: &[crate::data_source::DataSourceIndexHint],
+        table_hints: Option<&mut tidb_hint::PlanHints>,
+        db_name: &str,
+        table_name: &str,
         remove_global_indexes: bool,
-        force_no_index_lookup_push_down: bool,
         session: tidb_sessionctx::IndexLookupPushDownSession,
         tikv_in_isolation_read: bool,
         isolation_read_engines_value: &str,
@@ -431,7 +432,7 @@ fn is_const_false(ctx: &RuleContext<'_>, expr: &Expression) -> bool {
 /// Returns `None` when Go returns `nil`, i.e. the caller keeps the plan it
 /// has.
 #[must_use]
-pub fn conds_to_table_dual(
+pub fn conds_2_table_dual(
     ctx: &RuleContext<'_>,
     conds: &[Expression],
     schema: Option<&Schema>,
@@ -489,7 +490,7 @@ pub fn add_selection(
             return child;
         }
     }
-    if let Some(dual) = conds_to_table_dual(ctx, &conditions, child.schema(), query_block_offset) {
+    if let Some(dual) = conds_2_table_dual(ctx, &conditions, child.schema(), query_block_offset) {
         child.dismantle();
         return dual;
     }

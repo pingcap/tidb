@@ -55,7 +55,7 @@ impl CountWithSamples {
     }
 
     /// Go `recordCountWithSamples`.
-    fn record(&mut self, samples: &[String]) {
+    fn record_count_with_samples(&mut self, samples: &[String]) {
         if samples.is_empty() {
             return;
         }
@@ -64,7 +64,7 @@ impl CountWithSamples {
     }
 
     /// Go `mergeCountWithSamples`.
-    fn merge(&mut self, completed: &CountWithSamples) {
+    fn merge_count_with_samples(&mut self, completed: &CountWithSamples) {
         self.count += completed.count;
         self.append_samples(&completed.samples);
     }
@@ -94,11 +94,11 @@ impl CleanupStats {
         match info {
             // Files should not outlive their task metadata.
             None => {
-                self.missing_tasks.record(&[task_id.to_string()]);
-                self.missing_task_files.record(files);
+                self.missing_tasks.record_count_with_samples(&[task_id.to_string()]);
+                self.missing_task_files.record_count_with_samples(files);
             }
             // A task ID of another task type cannot own these files.
-            Some(info) if info.tp != IMPORT_INTO => self.non_import_into_task_files.record(files),
+            Some(info) if info.tp != IMPORT_INTO => self.non_import_into_task_files.record_count_with_samples(files),
             Some(_) => {}
         }
     }
@@ -106,10 +106,10 @@ impl CleanupStats {
     /// Go `mergeCompletedFlush`.
     fn merge_completed_flush(&mut self, completed: &CleanupStats) {
         self.deleted_files += completed.deleted_files;
-        self.missing_tasks.merge(&completed.missing_tasks);
-        self.missing_task_files.merge(&completed.missing_task_files);
-        self.non_import_into_task_files.merge(&completed.non_import_into_task_files);
-        self.unparsed_task_id_files.merge(&completed.unparsed_task_id_files);
+        self.missing_tasks.merge_count_with_samples(&completed.missing_tasks);
+        self.missing_task_files.merge_count_with_samples(&completed.missing_task_files);
+        self.non_import_into_task_files.merge_count_with_samples(&completed.non_import_into_task_files);
+        self.unparsed_task_id_files.merge_count_with_samples(&completed.unparsed_task_id_files);
     }
 }
 
@@ -161,7 +161,7 @@ fn flush(
     let task_ids: Vec<i64> = pending.task_files.keys().copied().collect();
     let infos = if task_ids.is_empty() { BTreeMap::new() } else { info_getter.get_task_cleanup_info_by_ids(ctx, &task_ids)? };
     let mut flush_stats = CleanupStats::default();
-    flush_stats.unparsed_task_id_files.record(&pending.unparsed_task_id_files);
+    flush_stats.unparsed_task_id_files.record_count_with_samples(&pending.unparsed_task_id_files);
     let mut files_to_delete: Vec<String> = pending.unparsed_task_id_files.clone();
     for task_id in &task_ids {
         let files = &pending.task_files[task_id];

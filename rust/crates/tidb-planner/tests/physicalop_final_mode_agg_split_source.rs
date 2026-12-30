@@ -31,7 +31,7 @@ use tidb_exprctx::ZonedNoColumns;
 use tidb_datatype::SessionTimeZone;
 
 use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_aggregation, AggInfo};
+use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_aggregation, AggInfo, AggInfoRef};
 
 /// Go's expression context is consulted only for argument types during the
 /// split's `TypeInfer` calls, exactly as in the crate's own `final_mode_agg`
@@ -67,6 +67,15 @@ fn original_schema(agg_funcs: &[AggFuncDesc]) -> Schema {
             .map(|(i, f)| Column::new(1000 + i as i64, f.base.ret_type.clone()))
             .collect(),
     )
+}
+
+/// `info` as [`build_final_mode_aggregation`] borrows it.
+fn agg_info_ref(info: &AggInfo) -> AggInfoRef<'_> {
+    AggInfoRef {
+        agg_funcs: &info.agg_funcs,
+        group_by_items: &info.group_by_items,
+        schema: &info.schema,
+    }
 }
 
 /// GO PORT of `pkg/planner/core/plan_test.go:534
@@ -146,7 +155,7 @@ fn build_final_mode_aggregation_splits_modes_across_cop_and_mpp_matrix() {
                     group_by_items: group_by_items.to_vec(),
                     schema: original_schema(agg_funcs),
                 };
-                match build_final_mode_aggregation(&ctx(), &alloc, &original, partial_is_cop, is_mpp_task) {
+                match build_final_mode_aggregation(&ctx(), &alloc, agg_info_ref(&original), partial_is_cop, is_mpp_task) {
                     Some(split) => {
                         for agg_func in &split.partial.agg_funcs {
                             if partial_is_cop {
@@ -206,7 +215,7 @@ fn build_final_mode_aggregation_splits_modes_across_cop_and_mpp_matrix() {
                 group_by_items: group_by.clone(),
                 schema: original_schema(std::slice::from_ref(group_concat_agg)),
             };
-            let split = build_final_mode_aggregation(&ctx(), &alloc, &original, true, false);
+            let split = build_final_mode_aggregation(&ctx(), &alloc, agg_info_ref(&original), true, false);
             assert_eq!(
                 split.is_none(),
                 expect_none,
@@ -256,7 +265,7 @@ fn build_final_mode_aggregation_max_min_count_schema_two_column_partial() {
     };
 
     let alloc = ColumnIdAllocator::new();
-    let split = build_final_mode_aggregation(&ctx(), &alloc, &original, true, false)
+    let split = build_final_mode_aggregation(&ctx(), &alloc, agg_info_ref(&original), true, false)
         .expect("max_count should split for a cop task");
 
     assert_eq!(split.partial.schema.columns.len(), 2);

@@ -535,7 +535,7 @@ fn apply_diff<S: MetaSnapshot>(
             Ok(Vec::new())
         }
         ActionType::ACTION_CREATE_RESOURCE_GROUP | ActionType::ACTION_ALTER_RESOURCE_GROUP => {
-            let group = with_meta_reader(snapshot, |meta| meta.resource_group(diff.schema_id))?;
+            let group = with_meta_reader(snapshot, |meta| meta.get_resource_group(diff.schema_id))?;
             catalog.set_resource_group((*group).clone());
             Ok(Vec::new())
         }
@@ -620,7 +620,7 @@ fn apply_create_policy<S: MetaSnapshot>(
     catalog: &mut SessionExtendedInfoSchema,
     diff: &SchemaDiff,
 ) -> AppliedDiff {
-    let policy = with_meta_reader(snapshot, |meta| match meta.policy(diff.schema_id) {
+    let policy = with_meta_reader(snapshot, |meta| match meta.get_policy(diff.schema_id) {
         Ok(policy) => Ok(Some(policy)),
         Err(tidb_meta::MetaError::PolicyIdNotExists(_)) => Ok(None),
         Err(error) => Err(error),
@@ -1147,7 +1147,7 @@ pub fn load_info_schema_with_filter<S: MetaSnapshot + ?Sized>(
 ) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
     use tidb_domainutil::REPAIR_INFO;
     let start = std::time::Instant::now();
-    let loaded = tidb_infoschema::cluster_catalog::load_info_schema_for_mode(snapshot, skip_load_schema, &mut |di, tbl| {
+    let loaded = tidb_infoschema::cluster_catalog::fetch_schemas_with_tables(snapshot, skip_load_schema, &mut |di, tbl| {
         !(REPAIR_INFO.in_repair_mode()
             && REPAIR_INFO.check_and_fetch_repaired_table(di, tbl)
             && tbl.read().state != tidb_model::schema_state::SchemaState::PUBLIC)

@@ -64,15 +64,6 @@ impl RangeBound {
             self.0 = BoundValues::Shared(Arc::new(std::mem::take(values)));
         }
     }
-
-    fn take_or_share(&mut self, last_use: usize, result: usize) -> Self {
-        if last_use == result {
-            std::mem::take(self)
-        } else {
-            self.share();
-            self.clone()
-        }
-    }
 }
 
 impl From<Vec<Datum>> for RangeBound {
@@ -416,28 +407,17 @@ impl Range {
         &self,
         other_range: &Range,
     ) -> Result<Option<Range>, tidb_datatype::DatumValueError> {
-        self.intersection_with(
-            other_range,
-            |low_from_right, high_from_right, collators_from_right| {
-                let select = |from_right| if from_right { other_range } else { self };
-                let low = select(low_from_right);
-                let high = select(high_from_right);
-                Range {
-                    low_val: low.low_val.clone(),
-                    high_val: high.high_val.clone(),
-                    collators: select(collators_from_right).collators.clone(),
-                    low_exclude: low.low_exclude,
-                    high_exclude: high.high_exclude,
-                }
-            },
-        )
-    }
-
-    fn intersection_with<T>(
-        &self,
-        other_range: &Range,
-        build: impl FnOnce(bool, bool, bool) -> T,
-    ) -> Result<Option<T>, tidb_datatype::DatumValueError> {
+        let build = |low_from_right, high_from_right, collators_from_right| {
+            let select = |from_right| if from_right { other_range } else { self };
+            let (low, high): (&Range, &Range) = (select(low_from_right), select(high_from_right));
+            Range {
+                low_val: low.low_val.clone(),
+                high_val: high.high_val.clone(),
+                collators: select(collators_from_right).collators.clone(),
+                low_exclude: low.low_exclude,
+                high_exclude: high.high_exclude,
+            }
+        };
         if self.low_val.len() == 1 && !other_range.collators.is_empty() {
             // Single-column integer bounds need no collation or prefix padding.
             let bounds = match (
@@ -555,13 +535,6 @@ impl Range {
 
 }
 
-#[derive(Clone, Copy, Default)]
-struct IntersectionSources {
-    low: usize,
-    high: usize,
-    collators: usize,
-}
-
 /// Go `Ranges.Subset`: every range covered by SOME super range, and every
 /// super range covering SOMETHING. Empty `ranges` matches only an empty
 /// super list; an empty super list covers anything.
@@ -610,105 +583,6 @@ pub fn intersect_ranges(ranges: &Ranges, other_ranges: &Ranges) -> Option<Ranges
         }
     }
     Some(result)
-}
-
-/// Intersects range lists whose bounds can be moved into the result.
-///
-/// On success, either input may contain moved-out bounds. On comparison
-/// failure or mismatched collators, both inputs are left intact.
-#[must_use]
-pub fn intersect_owned_ranges(ranges: &mut [Range], other_ranges: &mut [Range]) -> Option<Ranges> {
-    let compare = |left: &Range, right: &Range, i, j| {
-        let width = left.low_val.len().min(right.low_val.len());
-        if !check_collators(left, right, width) {
-            return None;
-        }
-        left.intersection_with(right, |low, high, collators| {
-            let select = |from_right| if from_right { j } else { i };
-            IntersectionSources {
-                low: select(low),
-                high: select(high),
-                collators: select(collators),
-            }
-        })
-        .ok()
-    };
-
-    if let ([left], [right]) = (&mut *ranges, &mut *other_ranges) {
-        let Some(bounds) = compare(left, right, 0, 1)? else {
-            return Some(Ranges::new());
-        };
-        let mut inputs = [
-            (left, IntersectionSources::default()),
-            (right, IntersectionSources::default()),
-        ];
-        return Some(vec![move_intersection(&mut inputs, bounds, 0)]);
-    }
-
-    // Collect the pairs before moving anything so an error on a later pair
-    // leaves the original lists available for the planner's fallback.
-    let mut plans = Vec::new();
-    let first_right = ranges.len();
-    for (i, left) in ranges.iter().enumerate() {
-        for (j, right) in other_ranges.iter().enumerate() {
-            if let Some(bounds) = compare(left, right, i, first_right + j)? {
-                plans.push(bounds);
-            }
-        }
-    }
-    if plans.is_empty() {
-        return Some(Ranges::new());
-    }
-
-    let mut inputs: Vec<_> = ranges
-        .iter_mut()
-        .chain(other_ranges)
-        .map(|range| (range, IntersectionSources::default()))
-        .collect();
-    // One input can contribute a bound to several results. Keep the bound
-    // until all earlier results have a shared copy or their own buffer.
-    for (result, bounds) in plans.iter().enumerate() {
-        inputs[bounds.low].1.low = result;
-        inputs[bounds.high].1.high = result;
-        inputs[bounds.collators].1.collators = result;
-    }
-    Some(
-        plans
-            .into_iter()
-            .enumerate()
-            .map(|(result, bounds)| move_intersection(&mut inputs, bounds, result))
-            .collect(),
-    )
-}
-
-fn move_intersection(
-    inputs: &mut [(&mut Range, IntersectionSources)],
-    bounds: IntersectionSources,
-    result: usize,
-) -> Range {
-    fn take_or_clone<T: Clone + Default>(value: &mut T, last_use: usize, result: usize) -> T {
-        if last_use == result {
-            std::mem::take(value)
-        } else {
-            value.clone()
-        }
-    }
-
-    let (low, last_use) = &mut inputs[bounds.low];
-    let low_val = low.low_val.take_or_share(last_use.low, result);
-    let low_exclude = low.low_exclude;
-    let (high, last_use) = &mut inputs[bounds.high];
-    let high_val = high.high_val.take_or_share(last_use.high, result);
-    let high_exclude = high.high_exclude;
-    let (range, last_use) = &mut inputs[bounds.collators];
-    let collators = take_or_clone(&mut range.collators, last_use.collators, result);
-    Range {
-        low_val: low_val.into(),
-        high_val: high_val.into(),
-        collators,
-        low_exclude,
-        high_exclude,
-    }
 }
 
 /// Go `HasFullRange`.
@@ -1183,43 +1057,6 @@ mod tests {
     }
 
     #[test]
-    fn owned_intersection_moves_the_last_copy_of_a_shared_bound() {
-        let bytes_range = |low: &[u8], high: &[u8]| Range {
-            low_val: crate::types::RangeBound::one(Datum::Bytes(low.to_vec())),
-            high_val: crate::types::RangeBound::one(Datum::Bytes(high.to_vec())),
-            collators: collators(1),
-            ..Range::default()
-        };
-        let mut left = vec![bytes_range(b"lower", b"upper")];
-        let mut right = vec![
-            bytes_range(b"first", b"middle"),
-            bytes_range(b"first", b"other"),
-        ];
-        let Datum::Bytes(bytes) = &left[0].low_val[0] else {
-            unreachable!();
-        };
-        let original = bytes.as_ptr();
-        let expected = intersect_ranges(&left, &right).unwrap();
-        let mut actual = intersect_owned_ranges(&mut left, &mut right).unwrap();
-        assert_eq!(actual, expected);
-        assert!(left[0].low_val.is_empty());
-        let Datum::Bytes(last) = &actual[1].low_val[0] else {
-            unreachable!();
-        };
-        assert_eq!(last.as_ptr(), original);
-        let Datum::Bytes(first) = &actual[0].low_val[0] else {
-            unreachable!();
-        };
-        assert_eq!(first.as_ptr(), original);
-        let Datum::Bytes(first) = &mut actual[0].low_val[0] else {
-            unreachable!();
-        };
-        first[0] = b'L';
-        assert_ne!(first.as_ptr(), original);
-        assert_eq!(actual[1], expected[1]);
-    }
-
-    #[test]
     fn borrowed_intersection_shares_wide_bounds_until_mutation() {
         let range = |low, high| Range {
             low_val: crate::types::RangeBound::one(Datum::Bytes(vec![low; 1024])),
@@ -1235,25 +1072,6 @@ mod tests {
         intersection.low_val[0] = Datum::Null;
         assert_ne!(intersection.low_val.as_ptr(), right.low_val.as_ptr());
         assert_eq!(right.low_val[0], Datum::Bytes(vec![b'b'; 1024]));
-    }
-
-    #[test]
-    fn late_owned_intersection_failure_leaves_both_inputs_intact() {
-        let left = vec![build_range(&[1], &[10], false, false)];
-        let right = vec![build_range(&[4], &[15], false, false)];
-        let mut mismatch = right[0].clone();
-        mismatch.collators[0] = Collation::Utf8Mb4GeneralCi;
-        let mut invalid = right[0].clone();
-        invalid.high_val[0] = Datum::VectorFloat32(tidb_datatype::VectorFloat32::init(1));
-
-        for bad in [mismatch, invalid] {
-            let right = vec![right[0].clone(), bad];
-            assert!(intersect_ranges(&left, &right).is_none());
-            let (mut owned_left, mut owned_right) = (left.clone(), right.clone());
-            assert!(intersect_owned_ranges(&mut owned_left, &mut owned_right).is_none());
-            assert_eq!(owned_left, left);
-            assert_eq!(owned_right, right);
-        }
     }
 
     /// Go `TestIntersectionEmpty` (`types_test.go:318`): the expected MAP is

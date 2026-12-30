@@ -35,13 +35,14 @@ use tidb_timer::client::TimerClient;
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 use tidb_timer::hook::Hook;
 use tidb_timer::mem_store::new_memory_timer_store;
+use tidb_util::wait_group_wrapper::WaitGroupWrapper;
 use tidb_timer_runtime::cache::RuntimeProcStatus;
 use tidb_timer_runtime::worker::{HookWorker, TriggerEventRequest, TriggerEventResponse};
 use tidb_timer_runtime::{
     max_trigger_event_interval, min_trigger_event_interval, new_timer_runtime_builder,
     re_watch_interval, retry_busy_worker_interval, set_batch_process_watch_resp_interval,
     set_in_test_intervals, set_max_trigger_event_interval, set_min_trigger_event_interval,
-    set_re_watch_interval, TimerGroupRuntime, WaitGroup,
+    set_re_watch_interval, TimerGroupRuntime,
 };
 use tidb_timer::store::{
     Context, OperatorTp, OptionalVal, TimerCond, WatchTimerEvent, WatchTimerEventType,
@@ -104,8 +105,8 @@ fn fixed_now(now: GoTime) -> Arc<dyn Fn() -> GoTime + Send + Sync> {
 
 #[test]
 fn wait_group_covers_concurrent_waiters_and_nested_callbacks() {
-    let group = Arc::new(WaitGroup::new());
-    let nested_group = Arc::clone(&group);
+    let group = WaitGroupWrapper::default();
+    let nested_group = group.clone();
     let (release_parent, parent_gate) = bounded::<()>(1);
     let (release_child, child_gate) = bounded::<()>(1);
     let (started_child, child_started) = bounded::<()>(1);
@@ -121,7 +122,7 @@ fn wait_group_covers_concurrent_waiters_and_nested_callbacks() {
     let (done, completed_wait) = bounded::<()>(2);
     let waiters: Vec<_> = (0..2)
         .map(|_| {
-            let group = Arc::clone(&group);
+            let group = group.clone();
             let (ready, done) = (ready.clone(), done.clone());
             std::thread::spawn(move || {
                 ready.send(()).unwrap();
@@ -148,7 +149,7 @@ fn wait_group_covers_concurrent_waiters_and_nested_callbacks() {
 
 #[test]
 fn wait_group_completes_after_callback_panic() {
-    let group = WaitGroup::new();
+    let group = WaitGroupWrapper::default();
     group.run(|| panic!("callback panic"));
     group.wait();
 
@@ -161,7 +162,7 @@ fn wait_group_completes_after_callback_panic() {
 #[test]
 fn wait_group_allows_blocking_callbacks_to_run_concurrently() {
     const CALLBACKS: usize = 12;
-    let group = WaitGroup::new();
+    let group = WaitGroupWrapper::default();
     let (started_tx, started_rx) = bounded::<()>(CALLBACKS);
     let (release_tx, release_rx) = bounded::<()>(CALLBACKS);
 
@@ -188,7 +189,7 @@ fn wait_group_publishes_callback_results_across_reuse() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tidb_goruntime::sync::Barrier;
 
-    let group = WaitGroup::new();
+    let group = WaitGroupWrapper::default();
     let results = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
     let both_started = Arc::new(Barrier::new(results.len()));
     for round in 1..=32 {

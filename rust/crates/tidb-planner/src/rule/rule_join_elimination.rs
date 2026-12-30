@@ -28,7 +28,7 @@ use tidb_expr::simple_expr::extract_columns;
 use crate::expression_rewriter::{
     extract_cor_columns_by_schema, extract_correlated_cols_4_logical_plan,
 };
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameType};
@@ -263,8 +263,8 @@ fn try_to_eliminate_outer_join(
     parent_columns: &[Column],
 ) -> (LogicalPlan, bool) {
     let inner_index = match join.join_type {
-        LogicalJoinType::LeftOuter => 1,
-        LogicalJoinType::RightOuter => 0,
+        JoinType::LeftOuter => 1,
+        JoinType::RightOuter => 0,
         _ => return (LogicalPlan::Join(Box::new(join)), false),
     };
     let outer_index = 1 ^ inner_index;
@@ -284,10 +284,7 @@ fn try_to_eliminate_outer_join(
         let outer_schema = outer
             .schema()
             .expect("outer join elimination requires the outer child schema");
-        if parent_columns
-            .iter()
-            .any(|column| !outer_schema.contains(column))
-        {
+        if !tidb_planner_core_rule_util::is_cols_all_from_outer_table(parent_columns, outer_schema) {
             return (LogicalPlan::Join(Box::new(join)), false);
         }
     }
@@ -295,10 +292,7 @@ fn try_to_eliminate_outer_join(
         let inner_schema = inner
             .schema()
             .expect("outer join elimination requires the inner child schema");
-        if agg_columns
-            .iter()
-            .all(|column| !inner_schema.contains(column))
-        {
+        if !tidb_planner_core_rule_util::is_col_from_inner_table(agg_columns, inner_schema) {
             let mut children = join.base.take_children();
             return (children.swap_remove(outer_index), true);
         }

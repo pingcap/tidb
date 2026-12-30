@@ -155,7 +155,7 @@ pub trait ExplainCompile: super::CompilerSession {
         let hinted;
         let target = match &explain.target {
             tidb_ast::ExplainTarget::PlanDigest(digest) => {
-                hinted = self.hinted_stmt_through_plan_digest(digest)?;
+                hinted = self.get_hinted_stmt_through_plan_digest(digest)?;
                 &hinted
             }
             _ => explain
@@ -176,7 +176,7 @@ pub trait ExplainCompile: super::CompilerSession {
         // Go `optimizeNoCache` plans the statement with the binding's hints,
         // and when they give no plan, as it was written.
         let own_hints = self.stmt_hints_ref().clone();
-        self.apply_set_var_hints(bound)?;
+        self.apply_binding_hints(bound, &binding.stmt_hints().hints)?;
         let error = match self.explain_with_binding(explain, bound, Some(binding), format, compiled) {
             Err(error) if binding.pending() => error,
             result => return result,
@@ -207,7 +207,7 @@ pub trait ExplainCompile: super::CompilerSession {
         // EXPLAIN follows the same resolved privilege boundary as execution;
         // ANALYZE can write, and plain EXPLAIN still exposes the target plan.
         self.require_explain_statement_privileges(target)?;
-        self.activate_statement_resource_group(target);
+        self.activate_statement_resource_group();
         let current_db = self.session_vars().current_db.clone();
         // Both forms plan through the driver's own build path (see
         // `crate::explain`), using the context of the statement
@@ -228,10 +228,7 @@ pub trait ExplainCompile: super::CompilerSession {
         };
         let ctx = self
             .statement_context_ignoring(
-                matches!(
-                    crate::sessionctx::statement_kind_of(target),
-                    crate::sessionctx::StatementKind::Dml
-                ),
+                crate::sessionctx::statement_class_of(target).is_dml(),
                 ignore_err,
             )
             .with_in_explain_stmt(true)
@@ -260,13 +257,7 @@ pub trait ExplainCompile: super::CompilerSession {
             ctx = ctx.with_tiflash_engine_removed_due_to_strict_sql_mode();
         }
         let ctx = match target {
-            Stmt::Dml(dml) => ctx.with_statement_class(match &**dml {
-                tidb_ast::DmlStmt::Insert(_) => crate::StatementClass::Insert,
-                tidb_ast::DmlStmt::Update(_) => crate::StatementClass::Update,
-                tidb_ast::DmlStmt::Delete(_) => crate::StatementClass::Delete,
-                tidb_ast::DmlStmt::LoadData(_) => crate::StatementClass::LoadData,
-                _ => crate::StatementClass::Other,
-            }),
+            Stmt::Dml(_) => ctx.with_statement_class(crate::sessionctx::statement_class_of(target)),
             _ => ctx,
         };
         // Go `buildExplain`'s fresh `RuntimeStatsColl` for an analyzed
@@ -529,7 +520,7 @@ pub trait ExplainCompile: super::CompilerSession {
                 format!("skip non-prepared plan-cache: {reason}"),
             ));
         };
-        if self.non_prepared_hint_only_refuses(target) {
+        if self.hint_only_refuses_plan_cache(target, None) {
             skip(self, "plan cache strategy is hint_only and use_plan_cache hint is absent");
             return Ok(None);
         }
@@ -540,10 +531,10 @@ pub trait ExplainCompile: super::CompilerSession {
                 return Ok(None);
             }
         };
-        if tidb_hint::contain_table_hint_in_stmt_node(target, "ignore_plan_cache") {
+        if let Some(reason) = self.ignore_plan_cache_hint(target, None) {
             // Go `optimizeCache`'s `SetSkipPlanCache`: such a plan is built
             // for this statement alone, as the ordinary EXPLAIN does.
-            skip(self, "ignore_plan_cache hint used in SQL query");
+            skip(self, reason);
             return Ok(None);
         }
         let Some((execution, _)) =

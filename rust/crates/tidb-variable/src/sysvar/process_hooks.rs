@@ -23,12 +23,12 @@ use crate::error::VarError;
 use crate::vars::SessionVars;
 
 /// Go `TiDBOptOn`.
-fn on(value: &str) -> bool {
+fn tidb_opt_on(value: &str) -> bool {
     tidb_vardef::option_values::tidb_opt_on(value)
 }
 
 /// Go `BoolToOnOff`.
-fn on_off(value: bool) -> String {
+fn bool_to_on_off(value: bool) -> String {
     tidb_vardef::option_values::bool_to_on_off(value).to_owned()
 }
 
@@ -62,11 +62,11 @@ macro_rules! get_global {
 }
 
 set_global! {
-    set_tidb_enable_affinity_table_group => |vd, s| vd.enable_affinity_table_group().store(on(s), SeqCst);
+    set_tidb_enable_affinity_table_group => |vd, s| vd.enable_affinity_table_group().store(tidb_opt_on(s), SeqCst);
     set_tidb_affinity_table_group_max_global_id => |vd, s| if let Ok(v) = s.parse::<i64>() {
         vd.affinity_table_group_max_global_id().store(v, SeqCst);
     };
-    set_tidb_ttl_job_enable => |vd, s| vd.enable_ttl_job().store(on(s), SeqCst);
+    set_tidb_ttl_job_enable => |vd, s| vd.enable_ttl_job().store(tidb_opt_on(s), SeqCst);
     // Go: `strconv.ParseInt(s, 10, 64)` then `Store`; the registry has
     // validated the value, so the parse cannot fail.
     set_tidb_ttl_scan_batch_size => |vd, s| if let Ok(v) = s.parse::<i64>() {
@@ -85,19 +85,19 @@ set_global! {
         vd.ttl_delete_worker_count().store(v as i32, SeqCst);
     };
     // Go master c5c97d97a64.
-    set_tidb_ttl_enable_index_scan => |vd, s| vd.ttl_enable_index_scan().store(on(s), SeqCst);
+    set_tidb_ttl_enable_index_scan => |vd, s| vd.ttl_enable_index_scan().store(tidb_opt_on(s), SeqCst);
     set_tidb_ttl_running_tasks => |vd, s| if let Ok(v) = s.parse::<i64>() {
         vd.ttl_running_tasks().store(v as i32, SeqCst);
     };
-    set_tidb_enable_foreign_key => |vd, s| vd.enable_foreign_key().store(on(s), SeqCst);
-    set_tidb_enable_row_level_checksum => |vd, s| vd.enable_row_level_checksum().store(on(s), SeqCst);
-    set_tidb_enable_check_constraint => |vd, s| vd.enable_check_constraint().store(on(s), SeqCst);
-    set_tidb_ddl_enable_fast_reorg => |vd, s| vd.enable_fast_reorg().store(on(s), SeqCst);
-    set_tidb_enable_auto_analyze => |vd, s| vd.run_auto_analyze().store(on(s), SeqCst);
-    set_tidb_enable_dist_task_auto_analyze => |vd, s| vd.enable_dist_task_auto_analyze().store(on(s), SeqCst);
-    set_tidb_enable_instance_plan_cache => |vd, s| tidb_vardef::ENABLE_INSTANCE_PLAN_CACHE.store(on(s), SeqCst);
+    set_tidb_enable_foreign_key => |vd, s| vd.enable_foreign_key().store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_row_level_checksum => |vd, s| vd.enable_row_level_checksum().store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_check_constraint => |vd, s| vd.enable_check_constraint().store(tidb_opt_on(s), SeqCst);
+    set_tidb_ddl_enable_fast_reorg => |vd, s| vd.enable_fast_reorg().store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_auto_analyze => |vd, s| vd.run_auto_analyze().store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_dist_task_auto_analyze => |vd, s| vd.enable_dist_task_auto_analyze().store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_instance_plan_cache => |vd, s| tidb_vardef::ENABLE_INSTANCE_PLAN_CACHE.store(tidb_opt_on(s), SeqCst);
     set_tidb_resource_control_strict_mode => |vd, s| {
-        let enable = on(s);
+        let enable = tidb_opt_on(s);
         if vd.enable_resource_control_strict_mode().swap(enable, SeqCst) != enable {
             tidb_logutil::bg_logger().info(
                 "change resource control strict mode",
@@ -105,9 +105,9 @@ set_global! {
             );
         }
     };
-    set_tidb_enable_fast_create_table => |vd, s| vd.enable_fast_create_table().store(on(s), SeqCst);
+    set_tidb_enable_fast_create_table => |vd, s| vd.enable_fast_create_table().store(tidb_opt_on(s), SeqCst);
     set_tidb_accelerate_user_creation_update => |vd, s| {
-        vd.accelerate_user_creation_update().store(on(s), SeqCst)
+        vd.accelerate_user_creation_update().store(tidb_opt_on(s), SeqCst)
     };
     set_max_user_connections => |vd, s| vd.max_user_connections_value().store(
         crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_MAX_USER_CONNECTIONS) as u32,
@@ -196,25 +196,25 @@ pub(super) fn set_tidb_instance_plan_cache_max_mem_size(
 }
 
 get_global! { |vd|
-    get_tidb_ttl_job_enable => on_off(vd.enable_ttl_job().load(SeqCst));
+    get_tidb_ttl_job_enable => bool_to_on_off(vd.enable_ttl_job().load(SeqCst));
     get_tidb_ttl_scan_batch_size => vd.ttl_scan_batch_size().load(SeqCst).to_string();
     get_tidb_ttl_delete_batch_size => vd.ttl_delete_batch_size().load(SeqCst).to_string();
     get_tidb_ttl_delete_rate_limit => vd.ttl_delete_rate_limit().load(SeqCst).to_string();
     get_tidb_ttl_scan_worker_count => vd.ttl_scan_worker_count().load(SeqCst).to_string();
     get_tidb_ttl_delete_worker_count => vd.ttl_delete_worker_count().load(SeqCst).to_string();
     get_tidb_ttl_running_tasks => vd.ttl_running_tasks().load(SeqCst).to_string();
-    get_tidb_ttl_enable_index_scan => on_off(vd.ttl_enable_index_scan().load(SeqCst));
-    get_tidb_enable_foreign_key => on_off(vd.enable_foreign_key().load(SeqCst));
-    get_tidb_enable_row_level_checksum => on_off(vd.enable_row_level_checksum().load(SeqCst));
-    get_tidb_enable_check_constraint => on_off(vd.enable_check_constraint().load(SeqCst));
-    get_tidb_ddl_enable_fast_reorg => on_off(vd.enable_fast_reorg().load(SeqCst));
-    get_tidb_enable_auto_analyze => on_off(vd.run_auto_analyze().load(SeqCst));
-    get_tidb_enable_affinity_table_group => on_off(vd.enable_affinity_table_group().load(SeqCst));
+    get_tidb_ttl_enable_index_scan => bool_to_on_off(vd.ttl_enable_index_scan().load(SeqCst));
+    get_tidb_enable_foreign_key => bool_to_on_off(vd.enable_foreign_key().load(SeqCst));
+    get_tidb_enable_row_level_checksum => bool_to_on_off(vd.enable_row_level_checksum().load(SeqCst));
+    get_tidb_enable_check_constraint => bool_to_on_off(vd.enable_check_constraint().load(SeqCst));
+    get_tidb_ddl_enable_fast_reorg => bool_to_on_off(vd.enable_fast_reorg().load(SeqCst));
+    get_tidb_enable_auto_analyze => bool_to_on_off(vd.run_auto_analyze().load(SeqCst));
+    get_tidb_enable_affinity_table_group => bool_to_on_off(vd.enable_affinity_table_group().load(SeqCst));
     get_tidb_affinity_table_group_max_global_id => vd.affinity_table_group_max_global_id().load(SeqCst).to_string();
-    get_tidb_enable_dist_task_auto_analyze => on_off(vd.enable_dist_task_auto_analyze().load(SeqCst));
-    get_tidb_enable_instance_plan_cache => on_off(tidb_vardef::ENABLE_INSTANCE_PLAN_CACHE.load(SeqCst));
-    get_tidb_resource_control_strict_mode => on_off(vd.enable_resource_control_strict_mode().load(SeqCst));
-    get_tidb_enable_fast_create_table => on_off(vd.enable_fast_create_table().load(SeqCst));
+    get_tidb_enable_dist_task_auto_analyze => bool_to_on_off(vd.enable_dist_task_auto_analyze().load(SeqCst));
+    get_tidb_enable_instance_plan_cache => bool_to_on_off(tidb_vardef::ENABLE_INSTANCE_PLAN_CACHE.load(SeqCst));
+    get_tidb_resource_control_strict_mode => bool_to_on_off(vd.enable_resource_control_strict_mode().load(SeqCst));
+    get_tidb_enable_fast_create_table => bool_to_on_off(vd.enable_fast_create_table().load(SeqCst));
     get_max_user_connections => vd.max_user_connections_value().load(SeqCst).to_string();
     get_performance_schema_session_connect_attrs_size => vd.connect_attrs_size().load(SeqCst).to_string();
     get_tidb_ddl_disk_quota => tidb_vardef::DDL_DISK_QUOTA.load(SeqCst).to_string();
@@ -226,14 +226,14 @@ get_global! { |vd|
 }
 
 /// Go `tidbOptFloat64`.
-fn opt_float64(value: &str, default: f64) -> f64 {
+fn tidb_opt_float64(value: &str, default: f64) -> f64 {
     crate::varsutil::tidb_opt_float64(value, default)
 }
 
 set_global! {
     set_tidb_mem_oom_action => |vd, s| vd.set_oom_action(s);
     set_tidb_memory_usage_alarm_ratio => |vd, s| tidb_vardef::set_memory_usage_alarm_ratio(
-        opt_float64(s, tidb_vardef::defaults::DEF_MEMORY_USAGE_ALARM_RATIO),
+        tidb_opt_float64(s, tidb_vardef::defaults::DEF_MEMORY_USAGE_ALARM_RATIO),
     );
     // Go: `atomic.StoreInt32(&vardef.ForcePriority, int32(mysql.Str2Priority(val)))`.
     set_tidb_force_priority => |vd, s| tidb_vardef::FORCE_PRIORITY
@@ -250,10 +250,10 @@ set_global! {
     );
     // Go: starter mode keeps the internal TLS transport gate disabled.
     set_require_secure_transport => |vd, s| tidb_tls::REQUIRE_SECURE_TRANSPORT
-        .store(!tidb_config_deploymode::is_starter() && on(s), SeqCst);
+        .store(!tidb_config_deploymode::is_starter() && tidb_opt_on(s), SeqCst);
     set_tidb_check_mb4_value_in_utf8 => |vd, s| tidb_config::config_tree::config::update_global(|config| {
         config.instance.check_mb4_value_in_utf8 =
-            tidb_config::config_tree::marshal::AtomicBool::new(on(s));
+            tidb_config::config_tree::marshal::AtomicBool::new(tidb_opt_on(s));
     });
     // Go: `vardef.ServiceScope.Store(strings.ToLower(s))` and the config's
     // `Instance.TiDBServiceScope`.
@@ -268,7 +268,7 @@ set_global! {
     };
     // Go: only a change reaches the resource-control switch.
     set_tidb_enable_resource_control => |vd, s| {
-        let enable = on(s);
+        let enable = tidb_opt_on(s);
         if tidb_vardef::ENABLE_RESOURCE_CONTROL.swap(enable, SeqCst) != enable {
             crate::vars::set_global_resource_control(enable);
             tidb_logutil::bg_logger().info(
@@ -311,7 +311,7 @@ pub(super) fn set_tidb_instance_plan_cache_reserved_percentage(
     _vars: &mut SessionVars,
     s: &str,
 ) -> Result<(), VarError> {
-    let v = opt_float64(
+    let v = tidb_opt_float64(
         s,
         tidb_vardef::defaults::DEF_TIDB_INSTANCE_PLAN_CACHE_RESERVED_PERCENTAGE,
     );
@@ -329,7 +329,7 @@ pub(super) fn set_tidb_circuit_breaker_pd_metadata_error_rate_threshold_ratio(
     _vars: &mut SessionVars,
     s: &str,
 ) -> Result<(), VarError> {
-    let v = opt_float64(
+    let v = tidb_opt_float64(
         s,
         tidb_vardef::defaults::DEF_TIDB_CIRCUIT_BREAKER_PD_META_ERROR_RATE_RATIO,
     );
@@ -354,9 +354,9 @@ get_global! { |vd|
     get_require_secure_transport => if tidb_config_deploymode::is_starter() {
         "ON".to_owned()
     } else {
-        on_off(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(SeqCst))
+        bool_to_on_off(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(SeqCst))
     };
-    get_tidb_check_mb4_value_in_utf8 => on_off(
+    get_tidb_check_mb4_value_in_utf8 => bool_to_on_off(
         tidb_config::config_tree::config::get_global_config().instance.check_mb4_value_in_utf8.load(),
     );
     get_tidb_service_scope => tidb_vardef::service_scope();
@@ -390,7 +390,7 @@ fn priority_to_str(priority: i32) -> String {
 }
 
 get_global! { |vd|
-    get_tidb_enable_resource_control => on_off(tidb_vardef::ENABLE_RESOURCE_CONTROL.load(SeqCst));
+    get_tidb_enable_resource_control => bool_to_on_off(tidb_vardef::ENABLE_RESOURCE_CONTROL.load(SeqCst));
     get_tidb_memory_usage_alarm_ratio => tidb_go_strconv::format_float(tidb_vardef::memory_usage_alarm_ratio(), b'g', -1, 64);
     get_tidb_force_priority => priority_to_str(tidb_vardef::FORCE_PRIORITY.load(SeqCst));
 }
@@ -412,7 +412,7 @@ set_global! {
     );
     // Go: `oracles.EnableTSValidation.Store(TiDBOptOn(val))`.
     set_tidb_enable_ts_validation => |vd, s| {
-        tikv_client::oracle::oracles::ENABLE_TS_VALIDATION.store(on(s), SeqCst);
+        tikv_client::oracle::oracles::ENABLE_TS_VALIDATION.store(tidb_opt_on(s), SeqCst);
     };
     // Go: `tikvutil.CommitterConcurrency.Store(int32(TidbOptInt64(val, def)))`,
     // then `tikvcfg.StoreGlobalConfig(config.GetGlobalConfig().GetTiKVConfig())`.
@@ -427,9 +427,9 @@ get_global! { |vd|
     get_tidb_analyze_default_num_buckets => vd.analyze_default_num_buckets().load(SeqCst).to_string();
     get_tidb_analyze_default_num_top_n => vd.analyze_default_num_top_n().load(SeqCst).to_string();
     get_tidb_analyze_sampled_ndv_threshold => vd.analyze_sampled_ndv_threshold().load(SeqCst).to_string();
-    get_tidb_enable_auto_analyze_priority_queue => on_off(true);
+    get_tidb_enable_auto_analyze_priority_queue => bool_to_on_off(true);
     get_tidb_committer_concurrency => tidb_tikvutil::COMMITTER_CONCURRENCY.load(SeqCst).to_string();
-    get_tidb_enable_metadata_lock => on_off(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()));
+    get_tidb_enable_metadata_lock => bool_to_on_off(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()));
     get_tidb_schema_cache_size => tidb_vardef::SCHEMA_CACHE_SIZE_ORIGIN_TEXT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -476,16 +476,16 @@ get_global! { |vd|
     // Go `strconv.FormatFloat(vardef.MaxTSOBatchWaitInterval.Load(), 'f', -1, 64)`.
     get_tidb_tso_client_batch_max_wait_time =>
         f64::from_bits(tidb_vardef::MAX_TSO_BATCH_WAIT_INTERVAL.load(SeqCst)).to_string();
-    get_tidb_enable_tso_follower_proxy => on_off(tidb_vardef::ENABLE_TSO_FOLLOWER_PROXY.load(SeqCst));
-    get_pd_enable_follower_handle_region => on_off(tidb_vardef::ENABLE_PD_FOLLOWER_HANDLE_REGION.load(SeqCst));
-    get_tidb_enable_batch_query_region => on_off(tidb_vardef::ENABLE_BATCH_QUERY_REGION.load(SeqCst));
+    get_tidb_enable_tso_follower_proxy => bool_to_on_off(tidb_vardef::ENABLE_TSO_FOLLOWER_PROXY.load(SeqCst));
+    get_pd_enable_follower_handle_region => bool_to_on_off(tidb_vardef::ENABLE_PD_FOLLOWER_HANDLE_REGION.load(SeqCst));
+    get_tidb_enable_batch_query_region => bool_to_on_off(tidb_vardef::ENABLE_BATCH_QUERY_REGION.load(SeqCst));
 }
 
 set_global! {
     // Go: `stmtsummaryv2.SetEnabled(TiDBOptOn(val))` and its siblings; the
     // registry has validated each value, so the parse cannot fail.
-    set_tidb_enable_stmt_summary => |vd, s| tidb_stmtsummary::v2::stmtsummary::set_enabled(on(s));
-    set_tidb_stmt_summary_internal_query => |vd, s| tidb_stmtsummary::v2::stmtsummary::set_enable_internal_query(on(s));
+    set_tidb_enable_stmt_summary => |vd, s| tidb_stmtsummary::v2::stmtsummary::set_enabled(tidb_opt_on(s));
+    set_tidb_stmt_summary_internal_query => |vd, s| tidb_stmtsummary::v2::stmtsummary::set_enable_internal_query(tidb_opt_on(s));
     set_tidb_stmt_summary_refresh_interval => |vd, s| if let Ok(v) = s.parse::<i64>() {
         tidb_stmtsummary::v2::stmtsummary::set_refresh_interval(v);
     };
@@ -498,8 +498,8 @@ set_global! {
     set_tidb_stmt_summary_max_sql_length => |vd, s| if let Ok(v) = s.parse::<i32>() {
         tidb_stmtsummary::v2::stmtsummary::set_max_sql_length(v);
     };
-    set_tidb_stmt_summary_persist_evicted => |vd, s| tidb_stmtsummary::v2::stmtsummary::set_persist_evicted(on(s));
-    set_tidb_stmt_summary_group_by_user => |vd, s| tidb_stmtsummary::v2::stmtsummary::set_group_by_user(on(s));
+    set_tidb_stmt_summary_persist_evicted => |vd, s| tidb_stmtsummary::v2::stmtsummary::set_persist_evicted(tidb_opt_on(s));
+    set_tidb_stmt_summary_group_by_user => |vd, s| tidb_stmtsummary::v2::stmtsummary::set_group_by_user(tidb_opt_on(s));
 }
 
 /// Go's memory-arbitration `SetGlobal` (`tidb_server_memory_limit`, its
@@ -533,28 +533,28 @@ fn opt_positive_int32(value: &str, default: i32) -> i32 {
 }
 
 set_global! {
-    set_tidb_enable_tiflash_pipeline_model => |vd, s| vd.ti_flash_enable_pipeline_mode().store(on(s), SeqCst);
-    set_tidb_general_log => |vd, s| tidb_vardef::PROCESS_GENERAL_LOG.store(on(s), SeqCst);
-    set_tidb_rc_read_check_ts => |vd, s| tidb_vardef::ENABLE_RC_READ_CHECK_TS.store(on(s), SeqCst);
-    set_tidb_persist_analyze_options => |vd, s| vd.persist_analyze_options().store(on(s), SeqCst);
-    set_tidb_stats_load_pseudo_timeout => |vd, s| vd.stats_load_pseudo_timeout().store(on(s), SeqCst);
-    set_tidb_enable_batch_dml => |vd, s| vd.enable_batch_dml().store(on(s), SeqCst);
-    set_tidb_enable_noop_variables => |vd, s| vd.enable_noop_variables().store(on(s), SeqCst);
-    set_tidb_enable_tmp_storage_on_oom => |vd, s| vd.enable_tmp_storage_on_oom().store(on(s), SeqCst);
-    set_tidb_enable_gc_aware_memory_track => |vd, s| tidb_memory::ENABLE_GC_AWARE_MEMORY_TRACK.store(on(s), SeqCst);
+    set_tidb_enable_tiflash_pipeline_model => |vd, s| vd.ti_flash_enable_pipeline_mode().store(tidb_opt_on(s), SeqCst);
+    set_tidb_general_log => |vd, s| tidb_vardef::PROCESS_GENERAL_LOG.store(tidb_opt_on(s), SeqCst);
+    set_tidb_rc_read_check_ts => |vd, s| tidb_vardef::ENABLE_RC_READ_CHECK_TS.store(tidb_opt_on(s), SeqCst);
+    set_tidb_persist_analyze_options => |vd, s| vd.persist_analyze_options().store(tidb_opt_on(s), SeqCst);
+    set_tidb_stats_load_pseudo_timeout => |vd, s| vd.stats_load_pseudo_timeout().store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_batch_dml => |vd, s| vd.enable_batch_dml().store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_noop_variables => |vd, s| vd.enable_noop_variables().store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_tmp_storage_on_oom => |vd, s| vd.enable_tmp_storage_on_oom().store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_gc_aware_memory_track => |vd, s| tidb_memory::ENABLE_GC_AWARE_MEMORY_TRACK.store(tidb_opt_on(s), SeqCst);
     // Go `gctuner.SetMaxGCPercent` / `SetMinGCPercent(uint32(TidbOptInt64(val, Def)))`.
     set_tidb_gogc_tuner_max_value => |vd, s| tidb_memory::gctuner::set_max_gc_percent(crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_GOGC_MAX_VALUE) as u32);
     set_tidb_gogc_tuner_min_value => |vd, s| tidb_memory::gctuner::set_min_gc_percent(crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_GOGC_MIN_VALUE) as u32);
     // Go `vardef.GOGCTunerThreshold.Store(factor)` (the tuner it feeds acts on Go's collector).
-    set_tidb_gogc_tuner_threshold => |vd, s| tidb_vardef::set_gogc_tuner_threshold(opt_float64(s, tidb_vardef::defaults::DEF_TIDB_GOGC_TUNER_THRESHOLD));
+    set_tidb_gogc_tuner_threshold => |vd, s| tidb_vardef::set_gogc_tuner_threshold(tidb_opt_float64(s, tidb_vardef::defaults::DEF_TIDB_GOGC_TUNER_THRESHOLD));
     // Go `gctuner.GlobalMemoryLimitTuner.SetPercentage`.
-    set_tidb_server_memory_limit_gc_trigger => |vd, s| tidb_memory::gctuner::set_memory_limit_percentage(opt_float64(s, tidb_vardef::defaults::DEF_TIDB_SERVER_MEMORY_LIMIT_GC_TRIGGER));
+    set_tidb_server_memory_limit_gc_trigger => |vd, s| tidb_memory::gctuner::set_memory_limit_percentage(tidb_opt_float64(s, tidb_vardef::defaults::DEF_TIDB_SERVER_MEMORY_LIMIT_GC_TRIGGER));
     set_tidb_mem_quota_analyze => |vd, s| tidb_memory::set_mem_quota_analyze(crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_ANALYZE));
-    set_tidb_enable_binding_usage => |vd, s| vd.enable_binding_usage().store(on(s), SeqCst);
-    set_tidb_mlog_log_slow_purge => |vd, s| vd.m_log_log_slow_purge().store(on(s), SeqCst);
-    set_tidb_ignore_inlist_plan_digest => |vd, s| vd.ignore_inlist_plan_digest().store(on(s), SeqCst);
-    set_tidb_enable_connection_event_log => |vd, s| tidb_vardef::ENABLE_CONNECTION_EVENT_LOG.store(on(s), SeqCst);
-    set_tidb_enable_dist_task => |vd, s| vd.enable_dist_task().store(on(s), SeqCst);
+    set_tidb_enable_binding_usage => |vd, s| vd.enable_binding_usage().store(tidb_opt_on(s), SeqCst);
+    set_tidb_mlog_log_slow_purge => |vd, s| vd.m_log_log_slow_purge().store(tidb_opt_on(s), SeqCst);
+    set_tidb_ignore_inlist_plan_digest => |vd, s| vd.ignore_inlist_plan_digest().store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_connection_event_log => |vd, s| tidb_vardef::ENABLE_CONNECTION_EVENT_LOG.store(tidb_opt_on(s), SeqCst);
+    set_tidb_enable_dist_task => |vd, s| vd.enable_dist_task().store(tidb_opt_on(s), SeqCst);
     set_validate_password_length => |vd, s| vd.password_validation_length().store(crate::varsutil::tidb_opt_int64(s, 8 as i64) as i32, SeqCst);
     set_validate_password_mixed_case_count => |vd, s| vd.password_validation_mixed_case_count().store(crate::varsutil::tidb_opt_int64(s, 1 as i64) as i32, SeqCst);
     set_validate_password_number_count => |vd, s| vd.password_validtaion_number_count().store(crate::varsutil::tidb_opt_int64(s, 1 as i64) as i32, SeqCst);
@@ -573,15 +573,15 @@ set_global! {
 }
 
 get_global! { |vd|
-    get_tidb_enable_tiflash_pipeline_model => on_off(vd.ti_flash_enable_pipeline_mode().load(SeqCst));
-    get_tidb_general_log => on_off(tidb_vardef::PROCESS_GENERAL_LOG.load(SeqCst));
-    get_tidb_rc_read_check_ts => on_off(tidb_vardef::ENABLE_RC_READ_CHECK_TS.load(SeqCst));
-    get_tidb_persist_analyze_options => on_off(vd.persist_analyze_options().load(SeqCst));
-    get_tidb_stats_load_pseudo_timeout => on_off(vd.stats_load_pseudo_timeout().load(SeqCst));
-    get_tidb_enable_batch_dml => on_off(vd.enable_batch_dml().load(SeqCst));
-    get_tidb_enable_noop_variables => on_off(vd.enable_noop_variables().load(SeqCst));
-    get_tidb_enable_tmp_storage_on_oom => on_off(vd.enable_tmp_storage_on_oom().load(SeqCst));
-    get_tidb_enable_gc_aware_memory_track => on_off(tidb_memory::ENABLE_GC_AWARE_MEMORY_TRACK.load(SeqCst));
+    get_tidb_enable_tiflash_pipeline_model => bool_to_on_off(vd.ti_flash_enable_pipeline_mode().load(SeqCst));
+    get_tidb_general_log => bool_to_on_off(tidb_vardef::PROCESS_GENERAL_LOG.load(SeqCst));
+    get_tidb_rc_read_check_ts => bool_to_on_off(tidb_vardef::ENABLE_RC_READ_CHECK_TS.load(SeqCst));
+    get_tidb_persist_analyze_options => bool_to_on_off(vd.persist_analyze_options().load(SeqCst));
+    get_tidb_stats_load_pseudo_timeout => bool_to_on_off(vd.stats_load_pseudo_timeout().load(SeqCst));
+    get_tidb_enable_batch_dml => bool_to_on_off(vd.enable_batch_dml().load(SeqCst));
+    get_tidb_enable_noop_variables => bool_to_on_off(vd.enable_noop_variables().load(SeqCst));
+    get_tidb_enable_tmp_storage_on_oom => bool_to_on_off(vd.enable_tmp_storage_on_oom().load(SeqCst));
+    get_tidb_enable_gc_aware_memory_track => bool_to_on_off(tidb_memory::ENABLE_GC_AWARE_MEMORY_TRACK.load(SeqCst));
     get_tidb_gogc_tuner_max_value => tidb_memory::gctuner::max_gc_percent().to_string();
     get_tidb_gogc_tuner_min_value => tidb_memory::gctuner::min_gc_percent().to_string();
     get_tidb_gogc_tuner_threshold => tidb_go_strconv::format_float(tidb_vardef::gogc_tuner_threshold(), b'f', -1, 64);
@@ -590,14 +590,14 @@ get_global! { |vd|
     get_tidb_server_memory_limit => tidb_memory::server_memory_limit_origin_text();
     // Go `memory.ServerMemoryLimitSessMinSize.String()`.
     get_tidb_server_memory_limit_sess_min_size => tidb_memory::SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.load(SeqCst).to_string();
-    get_tidb_mem_arbitrator_mode => tidb_memory::global_mem_arbitrator_work_mode_text();
-    get_tidb_mem_arbitrator_soft_limit => tidb_memory::global_mem_arbitrator_soft_limit_text();
+    get_tidb_mem_arbitrator_mode => tidb_memory::get_global_mem_arbitrator_work_mode_text();
+    get_tidb_mem_arbitrator_soft_limit => tidb_memory::get_global_mem_arbitrator_soft_limit_text();
     get_tidb_mem_quota_analyze => tidb_memory::get_mem_quota_analyze().to_string();
-    get_tidb_enable_binding_usage => on_off(vd.enable_binding_usage().load(SeqCst));
-    get_tidb_mlog_log_slow_purge => on_off(vd.m_log_log_slow_purge().load(SeqCst));
-    get_tidb_ignore_inlist_plan_digest => on_off(vd.ignore_inlist_plan_digest().load(SeqCst));
-    get_tidb_enable_connection_event_log => on_off(tidb_vardef::ENABLE_CONNECTION_EVENT_LOG.load(SeqCst));
-    get_tidb_enable_dist_task => on_off(vd.enable_dist_task().load(SeqCst));
+    get_tidb_enable_binding_usage => bool_to_on_off(vd.enable_binding_usage().load(SeqCst));
+    get_tidb_mlog_log_slow_purge => bool_to_on_off(vd.m_log_log_slow_purge().load(SeqCst));
+    get_tidb_ignore_inlist_plan_digest => bool_to_on_off(vd.ignore_inlist_plan_digest().load(SeqCst));
+    get_tidb_enable_connection_event_log => bool_to_on_off(tidb_vardef::ENABLE_CONNECTION_EVENT_LOG.load(SeqCst));
+    get_tidb_enable_dist_task => bool_to_on_off(vd.enable_dist_task().load(SeqCst));
     get_validate_password_length => vd.password_validation_length().load(SeqCst).to_string();
     get_validate_password_mixed_case_count => vd.password_validation_mixed_case_count().load(SeqCst).to_string();
     get_validate_password_number_count => vd.password_validtaion_number_count().load(SeqCst).to_string();
@@ -635,7 +635,7 @@ set_global! {
     };
     // Go also resets the session's `TxnScope` to global on ON -> OFF; this
     // port has no local transaction scope.
-    set_tidb_enable_local_txn => |vd, s| vd.enable_local_txn().store(on(s), SeqCst);
+    set_tidb_enable_local_txn => |vd, s| vd.enable_local_txn().store(tidb_opt_on(s), SeqCst);
 }
 
 get_global! { |vd|
@@ -655,30 +655,30 @@ get_global! { |vd|
     get_tidb_advancer_check_point_lag_limit => tidb_config_configtypes::format_go_duration(
         vd.advancer_check_point_lag_limit().load(SeqCst),
     );
-    get_tidb_enable_local_txn => on_off(vd.enable_local_txn().load(SeqCst));
+    get_tidb_enable_local_txn => bool_to_on_off(vd.enable_local_txn().load(SeqCst));
     // Go: `BoolToOnOff(true)` / `vardef.On` / `"1"`.
-    get_tidb_enable_column_tracking => on_off(true);
-    get_tidb_opt_index_join_build_v2 => on_off(true);
+    get_tidb_enable_column_tracking => bool_to_on_off(true);
+    get_tidb_opt_index_join_build_v2 => bool_to_on_off(true);
     get_tidb_merge_partition_stats_concurrency => "1".to_owned();
-    get_disconnect_on_expired_password => on_off(!tidb_vardef::IS_SAND_BOX_MODE_ENABLED.load(SeqCst));
+    get_disconnect_on_expired_password => bool_to_on_off(!tidb_vardef::IS_SAND_BOX_MODE_ENABLED.load(SeqCst));
 }
 
 // Go's `GetGlobal` closures over the instance configuration
 // (`config.GetGlobalConfig().Instance`).
 get_global! { |vd|
     get_max_connections => tidb_config::config_tree::config::get_global_config().instance.max_connections.to_string();
-    get_tidb_enable_ddl => on_off(tidb_config::config_tree::config::get_global_config().instance.tidb_enable_ddl.load());
-    get_tidb_enable_stats_owner => on_off(tidb_config::config_tree::config::get_global_config().instance.tidb_enable_stats_owner.load());
+    get_tidb_enable_ddl => bool_to_on_off(tidb_config::config_tree::config::get_global_config().instance.tidb_enable_ddl.load());
+    get_tidb_enable_stats_owner => bool_to_on_off(tidb_config::config_tree::config::get_global_config().instance.tidb_enable_stats_owner.load());
     get_plugin_audit_log_buffer_size => tidb_config::config_tree::config::get_global_config().instance.plugin_audit_log_buffer_size.to_string();
     get_plugin_audit_log_flush_interval => tidb_config::config_tree::config::get_global_config().instance.plugin_audit_log_flush_interval.to_string();
     get_tidb_config => tidb_config::config_tree::config::get_global_config().get_json_config().unwrap_or_default();
     get_tidb_slow_log_threshold => tidb_config::config_tree::config::get_global_config().instance.slow_threshold.to_string();
-    get_tidb_enable_slow_log => on_off(tidb_config::config_tree::config::get_global_config().instance.enable_slow_log.load());
-    get_tidb_record_plan_in_slow_log => on_off(tidb_config::config_tree::config::get_global_config().instance.record_plan_in_slow_log != 0);
-    get_tidb_enable_collect_execution_info => on_off(tidb_config::config_tree::config::get_global_config().instance.enable_collect_execution_info.load());
+    get_tidb_enable_slow_log => bool_to_on_off(tidb_config::config_tree::config::get_global_config().instance.enable_slow_log.load());
+    get_tidb_record_plan_in_slow_log => bool_to_on_off(tidb_config::config_tree::config::get_global_config().instance.record_plan_in_slow_log != 0);
+    get_tidb_enable_collect_execution_info => bool_to_on_off(tidb_config::config_tree::config::get_global_config().instance.enable_collect_execution_info.load());
     get_plugin_dir => tidb_config::config_tree::config::get_global_config().instance.plugin_dir.clone();
     get_plugin_load => tidb_config::config_tree::config::get_global_config().instance.plugin_load.clone();
-    get_tidb_stmt_summary_enable_persistent => on_off(tidb_config::config_tree::config::get_global_config().instance.stmt_summary_enable_persistent);
+    get_tidb_stmt_summary_enable_persistent => bool_to_on_off(tidb_config::config_tree::config::get_global_config().instance.stmt_summary_enable_persistent);
     get_tidb_stmt_summary_filename => tidb_config::config_tree::config::get_global_config().instance.stmt_summary_filename.clone();
     get_tidb_stmt_summary_file_max_days => tidb_config::config_tree::config::get_global_config().instance.stmt_summary_file_max_days.to_string();
     get_tidb_stmt_summary_file_max_size => tidb_config::config_tree::config::get_global_config().instance.stmt_summary_file_max_size.to_string();
@@ -705,12 +705,12 @@ set_global! {
         tidb_config::config_tree::config::update_global(|c| c.instance.record_plan_in_slow_log = value);
     };
     set_tidb_enable_slow_log => |vd, s| {
-        let value = on(s);
+        let value = tidb_opt_on(s);
         tidb_config::config_tree::config::update_global(|c| c.instance.enable_slow_log.0 = value);
     };
     // Go stores a copy of the configuration when the value changes.
     set_tidb_enable_collect_execution_info => |vd, s| {
-        let new_value = on(s);
+        let new_value = tidb_opt_on(s);
         if tidb_config::config_tree::config::get_global_config().instance.enable_collect_execution_info.load()
             != new_value
         {
@@ -740,7 +740,7 @@ pub(super) fn set_tidb_log_file_max_days(_vars: &mut SessionVars, val: &str) -> 
 /// Go `tidb_enable_ddl`'s `SetGlobal`: a change starts or ends this
 /// instance's campaign for the DDL owner.
 pub(super) fn set_tidb_enable_ddl(_vars: &mut SessionVars, val: &str) -> Result<(), VarError> {
-    let new_val = on(val);
+    let new_val = tidb_opt_on(val);
     if tidb_config::config_tree::config::get_global_config().instance.tidb_enable_ddl.load() != new_val {
         crate::domain_slots::switch_ddl(new_val)?;
         tidb_config::config_tree::config::update_global(|c| c.instance.tidb_enable_ddl.0 = new_val);
@@ -751,7 +751,7 @@ pub(super) fn set_tidb_enable_ddl(_vars: &mut SessionVars, val: &str) -> Result<
 /// Go `tidb_enable_stats_owner`'s `SetGlobal`, as [`set_tidb_enable_ddl`]
 /// for the statistics owner.
 pub(super) fn set_tidb_enable_stats_owner(_vars: &mut SessionVars, val: &str) -> Result<(), VarError> {
-    let new_val = on(val);
+    let new_val = tidb_opt_on(val);
     if tidb_config::config_tree::config::get_global_config().instance.tidb_enable_stats_owner.load() != new_val {
         crate::domain_slots::switch_stats(new_val)?;
         tidb_config::config_tree::config::update_global(|c| c.instance.tidb_enable_stats_owner.0 = new_val);
@@ -851,7 +851,7 @@ pub static GENERATE_BINARY_PLAN: std::sync::atomic::AtomicBool = std::sync::atom
 
 /// Go `tidb_generate_binary_plan`'s `SetGlobal`: `GenerateBinaryPlan.Store(TiDBOptOn(val))`.
 pub(super) fn set_tidb_generate_binary_plan(_vars: &mut SessionVars, value: &str) -> Result<(), VarError> {
-    GENERATE_BINARY_PLAN.store(on(value), SeqCst);
+    GENERATE_BINARY_PLAN.store(tidb_opt_on(value), SeqCst);
     Ok(())
 }
 

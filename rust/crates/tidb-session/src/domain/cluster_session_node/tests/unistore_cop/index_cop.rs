@@ -42,10 +42,7 @@ pub(super) fn mock_ingest_backend() -> impl Drop {
 /// Go `ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(sctx), tblInfo, idxInfos,
 /// "")` for `test.table`, with what the scan reads through.
 fn scan_context(stack: &UnistoreClusterStack, table: &str, indexes: &[&str]) -> Arc<ScanContext> {
-    let catalog = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
-        &stack.opener,
-        std::time::Duration::from_secs(20),
-    )
+    let catalog = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&stack.opener)
     .unwrap();
     let info = catalog.table_info_by_name("test", table).unwrap().1.read().clone_like_go();
     let ids = indexes.iter().map(|name| info.find_index_by_name(name).unwrap().read().id).collect();
@@ -54,12 +51,7 @@ fn scan_context(stack: &UnistoreClusterStack, table: &str, indexes: &[&str]) -> 
     let pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool> = Arc::new(pool);
     let row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> =
         Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default());
-    let schema_ver = Arc::new(tidb_ddl::SchemaVersionManager::new(Arc::new(
-        tidb_store_driver_txn::meta_txn::MetaStore::new(
-            Arc::new(stack.opener.clone()),
-            std::time::Duration::from_secs(20),
-        ),
-    )));
+    let schema_ver = Arc::new(tidb_ddl::SchemaVersionManager::new(Arc::new(stack.opener.clone())));
     let backfiller = tidb_ddl::worker::new_index_backfiller(&row_ids, &pool, None, &schema_ver);
     let physical_id = info.id;
     ScanContext::new(backfiller, &tidb_model::Job::default(), info, ids, physical_id).unwrap()

@@ -78,7 +78,6 @@ mod record_set;
 pub use record_set::{RecordSet, ResultColumns};
 pub use tidb_planner::plan_cache;
 pub(crate) mod planner_bridge;
-pub(crate) mod set_opr;
 #[cfg(test)]
 mod tests;
 pub(crate) mod write_cast;
@@ -88,7 +87,6 @@ pub(crate) mod write_cast;
 use tidb_infoschema::*;
 pub use dml::*;
 pub use tidb_planner::plan_cache::*;
-pub use set_opr::*;
 pub(crate) use write_cast::*;
 
 pub mod error;
@@ -271,9 +269,14 @@ impl OptimizeRegion {
 /// with the text; once it has ended this does nothing, nor on an untraced
 /// thread.
 pub fn begin_run_stmt_region() {
+    follow_compile_region("session.runStmt");
+}
+
+/// Ends the compile region and starts `next` with the same statement text.
+fn follow_compile_region(next: &'static str) {
     end_held_optimize_region();
     if let Some(text) = tidb_tracing::end_thread_region("executor.Compile") {
-        if let Some(span) = tidb_tracing::begin_thread_region("session.runStmt", None) {
+        if let Some(span) = tidb_tracing::begin_thread_region(next, None) {
             span.log_kv("sql", text.as_deref().unwrap_or_default());
         }
     }
@@ -283,12 +286,7 @@ pub fn begin_run_stmt_region() {
 /// autocommit runs `ExecStmt.PointGet` (which logs the statement's text)
 /// where any other statement runs `session.runStmt`.
 pub fn begin_point_get_region() {
-    end_held_optimize_region();
-    if let Some(text) = tidb_tracing::end_thread_region("executor.Compile") {
-        if let Some(span) = tidb_tracing::begin_thread_region("ExecStmt.PointGet", None) {
-            span.log_kv("sql", text.as_deref().unwrap_or_default());
-        }
-    }
+    follow_compile_region("ExecStmt.PointGet");
 }
 
 /// Go `ExecStmt.handleNoDelayExecutor`'s region and, under it, the `exec.Next`
@@ -379,20 +377,6 @@ pub(crate) type OptimizedWrite = (
     tidb_planner_core_operator_physicalop::PhysicalPlan,
     Vec<std::sync::Arc<planner_bridge::ScalarSubqueryPlan>>,
 );
-
-pub(super) fn run_physical_set_opr_stmt(
-    set_opr: &tidb_ast::SetOprStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<SelectMeta, DriverError> {
-    run_query_stmt(
-        &QueryStmt::SetOpr(Box::new(set_opr.clone())),
-        catalog,
-        current_db,
-        ctx,
-    )
-}
 
 pub use tidb_planner::optimize::planner_error_to_driver;
 
@@ -637,33 +621,6 @@ pub fn open_show_plan(
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
     crate::adapter::exec_stmt::open_show(physical, catalog, ctx)
-}
-
-/// Plans one parsed query, also handing back the optimized child of every
-/// uncorrelated subquery the build evaluated: Go's `EvalSubqueryFirstRow`
-/// runs each one, memory-table retrievers included, while the statement is
-/// still being planned.
-pub fn plan_query_meta_stmt_with_subqueries(
-    query: &QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<
-    (
-        tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<tidb_planner_core_operator_physicalop::PhysicalPlan>,
-    ),
-    DriverError,
-> {
-    validate_sequence_names(query, ctx)?;
-    let state = tidb_planner::optimize::PlanState::default();
-    let hooks = planner_bridge::driver_hooks(catalog);
-    let parts = state.parts(&hooks, catalog, current_db, ctx);
-    let (_, physical) = tidb_planner::optimize::optimize_query(&parts, query, planner_bridge::BuildVisits::Discard)
-        .map_err(planner_error_to_driver)?;
-    let subqueries =
-        state.into_scalar_subqueries().into_iter().map(|subquery| subquery.physical.clone()).collect();
-    Ok((physical, subqueries))
 }
 
 /// Go `PrepareExec`: builds a query's plan, which refuses what does not
@@ -928,7 +885,7 @@ impl ImportSelectSource {
         ctx: &crate::StmtContext,
     ) -> Result<Self, DriverError> {
         let exec = crate::adapter::exec_stmt::build_dml_source(physical, catalog, ctx)?;
-        let cursor = DmlSourceCursor::open(exec, ctx.statement_memory(), None, ctx.chunk_allocator())?;
+        let cursor = DmlSourceCursor::open(exec, ctx.statement_memory(), None, ctx.get_chunk_allocator())?;
         Ok(Self { cursor })
     }
 

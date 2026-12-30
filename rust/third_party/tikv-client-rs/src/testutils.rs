@@ -15,11 +15,9 @@ pub use crate::mock::mocktikv::{
     Pair as MvccPair, RpcClient as MockClient, Session as RpcSession,
 };
 pub use crate::request::Keyspace;
+/// The lock [`MockError::Locked`] reports: client-go's `ErrLocked`.
+pub use unistore::LockInfo as ErrLocked;
 pub use unistore::MockEngine as MvccStore;
-
-/// Rust consolidates the source mock error structs into one typed enum; the
-/// source `ErrLocked` contract is its `Locked` variant.
-pub type ErrLocked = MockError;
 
 /// Creates a mock TiKV RPC client, concrete cluster, and PD client.
 pub fn new_mock_tikv(
@@ -50,7 +48,7 @@ mod tests {
             commit_ts: 2,
             error: None,
         };
-        let locked: ErrLocked = MockError::Locked {
+        let locked = ErrLocked {
             key: b"key".to_vec(),
             primary: b"key".to_vec(),
             start_ts: 1,
@@ -62,7 +60,7 @@ mod tests {
             use_async_commit: false,
             secondaries: Vec::new(),
         };
-        assert!(matches!(locked, ErrLocked::Locked { start_ts: 1, .. }));
+        assert!(matches!(MockError::Locked(locked), MockError::Locked(ErrLocked { start_ts: 1, .. })));
         assert_eq!(bootstrap_with_single_store(&cluster), (1, 2, 3));
 
         let (_, cluster, _) = new_mock_tikv("", None).unwrap();

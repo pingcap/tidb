@@ -227,7 +227,7 @@ struct TransactionEntry {
     related_table_ids: RelatedTableIds,
 }
 
-/// Go `ProcessInfo.ToRowForShow`: without `FULL`, `Info` is truncated with
+/// Without `FULL`, `SHOW PROCESSLIST` truncates `Info` with
 /// `fmt.Sprintf("%.100v", pi.Info)`, i.e. to its first 100 characters.
 pub const PROCESS_INFO_SHOW_LIMIT: usize = 100;
 
@@ -279,7 +279,7 @@ struct ProcessEntry {
     snapshot_ts: u64,
     resource_group_name: String,
     session_alias: String,
-    redact_sql: tidb_parser::RedactMode,
+    redact_sql: tidb_parser::RedactionMode,
     affected_rows: u64,
     oom_alarm_variables_info: OOMAlarmVariablesInfo,
     kill: Option<Arc<dyn ProcessKillTarget>>,
@@ -410,7 +410,7 @@ impl ProcessEntry {
 }
 
 /// Go `session.TxnInfo`: the live transaction of the process `id`.
-fn transaction_row(id: u64, entry: &SharedProcessEntry) -> Option<TransactionRow> {
+fn txn_info(id: u64, entry: &SharedProcessEntry) -> Option<TransactionRow> {
     let entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let transaction = entry.transaction.as_ref()?;
     Some(TransactionRow {
@@ -899,7 +899,7 @@ impl ProcessRegistry {
             snapshot_ts: 0,
             resource_group_name: "default".to_owned(),
             session_alias: String::new(),
-            redact_sql: tidb_parser::RedactMode::Disabled,
+            redact_sql: tidb_parser::RedactionMode::Disabled,
             affected_rows: 0,
             oom_alarm_variables_info: OOMAlarmVariablesInfo::default(),
             kill,
@@ -985,7 +985,7 @@ impl ProcessRegistry {
         cur_txn_start_ts: u64,
         resource_group_name: String,
         session_alias: String,
-        redact_sql: tidb_parser::RedactMode,
+        redact_sql: tidb_parser::RedactionMode,
         oom_alarm_variables_info: OOMAlarmVariablesInfo,
     ) {
         self.with_entry(id, |entry| {
@@ -1002,17 +1002,6 @@ impl ProcessRegistry {
     pub fn statement_resource_group(&self, id: u64, resource_group_name: String) {
         self.with_entry(id, |entry| {
             entry.resource_group_name = resource_group_name;
-        });
-    }
-
-    /// Go `SetProcessInfo`'s `State` for the connection's running statement,
-    /// which `ExecStmt.Exec` republishes once the executor is built.
-    pub fn statement_state(&self, id: u64, state: &str) {
-        self.with_entry(id, |entry| {
-            if entry.state != state {
-                entry.state.clear();
-                entry.state.push_str(state);
-            }
         });
     }
 
@@ -1082,7 +1071,7 @@ impl ProcessRegistry {
         let mut rows = self
             .client_entry_snapshot()
             .into_iter()
-            .filter_map(|(id, entry)| transaction_row(id, &entry))
+            .filter_map(|(id, entry)| txn_info(id, &entry))
             .collect::<Vec<_>>();
         rows.sort_by_key(|row| row.session_id);
         rows
@@ -1091,7 +1080,7 @@ impl ProcessRegistry {
     /// Go `Server.ShowInternalTxnList`: the internal sessions' transactions,
     /// which have neither connection nor user.
     #[must_use]
-    pub fn internal_transaction_snapshot(&self) -> Vec<TransactionRow> {
+    pub fn show_internal_txn_list(&self) -> Vec<TransactionRow> {
         let entries: Vec<_> = self
             .internal
             .lock()
@@ -1101,7 +1090,7 @@ impl ProcessRegistry {
             .collect();
         entries
             .iter()
-            .filter_map(|entry| transaction_row(0, entry))
+            .filter_map(|entry| txn_info(0, entry))
             .map(|row| TransactionRow { user: String::new(), db: String::new(), ..row })
             .collect()
     }
@@ -1707,23 +1696,20 @@ impl ProcessGuard {
     #[allow(clippy::too_many_arguments)]
     pub fn publish_statement_start_with_metadata(
         &self,
-        publish_sql: bool,
         sql: &str,
         digest: Option<&Arc<str>>,
         state: &str,
         cur_txn_start_ts: u64,
         resource_group_name: &str,
         session_alias: &str,
-        redact_sql: tidb_parser::RedactMode,
+        redact_sql: tidb_parser::RedactionMode,
         oom_alarm_variables_info: OOMAlarmVariablesInfo,
     ) {
         let mut entry = self
             .entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if publish_sql {
-            entry.statement_started_with_digest(sql, digest, state);
-        }
+        entry.statement_started_with_digest(sql, digest, state);
         entry.cur_txn_start_ts = cur_txn_start_ts;
         if entry.resource_group_name != resource_group_name {
             entry.resource_group_name.clear();
@@ -1786,18 +1772,6 @@ impl ProcessGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entry.affected_rows = affected_rows;
-    }
-
-    /// Direct per-entry variant of [`ProcessRegistry::statement_state`].
-    pub fn statement_state(&self, state: &str) {
-        let mut entry = self
-            .entry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if entry.state != state {
-            entry.state.clear();
-            entry.state.push_str(state);
-        }
     }
 
     /// Direct per-entry callback for statement-state updates without touching the global registry map.
@@ -1968,12 +1942,27 @@ impl ProcessGuard {
         state: impl Into<std::borrow::Cow<'static, str>>,
     ) -> ProcessStatementGuard {
         let state = state.into();
+        self.entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publish_statement_with_digest(sql, digest, &state);
+        self.hold_statement(db, state)
+    }
+
+    /// Keeps the published statement running for the lifetime of the
+    /// returned guard.
+    #[must_use]
+    pub fn hold_statement(
+        &self,
+        db: &str,
+        state: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> ProcessStatementGuard {
+        let state = state.into();
         let db = {
             let mut entry = self
                 .entry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entry.publish_statement_with_digest(sql, digest, &state);
             entry.statement_holds = entry.statement_holds.saturating_add(1);
             (entry.db != db).then(|| db.to_owned())
         };

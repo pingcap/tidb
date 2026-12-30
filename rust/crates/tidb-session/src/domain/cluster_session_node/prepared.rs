@@ -36,7 +36,7 @@ fn attempt(
         }
     }
     if opened.is_err() {
-        session.close_context_of_prepared_stmt();
+        session.close_context_of_stmt();
     }
     opened.map_err(MysqlError::from)
 }
@@ -56,11 +56,16 @@ impl<'s> ClusterServerSession<'s> {
         self.session
             .load_common_global_variables_if_needed()
             .map_err(MysqlError::from)?;
-        // Go `PrepareStmt` starts a `PrepareStmt` node without a text.
+        // Go `PrepareStmt`'s `onTxnManagerStmtStartOrRetry` and `AdviseWarmup`,
+        // of a `PrepareStmt` node without a text.
         if self.node.txn.provider().is_some() {
             self.node.txn.events_mut().begin_stmt();
-            self.node.txn.events_mut().on_stmt_start("", None, "");
         }
+        let prepare = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Prepare {
+            name: String::new(),
+            source: tidb_ast::PrepareSource::Sql(sql.to_owned()),
+        }));
+        self.on_txn_manager_stmt_start(&prepare)?;
         let parsed = self.session.parse_and_reset_context_to_prepare(sql).map_err(MysqlError::from)?;
         // Go `PrepareExec` plans against the transaction's infoschema
         // (`GetTxnInfoSchema`): the latest schema outside a transaction, so a
@@ -72,7 +77,7 @@ impl<'s> ClusterServerSession<'s> {
         // evaluated while `buildInsert` / `buildUpdate` / `buildDelete` run.
         let resource_group = self.session.current_resource_group().to_owned();
         let prepared_ast =
-            self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
+            self.probe_statement(tidb_executor::access_path::build_shape(&parsed), &resource_group, |session| {
                 session
                     .prepare_ast_parsed(sql, parsed.clone())
                     .map_err(MysqlError::from)
@@ -80,7 +85,7 @@ impl<'s> ClusterServerSession<'s> {
         if classify_transaction_control_stmt(prepared_ast.statement()).is_some() {
             return Ok(PreparedGeneral::with_routed_ast(prepared_ast, &self.session.vars().current_db));
         }
-        let kind = self.session.statement_kind_parsed(prepared_ast.statement());
+        let kind = self.session.statement_kind(prepared_ast.statement());
         if kind == StmtKind::Write {
             // A prepared DDL is admitted here and executed at EXECUTE, so a
             // refusal -- an unsupported shape, an unsupported column type --
@@ -120,26 +125,23 @@ impl<'s> ClusterServerSession<'s> {
         statement: &PreparedGeneral,
         values: &[tidb_param::PreparedValue],
     ) -> Result<GeneralExecuteOutcome<'s>, MysqlError> {
+        self.session.check_sandbox_mode(None).map_err(MysqlError::from)?;
         self.session.restore_statement_variables();
         self.session.reset_plan_cache_tracker();
         if self.session.staleness_requires_read_only() || self.session.is_restricted_by_read_only_mode() {
             self.check_prepared_read_only(statement)?;
         }
-        let process_statement = self
-            .session
-            .retain_process_statement_with_digest(statement.sql(), statement.digest());
         let Some(prepared) = statement.prepared_ast() else {
             return self.execute_unplanned(statement, values).map(GeneralExecuteOutcome::Write);
         };
         let template = prepared.statement();
         self.node.txn.events_mut().begin_stmt();
-        // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
-        self.session.decide_autocommit_statement_txn_mode(template);
         // Go `Compile`'s fresh `TelemetryInfo`.
         self.session.reset_telemetry_info();
         // Bind and classify against the catalog and transaction that this
         // execution will use, not the state preceding the statement refresh.
-        self.prepare_txn_ctx(template)?;
+        self.prepare_txn_ctx(template);
+        self.session.load_common_global_variables_if_needed().map_err(MysqlError::from)?;
         let mut execution = self
             .session
             .begin_prepared_execution(prepared, |session| {
@@ -150,38 +152,27 @@ impl<'s> ClusterServerSession<'s> {
         // statement count and its context.
         let resource_group = self.session.statement_resource_group(&execution.statement).into_owned();
         let mut count = self.session.stmt_node_count_in_group(&execution.statement, Some(&resource_group));
-        let is_write = self.session.statement_kind_parsed(&execution.statement) == StmtKind::Write;
-        self.prepare_statement_context(&resource_group, !is_write)?;
-        // Go `ExecuteStmt`: `PrepareTxnCtx`, then `ResetContextOfStmt` once,
-        // before `Compile`'s plan-cache lookup.
-        if is_write {
-            // Session finishes its scratch execution inside the durable
-            // storage attempt. Retain one observation until commit/retry
-            // has completed.
-            self.session.begin_prepared_routed_statement_observation_with_source(
-                statement.source(),
-                &execution.statement,
-                Some(prepared.shared_statement()),
-            );
-        } else {
-            // Go `executePlanCacheStmt`'s `ContextWithInitializedExecDetails`
-            // with `PlanCacheStmt`'s PREPARE-time NormalizedSQL & SQLDigest.
-            self.session.context_with_initialized_exec_details_with_source(statement.source());
-        }
-        // Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry`, before
-        // `Compile`'s plan-cache lookup (whose miss warms the statement's
-        // provider up).
-        self.on_txn_manager_stmt_start(&execution.statement)?;
+        let is_write = self.session.statement_kind(&execution.statement) == StmtKind::Write;
+        // Go `executePlanCacheStmt`'s `ContextWithInitializedExecDetails`
+        // with `PlanCacheStmt`'s PREPARE-time NormalizedSQL & SQLDigest.
+        self.session.context_with_initialized_exec_details_with_source(statement.source());
         // Go `ExecuteStmt`'s `ResetContextOfStmt` and `ExecBinaryParam`.
         self.session.set_binary_prepared_execution(true);
-        self.session.reset_context_of_prepared_stmt(
+        self.session.reset_context_of_stmt(
             prepared.sql(),
             &execution.statement,
             Some(prepared.shared_statement()),
         );
         self.session.set_binary_prepared_execution(false);
         let params = self.session.exec_binary_param(Some(&execution.statement), values);
+        self.session.publish_statement_start(prepared.sql());
+        // Before `Compile`'s plan-cache lookup, whose miss warms the
+        // statement's provider up.
+        self.on_txn_manager_stmt_start(&execution.statement)
+            .map_err(|error| self.fail_execute_stmt(error, false))?;
+        super::mock_stmt_slow(prepared.sql());
         self.session.plan_cache_preprocess(&mut execution, params);
+        self.session.count_txn_statement(false);
         // The shape is structural: the unbound statement has the bound one's.
         let shape = match &execution.statement {
             std::borrow::Cow::Borrowed(Stmt::Query(_)) => {
@@ -194,6 +185,7 @@ impl<'s> ClusterServerSession<'s> {
                 .run_prepared_write(&mut execution, count, shape, &resource_group)
                 .map(GeneralExecuteOutcome::Write);
         }
+        let process_statement = self.session.hold_process_statement();
         self.run_stmt(shape, &resource_group, process_statement, |session| {
             attempt(session, &mut execution, &mut count)
         })
@@ -208,6 +200,9 @@ impl<'s> ClusterServerSession<'s> {
         shape: StatementReadShape,
         resource_group: &str,
     ) -> Result<WriteOutcome, MysqlError> {
+        // Session finishes its scratch execution inside the durable storage
+        // attempt. Retain one observation until commit/retry has completed.
+        self.session.begin_routed_statement_observation(execution.prepared.sql(), &execution.statement);
         self.session.set_statement_telemetry_info(&execution.statement);
         let executed = self
             .with_prelocked_statement(shape, resource_group, true, |session| attempt(session, execution, &mut count))
@@ -215,9 +210,9 @@ impl<'s> ClusterServerSession<'s> {
                 crate::OpenedStatement::Complete(StmtOutput::Affected(affected_rows)) => affected_rows,
                 _ => 0,
             });
-        self.session.close_context_of_prepared_stmt();
+        self.session.close_context_of_stmt();
         self.session.update_telemetry_metric();
-        self.session.finish_routed_statement_observation_with_error(
+        self.session.finish_routed_statement_observation(
             executed.is_ok(),
             *executed.as_ref().unwrap_or(&0),
             executed.as_ref().err().map(Into::into),

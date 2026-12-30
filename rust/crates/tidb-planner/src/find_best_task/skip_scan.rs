@@ -27,6 +27,7 @@ use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_property::{PhysicalProperty, SortItem};
 use tidb_planner_util::path::AccessPath;
 
+use super::skyline_pruning::CandidatePath;
 
 /// Go `estimateSkipScanNDV`: the number of distinct grouping prefixes across
 /// the table. A prefix can span several regions and yield a representative
@@ -274,7 +275,8 @@ pub(crate) fn set_skip_scan_rows(plan: &mut PhysicalPlan, rows: f64) {
 /// Go `applySkipScanToCopTask`: marks the scan of a skip-scan candidate and
 /// prices it at the prefix NDV, before the reader inherits its statistics.
 /// A task that cannot carry the skip scan is refused.
-pub(super) fn apply_skip_scan_to_cop_task(prefix_count: usize, ndv: f64, hinted: bool, cop: &mut CopTask) -> bool {
+pub(super) fn apply_skip_scan_to_cop_task(candidate: &CandidatePath<'_>, cop: &mut CopTask) -> bool {
+    let prefix_count = candidate.skip_scan_prefix_column_count;
     if prefix_count == 0 {
         return true;
     }
@@ -286,17 +288,17 @@ pub(super) fn apply_skip_scan_to_cop_task(prefix_count: usize, ndv: f64, hinted:
         return false;
     };
     let original_rows = scan.stats_count().unwrap_or(0.0);
-    let rows = ndv.min(original_rows);
+    let rows = candidate.metrics.skip_scan_ndv.unwrap_or(0.0).min(original_rows);
     match scan {
         PhysicalPlan::IndexScan(scan) => {
             scan.skip_scan = true;
             scan.skip_scan_prefix_column_count = prefix_count;
-            scan.skip_scan_hinted = hinted;
+            scan.skip_scan_hinted = candidate.skip_scan_hinted;
         }
         PhysicalPlan::TableScan(scan) => {
             scan.skip_scan = true;
             scan.skip_scan_prefix_column_count = prefix_count;
-            scan.skip_scan_hinted = hinted;
+            scan.skip_scan_hinted = candidate.skip_scan_hinted;
         }
         _ => return false,
     }

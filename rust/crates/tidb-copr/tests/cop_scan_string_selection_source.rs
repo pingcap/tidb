@@ -38,11 +38,10 @@ use prost::Message;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
+use tidb_copr::query_transport::send_request;
 use tidb_copr::query_transport::QueryOperation;
 use tidb_copr::query_transport::QueryTransport;
 use tidb_kv::TransportRequest;
-use tidb_copr::cop_client::CopClient;
-use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
 use tidb_executor::driver::run_select_on;
@@ -279,17 +278,21 @@ impl QueryTransport for FakeTransport {
     }
 }
 
-struct FakeFactory {
+/// Go `kv.Client` over the fake region.
+#[derive(Debug)]
+struct FakeClient {
     region: Arc<FakeRegion>,
 }
 
-impl RealTiKvSessionTransportFactory for FakeFactory {
-    type Transport = FakeTransport;
+impl tidb_kv::Client for FakeClient {
+    fn send(&self, request: &TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
+        let mut transport = FakeTransport { region: Arc::clone(&self.region) };
+        let operation = QueryOperation::for_request_type(request.metadata().request_type).expect("a DAG request");
+        Box::new(send_request(&mut transport, request, operation, None, None).expect("the fake answers"))
+    }
 
-    fn open_session_transport(&self) -> Result<Self::Transport, String> {
-        Ok(FakeTransport {
-            region: Arc::clone(&self.region),
-        })
+    fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
+        tidb_kv::RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
     }
 }
 
@@ -297,10 +300,7 @@ impl RealTiKvSessionTransportFactory for FakeFactory {
 /// coprocessor reader.
 fn fixture(collation: &str) -> (SessionExtendedInfoSchema, Arc<FakeRegion>, ClusterTableStorage) {
     let region = Arc::new(FakeRegion::default());
-    let factory = Arc::new(FakeFactory {
-        region: Arc::clone(&region),
-    });
-    let client = Arc::new(CopClient::new(factory));
+    let client = Arc::new(FakeClient { region: Arc::clone(&region) });
     let snapshot: Arc<dyn ClusterSnapshot> = Arc::new(EmptySnapshot);
     let mut text = FieldType::new(FieldTypeCode::Varchar).with_collation_name(collation);
     text.set_flen(20);
@@ -594,7 +594,7 @@ fn each_request_carries_the_statements_division_scale() {
 fn each_request_carries_the_statements_priority_and_cache_policy() {
     let (catalog, region, storage) = fixture("utf8mb4_bin");
     let context = StmtContext::for_query().with_txn_store(Box::new(storage.clone()))
-        .with_statement_priority(tidb_ast::StatementPriority::High)
+        .with_statement_priority(tidb_mysql::Priority::High)
         .with_not_fill_cache(true);
     run_select_on("SELECT id, s FROM t WHERE s = 'a'", &catalog, &context)
         .expect("the scan is served by the coprocessor");

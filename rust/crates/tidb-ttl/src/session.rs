@@ -66,7 +66,7 @@ use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecutor;
 use tidb_ttl_metrics::{PhaseTracer, PhaseTracerExt, PHASE_BEGIN_TXN, PHASE_COMMIT_TXN, PHASE_OTHER};
 use tidb_sqlkiller::{KillSignal, SqlKiller};
-use tidb_timeutil::{parse_time_zone, TimeZone};
+use tidb_timeutil::{parse_time_zone, SessionTimeZone};
 use tidb_vardef::sysvar::TIME_ZONE;
 
 
@@ -104,27 +104,6 @@ impl TxnMode {
     pub const PESSIMISTIC: TxnMode = TxnMode(1);
 }
 
-/// `// boundary:` `pkg/util/chunk.Row`.
-///
-/// `tidb-chunk` holds the transcreated row, but this crate cannot add that
-/// dependency edge (see the crate header), so the accessors the TTL packages
-/// call on a result row are declared here and supplied by the caller.
-pub trait ResultRow {
-    /// Go `Row.IsNull`.
-    fn is_null(&self, col_idx: usize) -> bool;
-    /// Go `Row.GetInt64`.
-    fn get_int64(&self, col_idx: usize) -> i64;
-    /// Go `Row.GetString`.
-    fn get_string(&self, col_idx: usize) -> String;
-    /// Go `Row.GetBytes`.
-    fn get_bytes(&self, col_idx: usize) -> Vec<u8>;
-    /// Go `Row.GetTime`, returning the MySQL datetime the column holds.
-    ///
-    /// Go follows every call with `.GoTime(tz)`; that conversion is named as a
-    /// boundary by the `cache` modules that need it.
-    fn get_time(&self, col_idx: usize) -> tidb_datatype::Time;
-}
-
 /// `// boundary:` `pkg/sessionctx.Context` and
 /// `pkg/sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()`.
 ///
@@ -133,9 +112,6 @@ pub trait ResultRow {
 /// SQL executor, two system-variable reads, the session time zone, the session
 /// location, and the SQL killer — so exactly those are declared.
 pub trait SessionContext {
-    /// The result row type, standing in for `chunk.Row`: a drained row's
-    /// datums.
-    type Row: ResultRow + From<Vec<Datum>>;
     /// `// boundary:` `kv.Storage`. `session.go` only passes it through.
     type Store: Clone;
     /// `// boundary:` `pkg/infoschema/context.MetaOnlyInfoSchema`. Passed through.
@@ -168,10 +144,10 @@ pub trait SessionContext {
     fn get_session_or_global_system_var(&self, name: &str) -> Result<String>;
 
     /// Go `SessionVars.TimeZone`, which is `nil` until the session sets one.
-    fn time_zone(&self) -> Option<TimeZone>;
+    fn time_zone(&self) -> Option<SessionTimeZone>;
 
     /// Go `SessionVars.Location()`.
-    fn location(&self) -> TimeZone;
+    fn location(&self) -> SessionTimeZone;
 
     /// Go `SessionVars.SQLKiller`.
     fn sql_killer(&self) -> &SqlKiller;
@@ -186,7 +162,7 @@ pub struct SessionNow {
     /// Nanoseconds since the Unix epoch.
     pub unix_nanos: i128,
     /// Go's `time.Time.Location()` for the returned value.
-    pub location: TimeZone,
+    pub location: SessionTimeZone,
 }
 
 /// Go `Session`: the interface TTL executes queries through.
@@ -195,8 +171,6 @@ pub struct SessionNow {
 /// is unported, so the two members TTL actually reads off the session variables
 /// — the location and the SQL killer — are exposed directly instead.
 pub trait Session {
-    /// The result row type, standing in for `chunk.Row`.
-    type Row: ResultRow;
     /// `// boundary:` `kv.Storage`.
     type Store: Clone;
     /// `// boundary:` `pkg/infoschema/context.MetaOnlyInfoSchema`.
@@ -215,7 +189,7 @@ pub trait Session {
     /// Go `Session.GetSQLExecutor`.
     fn get_sql_executor(&self) -> &dyn SqlExecutor;
     /// Go `Session.ExecuteSQL`.
-    fn execute_sql(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> Result<Vec<Self::Row>>;
+    fn execute_sql(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>>;
     /// Go `Session.RunInTxn`.
     fn run_in_txn(
         &self,
@@ -225,7 +199,7 @@ pub trait Session {
         tracer: Option<&PhaseTracer>,
     ) -> Result<()>;
     /// Go `Session.GlobalTimeZone`.
-    fn global_time_zone(&self, ctx: &tidb_gocontext::Context) -> Result<TimeZone>;
+    fn global_time_zone(&self, ctx: &tidb_gocontext::Context) -> Result<SessionTimeZone>;
     /// Go `Session.KillStmt`.
     fn kill_stmt(&self);
     /// Go `Session.Now`.
@@ -233,27 +207,11 @@ pub trait Session {
     /// Go `Session.AvoidReuse`.
     fn avoid_reuse(&self);
     /// Go's embedded `variable.SessionVarsProvider.GetSessionVars().Location()`.
-    fn location(&self) -> TimeZone;
+    fn location(&self) -> SessionTimeZone;
 }
 
 fn sql_exec_error(error: tidb_sqlexec::SqlExecError) -> SessionError {
     SessionError(error.to_string())
-}
-
-/// Go `ExecuteSQL`'s `args ...any` as the executor binds them.
-fn sql_args(args: &[Datum]) -> Result<Vec<SqlArg<'_>>> {
-    args.iter()
-        .map(|arg| match arg {
-            Datum::Null => Ok(SqlArg::Null),
-            Datum::Int(value) => Ok(SqlArg::Signed(*value)),
-            Datum::UInt(value) => Ok(SqlArg::Unsigned(*value)),
-            Datum::Real(value) => Ok(SqlArg::Float64(*value)),
-            Datum::String(value) => Ok(SqlArg::String(value.bytes())),
-            Datum::Bytes(value) => Ok(SqlArg::Bytes(Some(value))),
-            Datum::Time(value) => Ok(SqlArg::Time(value.core_time().naive_datetime().ok())),
-            other => Err(SessionError(format!("unsupported internal SQL argument: {:?}", other.kind()))),
-        })
-        .collect()
 }
 
 /// Go `jobContextKey`.
@@ -299,7 +257,6 @@ impl<C: SessionContext> TtlSession<C> {
 }
 
 impl<C: SessionContext> Session for TtlSession<C> {
-    type Row = C::Row;
     type Store = C::Store;
     type InfoSchema = C::InfoSchema;
     type SessionVars = C::SessionVars;
@@ -324,7 +281,7 @@ impl<C: SessionContext> Session for TtlSession<C> {
         self.sctx.get_sql_executor()
     }
 
-    fn execute_sql(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> Result<Vec<Self::Row>> {
+    fn execute_sql(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>> {
         let previous_job_id = self.sctx.swap_ttl_job_id(ttl_job_id(ctx).to_owned());
         let rows = self.execute_sql_in_job(ctx, sql, args);
         // Go `defer func() { vars.TTLJobID = previousJobID }()`.
@@ -363,7 +320,7 @@ impl<C: SessionContext> Session for TtlSession<C> {
         result
     }
 
-    fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> Result<TimeZone> {
+    fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> Result<SessionTimeZone> {
         let name = self.sctx.get_global_system_var(TIME_ZONE)?;
         parse_time_zone(&name).map_err(|err| error(err.to_string()))
     }
@@ -389,25 +346,24 @@ impl<C: SessionContext> Session for TtlSession<C> {
         (self.avoid_reuse)();
     }
 
-    fn location(&self) -> TimeZone {
+    fn location(&self) -> SessionTimeZone {
         self.sctx.location()
     }
 }
 
 impl<C: SessionContext> TtlSession<C> {
     /// Go `ExecuteSQL` with `SessionVars.TTLJobID` set.
-    fn execute_sql_in_job(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> Result<Vec<C::Row>> {
+    fn execute_sql_in_job(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>> {
         // Go `kv.WithInternalSourceType(ctx, kv.InternalTxnTTL)`.
         let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_TTL);
-        let args = sql_args(args)?;
-        let rs = self.get_sql_executor().execute_internal(&ctx, sql, &args).map_err(sql_exec_error)?;
+        let rs = self.get_sql_executor().execute_internal(&ctx, sql, args).map_err(sql_exec_error)?;
         let Some(mut rs) = rs else {
             return Ok(Vec::new());
         };
         let rows = tidb_sqlexec::drain_record_set(&ctx, rs.as_mut(), 8);
         // Go `defer terror.Log(rs.Close())`.
         let _ = rs.close();
-        Ok(rows.map_err(sql_exec_error)?.into_iter().map(C::Row::from).collect())
+        rows.map_err(sql_exec_error)
     }
 
     /// The body of Go's `RunInTxn` between its `defer`s and `success = true`.

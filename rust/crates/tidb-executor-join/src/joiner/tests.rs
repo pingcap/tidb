@@ -308,7 +308,7 @@ fn semi_joiner_emits_the_outer_row_once_and_never_on_a_miss() {
     let inners = chunk_of(&[Some(1), Some(2), Some(3)]);
     let mut joiner = new_joiner(
         TestCtx,
-        JoinType::SemiJoin,
+        JoinType::Semi,
         false,
         &[],
         Vec::new(),
@@ -333,7 +333,7 @@ fn semi_joiner_with_a_condition_needs_one_passing_inner_row() {
     let outer = chunk_of(&[Some(7)]);
     let mut joiner = new_joiner(
         TestCtx,
-        JoinType::SemiJoin,
+        JoinType::Semi,
         false,
         &[],
         vec![column_condition(1)],
@@ -360,7 +360,7 @@ fn anti_semi_joiner_emits_the_outer_row_only_when_nothing_matched() {
     let outer = chunk_of(&[Some(7)]);
     let mut joiner = new_joiner(
         TestCtx,
-        JoinType::AntiSemiJoin,
+        JoinType::AntiSemi,
         false,
         &[],
         vec![column_condition(1)],
@@ -394,7 +394,7 @@ fn anti_semi_joiner_suppresses_the_outer_row_when_the_miss_saw_null() {
     let outer = chunk_of(&[Some(7)]);
     let mut joiner = new_joiner(
         TestCtx,
-        JoinType::AntiSemiJoin,
+        JoinType::AntiSemi,
         false,
         &[],
         vec![column_condition(1)],
@@ -416,7 +416,7 @@ fn left_outer_semi_joiner_flags_match_as_one_false_miss_as_zero_and_null_miss_as
     let outer = chunk_of(&[Some(7)]);
     let mut joiner = new_joiner(
         TestCtx,
-        JoinType::LeftOuterSemiJoin,
+        JoinType::LeftOuterSemi,
         false,
         &[],
         vec![column_condition(1)],
@@ -446,7 +446,7 @@ fn anti_left_outer_semi_joiner_flags_are_the_negation() {
     let outer = chunk_of(&[Some(7)]);
     let mut joiner = new_joiner(
         TestCtx,
-        JoinType::AntiLeftOuterSemiJoin,
+        JoinType::AntiLeftOuterSemi,
         false,
         &[],
         vec![column_condition(1)],
@@ -487,7 +487,7 @@ fn null_aware_anti_semi_joiner_refuses_the_probe_row_for_any_bucket_row() {
     let inners = chunk_of(&[Some(0)]);
     let mut joiner = new_joiner(
         TestCtx,
-        JoinType::AntiSemiJoin,
+        JoinType::AntiSemi,
         false,
         &[],
         Vec::new(),
@@ -497,14 +497,14 @@ fn null_aware_anti_semi_joiner_refuses_the_probe_row_for_any_bucket_row() {
         true,
         sizes(),
     );
-    assert_eq!(joiner.join_type(), JoinType::AntiSemiJoin);
+    assert_eq!(joiner.join_type(), JoinType::AntiSemi);
     assert!(drive(&mut *joiner, &outer, 0, &inners, 1, NAAJType::Unknown).is_empty());
 
     // With an inner filter that rejects every row, the bucket contributes
     // nothing and the probe row survives.
     let mut joiner = new_joiner(
         TestCtx,
-        JoinType::AntiSemiJoin,
+        JoinType::AntiSemi,
         false,
         &[],
         vec![always_false()],
@@ -533,7 +533,7 @@ fn test_null_aware_outer_semi_joiner() {
         }
         chunk
     };
-    for (join_type, match_val) in [(JoinType::LeftOuterSemiJoin, 1), (JoinType::AntiLeftOuterSemiJoin, 0)] {
+    for (join_type, match_val) in [(JoinType::LeftOuterSemi, 1), (JoinType::AntiLeftOuterSemi, 0)] {
         let miss_val = 1 - match_val;
         let new = |conditions: Vec<Expression>, children_used| {
             new_joiner(TestCtx, join_type, false, &[], conditions, &two, &two, children_used, true, sizes())
@@ -611,7 +611,7 @@ fn try_to_match_outers_reports_one_status_per_consumed_outer_row() {
     let inner = chunk_of(&[Some(9)]);
     let mut joiner = new_joiner(
         TestCtx,
-        JoinType::SemiJoin,
+        JoinType::Semi,
         false,
         &[],
         // Reads column 0 of the shallow row, which for a semi join with
@@ -824,10 +824,10 @@ fn test_joiner_joined_rows_before_residual_filtering() {
         JoinType::Inner,
         JoinType::LeftOuter,
         JoinType::RightOuter,
-        JoinType::SemiJoin,
-        JoinType::AntiSemiJoin,
-        JoinType::LeftOuterSemiJoin,
-        JoinType::AntiLeftOuterSemiJoin,
+        JoinType::Semi,
+        JoinType::AntiSemi,
+        JoinType::LeftOuterSemi,
+        JoinType::AntiLeftOuterSemi,
     ] {
         for is_na in [false, true] {
             for (name, conditions, want_semi_rows) in [

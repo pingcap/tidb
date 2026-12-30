@@ -26,7 +26,7 @@ use tidb_charset::Collation;
 use tidb_tablecodec::table_key::TABLE_PREFIX;
 use tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN;
 use tidb_tablecodec::table_key::META_PREFIX;
-use tidb_tablecodec::table_key::RecordHandle;
+use tidb_tablecodec::table_key::TableHandle;
 use tidb_tablecodec::table_key::KeyHead;
 use tidb_tablecodec::table_key::truncate_to_row_key_len;
 use tidb_tablecodec::table_key::get_table_handle_key_range;
@@ -35,7 +35,7 @@ use tidb_tablecodec::table_key::gen_table_prefix;
 use tidb_tablecodec::table_key::gen_table_index_prefix;
 use tidb_tablecodec::table_key::encode_table_prefix;
 use tidb_tablecodec::table_key::encode_table_index_prefix;
-use tidb_tablecodec::table_key::{encode_common_row_key_into, encode_row_key_with_handle};
+use tidb_tablecodec::table_key::encode_row_key_with_handle;
 use tidb_tablecodec::table_key::encode_record_key;
 use tidb_tablecodec::table_key::encode_meta_key_prefix;
 use tidb_tablecodec::table_key::encode_index_seek_key;
@@ -49,11 +49,12 @@ use tidb_tablecodec::table_key::decode_meta_key;
 use tidb_tablecodec::table_key::decode_index_id;
 use tidb_tablecodec::table_key::cut_row_key_prefix;
 use tidb_tablecodec::table_key::cut_index_prefix;
-use tidb_tablecodec::{cut_index_key, cut_index_key_by_ids, cut_table_row, decode_column_value, decode_handle_in_index_value, decode_index_handle, decode_index_kv, decode_table_row_into_map, decode_table_row_to_map, decode_temp_index_value, encode_handle_in_unique_index_value, encode_old_table_row, encode_table_row, encode_value, filter_overwritten_temp_index_values, generate_index_key, generate_index_value, get_table_index_key_range, index_key_to_temp_index_key, index_kv_is_unique, is_record_key, is_table_key, split_index_value, temp_index_key_to_index_key, temp_index_value_is_untouched, truncate_index_value, unflatten_datum, unflatten_datums, verify_table_ids_for_ranges, HandleStatus, IndexColumn, IndexInfo, TableColumn, TableInfo, TableKeyRange, TempIndexValue, TempIndexValueElem, COMMON_HANDLE_FLAG, INDEX_ID_MASK, INDEX_VERSION_FLAG, PARTITION_ID_FLAG};
+use tidb_tablecodec::{cut_index_key, cut_index_key_by_ids, cut_table_row, decode_column_value, decode_handle_in_index_value, decode_index_handle, decode_index_kv, decode_table_row_into_map, decode_table_row_to_map, decode_temp_index_value, encode_handle_in_unique_index_value, encode_old_table_row, encode_table_row, encode_value, filter_overwritten_temp_index_values, generate_index_key, generate_index_value, get_table_index_key_range, index_key_to_temp_index_key, index_kv_is_unique, is_record_key, is_table_key, split_index_value, temp_index_key_to_index_key, temp_index_value_is_untouched, truncate_index_value, unflatten_datum, unflatten_datums, verify_table_ids_for_ranges, HandleStatus, TableKeyRange, TempIndexValue, TempIndexValueElem, COMMON_HANDLE_FLAG, INDEX_ID_MASK, INDEX_VERSION_FLAG, PARTITION_ID_FLAG};
 use tidb_tablecodec::table_key::is_index_key;
 use tidb_tablecodec::table_key::is_temp_index_key;
 use tidb_tablecodec::table_key::is_untouched_index_kv;
 use tidb_tablecodec::table_key::UNCOMMITTED_INDEX_KV_FLAG;
+use tidb_model::{IndexColumn, IndexInfo, TableInfo};
 use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
 
 fn int_handle(value: i64) -> Handle {
@@ -72,29 +73,58 @@ fn field(code: FieldTypeCode) -> FieldType {
     FieldType::new(code)
 }
 
-fn table_column(id: i64, offset: usize, code: FieldTypeCode) -> TableColumn {
-    TableColumn {
+fn table_column(id: i64, offset: i64, code: FieldTypeCode) -> tidb_model::ColumnInfo {
+    tidb_model::ColumnInfo {
         id,
         offset,
         field_type: field(code),
-        primary_key: false,
-        changing_field_type: None,
+        ..Default::default()
     }
 }
 
 /// Source: `tablecodec_test.go::TestTableCodec`.
+/// [`generate_index_value`] of `index` of `table`.
+#[allow(clippy::too_many_arguments)]
+fn index_value(
+    use_new_collation: bool,
+    timezone: Option<&tidb_datatype::SessionTimeZone>,
+    table: &TableInfo,
+    index: &IndexInfo,
+    need_restored_data: bool,
+    distinct: bool,
+    untouched: bool,
+    indexed_values: &[Datum],
+    handle: &tidb_kv::Handle,
+    partition_id: i64,
+    handle_restored_data: &[Datum],
+) -> Result<Vec<u8>, tidb_tablecodec::TableIndexError> {
+    generate_index_value(
+        use_new_collation,
+        timezone,
+        table,
+        index,
+        need_restored_data,
+        distinct,
+        untouched,
+        indexed_values,
+        tidb_kv::HandleRef::from(handle),
+        partition_id,
+        handle_restored_data,
+    )
+}
+
 #[test]
 fn test_table_codec() {
-    let key = encode_row_key_with_handle(1, &RecordHandle::Int(2));
-    assert_eq!(decode_row_key(&key).unwrap(), RecordHandle::Int(2));
+    let key = encode_row_key_with_handle(1, &TableHandle::Int(2));
+    assert_eq!(decode_row_key(&key).unwrap(), TableHandle::Int(2));
     let mut encoded = Vec::new();
     encode_int(&mut encoded, 2);
     assert_eq!(tidb_tablecodec::table_key::encode_row_key(1, &encoded), key);
 
-    let start = encode_row_key_with_handle(100, &RecordHandle::Int(100));
+    let start = encode_row_key_with_handle(100, &TableHandle::Int(100));
     assert_eq!(start.len(), RECORD_ROW_KEY_LEN);
-    assert_eq!(decode_row_key(&start).unwrap(), RecordHandle::Int(100));
-    let end = encode_row_key_with_handle(100, &RecordHandle::Int(101));
+    assert_eq!(decode_row_key(&start).unwrap(), TableHandle::Int(100));
+    let end = encode_row_key_with_handle(100, &TableHandle::Int(101));
     assert!(start < end);
     assert_eq!(tidb_kv::Key::from_bytes(start).prefix_next().as_bytes(), end);
 }
@@ -158,7 +188,7 @@ fn test_row_codec() {
         assert!(!decoded.contains_key(&99));
     }
     assert_eq!(
-        encode_old_table_row(Some(&UTC), &[], &[]).unwrap(),
+        encode_old_table_row(Some(&UTC), &[] as &[Datum], &[]).unwrap(),
         [tidb_codec::NIL_FLAG]
     );
 
@@ -379,27 +409,23 @@ fn test_cut_row() {
         Datum::Decimal(Decimal::from_literal("1")),
     ];
     let encoded = encode_old_table_row(Some(&UTC), &row, &[1, 2, 3]).unwrap();
-    let cut = cut_table_row(&encoded, &BTreeMap::from([(1, 0), (2, 1), (3, 2)])).unwrap();
+    let cut = cut_table_row(&encoded, &BTreeMap::from([(1, 0), (2, 1), (3, 2)]), <[u8]>::to_vec).unwrap();
     for (value, expected) in cut.into_iter().zip(row) {
         assert_eq!(decode_one(&value.unwrap()).unwrap().1, expected);
     }
-    assert!(cut_table_row(&[tidb_codec::NIL_FLAG], &BTreeMap::new())
+    assert!(cut_table_row(&[tidb_codec::NIL_FLAG], &BTreeMap::new(), <[u8]>::to_vec)
         .unwrap()
         .is_empty());
-    assert!(cut_table_row(&[], &BTreeMap::new()).unwrap().is_empty());
+    assert!(cut_table_row(&[], &BTreeMap::new(), <[u8]>::to_vec).unwrap().is_empty());
 }
 
 #[test]
 fn cut_legacy_row_counts_repeated_ids_toward_the_projection_limit() {
-    let row = encode_old_table_row(
-        Some(&UTC),
-        &[Datum::Int(1), Datum::Int(2), Datum::Int(3)],
-        &[4, 4, 5],
-    )
+    let row = encode_old_table_row(Some(&UTC), &[Datum::Int(1), Datum::Int(2), Datum::Int(3)], &[4, 4, 5])
     .unwrap();
     let offsets = BTreeMap::from([(4, 0), (5, 1)]);
     let expected = tidb_codec::encode_value(&[Datum::Int(2)]).unwrap();
-    assert_eq!(cut_table_row(&row, &offsets).unwrap(), [Some(expected.clone()), None]);
+    assert_eq!(cut_table_row(&row, &offsets, <[u8]>::to_vec).unwrap(), [Some(expected.clone()), None]);
     let borrowed = tidb_tablecodec::cut_table_row_refs(&row, &offsets).unwrap();
     assert_eq!(borrowed, [Some(expected.as_slice()), None]);
     assert_eq!(borrowed[0].unwrap().as_ptr(), row[6..].as_ptr());
@@ -420,7 +446,7 @@ fn encoded_index_key() -> (Vec<Datum>, Vec<u8>) {
 #[test]
 fn test_cut_key_new() {
     let (values, key) = encoded_index_key();
-    let (cut, handle) = cut_index_key(&key, 3).unwrap();
+    let (cut, handle) = cut_index_key(&key, 3, 3, <[u8]>::to_vec).unwrap();
     for (encoded, expected) in cut.iter().zip(&values) {
         assert_eq!(&decode_one(encoded).unwrap().1, expected);
     }
@@ -462,7 +488,7 @@ fn test_index_key() {
 /// Source: `tablecodec_test.go::TestRecordKey`.
 #[test]
 fn test_record_key() {
-    let handle = RecordHandle::Int(u32::MAX.into());
+    let handle = TableHandle::Int(u32::MAX.into());
     let key = encode_row_key_with_handle(55, &handle);
     assert_eq!(
         decode_key_head(&key).unwrap(),
@@ -477,22 +503,14 @@ fn test_record_key() {
     assert!(decode_record_key(b"abcdefghijklmnopqrstuvwxyz").is_err());
     assert_eq!(decode_table_id(&[]), 0);
 
-    assert_eq!(
-        encode_record_key(
-            &gen_table_record_prefix(1),
-            &RecordHandle::partition(42, RecordHandle::Int(9)),
-        ),
-        encode_row_key_with_handle(42, &RecordHandle::Int(9))
-    );
-
     // Direct port of pkg/table/tables/tables_test.go::TestRowKeyCodec.
     for (table_id, handle) in [(1, 1_234_567_890), (2, 1), (3, -1), (4, -1)] {
-        let key = encode_row_key_with_handle(table_id, &RecordHandle::Int(handle));
+        let key = encode_row_key_with_handle(table_id, &TableHandle::Int(handle));
         assert_eq!(
             decode_record_key(&key),
-            Ok((table_id, RecordHandle::Int(handle)))
+            Ok((table_id, TableHandle::Int(handle)))
         );
-        assert_eq!(decode_row_key(&key), Ok(RecordHandle::Int(handle)));
+        assert_eq!(decode_row_key(&key), Ok(TableHandle::Int(handle)));
     }
 
     for invalid in [
@@ -554,7 +572,7 @@ fn test_prefix() {
     assert_eq!(truncate_to_row_key_len(&key).len(), key.len());
     assert!(is_record_key(&encode_row_key_with_handle(
         66,
-        &RecordHandle::Int(1)
+        &TableHandle::Int(1)
     )));
     assert!(is_index_key(&encode_table_index_prefix(66, 1)));
     assert!(is_table_key(&key));
@@ -838,9 +856,9 @@ fn test_v2_table_codec() {
     let mut row_key = vec![b'x', 0x04, 0x25, 0xd4];
     row_key.extend_from_slice(&encode_row_key_with_handle(
         31_415_926,
-        &RecordHandle::Int(9),
+        &TableHandle::Int(9),
     ));
-    assert_eq!(decode_row_key(&row_key).unwrap(), RecordHandle::Int(9));
+    assert_eq!(decode_row_key(&row_key).unwrap(), TableHandle::Int(9));
 
     assert_eq!(decode_table_id(b"x001HelloWorld"), 0);
     assert_eq!(decode_table_id(b"x001x001t123"), 0);
@@ -859,7 +877,7 @@ fn test_decode_index_handle_with_partition_id_in_key_and_value() {
     encode_int(&mut value, 42);
     value.resize(10, 0);
     value[0] = 0;
-    let handle = decode_index_handle(&key, &value, 1).unwrap().unwrap();
+    let handle = decode_index_handle(&key, &value, 1).unwrap();
     let expected = partition_handle(42, int_handle(999));
     assert!(handle.equal(&expected));
     let Handle::Partition(partition) = handle else {
@@ -872,7 +890,7 @@ fn test_decode_index_handle_with_partition_id_in_key_and_value() {
 #[test]
 fn index_key_decode_borrows_common_handle_fields_and_validates_the_first_field() {
     use std::borrow::Cow;
-    use tidb_tablecodec::{decode_index_kv_refs, TableIndexError};
+    use tidb_tablecodec::{decode_index_kv, TableIndexError};
 
     let index_field = encode_key(&[Datum::Int(11)]).unwrap();
     let handle = encode_key(&[Datum::Bytes(vec![b'k'; 25]), Datum::Int(-7)]).unwrap();
@@ -897,7 +915,7 @@ fn index_key_decode_borrows_common_handle_fields_and_validates_the_first_field()
     ] {
         let (first, second) = cut_one(source).unwrap();
         let decoded =
-            decode_index_kv_refs(true, key, value, 1, HandleStatus::Default, &[]).unwrap();
+            decode_index_kv(true, key, value, 1, HandleStatus::Default, &[]).unwrap();
         assert_eq!(
             decoded,
             [
@@ -913,7 +931,7 @@ fn index_key_decode_borrows_common_handle_fields_and_validates_the_first_field()
     let first_len = cut_one(&handle).unwrap().0.len();
     key_with_handle[index_key.len() + first_len - 2] = b'x';
     assert!(matches!(
-        decode_index_kv_refs(true, &key_with_handle, &[0], 1, HandleStatus::Default, &[]),
+        decode_index_kv(true, &key_with_handle, &[0], 1, HandleStatus::Default, &[]),
         Err(TableIndexError::Codec(
             tidb_codec::CodecError::InvalidPaddingByte(_)
         ))
@@ -925,23 +943,25 @@ fn global_index_metadata(version: u8) -> (TableInfo, IndexInfo) {
         columns: vec![
             table_column(1, 0, FieldTypeCode::Long),
             table_column(2, 1, FieldTypeCode::Long),
-        ],
+        ].into(),
         pk_is_handle: false,
         is_common_handle: false,
         common_handle_version: 0,
-        indices: Vec::new(),
+        indices: Vec::new().into(),
+        ..Default::default()
     };
     let index = IndexInfo {
         id: 1,
         columns: vec![IndexColumn {
             offset: 1,
             length: UNSPECIFIED_LENGTH,
-            use_changing_type: false,
-        }],
+            ..Default::default()
+        }].into(),
         unique: true,
         global: true,
         global_index_version: version,
         primary: false,
+        ..Default::default()
     };
     (table, index)
 }
@@ -979,7 +999,7 @@ fn test_unique_global_index_key_with_null_values() {
     assert!(!distinct);
     assert!(key.contains(&PARTITION_ID_FLAG));
 
-    let value = generate_index_value(
+    let value = index_value(
         true,
         Some(&UTC),
         &table,
@@ -1017,8 +1037,8 @@ fn test_unique_global_index_key_with_null_values() {
 #[test]
 fn test_bench_daily() {
     for _ in 0..100 {
-        let key = encode_row_key_with_handle(100, &RecordHandle::Int(100));
-        assert_eq!(decode_row_key(&key).unwrap(), RecordHandle::Int(100));
+        let key = encode_row_key_with_handle(100, &TableHandle::Int(100));
+        assert_eq!(decode_row_key(&key).unwrap(), TableHandle::Int(100));
         assert!(is_record_key(&key));
         let value = encode_value(Some(&UTC), &Datum::Int(100)).unwrap();
         assert_eq!(decode_one(&value).unwrap().1, Datum::Int(100));
@@ -1031,24 +1051,24 @@ fn verify_table_id_for_ranges() {
     let partitions = vec![
         vec![
             TableKeyRange {
-                start_key: encode_row_key_with_handle(11, &RecordHandle::Int(1)),
-                end_key: encode_row_key_with_handle(11, &RecordHandle::Int(2)),
+                start_key: encode_row_key_with_handle(11, &TableHandle::Int(1)),
+                end_key: encode_row_key_with_handle(11, &TableHandle::Int(2)),
             },
             TableKeyRange {
-                start_key: encode_row_key_with_handle(11, &RecordHandle::Int(3)),
-                end_key: encode_row_key_with_handle(11, &RecordHandle::Int(4)),
+                start_key: encode_row_key_with_handle(11, &TableHandle::Int(3)),
+                end_key: encode_row_key_with_handle(11, &TableHandle::Int(4)),
             },
         ],
         vec![TableKeyRange {
-            start_key: encode_row_key_with_handle(12, &RecordHandle::Int(1)),
-            end_key: encode_row_key_with_handle(12, &RecordHandle::Int(2)),
+            start_key: encode_row_key_with_handle(12, &TableHandle::Int(1)),
+            end_key: encode_row_key_with_handle(12, &TableHandle::Int(2)),
         }],
     ];
     assert_eq!(verify_table_ids_for_ranges(&partitions).unwrap(), [11, 12]);
 
     let invalid = vec![vec![
         TableKeyRange {
-            start_key: encode_row_key_with_handle(11, &RecordHandle::Int(1)),
+            start_key: encode_row_key_with_handle(11, &TableHandle::Int(1)),
             end_key: Vec::new(),
         },
         TableKeyRange {
@@ -1065,11 +1085,11 @@ fn verify_table_id_for_ranges() {
 
     let mixed = vec![vec![
         TableKeyRange {
-            start_key: encode_row_key_with_handle(11, &RecordHandle::Int(1)),
+            start_key: encode_row_key_with_handle(11, &TableHandle::Int(1)),
             end_key: Vec::new(),
         },
         TableKeyRange {
-            start_key: encode_row_key_with_handle(12, &RecordHandle::Int(1)),
+            start_key: encode_row_key_with_handle(12, &TableHandle::Int(1)),
             end_key: Vec::new(),
         },
     ]];
@@ -1082,21 +1102,20 @@ fn verify_table_id_for_ranges() {
 /// Source support: prefix truncation from `TruncateIndexValue`.
 #[test]
 fn truncate_index_values_preserve_byte_and_character_domains() {
-    let binary_column = TableColumn {
+    let binary_column = tidb_model::ColumnInfo {
         id: 1,
         offset: 0,
         field_type: field(FieldTypeCode::Varchar).with_collation(Collation::Binary),
-        primary_key: false,
-        changing_field_type: None,
+        ..Default::default()
     };
-    let utf8_column = TableColumn {
+    let utf8_column = tidb_model::ColumnInfo {
         field_type: field(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4Bin),
         ..binary_column.clone()
     };
     let index_column = IndexColumn {
         offset: 0,
         length: 2,
-        use_changing_type: false,
+        ..Default::default()
     };
     let mut binary = Datum::new_bytes_datum("你好".as_bytes());
     truncate_index_value(&mut binary, &index_column, &binary_column).unwrap();
@@ -1119,7 +1138,7 @@ fn truncate_index_values_preserve_byte_and_character_domains() {
     assert!(matches!(invalid, Datum::String(_)));
     let no_truncation = IndexColumn {
         length: 8,
-        ..index_column
+        ..index_column.clone()
     };
     let mut preserved = Datum::new_bytes_datum(invalid_utf8.clone());
     truncate_index_value(&mut preserved, &no_truncation, &utf8_column).unwrap();
@@ -1130,7 +1149,7 @@ fn truncate_index_values_preserve_byte_and_character_domains() {
     // though the typed charset cache can resolve or fall back to binary.
     let one_rune = IndexColumn {
         length: 1,
-        ..index_column
+        ..index_column.clone()
     };
     let input = "éx".as_bytes();
     let mut exact_binary = Datum::new_bytes_datum(input);
@@ -1138,7 +1157,7 @@ fn truncate_index_values_preserve_byte_and_character_domains() {
     assert_eq!(exact_binary.as_raw_bytes().unwrap(), &[0xc3]);
 
     for charset_name in ["BINARY", "unknown_charset"] {
-        let column = TableColumn {
+        let column = tidb_model::ColumnInfo {
             field_type: binary_column
                 .field_type
                 .clone()
@@ -1157,33 +1176,34 @@ fn restored_values_use_exact_collation_spelling() {
     for collation_name in ["UTF8MB4_BIN", "unknown_collation"] {
         let field_type = field(FieldTypeCode::Varchar).with_collation_name(collation_name);
         let table = TableInfo {
-            columns: vec![TableColumn {
+            columns: vec![tidb_model::ColumnInfo {
                 id: 7,
                 offset: 0,
                 field_type: field_type.clone(),
-                primary_key: false,
-                changing_field_type: None,
-            }],
-            indices: Vec::new(),
+                ..Default::default()
+            }].into(),
+            indices: Vec::new().into(),
             pk_is_handle: false,
             is_common_handle: true,
             common_handle_version: 1,
+            ..Default::default()
         };
         let index = IndexInfo {
             id: 9,
             columns: vec![IndexColumn {
                 offset: 0,
                 length: UNSPECIFIED_LENGTH,
-                use_changing_type: false,
-            }],
+                ..Default::default()
+            }].into(),
             unique: false,
             global: false,
             global_index_version: 0,
             primary: false,
+            ..Default::default()
         };
         let handle = common_handle(encode_key(&[Datum::Int(1)]).unwrap());
         let source = vec![0xff, 0xfe, b' '];
-        let value = generate_index_value(
+        let value = index_value(
             true,
             Some(&UTC),
             &table,
@@ -1226,7 +1246,7 @@ fn clustered_v1_bin_padding_restores_memcomparable_bytes() {
     .unwrap();
     let key = encode_index_seek_key(1, 1, &indexed);
     let mut restored = Vec::new();
-    encode_row(None, &[1], &[Datum::UInt(2)], &mut restored).unwrap();
+    encode_row(None, &[1], &[Datum::UInt(2)], &tidb_rowcodec::RowChecksumPolicy::None, &mut restored).unwrap();
     let mut value = vec![0, INDEX_VERSION_FLAG, 1];
     value.extend_from_slice(&restored);
 
@@ -1246,7 +1266,7 @@ fn clustered_v1_bin_padding_restores_memcomparable_bytes() {
 
 #[test]
 fn clustered_v1_zero_bin_padding_still_validates_the_terminal_group() {
-    use tidb_tablecodec::{decode_index_kv_refs, TableIndexError, TableRowError};
+    use tidb_tablecodec::{decode_index_kv, TableIndexError, TableRowError};
 
     let columns = [ColumnInfo {
         id: 1,
@@ -1257,13 +1277,13 @@ fn clustered_v1_zero_bin_padding_still_validates_the_terminal_group() {
     let mut encoded = vec![BYTES_FLAG];
     encode_bytes(&mut encoded, b"more than one group");
     let mut restored = Vec::new();
-    encode_row(None, &[1], &[Datum::UInt(0)], &mut restored).unwrap();
+    encode_row(None, &[1], &[Datum::UInt(0)], &tidb_rowcodec::RowChecksumPolicy::None, &mut restored).unwrap();
     let mut value = vec![0, INDEX_VERSION_FLAG, 1];
     value.extend_from_slice(&restored);
 
     let key = encode_index_seek_key(1, 1, &encoded);
     let values =
-        decode_index_kv_refs(true, &key, &value, 1, HandleStatus::NotNeeded, &columns).unwrap();
+        decode_index_kv(true, &key, &value, 1, HandleStatus::NotNeeded, &columns).unwrap();
     assert_eq!(values[0].as_ref(), encoded);
     assert_eq!(values[0].as_ptr(), key[key.len() - encoded.len()..].as_ptr());
 
@@ -1276,7 +1296,7 @@ fn clustered_v1_zero_bin_padding_still_validates_the_terminal_group() {
         malformed[offset] = byte;
         let key = encode_index_seek_key(1, 1, &malformed);
         assert!(matches!(
-            decode_index_kv_refs(true, &key, &value, 1, HandleStatus::NotNeeded, &columns),
+            decode_index_kv(true, &key, &value, 1, HandleStatus::NotNeeded, &columns),
             Err(TableIndexError::Row(TableRowError::Codec(error))) if error.to_string().starts_with(message)
         ));
     }
@@ -1329,34 +1349,37 @@ fn clustered_v1_uniqueness_requires_common_handle() {
 #[test]
 fn clustered_v1_uses_changing_index_field_type() {
     let table = TableInfo {
-        columns: vec![TableColumn {
+        columns: vec![tidb_model::ColumnInfo {
             id: 7,
             offset: 0,
             field_type: field(FieldTypeCode::LongLong),
-            primary_key: false,
-            changing_field_type: Some(
+            changing_field_type: Some(tidb_model::GoShared::new(
                 field(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4GeneralCi),
-            ),
-        }],
-        indices: Vec::new(),
+            )),
+            ..Default::default()
+        }].into(),
+        indices: Vec::new().into(),
         pk_is_handle: false,
         is_common_handle: true,
         common_handle_version: 1,
+        ..Default::default()
     };
-    let mut index = IndexInfo {
+    let index = IndexInfo {
         id: 9,
         columns: vec![IndexColumn {
             offset: 0,
             length: UNSPECIFIED_LENGTH,
             use_changing_type: true,
-        }],
+            ..Default::default()
+        }].into(),
         unique: false,
         global: false,
         global_index_version: 0,
         primary: false,
+        ..Default::default()
     };
     let handle = common_handle(encode_key(&[Datum::Int(1)]).unwrap());
-    let value = generate_index_value(
+    let value = index_value(
         true,
         Some(&UTC),
         &table,
@@ -1389,8 +1412,8 @@ fn clustered_v1_uses_changing_index_field_type() {
         b"value"
     );
 
-    index.columns[0].use_changing_type = false;
-    let value = generate_index_value(
+    index.columns.get(0).unwrap().write().use_changing_type = false;
+    let value = index_value(
         true,
         Some(&UTC),
         &table,
@@ -1454,7 +1477,7 @@ fn extensible_index_value_preserves_missing_handle() {
 #[test]
 fn new_row_portal_is_rowcodec_compatible() {
     let mut encoded = Vec::new();
-    encode_row(Some(&UTC), &[1], &[Datum::Int(7)], &mut encoded).unwrap();
+    encode_row(Some(&UTC), &[1], &[Datum::Int(7)], &tidb_rowcodec::RowChecksumPolicy::None, &mut encoded).unwrap();
     assert_eq!(
         decode_table_row_to_map(
             &encoded,
@@ -1596,7 +1619,7 @@ fn row_portals_decode_into_existing_maps() {
     );
 
     let mut new = Vec::new();
-    encode_row(Some(&UTC), &[1], &[Datum::Int(8)], &mut new).unwrap();
+    encode_row(Some(&UTC), &[1], &[Datum::Int(8)], &tidb_rowcodec::RowChecksumPolicy::None, &mut new).unwrap();
     decode_table_row_into_map(&new, &columns, Some(&UTC), &mut existing).unwrap();
     assert_eq!(
         existing,
@@ -1745,7 +1768,6 @@ fn encode_flat_byte_values_preserves_non_utf8_payload() {
 fn non_unique_int_index_key_matches_go_gen_index_key() {
     use tidb_tablecodec::table_key::non_unique_index_value;
     use tidb_tablecodec::table_key::hex;
-    use tidb_tablecodec::table_key::encode_non_unique_index_key;
 
     // Byte fixtures from Go `tablecodec.GenIndexKey`'s non-unique int-handle
     // composition (`EncodeIndexSeekKey(tableID, idxID, EncodeKey(values...) +
@@ -1782,8 +1804,26 @@ fn non_unique_int_index_key_matches_go_gen_index_key() {
         ),
     ];
     for &(table_id, index_id, k, handle, expected) in cases {
-        let key = encode_non_unique_index_key(table_id, index_id, &[Datum::new_int(k)], handle)
-            .expect("integer index key encodes");
+        let index = IndexInfo {
+            id: index_id,
+            columns: vec![].into(),
+            unique: false,
+            global: false,
+            global_index_version: 0,
+            primary: false,
+            ..Default::default()
+        };
+        let (key, distinct) = tidb_tablecodec::encode_truncated_index_key(
+            Encoder::new(true),
+            None,
+            true,
+            &index,
+            table_id,
+            [Datum::new_int(k)].iter(),
+            Some(&IntHandle::new(handle).into()),
+        )
+        .expect("integer index key encodes");
+        assert!(!distinct);
         assert_eq!(
             hex(&key),
             expected,
@@ -1797,19 +1837,3 @@ fn non_unique_int_index_key_matches_go_gen_index_key() {
     assert_eq!(non_unique_index_value(), vec![0x30]);
 }
 
-#[test]
-fn common_row_key_in_caller_buffer_matches_owned_encoding() {
-    let mut scratch = [0xcc; 384];
-    for length in [0, 1, 8, 9, 96, 373] {
-        let handle = vec![0xff; length];
-        let expected = encode_row_key_with_handle(-42, &RecordHandle::Common(handle.clone()));
-        let key = encode_common_row_key_into(-42, &handle, &mut scratch).unwrap();
-        assert_eq!(key, expected);
-        assert_eq!(gen_table_record_prefix(-42), expected[..11]);
-        assert_eq!(&expected[11..11 + length], handle);
-        assert!(expected[11 + length..].iter().all(|byte| *byte == 0));
-    }
-    let before = scratch;
-    assert!(encode_common_row_key_into(-42, &[0xff; 374], &mut scratch).is_none());
-    assert_eq!(scratch, before);
-}

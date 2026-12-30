@@ -226,7 +226,6 @@ pub mod traffic;
 pub mod union_scan;
 pub mod view;
 
-pub use apply::ApplyExec;
 #[cfg(any(test, feature = "test-util"))]
 pub use ddl::run_create_table_on;
 #[cfg(any(test, feature = "test-util"))]
@@ -239,12 +238,12 @@ pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironment;
 pub use driver::{
     bind_statement, bound_parameter_values, check_bind,
     parameter_count, parsed_parameter_count,
-    plan_query_meta_stmt_with_subqueries, prepared_query_columns, PlannedResultColumns,
-    run_delete_in, run_delete_on, run_delete_stmt, run_delete_stmt_with_physical, run_insert_in,
-    run_insert_on, run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,
+    prepared_query_columns, PlannedResultColumns,
+    run_delete_stmt, run_delete_stmt_with_physical, 
+    run_insert_stmt, run_insert_stmt_with_physical,
     run_select, run_select_meta_in, run_select_meta_on,
-    run_select_on, run_set_opr_stmt,
-    run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical,
+    run_select_on, 
+    run_update_stmt, run_update_stmt_with_physical,
     ImportSelectSource, SelectMeta,
 };
 use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
@@ -266,6 +265,13 @@ use tidb_sessionctx::explain_format::ExplainFormat;
 pub fn statement_store(ctx: &StmtContext) -> std::sync::Arc<dyn tidb_kv::storage::TableStorage> {
     ctx.txn_store()
         .expect("a statement runs over its session's transaction store")
+}
+
+/// Go `store.GetClient()` for a reader, which needs a coprocessor.
+pub(crate) fn cop_client(
+    store: &dyn tidb_kv::storage::TableStorage,
+) -> Result<std::sync::Arc<dyn tidb_kv::Client>, ExecError> {
+    store.get_client().ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))
 }
 
 /// [`statement_store`] borrowed, for a caller that only calls its `&self`
@@ -342,7 +348,7 @@ pub use mem_table::MemTableSourceExec;
 pub use mpp_query::MppQueryInfo;
 pub use projection::ProjectionExec;
 pub use selection::SelectionExec;
-use tidb_sessionctx::{scanner_sql_mode, LockedTables, RetryInfo, RowIdShardGenerator, StatementClass, StmtContext, StmtContextSessionState};
+use tidb_sessionctx::{LockedTables, RetryInfo, RowIdShardGenerator, StatementClass, StmtContext, StmtContextSessionState};
 use tidb_stmtctx::{PlanSource, ProcessPlanInfo, StoredPlan};
 use tidb_variable::session_vars::DdlReorgVars;
 use tidb_variable::MdlRelatedTableRecorder;
@@ -375,11 +381,13 @@ pub mod cluster_analyze_seam;
 use tidb_infoschema::tidb_decode_key::TidbDecodeKeySnapshot;
 
 /// Go `ExecStmt.Exec` immediately after `buildExecutor` and before
-/// `openExecutor`, once per statement: `checkMaxExecutionTimeExceeded`
+/// `openExecutor`, once per statement: `SetProcessInfo` with the timeout the
+/// statement's hints and variables give it, `checkMaxExecutionTimeExceeded`
 /// rejects a statement whose deadline passed while it was planned, then
 /// `breakpoint.Inject(a.Ctx, sessiontxn.BreakPointBeforeExecutorFirstRun)`.
 pub(crate) fn notify_before_executor_first_run(ctx: &StmtContext) -> Result<(), DriverError> {
     if ctx.claim_before_executor_first_run() {
+        select_lock::set_max_execution_deadline(ctx);
         select_lock::check_max_execution_time_exceeded(ctx)?;
         tidb_breakpoint::inject_stored_value(ctx.breakpoint_notify(), "beforeExecutorFirstRun");
     }

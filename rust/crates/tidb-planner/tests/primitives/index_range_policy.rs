@@ -12,121 +12,45 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Direct source-contract tests for the index row-count fast-path predicate.
+//! Go `TestCanSkipIndexEstimation`: the ranges and indexes whose estimate is
+//! the table's realtime row count.
 
-use tidb_planner_cardinality::index_range_policy::{can_skip_index_estimation, is_full_range_including_nulls, IndexRangeShape, RangeBoundKind};
+use tidb_datatype::Datum;
+use tidb_planner_cardinality::index_range_policy::can_skip_index_estimation;
 use tidb_planner_property::stats_info::IndexRangePolicy;
+use tidb_ranger::types::Range;
 
-fn full_range() -> IndexRangeShape {
-    IndexRangeShape::new(
-        [RangeBoundKind::Null],
-        [RangeBoundKind::MaxValue],
-        false,
-        false,
-    )
+fn range(low: &[Datum], high: &[Datum], low_exclude: bool, high_exclude: bool) -> Range {
+    Range { low_val: low.to_vec().into(), high_val: high.to_vec().into(), low_exclude, high_exclude, ..Range::default() }
 }
 
-/// Directly preserves the full-range/null-boundary cases in
-/// `TestCanSkipIndexEstimation` (`pkg/planner/cardinality/selectivity_test.go:541`).
+fn full_range() -> Range {
+    range(&[Datum::Null], &[Datum::MaxValue], false, false)
+}
+
+fn skips(range: Range) -> bool {
+    can_skip_index_estimation(IndexRangePolicy::default(), &[range])
+}
+
 #[test]
 fn full_range_including_nulls_is_the_only_fast_path_range() {
-    assert!(is_full_range_including_nulls(&full_range()));
-    assert!(can_skip_index_estimation(
-        IndexRangePolicy::default(),
-        &[full_range()]
-    ));
-
-    let composite_full = IndexRangeShape::new(
-        [RangeBoundKind::Null, RangeBoundKind::Null],
-        [RangeBoundKind::MaxValue, RangeBoundKind::MaxValue],
-        false,
-        false,
-    );
-    assert!(is_full_range_including_nulls(&composite_full));
-    let bounded_placeholder = IndexRangeShape::new(
-        [RangeBoundKind::Value],
-        [RangeBoundKind::Value],
-        false,
-        false,
-    );
-    assert!(can_skip_index_estimation(
-        IndexRangePolicy::default(),
-        &[bounded_placeholder, composite_full]
-    ));
-
-    let not_null = IndexRangeShape::new(
-        [RangeBoundKind::MinNotNull],
-        [RangeBoundKind::MaxValue],
-        false,
-        false,
-    );
-    assert!(!is_full_range_including_nulls(&not_null));
-    assert!(!can_skip_index_estimation(
-        IndexRangePolicy::default(),
-        &[not_null]
-    ));
-
-    let bounded = IndexRangeShape::new(
-        [RangeBoundKind::Value],
-        [RangeBoundKind::Value],
-        false,
-        false,
-    );
-    assert!(!is_full_range_including_nulls(&bounded));
-    assert!(!can_skip_index_estimation(
-        IndexRangePolicy::default(),
-        &[bounded]
-    ));
-
-    let exclusive_null = IndexRangeShape::new(
-        [RangeBoundKind::Null],
-        [RangeBoundKind::MaxValue],
-        true,
-        false,
-    );
-    assert!(!is_full_range_including_nulls(&exclusive_null));
-    assert!(!can_skip_index_estimation(
-        IndexRangePolicy::default(),
-        &[exclusive_null]
-    ));
+    let composite_full = range(&[Datum::Null, Datum::Null], &[Datum::MaxValue, Datum::MaxValue], false, false);
+    let bounded = range(&[Datum::Int(1)], &[Datum::Int(10)], false, false);
+    assert!(skips(full_range()));
+    assert!(can_skip_index_estimation(IndexRangePolicy::default(), &[bounded.clone(), composite_full]));
+    assert!(!skips(bounded));
+    assert!(!skips(range(&[Datum::MinNotNull], &[Datum::MaxValue], false, false)), "NULL is left out");
+    assert!(!skips(range(&[Datum::Null], &[Datum::MaxValue], true, false)), "NULL is excluded");
+    assert!(!skips(range(&[Datum::Null], &[Datum::MaxValue], false, true)));
+    assert!(!skips(range(&[], &[], false, false)));
+    assert!(!skips(range(&[Datum::Null, Datum::Null], &[Datum::MaxValue], false, false)), "unequal widths");
+    assert!(!can_skip_index_estimation(IndexRangePolicy::default(), &[]));
 }
 
 #[test]
 fn index_metadata_disables_the_full_range_fast_path() {
-    assert!(!can_skip_index_estimation(
-        IndexRangePolicy {
-            has_condition: true,
-            is_multi_value: false,
-        },
-        &[full_range()]
-    ));
-    assert!(!can_skip_index_estimation(
-        IndexRangePolicy {
-            has_condition: false,
-            is_multi_value: true,
-        },
-        &[full_range()]
-    ));
-}
-
-#[test]
-fn malformed_or_empty_ranges_never_claim_full_coverage() {
-    let empty = IndexRangeShape::new([], [], false, false);
-    assert!(!is_full_range_including_nulls(&empty));
-
-    let mismatched = IndexRangeShape::new(
-        [RangeBoundKind::Null, RangeBoundKind::Null],
-        [RangeBoundKind::MaxValue],
-        false,
-        false,
-    );
-    assert!(!is_full_range_including_nulls(&mismatched));
-
-    let exclusive_high = IndexRangeShape::new(
-        [RangeBoundKind::Null],
-        [RangeBoundKind::MaxValue],
-        false,
-        true,
-    );
-    assert!(!is_full_range_including_nulls(&exclusive_high));
+    for (has_condition, is_multi_value) in [(true, false), (false, true)] {
+        let policy = IndexRangePolicy { has_condition, is_multi_value };
+        assert!(!can_skip_index_estimation(policy, &[full_range()]));
+    }
 }

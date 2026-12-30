@@ -284,19 +284,6 @@ impl AggFunctionMode {
         }
     }
 
-    /// The inverse of [`AggFunctionMode::ordinal`]. `None` for a discriminant
-    /// the source enum does not define.
-    #[must_use]
-    pub const fn from_ordinal(value: i32) -> Option<Self> {
-        match value {
-            0 => Some(Self::Complete),
-            1 => Some(Self::Final),
-            2 => Some(Self::Partial1),
-            3 => Some(Self::Partial2),
-            4 => Some(Self::Dedup),
-            _ => None,
-        }
-    }
 }
 
 /// Go `IsMaxMinCount` (`aggregation.go:233`).

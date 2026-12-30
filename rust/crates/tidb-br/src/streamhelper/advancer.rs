@@ -24,6 +24,7 @@ use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::{Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_objstore::storeapi::Storage;

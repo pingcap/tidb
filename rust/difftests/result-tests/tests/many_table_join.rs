@@ -136,7 +136,7 @@ fn open() -> Session {
         .run("create database if not exists many_table_join")
         .expect("create database");
     session
-        .select_database("many_table_join")
+        .use_db("many_table_join")
         .expect("use database");
     for table in TABLES {
         let suffix = &table[1..];

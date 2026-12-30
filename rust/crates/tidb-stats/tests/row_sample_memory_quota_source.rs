@@ -127,7 +127,7 @@ fn source_bernoulli_merge_combines_scan_facts_and_samples() {
 fn source_destroy_releases_only_the_fm_sketch_slice() {
     let mut collector = collect_ints(&[1]);
     let before = collector.clone().to_proto();
-    collector.destroy();
+    collector.destroy_and_put_to_pool();
     let after = collector.clone().to_proto();
     assert_eq!(after.count, before.count);
     assert_eq!(after.null_counts, before.null_counts);

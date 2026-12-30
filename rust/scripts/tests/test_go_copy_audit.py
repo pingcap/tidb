@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPEC = importlib.util.spec_from_file_location("go_copy_audit", os.path.join(HERE, "..", "go-copy-audit.py"))
@@ -105,17 +106,28 @@ RIGHT = """fn {name}(it: &It) -> u64 {{
 # Other functions, so that a word of the planted ones is a rare one.
 CROWD = {"crowd/src/lib.rs": "".join(
     f"fn job{i}(it: &It) {{\n    it.make{i}();\n    it.take{i}();\n}}\n" for i in range(300))}
+# Part of a function, long enough to have a name of its own.
+PIECE = """    let mut job = Job::queued({schema}, it.table);
+    job.priority = it.priority.unwrap_or(LOWEST);
+    job.owner = it.session.user_name().to_owned();
+    job.deadline = it.clock.after(it.timeout);
+    job.labels.extend(it.labels.iter().cloned());
+"""
 STAGES = "Queued Planned Running Paused Draining Finished".split()
 ROWS = "".join(f'    ("{word}", {i}),\n' for i, word in enumerate("alter create drop index insert select show update".split()))
 
 
 class GoCopyAudit(unittest.TestCase):
-    def found(self, rust, go=None, client=None):
-        return set(self.copies(rust, go, client))
+    def found(self, rust, go=None, client=None, client_go=None):
+        """The copies; a planted function has no caller."""
+        return {(kind, key) for kind, key in self.copies(rust, go, client, client_go) if kind != "dead"}
 
-    def copies(self, rust, go=None, client=None):
+    def copies(self, rust, go=None, client=None, client_go=None):
+        """`client_go` is client-go at the version go.mod names."""
+        module = {"go.mod": "module x\n\nrequire (\n\tgithub.com/tikv/client-go/v2 v2.1.0\n)\n"} if client_go else {}
         with tempfile.TemporaryDirectory() as root:
-            for base, sources in (("crates", rust), ("go/pkg", go or {}), ("tikv-client-rs", client or {})):
+            for base, sources in (("crates", rust), ("go/pkg", go or {}), ("tikv-client-rs", client or {}), ("go", module),
+                                  ("mod/github.com/tikv/client-go/v2@v2.1.0", client_go or {})):
                 for path, text in sources.items():
                     path = os.path.join(root, base, path)
                     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -124,7 +136,8 @@ class GoCopyAudit(unittest.TestCase):
             before = audit.CRATES, audit.CLIENT
             audit.CRATES, audit.CLIENT = os.path.join(root, "crates"), os.path.join(root, "tikv-client-rs")
             try:
-                return audit.copies(os.path.join(root, "go"))
+                with mock.patch.dict(os.environ, GOMODCACHE=os.path.join(root, "mod")):
+                    return audit.copies(os.path.join(root, "go"))
             finally:
                 audit.CRATES, audit.CLIENT = before
 
@@ -159,6 +172,17 @@ class GoCopyAudit(unittest.TestCase):
 
     def test_an_edited_copy_in_one_crate(self):
         self.assertIn(("near", "a::add_rule a::put_rule"), self.found({"a/src/lib.rs": ADD + EDITED}))
+
+    def test_the_client_compared_with_itself(self):
+        client = {"src/lib.rs": "/// client-go `addRule`.\n" + ADD + "/// client-go `putRule`.\n" + EDITED}
+        copy = "near", "tikv-client-rs::add_rule tikv-client-rs::put_rule"
+        self.assertIn(copy, self.found({}, client=client))
+        # client-go has both.
+        body = "func %s(rule *Rule) error {\n\tif err := rule.Valid(); err != nil {\n\t\treturn err\n\t}\n\treturn insert(rule)\n}\n"
+        theirs = {"rules/rules.go": "package rules\n" + body % "addRule" + body % "putRule"}
+        self.assertNotIn(copy, self.found({}, client=client, client_go=theirs))
+        # TiDB's functions of these names are not the client's.
+        self.assertIn(copy, self.found({}, go=theirs, client=client))
 
     def test_a_tiny_helper_in_two_crates(self):
         self.assertIn(("tiny", "a::is_blank b::no_text"), self.found({
@@ -204,6 +228,62 @@ class GoCopyAudit(unittest.TestCase):
         two = "fn rank(it: &It) -> usize {\n    let all = [\n" + "".join(f"        {kind},\n" for kind in kinds) + "    ];\n    all.position(it)\n}\n"
         self.assertEqual(self.words(one, two), {})
 
+    def test_the_words_of_the_enums_own_name_do_not_count(self):
+        kinds = "Inner Outer Semi Anti".split()
+        enum = lambda name, kinds: f"enum {name} {{\n" + "".join(f"    {kind},\n" for kind in kinds) + "}\n"
+        one, two = enum("LogicalJoinType", kinds), enum("JoinType", [f"{kind}Join" for kind in kinds])
+        self.assertIn(("enum", "JoinType LogicalJoinType"), self.found({"a/src/lib.rs": one, "b/src/lib.rs": two}))
+        # Other words do.
+        two = enum("Phase", [f"{kind}Join" for kind in kinds])
+        self.assertNotIn("enum", {kind for kind, _ in self.found({"a/src/lib.rs": one, "b/src/lib.rs": two})})
+
+    def test_an_enum_every_caller_answers_by_hand(self):
+        cases = "Queued Planned Running Paused Draining Finished Failed Lost".split()
+        enum = "enum Outcome {\n" + "".join(f"    {case},\n" for case in cases) + "}\n"
+        answer = lambda name, step: f"fn {name}(it: &Outcome, job: &mut Job) {{\n    match it {{\n" + "".join(
+            f"        Outcome::{case} => job.{step}{i}(),\n" for i, case in enumerate(cases)) + "    }\n}\n"
+        callers = [answer(name, step) for name, step in (("add_index", "index"), ("modify", "column"), ("reorganize", "part"))]
+        self.assertIn(("match", "a::Outcome"), self.found({"a/src/lib.rs": enum + "".join(callers)}))
+        self.assertNotIn(("match", "a::Outcome"), self.found({"a/src/lib.rs": enum + "".join(callers[:2])}))
+        # The enum's own methods answer for it.
+        own = enum + "impl Outcome {\n" + "".join(callers) + "}\n"
+        self.assertNotIn(("match", "a::Outcome"), self.found({"a/src/lib.rs": own}))
+
+    def test_a_struct_filled_from_one_other_value(self):
+        names = "ansi_quotes strict_mode ignore_space high_not_precedence pipes_as_concat".split()
+        flags = "struct Flags {\n" + "".join(f"    {name}: bool,\n" for name in names) + "}\n"
+        fill = lambda value: "fn flags_of(mode: Mode, given: &Given) -> Flags {\n    Flags {\n" + "".join(
+            f"        {name}: {value.format(name)},\n" for name in names) + "    }\n}\n"
+        self.assertIn(("fill", "a::Flags@flags_of"), self.found({"a/src/lib.rs": flags + fill("mode.has_{}_mode()")}))
+        # Read from elsewhere, and a clone of the type itself.
+        self.assertNotIn("fill", {kind for kind, _ in self.found({"a/src/lib.rs": flags + fill("given.option(mode, 3)")})})
+        clone = "impl Flags {\n    fn copy(&self) -> Self {\n        Self {\n" + "".join(
+            f"            {name}: self.{name},\n" for name in names) + "        }\n    }\n}\n"
+        self.assertNotIn("fill", {kind for kind, _ in self.found({"a/src/lib.rs": flags + clone})})
+
+    def test_one_go_function_ported_whole_in_two_places(self):
+        go = {"x/x.go": "package x\n\nfunc Escape(name string, mode Mode) string {\n\treturn name\n}\n"}
+        bytes_form = """/// {doc}
+pub fn escape(name: &[u8], mode: Mode) -> Vec<u8> {{
+    let quote = mode.quote();
+    let mut out = vec![quote];
+    out.extend(name.iter().flat_map(|byte| std::iter::repeat_n(*byte, 1 + usize::from(*byte == quote))));
+    out
+}}
+"""
+        text_form = """/// {doc}
+pub fn quoted_name(name: &str, ansi: bool) -> String {{
+    let mark = if ansi {{ '"' }} else {{ '`' }};
+    let twice: String = [mark, mark].iter().collect();
+    format!("{{mark}}{{}}{{mark}}", name.replace(mark, &twice))
+}}
+"""
+        found = lambda one, two: {kind for kind, _ in self.found(
+            {"a/src/lib.rs": bytes_form.format(doc=one), "b/src/lib.rs": text_form.format(doc=two)}, go)}
+        self.assertIn("port", found("Go `x.Escape`.", "Go `Escape`: the name in quotes."))
+        # A part of it.
+        self.assertNotIn("port", found("Go `x.Escape`.", "Go `Escape`'s quote."))
+
     def test_a_list_kept_twice(self):
         table = TABLE.format(visible="", name="WORDS", rows=ROWS)
         arms = "fn code_of(word: &str) -> u32 {\n    match word {\n" + "".join(
@@ -240,6 +320,14 @@ class GoCopyAudit(unittest.TestCase):
         go = {"x/x.go": "package x\n\ntype Stage int\n\ntype Phase int\n"}
         self.assertEqual(self.types(enum("Stage", STAGES), enum("Phase", STAGES), go), set())
 
+    def test_two_types_of_one_file(self):
+        # The second has a field more.
+        more = RECORD.format(name="PauseInfo", text="Arc<str>", number="i64").replace("    pub payload", "    pub attempts: u8,\n    pub payload")
+        source = RECORD.format(name="Pause", text="String", number="u64") + more
+        self.assertEqual(self.types(source, ""), {"a::Pause a::PauseInfo"})
+        go = {"x/x.go": "package x\n\ntype Pause struct {\n}\n\ntype PauseInfo struct {\n}\n"}
+        self.assertEqual(self.types(source, "", go), set())
+
     def test_a_record_declared_twice(self):
         rust = {"a/src/lib.rs": RECORD.format(name="Pause", text="String", number="u64"),
                 "b/src/lib.rs": RECORD.format(name="PauseInfo", text="Arc<str>", number="i64")}
@@ -249,12 +337,41 @@ class GoCopyAudit(unittest.TestCase):
               for package in ("one", "two")}
         self.assertNotIn(("type", "a::Pause b::PauseInfo"), self.found(rust, go))
 
+    def test_a_struct_of_the_model_written_again(self):
+        struct = lambda name, fields: f"pub struct {name} {{\n" + "".join(f"    pub {field}: u8,\n" for field in fields.split()) + "}\n"
+        model = {"tidb-model/src/lib.rs": struct("ColumnInfo", "id name offset field_type comment state")}
+        found = lambda name, fields, go=None: {key for kind, key in self.found({**model, "a/src/lib.rs": struct(name, fields)}, go)
+                                               if kind == "mirror"}
+        key = "a::DecodeColumn tidb-model::ColumnInfo"
+        self.assertEqual(found("DecodeColumn", "id name field_type is_pk_handle"), {key})
+        # Most of it is its own.
+        self.assertEqual(found("DecodeColumn", "id name field_type seen kept width"), set())
+        # Go declares it; but the model's own name is no excuse.
+        go = {"x/x.go": "package x\n\ntype DecodeColumn struct {\n}\n\ntype ColumnInfo struct {\n}\n"}
+        self.assertEqual(found("DecodeColumn", "id name field_type is_pk_handle", go), set())
+        self.assertEqual(found("ColumnInfo", "id name field_type is_pk_handle", go), {"a::ColumnInfo tidb-model::ColumnInfo"})
+
     def test_a_message_and_a_name_written_twice(self):
         rust = {f"{crate}/src/lib.rs": f'fn read_row_count(it: &Row) -> Result<u64, E> {{\n    it.count().ok_or_else(|| '
                 f'E::{crate.upper()}("the row has no count of its own", it.id()))\n}}\n' for crate in "ab"}
         found = self.found(rust)
         self.assertIn(("name", "read_row_count"), found)
         self.assertIn(("text", "the row has no count of its own"), found)
+
+    def test_a_message_of_one_go_function_written_by_two(self):
+        refusal = '    if it.busy() {{\n        return Err(refuse("the queue takes no more jobs", it));\n    }}\n    Ok({})\n'
+        rust = {"a/src/lib.rs": "".join(f"fn {name}(it: &It) -> Out {{\n{refusal.format(name)}}}\n" for name in ("push", "steal"))}
+        go = lambda times: {"x/x.go": "package x\n" + "".join(
+            f'\nfunc F{which}() error {{\n\treturn errors.New("the queue takes no more jobs")\n}}\n' for which in range(times))}
+        row = "again", "the queue takes no more jobs"
+        self.assertIn(row, self.found(rust))
+        self.assertIn(row, self.found(rust, go(1)))
+        self.assertNotIn(row, self.found(rust, go(2)))
+        # One text in two crates is `text`; a failpoint's path is no message.
+        apart = {f"{crate}/src/lib.rs": f"fn {name}(it: &It) -> Out {{\n{refusal.format(name)}}}\n" for crate, name in (("a", "push"), ("b", "steal"))}
+        self.assertEqual({kind for kind, key in self.found(apart) if key == row[1]}, {"text"})
+        path = {"a/src/lib.rs": rust["a/src/lib.rs"].replace("the queue takes no more jobs", "github.com/pingcap/tidb/pkg/x/theQueueTakesNoMoreJobs")}
+        self.assertNotIn("again", {kind for kind, _ in self.found(path)})
 
     def test_a_standard_library_function_written_again(self):
         source = 'fn read(s: &str) -> Result<i64, String> {{\n    s.parse().map_err(|_| format!("strconv.Atoi: parsing {{s:?}}: bad"))\n}}\n'.format()
@@ -270,7 +387,7 @@ class GoCopyAudit(unittest.TestCase):
         rust = {"a/src/lib.rs": "pub use one::pick_name;\n" + port.format(name="pick_name") + test}
         self.assertEqual(self.found(rust, called), {("idle", "a::pick_name")})
         # A test in the module does not hide the product code after it.
-        after = test.replace("    fn t", "    #[test]\n    fn t") + "fn run() { pick_name(1); }\n"
+        after = test.replace("    fn t", "    #[test]\n    fn t") + "fn main() { pick_name(1); }\n"
         self.assertEqual(self.found({"a/src/lib.rs": port.format(name="pick_name") + after}, called), set())
         loose = "#[test]\nfn t() { pick_name(1); }\n"
         self.assertEqual(self.found({"a/src/lib.rs": port.format(name="pick_name") + loose}, called), {("idle", "a::pick_name")})
@@ -278,17 +395,223 @@ class GoCopyAudit(unittest.TestCase):
         self.assertEqual(self.found({"a/src/lib.rs": port.format(name="choose")}, called), {("idle", "a::choose")})
         # Go only tests it too.
         self.assertEqual(self.found(rust, go), set())
-        # A caller in product code, or a trait whose caller is elsewhere.
-        rust["b/src/lib.rs"] = "fn run() { a::pick_name(1); }\n"
+        # A program that calls it, or a trait whose caller is elsewhere.
+        rust["b/src/main.rs"] = "fn main() { a::pick_name(1); }\n"
         self.assertEqual(self.found(rust, called), set())
-        rust = {"a/src/lib.rs": "impl Pick for It {\n" + port.format(name="pick_name") + "}\n"}
+        rust = {"a/src/lib.rs": "pub struct It;\nimpl Pick for It {\n" + port.format(name="pick_name") + "}\n",
+                "b/src/main.rs": "fn main() { a::run(a::It); }\n"}
         self.assertEqual(self.found(rust, called), set())
-        # One call of code the product uses is no second implementation.
-        rust = {"a/src/lib.rs": port.format(name="pick_name_in") + "fn run() { pick_name_in(1); pick_name_in(2); }\n"
-                + "/// Go `pickName`.\nfn pick_name(\n    a: i64,\n    b: i64,\n    c: i64,\n) -> i64 {\n    pick_name_in(\n        a,\n    )\n}\n"}
-        self.assertEqual(self.found(rust, called), set())
-        rust["a/src/lib.rs"] = rust["a/src/lib.rs"].replace("    pick_name_in(\n", "    let a = a + b;\n    pick_name_in(\n")
-        self.assertEqual(self.found(rust, called), {("idle", "a::pick_name")})
+
+    def test_types_no_program_reaches(self):
+        dead = lambda rust, go=None: {key for kind, key in self.copies(rust, go) if kind == "dead"}
+        kept = "pub struct Kept { inner: Inner }\nstruct Inner { id: u64 }\n"
+        rust = {"a/src/lib.rs": kept + "pub struct Spare { id: u64 }\nimpl Spare {}\n",
+                "b/src/main.rs": "pub use a::Spare;\nfn main() { let kept: Option<a::Kept> = None; }\n"}
+        # An import and its own `impl` are no use of it.
+        self.assertEqual(dead(rust), {"a::Spare"})
+        # A type of Go's is judged by its functions.
+        self.assertEqual(dead(rust, {"x/x.go": "package x\n\ntype Spare[T any] struct {\n}\n"}), set())
+        rust["b/src/main.rs"] = "fn main() { let kept: Option<(a::Kept, a::Spare)> = None; }\n"
+        self.assertEqual(dead(rust), set())
+        # A trait that only its implementations name, and whose methods nothing calls.
+        rust["a/src/lib.rs"] = kept + "pub trait Paged {\n    fn page(&self);\n}\nimpl<T: Copy> Paged for Kept<T> {\n    fn page(&self) {}\n}\n"
+        rust["b/src/main.rs"] = "use a::Paged;\nfn main() { let kept: Option<a::Kept> = None; }\n"
+        self.assertEqual(dead(rust), {"a::Paged"})
+        rust["b/src/main.rs"] = "use a::Paged;\nfn main() { let kept: a::Kept = None; kept.page(); }\n"
+        self.assertEqual(dead(rust), set())
+        rust["b/src/main.rs"] = "fn main() { let kept: Option<(a::Kept, &dyn a::Paged)> = None; }\n"
+        self.assertEqual(dead(rust), set())
+
+    def test_code_no_program_reaches(self):
+        body = "(it: &It) -> u64 {{\n        {call}(it);\n        it.count()\n    }}\n"
+        function = lambda name, call: f"pub fn {name}" + body.format(call=call)
+        dead = lambda rust: {key for kind, key in self.copies(rust) if kind == "dead"}
+        lib = function("first", "open") + function("second", "third") + function("third", "close")
+        rust = {"a/src/lib.rs": lib, "b/src/main.rs": "fn main() { a::first(1); }\n"}
+        # `third` is part of its caller, which has none.
+        self.assertEqual(dead(rust), {"a::second"})
+        # Of two that call each other, one stands for both.
+        rust["a/src/lib.rs"] = function("first", "open") + function("second", "third") + function("third", "second")
+        self.assertEqual(dead(rust), {"a::second"})
+        rust["a/src/lib.rs"] = lib
+        rust["b/src/main.rs"] = "use a::second as run;\nfn main() { a::first(1); run(2); }\n"
+        self.assertEqual(dead(rust), set())
+        # Its namesake in a crate that `b` does not name.
+        rust["c/src/lib.rs"] = function("second", "open")
+        self.assertEqual(dead(rust), {"c::second"})
+        # A method is reached if its type is too.
+        rust["c/src/lib.rs"] = "pub struct Heap;\nimpl Heap {\n    " + function("second", "open") + "}\n"
+        self.assertEqual(dead(rust), {"c::second"})
+        rust["b/src/main.rs"] += "type Kept = c::Heap;\n"
+        self.assertEqual(dead(rust), set())
+        # A call on a value is no call of a free function.
+        rust["c/src/lib.rs"] = function("second", "open")
+        rust["b/src/main.rs"] = "use c::Heap;\nfn main() { a::first(1).second(); }\n"
+        self.assertEqual(dead(rust), {"a::second", "c::second"})
+        # A method in a macro has a type the text does not name.
+        rust["c/src/lib.rs"] = "macro_rules! m { () => {\n    pub fn second(\n        mut self) -> u64 {\n        self.open();\n        1\n    }\n} }\n"
+        self.assertNotIn("c::second", dead(rust))
+        # The namesake in the caller's own file is the one it means.
+        rust = {"b/src/main.rs": "fn main() { a::run(); }\n"}
+        rust["a/src/lib.rs"] = "pub fn run() { second(1); }\n" + function("second", "open")
+        rust["a/src/other.rs"] = function("second", "close")
+        self.assertEqual({key for kind, key in self.copies(rust) if kind == "dead" and "other" in self.copies(rust)[kind, key][1]},
+                         {"a::second"})
+        rust["a/src/lib.rs"] = "pub fn run() { other::second(1); }\n" + function("second", "open")
+        self.assertEqual(dead(rust), set())
+        # But not under the other name its file imports the namesake with.
+        rust["a/src/lib.rs"] = "use other::second as shared;\npub fn run() { second(1); }\n" + function("second", "shared")
+        self.assertEqual(dead(rust), set())
+        rust["a/src/lib.rs"] = "pub fn run() { other::second(1); }\n" + function("second", "open")
+        # A file for tests.
+        rust["a/src/more.rs"] = "#![cfg(test)]\n" + function("fourth", "close")
+        self.assertEqual(dead(rust), set())
+        # A trait from elsewhere that has the name of one here.
+        rust = {"c/src/lib.rs": "pub trait Visitor { fn visit(&self); }\npub struct It;\nimpl other::Visitor for It {\n    "
+                + function("second", "open") + "}\n", "b/src/main.rs": "fn main() { let it: &dyn c::Visitor = &c::It; }\n"}
+        self.assertEqual(dead(rust), set())
+        # Support for tests has only tests to call it.
+        rust = {"c/src/lib.rs": function("mock_row", "open"), "b/src/main.rs": "fn main() {}\n"}
+        self.assertEqual(dead(rust), set())
+
+    def test_two_names_that_say_the_same(self):
+        has = "fn {}(expr: &Expr) -> bool {{\n    let mut found = false;\n    {}\n    found\n}}\n"
+        main = "fn main() { one(); a::NAMES; b::NAMES; has_agg(1); contains_aggregate_function(1); int_as_real(1); real_as_int(1); }\n"
+        rust = {"a/src/lib.rs": "pub " + has.format("has_agg", "expr.walk(&mut found);"),
+                "b/src/lib.rs": "pub " + has.format("contains_aggregate_function", "for it in expr { found |= it.agg; }"),
+                "c/src/main.rs": main}
+        twin = {("twin", "a::has_agg b::contains_aggregate_function")}
+        kinds = lambda rust, go=None: {found for found in self.found(rust, go) if found[0] == "twin"}
+        self.assertEqual(kinds(rust), twin)
+        # Go has both.
+        go = {"x/x.go": "package x\n\nfunc hasAgg() {\n}\n\nfunc containsAggregate() {\n}\n"}
+        self.assertEqual(kinds(rust, go), set())
+        # One calls the other; the other way round; another answer.
+        for one, two in ((("has_agg", "contains_aggregate_function(expr);"), None),
+                         (("int_as_real", "expr.a();"), ("real_as_int", "expr.b();"))):
+            changed = {**rust, "a/src/lib.rs": "pub " + has.format(*one)}
+            if two:
+                changed["b/src/lib.rs"] = "pub " + has.format(*two)
+            self.assertEqual(kinds(changed), set())
+        rust["b/src/lib.rs"] = rust["b/src/lib.rs"].replace("-> bool", "-> Vec<u64>")
+        self.assertEqual(kinds(rust), set())
+
+    def test_a_piece_repeated_in_one_crate(self):
+        piece = PIECE.format(schema="it.schema")
+        own = lambda word: "".join(f"    it.{word}{i}({i}, it.{word}_of{i}.len());\n" for i in range(9))
+        rust = {"a/src/lib.rs": f"fn open(it: &It) -> Job {{\n{own('open')}{piece}    job.seal()\n}}\n"
+                                f"fn close(it: &It, end: u64) -> bool {{\n{piece}{own('shut')}    job.finish(end)\n}}\n"}
+        found = {key for kind, key in self.found(rust) if kind == "part"}
+        self.assertEqual(found, {"a::close a::open"})
+        # Go repeats it as well.
+        words = "".join(f"\tjob.Set{i}(it.Get{i}())\n" for i in range(9))
+        go = {"x/x.go": f"package x\n\nfunc OpenJob(it int) int {{\n{words}\treturn 1\n}}\n\n"
+                        f"func CloseJob(it int) int {{\n{words}\treturn 2\n}}\n"}
+        rust = {"a/src/lib.rs": rust["a/src/lib.rs"].replace("fn open(", "/// Go `OpenJob`.\nfn open_job(")
+                .replace("fn close(", "/// Go `CloseJob`.\nfn close_job(")}
+        self.assertEqual({key for kind, key in self.found(rust, go) if kind == "part"}, set())
+        apart = {"x/x.go": go["x/x.go"].split("func CloseJob")[0] + "func CloseJob(it int) int {\n\treturn 2\n}\n"}
+        self.assertEqual({key for kind, key in self.found(rust, apart) if kind == "part"}, {"a::close_job a::open_job"})
+
+    def test_a_statement_written_as_text_and_as_bytes(self):
+        words = ("CREATE", "TABLE", "IF NOT", "LIKE", "AS OF", "ENGINE", "COMMENT", "CHARSET")
+        write = lambda call, b: "".join(f"    if it.has_{i} {{\n        out.{call}({b}\" {word} \");\n    }}\n" for i, word in enumerate(words))
+        rust = {"a/src/lib.rs": f"fn restore(it: &It, out: &mut String) {{\n    it.open(1);\n{write('push_str', '')}}}\n"
+                                f"fn restore_bytes(it: &It, out: &mut Vec<u8>) {{\n    it.seal();\n    it.shut(2, 3);\n{write('extend_from_slice', 'b')}}}\n"}
+        self.assertIn(("near", "a::restore a::restore_bytes"), self.found(rust))
+        self.assertTrue(audit.NO_REASON.search("text and bytes: a character set's bytes cannot go through a String"))
+
+    def test_a_piece_repeated_everywhere(self):
+        def kinds(count):
+            rust = {"a/src/lib.rs": "".join(
+                f"fn step{i}(it: &It) -> u64 {{\n    it.only{i}();\n    let zone = Zone::of(Session::here(Flags::strict(Depth::most(Some(Limit::none(Clock::now()))))));\n"
+                f"    zone.left{i}()\n}}\n" for i in range(count))}
+            return {kind for kind, _ in self.found(rust)}
+        self.assertIn("idiom", kinds(audit.IDIOM + 1))
+        self.assertNotIn("idiom", kinds(audit.IDIOM - 1))
+
+    def test_a_helper_written_by_hand(self):
+        by_hand = (
+            ("tidb-ast", "restore_list", "for (i, one) in all.iter().enumerate() { if i > 0 { out.push_str(\", \"); } one.restore(out); }"),
+            ("tidb-parser", "parse_comma_list", "while self.is_op(\",\") { self.advance(); all.push(self.parse_one()?); }"),
+            ("tidb-parser", "parse_string_literal", "if token.kind != TokenKind::Str { return Err(self.refuse(token)); }"),
+            ("a", "find_column_info", "table.columns.iter_deref().find(|it| it.read().name.lowercase() == wanted)"),
+            ("a", "find_index_by_name", "table.indices.iter().find(|it| it.name.lowercase() == wanted)"),
+            ("a", "find_index_by_id", "table.indices.iter().find(|it| it.id == wanted)"),
+            ("a", "root_cause", "while let Some(next) = error.source() { error = next; }"),
+            ("a", "error_chain", "std::iter::successors(Some(error), |it| it.source())"),
+            ("a", "schema_and_name", "match path { [name] => (current_db, name), [schema, name] => (schema, name), _ => never() }"),
+            ("a", "selected_database", "if session.current_db().is_empty() { return Err(coded(ERR_NO_DB)); }"),
+            ("a", "column_2_exprs", "columns.iter().cloned().map(Expression::Column).collect()"),
+            ("a", "SqlWarn::of_error", "SqlWarn::from_error(level, error.code, error.message, error.identity)"),
+            ("a", "specific_access_denied", "tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&[name])"),
+            ("a", "static_type_or_bigint", "it.static_type().cloned().unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong))"),
+            ("a", "unsupported_ddl", "MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(text))"),
+            ("a", "Datum::get_string", "match row.get(0) { Some(Datum::String(it)) => String::from_utf8_lossy(it.bytes()).into_owned(), _ => none() }"),
+            ("a", "Datum::to_bytes_ref", "match it { Datum::Int(it) => it.to_string(), Datum::UInt(it) => it.to_string(), _ => none() }"),
+            ("a", "Datum::int_bits", "match row.first() { Some(Datum::Int(it)) => Some(*it), Some(Datum::UInt(it)) => Some(*it as i64), _ => None }"),
+            ("a", "SqlArg", "match self { Self::Text(it) => tidb_sqlescape::SqlArg::string(it.as_bytes()), Self::Id(it) => tidb_sqlescape::SqlArg::Signed(*it) }"),
+            ("tidb-model", "impl_go_json_merge_object!", "while let Some(key) = map.next_key::<String>()? { read(key, map)?; }"),
+            ("a", "PooledSession", "let sess_ctx = pool.get()?; let out = read(&sess_ctx); pool.put(sess_ctx); out"),
+            ("a", "with_truncate_level", "flags.with_ignore_truncate_err(level == Level::Ignore).with_truncate_as_warning(level == Level::Warn)"),
+        )
+        self.assertEqual([helper for _, helper, _ in by_hand], [helper for helper, *_ in audit.HAND])
+        for crate, helper, code in by_hand:
+            body = f"fn work(it: &It) {{\n    {code}\n}}\n"
+            with self.subTest(helper):
+                self.assertIn(("hand", f"{helper} {crate}::work@own.rs"), self.found({f"{crate}/src/own.rs": body}))
+                home = next(home for name, home, *_ in audit.HAND if name == helper)
+                home += "it.rs" if home.endswith("/") else ""
+                self.assertNotIn("hand", {kind for kind, _ in self.found({home: body})})
+
+    def test_a_wait_group_of_our_own(self):
+        source = "struct TaskWaitGroup {\n    left: Mutex<usize>,\n}\n"
+        self.assertIn(("std", "sync.WaitGroup a"), self.found({"a/src/lib.rs": source}))
+        self.assertEqual(self.found({"tidb-goruntime/src/wait.rs": source}), set())
+
+    def test_a_go_pointer_of_our_own(self):
+        source = "pub struct SharedSettings<T>(Arc<RwLock<T>>);\n"
+        self.assertIn(("std", "a Go pointer a"), self.found({"a/src/lib.rs": source}))
+        self.assertEqual(self.found({"tidb-model/src/go_runtime.rs": source}), set())
+
+    def test_a_type_with_the_same_name_and_members(self):
+        rust = {f"{crate}/src/lib.rs": "pub struct ParsedRow {\n    pub id: i64,\n    pub row: Vec<Datum>,\n    pub length: usize,\n}\n"
+                for crate in "ab"}
+        self.assertIn("type", {kind for kind, _ in self.found(rust)})
+        go = {f"{package}/x.go": f"package {package}\n\ntype ParsedRow struct {{\n}}\n" for package in ("one", "two")}
+        self.assertNotIn("type", {kind for kind, _ in self.found(rust, go)})
+
+    def test_an_enum_turned_into_its_copy(self):
+        one = "pub enum Lane {\n    Fast,\n    Slow,\n    Parked,\n}\n"
+        two = "pub enum Track {\n    Fast,\n    Slow,\n    Parked,\n}\n"
+        turn = "fn {}(lane: a::Lane) -> Track {{\n    match lane {{\n        Lane::Fast => Track::Fast,\n        Lane::Slow => Track::Slow,\n        Lane::Parked => Track::Parked,\n    }}\n}}\n"
+        rust = {"a/src/lib.rs": one, "b/src/lib.rs": two + turn.format("track_of")}
+        self.assertIn(("cast", "Lane Track"), self.found(rust))
+        go = {"a/x.go": "package a\n\ntype Lane int\n\ntype Track int\n"}
+        self.assertNotIn(("cast", "Lane Track"), self.found(rust, go))
+        # Go converts once.
+        rust["c/src/lib.rs"] = turn.format("lane_track")
+        self.assertIn(("cast", "Lane Track"), self.found(rust, go))
+
+    def test_the_values_of_one_go_type_declared_twice(self):
+        # No function turns one into the other, and one is a number with constants.
+        one = "pub enum Lane {\n    Fast,\n    Slow,\n    HalfParked,\n}\n"
+        two = "pub struct Track(u8);\n\nimpl Track {\n    pub const FAST: Self = Self(0);\n    pub const SLOW: Self = Self(1);\n    pub const HALF_PARKED: Self = Self(2);\n}\n"
+        self.assertIn(("enum", "Lane Track"), self.found({"a/src/lib.rs": one, "b/src/lib.rs": two}))
+        go = {"a/x.go": "package a\n\ntype Lane int\n\ntype Track int\n"}
+        self.assertNotIn(("enum", "Lane Track"), self.found({"a/src/lib.rs": one, "b/src/lib.rs": two}, go))
+        other = one.replace("Fast", "Left").replace("Slow", "Right")
+        self.assertNotIn("enum", {kind for kind, _ in self.found({"a/src/lib.rs": one, "b/src/lib.rs": other.replace("Lane", "Side")})})
+
+    def test_a_table_of_names_written_twice(self):
+        one = "fn lane_text(lane: Lane) -> &'static str {\n    match lane {\n        Lane::Fast => \"FAST\",\n        Lane::Slow(_) => \"SLOW\",\n        Lane::Parked => \"PARKED\",\n    }\n}\n"
+        two = "fn write(out: &mut String, lane: &Lane) {\n    out.push_str(match lane {\n        Lane::Fast => \"fast\",\n        Lane::Parked => \"parked\",\n        Lane::Slow(by) => {\n            \"slow\"\n        }\n    });\n}\n"
+        self.assertIn(("rows", "a::lane_text b::write"), self.found({"a/src/lib.rs": one, "b/src/lib.rs": two}))
+        inverse = "fn lane_of(text: &str) -> Option<Lane> {\n    Some(match text {\n        \"fast\" => Lane::Fast,\n        \"slow\" => Lane::Slow(0),\n        \"parked\" => Lane::Parked,\n        _ => return None,\n    })\n}\n"
+        self.assertNotIn("rows", {kind for kind, _ in self.found({"a/src/lib.rs": one, "b/src/lib.rs": inverse})})
+        # The arguments of a call pair nothing.
+        calls = "fn log{}(&self) {{\n    self.field(Fast, \"fast\");\n    self.field(Slow, \"slow\");\n    self.field(Parked, \"parked\");\n}}\n"
+        self.assertNotIn("rows", {kind for kind, _ in self.found({"a/src/lib.rs": calls.format(1), "b/src/lib.rs": calls.format(2)})})
 
     def test_different_code_is_no_copy(self):
         self.assertEqual(self.found({"a/src/lib.rs": ADD, "b/src/lib.rs": COMPARE.format(

@@ -5,7 +5,7 @@
 use super::{Kernel, ScalarFunction, vec_eval};
 use crate::{Columns, EvalError};
 use std::cmp::Ordering;
-use tidb_ast::BinaryOp;
+use tidb_ast::Op;
 use tidb_chunk::{
     chunk::Chunk,
     column::{Column, RawCells},
@@ -230,7 +230,7 @@ fn string_as_time(
                 continue;
             }
             let text = result.get_bytes(i).to_vec();
-            let text = crate::builtin_ext::time_conversion_for_gl(as_date, text, ctx)?;
+            let text = crate::builtin_ext::do_time_conversion_for_gl(as_date, text, ctx)?;
             if j == 0 || (greatest && text > values[i]) || (!greatest && text < values[i]) {
                 values[i] = text;
             }
@@ -311,7 +311,7 @@ pub(super) fn compare(
     };
     if native_domain(domain) {
         let left = vec_eval::read_argument(&function.args[0], domain, ctx, input)?;
-        let int_null_eq = domain == EvalType::Int && op == BinaryOp::NullEq;
+        let int_null_eq = domain == EvalType::Int && op == Op::NullEq;
         if int_null_eq {
             result.resize_int64(input.num_rows(), false);
         }
@@ -327,7 +327,7 @@ pub(super) fn compare(
             result.resize_int64(input.num_rows(), false);
         }
         let merge_nulls =
-            op != BinaryOp::NullEq && left_selection.is_none() && right_selection.is_none();
+            op != Op::NullEq && left_selection.is_none() && right_selection.is_none();
         if merge_nulls {
             result.merge_nulls(&[left, right]);
         }
@@ -344,7 +344,7 @@ pub(super) fn compare(
                     let (a_null, b_null) =
                         (left_cells.is_null(left_row), right_cells.is_null(right_row));
                     if a_null || b_null {
-                        if op == BinaryOp::NullEq {
+                        if op == Op::NullEq {
                             *cell = i64::from(a_null && b_null).to_ne_bytes();
                         } else {
                             bitmap[row >> 3] &= !bit;
@@ -363,7 +363,7 @@ pub(super) fn compare(
     let right = vec_eval::argument(rhs, domain, ctx, input)?;
     let comparer = CompareFunc::of(domain, function.derived_collation());
     result.resize_int64(input.num_rows(), false);
-    if op != BinaryOp::NullEq {
+    if op != Op::NullEq {
         result.merge_nulls(&[&left, &right]);
     }
     for i in 0..input.num_rows() {

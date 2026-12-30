@@ -430,7 +430,7 @@ impl BasePlan {
 
     /// Go `Plan.GetNoncacheableReason()`.
     #[must_use]
-    pub fn noncacheable_reason(&self) -> &str {
+    pub fn get_noncacheable_reason(&self) -> &str {
         &self.noncacheable_reason
     }
 
@@ -574,7 +574,7 @@ impl std::error::Error for PlanError {}
 /// Go `base.JoinType` (`plan_base.go`): the join kinds a logical join and
 /// its physical alternatives carry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LogicalJoinType {
+pub enum JoinType {
     /// `InnerJoin`.
     Inner,
     /// `LeftOuterJoin`.
@@ -593,7 +593,7 @@ pub enum LogicalJoinType {
     FullOuter,
 }
 
-impl LogicalJoinType {
+impl JoinType {
     /// Go `IsOuterJoin`.
     #[must_use]
     pub const fn is_outer_join(self) -> bool {
@@ -738,10 +738,10 @@ mod tests {
     #[test]
     fn noncacheable_reason_keeps_the_first_writer() {
         let mut base = BasePlan::with_id(7, "Projection", 0);
-        assert_eq!(base.noncacheable_reason(), "");
+        assert_eq!(base.get_noncacheable_reason(), "");
         base.set_noncacheable_reason("uses now()");
         base.set_noncacheable_reason("second reason");
-        assert_eq!(base.noncacheable_reason(), "uses now()");
+        assert_eq!(base.get_noncacheable_reason(), "uses now()");
     }
 
     #[test]

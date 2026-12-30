@@ -113,7 +113,7 @@ fn mod_source_rows() {
 /// Unary operator applied to one datum through the same seam Go's
 /// `datumsToConstants(types.MakeDatums(arg)) + funcs[op].getFunction`
 /// drives: a one-argument op over an already-typed value.
-fn apply_unary_of(op: tidb_ast::UnaryOp, operand: Datum) -> Datum {
+fn apply_unary_of(op: tidb_ast::Op, operand: Datum) -> Datum {
     super::builtin(crate::scalar_function::unary_op_name(op), &[operand.clone()])
         .unwrap_or_else(|err| panic!("{op:?}({operand:?}) must evaluate: {err:?}"))
 }
@@ -126,16 +126,16 @@ fn apply_unary_of(op: tidb_ast::UnaryOp, operand: Datum) -> Datum {
 /// lands in the REAL domain).
 #[test]
 fn unary_op_kind_rows_match_source() {
-    use tidb_ast::UnaryOp;
+    use tidb_ast::Op;
     use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
 
     // NOT table.
-    assert_eq!(apply_unary_of(UnaryOp::Not, Datum::Int(1)), Datum::Int(0));
-    assert_eq!(apply_unary_of(UnaryOp::Not, Datum::Int(0)), Datum::Int(1));
-    assert_eq!(apply_unary_of(UnaryOp::Not, Datum::Null), Datum::Null);
+    assert_eq!(apply_unary_of(Op::NotSymbol, Datum::Int(1)), Datum::Int(0));
+    assert_eq!(apply_unary_of(Op::NotSymbol, Datum::Int(0)), Datum::Int(1));
+    assert_eq!(apply_unary_of(Op::NotSymbol, Datum::Null), Datum::Null);
     assert_eq!(
         apply_unary_of(
-            UnaryOp::Not,
+            Op::NotSymbol,
             Datum::new_mysql_bit(BinaryLiteral::from_uint(0, None))
         ),
         Datum::Int(1),
@@ -143,14 +143,14 @@ fn unary_op_kind_rows_match_source() {
     );
     assert_eq!(
         apply_unary_of(
-            UnaryOp::Not,
+            Op::NotSymbol,
             Datum::new_mysql_bit(BinaryLiteral::from_uint(1, None))
         ),
         Datum::Int(0)
     );
     assert_eq!(
         apply_unary_of(
-            UnaryOp::Not,
+            Op::NotSymbol,
             Datum::new_enum(MysqlEnum::new("a", 1), tidb_charset::Collation::Binary)
         ),
         Datum::Int(0),
@@ -158,7 +158,7 @@ fn unary_op_kind_rows_match_source() {
     );
     assert_eq!(
         apply_unary_of(
-            UnaryOp::Not,
+            Op::NotSymbol,
             Datum::new_set(MysqlSet::new("a", 1), tidb_charset::Collation::Binary)
         ),
         Datum::Int(0),
@@ -166,33 +166,33 @@ fn unary_op_kind_rows_match_source() {
     );
 
     // BitNeg table.
-    assert_eq!(apply_unary_of(UnaryOp::BitNeg, Datum::Null), Datum::Null);
+    assert_eq!(apply_unary_of(Op::BitNeg, Datum::Null), Datum::Null);
     assert_eq!(
-        apply_unary_of(UnaryOp::BitNeg, Datum::Int(-1)),
+        apply_unary_of(Op::BitNeg, Datum::Int(-1)),
         Datum::UInt(0)
     );
 
     // Minus table.
-    assert_eq!(apply_unary_of(UnaryOp::Minus, Datum::Null), Datum::Null);
+    assert_eq!(apply_unary_of(Op::Minus, Datum::Null), Datum::Null);
     assert_eq!(
-        apply_unary_of(UnaryOp::Minus, Datum::Real(1.0)),
+        apply_unary_of(Op::Minus, Datum::Real(1.0)),
         Datum::Real(-1.0)
     );
     assert_eq!(
-        apply_unary_of(UnaryOp::Minus, Datum::Int(1)),
+        apply_unary_of(Op::Minus, Datum::Int(1)),
         Datum::Int(-1)
     );
     assert_eq!(
-        apply_unary_of(UnaryOp::Minus, Datum::UInt(1)),
+        apply_unary_of(Op::Minus, Datum::UInt(1)),
         Datum::Int(-1),
         "unsigned minus promotes into the signed domain"
     );
     assert_eq!(
-        apply_unary_of(UnaryOp::Minus, Datum::new_string_datum("1.0")),
+        apply_unary_of(Op::Minus, Datum::new_string_datum("1.0")),
         Datum::Real(-1.0)
     );
     assert_eq!(
-        apply_unary_of(UnaryOp::Minus, Datum::new_bytes_datum(b"1.0".to_vec())),
+        apply_unary_of(Op::Minus, Datum::new_bytes_datum(b"1.0".to_vec())),
         Datum::Real(-1.0)
     );
 }
@@ -204,12 +204,12 @@ fn unary_op_kind_rows_match_source() {
 /// numerically after Go's TO_DAYS-like packing (`20091110230000` negated).
 #[test]
 fn unary_minus_temporal_and_decimal_operands_match_source() {
-    use tidb_ast::UnaryOp;
+    use tidb_ast::Op;
 
     // NewDecFromInt(1) -> -1: result must COMPARE equal to -1 decimal.
     let folded_minus_one = crate::Decimal::from_literal("-1");
     match apply_unary_of(
-        UnaryOp::Minus,
+        Op::Minus,
         Datum::Decimal(crate::Decimal::from_literal("1")),
     ) {
         Datum::Decimal(value) => {
@@ -223,7 +223,7 @@ fn unary_minus_temporal_and_decimal_operands_match_source() {
 
     // ZeroDuration -> decimal ZERO (`new(types.MyDecimal)`).
     let zero_duration = tidb_datatype::MySqlDuration::new(0, 0, 0, 0, 0).expect("zero duration");
-    match apply_unary_of(UnaryOp::Minus, Datum::Duration(zero_duration)) {
+    match apply_unary_of(Op::Minus, Datum::Duration(zero_duration)) {
         Datum::Decimal(value) => {
             assert!(
                 value.is_zero(),
@@ -246,7 +246,7 @@ fn unary_minus_temporal_and_decimal_operands_match_source() {
         0,
     )
     .expect("valid source datetime");
-    match apply_unary_of(UnaryOp::Minus, Datum::Time(time)) {
+    match apply_unary_of(Op::Minus, Datum::Time(time)) {
         Datum::Decimal(value) => {
             let want = crate::Decimal::from_literal("-20091110230000");
             assert!(
@@ -263,7 +263,7 @@ fn unary_minus_temporal_and_decimal_operands_match_source() {
 /// {BinaryLiteral(1) -> -1.0}): Go answers in the REAL domain.
 #[test]
 fn unary_minus_hybrid_and_binary_literal_kinds_match_source() {
-    use tidb_ast::UnaryOp;
+    use tidb_ast::Op;
     use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
 
     let cases = [
@@ -273,7 +273,7 @@ fn unary_minus_hybrid_and_binary_literal_kinds_match_source() {
     ];
     for operand in cases {
         assert_eq!(
-            apply_unary_of(UnaryOp::Minus, operand),
+            apply_unary_of(Op::Minus, operand),
             Datum::Real(-1.0),
             "unary minus should use Go's REAL signature for hybrid operands"
         );

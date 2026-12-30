@@ -41,47 +41,12 @@ impl CreateTableSplit {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
-impl crate::Visitable for CreateTableSplit {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { target, option } = self;
-        if !crate::Visitable::accept(target, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(option, visitor) {
-            return false;
-        }
-        let _ = target;
-        let _ = option;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { target, option } = self;
-        if !crate::Visitable::accept_ref(target, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(option, visitor) {
-            return false;
-        }
-        let _ = target;
-        let _ = option;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct CreateTableSplit { target, option });
 
 #[cfg(test)]
 mod tests {
     use crate::{
-        CreateTableSplit, CreateTableStmt, CreateTableTemporary, Expr,
+        CreateTableSplit, CreateTableStmt, TemporaryKeyword, Expr,
         SplitOption,
     };
 
@@ -89,7 +54,7 @@ mod tests {
     fn create_table_split_restores_before_on_commit() {
         let mut out = String::new();
         CreateTableStmt {
-            temporary: CreateTableTemporary::Global,
+            temporary: TemporaryKeyword::Global,
             on_commit_delete: true,
             if_not_exists: false,
             name: crate::name_path(["t"]),

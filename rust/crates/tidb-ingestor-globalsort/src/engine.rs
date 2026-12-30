@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_ingestor_engineapi::{
@@ -218,7 +219,7 @@ fn sort_kvs(kvs: &mut [KVPair], threads: usize) {
 
 /// Whether `error` is Go's `errors.Cause(err) == membuf.ErrCannotAcquireMemory`.
 fn is_cannot_acquire_memory(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |e| e.source()).any(|e| e.is::<ErrCannotAcquireMemory>())
+    tidb_terror::root_cause(error).is::<ErrCannotAcquireMemory>()
 }
 
 /// Go `Engine` (the external engine).

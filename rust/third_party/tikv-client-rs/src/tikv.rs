@@ -63,7 +63,7 @@ pub use crate::region_cache::{
 };
 #[doc(hidden)]
 pub use crate::region_cache::{
-    MixedReplicaSelection, ReplicaCandidate, ReplicaLiveness, StoreLoadStats,
+    MixedReplicaSelection, ReplicaCandidate, StoreLoadStats,
 };
 pub use crate::request::{
     api_v1_excluded_prefixes as codec_v1_exclude_prefixes, api_v2_prefixes as codec_v2_prefixes,
@@ -80,6 +80,7 @@ pub use crate::retry::{
 };
 pub use crate::store::{
     BatchCoprocessorStreamRequest, BatchCoprocessorStreamResponse, ClientEventListener,
+    ResourceControlPatch,
     EndpointType, KvClient as Client, KvConnect, KvRpcClient, MppStreamRequest, MppStreamResponse,
     RegionStore, Request, Store, TikvConnect,
 };
@@ -672,9 +673,12 @@ pub(crate) struct StoreRuntime<PdC: PdClient = PdRpcClient> {
 }
 
 impl<PdC: PdClient> StoreRuntime<PdC> {
+    /// `safe_point_kv` is client-go `NewKVStore`'s `spkv`: `None` opens the
+    /// compatible safe-point KV against PD's etcd when it is first needed.
     pub(crate) async fn new(
         pd: Arc<PdC>,
         endpoints: Vec<String>,
+        safe_point_kv: Option<Arc<dyn SafePointKv>>,
         config: &Config,
         safe_point_kv_prefix: String,
         keyspace_meta: Option<keyspacepb::KeyspaceMeta>,
@@ -692,7 +696,7 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
             safe_point: Arc::new(TxnSafePointCache::new(0, Instant::now())),
             safe_ts: RwLock::new(SafeTsState::default()),
             provider: RwLock::new(None),
-            compatible_loader: AsyncMutex::new(None),
+            compatible_loader: AsyncMutex::new(safe_point_kv),
             compatible_mode: AtomicBool::new(false),
             cancellation: Cancellation::default(),
             refresh_tasks: Arc::default(),
@@ -701,44 +705,6 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
             endpoints,
             security,
             safe_point_kv_prefix,
-            keyspace_meta,
-        });
-        let safe_point = runtime.load_txn_safe_point().await?;
-        runtime.safe_point.update(safe_point, Instant::now());
-        runtime.start_workers().await;
-        Ok(runtime)
-    }
-
-    /// [`Self::new`] with the compatible safe-point KV supplied rather than
-    /// opened against PD's etcd (client-go `NewKVStore`'s `spkv`).
-    pub(crate) async fn new_with_safe_point_kv(
-        pd: Arc<PdC>,
-        safe_point_kv: Arc<dyn SafePointKv>,
-        config: &Config,
-        keyspace_meta: Option<keyspacepb::KeyspaceMeta>,
-    ) -> Result<Arc<Self>> {
-        let cluster_id = pd.cluster_id().await;
-        let security = Arc::new(
-            config
-                .security_manager()
-                .map_err(|error| Error::StringError(error.to_string()))?,
-        );
-        let runtime = Arc::new(Self {
-            uuid: format!("tikv-{cluster_id}"),
-            cluster_id,
-            pd,
-            safe_point: Arc::new(TxnSafePointCache::new(0, Instant::now())),
-            safe_ts: RwLock::new(SafeTsState::default()),
-            provider: RwLock::new(None),
-            compatible_loader: AsyncMutex::new(Some(safe_point_kv)),
-            compatible_mode: AtomicBool::new(false),
-            cancellation: Cancellation::default(),
-            refresh_tasks: Arc::default(),
-            tasks: AsyncMutex::new(Vec::new()),
-            closed: AtomicBool::new(false),
-            endpoints: Vec::new(),
-            security,
-            safe_point_kv_prefix: String::new(),
             keyspace_meta,
         });
         let safe_point = runtime.load_txn_safe_point().await?;
@@ -1087,7 +1053,7 @@ async fn request_store_safe_ts(keyspace: Keyspace, store: &Store) -> Result<u64>
     ));
     let response = store
         .safe_ts_client
-        .dispatch_with_timeout(&request, Some(READ_TIMEOUT_SHORT))
+        .send_request(&request, None, Some(READ_TIMEOUT_SHORT), "")
         .await?
         .downcast::<kvrpcpb::StoreSafeTsResponse>()
         .map_err(|_| Error::StringError("invalid StoreSafeTS response type".to_owned()))?;
@@ -1204,6 +1170,7 @@ impl KvStore {
             StoreRuntime::new(
                 pd.clone(),
                 pd_endpoints,
+                None,
                 &config,
                 safe_point_kv_prefix,
                 pd.keyspace_meta().cloned(),
@@ -1224,7 +1191,7 @@ impl KvStore {
         let inner = TransactionClient::new_with_pd_client(pd.clone(), config.clone()).await?;
         let (inner, runtime) = finish_store_construction(
             inner,
-            StoreRuntime::new(pd.clone(), pd_endpoints, &config, String::new(), pd.keyspace_meta().cloned()).await,
+            StoreRuntime::new(pd.clone(), pd_endpoints, None, &config, String::new(), pd.keyspace_meta().cloned()).await,
         ).await?;
         inner.attach_safe_point_cache(runtime.safe_point_cache());
         Ok(Self { inner, runtime })
@@ -1275,7 +1242,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         };
         let (inner, runtime) = finish_store_construction(
             inner,
-            StoreRuntime::new_with_safe_point_kv(pd, safe_point_kv, &config, keyspace_meta).await,
+            StoreRuntime::new(pd, Vec::new(), Some(safe_point_kv), &config, String::new(), keyspace_meta).await,
         )
         .await?;
         inner.attach_safe_point_cache(runtime.safe_point_cache());
@@ -1574,12 +1541,12 @@ impl<PdC: PdClient> KvStore<PdC> {
             // client-go `interceptedClient.SendRequest`: the ctx's interceptor
             // (`interceptor.GetRPCInterceptorFromCtx`) runs around the send.
             let response = match crate::interceptor::get_rpc_interceptor_from_ctx(&trace_context) {
-                None => client.dispatch_with_timeout(&*request, Some(timeout)).await?,
+                None => client.send_request(&*request, None, Some(timeout), "").await?,
                 Some(interceptor) => {
                     let request: &dyn Request = &*request;
                     let client = &client;
                     let next: crate::interceptor::RpcNext<'_> = Arc::new(move || {
-                        Box::pin(client.dispatch_with_timeout(request, Some(timeout)))
+                        Box::pin(client.send_request(request, None, Some(timeout), ""))
                             as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
                     });
                     interceptor.wrap(address, request, next).await?
@@ -3077,7 +3044,7 @@ mod tests {
             matches!(error, Error::TransactionAbortedByGc(_)),
             "{error:?}"
         );
-        assert_eq!(stats.rpc_count(crate::SnapshotRpcCommand::Get), 1);
+        assert_eq!(stats.rpc_count(crate::CmdType::Get), 1);
         transaction.rollback().await.unwrap();
     }
 

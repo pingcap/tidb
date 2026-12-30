@@ -352,7 +352,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopShared<S> {
         } else if metadata.is_staleness {
             (ReplicaReadType::Mixed, true)
         } else {
-            (tidb_kv::map_replica_read_type(metadata.replica_read.raw()).into(), false)
+            (tidb_kv::driver::options::get_tikv_replica_read_type(metadata.replica_read), false)
         };
         ReplicaReadConfig {
             read_type,
@@ -471,11 +471,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // even when row-count paging is off.
             predicted_read_bytes: if metadata.paging.size_bytes == 0 { 0 } else { shared.ema.predict() },
             limiter: limiter.clone().map(|limiter| limiter as Arc<dyn tikv_client::RequestAttemptLimiter>),
-            // Go `getEndPointType(task.storeType)`.
-            endpoint_type: match metadata.store_type {
-                tidb_kv::StoreType::TiFlash => tikv_client::EndpointType::TiFlash,
-                _ => tikv_client::EndpointType::TiKv,
-            },
+            endpoint_type: crate::store::get_end_point_type(metadata.store_type),
             replica_read: shared.replica_read(&task),
             input_request_source: true,
             first_read_type: task.first_read_type,
@@ -1037,22 +1033,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // busy, the response is empty by design, skip the log for this
             // case.
             if any_response {
-                let region = region_of(&task);
-                let (start, end) = first_start_and_last_end(&task);
                 tidb_logutil::bg_logger().error(
                     "response of batched task missing",
-                    &[
-                        uint("id", task.task_id),
-                        uint("txnStartTS", metadata.start_ts),
-                        uint("regionID", region.0),
-                        uint("regionVer", region.2),
-                        uint("regionConfVer", region.1),
-                        uint("bucketsVer", task.buckets_version),
-                        int("rangeNums", task.ranges.len()),
-                        key_field("firstRangeStartKey", start),
-                        key_field("lastRangeEndKey", end),
-                        tidb_log::Field::string("storeAddr", task.store_addr.as_str()),
-                    ],
+                    &[&[uint("id", task.task_id)][..], &batched_task_fields(metadata.start_ts, &task)].concat(),
                 );
             }
             fallback += 1;
@@ -1125,22 +1108,13 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     /// Go `handleBatchCopOtherError`.
     #[cold]
     fn handle_batch_cop_other_error(&self, task: &RegionTaskEnvelope, other_error: String) -> NativeCopError {
-        let region = region_of(task);
-        let (start, end) = first_start_and_last_end(task);
         tidb_logutil::bg_logger().warn(
             "other error",
             &[
-                uint("txnStartTS", self.shared.metadata.start_ts),
-                uint("regionID", region.0),
-                uint("regionVer", region.2),
-                uint("regionConfVer", region.1),
-                uint("bucketsVer", task.buckets_version),
-                int("rangeNums", task.ranges.len()),
-                key_field("firstRangeStartKey", start),
-                key_field("lastRangeEndKey", end),
-                tidb_log::Field::string("storeAddr", task.store_addr.as_str()),
-                tidb_log::Field::string("error", format!("other error: {other_error}")),
-            ],
+                &batched_task_fields(self.shared.metadata.start_ts, task)[..],
+                &[tidb_log::Field::string("error", format!("other error: {other_error}"))],
+            ]
+            .concat(),
         );
         other_error_of(other_error)
     }
@@ -1207,7 +1181,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             let max_sleep_ms = u64::try_from(recovered.ttl.as_millis()).unwrap_or(u64::MAX);
             shared
                 .store
-                .backoff_lock_fast(backoffer, max_sleep_ms, tikv_client::error::protobuf_text(lock))?;
+                .backoff_with_max_sleep_txn_lock_fast(backoffer, max_sleep_ms, tikv_client::error::protobuf_text(lock))?;
         }
         Ok(())
     }
@@ -1397,6 +1371,23 @@ fn other_error_of(other_error: String) -> NativeCopError {
     } else {
         NativeCopError::Other(format!("other error: {other_error}"))
     }
+}
+
+/// What the logs of a batched task's failures name about it.
+fn batched_task_fields(start_ts: u64, task: &RegionTaskEnvelope) -> [tidb_log::Field; 9] {
+    let region = region_of(task);
+    let (start, end) = first_start_and_last_end(task);
+    [
+        uint("txnStartTS", start_ts),
+        uint("regionID", region.0),
+        uint("regionVer", region.2),
+        uint("regionConfVer", region.1),
+        uint("bucketsVer", task.buckets_version),
+        int("rangeNums", task.ranges.len()),
+        key_field("firstRangeStartKey", start),
+        key_field("lastRangeEndKey", end),
+        tidb_log::Field::string("storeAddr", task.store_addr.as_str()),
+    ]
 }
 
 /// The task's first start key and last end key, empty without ranges.

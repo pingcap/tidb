@@ -62,7 +62,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             }
             let mut job = self.table_job(ActionType::ACTION_TRUNCATE_TABLE, &schema, &stored);
             add_scatter_region(&mut job, self.context);
-            (job, add_index::partition_ids(&stored))
+            (job, add_index::get_partition_ids(&stored))
         };
         // `assignGIDsForJobs` draws the new table and partition ids.
         self.do_ddl_job2(
@@ -148,12 +148,7 @@ pub(super) fn on_truncate_table(
             args.new_partition_ids.set(GoSharedSlice::from_vec(ids));
         }
         active.job.fill_args(Some(args));
-        return Ok(PersistedDdlActionStep {
-            write: job_only_write(active.job.id, Vec::new()),
-            update_raw_args: true,
-            run_error: None,
-            reorg: None,
-        });
+        return Ok(super::add_index::waiting_step(&active.job));
     }
     let old_table_id = stored.id;
     let new_table_id = args.read().new_table_id.get();
@@ -183,7 +178,7 @@ pub(super) fn on_truncate_table(
     let mut old_partition_ids = Vec::new();
     let mut new_partition_ids = args.read().new_partition_ids.get().snapshot();
     if info.get_partition_info().is_some() {
-        old_partition_ids = add_index::partition_ids(&info);
+        old_partition_ids = add_index::get_partition_ids(&info);
         // The new partition ids, since all the old data is encoded with the
         // old ones and can no longer be accessed.
         new_partition_ids = truncate_table_by_reassign_partition_ids(txn, &info, new_partition_ids)?;
@@ -203,14 +198,13 @@ pub(super) fn on_truncate_table(
     // Go `getOldLabelRules` and `updateLabelRules`: the rules named for the
     // table and its partitions re-range over the new ids.
     let mut label_rules = LabelRuleSteps::new();
-    let label_table = LabelRuleTable::from_table_info(&info);
     let old_rules = label_rules::get_old_label_rules(
         label_rules.manager(),
         label_rules.codec(),
-        &label_table,
+        &info,
         &[&[old_table_id], old_partition_ids.as_slice()].concat(),
         &schema.go_to_lower(),
-        &label_table.name,
+        info.name.lowercase(),
     )
     .map_err(|error| {
         cancel_ddl_job(active, pd_step_error(Some("failed to get old label rules from PD"), error))
@@ -220,7 +214,7 @@ pub(super) fn on_truncate_table(
             label_rules::update_label_rules(
                 label_rules.codec(),
                 &schema.go_to_lower(),
-                &label_table,
+                &info,
                 &old_rules,
                 &[],
                 new_table_id,
@@ -271,7 +265,7 @@ pub(super) fn on_truncate_table(
         placement_bundles = tidb_placement::new_full_table_bundles(&policies, &info).map_err(|error| {
             cancel_ddl_job(
                 active,
-                DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())),
+                DdlPlanError::Admission(tidb_terror::MysqlError::unknown(error.to_string())),
             )
         })?;
     }
@@ -328,13 +322,8 @@ pub(super) fn on_truncate_table(
     write.created_id = Some(new_table_id);
     write.placement_bundles = placement_bundles;
     write.label_rules = label_rules.steps;
-    Ok(PersistedDdlActionStep {
-        write,
-        // Go `needUpdateRawArgs`: history and the delete range read these.
-        update_raw_args: true,
-        run_error: None,
-        reorg: None,
-    })
+    // Go `needUpdateRawArgs`: history and the delete range read these.
+    Ok(super::add_index::action_step(write))
 }
 
 /// Go `truncateTableByReassignPartitionIDs`: the partitions take `pids`,

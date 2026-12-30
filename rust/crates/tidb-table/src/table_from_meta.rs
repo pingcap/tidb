@@ -21,6 +21,7 @@
 //! plans against the table's indexes and handle, which a metadata-only
 //! stand-in does not carry.
 
+use tidb_autoid::AllocatorType;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -65,7 +66,7 @@ pub trait TableAutoIds: std::fmt::Debug + Send + Sync {
     /// sequence counter at all.
     ///
     /// `table` is a stored `TableInfo` whose `sequence` field is set.
-    fn sequence_allocator_for(&self, _db_id: i64, _table: &TableInfo) -> Option<SequenceDef> {
+    fn sequence_allocator_for(&self, _db_id: i64, _table: &GoShared<TableInfo>) -> Option<SequenceDef> {
         None
     }
 
@@ -100,19 +101,7 @@ pub struct LocalTableAutoIds {
     allocators: Mutex<LocalTableAutoIdMap>,
 }
 
-/// Which of a table's counters an allocator serves (Go
-/// `autoid.AllocatorType`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum AutoIdKind {
-    /// `AutoIncrementType`.
-    AutoIncrement,
-    /// `RowIDAllocType`, distinct from AUTO_INCREMENT under `SepAutoInc`.
-    RowId,
-    /// `AutoRandomType`.
-    AutoRandom,
-}
-
-type LocalTableAutoIdMap = std::collections::HashMap<(i64, AutoIdKind), (i64, TableAutoId)>;
+type LocalTableAutoIdMap = std::collections::HashMap<(i64, AllocatorType), (i64, TableAutoId)>;
 
 fn auto_id_step(table: &TableInfo) -> u64 {
     if table.auto_id_cache > 0 {
@@ -124,7 +113,7 @@ fn auto_id_step(table: &TableInfo) -> u64 {
 
 impl TableAutoIds for LocalTableAutoIds {
     fn allocator_for(&self, _db_id: i64, table: &TableInfo) -> TableAutoId {
-        local_allocator_for(&self.allocators, table, AutoIdKind::AutoIncrement)
+        local_allocator_for(&self.allocators, table, AllocatorType::AutoIncrement)
     }
 
     fn row_allocator_for(&self, _db_id: i64, table: &TableInfo) -> TableAutoId {
@@ -132,28 +121,28 @@ impl TableAutoIds for LocalTableAutoIds {
             &self.allocators,
             table,
             if table.sep_auto_inc() {
-                AutoIdKind::RowId
+                AllocatorType::RowId
             } else {
-                AutoIdKind::AutoIncrement
+                AllocatorType::AutoIncrement
             },
         )
     }
     fn random_allocator_for(&self, _db_id: i64, table: &TableInfo) -> TableAutoId {
-        local_allocator_for(&self.allocators, table, AutoIdKind::AutoRandom)
+        local_allocator_for(&self.allocators, table, AllocatorType::AutoRandom)
     }
 }
 
 fn local_allocator_for(
     allocators: &Mutex<LocalTableAutoIdMap>,
     table: &TableInfo,
-    kind: AutoIdKind,
+    kind: AllocatorType,
 ) -> TableAutoId {
     let mut allocators = allocators.lock().expect("local auto id map poisoned");
     if let Some((cache, allocator)) = allocators.get(&(table.id, kind)) {
         if *cache == table.auto_id_cache {
             return allocator.clone();
         }
-        let allocator = allocator.with_step(if kind == AutoIdKind::RowId {
+        let allocator = allocator.with_step(if kind == AllocatorType::RowId {
             tidb_autoid::get_step()
         } else {
             auto_id_step(table)
@@ -163,7 +152,7 @@ fn local_allocator_for(
     }
     let allocator = TableAutoId::over(
         Arc::new(tidb_autoid::LocalAutoIdStore::new()),
-        if kind == AutoIdKind::RowId {
+        if kind == AllocatorType::RowId {
             tidb_autoid::get_step()
         } else {
             auto_id_step(table)
@@ -283,18 +272,11 @@ fn unavailable_counter() -> tidb_autoid::AutoIdStoreError {
     )
 }
 
-/// Go `temptable.newTemporaryTableFromTableInfo`: a LOCAL temporary table's
-/// `TableInfo` as the session's table, under the real table id the caller
-/// drew from meta's global counter (`GenGlobalID`), public, over the
-/// session's own row memory, with the in-memory allocator Go mocks for it
+/// Go `tables.TableFromMeta` of a LOCAL temporary table: over the session's
+/// own row memory, with the in-memory allocator Go mocks for it
 /// (`autoid.NewAllocatorFromTempTblInfo`).
-pub fn new_temporary_table_from_table_info(
-    mut table: TableInfo,
-    table_id: i64,
-) -> Result<TableCommon, MysqlError> {
-    table.id = table_id;
-    table.state = SchemaState::PUBLIC;
-    let mut kv_table = cluster_table(&table, &AutoIdSource::Unavailable)?;
+pub fn local_temporary_table(table: &TableInfo) -> Result<TableCommon, MysqlError> {
+    let mut kv_table = cluster_table(table, &AutoIdSource::Unavailable)?;
     kv_table.use_local_temporary_auto_id();
     Ok(kv_table)
 }
@@ -479,18 +461,6 @@ fn load_columns(table: &TableInfo, columns: &[GoShared<tidb_model::ColumnInfo>])
     }
     let mut loaded = TableCommon::loaded(table.clone(), kv_columns);
     loaded.set_all_columns_public(!loaded.has_nonpublic_columns());
-    // A public column a MODIFY COLUMN is checking carries its changing type.
-    let changing: Vec<_> = loaded
-        .columns()
-        .iter()
-        .enumerate()
-        .filter_map(|(offset, column)| {
-            column.read().changing_field_type.as_ref().map(|changing| (offset, changing.read().clone()))
-        })
-        .collect();
-    for (offset, changing) in changing {
-        loaded.set_changing_field_type(offset, changing);
-    }
     Ok(loaded)
 }
 
@@ -578,24 +548,12 @@ fn init_table_indices(kv_table: &mut TableCommon, table: &TableInfo) -> Result<(
                     .gen_with_stack_by_args(&[index.name.original().into()]),
             ));
         }
-        // Go `IndexColumn.UseChangingType`: the parts cast to their column's
-        // changing type.
-        kv_table.set_changing_index_parts(
-            index.id,
-            index
-                .columns
-                .iter_deref()
-                .enumerate()
-                .filter(|(_, part)| part.read().use_changing_type)
-                .map(|(position, _)| position)
-                .collect(),
-        );
         let clustered_primary = table.has_clustered_index() && index.primary;
         let public = index.state == SchemaState::PUBLIC;
         if clustered_primary && !public {
             continue;
         }
-        let new_index = kv_index(&shared, kv_table.deletable_columns())?;
+        let new_index = kv_index(&shared, kv_table.deletable_cols())?;
         if public {
             kv_table.add_index(new_index, clustered_primary);
         } else {
@@ -908,7 +866,7 @@ pub fn partition_spec_for(
 
 /// Go `NewIndex`: one stored `IndexInfo` as the executor's `Index`, over
 /// `columns`, the table's Go `TableCommon.Columns`
-/// ([`TableCommon::deletable_columns`]).
+/// ([`TableCommon::deletable_cols`]).
 ///
 /// Each key part's offset is its Go `IndexColumn.Offset`, a position in
 /// `TableInfo.Columns`, which `columns` lists in order. Like Go, the offset
@@ -1362,6 +1320,6 @@ mod tests {
         assert_eq!(table.read_meta().name.lowercase(), "été");
         assert_eq!(table.columns().len(), 1);
         assert_eq!(table.writable_columns().count(), 2);
-        assert!(table.deletable_columns()[1].info.ptr_eq(&stored_column));
+        assert!(table.deletable_cols()[1].info.ptr_eq(&stored_column));
     }
 }

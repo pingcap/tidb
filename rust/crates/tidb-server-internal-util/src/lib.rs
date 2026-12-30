@@ -71,22 +71,18 @@ pub fn parse_length_encoded_int(bytes: &[u8]) -> Option<(u64, bool, usize)> {
 /// truncation (Go's `io.EOF`).
 pub fn parse_length_encoded_bytes(
     bytes: &[u8],
-) -> Result<(Option<Vec<u8>>, bool, usize), io::Error> {
-    let (length, is_null, consumed) = parse_length_encoded_int(bytes)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"))?;
+) -> Result<(Option<&[u8]>, bool, usize), io::Error> {
+    let eof = || io::Error::new(io::ErrorKind::UnexpectedEof, "EOF");
+    let (length, is_null, consumed) = parse_length_encoded_int(bytes).ok_or_else(eof)?;
     if length == 0 {
         return Ok((None, is_null, consumed));
     }
-
-    let length =
-        usize::try_from(length).map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"))?;
-    let end = consumed
-        .checked_add(length)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"))?;
-    let value = bytes
-        .get(consumed..end)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"))?;
-    Ok((Some(value.to_vec()), false, end))
+    let end = usize::try_from(length)
+        .ok()
+        .and_then(|length| consumed.checked_add(length))
+        .ok_or_else(eof)?;
+    let value = bytes.get(consumed..end).ok_or_else(eof)?;
+    Ok((Some(value), false, end))
 }
 
 /// Splits a null-terminated byte string into the prefix and the remainder.

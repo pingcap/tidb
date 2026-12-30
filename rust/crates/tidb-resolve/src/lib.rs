@@ -55,14 +55,6 @@ impl<N> NodeW<N> {
         Self { node, resolve_ctx }
     }
 
-    /// Go `CloneWithNewNode`.
-    pub fn clone_with_new_node<M>(&self, node: M) -> NodeW<M> {
-        NodeW {
-            node,
-            resolve_ctx: self.resolve_ctx.clone(),
-        }
-    }
-
     /// Go `GetResolveContext`.
     pub fn get_resolve_context(&self) -> GoShared<Context> {
         self.resolve_ctx.clone()
@@ -95,7 +87,7 @@ impl Context {
     }
 
     /// Go `GetTableNames`.
-    pub fn table_names(&self) -> &HashMap<TableIdentity, TableNameW> {
+    pub fn get_table_names(&self) -> &HashMap<TableIdentity, TableNameW> {
         &self.table_names
     }
 }

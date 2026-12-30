@@ -1072,7 +1072,7 @@ fn deferred_uniqueness_batch_binary_prepared_dml_shares_abort_policy() {
     assert_eq!(error.code, 8147, "{error:?}");
     assert!(!session.in_transaction());
     assert!(session.node().txn.explicit().is_none());
-    assert!(session.node().buffer.is_empty());
+    assert!(session.node().txn.buffer().is_empty());
     assert!(rows(&mut session, "SELECT * FROM t").is_empty());
 }
 
@@ -1882,6 +1882,15 @@ fn for_update_of_checks_its_targets_on_the_point_get_fast_path() {
             "FOR UPDATE OF references the base table name while the table is aliased. Use the alias 'ue' in OF to make the lock target explicit."
         ]]
     );
+    // Go's `warnKey` holds the lowercase names: one table named twice is one
+    // warning, on the point plan and on the ordinary one.
+    for sql in [
+        "SELECT ue.id FROM tfo ue WHERE ue.id = 1 FOR UPDATE OF tfo, TFO",
+        "SELECT ue.id FROM tfo ue WHERE ue.id > 0 FOR UPDATE OF tfo, TFO",
+    ] {
+        rows(&mut session, sql);
+        assert_eq!(warnings(&mut session).len(), 1, "{sql}");
+    }
     rows(
         &mut session,
         "SELECT ue.id FROM tfo ue WHERE ue.id = 1 FOR UPDATE OF ue",

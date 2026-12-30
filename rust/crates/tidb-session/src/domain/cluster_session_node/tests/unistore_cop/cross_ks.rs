@@ -36,7 +36,7 @@ fn test_manager() {
     ));
     validator.set_mdl_enabled(true);
     validator.update(
-        target.factory.transactions.fresh_timestamp().unwrap(),
+        target.factory.transactions.store().get_oracle().get_timestamp().unwrap(),
         0,
         catalog.schema_meta_version(),
         None,
@@ -45,13 +45,12 @@ fn test_manager() {
         keyspace: target.factory.store_keyspace().to_owned(),
         coordinator: Arc::default(),
         transactions: target.factory.transactions.clone(),
-        meta_store: target.factory.meta_store.get().unwrap().clone(),
+        store: target.factory.store.get().unwrap().clone(),
         info_cache: Arc::new(
             tidb_infoschema_issyncer::catalog_watch::InfoCache::new_for_cross_ks(catalog),
         ),
         schema_validator: validator,
         schema_pins: pins.clone(),
-        kv_client: target.factory.kv_client.clone(),
         mpp_client: target.factory.mpp_client.clone(),
         global_vars: Arc::new(tidb_domain_crossks::GlobalVarCache::new(
             tidb_gocontext::Context::background(),
@@ -178,7 +177,6 @@ fn test_manager() {
         None,
         info,
         Duration::from_secs(1),
-        target.factory.kv_client.clone(),
         target.factory.mpp_client.clone(),
         tidb_domain::global_sysvars::GlobalSysvars::new(),
     )
@@ -248,7 +246,6 @@ fn read_global_variables_of_target_keyspace() {
         None,
         target.factory.server_info.as_ref().unwrap().get_local_server_info(),
         Duration::from_secs(1),
-        target.factory.kv_client.clone(),
         target.factory.mpp_client.clone(),
         instance.clone(),
     )
@@ -348,7 +345,6 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
             .unwrap()
             .get_local_server_info(),
         Duration::from_secs(1),
-        target.factory.kv_client.clone(),
         target.factory.mpp_client.clone(),
         tidb_domain::global_sysvars::GlobalSysvars::new(),
     )
@@ -476,7 +472,6 @@ fn test_domain_acquire_ks_runtime_handle() {
                     None,
                     info.clone(),
                     Duration::from_secs(1),
-                    target.factory().kv_client.clone(),
                     target.factory().mpp_client.clone(),
                     tidb_domain::global_sysvars::GlobalSysvars::new(),
                 )
@@ -552,7 +547,6 @@ fn test_domain_acquire_ks_runtime_handle() {
         .factory()
         .install_cross_ks_factory(Arc::new({
             let opener = serving.transaction_opener();
-            let kv = serving.factory().kv_client.clone();
             let mpp = serving.factory().mpp_client.clone();
             let mut info = target
                 .factory()
@@ -569,7 +563,6 @@ fn test_domain_acquire_ks_runtime_handle() {
                     None,
                     info.clone(),
                     Duration::from_secs(1),
-                    kv.clone(),
                     mpp.clone(),
                     tidb_domain::global_sysvars::GlobalSysvars::new(),
                 )
@@ -675,7 +668,6 @@ fn test_manager_etcd() {
         Some(client.clone()),
         info,
         Duration::from_millis(500),
-        target.factory().kv_client.clone(),
         target.factory().mpp_client.clone(),
         tidb_domain::global_sysvars::GlobalSysvars::new(),
     )
@@ -804,11 +796,9 @@ fn test_manager_etcd() {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         // Go `GetAllDDLJobs` over the target's DDL session pool.
-        let jobs = tidb_ddl::ddl_history::with_pool_session(runtime.ddl_client.ddl_pool.as_ref(), |se| {
-            tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "job_id >= 0 order by job_id")
-                .map_err(|error| error.to_string())
-        })
-        .unwrap();
+        let se = tidb_ddl_build::session_pool::pooled_session(runtime.ddl_client.ddl_pool.as_ref()).unwrap();
+        let jobs = tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(&se.session(), "job_id >= 0 order by job_id").unwrap();
+        drop(se);
         if let Some(job) = jobs.iter().find(|job| job.table_id == table.read().id) {
             assert!(matches!(
                 job.state,
@@ -860,7 +850,7 @@ fn test_manager_etcd() {
 
     // Go TestManager's failed-bootstrap cleanup: no cached runtime,
     // registration/schema lease removed, client and target store closed.
-    let empty = tidb_ddl::embedded_store::in_process_stack_from_image_for_keyspace(
+    let empty = tidb_ddl::embedded_store::in_process_stack_from_image(
         &tidb_pd_client::ClusterSecurity::plaintext(),
         None,
         Some(tikv_client::proto::keyspacepb::KeyspaceMeta {
@@ -887,7 +877,6 @@ fn test_manager_etcd() {
         Some(client.clone()),
         info,
         Duration::from_millis(500),
-        None,
         None,
         tidb_domain::global_sysvars::GlobalSysvars::new(),
     );

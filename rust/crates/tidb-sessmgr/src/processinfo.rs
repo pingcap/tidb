@@ -67,7 +67,7 @@ pub struct ProcessInfo {
     /// Go `Info` (the SQL text).
     pub info: String,
     /// Go `RedactSQL`.
-    pub redact_sql: tidb_parser::RedactMode,
+    pub redact_sql: tidb_parser::RedactionMode,
     /// Go `Time` (statement start time).
     pub time: DateTime<Utc>,
     /// The monotonic reading embedded in a live Go `time.Time`. Test fixtures
@@ -136,7 +136,7 @@ impl Default for ProcessInfo {
             db: String::new(),
             digest: String::new(),
             info: String::new(),
-            redact_sql: tidb_parser::RedactMode::Disabled,
+            redact_sql: tidb_parser::RedactionMode::Disabled,
             time: zero_time(),
             started_instant: None,
             mem_tracker: None,

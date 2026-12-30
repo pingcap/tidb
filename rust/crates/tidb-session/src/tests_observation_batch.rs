@@ -190,6 +190,10 @@ fn observation_batch_persistent_sql_reads_memory_and_disk_and_flushes() {
     persistent::global_stmt_summary()
         .unwrap()
         .rotate(chrono::Utc::now());
+    // Go persists the rotated window in a goroutine of its own.
+    while !std::fs::read_to_string(&path).is_ok_and(|disk| disk.ends_with('\n') && disk.contains(digest.as_str())) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     session.run(sql).unwrap();
     let (_, history) = tests_support::query_text(&mut session, &format!("SELECT DIGEST FROM information_schema.STATEMENTS_SUMMARY_HISTORY WHERE DIGEST='{digest}'"));
     let cumulative_error = session
@@ -469,8 +473,8 @@ fn observation_batch_routed_completion_waits_for_durable_outcome() {
         before,
         "scratch SQL success is not a durable completion"
     );
-    session.finish_routed_statement_observation(false, 0);
-    session.finish_routed_statement_observation(false, 0);
+    session.finish_routed_statement_observation(false, 0, None);
+    session.finish_routed_statement_observation(false, 0, None);
     assert_eq!(summary_execution_count(sql), before + 1);
     let (_, digest) = normalize_statement_digest(sql);
     let (_, rows) = tests_support::query_text(
@@ -550,7 +554,7 @@ fn observation_batch_dml_scratch_success_waits_for_durable_failure() {
     session.begin_routed_statement_observation(sql, &stmt);
     session.run_parsed(stmt.clone(), sql).unwrap();
     assert_eq!(summary_execution_count(sql), before);
-    session.finish_routed_statement_observation(false, 0);
+    session.finish_routed_statement_observation(false, 0, None);
     assert_eq!(summary_execution_count(sql), before + 1);
     let (_, digest) = normalize_statement_digest(sql);
     let (_, rows) = tests_support::query_text(&mut session, &format!("SELECT SUM_ERRORS,AVG_AFFECTED_ROWS FROM information_schema.STATEMENTS_SUMMARY WHERE DIGEST='{digest}'"));
@@ -576,7 +580,7 @@ fn observation_batch_durable_named_execute_keeps_retained_sql() {
     session.begin_routed_statement_observation(execute_sql, &stmt);
     session.run(execute_sql).unwrap();
     assert_eq!(summary_execution_count(sql), before);
-    session.finish_routed_statement_observation(true, 1);
+    session.finish_routed_statement_observation(true, 1, None);
     assert_eq!(summary_execution_count(sql), before + 1);
     let (_, digest) = normalize_statement_digest(sql);
     let (_, rows) = tests_support::query_text(&mut session, &format!("SELECT PREPARED,AVG_AFFECTED_ROWS FROM information_schema.STATEMENTS_SUMMARY WHERE DIGEST='{digest}'"));
@@ -775,8 +779,8 @@ fn observation_batch_routed_prelock_failure_counts_one_execution() {
     session.begin_routed_statement_observation(sql, &stmt);
     session.notify_before_executor_first_run();
     session.notify_before_executor_first_run();
-    session.finish_routed_statement_observation(false, 0);
-    session.finish_routed_statement_observation(false, 0);
+    session.finish_routed_statement_observation(false, 0, None);
+    session.finish_routed_statement_observation(false, 0, None);
     let data = session.statement_stats.take();
     disable_top_sql();
     let (_, digest) = normalize_statement_digest(sql);

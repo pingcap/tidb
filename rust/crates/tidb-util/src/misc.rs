@@ -15,6 +15,7 @@
 //! Go `pkg/util/misc.go`: the statement-level helpers of the root `util`
 //! package.
 
+use tidb_gocontext::GoContext as _;
 use tidb_datatype::DateModes;
 use tidb_model::ColumnInfo;
 

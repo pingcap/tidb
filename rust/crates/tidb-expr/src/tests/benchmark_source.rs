@@ -68,7 +68,7 @@ impl tidb_expropt::SessionVars for CountingVars {
     fn set_last_insert_id(&self, _: u64) {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    fn hint_resource_group_name(&self) -> String {
+    fn get_hint_resource_group_name(&self) -> String {
         String::new()
     }
 }

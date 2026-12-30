@@ -126,8 +126,7 @@ pub trait PrepareExec: super::CompilerSession {
     ) -> Result<(), DriverError> {
         let current_db = self.session_vars().current_db.as_str();
         for (path, _) in tidb_planner::preprocess::table_names_by_verb(statement) {
-            let (database, table) = tidb_infoschema::split_table_path_pub(&path, current_db)
-                .map_err(|_| DriverError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+            let (database, table) = tidb_infoschema::split_table_path(&path, current_db)?;
             catalog.table_by_name(&tidb_hack::go_to_lower(database), table)?;
         }
         Ok(())
@@ -197,7 +196,7 @@ pub trait PrepareExec: super::CompilerSession {
     ///
     /// `EXECUTE` is the one statement whose answer SHAPE is not in its own
     /// parse -- it is whatever the prepared statement answers -- so
-    /// [`Session::statement_kind_parsed`] resolves the name through here
+    /// [`Session::statement_kind`] resolves the name through here
     /// rather than guessing from the `EXECUTE` keyword.
     fn prepared_statement_sql(&self, name: &str) -> Option<&str> {
         self.prepared_statements_ref()
@@ -267,7 +266,6 @@ pub trait PrepareExec: super::CompilerSession {
             }
             Stmt::Admin(admin) => match admin.as_ref() {
                 tidb_ast::AdminStmt::AnalyzeTable(_)
-                | tidb_ast::AdminStmt::AnalyzeIncremental(_)
                 | tidb_ast::AdminStmt::LoadStats(_)
                 | tidb_ast::AdminStmt::DropStats(_)
                 | tidb_ast::AdminStmt::LockStats(_)
@@ -368,7 +366,7 @@ pub trait PrepareExec: super::CompilerSession {
         // A value with no text form reads as `NULL`, the same text an unset
         // variable parses -- which is a syntax error unless the whole prepared
         // text is literally `NULL`, so nothing is silently accepted here.
-        tidb_datatype::datum_text::sysvar_datum_text(&value).unwrap_or_else(|| "NULL".to_owned())
+        value.text().unwrap_or_else(|| "NULL".to_owned())
     }
 
     /// Go `DeallocateExec.Next`: drops the name, or reports

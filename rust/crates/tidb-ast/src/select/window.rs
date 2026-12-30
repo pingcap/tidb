@@ -14,6 +14,8 @@
 //! Window specifications and frames (`OVER` clause), mirroring Go's window
 //! clause AST in `pkg/parser/ast/dml.go`.
 
+use crate::util::back_quote;
+use crate::util::restore_list;
 use super::*;
 
 /// A window function's `(PARTITION BY expr [ASC|DESC], ... ORDER BY expr [ASC|DESC],
@@ -122,7 +124,7 @@ impl WindowDef {
 pub(crate) fn restore_window_def(def: &WindowDef, out: &mut String, context: &RestoreContext) {
     let mut sep = "";
     if let Some(base) = &def.base {
-        out.push_str(&back_quote(base));
+        write_name(out, base);
         sep = " ";
     }
     // The Go AST writes a plain " " separator before each present clause
@@ -133,23 +135,13 @@ pub(crate) fn restore_window_def(def: &WindowDef, out: &mut String, context: &Re
     if !def.spec.partition_by.is_empty() {
         out.push_str(sep);
         out.push_str("PARTITION BY ");
-        for (i, item) in def.spec.partition_by.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            item.restore_into_with_context(out, context);
-        }
+        restore_list(out, def.spec.partition_by.iter(), ", ", |out, item| item.restore_into_with_context(out, context));
         sep = " ";
     }
     if !def.spec.order_by.is_empty() {
         out.push_str(sep);
         out.push_str("ORDER BY ");
-        for (i, item) in def.spec.order_by.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            item.restore_into_with_context(out, context);
-        }
+        restore_list(out, def.spec.order_by.iter(), ",", |out, item| item.restore_into_with_context(out, context));
         sep = " ";
     }
     if let Some(frame) = &def.spec.frame {
@@ -280,251 +272,21 @@ impl FrameBound {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct WindowSpec { partition_by, order_by, frame });
+crate::visitable!(struct WindowDef { base: _, spec });
 
-impl crate::Visitable for WindowSpec {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            partition_by,
-            order_by,
-            frame,
-        } = self;
-        for value in partition_by.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in order_by.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = frame.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = partition_by;
-        let _ = order_by;
-        let _ = frame;
-        visitor.leave(self)
-    }
+crate::visitable!(enum WindowOver {
+    Name(_),
+    Def(child),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            partition_by,
-            order_by,
-            frame,
-        } = self;
-        for value in partition_by.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in order_by.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = frame.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = partition_by;
-        let _ = order_by;
-        let _ = frame;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct WindowFrame { kind, start, end });
+crate::visitable!(leaf FrameKind);
 
-impl crate::Visitable for WindowDef {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { base, spec } = self;
-        if !crate::Visitable::accept(spec, visitor) {
-            return false;
-        }
-        let _ = base;
-        let _ = spec;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { base, spec } = self;
-        if !crate::Visitable::accept_ref(spec, visitor) {
-            return false;
-        }
-        let _ = base;
-        let _ = spec;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for WindowOver {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Name(field_0) => {
-                let _ = field_0;
-            }
-            Self::Def(field_0) => {
-                if !crate::Visitable::accept(&mut **field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Name(field_0) => {
-                let _ = field_0;
-            }
-            Self::Def(field_0) => {
-                if !crate::Visitable::accept_ref(&**field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for WindowFrame {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { kind, start, end } = self;
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(start, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(end, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = start;
-        let _ = end;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { kind, start, end } = self;
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(start, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(end, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = start;
-        let _ = end;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for FrameKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Rows => {}
-            Self::Range => {}
-            Self::Groups => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Rows => {}
-            Self::Range => {}
-            Self::Groups => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for FrameBound {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::UnboundedPreceding => {}
-            Self::Preceding(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CurrentRow => {}
-            Self::Following(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::UnboundedFollowing => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::UnboundedPreceding => {}
-            Self::Preceding(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CurrentRow => {}
-            Self::Following(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::UnboundedFollowing => {}
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum FrameBound {
+    UnboundedPreceding,
+    Preceding(child),
+    CurrentRow,
+    Following(child),
+    UnboundedFollowing,
+});

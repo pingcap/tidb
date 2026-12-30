@@ -61,8 +61,8 @@ fn test_create_materialized_view_log_basic() {
     assert_eq!(info.purge_next, "CAST('2026-01-02 03:14:05' AS DATETIME)");
     assert_eq!(info.log_accumulation_alert_rows, Some(1234));
     assert_eq!(info.purge_schedule_sql_mode, expected_sql_mode);
-    let dml_type = mlog.columns.iter_deref().find(|column| column.read().name.lowercase() == "_mlog$_dml_type");
-    let old_new = mlog.columns.iter_deref().find(|column| column.read().name.lowercase() == "_mlog$_old_new");
+    let dml_type = tidb_model::find_column_info(&mlog.columns, "_mlog$_dml_type");
+    let old_new = tidb_model::find_column_info(&mlog.columns, "_mlog$_old_new");
     assert!(dml_type.is_some());
     assert_eq!(old_new.expect("_MLOG$_OLD_NEW").read().field_type.code(), tidb_datatype::FieldTypeCode::Tiny);
     assert_eq!(answer(&mut tk, "create materialized view log on t (a)"), "ERR 1050 Table 'test.$mlog$t' already exists");
@@ -498,7 +498,7 @@ fn test_alter_materialized_view_log_add_column_copies_base_column_metadata() {
     ]);
     assert_eq!(tracked_columns(&log_info(&stack, "t_add_mlog_col")), ["id", "n", "s", "d", "note"]);
     let mlog = latest_table(&stack, "$mlog$t_add_mlog_col");
-    let column = |name: &str| mlog.columns.iter_deref().find(|column| column.read().name.lowercase() == name).unwrap().read().clone();
+    let column = |name: &str| tidb_model::find_column_info(&mlog.columns, &name).unwrap().read().clone();
     for name in ["n", "s", "d", "note"] {
         assert!(tidb_mysql::has_not_null_flag(column(name).field_type.flags() as usize), "{name}");
     }

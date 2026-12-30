@@ -29,7 +29,7 @@ use tidb_datatype::Datum;
 use tidb_kv::region_map::RegionStore;
 use crate::SessionExtendedInfoSchema;
 use crate::DriverError;
-use tidb_hack::{GoCaseCompare, GoToLower};
+use tidb_hack::GoCaseCompare;
 use tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange;
 use tidb_planner::memtable_predicate_extractor::{
     HotRegionsHistoryTableExtractor, MetricSummaryTableExtractor, TableStorageStatsExtractor,
@@ -38,7 +38,7 @@ use tidb_planner::memtable_predicate_extractor::{
 use tikv_client::pd_http;
 
 use crate::infoschema_reader::{PrivMask, SchemaVisibility};
-use tidb_store_helper::{self as store_helper, PD_HTTP_CLIENT_UNAVAILABLE};
+use tidb_store_helper as store_helper;
 
 fn text(value: &str) -> Datum {
     Datum::Bytes(value.as_bytes().to_vec())
@@ -130,11 +130,7 @@ pub fn metrics_summary_rows(
         for row in rows {
             // Go `Row.GetString`, and `Row.GetFloat64`, which reads a NULL
             // cell as zero.
-            let string_at = |index: usize| match row.get(index) {
-                Some(Datum::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
-                Some(Datum::String(text)) => String::from_utf8_lossy(text.bytes()).into_owned(),
-                _ => String::new(),
-            };
+            let string_at = |index: usize| row.get(index).map(|datum| datum.get_string().into_owned()).unwrap_or_default();
             let float_at = |index: usize| match row.get(index) {
                 Some(Datum::Real(value)) => Datum::Real(*value),
                 _ => Datum::Real(0.0),
@@ -190,11 +186,7 @@ pub fn data_for_tikv_store_status(
     store: &dyn RegionStore,
     sem_redacts: bool,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    let Some(client) = store_helper::try_get_pdhttp_client(store) else {
-        return Err(DriverError::Exec(crate::ExecError::Eval(
-            crate::EvalError::Unsupported(PD_HTTP_CLIENT_UNAVAILABLE),
-        )));
-    };
+    let client = store_helper::try_get_pdhttp_client(store.pd_http_client()).map_err(|error| plain_error(&error))?;
     let stores_stat =
         tidb_kv::driver::tikv_store::block_on_pd(client.get_stores()).map_err(|error| plain_error(&error))?;
     tikv_store_status_rows_from(&stores_stat, sem_redacts).map_err(|error| plain_error(&error))
@@ -308,8 +300,7 @@ impl ShowPlacementLabelsResultBuilder {
 pub fn fetch_show_placement_labels(
     store: &dyn RegionStore,
 ) -> Result<Vec<Vec<Datum>>, String> {
-    let client = store_helper::try_get_pdhttp_client(store)
-        .ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
+    let client = store_helper::try_get_pdhttp_client(store.pd_http_client())?;
     let stores_stat = tidb_kv::driver::tikv_store::block_on_pd(client.get_stores())?;
     let mut builder = ShowPlacementLabelsResultBuilder::default();
     for row in tikv_store_status_rows_from(&stores_stat, false)? {
@@ -330,14 +321,13 @@ pub fn tikv_region_peers_rows(
     if extractor.skip_request {
         return Ok(Vec::new());
     }
-    let client = store_helper::try_get_pdhttp_client(store)
-        .ok_or_else(|| plain_error(PD_HTTP_CLIENT_UNAVAILABLE))?;
+    let client = store_helper::try_get_pdhttp_client(store.pd_http_client()).map_err(|error| plain_error(&error))?;
     let codec = store_helper::RegionCodec::of(store).map_err(|error| plain_error(&error))?;
     let own = crate::region_keyspace::KeyspaceRegions::of(&codec)?;
     let mut store_map = HashSet::new();
     if extractor.store_ids.is_empty() && extractor.region_ids.is_empty() {
         let mut regions_info =
-            store_helper::get_regions(&client, &codec).map_err(|error| plain_error(&error))?;
+            store_helper::get_regions(&client, store.keyspace()).map_err(|error| plain_error(&error))?;
         own.keep(&mut regions_info.regions);
         return Ok(pack_tikv_region_peers_rows(
             &regions_info.regions,
@@ -439,21 +429,20 @@ pub fn pack_tikv_region_peers_rows(
 
 /// Go `memtableRetriever.getRegionsInfoForTable` for a table the infoschema
 /// has: its own prefix's regions merged with each partition's.
-fn regions_info_for_table(
+fn get_regions_info_for_table(
     store: &dyn RegionStore,
-    codec: &store_helper::RegionCodec,
-    table: &store_helper::HelperTable,
+    table: &tidb_model::TableInfo,
 ) -> Result<pd_http::RegionsInfo, String> {
     // Go `getRegionsInfoForSingleTable`.
     let single_table = |table_id: i64| {
-        let client = store_helper::try_get_pdhttp_client(store)
-            .ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
-        store_helper::get_regions_by_table_prefix(&client, codec, table_id)
+        let client = store_helper::try_get_pdhttp_client(store.pd_http_client())?;
+        store_helper::get_regions_by_table_prefix(&client, store.keyspace(), table_id)
     };
     let mut all_regions_info = single_table(table.id)?;
-    for partition in &table.partitions {
-        let regions_info = single_table(partition.id)?;
-        all_regions_info = all_regions_info.merge(Some(&regions_info));
+    if let Some(partition) = table.get_partition_info() {
+        for partition_id in partition.read().definitions.map_visible(|definition| definition.id) {
+            all_regions_info = all_regions_info.merge(Some(&single_table(partition_id)?));
+        }
     }
     Ok(all_regions_info)
 }
@@ -462,33 +451,28 @@ fn regions_info_for_table(
 /// tables the extractor names (an ID naming no table is skipped) or of the
 /// whole store, each read once per table, partition or index its key range
 /// covers that is not in a memory schema and that the session may see. A
-/// region covering nothing reads one row without table cells.
+/// region covering nothing reads one row without table cells, unless the
+/// extractor names tables.
 pub fn set_data_for_tikv_region_status(
     extractor: Option<&TiKVRegionStatusExtractor>,
     catalog: &SessionExtendedInfoSchema,
     store: &dyn RegionStore,
     visibility: &SchemaVisibility,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    let schemas = all_schemas(catalog);
     let codec = store_helper::RegionCodec::of(store).map_err(|error| plain_error(&error))?;
     let extractor_table_ids = extractor.map_or(&[][..], |extractor| extractor.tables_id.as_slice());
     let all_regions_info = if extractor_table_ids.is_empty() {
-        let client = store_helper::try_get_pdhttp_client(store)
-            .ok_or_else(|| plain_error(PD_HTTP_CLIENT_UNAVAILABLE))?;
-        Some(store_helper::get_regions(&client, &codec).map_err(|error| plain_error(&error))?)
+        let client = store_helper::try_get_pdhttp_client(store.pd_http_client()).map_err(|error| plain_error(&error))?;
+        Some(store_helper::get_regions(&client, store.keyspace()).map_err(|error| plain_error(&error))?)
     } else {
         let mut all_regions_info: Option<pd_http::RegionsInfo> = None;
         for table_id in extractor_table_ids {
             // Go `is.TableByID`; `ErrTableNotExists` skips the ID.
-            let Some(table) = schemas
-                .iter()
-                .flat_map(|schema| schema.tables.iter())
-                .find(|table| table.id == *table_id)
-            else {
+            let Some(table) = catalog.table_info_by_id(*table_id) else {
                 continue;
             };
             let regions_info =
-                regions_info_for_table(store, &codec, table).map_err(|error| plain_error(&error))?;
+                get_regions_info_for_table(store, &table.read()).map_err(|error| plain_error(&error))?;
             all_regions_info = Some(
                 all_regions_info
                     .unwrap_or_default()
@@ -501,27 +485,25 @@ pub fn set_data_for_tikv_region_status(
         return Ok(Vec::new());
     };
     crate::region_keyspace::KeyspaceRegions::of(&codec)?.keep(&mut all_regions_info.regions);
-    let table_infos = store_helper::get_regions_table_info(&codec, &all_regions_info, &schemas, false);
+    let table_infos = store_helper::get_regions_table_info(store.keyspace(), &all_regions_info, catalog, None);
     let mut rows = Vec::new();
     for region in &all_regions_info.regions {
         let region_table_list = table_infos.get(&region.id).map_or(&[][..], Vec::as_slice);
-        if region_table_list.is_empty() {
+        // Unmapped regions have NULL TABLE_ID and cannot match an extracted table-ID predicate.
+        if region_table_list.is_empty() && extractor_table_ids.is_empty() {
             rows.push(set_new_tikv_region_status_col(region, None));
         }
         for region_table in region_table_list {
+            let (db, table) = (region_table.db.read(), region_table.table.read());
             // Exclude virtual schemas.
-            if region_table.is_mem_db() {
+            if tidb_metadef::db::is_mem_db(db.name.lowercase()) {
                 continue;
             }
-            if !visibility.allows(
-                &region_table.db_name.go_to_lower(),
-                &region_table.table_name.go_to_lower(),
-                PrivMask::Any,
-            ) {
+            if !visibility.allows(db.name.lowercase(), table.name.lowercase(), PrivMask::Any) {
                 continue;
             }
             if extractor_table_ids.is_empty()
-                || extractor_table_ids.contains(&region_table.table_id)
+                || extractor_table_ids.contains(&table.id)
             {
                 rows.push(set_new_tikv_region_status_col(region, Some(region_table)));
             }
@@ -542,18 +524,18 @@ pub fn set_new_tikv_region_status_col(
     row[6] = Datum::Int(0);
     row[9] = Datum::Int(0);
     if let Some(table) = table {
-        row[3] = Datum::Int(table.table_id);
-        row[4] = text(&table.db_name);
-        row[5] = text(&table.table_name);
+        row[3] = Datum::Int(table.table.read().id);
+        row[4] = text(table.db.read().name.original());
+        row[5] = text(table.table.read().name.original());
         if let Some(index) = &table.index {
             row[6] = Datum::Int(1);
-            row[7] = Datum::Int(index.id);
-            row[8] = text(&index.name);
+            row[7] = Datum::Int(index.read().id);
+            row[8] = text(index.read().name.original());
         }
         if let Some(partition) = &table.partition {
             row[9] = Datum::Int(1);
             row[10] = Datum::Int(partition.id);
-            row[11] = text(&partition.name);
+            row[11] = text(partition.name.original());
         }
     }
     row[12] = Datum::Int(region.epoch.conf_ver);
@@ -580,13 +562,12 @@ pub fn set_data_for_tidb_hot_regions(
     // fails on this store's codec, and the region is skipped.
     let codec = store_helper::RegionCodec::of(store).map_err(|error| plain_error(&error))?;
     crate::region_keyspace::KeyspaceRegions::of(&codec)?;
-    let schemas = all_schemas(catalog);
     let mut rows = Vec::new();
     for (hot_type, tp) in [
         (store_helper::HotType::Read, "read"),
         (store_helper::HotType::Write, "write"),
     ] {
-        let hot_tables = store_helper::scrape_hot_info(store, hot_type, &schemas).map_err(|error| plain_error(&error))?;
+        let hot_tables = store_helper::scrape_hot_info(store, hot_type, catalog).map_err(|error| plain_error(&error))?;
         rows.extend(set_data_for_hot_region_by_metrics(&hot_tables, tp));
     }
     Ok(rows)
@@ -668,7 +649,7 @@ pub fn tidb_hot_regions_history_rows(
         is_leaders: extractor.is_leaders.clone(),
         hot_region_types: Vec::new(),
     };
-    let client = store.pd_http_client();
+    let client = store_helper::try_get_pdhttp_client(store.pd_http_client());
     let scheme = tidb_store_driver_txn::cluster_http::internal_http_schema(&tidb_store_driver_txn::cluster_http::global_cluster_security());
     let mut results = Vec::new();
     for address in pd_servers {
@@ -676,12 +657,12 @@ pub fn tidb_hot_regions_history_rows(
             let mut request = request.clone();
             request.hot_region_types = vec![typ.clone()];
             let result = match &client {
-                Some(client) => tidb_kv::driver::tikv_store::block_on_pd(
+                Ok(client) => tidb_kv::driver::tikv_store::block_on_pd(
                     client
                         .with_target_url(format!("{scheme}://{address}"))
                         .get_history_hot_regions(&request),
                 ),
-                None => Err(PD_HTTP_CLIENT_UNAVAILABLE.to_owned()),
+                Err(error) => Err(error.clone()),
             };
             match result {
                 Err(error) => append_warning(&error),
@@ -690,9 +671,11 @@ pub fn tidb_hot_regions_history_rows(
             }
         }
     }
-    let schemas = all_schemas(catalog);
-    let codec = store_helper::RegionCodec::of(store).map_err(|error| plain_error(&error))?;
-    let tables = store_helper::get_tables_info_with_key_range(&codec, &schemas, true);
+    let tables = store_helper::get_tables_info_with_key_range(
+        store.keyspace(),
+        catalog,
+        Some(store_helper::filter_mem_dbs),
+    );
     let mut final_rows = Vec::new();
     loop {
         let Some(min_index) = (0..results.len()).min_by(|left, right| {
@@ -743,14 +726,14 @@ pub fn get_hot_region_row_with_schema_info(
         .map_or(Datum::Null, Datum::Time);
     for table_info in table_infos {
         let (index_name, index_id) = match &table_info.index {
-            Some(index) => (text(&go_to_upper(&index.name)), Datum::Int(index.id)),
+            Some(index) => (text(&go_to_upper(index.read().name.original())), Datum::Int(index.read().id)),
             None => (Datum::Null, Datum::Null),
         };
         rows.push(vec![
             update_time.clone(),
-            text(&go_to_upper(&table_info.db_name)),
-            text(&go_to_upper(&table_info.table_name)),
-            Datum::Int(table_info.table_id),
+            text(&go_to_upper(table_info.db.read().name.original())),
+            text(&go_to_upper(table_info.table.read().name.original())),
+            Datum::Int(table_info.table.read().id),
             index_name,
             index_id,
             Datum::Int(region_id),
@@ -794,7 +777,6 @@ pub fn table_storage_stats_rows(
              For example, where TABLE_SCHEMA = 'xxx' or where TABLE_SCHEMA in ('xxx', 'yyy')",
         ));
     }
-    let schemas = all_schemas(catalog);
     let mut initial_tables = Vec::new();
     // Filter the memory schemas.
     for db in extractor
@@ -802,43 +784,29 @@ pub fn table_storage_stats_rows(
         .iter()
         .filter(|schema| !tidb_metadef::db::is_mem_db(schema))
     {
-        // Go `SchemaTableInfos` / `TableByName` find no table in a missing
-        // schema.
-        let Some(schema) = schemas
-            .iter()
-            .find(|schema| schema.name.go_to_lower() == *db)
-        else {
-            continue;
-        };
-        if extractor.table_name.is_empty() {
-            for table in &schema.tables {
-                if visibility.allows(db, &table.name.go_to_lower(), PrivMask::Any) {
-                    initial_tables.push((db.clone(), table));
-                }
-            }
+        let tables = if extractor.table_name.is_empty() {
+            catalog.schema_table_infos(db).map_err(|error| plain_error(&error.to_string()))?
         } else {
-            for tb in &extractor.table_name {
-                let Some(table) = schema
-                    .tables
-                    .iter()
-                    .find(|table| table.name.go_to_lower() == *tb)
-                else {
-                    continue;
-                };
-                if visibility.allows(db, &table.name.go_to_lower(), PrivMask::Any) {
-                    initial_tables.push((db.clone(), table));
-                }
+            let names = extractor.table_name.iter().map(|name| tidb_ast::CiString::new(name.as_str())).collect::<Vec<_>>();
+            catalog.table_infos_by_names(db, &names).unwrap_or_default()
+        };
+        for table in tables {
+            if visibility.allows(db, table.read().name.lowercase(), PrivMask::Any) {
+                initial_tables.push((db.clone(), table));
             }
         }
     }
     // Go `helper.GetPDAddr`: a store without PD addresses fails.
-    let Some(client) = store_helper::try_get_pdhttp_client(store) else {
+    let Ok(client) = store_helper::try_get_pdhttp_client(store.pd_http_client()) else {
         return Err(plain_error("pd unavailable"));
     };
     let mut rows = Vec::new();
     for (db, tbl) in initial_tables {
-        let tbl_ids =
-            std::iter::once(tbl.id).chain(tbl.partitions.iter().map(|partition| partition.id));
+        let tbl = tbl.read();
+        let mut tbl_ids = vec![tbl.id];
+        if let Some(partition) = tbl.get_partition_info() {
+            tbl_ids.extend(partition.read().definitions.map_visible(|definition| definition.id));
+        }
         for table_id in tbl_ids {
             let stats = tidb_kv::driver::tikv_store::block_on_pd(store_helper::get_pd_region_stats(
                 &client,
@@ -850,7 +818,7 @@ pub fn table_storage_stats_rows(
             let peer_count = stats.store_peer_count.values().sum::<i64>();
             rows.push(vec![
                 text(&db),
-                text(&tbl.name),
+                text(tbl.name.original()),
                 Datum::Int(table_id),
                 Datum::Int(peer_count),
                 Datum::Int(stats.count),
@@ -961,6 +929,7 @@ pub fn set_data_from_placement_policies(catalog: &SessionExtendedInfoSchema) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_model::GoShared;
 
     /// Go `setDataForKeyspaceMeta`: the store codec's keyspace, blank for a
     /// store without one.
@@ -1155,6 +1124,10 @@ mod tests {
         assert_eq!(rows[0][1], Datum::Int(12));
     }
 
+    fn idx() -> tidb_model::IndexInfo {
+        tidb_model::IndexInfo { id: 1, name: tidb_ast::CiString::new("idx"), ..Default::default() }
+    }
+
     /// Go `setNewTiKVRegionStatusCol`: a region without a table reads its
     /// table cells NULL and IS_INDEX / IS_PARTITION 0; an index of a
     /// partition reads both flags 1.
@@ -1185,18 +1158,18 @@ mod tests {
             ]
         );
         let table = store_helper::TableInfo {
-            db_name: "test".to_owned(),
-            table_id: 100,
-            table_name: "t".to_owned(),
-            partition: Some(store_helper::HelperPartition {
+            db: GoShared::new(tidb_model::DBInfo { name: tidb_ast::CiString::new("test"), ..Default::default() }),
+            table: GoShared::new(tidb_model::TableInfo {
+                id: 100,
+                name: tidb_ast::CiString::new("t"),
+                ..Default::default()
+            }),
+            partition: Some(std::sync::Arc::new(tidb_model::PartitionDefinition {
                 id: 101,
-                name: "p0".to_owned(),
-            }),
-            index: Some(store_helper::HelperIndex {
-                id: 1,
-                name: "idx".to_owned(),
-                global: false,
-            }),
+                name: tidb_ast::CiString::new("p0"),
+                ..Default::default()
+            })),
+            index: Some(GoShared::new(idx())),
         };
         let row = set_new_tikv_region_status_col(&region, Some(&table))
             .iter()
@@ -1213,21 +1186,26 @@ mod tests {
     /// table reads nothing.
     #[test]
     fn hot_region_history_rows_attribute_schema() {
-        let schemas = vec![store_helper::HelperSchema {
-            name: "test".to_owned(),
-            tables: vec![store_helper::HelperTable {
-                id: 100,
-                name: "t".to_owned(),
-                partitions: Vec::new(),
-                indices: vec![store_helper::HelperIndex {
-                    id: 1,
-                    name: "idx".to_owned(),
-                    global: false,
-                }],
-                is_common_handle: false,
-            }],
-        }];
-        let tables = store_helper::get_tables_info_with_key_range(&store_helper::RegionCodec::default(), &schemas, true);
+        let table = tidb_model::TableInfo {
+            id: 100,
+            name: tidb_ast::CiString::new("t"),
+            state: tidb_model::SchemaState::PUBLIC,
+            indices: vec![idx()].into(),
+            ..Default::default()
+        };
+        let schemas = SessionExtendedInfoSchema::init_with_db_infos(
+            vec![GoShared::new(tidb_model::DBInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("test"),
+                state: tidb_model::SchemaState::PUBLIC,
+                deprecated_tables: vec![table].into(),
+                ..Default::default()
+            })],
+            Vec::new(),
+            Vec::new(),
+            1,
+        );
+        let tables = store_helper::get_tables_info_with_key_range(tikv_client::request::Keyspace::Disable, &schemas, Some(store_helper::filter_mem_dbs));
         let hot = pd_http::HistoryHotRegion {
             update_time: 1_700_000_000_000,
             region_id: 3,
@@ -1399,113 +1377,4 @@ impl crate::mem_table_retrieval::MemTableRetriever for CatalogTablesRetriever {
         };
         set_data_for_tikv_region_status(extractor, catalog, store.as_ref(), &self.visibility)
     }
-}
-
-/// Go infoschema v2's `AllSchemas` with each schema's `SchemaTableInfos`:
-/// the stored schemas in descending lower-case name order, each listing its
-/// tables, views and sequences in the meta KV's key order (`Table:<id>`
-/// sorts by the ID's decimal text), then the memory schemas.
-///
-/// Go keeps the memory schemas in a `sync.Map` and their tables in a map, so
-/// both orders are unspecified there; this lists `INFORMATION_SCHEMA` then
-/// `METRICS_SCHEMA`, tables by name. `PERFORMANCE_SCHEMA` is left out: its
-/// Go table IDs (`perfschema.tableIDMap`) have no port here. Its IDs lie
-/// between the other two memory schemas' and hold no keys, so no region
-/// boundary falls among them.
-pub fn all_schemas(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<store_helper::HelperSchema> {
-    let mut stored = catalog
-        .database_names()
-        .into_iter()
-        .filter(|name| !tidb_metadef::db::is_mem_db(&name.go_to_lower()))
-        .collect::<Vec<_>>();
-    stored.sort_by_key(|name| std::cmp::Reverse(name.go_to_lower()));
-    let mut schemas = Vec::with_capacity(stored.len() + 2);
-    for schema in stored {
-        let mut tables = Vec::new();
-        for table_name in catalog.table_names(&schema).unwrap_or_default() {
-            let Some(entry) = catalog.table_in(&schema, &table_name) else {
-                continue;
-            };
-            let table = match entry {
-                tidb_infoschema::TableEntry::Kv(table) => store_helper::HelperTable {
-                    id: table.table_id(),
-                    name: table.name(),
-                    partitions: table
-                        .meta()
-                        .read()
-                        .get_partition_info()
-                        .map(|pi| {
-                            pi.read()
-                                .definitions
-                                .map_visible(|definition| store_helper::HelperPartition {
-                                    id: definition.id,
-                                    name: definition.name.original().to_owned(),
-                                })
-                        })
-                        .unwrap_or_default(),
-                    indices: table
-                        .indexes()
-                        .iter()
-                        .map(|index| store_helper::HelperIndex {
-                            id: index.read().id,
-                            name: index.read().name.original().to_owned(),
-                            global: index.read().global,
-                        })
-                        .collect(),
-                    is_common_handle: !table.common_handle_offsets().is_empty(),
-                },
-                tidb_infoschema::TableEntry::View(view) => store_helper::HelperTable {
-                    id: view.read().id,
-                    name: view.read().name.original().to_owned(),
-                    partitions: Vec::new(),
-                    indices: Vec::new(),
-                    is_common_handle: false,
-                },
-                tidb_infoschema::TableEntry::Sequence(sequence) => store_helper::HelperTable {
-                    id: sequence.id,
-                    name: sequence.name.clone(),
-                    partitions: Vec::new(),
-                    indices: Vec::new(),
-                    is_common_handle: false,
-                },
-            };
-            tables.push(table);
-        }
-        tables.sort_by_key(|table| table.id.to_string());
-        schemas.push(store_helper::HelperSchema {
-            name: schema,
-            tables,
-        });
-    }
-    let memory_table = |id: i64, name: &str| store_helper::HelperTable {
-        id,
-        name: name.to_owned(),
-        partitions: Vec::new(),
-        indices: Vec::new(),
-        is_common_handle: false,
-    };
-    let information_schema = catalog
-        .table_names(tidb_infoschema::infoschema_meta::INFORMATION_SCHEMA)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|name| {
-            tidb_infoschema::infoschema_meta::memory_table_id(&name).map(|id| memory_table(id, &name))
-        })
-        .collect::<Vec<_>>();
-    if !information_schema.is_empty() {
-        schemas.push(store_helper::HelperSchema {
-            name: "INFORMATION_SCHEMA".to_owned(),
-            tables: information_schema,
-        });
-    }
-    if catalog.schema_exists("metrics_schema") {
-        schemas.push(store_helper::HelperSchema {
-            name: "METRICS_SCHEMA".to_owned(),
-            tables: tidb_infoschema::metricsschema::table_ids()
-                .iter()
-                .map(|(name, id)| memory_table(*id, name))
-                .collect(),
-        });
-    }
-    schemas
 }

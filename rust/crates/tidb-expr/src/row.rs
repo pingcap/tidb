@@ -39,23 +39,13 @@ use crate::{Datum, EvalError};
 /// (the ordering behind `IN`/`BETWEEN`/comparison), plus the sort-side NULL
 /// rule: NULL orders below every non-NULL value and equal to NULL (Go
 /// `chunk.cmpNull` / `Datum.Compare`'s `KindNull` arm) instead of the
-/// operators' three-valued NULL propagation. Strings compare under the
-/// session `utf8mb4_bin` PAD SPACE collation; numeric kinds compare
+/// operators' three-valued NULL propagation. Strings compare under
+/// `collation`: a sort or grouping key has the one its own expression carries
+/// (Go builds `keyCmpFuncs` from the by-item's `RetType`). Numeric kinds compare
 /// cross-kind through MySQL's promotion rules (Int/UInt/Decimal exactly,
 /// Real via `f64`); string-vs-numeric compares as MySQL real coercion.
 /// Errors surface for operand kinds the evaluator does not order.
-pub fn compare_datums(l: &Datum, r: &Datum) -> Result<Ordering, EvalError> {
-    compare_datums_with_collation(l, r, crate::collation_derive::DERIVATION_FREE_COLLATION)
-}
-
-/// [`compare_datums`] under an explicitly derived collation.
-///
-/// A sort or grouping key that is a string compares -- and, for grouping,
-/// is IDENTIFIED -- under the collation its own expression carries, which is
-/// what makes `ORDER BY ci_col` produce `a, A, b, B` and `GROUP BY ci_col`
-/// produce two groups instead of four (Go builds `keyCmpFuncs` from the
-/// by-item's `RetType`, whose collation the derivation set).
-pub fn compare_datums_with_collation(
+pub fn compare_datums(
     l: &Datum,
     r: &Datum,
     collation: tidb_charset::Collation,
@@ -74,7 +64,7 @@ pub fn compare_datums_with_collation(
 
 #[cfg(test)]
 mod tests {
-    use super::compare_datums_with_collation;
+    use super::compare_datums;
     use tidb_datatype::{parse_datetime, Datum};
 use tidb_charset::Collation;
 
@@ -85,7 +75,7 @@ use tidb_charset::Collation;
                 .unwrap()
                 .time,
         );
-        assert!(compare_datums_with_collation(
+        assert!(compare_datums(
             &time,
             &Datum::new_string_datum("not-a-time"),
             Collation::Utf8Mb4Bin,

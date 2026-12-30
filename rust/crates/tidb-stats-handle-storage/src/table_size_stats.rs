@@ -53,17 +53,17 @@ fn average(data_length: u64, rows: u64) -> u64 {
 /// node's size cache, or a statistics handle.
 pub trait TableSizeSource {
     /// Go `GetTableRows`: `stats_meta.count`, zero without a row.
-    fn table_rows(&self, physical_id: i64) -> u64;
+    fn get_table_rows(&self, physical_id: i64) -> u64;
     /// Go `GetColLength`: the column histogram's `tot_col_size`.
-    fn column_length(&self, physical_id: i64, column_id: i64) -> u64;
+    fn get_col_length(&self, physical_id: i64, column_id: i64) -> u64;
 }
 
 impl TableSizeSource for TableRowStatsSnapshot {
-    fn table_rows(&self, physical_id: i64) -> u64 {
+    fn get_table_rows(&self, physical_id: i64) -> u64 {
         self.table_rows.get(&physical_id).copied().unwrap_or(0)
     }
 
-    fn column_length(&self, physical_id: i64, column_id: i64) -> u64 {
+    fn get_col_length(&self, physical_id: i64, column_id: i64) -> u64 {
         self.column_lengths
             .get(&(physical_id, column_id))
             .copied()
@@ -76,13 +76,13 @@ impl TableSizeSource for TableRowStatsSnapshot {
 /// global ones.
 #[must_use]
 pub fn estimate_data_length(source: &dyn TableSizeSource, table: &TableInfo) -> StorageEstimate {
-    let mut rows = source.table_rows(table.id);
+    let mut rows = source.get_table_rows(table.id);
     let (mut data, mut index) = get_data_and_index_length(source, table, table.id, rows);
     if let Some(pi) = table.get_partition_info() {
         rows = 0;
         data = 0;
         for id in pi.read().definitions.map_visible(|definition| definition.id) {
-            let partition_rows = source.table_rows(id);
+            let partition_rows = source.get_table_rows(id);
             rows = rows.wrapping_add(partition_rows);
             let (partition_data, partition_index) =
                 get_data_and_index_length(source, table, id, partition_rows);
@@ -117,7 +117,7 @@ pub fn get_data_and_index_length(
         }
         let storage_length = column.field_type.storage_length();
         let length = if storage_length == VAR_STORAGE_LEN {
-            source.column_length(physical_id, column.id)
+            source.get_col_length(physical_id, column.id)
         } else {
             rows.wrapping_mul(storage_length as u64)
         };

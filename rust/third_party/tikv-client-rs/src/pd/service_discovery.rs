@@ -384,12 +384,6 @@ impl PdMembership {
         self.state.read().unwrap().member_urls.clone()
     }
 
-    #[cfg(test)]
-    /// Go `GetServiceURLs`.
-    pub(crate) fn sorted_urls(&self) -> Vec<String> {
-        self.state.read().unwrap().sorted_urls.clone()
-    }
-
     pub(crate) fn callbacks(&self) -> &ServiceCallbacks {
         &self.callbacks
     }

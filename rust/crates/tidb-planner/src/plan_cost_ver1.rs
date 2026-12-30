@@ -19,7 +19,7 @@
 //! `getPlanCostVer14<Operator>`.
 
 use tidb_kv::store_type::StoreType;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_cost::{DISTINCT_FACTOR, SELECTION_FACTOR, SMALL_SCAN_THRESHOLD};
 use tidb_planner_core_operator_physicalop::{
     BatchPointGetPlan, PhysicalApply, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
@@ -27,7 +27,6 @@ use tidb_planner_core_operator_physicalop::{
     PhysicalSelection, PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
     PhysicalUnionAll, PointGetPlan,
 };
-use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_property::{PhysicalProperty, TaskType};
 
 use crate::plan_cost_ver2::{is_temporary_table, schema_row_size};
@@ -91,7 +90,7 @@ impl Ver1Factors {
 
     /// Go `GetDescScanFactor(tbl)`.
     #[must_use]
-    pub fn desc_scan(&self, is_temporary: bool) -> f64 {
+    pub fn get_desc_scan_factor(&self, is_temporary: bool) -> f64 {
         if is_temporary { 0.0 } else { self.desc_scan }
     }
 
@@ -105,7 +104,7 @@ impl Ver1Factors {
     /// unless it reads only a few rows.
     fn scan_in_order(&self, desc: bool, prop: Option<&PhysicalProperty>, is_temporary: bool) -> f64 {
         if desc && prop.is_some_and(|prop| prop.expected_cnt >= SMALL_SCAN_THRESHOLD) {
-            return self.desc_scan(is_temporary);
+            return self.get_desc_scan_factor(is_temporary);
         }
         self.scan(is_temporary)
     }
@@ -496,7 +495,7 @@ impl Ver2Coster {
         };
         let children_cost = self.child_ver1(left, task_type) + self.child_ver1(right, task_type);
         let (l_cnt, r_cnt) = (self.get_cardinality(left), self.get_cardinality(right));
-        let (outer_cnt, inner_cnt, inner_keys, inner) = if join.join_type == LogicalJoinType::RightOuter {
+        let (outer_cnt, inner_cnt, inner_keys, inner) = if join.join_type == JoinType::RightOuter {
             (r_cnt, l_cnt, &join.left_join_keys, left)
         } else {
             (l_cnt, r_cnt, &join.right_join_keys, right)
@@ -577,7 +576,7 @@ impl Ver2Coster {
         cpu_cost += probe_cost + (concurrency + 1.0) * f.concurrency;
         // A full outer join always scans the hash table for the
         // build rows no probe row matched.
-        if join.use_outer_to_build || join.join_type == LogicalJoinType::FullOuter {
+        if join.use_outer_to_build || join.join_type == JoinType::FullOuter {
             if spill {
                 cpu_cost += build_cnt * f.cpu;
             } else {
@@ -603,7 +602,7 @@ impl Ver2Coster {
     ) -> f64 {
         let child = &plan.children()[0];
         let input_rows = self.get_cardinality(child);
-        let agg_func_factor = agg_func_cost_factor(&agg.agg_funcs, false);
+        let agg_func_factor = get_agg_func_cost_factor(&agg.agg_funcs, false);
         let cpu_cost = if task_type == TaskType::Root {
             input_rows * f.cpu * agg_func_factor
         } else {
@@ -633,7 +632,7 @@ impl Ver2Coster {
         };
         let cardinality = self.get_cardinality(plan);
         let num_distinct = agg.agg_funcs.iter().filter(|func| func.has_distinct).count();
-        let agg_func_factor = agg_func_cost_factor(&agg.agg_funcs, is_mpp);
+        let agg_func_factor = get_agg_func_cost_factor(&agg.agg_funcs, is_mpp);
         let mut cpu_cost;
         if is_root {
             cpu_cost = input_rows * f.cpu * agg_func_factor;
@@ -787,7 +786,7 @@ impl Ver2Coster {
 }
 
 /// Go `BasePhysicalAgg.GetAggFuncCostFactor`.
-fn agg_func_cost_factor(funcs: &[tidb_expression_aggregation::AggFuncDesc], is_mpp: bool) -> f64 {
+fn get_agg_func_cost_factor(funcs: &[tidb_expression_aggregation::AggFuncDesc], is_mpp: bool) -> f64 {
     let mut factor: f64 = funcs
         .iter()
         .map(|agg| tidb_planner_core_cost::aggregation_factor(&agg.base.name).unwrap_or_else(|| {
@@ -810,21 +809,12 @@ fn collect_row_size_from_mpp_plan(plan: &PhysicalPlan, enable_chunk_rpc: bool) -
     let Some(hist) = plan.stats_info().and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll) else {
         return 1.0; // use 1 as lower-bound for safety
     };
-    let columns: Vec<_> = plan
+    let columns = plan
         .schema()
         .into_iter()
         .flat_map(|schema| &schema.columns)
-        .filter(|column| column.id != crate::plan_builder::EXTRA_COMMIT_TS_ID)
-        .map(|column| tidb_planner_cardinality::row_size::RowSizeColumn::of(column, Some(hist)))
-        .collect();
-    tidb_planner_cardinality::row_size::get_avg_row_size(
-        &columns,
-        hist.pseudo(),
-        hist.realtime_count(),
-        false,
-        false,
-        enable_chunk_rpc,
-    )
+        .filter(|column| column.id != crate::plan_builder::EXTRA_COMMIT_TS_ID);
+    tidb_planner_cardinality::row_size::get_avg_row_size(Some(hist), columns, false, false, enable_chunk_rpc)
 }
 
 /// Go `accumulateNetSeekCost4MPP`.

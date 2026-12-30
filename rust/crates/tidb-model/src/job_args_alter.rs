@@ -653,16 +653,13 @@ fn decode_multi_add_index_v1(
     }))
 }
 
-fn decode_single_add_index_v1(
-    job: &mut Job,
-) -> Result<GoShared<ModifyIndexArgs>, serde_json::Error> {
+/// The arguments both kinds of adding an index start with: unique, name,
+/// parts, option.
+fn decode_index_head_v1(decoder: &mut V1Decoder) -> Result<IndexArg, serde_json::Error> {
     let unique = GoField::<bool>::default();
     let name = GoField::<CiString>::default();
     let parts = GoField::<GoSharedPointerSlice<tidb_ast::IndexPartSpecification>>::default();
     let option = GoField::<Option<GoShared<tidb_ast::IndexOption>>>::default();
-    let hidden = GoField::<GoSharedPointerSlice<ColumnInfo>>::default();
-    let global = GoField::<bool>::default();
-    let mut decoder = V1Decoder::new(job)?;
     decoder.decode(&unique, builtin_type("bool", GoTypeKind::Bool))?;
     decoder.decode(&name, ast_type("CIStr", GoTypeKind::Struct))?;
     decoder.decode(
@@ -673,6 +670,22 @@ fn decode_single_add_index_v1(
         &option,
         ast_type("IndexOption", GoTypeKind::Struct).pointer_to(),
     )?;
+    Ok(IndexArg {
+        unique: unique.get(),
+        index_name: name.get(),
+        index_part_specifications: parts.get(),
+        index_option: option.get(),
+        ..Default::default()
+    })
+}
+
+fn decode_single_add_index_v1(
+    job: &mut Job,
+) -> Result<GoShared<ModifyIndexArgs>, serde_json::Error> {
+    let hidden = GoField::<GoSharedPointerSlice<ColumnInfo>>::default();
+    let global = GoField::<bool>::default();
+    let mut decoder = V1Decoder::new(job)?;
+    let index = decode_index_head_v1(&mut decoder)?;
     decoder.decode(
         &hidden,
         builtin_type("[]*model.ColumnInfo", GoTypeKind::Slice),
@@ -681,13 +694,9 @@ fn decode_single_add_index_v1(
     decoder.finish(job);
     Ok(GoShared::new(ModifyIndexArgs {
         index_args: vec![IndexArg {
-            unique: unique.get(),
-            index_name: name.get(),
-            index_part_specifications: parts.get(),
-            index_option: option.get(),
             hidden_cols: hidden.get(),
             global: global.get(),
-            ..Default::default()
+            ..index
         }]
         .into(),
         ..Default::default()
@@ -697,24 +706,11 @@ fn decode_single_add_index_v1(
 fn decode_add_primary_key_v1(
     job: &mut Job,
 ) -> Result<Option<GoShared<ModifyIndexArgs>>, serde_json::Error> {
-    let unique = GoField::<bool>::default();
-    let name = GoField::<CiString>::default();
-    let parts = GoField::<GoSharedPointerSlice<tidb_ast::IndexPartSpecification>>::default();
-    let option = GoField::<Option<GoShared<tidb_ast::IndexOption>>>::default();
     let sql_mode = GoField::<u64>::default();
     let unused = GoField::<serde_json::Value>::default();
     let global = GoField::<bool>::default();
     let mut decoder = V1Decoder::new(job)?;
-    decoder.decode(&unique, builtin_type("bool", GoTypeKind::Bool))?;
-    decoder.decode(&name, ast_type("CIStr", GoTypeKind::Struct))?;
-    decoder.decode(
-        &parts,
-        ast_type("[]*IndexPartSpecification", GoTypeKind::Slice),
-    )?;
-    decoder.decode(
-        &option,
-        ast_type("IndexOption", GoTypeKind::Struct).pointer_to(),
-    )?;
+    let index = decode_index_head_v1(&mut decoder)?;
     decoder.decode(
         &sql_mode,
         GoTypeIdentity::defined(
@@ -729,14 +725,10 @@ fn decode_add_primary_key_v1(
     decoder.finish(job);
     Ok(Some(GoShared::new(ModifyIndexArgs {
         index_args: vec![IndexArg {
-            unique: unique.get(),
-            index_name: name.get(),
-            index_part_specifications: parts.get(),
-            index_option: option.get(),
             is_pk: true,
             sql_mode: sql_mode.get(),
             global: global.get(),
-            ..Default::default()
+            ..index
         }]
         .into(),
         ..Default::default()

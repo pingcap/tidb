@@ -193,7 +193,7 @@ pub fn poll_available_table_progress(
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/PollAvailableTableProgressMaxCount", |val| {
         poll_max_count = val.int() as u64;
     });
-    let replica_tables = replica_tables(schemas);
+    let replica_tables = load_tiflash_replica_info(schemas);
     while poll_max_count > 0 {
         let Some(available_table_id) = poll_tiflash_context.updating_progress_tables.pop_front() else {
             break;
@@ -466,7 +466,7 @@ struct ReplicaTable {
 }
 
 /// Go `LoadTiFlashReplicaInfo` over every table with a replica.
-fn replica_tables(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<ReplicaTable> {
+fn load_tiflash_replica_info(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<ReplicaTable> {
     let mut tables = Vec::new();
     for (_, table_infos) in catalog.list_tables_with_special_attribute(|t| t.tiflash_replica.is_some()) {
         for stored in table_infos {
@@ -666,7 +666,7 @@ impl TiFlashReplicaManager {
             (cse.is_tiflash_enabled(), cse.is_columnar_store_enabled())
         };
         poll_available_table_progress(&catalog, &mut state.ctx);
-        let replica_tables = replica_tables(&catalog);
+        let replica_tables = load_tiflash_replica_info(&catalog);
         // Go `refreshTiFlashTicker`: a test waits while a physical table the
         // poller collected is in neither the table nor the partition map yet.
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/waitForAddPartition", |val| {
@@ -1204,7 +1204,7 @@ mod tests {
                 }));
             database.deprecated_tables = vec![table].into();
         });
-        let tables = replica_tables(&image);
+        let tables = load_tiflash_replica_info(&image);
         assert_eq!(
             tables.iter().map(|table| table.id).collect::<Vec<_>>(),
             vec![71, 72]

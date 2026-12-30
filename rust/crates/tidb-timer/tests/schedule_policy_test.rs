@@ -18,10 +18,10 @@ use tidb_timer::go_time::{GoTime, HOUR, MINUTE};
 use tidb_timer::timer::{
     create_sched_event_policy, SchedEventPolicy, SchedPolicy, SchedPolicyType,
 };
-use tidb_timeutil::TimeZone;
+use tidb_timeutil::SessionTimeZone;
 
-fn utc() -> TimeZone {
-    TimeZone::Named(tidb_go_zoneinfo::Location::UTC)
+fn utc() -> SessionTimeZone {
+    SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)
 }
 
 /// Go `TestIntervalPolicy`.
@@ -98,15 +98,15 @@ fn overwrite_ttl_job_interval_replaces_the_interval() {
 /// Go `TestCronPolicy`.
 #[test]
 fn test_cron_policy() {
-    let loc_e2 = TimeZone::Fixed {
-        name: "UTC+1".to_string(),
+    let loc_e2 = SessionTimeZone::Fixed {
+        name: "UTC+1".into(),
         offset_secs: 2 * 60 * 60,
     };
-    let loc_w2 = TimeZone::Fixed {
-        name: "UTC-1".to_string(),
+    let loc_w2 = SessionTimeZone::Fixed {
+        name: "UTC-1".into(),
         offset_secs: -2 * 60 * 60,
     };
-    let local = TimeZone::Local;
+    let local = SessionTimeZone::Local;
 
     struct Case {
         expr: &'static str,

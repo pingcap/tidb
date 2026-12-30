@@ -9,6 +9,7 @@ use std::time::Duration;
 use tidb_datatype::Datum;
 use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_domain::sysvar_cache;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_goruntime::chan::{self, Receiver, Sender};
 use tidb_goruntime::sync::{Mutex, RwLock};
@@ -213,7 +214,7 @@ impl<C: SessionContext + ?Sized + 'static> GlobalVarCache<C> {
     fn get_tidb_table_value(&self, name: &str) -> Result<String, String> {
         let rows = self.query(
             "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?",
-            &[SqlArg::from("mysql"), SqlArg::from("tidb"), SqlArg::String(name.as_bytes())],
+            &[SqlArg::from("mysql"), SqlArg::from("tidb"), SqlArg::string(name.as_bytes())],
         )?;
         sysvar_cache::tidb_table_value(name, &rows).map_err(|error| error.to_string())
     }
@@ -266,7 +267,7 @@ impl<C: SessionContext + ?Sized + 'static> GlobalVarAccessor for GlobalVarCache<
         Err(self.err_read_only(name))
     }
 
-    fn set_instance(&self, name: &str, _value: String) -> Result<(), VarError> {
+    fn set_instance_sys_var(&self, name: &str, _value: String) -> Result<(), VarError> {
         Err(self.err_read_only(name))
     }
 

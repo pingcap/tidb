@@ -14,7 +14,7 @@
 
 //! User/security DDL payloads with source-fixed option ordering.
 
-use crate::util::{back_quote, double_quotes};
+use crate::util::{restore_list, write_name, write_string};
 
 /// A user/role account identity or the `CURRENT_USER` pseudo-user.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,9 +32,9 @@ impl UserSpec {
         if self.current_user {
             out.push_str("CURRENT_USER");
         } else {
-            out.push_str(&back_quote(&self.user));
+            write_name(out, &self.user);
             out.push('@');
-            out.push_str(&back_quote(&self.host));
+            write_name(out, &self.host);
         }
     }
 }
@@ -57,16 +57,14 @@ impl CreateUserAuth {
     fn restore_into(&self, out: &mut String) {
         match self {
             Self::By(password) => {
-                out.push_str("IDENTIFIED BY '");
-                out.push_str(&double_quotes(password));
-                out.push('\'');
+                out.push_str("IDENTIFIED BY ");
+                write_string(out, password);
             }
             Self::With { plugin, credential } => {
                 out.push_str("IDENTIFIED");
                 if !plugin.is_empty() {
-                    out.push_str(" WITH '");
-                    out.push_str(&double_quotes(plugin));
-                    out.push('\'');
+                    out.push_str(" WITH ");
+                    write_string(out, plugin);
                 }
                 if let Some(credential) = credential {
                     credential.restore_into(out);
@@ -87,15 +85,12 @@ pub enum CreateUserCredential {
 
 impl CreateUserCredential {
     fn restore_into(&self, out: &mut String) {
-        match self {
-            Self::By(_) => out.push_str(" BY '"),
-            Self::As(_) => out.push_str(" AS '"),
-        }
-        let value = match self {
-            Self::By(value) | Self::As(value) => value,
+        let (keyword, value) = match self {
+            Self::By(value) => (" BY ", value),
+            Self::As(value) => (" AS ", value),
         };
-        out.push_str(&double_quotes(value));
-        out.push('\'');
+        out.push_str(keyword);
+        write_string(out, value);
     }
 }
 
@@ -275,9 +270,7 @@ impl CreateUserCommentOrAttribute {
         let value = match self {
             Self::Comment(value) | Self::Attribute(value) => value,
         };
-        out.push('\'');
-        out.push_str(&double_quotes(value));
-        out.push('\'');
+        write_string(out, value);
     }
 }
 
@@ -303,28 +296,26 @@ pub enum AlterUserTlsOption {
 }
 
 impl AlterUserTlsOption {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    /// Go `AuthTokenOrTLSOptionType.String`.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
         match self {
-            Self::None => out.push_str("NONE"),
-            Self::Ssl => out.push_str("SSL"),
-            Self::X509 => out.push_str("X509"),
-            Self::Cipher(value)
-            | Self::Issuer(value)
-            | Self::Subject(value)
-            | Self::San(value)
-            | Self::TokenIssuer(value) => {
-                out.push_str(match self {
-                    Self::Cipher(_) => "CIPHER",
-                    Self::Issuer(_) => "ISSUER",
-                    Self::Subject(_) => "SUBJECT",
-                    Self::San(_) => "SAN",
-                    Self::TokenIssuer(_) => "TOKEN_ISSUER",
-                    Self::None | Self::Ssl | Self::X509 => unreachable!(),
-                });
-                out.push_str(" '");
-                out.push_str(&double_quotes(value));
-                out.push('\'');
-            }
+            Self::None => "NONE",
+            Self::Ssl => "SSL",
+            Self::X509 => "X509",
+            Self::Cipher(_) => "CIPHER",
+            Self::Issuer(_) => "ISSUER",
+            Self::Subject(_) => "SUBJECT",
+            Self::San(_) => "SAN",
+            Self::TokenIssuer(_) => "TOKEN_ISSUER",
+        }
+    }
+
+    pub(crate) fn restore_into(&self, out: &mut String) {
+        out.push_str(self.name());
+        if let Self::Cipher(value) | Self::Issuer(value) | Self::Subject(value) | Self::San(value) | Self::TokenIssuer(value) = self {
+            out.push_str(" ");
+            write_string(out, value);
         }
     }
 }
@@ -418,9 +409,8 @@ impl AlterUserStmt {
             out.push_str("IF EXISTS ");
         }
         if let Some(password) = &self.user_function_auth {
-            out.push_str("USER() IDENTIFIED BY '");
-            out.push_str(&crate::util::double_quotes(password));
-            out.push('\'');
+            out.push_str("USER() IDENTIFIED BY ");
+            write_string(out, password);
             if let Some(option) = self.user_function_dual_password {
                 out.push(' ');
                 option.restore_into(out);
@@ -429,21 +419,11 @@ impl AlterUserStmt {
             out.push_str("USER() ");
             option.restore_into(out);
         } else {
-            for (index, user) in self.users.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                user.restore_into(out);
-            }
+            restore_list(out, self.users.iter(), ", ", |out, user| user.restore_into(out));
         }
         if !self.tls_options.is_empty() {
             out.push_str(" REQUIRE ");
-            for (index, option) in self.tls_options.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(" AND ");
-                }
-                option.restore_into(out);
-            }
+            restore_list(out, self.tls_options.iter(), " AND ", |out, option| option.restore_into(out));
         }
         if !self.resource_options.is_empty() {
             out.push_str(" WITH");
@@ -464,560 +444,67 @@ impl AlterUserStmt {
         }
         if let Some(resource_group) = &self.resource_group {
             out.push_str(" RESOURCE GROUP ");
-            out.push_str(&crate::util::back_quote(resource_group));
+            write_name(out, resource_group);
         }
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct UserSpec { current_user: _, user: _, host: _ });
 
-impl crate::Visitable for UserSpec {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            current_user,
-            user,
-            host,
-        } = self;
-        let _ = current_user;
-        let _ = user;
-        let _ = host;
-        visitor.leave(self)
-    }
+crate::visitable!(enum CreateUserAuth {
+    By(_),
+    With { plugin: _, credential },
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            current_user,
-            user,
-            host,
-        } = self;
-        let _ = current_user;
-        let _ = user;
-        let _ = host;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum CreateUserCredential {
+    By(_),
+    As(_),
+});
 
-impl crate::Visitable for CreateUserAuth {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::By(field_0) => {
-                let _ = field_0;
-            }
-            Self::With { plugin, credential } => {
-                if let Some(value) = credential.as_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = plugin;
-                let _ = credential;
-            }
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(leaf AlterUserDualPassword);
+crate::visitable!(struct CreateUserSpec { user, auth, dual_password });
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::By(field_0) => {
-                let _ = field_0;
-            }
-            Self::With { plugin, credential } => {
-                if let Some(value) = credential.as_ref() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = plugin;
-                let _ = credential;
-            }
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum AlterUserPasswordExpire {
+    Expire,
+    Default,
+    Never,
+    Interval(_),
+});
 
-impl crate::Visitable for CreateUserCredential {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::By(field_0) => {
-                let _ = field_0;
-            }
-            Self::As(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(enum CreateUserPasswordOption {
+    Expire(child),
+    History(_),
+    HistoryDefault,
+    ReuseInterval(_),
+    ReuseDefault,
+    RequireCurrentDefault,
+    AccountLock,
+    AccountUnlock,
+    FailedLoginAttempts(_),
+    PasswordLockTime(_),
+    PasswordLockTimeUnbounded,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::By(field_0) => {
-                let _ = field_0;
-            }
-            Self::As(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum CreateUserCommentOrAttribute {
+    Comment(_),
+    Attribute(_),
+});
 
-impl crate::Visitable for AlterUserDualPassword {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::RetainCurrent => {}
-            Self::DiscardOld => {}
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(enum AlterUserTlsOption {
+    None,
+    Ssl,
+    X509,
+    Cipher(_),
+    Issuer(_),
+    Subject(_),
+    San(_),
+    TokenIssuer(_),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::RetainCurrent => {}
-            Self::DiscardOld => {}
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(leaf AlterUserResourceKind);
+crate::visitable!(struct AlterUserResourceOption { kind, count: _ });
 
-impl crate::Visitable for CreateUserSpec {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            user,
-            auth,
-            dual_password,
-        } = self;
-        if !crate::Visitable::accept(user, visitor) {
-            return false;
-        }
-        if let Some(value) = auth.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = dual_password.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = user;
-        let _ = auth;
-        let _ = dual_password;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            user,
-            auth,
-            dual_password,
-        } = self;
-        if !crate::Visitable::accept_ref(user, visitor) {
-            return false;
-        }
-        if let Some(value) = auth.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = dual_password.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = user;
-        let _ = auth;
-        let _ = dual_password;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterUserPasswordExpire {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Expire => {}
-            Self::Default => {}
-            Self::Never => {}
-            Self::Interval(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Expire => {}
-            Self::Default => {}
-            Self::Never => {}
-            Self::Interval(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CreateUserPasswordOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Expire(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::History(field_0) => {
-                let _ = field_0;
-            }
-            Self::HistoryDefault => {}
-            Self::ReuseInterval(field_0) => {
-                let _ = field_0;
-            }
-            Self::ReuseDefault => {}
-            Self::RequireCurrentDefault => {}
-            Self::AccountLock => {}
-            Self::AccountUnlock => {}
-            Self::FailedLoginAttempts(field_0) => {
-                let _ = field_0;
-            }
-            Self::PasswordLockTime(field_0) => {
-                let _ = field_0;
-            }
-            Self::PasswordLockTimeUnbounded => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Expire(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::History(field_0) => {
-                let _ = field_0;
-            }
-            Self::HistoryDefault => {}
-            Self::ReuseInterval(field_0) => {
-                let _ = field_0;
-            }
-            Self::ReuseDefault => {}
-            Self::RequireCurrentDefault => {}
-            Self::AccountLock => {}
-            Self::AccountUnlock => {}
-            Self::FailedLoginAttempts(field_0) => {
-                let _ = field_0;
-            }
-            Self::PasswordLockTime(field_0) => {
-                let _ = field_0;
-            }
-            Self::PasswordLockTimeUnbounded => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CreateUserCommentOrAttribute {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Comment(field_0) => {
-                let _ = field_0;
-            }
-            Self::Attribute(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Comment(field_0) => {
-                let _ = field_0;
-            }
-            Self::Attribute(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterUserTlsOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Ssl => {}
-            Self::X509 => {}
-            Self::Cipher(field_0) => {
-                let _ = field_0;
-            }
-            Self::Issuer(field_0) => {
-                let _ = field_0;
-            }
-            Self::Subject(field_0) => {
-                let _ = field_0;
-            }
-            Self::San(field_0) => {
-                let _ = field_0;
-            }
-            Self::TokenIssuer(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Ssl => {}
-            Self::X509 => {}
-            Self::Cipher(field_0) => {
-                let _ = field_0;
-            }
-            Self::Issuer(field_0) => {
-                let _ = field_0;
-            }
-            Self::Subject(field_0) => {
-                let _ = field_0;
-            }
-            Self::San(field_0) => {
-                let _ = field_0;
-            }
-            Self::TokenIssuer(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterUserResourceKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::MaxQueriesPerHour => {}
-            Self::MaxUpdatesPerHour => {}
-            Self::MaxConnectionsPerHour => {}
-            Self::MaxUserConnections => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::MaxQueriesPerHour => {}
-            Self::MaxUpdatesPerHour => {}
-            Self::MaxConnectionsPerHour => {}
-            Self::MaxUserConnections => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterUserResourceOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { kind, count } = self;
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = count;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { kind, count } = self;
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = count;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AlterUserStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            if_exists,
-            users,
-            user_function_auth,
-            user_function_dual_password,
-            tls_options,
-            resource_options,
-            password_options,
-            comment_or_attribute,
-            resource_group,
-        } = self;
-        for value in users.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = user_function_dual_password.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in tls_options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in resource_options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in password_options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = comment_or_attribute.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = if_exists;
-        let _ = users;
-        let _ = user_function_auth;
-        let _ = user_function_dual_password;
-        let _ = tls_options;
-        let _ = resource_options;
-        let _ = password_options;
-        let _ = comment_or_attribute;
-        let _ = resource_group;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            if_exists,
-            users,
-            user_function_auth,
-            user_function_dual_password,
-            tls_options,
-            resource_options,
-            password_options,
-            comment_or_attribute,
-            resource_group,
-        } = self;
-        for value in users.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = user_function_dual_password.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in tls_options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in resource_options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in password_options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = comment_or_attribute.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = if_exists;
-        let _ = users;
-        let _ = user_function_auth;
-        let _ = user_function_dual_password;
-        let _ = tls_options;
-        let _ = resource_options;
-        let _ = password_options;
-        let _ = comment_or_attribute;
-        let _ = resource_group;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct AlterUserStmt {
+    if_exists: _, users, user_function_auth: _, user_function_dual_password, tls_options,
+    resource_options, password_options, comment_or_attribute, resource_group: _,
+});

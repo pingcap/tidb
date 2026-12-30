@@ -340,13 +340,13 @@ impl MppTask {
 
     /// Go `GetPartitionType`.
     #[must_use]
-    pub fn partition_type(&self) -> MppPartitionType {
+    pub fn get_partition_type(&self) -> MppPartitionType {
         self.part_tp
     }
 
     /// Go `GetHashCols`.
     #[must_use]
-    pub fn hash_cols(&self) -> &[tidb_planner_property::MppPartitionColumn] {
+    pub fn get_hash_cols(&self) -> &[tidb_planner_property::MppPartitionColumn] {
         &self.hash_cols
     }
 
@@ -702,13 +702,6 @@ impl CopTask {
     ///
     /// The conversion's planner error.
     pub fn convert_to_root_task_impl(
-        self,
-        allocator: &tidb_planner_core_base::PlanIdAllocator,
-    ) -> Result<Task, PlanError> {
-        self.convert_to_root_task_impl_in(allocator, &tidb_ranger::points::evaluate_static, None)
-    }
-
-    fn convert_to_root_task_impl_in(
         mut self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
         evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
@@ -838,7 +831,7 @@ impl CopTask {
     }
 
     /// Projects `plan`'s rows back to the columns the cop task started with.
-    fn project_origin_schema(
+    pub(crate) fn project_origin_schema(
         plan: PhysicalPlan,
         schema: Option<tidb_expr::schema::Schema>,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
@@ -996,7 +989,7 @@ impl Task {
     ) -> Result<Task, PlanError> {
         match self {
             Task::Root(task) => Ok(Task::Root(task)),
-            Task::Cop(task) => task.convert_to_root_task_impl_in(allocator, evaluate, session),
+            Task::Cop(task) => task.convert_to_root_task_impl(allocator, evaluate, session),
             Task::Mpp(task) => task.into_root_task_in(allocator, evaluate),
         }
     }

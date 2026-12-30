@@ -20,13 +20,14 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 use tidb_proto::import_sstpb::{self, import_sst_client::ImportSstClient};
 
 use crate::conn::{get_all_tikv_stores, Mgr, StoreBehavior};
 use crate::errors::{self, Result};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 use crate::pdutil::{nop, ClusterConfig, UndoFunc};
 use crate::utils::worker_pool::{ErrGroup, WorkerPool};
 

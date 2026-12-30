@@ -1336,7 +1336,7 @@ fn physical_statistics_loads_become_shared_at_the_next_statement_boundary() {
                         .copied()
                         .collect::<std::collections::BTreeMap<_, _>>();
                     let column_ndvs = table
-                        .visible_columns()
+                        .visible_cols()
                         .into_iter()
                         .map(|(_, column)| (column.read().id, requested[column.read().name.original()]))
                         .collect::<std::collections::BTreeMap<_, _>>();

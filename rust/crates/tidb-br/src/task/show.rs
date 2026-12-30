@@ -25,6 +25,22 @@ pub struct Config {
     pub cipher: CipherInfo,
 }
 
+impl Config {
+    /// Go `Config.lameTaskConfig`: a task's config with what
+    /// `ReadBackupMeta` reads of it.
+    fn lame_task_config(self) -> super::common::Config {
+        super::common::Config {
+            storage: self.storage,
+            backend_options: tidb_objstore::BackendOptions::default(),
+            cipher_info: self.cipher,
+            no_creds: false,
+            send_creds: false,
+            check_requirements: false,
+            ..super::common::default_config()
+        }
+    }
+}
+
 /// Go `show.TimeStamp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TimeStamp(pub u64);
@@ -93,13 +109,15 @@ pub struct CmdExecutor {
     meta: crate::metautil::MetaReader,
 }
 
-/// Go `show.CreateExec` / `Config.lameTaskConfig`.
+/// Go `show.CreateExec`.
 pub fn create_exec(ctx: &Context, cfg: Config) -> Result<CmdExecutor, String> {
     if let Some(err) = ctx.err() {
         return Err(err.to_string());
     }
-    let meta = super::read_backup_meta(&cfg.storage, &cfg.cipher)
+    let cfg = cfg.lame_task_config();
+    let (_, strg, backup_meta) = super::restore::read_backup_meta(ctx, &cfg)
         .map_err(|e| format!("failed to create execution: {e}"))?;
+    let meta = crate::metautil::MetaReader::new(backup_meta, strg, cfg.cipher_info);
     Ok(CmdExecutor { meta })
 }
 

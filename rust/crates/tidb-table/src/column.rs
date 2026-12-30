@@ -249,12 +249,7 @@ fn cast_raw_value(
     // with the error of `handleZeroDatetime`.
     let drops_error = force_ignore_truncate
         && !return_err
-        && !matches!(
-            field_type.code(),
-            tidb_datatype::FieldTypeCode::Date
-                | tidb_datatype::FieldTypeCode::Datetime
-                | tidb_datatype::FieldTypeCode::Timestamp
-        );
+        && !field_type.code().is_type_time();
     let mut cast = match cast {
         // Go `forceIgnoreTruncate`: `err = nil` whatever the error is, and the
         // value the conversion left is the column's.
@@ -295,12 +290,7 @@ fn handle_raw_cast_error(
             identity: reported.identity,
         }),
         |warning| {
-            ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                warning.code,
-                warning.message.clone(),
-                warning.identity,
-            ))
+            ctx.append_sql_warn(tidb_context::SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, &warning))
         },
     );
     if pending.is_some() && !force_ignore_truncate {
@@ -505,12 +495,7 @@ fn cast_contextual_value(
     for warning in warnings.0.into_inner() {
         let reported =
             completion.complete_warning(warning.to_sql_error(), warning_source, field, column, row);
-        ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            reported.code,
-            reported.message.clone(),
-            reported.identity,
-        ));
+        ctx.append_sql_warn(tidb_context::SqlWarn::of_error(tidb_context::WarningLevel::Warning, &reported));
     }
     let converted = match result {
         Ok(converted) => converted,
@@ -564,17 +549,12 @@ fn cast_contextual_value(
             raw = tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
                 .gen_with_stack_by_args(&[
                     field.compact_str(false).into(),
-                    datum_error_text(source).into(),
+                    source.text().unwrap_or_default().into(),
                 ])
                 .to_sql_error();
         }
         let warn = |reported: MysqlError| {
-            ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                reported.code,
-                reported.message.clone(),
-                reported.identity,
-            ));
+            ctx.append_sql_warn(tidb_context::SqlWarn::of_error(tidb_context::WarningLevel::Warning, &reported));
         };
         if raw.code == tidb_errno::errcode::ErrTimeStampInDSTTransition {
             // Go `HandleTruncate` returns this one in every mode. Only
@@ -685,7 +665,7 @@ pub fn truncate_trailing_spaces(value: Datum, field_type: &FieldType) -> Datum {
 fn conversion_failure(source: &Datum, field_type: &FieldType) -> tidb_terror::TerrorError {
     use tidb_datatype::{EvalType, FieldTypeCode};
 
-    let text = datum_error_text(source);
+    let text = source.text().unwrap_or_default();
     let temporal = matches!(
         field_type.code(),
         FieldTypeCode::Timestamp
@@ -729,7 +709,7 @@ fn dst_transition_error(source: &Datum, column: &str, row: usize) -> MysqlError 
         &tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE
             .gen_with_stack_by_args(&[
                 "timestamp".into(),
-                datum_error_text(source).into(),
+                source.text().unwrap_or_default().into(),
                 column.into(),
                 (row + 1).into(),
             ]),
@@ -781,7 +761,7 @@ fn apply_zero_date(
         tidb_datatype::types_errors::ERR_WRONG_VALUE
             .gen_with_stack_by_args(&[
                 tidb_datatype::type_str(field_type.code()).into(),
-                datum_error_text(value).into(),
+                value.text().unwrap_or_default().into(),
             ])
             .to_sql_error()
     };
@@ -820,12 +800,7 @@ fn apply_zero_date(
                     row_index,
                 )
             };
-            ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                reported.code,
-                reported.message.clone(),
-                reported.identity,
-            ));
+            ctx.append_sql_warn(tidb_context::SqlWarn::of_error(tidb_context::WarningLevel::Warning, &reported));
             Ok(value)
         }
         ZeroDateAction::Refuse => Err(CastError::Column(
@@ -861,9 +836,3 @@ pub fn json_write_error(error: &tidb_datatype::DatumValueError) -> Option<tidb_e
     }
 }
 
-/// A value as MySQL prints it inside a conversion error message.
-pub fn datum_error_text(value: &Datum) -> String {
-    // completeInsertErr calls Datum.ToString; keep the shared scalar/enum/set
-    // spelling and the existing UTF-8 projection at this protocol boundary.
-    String::from_utf8_lossy(&value.sql_bytes().unwrap_or_default()).into_owned()
-}

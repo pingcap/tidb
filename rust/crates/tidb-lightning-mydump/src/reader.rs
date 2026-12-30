@@ -57,7 +57,6 @@ impl std::io::Seek for ParserReader {
 /// Go's `*parquetfile.Parser` as a `mydump.Parser`.
 pub struct ParquetParser {
     inner: tidb_dumpformat_parquetfile::Parser,
-    last_row: crate::Row,
 }
 
 impl ParquetParser {
@@ -70,25 +69,21 @@ impl ParquetParser {
         meta: tidb_dumpformat_parquetfile::FileMeta,
     ) -> Result<Self, String> {
         let inner = tidb_dumpformat_parquetfile::Parser::new(ctx, store, path, file_size, meta)?;
-        Ok(Self { inner, last_row: crate::Row::default() })
+        Ok(Self { inner })
     }
 }
 
 impl crate::Parser for ParquetParser {
     fn read_row(&mut self) -> Result<(), crate::CsvError> {
         match self.inner.read_row() {
-            Ok(true) => {
-                let row = self.inner.last_row();
-                self.last_row = crate::Row { row_id: row.row_id, row: row.row.clone(), length: row.length };
-                Ok(())
-            }
+            Ok(true) => Ok(()),
             Ok(false) => Err(crate::CsvError::Eof),
             Err(e) if e == tidb_dumpformat_parquetfile::ERR_ROW_TOO_LARGE => Err(crate::CsvError::RowTooLarge),
             Err(e) => Err(crate::CsvError::Other(e)),
         }
     }
     fn last_row(&self) -> &crate::Row {
-        &self.last_row
+        self.inner.last_row()
     }
     fn pos(&self) -> (i64, i64) {
         self.inner.pos()

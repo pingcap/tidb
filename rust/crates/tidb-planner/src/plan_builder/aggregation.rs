@@ -24,7 +24,6 @@
 //! | [`PlanBuilder::rewrite_gby_exprs`] | `rewriteGbyExprs` (:4066) |
 //! | [`PlanBuilder::extract_agg_funcs_in_exprs`] | `extractAggFuncsInExprs` (:2982) |
 //! | [`PlanBuilder::extract_agg_funcs_in_select_fields`] | `extractAggFuncsInSelectFields` (:2996) |
-//! | [`PlanBuilder::extract_agg_funcs_in_by_items`] | `extractAggFuncsInByItems` (:3011) |
 //! | `belongs_to_the_current_block` | `extractCorrelatedAggFuncs` (:3021) |
 //! | [`PlanBuilder::resolve_correlated_aggregates`] | `resolveCorrelatedAggregates` (:3306) + `correlatedAggregateResolver` (:3137-3305) |
 //! | [`resolve_from_select_fields`] | `resolveFromSelectFields` (:2607) |
@@ -233,7 +232,8 @@ pub fn first_window_func(expr: &Expr) -> Option<String> {
 
 impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `AggregateFuncExtractor` as `extractAggFuncsInExprs` drives it
-    /// (`logical_plan_builder.go:2982`): collect every aggregate call, and
+    /// (`logical_plan_builder.go:2982`), and `extractAggFuncsInByItems` for
+    /// GROUP BY: collect every aggregate call, and
     /// substitute a [`MarkerKind::Agg`] marker for it.
     ///
     /// Go's extractor SKIPS an aggregate already claimed by
@@ -268,17 +268,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let found = self.extract_agg_funcs_in_exprs(&mut exprs);
         for (field, expr) in fields.iter_mut().zip(exprs) {
             field.expr = expr;
-        }
-        found
-    }
-
-    /// Go `extractAggFuncsInByItems(byItems)`
-    /// (`logical_plan_builder.go:3011`).
-    pub fn extract_agg_funcs_in_by_items(&self, items: &mut [OrderItem]) -> Vec<Expr> {
-        let mut exprs: Vec<Expr> = items.iter().map(|item| item.expr.clone()).collect();
-        let found = self.extract_agg_funcs_in_exprs(&mut exprs);
-        for (item, expr) in items.iter_mut().zip(exprs) {
-            item.expr = expr;
         }
         found
     }
@@ -722,7 +711,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     // Go: a plain `errors.Errorf`, so 1105.
                     PlanError::internal(format!("Unknown column '{position}' in 'group statement'"))
                 })?;
-                if aggregate_anywhere(&field.expr) || has_window_flag(&field.expr) {
+                if has_agg_flag(&field.expr) || has_window_flag(&field.expr) {
                     let label = field
                         .alias
                         .clone()
@@ -786,7 +775,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     return true;
                 };
                 let field = &fields[index];
-                if aggregate_anywhere(&field.expr) {
+                if has_agg_flag(&field.expr) {
                     error = Some(PlanError::from(
                         tidb_plannererrors::ERR_ILLEGAL_REFERENCE
                             .gen_with_stack_by_args(&[
@@ -813,26 +802,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             resolved.push(expr);
         }
         Ok(resolved)
-    }
-
-    /// Go `rewriteGbyExprs(ctx, p, gby, items)`
-    /// (`logical_plan_builder.go:4066`): build each resolved item against the
-    /// child plan.
-    ///
-    /// # Errors
-    ///
-    /// The expression build error for any item.
-    pub fn rewrite_gby_exprs(
-        &mut self,
-        items: &[Expr],
-        schema: &Schema,
-        names: &[FieldName],
-        markers: &BTreeMap<MarkerKind, Vec<Column>>,
-    ) -> Result<Vec<Expression>, PlanError> {
-        items
-            .iter()
-            .map(|item| self.rewrite_scalar(item, schema, names, markers))
-            .collect()
     }
 
     /// Plan-aware GROUP BY rewriting, retaining qualified columns hidden by a
@@ -958,7 +927,7 @@ pub(super) fn column_paths_match(left: &[tidb_ast::Name], right: &[tidb_ast::Nam
 
 /// Go `ast.HasAggFlag`: an aggregate call in `expr`, outside any subquery.
 #[must_use]
-pub fn aggregate_anywhere(expr: &Expr) -> bool {
+pub fn has_agg_flag(expr: &Expr) -> bool {
     let mut found = false;
     walk_exprs(expr, &mut |node| {
         if is_aggregate_call(node) {
@@ -1237,8 +1206,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             descriptors,
             group_by_items,
         );
-        aggregation.prefer_agg_type = self.hints.prefer_agg_type;
-        aggregation.prefer_agg_to_cop = self.hints.prefer_agg_to_cop;
+        aggregation.set_hints(&self.table_hints.plan_hints.read().unwrap());
         aggregation.base.set_children(vec![plan]);
         aggregation
             .base
@@ -1263,8 +1231,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let names = child.output_names_shared().cloned();
         let keys = output.columns[..length.min(output.len())].to_vec();
         let mut aggregation = build_distinct_for_schema(self.plan_ids, child, output, names, keys);
-        aggregation.prefer_agg_type = self.hints.prefer_agg_type;
-        aggregation.prefer_agg_to_cop = self.hints.prefer_agg_to_cop;
+        aggregation.set_hints(&self.table_hints.plan_hints.read().unwrap());
         LogicalPlan::Aggregation(Box::new(aggregation))
     }
 }

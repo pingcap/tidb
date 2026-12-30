@@ -206,7 +206,7 @@ pub trait SimpleExec: crate::admin::AdminExec {
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::AdminStmt::DropQueryWatch(drop) => {
-                    self.execute_drop_query_watch(drop)?;
+                    self.exec_drop_query_watch(drop)?;
                     Ok(Some(StmtOutput::Done(true)))
                 }
                 _ => self.execute_admin(admin),

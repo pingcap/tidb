@@ -54,9 +54,8 @@ pub enum StmtKind {
     Write,
 }
 
-pub(crate) use tidb_executor::sessionctx::{
-    statement_kind_of, StatementKind,
-};
+pub(crate) use tidb_executor::sessionctx::statement_class_of;
+pub(crate) use tidb_sessionctx::StatementClass;
 
 /// Whether the plan Go builds for this statement has a non-empty schema, so
 /// that the connection answers with a result set rather than an OK packet
@@ -166,7 +165,6 @@ fn admin_plan_has_result_schema(admin: &tidb_ast::AdminStmt) -> bool {
         | AdminStmt::DropBinding(_)
         | AdminStmt::SetBinding(_)
         | AdminStmt::AnalyzeTable(_)
-        | AdminStmt::AnalyzeIncremental(_)
         | AdminStmt::RefreshStats(_)
         | AdminStmt::LockStats(_)
         | AdminStmt::UnlockStats(_)
@@ -257,12 +255,6 @@ impl Session {
     /// unsupported here is what made every `SHOW` fail over the wire while
     /// `run` answered it in process -- the two callers of one session have to
     /// agree.
-    pub fn statement_kind(&self, sql: &str) -> Result<StmtKind, DriverError> {
-        let stmt = self.parse(sql)?;
-        Ok(self.statement_kind_parsed(&stmt))
-    }
-
-    /// [`Self::statement_kind`] over a statement a front end already parsed.
     ///
     /// This answers only what SHAPE the answer takes.
     /// [`Self::stored_state_change_parsed`] asks a different question of the
@@ -271,7 +263,7 @@ impl Session {
     /// `INSERT` is `Write`-shaped and changes nothing stored outside this
     /// process, and `SELECT` is `Query`-shaped and changes nothing.
     #[must_use]
-    pub fn statement_kind_parsed(&self, stmt: &Stmt) -> StmtKind {
+    pub fn statement_kind(&self, stmt: &Stmt) -> StmtKind {
         match stmt {
             // `EXECUTE p` answers with whatever `p` answers, so its shape is
             // not in its own parse -- it is in the statement this session
@@ -289,7 +281,7 @@ impl Session {
                 tidb_ast::SessionStmt::Execute { name, .. } => self
                     .prepared_statement_sql(name)
                     .and_then(|sql| self.parse(sql).ok())
-                    .map_or(StmtKind::Query, |inner| self.statement_kind_parsed(&inner)),
+                    .map_or(StmtKind::Query, |inner| self.statement_kind(&inner)),
                 _ => StmtKind::Write,
             },
             // An `Admin` statement answers with an OK packet exactly when the
@@ -350,7 +342,7 @@ impl Session {
             return Ok(());
         };
         let (schema, table) =
-            tidb_infoschema::split_table_path_pub(&alter.name, self.current_database())?;
+            tidb_infoschema::split_table_path(&alter.name, self.current_database())?;
         let catalog = self.lock_catalog()?;
         for action in &alter.actions {
             if let tidb_ast::AlterTableAction::Partition(
@@ -360,7 +352,7 @@ impl Session {
             ) = action
             {
                 let (standalone_schema, standalone_table) =
-                    tidb_infoschema::split_table_path_pub(standalone, self.current_database())?;
+                    tidb_infoschema::split_table_path(standalone, self.current_database())?;
                 Self::exchange_local_temporary_refusal(
                     &catalog,
                     (schema, table),

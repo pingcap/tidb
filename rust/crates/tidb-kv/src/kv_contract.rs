@@ -25,7 +25,7 @@ use tidb_goruntime::sync::RwLock;
 use bytes::Bytes;
 use tokio::sync::Notify;
 
-use crate::{Key, KeyRange, ReplicaReadType, RequestSource, ResourceGroupTagBuilder};
+use crate::{KeyRange, ReplicaReadType, RequestSource, ResourceGroupTagBuilder};
 
 /// Marker appended to unchanged index KVs.
 pub const UNCOMMITTED_INDEX_KV_FLAG: u8 = b'1';
@@ -62,47 +62,6 @@ pub fn set_txn_total_size_limit(limit: u64) {
     TXN_TOTAL_SIZE_LIMIT.store(limit, AtomicOrdering::Relaxed);
 }
 
-/// Storage engine selected for a request.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct StoreType(u8);
-
-#[allow(non_upper_case_globals)]
-impl StoreType {
-    /// TiKV.
-    pub const TiKv: Self = Self(0);
-    /// TiFlash.
-    pub const TiFlash: Self = Self(1);
-    /// TiDB memory data.
-    pub const TiDb: Self = Self(2);
-    /// Unknown engine.
-    pub const Unspecified: Self = Self(255);
-
-    /// Preserves every raw Go `uint8` value.
-    #[must_use]
-    pub const fn from_raw(value: u8) -> Self {
-        Self(value)
-    }
-
-    /// Returns the source integer representation.
-    #[must_use]
-    pub const fn raw(self) -> u8 {
-        self.0
-    }
-
-    /// The same engine as the runtime statistics' [`crate::store_type::StoreType`]
-    /// (Go has one `kv.StoreType`); a raw value Go does not name is
-    /// `Unspecified`.
-    #[must_use]
-    pub const fn runtime_store_type(self) -> crate::store_type::StoreType {
-        match self.0 {
-            0 => crate::store_type::StoreType::TiKv,
-            1 => crate::store_type::StoreType::TiFlash,
-            2 => crate::store_type::StoreType::TiDb,
-            _ => crate::store_type::StoreType::Unspecified,
-        }
-    }
-}
-
 /// Request type values carried by `Request.Tp`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RequestType(i64);
@@ -132,19 +91,6 @@ impl RequestType {
     #[must_use]
     pub const fn raw(self) -> i64 {
         self.0
-    }
-}
-
-impl StoreType {
-    /// Returns the Go source name.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::TiKv => "tikv",
-            Self::TiFlash => "tiflash",
-            Self::TiDb => "tidb",
-            _ => "unspecified",
-        }
     }
 }
 
@@ -235,7 +181,8 @@ impl PartitionedKeyRanges {
         Self::new_partitioned_with_hints(ranges, Vec::new())
     }
 
-    /// Constructs non-partitioned ranges without hints.
+    /// Constructs non-partitioned ranges without hints: what Go makes with
+    /// `SetToNonPartitioned` of one table's ranges.
     #[must_use]
     pub fn new_non_partitioned(ranges: Vec<KeyRange>) -> Self {
         Self {
@@ -284,15 +231,6 @@ impl PartitionedKeyRanges {
     #[must_use]
     pub fn first_partition_ranges(&self) -> &[KeyRange] {
         self.ranges.first().map_or(&[], Vec::as_slice)
-    }
-
-    /// Marks a zero/one-group value non-partitioned.
-    pub fn set_to_non_partitioned(&mut self) -> Result<(), &'static str> {
-        if self.ranges.len() > 1 {
-            return Err("you want to change the partitioned ranges to non-partitioned ranges");
-        }
-        self.partitioned = false;
-        Ok(())
     }
 
     /// Returns whether the outer grouping represents partitions.
@@ -392,6 +330,34 @@ pub struct Paging {
     pub max_size: u64,
     /// Byte budget per page, zero when disabled.
     pub size_bytes: u64,
+}
+
+impl Paging {
+    /// A session's paging until it is set: Go `DefTiDBEnablePaging` and the
+    /// bounds of `pkg/util/paging`.
+    #[must_use]
+    pub const fn session_defaults() -> Self {
+        Self {
+            enabled: true,
+            min_size: tidb_paging::MIN_PAGING_SIZE,
+            max_size: tidb_paging::MIN_ALLOWED_MAX_PAGING_SIZE,
+            size_bytes: 0,
+        }
+    }
+
+    /// These settings for an index worker that hands on `batch_size` handles
+    /// at first: the first page holds a whole batch, so the batch takes one
+    /// request (<https://github.com/pingcap/tidb/issues/53827>).
+    #[must_use]
+    pub const fn holding_first_batch(mut self, batch_size: u64) -> Self {
+        if self.enabled && self.min_size < batch_size {
+            self.min_size = batch_size;
+            if self.max_size < batch_size {
+                self.max_size = batch_size;
+            }
+        }
+        self
+    }
 }
 
 /// Store label required by a request.
@@ -651,7 +617,7 @@ pub struct Request {
     /// Replica-read policy.
     pub replica_read: ReplicaReadType,
     /// Target store engine.
-    pub store_type: StoreType,
+    pub store_type: crate::store_type::StoreType,
     /// Coprocessor cache eligibility.
     pub cacheable: bool,
     /// Schema version.
@@ -851,17 +817,6 @@ impl std::fmt::Debug for dyn RunawayChecker {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("RunawayChecker")
     }
-}
-
-/// Returns every key in one stage that satisfies `predicate`.
-pub fn find_keys_in_stage(
-    entries: impl IntoIterator<Item = (Key, crate::KeyFlags, Vec<u8>)>,
-    mut predicate: impl FnMut(&Key, crate::KeyFlags, &[u8]) -> bool,
-) -> Vec<Key> {
-    entries
-        .into_iter()
-        .filter_map(|(key, flags, value)| predicate(&key, flags, &value).then_some(key))
-        .collect()
 }
 
 /// Default/global replica scope.

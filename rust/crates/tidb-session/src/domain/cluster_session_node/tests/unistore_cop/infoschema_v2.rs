@@ -158,9 +158,7 @@ fn test_get_and_reset_recent_info_schema_ts() {
         .factory
         .catalog
         .get_and_reset_recent_info_schema_ts(u64::MAX);
-    let txn = stack.opener.begin_read_only().unwrap();
-    let snapshot_ts = txn.start_ts();
-    txn.rollback().unwrap();
+    let snapshot_ts = tidb_kv::kv_storage::Storage::current_version(&stack.opener).unwrap();
     for sql in [
         "ALTER TABLE dummytbl ADD COLUMN c INT",
         "ALTER TABLE dummytbl ADD INDEX idx(c)",

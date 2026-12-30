@@ -27,7 +27,7 @@ use tidb_stmtsummary::statement_summary::{
     STMT_SUMMARY_BY_DIGEST_MAP,
 };
 use tidb_tablecodec::table_key::is_index_key;
-use tidb_tablecodec::table_key::RecordHandle;
+use tidb_tablecodec::table_key::TableHandle;
 use tidb_tablecodec::table_key::encode_row_key_with_handle;
 
 use crate::{Session, StmtOutput};
@@ -48,7 +48,7 @@ impl Drop for ResetHistory {
 struct LazyInfo;
 
 impl StmtExecLazyInfo for LazyInfo {
-    fn original_sql(&self) -> String {
+    fn get_original_sql(&self) -> String {
         "select * from t where id = 1".to_owned()
     }
 
@@ -56,15 +56,15 @@ impl StmtExecLazyInfo for LazyInfo {
         Ok((String::new(), String::new()))
     }
 
-    fn binary_plan(&self) -> String {
+    fn get_binary_plan(&self) -> String {
         String::new()
     }
 
-    fn plan_digest(&self) -> String {
+    fn get_plan_digest(&self) -> String {
         String::new()
     }
 
-    fn binding_sql_and_digest(&self) -> (String, String) {
+    fn get_binding_sql_and_digest(&self) -> (String, String) {
         (String::new(), String::new())
     }
 }
@@ -145,7 +145,7 @@ fn deadlocks_table_exposes_package_rows_and_requires_process() {
             Ok((table.table_id(), index_key, db_id))
         })
         .unwrap();
-    let key = encode_row_key_with_handle(table_id, &RecordHandle::Int(1));
+    let key = encode_row_key_with_handle(table_id, &TableHandle::Int(1));
     let row_key_hex = key
         .iter()
         .map(|byte| format!("{byte:02X}"))

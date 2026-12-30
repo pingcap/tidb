@@ -24,7 +24,7 @@ use crate::physical_indexlookup::build_push_down_index_look_up_plan;
 use crate::task::CopTask;
 use crate::{
     flatten_list_push_down_plan, flatten_tree_push_down_plan, BasePhysicalPlan, PhysPlanPartInfo,
-    PhysicalPlan, PhysicalProjection, PlanBox, PushedDownLimit,
+    PhysicalPlan, PlanBox, PushedDownLimit,
 };
 
 /// Go `physicalop.PhysicalIndexLookUpReader`
@@ -184,11 +184,7 @@ pub(crate) fn build_index_look_up_task(
     .init(allocator, offset, t.index_lookup_push_down_by, session);
     let mut plan = PhysicalPlan::IndexLookUpReader(PlanBox::new(reader));
     if t.need_extra_proj && !agg_pushed_down {
-        let schema = t
-            .origin_schema
-            .take()
-            .ok_or_else(|| PlanError::internal("NeedExtraProj requires the cop task's OriginSchema"))?;
-        plan = PhysicalPlan::Projection(PlanBox::new(PhysicalProjection::of_columns(plan, schema, allocator)));
+        plan = CopTask::project_origin_schema(plan, t.origin_schema.take(), allocator)?;
     }
     Ok(plan)
 }

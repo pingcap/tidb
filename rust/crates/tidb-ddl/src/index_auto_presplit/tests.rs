@@ -14,6 +14,7 @@
 
 //! Go `pkg/ddl/index_auto_presplit_test.go`.
 
+use tidb_gocontext::GoContext as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,7 +22,7 @@ use std::time::Instant;
 use tidb_ddl_build::session_pool::ReorgSessionVars;
 use tidb_goruntime::sync::Mutex;
 use tidb_kv::region_map::RegionStore;
-use tidb_model::{IndexArg, IndexArgSplitOpt, ModifyIndexArgs, ReorgType};
+use tidb_model::{IndexArg, IndexArgSplitOpt, ModifyIndexArgs, ReorgType, SchemaState};
 use tidb_stats::{ColAndIdxExistenceMap, Column, HistColl, StatsLoadedStatus, Table};
 
 use super::*;
@@ -318,7 +319,7 @@ fn test_plan_auto_pre_split_index_regions_top_n() {
 
     // All cached TopN entries are used.
     let many = ints(&(1..=1000).map(|value| (value, value as u64)).collect::<Vec<_>>());
-    let values = session.planner(None, &info, &cfg).build_top_n_values(&many, &col.read()).unwrap();
+    let values = session.planner(None, &info, &cfg).build_auto_pre_split_top_n_values(&many, &col.read()).unwrap();
     assert_eq!(values.iter().map(|value| value.value.clone()).collect::<Vec<_>>(), (1..=1000).map(Datum::Int).collect::<Vec<_>>());
 
     // Evicted statistics are read once, within the load timeout.
@@ -396,8 +397,8 @@ fn timestamp_values_merge_in_the_session_time_zone() {
     let loaded = column(&col, None, 0, vec![(time("2026-01-01 10:00:00"), 20)]);
 
     let planner = session.planner(None, &info, &cfg);
-    let mut values = planner.build_top_n_values(&top_n, &col.read()).unwrap();
-    let from_histogram = planner.build_histogram_values(&loaded.histogram, &col.read()).unwrap();
+    let mut values = planner.build_auto_pre_split_top_n_values(&top_n, &col.read()).unwrap();
+    let from_histogram = planner.build_auto_pre_split_histogram_values(&loaded.histogram, &col.read()).unwrap();
     assert_eq!(from_histogram[0].encoded, encoded);
     values.extend(from_histogram);
     let (merged, total) = merge_auto_pre_split_values(values);
@@ -437,7 +438,7 @@ fn string_statistics_keep_their_comparison_bytes() {
 
         let cfg = AutoPreSplitConfig { boundary_ratio_step: 0.4, ..test_config() };
         let values = top_n([(key_bytes("A"), 50), (key_bytes("B"), 40)]);
-        let weighted = session.planner(None, &info, &cfg).build_top_n_values(&values, &col.read()).unwrap();
+        let weighted = session.planner(None, &info, &cfg).build_auto_pre_split_top_n_values(&values, &col.read()).unwrap();
         assert!(matches!(weighted[0].value, Datum::Bytes(_)));
         let provider = FakeStats::of(stats(90, 0, column(&col, Some(values), 0, Vec::new())));
         assert_eq!(planned(session.plan(Some(&provider), &info, &cfg)), expected(&["A", "B"]), "{collation}");
@@ -627,6 +628,46 @@ fn test_auto_pre_split_index_regions_gate_and_manual_override() {
     assert_eq!(failures.len(), 1);
     let fields = format!("{:?}", failures[0]);
     assert!(fields.contains("\"t\"") && fields.contains("\"idx\""), "{fields}");
+}
+
+/// ADD INDEX splits before its first state change: the index, and the hidden
+/// column of an expression index, are still in `StateNone`, which Go
+/// `tables.NewIndex` takes and `tables.TableFromMeta` refuses.
+#[test]
+fn an_index_being_added_is_split() {
+    let runner = Runner::new();
+    let info = table_info(TEST_TABLE_SQL);
+    let split = |values: IndexArgSplitOpt| IndexArg { split_opt: Some(GoShared::new(values)), ..IndexArg::default() };
+    let args = || {
+        [
+            split(IndexArgSplitOpt {
+                lower: vec!["1".to_owned()].into(),
+                upper: vec!["100".to_owned()].into(),
+                num: 3,
+                ..IndexArgSplitOpt::default()
+            }),
+            split(IndexArgSplitOpt {
+                value_lists: vec![vec!["10".to_owned()].into(), vec!["20".to_owned()].into()].into(),
+                ..IndexArgSplitOpt::default()
+            }),
+        ]
+    };
+    let split_keys = || {
+        args().map(|arg| {
+            let (result, keys) =
+                runner.run(&Context::background(), Some(&FakeStore::ok()), &info, vec![arg], None);
+            result.expect("the index is split");
+            keys
+        })
+    };
+    let public = split_keys();
+    assert!(public.iter().all(|keys| keys.len() == 3), "{public:?}");
+    info.indices.iter_deref().next().unwrap().write().state = SchemaState::NONE;
+    assert_eq!(split_keys(), public);
+    let column = column_b(&info);
+    column.write().state = SchemaState::NONE;
+    column.write().hidden = true;
+    assert_eq!(split_keys(), public);
 }
 
 /// Go "boundary planning failure is cached" and "boundary planning skip

@@ -118,7 +118,7 @@ pub fn get_plan_cache_hit_counter(is_non_prepared: bool) -> &'static tidb_metric
 }
 
 /// Go `GetPlanCacheMissCounter`.
-pub fn plan_cache_miss_counter(is_non_prepared: bool) -> &'static Counter {
+pub fn get_plan_cache_miss_counter(is_non_prepared: bool) -> &'static Counter {
     if is_non_prepared {
         &CHILDREN.non_prepared_miss
     } else {
@@ -141,7 +141,7 @@ pub fn get_plan_cache_instance_num_counter(instance_plan_cache: bool) -> &'stati
 }
 
 /// Go `GetPlanCacheInstanceMemoryUsage`.
-pub fn plan_cache_instance_memory_usage(instance_plan_cache: bool) -> &'static Gauge {
+pub fn get_plan_cache_instance_memory_usage(instance_plan_cache: bool) -> &'static Gauge {
     if instance_plan_cache {
         &CHILDREN.instance_memory
     } else {
@@ -186,16 +186,16 @@ mod tests {
             get_plan_cache_hit_counter(true)
         ));
         assert!(!std::ptr::eq(
-            plan_cache_miss_counter(false),
-            plan_cache_miss_counter(true)
+            get_plan_cache_miss_counter(false),
+            get_plan_cache_miss_counter(true)
         ));
         assert!(!std::ptr::eq(
             get_plan_cache_instance_num_counter(false),
             get_plan_cache_instance_num_counter(true)
         ));
         assert!(!std::ptr::eq(
-            plan_cache_instance_memory_usage(false),
-            plan_cache_instance_memory_usage(true)
+            get_plan_cache_instance_memory_usage(false),
+            get_plan_cache_instance_memory_usage(true)
         ));
         assert!(!std::ptr::eq(
             get_plan_cache_lookup_duration(false),
@@ -205,7 +205,7 @@ mod tests {
         // their own children.
         assert!(!std::ptr::eq(
             get_non_prep_plan_cache_unsupported_counter(),
-            plan_cache_miss_counter(true)
+            get_plan_cache_miss_counter(true)
         ));
         assert!(!std::ptr::eq(
             get_plan_cache_instance_evict(),

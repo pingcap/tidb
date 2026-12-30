@@ -60,7 +60,7 @@ struct ConflictRule {
 #[derive(Clone, Debug)]
 struct Edge {
     index: u64,
-    join_type: tidb_planner_core_base::LogicalJoinType,
+    join_type: tidb_planner_core_base::JoinType,
     equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     non_equal_conditions: Vec<Expression>,
     total_eligibility_set: FastIntSet,
@@ -74,7 +74,7 @@ struct Edge {
 struct JoinGroup {
     root: Rc<LogicalPlan>,
     vertexes: Vec<Rc<LogicalPlan>>,
-    leading_hints: Vec<std::sync::Arc<tidb_planner_util::misc::JoinHints>>,
+    leading_hints: Vec<std::sync::Arc<tidb_planner_util::misc::TableHints>>,
     has_user_leading_hint: bool,
     vertex_hints: BTreeMap<i32, JoinMethodHint>,
     all_inner_join: bool,
@@ -88,7 +88,7 @@ pub struct JoinMethodHint {
     /// Go `preferredJoinMethod`.
     pub prefer_join_method: u32,
     /// Go `joinMethodHintInfo`.
-    pub hint_info: std::sync::Arc<tidb_planner_util::misc::JoinHints>,
+    pub hint_info: std::sync::Arc<tidb_planner_util::misc::TableHints>,
 }
 
 impl JoinGroup {
@@ -149,22 +149,22 @@ fn extract_join_group(context: &RuleContext<'_>, plan: Rc<LogicalPlan>) -> JoinG
     let reorderable = !join.straight_join
         && matches!(
             join.join_type,
-            tidb_planner_core_base::LogicalJoinType::Inner
-                | tidb_planner_core_base::LogicalJoinType::LeftOuter
-                | tidb_planner_core_base::LogicalJoinType::RightOuter
+            tidb_planner_core_base::JoinType::Inner
+                | tidb_planner_core_base::JoinType::LeftOuter
+                | tidb_planner_core_base::JoinType::RightOuter
         )
         && (context.outer_join_reorder
             || !matches!(
                 join.join_type,
-                tidb_planner_core_base::LogicalJoinType::LeftOuter
-                    | tidb_planner_core_base::LogicalJoinType::RightOuter
+                tidb_planner_core_base::JoinType::LeftOuter
+                    | tidb_planner_core_base::JoinType::RightOuter
             ))
         && (context.advanced_join_hint || join.prefer_join_type == 0)
         && !join
             .equal_conditions
             .iter()
             .any(|condition| condition.func_name.lowercase() == "nulleq")
-        && (join.join_type == tidb_planner_core_base::LogicalJoinType::Inner
+        && (join.join_type == tidb_planner_core_base::JoinType::Inner
             || !join.equal_conditions.is_empty());
 
     if !reorderable {
@@ -185,7 +185,7 @@ fn extract_join_group(context: &RuleContext<'_>, plan: Rc<LogicalPlan>) -> JoinG
         leading_hints: Vec::new(),
         has_user_leading_hint: false,
         vertex_hints: BTreeMap::new(),
-        all_inner_join: join.join_type == tidb_planner_core_base::LogicalJoinType::Inner,
+        all_inner_join: join.join_type == tidb_planner_core_base::JoinType::Inner,
         selection_conditions: BTreeMap::new(),
     };
 
@@ -244,9 +244,10 @@ fn extract_join_group(context: &RuleContext<'_>, plan: Rc<LogicalPlan>) -> JoinG
 /// that the LEADING hint names, so the join group keeps it whole.
 pub fn is_derived_table_in_leading_hint(
     plan: &LogicalPlan,
-    hint: &tidb_planner_util::misc::JoinHints,
+    hint: &tidb_planner_util::misc::TableHints,
 ) -> bool {
-    let Some(elements) = hint.leading.as_deref() else {
+    let plan_hints = hint.plan_hints.read().unwrap();
+    let Some(elements) = plan_hints.leading_list.as_deref() else {
         return false;
     };
     // "Only blockOffset values in [2, len(queryBlockNames)-1] can represent
@@ -287,7 +288,7 @@ pub fn is_derived_table_in_leading_hint(
 pub fn find_plan_by_ast_hint<T>(
     plans: &[T],
     table: &tidb_ast::HintTable,
-    hint: &tidb_planner_util::misc::JoinHints,
+    hint: &tidb_planner_util::misc::TableHints,
     plan_of: impl Fn(&T) -> Option<&LogicalPlan>,
 ) -> Option<usize> {
     let hint_database = table.db_name.as_deref().unwrap_or("");
@@ -295,20 +296,15 @@ pub fn find_plan_by_ast_hint<T>(
         let Some(plan) = plan_of(item) else {
             continue;
         };
-        let Some(alias) = tidb_planner_util::misc::extract_table_alias(plan.output_names())
+        let Some(alias) = tidb_planner_util::misc::extract_table_alias(plan.output_names(), &hint.current_db)
         else {
             continue;
         };
         // Go `ExtractTableAlias(plan, plan.QueryBlockOffset())`: the plan's
         // own block, and the current database for a name without one.
-        let alias_database = if alias.db_name.is_empty() {
-            hint.current_db.as_str()
-        } else {
-            alias.db_name.as_str()
-        };
         let database_matches = hint_database.is_empty()
             || hint_database == "*"
-            || tidb_mysql::lowercase_equal(hint_database, alias_database);
+            || tidb_mysql::lowercase_equal(hint_database, &alias.database_name);
         let table_matches = tidb_mysql::lowercase_equal(&table.name, &alias.table_name);
         let query_block_matches = table.qb_name.as_deref().is_none_or(|query_block| {
             extract_select_offset(query_block)
@@ -435,7 +431,7 @@ impl ConflictDetector {
             // Go `ConflictDetector.Build` derives every leaf vertex before
             // reading its cumulative cost. The logical-rule phase runs
             // before the later whole-plan physical-optimization derivation.
-            let (vertex, result) = tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
+            let (vertex, result) = tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats(
                 vertex.as_ref().clone(),
                 Vec::new(),
                 context,
@@ -488,7 +484,7 @@ impl ConflictDetector {
                     ))
                 })?;
             let mut edge = self.make_edge_internal(
-                tidb_planner_core_base::LogicalJoinType::Inner,
+                tidb_planner_core_base::JoinType::Inner,
                 FastIntSet::default(),
                 FastIntSet::default(),
                 &[],
@@ -516,7 +512,7 @@ impl ConflictDetector {
         if left_vertexes.intersects(&right_vertexes) {
             return Err(PlanError::internal("conflicting join edges detected"));
         }
-        let current_edges = if join.join_type == tidb_planner_core_base::LogicalJoinType::Inner {
+        let current_edges = if join.join_type == tidb_planner_core_base::JoinType::Inner {
             self.make_inner_edges(
                 join,
                 left_vertexes.copy(),
@@ -562,7 +558,7 @@ impl ConflictDetector {
         let mut result = Vec::new();
         if join.equal_conditions.is_empty() && non_equal_conditions.is_empty() {
             result.push(self.make_edge(
-                tidb_planner_core_base::LogicalJoinType::Inner,
+                tidb_planner_core_base::JoinType::Inner,
                 &[],
                 left_vertexes.copy(),
                 right_vertexes.copy(),
@@ -573,7 +569,7 @@ impl ConflictDetector {
         for condition in &join.equal_conditions {
             let expression = Expression::ScalarFunction(condition.clone());
             let mut edge = self.make_edge(
-                tidb_planner_core_base::LogicalJoinType::Inner,
+                tidb_planner_core_base::JoinType::Inner,
                 std::slice::from_ref(&expression),
                 left_vertexes.copy(),
                 right_vertexes.copy(),
@@ -586,7 +582,7 @@ impl ConflictDetector {
         }
         for condition in non_equal_conditions {
             let mut edge = self.make_edge(
-                tidb_planner_core_base::LogicalJoinType::Inner,
+                tidb_planner_core_base::JoinType::Inner,
                 std::slice::from_ref(&condition),
                 left_vertexes.copy(),
                 right_vertexes.copy(),
@@ -643,7 +639,7 @@ impl ConflictDetector {
 
     fn make_edge(
         &mut self,
-        join_type: tidb_planner_core_base::LogicalJoinType,
+        join_type: tidb_planner_core_base::JoinType,
         conditions: &[Expression],
         left_vertexes: FastIntSet,
         right_vertexes: FastIntSet,
@@ -663,7 +659,7 @@ impl ConflictDetector {
 
     fn make_edge_internal(
         &mut self,
-        join_type: tidb_planner_core_base::LogicalJoinType,
+        join_type: tidb_planner_core_base::JoinType,
         left_vertexes: FastIntSet,
         right_vertexes: FastIntSet,
         left_edges: &[Edge],
@@ -706,7 +702,7 @@ impl ConflictDetector {
                 }
             }
         }
-        if join_type == tidb_planner_core_base::LogicalJoinType::Inner {
+        if join_type == tidb_planner_core_base::JoinType::Inner {
             self.inner_edges.push(edge.clone());
         } else {
             self.non_inner_edges.push(edge.clone());
@@ -715,7 +711,7 @@ impl ConflictDetector {
     }
 
     fn replace_stored_edge(&mut self, edge: &Edge) {
-        let stored = if edge.join_type == tidb_planner_core_base::LogicalJoinType::Inner {
+        let stored = if edge.join_type == tidb_planner_core_base::JoinType::Inner {
             &mut self.inner_edges
         } else {
             &mut self.non_inner_edges
@@ -776,7 +772,7 @@ impl ConflictDetector {
             )
         };
         let (plan, stats_result) =
-            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(plan, Vec::new(), context);
+            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats(plan, Vec::new(), context);
         let (stats, _) = stats_result?;
         let cumulative_cost = stats.row_count()
             + check_result.node1.cumulative_cost
@@ -866,7 +862,7 @@ impl ConflictDetector {
     ) -> Option<CheckConnectionResult<'a>> {
         self.all_inner_join.then(|| {
             let _ = self.make_edge(
-                tidb_planner_core_base::LogicalJoinType::Inner,
+                tidb_planner_core_base::JoinType::Inner,
                 &[],
                 left.bit_set.copy(),
                 right.bit_set.copy(),
@@ -983,7 +979,7 @@ fn align_equal_conditions(
 /// Go `newCartesianJoin`: a join of `left` and `right` with no conditions.
 pub fn new_cartesian_join(
     context: &RuleContext<'_>,
-    join_type: tidb_planner_core_base::LogicalJoinType,
+    join_type: tidb_planner_core_base::JoinType,
     left: LogicalPlan,
     right: LogicalPlan,
 ) -> Result<LogicalJoin, PlanError> {
@@ -1003,12 +999,12 @@ pub fn new_cartesian_join(
         -1
     };
     let mut schema = match join_type {
-        tidb_planner_core_base::LogicalJoinType::Semi
-        | tidb_planner_core_base::LogicalJoinType::AntiSemi => left_schema.clone(),
+        tidb_planner_core_base::JoinType::Semi
+        | tidb_planner_core_base::JoinType::AntiSemi => left_schema.clone(),
         _ => merge_schema(Some(&left_schema), Some(&right_schema)).unwrap_or_default(),
     };
     match join_type {
-        tidb_planner_core_base::LogicalJoinType::LeftOuter => {
+        tidb_planner_core_base::JoinType::LeftOuter => {
             let len = schema.columns.len();
             tidb_planner_util::null_misc::reset_not_null_flag(
                 &mut schema,
@@ -1016,7 +1012,7 @@ pub fn new_cartesian_join(
                 len,
             );
         }
-        tidb_planner_core_base::LogicalJoinType::RightOuter => {
+        tidb_planner_core_base::JoinType::RightOuter => {
             tidb_planner_util::null_misc::reset_not_null_flag(
                 &mut schema,
                 0,
@@ -1290,17 +1286,17 @@ fn left_to_right_rule(child: &Edge) -> ConflictRule {
     }
 }
 
-fn join_type_table_index(join_type: tidb_planner_core_base::LogicalJoinType) -> usize {
-    use tidb_planner_core_base::LogicalJoinType;
+fn join_type_table_index(join_type: tidb_planner_core_base::JoinType) -> usize {
+    use tidb_planner_core_base::JoinType;
     match join_type {
-        LogicalJoinType::Inner => 0,
-        LogicalJoinType::LeftOuter => 1,
-        LogicalJoinType::RightOuter => 2,
-        LogicalJoinType::Semi | LogicalJoinType::LeftOuterSemi => 3,
-        LogicalJoinType::AntiSemi | LogicalJoinType::AntiLeftOuterSemi => 4,
+        JoinType::Inner => 0,
+        JoinType::LeftOuter => 1,
+        JoinType::RightOuter => 2,
+        JoinType::Semi | JoinType::LeftOuterSemi => 3,
+        JoinType::AntiSemi | JoinType::AntiLeftOuterSemi => 4,
         // Go master `joinTypeConvertTable` has no full outer join entry:
         // `extractJoinGroup` keeps such a join a single group.
-        LogicalJoinType::FullOuter => unreachable!("a full outer join is never reordered"),
+        JoinType::FullOuter => unreachable!("a full outer join is never reordered"),
     }
 }
 
@@ -1399,7 +1395,7 @@ fn arm_greedy_output_rows_round(context: &RuleContext<'_>, nodes: &[Node]) -> Re
             );
             if context.eval_context.enable_alternative_logical_plans() {
                 if let Some(signals) = context.eval_context.alternative_logical_plan_signals() {
-                    signals.mark_greedy_output_rows();
+                    signals.mark_alternative_logical_plan_greedy_output_rows();
                 }
             }
             return Ok(());
@@ -1579,7 +1575,7 @@ fn build_leading_tree_from_elements(
     elements: &[tidb_ast::LeadingElement],
     nodes: &mut Vec<Node>,
     group: &JoinGroup,
-    hint: &tidb_planner_util::misc::JoinHints,
+    hint: &tidb_planner_util::misc::TableHints,
 ) -> Result<Option<Node>, PlanError> {
     if elements.is_empty() {
         return Ok(None);
@@ -1641,7 +1637,8 @@ fn build_join_by_leading_hint(
         }
         return Ok((None, nodes.to_vec()));
     }
-    let Some(elements) = first.leading.as_deref() else {
+    let plan_hints = first.plan_hints.read().unwrap();
+    let Some(elements) = plan_hints.leading_list.as_deref() else {
         return Ok((None, nodes.to_vec()));
     };
     let mut remaining = nodes.to_vec();
@@ -1956,12 +1953,8 @@ fn optimize_join_group(
     {
         return Ok(reordered);
     }
-    let expressions = original_schema
-        .columns
-        .iter()
-        .cloned()
-        .map(Expression::Column)
-        .collect();
+    let expressions = tidb_expr::column::column_2_exprs(&original_schema
+        .columns);
     let mut projection = LogicalProjection::new(
         BaseLogicalPlan::new(
             context.allocator,
@@ -2234,9 +2227,9 @@ pub fn find_ordered_leading_choice(
         if !schema_contains_all_ordering_columns(schema, &unique_ids) {
             continue;
         }
-        let leading_table = tidb_planner_util::misc::extract_table_alias(vertex.output_names())
+        let leading_table = tidb_planner_util::misc::extract_table_alias(vertex.output_names(), "")
             .map(|alias| tidb_ast::HintTable {
-                db_name: (!alias.db_name.is_empty()).then_some(alias.db_name),
+                db_name: (!alias.database_name.is_empty()).then_some(alias.database_name),
                 name: alias.table_name,
                 qb_name: (vertex.query_block_offset() > 0)
                     .then(|| format!("sel_{}", vertex.query_block_offset())),
@@ -2257,52 +2250,11 @@ pub fn try_annotate_ordered_leading(
     root: &mut LogicalPlan,
     choice: &OrderedLeadingChoice,
 ) -> bool {
-    let snapshot = root.clone();
-    let Some(anchor) = find_leading_hint_anchor(root) else {
-        return false;
-    };
-    try_annotate_ordered_leading_anchor(context, &snapshot, anchor, choice)
-}
-
-/// Go `TryAnnotateOrderedLeading` for a selection anchor already mutably borrowed by a rule.
-pub fn try_annotate_ordered_leading_on_selection(
-    context: &RuleContext<'_>,
-    selection: &mut LogicalSelection,
-    choice: &OrderedLeadingChoice,
-) -> bool {
-    let snapshot = LogicalPlan::Selection(Box::new(selection.clone()));
-    let Some(anchor) = selection
-        .base
-        .children_mut()
-        .first_mut()
-        .and_then(find_leading_hint_anchor)
-    else {
-        return false;
-    };
-    try_annotate_ordered_leading_anchor(context, &snapshot, anchor, choice)
-}
-
-/// Go `TryAnnotateOrderedLeading` for a join anchor already mutably borrowed by a rule.
-pub fn try_annotate_ordered_leading_on_join(
-    context: &RuleContext<'_>,
-    join: &mut LogicalJoin,
-    choice: &OrderedLeadingChoice,
-) -> bool {
-    let snapshot = LogicalPlan::Join(Box::new(join.clone()));
-    try_annotate_ordered_leading_anchor(context, &snapshot, join, choice)
-}
-
-fn try_annotate_ordered_leading_anchor(
-    context: &RuleContext<'_>,
-    root: &LogicalPlan,
-    anchor: &mut LogicalJoin,
-    choice: &OrderedLeadingChoice,
-) -> bool {
     let group = extract_join_group(context, Rc::new(root.clone()));
     if !group.leading_hints.is_empty() {
         return false;
     }
-    let Some(table) = choice.leading_table.clone() else {
+    let (Some(anchor), Some(table)) = (find_leading_hint_anchor(root), choice.leading_table.clone()) else {
         return false;
     };
     if anchor.prefer_join_order
@@ -2314,11 +2266,9 @@ fn try_annotate_ordered_leading_anchor(
         return false;
     }
     anchor.internal_prefer_join_order = true;
-    anchor.internal_hint_info = Some(std::sync::Arc::new(tidb_planner_util::misc::JoinHints {
-        tables: BTreeMap::new(),
-        leading: Some(vec![tidb_ast::LeadingElement::Table(table)]),
-        ..tidb_planner_util::misc::JoinHints::default()
-    }));
+    let hints = tidb_planner_util::misc::TableHints::default();
+    hints.plan_hints.write().unwrap().leading_list = Some(vec![tidb_ast::LeadingElement::Table(table)]);
+    anchor.internal_hint_info = Some(std::sync::Arc::new(hints));
     true
 }
 
@@ -2481,7 +2431,7 @@ fn extract_equality_columns(expression: &Expression, result: &mut BTreeSet<i64>)
 }
 
 fn is_deterministic_const_expression(expression: &Expression) -> bool {
-    !tidb_expr::simple_expr::has_any_column(expression) && !is_mutable_effects_expr(expression)
+    !tidb_expr::expr_util::has_column_with_condition(expression, &|_| true) && !is_mutable_effects_expr(expression)
 }
 
 #[cfg(test)]
@@ -2526,9 +2476,10 @@ mod tests {
             _table: &tidb_infoschema::table_source::SourceTable,
             _public_paths: &[tidb_planner_util::path::SharedAccessPath],
             _hints: &[tidb_ast::IndexHint],
-            _comment_hints: &[tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint],
+            _table_hints: Option<&mut tidb_hint::PlanHints>,
+            _db_name: &str,
+            _table_name: &str,
             _remove_global_indexes: bool,
-            _force_no_index_lookup_push_down: bool,
             _session: tidb_sessionctx::IndexLookupPushDownSession,
             _tikv_in_isolation_read: bool,
             _isolation_read_engines_value: &str,
@@ -2797,7 +2748,7 @@ mod tests {
 
     fn edge(
         index: u64,
-        join_type: tidb_planner_core_base::LogicalJoinType,
+        join_type: tidb_planner_core_base::JoinType,
         left: &[i64],
         right: &[i64],
         eligibility: &[i64],
@@ -2824,9 +2775,9 @@ mod tests {
 
     #[test]
     fn conflict_edges_enforce_eligibility_rules_and_outer_direction() {
-        use tidb_planner_core_base::LogicalJoinType;
+        use tidb_planner_core_base::JoinType;
 
-        let mut inner = edge(0, LogicalJoinType::Inner, &[0], &[1], &[0, 1]);
+        let mut inner = edge(0, JoinType::Inner, &[0], &[1], &[0, 1]);
         assert!(inner.inner_applicable(&node(&[0]), &node(&[1])));
         assert!(!inner.inner_applicable(&node(&[0]), &node(&[2])));
         inner.rules.push(ConflictRule {
@@ -2836,7 +2787,7 @@ mod tests {
         assert!(!inner.inner_applicable(&node(&[0]), &node(&[1])));
         assert!(inner.inner_applicable(&node(&[0, 2]), &node(&[1])));
 
-        let outer = edge(1, LogicalJoinType::LeftOuter, &[0], &[1], &[0, 1]);
+        let outer = edge(1, JoinType::LeftOuter, &[0], &[1], &[0, 1]);
         assert!(outer.non_inner_applicable(&node(&[0]), &node(&[1])));
         assert!(!outer.non_inner_applicable(&node(&[1]), &node(&[0])));
 
@@ -2857,11 +2808,11 @@ mod tests {
 
     #[test]
     fn conflict_rule_tables_and_cartesian_gate_match_pinned_go() {
-        use tidb_planner_core_base::LogicalJoinType;
+        use tidb_planner_core_base::JoinType;
 
-        let inner = edge(0, LogicalJoinType::Inner, &[0], &[1], &[0, 1]);
-        let left = edge(1, LogicalJoinType::LeftOuter, &[0], &[1], &[0, 1]);
-        let right = edge(2, LogicalJoinType::RightOuter, &[0], &[1], &[0, 1]);
+        let inner = edge(0, JoinType::Inner, &[0], &[1], &[0, 1]);
+        let left = edge(1, JoinType::LeftOuter, &[0], &[1], &[0, 1]);
+        let right = edge(2, JoinType::RightOuter, &[0], &[1], &[0, 1]);
         assert!(associative(&inner, &left));
         assert!(!associative(&left, &inner));
         assert!(left_asscom(&left, &right));
@@ -2900,9 +2851,9 @@ mod tests {
 
     #[test]
     fn remaining_edge_subset_requires_a_real_fully_contained_edge() {
-        use tidb_planner_core_base::LogicalJoinType;
+        use tidb_planner_core_base::JoinType;
 
-        let mut real = edge(7, LogicalJoinType::Inner, &[0], &[1], &[0, 1]);
+        let mut real = edge(7, JoinType::Inner, &[0], &[1], &[0, 1]);
         real.non_equal_conditions
             .push(Expression::Column(column(1)));
         let detector = ConflictDetector {
@@ -2918,7 +2869,7 @@ mod tests {
 
     #[test]
     fn dp_builds_a_four_table_bushy_result_from_nested_inner_joins() {
-        use tidb_planner_core_base::LogicalJoinType;
+        use tidb_planner_core_base::JoinType;
         // q10's SF50 shape: lineitem(300M) x orders(75M) x customer(7.5M) x
         // nation(25). Go master's DP builds the cheaper 2-subset
         // (orders x customer) first and stitches nation to it.
@@ -2958,7 +2909,7 @@ mod tests {
             ) else {
                 unreachable!()
             };
-            let mut join = LogicalJoin::new(join_base, LogicalJoinType::Inner);
+            let mut join = LogicalJoin::new(join_base, JoinType::Inner);
             join.equal_conditions.push(equality);
             LogicalPlan::Join(Box::new(join))
         };
@@ -3019,7 +2970,7 @@ mod tests {
 
     #[test]
     fn conflict_detector_builds_edges_from_the_real_logical_tree() {
-        use tidb_planner_core_base::LogicalJoinType;
+        use tidb_planner_core_base::JoinType;
 
         let allocator = PlanIdAllocator::new();
         let left = data_source_plan(&allocator, 1, 10.0);
@@ -3032,7 +2983,7 @@ mod tests {
             .base
             .set_stats(Some(StatsInfo::new(5.0, [(1, 5.0), (2, 5.0)])));
         join_base.set_children(vec![left.clone(), right.clone()]);
-        let mut join = LogicalJoin::new(join_base, LogicalJoinType::Inner);
+        let mut join = LogicalJoin::new(join_base, JoinType::Inner);
         let Expression::ScalarFunction(equality) = call(
             "eq",
             vec![Expression::Column(column(1)), Expression::Column(column(2))],
@@ -3087,7 +3038,7 @@ mod tests {
     }
 
     fn build_chain_or_star_group(n: usize, star: bool) -> (JoinGroup, LogicalPlan) {
-        use tidb_planner_core_base::LogicalJoinType;
+        use tidb_planner_core_base::JoinType;
         let allocator = PlanIdAllocator::new();
         // Deterministic skewed row counts across tables.
         let rows_for = |i: usize| -> f64 {
@@ -3123,7 +3074,7 @@ mod tests {
                 ) else {
                     unreachable!()
                 };
-                let mut join = LogicalJoin::new(join_base, LogicalJoinType::Inner);
+                let mut join = LogicalJoin::new(join_base, JoinType::Inner);
                 join.equal_conditions.push(equality);
                 LogicalPlan::Join(Box::new(join))
             };

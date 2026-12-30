@@ -32,7 +32,7 @@ use tidb_ddl_pdjournal::journal::{self, Attempt, Prepared};
 use tidb_ddl_pdjournal::pd::{bundle_entry, label_rule_value, resource_group_value, PdObjects};
 use tidb_ddl_pdjournal::reconcile::{reconcile_once, Options, Report};
 use tidb_ddl_pdjournal::{ObjectKey, PdValue, Planned, TxnRead};
-use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_kv::transaction::BufferMutation;
 
 use super::external_delivery::{ExternalDelivery, StepJournal};
@@ -193,12 +193,12 @@ impl PdObjects for TenantPd {
 /// A meta store that runs a hook once, after the next transaction it runs
 /// once armed and `skip` more have passed.
 struct HookedStore {
-    inner: Arc<dyn tidb_meta::MetaStore>,
+    inner: Arc<dyn tidb_ddl_pdjournal::journal::MetaStore>,
     after_next: Mutex<Option<Hook>>,
     skip: std::sync::atomic::AtomicUsize,
 }
 
-impl tidb_meta::MetaStore for HookedStore {
+impl tidb_ddl_pdjournal::journal::MetaStore for HookedStore {
     fn run_in_new_txn(
         &self,
         ctx: &tidb_gocontext::Context,
@@ -226,7 +226,7 @@ impl tidb_meta::MetaStore for HookedStore {
 struct Tenant {
     _pd: InProcessPd,
     opener: Arc<InProcessOpener>,
-    store: Arc<dyn tidb_meta::MetaStore>,
+    store: Arc<dyn tidb_ddl_pdjournal::journal::MetaStore>,
     pd: Arc<TenantPd>,
     id: u32,
     /// This process's scope of the tenant, unique per test (tests run in
@@ -243,7 +243,7 @@ impl Tenant {
     fn new(shared: &Arc<SharedPd>, id: u32) -> Self {
         let (pd, opener) = in_process_write_stack().expect("an embedded store");
         let opener = Arc::new(opener);
-        let store = Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), TIMEOUT));
+        let store = opener.clone();
         static SCOPES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
         let scope = SCOPES.fetch_add(2, Ordering::Relaxed);
         Self { _pd: pd, opener, store, pd: Arc::new(TenantPd::new(shared, id)), id, scope }
@@ -305,11 +305,11 @@ struct Step {
 /// journal is planned against its snapshot and the intents commit. `scope`
 /// is the process the owner runs in.
 fn begin_step(tenant: &Tenant, owner: &str, scope: u32, planned: &[Planned]) -> Result<Step, String> {
-    let mut txn = *tenant.opener.begin().map_err(|error| error.to_string())?;
+    let txn = *tenant.opener.begin().map_err(|error| error.to_string())?;
     let start_ts = txn.start_ts();
     let attempt = Attempt { op_id: format!("{owner}/1/{start_ts}"), owner: owner.to_owned(), job_id: 1, scope };
     let prepared = journal::plan(
-        &mut SnapshotRead(&mut TransactionMetaSnapshot::new(&mut txn, TIMEOUT)),
+        &mut SnapshotRead(&mut SnapshotMetaSnapshot::new(txn.snapshot())),
         &attempt,
         planned,
         &mut |_| Ok(BTreeMap::new()),
@@ -622,7 +622,7 @@ fn an_untracked_rule_is_refused_before_the_cutover_and_restored_after_it() {
                     store: Arc::clone(&tenant.store),
                     attempt: Attempt { op_id: format!("owner-a/1/{start_ts}"), owner: "owner-a".to_owned(), job_id: 1, scope: tenant.scope },
                 },
-                &mut SnapshotRead(&mut TransactionMetaSnapshot::new(txn_reader, TIMEOUT)),
+                &mut SnapshotRead(&mut SnapshotMetaSnapshot::new(txn_reader.snapshot())),
                 &[set(key, value)],
                 &mut |_| Ok(BTreeMap::new()),
                 start_ts >> 18,
@@ -736,7 +736,7 @@ fn a_timed_out_first_step_write_is_reverted_when_it_lands() {
                 store: Arc::clone(&tenant.store),
                 attempt: Attempt { op_id: format!("owner-a/1/{start_ts}"), owner: "owner-a".to_owned(), job_id: 1, scope: tenant.scope },
             },
-            &mut SnapshotRead(&mut TransactionMetaSnapshot::new(txn_reader, TIMEOUT)),
+            &mut SnapshotRead(&mut SnapshotMetaSnapshot::new(txn_reader.snapshot())),
             &[set(&key, &value)],
             &mut |_| Ok(BTreeMap::new()),
             start_ts >> 18,
@@ -983,8 +983,8 @@ fn a_rule_held_back_at_the_cutover_refuses_writes_after_a_restart() {
     assert_eq!(report.held_back.len(), 1, "{report:?}");
 
     // Another owner, over a store opened afresh.
-    let store: Arc<dyn tidb_meta::MetaStore> =
-        Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&tenant.opener), TIMEOUT));
+    let store: Arc<dyn tidb_ddl_pdjournal::journal::MetaStore> =
+        tenant.opener.clone();
     let step = |value: Option<PdValue>| {
         let mut delivery = ExternalDelivery::default();
         let txn_reader = &mut *tenant.opener.begin().unwrap();
@@ -995,7 +995,7 @@ fn a_rule_held_back_at_the_cutover_refuses_writes_after_a_restart() {
                     store: Arc::clone(&store),
                     attempt: Attempt { op_id: format!("owner-c/2/{start_ts}"), owner: "owner-c".to_owned(), job_id: 2, scope: elsewhere(&tenant) },
                 },
-                &mut SnapshotRead(&mut TransactionMetaSnapshot::new(txn_reader, TIMEOUT)),
+                &mut SnapshotRead(&mut SnapshotMetaSnapshot::new(txn_reader.snapshot())),
                 &[Planned::new(key.clone(), value)],
                 &mut |_| Ok(BTreeMap::new()),
                 start_ts >> 18,
@@ -1115,8 +1115,8 @@ fn the_cutover_reads_a_rules_table_ids_from_the_catalog() {
     let shared = Arc::new(SharedPd::default());
     let tenant = Tenant::new(&shared, 1);
     tidb_session::bootstrap_publish::publish_bootstrap(&tenant.opener, TIMEOUT).unwrap();
-    let mut txn = tenant.opener.begin().unwrap();
-    let mut snapshot = TransactionMetaSnapshot::new(&mut *txn, TIMEOUT);
+    let txn = tenant.opener.begin().unwrap();
+    let mut snapshot = SnapshotMetaSnapshot::new(txn.snapshot());
     let tables = super::pd_baseline::catalog_tables(&mut snapshot, "mysql").unwrap().expect("the mysql database");
     let job = tables.iter().find(|table| table.name == "tidb_ddl_job").expect("mysql.tidb_ddl_job");
     assert!(job.id > 0 && job.partitions.is_empty(), "{job:?}");

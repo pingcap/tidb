@@ -86,7 +86,7 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// Go `executeFlushStatsDelta`.
-    pub(super) fn run_flush_stats_delta(
+    pub(super) fn execute_flush_stats_delta(
         &mut self,
         objects: &[tidb_ast::StatsObject],
         cluster: bool,
@@ -104,7 +104,7 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
     ) -> Result<WriteOutcome, MysqlError> {
         self.run_on_instances(refresh.cluster_wide, sql, &REFRESH_STATS_LOGS, |node, service| {
-            node.session.run_refresh_stats(refresh, service)
+            node.session.execute_refresh_stats_on_current_instance(refresh, service)
         })
     }
 
@@ -207,8 +207,6 @@ impl<'s> ClusterServerSession<'s> {
                 self.session.record_statement_txn_start_ts(start_ts);
             }
         } else if !self.session.in_transaction() {
-            let resource_group = self.session.current_resource_group().to_owned();
-            self.prepare_statement_context(&resource_group, false)?;
             self.node.txn.activate_current()?;
             self.session.begin_implicit_transaction().map_err(MysqlError::from)?;
         }

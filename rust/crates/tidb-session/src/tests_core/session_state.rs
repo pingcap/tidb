@@ -36,7 +36,9 @@ fn resource_group_is_session_scoped_and_statement_hint_overrides_once() {
     // Go `optimize.go` lowercases the hinted name (`lowerRgName`).
     assert_eq!(session.statement_resource_group(&hinted), "burst");
     assert_eq!(session.current_resource_group(), "analytics");
-    session.activate_statement_resource_group(&hinted);
+    session.stmt_hints = Default::default();
+    session.apply_set_var_hints(&hinted).unwrap();
+    session.activate_statement_resource_group();
     assert_eq!(session.active_resource_group(), "burst");
     assert_eq!(
         session.statement_context(false).resource_group_name(),
@@ -48,14 +50,18 @@ fn resource_group_is_session_scoped_and_statement_hint_overrides_once() {
     let unknown = session
         .parse_statement("SELECT /*+ RESOURCE_GROUP(nosuch) */ 1")
         .unwrap();
-    session.activate_statement_resource_group(&unknown);
+    session.stmt_hints = Default::default();
+    session.apply_set_var_hints(&unknown).unwrap();
+    session.activate_statement_resource_group();
     assert_eq!(session.active_resource_group(), "analytics");
 
     let ordinary = session.parse_statement("SELECT 1").unwrap();
     assert_eq!(session.statement_resource_group(&ordinary), "analytics");
     let other_hint = session.parse_statement("SELECT /*+ MAX_EXECUTION_TIME(10) */ 1").unwrap();
     assert_eq!(session.statement_resource_group(&other_hint), "analytics");
-    session.activate_statement_resource_group(&ordinary);
+    session.stmt_hints = Default::default();
+    session.apply_set_var_hints(&ordinary).unwrap();
+    session.activate_statement_resource_group();
     assert_eq!(session.active_resource_group(), "analytics");
     assert_eq!(
         session.statement_context(false).resource_group_name(),
@@ -952,7 +958,7 @@ fn prepared_statement_parameters() {
         .unwrap();
     match output {
         StmtOutput::Rows { rows, .. } => {
-            assert_eq!(datum_text(&rows[0][0]).unwrap(), "two");
+            assert_eq!(rows[0][0].text().unwrap(), "two");
         }
         other => panic!("expected rows, got {other:?}"),
     }
@@ -1172,7 +1178,7 @@ fn session_migration_exports_and_restores_variables_and_prepared_statements() {
         panic!("migration must return state and token columns")
     };
     assert_eq!(rows[0].len(), 2);
-    let state = crate::datum_text(&rows[0][0]).unwrap();
+    let state = rows[0][0].text().unwrap();
     let mut target = Session::with_catalog(source.catalog.clone());
     target
         .run(&format!(
@@ -1208,7 +1214,7 @@ fn session_migration_carries_hypothetical_indexes() {
     else {
         panic!("migration must return state and token columns")
     };
-    let state = crate::datum_text(&rows[0][0]).unwrap();
+    let state = rows[0][0].text().unwrap();
     assert!(state.contains("hypo-indexes"), "{state}");
     let mut target = Session::with_catalog(source.catalog.clone());
     target
@@ -1222,7 +1228,7 @@ fn session_migration_carries_hypothetical_indexes() {
     else {
         panic!("rows expected")
     };
-    let create = crate::datum_text(&rows[0][1]).unwrap();
+    let create = rows[0][1].text().unwrap();
     assert!(
         create.contains("KEY `hypo_bc` (`b`,`c`) /* HYPO INDEX */"),
         "{create}"
@@ -1597,7 +1603,7 @@ fn session_migration_batch_grant_executors_have_no_result_set() {
         "GRANT PROXY ON 'u'@'%' TO 'v'@'%'",
     ] {
         assert_eq!(
-            session.statement_kind_parsed(&session.parse(sql).unwrap()),
+            session.statement_kind(&session.parse(sql).unwrap()),
             StmtKind::Write,
             "{sql}"
         );
@@ -1726,7 +1732,7 @@ fn show_session_states_signs_a_token_for_the_logged_in_user_like_go() {
     else {
         panic!("SHOW SESSION_STATES returns rows")
     };
-    let token = crate::datum_text(&rows[0][1]).expect("a token for the logged-in user");
+    let token = rows[0][1].text().expect("a token for the logged-in user");
     tidb_sessionstates::validate_session_token(token.as_bytes(), "migrated", "%").unwrap();
     let error =
         tidb_sessionstates::validate_session_token(token.as_bytes(), "another_user", "%").unwrap_err();

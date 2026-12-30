@@ -15,6 +15,7 @@
 //! Go `syncer.go`: the readers of `mysql.tidb_runaway_watch` and
 //! `mysql.tidb_runaway_watch_done` that keep every node's watch list in step.
 
+use tidb_sqlescape::SqlArg;
 use std::sync::Arc;
 use tidb_datatype::DatumRow as _;
 use tidb_goruntime::sync::Mutex;
@@ -25,7 +26,7 @@ use tidb_datatype::Datum;
 use tidb_proto::resource_manager as rmpb;
 
 use crate::manager::MAX_WATCH_RECORD_CHANNEL_SIZE;
-use crate::record::{exec_rc_restricted_sql, null_time, Param, QuarantineRecord};
+use crate::record::{exec_rc_restricted_sql, null_time, time_arg, QuarantineRecord};
 use crate::{InfoCache, SessionPool};
 
 /// Label values for syncer metrics.
@@ -193,13 +194,13 @@ impl Syncer {
     /// Go `getWatchRecordByID`; the caller holds `mu`.
     pub(crate) fn get_watch_record_by_id(&self, id: i64) -> Result<Vec<QuarantineRecord>, String> {
         let sql = format!("select * from {RUNAWAY_WATCH_FULL_TABLE_NAME} where id = %?");
-        self.read_quarantine_records(WATCH_RECORD_COLUMNS, &sql, &[Param::Int(id)])
+        self.read_quarantine_records(WATCH_RECORD_COLUMNS, &sql, &[SqlArg::Signed(id)])
     }
 
     /// Go `getWatchRecordByGroup`; the caller holds `mu`.
     pub(crate) fn get_watch_record_by_group(&self, group_name: &str) -> Result<Vec<QuarantineRecord>, String> {
         let sql = format!("select * from {RUNAWAY_WATCH_FULL_TABLE_NAME} where resource_group_name = %?");
-        self.read_quarantine_records(WATCH_RECORD_COLUMNS, &sql, &[Param::Str(group_name.to_owned())])
+        self.read_quarantine_records(WATCH_RECORD_COLUMNS, &sql, &[SqlArg::from(group_name.to_owned())])
     }
 
     /// Go `scanNewRecordsInRange`: one time-windowed scan over the reader's
@@ -244,7 +245,7 @@ impl Syncer {
         &self,
         columns: QuarantineColumns,
         sql: &str,
-        params: &[Param],
+        params: &[SqlArg<'_>],
     ) -> Result<Vec<QuarantineRecord>, String> {
         let rows = exec_rc_restricted_sql(self.sys_session_pool.as_ref(), sql, params)?;
         Ok(rows.iter().filter_map(|row| decode_quarantine_record(row, columns)).collect())
@@ -322,13 +323,13 @@ impl SystemTableReader {
     }
 
     /// Go `genSelectStmt`.
-    fn gen_select_stmt(&self) -> (String, Vec<Param>) {
+    fn gen_select_stmt(&self) -> (String, Vec<SqlArg<'static>>) {
         (
             self.select_window_sql.clone(),
             vec![
-                Param::Time(self.check_point),
-                Param::Time(self.upper_bound),
-                Param::Int(WATCH_SYNC_BATCH_LIMIT as i64),
+                time_arg(self.check_point.naive_utc()),
+                time_arg(self.upper_bound.naive_utc()),
+                SqlArg::Signed(WATCH_SYNC_BATCH_LIMIT as i64),
             ],
         )
     }

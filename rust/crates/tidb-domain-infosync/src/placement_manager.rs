@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use std::sync::PoisonError;
 use tidb_goruntime::sync::Mutex;
 
-use tidb_placement::pd::PeerRoleType;
+use tidb_placement::pd;
 use tidb_placement::Bundle;
 use tikv_client::pd_http;
 use tikv_client::request::ApiV2Codec;
@@ -71,24 +71,14 @@ impl PlacementManager for PdPlacementManager {
         let group_bundle = tidb_kv::driver::tikv_store::block_on_pd(
             self.pd_http_client.get_placement_rule_bundle_by_group(name),
         )?;
-        // Go's `(*placement.Bundle)(groupBundle)` cast, its ID the name.
-        let mut bundle: Bundle = serde_json::to_value(&group_bundle)
-            .and_then(serde_json::from_value)
-            .map_err(|error| error.to_string())?;
-        bundle.id = name.to_owned();
-        Ok(bundle)
+        Ok(Bundle { id: name.to_owned(), ..group_bundle.into() })
     }
 
     fn put_rule_bundles(&self, bundles: &[Bundle]) -> Result<(), String> {
         if bundles.is_empty() {
             return Ok(());
         }
-        // Go's `(*pd.GroupBundle)(bundle)` cast.
-        let rule_bundles = bundles
-            .iter()
-            .map(|bundle| serde_json::to_value(bundle).and_then(serde_json::from_value))
-            .collect::<Result<Vec<pd_http::GroupBundle>, _>>()
-            .map_err(|error| error.to_string())?;
+        let rule_bundles: Vec<pd_http::GroupBundle> = bundles.iter().cloned().map(Into::into).collect();
         tidb_kv::driver::tikv_store::block_on_pd(
             self.pd_http_client.set_placement_rule_bundles(&rule_bundles, true),
         )
@@ -138,7 +128,7 @@ impl PlacementManager for MockPlacementManager {
 pub fn check_bundle(bundle: &Bundle) -> Result<(), String> {
     let mut keys: Vec<(String, String)> = Vec::with_capacity(bundle.rules.len());
     for rule in &bundle.rules {
-        if rule.role == PeerRoleType::LEADER {
+        if rule.role == pd::LEADER {
             if rule.r#override {
                 // PD would override the previous rules, not only the
                 // overlapping key ranges.

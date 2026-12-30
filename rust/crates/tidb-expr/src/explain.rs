@@ -45,20 +45,6 @@ pub enum ExpressionTextStyle {
 /// Go's `errors.RedactLog*` value as the expression renderers take it.
 pub use tidb_mysql::errors::RedactionMode;
 
-/// The statement's snapshot of Go `SessionVars.EnableRedactLog` (`OFF`, `ON` or `MARKER`) as the
-/// `redact` argument of `StringWithCtx`: `ON` replaces values with `?`,
-/// `MARKER` wraps them in `‹›`, and anything else renders them.
-#[must_use]
-pub fn redaction_mode(enable_redact_log: &str) -> RedactionMode {
-    if enable_redact_log.eq_ignore_ascii_case("ON") {
-        RedactionMode::Enabled
-    } else if enable_redact_log.eq_ignore_ascii_case("MARKER") {
-        RedactionMode::Marker
-    } else {
-        RedactionMode::Disabled
-    }
-}
-
 /// Renders the physical-expression subset used by physical-plan EXPLAIN.
 pub fn physical_expression_text_with_columns(
     ctx: &dyn crate::Columns,
@@ -176,12 +162,10 @@ fn append_column_text(
     column: &crate::column::Column,
     output: &mut String,
 ) {
-    if !column.orig_name.is_empty() {
-        output.push_str(&column.orig_name);
-    } else if ctx.remove_column_numbers() {
+    if column.orig_name.is_empty() && ctx.remove_column_numbers() {
         output.push_str("Column");
     } else {
-        write!(output, "Column#{}", column.unique_id).expect("String writes are infallible");
+        write!(output, "{column}").expect("String writes are infallible");
     }
 }
 
@@ -197,7 +181,7 @@ fn append_string_constant(
     let value = if let Some(marker) = constant.param_marker {
         let Some(value) = usize::try_from(marker.order)
             .ok()
-            .and_then(|order| ctx.param_value(order).ok())
+            .and_then(|order| ctx.get_param_value(order).ok())
         else {
             output.push('?');
             return Some(());
@@ -222,7 +206,7 @@ fn append_explain_constant(
     constant: &crate::constant::Constant,
     output: &mut String,
 ) -> Option<()> {
-    let redact = redaction_mode(&ctx.tidb_redact_log_ref());
+    let redact = RedactionMode::parse(&ctx.tidb_redact_log_ref());
     let evaluated;
     let datum = if redact != RedactionMode::Enabled
         && (constant.param_marker.is_some() || constant.deferred_expr.is_some())

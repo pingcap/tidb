@@ -14,7 +14,8 @@
 
 //! The source-owned `CREATE VIEW` AST and canonical restore boundary.
 
-use crate::util::back_quote;
+use crate::util::write_name;
+use crate::util::restore_list;
 use crate::{QueryStmt, ViewAlgorithm, ViewCheckOption, ViewSecurity};
 
 /// A `CREATE [OR REPLACE] [ALGORITHM = ...] VIEW` definition.
@@ -64,10 +65,10 @@ impl CreateViewStmt {
         if self.definer.current_user {
             out.push_str("CURRENT_USER");
         } else {
-            out.push_str(&back_quote(&self.definer.user));
+            write_name(out, &self.definer.user);
             if !self.definer.host.is_empty() {
                 out.push('@');
-                out.push_str(&back_quote(&self.definer.host));
+                write_name(out, &self.definer.host);
             }
         }
         out.push_str(" SQL SECURITY ");
@@ -76,12 +77,7 @@ impl CreateViewStmt {
         crate::select::restore_table_name(&self.name, out, context);
         if !self.columns.is_empty() {
             out.push_str(" (");
-            for (index, column) in self.columns.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&back_quote(column));
-            }
+            restore_list(out, self.columns.iter(), ",", |out, column| write_name(out, column));
             out.push(')');
         }
         out.push_str(" AS ");
@@ -96,8 +92,6 @@ impl CreateViewStmt {
         }
     }
 }
-
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
 /// `ALTER VIEW name [(cols)] AS query` — the view-definition modification.
 ///
@@ -121,12 +115,7 @@ impl AlterViewStmt {
         crate::select::restore_table_name(&self.name, out, context);
         if !self.columns.is_empty() {
             out.push_str(" (");
-            for (index, column) in self.columns.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&back_quote(column));
-            }
+            restore_list(out, self.columns.iter(), ",", |out, column| write_name(out, column));
             out.push(')');
         }
         out.push_str(" AS ");
@@ -134,101 +123,8 @@ impl AlterViewStmt {
     }
 }
 
-impl crate::Visitable for AlterViewStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        self.query.accept(visitor)
-    }
+crate::visitable!(struct AlterViewStmt { name: _, columns: _, query });
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        self.query.accept_ref(visitor)
-    }
-}
-
-impl crate::Visitable for CreateViewStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            or_replace,
-            algorithm,
-            definer,
-            security,
-            name,
-            columns,
-            query,
-            check_option,
-        } = self;
-        if !crate::Visitable::accept(algorithm, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(definer, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(security, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(query.as_mut(), visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(check_option, visitor) {
-            return false;
-        }
-        let _ = or_replace;
-        let _ = algorithm;
-        let _ = definer;
-        let _ = security;
-        let _ = name;
-        let _ = columns;
-        let _ = query;
-        let _ = check_option;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            or_replace,
-            algorithm,
-            definer,
-            security,
-            name,
-            columns,
-            query,
-            check_option,
-        } = self;
-        if !crate::Visitable::accept_ref(algorithm, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(definer, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(security, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(check_option, visitor) {
-            return false;
-        }
-        let _ = or_replace;
-        let _ = algorithm;
-        let _ = definer;
-        let _ = security;
-        let _ = name;
-        let _ = columns;
-        let _ = query;
-        let _ = check_option;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct CreateViewStmt {
+    or_replace: _, algorithm, definer, security, name: _, columns: _, query, check_option,
+});

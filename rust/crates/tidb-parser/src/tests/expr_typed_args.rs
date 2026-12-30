@@ -65,7 +65,7 @@ fn date_add_sub() {
                 Expr::Column(tidb_ast::name_path(["a"])),
                 Expr::Interval {
                     value: Box::new(Expr::Int("5".into())),
-                    unit: "DAY".to_string(),
+                    unit: tidb_ast::TimeUnitType::Day,
                 },
             ],
             origin_position: 7,
@@ -159,7 +159,7 @@ fn extract() {
         expr,
         &Expr::Extract {
             name: "extract".into(),
-            unit: "YEAR".to_string(),
+            unit: tidb_ast::TimeUnitType::Year,
             value: Box::new(Expr::Column(tidb_ast::name_path(["a"]))),
         }
     );
@@ -530,7 +530,7 @@ fn timestampdiff_uses_go_single_unit_grammar() {
         else {
             panic!("expected TIMESTAMPDIFF")
         };
-        assert_eq!(unit, "MONTH");
+        assert_eq!(*unit, tidb_ast::TimeUnitType::Month);
     }
 
     for unit in [

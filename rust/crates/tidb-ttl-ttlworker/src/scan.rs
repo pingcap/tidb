@@ -14,6 +14,8 @@
 
 //! Go `pkg/ttl/ttlworker/scan.go`.
 
+use tidb_ast::TimeUnitType;
+use tidb_gocontext::GoContext as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +24,7 @@ use tidb_goruntime::chan::Sender;
 use tidb_datatype::Datum;
 use tidb_logutil::bg_logger;
 use tidb_timer::go_time::{GoTime, MINUTE};
-use tidb_ttl::cache::table::{PhysicalTable, TimeUnitType};
+use tidb_ttl::cache::table::{PhysicalTable};
 use tidb_ttl::cache::task::TTLTask;
 use tidb_ttl::sql_builder::ScanQueryGenerator;
 use tidb_ttl_client::context::Context;
@@ -35,7 +37,7 @@ use tidb_ttl_metrics::{
 use crate::del::TtlDeleteTask;
 use crate::session::{eval_expire_time, new_scan_session, with_session, SessionPool};
 use crate::worker::{BaseWorker, Worker, WorkerStatus};
-use crate::{int_field, session_now, Result, Row, Session};
+use crate::{int_field, session_now, Result, Session};
 
 /// Go `scanTaskExecuteSQLMaxRetry`.
 pub static SCAN_TASK_EXECUTE_SQL_MAX_RETRY: AtomicUsize = AtomicUsize::new(5);
@@ -110,10 +112,10 @@ pub struct Task {
 
 impl Task {
     /// Go `cache.RowToTTLTask(loc, row)`.
-    pub fn from_row(location: &tidb_timeutil::TimeZone, row: &Row) -> Result<Self> {
+    pub fn from_row(location: &tidb_timeutil::SessionTimeZone, row: &[Datum]) -> Result<Self> {
         let task = tidb_ttl::cache::task::row_to_ttl_task(row).map_err(|err| err.to_string())?;
         let resolve = |time: Option<tidb_datatype::Time>| {
-            time.map_or_else(GoTime::zero, |time| crate::mysql_time_to_go(time, location))
+            time.map_or_else(GoTime::zero, |time| tidb_timer_tablestore::store::mysql_time_to_go(time, location))
         };
         Ok(Self {
             expire_time: resolve(task.expire_time),
@@ -186,15 +188,6 @@ pub struct TtlScanTaskExecResult {
     pub reason: TaskTerminateReason,
 }
 
-/// Go `Location().String()`.
-pub(crate) fn location_string(location: &tidb_timeutil::TimeZone) -> String {
-    match location {
-        tidb_timeutil::TimeZone::Local => "Local".to_owned(),
-        tidb_timeutil::TimeZone::Named(zone) => zone.name().to_owned(),
-        tidb_timeutil::TimeZone::Fixed { name, .. } => name.clone(),
-    }
-}
-
 impl TtlScanTask {
     /// Go `result`.
     pub fn result(self: &Arc<Self>, err: Option<String>) -> TtlScanTaskExecResult {
@@ -212,11 +205,11 @@ impl TtlScanTask {
     }
 
     /// Go `getDatumRows`: each row's scan columns (`column_types`) as datums.
-    fn get_datum_rows(&self, rows: Vec<Row>, column_types: &[tidb_datatype::FieldType]) -> Vec<Vec<Datum>> {
+    fn get_datum_rows(&self, rows: Vec<Vec<Datum>>, column_types: &[tidb_datatype::FieldType]) -> Vec<Vec<Datum>> {
         let width = column_types.len();
         rows.into_iter()
             .map(|row| {
-                let mut datums = row.0;
+                let mut datums = row;
                 datums.truncate(width);
                 datums
             })
@@ -354,7 +347,7 @@ impl TtlScanTask {
                 interval_expr,
                 TimeUnitType::from_i64(interval_unit).as_str(),
                 now.unix(),
-                location_string(now.location()),
+                now.location().name().to_owned(),
             ));
         }
 
@@ -384,9 +377,7 @@ impl TtlScanTask {
                 self.tbl
                     .table_info
                     .read()
-                    .indices
-                    .iter_deref()
-                    .find(|index| index.read().id == index_id)
+                    .find_index_by_id(index_id)
                     .ok_or_else(|| format!("TTL index with id {index_id} not found"))?,
             ),
             None => None,

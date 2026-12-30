@@ -286,15 +286,7 @@ fn select_field_text_hexes_non_printable_literals() {
     }
 }
 
-const STRICT: SqlMode = SqlMode {
-    real_as_float: false,
-    no_backslash_escapes: false,
-    ansi_quotes: false,
-    high_not_precedence: false,
-    ignore_space: false,
-    pipes_as_concat: false,
-    strict_mode: true,
-};
+const STRICT: SqlMode = tidb_mysql::ModeStrictTransTables;
 
 /// Parses `sql` (the client's bytes) as a session of that client would.
 fn parse_client(

@@ -20,6 +20,7 @@ mod prepared_transactions;
 mod schema_changes;
 mod statistics;
 mod store_transactions;
+mod test_oracle;
 mod transactions;
 mod unistore_cop;
 mod wide_sql;

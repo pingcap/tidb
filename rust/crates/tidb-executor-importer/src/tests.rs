@@ -243,7 +243,7 @@ fn test_import_controller_mapping() {
 #[test]
 fn field_mapping_uses_go_equal_fold_on_the_original_name() {
     let table = mapping_table();
-    let column = table.visible_columns()[0].1.info.clone();
+    let column = table.visible_cols()[0].1.info.clone();
     column.write().name = tidb_ast::CiString::new("ſ");
     let stmt = import("IMPORT INTO t FROM '/data.csv'");
     let plan = import_plan(&stmt, 6, "").unwrap();

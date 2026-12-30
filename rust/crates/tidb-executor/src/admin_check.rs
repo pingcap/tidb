@@ -81,12 +81,7 @@ pub enum AdminCheckError {
 /// handle that does not decode is the corruption Go's `NewCommonHandle`
 /// refuses.
 pub(crate) fn kv_handle_of(handle: &TableHandle) -> Result<tidb_kv::Handle, AdminCheckError> {
-    Ok(match handle {
-        TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(*value)),
-        TableHandle::Common(bytes) => tidb_kv::Handle::Common(
-            tidb_kv::CommonHandle::new(bytes.clone()).map_err(|error| AdminCheckError::Decode(error.to_string()))?,
-        ),
-    })
+    handle.clone().kv_handle().map_err(|error| AdminCheckError::Decode(error.to_string()))
 }
 
 /// The session state Go's `consistency.Reporter` reads: the redaction mode
@@ -226,7 +221,7 @@ fn reporter(
     run: &dyn Fn(&tidb_logutil_consistency::Reporter<'_>) -> tidb_terror::TerrorError,
 ) -> tidb_terror::TerrorError {
     let handle_encode = |handle: &tidb_kv::Handle| {
-        Some(tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &TableHandle::from(handle).record_handle()))
+        Some(tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &TableHandle::from(handle)))
     };
     let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {
         let values = &idx_row.values[..idx_meta.columns.len().min(idx_row.values.len())];

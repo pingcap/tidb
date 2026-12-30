@@ -29,17 +29,13 @@ impl Session {
 
 }
 
-impl Session {
-
-}
-
 impl tidb_executor::show::exec::ShowExec for Session {
     fn fetch_show_import_jobs(&mut self, job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
-        tidb_executor::import_into::ImportIntoExec::show_import_jobs_rows(self, job_id)
+        tidb_executor::import_into::ImportIntoExec::fetch_show_import_jobs(self, job_id)
     }
 
     fn fetch_show_import_groups(&mut self, group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
-        tidb_executor::import_into::ImportIntoExec::show_import_groups_rows(self, group_key)
+        tidb_executor::import_into::ImportIntoExec::fetch_show_import_groups(self, group_key)
     }
 
     fn fetch_show_materialized_view(
@@ -126,10 +122,7 @@ impl tidb_executor::show::exec::ShowExec for Session {
 
     /// The current database, or Go's `ErrNoDB` when none is selected.
     fn require_current_database(&self) -> Result<&str, DriverError> {
-        if self.vars.current_db.is_empty() {
-            return Err(DriverError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
-        Ok(&self.vars.current_db)
+        Ok(tidb_infoschema::selected_database(&self.vars.current_db)?)
     }
 
     fn column_stats_usage_provider(&self) -> Option<std::sync::Arc<dyn ColumnStatsUsageProvider>> {
@@ -162,7 +155,7 @@ impl tidb_executor::show::exec::ShowExec for Session {
 
     /// Go fetchClusterConfig checks CONFIG before discovery and reports per-node
     /// failures as warnings while retaining successful nodes.
-    fn fetch_cluster_config(
+    fn fetch_show_cluster_configs(
         &mut self,
         filters: &[tidb_planner::memtable_predicate_extractor::ClusterTableFilter],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
@@ -182,9 +175,7 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
             &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
         ) -> Result<u64, DriverError>,
     ) -> Result<u64, DriverError> {
-        let writer = self.global_binding_writer.clone().ok_or_else(|| {
-            DriverError::unsupported("the session's node has no binding handle")
-        })?;
+        let writer = self.binding_writer()?;
         writer.execute(operation)
     }
 
@@ -299,7 +290,7 @@ impl tidb_executor::admin::AdminExec for Session {
 
     fn execute_admin_flush_plan_cache(
         &mut self,
-        scope: tidb_ast::AdminPlanCacheScope,
+        scope: tidb_ast::StatementScope,
     ) -> Result<(), DriverError> {
         Session::execute_admin_flush_plan_cache(self, scope)
     }
@@ -312,10 +303,7 @@ impl tidb_executor::admin::AdminExec for Session {
     /// `FastCheckTableExec`, whose SQL runs under `kv.InternalTxnAdmin`.
     fn get_sys_session(&self) -> Result<tidb_executor::fast_check_table::GetSysSession, DriverError> {
         use crate::domain::cluster_session_node::DomainSessions as _;
-        let domain = self
-            .domain_services()
-            .and_then(|services| services.domain.upgrade())
-            .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
+        let domain = self.system_session_domain()?;
         Ok(std::sync::Arc::new(move || {
             let session = domain.open_system_session().map_err(tidb_driver_error::DriverError::from)?;
             Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)) as _)
@@ -344,11 +332,7 @@ impl tidb_executor::admin::AdminExec for Session {
         self.set_session_sys_var(TIDB_OPT_USE_INVISIBLE_INDEXES, origin)?;
         let rows = rows?;
         // Go `rows[0].GetInt64(0)`.
-        Ok(match rows.first().and_then(|row| row.first()) {
-            Some(tidb_datatype::Datum::Int(count)) => *count,
-            Some(tidb_datatype::Datum::UInt(count)) => *count as i64,
-            _ => 0,
-        })
+        Ok(rows.first().and_then(|row| row.first()).map_or(0, tidb_datatype::Datum::get_int64))
     }
 
     /// Go `executeFlush`'s `NotifyUpdateAllUsersPrivilege`: the domain
@@ -419,22 +403,22 @@ impl tidb_executor::admin::AdminExec for Session {
         Session::add_query_watch(self, stmt)
     }
 
-    fn execute_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
-        Session::execute_drop_query_watch(self, stmt)
+    fn exec_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
+        Session::exec_drop_query_watch(self, stmt)
     }
 
     fn execute_alter_range(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<(), DriverError> {
         let store = self
             .domain_services()
             .and_then(|services| services.domain.upgrade())
-            .and_then(|domain| domain.meta_store.get().cloned())
+            .and_then(|domain| domain.store.get().cloned())
             .ok_or_else(|| {
                 DriverError::Mysql(tidb_terror::MysqlError::unknown(
                     "ALTER RANGE needs the session's domain, whose meta store holds the PD journal".to_owned(),
                 ))
             })?;
         let journal = tidb_executor::admin::RangeJournal {
-            store: store.as_ref(),
+            store: &store,
             owner: format!("session/{}", self.server_id()),
         };
         self.with_planning_catalog(|is| tidb_executor::admin::execute_alter_range(stmt, is, &journal))?;

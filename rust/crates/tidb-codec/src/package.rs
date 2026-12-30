@@ -34,7 +34,7 @@ use crate::bytes::with_decoded_bytes;
 use crate::decimal::decode_packed_decimal;
 use crate::{
     decode_compact_bytes, decode_float, decode_int, decode_one, decode_uint, decode_uvarint, decode_varint,
-    encode_decimal_fixed, encode_float, encode_int, encode_uint, encode_varint, peek_json_len, CodecError,
+    encode_decimal_fixed, encode_float, encode_int, encode_uint, encode_varint, peek_bytes_as_json, CodecError,
     BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG, INT_FLAG, JSON_FLAG,
     NIL_FLAG, UINT_FLAG, UVARINT_FLAG, VARINT_FLAG, VECTOR_FLOAT32_FLAG,
 };
@@ -139,16 +139,25 @@ pub fn decode_as_date_time<'a, TZ: TimeZone>(
         UVARINT_FLAG => decode_uvarint(payload)?,
         _ => return Err(CodecError::InvalidKeyFlag(flag)),
     };
-    let mut value = Time::from_packed_uint(packed, kind, 0)
+    Ok((remain, Datum::new_time(packed_uint_to_time(packed, kind, 0, timezone)?)))
+}
+
+/// A packed value as Go reads it: `t.FromPackedUint(v)`, then a TIMESTAMP,
+/// which is stored in UTC, moved to `timezone`.
+fn packed_uint_to_time<TZ: TimeZone>(
+    packed: u64,
+    kind: TimeType,
+    fsp: i64,
+    timezone: Option<&TZ>,
+) -> Result<Time, CodecError> {
+    let mut value = Time::from_packed_uint(packed, kind, fsp)
         .map_err(|_| CodecError::InvalidEncoding("invalid packed MySQL time"))?;
-    if kind == TimeType::Timestamp && !value.is_zero() {
-        if let Some(timezone) = timezone {
-            value
-                .convert_time_zone(&Utc, timezone)
-                .map_err(|_| CodecError::InvalidEncoding("invalid MySQL timestamp"))?;
-        }
+    if let (TimeType::Timestamp, Some(timezone)) = (kind, timezone) {
+        value
+            .convert_time_zone(&Utc, timezone)
+            .map_err(|_| CodecError::InvalidEncoding("invalid MySQL timestamp"))?;
     }
-    Ok((remain, Datum::new_time(value)))
+    Ok(value)
 }
 
 /// Source `DecodeAsFloat32`.
@@ -483,96 +492,6 @@ pub fn append_hash_group_key_in_timezone<TZ: TimeZone + 'static>(
     Ok(())
 }
 
-/// Source `SerializeKeys`, implemented row-first over the Rust datum model.
-pub fn serialize_keys(
-    rows: &[Vec<Datum>],
-    column_indices: &[usize],
-    field_types: &[FieldType],
-    modes: &[SerializeMode],
-    selection: Option<&[bool]>,
-) -> Result<(Vec<Vec<u8>>, Vec<bool>), CodecError> {
-    if column_indices.len() != field_types.len() || modes.len() != field_types.len() {
-        return Err(CodecError::InvalidEncoding(
-            "serialize column count mismatch",
-        ));
-    }
-    if selection.is_some_and(|selection| selection.len() != rows.len()) {
-        return Err(CodecError::InvalidEncoding("selection length mismatch"));
-    }
-    let mut keys = vec![Vec::new(); rows.len()];
-    let mut nulls = vec![false; rows.len()];
-    for (row_index, row) in rows.iter().enumerate() {
-        if selection.is_some_and(|selection| !selection[row_index]) {
-            continue;
-        }
-        for ((&column_index, field_type), mode) in column_indices.iter().zip(field_types).zip(modes)
-        {
-            let value = row
-                .get(column_index)
-                .ok_or(CodecError::InvalidEncoding("serialize column index"))?;
-            if value.is_null() {
-                nulls[row_index] = true;
-                keys[row_index].clear();
-                break;
-            }
-            // Go serializes nothing for a cell of a `TypeNull` column.
-            if field_type.code() == FieldTypeCode::Null {
-                continue;
-            }
-            let (_, bytes) = encode_hash_datum(value, field_type)?;
-            match (field_type.code(), mode) {
-                (
-                    FieldTypeCode::Tiny
-                    | FieldTypeCode::Short
-                    | FieldTypeCode::Int24
-                    | FieldTypeCode::Long
-                    | FieldTypeCode::LongLong
-                    | FieldTypeCode::Year
-                    | FieldTypeCode::Bit,
-                    SerializeMode::NeedSignFlag,
-                ) => keys[row_index].push(match value {
-                    Datum::Int(value)
-                        if !field_type.has_flag(FieldTypeFlags::UNSIGNED) && *value < 0 =>
-                    {
-                        crate::INT_FLAG
-                    }
-                    _ => UINT_FLAG,
-                }),
-                (FieldTypeCode::Enum, SerializeMode::NeedSignFlag)
-                    if field_type.has_flag(FieldTypeFlags::ENUM_SET_AS_INT) =>
-                {
-                    keys[row_index].push(UINT_FLAG)
-                }
-                (FieldTypeCode::NewDecimal, SerializeMode::KeepVarColumnLength) => {
-                    let size = u8::try_from(bytes.len())
-                        .map_err(|_| CodecError::InvalidEncoding("decimal hash key too long"))?;
-                    keys[row_index].push(size);
-                }
-                (
-                    FieldTypeCode::String
-                    | FieldTypeCode::Varchar
-                    | FieldTypeCode::VarString
-                    | FieldTypeCode::Blob
-                    | FieldTypeCode::TinyBlob
-                    | FieldTypeCode::MediumBlob
-                    | FieldTypeCode::LongBlob
-                    | FieldTypeCode::Set
-                    | FieldTypeCode::Json,
-                    SerializeMode::KeepVarColumnLength,
-                ) => keys[row_index].extend_from_slice(&(bytes.len() as u32).to_le_bytes()),
-                (FieldTypeCode::Enum, SerializeMode::KeepVarColumnLength)
-                    if !field_type.has_flag(FieldTypeFlags::ENUM_SET_AS_INT) =>
-                {
-                    keys[row_index].extend_from_slice(&(bytes.len() as u32).to_le_bytes())
-                }
-                _ => {}
-            }
-            keys[row_index].extend_from_slice(&bytes);
-        }
-    }
-    Ok((keys, nulls))
-}
-
 /// Go `Decoder.DecodeOne` for a caller that needs a value-layer datum.
 pub fn decode_one_typed<'a>(
     input: &'a [u8],
@@ -775,7 +694,7 @@ fn decode_chunk_value<'a, TZ: TimeZone>(
             with_decoded_bytes(payload, |bytes| output.append_bytes(column, bytes))
         }
         [JSON_FLAG, payload @ ..] => {
-            let length = peek_json_len(payload)?;
+            let length = peek_bytes_as_json(payload)?;
             let (encoded, remain) = payload.split_at_checked(length).ok_or(CodecError::InsufficientBytes)?;
             let layout = match (encoded.first(), decoder) {
                 (Some(&JSON_TYPE_CODE_OBJECT), Some(decoder)) => {
@@ -906,19 +825,12 @@ pub fn decode_one_typed_in_timezone<'a, TZ: TimeZone>(
         (
             FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp,
             Datum::UInt(value),
-        ) => {
-            let kind = TimeType::from(field_type.code());
-            let mut value = Time::from_packed_uint(value, kind, field_type.decimal())
-                .map_err(|_| CodecError::InvalidEncoding("invalid packed MySQL time"))?;
-            if kind == TimeType::Timestamp && !value.is_zero() {
-                if let Some(timezone) = timezone {
-                    value
-                        .convert_time_zone(&Utc, timezone)
-                        .map_err(|_| CodecError::InvalidEncoding("invalid MySQL timestamp"))?;
-                }
-            }
-            Datum::new_time(value)
-        }
+        ) => Datum::new_time(packed_uint_to_time(
+            value,
+            TimeType::from(field_type.code()),
+            field_type.decimal(),
+            timezone,
+        )?),
         (FieldTypeCode::Enum, Datum::UInt(value)) => Datum::new_enum(
             field_type
                 .with_elems_visible(|elements| parse_enum_value(elements, value))

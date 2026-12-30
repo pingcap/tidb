@@ -25,11 +25,11 @@ pub use set_opr::*;
 pub use table_ref::*;
 pub use window::*;
 
-use crate::util::{back_quote, double_quotes};
+use crate::expr::restore_keyword;
+use crate::util::{restore_list, write_name, write_string};
 use crate::{
-    Expr, LoadDataFields, LoadDataLines, NodeText, QueryStmt, RestoreContext, StatementPriority,
+    Expr, LoadDataFields, LoadDataLines, NodeText, QueryStmt, RestoreContext,
 };
-use tidb_charset::Encoding;
 
 /// The source spelling of a [`SelectStmt`].
 ///
@@ -129,7 +129,7 @@ pub struct SelectStmt {
     /// scope boundary). Empty if no hint comment was written.
     pub hints: crate::HintList,
     /// Optional MySQL statement priority.
-    pub priority: StatementPriority,
+    pub priority: tidb_mysql::Priority,
     /// `SQL_SMALL_RESULT`.
     pub sql_small_result: bool,
     /// `SQL_BIG_RESULT`.
@@ -232,9 +232,8 @@ pub struct SelectIntoOption {
 
 impl SelectIntoOption {
     fn restore_into(&self, out: &mut String) {
-        out.push_str("INTO OUTFILE '");
-        out.push_str(&double_quotes(&self.file_name));
-        out.push('\'');
+        out.push_str("INTO OUTFILE ");
+        write_string(out, &self.file_name);
         self.fields.restore_into(out);
         self.lines.restore_into(out);
     }
@@ -247,12 +246,7 @@ impl SelectStmt {
     /// that own the FieldList node need this distinct boundary.
     pub fn restore_field_list(&self) -> String {
         let mut out = String::new();
-        for (index, field) in self.fields.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            field.restore_into(&mut out);
-        }
+        restore_list(&mut out, self.fields.iter(), ", ", |out, field| field.restore_into(out));
         out
     }
 
@@ -283,19 +277,11 @@ impl SelectStmt {
             }
             SelectStatementKind::Values => {
                 out.push_str("VALUES ");
-                for (row_index, row) in self.values.iter().enumerate() {
-                    if row_index > 0 {
-                        out.push_str(", ");
-                    }
+                restore_list(out, self.values.iter(), ", ", |out, row| {
                     out.push_str("ROW(");
-                    for (value_index, value) in row.iter().enumerate() {
-                        if value_index > 0 {
-                            out.push(',');
-                        }
-                        value.restore_into_with_context(out, context);
-                    }
+                    restore_list(out, row.iter(), ",", |out, value| value.restore_into_with_context(out, context));
                     out.push(')');
-                }
+                });
             }
         }
         restore_order_by(out, &self.order_by, context);
@@ -313,7 +299,7 @@ impl SelectStmt {
     /// A SELECT from its first word to its WINDOW clause.
     fn restore_select_body(&self, out: &mut String, context: &RestoreContext) {
         out.push_str("SELECT ");
-        self.priority.restore_into(out);
+        crate::dml::restore_priority(self.priority, out);
         if self.sql_small_result {
             out.push_str("SQL_SMALL_RESULT ");
         }
@@ -331,12 +317,7 @@ impl SelectStmt {
         }
         if !self.hints.is_empty() {
             out.push_str("/*+ ");
-            for (i, h) in self.hints.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                h.restore_into_with_context(out, context);
-            }
+            restore_list(out, self.hints.iter(), " ", |out, h| h.restore_into_with_context(out, context));
             out.push_str("*/ ");
         }
         if self.distinct {
@@ -347,12 +328,7 @@ impl SelectStmt {
         if self.straight_join {
             out.push_str("STRAIGHT_JOIN ");
         }
-        for (i, f) in self.fields.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            f.restore_into_with_context(out, context);
-        }
+        restore_list(out, self.fields.iter(), ",", |out, f| f.restore_into_with_context(out, context));
         if let Some(from) = &self.from {
             out.push_str(" FROM ");
             from.restore_into_with_context(out, context);
@@ -368,10 +344,7 @@ impl SelectStmt {
         }
         if !self.group_by.is_empty() {
             out.push_str(" GROUP BY ");
-            for (i, item) in self.group_by.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.group_by.iter(), ",", |out, item| {
                 restore_by_item_expr_with_context(&item.expr, out, context);
                 // An explicit `ASC` restores identically to no direction
                 // at all (confirmed via `godump restore`) — only `DESC`
@@ -381,7 +354,7 @@ impl SelectStmt {
                 if item.desc == Some(true) {
                     out.push_str(" DESC");
                 }
-            }
+            });
             if self.rollup {
                 out.push_str(" WITH ROLLUP");
             }
@@ -392,18 +365,15 @@ impl SelectStmt {
         }
         if !self.windows.is_empty() {
             out.push_str(" WINDOW ");
-            for (i, (name, def)) in self.windows.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.windows.iter(), ",", |out, (name, def)| {
                 if !name.is_empty() {
-                    out.push_str(&back_quote(name));
+                    write_name(out, name);
                     out.push_str(" AS ");
                 }
                 out.push('(');
                 restore_window_def(def, out, context);
                 out.push(')');
-            }
+            });
         }
     }
 }
@@ -473,22 +443,22 @@ fn restore_lock(out: &mut String, lock: &Option<SelectLock>, context: &RestoreCo
     let Some(lock) = lock else { return };
     // Go `SelectStmt.Restore`: the clause is `WriteKeyWord` text in Go's own
     // spelling (`for update`, `OF`, `nowait`), cased only by a keyword flag.
-    let keyword = |text: &str| crate::expr::write_key_word(context, text);
     out.push(' ');
-    out.push_str(&keyword(match lock.kind {
+    let kind = match lock.kind {
         LockKind::Update => "for update",
         LockKind::Share => "for share",
-    }));
+    };
+    restore_keyword(out, kind, context);
     if !lock.of.is_empty() {
-        out.push_str(&keyword(" OF "));
+        restore_keyword(out, " OF ", context);
         crate::select::restore_table_names(&lock.of, out, context);
     }
     match lock.wait {
         LockWait::Default => {}
-        LockWait::NoWait => out.push_str(&keyword(" nowait")),
-        LockWait::SkipLocked => out.push_str(&keyword(" skip locked")),
+        LockWait::NoWait => restore_keyword(out, " nowait", context),
+        LockWait::SkipLocked => restore_keyword(out, " skip locked", context),
         LockWait::Wait(seconds) => {
-            out.push_str(&keyword(" wait"));
+            restore_keyword(out, " wait", context);
             out.push(' ');
             out.push_str(&seconds.to_string());
         }
@@ -528,19 +498,11 @@ impl WithClause {
             out.push_str("RECURSIVE ");
         }
         let mut scoped = context.clone();
-        for (i, cte) in self.ctes.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&back_quote(&cte.name));
+        restore_list(out, self.ctes.iter(), ", ", |out, cte| {
+            write_name(out, &cte.name);
             if !cte.columns.is_empty() {
                 out.push_str(" (");
-                for (j, col) in cte.columns.iter().enumerate() {
-                    if j > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&back_quote(col));
-                }
+                restore_list(out, cte.columns.iter(), ", ", |out, col| write_name(out, col));
                 out.push(')');
             }
             out.push_str(" AS (");
@@ -554,7 +516,7 @@ impl WithClause {
                 scoped = scoped.with_cte(&cte.name);
             }
             out.push(')');
-        }
+        });
         scoped
     }
 }
@@ -632,12 +594,7 @@ pub(crate) fn restore_order_by(out: &mut String, items: &[OrderItem], context: &
         return;
     }
     out.push_str(" ORDER BY ");
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        item.restore_into_with_context(out, context);
-    }
+    restore_list(out, items.iter(), ",", |out, item| item.restore_into_with_context(out, context));
 }
 
 /// One `GROUP BY` item. Unlike [`OrderItem`]'s own plain `bool` (`ORDER
@@ -760,18 +717,14 @@ impl SelectFieldList {
         self.fields.push(field);
     }
 
-    /// Appends a parsed field with its source bytes in `encoding` (Go
-    /// `SelectField.SetText(enc, text)`) and the decoded byte length of the
+    /// Appends a parsed field with its text and the decoded byte length of the
     /// first adjacent string literal, when concatenation occurred.
     pub fn push_with_text_and_projection_offset(
         &mut self,
         field: SelectField,
-        encoding: Option<Encoding>,
-        source: impl crate::IntoSourceBytes,
+        text: NodeText,
         projection_offset: Option<usize>,
     ) {
-        let mut text = NodeText::default();
-        text.set_text(encoding, source);
         self.sources.push(FieldSource {
             text,
             written_literal: was_written_as_literal(&field),
@@ -824,7 +777,7 @@ fn was_written_as_literal(field: &SelectField) -> bool {
         return false;
     };
     let mut inner = expr;
-    while let Expr::Paren(next) | Expr::Unary(crate::UnaryOp::Plus, next) = inner {
+    while let Expr::Paren(next) | Expr::Unary(crate::Op::Plus, next) = inner {
         inner = next;
     }
     inner.is_value_expr()
@@ -900,7 +853,7 @@ impl SelectField {
         match self {
             SelectField::Wildcard(path) => {
                 for q in path {
-                    out.push_str(&back_quote(q));
+                    write_name(out, q);
                     out.push('.');
                 }
                 out.push('*');
@@ -917,7 +870,7 @@ impl SelectField {
                 // but restore collapses both to nothing).
                 if let Some(a) = alias.as_deref().filter(|a| !a.is_empty()) {
                     out.push_str(" AS ");
-                    out.push_str(&back_quote(a));
+                    write_name(out, a);
                 }
             }
         }
@@ -934,652 +887,37 @@ pub(crate) fn restore_partition_clause(out: &mut String, names: &[String]) {
         return;
     }
     out.push_str(" PARTITION(");
-    for (i, name) in names.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&back_quote(name));
-    }
+    restore_list(out, names.iter(), ", ", |out, name| write_name(out, name));
     out.push(')');
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(leaf SelectStatementKind);
 
-impl crate::Visitable for SelectStatementKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Select => {}
-            Self::Table => {}
-            Self::Values => {}
-            Self::Do => {}
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(struct SelectStmt {
+    kind, is_in_braces: _, with_before_braces: _, with, hints, priority, sql_small_result: _,
+    sql_big_result: _, sql_buffer_result: _, sql_no_cache: _, straight_join: _, calc_found_rows: _,
+    distinct: _, all: _, fields, values, from, where_clause, group_by, rollup: _, having, windows,
+    order_by, limit, lock, into_outfile, query_block_offset: _, as_view_schema: _,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Select => {}
-            Self::Table => {}
-            Self::Values => {}
-            Self::Do => {}
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct SelectIntoOption { file_name: _, fields, lines });
+crate::visitable!(struct SelectLock { kind, of: _, wait });
+crate::visitable!(leaf LockKind);
 
-impl crate::Visitable for SelectStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            kind,
-            is_in_braces,
-            with_before_braces,
-            with,
-            hints,
-            priority,
-            sql_small_result,
-            sql_big_result,
-            sql_buffer_result,
-            sql_no_cache,
-            straight_join,
-            calc_found_rows,
-            distinct,
-            all,
-            fields,
-            values,
-            from,
-            where_clause,
-            group_by,
-            rollup,
-            having,
-            windows,
-            order_by,
-            limit,
-            lock,
-            into_outfile,
-            query_block_offset: _,
-            as_view_schema: _,
-        } = self;
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        if let Some(value) = with.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in hints.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(priority, visitor) {
-            return false;
-        }
-        for value in fields.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in values.iter_mut() {
-            for value in value.iter_mut() {
-                if !crate::Visitable::accept(value, visitor) {
-                    return false;
-                }
-            }
-        }
-        if let Some(value) = from.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = where_clause.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in group_by.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = having.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in windows.iter_mut() {
-            if !crate::Visitable::accept(&mut value.1, visitor) {
-                return false;
-            }
-        }
-        for value in order_by.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = limit.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = lock.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = into_outfile.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = kind;
-        let _ = is_in_braces;
-        let _ = with_before_braces;
-        let _ = with;
-        let _ = hints;
-        let _ = priority;
-        let _ = sql_small_result;
-        let _ = sql_big_result;
-        let _ = sql_buffer_result;
-        let _ = sql_no_cache;
-        let _ = straight_join;
-        let _ = calc_found_rows;
-        let _ = distinct;
-        let _ = all;
-        let _ = fields;
-        let _ = values;
-        let _ = from;
-        let _ = where_clause;
-        let _ = group_by;
-        let _ = rollup;
-        let _ = having;
-        let _ = windows;
-        let _ = order_by;
-        let _ = limit;
-        let _ = lock;
-        let _ = into_outfile;
-        visitor.leave(self)
-    }
+crate::visitable!(enum LockWait {
+    Default,
+    NoWait,
+    SkipLocked,
+    Wait(_),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            kind,
-            is_in_braces,
-            with_before_braces,
-            with,
-            hints,
-            priority,
-            sql_small_result,
-            sql_big_result,
-            sql_buffer_result,
-            sql_no_cache,
-            straight_join,
-            calc_found_rows,
-            distinct,
-            all,
-            fields,
-            values,
-            from,
-            where_clause,
-            group_by,
-            rollup,
-            having,
-            windows,
-            order_by,
-            limit,
-            lock,
-            into_outfile,
-            query_block_offset: _,
-            as_view_schema: _,
-        } = self;
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        if let Some(value) = with.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in hints.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(priority, visitor) {
-            return false;
-        }
-        for value in fields.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in values.iter() {
-            for value in value.iter() {
-                if !crate::Visitable::accept_ref(value, visitor) {
-                    return false;
-                }
-            }
-        }
-        if let Some(value) = from.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = where_clause.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in group_by.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = having.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in windows.iter() {
-            if !crate::Visitable::accept_ref(&value.1, visitor) {
-                return false;
-            }
-        }
-        for value in order_by.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = limit.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = lock.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = into_outfile.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = kind;
-        let _ = is_in_braces;
-        let _ = with_before_braces;
-        let _ = with;
-        let _ = hints;
-        let _ = priority;
-        let _ = sql_small_result;
-        let _ = sql_big_result;
-        let _ = sql_buffer_result;
-        let _ = sql_no_cache;
-        let _ = straight_join;
-        let _ = calc_found_rows;
-        let _ = distinct;
-        let _ = all;
-        let _ = fields;
-        let _ = values;
-        let _ = from;
-        let _ = where_clause;
-        let _ = group_by;
-        let _ = rollup;
-        let _ = having;
-        let _ = windows;
-        let _ = order_by;
-        let _ = limit;
-        let _ = lock;
-        let _ = into_outfile;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct WithClause { recursive: _, ctes });
+crate::visitable!(struct Cte { name: _, columns: _, query });
+crate::visitable!(struct OrderItem { expr, desc: _ });
+crate::visitable!(struct GroupByItem { expr, desc: _ });
+crate::visitable!(struct Limit { offset, count });
 
-impl crate::Visitable for SelectIntoOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            file_name,
-            fields,
-            lines,
-        } = self;
-        if !crate::Visitable::accept(fields, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(lines, visitor) {
-            return false;
-        }
-        let _ = file_name;
-        let _ = fields;
-        let _ = lines;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            file_name,
-            fields,
-            lines,
-        } = self;
-        if !crate::Visitable::accept_ref(fields, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(lines, visitor) {
-            return false;
-        }
-        let _ = file_name;
-        let _ = fields;
-        let _ = lines;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SelectLock {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { kind, of, wait } = self;
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(wait, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = of;
-        let _ = wait;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { kind, of, wait } = self;
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(wait, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = of;
-        let _ = wait;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for LockKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Update => {}
-            Self::Share => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Update => {}
-            Self::Share => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for LockWait {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::NoWait => {}
-            Self::SkipLocked => {}
-            Self::Wait(_) => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::NoWait => {}
-            Self::SkipLocked => {}
-            Self::Wait(_) => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for WithClause {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { recursive, ctes } = self;
-        for value in ctes.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = recursive;
-        let _ = ctes;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { recursive, ctes } = self;
-        for value in ctes.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = recursive;
-        let _ = ctes;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for Cte {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            columns,
-            query,
-        } = self;
-        if !crate::Visitable::accept(query.as_mut(), visitor) {
-            return false;
-        }
-        let _ = name;
-        let _ = columns;
-        let _ = query;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            columns,
-            query,
-        } = self;
-        if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
-            return false;
-        }
-        let _ = name;
-        let _ = columns;
-        let _ = query;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for OrderItem {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { expr, desc } = self;
-        if !crate::Visitable::accept(expr, visitor) {
-            return false;
-        }
-        let _ = expr;
-        let _ = desc;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { expr, desc } = self;
-        if !crate::Visitable::accept_ref(expr, visitor) {
-            return false;
-        }
-        let _ = expr;
-        let _ = desc;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for GroupByItem {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { expr, desc } = self;
-        if !crate::Visitable::accept(expr, visitor) {
-            return false;
-        }
-        let _ = expr;
-        let _ = desc;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { expr, desc } = self;
-        if !crate::Visitable::accept_ref(expr, visitor) {
-            return false;
-        }
-        let _ = expr;
-        let _ = desc;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for Limit {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { offset, count } = self;
-        if let Some(value) = offset.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(count, visitor) {
-            return false;
-        }
-        let _ = offset;
-        let _ = count;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { offset, count } = self;
-        if let Some(value) = offset.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(count, visitor) {
-            return false;
-        }
-        let _ = offset;
-        let _ = count;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SelectField {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Wildcard(field_0) => {
-                let _ = field_0;
-            }
-            Self::Expr { expr, alias } => {
-                if !crate::Visitable::accept(expr, visitor) {
-                    return false;
-                }
-                let _ = expr;
-                let _ = alias;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Wildcard(field_0) => {
-                let _ = field_0;
-            }
-            Self::Expr { expr, alias } => {
-                if !crate::Visitable::accept_ref(expr, visitor) {
-                    return false;
-                }
-                let _ = expr;
-                let _ = alias;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum SelectField {
+    Wildcard(_),
+    Expr { expr, alias: _ },
+});

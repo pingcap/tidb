@@ -37,9 +37,9 @@ fn histogram_text(histogram: &Histogram) -> Vec<u8> {
             bucket.count.wrapping_sub(previous_count)
         )
         .expect("writing to a byte vector cannot fail");
-        text.extend_from_slice(&bucket.lower_bound.sql_bytes().unwrap_or_default());
+        text.extend_from_slice(&bucket.lower_bound.to_bytes().unwrap_or_default());
         text.extend_from_slice(b" upper_bound: ");
-        text.extend_from_slice(&bucket.upper_bound.sql_bytes().unwrap_or_default());
+        text.extend_from_slice(&bucket.upper_bound.to_bytes().unwrap_or_default());
         write!(text, " repeats: {} ndv: {}", bucket.repeat, bucket.ndv)
             .expect("writing to a byte vector cannot fail");
         previous_count = bucket.count;
@@ -61,7 +61,7 @@ fn top_n_equal(left: Option<&TopN>, right: Option<&TopN>) -> bool {
         return false;
     }
     match (left, right) {
-        (Some(left), Some(right)) => left.resolved_entries() == right.resolved_entries(),
+        (Some(left), Some(right)) => left.entries() == right.entries(),
         _ => false,
     }
 }

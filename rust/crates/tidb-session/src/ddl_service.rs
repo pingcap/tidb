@@ -55,14 +55,14 @@ impl Session {
             DdlStmt::CreateTable(create) => {
                 let current_db = self.vars.current_db.clone();
                 let (database, _) =
-                    tidb_infoschema::split_table_path_pub(&create.name, &current_db)?;
+                    tidb_infoschema::split_table_path(&create.name, &current_db)?;
                 let database = database.to_owned();
                 let source = create
                     .like_table
                     .as_ref()
                     .map(|like| -> Result<(String, String), DriverError> {
                         let (schema, name) =
-                            tidb_infoschema::split_table_path_pub(like, &current_db)?;
+                            tidb_infoschema::split_table_path(like, &current_db)?;
                         Ok((schema.to_owned(), name.to_owned()))
                     })
                     .transpose()?;
@@ -107,7 +107,7 @@ impl Session {
     /// user who holds no privilege on it. A failure is Go `Compile`'s.
     pub fn require_table_exists(&mut self, path: &[tidb_ast::Name]) -> Result<(), DriverError> {
         let current_db = self.vars.current_db.clone();
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &current_db)
+        let (database, name) = tidb_infoschema::split_table_path(path, &current_db)
             .inspect_err(|_| self.set_compile_failed())?;
         let (database, name) = (database.to_owned(), name.to_owned());
         self.with_catalog_mut(|catalog| {
@@ -126,7 +126,7 @@ impl Session {
     ) -> Result<(), DriverError> {
         let current_db = self.vars.current_db.clone();
         let (database, name) =
-            tidb_infoschema::split_table_path_pub(&alter.name, &current_db)?;
+            tidb_infoschema::split_table_path(&alter.name, &current_db)?;
         let (database, name) = (database.to_owned(), name.to_owned());
         self.with_catalog_mut(|catalog| match catalog.table_in(&database, &name) {
             None => Err(DriverError::from(

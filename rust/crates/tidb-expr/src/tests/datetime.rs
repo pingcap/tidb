@@ -1073,7 +1073,7 @@ fn collate_expr() {
 /// substring/partial match (no implicit `^`/`$` anchoring), `NULL`
 /// from either operand propagates, and a non-string operand is
 /// coerced the SAME way `LIKE` already does — all confirmed via
-/// `gorun`. See `crate::regexp::regexp_match`'s own doc for the
+/// `gorun`. See `crate::regexp::regexp_like`'s own doc for the
 /// empty-pattern/malformed-pattern error rules, also exercised here.
 #[test]
 fn regexp_expr_eval() {

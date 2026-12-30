@@ -18,13 +18,11 @@
 //! a new transaction of the system session.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
-use tidb_meta::transaction::Mutator;
+use tidb_meta::transaction::{KvTransaction, Mutator};
 use tidb_model::Job;
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
-use tidb_kv::{NewTxnStorage, NewTxnTransaction};
+use tidb_kv::kv_storage::Storage as _;
 
 /// Go `ddl.batchNumHistoryJobs`, the history read's page size.
 const BATCH_NUM_HISTORY_JOBS: i32 = 128;
@@ -32,7 +30,6 @@ const BATCH_NUM_HISTORY_JOBS: i32 = 128;
 /// Go `ddl`'s job history reader over the cluster's meta and job tables.
 pub struct ClusterDdlJobHistoryStore<S: StoreClient> {
     opener: Arc<TikvStorage<S>>,
-    timeout: Duration,
     /// Go `ddl.sessPool`'s sessions, which the job table is selected on.
     sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
 }
@@ -41,10 +38,9 @@ impl<S: StoreClient> ClusterDdlJobHistoryStore<S> {
     /// A store over `opener`'s transactions and `sess_pool`'s sessions.
     pub fn new(
         opener: Arc<TikvStorage<S>>,
-        timeout: Duration,
-        sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
+            sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     ) -> Self {
-        Self { opener, timeout, sess_pool }
+        Self { opener, sess_pool }
     }
 
 
@@ -67,18 +63,16 @@ where
         let running = if filter.skip_running_jobs {
             Vec::new()
         } else {
-            tidb_ddl::ddl_history::with_pool_session(self.sess_pool.as_ref(), |se| {
-                tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "1 order by job_id")
-                    .map_err(|error| error.to_string())
-            })?
+            let se = tidb_ddl_build::session_pool::pooled_session(self.sess_pool.as_ref()).map_err(|error| error.message)?;
+            tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(&se.session(), "1 order by job_id")
+                .map_err(|error| error.to_string())?
         };
         if filter.skip_history_jobs {
             return Ok((running, Vec::new()));
         }
-        let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        let mut transaction = storage.begin().map_err(|error| error.to_string())?;
+        let mut transaction = self.opener.begin().map_err(|error| error.to_string())?;
         let history = (|| {
-            let mut iterator = Mutator::new(&mut transaction).get_last_history_ddl_jobs_iterator_with_filter::<Job>(
+            let mut iterator = Mutator::new(KvTransaction::new(&mut *transaction)).get_last_history_ddl_jobs_iterator_with_filter::<Job>(
                 filter.schema_names.clone(),
                 filter.table_names.clone(),
                 filter.min_job_id,
@@ -95,20 +89,19 @@ where
             }
         })()
         .map_err(|error: tidb_meta::MetaError| error.to_string());
-        let _ = NewTxnTransaction::rollback(&mut transaction);
+        let _ = transaction.rollback();
         Ok((running, history?))
     }
 
-    fn get_ddl_info(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
-        let jobs = tidb_ddl::ddl_history::with_pool_session(self.sess_pool.as_ref(), |se| {
-            tidb_ddl::ddl_history::get_2_jobs_from_table(se).map_err(|error| error.to_string())
-        })?;
-        let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        let mut transaction = storage.begin().map_err(|error| error.to_string())?;
-        let schema_ver = Mutator::new(&mut transaction)
+    fn get_ddl_info_with_new_txn(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
+        let se = tidb_ddl_build::session_pool::pooled_session(self.sess_pool.as_ref()).map_err(|error| error.message)?;
+        let jobs = tidb_ddl::ddl_history::get_2_jobs_from_table(&se.session()).map_err(|error| error.to_string())?;
+        drop(se);
+        let mut transaction = self.opener.begin().map_err(|error| error.to_string())?;
+        let schema_ver = Mutator::new(KvTransaction::new(&mut *transaction))
             .get_schema_version_with_non_empty_diff()
             .map_err(|error| error.to_string());
-        let _ = NewTxnTransaction::rollback(&mut transaction);
+        let _ = transaction.rollback();
         Ok(tidb_ddl::ddl_history::DdlInfo {
             schema_ver: schema_ver?,
             jobs,
@@ -116,10 +109,9 @@ where
     }
 
     fn scan_history_ddl_jobs(&self, start_job_id: i64, limit: i32) -> Result<Vec<Job>, String> {
-        let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        let mut transaction = storage.begin().map_err(|error| error.to_string())?;
-        let jobs = tidb_ddl::ddl_history::scan_history_ddl_jobs(&Mutator::new(&mut transaction), start_job_id, limit);
-        let _ = NewTxnTransaction::rollback(&mut transaction);
+        let mut transaction = self.opener.begin().map_err(|error| error.to_string())?;
+        let jobs = tidb_ddl::ddl_history::scan_history_ddl_jobs(&Mutator::new(KvTransaction::new(&mut *transaction)), start_job_id, limit);
+        let _ = transaction.rollback();
         jobs
     }
 }

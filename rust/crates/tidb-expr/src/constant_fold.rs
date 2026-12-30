@@ -259,7 +259,7 @@ fn fold_current_value_in(
     // instead of serving the folding-time value. `UNIX_TIMESTAMP` with
     // arguments is explicitly excluded (it is a normal expression of its
     // argument).
-    let deferred_self = is_deferred_function(func.func_name.lowercase(), func.args.len());
+    let deferred_self = is_deferred_functions(func.func_name.lowercase(), func.args.len());
     let value = crate::eval_expression_once(expr, ctx).ok()?;
     let mut ret_type = expr.static_type()?.clone();
     if !has_null_arg {
@@ -701,7 +701,7 @@ fn is_unfoldable_call(name: &str, arg_count: usize) -> bool {
 /// with the caller's `UNIX_TIMESTAMP`-with-arguments exception
 /// (`expression_rewriter.go:3021`): these foldable clock functions must be
 /// re-evaluated per execution when a plan cache reuses the built tree.
-fn is_deferred_function(name: &str, arg_count: usize) -> bool {
+fn is_deferred_functions(name: &str, arg_count: usize) -> bool {
     let clock = matches!(
         name,
         "now"

@@ -16,6 +16,7 @@
 //! the session variables and the session's privilege manager. It grows with
 //! the executors that move here from the session.
 
+use tidb_sessionctx::StatementClass;
 use tidb_variable::SessionVars;
 
 /// The result of running one statement, with wire-facing column metadata.
@@ -139,48 +140,28 @@ pub fn sys_var_hidden_for_sem(ctx: &dyn SessionContext, name: &str) -> bool {
             .request_dynamic_verification("RESTRICTED_VARIABLES_ADMIN", false)
 }
 
-/// The statement classes `ROW_COUNT()` distinguishes.
-///
-/// Go spells this as four independent `StmtCtx` bits (`InSelectStmt`,
-/// `InInsertStmt`, `InUpdateStmt`, `InDeleteStmt`) and reads them in one
-/// if/else chain in `ResetContextOfStmt` (`pkg/executor/select.go:1229-1237`);
-/// one enum says the same thing without letting two of them be true at once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatementKind {
-    /// A SELECT or set operation, after which `ROW_COUNT()` is `-1`.
-    Select,
-    /// INSERT/REPLACE/UPDATE/DELETE, after which `ROW_COUNT()` is the
-    /// affected-row count.
-    Dml,
-    /// Everything else -- DDL, SHOW, SET, transaction control -- after which
-    /// `ROW_COUNT()` is `0`.
-    Other,
-}
-
-/// Classifies a parsed statement for `ROW_COUNT()` -- a `WITH` prefix belongs
+/// Go `ResetContextOfStmt`'s kind switch over a parsed statement -- a `WITH` prefix belongs
 /// to the mutation, so `WITH x AS (...) DELETE ...` still sets
 /// `InDeleteStmt` -- unwrapping an EXPLAIN,
 /// which `ResetContextOfStmt` replaces by its target before setting the bits
 /// (`EXPLAIN SELECT` leaves `ROW_COUNT()` at -1).
-pub fn statement_kind_of(stmt: &tidb_ast::Stmt) -> StatementKind {
-    fn dml_kind(dml: &tidb_ast::DmlStmt) -> StatementKind {
-        match dml {
-            tidb_ast::DmlStmt::Insert(_)
-            | tidb_ast::DmlStmt::Update(_)
-            | tidb_ast::DmlStmt::Delete(_) => StatementKind::Dml,
-            _ => StatementKind::Other,
-        }
-    }
+pub fn statement_class_of(stmt: &tidb_ast::Stmt) -> StatementClass {
     match stmt {
-        tidb_ast::Stmt::Query(_) => StatementKind::Select,
-        tidb_ast::Stmt::Dml(dml) => dml_kind(dml),
-        tidb_ast::Stmt::Admin(admin) => match &**admin {
-            tidb_ast::AdminStmt::Explain(explain) => explain
-                .statement()
-                .map_or(StatementKind::Other, statement_kind_of),
-            _ => StatementKind::Other,
+        tidb_ast::Stmt::Query(_) => StatementClass::Select,
+        tidb_ast::Stmt::Dml(dml) => match &**dml {
+            tidb_ast::DmlStmt::Insert(_) => StatementClass::Insert,
+            tidb_ast::DmlStmt::Update(_) => StatementClass::Update,
+            tidb_ast::DmlStmt::Delete(_) => StatementClass::Delete,
+            tidb_ast::DmlStmt::LoadData(_) => StatementClass::LoadData,
+            _ => StatementClass::Other,
         },
-        _ => StatementKind::Other,
+        tidb_ast::Stmt::Admin(admin) => match &**admin {
+            tidb_ast::AdminStmt::Explain(explain) => {
+                explain.statement().map_or(StatementClass::Other, statement_class_of)
+            }
+            _ => StatementClass::Other,
+        },
+        _ => StatementClass::Other,
     }
 }
 
@@ -190,8 +171,8 @@ pub fn statement_kind_of(stmt: &tidb_ast::Stmt) -> StatementKind {
 /// and INSERT from its own arm; every other statement leaves the zero value.
 /// A `WITH` prefix is unwrapped because Go sets the priority on the mutation
 /// the CTE belongs to.
-pub fn statement_priority_of(stmt: &tidb_ast::Stmt) -> tidb_ast::StatementPriority {
-    fn dml_priority(dml: &tidb_ast::DmlStmt) -> tidb_ast::StatementPriority {
+pub fn statement_priority_of(stmt: &tidb_ast::Stmt) -> tidb_mysql::Priority {
+    fn dml_priority(dml: &tidb_ast::DmlStmt) -> tidb_mysql::Priority {
         match dml {
             tidb_ast::DmlStmt::Insert(insert) => insert.priority,
             tidb_ast::DmlStmt::Update(update) => update.priority,
@@ -199,18 +180,18 @@ pub fn statement_priority_of(stmt: &tidb_ast::Stmt) -> tidb_ast::StatementPriori
             // Go's `*ast.LoadDataStmt` arm has a dedicated `LowPriority` word
             // rather than the shared `stmt.Priority` field.
             tidb_ast::DmlStmt::LoadData(load) if load.low_priority => {
-                tidb_ast::StatementPriority::Low
+                tidb_mysql::Priority::Low
             }
-            _ => tidb_ast::StatementPriority::None,
+            _ => tidb_mysql::Priority::None,
         }
     }
     match stmt {
         tidb_ast::Stmt::Query(query) => match &**query {
             tidb_ast::QueryStmt::Select(select) => select.priority,
-            tidb_ast::QueryStmt::SetOpr(_) => tidb_ast::StatementPriority::None,
+            tidb_ast::QueryStmt::SetOpr(_) => tidb_mysql::Priority::None,
         },
         tidb_ast::Stmt::Dml(dml) => dml_priority(dml),
-        _ => tidb_ast::StatementPriority::None,
+        _ => tidb_mysql::Priority::None,
     }
 }
 

@@ -66,8 +66,8 @@ fn physical_plan_cacheable(
     context: PlanCacheabilityContext,
     under_index_merge: bool,
 ) -> Result<(), String> {
-    if !plan.base().base.noncacheable_reason().is_empty() {
-        return Err(plan.base().base.noncacheable_reason().to_owned());
+    if !plan.base().base.get_noncacheable_reason().is_empty() {
+        return Err(plan.base().base.get_noncacheable_reason().to_owned());
     }
 
     let mut index_merge = under_index_merge;
@@ -316,13 +316,11 @@ impl tidb_exprctx::Columns for CachedPlanRebuildContext<'_> {
         None
     }
 
-    fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+    fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
         self.parameters
             .get(order)
             .cloned()
-            .ok_or(tidb_exprctx::EvalError::Unsupported(
-                "unbound prepared parameter",
-            ))
+            .ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
     }
 }
 
@@ -643,7 +641,7 @@ fn range_is_safe(
 }
 
 /// Go `buildRangeForTableScan`.
-fn rebuild_table_scan(
+fn build_range_for_table_scan(
     scan: &mut PhysicalTableScan,
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
@@ -745,7 +743,7 @@ fn rebuild_table_scan(
                         plan_id,
                         detail: "the primary key column has no type",
                     })?;
-            let result = tidb_ranger::ranger::build_table_range_in(
+            let result = tidb_ranger::ranger::build_table_range(
                 &scan.access_condition,
                 &pk_type,
                 0,
@@ -786,7 +784,7 @@ fn rebuild_table_scan(
 }
 
 /// Go `buildRangeForIndexScan`.
-fn rebuild_index_scan(
+fn build_range_for_index_scan(
     scan: &mut tidb_planner_core_operator_physicalop::PhysicalIndexScan,
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
@@ -846,7 +844,7 @@ fn rebuild_point_ranges(
         PointRangeRebuild::Table(rebuild) => {
             bind_conditions(&mut rebuild.access_conditions, context)?;
             if let Some(handle_type) = &rebuild.handle_type {
-                let result = tidb_ranger::ranger::build_table_range_in(
+                let result = tidb_ranger::ranger::build_table_range(
                     &rebuild.access_conditions,
                     handle_type,
                     0,
@@ -1066,8 +1064,8 @@ pub fn rebuild_ranges_for_cached_plan(
                 rebuild_ranges_for_cached_plan(recursive, context)?;
             }
         }
-        PhysicalPlan::TableScan(scan) => rebuild_table_scan(scan, context)?,
-        PhysicalPlan::IndexScan(scan) => rebuild_index_scan(scan, context)?,
+        PhysicalPlan::TableScan(scan) => build_range_for_table_scan(scan, context)?,
+        PhysicalPlan::IndexScan(scan) => build_range_for_index_scan(scan, context)?,
         PhysicalPlan::TableReader(reader) => {
             if let Some(table_plan) = reader.table_plan.as_mut() {
                 rebuild_ranges_for_cached_plan(table_plan, context)?;

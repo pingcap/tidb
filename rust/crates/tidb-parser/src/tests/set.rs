@@ -147,8 +147,8 @@ fn set_role_restore_and_shape() {
         panic!("expected typed SET ROLE");
     };
     assert!(matches!(
-        &set_role.selection,
-        tidb_ast::SetRoleSelection::AllExcept(roles)
+        &set_role.set_role_opt,
+        tidb_ast::SetRoleStmtType::AllExcept(roles)
             if roles.len() == 2 && roles[0].role == "role1" && roles[0].host == "localhost"
     ));
 
@@ -160,8 +160,8 @@ fn set_role_restore_and_shape() {
         panic!("expected typed SET DEFAULT ROLE");
     };
     assert!(matches!(
-        &set_default_role.selection,
-        tidb_ast::DefaultRoleSelection::Roles(roles) if roles.len() == 1 && roles[0].role == "r"
+        &set_default_role.set_role_opt,
+        tidb_ast::SetRoleStmtType::Regular(roles) if roles.len() == 1 && roles[0].role == "r"
     ));
     assert_eq!(set_default_role.users.len(), 1);
 

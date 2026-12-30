@@ -26,7 +26,7 @@ use std::fmt::Write as _;
 
 use tidb_expr::column::Column;
 use tidb_expr::explain::{
-    append_physical_column_text, append_physical_expression_text, redaction_mode, ExpressionTextStyle, RedactionMode,
+    append_physical_column_text, append_physical_expression_text, ExpressionTextStyle, RedactionMode,
 };
 use tidb_expr::expr_util::{
     explain_normalized_info, sorted_explain_expression_list_ignore_inlist, sorted_explain_normalized_expression_list,
@@ -38,12 +38,12 @@ use tidb_expression_aggregation::{AggFuncDesc, ByItems};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_core_access::AccessObject;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType};
 use tidb_planner_core_operator_physicalop::runtime_filter::RuntimeFilter;
 use tidb_planner_core_operator_physicalop::{
     expand::PhysicalExpand, BasePhysicalPlan, BatchPointGetPlan, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexScan,
-    PhysicalMergeJoin, PhysicalPlan, PointGetPlan, PhysicalTableScan, PhysicalTopN, PhysicalWindow, RedactMode,
+    PhysicalMergeJoin, PhysicalPlan, PointGetPlan, PhysicalTableScan, PhysicalTopN, PhysicalWindow,
 };
 use tidb_proto::tipb::{self, columnar_index_info::Index as ColumnarIndex};
 use tidb_ranger::types::Ranges;
@@ -82,9 +82,9 @@ impl OperatorExplainer<'_> {
             // `PhysicalApply` embeds `PhysicalHashJoin`.
             PhysicalPlan::Apply(apply) => self.hash_join_explain_info(&apply.hash_join, false, &mut out),
             PhysicalPlan::MergeJoin(join) => self.merge_join_explain_info(join, false, &mut out),
-            PhysicalPlan::IndexJoin(join) => self.index_join_explain_info_internal(join, false, &mut out),
+            PhysicalPlan::IndexJoin(join) => self.explain_info_internal(join, false, &mut out),
             PhysicalPlan::IndexHashJoin(join) => {
-                self.index_join_explain_info_internal(&join.physical_index_join, false, &mut out);
+                self.explain_info_internal(&join.physical_index_join, false, &mut out);
             }
             PhysicalPlan::HashAgg(agg) => {
                 self.agg_explain_info(&agg.base, &agg.agg_funcs, &agg.group_by_items, false, &mut out);
@@ -98,12 +98,7 @@ impl OperatorExplainer<'_> {
             }
             PhysicalPlan::TopN(topn) => self.topn_explain_info(topn, &mut out),
             PhysicalPlan::Limit(limit) => {
-                return limit.explain_info(match self.eval_ctx.tidb_redact_log().as_str() {
-                    "OFF" => RedactMode::Disable,
-                    "MARKER" => RedactMode::Marker,
-                    "ON" => RedactMode::Enable,
-                    _ => RedactMode::Other,
-                });
+                return limit.explain_info(self.redaction_mode());
             }
             PhysicalPlan::Window(window) => self.window_explain_info(window, &mut out),
             PhysicalPlan::Expand(expand) => self.expand_explain_info(expand, &mut out),
@@ -199,9 +194,9 @@ impl OperatorExplainer<'_> {
             PhysicalPlan::HashJoin(join) => self.hash_join_explain_info(join, true, out),
             PhysicalPlan::Apply(apply) => self.hash_join_explain_info(&apply.hash_join, true, out),
             PhysicalPlan::MergeJoin(join) => self.merge_join_explain_info(join, true, out),
-            PhysicalPlan::IndexJoin(join) => self.index_join_explain_info_internal(join, true, out),
+            PhysicalPlan::IndexJoin(join) => self.explain_info_internal(join, true, out),
             PhysicalPlan::IndexHashJoin(join) => {
-                self.index_join_explain_info_internal(&join.physical_index_join, true, out);
+                self.explain_info_internal(&join.physical_index_join, true, out);
             }
             PhysicalPlan::IndexReader(reader) => {
                 out.push_str("index:");
@@ -252,7 +247,7 @@ impl OperatorExplainer<'_> {
     }
 
     fn redaction_mode(&self) -> RedactionMode {
-        redaction_mode(&self.eval_ctx.tidb_redact_log_ref())
+        RedactionMode::parse(&self.eval_ctx.tidb_redact_log_ref())
     }
 
     /// Go `Expression.ExplainInfo(ctx)`.
@@ -386,12 +381,12 @@ impl OperatorExplainer<'_> {
     /// Go `explainJoinLeftSide`.
     fn explain_join_left_side(
         &self,
-        join_type: LogicalJoinType,
+        join_type: JoinType,
         left_side: Option<&PhysicalPlan>,
         normalized: bool,
         out: &mut String,
     ) {
-        if let Some(left_side) = left_side.filter(|_| join_type != LogicalJoinType::Inner) {
+        if let Some(left_side) = left_side.filter(|_| join_type != JoinType::Inner) {
             out.push_str(", left side:");
             self.push_explain_id(left_side, normalized, out);
         }
@@ -460,7 +455,7 @@ impl OperatorExplainer<'_> {
     }
 
     /// Go `PhysicalIndexJoin.ExplainInfoInternal`.
-    fn index_join_explain_info_internal(&self, join: &PhysicalIndexJoin, normalized: bool, out: &mut String) {
+    fn explain_info_internal(&self, join: &PhysicalIndexJoin, normalized: bool, out: &mut String) {
         out.push_str(join.join_type.string());
         if let Some(inner) = join.base.children().get(join.inner_child_idx) {
             out.push_str(", inner:");
@@ -996,7 +991,7 @@ fn format_used_stats_for_explain(
     used_stats
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .format_for_explain_with(&column_name, &index_name)
+        .format_for_explain(&column_name, &index_name)
 }
 
 /// The session facts a memory-table extractor's `ExplainInfo` reads.
@@ -1151,7 +1146,7 @@ mod tests {
         let index_join = PhysicalPlan::IndexJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexJoin {
             base: index_base,
             inner_child_idx: 1,
-            join_type: tidb_planner_core_base::LogicalJoinType::Inner,
+            join_type: tidb_planner_core_base::JoinType::Inner,
             ..Default::default()
         }));
 
@@ -1188,7 +1183,7 @@ mod tests {
     #[test]
     fn merge_join_lists_keys_and_unbracketed_conditions_like_go() {
         let mut merge = tidb_planner_core_operator_physicalop::PhysicalMergeJoin::default();
-        merge.join_type = tidb_planner_core_base::LogicalJoinType::Inner;
+        merge.join_type = tidb_planner_core_base::JoinType::Inner;
         merge.left_join_keys = vec![column(1), column(2)];
         merge.right_join_keys = vec![column(3), column(4)];
         // Go sorts the rendered conditions; `eq` precedes `gt` here.
@@ -1214,7 +1209,7 @@ mod tests {
         };
 
         let mut outer = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        outer.join_type = tidb_planner_core_base::LogicalJoinType::LeftOuterSemi;
+        outer.join_type = tidb_planner_core_base::JoinType::LeftOuterSemi;
         outer.equal_conditions = vec![equal("eq", 1, 2)];
         outer.base.set_children(vec![child()]);
         let info = explain_info(
@@ -1230,7 +1225,7 @@ mod tests {
 
         // Go's `explainJoinLeftSide` writes nothing for an INNER join.
         let mut inner = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        inner.join_type = tidb_planner_core_base::LogicalJoinType::Inner;
+        inner.join_type = tidb_planner_core_base::JoinType::Inner;
         inner.equal_conditions = vec![equal("eq", 1, 2)];
         inner.base.set_children(vec![child()]);
         let info = explain_info(
@@ -1246,7 +1241,7 @@ mod tests {
     #[test]
     fn hash_join_without_equality_explains_as_cartesian() {
         let mut join = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        join.join_type = tidb_planner_core_base::LogicalJoinType::Inner;
+        join.join_type = tidb_planner_core_base::JoinType::Inner;
         assert_eq!(
             explain_info(
                 &PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(join)),
@@ -1259,7 +1254,7 @@ mod tests {
     #[test]
     fn a_null_safe_join_key_explains_as_nulleq() {
         let mut join = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        join.join_type = tidb_planner_core_base::LogicalJoinType::Semi;
+        join.join_type = tidb_planner_core_base::JoinType::Semi;
         join.equal_conditions = vec![equal("nulleq", 1, 3), equal("eq", 2, 4)];
         join.base.set_children(vec![PhysicalPlan::HashJoin(
             tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin::default()),

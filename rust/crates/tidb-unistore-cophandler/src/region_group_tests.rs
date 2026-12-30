@@ -51,7 +51,7 @@ fn region_group_matches_go_coprocessor_responses() {
                 continue;
             }
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Put as i32,
                         key: key.clone(),
@@ -60,7 +60,7 @@ fn region_group_matches_go_coprocessor_responses() {
                     }],
                     primary_lock: key.clone(),
                     start_version: 10,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .unwrap();
             store.commit(&[key], 10, 11).unwrap();

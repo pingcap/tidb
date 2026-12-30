@@ -18,7 +18,7 @@
 use tidb_ast::{
     Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, ColumnOrUserVar, DeleteKind, DeleteStmt,
     DistributeTableStmt, Expr, ImportIntoStmt, ImportSource, InsertStmt,
-    StatementPriority, UpdateKind, UpdateStmt,
+    UpdateKind, UpdateStmt,
 };
 
 use crate::{prec, PResult, Parser};
@@ -49,11 +49,7 @@ impl<'sql> Parser<'sql> {
         if self.is_op("(") {
             self.advance();
             if !self.is_op(")") {
-                args.push(self.parse_expression(prec::NONE)?);
-                while self.is_op(",") {
-                    self.advance();
-                    args.push(self.parse_expression(prec::NONE)?);
-                }
+                args = self.parse_comma_list(|parser| parser.parse_expression(prec::NONE))?;
             }
             self.expect_op(")")?;
         }
@@ -109,11 +105,7 @@ impl<'sql> Parser<'sql> {
 
         let column_assignments = if self.is_kw(kw::SET) {
             self.advance();
-            let mut assignments = vec![self.parse_load_data_set_item()?];
-            while self.is_op(",") {
-                self.advance();
-                assignments.push(self.parse_load_data_set_item()?);
-            }
+            let assignments = self.parse_comma_list(Self::parse_load_data_set_item)?;
             assignments
         } else {
             Vec::new()
@@ -124,10 +116,7 @@ impl<'sql> Parser<'sql> {
             let path = self.bumped_string();
             let format = if self.is_kw(kw::FORMAT) {
                 self.advance();
-                if self.peek().kind != TokenKind::Str {
-                    return Err(self.err_here("expected IMPORT FORMAT string"));
-                }
-                Some(self.bumped_string())
+                Some(self.parse_string_literal("expected IMPORT FORMAT string")?)
             } else {
                 None
             };
@@ -269,11 +258,7 @@ impl<'sql> Parser<'sql> {
             columns_specified = true;
             let mut cols = Vec::new();
             if !self.is_op(")") {
-                cols.push(self.parse_column_name()?);
-                while self.is_op(",") {
-                    self.advance();
-                    cols.push(self.parse_column_name()?);
-                }
+                cols = self.parse_comma_list(Self::parse_column_name)?;
             }
             self.expect_op(")")?;
             cols
@@ -315,11 +300,11 @@ impl<'sql> Parser<'sql> {
             } else {
                 self.expect_kw(kw::VALUES)?;
             }
-            rows.push(self.parse_value_row(0)?);
+            rows.push(self.parse_row_value(0)?);
             while self.is_op(",") {
                 self.advance();
                 let width = rows.last().map_or(0, Vec::len);
-                rows.push(self.parse_value_row(width)?);
+                rows.push(self.parse_row_value(width)?);
             }
         }
         let mut aliased = false;
@@ -330,11 +315,7 @@ impl<'sql> Parser<'sql> {
                 let mut aliases = Vec::new();
                 if self.is_op("(") {
                     self.advance();
-                    aliases.push(self.parse_identifier()?);
-                    while self.is_op(",") {
-                        self.advance();
-                        aliases.push(self.parse_identifier()?);
-                    }
+                    aliases = self.parse_comma_list(Self::parse_identifier)?;
                     self.expect_op(")")?;
                 }
                 aliased = !alias.is_empty() || !aliases.is_empty();
@@ -363,11 +344,7 @@ impl<'sql> Parser<'sql> {
             // Go routes this through `parseAssignment`, whose RHS is
             // `parseExprOrDefault`: `col=DEFAULT` is legal here just as it
             // is in INSERT VALUES/SET and a single-table UPDATE.
-            let mut assignments = vec![self.parse_assignment()?];
-            while self.is_op(",") {
-                self.advance();
-                assignments.push(self.parse_assignment()?);
-            }
+            let assignments = self.parse_comma_list(Self::parse_assignment)?;
             assignments
         } else {
             Vec::new()
@@ -428,31 +405,17 @@ impl<'sql> Parser<'sql> {
         Ok((cols, vals))
     }
 
-    fn parse_value_row(&mut self, width: usize) -> PResult<Vec<Expr>> {
+    /// Go `RowValue`: a parenthesized list of values, possibly empty. `width` is
+    /// the length to expect: the rows of an INSERT's list have one width.
+    pub(crate) fn parse_row_value(&mut self, width: usize) -> PResult<Vec<Expr>> {
         self.expect_op("(")?;
-        let mut row = Vec::new();
-        if !self.is_op(")") {
-            // The rows of a list have one width: the first row grows from one
-            // slot, as most are narrow, and the later ones are sized by it.
-            row.reserve_exact(width.max(1));
-            row.push(self.parse_insert_value()?);
-            while self.is_op(",") {
-                self.advance();
-                row.push(self.parse_insert_value()?);
-            }
+        if self.is_op(")") {
+            self.advance();
+            return Ok(Vec::new());
         }
+        let row = self.parse_comma_list_of(width, Self::parse_expr_or_default)?;
         self.expect_op(")")?;
         Ok(row)
-    }
-
-    /// Parses one `INSERT` value: either a bare `DEFAULT` keyword (meaning
-    /// "this column's declared default", represented by the dedicated
-    /// default node and restored as the bare keyword) or an arbitrary expression. A
-    /// `DEFAULT(col)` with
-    /// parens is a normal expression handled by `parse_expression`, NOT
-    /// intercepted here.
-    fn parse_insert_value(&mut self) -> PResult<Expr> {
-        self.parse_expr_or_default()
     }
 
     /// Parses Go `parseExprOrDefault` positions that this parser models:
@@ -497,11 +460,7 @@ impl<'sql> Parser<'sql> {
         // uniform here too; executor support remains its own boundary (for
         // example, derived-table UPDATE is parsed/restored then rejected
         // before mutation).
-        let mut assignments = vec![self.parse_assignment()?];
-        while self.is_op(",") {
-            self.advance();
-            assignments.push(self.parse_assignment()?);
-        }
+        let assignments = self.parse_comma_list(Self::parse_assignment)?;
         let where_clause = if self.is_kw(kw::WHERE) {
             self.advance();
             Some(self.parse_expression(prec::NONE)?)
@@ -642,18 +601,18 @@ impl<'sql> Parser<'sql> {
         self.parse_select_list()
     }
 
-    pub(crate) fn parse_statement_priority(&mut self) -> StatementPriority {
+    pub(crate) fn parse_statement_priority(&mut self) -> tidb_mysql::Priority {
         if self.is_kw(kw::LOW_PRIORITY) {
             self.advance();
-            StatementPriority::Low
+            tidb_mysql::Priority::Low
         } else if self.is_kw(kw::HIGH_PRIORITY) {
             self.advance();
-            StatementPriority::High
+            tidb_mysql::Priority::High
         } else if self.is_kw(kw::DELAYED) {
             self.advance();
-            StatementPriority::Delayed
+            tidb_mysql::Priority::Delayed
         } else {
-            StatementPriority::None
+            tidb_mysql::Priority::None
         }
     }
 
@@ -690,12 +649,7 @@ impl<'sql> Parser<'sql> {
     /// (bare name paths, no aliases). A trailing `.*` (`t1.*`) is accepted
     /// and dropped, matching real TiDB — the target names the table itself.
     fn parse_delete_targets(&mut self) -> PResult<Vec<tidb_ast::NamePath>> {
-        let mut targets = vec![self.parse_delete_target()?];
-        while self.is_op(",") {
-            self.advance();
-            targets.push(self.parse_delete_target()?);
-        }
-        Ok(targets)
+        self.parse_comma_list(Self::parse_delete_target)
     }
 
     /// Go `TableNameOptWild`: `[schema.]table[.*]`.

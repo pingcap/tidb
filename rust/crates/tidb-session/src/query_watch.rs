@@ -94,24 +94,24 @@ impl Session {
                 record.resource_group_name = tidb_mysql::to_lowercase(name);
             }
             tidb_ast::QueryWatchOption::Action(action) => {
-                (record.action, record.switch_group_name) = match action {
-                    tidb_ast::ResourceGroupRunawayAction::DryRun => (rmpb::RunawayAction::DryRun, String::new()),
-                    tidb_ast::ResourceGroupRunawayAction::Cooldown => (rmpb::RunawayAction::CoolDown, String::new()),
-                    tidb_ast::ResourceGroupRunawayAction::Kill => (rmpb::RunawayAction::Kill, String::new()),
-                    tidb_ast::ResourceGroupRunawayAction::SwitchGroup(name) => {
-                        (rmpb::RunawayAction::SwitchGroup, name.clone())
-                    }
+                record.action = match action.r#type {
+                    tidb_ast::RunawayActionType::DRY_RUN => rmpb::RunawayAction::DryRun,
+                    tidb_ast::RunawayActionType::COOLDOWN => rmpb::RunawayAction::CoolDown,
+                    tidb_ast::RunawayActionType::KILL => rmpb::RunawayAction::Kill,
+                    tidb_ast::RunawayActionType::SWITCH_GROUP => rmpb::RunawayAction::SwitchGroup,
+                    _ => rmpb::RunawayAction::NoneAction,
                 };
+                record.switch_group_name = action.switch_group_name.clone();
             }
             tidb_ast::QueryWatchOption::Text(text) => {
                 let strval = self
                     .eval_watch_string(&text.pattern)?
                     .ok_or_else(|| unknown("invalid watch text expression"))?;
                 record.watch = match text.watch_type {
-                    tidb_ast::RunawayWatchType::Exact => rmpb::RunawayWatchType::Exact,
-                    tidb_ast::RunawayWatchType::Similar => rmpb::RunawayWatchType::Similar,
-                    tidb_ast::RunawayWatchType::Plan => rmpb::RunawayWatchType::Plan,
-                    tidb_ast::RunawayWatchType::None | tidb_ast::RunawayWatchType::Unknown(_) => {
+                    tidb_ast::RunawayWatchType::EXACT => rmpb::RunawayWatchType::Exact,
+                    tidb_ast::RunawayWatchType::SIMILAR => rmpb::RunawayWatchType::Similar,
+                    tidb_ast::RunawayWatchType::PLAN => rmpb::RunawayWatchType::Plan,
+                    _ => {
                         rmpb::RunawayWatchType::NoneWatch
                     }
                 };
@@ -123,12 +123,12 @@ impl Session {
                     }
                     let sql = String::from_utf8_lossy(stmts[0].text()).into_owned();
                     record.watch_text = match text.watch_type {
-                        tidb_ast::RunawayWatchType::Exact => sql,
-                        tidb_ast::RunawayWatchType::Similar => {
+                        tidb_ast::RunawayWatchType::EXACT => sql,
+                        tidb_ast::RunawayWatchType::SIMILAR => {
                             tidb_parser::normalize_digest(&sql).1.as_str().to_owned()
                         }
-                        tidb_ast::RunawayWatchType::Plan => self.plan_digest_of(&sql)?,
-                        tidb_ast::RunawayWatchType::None | tidb_ast::RunawayWatchType::Unknown(_) => {
+                        tidb_ast::RunawayWatchType::PLAN => self.plan_digest_of(&sql)?,
+                        _ => {
                             return Err(unknown("watch type must be specified"))
                         }
                     };
@@ -170,7 +170,7 @@ impl Session {
     }
 
     /// Go `ExecDropQueryWatch`.
-    pub(crate) fn execute_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
+    pub(crate) fn exec_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
         let manager = self.runaway_manager()?;
         match &stmt.target {
             tidb_ast::QueryWatchRemoveTarget::ResourceGroup(name) => {

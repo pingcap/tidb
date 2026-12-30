@@ -53,14 +53,14 @@ impl MetaSnapshot for MetaStore {
 
 /// What a fresh store holds once Go's `bootstrap(s)` ran on it in `layout`.
 fn bootstrapped_with(layout: BootstrapLayout) -> MetaStore {
-    use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+    use tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot;
     let timeout = std::time::Duration::from_secs(20);
     tidb_session::bootstrap_publish::override_layout_on_this_thread(Some(layout));
     let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
     tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).expect("a fresh store bootstraps");
     tidb_session::bootstrap_publish::override_layout_on_this_thread(None);
-    let mut transaction = opener.begin().unwrap();
-    let mut snapshot = TransactionMetaSnapshot::new(&mut *transaction, timeout);
+    let version = tidb_kv::kv_storage::Storage::current_version(&opener).unwrap();
+    let mut snapshot = loader_snapshot(&opener, version);
     let pairs = [b"m", b"t"].into_iter().flat_map(|prefix| snapshot.scan_prefix(prefix).unwrap()).collect();
     MetaStore { pairs }
 }
@@ -114,9 +114,8 @@ fn a_bootstrapped_keyspace_loads_back_as_a_catalog_with_every_mysql_table() {
 fn bootstrap_creates_all_ddl_tables_and_advances_their_version() {
     let mut store = bootstrapped();
     assert_eq!(
-        tidb_session::mysql_bootstrap::get_ddl_table_version(&mut store)
-            .expect("DDL table version reads"),
-        4
+        store.get(&tidb_meta::key::ddl_table_version_kv_key()).expect("DDL table version reads"),
+        Some(b"4".to_vec())
     );
     let catalog = load_info_schema(&mut store).expect("the catalog loads");
     let mysql = catalog
@@ -303,7 +302,7 @@ fn test_bootstrap_in_next_gen_invalid_system_table() {
     });
     tidb_session::bootstrap_publish::override_layout_on_this_thread(Some(BootstrapLayout::NextGen));
     let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-    let err = tidb_session::bootstrap_publish::init_system_tables(&opener, std::time::Duration::from_secs(20))
+    let err = tidb_session::bootstrap_publish::init_system_tables(&opener)
         .expect_err("a partitioned system table refuses the bootstrap");
     assert!(err.contains("system table should not be partitioned table"), "{err}");
 }

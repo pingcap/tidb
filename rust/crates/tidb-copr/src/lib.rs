@@ -33,6 +33,7 @@ pub mod coprocessor_request;
 pub mod read_bytes_ema;
 pub mod region_task;
 pub mod response_channel;
+pub mod store;
 pub mod cop_paging;
 pub mod query_transport;
 pub mod batch_cop_tasks;

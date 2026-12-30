@@ -75,11 +75,11 @@ impl TaskManager {
 		on duplicate key
 		update cpu_count = %?, role = %?",
             &[
-                SqlArg::String(exec_id.as_bytes()),
-                SqlArg::String(role.as_bytes()),
+                SqlArg::string(exec_id.as_bytes()),
+                SqlArg::string(role.as_bytes()),
                 SqlArg::Signed(cpu_count),
                 SqlArg::Signed(cpu_count),
-                SqlArg::String(role.as_bytes()),
+                SqlArg::string(role.as_bytes()),
             ],
         )
         .map(drop)
@@ -99,8 +99,8 @@ impl TaskManager {
 		on duplicate key
 		update cpu_count = %?",
             &[
-                SqlArg::String(exec_id.as_bytes()),
-                SqlArg::String(role.as_bytes()),
+                SqlArg::string(exec_id.as_bytes()),
+                SqlArg::string(role.as_bytes()),
                 SqlArg::Signed(cpu_count),
                 SqlArg::Signed(cpu_count),
             ],
@@ -170,8 +170,8 @@ impl TaskManager {
 			select distinct exec_id from mysql.tidb_background_subtask
 			where state in (%?, %?)",
                 &[
-                    SqlArg::String(pending.as_bytes()),
-                    SqlArg::String(running.as_bytes()),
+                    SqlArg::string(pending.as_bytes()),
+                    SqlArg::string(running.as_bytes()),
                 ],
             )?;
             exec_ids = rows
@@ -206,8 +206,8 @@ impl TaskManager {
 		) a
 		group by exec_id",
             &[
-                SqlArg::String(pending.as_bytes()),
-                SqlArg::String(running.as_bytes()),
+                SqlArg::string(pending.as_bytes()),
+                SqlArg::string(running.as_bytes()),
             ],
         )?;
         Ok(rows

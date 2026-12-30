@@ -18,6 +18,7 @@
 //! out (Go `sysSessionPool`'s factory), the workload repository's sessions
 //! and the internal binding writer.
 
+use tidb_gocontext::GoContext as _;
 use super::*;
 
 /// Go `session.CreateSession` and `createSessionWithOpt` over the domain: the sessions the session package opens on it.
@@ -39,36 +40,30 @@ pub trait DomainSessions {
     fn open_system_session(&self) -> Result<Session, MysqlError>;
 
     /// [`Self::open_system_session`] whose transactions come from
-    /// `transactions` and whose writes stage into `buffer`: Go's DDL worker
-    /// session, whose transaction is the job step's own (`w.sess`).
-    fn open_system_session_over(
-        &self,
-        transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
-    ) -> Result<Session, MysqlError>;
+    /// `transactions`: Go's DDL worker session, whose transaction is the job
+    /// step's own (`w.sess`).
+    fn open_system_session_over(&self, transactions: Arc<dyn ClusterTransactions>) -> Result<Session, MysqlError>;
 
     /// Opens a session in `context` on this domain.
     fn open_session(&self, context: SessionContext) -> Result<Session, MysqlError>;
 
-    /// [`Self::open_session`] over the given transactions and buffer.
+    /// [`Self::open_session`] over the given transactions.
     fn open_session_over(
         &self,
         context: SessionContext,
         transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
     ) -> Result<Session, MysqlError>;
 
     /// A session over this node's storage for internal work: no
     /// authentication identity, process-list entry or user transaction.
     fn open_storage_session(&self, connection_id: u64) -> Result<Session, MysqlError>;
 
-    /// [`Self::open_storage_session`] over the given transactions and
-    /// buffer (Go: a session whose `kv.Transaction` is someone else's).
+    /// [`Self::open_storage_session`] over the given transactions (Go: a
+    /// session whose `kv.Transaction` is someone else's).
     fn open_storage_session_over(
         &self,
         connection_id: u64,
         transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
     ) -> Result<Session, MysqlError>;
 }
 
@@ -113,34 +108,32 @@ impl DomainSessions for Domain {
     }
 
     fn open_system_session(&self) -> Result<Session, MysqlError> {
-        self.open_system_session_over(Arc::clone(&self.transactions), MutationBuffer::new())
+        self.open_system_session_over(Arc::clone(&self.transactions))
     }
 
     fn open_system_session_over(
         &self,
         transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
     ) -> Result<Session, MysqlError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Apart from client connections and the advanced pool's range.
         static NEXT_SYSTEM_CONNECTION_ID: AtomicU64 = AtomicU64::new(1_u64 << 62);
         let connection_id = NEXT_SYSTEM_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-        let mut session = self.open_session_over(SessionContext::internal(connection_id), transactions, buffer)?;
+        let mut session = self.open_session_over(SessionContext::internal(connection_id), transactions)?;
         init_pooled_session(&mut session)?;
         Ok(session)
     }
 
     fn open_session(&self, context: SessionContext) -> Result<Session, MysqlError> {
-        self.open_session_over(context, Arc::clone(&self.transactions), MutationBuffer::new())
+        self.open_session_over(context, Arc::clone(&self.transactions))
     }
 
     fn open_session_over(
         &self,
         context: SessionContext,
         transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
     ) -> Result<Session, MysqlError> {
-        let mut opened = self.open_storage_session_over(context.connection_id, transactions, buffer)?;
+        let mut opened = self.open_storage_session_over(context.connection_id, transactions)?;
         let session = &mut opened;
         let identity = &context.identity;
         session.set_restricted_sql(identity.is_internal());
@@ -148,7 +141,7 @@ impl DomainSessions for Domain {
         if !identity.is_internal() {
             session.set_user(tidb_parser::auth::UserIdentity::authenticated(
                 identity.username(),
-                &context.peer_addr.host(),
+                &context.peer_addr.peer_host(),
                 identity.username(),
                 identity.host(),
             ));
@@ -189,7 +182,7 @@ impl DomainSessions for Domain {
         self.processes
             .set_client_capability(context.connection_id, context.client_capability);
         // Go `Server.GetConAttrs` matches `clientConn.peerHost`.
-        self.processes.set_peer_host(context.connection_id, context.peer_addr.host());
+        self.processes.set_peer_host(context.connection_id, context.peer_addr.peer_host());
         // Go `Server.GetStatusVars` reads `clientConn.getTLSState()`.
         if let Some(state) = &context.tls_state {
             self.processes.set_tls_status(
@@ -209,14 +202,13 @@ impl DomainSessions for Domain {
     // copied into internal storage work. Its MDL holds nest in the caller's
     // connection scope, while its storage and transaction are independent.
     fn open_storage_session(&self, connection_id: u64) -> Result<Session, MysqlError> {
-        self.open_storage_session_over(connection_id, Arc::clone(&self.transactions), MutationBuffer::new())
+        self.open_storage_session_over(connection_id, Arc::clone(&self.transactions))
     }
 
     fn open_storage_session_over(
         &self,
         connection_id: u64,
         transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
     ) -> Result<Session, MysqlError> {
         let transactions = transactions.for_session().unwrap_or(transactions);
         // The connection's own snapshot slot and staged writes: one session,
@@ -226,6 +218,7 @@ impl DomainSessions for Domain {
         let read_slot = Arc::new(SwappableSnapshot::new());
         let slot = Arc::new(SwappableSnapshot::with_read_view(Arc::clone(&read_slot)));
         let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&slot) as _;
+        let buffer = MutationBuffer::new();
         let mut storage = ClusterTableStorage::new(buffer.clone(), handle).with_read_view_slot(read_slot);
         if let Some(mpp) = self.mpp_client.as_ref() {
             storage = storage.with_mpp_client(Arc::clone(mpp));
@@ -233,9 +226,7 @@ impl DomainSessions for Domain {
         if let Some(client) = self.kv_client.as_ref() {
             storage = storage.with_client(Arc::clone(client));
         }
-        storage = storage.with_kv_storage(Arc::new(
-            tidb_domain_core::cluster_transactions::ClusterKvStorage(Arc::clone(&self.transactions)),
-        ));
+        storage = storage.with_kv_storage(self.transactions.kv_storage());
         // Go's one infoschema per schema version: the node builds it once
         // and every session takes a clone.
         let loaded = self.catalog.get_latest();
@@ -285,7 +276,6 @@ impl DomainSessions for Domain {
                 });
                 move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
             }),
-            buffer: buffer.clone(),
             connection_id: connection_id,
             parked_local_infile: None,
             new_txn_in_stmt: None,
@@ -299,10 +289,7 @@ impl DomainSessions for Domain {
         session.set_domain_process_registry(self.processes.clone());
         session.set_stats_handle(stats_handle);
         session.set_global_binding_slot(self.binding_handle_slot());
-        session.set_global_id_generator(Arc::new(ClusterGlobalIds {
-            transactions: Arc::clone(&self.transactions),
-            global_vars: self.global_vars.clone(),
-        }));
+        session.set_store(self.transactions.kv_storage());
         if let Some(regions) = &self.region_store {
             session.set_region_store(Arc::clone(regions));
         }
@@ -327,9 +314,7 @@ impl DomainSessions for Domain {
             let statistics_view = Arc::clone(&self.statistics_view);
             session.set_historical_read_provider(Arc::new(move |ts, resource_group, schema| {
                 let hold = Arc::new(tidb_kv::ACTIVE_START_TS.of(transactions.keyspace_id()).hold(ts));
-                let snapshot = transactions
-                    .open_snapshot_at(ts, resource_group)
-                    .map_err(tidb_driver_error::DriverError::unsupported)?;
+                let snapshot = tidb_domain_core::cluster_transactions::get_snapshot_for_group(transactions.store(), ts, resource_group);
                 let (catalog, snapshot) = if let Some(schema) = schema {
                     (schema.clone(), snapshot)
                 } else {
@@ -379,18 +364,13 @@ impl DomainSessions for Domain {
             session.set_restricted_sql_executor(Arc::clone(&restricted_sql) as _);
             let safe_ts_transactions = Arc::clone(&transactions);
             session.set_min_safe_ts_provider(Arc::new(move |txn_scope| {
-                safe_ts_transactions.min_safe_ts(txn_scope)
+                safe_ts_transactions.store().get_min_safe_ts(txn_scope)
             }));
             let stale_ts_transactions = Arc::clone(&transactions);
-            session.set_stale_timestamp_provider(Arc::new(move || stale_ts_transactions.stale_timestamp()));
-            session.set_snapshot_schema_provider(Arc::new(move |ts, resource_group, validate| {
+            session.set_stale_timestamp_provider(Arc::new(move || stale_ts_transactions.store().get_oracle().get_stale_timestamp()));
+            session.set_snapshot_schema_provider(Arc::new(move |ts, resource_group| {
                 let _hold = tidb_kv::ACTIVE_START_TS.of(transactions.keyspace_id()).hold(ts);
-                let snapshot = transactions
-                    .open_snapshot_at(ts, resource_group)
-                    .map_err(tidb_driver_error::DriverError::unsupported)?;
-                if validate {
-                    crate::gcutil::validate_snapshot(restricted_sql.as_ref(), ts)?;
-                }
+                let snapshot = tidb_domain_core::cluster_transactions::get_snapshot_for_group(transactions.store(), ts, resource_group);
                 load_snapshot_catalog(
                     snapshot,
                     &catalogs,
@@ -429,9 +409,7 @@ impl DomainSessions for Domain {
         session.attach_pushdown_blacklists(self.pushdown_blacklists.clone());
         session.set_data_lock_waits_provider(self.data_lock_waits.clone());
         session.set_tiflash_client(Arc::new(
-            tidb_domain_core::domain::ClusterTiFlashClient {
-                transactions: Arc::clone(&self.transactions),
-            },
+            tidb_domain_core::domain::ClusterTiFlashClient(self.transactions.kv_storage()),
         ));
         session.set_column_stats_usage_provider(Arc::new(ClusterColumnStatsUsageProvider {
             domain: self.binding_session_factory.clone(),
@@ -571,15 +549,26 @@ impl ClusterStatsSessionState {
         &self,
         callback: impl FnOnce(&mut ClusterServerSession<'_>) -> Result<T, tidb_sqlexec::SqlExecError>,
     ) -> Result<T, tidb_sqlexec::SqlExecError> {
+        self.with_open_session(|session| callback(&mut session.node_conn()))
+    }
+
+    fn with_open_session<T>(
+        &self,
+        callback: impl FnOnce(&mut Session) -> Result<T, tidb_sqlexec::SqlExecError>,
+    ) -> Result<T, tidb_sqlexec::SqlExecError> {
         let mut slot = self
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let session = slot
-            .as_mut()
-            .ok_or_else(|| stats_session_error("system session is closed"))?;
-        let mut conn = session.node_conn();
-        callback(&mut conn)
+        callback(slot.as_mut().ok_or_else(|| stats_session_error("system session is closed"))?)
+    }
+
+    /// The session as a tracked system process.
+    pub(super) fn system_process(&self) -> Result<Arc<crate::process::SystemProcess>, tidb_sqlexec::SqlExecError> {
+        self.with_open_session(|session| {
+            let process = session.system_process();
+            process.map(Arc::new).ok_or_else(|| stats_session_error("system session has no process owner"))
+        })
     }
 
     /// Go `ExecuteInternal` on this session: the caller's request source,
@@ -589,14 +578,7 @@ impl ClusterStatsSessionState {
         context: &dyn tidb_sqlexec::ExecutionContext,
         sql: &str,
     ) -> Result<Option<Box<dyn tidb_sqlexec::RecordSet>>, tidb_sqlexec::SqlExecError> {
-        let mut slot = self
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let session = slot
-            .as_mut()
-            .ok_or_else(|| stats_session_error("system session is closed"))?;
-        let (rows, fields) = super::execute_internal_under(session, context, sql)?;
+        let (rows, fields) = self.with_open_session(|session| super::execute_internal_under(session, context, sql))?;
         Ok((!fields.is_empty()).then(|| {
             Box::new(tidb_sqlexec::SimpleRecordSet::new(fields, rows, 1024))
                 as Box<dyn tidb_sqlexec::RecordSet>
@@ -660,7 +642,7 @@ impl ClusterStatsSessionState {
         ),
         tidb_sqlexec::SqlExecError,
     > {
-        let option = tidb_sqlexec::exec_option(options);
+        let option = tidb_sqlexec::get_exec_option(options);
         if !option.use_cur_session {
             let internal = self.with_session(|session| {
                 Ok(super::NodeRestrictedSql::of_issuer(
@@ -677,13 +659,7 @@ impl ClusterStatsSessionState {
         }
         self.adopt_request_source(context);
         let track_guard = if let Some(track) = option.track_sys_proc.as_ref() {
-            let process = self.with_session(|session| {
-                session
-                    .session
-                    .system_process()
-                    .ok_or_else(|| stats_session_error("system session has no process owner"))
-            })?;
-            track(option.track_sys_proc_id, Arc::new(process))?;
+            track(option.track_sys_proc_id, self.system_process()?)?;
             option
                 .untrack_sys_proc
                 .clone()
@@ -755,7 +731,7 @@ fn materialize_on(
     Ok((rows, fields))
 }
 
-/// Go `colNames2ResultFields`: each field has its column's `RetType`, which
+/// The fields of a result as Go's `resolve.ResultField`s: each has its column's `RetType`, which
 /// `native` holds; without it, the type the wire metadata describes.
 pub(crate) fn stats_result_fields(
     fields: Vec<tidb_executor::adapter::ResultFieldMetadata>,
@@ -889,8 +865,8 @@ pub(crate) struct ClusterStatsSessionContext {
     pub(crate) state: Arc<ClusterStatsSessionState>,
     /// Go `GetSQLExecutor()`.
     executor: ClusterStatsSqlExecutor,
-    /// The session is a DDL job step's `w.sess`: its writes stage into the
-    /// step's buffer, which the step commits with its meta writes.
+    /// The session is a DDL job step's `w.sess`: its writes go into the
+    /// step's MemDB, which the step commits with its meta writes.
     step: bool,
 }
 
@@ -900,7 +876,7 @@ impl ClusterStatsSessionContext {
     }
 
     /// A DDL job step's `w.sess` over `session`, whose transaction reads at
-    /// the step's start timestamp and stages into the step's buffer.
+    /// the step's start timestamp and writes into the step's MemDB.
     pub(crate) fn new_step(session: Session) -> Self {
         Self::with_step(session, true)
     }
@@ -949,14 +925,12 @@ impl ClusterStatsSessionContext {
 }
 
 impl Drop for ClusterStatsSessionContext {
-    /// A step session ends; its writes stay in the step's buffer, which the
-    /// step commits (the transaction's own commit publishes nothing) --
-    /// closing would otherwise reset the buffer.
+    /// A step session ends by its commit, which publishes nothing and leaves
+    /// the writes in the step's MemDB; closing would roll them back.
     fn drop(&mut self) {
         if self.step {
             let _ = self.with_session(|session| {
                 let _ = session.commit_txn();
-                session.release_step_buffer();
                 Ok(())
             });
         }
@@ -1228,7 +1202,7 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
             session
                 .node
                 .transactions
-                .fresh_timestamp()
+                .store().get_oracle().get_timestamp()
                 .map_err(stats_session_error)
         })
     }
@@ -1355,7 +1329,7 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
     }
 
     fn get_client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
-        self.with_session(|session| Ok(session.session.temporary.txn_store.as_ref().and_then(|store| store.client()))).ok().flatten()
+        self.with_session(|session| Ok(session.session.temporary.txn_store.as_ref().and_then(|store| store.get_client()))).ok().flatten()
     }
 
     fn new_txn(&self, context: &dyn tidb_sqlexec::ExecutionContext) -> tidb_ddl_session::Result<()> {
@@ -1495,7 +1469,7 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         <Self as tidb_syssession::SessionContext>::register_internal_session(self);
     }
 
-    fn unregister_internal_session(&self) {
+    fn delete_internal_session(&self) {
         <Self as tidb_syssession::SessionContext>::unregister_internal_session(self);
     }
 
@@ -1700,19 +1674,21 @@ pub fn open_pool_session(
     Ok(Arc::new(ClusterStatsSessionContext::new(session)))
 }
 
+/// The system session a plan replayer or extract worker dumps on, under Go's
+/// `kv.WithInternalSourceType(ctx, kv.InternalTxnStatsForegroundPriority)`.
+fn dump_session(domain: &std::sync::Weak<Domain>) -> Result<crate::Session, String> {
+    let domain = domain.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
+    let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
+    session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
+    Ok(session)
+}
+
 /// Go `BootstrapSession`'s `SetupPlanReplayerHandle` + `StartPlanReplayerHandle`
 /// and `SetupDumpFileGCChecker` + `DumpFileGcCheckerLoop`: the dump workers
 /// run `DumpPlanReplayerInfo` on the domain's system sessions.
 pub fn start_plan_replayer_handle(domain: &Arc<Domain>) {
     let sessions = Arc::downgrade(domain);
-    domain.start_plan_replayer_handle(Arc::new(crate::plan_replayer::PlanReplayerWorkerDumper::new(move || {
-        let domain = sessions.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
-        let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
-        // Go's `kv.WithInternalSourceType(ctx,
-        // kv.InternalTxnStatsForegroundPriority)` around the dump.
-        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
-        Ok(session)
-    })));
+    domain.start_plan_replayer_handle(Arc::new(crate::plan_replayer::PlanReplayerWorkerDumper::new(move || dump_session(&sessions))));
 }
 
 /// Go `BootstrapSession`'s `executor.LoadExprPushdownBlacklist` and
@@ -1729,20 +1705,13 @@ pub fn load_pushdown_blacklists(domain: &Arc<Domain>) -> Result<(), String> {
 /// worker runs on system sessions.
 pub fn setup_extract_handle(domain: &Arc<Domain>) {
     let sessions = Arc::downgrade(domain);
-    domain.setup_extract_handle(Box::new(crate::plan_replayer::ExtractWorkerSession::new(move || {
-        let domain = sessions.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
-        let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
-        // Go's `kv.WithInternalSourceType(ctx,
-        // kv.InternalTxnStatsForegroundPriority)` around the dump.
-        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
-        Ok(session)
-    })));
+    domain.setup_extract_handle(Box::new(crate::plan_replayer::ExtractWorkerSession::new(move || dump_session(&sessions))));
 }
 
 /// The schema image of `snapshot`: the info cache's `load_with_ts` over its
 /// meta, built into a session catalog.
 fn load_snapshot_catalog(
-    snapshot: Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>,
+    snapshot: std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>,
     catalogs: &tidb_infoschema_issyncer::catalog_watch::InfoCache,
     globals: &tidb_domain::global_sysvars::GlobalSysvars,
     statistics_view: &Arc<tidb_stats_handle::StatisticsView>,
@@ -1817,10 +1786,7 @@ pub fn get_snapshot_info_schema(
     ts: u64,
 ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, tidb_driver_error::DriverError> {
     let _hold = domain.hold_start_ts(ts);
-    let snapshot = domain
-        .transactions
-        .open_snapshot_at(ts, tidb_model::DEFAULT_RESOURCE_GROUP_NAME)
-        .map_err(tidb_driver_error::DriverError::unsupported)?;
+    let snapshot = domain.transactions.store().get_snapshot(ts);
     let cached_table_session: Arc<tidb_domain_core::cluster_session::CachedTableSessionFactory> =
         Arc::from(domain.cached_table_session_factory());
     load_snapshot_catalog(
@@ -1845,10 +1811,7 @@ pub fn build_import_query_info_schema(
     parent: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, tidb_driver_error::DriverError> {
     let _hold = domain.hold_start_ts(q.read_ts);
-    let snapshot = domain
-        .transactions
-        .open_snapshot_at(q.read_ts, tidb_model::DEFAULT_RESOURCE_GROUP_NAME)
-        .map_err(tidb_driver_error::DriverError::unsupported)?;
+    let snapshot = domain.transactions.store().get_snapshot(q.read_ts);
     let mut metadata = SnapshotMetaSnapshot::new(snapshot);
     let loaded = q
         .build_minimal_info_schema(&mut metadata, parent)

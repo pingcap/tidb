@@ -354,8 +354,8 @@ pub trait PlanReplayerExec: PlanReplayerSession + crate::sessionctx::SessionCont
             &tidb_sqlescape::must_escape_sql_text(
                 "insert into mysql.plan_replayer_task (sql_digest, plan_digest) values (%?,%?)",
                 &[
-                    tidb_sqlescape::SqlArg::String(sql_digest.as_bytes()),
-                    tidb_sqlescape::SqlArg::String(plan_digest.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(sql_digest.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(plan_digest.as_bytes()),
                 ],
             ),
         )
@@ -374,8 +374,8 @@ pub trait PlanReplayerExec: PlanReplayerSession + crate::sessionctx::SessionCont
             &tidb_sqlescape::must_escape_sql_text(
                 "delete from mysql.plan_replayer_task where sql_digest = %? and plan_digest = %?",
                 &[
-                    tidb_sqlescape::SqlArg::String(sql_digest.as_bytes()),
-                    tidb_sqlescape::SqlArg::String(plan_digest.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(sql_digest.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(plan_digest.as_bytes()),
                 ],
             ),
         )
@@ -563,7 +563,7 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
         let origin_text = String::from_utf8_lossy(contents).into_owned();
         let stmts = tidb_parser::parse_multi_with_sql_mode_and_config(
             &origin_text,
-            tidb_sessionctx::scanner_sql_mode(self.load_session_vars().sql_mode()),
+            self.load_session_vars().sql_mode(),
             self.load_session_vars().build_parser_config(),
         )
         .map_err(|error| {

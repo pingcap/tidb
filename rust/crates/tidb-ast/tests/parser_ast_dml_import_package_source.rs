@@ -15,7 +15,7 @@
 //! Behavioral tests retained from the Go source inventory.
 
 use tidb_ast::{
-    AdminStmt, Assignment, BinaryOp, ColumnOrUserVar, DmlStmt, Expr, ImportIntoStmt,
+    AdminStmt, Assignment, Op, ColumnOrUserVar, DmlStmt, Expr, ImportIntoStmt,
     ImportSource, Join, LoadDataOption, NodeBox, QueryStmt, SelectField, SelectStatementKind,
     SelectStmt, SetOprStmt, SetOprTerm, SetOprTermBody, SetOp, Stmt, TableRef, WithClause,
 };
@@ -184,7 +184,7 @@ fn import_actions() {
                 true,
                 None,
                 Some(Expr::Binary(
-                    BinaryOp::Eq,
+                    Op::Eq,
                     Box::new(column(&["group_key"])),
                     Box::new(string("g")),
                 )),
@@ -196,7 +196,7 @@ fn import_actions() {
                 false,
                 None,
                 Some(Expr::Binary(
-                    BinaryOp::Gt,
+                    Op::Gt,
                     Box::new(column(&["aa"])),
                     Box::new(int("1")),
                 )),

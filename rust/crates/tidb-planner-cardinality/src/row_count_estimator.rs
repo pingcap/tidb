@@ -49,8 +49,8 @@ use tidb_stats::cmsketch::TopN;
 use tidb_stats::histogram::{Histogram, OutOfRangeContext};
 
 use super::pseudo::{
-    pseudo_row_count_by_column_ranges, pseudo_row_count_by_index_ranges, pseudo_row_count_by_signed_int_ranges,
-    pseudo_row_count_by_unsigned_int_ranges,
+    get_pseudo_row_count_by_column_ranges, get_pseudo_row_count_by_index_ranges, get_pseudo_row_count_by_signed_int_ranges,
+    get_pseudo_row_count_by_unsigned_int_ranges,
 };
 use tidb_stats::RowEstimate;
 use super::uniform::{estimate_uniform_equality, UniformEqualityStats};
@@ -934,13 +934,13 @@ fn pseudo_row_count(
         let signed_low = matches!(ranges[0].low, Datum::Int(_));
         let bounds = ranges.iter().map(|range| (&range.low, &range.high));
         return Ok(if signed_low {
-            pseudo_row_count_by_signed_int_ranges(bounds, table_row_count)
+            get_pseudo_row_count_by_signed_int_ranges(bounds, table_row_count)
         } else {
-            pseudo_row_count_by_unsigned_int_ranges(bounds, table_row_count)
+            get_pseudo_row_count_by_unsigned_int_ranges(bounds, table_row_count)
         });
     }
     let bounds = ranges.iter().map(|range| (&range.low, &range.high, collation));
-    Ok(pseudo_row_count_by_column_ranges(bounds, table_row_count)?)
+    Ok(get_pseudo_row_count_by_column_ranges(bounds, table_row_count)?)
 }
 
 /// Estimates the rows where an index key equals `encoded`, Go
@@ -953,7 +953,7 @@ pub fn equal_row_count_on_index(
     modify_count: i64,
     options: &EstimatorOptions,
 ) -> RowEstimate {
-    if index.info.as_ref().map_or(0, |info| info.read().columns.len()) == 1
+    if index.column_count() == 1
         && encoded == null_key_bytes().as_slice()
     {
         return tidb_stats::default_row_est(index.histogram.null_count as f64);
@@ -1142,8 +1142,8 @@ impl<'a> IndexEstimationStats<'a> {
         };
         Self {
             unique_columns: index
-                .filter(|index| index.info.as_ref().is_some_and(|info| info.read().unique))
-                .map(|index| index.info.as_ref().map_or(0, |info| info.read().columns.len())),
+                .filter(|index| index.is_unique())
+                .map(|index| index.column_count()),
             index,
             columns,
             column_ndvs,
@@ -1168,17 +1168,7 @@ pub fn get_index_row_count(
     record_column: &dyn Fn(usize),
 ) -> Result<RowEstimate, EstimationError> {
     if stats.index.is_some()
-        && super::index_range_policy::can_skip_datum_index_estimation(
-            stats.policy,
-            ranges.iter().map(|range| {
-                (
-                    range.low_val.as_slice(),
-                    range.high_val.as_slice(),
-                    range.low_exclude,
-                    range.high_exclude,
-                )
-            }),
-        )
+        && super::index_range_policy::can_skip_index_estimation(stats.policy, ranges)
     {
         return Ok(tidb_stats::default_row_est(
             stats.row_counts.index_realtime as f64,
@@ -1215,7 +1205,7 @@ pub fn get_index_row_count(
                 return Ok(estimate);
             }
         }
-        return Ok(tidb_stats::default_row_est(pseudo_row_count_by_index_ranges(
+        return Ok(tidb_stats::default_row_est(get_pseudo_row_count_by_index_ranges(
             ranges,
             stats.row_counts.table_realtime as f64,
             stats.unique_columns,
@@ -1238,7 +1228,7 @@ pub fn get_index_row_count(
 
 /// Go `isSingleColIdxNullRange`: the CM Sketch holds no NULL.
 fn is_single_col_idx_null_range(index: &tidb_stats::index::Index, range: &Range) -> bool {
-    index.info.as_ref().map_or(0, |info| info.read().columns.len()) <= 1
+    index.column_count() <= 1
         && range.low_val.first().is_some_and(Datum::is_null)
         && range.high_val.first().is_some_and(Datum::is_null)
 }
@@ -1362,7 +1352,7 @@ pub fn exp_backoff_estimation(
     exp_backoff_estimation_by_col_ids(
         columns,
         index.histogram.ndv,
-        index.info.as_ref().map_or(0, |info| info.read().columns.len()),
+        index.column_count(),
         idx_has_stats,
         virtual_columns,
         recursive_indexes,
@@ -1531,7 +1521,7 @@ pub fn get_index_row_count_for_stats_v2(
     let realtime_row_count = row_counts.index_realtime;
     let modify_count = row_counts.index_modify;
     let mut total = tidb_stats::default_row_est(0.0);
-    let is_single_col_idx = index.info.as_ref().map_or(0, |info| info.read().columns.len()) == 1;
+    let is_single_col_idx = index.column_count() == 1;
     let null_key = null_key_bytes();
 
     for range in ranges {
@@ -1541,7 +1531,7 @@ pub fn get_index_row_count_for_stats_v2(
         let mut rb =
             tidb_codec::encode_key_in_timezone(options.time_zone.as_ref(), &range.high_val)?;
         let full_len = range.low_val.len() == range.high_val.len()
-            && range.low_val.len() == index.info.as_ref().map_or(0, |info| info.read().columns.len());
+            && range.low_val.len() == index.column_count();
 
         if lb == rb {
             // Case 1: a point.
@@ -1549,7 +1539,7 @@ pub fn get_index_row_count_for_stats_v2(
                 continue;
             }
             if full_len {
-                if index.info.as_ref().is_some_and(|info| info.read().unique) {
+                if index.is_unique() {
                     if !range.is_only_null() {
                         total.add_all(1.0);
                     } else {
@@ -1740,8 +1730,8 @@ fn get_equal_cond_selectivity(
     options: &EstimatorOptions,
 ) -> Result<f64, EstimationError> {
     let cover_all =
-        used_cols_len == index.info.as_ref().map_or(0, |info| info.read().columns.len());
-    if index.info.as_ref().is_some_and(|info| info.read().unique) && cover_all {
+        used_cols_len == index.column_count();
+    if index.is_unique() && cover_all {
         return Ok(1.0 / index.total_row_count());
     }
     let value = Datum::Bytes(encoded.to_vec());

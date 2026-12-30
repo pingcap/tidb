@@ -22,11 +22,11 @@
 //! This is not full SQL/spill coverage of the upstream join package.
 
 use tidb_chunk::chunk::Chunk;
-use tidb_codec::{JoinKeyColumns, SerializeMode};
+use tidb_codec::{encode_hash_datum, CodecError, JoinKeyColumns, SerializeMode, INT_FLAG, UINT_FLAG};
 
 use tidb_datatype::{FieldType, FieldTypeCode};
 
-use tidb_executor_join::base_join_probe::{is_key_matched, new_join_probe, BaseJoinProbe, ProbeContext, ProbeV2};
+use tidb_executor_join::base_join_probe::{is_key_matched, new_join_probe, ProbeContext, ProbeV2};
 use tidb_executor_join::base_semi_join::{
     AntiLeftOuterSemiJoinProbe, AntiSemiJoinProbe, LeftOuterSemiJoinProbe, SemiJoinProbe,
 };
@@ -37,15 +37,18 @@ use tidb_executor_join::hash_join_v2::{
 use tidb_executor_join::inner_join_probe::InnerJoinProbe;
 use tidb_executor_join::outer_join_probe::OuterJoinProbe;
 use tidb_executor_join::hash_table_v2::{get_hash_table_length_by_row_len, get_hash_table_memory_usage};
-use tidb_executor_join::join_row_table::{RowLayoutMeta, RowTableSegment};
-use tidb_executor_join::join_table_meta::{ColumnType, JoinTableMeta, KeyMode};
+use tidb_executor_join::join_row_table::{RowTableSegment, SIZE_OF_NEXT_PTR};
+use tidb_executor_join::join_table_meta::{new_table_meta, JoinTableMeta};
 use tidb_executor_join::row_table_builder::{get_partition_mask_offset, BuildContext, PartitionInfo};
-use tidb_executor_join::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_executor::StatementMemory;
 use tidb_executor_internal_exec::Executor;
 use tidb_executor_internal_exec::ExecutorMeta;
 use tidb_driver_error::ExecError;
 use tidb_vardef::OomAction;
+
+#[path = "../../tidb-codec/src/tests/reference_keys.rs"]
+mod reference_keys;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -249,16 +252,16 @@ fn native_build_partition_spill_source() {
             let ctx = HashJoinCtxV2::new(concurrency, JoinType::RightOuter, true);
             let mut exec = HashJoinV2Build::new(ctx, &[0], &[false]);
             exec.ctx.need_scan_row_table_after_probe_done = true;
-            let meta = JoinTableMeta::new(
+            let int_key = [FieldType::new(FieldTypeCode::LongLong)];
+            let layout = new_table_meta(
                 &[0],
-                &[ColumnType::Int],
-                &[ColumnType::Int],
-                &[ColumnType::Int],
+                &int_key,
+                &int_key,
+                &int_key,
                 None,
                 Some(&[0]),
                 true,
             );
-            let layout = RowLayoutMeta::from_join_table_meta(&meta, vec![Some(8)]);
             let keys = key_columns(FieldTypeCode::LongLong);
             let context = BuildContext::new(&layout, PartitionInfo::new(concurrency), &keys);
             let chunks: Vec<_> = (0..64)
@@ -472,16 +475,16 @@ fn native_hash_join_recursive_restore_source() {
             JoinType::Inner,
             JoinType::LeftOuter,
             JoinType::RightOuter,
-            JoinType::SemiJoin,
-            JoinType::AntiSemiJoin,
-            JoinType::LeftOuterSemiJoin,
-            JoinType::AntiLeftOuterSemiJoin,
+            JoinType::Semi,
+            JoinType::AntiSemi,
+            JoinType::LeftOuterSemi,
+            JoinType::AntiLeftOuterSemi,
         ] {
             for right_build in [false, true] {
                 for residual in [false, true] {
                     let outer_semi = matches!(
                         kind,
-                        JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
+                        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
                     );
                     if outer_semi && !right_build {
                         continue;
@@ -877,7 +880,7 @@ fn native_build_stage_errors_join_workers_and_release_memory_source() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
             None
         }
-        fn param_value(&self, _: usize) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
+        fn get_param_value(&self, _: usize) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
             assert_ne!(self.mode, 2, "build worker panic");
             if self.mode == 3 {
                 self.memory
@@ -1011,17 +1014,12 @@ fn scan_row_table_after_probe_done(
 
 /// A row layout with one inlined fixed-width integer key and no null map,
 /// matching the fixture `base_join_probe_source.rs` already uses.
-fn one_int_key_layout() -> RowLayoutMeta {
-    RowLayoutMeta {
+fn one_int_key_layout() -> JoinTableMeta {
+    let key = [FieldType::new(FieldTypeCode::LongLong)];
+    JoinTableMeta {
         null_map_length: 0,
-        col_offset_in_null_map: 0,
-        row_columns_order: vec![0],
-        columns_size: vec![Some(8)],
-        is_join_keys_inlined: true,
-        is_join_keys_fixed_length: true,
-        join_keys_length: 8,
-        fake_key_byte: vec![0_u8; 8],
-        key_mode: KeyMode::OneInt64,
+        row_data_offset: Some(SIZE_OF_NEXT_PTR),
+        ..new_table_meta(&[0], &key, &key, &key, None, Some(&[0]), false)
     }
 }
 
@@ -1045,17 +1043,10 @@ fn empty_blob_probe_chunk() -> Chunk {
     chunk
 }
 
-fn type_null_key_layout() -> RowLayoutMeta {
-    let meta = JoinTableMeta::new(
-        &[0],
-        &[ColumnType::Null],
-        &[ColumnType::Null],
-        &[ColumnType::BinaryString],
-        None,
-        Some(&[0]),
-        true,
-    );
-    RowLayoutMeta::from_join_table_meta(&meta, vec![None])
+fn type_null_key_layout() -> JoinTableMeta {
+    let null = [FieldType::new(FieldTypeCode::Null)];
+    let blob = [FieldType::new(FieldTypeCode::Blob).with_collation(tidb_charset::Collation::Binary)];
+    new_table_meta(&[0], &null, &null, &blob, None, Some(&[0]), true)
 }
 
 fn type_null_build_chunk() -> Chunk {
@@ -1068,7 +1059,7 @@ fn type_null_build_chunk() -> Chunk {
 fn built_exec(
     concurrency: usize,
     join_type: JoinType,
-    layout: &RowLayoutMeta,
+    layout: &JoinTableMeta,
     chunks_per_worker: &[Vec<Chunk>],
 ) -> (HashJoinV2Build, usize) {
     let ctx = HashJoinCtxV2::new(concurrency, join_type, true);
@@ -1093,16 +1084,14 @@ fn built_exec(
 
 /// Every build key that the finished hash table matches for `key`, found the
 /// way a per-join-type probe finds them: bucket head from
-/// `SetChunkForProbe`, then [`BaseJoinProbe::get_next_row_address`] down the
+/// `SetChunkForProbe`, then [`get_next_row_address`] down the
 /// chain with [`is_key_matched`] at each link.
-fn matches_for(exec: &HashJoinV2Build, layout: &RowLayoutMeta, keys: &[i64]) -> Vec<Vec<i64>> {
+fn matches_for(exec: &HashJoinV2Build, layout: &JoinTableMeta, keys: &[i64]) -> Vec<Vec<i64>> {
     let hash_table = &exec.hash_table_context.hash_table;
     let ctx = ProbeContext {
         spill: None,
         hash_table,
         meta: layout,
-        column_count_needed_for_other_condition: 0,
-        total_column_number: 1,
         tag_helper: exec.hash_table_context.tag_helper,
         partition_number: exec.ctx.partition_number,
         partition_mask_offset: exec.ctx.partition_mask_offset,
@@ -1137,7 +1126,7 @@ fn matches_for(exec: &HashJoinV2Build, layout: &RowLayoutMeta, keys: &[i64]) -> 
                     bytes.copy_from_slice(&layout.get_key_bytes(row)[..8]);
                     matched.push(i64::from_le_bytes(bytes));
                 }
-                current = BaseJoinProbe::get_next_row_address(row, &ctx.tag_helper, hash_value);
+                current = next_row_of(row, &ctx.tag_helper, hash_value);
             }
             matched.sort_unstable();
             matched
@@ -1223,11 +1212,11 @@ fn probe_can_be_skipped_only_when_an_empty_build_side_produces_no_rows() {
     assert!(skip(JoinType::RightOuter, true));
     assert!(!skip(JoinType::RightOuter, false));
     // Semi: skippable when the existence side is the build side.
-    assert!(skip(JoinType::SemiJoin, true));
-    assert!(!skip(JoinType::SemiJoin, false));
+    assert!(skip(JoinType::Semi, true));
+    assert!(!skip(JoinType::Semi, false));
     // Anti semi still emits every probe row, so it can never be skipped.
-    assert!(!skip(JoinType::AntiSemiJoin, true));
-    assert!(!skip(JoinType::AntiSemiJoin, false));
+    assert!(!skip(JoinType::AntiSemi, true));
+    assert!(!skip(JoinType::AntiSemi, false));
 }
 
 #[test]
@@ -1240,7 +1229,7 @@ fn probe_fetch_size_is_limited_only_for_the_outer_side_of_an_outer_join() {
     assert!(limit(JoinType::RightOuter, false));
     assert!(!limit(JoinType::RightOuter, true));
     assert!(!limit(JoinType::Inner, true));
-    assert!(!limit(JoinType::SemiJoin, true));
+    assert!(!limit(JoinType::Semi, true));
 }
 
 // ---------------------------------------------------------------------------
@@ -1466,8 +1455,6 @@ fn inner_probe_driver_emits_joined_rows_through_the_v2_worker_boundary() {
         spill: None,
         hash_table: &exec.hash_table_context.hash_table,
         meta: &layout,
-        column_count_needed_for_other_condition: 0,
-        total_column_number: 1,
         tag_helper: exec.hash_table_context.tag_helper,
         partition_number: exec.ctx.partition_number,
         partition_mask_offset: exec.ctx.partition_mask_offset,
@@ -1532,8 +1519,6 @@ fn right_build_semi_and_anti_probes_emit_each_preserved_row_once() {
         spill: None,
         hash_table: &exec.hash_table_context.hash_table,
         meta: &layout,
-        column_count_needed_for_other_condition: 0,
-        total_column_number: 1,
         tag_helper: exec.hash_table_context.tag_helper,
         partition_number: exec.ctx.partition_number,
         partition_mask_offset: exec.ctx.partition_mask_offset,
@@ -1760,7 +1745,7 @@ fn left_build_anti_semi_scans_unmatched_nullable_build_rows() {
     // must emit it from the post-probe row-table scan.
     let layout = type_null_key_layout();
     let ctx = {
-        let mut ctx = HashJoinCtxV2::new(1, JoinType::AntiSemiJoin, false);
+        let mut ctx = HashJoinCtxV2::new(1, JoinType::AntiSemi, false);
         ctx.need_scan_row_table_after_probe_done = true;
         ctx
     };
@@ -1777,8 +1762,6 @@ fn left_build_anti_semi_scans_unmatched_nullable_build_rows() {
         spill: None,
         hash_table: &exec.hash_table_context.hash_table,
         meta: &layout,
-        column_count_needed_for_other_condition: 0,
-        total_column_number: 1,
         tag_helper: exec.hash_table_context.tag_helper,
         partition_number: exec.ctx.partition_number,
         partition_mask_offset: exec.ctx.partition_mask_offset,
@@ -1838,8 +1821,6 @@ fn probe_preserved_outer_join_emits_null_extension_across_output_chunks() {
         spill: None,
         hash_table: &exec.hash_table_context.hash_table,
         meta: &layout,
-        column_count_needed_for_other_condition: 0,
-        total_column_number: 1,
         tag_helper: exec.hash_table_context.tag_helper,
         partition_number: exec.ctx.partition_number,
         partition_mask_offset: exec.ctx.partition_mask_offset,
@@ -1915,8 +1896,6 @@ fn probe_preserved_right_outer_join_places_null_build_columns_first() {
         spill: None,
         hash_table: &exec.hash_table_context.hash_table,
         meta: &layout,
-        column_count_needed_for_other_condition: 0,
-        total_column_number: 1,
         tag_helper: exec.hash_table_context.tag_helper,
         partition_number: exec.ctx.partition_number,
         partition_mask_offset: exec.ctx.partition_mask_offset,
@@ -1999,14 +1978,14 @@ fn a_build_worker_has_a_nullable_key_when_any_key_column_is_nullable() {
 #[test]
 fn semi_family_chunk_residual_matrix_source() {
     for kind in [
-        JoinType::SemiJoin,
-        JoinType::AntiSemiJoin,
-        JoinType::LeftOuterSemiJoin,
-        JoinType::AntiLeftOuterSemiJoin,
+        JoinType::Semi,
+        JoinType::AntiSemi,
+        JoinType::LeftOuterSemi,
+        JoinType::AntiLeftOuterSemi,
     ] {
         let outer = matches!(
             kind,
-            JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
         );
         for right_build in [true, false] {
             if outer && !right_build {
@@ -2105,28 +2084,27 @@ fn check_semi_family(
     let right = make_input(&right_values);
     let outer = matches!(
         kind,
-        JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
     );
     let anti = matches!(
         kind,
-        JoinType::AntiSemiJoin | JoinType::AntiLeftOuterSemiJoin
+        JoinType::AntiSemi | JoinType::AntiLeftOuterSemi
     );
     let used = if empty_output { vec![] } else { vec![0, 1] };
     let build_used = if right_build { vec![] } else { used.clone() };
     let build_input = if right_build { &right } else { &left };
     let probe_input = if right_build { &left } else { &right };
     let build_filter = filtered && !right_build;
-    let meta = JoinTableMeta::new(
+    let int_key = [FieldType::new(FieldTypeCode::LongLong)];
+    let layout = new_table_meta(
         &[0],
-        &[ColumnType::Int; 2],
-        &[ColumnType::Int],
-        &[ColumnType::Int],
+        &[int_key[0].clone(), int_key[0].clone()],
+        &int_key,
+        &int_key,
         Some(&[1]),
         Some(&build_used),
         !right_build,
     );
-    let layout =
-        RowLayoutMeta::from_join_table_meta(&meta, vec![Some(8); meta.row_columns_order.len()]);
     let mut ctx = HashJoinCtxV2::new(4, kind, right_build);
     ctx.has_other_condition = residual != 0;
     ctx.has_build_filter = build_filter;
@@ -2156,8 +2134,6 @@ fn check_semi_family(
             spill: None,
             hash_table: &exec.hash_table_context.hash_table,
             meta: &layout,
-            column_count_needed_for_other_condition: meta.column_count_needed_for_other_condition,
-            total_column_number: 2,
             tag_helper: exec.hash_table_context.tag_helper,
             partition_number: exec.ctx.partition_number,
             partition_mask_offset: exec.ctx.partition_mask_offset,
@@ -2181,7 +2157,7 @@ fn check_semi_family(
         });
         let filter = (filtered && right_build).then_some(&*filter);
         match kind {
-            JoinType::SemiJoin => Box::new(SemiJoinProbe::new(
+            JoinType::Semi => Box::new(SemiJoinProbe::new(
                 ctx,
                 worker,
                 vec![0],
@@ -2191,7 +2167,7 @@ fn check_semi_family(
                 filter,
                 condition,
             )),
-            JoinType::AntiSemiJoin => Box::new(AntiSemiJoinProbe::new(
+            JoinType::AntiSemi => Box::new(AntiSemiJoinProbe::new(
                 ctx,
                 worker,
                 vec![0],
@@ -2201,7 +2177,7 @@ fn check_semi_family(
                 filter,
                 condition,
             )),
-            JoinType::LeftOuterSemiJoin => Box::new(LeftOuterSemiJoinProbe::new(
+            JoinType::LeftOuterSemi => Box::new(LeftOuterSemiJoinProbe::new(
                 ctx,
                 worker,
                 vec![0],
@@ -2211,7 +2187,7 @@ fn check_semi_family(
                 filter,
                 condition,
             )),
-            JoinType::AntiLeftOuterSemiJoin => Box::new(AntiLeftOuterSemiJoinProbe::new(
+            JoinType::AntiLeftOuterSemi => Box::new(AntiLeftOuterSemiJoinProbe::new(
                 ctx,
                 worker,
                 vec![0],
@@ -2357,15 +2333,15 @@ fn native_hash_join_executor_lifecycle_source() {
             JoinType::Inner,
             JoinType::LeftOuter,
             JoinType::RightOuter,
-            JoinType::SemiJoin,
-            JoinType::AntiSemiJoin,
-            JoinType::LeftOuterSemiJoin,
-            JoinType::AntiLeftOuterSemiJoin,
+            JoinType::Semi,
+            JoinType::AntiSemi,
+            JoinType::LeftOuterSemi,
+            JoinType::AntiLeftOuterSemi,
         ] {
             for right_build in [false, true] {
                 let outer_semi = matches!(
                     kind,
-                    JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
+                    JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
                 );
                 if outer_semi && !right_build {
                     continue;
@@ -2595,12 +2571,12 @@ fn native_hash_join_executor_lifecycle_source() {
                             }
                             match kind {
                                 JoinType::LeftOuter if !matched => expected.push(vec![left, None]),
-                                JoinType::SemiJoin if matched => expected.push(vec![left]),
-                                JoinType::AntiSemiJoin if !matched => expected.push(vec![left]),
-                                JoinType::LeftOuterSemiJoin => {
+                                JoinType::Semi if matched => expected.push(vec![left]),
+                                JoinType::AntiSemi if !matched => expected.push(vec![left]),
+                                JoinType::LeftOuterSemi => {
                                     expected.push(vec![left, Some(i64::from(matched))])
                                 }
-                                JoinType::AntiLeftOuterSemiJoin => {
+                                JoinType::AntiLeftOuterSemi => {
                                     expected.push(vec![left, Some(i64::from(!matched))])
                                 }
                                 _ => {}
@@ -3030,33 +3006,16 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
                 } else {
                     (&left, &right, &left_types, &l_used, 1)
                 };
-            let categories: Vec<_> = build_types
-                .iter()
-                .map(|field| {
-                    if field.code() == FieldTypeCode::VarString {
-                        ColumnType::String
-                    } else {
-                        ColumnType::Int
-                    }
-                })
-                .collect();
-            let meta = JoinTableMeta::new(
+            let int_key = [FieldType::new(FieldTypeCode::LongLong)];
+            let layout = new_table_meta(
                 &[0],
-                &categories,
-                &[ColumnType::Int],
-                &[ColumnType::Int],
+                build_types,
+                &int_key,
+                &int_key,
                 Some(&[condition_col]),
                 Some(build_used),
                 outer_side_build,
             );
-            let sizes = meta
-                .row_columns_order
-                .iter()
-                .map(|&index| {
-                    usize::try_from(tidb_chunk::column::get_fixed_len(&build_types[index])).ok()
-                })
-                .collect();
-            let layout = RowLayoutMeta::from_join_table_meta(&meta, sizes);
             let mut ctx = HashJoinCtxV2::new(4, join_type, right_as_build);
             ctx.has_build_filter = build_filtered;
             ctx.has_other_condition = residual;
@@ -3082,9 +3041,6 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
                 spill: None,
                 hash_table: &exec.hash_table_context.hash_table,
                 meta: &layout,
-                column_count_needed_for_other_condition: meta
-                    .column_count_needed_for_other_condition,
-                total_column_number: build_types.len(),
                 tag_helper: exec.hash_table_context.tag_helper,
                 partition_number: exec.ctx.partition_number,
                 partition_mask_offset: exec.ctx.partition_mask_offset,
@@ -3228,33 +3184,28 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
 /// rows make duplicate, NULL and selected-row expectations independent of hashing.
 #[test]
 fn inner_join_probe_all_join_keys_source() {
-    use tidb_chunk::column::get_fixed_len;
     use tidb_datatype::{BinaryJSON, BinaryJSONValue, BinaryLiteral, CoreTime, Datum, Decimal, FieldTypeFlags, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType};
 use tidb_charset::Collation;
-    let mut cases: Vec<(FieldType, ColumnType, Datum, Datum)> = Vec::new();
+    let mut cases: Vec<(FieldType, Datum, Datum)> = Vec::new();
     for code in [FieldTypeCode::Tiny, FieldTypeCode::LongLong] {
         cases.push((
             FieldType::new(code),
-            ColumnType::Int,
             Datum::Int(-2),
             Datum::Int(5),
         ));
     }
     cases.push((
         FieldType::new(FieldTypeCode::LongLong).with_flags(FieldTypeFlags::UNSIGNED),
-        ColumnType::UnsignedInt,
         Datum::UInt(u64::MAX),
         Datum::UInt(5),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Year),
-        ColumnType::Year,
         Datum::Int(2020),
         Datum::Int(2021),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Duration),
-        ColumnType::Duration,
         Datum::new_duration(MySqlDuration::from_nanoseconds(-1000000000, 0).unwrap()),
         Datum::new_duration(MySqlDuration::from_nanoseconds(2000000000, 0).unwrap()),
     ));
@@ -3265,30 +3216,22 @@ use tidb_charset::Collation;
         }
         cases.push((
             field,
-            if as_int {
-                ColumnType::EnumInt
-            } else {
-                ColumnType::Enum
-            },
             Datum::new_enum(MysqlEnum::new("A", 1), Collation::Binary),
             Datum::new_enum(MysqlEnum::new("B", 2), Collation::Binary),
         ));
     }
     cases.push((
         FieldType::new(FieldTypeCode::Set).with_elems(["A", "B"]),
-        ColumnType::Set,
         Datum::new_set(MysqlSet::new("A", 1), Collation::Binary),
         Datum::new_set(MysqlSet::new("B", 2), Collation::Binary),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Bit),
-        ColumnType::Bit,
         Datum::new_mysql_bit(BinaryLiteral::from(vec![1])),
         Datum::new_mysql_bit(BinaryLiteral::from(vec![2])),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Json),
-        ColumnType::Json,
         Datum::new_json(
             BinaryJSON::from_typed_value(&BinaryJSONValue::String("A".into())).unwrap(),
         ),
@@ -3298,19 +3241,16 @@ use tidb_charset::Collation;
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Float),
-        ColumnType::Float,
         Datum::Float32(-0.0),
         Datum::Float32(1.25),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Double),
-        ColumnType::Float,
         Datum::Real(-0.0),
         Datum::Real(1.25),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::VarString).with_collation(Collation::Utf8Mb4GeneralCi),
-        ColumnType::String,
         Datum::new_string_datum("A "),
         Datum::new_string_datum("B"),
     ));
@@ -3319,31 +3259,26 @@ use tidb_charset::Collation;
     };
     cases.push((
         FieldType::new(FieldTypeCode::Datetime),
-        ColumnType::DateTime,
         time_value(TimeType::DateTime, 1),
         time_value(TimeType::DateTime, 2),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::NewDecimal),
-        ColumnType::Decimal,
         Datum::new_decimal(Decimal::from_literal("1.20")),
         Datum::new_decimal(Decimal::from_literal("2.50")),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Timestamp),
-        ColumnType::DateTime,
         time_value(TimeType::Timestamp, 1),
         time_value(TimeType::Timestamp, 2),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Date),
-        ColumnType::DateTime,
         time_value(TimeType::Date, 1),
         time_value(TimeType::Date, 2),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Blob).with_collation(Collation::Binary),
-        ColumnType::BinaryString,
         Datum::new_bytes_datum(vec![0xff, 0]),
         Datum::new_bytes_datum(vec![0xfe, 0]),
     ));
@@ -3351,15 +3286,13 @@ use tidb_charset::Collation;
 
     let mut fields: Vec<_> = cases.iter().map(|case| case.0.clone()).collect();
     fields.push(FieldType::new(FieldTypeCode::LongLong));
-    let mut categories: Vec<_> = cases.iter().map(|case| case.1).collect();
-    categories.push(ColumnType::Int);
     let id = cases.len();
     let mut key_sets: Vec<Vec<usize>> = (0..id).map(|index| vec![index]).collect();
     key_sets.extend([vec![1, 2], vec![12, 1], vec![1, 12], (0..id).collect()]);
     for nullable in [false, true] {
         let mut input = Chunk::new_chunk_with_capacity(&fields, 4);
         for row in 0..4 {
-            for (column, (_, _, a, b)) in cases.iter().enumerate() {
+            for (column, (_, a, b)) in cases.iter().enumerate() {
                 if row == 3 {
                     input.append_null(column);
                 } else if row == 2 && column == 10 {
@@ -3378,26 +3311,20 @@ use tidb_charset::Collation;
             vec![2, 1, 0]
         }));
         for indices in &key_sets {
-            let key_types: Vec<_> = indices.iter().map(|&index| categories[index]).collect();
-            let meta = JoinTableMeta::new(
+            let key_types: Vec<_> = indices.iter().map(|&index| fields[index].clone()).collect();
+            let layout = new_table_meta(
                 indices,
-                &categories,
+                &fields,
                 &key_types,
                 &key_types,
                 None,
                 Some(&[id]),
                 false,
             );
-            let sizes = meta
-                .row_columns_order
-                .iter()
-                .map(|&index| usize::try_from(get_fixed_len(&fields[index])).ok())
-                .collect();
-            let layout = RowLayoutMeta::from_join_table_meta(&meta, sizes);
             let columns = JoinKeyColumns {
                 indices: indices.clone(),
-                types: indices.iter().map(|&index| fields[index].clone()).collect(),
-                modes: meta.serialize_modes.clone(),
+                types: key_types,
+                modes: layout.serialize_modes.clone(),
             };
             // Compare native bytes to the established codec for every key shape,
             // then test actual build/probe results against explicit row IDs.
@@ -3405,7 +3332,7 @@ use tidb_charset::Collation;
                 .map(|row| input.get_row(row).get_datum_row(&fields))
                 .collect();
             let (expected, _) =
-                tidb_codec::serialize_keys(&rows, indices, &columns.types, &columns.modes, None)
+                reference_keys::serialize_keys(&rows, indices, &columns.types, &columns.modes, None)
                     .unwrap();
             let mut keys = tidb_codec::SerializedJoinKeys::default();
             let mut nulls = Vec::new();
@@ -3426,7 +3353,7 @@ use tidb_charset::Collation;
                 let mut framed = columns.clone();
                 framed.modes.fill(mode);
                 let (reference, _) =
-                    tidb_codec::serialize_keys(&rows, indices, &framed.types, &framed.modes, None)
+                    reference_keys::serialize_keys(&rows, indices, &framed.types, &framed.modes, None)
                         .unwrap();
                 let mut framed_keys = tidb_codec::SerializedJoinKeys::default();
                 framed
@@ -3474,8 +3401,6 @@ use tidb_charset::Collation;
                     spill: None,
                     hash_table: &exec.hash_table_context.hash_table,
                     meta: &layout,
-                    column_count_needed_for_other_condition: 0,
-                    total_column_number: fields.len(),
                     tag_helper: exec.hash_table_context.tag_helper,
                     partition_number: exec.ctx.partition_number,
                     partition_mask_offset: exec.ctx.partition_mask_offset,
@@ -3597,4 +3522,10 @@ use tidb_charset::Collation;
             }
         }
     }
+}
+
+/// Go `getNextRowAddress`, reading the link at the row's start.
+fn next_row_of(row: &[u8], tag_helper: &tidb_executor_join::tagged_ptr::TagPtrHelper, hash_value: u64) -> usize {
+    let raw = usize::from_le_bytes(row[..size_of::<usize>()].try_into().unwrap());
+    tidb_executor_join::join_row_table::get_next_row_address(raw, tag_helper, hash_value)
 }

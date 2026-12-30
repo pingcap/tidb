@@ -187,8 +187,8 @@ pub fn push_down_nots(mut exprs: Vec<Expression>, builder: &dyn FunctionBuilder)
 #[must_use]
 pub fn no_precision_loss_cast_compatible(cast: &FieldType, arg_col: &FieldType) -> bool {
     let both_varchar = cast.code().is_type_varchar() && arg_col.code().is_type_varchar();
-    let both_integer = tidb_mysql::util::is_integer_type(cast.code().mysql_type())
-        && tidb_mysql::util::is_integer_type(arg_col.code().mysql_type());
+    let both_integer = cast.code().is_integer_type()
+        && arg_col.code().is_integer_type();
     if !both_varchar && !both_integer {
         return false;
     }

@@ -11,7 +11,8 @@ use tidb_table::column::Column;
 use tidb_table::tables::{AddRecordOpt, DupKeyCheckMode, TableCommon};
 use tidb_terror::TerrorError;
 
-use crate::allocator::{AllocatorType, PanickingAllocators};
+use crate::allocator::PanickingAllocators;
+use tidb_autoid::AllocatorType;
 use crate::session::Session;
 
 /// Why a row did not encode: Go's error, as `Error()` prints it.
@@ -162,7 +163,7 @@ impl BaseKVEncoder {
 
     /// Go `Record2KV`: `AddRecord` with `DupKeyCheckSkip`, then every pair
     /// tagged with the row id.
-    pub fn record_to_kv(&mut self, record: &[Datum], record_id: Option<i64>, row_id: i64) -> Result<Vec<KvPair>, EncodeError> {
+    pub fn record_2_kv(&mut self, record: &[Datum], record_id: Option<i64>, row_id: i64) -> Result<Vec<KvPair>, EncodeError> {
         let columns = self.columns.len();
         self.table
             .add_record(

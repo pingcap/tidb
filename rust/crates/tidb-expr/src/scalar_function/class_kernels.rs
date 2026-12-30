@@ -53,7 +53,7 @@ fn session_vars(ctx: &dyn Columns) -> Result<std::sync::Arc<dyn tidb_expropt::Se
 
 /// Go `builtinCurrentResourceGroupSig.evalString`.
 pub(crate) fn current_resource_group(_: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    Ok(Datum::new_string_datum(session_vars(ctx)?.hint_resource_group_name().into_bytes()))
+    Ok(Datum::new_string_datum(session_vars(ctx)?.get_hint_resource_group_name().into_bytes()))
 }
 
 /// Go `builtinConnectionIDSig.evalInt`: `SessionVars.ConnectionID`.
@@ -162,7 +162,7 @@ unary_values! {
             return Ok(Datum::Null);
         };
         let next_val = sequence.get_sequence_next_val().map_err(crate::builtin_ext::misc::opt_prop_error)?;
-        vars.update_sequence_state(sequence.get_sequence_id(), next_val);
+        vars.update_state(sequence.get_sequence_id(), next_val);
         Ok(Datum::Int(next_val))
     };
     /// Go `builtinLastValSig.evalInt`: NULL until this session's `NEXTVAL`
@@ -171,7 +171,7 @@ unary_values! {
         let Some((sequence, vars)) = sequence_operator(path, ctx, tidb_mysql::SelectPriv, "SELECT")? else {
             return Ok(Datum::Null);
         };
-        Ok(vars.sequence_last_value(sequence.get_sequence_id()).map_or(Datum::Null, Datum::Int))
+        Ok(vars.get_last_value(sequence.get_sequence_id()).map_or(Datum::Null, Datum::Int))
     };
     /// Go `builtinGetParamStringSig.evalString`: the plan-cache parameter the
     /// integer selects, as a string; one `ToString` cannot render is NULL.
@@ -187,7 +187,7 @@ unary_values! {
             _ => return Err(EvalError::Unsupported("GETPARAM index is not an integer")),
         };
         let value = ctx.get_param_value(index)?;
-        Ok(value.sql_string().map_or(Datum::Null, Datum::new_string_datum))
+        Ok(value.to_bytes().map_or(Datum::Null, Datum::new_string_datum))
     };
 }
 
@@ -208,7 +208,7 @@ fn sequence_operator(
     if path.is_null() {
         return Ok(None);
     }
-    let path = crate::func::sequence_path(path)?;
+    let path = crate::func::get_schema_and_sequence(path)?;
     let (db, seq) = match path.as_slice() {
         [seq] => (ctx.current_database().unwrap_or_default(), seq.clone()),
         [leading @ .., seq] => (leading.join("."), seq.clone()),
@@ -384,7 +384,7 @@ pub(crate) fn info_metadata(function: &ScalarFunction, _: &dyn Columns, _: Row<'
         return Err(EvalError::Unsupported("bad function arity"));
     };
     crate::collation_derive::info_metadata_value(function.func_name.lowercase(), arg)
-        .ok_or(EvalError::Unsupported("this scalar function is not yet ported"))
+        .ok_or_else(unported)
 }
 
 /// Go `builtinBenchmarkSig.evalInt`.
@@ -452,13 +452,13 @@ pub(crate) fn sleep(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalEr
         return Ok(Datum::Int(0));
     }
     if seconds > f64::MAX / 1_000_000_000.0 {
-        return Err(EvalError::IncorrectArguments("Incorrect arguments to sleep".to_owned()));
+        return Err(crate::expression_errors::incorrect_sleep_argument());
     }
     if seconds <= 0.0 {
         return Ok(Datum::Int(0));
     }
     let duration = std::time::Duration::try_from_secs_f64(seconds)
-        .map_err(|_| EvalError::IncorrectArguments("Incorrect arguments to sleep".to_owned()))?;
+        .map_err(|_| crate::expression_errors::incorrect_sleep_argument())?;
     Ok(Datum::Int(i64::from(do_sleep(duration, vars.as_ref()))))
 }
 
@@ -540,7 +540,7 @@ pub(crate) fn getvar(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>)
     let Some(var) = uservar_name_at(function, ctx, row)? else {
         return Ok(Datum::Null);
     };
-    user_var_value(ret_type, ctx.get_uservar(&var).unwrap_or(Datum::Null), ctx)
+    user_var_value(ret_type, ctx.get_user_var_val(&var).unwrap_or(Datum::Null), ctx)
 }
 
 /// What `@v` reads as: Go `BuildGetVarFunction` selects the signature by the
@@ -555,15 +555,7 @@ pub fn user_var_value(
     value: Datum,
     ctx: &dyn Columns,
 ) -> Result<Datum, EvalError> {
-    let kind = match var_type.eval_type() {
-        EvalType::Int if var_type.is_unsigned() => "uint",
-        EvalType::Int => "int",
-        EvalType::Real => "real",
-        EvalType::Decimal => "decimal",
-        EvalType::Datetime => "time",
-        _ => "string",
-    };
-    uservar_as_kind(kind, value, ctx)
+    uservar_as_kind(var_type.eval_type(), var_type.is_unsigned(), value, ctx)
 }
 
 /// Go `b.args[0].EvalString(ctx, row)` of `builtinGetVar*Sig` and
@@ -700,7 +692,7 @@ pub(crate) fn cast_string_as_vector_float32(function: &ScalarFunction, ctx: &dyn
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    crate::cast::cast_as_vector_float32(value, ret_type)
+    crate::cast::cast_as_vector_float32(&value, None, ret_type)
 }
 
 fn cast_ret_type(function: &ScalarFunction) -> Result<&FieldType, EvalError> {
@@ -711,12 +703,16 @@ fn cast_ret_type(function: &ScalarFunction) -> Result<&FieldType, EvalError> {
 
 /// A signature whose Go implementation is not ported.
 pub(crate) fn not_yet_ported(_: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
-    Err(EvalError::Unsupported("this scalar function is not yet ported"))
+    Err(unported())
+}
+
+fn unported() -> EvalError {
+    EvalError::Unsupported("this scalar function is not yet ported")
 }
 
 /// Go `builtinTanSig`.
-pub(crate) fn tan(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::math_fn::tan(values, ctx).map_err(|error| super::math_overflow_error(function, error, ctx))
+pub(crate) fn tan(_: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+    crate::math_fn::tan(values, ctx)
 }
 
 /// Go `builtinQuoteSig`: a NULL argument is the string `NULL`.
@@ -727,6 +723,15 @@ pub(crate) fn quote(_: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Re
 /// Go `builtinOrdSig`, which reads the argument's charset.
 pub(crate) fn ord(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
     crate::string_fn::ord_with_type(values, function.args.first().and_then(|arg| arg.static_type()))
+}
+
+/// Go `builtinLpadSig`, `builtinLpadUTF8Sig`, `builtinRpadSig` and
+/// `builtinRpadUTF8Sig`, which read the return type's flen.
+pub(crate) fn pad(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+    use tidb_proto::tipb::ScalarFuncSig::{Lpad, LpadUtf8, Rpad};
+    let signature = function.pb_code();
+    let flen = cast_ret_type(function)?.flen();
+    crate::string_packet::pad(values, matches!(signature, Lpad | LpadUtf8), matches!(signature, Lpad | Rpad), flen, ctx)
 }
 
 /// Go `builtinRepeatSig`: `vecEvalString` bounds the result by the return

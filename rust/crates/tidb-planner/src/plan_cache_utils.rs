@@ -1099,11 +1099,11 @@ pub trait PlanCacheSessionContext {
     /// The generation of the published expression-pushdown blacklist.
     fn pushdown_blacklist_generation(&self) -> u64;
     /// Go `IsAutocommit`.
-    fn is_autocommit_txn(&self) -> bool;
+    fn is_autocommit(&self) -> bool;
     /// Whether the statement runs in a pessimistic transaction.
     fn txn_is_pessimistic(&self) -> bool;
     /// Go `domain.StatsHandle()`.
-    fn domain_stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle>;
+    fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle>;
     /// Go `ForeignKeyChecks`.
     fn fk_checks_enabled(&self) -> bool;
     /// The session's environment memo.
@@ -1158,7 +1158,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     let in_restricted_sql = session.get_session_vars().restricted_sql;
     let restricted_read_only = session.get_session_vars().restricted_read_only();
     let super_read_only = session.get_session_vars().super_read_only();
-    let autocommit = session.is_autocommit_txn();
+    let autocommit = session.is_autocommit();
     let pessimistic_transaction = session.txn_is_pessimistic();
     if let Some(cached) = session.plan_cache_environment_memo().borrow().as_ref() {
         if cached.vars_generation == vars_generation
@@ -1190,7 +1190,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
                     .unwrap_or_default(),
                 blacklist_generation,
             )
-            .with_stats_handle(session.domain_stats_handle())
+            .with_stats_handle(session.stats_handle())
             .with_user_identity(
                 session
                     .get_session_vars()
@@ -1208,7 +1208,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             .with_foreign_key_checks(session.fk_checks_enabled())
             .with_enable_alternative_logical_plans(session.get_session_vars().enable_alternative_logical_plans())
             .with_access_path_switches(
-                session.get_session_vars().max_keys_read(true) > 0,
+                session.get_session_vars().get_max_keys_read(true) > 0,
                 session.get_session_vars().enable_skip_scan_unrecorded(),
             )
             .with_session_state(

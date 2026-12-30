@@ -25,9 +25,6 @@
 
 use std::sync::Arc;
 
-use tidb_copr::cop_paging::CopRuntimeConfig;
-use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
-use tidb_kv::driver::tikv_store::TikvStore;
 #[cfg(test)]
 use tidb_unistore_tikv::kv_handler::KvHandler;
 #[cfg(test)]
@@ -46,49 +43,12 @@ use tidb_pd_client::ClusterSecurity;
 use tidb_terror::MysqlError;
 
 
-/// The transport an in-process session reads through: Go's coprocessor over
-/// the node's client-rust store, whose region cache and sender reach the
-/// embedded store through unistore's PD and RPC clients.
-pub type InProcessReadTransport =
-    tidb_copr::cop_paging::NativeCopTransport<TikvStore<tidb_unistore::mock::StorePdClient>>;
-
-/// The read-session factory over the embedded store, mirror of
-/// `ProductionReadSessionFactory`: cloneable handles only, no lifecycle
-/// ownership, no second worker per session.
-pub struct InProcessReadSessionFactory {
-    tikv_store: Arc<TikvStore<tidb_unistore::mock::StorePdClient>>,
-    /// Go `KVStore`'s coprocessor cache (`copr.NewCopClient` builds it from
-    /// `tikv-client.copr-cache` for a mock store too).
-    copr_cache: Option<tidb_copr::copr_cache::CoprCache>,
-}
-
-impl RealTiKvSessionTransportFactory for InProcessReadSessionFactory {
-    type Transport = InProcessReadTransport;
-
-    fn open_session_transport(&self) -> Result<Self::Transport, String> {
-        Ok(tidb_copr::cop_paging::NativeCopTransport::new(
-            Arc::clone(&self.tikv_store),
-            CopRuntimeConfig {
-                default_timeout: IN_PROCESS_TIMEOUT,
-                shared_cache: self.copr_cache.clone(),
-                ..CopRuntimeConfig::default()
-            },
-        ))
-    }
-
-    fn send_batch(
-        &self,
-        request: &tidb_kv::TransportRequest,
-    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        tidb_copr::batch_coprocessor::send_batch(&self.tikv_store, request)
-    }
-}
-
 #[cfg(test)]
 mod transaction_buffer_tests {
     use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
     use super::*;
-    use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
+    use tidb_store_driver_txn::cluster_table_storage::{bind_mutation_buffer, commit_mem_buffer};
+    use tidb_store_driver_txn::session_commit_protocol::{bootstrap_commit_protocol, SessionTransactionOptions};
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
     use tidb_kv::{transaction::BufferMutation, AssertionOp, Key};
 
@@ -105,7 +65,7 @@ mod transaction_buffer_tests {
             Arc::clone(&regions),
         ));
         let (store, _rpc) =
-            embedded_tikv_store(handler, regions, &pd, &ClusterSecurity::plaintext()).unwrap();
+            embedded_tikv_store(handler, regions, &pd, &ClusterSecurity::plaintext(), None).unwrap();
         let visibility = store.visibility();
         assert!(visibility(1).is_ok());
 
@@ -131,13 +91,10 @@ mod transaction_buffer_tests {
         )
         .unwrap();
 
-        let transaction = SessionTransaction::begin(
-            Arc::new(opener.clone()),
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .unwrap();
+        let mut transaction = opener.begin().unwrap();
+        SessionTransactionOptions::from(bootstrap_commit_protocol()).apply(&mut transaction);
         let buffer = MutationBuffer::new();
-        transaction.bind_mutation_buffer(&buffer);
+        bind_mutation_buffer(&mut *transaction, &buffer);
         buffer
             .stage_owned_batch([
                 (
@@ -149,8 +106,7 @@ mod transaction_buffer_tests {
                 (key.clone(), None, true, AssertionOp::AssertNone),
             ])
             .unwrap();
-        let error = transaction
-            .commit(&buffer)
+        let error = commit_mem_buffer(transaction, &buffer, Vec::new())
             .expect_err("deleting a lazy insert must retain its native CheckNotExists mutation");
         assert_eq!(error.code, 1062, "{error:?}");
         assert_eq!(buffer.native_owner(), None);
@@ -164,75 +120,24 @@ mod transaction_buffer_tests {
     }
 
     #[test]
-    fn bound_session_commit_checks_tables_from_appended_mutations() {
-        use tidb_kv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
-        #[derive(Default)]
-        struct CheckedTables(tidb_goruntime::sync::Mutex<Vec<Vec<i64>>>);
-        impl SchemaLeaseChecker for CheckedTables {
-            fn check_by_schema_ver(&self, _: u64, tables: &[i64]) -> Result<(), SchemaLeaseError> {
-                self.0.lock().unwrap().push(tables.to_vec());
-                Ok(())
-            }
-        }
-        let (_pd, opener) = in_process_write_stack().unwrap();
-        let mut transaction = SessionTransaction::begin(
-            Arc::new(opener),
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .unwrap();
-        let checked = Arc::new(CheckedTables::default());
-        transaction.set_schema_lease_checker(checked.clone());
-        let buffer = MutationBuffer::new();
-        transaction.bind_mutation_buffer(&buffer);
-        let table_key = |id| {
-            tidb_tablecodec::table_key::encode_row_key_with_handle(
-                id,
-                &tidb_tablecodec::table_key::RecordHandle::Int(1),
-            )
-        };
-        buffer
-            .set(Key::from_bytes(table_key(10)), b"row".to_vec())
-            .unwrap();
-        transaction
-            .commit_with(
-                &buffer,
-                vec![BufferMutation::set(table_key(20), b"row").unwrap()],
-            )
-            .unwrap();
-        let tables = checked.0.lock().unwrap();
-        assert!(!tables.is_empty(), "commit must check the schema lease");
-        assert!(tables.iter().all(|ids| ids == &[10, 20]), "{tables:?}");
-    }
-
-    #[test]
     fn restricted_session_commit_keeps_locks_when_attaching_an_empty_sql_handle() {
         let (_pd, opener) = in_process_write_stack().unwrap();
-        let transaction = SessionTransaction::begin_pessimistic(
-            Arc::new(opener.clone()),
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
+        let mut transaction = opener.begin().unwrap();
+        SessionTransactionOptions::from(bootstrap_commit_protocol()).apply(&mut transaction);
+        transaction.set_pessimistic(true);
+        let key = b"locked".to_vec();
+        let mut lock_ctx = tidb_kv::LockCtx::new(
+            transaction.start_ts(),
+            tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
+            std::time::SystemTime::now(),
+        );
+        tidb_kv::kv_storage::Transaction::lock_keys(&mut *transaction, &mut lock_ctx, &[key.clone().into()]).unwrap();
+        commit_mem_buffer(
+            transaction,
+            &MutationBuffer::new(),
+            vec![BufferMutation::set(key.clone(), b"value").unwrap()],
         )
         .unwrap();
-        let key = b"locked".to_vec();
-        assert!(matches!(
-            transaction
-                .lock_keys(
-                    &mut tidb_kv::LockCtx::new(
-                        transaction.for_update_ts(),
-                        tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
-                        std::time::SystemTime::now(),
-                    ),
-                    &[key.clone().into()],
-                    Default::default(),
-                )
-                .unwrap(),
-            tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome::Locked { .. }
-        ));
-        transaction
-            .commit_with(
-                &MutationBuffer::new(),
-                vec![BufferMutation::set(key.clone(), b"value").unwrap()],
-            )
-            .unwrap();
         let reader = opener.begin().unwrap();
         let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0;
         assert_eq!(
@@ -340,7 +245,7 @@ const BOOTSTRAP_IMAGE_MAGIC: &[u8; 8] = b"TIDBIMG3";
 impl BootstrapImage {
     /// Bootstraps a fresh embedded store and takes its image.
     pub fn make(security: &tidb_pd_client::ClusterSecurity) -> Result<Self, String> {
-        let stack = tidb_ddl::embedded_store::in_process_stack_from_image_for_keyspace(
+        let stack = tidb_ddl::embedded_store::in_process_stack_from_image(
             security, None, default_mock_keyspace(),
         ).map_err(|error| error.message)?;
         // The bootstrap's resource group write lands in the mock resource
@@ -350,14 +255,11 @@ impl BootstrapImage {
         // the legacy ECDSA session-token gate first, as a stack's own
         // bootstrap does.
         crate::bootstrap::init_legacy_ecdsa_session_token(
-            &crate::bootstrap::TxnUpgradeStore::new(&stack.opener, IN_PROCESS_TIMEOUT),
+            &stack.opener,
             true,
         )?;
         let splits = crate::bootstrap_publish::publish_bootstrap(&stack.opener, IN_PROCESS_TIMEOUT)?;
-        crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
-            &stack.opener,
-            IN_PROCESS_TIMEOUT,
-        ))?;
+        crate::upgrade_run::finish_bootstrap(&stack.opener)?;
         // Go's image is a copy of a CLOSED store: `KVStore.Close` waits for
         // the async-commit secondaries the bootstrap's commits left running,
         // so no committed transaction's lock is in it. A lock carried into
@@ -498,7 +400,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         tikv_store,
         rpc,
         handler: _handler,
-    } = tidb_ddl::embedded_store::in_process_stack_from_image_for_keyspace(
+    } = tidb_ddl::embedded_store::in_process_stack_from_image(
         &config.cluster_security,
         image.map(|image| image.data.as_slice()),
         keyspace,
@@ -527,7 +429,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // Go `bootstrapSessionImpl`: load the legacy ECDSA session-token gate
     // before any bootstrap, upgrade, normal, or diagnostic domain can start.
     crate::bootstrap::init_legacy_ecdsa_session_token(
-        &crate::bootstrap::TxnUpgradeStore::new(&opener, IN_PROCESS_TIMEOUT),
+        &opener,
         false,
     )
     .map_err(|error| engine(MysqlError::unknown(error)))?;
@@ -537,7 +439,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             // Go `bootstrap(s)`: the owner of a fresh bootstrap disables
             // legacy ECDSA session tokens without checking cluster versions.
             crate::bootstrap::init_legacy_ecdsa_session_token(
-                &crate::bootstrap::TxnUpgradeStore::new(&opener, IN_PROCESS_TIMEOUT),
+                &opener,
                 true,
             )
             .map_err(|error| engine(MysqlError::unknown(error)))?;
@@ -546,15 +448,12 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             )
                 .map_err(|error| engine(MysqlError::unknown(error)))?;
             crate::bootstrap_publish::log_bootstrap_successful(bootstrap_started);
-            crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
-                &opener,
-                IN_PROCESS_TIMEOUT,
-            ))
+            crate::upgrade_run::finish_bootstrap(&opener)
             .map_err(|error| engine(MysqlError::unknown(error)))?;
             bootstrap_splits
         }
         Some(image) => {
-            crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, IN_PROCESS_TIMEOUT, &users.global_vars().vardef())
+            crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, &users.global_vars().vardef())
                 .map_err(|error| engine(MysqlError::unknown(error)))?;
             image.splits.clone()
         }
@@ -580,10 +479,6 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // rebases through. Its requests name the Nullspace keyspace.
     let auto_id_service: Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc> =
         tidb_autoid_service::Service::mock_for_test(Arc::new(opener.clone()), u32::MAX);
-    let copr_cache = tidb_copr::copr_cache::CoprCache::from_config(
-        &tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache,
-    )
-    .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
     let options = crate::domain::new_domain::DomainOptions {
         config,
         users,
@@ -597,10 +492,6 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         unprefixed_etcd: None,
         auto_id_service,
         region_store,
-        kv_client: Arc::new(tidb_copr::cop_client::CopClient::new(Arc::new(InProcessReadSessionFactory {
-            tikv_store: Arc::clone(&tikv_store),
-            copr_cache,
-        }))),
         discovery: Arc::new(tidb_domain::cluster_discovery::EmbeddedStoreDiscovery::new((*tikv_store).clone())),
         resource_group_provider: Arc::new(
             tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider::new(Arc::clone(&info_syncer)),
@@ -641,16 +532,16 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     })
 }
 
-/// [`tidb_store_driver_txn::meta_txn`] against real (embedded) storage: Go's
-/// `kv.Transaction` memory-buffer contract, `meta.NewMutator(txn)`, and
-/// `kv.RunInNewTxn`'s retry on a write conflict.
+/// Go `kv.Transaction` over real (embedded) storage: its reads see its own
+/// writes, `meta.NewMutator(txn)`, and `kv.RunInNewTxn`'s retry on a write
+/// conflict.
 #[cfg(test)]
-mod meta_txn_tests {
+mod kv_transaction_tests {
     use super::*;
-    use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
-    use tidb_meta::transaction::Mutator;
-    use tidb_structure::transaction::RawTransaction;
-    use tidb_kv::{run_in_new_txn, NewTxnStorage, NewTxnTransaction, RunInNewTxnContext};
+    use tidb_gocontext::Context;
+    use tidb_kv::kv_storage::Storage;
+    use tidb_kv::run_in_new_txn;
+    use tidb_meta::transaction::{KvTransaction, Mutator};
 
     /// The embedded stack: the PD oracle and the opener over the store.
     struct Stack {
@@ -663,95 +554,96 @@ mod meta_txn_tests {
         Stack { _pd: pd, opener }
     }
 
-    /// A write is visible to the same transaction before commit, absent from
-    /// every other transaction until then, and durable after it -- Go's memory
-    /// buffer in front of the snapshot.
     /// Go `kv.RunInNewTxn` retries a meta commit that lost a write conflict:
     /// its error is `ErrWriteConflict`, which `kv.IsTxnRetryableError`
     /// accepts.
     #[test]
     fn a_meta_commit_that_loses_a_write_conflict_is_retryable() {
-        let stack = stack();
-        let mut storage = MetaTxnStorage::new(&stack.opener, IN_PROCESS_TIMEOUT);
-        let mut loser = storage.begin().unwrap();
-        assert_eq!(loser.get(b"mt/conflict").unwrap(), None);
-        let mut winner = storage.begin().unwrap();
-        winner.set(b"mt/conflict".to_vec(), b"winner".to_vec()).unwrap();
-        NewTxnTransaction::commit(&mut winner).unwrap();
-        loser.set(b"mt/conflict".to_vec(), b"loser".to_vec()).unwrap();
-        let error = NewTxnTransaction::commit(&mut loser).unwrap_err();
-        assert!(tidb_kv::new_txn::NewTxnError::is_retryable(&error), "{error}");
-    }
-
-    #[test]
-    fn writes_read_back_before_commit_and_persist_after_it() {
+        let ctx = Context::background();
         let stack = stack();
         let opener = &stack.opener;
-        let mut storage = MetaTxnStorage::new(opener, IN_PROCESS_TIMEOUT);
+        let mut loser = Storage::begin(opener).unwrap();
+        assert_eq!(loser.get(b"mt/conflict", &ctx).unwrap(), None);
+        let mut winner = Storage::begin(opener).unwrap();
+        winner.set(b"mt/conflict".to_vec(), b"winner".to_vec()).unwrap();
+        winner.commit(&ctx).unwrap();
+        loser.set(b"mt/conflict".to_vec(), b"loser".to_vec()).unwrap();
+        let error = loser.commit(&ctx).unwrap_err();
+        assert!(tidb_kv::is_txn_retryable_error(Some(&*error)), "{error}");
+    }
 
-        let mut writer = storage.begin().unwrap();
+    /// A write is visible to the same transaction before commit, absent from
+    /// every other transaction until then, and durable after it -- Go's memory
+    /// buffer in front of the snapshot.
+    #[test]
+    fn writes_read_back_before_commit_and_persist_after_it() {
+        let ctx = Context::background();
+        let stack = stack();
+        let opener = &stack.opener;
+
+        let mut writer = Storage::begin(opener).unwrap();
         writer.set(b"mt/a".to_vec(), b"1".to_vec()).unwrap();
-        assert_eq!(writer.get(b"mt/a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(writer.get(b"mt/a", &ctx).unwrap(), Some(b"1".to_vec()));
 
-        let mut peer = storage.begin().unwrap();
+        let mut peer = Storage::begin(opener).unwrap();
         assert_eq!(
-            peer.get(b"mt/a").unwrap(),
+            peer.get(b"mt/a", &ctx).unwrap(),
             None,
             "uncommitted writes stay private"
         );
-        NewTxnTransaction::rollback(&mut peer).unwrap();
+        peer.rollback().unwrap();
 
-        NewTxnTransaction::commit(&mut writer).unwrap();
-        let mut reader = storage.begin().unwrap();
-        assert_eq!(reader.get(b"mt/a").unwrap(), Some(b"1".to_vec()));
-        NewTxnTransaction::rollback(&mut reader).unwrap();
+        writer.commit(&ctx).unwrap();
+        let mut reader = Storage::begin(opener).unwrap();
+        assert_eq!(reader.get(b"mt/a", &ctx).unwrap(), Some(b"1".to_vec()));
+        reader.rollback().unwrap();
     }
 
     /// A scan merges the buffer over the snapshot: a buffered set appears, a
     /// buffered delete hides a committed key, and the order is byte order.
     #[test]
     fn scans_merge_the_buffer_over_the_snapshot() {
+        let ctx = Context::background();
         let stack = stack();
         let opener = &stack.opener;
-        let mut storage = MetaTxnStorage::new(opener, IN_PROCESS_TIMEOUT);
-        let mut seed = storage.begin().unwrap();
+        let mut seed = Storage::begin(opener).unwrap();
         seed.set(b"ms/1".to_vec(), b"one".to_vec()).unwrap();
         seed.set(b"ms/3".to_vec(), b"three".to_vec()).unwrap();
-        NewTxnTransaction::commit(&mut seed).unwrap();
+        seed.commit(&ctx).unwrap();
 
-        let mut txn = storage.begin().unwrap();
+        let mut txn = Storage::begin(opener).unwrap();
         txn.set(b"ms/2".to_vec(), b"two".to_vec()).unwrap();
-        txn.delete(b"ms/3").unwrap();
+        txn.delete(b"ms/3".to_vec()).unwrap();
         assert_eq!(
-            txn.scan_prefix(b"ms/").unwrap(),
+            txn.scan(b"ms/", b"ms0", None, &ctx).unwrap(),
             vec![
                 (b"ms/1".to_vec(), b"one".to_vec()),
                 (b"ms/2".to_vec(), b"two".to_vec()),
             ]
         );
-        NewTxnTransaction::rollback(&mut txn).unwrap();
+        txn.rollback().unwrap();
 
         // The rollback discarded both buffered changes.
-        let mut after = storage.begin().unwrap();
+        let mut after = Storage::begin(opener).unwrap();
         assert_eq!(
-            after.scan_prefix(b"ms/").unwrap(),
+            after.scan(b"ms/", b"ms0", None, &ctx).unwrap(),
             vec![
                 (b"ms/1".to_vec(), b"one".to_vec()),
                 (b"ms/3".to_vec(), b"three".to_vec()),
             ]
         );
-        NewTxnTransaction::rollback(&mut after).unwrap();
+        after.rollback().unwrap();
     }
 
-    /// The point of the adapter: Go's ported `meta.Mutator` round-trips a meta
+    /// `meta.Mutator` round-trips a meta
     /// structure through real storage. `SetRUStats` then `GetRUStats` is the
     /// pair the RU statistics writer depends on.
     #[test]
     fn the_meta_mutator_round_trips_ru_stats_through_real_storage() {
         use tidb_meta::transaction::{DailyRuStats, GroupRuStats, Consumption, RuStats};
+        let ctx = Context::background();
         let stack = stack();
         let opener = &stack.opener;
-        let mut storage = MetaTxnStorage::new(opener, IN_PROCESS_TIMEOUT);
         let stats = RuStats {
             latest: Some(DailyRuStats {
                 end_time: chrono::DateTime::parse_from_rfc3339("2026-10-08T00:00:00+08:00").unwrap(),
@@ -763,16 +655,16 @@ mod meta_txn_tests {
             }),
             previous: None,
         };
-        run_in_new_txn(&RunInNewTxnContext::default(), &mut storage, true, |txn| {
-            Mutator::new(&mut *txn).set_ru_stats(Some(&stats))?;
+        run_in_new_txn(&ctx, opener, true, |_, txn| {
+            Mutator::new(KvTransaction::new(txn)).set_ru_stats(Some(&stats))?;
             Ok(())
         })
         .unwrap();
 
-        let mut read = storage.begin().unwrap();
-        let loaded = Mutator::new(&mut read).ru_stats().unwrap();
+        let mut read = Storage::begin(opener).unwrap();
+        let loaded = Mutator::new(KvTransaction::new(&mut *read)).get_ru_stats().unwrap();
         assert_eq!(loaded, Some(stats));
-        NewTxnTransaction::rollback(&mut read).unwrap();
+        read.rollback().unwrap();
     }
 
     /// Go `kv.RunInNewTxn` retries a write conflict and only that: a peer that
@@ -780,24 +672,22 @@ mod meta_txn_tests {
     /// the first attempt lose, and the retry re-reads and wins.
     #[test]
     fn run_in_new_txn_retries_a_write_conflict() {
+        let ctx = Context::background();
         let stack = stack();
         let opener = &stack.opener;
-        let mut storage = MetaTxnStorage::new(opener, IN_PROCESS_TIMEOUT);
-        let mut seed = storage.begin().unwrap();
+        let mut seed = Storage::begin(opener).unwrap();
         seed.set(b"mc/k".to_vec(), b"0".to_vec()).unwrap();
-        NewTxnTransaction::commit(&mut seed).unwrap();
+        seed.commit(&ctx).unwrap();
 
         let mut attempts = 0;
-        let peer_opener = opener;
-        run_in_new_txn(&RunInNewTxnContext::default(), &mut storage, true, |txn| {
+        run_in_new_txn(&ctx, opener, true, |_, txn| {
             attempts += 1;
-            let current = txn.get(b"mc/k")?.unwrap_or_default();
+            let current = txn.get(b"mc/k", &ctx)?.unwrap_or_default();
             if attempts == 1 {
                 // A peer commits the same key after this attempt read it.
-                let mut peer_storage = MetaTxnStorage::new(peer_opener, IN_PROCESS_TIMEOUT);
-                let mut peer = peer_storage.begin().unwrap();
+                let mut peer = Storage::begin(opener).unwrap();
                 peer.set(b"mc/k".to_vec(), b"peer".to_vec()).unwrap();
-                NewTxnTransaction::commit(&mut peer).unwrap();
+                peer.commit(&ctx).unwrap();
             }
             let mut next = current.clone();
             next.extend_from_slice(b"+");
@@ -807,13 +697,13 @@ mod meta_txn_tests {
         .unwrap();
         assert_eq!(attempts, 2, "the conflicted attempt retried once");
 
-        let mut read = storage.begin().unwrap();
+        let mut read = Storage::begin(opener).unwrap();
         assert_eq!(
-            read.get(b"mc/k").unwrap(),
+            read.get(b"mc/k", &ctx).unwrap(),
             Some(b"peer+".to_vec()),
             "the retry re-read the peer's value before writing"
         );
-        NewTxnTransaction::rollback(&mut read).unwrap();
+        read.rollback().unwrap();
     }
 }
 
@@ -836,7 +726,7 @@ mod startup_schema_lease_tests {
         crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
             .expect("bootstrap publish");
         let (startup, lease_grant_ts) =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener, IN_PROCESS_TIMEOUT)
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener)
                 .expect("startup catalog");
         let version = startup.schema_meta_version();
         assert!(lease_grant_ts > 0, "the load read at a real timestamp");
@@ -851,9 +741,7 @@ mod startup_schema_lease_tests {
                 Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
             )
             .expect("catalog reloader");
-        let transaction = opener.begin_read_only().expect("commit-time timestamp");
-        let commit_ts = transaction.start_ts();
-        transaction.rollback().expect("finish");
+        let commit_ts = tidb_kv::kv_storage::Storage::current_version(&opener).expect("commit-time timestamp");
         let (_, result) = validator.check(commit_ts, version, Some(&[]), false);
         assert_eq!(result, ValidatorResult::Succ);
     }
@@ -868,7 +756,7 @@ mod startup_schema_lease_tests {
         crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
             .expect("bootstrap publish");
         let (startup, _) =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener, IN_PROCESS_TIMEOUT)
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener)
                 .expect("startup catalog");
         let default = startup
             .resource_groups()

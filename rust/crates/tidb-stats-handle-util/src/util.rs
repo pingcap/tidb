@@ -484,7 +484,7 @@ mod tests {
     use tidb_datatype::{Datum, UNSPECIFIED_LENGTH};
     use tidb_model::{ColumnInfo, GoSharedPointerSlice, IndexColumn, IndexInfo, TableInfo};
     use tidb_resolve::ResultFieldRef;
-    use tidb_sqlexec::{exec_option, BackgroundContext};
+    use tidb_sqlexec::{get_exec_option, BackgroundContext};
     use tidb_sqlexec::{
         ExecutionContext, OptionFuncAlias, RecordSet, RestrictedSqlExecutor, SqlExecutor,
     };
@@ -973,7 +973,7 @@ mod tests {
                     tikv_client::util::request_source_from_context(stats),
                     "internal_StatsForegroundPriority"
                 );
-                assert!(exec_option(options).use_cur_session);
+                assert!(get_exec_option(options).use_cur_session);
                 assert_eq!(sql, "select 1");
                 assert!(arguments.is_empty());
                 Ok((Vec::new(), Vec::new()))

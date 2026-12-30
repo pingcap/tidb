@@ -163,7 +163,7 @@ fn compile_property(pattern: &str, case_insensitive: bool) -> Option<Result<Clas
     let (minimum, maximum) = repeat(suffix)?;
     let Some(class) = class(name, case_insensitive) else {
         let property = &pattern[..pattern.len() - suffix.len()];
-        return Some(Err(format!("invalid character class range: `{property}`")));
+        return Some(Err(crate::parse::invalid_range(property)));
     };
     Some(Ok(ClassRun {
         minimum,

@@ -10,6 +10,7 @@ use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
 use tidb_dxf::Task;
 use tidb_dxf_scheduler::{BatchCleaner, Cleaner};
 use tidb_executor_importer::chunk_process::ChunkError;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 
@@ -217,7 +218,7 @@ fn clean_table_mode(ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
         ..Default::default()
     };
     let result = manager.with_new_txn(ctx, &mut |se| {
-        se.sql_server().get_runtime().alter_table_mode(ctx, &target).map_err(tidb_dxf_storage::StorageError::Other)
+        se.get_sql_server().get_runtime().alter_table_mode(ctx, &target).map_err(tidb_dxf_storage::StorageError::Other)
     });
     match result {
         Ok(()) => Ok(()),

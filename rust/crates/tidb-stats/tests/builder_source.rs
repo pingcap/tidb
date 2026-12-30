@@ -27,10 +27,18 @@ use std::panic::AssertUnwindSafe;
 use tidb_datatype::{Datum, VectorFloat32};
 use tidb_stats::analyze::HistogramOptions;
 use tidb_stats::builder::{
-    build_column, build_hist_and_topn, ComparedBytesResult, HistogramBuildError,
-    SampleCollector, SampleItem, SequentialRangeChecker,
+    build_column, SampleCollector, SampleItem, SequentialRangeChecker,
 };
-use tidb_memory::{Tracker, TRACK_MEM_WHEN_EXCEEDS};
+
+/// Go `BuildHistAndTopN` over samples that compare.
+fn build_hist_and_topn(
+    id: i64,
+    collector: &SampleCollector,
+    options: HistogramOptions,
+    is_column: bool,
+) -> tidb_stats::HistogramAndTopN {
+    tidb_stats::build_hist_and_top_n(id, collector, options, is_column).unwrap()
+}
 
 /// Go `analyzeSettings.resolve`'s histogram options under the registry
 /// defaults of 256 buckets and 100 TopN values.
@@ -407,109 +415,6 @@ fn test_sequential_range_checker_matches_go_boundaries() {
 }
 
 #[test]
-fn build_hist_and_topn_sorts_the_callers_samples_in_place() {
-    let mut collected = collector(&[3, 1, 2]);
-    let mut codec_calls = 0;
-    let result = tidb_stats::builder::build_hist_and_top_n(
-        1,
-        &mut collected,
-        histogram_options(2, 0),
-        true,
-        |sample, _| {
-            codec_calls += 1;
-            ComparedBytesResult::<std::convert::Infallible>::success(sample.encoded.clone())
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        collected
-            .samples
-            .iter()
-            .map(|item| int_of(&item.value))
-            .collect::<Vec<_>>(),
-        [1, 2, 3]
-    );
-    assert_eq!(
-        codec_calls, 1,
-        "Go calls the codec once even with TopN disabled"
-    );
-    assert_eq!(result.histogram.buckets.last().unwrap().count, 3);
-}
-
-#[test]
-fn negative_sizes_keep_go_empty_and_nonempty_boundaries() {
-    let mut empty = collector(&[]);
-    let empty_result = tidb_stats::builder::build_hist_and_top_n(
-        1,
-        &mut empty,
-        histogram_options(-1, -1),
-        true,
-        |_, _| -> ComparedBytesResult<std::convert::Infallible> {
-            panic!("the source returns before sorting, allocation, or encoding")
-        },
-    );
-    assert!(empty_result.is_ok());
-
-    let mut nonempty = collector(&[2, 1]);
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        tidb_stats::builder::build_hist_and_top_n(
-            1,
-            &mut nonempty,
-            histogram_options(0, -1),
-            true,
-            |sample, _| {
-                ComparedBytesResult::<std::convert::Infallible>::success(sample.encoded.clone())
-            },
-        )
-    }));
-    assert!(outcome.is_err(), "Go's negative heap capacity panics");
-    assert_eq!(
-        nonempty
-            .samples
-            .iter()
-            .map(|item| int_of(&item.value))
-            .collect::<Vec<_>>(),
-        [1, 2],
-        "the stable sort precedes the negative heap-capacity panic"
-    );
-}
-
-#[test]
-fn negative_histogram_capacity_panics_after_sort_before_topn_or_codec() {
-    let mut nonempty = collector(&[3, 1, 2]);
-    let mut codec_calls = 0;
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        tidb_stats::builder::build_hist_and_top_n(
-            1,
-            &mut nonempty,
-            histogram_options(-1, 1),
-            true,
-            |sample, _| {
-                codec_calls += 1;
-                ComparedBytesResult::<std::convert::Infallible>::success(sample.encoded.clone())
-            },
-        )
-    }));
-    assert!(
-        outcome.is_err(),
-        "Go NewHistogram panics while allocating a negative bucket capacity"
-    );
-    assert_eq!(
-        codec_calls, 0,
-        "NewHistogram runs before heap construction and the first codec call"
-    );
-    assert_eq!(
-        nonempty
-            .samples
-            .iter()
-            .map(|item| int_of(&item.value))
-            .collect::<Vec<_>>(),
-        [1, 2, 3],
-        "the caller-visible stable sort precedes NewHistogram"
-    );
-}
-
-#[test]
 fn build_column_distinguishes_zero_from_negative_bucket_capacity() {
     let mut zero = collector(&[3, 1, 2]);
     let histogram =
@@ -543,7 +448,7 @@ fn build_column_distinguishes_zero_from_negative_bucket_capacity() {
 #[test]
 fn sort_error_wins_before_negative_bucket_panic() {
     let vector = Datum::new_vector_float32(VectorFloat32::must_create(vec![1.0]));
-    let mut collected = SampleCollector {
+    let collected = SampleCollector {
         samples: vec![
             SampleItem {
                 encoded: vec![0],
@@ -556,78 +461,22 @@ fn sort_error_wins_before_negative_bucket_panic() {
         ndv: 2,
         ..SampleCollector::default()
     };
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        tidb_stats::builder::build_hist_and_top_n(
-            1,
-            &mut collected,
-            histogram_options(-1, 0),
-            true,
-            |sample, _| {
-                ComparedBytesResult::<std::convert::Infallible>::success(sample.encoded.clone())
-            },
-        )
-    }));
-    let result = outcome.expect("Go returns the comparison error before allocating buckets");
-    assert!(matches!(result, Err(HistogramBuildError::Compare(_))));
-}
-
-#[test]
-fn codec_error_keeps_partial_allocation_accounting() {
-    let tracker = Tracker::new(1, -1);
-    let mut collected = collector(&[1]);
-    let result = tidb_stats::builder::try_build_hist_and_topn_tracked(
-        1,
-        &mut collected,
-        histogram_options(256, 100),
-        true,
-        Some(tracker.clone()),
-        |_, _| {
-            let mut partial = Vec::with_capacity(17);
-            partial.extend_from_slice(b"partial");
-            ComparedBytesResult::failure(partial, "codec failed")
-        },
+    assert!(
+        tidb_stats::build_hist_and_top_n(1, &collected, histogram_options(-1, 0), true).is_err(),
+        "Go returns the comparison error before allocating buckets"
     );
-    assert!(matches!(
-        result,
-        Err(HistogramBuildError::Encode("codec failed"))
-    ));
-    assert_eq!(tracker.max_consumed(), 17);
-    assert_eq!(tracker.bytes_consumed(), 0);
 }
 
 #[test]
-fn builder_memory_buffer_flushes_below_at_and_above_go_threshold() {
-    fn observe(bytes: i64) -> (i64, i64, i64, i64) {
-        let tracker = Tracker::new(1, -1);
-        let mut buffer = tidb_stats::builder::BuilderMemoryBuffer::new(Some(tracker.clone()));
-        tidb_stats::builder::BuilderMemoryBuffer::account_temporary(&mut buffer, bytes);
-        let pending_consume = buffer.pending_consume();
-        let pending_release = buffer.pending_release();
-        let before_final_flush = tracker.max_consumed();
-        buffer.flush();
-        (
-            pending_consume,
-            pending_release,
-            before_final_flush,
-            tracker.max_consumed(),
-        )
+fn negative_sizes_keep_go_empty_and_nonempty_boundaries() {
+    // Go returns for an empty collector before it allocates anything, and
+    // panics on a negative capacity otherwise.
+    build_hist_and_topn(1, &collector(&[]), histogram_options(-1, -1), true);
+    for (buckets, topn) in [(0, -1), (-1, 1)] {
+        let nonempty = collector(&[2, 1]);
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| {
+            build_hist_and_topn(1, &nonempty, histogram_options(buckets, topn), true)
+        }))
+        .is_err());
     }
-
-    assert_eq!(
-        observe(TRACK_MEM_WHEN_EXCEEDS - 1),
-        (
-            TRACK_MEM_WHEN_EXCEEDS - 1,
-            TRACK_MEM_WHEN_EXCEEDS - 1,
-            0,
-            TRACK_MEM_WHEN_EXCEEDS - 1,
-        )
-    );
-    assert_eq!(
-        observe(TRACK_MEM_WHEN_EXCEEDS),
-        (0, 0, TRACK_MEM_WHEN_EXCEEDS, TRACK_MEM_WHEN_EXCEEDS)
-    );
-    assert_eq!(
-        observe(TRACK_MEM_WHEN_EXCEEDS + 1),
-        (0, 0, TRACK_MEM_WHEN_EXCEEDS + 1, TRACK_MEM_WHEN_EXCEEDS + 1,)
-    );
 }

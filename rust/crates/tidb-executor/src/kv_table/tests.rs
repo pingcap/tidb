@@ -15,7 +15,7 @@
 use tidb_kv::staged_writes::{StagedKey, StagedWrites};
 use super::*;
 use tidb_table::tables::{DupKeyCheckMode, PessimisticLazyDupKeyCheckMode};
-use tidb_tablecodec::table_key::{get_table_handle_key_range, RecordHandle};
+use tidb_tablecodec::table_key::{get_table_handle_key_range, TableHandle};
 use tidb_datatype::{FieldType, FieldTypeCode};
 
 /// Go `tables.IterRecords`: the table's records in key order.
@@ -791,7 +791,7 @@ fn a_nonpublic_index_is_written_by_its_backfill_state() {
             .clone();
         let zone = tidb_datatype::SessionTimeZone::utc();
         let key = table
-            .index_entry_keys(&index, &row, &handle, table.table_id(), &zone)
+            .index_entries_for_write(&index, &row, &handle, table.table_id(), &zone)
             .unwrap()
             .remove(0)
             .key;
@@ -864,7 +864,7 @@ fn a_key_a_ddl_may_be_merging_is_locked() {
         let rows = [[Datum::Int(1), Datum::Null], [Datum::Int(1), Datum::Int(20)]];
         let keys = rows.each_ref().map(|row| {
             let zone = tidb_datatype::SessionTimeZone::utc();
-            let entries = table.index_entry_keys(&index, row, &handle, table.table_id(), &zone).unwrap();
+            let entries = table.index_entries_for_write(&index, row, &handle, table.table_id(), &zone).unwrap();
             tidb_kv::Key::from_bytes(entries[0].key.clone())
         });
         let is_locked = |store: &dyn TableStorage, key| store.get_flags(key).is_some_and(|flags| flags.has_need_locked());
@@ -1105,11 +1105,11 @@ fn insert_encodes_real_bytes_and_scan_decodes() {
 #[test]
 fn record_keys_are_the_real_format() {
     // t{tid}_r + memcomparable handle: 19 bytes, 't' prefix.
-    let key = encode_row_key_with_handle(42, &RecordHandle::Int(1));
+    let key = encode_row_key_with_handle(42, &TableHandle::Int(1));
     assert_eq!(key[0], b't');
     assert!(key.len() > 10);
     // Keys sort by handle within the table range.
-    let k2 = encode_row_key_with_handle(42, &RecordHandle::Int(2));
+    let k2 = encode_row_key_with_handle(42, &TableHandle::Int(2));
     assert!(key < k2);
     let (low, high) = get_table_handle_key_range(42);
     assert!(low < key && key < high);
@@ -1249,7 +1249,7 @@ fn a_key_changed_only_in_letter_case_is_removed_and_added() {
 #[test]
 fn staged_writes_answers_the_same_regardless_of_key_width() {
     let staged = StagedWrites::default();
-    let short_key = encode_row_key_with_handle(1, &RecordHandle::Int(7));
+    let short_key = encode_row_key_with_handle(1, &TableHandle::Int(7));
     let long_key = vec![b'x'; 64];
 
     assert!(!staged.has_dirty_content(1));
@@ -1283,7 +1283,7 @@ fn staged_writes_answers_the_same_regardless_of_key_width() {
 /// the `Vec<u8>` this replaces.
 #[test]
 fn a_plain_integer_handle_key_stays_inline() {
-    let key = encode_row_key_with_handle(1, &RecordHandle::Int(7));
+    let key = encode_row_key_with_handle(1, &TableHandle::Int(7));
     let staged_key = StagedKey::from_slice(&key);
     assert!(
         !staged_key.spilled(),

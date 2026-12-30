@@ -13,6 +13,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::pd::retry::RetryClientTrait;
+use crate::pd::{GetRegionOp, GetStoreOp};
 use crate::proto::{keyspacepb, metapb, pdpb};
 use crate::region::{RegionId, RegionWithLeader, StoreId};
 use crate::request::{ApiV1Codec, ApiV2Codec, KeyMode};
@@ -103,62 +104,32 @@ where
         self.inner.cluster_id().await
     }
 
-    async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
-        let key = self.codec.encode_region_key(&key);
-        let region = self.inner.clone().get_region(key).await?;
-        self.codec.decode_region(region)
-    }
-
-    async fn get_region_with_buckets(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
-        let key = self.codec.encode_region_key(&key);
-        let region = self.inner.clone().get_region_with_buckets(key).await?;
-        self.codec.decode_region(region)
-    }
-
-    async fn get_region_for_cache(
+    async fn get_region(
         self: Arc<Self>,
         key: Vec<u8>,
-        previous: bool,
-        leader_only: bool,
+        options: GetRegionOp,
     ) -> Result<RegionWithLeader> {
         let key = self.codec.encode_region_key(&key);
-        let region = self
-            .inner
-            .clone()
-            .get_region_for_cache(key, previous, leader_only)
-            .await?;
+        let region = self.inner.clone().get_region(key, options).await?;
         self.codec.decode_region(region)
     }
 
-    async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
-        let key = self.codec.encode_region_key(&key);
-        let region = self.inner.clone().get_prev_region(key).await?;
-        self.codec.decode_region(region)
-    }
-
-    async fn get_prev_region_with_buckets(
+    async fn get_prev_region(
         self: Arc<Self>,
         key: Vec<u8>,
+        options: GetRegionOp,
     ) -> Result<RegionWithLeader> {
         let key = self.codec.encode_region_key(&key);
-        let region = self.inner.clone().get_prev_region_with_buckets(key).await?;
+        let region = self.inner.clone().get_prev_region(key, options).await?;
         self.codec.decode_region(region)
     }
 
-    async fn get_region_by_id(self: Arc<Self>, region_id: RegionId) -> Result<RegionWithLeader> {
-        let region = self.inner.clone().get_region_by_id(region_id).await?;
-        self.codec.decode_region(region)
-    }
-
-    async fn get_region_by_id_with_buckets(
+    async fn get_region_by_id(
         self: Arc<Self>,
         region_id: RegionId,
+        options: GetRegionOp,
     ) -> Result<RegionWithLeader> {
-        let region = self
-            .inner
-            .clone()
-            .get_region_by_id_with_buckets(region_id)
-            .await?;
+        let region = self.inner.clone().get_region_by_id(region_id, options).await?;
         self.codec.decode_region(region)
     }
 
@@ -167,7 +138,7 @@ where
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: usize,
-        options: super::retry::RegionScanOptions,
+        options: GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         let (start_key, end_key) = self.codec.encode_region_range(&start_key, &end_key);
         self.inner
@@ -183,7 +154,7 @@ where
         self: Arc<Self>,
         ranges: Vec<pdpb::KeyRange>,
         limit: usize,
-        options: super::retry::RegionScanOptions,
+        options: GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         let encoded_ranges = ranges
             .into_iter()
@@ -218,19 +189,16 @@ where
             .await
     }
 
-    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>> {
-        self.inner.clone().get_store(id).await
+    async fn get_store(
+        self: Arc<Self>,
+        id: StoreId,
+        options: GetStoreOp,
+    ) -> Result<Option<metapb::Store>> {
+        self.inner.clone().get_store(id, options).await
     }
 
-    async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
-        self.inner.clone().get_all_stores().await
-    }
-
-    async fn get_all_stores_allowing_router_service(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
-        self.inner
-            .clone()
-            .get_all_stores_allowing_router_service()
-            .await
+    async fn get_all_stores(self: Arc<Self>, options: GetStoreOp) -> Result<Vec<metapb::Store>> {
+        self.inner.clone().get_all_stores(options).await
     }
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
@@ -273,19 +241,14 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::pd::RegionScanOptions;
 
     #[derive(Clone, Debug, PartialEq)]
     enum PdCall {
-        Get(Vec<u8>),
-        CacheLookup(Vec<u8>, bool, bool),
-        GetWithBuckets(Vec<u8>),
-        Prev(Vec<u8>),
-        PrevWithBuckets(Vec<u8>),
-        ById(RegionId),
-        ByIdWithBuckets(RegionId),
+        Get(Vec<u8>, GetRegionOp),
+        Prev(Vec<u8>, GetRegionOp),
+        ById(RegionId, GetRegionOp),
         Scan(Vec<u8>, Vec<u8>, usize),
-        BatchScan(Vec<pdpb::KeyRange>, usize, RegionScanOptions),
+        BatchScan(Vec<pdpb::KeyRange>, usize, GetRegionOp),
         Split(Vec<Vec<u8>>, u64),
     }
 
@@ -313,64 +276,30 @@ mod tests {
             0
         }
 
-        async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
-            self.calls.lock().unwrap().push(PdCall::Get(key));
-            Ok(self.region.clone())
-        }
-
-        async fn get_region_for_cache(
+        async fn get_region(
             self: Arc<Self>,
             key: Vec<u8>,
-            previous: bool,
-            leader_only: bool,
+            options: GetRegionOp,
         ) -> Result<RegionWithLeader> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(PdCall::CacheLookup(key, previous, leader_only));
+            self.calls.lock().unwrap().push(PdCall::Get(key, options));
             Ok(self.region.clone())
         }
 
-        async fn get_region_with_buckets(
+        async fn get_prev_region(
             self: Arc<Self>,
             key: Vec<u8>,
+            options: GetRegionOp,
         ) -> Result<RegionWithLeader> {
-            self.calls.lock().unwrap().push(PdCall::GetWithBuckets(key));
-            Ok(self.region.clone())
-        }
-
-        async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
-            self.calls.lock().unwrap().push(PdCall::Prev(key));
-            Ok(self.region.clone())
-        }
-
-        async fn get_prev_region_with_buckets(
-            self: Arc<Self>,
-            key: Vec<u8>,
-        ) -> Result<RegionWithLeader> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(PdCall::PrevWithBuckets(key));
+            self.calls.lock().unwrap().push(PdCall::Prev(key, options));
             Ok(self.region.clone())
         }
 
         async fn get_region_by_id(
             self: Arc<Self>,
             region_id: RegionId,
+            options: GetRegionOp,
         ) -> Result<RegionWithLeader> {
-            self.calls.lock().unwrap().push(PdCall::ById(region_id));
-            Ok(self.region.clone())
-        }
-
-        async fn get_region_by_id_with_buckets(
-            self: Arc<Self>,
-            region_id: RegionId,
-        ) -> Result<RegionWithLeader> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(PdCall::ByIdWithBuckets(region_id));
+            self.calls.lock().unwrap().push(PdCall::ById(region_id, options));
             Ok(self.region.clone())
         }
 
@@ -379,7 +308,7 @@ mod tests {
             start_key: Vec<u8>,
             end_key: Vec<u8>,
             limit: usize,
-            _options: RegionScanOptions,
+            _options: GetRegionOp,
         ) -> Result<Vec<RegionWithLeader>> {
             self.calls
                 .lock()
@@ -392,7 +321,7 @@ mod tests {
             self: Arc<Self>,
             ranges: Vec<pdpb::KeyRange>,
             limit: usize,
-            options: RegionScanOptions,
+            options: GetRegionOp,
         ) -> Result<Vec<RegionWithLeader>> {
             self.calls
                 .lock()
@@ -417,14 +346,14 @@ mod tests {
             })
         }
 
-        async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>> {
+        async fn get_store(self: Arc<Self>, id: StoreId, _: GetStoreOp) -> Result<Option<metapb::Store>> {
             Ok(Some(metapb::Store {
                 id,
                 ..Default::default()
             }))
         }
 
-        async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+        async fn get_all_stores(self: Arc<Self>, _: GetStoreOp) -> Result<Vec<metapb::Store>> {
             Ok(Vec::new())
         }
 
@@ -474,72 +403,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn region_cache_lookup_preserves_codec_and_leader_only_retry() {
-        let codec = PdRegionCodec::v2(KeyMode::Txn, 7).unwrap();
-        let inner = Arc::new(RecordingPdClient::new(physical_region(codec)));
-        let client = Arc::new(CodecPdClient::new(inner.clone(), codec));
-        for previous in [false, true] {
-            for leader_only in [false, true] {
-                let region = client
-                    .clone()
-                    .get_region_for_cache(b"key".to_vec(), previous, leader_only)
-                    .await
-                    .unwrap();
-                assert_decoded_region(&region);
-            }
-        }
-        assert_eq!(
-            inner.calls(),
-            vec![
-                PdCall::CacheLookup(codec.encode_region_key(b"key"), false, false),
-                PdCall::CacheLookup(codec.encode_region_key(b"key"), false, true),
-                PdCall::CacheLookup(codec.encode_region_key(b"key"), true, false),
-                PdCall::CacheLookup(codec.encode_region_key(b"key"), true, true),
-            ]
-        );
-    }
-
-    #[tokio::test]
     async fn native_codec_pd_client_covers_v2_region_operations() {
         let codec = PdRegionCodec::v2(KeyMode::Txn, 7).unwrap();
         let inner = Arc::new(RecordingPdClient::new(physical_region(codec)));
         let client = Arc::new(CodecPdClient::new(inner.clone(), codec));
         assert_eq!(client.codec(), codec);
 
-        assert_decoded_region(&client.clone().get_region(b"key".to_vec()).await.unwrap());
-        assert_decoded_region(
-            &client
-                .clone()
-                .get_region_with_buckets(b"bucket-key".to_vec())
-                .await
-                .unwrap(),
-        );
-        assert_decoded_region(
-            &client
-                .clone()
-                .get_prev_region(b"prev".to_vec())
-                .await
-                .unwrap(),
-        );
-        assert_decoded_region(
-            &client
-                .clone()
-                .get_prev_region_with_buckets(b"prev-bucket".to_vec())
-                .await
-                .unwrap(),
-        );
-        assert_decoded_region(&client.clone().get_region_by_id(9).await.unwrap());
-        assert_decoded_region(
-            &client
-                .clone()
-                .get_region_by_id_with_buckets(9)
-                .await
-                .unwrap(),
-        );
+        let with_buckets = GetRegionOp { need_buckets: true, ..Default::default() };
+        for options in [GetRegionOp::default(), with_buckets] {
+            let region = client.clone().get_region(b"key".to_vec(), options).await;
+            assert_decoded_region(&region.unwrap());
+            let region = client.clone().get_prev_region(b"prev".to_vec(), options).await;
+            assert_decoded_region(&region.unwrap());
+            let region = client.clone().get_region_by_id(9, options).await;
+            assert_decoded_region(&region.unwrap());
+        }
 
         let scanned = client
             .clone()
-            .scan_regions(b"scan".to_vec(), Vec::new(), 8, RegionScanOptions::default())
+            .scan_regions(b"scan".to_vec(), Vec::new(), 8, GetRegionOp::default())
             .await
             .unwrap();
         assert_decoded_region(&scanned[0]);
@@ -555,7 +437,7 @@ mod tests {
             },
         ];
         let original_ranges = ranges.clone();
-        let options = RegionScanOptions {
+        let options = GetRegionOp {
             need_buckets: true,
             output_must_contain_all_key_range: true,
             ..Default::default()
@@ -592,12 +474,12 @@ mod tests {
         assert_eq!(
             inner.calls(),
             vec![
-                PdCall::Get(codec.encode_region_key(b"key")),
-                PdCall::GetWithBuckets(codec.encode_region_key(b"bucket-key")),
-                PdCall::Prev(codec.encode_region_key(b"prev")),
-                PdCall::PrevWithBuckets(codec.encode_region_key(b"prev-bucket")),
-                PdCall::ById(9),
-                PdCall::ByIdWithBuckets(9),
+                PdCall::Get(codec.encode_region_key(b"key"), GetRegionOp::default()),
+                PdCall::Prev(codec.encode_region_key(b"prev"), GetRegionOp::default()),
+                PdCall::ById(9, GetRegionOp::default()),
+                PdCall::Get(codec.encode_region_key(b"key"), with_buckets),
+                PdCall::Prev(codec.encode_region_key(b"prev"), with_buckets),
+                PdCall::ById(9, with_buckets),
                 PdCall::Scan(scan_start, scan_end, 8),
                 PdCall::BatchScan(expected_ranges, 16, options),
                 PdCall::Split(
@@ -632,7 +514,7 @@ mod tests {
 
         let region = client
             .clone()
-            .get_region(physical_key.clone())
+            .get_region(physical_key.clone(), GetRegionOp::default())
             .await
             .unwrap();
 
@@ -640,7 +522,7 @@ mod tests {
         assert_eq!(region.region.end_key, physical_end);
         assert_eq!(
             inner.calls(),
-            [PdCall::Get(wire.encode_region_key(&physical_key))]
+            [PdCall::Get(wire.encode_region_key(&physical_key), GetRegionOp::default())]
         );
         assert_ne!(
             wire.encode_region_key(&physical_key),
@@ -657,11 +539,11 @@ mod tests {
         assert_decoded_region(
             &raw_client
                 .clone()
-                .get_region(b"raw-key".to_vec())
+                .get_region(b"raw-key".to_vec(), GetRegionOp::default())
                 .await
                 .unwrap(),
         );
-        assert_eq!(raw_inner.calls(), [PdCall::Get(b"raw-key".to_vec())]);
+        assert_eq!(raw_inner.calls(), [PdCall::Get(b"raw-key".to_vec(), GetRegionOp::default())]);
 
         let txn = PdRegionCodec::v1(KeyMode::Txn);
         let txn_inner = Arc::new(RecordingPdClient::new(physical_region(txn)));
@@ -669,13 +551,13 @@ mod tests {
         assert_decoded_region(
             &txn_client
                 .clone()
-                .get_region(b"txn-key".to_vec())
+                .get_region(b"txn-key".to_vec(), GetRegionOp::default())
                 .await
                 .unwrap(),
         );
         assert_eq!(
             txn_inner.calls(),
-            [PdCall::Get(txn.encode_region_key(b"txn-key"))]
+            [PdCall::Get(txn.encode_region_key(b"txn-key"), GetRegionOp::default())]
         );
         assert_ne!(
             raw.encode_region_key(b"same"),

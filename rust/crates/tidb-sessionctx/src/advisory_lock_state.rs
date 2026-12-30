@@ -163,7 +163,7 @@ static INTERNAL_ADVISORY_LOCK_OWNER_ID_ALLOC: std::sync::atomic::AtomicU64 =
 
 impl AdvisoryLockSessionState {
     /// Go `session.getAdvisoryLockOwner`.
-    fn advisory_lock_owner(&mut self) -> u64 {
+    fn get_advisory_lock_owner(&mut self) -> u64 {
         if self.owner_id != 0 {
             return self.owner_id;
         }
@@ -250,7 +250,7 @@ impl AdvisoryLockSession {
             return Ok(());
         }
         let lease = state.service.acquire(name, timeout)?;
-        let owner = state.advisory_lock_owner();
+        let owner = state.get_advisory_lock_owner();
         state.held.insert(
             name.to_owned(),
             HeldLock {

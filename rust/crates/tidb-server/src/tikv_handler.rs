@@ -21,7 +21,6 @@ use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
-use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_domain_core::domain::Domain;
 use tidb_model::table_info::TableInfo;
 use tidb_model::serde_helpers::GoValueSlice;
@@ -143,18 +142,10 @@ impl FlashReplicaDeprecated {
             append_tiflash_replica_info(&mut replica_infos, &tbl_info);
             Ok(false)
         };
+        let store = domain.store.get().ok_or_else(|| "the domain has no store".to_owned())?;
         // Go `executor.GetDropOrTruncateTableInfoFromJobs`' `getTable`.
         let get_table = |start_ts: u64, schema_id: i64, table_id: i64| {
-            let mut snap_meta = domain
-                .get_snapshot_meta(start_ts)
-                .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))?;
-            tidb_infoschema::cluster_catalog::with_meta_reader(&mut snap_meta, |reader| {
-                match reader.table(schema_id, table_id) {
-                    Err(tidb_meta::MetaError::DatabaseNotExists) => Ok(None),
-                    other => other,
-                }
-            })
-            .map_err(DdlPlanError::Meta)
+            tidb_ddl::cluster_ddl::snapshot_table(&**store, start_ts, schema_id, table_id)
         };
         let history = domain
             .ddl_job_history_store
@@ -238,13 +229,13 @@ fn local_profile_time(time: chrono::DateTime<chrono::FixedOffset>) -> tidb_execu
     use chrono::Offset as _;
     let offset = time.offset().local_minus_utc();
     let zone_abbreviation = match tidb_timeutil::system_location() {
-        tidb_timeutil::TimeZone::Named(tz) => {
+        tidb_timeutil::SessionTimeZone::Named(tz) => {
             let local = time.with_timezone(&tz);
             (local.offset().fix().local_minus_utc() == offset).then(|| local.format("%Z").to_string())
         }
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => (offset_secs == offset).then_some(name),
+        tidb_timeutil::SessionTimeZone::Fixed { name, offset_secs } => (offset_secs == offset).then(|| name.into_owned()),
         // chrono names no abbreviation for the process-local zone.
-        tidb_timeutil::TimeZone::Local => None,
+        tidb_timeutil::SessionTimeZone::Local => None,
     };
     tidb_executor::inspection_profile::ProfileTime { time, zone_abbreviation }
 }

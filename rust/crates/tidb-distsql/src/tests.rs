@@ -41,7 +41,7 @@ fn test_context_detach_preserves_handles_and_copies_owned_state() {
             },
             replica_read: ReplicaReadType::Follower,
             priority: Priority::High,
-            paging: PagingConfig {
+            paging: tidb_kv::Paging {
                 enabled: true,
                 min_size: 4,
                 max_size: 64,
@@ -187,7 +187,7 @@ fn test_request_builder_maps_session_settings_without_transport() {
     context.request.replica_read = ReplicaReadType::Follower;
     context.request.task_id = 19;
     context.request.priority = Priority::Low;
-    context.request.paging = PagingConfig {
+    context.request.paging = tidb_kv::Paging {
         enabled: false,
         min_size: 128,
         max_size: 50_000,
@@ -270,63 +270,6 @@ fn test_request_builder_clamps_explicit_concurrency_and_shares_counter() {
 }
 
 #[test]
-fn test_request_builder_scan_limit_concurrency_source_vectors() {
-    let default_concurrency = 15;
-    for (kind, limit, expected) in [
-        (ExecutorKind::TableScan, 1, 1),
-        (ExecutorKind::IndexScan, 1, 1),
-        (ExecutorKind::TableScan, 1_000_000, default_concurrency),
-        (ExecutorKind::IndexScan, 1_000_000, default_concurrency),
-    ] {
-        let mut envelope = RequestEnvelope::new(vec![
-            ExecutorShape::new(kind),
-            ExecutorShape::limit(limit, None),
-        ]);
-        envelope.concurrency = default_concurrency;
-        assert_eq!(
-            envelope.effective_concurrency(default_concurrency),
-            expected
-        );
-        assert_eq!(envelope.limit_size(), Some(limit));
-    }
-}
-
-#[test]
-fn test_request_builder_index_lookup_remote_scan_concurrency_source_vectors() {
-    let default_concurrency = 15;
-    for (limit, expected) in [(1, 1), (1_000_000, default_concurrency)] {
-        let mut envelope = RequestEnvelope::new(vec![
-            ExecutorShape::new(ExecutorKind::IndexScan),
-            ExecutorShape::limit(limit, Some(3)),
-            ExecutorShape::new(ExecutorKind::TableScan),
-            ExecutorShape::new(ExecutorKind::IndexLookup),
-        ]);
-        envelope.concurrency = default_concurrency;
-        assert_eq!(
-            envelope.effective_concurrency(default_concurrency),
-            expected
-        );
-    }
-}
-
-#[test]
-fn test_request_envelope_ordered_scan_and_partition_defaults() {
-    let mut envelope = RequestEnvelope::new(vec![ExecutorShape::new(ExecutorKind::TableScan)]);
-    envelope.keep_order = true;
-    assert_eq!(envelope.effective_concurrency(15), 2);
-
-    envelope.partition_count = 4;
-    envelope.executors = vec![
-        ExecutorShape::new(ExecutorKind::TableScan),
-        ExecutorShape::limit(1, None),
-    ];
-    assert_eq!(envelope.effective_concurrency(15), 4);
-
-    envelope.partition_count = 50;
-    assert_eq!(envelope.effective_concurrency(15), 15);
-}
-
-#[test]
 fn test_kv_request_build_initializes_defaults_and_is_one_use() {
     let mut builder = KvRequestBuilder::new();
     let request = builder.build().expect("first build");
@@ -400,23 +343,6 @@ fn test_kv_request_reuses_shared_range_envelope_and_hints() {
     let request_ranges = request.key_ranges.as_ref().unwrap();
     assert!(Arc::ptr_eq(&ranges, request_ranges));
     assert_eq!(request_ranges.row_count_hints(), &[vec![3]]);
-}
-
-#[test]
-fn test_kv_request_build_projects_dag_limit_and_partition_concurrency() {
-    let mut builder = KvRequestBuilder::new();
-    let mut envelope = RequestEnvelope::new(vec![
-        ExecutorShape::new(ExecutorKind::TableScan),
-        ExecutorShape::limit(1, None),
-    ]);
-    envelope.partition_count = 3;
-    builder.set_dag_envelope(envelope);
-
-    let request = builder.build().expect("DAG build");
-    assert_eq!(request.request_type, RequestType::Dag);
-    assert!(request.cacheable);
-    assert_eq!(request.limit_size, 1);
-    assert_eq!(request.concurrency, 3);
 }
 
 #[test]

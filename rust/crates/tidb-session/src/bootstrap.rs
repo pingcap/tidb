@@ -23,10 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_datatype::Datum;
+use tidb_kv::kv_storage::Storage;
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
-use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
-use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
+use tidb_meta::transaction::{KvTransaction, Mutator};
 
 use crate::mysql_bootstrap::TIDB_SERVER_VERSION_VAR;
 use crate::upgrade_def::CURRENT_BOOTSTRAP_VERSION;
@@ -43,7 +43,7 @@ pub trait UpgradeSession {
     /// Go `GetSessionVars().GlobalVarsAccessor.SetGlobalSysVar`.
     fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), String>;
     /// Go `GetStore()`.
-    fn get_store(&self) -> &dyn UpgradeStore;
+    fn get_store(&self) -> &dyn Storage;
     /// Go `domain.GetDomain(s).DDL().StateSyncer()`.
     fn state_syncer(&self) -> &dyn tidb_ddl_serverstate::Syncer;
     /// Go `Parse`: the statements of `sql` under the session's sql_mode.
@@ -55,174 +55,17 @@ pub trait UpgradeSession {
     fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, MysqlError>;
 }
 
-/// Go `kv.Storage` as the bootstrap and upgrade reach it: each method is one
-/// `kv.RunInNewTxn` over a meta mutator.
-pub trait UpgradeStore {
-    /// Go `Mutator.GetMetadataLock`; `None` is Go's `isNull`.
-    fn get_metadata_lock(&self) -> Result<Option<bool>, String>;
-    /// Go `Mutator.SetMetadataLock`.
-    fn set_metadata_lock(&self, enable: bool) -> Result<(), String>;
-    /// Go `initMDLVariable`'s transaction (35599163cae): applies `policy` to
-    /// the metadata-lock key and answers `(enable, isNull)`.
-    fn init_metadata_lock(&self, policy: crate::upgrade_run::MdlInitPolicy) -> Result<(bool, bool), String> {
-        let stored = if policy == crate::upgrade_run::MdlInitPolicy::ForceEnable {
-            None
-        } else {
-            self.get_metadata_lock()?
-        };
-        let (enable, is_null, write) = crate::upgrade_run::apply_mdl_init_policy(stored, policy);
-        if let Some(value) = write {
-            self.set_metadata_lock(value)?;
-        }
-        Ok((enable, is_null))
-    }
-    /// Go `Mutator.GetDDLTableVersion`.
-    fn get_ddl_table_version(&self) -> Result<i64, String>;
-    /// Go `Reader.GetBootstrapVersion`.
-    fn get_bootstrap_version(&self) -> Result<i64, String>;
-    /// Go `Mutator.FinishBootstrap`.
-    fn finish_bootstrap(&self, version: i64) -> Result<(), String>;
-    /// Go `Reader.GetStarterBootstrapVersion` in `RunInNewTxn(..., false, ...)`.
-    fn get_starter_bootstrap_version(&self) -> Result<i64, String>;
-    /// Go `Mutator.FinishStarterBootstrap` in `RunInNewTxn(..., true, ...)`.
-    fn finish_starter_bootstrap(&self, version: i64) -> Result<(), String>;
-    /// Go `Storage.GetClusterID`.
-    fn get_cluster_id(&self) -> u64;
-    /// Go `meta.NewReader(store.GetSnapshot(ver)).IsLegacyNextGen()`.
-    fn is_legacy_next_gen(&self) -> Result<bool, String>;
-}
-
-/// Go `kv.Storage` over this node's transaction opener.
-pub struct TxnUpgradeStore<'opener, S: StoreClient> {
-    opener: &'opener TikvStorage<S>,
-    timeout: Duration,
-}
-
-impl<'opener, S: StoreClient> TxnUpgradeStore<'opener, S> {
-    /// The store every meta transaction of the upgrade runs on.
-    pub fn new(opener: &'opener TikvStorage<S>, timeout: Duration) -> Self {
-        Self { opener, timeout }
-    }
-
-    fn run_in_new_txn(
-        &self,
-        source_type: &str,
-        retryable: bool,
-        mut body: impl FnMut(
-            &tidb_meta::transaction::Mutator<&mut tidb_store_driver_txn::meta_txn::MetaTxn<S>>,
-        ) -> Result<(), MetaTxnError>,
-    ) -> Result<(), String> {
-        let mut storage = MetaTxnStorage::new(self.opener, self.timeout);
-        let context = tidb_kv::RunInNewTxnContext {
-            request_source: Some(tidb_kv::RequestSource {
-                internal: true,
-                source_type: source_type.to_owned().into(),
-                explicit_source_type: String::new(),
-            }),
-        };
-        tidb_kv::run_in_new_txn(&context, &mut storage, retryable, |transaction| {
-            let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
-            body(&mutator)
-        })
+/// Go `kv.RunInNewTxn` with a meta mutator over the transaction, as the
+/// bootstrap and the upgrade run it.
+pub(crate) fn mutate_meta_in_new_txn(
+    store: &dyn Storage,
+    source_type: &str,
+    retryable: bool,
+    mut body: impl FnMut(&Mutator<KvTransaction<'_>>) -> tidb_meta::Result<()>,
+) -> Result<(), String> {
+    let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), source_type);
+    tidb_kv::run_in_new_txn(&ctx, store, retryable, |_, txn| Ok(body(&Mutator::new(KvTransaction::new(txn)))?))
         .map_err(|error| error.to_string())
-    }
-}
-
-impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
-    fn get_metadata_lock(&self) -> Result<Option<bool>, String> {
-        let mut enable = None;
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
-            enable = mutator.get_metadata_lock().map_err(MetaTxnError::from)?;
-            Ok(())
-        })?;
-        Ok(enable)
-    }
-
-    fn set_metadata_lock(&self, enable: bool) -> Result<(), String> {
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
-            mutator.set_metadata_lock(enable).map_err(MetaTxnError::from)
-        })
-    }
-
-    fn init_metadata_lock(&self, policy: crate::upgrade_run::MdlInitPolicy) -> Result<(bool, bool), String> {
-        // Go applies the policy in one transaction.
-        let (mut enable, mut is_null) = (false, false);
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
-            let stored = if policy == crate::upgrade_run::MdlInitPolicy::ForceEnable {
-                None
-            } else {
-                mutator.get_metadata_lock().map_err(MetaTxnError::from)?
-            };
-            let write;
-            (enable, is_null, write) = crate::upgrade_run::apply_mdl_init_policy(stored, policy);
-            match write {
-                Some(value) => mutator.set_metadata_lock(value).map_err(MetaTxnError::from),
-                None => Ok(()),
-            }
-        })?;
-        Ok((enable, is_null))
-    }
-
-    fn get_ddl_table_version(&self) -> Result<i64, String> {
-        let mut transaction = self.opener.begin().map_err(|error| error.to_string())?;
-        let version = {
-            let mut snapshot =
-                tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot::new(
-                    &mut *transaction,
-                    self.timeout,
-                );
-            crate::mysql_bootstrap::get_ddl_table_version(&mut snapshot)
-                .map_err(|error| error.to_string())?
-        };
-        transaction
-            .rollback()
-            .map_err(|error| error.to_string())?;
-        Ok(version)
-    }
-
-    fn get_bootstrap_version(&self) -> Result<i64, String> {
-        let mut version = 0;
-        // Go `mustGetStoreBootstrapVersion`: `RunInNewTxn(..., true, ...)`.
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            version = mutator.get_bootstrap_version().map_err(MetaTxnError::from)?;
-            Ok(())
-        })?;
-        Ok(version)
-    }
-
-    fn finish_bootstrap(&self, version: i64) -> Result<(), String> {
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            mutator.finish_bootstrap(version).map_err(MetaTxnError::from)
-        })
-    }
-
-    fn get_starter_bootstrap_version(&self) -> Result<i64, String> {
-        let mut version = 0;
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, false, |mutator| {
-            version = mutator.get_starter_bootstrap_version().map_err(MetaTxnError::from)?;
-            Ok(())
-        })?;
-        Ok(version)
-    }
-
-    fn finish_starter_bootstrap(&self, version: i64) -> Result<(), String> {
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            mutator.finish_starter_bootstrap(version).map_err(MetaTxnError::from)
-        })
-    }
-
-    fn get_cluster_id(&self) -> u64 {
-        self.opener.cluster_id()
-    }
-
-    fn is_legacy_next_gen(&self) -> Result<bool, String> {
-        let mut legacy = false;
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            legacy = mutator.is_legacy_next_gen().map_err(MetaTxnError::from)?;
-            Ok(())
-        })?;
-        Ok(legacy)
-    }
 }
 
 /// Go `initLegacyECDSASessionToken`: loads the one-way compatibility gate.
@@ -232,20 +75,17 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
 /// # Errors
 ///
 /// The meta transaction failed.
-pub fn init_legacy_ecdsa_session_token<S: StoreClient>(
-    store: &TxnUpgradeStore<'_, S>,
-    bootstrap: bool,
-) -> Result<(), String> {
+pub fn init_legacy_ecdsa_session_token(store: &dyn Storage, bootstrap: bool) -> Result<(), String> {
     if tidb_config_kerneltype::is_next_gen() {
         return Ok(());
     }
     let mut disabled = false;
-    store.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
+    mutate_meta_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
         if bootstrap {
             disabled = true;
-            return mutator.set_legacy_ecdsa_session_token_disabled().map_err(MetaTxnError::from);
+            return mutator.set_legacy_ecdsa_session_token_disabled();
         }
-        disabled = mutator.get_legacy_ecdsa_session_token_disabled().map_err(MetaTxnError::from)?;
+        disabled = mutator.get_legacy_ecdsa_session_token_disabled()?;
         Ok(())
     })?;
     if disabled {
@@ -297,7 +137,7 @@ pub(crate) fn execute_internal(
 /// second).
 pub fn check_bootstrapped(s: &mut dyn UpgradeSession) -> Result<bool, String> {
     //  Check if system db exists.
-    if let Err(error) = execute_internal(s, "USE %n", &[SqlArg::String(b"mysql")]) {
+    if let Err(error) = execute_internal(s, "USE %n", &[SqlArg::string(b"mysql")]) {
         if error.code != tidb_mysql::errors::errcode::ErrBadDB {
             return Err(format!("check bootstrap error: {}", error.error_string()));
         }
@@ -366,7 +206,7 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
 			Super_priv,Create_tmp_table_priv,Lock_tables_priv,Execute_priv,Create_view_priv,Show_view_priv,Operate_view_priv,Create_routine_priv,Alter_routine_priv,Index_priv,Create_user_priv,Event_priv,Repl_slave_priv,Repl_client_priv,Trigger_priv,Create_role_priv,Drop_role_priv,Account_locked,
 		    Shutdown_priv,Reload_priv,FILE_priv,Config_priv,Create_Tablespace_Priv,User_attributes,Token_issuer) VALUES
 		("localhost", "root", %?, "auth_socket", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "Y", "Y", null, "")"#,
-            &[SqlArg::String(user.name.as_bytes())],
+            &[SqlArg::string(user.name.as_bytes())],
         )?;
     } else {
         must_execute(
@@ -401,20 +241,20 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
         s,
         r#"INSERT HIGH_PRIORITY INTO %n.%n VALUES(%?, %?, "Bootstrap flag. Do not delete.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?"#,
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(BOOTSTRAPPED_VAR.as_bytes()),
-            SqlArg::String(VAR_TRUE.as_bytes()),
-            SqlArg::String(VAR_TRUE.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(BOOTSTRAPPED_VAR.as_bytes()),
+            SqlArg::string(VAR_TRUE.as_bytes()),
+            SqlArg::string(VAR_TRUE.as_bytes()),
         ],
     )?;
     must_execute(
         s,
         r#"INSERT HIGH_PRIORITY INTO %n.%n VALUES(%?, %?, "Bootstrap version. Do not delete.")"#,
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(TIDB_SERVER_VERSION_VAR.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(TIDB_SERVER_VERSION_VAR.as_bytes()),
             SqlArg::Signed(CURRENT_BOOTSTRAP_VERSION),
         ],
     )?;
@@ -453,9 +293,9 @@ pub(crate) fn get_tidb_var(
         s,
         "SELECT HIGH_PRIORITY VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME= %?",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(name.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(name.as_bytes()),
         ],
     )?;
     let Some(row) = rows.first() else {
@@ -498,9 +338,9 @@ pub(crate) fn init_global_variable_if_not_exists(
         s,
         "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(name.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(name.as_bytes()),
         ],
     )
     .map_err(|error| error.error_string())?;
@@ -512,9 +352,9 @@ pub(crate) fn init_global_variable_if_not_exists(
         s,
         "INSERT HIGH_PRIORITY IGNORE INTO %n.%n VALUES (%?, %?);",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(name.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(name.as_bytes()),
             val,
         ],
     )
@@ -528,12 +368,12 @@ pub(crate) fn write_oom_action(s: &mut dyn UpgradeSession) -> UpgradeResult {
         s,
         "INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(TIDB_DEF_OOM_ACTION.as_bytes()),
-            SqlArg::String(log.as_bytes()),
-            SqlArg::String(comment.as_bytes()),
-            SqlArg::String(log.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(TIDB_DEF_OOM_ACTION.as_bytes()),
+            SqlArg::string(log.as_bytes()),
+            SqlArg::string(comment.as_bytes()),
+            SqlArg::string(log.as_bytes()),
         ],
     )
 }
@@ -546,9 +386,9 @@ pub(crate) fn update_bootstrap_ver(s: &mut dyn UpgradeSession) -> UpgradeResult 
         s,
         r#"INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "TiDB bootstrap version.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?"#,
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(TIDB_SERVER_VERSION_VAR.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(TIDB_SERVER_VERSION_VAR.as_bytes()),
             SqlArg::Signed(CURRENT_BOOTSTRAP_VERSION),
             SqlArg::Signed(CURRENT_BOOTSTRAP_VERSION),
         ],

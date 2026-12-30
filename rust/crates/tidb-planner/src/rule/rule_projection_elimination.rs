@@ -44,7 +44,7 @@ fn replacement_of<'r>(column: &Column, replace: &'r ColumnReplacements) -> Optio
 
 /// Go `ResolveColumnAndReplace`: replaces `column` in place, keeping its own
 /// type and IN-operand mark; whether it was replaced.
-fn resolve_column(column: &mut Column, replace: &ColumnReplacements) -> bool {
+fn resolve_column_and_replace(column: &mut Column, replace: &ColumnReplacements) -> bool {
     let Some(replacement) = replacement_of(column, replace) else {
         return false;
     };
@@ -59,8 +59,8 @@ fn resolve_column(column: &mut Column, replace: &ColumnReplacements) -> bool {
 /// Go `ResolveExprAndReplace`, in place; whether anything was replaced.
 fn resolve_expression(expression: &mut Expression, replace: &ColumnReplacements) -> bool {
     match expression {
-        Expression::Column(column) => resolve_column(column, replace),
-        Expression::CorrelatedColumn(correlated) => resolve_column(&mut correlated.column, replace),
+        Expression::Column(column) => resolve_column_and_replace(column, replace),
+        Expression::CorrelatedColumn(correlated) => resolve_column_and_replace(&mut correlated.column, replace),
         Expression::ScalarFunction(function) => resolve_scalar_function(function, replace),
         Expression::Constant(_) | Expression::ScalarSubQuery(_) => false,
     }
@@ -93,7 +93,7 @@ fn replace_operator_expressions(plan: &mut LogicalPlan, replace: &ColumnReplacem
         LogicalPlan::Apply(apply) => {
             replace_join_expressions(&mut apply.join, replace);
             for correlated in &mut apply.cor_cols {
-                resolve_column(&mut correlated.column, replace);
+                resolve_column_and_replace(&mut correlated.column, replace);
             }
         }
         LogicalPlan::Aggregation(aggregation) => {
@@ -126,10 +126,10 @@ fn replace_operator_expressions(plan: &mut LogicalPlan, replace: &ColumnReplacem
                 }
             }
             for item in &mut window.partition_by {
-                resolve_column(&mut item.col, replace);
+                resolve_column_and_replace(&mut item.col, replace);
             }
             for item in &mut window.order_by {
-                resolve_column(&mut item.col, replace);
+                resolve_column_and_replace(&mut item.col, replace);
             }
             if let Some(frame) = &mut window.frame {
                 for bound in [frame.start.as_mut(), frame.end.as_mut()]
@@ -195,7 +195,7 @@ fn replace_schema_columns(plan: &mut LogicalPlan, replace: &ColumnReplacements) 
         return;
     };
     for column in &mut schema.columns {
-        resolve_column(column, replace);
+        resolve_column_and_replace(column, replace);
     }
     plan.base_mut().base.set_schema(Some(schema));
 }
@@ -310,7 +310,7 @@ impl OwnedRewrite for ProjectionRewrite<'_> {
 
         if let LogicalPlan::Projection(projection) = node {
             let mut projection = merge_adjacent_projections(*projection, self.builder);
-            if can_eliminate && projection.can_be_eliminated_loose() {
+            if can_eliminate && projection.can_projection_be_eliminated_loose() {
                 if let Some(schema) = projection.base.base.schema() {
                     for (column, expression) in schema.columns.iter().zip(projection.exprs.iter()) {
                         let Expression::Column(replacement) = expression else {
@@ -485,14 +485,14 @@ mod tests {
 mod apply_schema_tests {
     
 
-    use tidb_planner_core_base::LogicalJoinType;
+    use tidb_planner_core_base::JoinType;
     use tidb_planner_core_operator_logicalop::join::LogicalJoin;
     use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
 
     use tidb_planner_core_operator_logicalop::build_logical_join_schema;
 
-    fn childless_join(join_type: LogicalJoinType) -> LogicalPlan {
+    fn childless_join(join_type: JoinType) -> LogicalPlan {
         LogicalPlan::Join(Box::new(LogicalJoin::new(
             BaseLogicalPlan::with_id(1, "Join", 0),
             join_type,
@@ -501,10 +501,10 @@ mod apply_schema_tests {
 
     #[test]
     fn a_childless_apply_join_panics_when_rebuilding_its_schema_like_go() {
-        let plan = childless_join(LogicalJoinType::LeftOuter);
+        let plan = childless_join(JoinType::LeftOuter);
         // Go `BuildLogicalJoinSchema` indexes `join.Children()[0]`.
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            build_logical_join_schema(LogicalJoinType::LeftOuter, &plan)
+            build_logical_join_schema(JoinType::LeftOuter, &plan)
         }))
         .is_err());
     }
@@ -522,8 +522,8 @@ mod apply_schema_tests {
                 row_count: 0,
             })),
         ]);
-        let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
+        let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(base, JoinType::Inner)));
         // Go indexes both children, then `MergeSchema(nil, nil)` returns nil.
-        assert!(build_logical_join_schema(LogicalJoinType::Inner, &plan).is_none());
+        assert!(build_logical_join_schema(JoinType::Inner, &plan).is_none());
     }
 }

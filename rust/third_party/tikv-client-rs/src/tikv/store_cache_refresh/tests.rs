@@ -11,7 +11,7 @@ use futures::FutureExt as _;
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::pd::{CodecPdClient, PdRegionCodec, RegionScanOptions};
+use crate::pd::{CodecPdClient, GetRegionOp, GetStoreOp, PdRegionCodec};
 use crate::proto::keyspacepb;
 use crate::region::{RegionId, RegionWithLeader};
 use crate::request::KeyMode;
@@ -36,21 +36,21 @@ impl RetryClientTrait for ClusterPd {
     async fn cluster_id(&self) -> u64 {
         1
     }
-    async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+    async fn get_region(self: Arc<Self>, key: Vec<u8>, _: GetRegionOp) -> Result<RegionWithLeader> {
         let (region, leader, ..) = self.cluster.region_by_key(&key).expect("the cluster covers every key");
         Ok(with_leader(region, leader))
     }
-    async fn get_prev_region(self: Arc<Self>, _: Vec<u8>) -> Result<RegionWithLeader> {
+    async fn get_prev_region(self: Arc<Self>, _: Vec<u8>, _: GetRegionOp) -> Result<RegionWithLeader> {
         unreachable!("no refresh looks a region up by its end")
     }
-    async fn get_region_by_id(self: Arc<Self>, _: RegionId) -> Result<RegionWithLeader> {
+    async fn get_region_by_id(self: Arc<Self>, _: RegionId, _: GetRegionOp) -> Result<RegionWithLeader> {
         unreachable!("no refresh looks a region up by its id")
     }
     async fn batch_scan_regions(
         self: Arc<Self>,
         ranges: Vec<pdpb::KeyRange>,
         limit: usize,
-        _: RegionScanOptions,
+        _: GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         self.batches.lock().unwrap().push((Instant::now(), limit));
         let mut regions = self.cluster.scan_regions(&ranges[0].start_key, &ranges[0].end_key, limit);
@@ -61,10 +61,10 @@ impl RetryClientTrait for ClusterPd {
         }
         Ok(regions.into_iter().map(|region| with_leader(region.0, Some(region.1))).collect())
     }
-    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>> {
+    async fn get_store(self: Arc<Self>, id: StoreId, _: GetStoreOp) -> Result<Option<metapb::Store>> {
         Ok(self.cluster.store(id))
     }
-    async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+    async fn get_all_stores(self: Arc<Self>, _: GetStoreOp) -> Result<Vec<metapb::Store>> {
         Ok(self.cluster.all_stores())
     }
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {

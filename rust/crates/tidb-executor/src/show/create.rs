@@ -32,12 +32,6 @@ fn push_column_comment(clause: &mut String, column: &tidb_table::column::Column)
     clause.push('\'');
 }
 
-/// An adapter over `escape_identifier`: Go `stringutil.Escape`: double-quoted under `ANSI_QUOTES`, backtick-quoted
-/// otherwise, with the quote character doubled inside.
-pub fn escape_name(name: &str, ansi_quotes: bool) -> String {
-    tidb_ddl_build::partition::escape_identifier(name, ansi_quotes)
-}
-
 /// Go `ConstructResultOfShowCreateView`.
 ///
 /// Go always prints the full preamble, including the defaults the statement
@@ -47,7 +41,7 @@ pub fn escape_name(name: &str, ansi_quotes: bool) -> String {
 /// The definer is the account its login matched when the view was created
 /// with `CURRENT_USER`, else the name as written; ``@`` for one created by a
 /// session with no user.
-pub fn construct_result_of_show_create_view(table: &tidb_model::TableInfo, ansi_quotes: bool) -> String {
+pub fn construct_result_of_show_create_view(table: &tidb_model::TableInfo, sql_mode: tidb_mysql::SqlMode) -> String {
     let view = table.view.as_ref().expect("SHOW CREATE VIEW reads a view").read();
     let (user, host) = match view.definer.as_deref() {
         Some(definer) if definer.auth_username.is_empty() || definer.auth_hostname.is_empty() => {
@@ -59,16 +53,16 @@ pub fn construct_result_of_show_create_view(table: &tidb_model::TableInfo, ansi_
     let mut out = format!(
         "CREATE ALGORITHM={} DEFINER={}@{} SQL SECURITY {} VIEW {} (",
         view.algorithm.sql(),
-        escape_name(user, ansi_quotes),
-        escape_name(host, ansi_quotes),
+        tidb_stringutil::escape(user, sql_mode),
+        tidb_stringutil::escape(host, sql_mode),
         view.security.sql(),
-        escape_name(table.name.original(), ansi_quotes),
+        tidb_stringutil::escape(table.name.original(), sql_mode),
     );
     for (index, column) in table.columns.iter_deref().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
-        out.push_str(&escape_name(column.read().name.original(), ansi_quotes));
+        out.push_str(&tidb_stringutil::escape(column.read().name.original(), sql_mode));
     }
     out.push_str(") AS ");
     out.push_str(&view.select_stmt);
@@ -94,7 +88,7 @@ fn format_full_text_index_field(
 ) -> String {
     use tidb_model::index::{full_text_parser_type, FullTextNgramOption};
     let option = &field.index_field_option;
-    let parser_name = tidb_model::index::full_text_parser_sql_name(&option.analyzer_type);
+    let parser_name = tidb_model::index::sql_name(&option.analyzer_type);
     match option.analyzer_type.as_str() {
         full_text_parser_type::NGRAM_V1 => {
             let default = FullTextNgramOption {
@@ -143,7 +137,7 @@ fn index_part_text(
     table: &crate::TableCommon,
     offset: usize,
     prefix_length: i64,
-    ansi_quotes: bool,
+    sql_mode: tidb_mysql::SqlMode,
 ) -> String {
     let column = &table.columns()[offset];
     match column
@@ -153,11 +147,11 @@ fn index_part_text(
     {
         Some(generated) => format!("({})", generated.expr_text),
         None if prefix_length == tidb_datatype::UNSPECIFIED_LENGTH => {
-            escape_name(column.read().name.original(), ansi_quotes)
+            tidb_stringutil::escape(column.read().name.original(), sql_mode)
         }
         None => format!(
             "{}({prefix_length})",
-            escape_name(column.read().name.original(), ansi_quotes)
+            tidb_stringutil::escape(column.read().name.original(), sql_mode)
         ),
     }
 }
@@ -185,7 +179,7 @@ pub fn construct_result_of_show_create_table(
     with_allocators: bool,
     masking_policies: &[tidb_model::MaskingPolicyInfo],
 ) -> Result<String, DriverError> {
-    let ansi_quotes = ctx.sql_mode().ansi_quotes;
+    let sql_mode = ctx.sql_mode();
     // Go `ConstructResultOfShowCreateTable` (`executor/show.go:1073`): the
     // header names the table's kind, and the two temporary spellings are NOT
     // symmetric -- a global one prints `GLOBAL TEMPORARY` while a local one
@@ -194,16 +188,16 @@ pub fn construct_result_of_show_create_table(
         tidb_model::TempTableType::GLOBAL => {
             format!(
                 "CREATE GLOBAL TEMPORARY TABLE {} (\n",
-                escape_name(name, ansi_quotes)
+                tidb_stringutil::escape(name, sql_mode)
             )
         }
         tidb_model::TempTableType::LOCAL => {
             format!(
                 "CREATE TEMPORARY TABLE {} (\n",
-                escape_name(name, ansi_quotes)
+                tidb_stringutil::escape(name, sql_mode)
             )
         }
-        _ => format!("CREATE TABLE {} (\n", escape_name(name, ansi_quotes)),
+        _ => format!("CREATE TABLE {} (\n", tidb_stringutil::escape(name, sql_mode)),
     };
     let mut clauses: Vec<String> = Vec::with_capacity(table.columns().len() + 1);
 
@@ -211,10 +205,10 @@ pub fn construct_result_of_show_create_table(
     // Only the VISIBLE columns get a definition line: the hidden column an
     // expression index was rewritten into is printed as the index's
     // expression instead, below.
-    for (offset, column) in table.visible_columns() {
+    for (offset, column) in table.visible_cols() {
         let mut clause = format!(
             "  {} {}",
-            escape_name(column.read().name.original(), ansi_quotes),
+            tidb_stringutil::escape(column.read().name.original(), sql_mode),
             column.read().field_type.type_desc(strict_integer_display_width())
         );
         clause.push_str(&column_charset_clause(&column.read().field_type, table_charset));
@@ -339,7 +333,7 @@ pub fn construct_result_of_show_create_table(
             {
                 clause.push_str(&format!(
                     " /* MASKING POLICY {} {} */",
-                    escape_name(policy.name.original(), ansi_quotes),
+                    tidb_stringutil::escape(policy.name.original(), sql_mode),
                     policy.status
                 ));
             }
@@ -369,7 +363,7 @@ pub fn construct_result_of_show_create_table(
     if primary_emitted_from_handles {
         let columns = handle_columns
             .iter()
-            .map(|offset| escape_name(&table.columns()[*offset].read().name.original(), ansi_quotes))
+            .map(|offset| tidb_stringutil::escape(&table.columns()[*offset].read().name.original(), sql_mode))
             .collect::<Vec<_>>()
             .join(",");
         clauses.push(format!(
@@ -424,14 +418,14 @@ pub fn construct_result_of_show_create_table(
             let info = info.read();
             info.parser_type.is_empty() && info.index_fields.as_ref().is_some_and(|fields| !fields.is_empty())
         });
-        let no_backslash_escapes = ctx.sql_mode().no_backslash_escapes;
+        let no_backslash_escapes = ctx.sql_mode().has_no_backslash_escapes_mode();
         let table = if is_hypo { hypo_table.as_ref().unwrap_or(table) } else { table };
         let columns = index
             .column_offsets
             .iter()
             .enumerate()
             .map(|(position, offset)| {
-                let mut text = index_part_text(table, *offset, index.prefix_length(position), ansi_quotes);
+                let mut text = index_part_text(table, *offset, index.prefix_length(position), sql_mode);
                 if full_text_column_syntax {
                     let column_id = table.columns()[*offset].read().id;
                     let full_text_info = index.read().full_text_info.clone().expect("checked above");
@@ -449,7 +443,7 @@ pub fn construct_result_of_show_create_table(
             .join(",");
         // Go `if idxInfo.Primary`.
         let primary = index.read().primary;
-        let name = escape_name(index.read().name.original(), ansi_quotes);
+        let name = tidb_stringutil::escape(index.read().name.original(), sql_mode);
         let vector_info = index.read().vector_info.clone();
         let full_text_info = index.read().full_text_info.clone();
         let inverted_info = index.read().inverted_info.is_some();
@@ -535,14 +529,14 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
             .cols
             .snapshot()
             .iter()
-            .map(|name| escape_name(name.original(), ansi_quotes))
+            .map(|name| tidb_stringutil::escape(name.original(), sql_mode))
             .collect::<Vec<_>>()
             .join(",");
         let referenced = foreign_key
             .ref_cols
             .snapshot()
             .iter()
-            .map(|name| escape_name(name.original(), ansi_quotes))
+            .map(|name| tidb_stringutil::escape(name.original(), sql_mode))
             .collect::<Vec<_>>()
             .join(",");
         // Go `pkg/executor/show.go`: the referenced table is qualified with
@@ -555,17 +549,17 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
             if foreign_key.ref_schema.original().is_empty()
                 || foreign_key.ref_schema.original().go_lower_eq(database)
             {
-                escape_name(foreign_key.ref_table.original(), ansi_quotes)
+                tidb_stringutil::escape(foreign_key.ref_table.original(), sql_mode)
             } else {
                 format!(
                     "{}.{}",
-                    escape_name(foreign_key.ref_schema.original(), ansi_quotes),
-                    escape_name(foreign_key.ref_table.original(), ansi_quotes)
+                    tidb_stringutil::escape(foreign_key.ref_schema.original(), sql_mode),
+                    tidb_stringutil::escape(foreign_key.ref_table.original(), sql_mode)
                 )
             };
         let mut clause = format!(
             "  CONSTRAINT {} FOREIGN KEY ({columns}) REFERENCES {target} ({referenced})",
-            escape_name(foreign_key.name.original(), ansi_quotes),
+            tidb_stringutil::escape(foreign_key.name.original(), sql_mode),
         );
         if foreign_key.on_delete != 0 {
             clause.push_str(&format!(
@@ -595,7 +589,7 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     {
         let mut clause = format!(
             "  CONSTRAINT {} CHECK (({}))",
-            escape_name(constraint.name.original(), ansi_quotes),
+            tidb_stringutil::escape(constraint.name.original(), sql_mode),
             constraint.expr_string
         );
         if !constraint.enforced {
@@ -718,7 +712,7 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     // carrying placement still loads on a parser that does not know it.
     out.push_str(&tidb_ddl_build::partition::partition_placement_text(
         table.placement_policy().as_ref(),
-        ansi_quotes,
+        sql_mode,
     ));
     if table.is_cached() {
         out.push_str(" /* CACHED ON */");
@@ -730,23 +724,23 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
         out.push_str(&format!(" /*T![affinity] AFFINITY='{}' */", affinity.level));
     }
     if let Some(partition) = table.meta().read().get_partition_info() {
-        out.push_str(&tidb_ddl_build::partition::append_partition_info(&partition.read(), ansi_quotes));
+        out.push_str(&tidb_ddl_build::partition::append_partition_info(&partition.read(), sql_mode));
     }
     // Go `appendRegionSplitPolicies`: "Region split policies follow the
     // partition clause in the CREATE TABLE grammar".
-    out.push_str(&region_split_text(table, ansi_quotes));
+    out.push_str(&region_split_text(table, sql_mode));
     Ok(out)
 }
 
 /// Go `appendRegionSplitPolicies` (`executor/show.go`):
 /// the table's own, then each index's in index order, each on its own line
 /// behind the `region_split` feature comment.
-fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
+fn region_split_text(table: &crate::TableCommon, sql_mode: tidb_mysql::SqlMode) -> String {
     fn bounds(policy: &tidb_model::RegionSplitPolicy) -> String {
         let values = |values: &[String]| {
             values
                 .iter()
-                .map(|value| split_value_text(value))
+                .map(|value| format_split_value(value))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -770,7 +764,7 @@ fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
         let target = if index.read().name.original() == "PRIMARY" {
             "PRIMARY KEY".to_owned()
         } else {
-            format!("INDEX {}", escape_name(index.read().name.original(), ansi_quotes))
+            format!("INDEX {}", tidb_stringutil::escape(index.read().name.original(), sql_mode))
         };
         text.push_str(&format!(
             "\n/*T![region_split] SPLIT {target} {} */",
@@ -784,14 +778,13 @@ fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
 /// prints the field through the server parser driver's `ExprNode.Format`,
 /// whose string literal is single-quoted (`WrapInSingleQuotes`) with no
 /// charset introducer -- the restored `_UTF8MB4'a'` prints `'a'`.
-fn split_value_text(value: &str) -> String {
+fn format_split_value(value: &str) -> String {
     fn format(expr: &tidb_ast::Expr) -> String {
         match expr {
             tidb_ast::Expr::String(value) | tidb_ast::Expr::CharsetString { value, .. } => {
-                String::from_utf8_lossy(&tidb_datatype::wrap_in_single_quotes(value.as_bytes()))
-                    .into_owned()
+                tidb_datatype::wrap_in_single_quotes(value)
             }
-            tidb_ast::Expr::Unary(tidb_ast::UnaryOp::Minus, inner) => format!("-{}", format(inner)),
+            tidb_ast::Expr::Unary(tidb_ast::Op::Minus, inner) => format!("-{}", format(inner)),
             other => other.format(),
         }
     }
@@ -820,7 +813,7 @@ fn ttl_clause_text(table: &crate::TableCommon) -> String {
     let Some(info) = table.ttl_info() else {
         return String::new();
     };
-    let unit = tidb_model::time_unit_type_keyword(info.interval_time_unit).unwrap_or_default();
+    let unit = tidb_ast::TimeUnitType::from_i64(info.interval_time_unit);
     // Go's "this only happens for a table created in 6.5" fallback, where the
     // job interval had not been introduced yet.
     let job_interval = if info.job_interval.is_empty() {

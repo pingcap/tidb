@@ -13,7 +13,7 @@ use tidb_ddl_copr::{new_cop_context, CopContext, CopContextBase, ExprContext};
 use tidb_ddl_session::DdlSession;
 use tidb_distsql::select_response::{select_response_error, SelectResponseIter};
 use tidb_distsql::select_result_stats::DistSqlStats;
-use tidb_distsql::{DistSQLContext, PagingConfig, QueryResultContext, RequestBuilder, RequestEnvelope, SelectInput};
+use tidb_distsql::{DistSQLContext, QueryResultContext, RequestBuilder, RequestEnvelope, SelectInput};
 use tidb_errctx::{ErrGroup, LevelMap};
 use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 use tidb_expr::expr_to_pb::{expressions_to_pb_list, PbConverter};
@@ -68,7 +68,7 @@ pub fn new_reorg_cop_context(
         .with_expr_pushdown_blacklist(blacklist);
     let push_down_flags = tidb_stmtctx::statement_pushdown::push_down_flags_with_type_flags_and_err_levels(
         eval.type_flags(),
-        LevelMap::strict().with_level(ErrGroup::DividedByZero, eval.division_by_zero_level()),
+        LevelMap::strict().with_err_group_level(ErrGroup::DividedByZero, eval.division_by_zero_level()),
     );
     new_cop_context(Arc::new(ExprContext::new(Arc::new(eval))), push_down_flags, table_info, all_index_info, request_source)
         .map_err(|error| cop_context_error(&error))
@@ -111,7 +111,7 @@ pub(crate) fn new_reorg_dist_sql_ctx(client: Arc<dyn Client>, resource_group_nam
             resource_group_name,
             // Go leaves these at their zero values.
             dist_sql_concurrency: 0,
-            paging: PagingConfig { enabled: false, min_size: 0, max_size: 0, size_bytes: 0 },
+            paging: tidb_kv::Paging { enabled: false, min_size: 0, max_size: 0, size_bytes: 0 },
             ..DistSQLContext::default()
         },
         runtime_stats_coll: Arc::new(RuntimeStatsColl::new(None)),
@@ -229,7 +229,7 @@ pub fn build_dag_pb(
     enable_chunk_rpc: bool,
     select_expr: Option<&Expression>,
 ) -> Result<(tipb::DagRequest, bool), MysqlError> {
-    let (time_zone_name, time_zone_offset) = base.expr_context.eval_ctx().session_zone().dag_zone();
+    let (time_zone_name, time_zone_offset) = base.expr_context.eval_ctx().session_zone().zone();
     let mut dag = tipb::DagRequest {
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),

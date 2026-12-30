@@ -219,28 +219,28 @@ fn key_parse_quotes_control_and_invalid_bytes_like_go() {
 
 #[test]
 fn element_round_trips_and_reports_gos_two_failures() {
-    use tidb_meta::element::{Element, ElementError, ElementKind};
+    use tidb_meta::element::{Element, ElementError, COLUMN_ELEMENT_KEY, INDEX_ELEMENT_KEY};
 
     // Go's two passing rows: `meta.IndexElementKey` and
     // `meta.ColumnElementKey`, each with `ID: 123`.
-    for kind in [ElementKind::Index, ElementKind::Column] {
-        let element = kind.element(123);
-        let encoded = element.encode();
+    for type_key in [INDEX_ELEMENT_KEY, COLUMN_ELEMENT_KEY] {
+        let element = Element { id: 123, type_key: type_key.to_vec() };
+        let encoded = element.encode_element();
         assert_eq!(encoded.len(), 13);
-        assert_eq!(&encoded[..5], kind.type_key());
+        assert_eq!(&encoded[..5], type_key);
         assert_eq!(&encoded[5..], &123_u64.to_be_bytes());
-        assert_eq!(Element::decode(&encoded).unwrap(), element);
+        assert_eq!(Element::decode_element(&encoded).unwrap(), element);
         assert_eq!(
             element.to_string(),
             format!(
                 "ID:123,TypeKey:{}",
-                String::from_utf8_lossy(kind.type_key())
+                String::from_utf8_lossy(type_key)
             )
         );
     }
     // Go reads the id as a `uint64` and casts, so a negative id survives.
-    let negative = ElementKind::Column.element(-1);
-    assert_eq!(Element::decode(&negative.encode()).unwrap(), negative);
+    let negative = Element { id: -1, type_key: COLUMN_ELEMENT_KEY.to_vec() };
+    assert_eq!(Element::decode_element(&negative.encode_element()).unwrap(), negative);
 
     // Go's first failing row: `TypeKey: []byte("_col")`. Go's `EncodeElement`
     // copies it into a ZEROED 13-byte buffer, so the stored prefix is
@@ -250,8 +250,8 @@ fn element_round_trips_and_reports_gos_two_failures() {
         type_key: b"_col".to_vec(),
     };
     assert_eq!(invalid_short.string_bytes(), b"ID:123,TypeKey:_col");
-    let truncated = invalid_short.encode();
-    let error = Element::decode(&truncated).unwrap_err();
+    let truncated = invalid_short.encode_element();
+    let error = Element::decode_element(&truncated).unwrap_err();
     assert_eq!(error, ElementError::Prefix(b"_col\x00".to_vec()));
     assert_eq!(
         error.to_string(),
@@ -264,9 +264,9 @@ fn element_round_trips_and_reports_gos_two_failures() {
         id: 123,
         type_key: b"inexistent".to_vec(),
     }
-    .encode();
+    .encode_element();
     assert_eq!(
-        Element::decode(&foreign).unwrap_err().to_string(),
+        Element::decode_element(&foreign).unwrap_err().to_string(),
         "invalid encoded element key prefix \"inexi\""
     );
 
@@ -283,15 +283,15 @@ fn element_round_trips_and_reports_gos_two_failures() {
 
     // Go's two short-buffer rows.
     assert_eq!(
-        Element::decode(b"_col").unwrap_err().to_string(),
+        Element::decode_element(b"_col").unwrap_err().to_string(),
         "invalid encoded element \"_col\" length 4"
     );
     assert_eq!(
-        Element::decode(b"_col_").unwrap_err().to_string(),
+        Element::decode_element(b"_col_").unwrap_err().to_string(),
         "invalid encoded element \"_col_\" length 5"
     );
     // The length check is `< 13`, so twelve bytes is short and thirteen is
     // exactly enough.
-    assert!(Element::decode(b"_col_\x00\x00\x00\x00\x00\x00\x00").is_err());
-    assert!(Element::decode(b"_col_\x00\x00\x00\x00\x00\x00\x00\x00").is_ok());
+    assert!(Element::decode_element(b"_col_\x00\x00\x00\x00\x00\x00\x00").is_err());
+    assert!(Element::decode_element(b"_col_\x00\x00\x00\x00\x00\x00\x00\x00").is_ok());
 }

@@ -168,7 +168,7 @@ pub(crate) fn split_index_filter_conditions(
 /// at most one closing correlated range) whose ranges the executor rebuilds
 /// for every outer row. Returns the conditions that move, the `remained` ones
 /// left when any does, and the positions of the full-length columns the
-/// equalities pin, for [`mark_const_cols`].
+/// equalities pin, for [`mark_const_col`].
 fn split_correlated_access(
     context: &AccessPathDerivationContext<'_>,
     access_count: usize,
@@ -193,7 +193,7 @@ fn split_correlated_access(
 }
 
 /// Go `markConstCol`: the columns at `positions` hold one value.
-fn mark_const_cols(path: &mut AccessPath, positions: Vec<usize>) {
+fn mark_const_col(path: &mut AccessPath, positions: Vec<usize>) {
     for position in positions {
         if path.const_cols.is_empty() {
             path.const_cols = vec![false; path.idx_cols.len()];
@@ -257,7 +257,7 @@ pub(crate) fn derive_index_path_stats(
         &path.idx_cols,
     );
     path.correlated_access_count = moved.len();
-    mark_const_cols(path, pinned);
+    mark_const_col(path, pinned);
     if !moved.is_empty() {
         path.access_conds.extend(moved);
         path.table_filters = remained.into();
@@ -365,17 +365,13 @@ pub(crate) fn derive_index_path_stats(
 /// Go `GetPKIsHandleCol` (or the `_tidb_rowid` handle) and the type the
 /// integer ranger converts handle ranges to.
 pub(crate) fn table_path_handle(source: &DataSource) -> (Option<&Column>, tidb_datatype::SharedFieldType) {
-    let handle_column = source
-        .base
-        .base
-        .schema()
-        .and_then(|schema| source.get_pk_is_handle_col(schema))
-        .or_else(|| {
-            source
-                .handle_cols
-                .first()
-                .filter(|column| column.id == tidb_model::column::EXTRA_HANDLE_ID)
-        });
+    let handle_column = source.base.base.schema().and_then(|schema| {
+        if source.pk_is_handle() {
+            source.get_pk_is_handle_col(schema)
+        } else {
+            schema.get_extra_handle_column()
+        }
+    });
     let handle_type = handle_column
         .and_then(|column| column.ret_type.clone())
         .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
@@ -444,7 +440,7 @@ pub(crate) fn detach_table_path(
             Some(handle) => tidb_ranger::detacher::detach_conds_for_column(conditions, handle, true),
             None => (Vec::new(), conditions.to_vec()),
         };
-        let built = tidb_ranger::ranger::build_table_range_in(
+        let built = tidb_ranger::ranger::build_table_range(
             &access,
             &handle_type,
             context.range_max_size,
@@ -497,7 +493,7 @@ pub(crate) fn detach_table_path(
         Vec::new()
     };
     path.idx_cols = common_columns;
-    mark_const_cols(path, pinned_cols);
+    mark_const_col(path, pinned_cols);
     path.ranges = detached.ranges.into();
     path.access_conds = detached.access_conds.into();
     path.eq_cond_count = detached.eq_cond_count;

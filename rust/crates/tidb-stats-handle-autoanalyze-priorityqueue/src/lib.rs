@@ -17,6 +17,7 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+pub use tidb_variable::session_vars::PartitionPruneMode;
 
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use serde::{Serialize, Serializer};
@@ -391,7 +392,7 @@ impl AnalysisJob {
     }
 
     /// Go `GetWeight`.
-    pub const fn weight(&self) -> f64 {
+    pub const fn get_weight(&self) -> f64 {
         match self {
             Self::NonPartitioned(job) => job.weight,
             Self::StaticPartitioned(job) => job.weight,
@@ -409,7 +410,7 @@ impl AnalysisJob {
     }
 
     /// Go `GetIndicators`.
-    pub const fn indicators(&self) -> Indicators {
+    pub const fn get_indicators(&self) -> Indicators {
         match self {
             Self::NonPartitioned(job) => job.indicators,
             Self::StaticPartitioned(job) => job.indicators,
@@ -442,7 +443,7 @@ impl AnalysisJob {
 
     /// Go `AsJSON`.
     pub fn as_json(&self) -> AnalysisJobJson {
-        let indicators = self.indicators();
+        let indicators = self.get_indicators();
         let common =
             |kind: &str,
              table_id: i64,
@@ -451,7 +452,7 @@ impl AnalysisJob {
              partition_index_ids: Option<HashMap<i64, Vec<i64>>>| AnalysisJobJson {
                 kind: kind.to_owned(),
                 table_id,
-                weight: self.weight(),
+                weight: self.get_weight(),
                 partition_ids,
                 index_ids,
                 partition_index_ids,
@@ -581,7 +582,7 @@ pub struct PriorityCalculator;
 impl PriorityCalculator {
     /// Go `CalculateWeight`.
     pub fn calculate_weight(self, job: &AnalysisJob) -> f64 {
-        let indicators = job.indicators();
+        let indicators = job.get_indicators();
         let change_ratio = 100.0 * indicators.change_percentage;
         CHANGE_RATIO_WEIGHT * (1.0 + change_ratio).log10()
             + SIZE_WEIGHT * (1.0 - (1.0 + indicators.table_size).log10())
@@ -683,7 +684,7 @@ impl PqHeapImpl {
     pub fn add_or_update(&mut self, job: AnalysisJob) {
         use hashbrown::hash_map::Entry;
 
-        let weight = job.weight();
+        let weight = job.get_weight();
         match self.index.entry(job.table_id()) {
             Entry::Occupied(entry) => {
                 let item = self.jobs[*entry.get()]
@@ -739,7 +740,7 @@ impl PqHeapImpl {
 
     /// Go `getByKey`.
     #[must_use]
-    pub fn get(&self, table_id: i64) -> Option<&AnalysisJob> {
+    pub fn get_by_key(&self, table_id: i64) -> Option<&AnalysisJob> {
         self.index
             .get(&table_id)
             .map(|&slot| &self.heap_job(slot).job)
@@ -837,15 +838,6 @@ impl PqHeapImpl {
     fn heap_job(&self, slot: usize) -> &HeapJob {
         self.jobs[slot].as_ref().expect("indexed job exists")
     }
-}
-
-/// Go `variable.PartitionPruneMode` as consumed by this package.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PartitionPruneMode {
-    /// One queue job per physical partition.
-    Static,
-    /// One queue job per logical partitioned table.
-    Dynamic,
 }
 
 /// Go notifier's only externally returned queue-handler error.
@@ -1068,7 +1060,7 @@ impl AnalysisPriorityQueue {
                     self.push_without_lock(state, job);
                 }
             }
-            PartitionPruneMode::Dynamic => {
+            _ => {
                 let job = self
                     .source
                     .get_non_pseudo_physical_table_stats(table.id)
@@ -1123,7 +1115,7 @@ impl AnalysisPriorityQueue {
         let physical_id = stats.hist_coll.physical_id;
         // The changes of a dynamic partitioned table's partitions always take
         // the first branch, which makes the whole table's job again.
-        let job = match state.heap.get(physical_id).cloned() {
+        let job = match state.heap.get_by_key(physical_id).cloned() {
             None => self.try_create_job(session, factory, stats),
             Some(_) if session.locked_tables.contains(&physical_id) => {
                 let _ = state.heap.delete(physical_id);
@@ -1172,7 +1164,7 @@ impl AnalysisPriorityQueue {
                 }
                 factory.create_static_partition_analysis_job(&table, physical_id, stats)
             }
-            PartitionPruneMode::Dynamic => {
+            _ => {
                 if session.locked_tables.contains(&table.id) {
                     return None;
                 }
@@ -1209,8 +1201,8 @@ impl AnalysisPriorityQueue {
             let partition_stats = get_partition_stats(self.source.as_ref(), &definitions);
             return factory.create_dynamic_partitioned_table_analysis_job(&table, stats, &partition_stats);
         }
-        let mut indicators = old_job.indicators();
-        indicators.change_percentage = factory.change_percentage(stats);
+        let mut indicators = old_job.get_indicators();
+        indicators.change_percentage = factory.calculate_change_percentage(stats);
         indicators.table_size = factory.table_size(stats);
         old_job.set_indicators(indicators);
         Some(old_job)
@@ -1270,8 +1262,8 @@ impl AnalysisPriorityQueue {
                 let _ = state.heap.delete(table_id);
                 continue;
             };
-            let mut indicators = job.indicators();
-            indicators.last_analysis_duration = factory.last_analysis_duration(&stats);
+            let mut indicators = job.get_indicators();
+            indicators.last_analysis_duration = factory.get_table_last_analyze_duration(&stats);
             job.set_indicators(indicators);
             job.set_weight(self.calculator.calculate_weight(&job));
             state.heap.add_or_update(job);
@@ -1496,7 +1488,7 @@ impl AnalysisPriorityQueue {
     pub fn delete(&self, table_id: i64) -> Result<(), QueueError> {
         let mut state = self.lock_state();
         Self::require_initialized(&state)?;
-        if state.heap.get(table_id).is_some() {
+        if state.heap.get_by_key(table_id).is_some() {
             state.heap.delete(table_id)?;
         }
         Ok(())
@@ -1720,7 +1712,7 @@ impl AnalysisJobFactory {
         if !stats.is_eligible_for_analysis() {
             return None;
         }
-        let change_percentage = self.change_percentage(stats);
+        let change_percentage = self.calculate_change_percentage(stats);
         let index_ids = indexes_needing_analyze(table, stats);
         if change_percentage == 0.0 && index_ids.is_empty() {
             return None;
@@ -1732,7 +1724,7 @@ impl AnalysisJobFactory {
                 indicators: Indicators {
                     change_percentage,
                     table_size: table_size(stats),
-                    last_analysis_duration: self.last_analysis_duration(stats),
+                    last_analysis_duration: self.get_table_last_analyze_duration(stats),
                 },
                 table_stats_version: self.requested_version,
                 need_version_rewrite_warning: !analyze_version_matches(
@@ -1804,7 +1796,7 @@ impl AnalysisJobFactory {
     }
 
     /// Go `CalculateChangePercentage`.
-    pub fn change_percentage(self, stats: &Table) -> f64 {
+    pub fn calculate_change_percentage(self, stats: &Table) -> f64 {
         if !stats.is_analyzed() {
             return 1.0;
         }
@@ -1826,7 +1818,7 @@ impl AnalysisJobFactory {
     }
 
     /// Go `GetTableLastAnalyzeDuration`.
-    pub fn last_analysis_duration(self, stats: &Table) -> i64 {
+    pub fn get_table_last_analyze_duration(self, stats: &Table) -> i64 {
         if !stats.is_analyzed() {
             return UNANALYZED_LAST_ANALYSIS_DURATION;
         }
@@ -1871,13 +1863,13 @@ impl AnalysisJobFactory {
         let mut total_duration = 0_i64;
         let mut partition_ids = HashSet::with_capacity(partition_stats.len());
         for (partition, stats) in partition_stats {
-            let change = self.change_percentage(stats);
+            let change = self.calculate_change_percentage(stats);
             if change == 0.0 {
                 continue;
             }
             total_change += change;
             total_size += stats.hist_coll.realtime_count as f64 * columns as f64;
-            total_duration = total_duration.wrapping_add(self.last_analysis_duration(stats));
+            total_duration = total_duration.wrapping_add(self.get_table_last_analyze_duration(stats));
             partition_ids.insert(partition.id);
         }
         if partition_ids.is_empty() {
@@ -2137,23 +2129,37 @@ fn check_table_ready_for_analyze(table: &TableInfo) -> Option<ValidationResult> 
     Some(ValidationResult::invalid(state.access_error_message(table.name.original()), true))
 }
 
+/// The table's schema and metadata, as every job's `ValidateAndPrepare` in Go
+/// first looks them up; else why the job is invalid.
+fn table_ready_for_analyze<C: AnalysisJobContext + ?Sized>(
+    context: &C,
+    table_id: i64,
+) -> Result<(String, Arc<TableInfo>), ValidationResult> {
+    match context.lookup_table(table_id) {
+        TableLookup::TableMissing => Err(ValidationResult::invalid("table does not exist", false)),
+        TableLookup::SchemaMissing => Err(ValidationResult::invalid("schema does not exist", false)),
+        TableLookup::Found { schema_name, table } => {
+            check_table_ready_for_analyze(&table).map_or(Ok((schema_name, table)), Err)
+        }
+    }
+}
+
+/// The partitioning of a partition's or a partitioned table's job.
+fn partition_info(table: &TableInfo) -> Result<tidb_model::GoShared<tidb_model::PartitionInfo>, ValidationResult> {
+    table
+        .get_partition_info()
+        .ok_or_else(|| ValidationResult::invalid("table is not a partitioned table", false))
+}
+
 impl NonPartitionedTableAnalysisJob {
     fn validate_and_prepare<C: AnalysisJobContext + ?Sized>(
         &mut self,
         context: &C,
     ) -> ValidationResult {
-        let (schema_name, table) = match context.lookup_table(self.table_id) {
-            TableLookup::TableMissing => {
-                return ValidationResult::invalid("table does not exist", false);
-            }
-            TableLookup::SchemaMissing => {
-                return ValidationResult::invalid("schema does not exist", false);
-            }
-            TableLookup::Found { schema_name, table } => (schema_name, table),
+        let (schema_name, table) = match table_ready_for_analyze(context, self.table_id) {
+            Ok(found) => found,
+            Err(result) => return result,
         };
-        if let Some(result) = check_table_ready_for_analyze(&table) {
-            return result;
-        }
         self.schema_name = schema_name;
         self.table_name = table.name.original().to_owned();
         self.index_names = current_index_names(&table, &self.index_ids);
@@ -2210,20 +2216,13 @@ impl StaticPartitionedTableAnalysisJob {
         &mut self,
         context: &C,
     ) -> ValidationResult {
-        let (schema_name, table) = match context.lookup_table(self.global_table_id) {
-            TableLookup::TableMissing => {
-                return ValidationResult::invalid("table does not exist", false);
-            }
-            TableLookup::SchemaMissing => {
-                return ValidationResult::invalid("schema does not exist", false);
-            }
-            TableLookup::Found { schema_name, table } => (schema_name, table),
+        let (schema_name, table) = match table_ready_for_analyze(context, self.global_table_id) {
+            Ok(found) => found,
+            Err(result) => return result,
         };
-        if let Some(result) = check_table_ready_for_analyze(&table) {
-            return result;
-        }
-        let Some(partition) = table.get_partition_info() else {
-            return ValidationResult::invalid("table is not a partitioned table", false);
+        let partition = match partition_info(&table) {
+            Ok(partition) => partition,
+            Err(result) => return result,
         };
         let partition_name = partition
             .read()
@@ -2304,20 +2303,13 @@ impl DynamicPartitionedTableAnalysisJob {
         &mut self,
         context: &C,
     ) -> ValidationResult {
-        let (schema_name, table) = match context.lookup_table(self.global_table_id) {
-            TableLookup::TableMissing => {
-                return ValidationResult::invalid("table does not exist", false);
-            }
-            TableLookup::SchemaMissing => {
-                return ValidationResult::invalid("schema does not exist", false);
-            }
-            TableLookup::Found { schema_name, table } => (schema_name, table),
+        let (schema_name, table) = match table_ready_for_analyze(context, self.global_table_id) {
+            Ok(found) => found,
+            Err(result) => return result,
         };
-        if let Some(result) = check_table_ready_for_analyze(&table) {
-            return result;
-        }
-        let Some(partition) = table.get_partition_info() else {
-            return ValidationResult::invalid("table is not a partitioned table", false);
+        let partition = match partition_info(&table) {
+            Ok(partition) => partition,
+            Err(result) => return result,
         };
         let definitions = partition.read().definitions.snapshot();
         let partition_names_by_id = definitions
@@ -3527,7 +3519,7 @@ mod tests {
         let job = disabled
             .create_non_partitioned_table_analysis_job(&table, &table_stats)
             .unwrap();
-        assert_eq!(job.indicators().change_percentage, 0.0);
+        assert_eq!(job.get_indicators().change_percentage, 0.0);
         assert_eq!(job.as_json().index_ids, Some(vec![7]));
         assert!(matches!(
             job,
@@ -3546,9 +3538,9 @@ mod tests {
         let unanalyzed = disabled
             .create_non_partitioned_table_analysis_job(&table, &table_stats)
             .unwrap();
-        assert_eq!(unanalyzed.indicators().change_percentage, 1.0);
+        assert_eq!(unanalyzed.get_indicators().change_percentage, 1.0);
         assert_eq!(
-            unanalyzed.indicators().last_analysis_duration,
+            unanalyzed.get_indicators().last_analysis_duration,
             UNANALYZED_LAST_ANALYSIS_DURATION
         );
 
@@ -3562,7 +3554,7 @@ mod tests {
             threshold
                 .create_non_partitioned_table_analysis_job(&table, &table_stats)
                 .unwrap()
-                .indicators()
+                .get_indicators()
                 .change_percentage,
             0.41
         );

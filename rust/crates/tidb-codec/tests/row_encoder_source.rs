@@ -14,7 +14,16 @@
 
 //! Source-shaped tests for `pkg/util/rowcodec/encoder.go`.
 
-use tidb_rowcodec::{encode_raw_int, encode_raw_row, encode_raw_uint, ColumnLookup, RawRowColumn, RowLayout};
+use tidb_rowcodec::{encode_raw_int, encode_raw_uint, ColumnLookup, RowLayout, RowChecksumPolicy, encode_row};
+use tidb_datatype::Datum;
+
+/// Encodes a row whose values are already in their column's stored form.
+fn encode(columns: &[(i64, Option<&[u8]>)], buffer: &mut Vec<u8>) {
+    let ids: Vec<i64> = columns.iter().map(|(id, _)| *id).collect();
+    let values: Vec<Datum> =
+        columns.iter().map(|(_, value)| value.map_or(Datum::Null, |bytes| Datum::new_bytes_datum(bytes.to_vec()))).collect();
+    encode_row(None, &ids, &values, &RowChecksumPolicy::None, buffer).unwrap();
+}
 
 #[test]
 fn row_encoder_uses_source_compact_little_endian_integer_widths() {
@@ -45,21 +54,7 @@ fn row_encoder_uses_source_compact_little_endian_integer_widths() {
 #[test]
 fn row_encoder_sorts_partitions_and_keeps_opaque_value_boundaries() {
     let mut encoded = vec![0xaa];
-    encode_raw_row(
-        &[
-            RawRowColumn {
-                id: 5,
-                value: Some(b"xy"),
-            },
-            RawRowColumn { id: 1, value: None },
-            RawRowColumn {
-                id: 3,
-                value: Some(b"z"),
-            },
-            RawRowColumn { id: 2, value: None },
-        ],
-        &mut encoded,
-    );
+    encode(&[(5, Some(b"xy")), (1, None), (3, Some(b"z")), (2, None)], &mut encoded);
 
     assert_eq!(encoded[0], 0xaa);
     let (row, remainder) = RowLayout::parse(&encoded[1..]).expect("encoded row layout");
@@ -77,19 +72,7 @@ fn row_encoder_sorts_partitions_and_keeps_opaque_value_boundaries() {
 #[test]
 fn row_encoder_selects_large_metadata_for_ids_or_payload() {
     let mut encoded = Vec::new();
-    encode_raw_row(
-        &[
-            RawRowColumn {
-                id: 300,
-                value: Some(b"abc"),
-            },
-            RawRowColumn {
-                id: 70_000,
-                value: None,
-            },
-        ],
-        &mut encoded,
-    );
+    encode(&[(300, Some(b"abc")), (70_000, None)], &mut encoded);
     let (row, remainder) = RowLayout::parse(&encoded).expect("large row layout");
     assert!(remainder.is_empty());
     assert!(row.header().is_large());
@@ -99,32 +82,14 @@ fn row_encoder_selects_large_metadata_for_ids_or_payload() {
 
     let large_payload = vec![b'x'; usize::from(u16::MAX) + 1];
     encoded.clear();
-    encode_raw_row(
-        &[RawRowColumn {
-            id: 1,
-            value: Some(&large_payload),
-        }],
-        &mut encoded,
-    );
+    encode(&[(1, Some(&large_payload))], &mut encoded);
     let (row, _) = RowLayout::parse(&encoded).expect("large payload row layout");
     assert!(row.header().is_large());
     assert_eq!(row.offsets(), &[65_536]);
     assert_eq!(row.value(0).expect("large value").len(), 65_536);
 
     encoded.clear();
-    encode_raw_row(
-        &[
-            RawRowColumn {
-                id: -1,
-                value: Some(&large_payload),
-            },
-            RawRowColumn {
-                id: 1,
-                value: Some(b"x"),
-            },
-        ],
-        &mut encoded,
-    );
+    encode(&[(-1, Some(&large_payload)), (1, Some(b"x"))], &mut encoded);
     let (row, _) = RowLayout::parse(&encoded).unwrap();
     assert_eq!(row.not_null_column_ids(), &[1, 255]);
 }
@@ -132,6 +97,5 @@ fn row_encoder_selects_large_metadata_for_ids_or_payload() {
 #[test]
 #[should_panic]
 fn row_encoder_panics_on_header_count_overflow_like_go() {
-    let columns = vec![RawRowColumn { id: 1, value: None }; usize::from(u16::MAX) + 1];
-    encode_raw_row(&columns, &mut Vec::new());
+    encode(&vec![(1, None); usize::from(u16::MAX) + 1], &mut Vec::new());
 }

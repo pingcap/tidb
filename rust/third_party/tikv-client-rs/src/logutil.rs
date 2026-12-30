@@ -149,13 +149,7 @@ where
     M: Message + Name,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let full_name = M::full_name();
-        let descriptor = PROTOBUF_DESCRIPTORS
-            .get_message_by_name(&full_name)
-            .unwrap_or_else(|| panic!("protobuf descriptor missing for {full_name}"));
-        let message = DynamicMessage::decode(descriptor, self.message.encode_to_vec().as_slice())
-            .unwrap_or_else(|error| panic!("cannot reflect {full_name}: {error}"));
-        format_message(formatter, &message)
+        format_message(formatter, &reflect(self.message))
     }
 }
 
@@ -593,24 +587,6 @@ static EXITS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 fn exit_process(code: i32) {
     EXITS.lock().unwrap().push(code);
-}
-
-/// The exit codes a unit test's process would have exited with so far.
-#[cfg(test)]
-pub(crate) fn exits_for_test() -> Vec<i32> {
-    EXITS.lock().unwrap().clone()
-}
-
-#[cfg(test)]
-/// The text of a caught panic's payload (Go's `recover()` value).
-pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "<non-string panic payload>".to_owned()
-    }
 }
 
 #[cfg(test)]

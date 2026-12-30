@@ -102,17 +102,42 @@ impl CheckIndexRangeExec {
     }
 }
 
+/// The key ranges of every entry of one physical index.
+pub(crate) fn full_index_key_ranges(
+    zone: &tidb_datatype::SessionTimeZone,
+    physical_id: i64,
+    index_id: i64,
+) -> Result<Vec<tidb_kv::KeyRange>, ExecError> {
+    Ok(tidb_distsql::index_ranges_to_kv_ranges(
+        Some(zone),
+        &[physical_id],
+        index_id,
+        &tidb_ranger::points::full_range(),
+    )
+    .map_err(|error| ExecError::Internal(format!("{error:?}").into()))?
+    .into_iter()
+    .flatten()
+    .collect())
+}
+
+/// Go `cols[idxCol.Offset]`.
+pub(crate) fn index_table_column(
+    cols: &tidb_model::GoSharedPointerSlice<ColumnInfo>,
+    column: &tidb_model::IndexColumn,
+) -> Result<GoShared<ColumnInfo>, ExecError> {
+    usize::try_from(column.offset)
+        .ok()
+        .and_then(|offset| cols.get(offset))
+        .ok_or_else(|| ExecError::Internal("an index column is not a public table column".into()))
+}
+
 impl Executor for CheckIndexRangeExec {
     /// Go `Open`.
     fn open(&mut self) -> Result<(), ExecError> {
         let t_cols = self.table.cols();
         self.cols.clear();
         for ic in self.index.columns.iter_deref() {
-            let offset = usize::try_from(ic.read().offset).unwrap_or(usize::MAX);
-            let col = t_cols
-                .get(offset)
-                .ok_or_else(|| ExecError::Internal("an index column is not a public table column".into()))?;
-            self.cols.push(col);
+            self.cols.push(index_table_column(&t_cols, &ic.read())?);
         }
         let col_type_for_handle = self
             .meta
@@ -131,16 +156,7 @@ impl Executor for CheckIndexRangeExec {
         self.src_chunk = Some(self.meta.new_chunk());
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
         let dag = self.build_dag_pb(&statement)?;
-        let key_ranges = tidb_distsql::index_ranges_to_kv_ranges(
-            Some(&statement.time_zone),
-            &[self.table.id],
-            self.index.id,
-            &tidb_ranger::points::full_range(),
-        )
-        .map_err(|error| ExecError::Internal(format!("{error:?}").into()))?
-        .into_iter()
-        .flatten()
-        .collect();
+        let key_ranges = crate::check_index_range::full_index_key_ranges(&statement.time_zone, self.table.id, self.index.id)?;
         let result = crate::cop_reader::open_table_read(
             self.client.as_ref(),
             &statement,

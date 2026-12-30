@@ -288,7 +288,7 @@ impl LoadKeyspaceController {
         match request.path.strip_prefix(HTTP_PATH_PREFIX)? {
             "status" => Some(status_handler()),
             "activate" => Some(self.activate(svr, request)),
-            "exit" => Some(keyspace_validate(request).unwrap_or_else(|| self.exit(svr, request))),
+            "exit" => Some(keyspace_validate_middleware(request).unwrap_or_else(|| self.exit(svr, request))),
             "checkconn" => Some(checkconn(svr, request)),
             _ => None,
         }
@@ -612,7 +612,7 @@ pub fn standby_probe(path: &str) -> Option<Response> {
 
 /// Go `keyspaceValidateMiddleware`: 412 with both names when the request's
 /// `keyspace` is not this node's.
-fn keyspace_validate(request: &Request<'_>) -> Option<Response> {
+fn keyspace_validate_middleware(request: &Request<'_>) -> Option<Response> {
     let remote = request.query_get("keyspace");
     // Process-level: a standby node is activated for exactly one keyspace,
     // its configured one.

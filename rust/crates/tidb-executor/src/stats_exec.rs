@@ -93,7 +93,7 @@ pub trait StatsExec: AnalyzeExec {
     /// Go `executeRefreshStatsOnCurrentInstance`: `Handle.InitStats(Lite)`
     /// reloads the named tables; `*.*` reloads every table. When every named
     /// object is missing nothing is reloaded.
-    fn run_refresh_stats(
+    fn execute_refresh_stats_on_current_instance(
         &mut self,
         stmt: &tidb_ast::RefreshStatsStmt,
         service: &dyn StatsStatementService,
@@ -145,20 +145,8 @@ pub trait StatsExec: AnalyzeExec {
     ) -> Result<(Vec<Arc<TableCommon>>, Vec<i64>), DriverError> {
         let mut tables = Vec::with_capacity(stmt.tables.len());
         for path in &stmt.tables {
-            let (database, name) = match path.as_slice() {
-                [name] => (self.session_vars().current_db.to_string(), name.to_string()),
-                [database, name] => (database.to_string(), name.to_string()),
-                _ => {
-                    return Err(DriverError::unsupported(
-                        "DROP STATS of a malformed table name",
-                    ))
-                }
-            };
-            if database.is_empty() {
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                ));
-            }
+            let (database, name) = tidb_infoschema::split_table_path(path, &self.session_vars().current_db)?;
+            let (database, name) = (database.to_owned(), name.to_owned());
             let table =
                 self.with_catalog_mut(|catalog| Ok(Arc::clone(catalog.base_table_by_name(&database, &name)?)))?;
             tables.push(table);
@@ -205,7 +193,6 @@ pub trait StatsExec: AnalyzeExec {
         statement: &tidb_executor_lockstats::ClusterStatsLockStatement,
         service: &dyn StatsStatementService,
     ) -> Result<(), DriverError> {
-        self.begin_routed_statement_warnings();
         let warning = service.lock_stats(statement)?;
         if !warning.is_empty() {
             self.append_routed_warning(1105, warning);

@@ -673,7 +673,7 @@ fn main() {
         bench_cell_append();
     }
     if wanted("join_probe int_key bytes_key composite_key fanout") {
-        bench_hash_join_probe();
+        benchmark_hash_join_exec();
     }
     if wanted("join_v2 int_key bytes_key fanout") {
         bench_hash_join_v2_probe();
@@ -825,9 +825,10 @@ impl Columns for JoinCtx {
 
 /// Go `BenchmarkHashJoinExec` (rows 100000, keyIdx [0,1]): build `rows`
 /// distinct keys, probe each once, on the version 1 join.
-fn bench_hash_join_probe() {
+fn benchmark_hash_join_exec() {
     use tidb_executor_join::hash_join_v1::{HashJoinCtxV1, HashJoinKeys, HashJoinV1Build, HashJoinV1Exec, ProbeJoiners};
-    use tidb_executor_join::joiner::{new_joiner, JoinType, JoinerChunkSizes};
+    use tidb_executor_join::joiner::{new_joiner, JoinerChunkSizes};
+    use tidb_planner_core_base::JoinType;
     // Go's default `tidb_hash_join_concurrency`.
     const CONCURRENCY: usize = 5;
     let rows: usize = std::env::var("BENCH_ROWS")
@@ -983,7 +984,7 @@ fn report_join(
 /// worker, the probe side left and the build side right.
 fn bench_hash_join_v2_probe() {
     use tidb_executor_join::hash_join_v2::{HashJoinV2Exec, HashJoinV2Plan};
-    use tidb_executor_join::joiner::JoinType;
+    use tidb_planner_core_base::JoinType;
     let rows: usize = std::env::var("BENCH_ROWS")
         .ok()
         .and_then(|value| value.parse().ok())

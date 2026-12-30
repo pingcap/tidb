@@ -18,7 +18,46 @@
 use std::collections::BTreeMap;
 
 use tidb_meta::transaction::MetaTransaction;
-use tidb_meta::MetaStore;
+/// The journal's transactional entry point, also used to interleave writers in tests.
+pub trait MetaStore: Send + Sync {
+    /// Run one journal operation under the caller's request source.
+    ///
+    /// # Errors
+    /// Propagates cancellation, operation and commit failures.
+    fn run_in_new_txn(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        source_type: &str,
+        retryable: bool,
+        f: &mut dyn FnMut(&mut dyn MetaTransaction) -> tidb_meta::Result<()>,
+    ) -> Result<(), String>;
+}
+
+impl<S: tidb_kv::kv_storage::Storage> MetaStore for S {
+    fn run_in_new_txn(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        source_type: &str,
+        retryable: bool,
+        f: &mut dyn FnMut(&mut dyn MetaTransaction) -> tidb_meta::Result<()>,
+    ) -> Result<(), String> {
+        if let Some(error) = ctx.err() {
+            return Err(error.to_string());
+        }
+        let ctx = tidb_kv::with_internal_source_type(ctx, source_type);
+        tidb_kv::run_in_new_txn(&ctx, self, retryable, |ctx, txn| {
+            if let Some(error) = ctx.err() {
+                return Err(error.into());
+            }
+            f(&mut tidb_meta::transaction::KvTransaction::new(txn))?;
+            if let Some(error) = ctx.err() {
+                return Err(error.into());
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
+    }
+}
 
 use crate::live::{LiveHold, Writing};
 use crate::pd::PdObjects;

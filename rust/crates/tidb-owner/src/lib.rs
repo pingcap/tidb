@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::CancelFunc;
 use tidb_goruntime::chan::Receiver;
 use tidb_goruntime::proc::JoinHandle;

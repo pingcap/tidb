@@ -183,12 +183,8 @@ fn prepare_rewrite(
     let projection_expressions = if count_indexes.is_empty() {
         None
     } else {
-        let mut expressions: Vec<Expression> = rewritten_top_schema
-            .columns
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect();
+        let mut expressions: Vec<Expression> = tidb_expr::column::column_2_exprs(&rewritten_top_schema
+            .columns);
         for index in count_indexes {
             let target = top_schema.columns[index].ret_type.clone()?;
             if !expressions[index]

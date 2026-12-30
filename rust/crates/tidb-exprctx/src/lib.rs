@@ -24,7 +24,7 @@ pub use tidb_ast::Name;
 pub mod context;
 pub mod optional;
 
-pub use context::{BlockEncryptionMode, Columns, CurrentTso, MLogCommitTSEstimation, EncodeKeyArgs, EncodeKeyError, Level, EvalError, JsonError, NoColumns, PlanCacheParams, SequenceEvalError, ZonedNoColumns};
+pub use context::{BlockEncryptionMode, Columns, CurrentTso, MLogCommitTSEstimation, EncodeKeyArgs, EncodeKeyError, Level, EvalError, JsonError, NoColumns, PlanCacheParams, SequenceEvalError, TruncateFlags, ZonedNoColumns};
 pub use optional::{
     optional_property_desc_list, DynOptionalEvalPropProvider, EmptyParamValues, OptionalEvalPropDesc, OptionalEvalPropKey,
     OptionalEvalPropKeySet, OptionalEvalPropProvider, ParamIndexExceedParamCounts, ParamValues,

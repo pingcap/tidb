@@ -85,10 +85,7 @@ impl NodeDdlSessionPool {
         opener: tidb_store_driver_txn::transaction::TikvStorage<S>,
         timeout: std::time::Duration,
     ) -> Result<Arc<Self>, String> {
-        let lease = tidb_domain_core::node_config::parse_file_schema_lease(
-            &tidb_config::config_tree::config::get_global_config().lease,
-        ).map_err(|error| error.to_string())?;
-        let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), timeout));
+        let (lease, row_ids) = configured_lease_and_row_ids(&opener)?;
         Self::for_store_with_mode(
             opener, timeout, row_ids, false,
             lease, true, &|_| false,
@@ -104,10 +101,7 @@ impl NodeDdlSessionPool {
         opener: tidb_store_driver_txn::transaction::TikvStorage<S>,
         timeout: std::time::Duration,
     ) -> Result<Arc<Self>, String> {
-        let lease = tidb_domain_core::node_config::parse_file_schema_lease(
-            &tidb_config::config_tree::config::get_global_config().lease,
-        ).map_err(|error| error.to_string())?;
-        let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), timeout));
+        let (lease, row_ids) = configured_lease_and_row_ids(&opener)?;
         let system_db_filter = |db: &tidb_model::db::DBInfo| !tidb_metadef::db::is_system_db(db.name.lowercase());
         Self::for_store_with_mode(opener, timeout, row_ids, false, lease, false, &system_db_filter)
     }
@@ -126,7 +120,7 @@ impl NodeDdlSessionPool {
         // Go `NewDomain` / `Domain.Init`: the domain owns one validator,
         // grants its initial lease on reload, and shares it with DDL and
         // sessions. A DDL barrier's zero wait is not a domain schema lease.
-        let (startup, at) = load_catalog_with_filter_at(&opener, timeout, skip_load_schema)
+        let (startup, at) = load_catalog_with_filter_at(&opener, skip_load_schema)
             .map_err(|e| e.to_string())?;
         let (catalog, reloader, schema_validator) =
             crate::domain::real_tikv_node::spawn_catalog_reloader(
@@ -155,14 +149,12 @@ impl NodeDdlSessionPool {
                 privileges.clone(), None,
             )),
             Arc::new(crate::cluster_sysvar_writer::RealClusterSysvarWriter::new(
-                Arc::new(opener.clone()), globals.clone(), timeout, None, worker_pool.clone(),
+                Arc::new(opener.clone()), globals.clone(), None, worker_pool.clone(),
             )),
             catalog, privileges, globals.clone(), Arc::clone(&stats), row_ids,
             crate::domain::cluster_session_node::open_pool_session,
         ).with_schema_validator(schema_validator)
-        .with_kv_client(Arc::new(tidb_copr::cop_client::CopClient::new(Arc::new(
-            StoreReadSessionFactory { store: Arc::new(opener.store().clone()), timeout },
-        )))).shared();
+        .with_kv_client(opener.copr_store().get_client()).shared();
         tidb_domain_core::cluster_sysvar_seam::bind_sys_session_pool(&globals, &domain.advanced_sys_session_pool());
         crate::domain::cluster_session_node::NodeServices::new(Arc::new(
             tidb_executor::cluster_analyze_seam::RealClusterAnalyze::new(
@@ -190,10 +182,36 @@ impl NodeDdlSessionPool {
         ))));
     }
 
+    fn running_domain(&self) -> Result<Arc<Domain>, MysqlError> {
+        self.domain
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))
+    }
+
+    /// A system session with the DDL's settings.
+    fn open_ddl_session(&self) -> Result<crate::Session, MysqlError> {
+        let mut session = self.running_domain()?.open_system_session()?;
+        set_up_ddl_session(&mut session);
+        Ok(session)
+    }
+
     /// The domain [`Self::for_bootstrap`] built and owns.
     pub(crate) fn store_domain(&self) -> Option<Arc<Domain>> {
         self.store_domain.as_ref().map(|owned| Arc::clone(&owned.domain))
     }
+}
+
+/// The configured schema lease, and the row-id allocators of `opener`'s store.
+fn configured_lease_and_row_ids<S: tidb_store_driver_txn::transaction::StoreClient>(
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
+) -> Result<(std::time::Duration, Arc<dyn tidb_table::table_from_meta::TableAutoIds>), String> {
+    let lease = tidb_domain_core::node_config::parse_file_schema_lease(
+        &tidb_config::config_tree::config::get_global_config().lease,
+    )
+    .map_err(|error| error.to_string())?;
+    let row_ids = tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone());
+    Ok((lease, Arc::new(row_ids)))
 }
 
 /// Go `mustExecute` for one bootstrap DDL statement, on `domain`'s DDL.
@@ -210,7 +228,7 @@ pub(crate) fn execute_bootstrap_ddl(
     let result = match &**ddl_statement {
         tidb_ast::DdlStmt::CreateView(create) => {
             let (schema, name) =
-                tidb_ddl::cluster_ddl::split_name(&create.name, "mysql", "view")
+                tidb_ddl::cluster_ddl::split_name(&create.name, "mysql")
                     .map_err(|error| error.to_string())?;
             ddl.create_view(
                 &schema,
@@ -239,31 +257,6 @@ impl Drop for StoreDomain {
         if let Some(owner) = self.domain.ddl.owner_manager() {
             owner.campaign_cancel();
         }
-    }
-}
-
-/// Go `kv.Storage.GetClient`: the same store serves the pool's SQL scans.
-struct StoreReadSessionFactory<S: tidb_store_driver_txn::transaction::StoreClient> {
-    store: Arc<tidb_kv::driver::tikv_store::TikvStore<S>>,
-    timeout: std::time::Duration,
-}
-
-impl<S: tidb_store_driver_txn::transaction::StoreClient>
-    tidb_copr::cop_client::RealTiKvSessionTransportFactory for StoreReadSessionFactory<S>
-{
-    type Transport = tidb_copr::cop_paging::NativeCopTransport<tidb_kv::driver::tikv_store::TikvStore<S>>;
-
-    fn open_session_transport(&self) -> Result<Self::Transport, String> {
-        Ok(tidb_copr::cop_paging::NativeCopTransport::new(
-            Arc::clone(&self.store), tidb_copr::cop_paging::CopRuntimeConfig {
-                default_timeout: self.timeout,
-                ..Default::default()
-            },
-        ))
-    }
-
-    fn send_batch(&self, request: &tidb_kv::TransportRequest) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        tidb_copr::batch_coprocessor::send_batch(&self.store, request)
     }
 }
 
@@ -395,7 +388,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
 
     /// Go `session.GetAdvisoryLock`: each lock is an internal session of
     /// the node's domain, as a user session's are.
-    fn advisory_lock_service(
+    fn get_advisory_lock(
         &self,
     ) -> Option<Arc<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockService>> {
         let domain = self.domain.get()?.clone();
@@ -418,30 +411,20 @@ impl DdlSessionPool for NodeDdlSessionPool {
 
     /// A fresh system session of the node under the DDL's request source.
     fn get(&self) -> Result<Box<dyn tidb_ddl_build::session_pool::DdlSysSession>, MysqlError> {
-        let domain = self
-            .domain
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
-        let mut session = domain.open_system_session()?;
-        set_up_ddl_session(&mut session);
+        let session = self.open_ddl_session()?;
         Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
     }
 
     fn current_version(&self) -> Result<u64, MysqlError> {
-        let domain = self
-            .domain
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
-        domain.transactions.fresh_timestamp().map_err(MysqlError::unknown)
+        let domain = self.running_domain()?;
+        domain.transactions.store().get_oracle().get_timestamp().map_err(MysqlError::unknown)
     }
 
     fn min_safe_ts(&self) -> u64 {
         self.domain
             .get()
             .and_then(Weak::upgrade)
-            .map_or(0, |domain| domain.transactions.min_safe_ts("global"))
+            .map_or(0, |domain| domain.transactions.store().get_min_safe_ts("global"))
     }
 
     fn store_name(&self) -> &'static str {
@@ -453,11 +436,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
     }
 
     fn tiflash_store_count(&self) -> Result<u64, MysqlError> {
-        let domain = self
-            .domain
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
+        let domain = self.running_domain()?;
         domain
             .ddl
             .tiflash_store_count()
@@ -470,13 +449,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
     }
 
     fn open_sql_session(&self) -> Result<tidb_ddl_session::DdlSession, MysqlError> {
-        let domain = self
-            .domain
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
-        let mut session = domain.open_system_session()?;
-        set_up_ddl_session(&mut session);
+        let session = self.open_ddl_session()?;
         Ok(ddl_session(session))
     }
 
@@ -485,18 +458,14 @@ impl DdlSessionPool for NodeDdlSessionPool {
         start_ts: u64,
         buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
     ) -> Result<tidb_ddl_session::DdlSession, MysqlError> {
-        let domain = self
-            .domain
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
+        let domain = self.running_domain()?;
         let transactions: Arc<dyn ClusterTransactions> = Arc::new(StepTransactions {
             inner: Arc::clone(&domain.transactions),
             start_ts,
-            binding: buffer.native_binding(),
+            memdb: buffer.native_mem_db(),
+            tables: buffer.table_info_cache(),
         });
-        let mut session = domain
-            .open_system_session_over(transactions, buffer.clone())?;
+        let mut session = domain.open_system_session_over(transactions)?;
         // Go `sess.Begin`: `sessiontxn.NewTxn` enters an optimistic
         // transaction.
         session
@@ -536,11 +505,7 @@ struct CrossKsDdlResourcePool {
 
 impl CrossKsDdlResourcePool {
     /// Go `createCrossKSSession` under the DDL's request source.
-    fn open(
-        &self,
-        transactions: Arc<dyn ClusterTransactions>,
-        buffer: tidb_store_driver_txn::cluster_storage::MutationBuffer,
-    ) -> Result<crate::Session, MysqlError> {
+    fn open(&self, transactions: Arc<dyn ClusterTransactions>) -> Result<crate::Session, MysqlError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Apart from client connections and the advanced pool's range.
         static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1_u64 << 61);
@@ -549,17 +514,13 @@ impl CrossKsDdlResourcePool {
             Arc::clone(&self.target),
             NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             transactions,
-            buffer,
         )?;
         set_up_ddl_session(&mut session);
         Ok(session)
     }
 
     fn open_fresh(&self) -> Result<crate::Session, MysqlError> {
-        self.open(
-            Arc::clone(&self.target.transactions),
-            tidb_store_driver_txn::cluster_storage::MutationBuffer::new(),
-        )
+        self.open(Arc::clone(&self.target.transactions))
     }
 }
 
@@ -656,11 +617,11 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
     }
 
     fn current_version(&self) -> Result<u64, MysqlError> {
-        self.resources.target.transactions.fresh_timestamp().map_err(MysqlError::unknown)
+        self.resources.target.transactions.store().get_oracle().get_timestamp().map_err(MysqlError::unknown)
     }
 
     fn min_safe_ts(&self) -> u64 {
-        self.resources.target.transactions.min_safe_ts("global")
+        self.resources.target.transactions.store().get_min_safe_ts("global")
     }
 
     fn get_global_var(&self, name: &str) -> Option<String> {
@@ -679,9 +640,10 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
         let transactions: Arc<dyn ClusterTransactions> = Arc::new(StepTransactions {
             inner: Arc::clone(&self.resources.target.transactions),
             start_ts,
-            binding: buffer.native_binding(),
+            memdb: buffer.native_mem_db(),
+            tables: buffer.table_info_cache(),
         });
-        let mut session = self.resources.open(transactions, buffer.clone())?;
+        let mut session = self.resources.open(transactions)?;
         // Go `sess.Begin`: `sessiontxn.NewTxn` enters an optimistic transaction.
         session
             .node_conn()
@@ -713,12 +675,11 @@ fn step_session(session: crate::Session) -> tidb_ddl_session::DdlSession {
 struct StepTransactions {
     inner: Arc<dyn ClusterTransactions>,
     start_ts: u64,
-    /// The step transaction's MemDB the step session's buffer writes into.
-    binding: Option<(u64, tidb_store_driver_txn::cluster_storage::NativeMemDb)>,
-}
-
-fn outside_the_step() -> String {
-    "a DDL step session commits only with its step".to_owned()
+    /// The step transaction's MemDB, which the step session's statements
+    /// write into.
+    memdb: tidb_store_driver_txn::cluster_storage::NativeMemDb,
+    /// The tables the step wrote, which name a duplicate its commit meets.
+    tables: tidb_kv::table_info_cache::TableInfoCache,
 }
 
 impl ClusterTransactions for StepTransactions {
@@ -728,17 +689,7 @@ impl ClusterTransactions for StepTransactions {
     fn keyspace_id(&self) -> u32 { self.inner.keyspace_id() }
     /// Go `session.GetStore().GetKeyspace`.
     fn store_keyspace(&self) -> String { self.inner.store_keyspace() }
-    fn fresh_timestamp(&self) -> Result<u64, String> {
-        self.inner.fresh_timestamp()
-    }
-
-    fn timestamp_future(&self) -> tidb_domain_core::cluster_transactions::TimestampFuture {
-        self.inner.timestamp_future()
-    }
-
-    fn external_timestamp(&self, value: Option<u64>) -> Result<u64, String> {
-        self.inner.external_timestamp(value)
-    }
+    fn store(&self) -> &dyn tidb_kv::kv_storage::Storage { self.inner.store() }
 
     fn prepare_snapshot(
         &self,
@@ -751,119 +702,80 @@ impl ClusterTransactions for StepTransactions {
     fn open_snapshot(
         &self,
         resource_group: &str,
-    ) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
-        self.inner.open_snapshot_at(self.start_ts, resource_group)
-    }
-
-    fn open_snapshot_at(
-        &self,
-        read_ts: u64,
-        resource_group: &str,
-    ) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
-        self.inner.open_snapshot_at(read_ts, resource_group)
+    ) -> Result<Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
+        Ok(tidb_domain_core::cluster_transactions::get_snapshot_for_group(self.inner.store(), self.start_ts, resource_group))
     }
 
     fn open_max_ts_snapshot(
         &self,
         resource_group: &str,
-    ) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
+    ) -> Result<Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
         self.inner.open_max_ts_snapshot(resource_group)
     }
 
-    fn prepare_autocommit_txn(
+    /// Every transaction of the step's session is the step's.
+    fn prepare_ts_future(
         &self,
+        _future: tidb_domain_core::cluster_transactions::TsFuture,
         _resource_group: &str,
         _pessimistic: bool,
-        _fair_locking: bool,
-        _low_resolution: bool,
         _pipelined: Option<tikv_client::PipelinedTxnOptions>,
-        _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::PendingClusterTransaction>, String> {
-        Err(outside_the_step())
-    }
-
-    fn commit_optimistic_mutations(
-        &self,
-        _mutations: Vec<tidb_kv::transaction::BufferMutation>,
-        _read_ts: u64,
-        _resource_group: &str,
-        _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<(), tidb_terror::MysqlError> {
-        Err(tidb_terror::MysqlError::unknown(outside_the_step()))
-    }
-
-    fn begin(
-        &self,
-        _pessimistic: bool,
-        _fair_locking: bool,
-        _resource_group: &str,
-        _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::OpenClusterTransaction>, String> {
-        Ok(Box::new(StepTransaction {
+    ) -> Box<dyn tidb_domain_core::cluster_transactions::TxnFuture> {
+        Box::new(StepTransaction {
             inner: Arc::clone(&self.inner),
             start_ts: self.start_ts,
-            binding: self.binding.clone(),
-            opened_at: std::time::Instant::now(),
-        }))
+            memdb: self.memdb.clone(),
+            tables: self.tables.clone(),
+            session_tables: Default::default(),
+        })
     }
+}
 
+impl tidb_domain_core::cluster_transactions::TxnFuture for StepTransaction {
+    fn wait(
+        self: Box<Self>,
+        _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
+    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::storage::StorageError> {
+        Ok(self)
+    }
 }
 
 /// The step's transaction as one session statement sees it.
 struct StepTransaction {
     inner: Arc<dyn ClusterTransactions>,
     start_ts: u64,
-    binding: Option<(u64, tidb_store_driver_txn::cluster_storage::NativeMemDb)>,
-    opened_at: std::time::Instant,
+    memdb: tidb_store_driver_txn::cluster_storage::NativeMemDb,
+    tables: tidb_kv::table_info_cache::TableInfoCache,
+    /// The tables the session's statements wrote.
+    session_tables: tidb_kv::table_info_cache::TableInfoCache,
 }
 
-impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTransaction {
-    /// Go `sess.Begin` on `w.sess`: the session's `Txn()` is the step's
-    /// transaction, so its statements write into the step's MemDB.
-    fn bind_mutation_buffer(&self, buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer) {
-        let Some((owner, memdb)) = &self.binding else {
-            return;
-        };
-        buffer.bind_native(*owner, |stages| {
-            let native = memdb.upgrade()?;
-            tidb_store_driver_txn::cluster_storage::init_stmt_buf(&native, stages);
-            Some(memdb.clone())
-        });
-    }
-
+impl tidb_kv::kv_storage::Transaction for StepTransaction {
     fn start_ts(&self) -> u64 {
         self.start_ts
     }
 
-    fn opened_at(&self) -> std::time::Instant {
-        self.opened_at
+    /// Go `sess.Begin` on `w.sess`: the session's `Txn()` is the step's
+    /// transaction, so its statements write into the step's MemDB.
+    fn get_mem_buffer(&mut self) -> Option<tidb_store_driver_txn::cluster_storage::NativeMemDb> {
+        Some(self.memdb.clone())
     }
 
-    fn set_resource_group_name(&self, _name: &str) -> Result<(), String> {
-        Ok(())
+    fn set_table_info_cache(&mut self, tables: tidb_kv::table_info_cache::TableInfoCache) {
+        self.session_tables = tables;
     }
 
-    fn set_statement_assertion_level(
-        &self,
-        _level: tidb_proto::KvrpcAssertionLevel,
-    ) -> Result<(), String> {
-        Ok(())
+    fn snapshot_at(
+        &mut self,
+        _read_ts: u64,
+    ) -> Result<Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>, tidb_kv::Error> {
+        Ok(self.inner.store().get_snapshot(self.start_ts))
     }
 
-    fn snapshot(&self) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
-        self.inner.open_snapshot_at(self.start_ts, "")
-    }
-
-    /// The writes stay in the step's buffer; the step commits them.
-    fn commit(
-        self: Box<Self>,
-        _buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
-    ) -> Result<u64, tidb_terror::MysqlError> {
+    /// The writes stay in the step's MemDB; the step commits them.
+    fn commit(self: Box<Self>, _call: &tidb_gocontext::Context) -> Result<u64, tidb_kv::Error> {
+        self.tables.extend(&self.session_tables);
         Ok(0)
-    }
-
-    fn rollback(self: Box<Self>) -> Result<(), String> {
-        Ok(())
     }
 }
 
@@ -930,8 +842,13 @@ mod keyspace_tests {
         if !tidb_config_kerneltype::is_next_gen() { return; }
         let domain = crate::domain::mock_store::MockStoreDomain::create().unwrap();
         let inner = domain.domain().transactions.clone();
-        let step = StepTransactions { inner: inner.clone(), start_ts: 1, binding: None };
-        assert_eq!(step.keyspace_id(), 16777214);
+        let step = StepTransactions {
+            inner: inner.clone(),
+            start_ts: 1,
+            memdb: Default::default(),
+            tables: Default::default(),
+        };
+        assert_eq!(step.store().get_codec().context_keyspace_id(), Some(16777214));
         assert!(Arc::ptr_eq(&step.kv_storage(), &inner.kv_storage()));
     }
 }

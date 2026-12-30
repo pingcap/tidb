@@ -74,10 +74,8 @@ struct Shared {
     table_plan_ids: Arc<[isize]>,
     /// Go `e.table`'s metadata.
     table_info: tidb_model::GoShared<tidb_model::TableInfo>,
-    /// Go `primaryKeyIndex`, as the key codec reads it.
-    primary_key_index: Option<tidb_tablecodec::IndexInfo>,
-    /// The table as the key codec reads it.
-    codec_table_info: tidb_tablecodec::TableInfo,
+    /// Go `primaryKeyIndex`.
+    primary_key_index: Option<tidb_model::GoShared<tidb_model::IndexInfo>>,
     /// Go `handleCols`.
     handle_cols: Vec<Column>,
     /// Go `handleIdx`: the handle columns' offsets in a table row.
@@ -397,21 +395,16 @@ impl IndexLookUpExecutor {
         // Go `v.IndexPlans`, `v.IndexPlansUnNatureOrders` and `v.TablePlans`.
         let (index_plans, index_plans_un_nature_orders) = v.index_plans();
         let table_plans = v.table_plans();
-        let Some(PhysicalPlan::IndexScan(scan)) = index_plans.first().copied() else {
-            return Err(internal("the lookup's index plans start with no index scan"));
-        };
-        let Some(PhysicalPlan::TableScan(ts)) = table_plans.first().copied() else {
-            return Err(internal("the lookup's table plans start with no table scan"));
-        };
+        let (scan, ts) = lookup_scans(&index_plans, &table_plans)?;
         let store = ctx.txn_store().ok_or_else(|| internal("the index lookup has no store"))?;
-        let client = store.client().ok_or_else(|| internal("the store has no coprocessor client"))?;
+        let client = crate::cop_client(store.as_ref())?;
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| internal("the index lookup's table is absent from the catalog"))?;
         let mut table_meta = table.meta();
-        let stored_index = table_meta.read().indices.iter_deref().find(|index| index.read().id == scan.index_id);
-        let (table, index) = match stored_index {
-            Some(index) => (table, index),
+        let stored_index = table_meta.read().find_index_by_id(scan.index_id);
+        let index = match stored_index {
+            Some(index) => index,
             // Go builds over the plan's own `ts.Table` and `is.Index`: under
             // EXPLAIN, `GetHypoIndexTableInfo`'s table and one of the
             // session's hypothetical indexes (c09f6278deb).
@@ -420,25 +413,15 @@ impl IndexLookUpExecutor {
                     .hypo_indexes()
                     .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
                 let database = is.physical_kv_table_database_by_id(scan.physical_table_id).unwrap_or_default();
-                let (hypo_info, indexes) = hypo.table_info_for(&database, &table_meta.read());
+                let (hypo_info, indexes) = hypo.get_hypo_index_table_info(&database, &table_meta.read());
                 let index = indexes
                     .into_iter()
                     .find(|index| index.id == scan.index_id)
                     .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
-                let index = tidb_model::GoShared::new(index);
-                let table = match hypo_info {
-                    Some(info) => {
-                        let common = tidb_table::table_from_meta::table_from_meta(
-                            &info,
-                            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
-                        )
-                        .map_err(|error| ExecError::Internal(error.message.into()))?;
-                        table_meta = tidb_model::GoShared::new(info);
-                        std::sync::Arc::new(common)
-                    }
-                    None => table,
-                };
-                (table, index)
+                if let Some(info) = hypo_info {
+                    table_meta = tidb_model::GoShared::new(info);
+                }
+                tidb_model::GoShared::new(index)
             }
         };
         let table_info = table_meta.read();
@@ -448,20 +431,15 @@ impl IndexLookUpExecutor {
         let dummy = table_info.temp_table_type != tidb_model::TempTableType::NONE;
         // Go `ExtraHandleCol` / `CommonHandleCols`, resolved against the
         // table side's schema.
-        // Go `tables.FindPrimaryIndex(tbl.Meta())`, as the key codec reads
-        // it: only a clustered common handle has one, and only its handle
-        // decoding reads the codec's table view, so the others skip it.
-        let (handle_cols, primary_key_index, codec_table_info): (Vec<Column>, _, _) = match &v.extra_handle_col {
-            Some(column) => (vec![column.clone()], None, tidb_tablecodec::TableInfo::default()),
-            None if table.common_handle_offsets().is_empty() => {
-                (v.common_handle_cols.clone(), None, tidb_tablecodec::TableInfo::default())
-            }
-            None => {
-                let codec = table.codec_table_info();
-                let primary = codec.indices.iter().find(|index| index.primary).cloned();
-                (v.common_handle_cols.clone(), primary, codec)
-            }
+        let handle_cols: Vec<Column> = match &v.extra_handle_col {
+            Some(column) => vec![column.clone()],
+            None => v.common_handle_cols.clone(),
         };
+        // Go `tables.FindPrimaryIndex(tbl.Meta())`: only a clustered common
+        // handle has one.
+        let primary_key_index = (v.extra_handle_col.is_none() && table_info.is_common_handle)
+            .then(|| table_info.indices.iter_deref().find(|index| index.read().primary))
+            .flatten();
         let handle_idx = handle_cols
             .iter()
             .map(|column| usize::try_from(column.index).map_err(|_| internal("an unresolved handle column")))
@@ -487,7 +465,6 @@ impl IndexLookUpExecutor {
             table_plan_ids,
             index: index.clone(),
             check_index_value: None,
-            codec_table_info,
             table_info: table_meta.clone(),
             primary_key_index,
             handle_cols,
@@ -624,12 +601,7 @@ impl IndexLookUpExecutor {
     /// Go `ErrUnknownColumn` when an index column is not the table's.
     pub(crate) fn build_index_look_up_checker(&mut self, v: &PhysicalIndexLookUpReader) -> Result<(), ExecError> {
         let (index_plans, _) = v.index_plans();
-        let Some(PhysicalPlan::IndexScan(is)) = index_plans.first().copied() else {
-            return Err(ExecError::Internal("the lookup's index plans start with no index scan".into()));
-        };
-        let Some(PhysicalPlan::TableScan(ts)) = v.table_plans().first().copied() else {
-            return Err(ExecError::Internal("the lookup's table plans start with no table scan".into()));
-        };
+        let (is, ts) = lookup_scans(&index_plans, &v.table_plans())?;
         let shared = Arc::get_mut(&mut self.shared).expect("the checker is built before the lookup runs");
         let is_common_handle = shared.is_common_handle();
         let mut full_col_len = shared.index.read().columns.len() + v.common_handle_cols.len();
@@ -655,12 +627,7 @@ impl IndexLookUpExecutor {
         let mut idx_tbl_cols = Vec::with_capacity(is.idx_cols.len());
         for col in is.columns.iter().take(is.idx_cols.len()) {
             let name = col.read().name.lowercase().to_owned();
-            let found = shared
-                .table_info
-                .read()
-                .columns
-                .iter_deref()
-                .find(|table_col| table_col.read().name.lowercase() == name);
+            let found = tidb_model::find_column_info(&shared.table_info.read().columns, &name);
             match found {
                 Some(table_col) => idx_tbl_cols.push(table_col),
                 None => {
@@ -978,17 +945,17 @@ impl IndexLookUpExecutor {
     /// `PushedLimit` already applies its own index-side offset/count
     /// boundary, pushed-down lookup does not preserve order, and concurrency
     /// 1 cannot run the index and table workers at the same time.
-    pub(crate) fn adaptive_limit_eligible(&self) -> bool {
+    pub(crate) fn adaptive_limit_index_lookup_eligible(&self) -> bool {
         self.adaptive_limit_controller.is_none()
             && self.pushed_limit.is_none()
             && self.shared.keep_order
             && self.index_lookup_concurrency > 1
-            && !self.adaptive_limit_may_need_merge_sort()
+            && !self.adaptive_limit_index_lookup_may_need_merge_sort()
             && !self.index_look_up_push_down
     }
 
     /// Go `adaptiveLimitIndexLookupMayNeedMergeSort`.
-    fn adaptive_limit_may_need_merge_sort(&self) -> bool {
+    fn adaptive_limit_index_lookup_may_need_merge_sort(&self) -> bool {
         if self.shared.partition_table_mode || !self.grouped_ranges.is_empty() {
             return true;
         }
@@ -1054,7 +1021,7 @@ impl RollingRanges {
                 break;
             };
             let result = worker.select_result(idx, kv_range, self.total, None, None)?;
-            let cost = result.cop_info().map_or(1, |info| info.concurrency + info.extra_concurrency).max(1);
+            let cost = result.get_select_result_concurrency().map_or(1, |info| info.concurrency + info.extra_concurrency).max(1);
             self.in_flight += cost;
             results.push((open(result), cost));
         }
@@ -1064,7 +1031,7 @@ impl RollingRanges {
 
 /// Go `getMergeSortSharedCoprRequestLimiter`: what bounds the cop requests in
 /// flight of every partition a merge sort reads.
-fn merge_sort_shared_copr_request_limiter(
+fn get_merge_sort_shared_copr_request_limiter(
     need_merge: bool,
     distsql_concurrency: u64,
 ) -> Option<Arc<tidb_kv::CoprRequestLimiter>> {
@@ -1076,7 +1043,7 @@ fn merge_sort_shared_copr_request_limiter(
 
 /// Go `getMergeSortIndexScanConcurrency`: a merge sort's scan of one range
 /// keeps its share of the shared limit, so many ranges start few workers.
-fn merge_sort_index_scan_concurrency(need_merge: bool, kv_ranges: usize, distsql_concurrency: u64) -> Option<u64> {
+fn get_merge_sort_index_scan_concurrency(need_merge: bool, kv_ranges: usize, distsql_concurrency: u64) -> Option<u64> {
     if !need_merge || kv_ranges == 0 {
         return None;
     }
@@ -1198,7 +1165,7 @@ impl IndexWorker {
     fn prepare_handle_fetch(&self) -> (Chunk, Vec<usize>) {
         let max_chunk_size = self.meta.max_chunk_size();
         let chk = self.meta.new_chunk_with_capacity(&self.index_types, max_chunk_size, max_chunk_size);
-        (chk, self.handle_offsets())
+        (chk, self.get_handle_offsets())
     }
 
     /// Go `fetchHandlesRolling`: the ranges in turn, each read to its end,
@@ -1239,8 +1206,8 @@ impl IndexWorker {
     ) -> Result<(), ExecError> {
         let total = ranges.len();
         let distsql_concurrency = self.statement.request.dist_sql_concurrency;
-        let concurrency = merge_sort_index_scan_concurrency(true, total, distsql_concurrency);
-        let limiter = merge_sort_shared_copr_request_limiter(true, distsql_concurrency);
+        let concurrency = get_merge_sort_index_scan_concurrency(true, total, distsql_concurrency);
+        let limiter = get_merge_sort_shared_copr_request_limiter(true, distsql_concurrency);
         let mut results: Vec<Box<dyn Executor>> = Vec::with_capacity(total);
         for (idx, kv_range) in ranges.into_iter().enumerate() {
             // Go: `e.finished` closed the executor.
@@ -1301,7 +1268,7 @@ impl IndexWorker {
         kv_range.sort_by(|a, b| a.start_key.cmp(&b.start_key));
         // Paging and Cop-cache is not supported in index lookup push down.
         let paging = if self.index_look_up_push_down {
-            tidb_distsql::PagingConfig { enabled: false, size_bytes: 0, ..self.statement.request.paging }
+            tidb_kv::Paging { enabled: false, size_bytes: 0, ..self.statement.request.paging }
         } else {
             self.statement.request.paging.holding_first_batch(self.batch_size as u64)
         };
@@ -1427,7 +1394,7 @@ impl IndexWorker {
     ) -> Result<(), ExecError> {
         let mut results: Vec<(tidb_distsql::select_response::SelectResponseIter, usize)> = Vec::with_capacity(ranges.len());
         let mut rolling = RollingRanges::new(ranges, self.statement.request.dist_sql_concurrency);
-        let handle_offsets = self.handle_offsets();
+        let handle_offsets = self.get_handle_offsets();
         let mut outcome = rolling.fill(self, &mut results, |result| result);
         let mut idx = 0;
         'results: while outcome.is_ok() && idx < results.len() {
@@ -1558,7 +1525,7 @@ impl IndexWorker {
     }
 
     /// Go `getHandleOffsets`.
-    fn handle_offsets(&self) -> Vec<usize> {
+    fn get_handle_offsets(&self) -> Vec<usize> {
         let mut num_cols_without_pid = self.index_types.len();
         if self.shared.need_partition_handle(GetHandleType::FromIndex) {
             num_cols_without_pid -= 1;
@@ -1785,7 +1752,7 @@ fn get_handle(
             datums.push(row.get_datum(idx, &rtp));
         }
         if let Some(pk) = &shared.primary_key_index {
-            tidb_tablecodec::truncate_index_values(&shared.codec_table_info, pk, &mut datums)
+            tidb_tablecodec::truncate_index_values(&shared.table_info.read(), &pk.read(), &mut datums)
                 .map_err(|error| ExecError::Internal(error.to_string().into()))?;
         }
         let zone = tidb_exprctx::Columns::time_zone(&shared.ctx);
@@ -2094,7 +2061,7 @@ fn with_reporter(
     let handle_encode = |handle: &Handle| {
         Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
             physical_table_id,
-            &tidb_table::tables::TableHandle::from(handle).record_handle(),
+            &tidb_table::tables::TableHandle::from(handle),
         ))
     };
     let table = check.and_then(|_| {
@@ -2299,3 +2266,17 @@ impl Executor for IndexLookUpExecutor {
 #[cfg(test)]
 #[path = "index_lookup_adaptive_tests.rs"]
 mod adaptive_tests;
+
+/// The scans a lookup's `IndexPlans` and `TablePlans` start with.
+fn lookup_scans<'a>(
+    index_plans: &[&'a PhysicalPlan],
+    table_plans: &[&'a PhysicalPlan],
+) -> Result<(&'a tidb_planner_core_operator_physicalop::PhysicalIndexScan, &'a tidb_planner_core_operator_physicalop::PhysicalTableScan), ExecError> {
+    let Some(PhysicalPlan::IndexScan(index_scan)) = index_plans.first() else {
+        return Err(ExecError::Internal("the lookup's index plans start with no index scan".into()));
+    };
+    let Some(PhysicalPlan::TableScan(table_scan)) = table_plans.first() else {
+        return Err(ExecError::Internal("the lookup's table plans start with no table scan".into()));
+    };
+    Ok((index_scan, table_scan))
+}

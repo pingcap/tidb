@@ -596,7 +596,7 @@ fn create_shadow_like(stack: &UnistoreClusterStack, tk: &mut Session, view: &str
         "test",
         shadow_name,
         &mview,
-        tidb_ast::CreateTableTemporary::None,
+        tidb_ast::TemporaryKeyword::None,
         false,
     )
     .unwrap();
@@ -766,13 +766,8 @@ fn test_materialized_view_out_of_place_cutover_failure_keeps_old_affinity_group(
     }));
     let schema_id = stack.factory.catalog.get_latest().schema_by_name("test").unwrap().read().id;
     // Go `kv.RunInNewTxn(... meta.NewMutator(txn).UpdateTable(dbInfo.ID, oldMViewInfo))`.
-    stack
-        .factory
-        .meta_store
-        .get()
-        .unwrap()
-        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-            tidb_meta::transaction::Mutator::new(txn).update_table(schema_id, &mut old_info.clone_like_go())?;
+    tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**stack.factory.store.get().unwrap(), true, |_, txn| {
+            tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).update_table(schema_id, &mut old_info.clone_like_go())?;
             Ok(())
         })
         .unwrap();

@@ -15,12 +15,12 @@
 //! Behavioral tests retained from the Go source inventory.
 
 use tidb_ast::{
-    AdminStmt, AnalyzeTableStmt, BeginStmt, BinaryOp, BrieKind, BrieOption,
+    AdminStmt, AnalyzeTableStmt, BeginStmt, Op, BrieKind, BrieOption,
     BrieOptionValue, BrieStmt, CompactReplicaKind, CompletionType, DdlStmt, DropStatsStmt,
     Expr, FlushStmt, FlushStmtType, GrantLevel,
     GrantStmt, Hint, HintKind, HintTable, JoinNode, KillStmt, KillTarget,
     LeadingElement, NodeBox, PlanReplayerStmt, PlanReplayerTarget,
-    QueryWatchOption, QueryWatchTextOption, ResourceGroupRunawayAction, RunawayWatchType,
+    QueryWatchOption, QueryWatchTextOption, ResourceGroupRunawayActionOption, RunawayWatchType,
     SelectStatementKind, SelectStmt, ServerControlStmt, SessionStmt, SetPasswordStmt, SetStmt,
     Stmt, TableRef, VariableAssignment,
     TrafficCaptureOption, TrafficReplayOption, TrafficStmt, TransactionMode, UserSpec,
@@ -228,6 +228,7 @@ fn misc_visitor_cover() {
             tables: vec![tidb_ast::name_path(["t"])],
             partitions: Vec::new(),
             no_write_to_binlog: false,
+            incremental: false,
             target: tidb_ast::AnalyzeTarget::Default,
             options: Vec::new(),
         }))),
@@ -385,7 +386,7 @@ impl CreateIndexStub {
             table: tidb_ast::NamePath::new(),
             parts: Vec::new(),
             options: Default::default(),
-            online: tidb_ast::IndexOnlineDdl { algorithm: None, lock: None },
+            online: tidb_ast::IndexOnlineDdl { algorithm: tidb_ast::AlgorithmType::Default, lock: tidb_ast::LockType::Default },
         }
     }
 }
@@ -395,7 +396,7 @@ struct CreateTableStub;
 impl CreateTableStub {
     fn empty() -> tidb_ast::CreateTableStmt {
         tidb_ast::CreateTableStmt {
-            temporary: tidb_ast::CreateTableTemporary::None,
+            temporary: tidb_ast::TemporaryKeyword::None,
             on_commit_delete: false,
             if_not_exists: false,
             name: tidb_ast::name_path(["t"]),
@@ -429,7 +430,7 @@ struct DropTableStub;
 impl DropTableStub {
     fn empty() -> tidb_ast::DropTableStmt {
         tidb_ast::DropTableStmt {
-            temporary: tidb_ast::DropTemporary::None,
+            temporary: tidb_ast::TemporaryKeyword::None,
             if_exists: false,
             names: Vec::new(),
         }
@@ -1212,7 +1213,7 @@ struct BinaryGtAHundred;
 impl BinaryGtAHundred {
     /// `a > 10`.
     fn expr() -> Expr {
-        Expr::Binary(BinaryOp::Gt, Box::new(column(&["a"])), Box::new(int("10")))
+        Expr::Binary(Op::Gt, Box::new(column(&["a"])), Box::new(int("10")))
     }
 }
 
@@ -1344,9 +1345,9 @@ fn add_query_watch_stmt_restore() {
 
     let cases: [Stmt; 4] = [
         watch(vec![
-            QueryWatchOption::Action(ResourceGroupRunawayAction::Kill),
+            QueryWatchOption::Action(ResourceGroupRunawayActionOption { r#type: tidb_ast::RunawayActionType::KILL, switch_group_name: String::new() }),
             QueryWatchOption::Text(QueryWatchTextOption {
-                watch_type: RunawayWatchType::Exact,
+                watch_type: RunawayWatchType::EXACT,
                 pattern: pattern("select * from test.t2"),
                 type_specified: true,
             }),
@@ -1354,16 +1355,16 @@ fn add_query_watch_stmt_restore() {
         watch(vec![
             QueryWatchOption::ResourceGroup("rg1".to_string()),
             QueryWatchOption::Text(QueryWatchTextOption {
-                watch_type: RunawayWatchType::Similar,
+                watch_type: RunawayWatchType::SIMILAR,
                 pattern: pattern("select * from test.t2"),
                 type_specified: true,
             }),
         ]),
         watch(vec![
             QueryWatchOption::ResourceGroup("rg1".to_string()),
-            QueryWatchOption::Action(ResourceGroupRunawayAction::Cooldown),
+            QueryWatchOption::Action(ResourceGroupRunawayActionOption { r#type: tidb_ast::RunawayActionType::COOLDOWN, switch_group_name: String::new() }),
             QueryWatchOption::Text(QueryWatchTextOption {
-                watch_type: RunawayWatchType::Plan,
+                watch_type: RunawayWatchType::PLAN,
                 pattern: pattern(
                     "d08bc323a934c39dc41948b0a073725be3398479b6fa4f6dd1db2a9b115f7f57",
                 ),
@@ -1371,11 +1372,9 @@ fn add_query_watch_stmt_restore() {
             }),
         ]),
         watch(vec![
-            QueryWatchOption::Action(ResourceGroupRunawayAction::SwitchGroup(
-                "rg1".to_string(),
-            )),
+            QueryWatchOption::Action(ResourceGroupRunawayActionOption { r#type: tidb_ast::RunawayActionType::SWITCH_GROUP, switch_group_name: "rg1".to_string() }),
             QueryWatchOption::Text(QueryWatchTextOption {
-                watch_type: RunawayWatchType::Exact,
+                watch_type: RunawayWatchType::EXACT,
                 pattern: pattern("select * from test.t1"),
                 type_specified: true,
             }),
@@ -1395,7 +1394,7 @@ fn add_query_watch_stmt_restore() {
     let digest_with_intro = admin(AdminStmt::AddQueryWatch(Box::new(
         tidb_ast::AddQueryWatchStmt {
             options: vec![QueryWatchOption::Text(QueryWatchTextOption {
-                watch_type: RunawayWatchType::Plan,
+                watch_type: RunawayWatchType::PLAN,
                 pattern: string("digest"),
                 type_specified: false,
             })],

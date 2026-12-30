@@ -13,6 +13,7 @@
 
 //! The payloads of the packets a connection answers with.
 
+use tidb_session::domain::resultset_source::StatementStatus;
 use tidb_format_textrow::result_encoder::ResultEncoder;
 use tidb_server_internal_column::ColumnInfo;
 use tidb_terror::MysqlError;
@@ -71,26 +72,18 @@ impl WireFraming {
         warnings: u16,
         encoder: ResultEncoder,
     ) -> ResultSetOptions {
-        self.result_set_with_output(status, warnings, 0, 0, Vec::new(), encoder)
+        self.result_set_with_status(StatementStatus::new(warnings, status), encoder)
     }
 
     /// Builds result-set framing while preserving the statement values that
     /// Go's `writeEOF` forwards to its deprecated-EOF OK packet.
-    pub(crate) fn result_set_with_output(
-        self,
-        status: WireStatus,
-        warnings: u16,
-        affected_rows: u64,
-        last_insert_id: u64,
-        info: Vec<u8>,
-        encoder: ResultEncoder,
-    ) -> ResultSetOptions {
+    pub(crate) fn result_set_with_status(self, status: StatementStatus<'_>, encoder: ResultEncoder) -> ResultSetOptions {
         ResultSetOptions {
-            affected_rows,
-            last_insert_id,
-            info,
-            status_flags: status.bits(),
-            warnings,
+            affected_rows: status.affected_rows,
+            last_insert_id: status.last_insert_id,
+            info: status.info.into_owned(),
+            status_flags: status.status.bits(),
+            warnings: status.warnings,
             deprecate_eof: self.deprecate_eof,
             protocol_41: self.protocol_41,
             result_encoder: encoder,

@@ -24,10 +24,8 @@ use std::{
     collections::HashMap,
     fmt,
     hash::BuildHasher,
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
 };
-use tidb_codec::{VALUE_UVARINT_FLAG, VALUE_VARINT_FLAG};
-use tidb_goruntime::sync::RwLock;
 
 use crate::protobuf_varint::{
     encode_varint, read_bytes, read_repeated_varint, read_tag, read_varint, skip_field, WireError,
@@ -37,44 +35,6 @@ use tidb_goruntime::go_pdqsort::go_sort_func_by;
 use tidb_datatype::Datum;
 use tidb_murmur3::{sum128, Hash128};
 
-
-/// An unsupported Datum at the dependency-closed statistics value boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DatumEncodingError;
-
-impl fmt::Display for DatumEncodingError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("CMSketch integer query requires Int or UInt Datum")
-    }
-}
-
-impl std::error::Error for DatumEncodingError {}
-
-/// Encodes an integer Datum exactly like Go `codec.EncodeValue`.
-///
-/// This is deliberately the non-comparable value encoding used by
-/// `statistics.QueryValue`: a signed integer has the varint tag and Go's
-/// zig-zag LEB128 payload; an unsigned integer has the uvarint tag. Other
-/// Datum domains still require their timezone/type-aware codec owners.
-pub fn encode_integer_datum_value(value: &Datum) -> Result<Vec<u8>, DatumEncodingError> {
-    let mut encoded = Vec::with_capacity(11);
-    match value {
-        Datum::Int(value) => {
-            encoded.push(VALUE_VARINT_FLAG);
-            let mut zigzag = (*value as u64) << 1;
-            if *value < 0 {
-                zigzag = !zigzag;
-            }
-            encode_varint(zigzag, &mut encoded);
-        }
-        Datum::UInt(value) => {
-            encoded.push(VALUE_UVARINT_FLAG);
-            encode_varint(*value, &mut encoded);
-        }
-        _ => return Err(DatumEncodingError),
-    }
-    Ok(encoded)
-}
 
 /// Errors returned when a sketch's dimensions cannot represent the source
 /// query geometry.
@@ -338,17 +298,6 @@ impl CmsSketch {
             .unwrap_or_else(|| self.query_bytes(bytes))
     }
 
-    /// Runs Go `QueryValue` for the currently dependency-closed integer Datum
-    /// domain: EncodeValue, TopN lookup, then CMSketch fallback.
-    pub fn query_integer_datum(
-        &self,
-        topn: Option<&TopN>,
-        value: &Datum,
-    ) -> Result<u64, DatumEncodingError> {
-        let encoded = encode_integer_datum_value(value)?;
-        Ok(self.query_with_topn(topn, &encoded))
-    }
-
     fn consider_default(&self, count: u64) -> bool {
         self.default_value > 0
             && (count == 0
@@ -527,22 +476,14 @@ pub struct TopNEntry {
 #[derive(Debug)]
 pub struct TopN {
     entries: Vec<TopNEntry>,
-    shared_encoded: Vec<Option<SharedTopNBytes>>,
     cached_counts: OnceLock<(u64, u64)>,
 }
-
-/// Safe native representation of Go's aliased `[]byte` passed to
-/// `AppendTopN`. Mutating this value changes subsequent TopN lookup,
-/// formatting, copying, and persistence just as mutating the source slice
-/// does.
-pub type SharedTopNBytes = Arc<RwLock<Vec<u8>>>;
 
 impl Clone for TopN {
     fn clone(&self) -> Self {
         // Go `Copy` deep-copies entries and returns a fresh sync.Once.
         Self {
-            entries: self.resolved_entries(),
-            shared_encoded: vec![None; self.entries.len()],
+            entries: self.entries.clone(),
             cached_counts: OnceLock::new(),
         }
     }
@@ -556,7 +497,7 @@ impl Default for TopN {
 
 impl PartialEq for TopN {
     fn eq(&self, other: &Self) -> bool {
-        self.resolved_entries() == other.resolved_entries()
+        self.entries == other.entries
     }
 }
 
@@ -568,32 +509,17 @@ impl TopN {
     pub fn new(capacity: usize) -> Self {
         Self {
             entries: Vec::with_capacity(capacity),
-            shared_encoded: Vec::with_capacity(capacity),
             cached_counts: OnceLock::new(),
         }
     }
 
-    /// Adds an entry, copying its encoded bytes.
+    /// Go `AppendTopN`, copying the encoded bytes.
     pub fn append(&mut self, encoded: &[u8], count: u64) {
         self.append_owned(encoded.to_vec(), count);
     }
 
     pub(crate) fn append_owned(&mut self, encoded: Vec<u8>, count: u64) {
         self.entries.push(TopNEntry { encoded, count });
-        self.shared_encoded.push(None);
-    }
-
-    /// Go `AppendTopN` without an implicit byte copy.
-    pub fn append_top_n(&mut self, encoded: SharedTopNBytes, count: u64) {
-        let snapshot = encoded
-            .read()
-            .expect("shared TopN bytes lock poisoned")
-            .clone();
-        self.entries.push(TopNEntry {
-            encoded: snapshot,
-            count,
-        });
-        self.shared_encoded.push(Some(encoded));
     }
 
     /// Number of entries (the source calls this `Num` because Histogram owns
@@ -606,8 +532,8 @@ impl TopN {
     /// decoding at this boundary.
     pub fn display_string(&self) -> String {
         let entries = self
-            .resolved_entries()
-            .into_iter()
+            .entries
+            .iter()
             .map(|entry| {
                 let bytes = entry
                     .encoded
@@ -624,31 +550,13 @@ impl TopN {
 
     /// Sorts entries using the source bytewise ordering.
     pub fn sort(&mut self) {
-        self.refresh_shared_bytes();
-        let mut paired: Vec<_> = self
-            .entries
-            .drain(..)
-            .zip(self.shared_encoded.drain(..))
-            .collect();
-        go_sort_func_by(&mut paired, |left, right| {
-            left.0.encoded.cmp(&right.0.encoded)
-        });
-        for (entry, shared) in paired {
-            self.entries.push(entry);
-            self.shared_encoded.push(shared);
-        }
+        go_sort_func_by(&mut self.entries, |left, right| left.encoded.cmp(&right.encoded));
     }
 
     /// Returns the sorted entries for metadata inspection.
     #[must_use]
     pub fn entries(&self) -> &[TopNEntry] {
         &self.entries
-    }
-
-    /// Returns the currently aliased bytes for one entry.
-    #[must_use]
-    pub fn entry_bytes(&self, index: usize) -> Option<Vec<u8>> {
-        self.entries.get(index).map(|_| self.resolved_bytes(index))
     }
 
     /// Returns the index of an exact entry, or `None` if absent.
@@ -679,7 +587,7 @@ impl TopN {
         let mut right = self.entries.len();
         while left < right {
             let middle = left + (right - left) / 2;
-            if self.with_resolved_bytes(middle, |bytes| bytes < encoded) {
+            if self.entries[middle].encoded.as_slice() < encoded {
                 left = middle + 1;
             } else {
                 right = middle;
@@ -687,7 +595,7 @@ impl TopN {
         }
         (
             left,
-            left < self.entries.len() && self.with_resolved_bytes(left, |bytes| bytes == encoded),
+            left < self.entries.len() && self.entries[left].encoded == encoded,
         )
     }
 
@@ -750,19 +658,9 @@ impl TopN {
         32_u64.saturating_add(
             self.entries
                 .iter()
-                .enumerate()
-                .fold(0_u64, |sum, (index, entry)| {
-                    let encoded_capacity = self.shared_encoded[index].as_ref().map_or_else(
-                        || entry.encoded.capacity(),
-                        |shared| {
-                            shared
-                                .read()
-                                .expect("shared TopN bytes lock poisoned")
-                                .capacity()
-                        },
-                    );
+                .fold(0_u64, |sum, entry| {
                     sum.saturating_add(32)
-                        .saturating_add(encoded_capacity as u64)
+                        .saturating_add(entry.encoded.capacity() as u64)
                 }),
         )
     }
@@ -774,7 +672,7 @@ impl TopN {
             return self.entries.is_empty();
         };
         self.total_count() == other.total_count()
-            && self.resolved_entries() == other.resolved_entries()
+            && self.entries == other.entries
     }
 
     /// Go `DecodedString` with the schema/session-aware `ValueToString`
@@ -784,10 +682,10 @@ impl TopN {
         mut value_to_string: impl FnMut(&[u8]) -> Result<String, E>,
     ) -> Result<String, E> {
         let mut rendered = Vec::with_capacity(self.entries.len());
-        for (index, entry) in self.entries.iter().enumerate() {
+        for entry in &self.entries {
             rendered.push(format!(
                 "({}, {})",
-                value_to_string(&self.resolved_bytes(index))?,
+                value_to_string(&entry.encoded)?,
                 entry.count
             ));
         }
@@ -796,53 +694,6 @@ impl TopN {
             self.entries.len(),
             rendered.join(", ")
         ))
-    }
-
-    fn resolved_bytes(&self, index: usize) -> Vec<u8> {
-        self.shared_encoded[index].as_ref().map_or_else(
-            || self.entries[index].encoded.clone(),
-            |shared| {
-                shared
-                    .read()
-                    .expect("shared TopN bytes lock poisoned")
-                    .clone()
-            },
-        )
-    }
-
-    /// Borrows the live encoded bytes of an existing entry for the callback.
-    /// If the entry shares its bytes, the read lock is held during the callback.
-    pub fn with_resolved_bytes<R>(&self, index: usize, f: impl FnOnce(&[u8]) -> R) -> R {
-        if let Some(shared) = self.shared_encoded[index].as_ref() {
-            let bytes = shared.read().expect("shared TopN bytes lock poisoned");
-            f(&bytes)
-        } else {
-            f(&self.entries[index].encoded)
-        }
-    }
-
-    /// Returns entries after reading every shared `AppendTopN` byte source.
-    #[must_use]
-    pub fn resolved_entries(&self) -> Vec<TopNEntry> {
-        self.entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| TopNEntry {
-                encoded: self.resolved_bytes(index),
-                count: entry.count,
-            })
-            .collect()
-    }
-
-    fn refresh_shared_bytes(&mut self) {
-        for (entry, shared) in self.entries.iter_mut().zip(&self.shared_encoded) {
-            if let Some(shared) = shared {
-                entry.encoded = shared
-                    .read()
-                    .expect("shared TopN bytes lock poisoned")
-                    .clone();
-            }
-        }
     }
 }
 
@@ -864,16 +715,14 @@ pub fn find_top_n(topn: Option<&TopN>, encoded: &[u8]) -> Option<usize> {
         return None;
     }
     if topn.entries.len() == 1 {
-        return topn
-            .with_resolved_bytes(0, |bytes| bytes == encoded)
-            .then_some(0);
+        return (topn.entries[0].encoded == encoded).then_some(0);
     }
 
     let last_index = topn.entries.len() - 1;
-    if topn.with_resolved_bytes(last_index, |bytes| bytes < encoded) {
+    if topn.entries[last_index].encoded.as_slice() < encoded {
         return None;
     }
-    if topn.with_resolved_bytes(0, |bytes| bytes > encoded) {
+    if topn.entries[0].encoded.as_slice() > encoded {
         return None;
     }
 
@@ -996,7 +845,6 @@ pub fn get_merged_topn_from_sorted_slice(
     sorted.shrink_to_fit();
     go_sort_func_by(&mut sorted, |left, right| left.encoded.cmp(&right.encoded));
     let top_n = TopN {
-        shared_encoded: vec![None; sorted.len()],
         entries: sorted,
         cached_counts: OnceLock::new(),
     };
@@ -1005,14 +853,9 @@ pub fn get_merged_topn_from_sorted_slice(
     (Some(top_n), remainder)
 }
 
-/// Returns true when every input TopN is empty (including a missing TopN).
-pub fn check_empty_topns(topns: &[Option<&TopN>]) -> bool {
-    topns
-        .iter()
-        .all(|topn| topn.is_none_or(|topn| topn.total_count() == 0))
-}
-
-/// Merges equal encoded values from multiple TopN lists and keeps the top `n`.
+/// Go `MergeTopN`: merges equal encoded values from multiple TopN lists and
+/// keeps the top `n`; no list at all when every input is empty (Go
+/// `CheckEmptyTopNs`).
 pub fn merge_topn(topns: &[Option<&TopN>], n: u32) -> (Option<TopN>, Vec<TopNEntry>) {
     let nonempty = || topns.iter().copied().flatten().filter(|topn| topn.total_count() != 0);
     let Some(first) = nonempty().next() else {
@@ -1045,9 +888,7 @@ fn disjoint_merge_entries<'a>(
     let mut len = 0;
     for topn in topns.clone() {
         let entries = &topn.entries;
-        if previous_last.is_some_and(|last| last >= entries[0].encoded.as_slice())
-            || topn.shared_encoded.iter().any(Option::is_some)
-        {
+        if previous_last.is_some_and(|last| last >= entries[0].encoded.as_slice()) {
             return None;
         }
         previous_last = Some(&entries[entries.len() - 1].encoded);
@@ -1086,11 +927,10 @@ fn merge_topn_by_full_key(topns: &[Option<&TopN>], n: u32) -> (Option<TopN>, Vec
         if counts.is_empty() {
             counts.reserve(topn.num());
         }
-        for (index, entry) in topn.entries.iter().enumerate() {
-            topn.with_resolved_bytes(index, |encoded| {
-                let count = counts.entry_ref(encoded).or_insert(0);
-                *count = count.wrapping_add(entry.count);
-            });
+        for entry in &topn.entries {
+            let encoded = entry.encoded.as_slice();
+            let count = counts.entry_ref(encoded).or_insert(0);
+            *count = count.wrapping_add(entry.count);
         }
     }
     get_merged_topn_from_sorted_slice(merge_entries(counts).collect(), n)
@@ -1109,33 +949,32 @@ fn merge_topn_with_hash_hints<'a>(
     let cache_size = (capacity.clamp(16, 4096).next_power_of_two() * 16).min(32_768);
     let mut recent_hashes = vec![None; cache_size];
     for topn in topns {
-        for (index, entry) in topn.entries.iter().enumerate() {
-            topn.with_resolved_bytes(index, |encoded| {
-                if encoded.len() < 256 {
-                    let count = counts.entry_ref(encoded).or_insert(0);
-                    *count = count.wrapping_add(entry.count);
-                    return;
+        for entry in &topn.entries {
+            let encoded = entry.encoded.as_slice();
+            if encoded.len() < 256 {
+                let count = counts.entry_ref(encoded).or_insert(0);
+                *count = count.wrapping_add(entry.count);
+                continue;
+            }
+            let first = u64::from_ne_bytes(*encoded.first_chunk().unwrap());
+            let last = u64::from_ne_bytes(*encoded.last_chunk().unwrap());
+            let sample = counts.hasher().hash_one((first, last, encoded.len()));
+            let hint = &mut recent_hashes[sample as usize & (cache_size - 1)];
+            let matches = |key: &Vec<u8>| key.as_slice() == encoded;
+            if let Some(hash) = *hint {
+                if let Occupied(mut slot) = counts.raw_entry_mut().from_hash(hash, matches) {
+                    *slot.get_mut() = slot.get().wrapping_add(entry.count);
+                    continue;
                 }
-                let first = u64::from_ne_bytes(*encoded.first_chunk().unwrap());
-                let last = u64::from_ne_bytes(*encoded.last_chunk().unwrap());
-                let sample = counts.hasher().hash_one((first, last, encoded.len()));
-                let hint = &mut recent_hashes[sample as usize & (cache_size - 1)];
-                let matches = |key: &Vec<u8>| key.as_slice() == encoded;
-                if let Some(hash) = *hint {
-                    if let Occupied(mut slot) = counts.raw_entry_mut().from_hash(hash, matches) {
-                        *slot.get_mut() = slot.get().wrapping_add(entry.count);
-                        return;
-                    }
+            }
+            let hash = counts.hasher().hash_one(encoded);
+            *hint = Some(hash);
+            match counts.raw_entry_mut().from_hash(hash, matches) {
+                Occupied(mut slot) => *slot.get_mut() = slot.get().wrapping_add(entry.count),
+                Vacant(slot) => {
+                    slot.insert_hashed_nocheck(hash, encoded.to_vec(), entry.count);
                 }
-                let hash = counts.hasher().hash_one(encoded);
-                *hint = Some(hash);
-                match counts.raw_entry_mut().from_hash(hash, matches) {
-                    Occupied(mut slot) => *slot.get_mut() = slot.get().wrapping_add(entry.count),
-                    Vacant(slot) => {
-                        slot.insert_hashed_nocheck(hash, encoded.to_vec(), entry.count);
-                    }
-                }
-            });
+            }
         }
     }
     get_merged_topn_from_sorted_slice(merge_entries(counts).collect(), n)
@@ -1150,16 +989,15 @@ fn merge_topn_by_suffix<'a>(
     let mut matching = MergeCounts::with_capacity(capacity);
     let mut other = MergeCounts::new();
     for topn in topns {
-        for (index, entry) in topn.entries.iter().enumerate() {
-            topn.with_resolved_bytes(index, |encoded| {
-                let (counts, key) = if let Some(suffix) = encoded.strip_prefix(prefix) {
-                    (&mut matching, suffix)
-                } else {
-                    (&mut other, encoded)
-                };
-                let count = counts.entry_ref(key).or_insert(0);
-                *count = count.wrapping_add(entry.count);
-            });
+        for entry in &topn.entries {
+            let encoded = entry.encoded.as_slice();
+            let (counts, key) = if let Some(suffix) = encoded.strip_prefix(prefix) {
+                (&mut matching, suffix)
+            } else {
+                (&mut other, encoded)
+            };
+            let count = counts.entry_ref(key).or_insert(0);
+            *count = count.wrapping_add(entry.count);
         }
     }
     if other.is_empty() {
@@ -1323,16 +1161,15 @@ fn encode_cmsketch_proto(sketch: Option<&CmsSketch>, topn: Option<&TopN>) -> Vec
             })
             .sum::<usize>();
         output.reserve(topn_len + 1 + varint_len(default_value));
-        for (index, entry) in topn.entries.iter().enumerate() {
-            topn.with_resolved_bytes(index, |encoded| {
-                output.push(0x12); // CMSketch.top_n = 2, message.
-                encode_varint(topn_entry_len(encoded.len(), entry.count) as u64, &mut output);
-                output.push(0x0a); // CMSketchTopN.data = 1, bytes.
-                encode_varint(encoded.len() as u64, &mut output);
-                output.extend_from_slice(encoded);
-                output.push(0x10); // CMSketchTopN.count = 2, varint.
-                encode_varint(entry.count, &mut output);
-            });
+        for entry in &topn.entries {
+            let encoded = entry.encoded.as_slice();
+            output.push(0x12); // CMSketch.top_n = 2, message.
+            encode_varint(topn_entry_len(encoded.len(), entry.count) as u64, &mut output);
+            output.push(0x0a); // CMSketchTopN.data = 1, bytes.
+            encode_varint(encoded.len() as u64, &mut output);
+            output.extend_from_slice(encoded);
+            output.push(0x10); // CMSketchTopN.count = 2, varint.
+            encode_varint(entry.count, &mut output);
         }
     }
     output.push(0x18); // CMSketch.default_value = 3, varint.
@@ -1434,7 +1271,6 @@ pub fn cm_sketch_and_top_n_from_proto<'a>(
     } else {
         go_sort_func_by(&mut entries, |left, right| left.encoded.cmp(&right.encoded));
         Some(TopN {
-            shared_encoded: vec![None; entries.len()],
             entries,
             cached_counts: OnceLock::new(),
         })

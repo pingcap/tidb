@@ -50,7 +50,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
     pub(crate) fn drop_targets(&self, paths: &[tidb_ast::NamePath]) -> ExecutorResult<Vec<(String, String)>> {
         paths
             .iter()
-            .map(|path| Ok(split_name(path, self.current_db, "table")?))
+            .map(|path| Ok(split_name(path, self.current_db)?))
             .collect()
     }
 
@@ -202,9 +202,8 @@ fn admin_check_table_before_drop(
         "admin check table before drop",
         &[tidb_log::Field::string("database", schema), tidb_log::Field::string("table", table)],
     );
-    let unknown = |error: tidb_ddl_session::Error| MysqlError::unknown(error.to_string());
     let pool = sess_pool.ok_or_else(|| MysqlError::unknown("the DDL session pool has no sessions"))?;
-    let session = pool.get().map_err(unknown)?;
+    let session = tidb_ddl_session::PooledSession::get(pool).map_err(|error| MysqlError::unknown(error.to_string()))?;
     // Some features (e.g. partial index) don't support admin check with
     // `tidb_enable_fast_table_check = OFF`, so it is temporarily enabled in
     // the internal DDL session and restored afterward.
@@ -217,7 +216,7 @@ fn admin_check_table_before_drop(
         previous
     };
     let checked = set_fast_table_check("ON").and_then(|previous| {
-        let checked = tidb_ddl_session::Session::new(Arc::clone(&session)).execute(
+        let checked = session.session().execute(
             &tidb_gocontext::Context::background(),
             "admin check table %n.%n",
             "admin_check_table_before_drop",
@@ -228,7 +227,7 @@ fn admin_check_table_before_drop(
     });
     match checked {
         Ok(checked) => {
-            pool.put(session);
+            drop(session);
             checked.map(|_| ()).map_err(|error| MysqlError::of_cause(error.as_ref()))
         }
         Err(error) => {
@@ -236,7 +235,7 @@ fn admin_check_table_before_drop(
                 "discard internal session because tidb_enable_fast_table_check change failed",
                 &[tidb_logutil::zap_error(error.to_string())],
             );
-            pool.destroy(session);
+            session.destroy();
             Err(MysqlError::from(error))
         }
     }
@@ -336,7 +335,7 @@ pub(crate) fn build_drop_table_involving_schema_info(
             };
             let base_tbl = base_tbl.read();
             involving_schemas.push(involving_of(base_tbl.name.lowercase()));
-            let mlog_id = base_tbl.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+            let mlog_id = base_tbl.mlog_id();
             if mlog_id == 0 {
                 continue;
             }

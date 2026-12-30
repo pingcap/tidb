@@ -25,7 +25,7 @@ use crate::base_join_probe::{
 };
 use crate::hash_table_v2::{row_address_of, RowIter};
 use crate::join_table_meta::KeyMode;
-use crate::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 use crate::row_table_builder::generate_partition_index;
 
 /// Go outerJoinProbe: batched matched rows, persistent unmatched state,
@@ -398,7 +398,7 @@ fn collect_outer_join_candidates_mode<
                 // Go `outerJoinProbe.probeFor{Inner,Outer}SideBuild`'s
                 // `addJoinedRow`.
                 base.add_joined_row();
-                base.append_build_row_to_cached_build_rows_v1_with_location(
+                base.append_build_row_to_cached_build_rows_v1(
                     ctx,
                     ctx.hash_table,
                     probe_row,

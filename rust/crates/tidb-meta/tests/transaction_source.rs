@@ -15,7 +15,7 @@
 //! Semantic tests for transaction-backed `pkg/meta` behavior.
 
 use tikv_client::proto::kvrpcpb::{MvccInfo, MvccWrite};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -24,11 +24,13 @@ use std::thread;
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 use tidb_ast::CiString;
+use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
+use tidb_kv::storage::StorageError;
 use tidb_meta::transaction::{
     default_group_meta_4_test, extract_schema_and_table_name_from_job,
     fast_unmarshal_table_name_info, iter_all_tables, is_job_match, get_oldest_schema_version, get_schema_diff_commit_ts,
     split_range_int64_max, is_table_info_must_load, unescape_name, unescape_name_bytes, AutoIdGroup,
-    DailyRuStats, DdlJobCodec, DdlTableVersion, GroupRuStats, MemoryTransaction, MetaSnapshotStore,
+    DailyRuStats, DdlJobCodec, DdlTableVersion, GroupRuStats, MemoryTransaction,
     MustLoadFilterAttr, Mutator, MutatorOption,
     NextGenBootTableVersion, Consumption, RuStats,
     NAME_EXTRACT_REGEXP,
@@ -202,7 +204,7 @@ fn global_id_zero_limit_error_and_signed_wrap_match_go_mutation_order() {
     );
 
     assert_eq!(meta.gen_placement_policy_id().unwrap(), 1);
-    assert_eq!(meta.policy_id().unwrap(), 1);
+    assert_eq!(meta.get_policy_id().unwrap(), 1);
     assert_eq!(meta.gen_masking_policy_id().unwrap(), 1);
     assert_eq!(meta.get_masking_policy_id().unwrap(), 1);
 }
@@ -210,7 +212,7 @@ fn global_id_zero_limit_error_and_signed_wrap_match_go_mutation_order() {
 #[test]
 fn database_and_table_lifecycle_preserves_go_order_and_partial_mutation() {
     let meta = Mutator::new(MemoryTransaction::default());
-    assert_eq!(meta.schema_version().unwrap(), 0);
+    assert_eq!(meta.get_schema_version().unwrap(), 0);
     assert_eq!(meta.gen_schema_version().unwrap(), 1);
     assert_eq!(meta.gen_schema_versions(2).unwrap(), 3);
 
@@ -260,14 +262,14 @@ fn database_and_table_lifecycle_preserves_go_order_and_partial_mutation() {
     let stored = meta.table(1, 1).unwrap().unwrap();
     assert_eq!(stored.name.original(), "tt");
     assert_eq!(stored.db_id, 1, "DBID is restored after JSON decode");
-    assert!(meta.table_exists(1, 1).unwrap());
-    assert!(!meta.table_exists(1, 2).unwrap());
+    assert!(meta.check_table_exists(1, 1).unwrap());
+    assert!(!meta.check_table_exists(1, 2).unwrap());
     assert!(meta.table(1, 999).unwrap().is_none());
     assert!(matches!(
         meta.table(999, 1),
         Err(MetaError::DatabaseNotExists)
     ));
-    assert_eq!(meta.table_exists(999, 1), Err(MetaError::DatabaseNotExists));
+    assert_eq!(meta.check_table_exists(999, 1), Err(MetaError::DatabaseNotExists));
     let mut missing_table = TableInfo {
         id: 999,
         revision: 10,
@@ -474,7 +476,7 @@ fn raw_storage_failures_propagate_and_keep_go_partial_mutation_order() {
         Err(MetaError::Storage("policy write".to_owned()))
     );
     assert!(matches!(
-        policy_write.policy(2),
+        policy_write.get_policy(2),
         Err(MetaError::PolicyIdNotExists(2))
     ));
 
@@ -497,7 +499,7 @@ fn raw_storage_failures_propagate_and_keep_go_partial_mutation_order() {
         policy_delete.drop_policy(1),
         Err(MetaError::Storage("policy delete".to_owned()))
     );
-    assert_eq!(policy_delete.policy(1).unwrap().id, 1);
+    assert_eq!(policy_delete.get_policy(1).unwrap().id, 1);
 
     let database_delete = Mutator::new(base.with_delete_error(0, "database clear"));
     assert_eq!(
@@ -607,7 +609,7 @@ fn system_database_creation_and_iteration_cover_classic_and_nextgen_rules() {
     // Go master `GetSystemDBID` (8ee91eaa0f6): NextGen looks only at the
     // reserved ID and the first ten legacy IDs.
     let want = if tidb_config_kerneltype::is_next_gen() { 0 } else { 42 };
-    assert_eq!(meta.system_database_id().unwrap(), want);
+    assert_eq!(meta.get_system_db_id().unwrap(), want);
     assert_eq!(meta.database(42).unwrap().unwrap().name.original(), "mysql");
 
     let mut names = Vec::new();
@@ -637,7 +639,7 @@ fn system_database_creation_and_iteration_cover_classic_and_nextgen_rules() {
         assert_eq!(fresh.global_id().unwrap(), 1);
     }
     assert_eq!(fresh.create_mysql_database_if_not_exists().unwrap(), id);
-    assert_eq!(fresh.system_database_id().unwrap(), id);
+    assert_eq!(fresh.get_system_db_id().unwrap(), id);
 }
 
 /// Go `TestCreateMySQLDatabase` and the `GetLegacySystemDBID` cases
@@ -720,7 +722,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     };
     meta.create_policy(&policy).unwrap();
     assert_eq!(meta.create_policy(&policy), Err(MetaError::PolicyExists));
-    let read_policy = meta.policy(7).unwrap();
+    let read_policy = meta.get_policy(7).unwrap();
     assert_eq!(read_policy.name.original(), "p");
     assert_eq!(
         read_policy
@@ -773,7 +775,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     let reopened = Mutator::new(meta.inspect(Clone::clone).unwrap());
     assert_eq!(
         reopened
-            .policy(7)
+            .get_policy(7)
             .unwrap()
             .placement_settings
             .unwrap()
@@ -791,7 +793,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     meta.drop_policy(7).unwrap();
     meta.drop_policy(7).unwrap();
     assert!(matches!(
-        meta.policy(7),
+        meta.get_policy(7),
         Err(MetaError::PolicyIdNotExists(7))
     ));
 
@@ -837,7 +839,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     meta.drop_masking_policy(9).unwrap();
 
     let default = default_group_meta_4_test();
-    let default_read = meta.resource_group(1).unwrap();
+    let default_read = meta.get_resource_group(1).unwrap();
     assert!(Arc::ptr_eq(&default, &default_read));
     assert_eq!(default.settings.as_ref().unwrap().ru_rate, i32::MAX as u64);
     assert_eq!(default.settings.as_ref().unwrap().burst_limit, -1);
@@ -856,7 +858,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
         Err(MetaError::ResourceGroupExists)
     );
     assert_eq!(
-        meta.resource_group(2)
+        meta.get_resource_group(2)
             .unwrap()
             .settings
             .as_ref()
@@ -881,7 +883,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     group.settings.as_mut().unwrap().ru_rate = 200;
     meta.update_resource_group(&group).unwrap();
     assert_eq!(
-        meta.resource_group(2)
+        meta.get_resource_group(2)
             .unwrap()
             .settings
             .as_ref()
@@ -892,7 +894,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     let reopened = Mutator::new(meta.inspect(Clone::clone).unwrap());
     assert_eq!(
         reopened
-            .resource_group(2)
+            .get_resource_group(2)
             .unwrap()
             .settings
             .as_ref()
@@ -915,7 +917,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     meta.drop_resource_group(2).unwrap();
     meta.drop_resource_group(2).unwrap();
     assert_eq!(
-        meta.resource_group(2),
+        meta.get_resource_group(2),
         Err(MetaError::ResourceGroupIdNotExists(2))
     );
 }
@@ -942,10 +944,10 @@ fn test_affinity_table_group() {
     group.state = SchemaState::DELETE_ONLY;
     meta.update_affinity_table_group(&group).unwrap();
     assert_eq!(meta.affinity_table_group(group.id), Ok(Some(group.clone())));
-    assert_eq!(meta.affinity_table_groups(), Ok(vec![group.clone()]));
+    assert_eq!(meta.list_affinity_table_groups(), Ok(vec![group.clone()]));
 
     meta.drop_affinity_table_group(group.id).unwrap();
-    assert_eq!(meta.affinity_table_groups(), Ok(Vec::new()));
+    assert_eq!(meta.list_affinity_table_groups(), Ok(Vec::new()));
 }
 
 #[test]
@@ -962,7 +964,7 @@ fn policy_masking_and_resource_reads_preserve_magic_json_and_empty_panics() {
     };
 
     assert!(matches!(
-        with_hash_value(key::POLICIES, &key::policy_key(7), b"\x01{}").policy(7),
+        with_hash_value(key::POLICIES, &key::policy_key(7), b"\x01{}").get_policy(7),
         Err(MetaError::IncompatibleMagicType)
     ));
     assert!(matches!(
@@ -970,7 +972,7 @@ fn policy_masking_and_resource_reads_preserve_magic_json_and_empty_panics() {
         Err(MetaError::InvalidJson(_))
     ));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = with_hash_value(key::POLICIES, &key::policy_key(7), b"").policy(7);
+        let _ = with_hash_value(key::POLICIES, &key::policy_key(7), b"").get_policy(7);
     }))
     .is_err());
 
@@ -991,7 +993,7 @@ fn policy_masking_and_resource_reads_preserve_magic_json_and_empty_panics() {
 
     assert_eq!(
         with_hash_value(key::RESOURCE_GROUPS, &key::resource_group_key(9), b"\x3f{}")
-            .resource_group(9),
+            .get_resource_group(9),
         Err(MetaError::IncompatibleMagicType)
     );
     assert!(matches!(
@@ -1278,9 +1280,9 @@ fn composed_auto_id_sequence_and_schema_diff_methods_preserve_source_order() {
 #[test]
 fn scalar_settings_preserve_absence_formatting_and_non_boolean_lock_bytes() {
     let meta = Mutator::new(MemoryTransaction::default());
-    assert_eq!(meta.ddl_table_version().unwrap(), DdlTableVersion::INIT);
+    assert_eq!(meta.get_ddl_table_version().unwrap(), DdlTableVersion::INIT);
     assert_eq!(
-        meta.next_gen_boot_table_version().unwrap(),
+        meta.get_next_gen_boot_table_version().unwrap(),
         NextGenBootTableVersion::INIT
     );
     meta.set_ddl_table_version(DdlTableVersion::DDL_NOTIFIER)
@@ -1288,11 +1290,11 @@ fn scalar_settings_preserve_absence_formatting_and_non_boolean_lock_bytes() {
     meta.set_next_gen_boot_table_version(NextGenBootTableVersion::MASKING_POLICY)
         .unwrap();
     assert_eq!(
-        meta.ddl_table_version().unwrap(),
+        meta.get_ddl_table_version().unwrap(),
         DdlTableVersion::DDL_NOTIFIER
     );
     assert_eq!(
-        meta.next_gen_boot_table_version().unwrap(),
+        meta.get_next_gen_boot_table_version().unwrap(),
         NextGenBootTableVersion::MASKING_POLICY
     );
 
@@ -1362,9 +1364,9 @@ fn malformed_scalar_storage_returns_the_source_parse_error_class() {
             Mutator::<MemoryTransaction>::global_id
                 as fn(&Mutator<MemoryTransaction>) -> Result<i64>,
         ),
-        (key::POLICY_GLOBAL_ID, Mutator::policy_id),
+        (key::POLICY_GLOBAL_ID, Mutator::get_policy_id),
         (key::MASKING_POLICY_GLOBAL_ID, Mutator::get_masking_policy_id),
-        (key::SCHEMA_VERSION, Mutator::schema_version),
+        (key::SCHEMA_VERSION, Mutator::get_schema_version),
         (key::BOOTSTRAP, Mutator::get_bootstrap_version),
         (
             key::STARTER_BOOTSTRAP,
@@ -1378,11 +1380,11 @@ fn malformed_scalar_storage_returns_the_source_parse_error_class() {
     }
 
     assert_eq!(
-        with_string_value(key::DDL_TABLE_VERSION, b"x").ddl_table_version(),
+        with_string_value(key::DDL_TABLE_VERSION, b"x").get_ddl_table_version(),
         Err(MetaError::Structure(StructureError::InvalidIntValue))
     );
     assert_eq!(
-        with_string_value(key::BOOT_TABLE_VERSION, b"x").next_gen_boot_table_version(),
+        with_string_value(key::BOOT_TABLE_VERSION, b"x").get_next_gen_boot_table_version(),
         Err(MetaError::Structure(StructureError::InvalidIntValue))
     );
     assert_eq!(
@@ -1619,26 +1621,67 @@ fn table_name_regex_and_fast_decoder_cover_go_escape_vectors() {
 struct MemoryStore {
     snapshot: MemoryTransaction,
     timestamps: Mutex<Vec<u64>>,
+    marks: Arc<AtomicUsize>,
 }
 
-impl MetaSnapshotStore for MemoryStore {
-    type Snapshot = MemoryTransaction;
+impl tidb_kv::kv_storage::Storage for MemoryStore {
+    fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
 
-    fn snapshot(&self, start_ts: u64) -> Self::Snapshot {
-        self.timestamps.lock().unwrap().push(start_ts);
-        self.snapshot.clone()
+    fn get_snapshot(&self, ver: u64) -> Arc<dyn ClusterSnapshot> {
+        self.timestamps.lock().unwrap().push(ver);
+        Arc::new(MemorySnapshot {
+            data: Mutex::new(self.snapshot.clone()),
+            marks: Arc::clone(&self.marks),
+        })
     }
 }
 
-struct VersionedMemoryStore {
-    versions: BTreeMap<u64, MemoryTransaction>,
+/// A `kv.Snapshot` over [`MemoryTransaction`], counting the labels of
+/// internal metadata requests.
+#[derive(Debug)]
+struct MemorySnapshot {
+    data: Mutex<MemoryTransaction>,
+    marks: Arc<AtomicUsize>,
 }
 
-impl MetaSnapshotStore for VersionedMemoryStore {
-    type Snapshot = MemoryTransaction;
+/// The storage's own error behind `error`.
+fn storage_error(error: MetaError) -> StorageError {
+    match error {
+        MetaError::Storage(message) => StorageError::Backend(message),
+        other => StorageError::Backend(other.to_string()),
+    }
+}
 
-    fn snapshot(&self, start_ts: u64) -> Self::Snapshot {
-        self.versions[&start_ts].clone()
+impl ClusterSnapshot for MemorySnapshot {
+    fn set_request_source(&self, source: &tidb_kv::RequestSource) {
+        assert!(source.internal);
+        assert_eq!(source.source_type, tidb_kv::INTERNAL_TXN_META);
+        self.marks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn get(&self, key: &tidb_kv::Key) -> std::result::Result<Option<Vec<u8>>, StorageError> {
+        self.data.lock().unwrap().get(key.as_bytes()).map_err(storage_error)
+    }
+
+    fn scan(
+        &self,
+        start: &tidb_kv::Key,
+        end: &tidb_kv::Key,
+        limit: Option<usize>,
+    ) -> std::result::Result<SnapshotPairs, StorageError> {
+        let mut pairs = Vec::new();
+        self.data
+            .lock()
+            .unwrap()
+            .iterate_range(start.as_bytes(), end.as_bytes(), &mut |key, value| {
+                pairs.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            })
+            .map_err(storage_error)?;
+        pairs.truncate(limit.unwrap_or(usize::MAX));
+        Ok(pairs)
     }
 }
 
@@ -1650,11 +1693,8 @@ fn historical_snapshot_keeps_the_global_id_visible_at_its_start_ts() {
     assert_eq!(live.gen_global_id().unwrap(), 2);
     let version_two = live.inspect(Clone::clone).unwrap();
 
-    let store = VersionedMemoryStore {
-        versions: BTreeMap::from([(11, version_one), (22, version_two)]),
-    };
-    let historical = Mutator::new(store.snapshot(11));
-    let current = Mutator::new(store.snapshot(22));
+    let historical = Mutator::new(version_one);
+    let current = Mutator::new(version_two);
     assert_eq!(historical.global_id().unwrap(), 1);
     assert_eq!(current.global_id().unwrap(), 2);
 }
@@ -1690,8 +1730,9 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
         .unwrap();
     let marks = Arc::new(AtomicUsize::new(0));
     let store = MemoryStore {
-        snapshot: snapshot.with_internal_meta_mark_counter(Arc::clone(&marks)),
+        snapshot,
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::clone(&marks),
     };
     let in_callback = AtomicUsize::new(0);
     let max_in_callback = AtomicUsize::new(0);
@@ -1713,6 +1754,7 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
     let cancelled_store = MemoryStore {
         snapshot: store.snapshot.clone(),
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::default(),
     };
     assert_eq!(
         iter_all_tables(&cancelled_store, 88, 0, &|| true, |_| Ok(())),
@@ -1723,6 +1765,7 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
     let callback_error_store = MemoryStore {
         snapshot: store.snapshot.clone(),
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::default(),
     };
     assert_eq!(
         iter_all_tables(&callback_error_store, 99, 1, &|| false, |_| {
@@ -1737,6 +1780,7 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
             .clone()
             .with_iteration_error("snapshot range failed"),
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::default(),
     };
     assert_eq!(
         iter_all_tables(&range_error_store, 100, 1, &|| false, |_| Ok(())),
@@ -1746,6 +1790,7 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
     let panic_store = MemoryStore {
         snapshot: store.snapshot.clone(),
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::default(),
     };
     assert_eq!(
         iter_all_tables(&panic_store, 101, 1, &|| false, |_| -> Result<()> {
@@ -1763,6 +1808,7 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
     let malformed_store = MemoryStore {
         snapshot: malformed,
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::default(),
     };
     assert!(matches!(
         iter_all_tables(&malformed_store, 102, 1, &|| false, |_| Ok(())),
@@ -2133,7 +2179,7 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
     );
 
     meta.set_ru_stats(None).unwrap();
-    assert_eq!(meta.ru_stats().unwrap(), None);
+    assert_eq!(meta.get_ru_stats().unwrap(), None);
     let ru_key = tidb_structure::encode_string_data_key(META_PREFIX, key::REQUEST_UNIT_STATS);
     assert_eq!(
         meta.inspect(|transaction| transaction.entries()[&ru_key].clone())
@@ -2161,7 +2207,7 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
         previous: None,
     };
     meta.set_ru_stats(Some(&stats)).unwrap();
-    assert_eq!(meta.ru_stats().unwrap(), Some(stats));
+    assert_eq!(meta.get_ru_stats().unwrap(), Some(stats));
     let stored = meta
         .inspect(|transaction| transaction.entries()[&ru_key].clone())
         .unwrap();
@@ -2195,7 +2241,7 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
         )
         .unwrap();
     assert!(matches!(
-        Mutator::new(corrupt_ru).ru_stats(),
+        Mutator::new(corrupt_ru).get_ru_stats(),
         Err(MetaError::InvalidJson(_))
     ));
 }
@@ -2208,7 +2254,49 @@ struct RecordedMvcc {
     error: Option<String>,
 }
 
+impl tidb_kv::tiflash_client::TiFlashClient for RecordedMvcc {
+    fn get_tiflash_system_table(&self, _: &str, _: &str, _: std::time::Duration) -> std::result::Result<Vec<u8>, String> {
+        unreachable!()
+    }
+
+    fn compact(
+        &self,
+        _: &tidb_gocontext::Context,
+        _: &str,
+        _: tikv_client::proto::kvrpcpb::CompactRequest,
+        _: std::time::Duration,
+    ) -> std::result::Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        unreachable!()
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        unreachable!()
+    }
+}
+
+impl tidb_kv::kv_storage::Storage for RecordedMvcc {
+    fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
+
+    fn get_snapshot(&self, _: u64) -> Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+        unreachable!()
+    }
+}
+
 impl tidb_kv::kv_storage::HelperStorage for RecordedMvcc {
+    fn resolving(&self) -> Vec<tikv_client::transaction::ResolvingLock> {
+        unreachable!()
+    }
+
+    fn get_pd_http_client(&self) -> Option<tikv_client::pd_http::Client> {
+        unreachable!()
+    }
+
+    fn get_gc_state(&self) -> std::result::Result<tidb_kv::driver::gc::GcState, String> {
+        unreachable!()
+    }
+
     fn get_mvcc_by_encoded_key_with_ts(
         &self,
         key: &[u8],
@@ -2282,10 +2370,7 @@ impl tidb_kv::kv_storage::Storage for PlainStore {
     fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
-    fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        unreachable!()
-    }
-    fn begin_read_only_at(&self, _: u64) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn get_snapshot(&self, _: u64) -> Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         unreachable!()
     }
 }
@@ -2300,10 +2385,7 @@ impl tidb_kv::kv_storage::Storage for HelperStore {
     fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
-    fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        unreachable!()
-    }
-    fn begin_read_only_at(&self, _: u64) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn get_snapshot(&self, _: u64) -> Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         unreachable!()
     }
 }

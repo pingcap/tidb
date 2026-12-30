@@ -29,7 +29,7 @@
 
 use tidb_model::job_enums::modify_type;
 
-use super::add_index::{action_step, do_reorg_work_for_create_index, partition_ids, reorg_step, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{waiting_step, action_step, do_reorg_work_for_create_index, get_partition_ids, reorg_step, run_reorg_job, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, ReorgRun, ReorgWork, ReorgOutcome, ReorgStageRequest};
 use super::table::{job_args, revertible_point_with_table, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -65,7 +65,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         position: &tidb_ast::ColumnPosition,
     ) -> ExecutorResult {
         let Some((old, old_qualifier)) = old_name.split_last() else {
-            return Err(DdlAdmissionError::plain("CHANGE COLUMN names no column").into());
+            return Err(tidb_terror::MysqlError::unknown("CHANGE COLUMN names no column").into());
         };
         tidb_ddl_build::column_changes::check_change_column_qualifiers(
             &column.qualifier,
@@ -194,7 +194,7 @@ struct ModifiableColumn {
 
 /// A refusal raised as one of the driver's Go errors.
 fn driver_refusal(error: impl Into<tidb_terror::MysqlError>) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error.into()))
+    DdlPlanError::Admission(error.into())
 }
 
 /// Go `GetModifiableColumnJob` (`pkg/ddl/modify_column.go:1838`), in Go's
@@ -595,14 +595,9 @@ fn check_partition_column_modifiable(
 ) -> Result<(), DdlPlanError> {
     let partition_type = partition.partition_type;
     if col.name.lowercase() != new_col.name.lowercase() {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL,
-            format!(
-                "Column '{}' has a partitioning function dependency and cannot be dropped or \
-                 renamed",
-                col.name.lowercase()
-            ),
-        ));
+        return Err(tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL
+            .gen_with_stack_by_args(&[col.name.lowercase().into()])
+            .into());
     }
     let (old, new) = (&col.field_type, &new_col.field_type);
     if !tidb_ddl_build::partition::is_col_type_allowed_as_partitioning_col(partition_type, new) {
@@ -631,7 +626,7 @@ fn check_partition_column_modifiable(
     // Build the definitions again, from the clause SHOW CREATE TABLE prints,
     // for the table with the new column.
     let unparsable = || unsupported_modify_column_text("cannot parse generated PartitionInfo");
-    let clause = tidb_ddl_build::partition::append_partition_info(partition, false);
+    let clause = tidb_ddl_build::partition::append_partition_info(partition, tidb_mysql::ModeNone);
     let statement = tidb_parser::parse(&format!("ALTER TABLE t {clause}")).map_err(|_| unparsable())?;
     let tidb_ast::Stmt::Ddl(ddl) = &statement else { return Err(unparsable()) };
     let tidb_ast::DdlStmt::AlterTable(alter) = ddl.as_ref() else { return Err(unparsable()) };
@@ -1190,7 +1185,7 @@ fn get_modify_column_info(
 }
 
 /// Go `buildRelatedIndexInfos`: the indexes over the column, by id.
-fn related_indexes(info: &TableInfo, column_id: i64) -> Vec<GoShared<IndexInfo>> {
+fn build_related_index_infos(info: &TableInfo, column_id: i64) -> Vec<GoShared<IndexInfo>> {
     let mut indexes: Vec<_> = info
         .indices
         .iter_deref()
@@ -1328,25 +1323,9 @@ pub(super) fn check_step(
     reorg_step(
         &active.job,
         AddIndexReorg {
-            job_id: active.job.id,
-            schema_name: active.job.schema_name.clone(),
-            query: active.job.query.clone(),
-            priority: active.job.priority,
-            stage,
-            table: Box::new(info.clone_like_go()),
-            index_ids: Vec::new(),
-            merging: false,
-            physical_ids: Vec::new(),
             batch_size: 1,
             concurrency: 1,
-            session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
-            column: None,
-            sub_job: add_index::reorg_sub_job(&active.job),
-            clean_up_global_index: false,
-            partition_phase: None,
-            schema_id: active.job.schema_id,
-            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
+            ..AddIndexReorg::of_job(&active.job, stage, info.clone_like_go())
         },
     )
 }
@@ -1456,15 +1435,7 @@ fn plan_modify_column_step_with_args(
         resolved_modify_type = true;
         tidb_ddl_logutil::ddl_logger().info(
             "get type for modify column",
-            &[
-                tidb_log::Field::new("query", tidb_log::Value::Str(active.job.query.to_string())),
-                tidb_log::Field::new("oldColumnName", tidb_log::Value::Str(args.old_column_name.lowercase().to_owned())),
-                tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(old.id)),
-                tidb_log::Field::new(
-                    "type",
-                    tidb_log::Value::Str(tidb_model::job_enums::modify_type_to_string(args.modify_column_type).to_owned()),
-                ),
-            ],
+            &modify_type_fields(active, args, old.id),
         );
     }
 
@@ -1597,7 +1568,7 @@ fn plan_modify_column_step_with_args(
     // The reorganizing kinds.
     is_generated_related_column(&target.info, &new, &old)
         .map_err(|error| cancel_ddl_job(active, error))?;
-    if related_indexes(&target.info, old.id)
+    if build_related_index_infos(&target.info, old.id)
         .iter()
         .any(|index| index.read().is_columnar_index())
     {
@@ -1630,7 +1601,7 @@ fn plan_modify_column_step_with_args(
 
 /// A `validateModifyColumn` refusal, as the job's error.
 fn modify_column_analysis_error(error: tidb_terror::MysqlError) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error))
+    DdlPlanError::Admission(error)
 }
 
 /// Go `onModifyColumn`'s first-visit check: `getReplacedColumns`, then
@@ -1643,7 +1614,7 @@ fn check_indexes_in_modifiable_columns(
 ) -> Result<(), DdlPlanError> {
     let columns = get_replaced_columns(info, old, new);
     let type_changed = !old.field_type.equal(&new.field_type);
-    for index in related_indexes(info, old.id) {
+    for index in build_related_index_infos(info, old.id) {
         check_index_in_modifiable_columns(&columns, &index.read(), type_changed)?;
     }
     Ok(())
@@ -1652,7 +1623,7 @@ fn check_indexes_in_modifiable_columns(
 /// Go `clearModifyColumnTempFlags`: removes in-progress modify-column
 /// markers from the old column (the rollbacks' first move). Its own NOT NULL
 /// stays: a failed MODIFY COLUMN must not drop an original constraint.
-fn clear_modify_flag(column: &GoShared<tidb_model::ColumnInfo>) {
+fn clear_modify_column_temp_flags(column: &GoShared<tidb_model::ColumnInfo>) {
     let mut column = column.write();
     if has_modify_flag(&column) {
         column.del_flag(u64::from(FieldTypeFlags::PREVENT_NULL_INSERT));
@@ -1670,7 +1641,7 @@ fn rollback_modify_column_job(
     let mut version = 0;
     let mut write = job_only_write(active.job.id, Vec::new());
     if target.old.read().id == new.id {
-        clear_modify_flag(&target.old);
+        clear_modify_column_temp_flags(&target.old);
         write = update_version_and_table_info(txn, active, &mut target.info, true)?;
         version = write.schema_version;
     }
@@ -1694,7 +1665,7 @@ fn rollback_modify_column_job_with_reorg(
     target: &mut ModifyTarget,
     args: &mut tidb_model::ModifyColumnArgs,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    clear_modify_flag(&target.old);
+    clear_modify_column_temp_flags(&target.old);
     let mut changing_index_ids = Vec::new();
     if let Some(changing) = &args.changing_column {
         let changing_id = changing.read().id;
@@ -1721,7 +1692,7 @@ fn rollback_modify_column_job_with_reorg(
         Some(GoShared::new(target.info.clone())),
     );
     args.index_ids = changing_index_ids;
-    args.partition_ids = partition_ids(&target.info);
+    args.partition_ids = get_partition_ids(&target.info);
     active
         .job
         .fill_finished_args(Some(GoShared::new(args.clone())));
@@ -1735,9 +1706,9 @@ fn rollback_modify_column_job_with_index_reorg(
     target: &mut ModifyTarget,
     args: &mut tidb_model::ModifyColumnArgs,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    clear_modify_flag(&target.old);
+    clear_modify_column_temp_flags(&target.old);
     let old_name = target.old.read().name.lowercase().to_owned();
-    let changing: Vec<GoShared<IndexInfo>> = related_indexes(&target.info, target.old.read().id)
+    let changing: Vec<GoShared<IndexInfo>> = build_related_index_infos(&target.info, target.old.read().id)
         .into_iter()
         .filter(|index| {
             index.read().columns.iter_deref().any(|part| {
@@ -1750,7 +1721,7 @@ fn rollback_modify_column_job_with_index_reorg(
         args.index_ids.push(index.read().id);
     }
     args.index_ids
-        .extend(ingest_temp_index_ids(&active.job, &changing));
+        .extend(get_ingest_temp_index_ids(&active.job, &changing));
     remove_old_indexes(&mut target.info, &changing);
     let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
     active.job.finish_table_job(
@@ -1759,7 +1730,7 @@ fn rollback_modify_column_job_with_index_reorg(
         write.schema_version,
         Some(GoShared::new(target.info.clone())),
     );
-    args.partition_ids = partition_ids(&target.info);
+    args.partition_ids = get_partition_ids(&target.info);
     active
         .job
         .fill_finished_args(Some(GoShared::new(args.clone())));
@@ -1768,7 +1739,7 @@ fn rollback_modify_column_job_with_index_reorg(
 
 /// Go `getIngestTempIndexIDs`: the temporary indexes a merge
 /// reorganization wrote.
-fn ingest_temp_index_ids(job: &Job, indexes: &[GoShared<IndexInfo>]) -> Vec<i64> {
+fn get_ingest_temp_index_ids(job: &Job, indexes: &[GoShared<IndexInfo>]) -> Vec<i64> {
     if !add_index::job_reorg_type(job).need_merge_process() {
         return Vec::new();
     }
@@ -1914,7 +1885,7 @@ fn update_index_col(part: &mut tidb_model::index::IndexColumn, column: &tidb_mod
 /// Go `adjustForeignKeyChildTableInfoAfterModifyColumn`: a renamed parent
 /// column renames the children's referenced column. Returns the children's
 /// writes.
-fn adjust_foreign_key_children(
+fn adjust_foreign_key_child_table_info_after_modify_column(
     catalog: &SessionExtendedInfoSchema,
     active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     info: &mut TableInfo,
@@ -2096,7 +2067,7 @@ fn finish_modify_column_without_reorg(
         active.job.state = JobState::ROLLINGBACK;
         return Err(error);
     }
-    let mut children = adjust_foreign_key_children(catalog, active, &mut target.info, new, &old)?;
+    let mut children = adjust_foreign_key_child_table_info_after_modify_column(catalog, active, &mut target.info, new, &old)?;
     let mv_related = {
         let mut load = load_related_table_from_meta(txn, catalog);
         super::materialized_view::build_materialized_view_related_table_info_for_modify_column(
@@ -2262,6 +2233,20 @@ fn do_modify_column_with_check(
     }
 }
 
+/// What the logs of a changed modify type name.
+fn modify_type_fields(
+    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    args: &tidb_model::ModifyColumnArgs,
+    old_column_id: i64,
+) -> [tidb_log::Field; 4] {
+    [
+        tidb_log::Field::string("query", active.job.query.to_string()),
+        tidb_log::Field::string("oldColumnName", args.old_column_name.lowercase()),
+        tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(old_column_id)),
+        tidb_log::Field::string("type", tidb_model::job_enums::modify_type_to_string(args.modify_column_type)),
+    ]
+}
+
 /// Go `precheckForVarcharToChar`: a passing check settles the kind again;
 /// a failing one clears the marks and reorganizes.
 #[allow(clippy::too_many_arguments)]
@@ -2297,20 +2282,12 @@ fn precheck_for_varchar_to_char(
             );
             tidb_ddl_logutil::ddl_logger().info(
                 "precheck done, change modify type",
-                &[
-                    tidb_log::Field::new("query", tidb_log::Value::Str(active.job.query.to_string())),
-                    tidb_log::Field::new("oldColumnName", tidb_log::Value::Str(args.old_column_name.lowercase().to_owned())),
-                    tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(old.id)),
-                    tidb_log::Field::new(
-                        "type",
-                        tidb_log::Value::Str(tidb_model::job_enums::modify_type_to_string(args.modify_column_type).to_owned()),
-                    ),
-                ],
+                &modify_type_fields(active, args, old.id),
             );
             Ok(with_args(
                 active,
                 args,
-                action_step(job_only_write(active.job.id, Vec::new())),
+                waiting_step(&active.job),
             ))
         }
         Some(Some(_)) => {
@@ -2821,7 +2798,7 @@ fn do_modify_column_index_reorg(
         .read()
         .clone_like_go();
     let old_id = target.old.read().id;
-    let all = related_indexes(&target.info, old_id);
+    let all = build_related_index_infos(&target.info, old_id);
     let (old_indexes, mut changing_indexes): (Vec<_>, Vec<_>) =
         if active.job.schema_state == SchemaState::PUBLIC {
             (
@@ -2842,7 +2819,7 @@ fn do_modify_column_index_reorg(
                   changing_indexes: &[GoShared<IndexInfo>]|
      -> Result<PersistedDdlActionStep, DdlPlanError> {
         let mut removed: Vec<i64> = old_indexes.iter().map(|index| index.read().id).collect();
-        removed.extend(ingest_temp_index_ids(&active.job, changing_indexes));
+        removed.extend(get_ingest_temp_index_ids(&active.job, changing_indexes));
         remove_old_indexes(&mut target.info, &old_indexes);
         {
             let mut old = target.old.write();
@@ -2858,7 +2835,7 @@ fn do_modify_column_index_reorg(
         );
         removed.extend(args.redundant_idxs.iter().copied());
         args.index_ids = removed;
-        args.partition_ids = partition_ids(&target.info);
+        args.partition_ids = get_partition_ids(&target.info);
         active
             .job
             .fill_finished_args(Some(GoShared::new(args.clone())));
@@ -2922,18 +2899,18 @@ fn do_modify_column_index_reorg(
                     return Ok(with_args(
                         active,
                         args,
-                        action_step(job_only_write(active.job.id, Vec::new())),
+                        waiting_step(&active.job),
                     ));
                 }
                 if stage == tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX {
                     match do_reorg_work_for_create_index(txn, active, &mut target.info, &changing_indexes, outcome)? {
-                        CreateIndexReorg::Step(step) => return Ok(with_args(active, args, step)),
-                        CreateIndexReorg::Failed(error) => {
+                        ReorgWork::Step(step) => return Ok(with_args(active, args, step)),
+                        ReorgWork::Failed(error) => {
                             active.job.state = JobState::ROLLINGBACK;
                             active.job.fill_args(Some(GoShared::new(args.clone())));
                             return Err(error);
                         }
-                        CreateIndexReorg::Done => {
+                        ReorgWork::Done => {
                             set_reorg_stage(
                                 &active.job,
                                 tidb_model::reorg::ReorgStage::MODIFY_COLUMN_COMPLETED,
@@ -2955,7 +2932,7 @@ fn do_modify_column_index_reorg(
                 return Ok(with_args(
                     active,
                     args,
-                    action_step(job_only_write(active.job.id, Vec::new())),
+                    waiting_step(&active.job),
                 ));
             }
             if analyze_state(&active.job) == tidb_model::reorg::analyze_state::RUNNING {
@@ -2963,7 +2940,7 @@ fn do_modify_column_index_reorg(
                 return Ok(with_args(
                     active,
                     args,
-                    action_step(job_only_write(active.job.id, Vec::new())),
+                    waiting_step(&active.job),
                 ));
             }
             // Analyze done or skipped: the new type takes over.
@@ -3082,7 +3059,7 @@ fn do_modify_column_type_with_data(
         .map(|position| position.read().to_statement())
         .unwrap_or(tidb_ast::ColumnPosition::Default);
     let changing_id = changing.read().id;
-    let changing_indexes = related_indexes(&target.info, changing_id);
+    let changing_indexes = build_related_index_infos(&target.info, changing_id);
     let original_state = changing.read().state;
     match original_state {
         SchemaState::NONE => {
@@ -3207,13 +3184,13 @@ fn do_modify_column_type_with_data(
                         &changing,
                         outcome,
                     )? {
-                        ColumnReorgVisit::Step(step) => return Ok(with_args(active, args, step)),
-                        ColumnReorgVisit::Failed(error) => {
+                        ReorgWork::Step(step) => return Ok(with_args(active, args, step)),
+                        ReorgWork::Failed(error) => {
                             active.job.state = JobState::ROLLINGBACK;
                             active.job.fill_args(Some(GoShared::new(args.clone())));
                             return Err(error);
                         }
-                        ColumnReorgVisit::Done => {
+                        ReorgWork::Done => {
                             if changing_indexes.is_empty() {
                                 set_reorg_stage(
                                     &active.job,
@@ -3229,20 +3206,20 @@ fn do_modify_column_type_with_data(
                             return Ok(with_args(
                                 active,
                                 args,
-                                action_step(job_only_write(active.job.id, Vec::new())),
+                                waiting_step(&active.job),
                             ));
                         }
                     }
                 }
                 if stage == tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX {
                     match do_reorg_work_for_create_index(txn, active, &mut target.info, &changing_indexes, outcome)? {
-                        CreateIndexReorg::Step(step) => return Ok(with_args(active, args, step)),
-                        CreateIndexReorg::Failed(error) => {
+                        ReorgWork::Step(step) => return Ok(with_args(active, args, step)),
+                        ReorgWork::Failed(error) => {
                             active.job.state = JobState::ROLLINGBACK;
                             active.job.fill_args(Some(GoShared::new(args.clone())));
                             return Err(error);
                         }
-                        CreateIndexReorg::Done => {
+                        ReorgWork::Done => {
                             set_reorg_stage(
                                 &active.job,
                                 tidb_model::reorg::ReorgStage::MODIFY_COLUMN_COMPLETED,
@@ -3264,7 +3241,7 @@ fn do_modify_column_type_with_data(
                 return Ok(with_args(
                     active,
                     args,
-                    action_step(job_only_write(active.job.id, Vec::new())),
+                    waiting_step(&active.job),
                 ));
             }
             if analyze_state(&active.job) == tidb_model::reorg::analyze_state::RUNNING {
@@ -3272,19 +3249,19 @@ fn do_modify_column_type_with_data(
                 return Ok(with_args(
                     active,
                     args,
-                    action_step(job_only_write(active.job.id, Vec::new())),
+                    waiting_step(&active.job),
                 ));
             }
             // Analyze done or skipped: swap the changing objects in.
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", &mut ());
-            let old_indexes = related_indexes(&target.info, target.old.read().id);
+            let old_indexes = build_related_index_infos(&target.info, target.old.read().id);
             if let Some(ttl) = &target.info.ttl_info {
                 let mut ttl = ttl.write();
                 if ttl.column_name.lowercase() == target.old.read().name.lowercase() {
                     ttl.column_name = column_name.clone();
                 }
             }
-            let mut changing_indexes = related_indexes(&target.info, changing_id);
+            let mut changing_indexes = build_related_index_infos(&target.info, changing_id);
             reorder_changing_idx(&old_indexes, &mut changing_indexes);
             // Go `syncMaskingPolicyForModifiedColumn(tblInfo, oldCol, targetCol)`:
             // in the step that makes the new column public, so that no session
@@ -3320,7 +3297,7 @@ fn do_modify_column_type_with_data(
             Ok(with_args(active, args, action_step(write)))
         }
         SchemaState::PUBLIC => {
-            let old_indexes = related_indexes(&target.info, target.old.read().id);
+            let old_indexes = build_related_index_infos(&target.info, target.old.read().id);
             let old_state = target.old.read().state;
             match old_state {
                 SchemaState::WRITE_ONLY => {
@@ -3338,7 +3315,7 @@ fn do_modify_column_type_with_data(
                 }
             }
             let mut removed = remove_old_objects(&mut target.info, &target.old, &old_indexes);
-            removed.extend(ingest_temp_index_ids(&active.job, &changing_indexes));
+            removed.extend(get_ingest_temp_index_ids(&active.job, &changing_indexes));
             let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
             // Go `asyncNotifyEvent(NewModifyColumnEvent(...))`.
             let analyzed = analyze_state(&active.job) == tidb_model::reorg::analyze_state::DONE;
@@ -3364,7 +3341,7 @@ fn do_modify_column_type_with_data(
                 .iter()
                 .map(|index| index.read().id)
                 .collect();
-            args.partition_ids = partition_ids(&target.info);
+            args.partition_ids = get_partition_ids(&target.info);
             active
                 .job
                 .fill_finished_args(Some(GoShared::new(args.clone())));
@@ -3379,13 +3356,6 @@ fn do_modify_column_type_with_data(
     }
 }
 
-/// What one visit of the row rewrite came to.
-enum ColumnReorgVisit {
-    Step(PersistedDdlActionStep),
-    Done,
-    Failed(DdlPlanError),
-}
-
 /// Go `doReorgWorkForModifyColumn`: the row rewrite into the changing
 /// column, in the owner's own batched transactions; the warnings it met are
 /// merged into the job's `ReorgMeta`.
@@ -3395,7 +3365,7 @@ fn do_reorg_work_for_modify_column(
     target: &ModifyTarget,
     changing: &GoShared<tidb_model::ColumnInfo>,
     outcome: Option<&ReorgOutcome>,
-) -> Result<ColumnReorgVisit, DdlPlanError> {
+) -> Result<ReorgWork, DdlPlanError> {
     let spec = ColumnReorgSpec {
         old_column_id: target.old.read().id,
         changing_column_id: changing.read().id,
@@ -3403,62 +3373,22 @@ fn do_reorg_work_for_modify_column(
     let outcome = outcome.filter(|outcome| {
         outcome.job_id == active.job.id && outcome.column.as_ref() == Some(&spec)
     });
-    if let Some(outcome) = outcome {
-        merge_reorg_warnings(&active.job, &outcome.warnings);
-    }
-    let request =
-        |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
-            job_id: active.job.id,
-            schema_name: active.job.schema_name.clone(),
-            query: active.job.query.clone(),
-            priority: active.job.priority,
-            stage,
-            table: Box::new(target.info.clone_like_go()),
-            index_ids: Vec::new(),
-            merging: false,
-            physical_ids: add_index::physical_ids(&target.info),
-            batch_size: add_index::job_batch_size(&active.job, &tidb_vardef::snapshot::current()),
-            concurrency: add_index::job_concurrency(&active.job, &tidb_vardef::snapshot::current()),
-            session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
-            column: Some(spec.clone()),
-            sub_job: add_index::reorg_sub_job(&active.job),
-            clean_up_global_index: false,
-            partition_phase: None,
-            schema_id: active.job.schema_id,
-            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
-        };
-    Ok(match outcome.map(|outcome| &outcome.result) {
-        Some(ReorgResult::StepError(error)) => return Err(error.clone()),
-        None if active.job.snapshot_version == 0 => ColumnReorgVisit::Step(reorg_step(
-            &active.job,
-            request(active, ReorgStageRequest::Init),
-        )),
-        Some(ReorgResult::Initialized(version)) => {
-            active.job.snapshot_version = *version;
-            ColumnReorgVisit::Step(action_step(job_only_write(active.job.id, Vec::new())))
-        }
-        None | Some(ReorgResult::Interrupted) => {
-            let handle = add_index::get_ddl_reorg_handle(snapshot, active)?;
+    let run = run_reorg_job(snapshot, active, outcome, |active, stage| {
+        if matches!(stage, ReorgStageRequest::Run(_)) {
             // Go: a failpoint to pause here and verify other components
             // (`curl -X PUT -d "pause" .../mockDelayInModifyColumnTypeWithData`).
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDelayInModifyColumnTypeWithData", |_| {});
-            ColumnReorgVisit::Step(reorg_step(
-                &active.job,
-                request(active, ReorgStageRequest::Run(handle)),
-            ))
         }
-        Some(ReorgResult::Progress(rows)) => {
-            active.job.row_count = *rows;
-            ColumnReorgVisit::Step(action_step(job_only_write(active.job.id, Vec::new())))
+        AddIndexReorg {
+            physical_ids: add_index::physical_ids(&target.info),
+            column: Some(spec.clone()),
+            ..AddIndexReorg::of_job(&active.job, stage, target.info.clone_like_go())
         }
-        Some(ReorgResult::Skipped) => ColumnReorgVisit::Done,
-        Some(ReorgResult::Done(rows)) => {
-            active.job.row_count = *rows;
-            ColumnReorgVisit::Done
-        }
-        Some(ReorgResult::Failed { error, rows }) => {
-            active.job.row_count = *rows;
+    })?;
+    Ok(match run {
+        ReorgRun::Step(step) => ReorgWork::Step(step),
+        ReorgRun::Skipped | ReorgRun::Done => ReorgWork::Done,
+        ReorgRun::Failed(error) => {
             if crate::real_tikv_ddl::is_txn_retryable_job_error(error)
                 || error.equal(&tidb_dbterror::ERR_NOT_OWNER)
                 || is_retryable_modify_column_reorg_job_error(error, active.job.error_count)
@@ -3472,12 +3402,7 @@ fn do_reorg_work_for_modify_column(
                     tidb_logutil::zap_error(error),
                 ],
             );
-            ColumnReorgVisit::Failed(error.clone())
-        }
-        Some(ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_)) => {
-            return Err(DdlPlanError::Encode(
-                "a column rewrite got a column check's outcome".to_owned(),
-            ))
+            ReorgWork::Failed(error.clone())
         }
     })
 }
@@ -3489,38 +3414,6 @@ fn is_retryable_modify_column_reorg_job_error(error: &DdlPlanError, job_error_co
         && crate::index::is_retryable_error(error, false)
 }
 
-/// Go `reorgCtx.mergeWarnings` into `job.ReorgMeta.Warnings` /
-/// `WarningsCount`, keyed by the warning's error id.
-fn merge_reorg_warnings(job: &Job, warnings: &[(u16, String, i64)]) {
-    if warnings.is_empty() {
-        return;
-    }
-    let Some(meta) = &job.reorg_meta else {
-        return;
-    };
-    let mut meta = meta.write();
-    let warnings_map = meta
-        .warnings
-        .get_or_insert_with(|| GoShared::new(Default::default()))
-        .clone();
-    let counts = meta
-        .warnings_count
-        .get_or_insert_with(|| GoShared::new(Default::default()))
-        .clone();
-    let (mut warnings_map, mut counts) = (warnings_map.write(), counts.write());
-    for (code, message, count) in warnings {
-        let key: tidb_goruntime::GoString = format!("types:{code}").into();
-        *counts.entry(key.clone()).or_insert(0) += count;
-        warnings_map.entry(key).or_insert_with(|| {
-            Some(GoShared::new(
-                tidb_dbterror::CLASS_TYPES
-                    .new_std(*code)
-                    .generate(message.clone()),
-            ))
-        });
-    }
-}
-
 /// Go `rollingbackModifyColumn`.
 pub(super) fn rollingback_modify_column(
     txn: &mut JobTxn<'_>,
@@ -3529,7 +3422,7 @@ pub(super) fn rollingback_modify_column(
     // Go `IsRollbackable`: a modify-column job is not once it is public.
     if active.job.schema_state == SchemaState::PUBLIC {
         active.job.state = JobState::RUNNING;
-        return Ok(job_control_step(&active.job));
+        return Ok(super::job_control_step(&active.job));
     }
     let args = job_args(active, tidb_model::get_modify_column_args)?;
     let mut args = args.read().clone();
@@ -3547,16 +3440,14 @@ pub(super) fn rollingback_modify_column(
                 if has_modify_flag(&target.old.read()) {
                     active.job.state = JobState::ROLLINGBACK;
                     return Ok(PersistedDdlActionStep {
-                        write: job_only_write(active.job.id, Vec::new()),
-                        update_raw_args: false,
                         run_error: Some(cancelled()),
-                        reorg: None,
+                        ..super::job_control_step(&active.job)
                     });
                 }
                 return Err(cancelled_ddl_job(active));
             }
             active.job.state = JobState::RUNNING;
-            Ok(job_control_step(&active.job))
+            Ok(super::job_control_step(&active.job))
         }
         _ => {
             if args.changing_column.is_none() {
@@ -3564,10 +3455,8 @@ pub(super) fn rollingback_modify_column(
             }
             active.job.state = JobState::ROLLINGBACK;
             Ok(PersistedDdlActionStep {
-                write: job_only_write(active.job.id, Vec::new()),
-                update_raw_args: false,
                 run_error: Some(cancelled()),
-                reorg: None,
+                ..super::job_control_step(&active.job)
             })
         }
     }
@@ -3590,13 +3479,13 @@ pub fn has_null_value(
     let schema = schema.go_to_lower();
     let table = table.go_to_lower();
     let mut sql = String::from("select 1 from %n.%n where ");
-    let mut params = vec![SqlArg::String(schema.as_bytes()), SqlArg::String(table.as_bytes())];
+    let mut params = vec![SqlArg::string(schema.as_bytes()), SqlArg::string(table.as_bytes())];
     for (i, column) in columns.iter().enumerate() {
         sql.push_str(if i == 0 { "%n is null" } else { " or %n is null" });
-        params.push(SqlArg::String(column.as_bytes()));
+        params.push(SqlArg::string(column.as_bytes()));
     }
     sql.push_str(" limit 1");
-    Ok(!pool.exec_restricted_sql_with(&sql, &params)?.is_empty())
+    Ok(!pool.exec_restricted_sql_with(&[], &sql, &params)?.is_empty())
 }
 
 /// Go `checkModifyColumnData`: a restricted query for the first stored value
@@ -3637,7 +3526,7 @@ pub fn check_modify_column_data(
         ));
     }
     // Go `datumToStringNoErr`.
-    let shown = value.sql_bytes().unwrap_or_default();
+    let shown = value.to_bytes().unwrap_or_default();
     Err((
         true,
         tidb_terror::MysqlError::from_terror(
@@ -3663,11 +3552,11 @@ fn build_check_sql_from_modify_column(
     let mut conditions = Vec::new();
     let check_col_name = tidb_sqlescape::must_escape_sql_text(
         "%n",
-        &[tidb_sqlescape::SqlArg::String(old_col.name.original().as_bytes())],
+        &[tidb_sqlescape::SqlArg::string(old_col.name.original().as_bytes())],
     );
     let table_name = tidb_sqlescape::must_escape_sql_text(
         "%n.%n",
-        &[tidb_sqlescape::SqlArg::String(db_name.as_bytes()), tidb_sqlescape::SqlArg::String(tbl_name.as_bytes())],
+        &[tidb_sqlescape::SqlArg::string(db_name.as_bytes()), tidb_sqlescape::SqlArg::string(tbl_name.as_bytes())],
     );
     if check_value_range {
         if old_tp.is_integer_type() && changing_tp.is_integer_type() {
@@ -3711,7 +3600,7 @@ fn build_check_range_for_integer_types(
     let changing_tp = changing_col.field_type.code();
     let column_name = tidb_sqlescape::must_escape_sql_text(
         "%n",
-        &[tidb_sqlescape::SqlArg::String(old_col.name.original().as_bytes())],
+        &[tidb_sqlescape::SqlArg::string(old_col.name.original().as_bytes())],
     );
     if changing_col.field_type.has_flag(FieldTypeFlags::UNSIGNED) {
         let upper_bound = tidb_datatype::integer_unsigned_upper_bound(changing_tp);

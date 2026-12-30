@@ -26,7 +26,7 @@ use tidb_datatype::FieldTypeCode;
 use tidb_expr::expr_util::extract::extract_columns_from_col_op_col;
 use tidb_expr::expression::SharedScalarFunction;
 use tidb_kv::store_type::StoreType;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::runtime_filter::RuntimeFilter;
 use tidb_planner_core_operator_physicalop::{PhysicalHashJoin, PhysicalPlan, PhysicalTableScan};
 use tidb_variable::session_vars::{RuntimeFilterMode, RuntimeFilterType};
@@ -148,19 +148,19 @@ impl<'a> RuntimeFilterGenerator<'a> {
 /// Go `matchRFJoinType`: rows of the probe side that match nothing must not
 /// reach the result.
 fn match_rf_join_type(join: &PhysicalHashJoin) -> bool {
-    if join.join_type == LogicalJoinType::FullOuter {
+    if join.join_type == JoinType::FullOuter {
         return false;
     }
     if join.right_is_build_side() {
         !matches!(
             join.join_type,
-            LogicalJoinType::LeftOuter
-                | LogicalJoinType::AntiSemi
-                | LogicalJoinType::LeftOuterSemi
-                | LogicalJoinType::AntiLeftOuterSemi
+            JoinType::LeftOuter
+                | JoinType::AntiSemi
+                | JoinType::LeftOuterSemi
+                | JoinType::AntiLeftOuterSemi
         )
     } else {
-        join.join_type != LogicalJoinType::RightOuter
+        join.join_type != JoinType::RightOuter
     }
 }
 

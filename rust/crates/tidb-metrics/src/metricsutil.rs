@@ -146,10 +146,7 @@ fn add_labels(families: &mut [MetricFamily], const_labels: &BTreeMap<String, Str
             let mut labels = metric.take_label();
             for (name, value) in &added {
                 if let Err(index) = labels.binary_search_by(|pair| pair.name().cmp(name)) {
-                    let mut pair = LabelPair::default();
-                    pair.set_name((*name).to_owned());
-                    pair.set_value((*value).to_owned());
-                    labels.insert(index, pair);
+                    labels.insert(index, tikv_client::metrics::label_pair(*name, *value));
                 }
             }
             metric.set_label(labels);
@@ -157,7 +154,7 @@ fn add_labels(families: &mut [MetricFamily], const_labels: &BTreeMap<String, Str
     }
 }
 
-use prometheus::proto::{LabelPair, MetricFamily};
+use prometheus::proto::MetricFamily;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 

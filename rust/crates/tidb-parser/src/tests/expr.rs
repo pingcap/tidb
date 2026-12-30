@@ -948,10 +948,7 @@ fn pipes_as_concat_sql_mode_matches_go() {
     fn concat(sql: &str) -> String {
         parse_with_sql_mode(
             sql,
-            SqlMode {
-                pipes_as_concat: true,
-                ..SqlMode::default()
-            },
+            tidb_mysql::ModePipesAsConcat,
         )
         .unwrap()
         .restore()
@@ -989,13 +986,13 @@ fn pipes_as_concat_sql_mode_matches_go() {
         panic!("expected select")
     };
     let SelectField::Expr {
-        expr: Expr::Binary(tidb_ast::BinaryOp::LogicOr, left, right),
+        expr: Expr::Binary(tidb_ast::Op::LogicOr, left, right),
         ..
     } = &select.fields[0]
     else {
         panic!("expected outer OR")
     };
-    let Expr::Binary(tidb_ast::BinaryOp::LogicOr, first, separator) = left.as_ref() else {
+    let Expr::Binary(tidb_ast::Op::LogicOr, first, separator) = left.as_ref() else {
         panic!("expected left-associated OR")
     };
     assert!(matches!(first.as_ref(), Expr::Func { name, .. } if name == "coalesce"));
@@ -1031,7 +1028,7 @@ fn high_not_precedence_sql_mode_matches_go() {
     assert_eq!(default_not.restore(), "SELECT NOT 1 BETWEEN -5 AND 5");
     assert!(matches!(
         first_select_expr(default_not),
-        Expr::Unary(tidb_ast::UnaryOp::NotKeyword, _)
+        Expr::Unary(tidb_ast::Op::NotKeyword, _)
     ));
 
     let default_bang = parse("SELECT !1 BETWEEN -5 AND 5").unwrap();
@@ -1043,10 +1040,7 @@ fn high_not_precedence_sql_mode_matches_go() {
 
     let high_not = parse_with_sql_mode(
         "SELECT NOT 1 BETWEEN -5 AND 5",
-        SqlMode {
-            high_not_precedence: true,
-            ..SqlMode::default()
-        },
+        tidb_mysql::ModeHighNotPrecedence,
     )
     .unwrap();
     assert_eq!(high_not.restore(), "SELECT !1 BETWEEN -5 AND 5");

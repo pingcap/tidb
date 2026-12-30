@@ -87,14 +87,13 @@ pub(crate) fn publish_bootstrap_for_keyspace<S: StoreClient>(
     timeout: Duration,
     vardef: &tidb_vardef::VardefSnapshot,
 ) -> Result<BootstrapSplits, String> {
-    let mut splits = init_system_tables(opener, timeout)?;
-    crate::mysql_bootstrap::init_tidb_schema_cache_size(opener, timeout, vardef)?;
-    let store = crate::bootstrap::TxnUpgradeStore::new(opener, timeout);
-    crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Bootstrap)?;
+    let mut splits = init_system_tables(opener)?;
+    crate::mysql_bootstrap::init_tidb_schema_cache_size(opener, vardef)?;
+    crate::upgrade_run::init_mdl_for_bootstrap(opener, tidb_ddl::StartMode::Bootstrap)?;
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(opener.clone(), timeout)?;
     let domain = pool.store_domain().ok_or_else(|| "the bootstrap pool has no domain".to_owned())?;
     do_ddl_works(&domain)?;
-    crate::domain::cluster_session_node::do_dml_works(&domain, &store, &tidb_ddl_serverstate::MemSyncer::new())?;
+    crate::domain::cluster_session_node::do_dml_works(&domain, opener, &tidb_ddl_serverstate::MemSyncer::new())?;
     splits.table_ids = created_table_ids(&domain)?;
     Ok(splits)
 }
@@ -131,14 +130,13 @@ fn created_table_ids(domain: &tidb_domain_core::domain::Domain) -> Result<Vec<i6
 /// starts. Returns the id batches whose regions they owe a split.
 pub fn init_system_tables<S: StoreClient>(
     opener: &TikvStorage<S>,
-    timeout: Duration,
 ) -> Result<BootstrapSplits, String> {
     let layout = layout();
     let mut global_batches = Vec::new();
     if layout == BootstrapLayout::NextGen {
-        global_batches.extend(crate::mysql_bootstrap::bootstrap_next_gen_schemas(opener, timeout)?);
+        global_batches.extend(crate::mysql_bootstrap::bootstrap_next_gen_schemas(opener)?);
     }
-    global_batches.extend(crate::mysql_bootstrap::init_ddl_tables(opener, timeout, layout)?);
+    global_batches.extend(crate::mysql_bootstrap::init_ddl_tables(opener, layout)?);
     Ok(BootstrapSplits {
         global_batches,
         table_ids: Vec::new(),
@@ -217,7 +215,7 @@ mod tests {
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let timeout = Duration::from_secs(20);
         // Stop after the DDL jobs, as Go's test stops after doDDLWorks.
-        super::init_system_tables(&opener, timeout).unwrap();
+        super::init_system_tables(&opener).unwrap();
         {
             let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(opener.clone(), timeout).unwrap();
             super::do_ddl_works(&pool.store_domain().unwrap()).unwrap();
@@ -240,14 +238,13 @@ mod tests {
     fn init_system_tables_runs_once() {
         for (layout, schema_batches) in [(BootstrapLayout::Classic, 0), (BootstrapLayout::NextGen, 5)] {
             super::override_layout_on_this_thread(Some(layout));
-            let timeout = std::time::Duration::from_secs(20);
             let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-            let splits = super::init_system_tables(&opener, timeout).unwrap();
+            let splits = super::init_system_tables(&opener).unwrap();
             assert_eq!(
                 splits.global_batches.len(),
                 schema_batches + tidb_metadef::DDL_TABLE_VERSION_TABLES.len()
             );
-            assert!(super::init_system_tables(&opener, timeout).unwrap().global_batches.is_empty());
+            assert!(super::init_system_tables(&opener).unwrap().global_batches.is_empty());
         }
         super::override_layout_on_this_thread(None);
     }
@@ -257,13 +254,11 @@ mod tests {
     #[test]
     fn test_schema_cache_size_var() {
         use std::sync::atomic::Ordering;
-        let timeout = std::time::Duration::from_secs(20);
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let stored = |set: Option<u64>| {
-            let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(&opener, timeout);
             let mut size = None;
-            tidb_kv::run_in_new_txn(&tidb_kv::RunInNewTxnContext::default(), &mut storage, true, |transaction| {
-                let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+            tidb_kv::run_in_new_txn(&tidb_gocontext::Context::background(), &opener, true, |_, txn| {
+                let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
                 if let Some(size) = set {
                     mutator.set_schema_cache_size(size)?;
                 }
@@ -275,12 +270,12 @@ mod tests {
         };
         let default = tidb_vardef::defaults::DEF_TIDB_SCHEMA_CACHE_SIZE as u64;
         assert_eq!(stored(None), None);
-        crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, timeout, &tidb_vardef::snapshot::process()).unwrap();
+        crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, &tidb_vardef::snapshot::process()).unwrap();
         assert_eq!(stored(None), Some(default));
         assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire), default);
 
         stored(Some(0));
-        crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, timeout, &tidb_vardef::snapshot::process()).unwrap();
+        crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, &tidb_vardef::snapshot::process()).unwrap();
         assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire), 0);
         tidb_vardef::SCHEMA_CACHE_SIZE.store(default, Ordering::Release);
     }

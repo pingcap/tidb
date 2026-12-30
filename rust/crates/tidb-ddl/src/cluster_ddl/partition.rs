@@ -24,21 +24,21 @@
 //! An ADD on a HASH or KEY table is a reorganization in Go
 //! (`hashPartitionManagement`): `reorganize_partition.rs`.
 
-use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{action_step, run_reorg_job, AddIndexReorg, ReorgOutcome, ReorgRun};
 use super::table::{finish_table_job, job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
+use tidb_ddl_build::partition::get_ids;
 use tidb_ddl_build::ddl_executor::{build_added_partition_info, PartitionSpec, PartitionSpecType};
 use tidb_ddl_build::partition_interval::{
     generate_part_defs_from_interval, get_partition_interval_from_table, IntervalStatement,
 };
-use tidb_ddl_build::session_pool::ReorgSessionVars;
 use tidb_model::Ident;
 
 /// A refusal the shared partition implementation raised.
 fn admission(error: tidb_terror::MysqlError) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error))
+    DdlPlanError::Admission(error)
 }
 
 impl<E: ExecutorStore> Executor<'_, E> {
@@ -60,17 +60,17 @@ impl<E: ExecutorStore> Executor<'_, E> {
             // Add partition for hash/key is actually a reorganize partition
             // operation and not a metadata only change!
             if let PartitionSpecType::AddLastPartition(_) = spec.tp {
-                return Err(general_unsupported("LAST PARTITION of HASH/KEY partitioned table"));
+                return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl("LAST PARTITION of HASH/KEY partitioned table").into());
             }
             return self.hash_partition_management(ident, spec, &partition);
         }
         let ctx = self.context.metabuild_context();
         let mut part_info = build_added_partition_info(&ctx, &meta, spec)?;
         if partition.partition_type == tidb_ast::PartitionType::LIST && partition.get_default_list_partition() != -1 {
-            return Err(general_unsupported(
+            return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl(
                 "ADD List partition, already contains DEFAULT partition. \
                  Please use REORGANIZE PARTITION instead",
-            ));
+            ).into());
         }
         if let Err(error) = tidb_ddl_build::partition::check_and_update_added_partition_definitions(
             &ctx,
@@ -89,7 +89,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             let definitions = tidb_ddl_build::partition::append_partition_defs(
                 &part_info.definitions.snapshot(),
                 part_info.partition_type,
-                self.context.sql_mode().ansi_quotes,
+                self.context.sql_mode(),
             );
             rewrite_query_string(
                 self.context,
@@ -155,7 +155,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
     fn first_partition_names(&self, meta: &TableInfo, bound: &tidb_ast::NodeBox<tidb_ast::Expr>) -> ExecutorResult<Vec<String>> {
         let ctx = self.context.metabuild_context();
         let Some(interval) = get_partition_interval_from_table(&ctx, meta) else {
-            return Err(general_unsupported("FIRST PARTITION, does not seem like an INTERVAL partitioned table"));
+            return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl("FIRST PARTITION, does not seem like an INTERVAL partitioned table").into());
         };
         let generated =
             generate_part_defs_from_interval(&ctx, IntervalStatement::DropFirst(bound), meta, &interval, Vec::new())?;
@@ -167,19 +167,19 @@ impl<E: ExecutorStore> Executor<'_, E> {
             .snapshot();
         let null_offset = usize::from(interval.null_partition);
         if generated.is_empty() || generated.len() >= definitions.len() - null_offset {
-            return Err(general_unsupported("FIRST PARTITION, number of partitions does not match"));
+            return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl("FIRST PARTITION, number of partitions does not match").into());
         }
         if generated.len() <= 1 {
-            return Err(general_unsupported(
+            return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl(
                 "FIRST PARTITION, given value does not generate a list of partition names to be dropped",
-            ));
+            ).into());
         }
         // Use the last generated partition as First, i.e. do not drop it.
         let dropped = &definitions[null_offset..null_offset + generated.len() - 1];
-        let ansi_quotes = self.context.sql_mode().ansi_quotes;
+        let sql_mode = self.context.sql_mode();
         let names = dropped
             .iter()
-            .map(|definition| tidb_ddl_build::partition::escape_identifier(definition.name.original(), ansi_quotes))
+            .map(|definition| tidb_stringutil::escape(definition.name.original(), sql_mode))
             .collect::<Vec<_>>()
             .join(", ");
         rewrite_query_string(self.context, MISSING_PARTITION, bound.original_text(), format!("DROP PARTITION {names}"))?;
@@ -241,15 +241,10 @@ impl<E: ExecutorStore> Executor<'_, E> {
     }
 }
 
-/// `ErrGeneralUnsupportedDDL` (8200) with its message.
-fn general_unsupported(message: &str) -> ExecutorError {
-    DdlPlanError::from_mysql_error(tidb_ddl_build::ddl_executor::general_unsupported_ddl(message)).into()
-}
-
 /// Go's refusal of a partition statement on a table with AFFINITY.
 pub(super) fn refuse_affinity(meta: &TableInfo, operation: &str) -> ExecutorResult {
     if meta.affinity.is_some() {
-        return Err(general_unsupported(&format!("{operation} of a table with AFFINITY option")));
+        return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl(format!("{operation} of a table with AFFINITY option")).into());
     }
     Ok(())
 }
@@ -266,7 +261,7 @@ fn rewrite_query_string(
     (missing, field): (&str, &str),
     sugar: &[u8],
     replacement: String,
-) -> Result<(), DdlAdmissionError> {
+) -> Result<(), tidb_terror::MysqlError> {
     let query = context.ddl_query();
     if query.is_empty() {
         return Ok(());
@@ -280,7 +275,7 @@ fn rewrite_query_string(
                 tidb_log::Field::string("prepare stmt", query),
             ],
         );
-        return Err(DdlAdmissionError::plain(missing.replace("prepare stmt", "PREPARE STMT")));
+        return Err(tidb_terror::MysqlError::unknown(missing.replace("prepare stmt", "PREPARE STMT")));
     }
     context.rewrite_ddl_job_query(sugar, replacement);
     Ok(())
@@ -292,7 +287,7 @@ pub(super) fn rewrite_partition_query_string(
     context: &dyn DdlSessionContext,
     partitioning: Option<&tidb_ast::TablePartitioning>,
     info: &TableInfo,
-) -> Result<(), DdlAdmissionError> {
+) -> Result<(), tidb_terror::MysqlError> {
     let (Some(interval), Some(partition)) =
         (partitioning.and_then(|partitioning| partitioning.method.interval.as_ref()), info.partition.as_ref())
     else {
@@ -301,7 +296,7 @@ pub(super) fn rewrite_partition_query_string(
     let definitions = tidb_ddl_build::partition::append_partition_defs(
         &partition.read().definitions.snapshot(),
         partition.read().partition_type,
-        context.sql_mode().ansi_quotes,
+        context.sql_mode(),
     );
     let definitions = definitions.trim_start_matches('\n').to_owned();
     rewrite_query_string(context, ("Can't find INTERVAL definition in prepare stmt", "INTERVAL definition"), interval.original_text(), definitions)
@@ -323,7 +318,7 @@ fn truncated_partition_ids(
     table: &str,
 ) -> Result<Vec<i64>, TerrorError> {
     if all {
-        return Ok(definitions.iter().map(|definition| definition.id).collect());
+        return Ok(get_partition_ids_from_definitions(definitions));
     }
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
@@ -370,7 +365,7 @@ fn invalid_partition_state(state: SchemaState) -> DdlPlanError {
 
 /// The placement policies a bundle reads.
 fn bundle_error(error: tidb_placement::PlacementError) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string()))
+    DdlPlanError::Admission(tidb_terror::MysqlError::unknown(error.to_string()))
 }
 
 /// Go `alterTablePartitionBundles`: the table's bundle over its partitions
@@ -473,7 +468,7 @@ fn has_global_index(info: &TableInfo) -> bool {
 
 /// Go `getTableInfoWithDroppingPartitions`: the table with the partitions
 /// being dropped among its definitions again.
-fn table_info_with_dropping_partitions(info: &TableInfo) -> TableInfo {
+fn get_table_info_with_dropping_partitions(info: &TableInfo) -> TableInfo {
     let mut table = info.clone_like_go();
     if let Some(partition) = &table.partition {
         let mut partition = partition.read().clone_like_go();
@@ -509,67 +504,17 @@ fn clean_global_index_entries_from_dropped_partitions(
         return Ok(None);
     }
     let outcome = outcome.filter(|outcome| outcome.job_id == active.job.id);
-    let request =
-        |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
-            job_id: active.job.id,
-            schema_name: active.job.schema_name.clone(),
-            query: active.job.query.clone(),
-            priority: active.job.priority,
-            stage,
-            table: Box::new(old_info.clone_like_go()),
-            index_ids: index_ids.clone(),
-            merging: false,
-            physical_ids: old_ids.to_vec(),
-            batch_size: job_batch_size(&active.job, &tidb_vardef::snapshot::current()),
-            concurrency: job_concurrency(&active.job, &tidb_vardef::snapshot::current()),
-            session_vars: ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
-            column: None,
-            sub_job: reorg_sub_job(&active.job),
-            clean_up_global_index: true,
-            partition_phase: None,
-            schema_id: active.job.schema_id,
-            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
-        };
-    match outcome.map(|outcome| &outcome.result) {
+    let run = run_reorg_job(snapshot, active, outcome, |active, stage| AddIndexReorg {
+        index_ids,
+        physical_ids: old_ids.to_vec(),
+        clean_up_global_index: true,
+        ..AddIndexReorg::of_job(&active.job, stage, old_info.clone_like_go())
+    })?;
+    match run {
+        ReorgRun::Step(step) => Ok(Some(step)),
+        ReorgRun::Skipped | ReorgRun::Done => Ok(None),
         // The job retries with the error counted.
-        Some(ReorgResult::Failed { error, .. } | ReorgResult::StepError(error)) => Err(error.clone()),
-        // Go `getReorgInfoFromPartitions`: the first visit persists the
-        // snapshot.
-        None if active.job.snapshot_version == 0 => {
-            let reorg = request(active, ReorgStageRequest::Init);
-            Ok(Some(reorg_step(&active.job, reorg)))
-        }
-        Some(ReorgResult::Initialized(version)) => {
-            active.job.snapshot_version = *version;
-            Ok(Some(action_step(job_only_write(active.job.id, Vec::new()))))
-        }
-        None | Some(ReorgResult::Interrupted) => {
-            let handle = get_ddl_reorg_handle(snapshot, active)?;
-            // Go `runReorgJob`: a job submitted without reorg settings runs
-            // under the default ones.
-            active.job.reorg_meta.get_or_insert_with(|| {
-                let mut meta = tidb_model::DDLReorgMeta::new(0, tidb_model::TimeZoneLocation::new("UTC", 0), "");
-                meta.use_new_collate = None;
-                GoShared::new(meta)
-            });
-            let reorg = request(active, ReorgStageRequest::Run(handle));
-            Ok(Some(reorg_step(&active.job, reorg)))
-        }
-        // `ErrWaitReorgTimeout`: the job keeps its state.
-        Some(ReorgResult::Progress(rows)) => {
-            active.job.row_count = *rows;
-            Ok(Some(action_step(job_only_write(active.job.id, Vec::new()))))
-        }
-        Some(ReorgResult::Skipped) => Ok(None),
-        // Go `runReorgJob` records the entries cleaned.
-        Some(ReorgResult::Done(rows)) => {
-            active.job.row_count = *rows;
-            Ok(None)
-        }
-        Some(ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_)) => Err(DdlPlanError::Encode(
-            "a global-index cleanup got a check's outcome".to_owned(),
-        )),
+        ReorgRun::Failed(error) => Err(error.clone()),
     }
 }
 
@@ -696,7 +641,7 @@ pub(super) fn apply_add_partition_placement_and_label_rules(
         .as_ref()
         .map(|partition| partition.read().adding_definitions.snapshot())
         .unwrap_or_default();
-    let mut ids = LabelRuleTable::from_table_info(info).ids();
+    let mut ids = get_ids([info]);
     ids.extend(get_partition_ids_from_definitions(&adding));
     let bundles = alter_table_partition_bundles(txn, info, adding)?;
     let mut label_rules = LabelRuleSteps::new();
@@ -714,7 +659,7 @@ fn apply_drop_partition_label_and_placement_rules(
     let schema = job.schema_name.to_string();
     let mut label_rules = LabelRuleSteps::new();
     label_rules.drop_label_rules(&schema, info, part_names)?;
-    label_rules.alter_table_label_rule(&schema, info, &LabelRuleTable::from_table_info(info).ids())?;
+    label_rules.alter_table_label_rule(&schema, info, &get_ids([info]))?;
     let dropping = info
         .partition
         .as_ref()
@@ -853,7 +798,7 @@ pub(super) fn on_add_table_partition(
                 definitions.extend(adding.iter().cloned());
                 partition.definitions = definitions.into();
                 partition.adding_definitions = Default::default();
-                adding.iter().map(|definition| definition.id).collect::<Vec<_>>()
+                get_partition_ids_from_definitions(&adding)
             };
             crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, Some(&adding_ids));
             {
@@ -944,7 +889,7 @@ pub(super) fn rollback_like_drop_partition(
     label_rules
         .drop_label_rules(&schema, &info, &part_names)
         .and_then(|()| {
-            label_rules.alter_table_label_rule(&schema, &info, &LabelRuleTable::from_table_info(&info).ids())
+            label_rules.alter_table_label_rule(&schema, &info, &get_ids([&info]))
         })
         .map_err(|error| cancel_ddl_job(active, error))?;
     // ALTER TABLE ... PARTITION BY: the new table id goes too, and a table
@@ -1093,12 +1038,9 @@ pub(super) fn on_drop_table_partition(
         SchemaState::DELETE_REORGANIZATION => {
             let partition = job_partition(active, &info)?;
             let dropped = partition.read().dropping_definitions.snapshot();
-            let physical_table_ids = dropped
-                .iter()
-                .map(|definition| definition.id)
-                .collect::<Vec<_>>();
+            let physical_table_ids = get_partition_ids_from_definitions(&dropped);
             if has_global_index(&info) {
-                let old_info = table_info_with_dropping_partitions(&info);
+                let old_info = get_table_info_with_dropping_partitions(&info);
                 if let Some(step) = clean_global_index_entries_from_dropped_partitions(
                     txn,
                     active,
@@ -1282,7 +1224,7 @@ pub(super) fn on_truncate_table_partition(
                 args.write().affinity_groups_prepared = GoField::new(true);
                 active.job.fill_args(Some(args.clone()));
             }
-            let owned_ids = LabelRuleTable::from_table_info(&info).ids();
+            let owned_ids = tidb_ddl_build::partition::get_ids([&info]);
             let (old_definitions, new_definitions) = {
                 let partition = partition.read();
                 let mut definitions = partition.definitions.snapshot();
@@ -1310,7 +1252,7 @@ pub(super) fn on_truncate_table_partition(
                     label_rules.manager(),
                     label_rules.codec(),
                     &schema.go_to_lower(),
-                    &LabelRuleTable::from_table_info(&info),
+                    &info,
                     &owned_ids,
                     &new_definitions.iter().map(|p| (p.name.lowercase().to_owned(), p.id)).collect::<Vec<_>>(),
                 )
@@ -1351,7 +1293,7 @@ pub(super) fn on_truncate_table_partition(
                 if let Some(step) = clean_global_index_entries_from_dropped_partitions(
                     txn,
                     active,
-                    &table_info_with_dropping_partitions(&info),
+                    &get_table_info_with_dropping_partitions(&info),
                     &dropped_ids,
                     reorg_outcome,
                 )? {
@@ -1460,6 +1402,23 @@ fn replace_truncate_partitions(
     (old_definitions, new_definitions)
 }
 
+/// Go `getPartitionDef`: the partition named `part_name` and its place.
+pub(super) fn get_partition_def(
+    tbl_info: &TableInfo,
+    part_name: &str,
+) -> Result<(usize, tidb_model::PartitionDefinition), TerrorError> {
+    let definitions = tbl_info
+        .get_partition_info()
+        .map(|partition| partition.read().definitions.snapshot())
+        .unwrap_or_default();
+    let lower = part_name.go_to_lower();
+    match definitions.iter().position(|definition| definition.name.lowercase() == lower) {
+        Some(index) => Ok((index, definitions[index].clone())),
+        None => Err(tidb_table::table_errors::ERR_UNKNOWN_PARTITION
+            .gen_with_stack_by_args(&[part_name.into(), tbl_info.name.original().into()])),
+    }
+}
+
 /// Go `getPartitionIDsFromDefinitions`.
 pub(super) fn get_partition_ids_from_definitions(definitions: &[tidb_model::PartitionDefinition]) -> Vec<i64> {
     definitions.iter().map(|definition| definition.id).collect()
@@ -1519,7 +1478,7 @@ fn convert_truncate_table_partition_job2_rollback_job(
     // would lose: roll on.
     if !active.job.is_rollbackable() {
         active.job.state = JobState::RUNNING;
-        return Ok(job_control_step(&active.job));
+        return Ok(super::job_control_step(&active.job));
     }
     let partition = info.partition.clone().expect("a partitioned table");
     let args = tidb_model::get_truncate_table_args(&mut active.job);
@@ -1615,10 +1574,14 @@ pub(super) fn check_partition_replica(
         return Ok(false);
     }
 
-    let pd_cli = txn
-        .region_store()
+    let ctx = tidb_gocontext::Context::background();
+    let store = txn.region_store();
+    let pd_cli = store
+        .as_ref()
+        .and_then(|store| store.pd_client())
         .ok_or_else(|| DdlPlanError::plain_refusal("region cache unavailable"))?;
-    let stores = pd_cli.pd_get_all_stores().map_err(DdlPlanError::plain_refusal)?;
+    let pd_err = |error: tidb_kv::pd_client::Error| DdlPlanError::plain_refusal(error.to_string());
+    let stores = pd_cli.get_all_stores(&ctx, false).map_err(pd_err)?;
     // Check whether stores have `count` tiflash engines.
     let tiflash_store_count = stores
         .iter()
@@ -1632,14 +1595,19 @@ pub(super) fn check_partition_replica(
     for p_def in adding_definitions {
         let (start_key, end_key) = tidb_tablecodec::table_key::get_table_handle_key_range(p_def.id);
         let regions = pd_cli
-            .pd_batch_scan_regions(&start_key, &end_key)
-            .map_err(DdlPlanError::plain_refusal)?;
+            .batch_scan_regions(
+                &ctx,
+                &[tidb_proto::pdpb::KeyRange { start_key, end_key }],
+                0,
+                tikv_client::GetRegionOp { allow_follower_handle: true, ..Default::default() },
+            )
+            .map_err(pd_err)?;
         // For every region in the partition, if it has some corresponding peers and
         // no pending peers, that means the replication has completed.
         for region in regions {
             #[allow(unused_mut)]
             let mut tiflash_peer_at_least_one =
-                check_tiflash_peer_store_at_least_one(&stores, &region.peers);
+                check_tiflash_peer_store_at_least_one(&stores, &region.meta.peers);
             #[cfg(feature = "failpoints")]
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/ForceTiflashNotAvailable", |val| {
                 tiflash_peer_at_least_one = val.bool();
@@ -1653,7 +1621,7 @@ pub(super) fn check_partition_replica(
                 "partition replicas check failed in replica-only DDL state",
                 &[
                     tidb_log::Field::new("pID", tidb_log::Value::I64(p_def.id)),
-                    tidb_log::Field::new("wait region ID", tidb_log::Value::U64(region.id)),
+                    tidb_log::Field::new("wait region ID", tidb_log::Value::U64(region.meta.id)),
                     tidb_log::Field::new(
                         "tiflash peer at least one",
                         tidb_log::Value::Bool(tiflash_peer_at_least_one),
@@ -1669,8 +1637,8 @@ pub(super) fn check_partition_replica(
 
 /// Go `checkTiFlashPeerStoreAtLeastOne`.
 fn check_tiflash_peer_store_at_least_one(
-    stores: &[tidb_kv::region_map::PdStoreMeta],
-    peers: &[tidb_kv::region_map::PdPeer],
+    stores: &[tidb_proto::metapb::Store],
+    peers: &[tidb_proto::metapb::Peer],
 ) -> bool {
     peers.iter().any(|peer| {
         stores
@@ -1680,9 +1648,9 @@ fn check_tiflash_peer_store_at_least_one(
 }
 
 /// Go `storeHasEngineTiFlashLabel`.
-fn store_has_engine_tiflash_label(store: &tidb_kv::region_map::PdStoreMeta) -> bool {
-    store.labels.iter().any(|(key, value)| {
-        key == tidb_placement::ENGINE_LABEL_KEY && value == tidb_placement::ENGINE_LABEL_TIFLASH
+fn store_has_engine_tiflash_label(store: &tidb_proto::metapb::Store) -> bool {
+    store.labels.iter().any(|label| {
+        label.key == tidb_placement::ENGINE_LABEL_KEY && label.value == tidb_placement::ENGINE_LABEL_TIFLASH
     })
 }
 
@@ -1711,12 +1679,7 @@ fn convert_add_table_partition_job2_rollback_job(
     let write = update_version_and_table_info(txn, active, tbl_info, true)?;
     active.job.state = JobState::ROLLINGBACK;
     super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
-    Ok(PersistedDdlActionStep {
-        write,
-        update_raw_args: true,
-        run_error: Some(otherwise_err),
-        reorg: None,
-    })
+    Ok(PersistedDdlActionStep { run_error: Some(otherwise_err), ..action_step(write) })
 }
 
 /// Go `rollingbackAddTablePartition`.

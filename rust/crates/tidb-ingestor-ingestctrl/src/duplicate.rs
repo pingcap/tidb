@@ -445,17 +445,10 @@ impl DupeDetector<'_> {
 pub fn retrieve_key_and_value_from_err_found_duplicate_keys(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if let Some(Error::Duplicate { key, value }) = error.downcast_ref::<Error>() {
-            return Some((key.clone(), value.clone()));
-        }
-        if let Some((key, value)) = tidb_ingestor_simplesst::duplicate_key_and_value(error) {
-            return Some((key.to_vec(), value.to_vec()));
-        }
-        cause = error.source();
-    }
-    None
+    tidb_terror::error_chain(error).find_map(|error| match error.downcast_ref::<Error>() {
+        Some(Error::Duplicate { key, value }) => Some((key.clone(), value.clone())),
+        _ => tidb_ingestor_simplesst::duplicate_key_and_value(error).map(|(key, value)| (key.to_vec(), value.to_vec())),
+    })
 }
 
 /// Go `ConvertToErrFoundConflictRecords`: an `ErrFoundDuplicateKeys` becomes
@@ -486,11 +479,7 @@ fn new_err_found_conflict_records(key: &[u8], value: Vec<u8>, tbl: &tidb_table::
     if tidb_tablecodec::is_record_key(key) {
         // For a data KV.
         let handle = match tidb_tablecodec::table_key::decode_row_key(key) {
-            Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) => tidb_table::tables::TableHandle::Int(h),
-            Ok(tidb_tablecodec::table_key::RecordHandle::Common(h)) => tidb_table::tables::TableHandle::Common(h),
-            Ok(tidb_tablecodec::table_key::RecordHandle::Partition { .. }) => {
-                return Error::Other("partition handle in a row key".to_owned());
-            }
+            Ok(handle) => handle,
             Err(error) => return Error::Other(error.to_string()),
         };
         // Go `TableKVDecoder.DecodeRawRowDataAsStr` over `tbl.Cols()`.
@@ -555,8 +544,7 @@ fn new_err_found_index_conflict_records(
         tidb_goruntime::sprint_slice(values.iter().map(|v| String::from_utf8_lossy(v)));
     // Go `TableKVDecoder.DecodeHandleFromIndex`.
     let handle = match tidb_tablecodec::decode_index_handle(key, value, index.column_offsets.len()) {
-        Ok(Some(handle)) => handle,
-        Ok(None) => return Error::Other("no handle in index key or value".to_owned()),
+        Ok(handle) => handle,
         Err(error) => return Error::Other(error.to_string()),
     };
     Error::Ingest(tidb_lightning_common::errors::ERR_FOUND_INDEX_CONFLICT_RECORDS.fast_gen_by_args(&[

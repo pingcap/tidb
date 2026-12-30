@@ -16,6 +16,7 @@
 //! service and the HTTP GLOBAL settings, assembled from what the domain's
 //! session factory supplies.
 
+use tidb_datatype::DatumRow as _;
 use tidb_session::domain::cluster_session_node::DomainSessionSettings as _;
 use std::sync::Arc;
 
@@ -55,7 +56,7 @@ pub(crate) fn serve_status_for_test(
     listener: std::net::TcpListener,
     factory: &Arc<Domain>,
 ) -> crate::http_status::StatusServer {
-    crate::http_status::serve_status_listener(
+    crate::http_status::start_status_server_and_rpc_server(
         listener,
         Arc::new(crate::sql_node::ConnectionTracker::default()),
         "test".into(),
@@ -139,7 +140,7 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
             sql.push_str(&conditions.join(" AND "));
         }
         let args: Vec<tidb_sqlescape::SqlArg<'_>> =
-            params.iter().map(|param| tidb_sqlescape::SqlArg::String(param.as_bytes())).collect();
+            params.iter().map(|param| tidb_sqlescape::SqlArg::string(param.as_bytes())).collect();
         let rows = factory
             .advanced_sys_session_pool()
             .with_session(|session| {
@@ -150,26 +151,17 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
             })
             .map_err(|error| error.to_string())?;
         // Go `chunk.Row.GetString` / `GetInt64`, which read NULL as empty.
-        let text = |datum: Option<&tidb_datatype::Datum>| match datum {
-            Some(tidb_datatype::Datum::Null) | None => String::new(),
-            Some(datum) => datum.sql_string().unwrap_or_default(),
-        };
-        let int = |datum: Option<&tidb_datatype::Datum>| match datum {
-            Some(tidb_datatype::Datum::Int(value)) => *value,
-            Some(tidb_datatype::Datum::UInt(value)) => *value as i64,
-            _ => 0,
-        };
         let messages: Vec<SchemaTableStorage> = rows
             .iter()
             .map(|row| SchemaTableStorage {
-                table_schema: text(row.first()),
-                table_name: text(row.get(1)),
-                table_rows: int(row.get(2)),
-                avg_row_length: int(row.get(3)),
-                data_length: int(row.get(4)),
-                max_data_length: int(row.get(5)),
-                index_length: int(row.get(6)),
-                data_free: int(row.get(7)),
+                table_schema: row.get_string(0),
+                table_name: row.get_string(1),
+                table_rows: row.get_int64(2),
+                avg_row_length: row.get_int64(3),
+                data_length: row.get_int64(4),
+                max_data_length: row.get_int64(5),
+                index_length: row.get_int64(6),
+                data_free: row.get_int64(7),
             })
             .collect();
         if is_single {
@@ -375,7 +367,7 @@ pub(crate) mod tests {
         assert_eq!(status, 200, "{body}");
         let edges: Vec<Vec<String>> = query(&stack.factory, "SELECT FROM_USER, TO_USER FROM mysql.role_edges")
             .iter()
-            .map(|row| row.iter().map(|datum| String::from_utf8_lossy(datum.go_bytes()).into_owned()).collect())
+            .map(|row| row.iter().map(|datum| datum.get_string().into_owned()).collect())
             .collect();
         assert_eq!(edges, [["diagnoser_role", "testuser"]]);
         assert_eq!(call("POST", "/internal/v1/users/testuser", ""), (405, "only DELETE is supported".to_owned()));
@@ -1259,7 +1251,7 @@ pub(crate) mod tests {
             .unwrap();
         let key: String = tidb_goruntime::go_hex::encode_uppercase_to_string(&tidb_tablecodec::table_key::encode_row_key_with_handle(
             table_id,
-            &tidb_tablecodec::table_key::RecordHandle::Int(1),
+            &tidb_tablecodec::table_key::TableHandle::Int(1),
         ));
 
         let by_key = json("/mvcc/key/test/mv/1");
@@ -1307,7 +1299,7 @@ pub(crate) mod tests {
         let schema = move || catalog_factory.catalog_snapshot();
         let routes = StatusRoutes {
             schema: Some(Arc::new(schema)),
-            transactions: Some(factory.transactions.clone()),
+            store: Some(factory.transactions.kv_storage()),
             ..StatusRoutes::default()
         };
         let answer = |method: &str, path: &str| {
@@ -1437,7 +1429,7 @@ pub(crate) mod tests {
         let (_, table) = factory.catalog_snapshot().table_info_by_name("tidb", "delete_row").unwrap();
         let key: String = tidb_goruntime::go_hex::encode_uppercase_to_string(&tidb_tablecodec::table_key::encode_row_key_with_handle(
             table.read().id,
-            &tidb_tablecodec::table_key::RecordHandle::Int(1),
+            &tidb_tablecodec::table_key::TableHandle::Int(1),
         ));
         assert_eq!(deleted["key"], key);
 
@@ -1471,7 +1463,7 @@ pub(crate) mod tests {
     fn gc_resolve_locks_resolves_the_embedded_stores_locks_like_go() {
         use tidb_proto::{KvrpcMutation, KvrpcOp};
         let stack = stack();
-        let ts = || stack.factory.transactions.fresh_timestamp().unwrap();
+        let ts = || stack.factory.transactions.store().get_oracle().get_timestamp().unwrap();
         let handler = Arc::clone(stack.rpc.handler());
         let keyspace = stack.opener.store().store().keyspace();
         let prewrite = |key: &[u8], start: u64| {
@@ -1479,12 +1471,12 @@ pub(crate) mod tests {
             let key = keyspace.encode_key(key);
             handler
                 .store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation { op: KvrpcOp::Put as i32, key: key.to_vec(), value: b"v".to_vec(), ..KvrpcMutation::default() }],
                     primary_lock: key.to_vec(),
                     start_version: start,
                     lock_ttl: 1,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .unwrap();
         };
@@ -1626,7 +1618,7 @@ pub(crate) mod tests {
         let (table_id, idx1_id) = {
             let (_, table) = factory.catalog_snapshot().table_info_by_name("tidb", "test").unwrap();
             let table = table.read();
-            let idx1 = table.indices.iter_deref().find(|index| index.read().name.lowercase() == "idx1").unwrap();
+            let idx1 = table.find_index_by_name("idx1").unwrap();
             let id = idx1.read().id;
             (table.id, id)
         };

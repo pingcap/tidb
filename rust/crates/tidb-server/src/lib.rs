@@ -19,7 +19,7 @@
 //! [`SqlNode`] owns the listener and connection lifecycle. Authentication
 //! passes through [`ConfiguredUserStore`] and the shared privilege registry.
 //!
-//! [`resolve_server_tls`] uses canonical node configuration for configured
+//! [`load_tls_certificates`] uses canonical node configuration for configured
 //! certificates or generated auto-TLS material. The connection advertises
 //! `CLIENT_SSL` only when material is available, upgrades an `SSLRequest`,
 //! then reads the handshake response from the encrypted stream.
@@ -103,7 +103,7 @@ pub(crate) use tidb_session::domain::session_api;
 mod cluster_boot;
 mod keyspace_registry;
 mod keyspace_runtime;
-pub use cluster_boot::{realtikv_test_stack, run_cluster_session_node};
+pub use cluster_boot::realtikv_test_stack;
 pub use cluster_stack::ClusterStack;
 mod session_node;
 mod unistore_run;
@@ -120,13 +120,9 @@ mod stat;
 mod status_transport;
 mod user_connections;
 pub use auth_exchange::{
-    decode_client_packet, AuthClientResponse, AuthExchangeError, AuthMoreData, AuthSwitchRequest,
-    AUTH_MORE_DATA_PREFIX, 
+    AuthExchangeError, AuthSwitchRequest, 
 };
-pub use auth_plugin_registry::{
-    AuthPluginAdmission, AuthPluginDescriptor, AuthPluginRegistry, AuthPluginRegistryError,
-};
-use cluster_boot::run_cluster_session_node_with_spill;
+use cluster_boot::run_cluster_session_node;
 pub use cluster_session_node::ClusterServerSession;
 pub use configured_user_store::{
     AuthenticatedIdentity, AuthenticationFailure, ConfiguredUserStore, ConfiguredUserStoreError,
@@ -143,9 +139,9 @@ pub use conn::{
     serve_mysql_connection, serve_mysql_connection_with_tls, ConnectionCommandCounts,
     ConnectionExit, ConnectionReport, MysqlConnectionError,
 };
-pub use mysql_tls::{resolve_server_tls, ClientStream, MysqlServerTls, MysqlTlsError};
+pub use mysql_tls::{load_tls_certificates, ClientStream, MysqlServerTls, MysqlTlsError};
 pub use native_password::{
-    new_auth_salt, verify_candidate, NativePasswordHash, NativePasswordHashError,
+    new_auth_salt, NativePasswordHash, NativePasswordHashError,
     HANDSHAKE_SALT_LEN, NATIVE_PASSWORD_HASH_LEN,
 };
 pub use node_config::{NodeConfig, NodeConfigError, NodeOptions};
@@ -302,7 +298,7 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
             memory_arbitrator.arbitrator(),
         );
     }
-    run_cluster_session_node_with_spill(config, spill_storage, memory_arbitrator.arbitrator())
+    run_cluster_session_node(config, spill_storage, memory_arbitrator.arbitrator())
 }
 
 struct MppCoordinatorManagerCleanup;

@@ -208,7 +208,7 @@ impl RunningJobs {
         move_to_pending: bool,
     ) {
         let mut j = self.write();
-        remove_running(&mut j, job_id, involves);
+        remove_running_without_lock(&mut j, job_id, involves);
         if move_to_pending {
             for info in involves {
                 add_objects(&mut j.pending, info);
@@ -218,7 +218,7 @@ impl RunningJobs {
 
     /// Go `removeRunning`.
     pub fn remove_running(&self, job_id: i64, involves: &[InvolvingSchemaInfo]) {
-        remove_running(&mut self.write(), job_id, involves);
+        remove_running_without_lock(&mut self.write(), job_id, involves);
     }
 
     /// Go `addPending`: the objects of a job that cannot run this round.
@@ -298,7 +298,7 @@ fn add_objects(to_add: &mut Objects, info: &InvolvingSchemaInfo) {
 }
 
 /// Go `removeRunningWithoutLock`.
-fn remove_running(j: &mut RunningJobsInner, job_id: i64, involves: &[InvolvingSchemaInfo]) {
+fn remove_running_without_lock(j: &mut RunningJobsInner, job_id: i64, involves: &[InvolvingSchemaInfo]) {
     debug_assert!(j.ids.contains(&job_id), "job {job_id} is not running");
     j.ids.remove(&job_id);
     for info in involves {

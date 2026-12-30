@@ -31,7 +31,7 @@ use std::fmt;
 use serde::de::Unexpected;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub(crate) use tidb_config_configtypes::toml_form::{duration, in_toml_form, is_toml_form};
+pub(crate) use tidb_config_configtypes::toml_form::{duration, in_toml_form, is_toml_form, json_hidden};
 
 /// Go `toml.NewEncoder(w).Encode(value)`.
 ///
@@ -39,11 +39,6 @@ pub(crate) use tidb_config_configtypes::toml_form::{duration, in_toml_form, is_t
 /// Whatever the TOML serializer reports.
 pub fn to_toml(value: &impl Serialize) -> Result<String, toml::ser::Error> {
     in_toml_form(|| toml::to_string(value))
-}
-
-/// Go's tag `json:"-"` on a field that TOML has.
-pub(crate) fn json_hidden<T>(_: &T) -> bool {
-    !is_toml_form()
 }
 
 /// Go's tag `json:",omitempty"`; TOML writes the field always.
@@ -99,6 +94,10 @@ impl Default for NullableBool {
     }
 }
 
+fn not_a_bool(value: impl fmt::Display) -> String {
+    format!("Invalid value for bool type: {value}")
+}
+
 impl NullableBool {
     /// Go `toBool`.
     pub fn to_bool(&self) -> bool {
@@ -111,7 +110,7 @@ impl NullableBool {
             "" | "null" => Ok(NB_UNSET),
             "true" => Ok(NB_TRUE),
             "false" => Ok(NB_FALSE),
-            other => Err(format!("Invalid value for bool type: {other}")),
+            other => Err(not_a_bool(other)),
         }
     }
 }
@@ -167,10 +166,10 @@ impl<'de> Deserialize<'de> for NullableBool {
             // unset, but the marshaled round-trip only ever produces
             // null/true/false, so that branch is unreachable in practice.
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<NullableBool, E> {
-                Err(E::custom(format!("Invalid value for bool type: {v}")))
+                Err(E::custom(not_a_bool(v)))
             }
             fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<NullableBool, E> {
-                Err(E::custom(format!("Invalid value for bool type: {v}")))
+                Err(E::custom(not_a_bool(v)))
             }
         }
         deserializer.deserialize_any(V)
@@ -223,14 +222,14 @@ impl<'de> Deserialize<'de> for AtomicBool {
                 match v {
                     "" | "null" | "false" => Ok(AtomicBool(false)),
                     "true" => Ok(AtomicBool(true)),
-                    other => Err(E::custom(format!("Invalid value for bool type: {other}"))),
+                    other => Err(E::custom(not_a_bool(other))),
                 }
             }
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<AtomicBool, E> {
-                Err(E::custom(format!("Invalid value for bool type: {v}")))
+                Err(E::custom(not_a_bool(v)))
             }
             fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<AtomicBool, E> {
-                Err(E::custom(format!("Invalid value for bool type: {v}")))
+                Err(E::custom(not_a_bool(v)))
             }
         }
         deserializer.deserialize_any(V)

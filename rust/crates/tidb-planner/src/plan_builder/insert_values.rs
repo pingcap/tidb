@@ -31,22 +31,24 @@ use super::{ClauseCode, PlanBuilder};
 use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
 use tidb_planner_core_base::PlanError;
 
-/// The columns of an INSERT's target the statement writes, resolved as Go's
-/// `getAffectCols` does over the table's visible columns.
+/// The columns of an INSERT's target, and those the statement writes, as Go's
+/// `getAffectCols` finds them among the visible ones.
 #[derive(Clone, Debug)]
 pub struct InsertTarget {
     /// The target's schema.
     pub database: String,
     /// The target's stored name.
     pub table: String,
-    /// The visible columns in table order, then `_tidb_rowid` when the
+    /// Go `Table.Cols()`, the row the statement builds: the public columns in
+    /// table order, hidden ones included, then `_tidb_rowid` when the
     /// statement names it (Go gives that slot a synthetic `TypeLonglong`
     /// column, `NewExtraHandleColInfo`).
     pub columns: Vec<(String, FieldType)>,
     /// Whether each of [`Self::columns`] is a generated column.
     pub generated: Vec<bool>,
-    /// The hidden columns' stored names, which no statement may assign.
-    pub hidden: Vec<String>,
+    /// Whether each of [`Self::columns`] is hidden: no statement may name it,
+    /// but for `VALUES(col)`.
+    pub hidden: Vec<bool>,
     /// For each column the statement lists (all of them when it lists none),
     /// its position in [`Self::columns`].
     pub offsets: Vec<usize>,
@@ -74,6 +76,15 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         resolve_insert_target(self.source, self.ctx, insert)
     }
 
+    /// The catalog's table the INSERT writes.
+    fn insert_target_table(&self, target: &InsertTarget) -> Result<tidb_infoschema::table_source::SourceTable, PlanError> {
+        self.source.try_find_table(&target.database, &target.table)?.cloned().ok_or_else(|| {
+            PlanError::from(
+                tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&target.database), &target.table),
+            )
+        })
+    }
+
     /// Go `resolveGeneratedColumns`: each generated column's expression
     /// (`GeneratedExpr.Clone()`) rewritten over `mockTablePlan`, whose schema
     /// is the table's own, hidden and write-only columns included -- so a
@@ -83,15 +94,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &mut self,
         target: &InsertTarget,
     ) -> Result<Vec<Option<Expression>>, PlanError> {
-        let table = self
-            .source
-            .try_find_table(&target.database, &target.table)?
-            .ok_or_else(|| {
-                PlanError::from(
-                    tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&target.database), &target.table),
-                )
-            })?
-            .clone();
+        let table = self.insert_target_table(target)?;
         if !table.columns.iter().any(|column| column.read().is_generated()) {
             return Ok(Vec::new());
         }
@@ -180,15 +183,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         target: &InsertTarget,
     ) -> Result<InsertValues, PlanError> {
         let names_a_column = insert.set_syntax || !insert.columns.is_empty();
-        let table = self
-            .source
-            .try_find_table(&target.database, &target.table)?
-            .ok_or_else(|| {
-                PlanError::from(
-                    tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&target.database), &target.table),
-                )
-            })?
-            .clone();
+        let table = self.insert_target_table(target)?;
         let mut mock_table_plan = self.mock_table_plan.take().or_else(|| Some(self.new_mock_table_plan(target)));
         let mut values = InsertValues::default();
         values.lists.reserve_exact(insert.rows.len());
@@ -231,6 +226,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             let id = self.column_ids.alloc();
             let mut column = Column::new(id, field_type.clone());
             column.orig_name = tidb_ast::format_name!("{}.{}.{name}", target.database, target.table);
+            column.is_hidden = target.hidden[offset];
             schema.columns.push(column);
             // Go's `TableInfo2SchemaAndNames` has the table's own columns.
             if Some(offset) == target.extra_handle_offset {
@@ -351,15 +347,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         };
         let mut scratch = Self::clause_scratch(value);
         let (plan, _) = self.lower_scalar_subqueries(plan, &mut scratch, &BTreeMap::new())?;
-        if !matches!(plan, LogicalPlan::TableDual(_)) {
-            return Err(PlanError::internal(
-                "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",
-            ));
-        }
+        refuse_complex_subquery(&plan)?;
         let mut markers = BTreeMap::new();
         markers.insert(MarkerKind::Column, plan.schema().map_or_else(Vec::new, |schema| schema.columns.clone()));
         let rewritten = self.rewrite_scalar_with_plan(&scratch, &plan, &markers)?;
-        self.check_masking_state_writes(&plan, None)?;
+        self.check_masking_policy_state_write(&plan, None)?;
         if !own_scope {
             *mock_table_plan = Some(plan);
         }
@@ -383,16 +375,7 @@ pub fn resolve_insert_target(
     sv: &impl Columns,
     insert: &InsertStmt,
 ) -> Result<InsertTarget, PlanError> {
-    let (database, name) = match insert.table.as_slice() {
-        [_] if source.current_database().is_empty() => {
-            return Err(PlanError::from(
-                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-            ))
-        }
-        [name] => (source.current_database(), name.as_str()),
-        [database, name] => (database.as_str(), name.as_str()),
-        _ => return Err(PlanError::internal("an INSERT target has no name")),
-    };
+    let (database, name) = tidb_infoschema::split_table_path(&insert.table, source.current_database())?;
     let table = match source.try_find_table(database, name)? {
         Some(table) => table,
         None => {
@@ -421,18 +404,15 @@ pub fn resolve_insert_target(
     }
     let mut columns: Vec<(String, FieldType)> = Vec::with_capacity(table.columns.len());
     let mut generated = Vec::with_capacity(table.columns.len());
-    let mut hidden = Vec::new();
+    let mut hidden = Vec::with_capacity(table.columns.len());
     for column in table.columns.iter() {
         let column = column.read();
         if column.state != tidb_model::SchemaState::PUBLIC {
             continue;
         }
-        if column.hidden {
-            hidden.push(column.name.original().to_owned());
-        } else {
-            columns.push(column.name_and_type());
-            generated.push(column.is_generated());
-        }
+        columns.push(column.name_and_type());
+        generated.push(column.is_generated());
+        hidden.push(column.hidden);
     }
     let written = if insert.set_syntax { &insert.set_columns } else { &insert.columns };
     let named = || written.iter().map(|path| path.last().map_or("", |name| name.as_ref()));
@@ -448,6 +428,7 @@ pub fn resolve_insert_target(
             FieldType::new(FieldTypeCode::LongLong),
         ));
         generated.push(false);
+        hidden.push(false);
         columns.len() - 1
     });
     let offsets = if names_a_column {
@@ -455,7 +436,8 @@ pub fn resolve_insert_target(
             .map(|name| {
                 columns
                     .iter()
-                    .position(|(candidate, _)| tidb_mysql::lowercase_equal(candidate, name))
+                    .zip(&hidden)
+                    .position(|((candidate, _), hidden)| !hidden && tidb_mysql::lowercase_equal(candidate, name))
                     .ok_or_else(|| {
                         PlanError::from(
                             tidb_plannererrors::ERR_UNKNOWN_COLUMN
@@ -468,7 +450,7 @@ pub fn resolve_insert_target(
             })
             .collect_results()?
     } else {
-        (0..columns.len()).collect()
+        (0..columns.len()).filter(|offset| !hidden[*offset]).collect()
     };
     Ok(InsertTarget {
         database: table.db_name.clone(),
@@ -479,4 +461,13 @@ pub fn resolve_insert_target(
         offsets,
         extra_handle_offset,
     })
+}
+
+/// An INSERT value's subqueries are evaluated while planning: what is left of
+/// the plan is the row they stand in.
+pub(super) fn refuse_complex_subquery(plan: &LogicalPlan) -> Result<(), PlanError> {
+    match plan {
+        LogicalPlan::TableDual(_) => Ok(()),
+        _ => Err(PlanError::internal("Insert's SET operation or VALUES_LIST doesn't support complex subqueries now")),
+    }
 }

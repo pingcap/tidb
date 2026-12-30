@@ -735,7 +735,7 @@ fn writes_follow_the_session_row_encoding_config() {
                 };
                 Ok(tidb_tablecodec::table_key::encode_row_key_with_handle(
                     table.table_id(),
-                    &tidb_tablecodec::table_key::RecordHandle::Int(id),
+                    &tidb_tablecodec::table_key::TableHandle::Int(id),
                 ))
             })
             .unwrap();

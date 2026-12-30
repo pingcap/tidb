@@ -38,6 +38,7 @@ use tidb_goruntime::chan::{Receiver, Sender, bounded, never};
 use tidb_goruntime::select_biased;
 use tidb_datatype::Datum;
 use tidb_datatype::SessionTimeZone;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_model::ColumnInfo;
 use tidb_parser::auth::UserIdentity;
@@ -687,11 +688,11 @@ struct StmtParseWorker {
 }
 
 impl ColumnInfoSource for StmtParseWorker {
-    fn instance_addr(&self) -> String {
+    fn get_instance_addr(&self) -> String {
         self.instance_addr.clone()
     }
 
-    fn time_location(&self) -> SessionTimeZone {
+    fn get_time_location(&self) -> SessionTimeZone {
         self.time_location.clone()
     }
 }
@@ -808,11 +809,11 @@ pub fn new_mem_reader(
 }
 
 impl ColumnInfoSource for MemReader {
-    fn instance_addr(&self) -> String {
+    fn get_instance_addr(&self) -> String {
         self.instance_addr.clone()
     }
 
-    fn time_location(&self) -> SessionTimeZone {
+    fn get_time_location(&self) -> SessionTimeZone {
         self.time_location.clone()
     }
 }

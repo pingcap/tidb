@@ -133,7 +133,7 @@ fn test_affinity_table_group_statements() {
         r#"create affinity table group g partitions 4 "member_slots" = 8"#,
         r#"show affinity table "groups""#,
     ] {
-        assert!(parse_with_sql_mode(sql, SqlMode { ansi_quotes: true, ..SqlMode::default() }).is_err(), "{sql}");
+        assert!(parse_with_sql_mode(sql, tidb_mysql::ModeANSIQuotes).is_err(), "{sql}");
     }
 
     // Existing SHOW AFFINITY keeps parsing to the same statement type.

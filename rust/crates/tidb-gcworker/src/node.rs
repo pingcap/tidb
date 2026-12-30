@@ -72,15 +72,12 @@ pub fn gc_worker_deps<S: tidb_store_driver_txn::transaction::StoreClient + 'stat
         sessions: Arc::new(NodeGcSessions::new(
             factory,
             Arc::new(move |job_id| {
-                tidb_ddl::real_tikv_ddl::load_history_persisted_ddl_job(
-                    Arc::clone(&opener),
-                    job_id,
-                )
-                .map_err(|error| error.to_string())
+                tidb_ddl::real_tikv_ddl::get_history_job_by_id(&*opener, job_id)
+                    .map_err(|error| error.to_string())
             }),
         )),
         rules: Arc::new(NodeGcRules {
-            journal: Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&journal_opener), journal_opener.rpc_timeout())),
+            journal: journal_opener.clone(),
             // Go `w.store.GetCodec()`: the keyspace the bundles are keyed by,
             // as the DDL job's delivery keys them.
             codec: tidb_domain_infosync::info_syncer::store_codec(tidb_keyspace::KeyspaceCodec::keyspace_id(store)),
@@ -202,13 +199,13 @@ fn datum_string(value: &tidb_datatype::Datum) -> GcResult<String> {
 
 impl NodeGcSession<'_> {
     /// Go `se.GetSQLExecutor()`.
-    fn sql_executor(&self) -> GcResult<&SystemSqlExecutor> {
+    fn get_sql_executor(&self) -> GcResult<&SystemSqlExecutor> {
         self.session.as_ref().map_err(Clone::clone)
     }
 
     /// Go `ExecuteInternal` of a read: every row.
     fn query(&mut self, sql: &str) -> GcResult<Vec<Vec<tidb_datatype::Datum>>> {
-        tidb_sqlexec::exec_sql(&gc_context(), self.sql_executor()?, sql, &[])
+        tidb_sqlexec::exec_sql(&gc_context(), self.get_sql_executor()?, sql, &[])
             .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
             .map_err(mysql_error)
     }
@@ -222,9 +219,6 @@ impl NodeGcSession<'_> {
         self.query(statement).map(|_rows| ())
     }
 }
-
-/// Go `getRaftKvVersionSQL`.
-const GET_RAFT_KV_VERSION_SQL: &str = "select `value` from information_schema.cluster_config where type = 'tikv' and `key` = 'storage.engine'";
 
 impl GcSession for NodeGcSession<'_> {
     fn begin(&mut self) -> GcResult<()> {
@@ -272,27 +266,23 @@ impl GcSession for NodeGcSession<'_> {
         } else {
             tidb_ddl::ddl_delete_range::load_delete_ranges
         };
-        load(&gc_context(), self.sql_executor()?, safe_point).map_err(mysql_error)
+        load(&gc_context(), self.get_sql_executor()?, safe_point).map_err(mysql_error)
     }
 
     /// Go `util.CompleteDeleteRange`.
     fn complete_delete_range(&mut self, range: &DelRangeTask, record_done: bool) -> GcResult<()> {
-        tidb_ddl::ddl_delete_range::complete_delete_range(self.sql_executor()?, range, record_done)
+        tidb_ddl::ddl_delete_range::complete_delete_range(self.get_sql_executor()?, range, record_done)
             .map_err(mysql_error)
     }
 
     /// Go `util.DeleteDoneRecord`.
     fn delete_done_record(&mut self, range: &DelRangeTask) -> GcResult<()> {
-        tidb_ddl::ddl_delete_range::delete_done_record(self.sql_executor()?, range).map_err(mysql_error)
+        tidb_ddl::ddl_delete_range::delete_done_record(self.get_sql_executor()?, range).map_err(mysql_error)
     }
 
-    /// Go `util.IsRaftKv2`: every TiKV runs the same engine.
     fn is_raft_kv2(&mut self) -> GcResult<bool> {
-        let rows = self.query(GET_RAFT_KV_VERSION_SQL)?;
-        match rows.first().and_then(|row| row.first()) {
-            None => Ok(false),
-            Some(value) => Ok(datum_string(value)? == "raft-kv2"),
-        }
+        tidb_ddl_util::is_raft_kv2(&gc_context(), self.get_sql_executor()?)
+            .map_err(|error| mysql_error(tidb_terror::MysqlError::of_cause(&*error)))
     }
 
     /// Go `ddl.GetHistoryJobByID`.
@@ -306,7 +296,7 @@ impl GcSession for NodeGcSession<'_> {
 struct NodeGcRules {
     /// The keyspace's meta store, which holds its PD journal: GC's deletes
     /// go through it ([`tidb_ddl_pdjournal::direct::write_through`]).
-    journal: Arc<dyn tidb_meta::MetaStore>,
+    journal: Arc<dyn tidb_ddl_pdjournal::journal::MetaStore>,
     /// The store's keyspace codec, `None` for an API-V1 store.
     codec: Option<tikv_client::request::ApiV2Codec>,
     /// The domain's PD managers (design §6.2); `None` reads the process's.
@@ -467,10 +457,9 @@ mod tests {
 
     /// A keyspace journal over an embedded store, and the store's PD (kept
     /// alive with it).
-    fn journal() -> (tidb_unistore_tikv::tso::InProcessPd, Arc<dyn tidb_meta::MetaStore>) {
+    fn journal() -> (tidb_unistore_tikv::tso::InProcessPd, Arc<dyn tidb_ddl_pdjournal::journal::MetaStore>) {
         let (pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-        let timeout = opener.rpc_timeout();
-        (pd, Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::new(opener), timeout)))
+        (pd, Arc::new(opener))
     }
 
     /// A keyspace's GC finds a dropped table's label rule by the ranges the
@@ -595,11 +584,11 @@ mod tests {
 
     /// A meta store that runs a hook once, after its next transaction.
     struct HookedStore {
-        inner: Arc<dyn tidb_meta::MetaStore>,
+        inner: Arc<dyn tidb_ddl_pdjournal::journal::MetaStore>,
         after_next: tidb_goruntime::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
-    impl tidb_meta::MetaStore for HookedStore {
+    impl tidb_ddl_pdjournal::journal::MetaStore for HookedStore {
         fn run_in_new_txn(
             &self,
             ctx: &tidb_gocontext::Context,
@@ -628,7 +617,7 @@ mod tests {
         let syncer = Arc::new(InfoSyncer::new(1));
         let store = Arc::new(HookedStore { inner: Arc::clone(&inner), after_next: tidb_goruntime::sync::Mutex::default() });
         let rules = NodeGcRules {
-            journal: Arc::clone(&store) as Arc<dyn tidb_meta::MetaStore>,
+            journal: Arc::clone(&store) as Arc<dyn tidb_ddl_pdjournal::journal::MetaStore>,
             codec: tidb_domain_infosync::info_syncer::store_codec(1),
             info_syncer: Some(Arc::clone(&syncer)),
         };

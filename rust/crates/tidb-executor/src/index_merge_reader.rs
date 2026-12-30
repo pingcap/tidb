@@ -48,7 +48,7 @@
 //! * [`FinalTableReader`] holds Go's `buildFinalTableReader` inputs: a
 //!   reader over an already-known handle list. Stage 3 builds one per task
 //!   and drains it, exactly as `executeTask` does.
-//! * `tidb_expr::compare_datums_with_collation` is Go
+//! * `tidb_expr::compare_datums` is Go
 //!   `chunk.GetCompareFunc(keyType)`, already used by [`tidb_executor_sortexec`]; the
 //!   order-by heap calls it rather than growing a second comparator.
 //! * Range building and key encoding are NOT here at all -- a partial path
@@ -136,7 +136,6 @@
 #[allow(unused_imports)]
 use tidb_hack::collect::CollectResults;
 use std::sync::Arc;
-use tidb_expr::expression::Expression;
 use tidb_hack::GoCaseCompare;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_planner_core_operator_physicalop::PhysicalTableScan;
@@ -186,6 +185,26 @@ fn pushed_limit_counting_down(
     (false, handles)
 }
 
+/// The index of an index merge's partial scan.
+pub(crate) fn partial_index(table: &tidb_model::TableInfo, index_id: i64) -> Result<tidb_model::IndexInfo, DriverError> {
+    table
+        .find_index_by_id(index_id)
+        .map(|index| index.read().clone())
+        .ok_or_else(|| DriverError::unsupported("an index-merge partial's index is absent from its table"))
+}
+
+/// `HandleRef::partition_index` of `pid`: 0 for a table read without
+/// partitions.
+fn partition_index(physical_ids: &[i64], pid: i64) -> Result<usize, ExecError> {
+    if physical_ids.is_empty() {
+        return Ok(0);
+    }
+    physical_ids
+        .iter()
+        .position(|id| *id == pid)
+        .ok_or_else(|| ExecError::internal("index-merge partial read an unknown partition"))
+}
+
 /// A handle together with the physical partition it was read from.
 ///
 /// Go achieves this by WRAPPING the handle in `kv.PartitionHandle` inside the
@@ -216,12 +235,9 @@ impl HandleRef {
 /// Storage sources have already resolved physical partition identity. Share
 /// the KV package's integer/common identity within each resolved partition.
 fn merge_handle_key(handle: TableHandle) -> Result<tidb_kv::Handle, ExecError> {
-    match handle {
-        TableHandle::Int(value) => Ok(tidb_kv::IntHandle::new(value).into()),
-        TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
-            .map(Into::into)
-            .map_err(|error| ExecError::internal(format!("invalid merge common handle: {error}"))),
-    }
+    handle
+        .kv_handle()
+        .map_err(|error| ExecError::internal(format!("invalid merge common handle: {error}")))
 }
 
 /// Go's union HandleMap, with resolved partition ordinals outside the key.
@@ -444,7 +460,7 @@ fn compare_merge_keys(
             } else {
                 let left = a.0.datum(a.1, i).expect("typed key column");
                 let right = b.0.datum(b.1, i).expect("typed key column");
-                tidb_expr::compare_datums_with_collation(&left, &right, item.collation)?
+                tidb_expr::compare_datums(&left, &right, item.collation)?
             }
         } else {
             let (Some(left), Some(right)) = (a.0.datum(a.1, i), b.0.datum(b.1, i)) else {
@@ -452,7 +468,7 @@ fn compare_merge_keys(
                     "index merge by-item key is shorter than the by-item list",
                 ));
             };
-            tidb_expr::compare_datums_with_collation(&left, &right, item.collation)?
+            tidb_expr::compare_datums(&left, &right, item.collation)?
         };
         if item.desc {
             order = order.reverse();
@@ -1474,12 +1490,7 @@ pub(crate) fn build_partial_index_worker(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<crate::index_merge_reader::PartialIndexWorker, DriverError> {
-    let index = table_info
-        .indices
-        .iter_deref()
-        .find(|index| index.read().id == scan.index_id)
-        .map(|index| index.read().clone())
-        .ok_or_else(|| DriverError::unsupported("an index-merge partial's index is absent from its table"))?;
+    let index = partial_index(table_info, scan.index_id)?;
     let partitioned = table_info.get_partition_info().is_some();
     // Go `e.partitionTableMode`: a dynamically pruned partitioned table.
     let partition_table_mode = partitioned && !ctx.static_partition_prune() && scan.physical_table_id == table_info.id;
@@ -1586,10 +1597,7 @@ pub(crate) fn build_partial_table_worker(
         .by_items
         .iter()
         .map(|item| {
-            let Expression::Column(column) = &item.expr else {
-                return Err(DriverError::unsupported("Not support non-column in orderBy pushed down"));
-            };
-            usize::try_from(schema.column_index(column))
+            usize::try_from(schema.column_index(crate::builder::by_item_column(item)?))
                 .map_err(|_| DriverError::unsupported("an index-merge table partial's order column is absent from its scan"))
         })
         .collect_results()?;
@@ -1966,7 +1974,7 @@ mod tests {
                 let items = vec![MergeByItem { collation, desc }];
                 for left in 0..values.len() {
                     for right in 0..values.len() {
-                        let mut expected = tidb_expr::compare_datums_with_collation(
+                        let mut expected = tidb_expr::compare_datums(
                             &values[left],
                             &values[right],
                             collation,
@@ -2649,12 +2657,8 @@ impl FinalTableReader {
         let mut kv_handles = handles
             .iter()
             .map(|handle| {
-                let inner = match &handle.handle {
-                    TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(*value)),
-                    TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded.clone())
-                        .map(tidb_kv::Handle::Common)
-                        .map_err(|error| ExecError::internal(format!("{error:?}")))?,
-                };
+                let inner =
+                    handle.handle.clone().kv_handle().map_err(|error| ExecError::internal(format!("{error:?}")))?;
                 Ok(match &self.partition_ids {
                     Some(ids) => {
                         let pid = *ids.get(handle.partition_index).ok_or_else(|| {
@@ -2804,14 +2808,6 @@ impl PartialIndexWorker {
         tps
     }
 
-    /// `HandleRef::partition_index` of `pid`.
-    fn partition_index(&self, pid: i64) -> Result<usize, ExecError> {
-        self.physical_ids
-            .iter()
-            .position(|id| *id == pid)
-            .ok_or_else(|| ExecError::internal("index-merge partial read an unknown partition"))
-    }
-
     /// Go `extractTaskHandles` (:1830) over the current result.
     fn extract_task_handles(&mut self, maximum: usize) -> Result<Option<PartialHandleBatch>, ExecError> {
         let zone = tidb_exprctx::Columns::time_zone(&self.ctx);
@@ -2859,7 +2855,7 @@ impl PartialIndexWorker {
                             handle => (pid, handle),
                         };
                         let partition_index = match partition {
-                            Some(pid) if !self.physical_ids.is_empty() => self.partition_index(pid)?,
+                            Some(pid) => partition_index(&self.physical_ids, pid)?,
                             _ => 0,
                         };
                         let handle = TableHandle::from(&handle);
@@ -3089,14 +3085,7 @@ impl PartialTableWorker {
                         tidb_kv::Handle::Partition(partition) => (partition.partition_id(), partition.inner().clone()),
                         handle => (pass_pid, handle),
                     };
-                    let partition_index = if self.physical_ids.is_empty() {
-                        0
-                    } else {
-                        self.physical_ids
-                            .iter()
-                            .position(|id| *id == pid)
-                            .ok_or_else(|| ExecError::internal("index-merge partial read an unknown partition"))?
-                    };
+                    let partition_index = partition_index(&self.physical_ids, pid)?;
                     let handle = TableHandle::from(&handle);
                     handles.push(HandleRef { handle, partition_index });
                     if let MergeSortKeys::Typed { chunk: keys, .. } = sort_keys {

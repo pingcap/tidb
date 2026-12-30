@@ -16,7 +16,7 @@
 
 use tidb_timer::go_time::{GoTime, HOUR};
 use tidb_timer::timer::{SchedPolicyType, TimerRecord, TimerSpec};
-use tidb_timeutil::TimeZone;
+use tidb_timeutil::SessionTimeZone;
 
 /// Go `TestTimerValidate`.
 #[test]
@@ -83,7 +83,7 @@ fn test_timer_validate() {
 /// Go `TestTimerNextEventTime`.
 #[test]
 fn test_timer_next_event_time() {
-    let now = GoTime::now().in_location(&TimeZone::Named(tidb_go_zoneinfo::Location::UTC));
+    let now = GoTime::now().in_location(&SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC));
     let mut record = TimerRecord {
         spec: TimerSpec {
             sched_policy_type: SchedPolicyType::interval(),
@@ -99,8 +99,8 @@ fn test_timer_next_event_time() {
     assert!(ok);
     assert_eq!(next, now.add(HOUR));
 
-    let loc = TimeZone::Fixed {
-        name: "UTC+1".to_string(),
+    let loc = SessionTimeZone::Fixed {
+        name: "UTC+1".into(),
         offset_secs: 60 * 60,
     };
     record.location = Some(loc.clone());

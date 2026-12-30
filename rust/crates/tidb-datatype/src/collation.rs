@@ -816,7 +816,14 @@ pub(crate) fn decode_rune(value: &[u8]) -> Result<(u32, usize), ()> {
     }
 }
 
-pub(crate) fn go_rune_count(value: &[u8]) -> usize {
+/// Go `utf8.RuneCount`: a byte that starts no valid sequence counts as one.
+pub fn go_rune_count(value: &[u8]) -> usize {
+    if value.is_ascii() {
+        return value.len();
+    }
+    if let Ok(text) = simdutf8::basic::from_utf8(value) {
+        return text.chars().count();
+    }
     let mut index = 0;
     let mut count = 0;
     while index < value.len() {

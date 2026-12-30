@@ -40,7 +40,7 @@ pub struct PhysicalWindow {
 }
 
 /// Go `WindowFuncDesc.CanPushDownToTiFlash` (`window_func.go:145`).
-fn window_func_can_push_down_to_tiflash(
+fn can_push_down_to_tiflash(
     desc: &tidb_expression_aggregation::WindowFuncDesc,
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     report: &dyn Fn(String),
@@ -87,7 +87,7 @@ fn try_to_get_mpp_windows(
     }
     let mut all_supported = true;
     for desc in &window.window_func_descs {
-        if !window_func_can_push_down_to_tiflash(desc, blacklist, &report) {
+        if !can_push_down_to_tiflash(desc, blacklist, &report) {
             raise(&format!(
                 "MPP mode may be blocked because window function `{}` or its arguments are not supported now.",
                 desc.base.name

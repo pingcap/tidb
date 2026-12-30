@@ -12,6 +12,7 @@ description = "Go `pkg/store/driver/txn`: the TiKV transaction (`tikvTxn`) a ses
 workspace = true
 
 [dependencies]
+tidb-mysql = { path = "../tidb-mysql" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-stringutil = { path = "../tidb-stringutil" }
 foldhash.workspace = true
@@ -21,7 +22,6 @@ tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }
 arc-swap = "1.9.2"
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-gocontext = { path = "../tidb-gocontext" }
-tidb-structure = { path = "../tidb-structure" }
 tracing = "0.1"
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 futures.workspace = true
@@ -32,7 +32,6 @@ tidb-tracing = { path = "../tidb-tracing" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-copr = { path = "../tidb-copr" }
-tidb-meta = { path = "../tidb-meta" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-logutil = { path = "../tidb-logutil" }

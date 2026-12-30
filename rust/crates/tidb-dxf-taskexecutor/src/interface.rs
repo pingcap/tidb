@@ -51,14 +51,7 @@ impl StdError for TaskExecutorError {}
 
 /// Go `errors.Is(err, target)` for the package's sentinels.
 pub(crate) fn is_err(err: &(dyn StdError + 'static), target: TaskExecutorError) -> bool {
-    let mut current = Some(err);
-    while let Some(err) = current {
-        if err.downcast_ref::<TaskExecutorError>() == Some(&target) {
-            return true;
-        }
-        current = err.source();
-    }
-    false
+    tidb_terror::error_chain(err).any(|err| err.downcast_ref::<TaskExecutorError>() == Some(&target))
 }
 
 /// Go `TaskTable`: the task table as a node's executors reach it.

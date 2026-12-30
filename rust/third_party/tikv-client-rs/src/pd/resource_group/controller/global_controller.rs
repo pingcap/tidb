@@ -801,7 +801,7 @@ impl ResourceGroupsController {
     pub(crate) fn with_group_controller<R>(
         &self,
         name: &str,
-        f: impl FnOnce(&GroupCostController) -> R,
+        f: impl FnOnce(&Arc<GroupCostController>) -> R,
     ) -> Option<R> {
         thread_local! {
             static LAST_GROUP: std::cell::RefCell<(u64, u64, String, Option<Arc<GroupCostController>>)> =
@@ -812,7 +812,7 @@ impl ResourceGroupsController {
         LAST_GROUP.with(|cell| {
             if let Ok(cached) = cell.try_borrow() {
                 if cached.0 == cid && cached.1 == gen && cached.2 == name {
-                    return cached.3.as_deref().map(f);
+                    return cached.3.as_ref().map(f);
                 }
             }
             let (fresh_gen, found) = {
@@ -832,42 +832,12 @@ impl ResourceGroupsController {
                 cached.2.push_str(name);
                 cached.3 = found.clone();
             }
-            found.as_deref().map(f)
+            found.as_ref().map(f)
         })
     }
 
     pub(crate) fn load_group_controller(&self, name: &str) -> Option<Arc<GroupCostController>> {
-        thread_local! {
-            static LAST_GROUP: std::cell::RefCell<(u64, u64, String, Option<Arc<GroupCostController>>)> =
-                std::cell::RefCell::new((0, 0, String::new(), None));
-        }
-        let cid = self.controller_id;
-        let gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
-        LAST_GROUP.with(|cell| {
-            if let Ok(cached) = cell.try_borrow() {
-                if cached.0 == cid && cached.1 == gen && cached.2 == name {
-                    return cached.3.clone();
-                }
-            }
-            let (fresh_gen, found) = {
-                let guard = self
-                    .groups_controller
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                (
-                    self.groups_generation.load(std::sync::atomic::Ordering::Acquire),
-                    guard.get(name).cloned(),
-                )
-            };
-            if let Ok(mut cached) = cell.try_borrow_mut() {
-                cached.0 = cid;
-                cached.1 = fresh_gen;
-                cached.2.clear();
-                cached.2.push_str(name);
-                cached.3 = found.clone();
-            }
-            found
-        })
+        self.with_group_controller(name, Arc::clone)
     }
 
     /// client-go `GetResourceGroup` when the group is in the local cache
@@ -1402,19 +1372,6 @@ impl ResourceGroupsController {
         default.map(|answer| answer.unwrap_or(false))
     }
 
-    /// The meta setting of the given resource group.
-    /// Synchronous fast path returning cached group metadata without entering async machinery.
-    pub fn get_cached_resource_group(
-        &self,
-        resource_group_name: &str,
-    ) -> Option<Arc<ResourceGroup>> {
-        let gc = self.load_group_controller(resource_group_name)?;
-        if gc.tombstone.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(gc.get_meta())
-    }
-
     pub async fn get_resource_group(
         &self,
         resource_group_name: &str,
@@ -1473,7 +1430,7 @@ impl ResourceGroupsController {
         self.in_degraded_mode.load(Ordering::SeqCst)
     }
 
-    /// The active (not tombstoned) resource group. Used by tests.
+    /// The active (not tombstoned) resource group.
     pub fn get_active_resource_group(
         &self,
         resource_group_name: &str,

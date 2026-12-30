@@ -320,10 +320,7 @@ fn builtin_function_names_follow_create_table_ignore_space_boundary() {
 
 #[test]
 fn ignore_space_error_counts_whitespace_after_builtin_name() {
-    let mode = SqlMode {
-        ignore_space: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeIgnoreSpace;
     for (name, column) in [("COUNT ", 19), ("COUNT", 18), ("NOW  ", 18)] {
         let sql = format!("CREATE TABLE {name}(a bigint)");
         let error = parse_with_sql_mode(&sql, mode).unwrap_err();
@@ -337,10 +334,7 @@ fn ignore_space_error_counts_whitespace_after_builtin_name() {
 /// Complete function-name families from Go `TestBuiltinFuncAsIdentifier`.
 #[test]
 fn ignore_space_mode_promotes_the_complete_builtin_function_set() {
-    let mode = SqlMode {
-        ignore_space: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeIgnoreSpace;
     for (name, args) in [
         ("BIT_AND", "`c1`"),
         ("BIT_OR", "`c1`"),

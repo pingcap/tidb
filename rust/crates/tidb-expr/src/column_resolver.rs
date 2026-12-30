@@ -146,8 +146,8 @@ pub trait ColumnResolver {
 
     /// The current typed value of a prepared marker. Its absolute order is
     /// retained in the compiled expression, independently of this snapshot.
-    fn param_value(&self, _order: usize) -> Result<Datum, EvalError> {
-        Err(EvalError::Unsupported("unbound prepared parameter"))
+    fn get_param_value(&self, _order: usize) -> Result<Datum, EvalError> {
+        Err(EvalError::ParamIndexExceedParamCounts)
     }
 
     /// Resolves `path` to a COMPLETE output column rather than the three
@@ -297,7 +297,7 @@ pub trait ColumnResolver {
     /// Go `GetDefaultCollationForUTF8MB4`: the collation a `_utf8mb4'...'`
     /// literal takes (`adjustUTF8MB4Collation`). A resolver bound to a live
     /// statement reads the session variable through it.
-    fn default_collation_for_utf8mb4(&self) -> String {
+    fn get_default_collation_for_utf8mb4(&self) -> String {
         self.comparison_context()
             .and_then(|ctx| ctx.sysvar(None, "default_collation_for_utf8mb4"))
             .and_then(|value| {
@@ -404,8 +404,8 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
         (**self).comparison_context()
     }
-    fn default_collation_for_utf8mb4(&self) -> String {
-        (**self).default_collation_for_utf8mb4()
+    fn get_default_collation_for_utf8mb4(&self) -> String {
+        (**self).get_default_collation_for_utf8mb4()
     }
     fn unknown_column_error(&self, path: &[tidb_ast::Name]) -> EvalError {
         (**self).unknown_column_error(path)
@@ -439,8 +439,8 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
         (**self).unknown_column_name(path)
     }
-    fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
-        (**self).param_value(order)
+    fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        (**self).get_param_value(order)
     }
     fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
         (**self).orig_name(path)
@@ -568,8 +568,8 @@ impl ColumnResolver for ContextResolver<'_> {
         self.0.user_vars()
     }
 
-    fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
-        self.0.param_value(order)
+    fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        self.0.get_param_value(order)
     }
 
     fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {

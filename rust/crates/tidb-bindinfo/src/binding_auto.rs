@@ -91,7 +91,7 @@ pub trait PlanExploreSession: InternalSqlRunner {
     /// # Errors
     ///
     /// The statement does not plan.
-    fn gen_brief_plan(&mut self, stmt: &Stmt) -> Result<(String, String, Vec<Vec<String>>), DriverError>;
+    fn gen_brief_plan_with_sctx(&mut self, stmt: &Stmt) -> Result<(String, String, Vec<Vec<String>>), DriverError>;
     /// Go `CalculatePlanDigest`.
     ///
     /// # Errors
@@ -219,7 +219,7 @@ fn get_binding_plan_info(
     check: ExplorePrivilegeChecker<'_>,
 ) -> Result<Vec<BindingPlanInfo>, DriverError> {
     let parse = |sql: &str, charset: &str, collation: &str| {
-        tidb_parser::parse_with_sql_mode_and_connection(sql, tidb_lexer::SqlMode::default(), charset, collation)
+        tidb_parser::parse_with_sql_mode_and_connection(sql, tidb_mysql::ModeNone, charset, collation)
     };
     let (where_cond, value) = if by_digest {
         ("where sql_digest = %?", sql_or_digest.to_owned())
@@ -416,7 +416,7 @@ fn get_plan_exec_info(pool: &dyn PlanExploreSessionPool, plan_digest: &str) -> R
         total_time: int(3),
         plan: row
             .get(4)
-            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+            .and_then(Datum::text)
             .unwrap_or_default(),
     }))
 }

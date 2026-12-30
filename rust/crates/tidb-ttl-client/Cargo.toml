@@ -14,6 +14,7 @@ workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }

@@ -62,7 +62,7 @@ use tidb_autoid::{
 
 use tidb_autoid::AutoIdCall;
 pub use auto_increment::TableAutoId;
-pub use auto_random::{AutoRandomError, AutoRandomSpec};
+pub use auto_random::AutoRandomSpec;
 
 pub use row_decoder::{
     DecodedRow, GeneratedColumnSelection, RowDecoder,
@@ -83,14 +83,15 @@ pub use row_decoder::{ChunkDecoder, fill_row_checksum};
 use std::{borrow::Cow, collections::HashSet, sync::{Arc, LazyLock, OnceLock}};
 use smallvec::SmallVec;
 use tidb_tablecodec::table_key::{encode_row_key_with_handle, get_table_handle_key_range};
-use tidb_datatype::{new_collation_enabled, Datum, FieldType, SessionTimeZone};
+use tidb_datatype::{new_collation_enabled, Datum, SessionTimeZone};
 use tidb_expr::expression::Expression;
 
+pub use index_entries::gen_index_key;
 pub use index_entries::index_entry_handle;
 pub use index_entries::IndexEntryForCheck;
 pub use index_entries::IndexExistence;
 use tidb_hack::GoToLower;
-use tidb_tablecodec::encode_table_row_with_values;
+use tidb_tablecodec::encode_table_row;
 use tidb_kv::{CommonHandle, Key};
 
 /// Deduplicates index columns by table-column offset, preserving the first
@@ -116,6 +117,15 @@ pub fn dedup_index_columns(
 
 #[derive(Default)]
 struct AstColumnPaths(Vec<tidb_ast::NamePath>);
+
+/// The error evaluating the condition `name` over a row ended with.
+fn check_constraint_error(name: &str, error: tidb_exprctx::EvalError) -> KvTableError {
+    KvTableError::CheckConstraint {
+        name: name.to_owned(),
+        detail: format!("{error:?}"),
+        eval: Some(error),
+    }
+}
 
 impl tidb_ast::Visitor for AstColumnPaths {
     fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
@@ -587,12 +597,6 @@ pub struct TableCommon {
     pub(crate) indexes: std::sync::Arc<Vec<Index>>,
     /// Indexes a DDL is still adding or dropping; written by state only.
     nonpublic_indexes: std::sync::Arc<Vec<NonPublicIndex>>,
-    /// Go `ColumnInfo.ChangingFieldType` of public columns, by offset: the
-    /// type a MODIFY COLUMN that rewrites no rows is checking writes against.
-    changing_field_types: std::collections::BTreeMap<usize, FieldType>,
-    /// Go `IndexColumn.UseChangingType`, by index id: the key parts whose
-    /// values are cast to their column's changing type.
-    changing_index_parts: std::collections::BTreeMap<i64, Vec<usize>>,
     /// An ongoing partition reorganization, whose writes are mirrored.
     partition_reorg: Option<Box<PartitionDoubleWrite>>,
     /// Compiled `WHERE` predicates for partial indexes, keyed by the Go
@@ -751,24 +755,11 @@ impl PointRowDecoder {
                 Arc::new((columns, ids))
             })));
             let (columns, handle_column_ids) = &**v2;
-            let codec_handle = match handle {
-                TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
-                TableHandle::Common(encoded) => {
-                    let common = CommonHandle::new(encoded.clone())
-                        .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
-                    let parts = table
-                        .common_handle_offsets
-                        .iter()
-                        .enumerate()
-                        .filter(|(position, _)| {
-                            table.common_handle_prefix_lengths.get(*position).copied()
-                                == Some(tidb_datatype::UNSPECIFIED_LENGTH)
-                        })
-                        .filter_map(|(index, _)| common.encoded_column(index).map(<[u8]>::to_vec))
-                        .collect();
-                    tidb_rowcodec::Handle::Common(parts)
-                }
-            };
+            let codec_handle = row_decoder::rowcodec_handle(
+                handle,
+                &table.common_handle_offsets,
+                &table.common_handle_prefix_lengths,
+            )?;
             let default_datum = |index: usize| {
                 table.public_columns[index]
                     .origin_default_value(context.type_flags(), context.zone(), context.expression())
@@ -831,7 +822,7 @@ fn read_stored_record_one(
 ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
     let key = Key::from_bytes(encode_row_key_with_handle(
         physical_id,
-        &handle.record_handle(),
+        &handle,
     ));
     read_stored_record_key(store, key)
 }
@@ -853,7 +844,7 @@ fn read_stored_record(
     handle: &TableHandle,
 ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
     for id in physical_ids {
-        let key = Key::from_bytes(encode_row_key_with_handle(id, &handle.record_handle()));
+        let key = Key::from_bytes(encode_row_key_with_handle(id, &handle));
         if let Some(record) = read_stored_record_key(store, key)? {
             return Ok(Some(record));
         }
@@ -1059,7 +1050,7 @@ impl TableCommon {
     /// Go `DeletableCols()`: every column, Go `TableCommon.Columns`, in
     /// `TableInfo.Columns` order. A column's position is its offset.
     #[must_use]
-    pub fn deletable_columns(&self) -> &[crate::column::Column] {
+    pub fn deletable_cols(&self) -> &[crate::column::Column] {
         &self.columns
     }
 
@@ -1205,8 +1196,6 @@ impl TableCommon {
             pk_handle_offset: None,
             indexes: Arc::clone(&EMPTY_INDEXES),
             nonpublic_indexes: Arc::clone(&EMPTY_NONPUBLIC_INDEXES),
-            changing_field_types: std::collections::BTreeMap::new(),
-            changing_index_parts: std::collections::BTreeMap::new(),
             partition_reorg: None,
             partial_index_conditions: std::collections::BTreeMap::new(),
             partial_index_condition_texts: std::collections::BTreeMap::new(),
@@ -1381,14 +1370,17 @@ impl TableCommon {
             Ok((idx, definitions[idx].id))
         })?;
         if pi.can_have_overlapping_dropping_partition() && pi.is_dropping(idx as isize) {
-            let overlapping = if for_read { pi.get_overlapping_dropping_partition_idx(idx as isize) } else { -1 };
-            let Ok(overlapping) = usize::try_from(overlapping) else {
-                return Err(crate::partition_routing::RoutingError::NoPartitionForValue(format!(
-                    "matching a partition being dropped, '{}'",
-                    pi.definitions.with_visible(|definitions| definitions[idx].name.original().to_owned())
-                )));
-            };
-            idx = overlapping;
+            let mut refused = Some(crate::partition_routing::RoutingError::NoPartitionForValue(format!(
+                "matching a partition being dropped, '{}'",
+                pi.definitions.with_visible(|definitions| definitions[idx].name.original().to_owned())
+            )));
+            if for_read {
+                let (overlapping, still_refused) = pi.replace_with_overlapping_partition_idx(idx as isize, refused);
+                (idx, refused) = (overlapping.max(0) as usize, still_refused);
+            }
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
             id = pi.definitions.with_visible(|definitions| definitions[idx].id);
         }
         Ok((idx, id))
@@ -1403,7 +1395,7 @@ impl TableCommon {
     ) -> Result<Vec<u8>, KvTableError> {
         Ok(encode_row_key_with_handle(
             self.locate_partition(row, ctx)?,
-            &handle.record_handle(),
+            &handle,
         ))
     }
 
@@ -1624,6 +1616,18 @@ impl TableCommon {
         read_stored_record_one(store, physical_id, handle)
     }
 
+    /// Go `GetPhysID(tblInfo, partitionDefIdx)`: the partition the plan
+    /// routed the read to, or the unpartitioned table; `None` when a
+    /// partitioned table's read is not routed to one partition.
+    #[must_use]
+    pub fn get_phys_id(&self) -> Option<i64> {
+        match (self.read_partitions.as_deref(), &self.partition) {
+            (Some(&[routed]), _) => Some(routed),
+            (None, None) => Some(self.table_id),
+            _ => None,
+        }
+    }
+
     /// The record key each of `handles` names, Go `EncodeRowKeyWithHandle(tID,
     /// handle)` with `tID` the routed partition (`planPhysIDs`) or the table.
     /// `None` when a partitioned table's handle is not routed to one
@@ -1639,23 +1643,18 @@ impl TableCommon {
                     .iter()
                     .zip(ids)
                     .map(|(handle, id)| {
-                        Key::from_bytes(encode_row_key_with_handle(*id, &handle.record_handle()))
+                        Key::from_bytes(encode_row_key_with_handle(*id, &handle))
                     })
                     .collect(),
             ),
             Some(_) => None,
             None => {
-                let physical_id = match (self.read_partitions.as_deref(), &self.partition) {
-                    // The plan has routed the read to its one partition.
-                    (Some(&[routed]), _) => routed,
-                    (None, None) => self.table_id,
-                    _ => return None,
-                };
+                let physical_id = self.get_phys_id()?;
                 Some(
                     handles
                         .iter()
                         .map(|handle| {
-                            Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()))
+                            Key::from_bytes(encode_row_key_with_handle(physical_id, &handle))
                         })
                         .collect(),
                 )
@@ -1684,7 +1683,7 @@ impl TableCommon {
         let mut positions = Vec::with_capacity(handles.len());
         let partition_ids = self.record_physical_ids();
         for (index, handle) in handles.iter().enumerate() {
-            let record_handle = handle.record_handle();
+            let record_handle = handle;
             match physical_ids.and_then(|ids| ids.get(index).copied()) {
                 Some(id) => {
                     keys.push(Key::from_bytes(encode_row_key_with_handle(
@@ -2064,26 +2063,6 @@ impl TableCommon {
         &self.common_handle_prefix_lengths
     }
 
-    /// Encodes one complete clustered composite primary-key tuple as its
-    /// record handle.
-    ///
-    /// Index-join probes use this path because part of the tuple may come
-    /// from constants and the remainder from an outer row; routing the tuple
-    /// through the table's collation mode and `CommonHandle` padding keeps it
-    /// byte-identical to the handle created by an INSERT.
-    pub fn common_handle_of_values(
-        &self,
-        values: &[Datum],
-        zone: &SessionTimeZone,
-    ) -> Result<TableHandle, KvTableError> {
-        if self.common_handle_offsets.len() != values.len() {
-            return Err(KvTableError::Encode(
-                "a common handle probe does not cover every key column".to_owned(),
-            ));
-        }
-        self.common_handle_from_values(values, zone)
-    }
-
     /// Go `TableInfo.PKIsHandle` for one column: whether this offset IS the
     /// integer primary key that serves as the row handle, and so is
     /// addressable without an index of its own.
@@ -2110,20 +2089,8 @@ impl TableCommon {
         expression: &tidb_ast::Expr,
         zone: &tidb_datatype::SessionTimeZone,
     ) -> Result<(), KvTableError> {
-        self.add_check_constraint_with_like_default_escape(name, expression, zone, b'\\')
-    }
-
-    /// Statement-aware form of [`Self::add_check_constraint`].
-    pub(crate) fn add_check_constraint_with_like_default_escape(
-        &mut self,
-        name: impl Into<String>,
-        expression: &tidb_ast::Expr,
-        zone: &tidb_datatype::SessionTimeZone,
-        like_default_escape: u8,
-    ) -> Result<(), KvTableError> {
         let name = name.into();
-        let compiled =
-            self.compile_check_constraint(&name, expression, zone, like_default_escape)?;
+        let compiled = self.compile_check_constraint(&name, expression, zone, b'\\')?;
         Arc::make_mut(&mut self.check_constraints).push(compiled);
         Ok(())
     }
@@ -2218,11 +2185,7 @@ impl TableCommon {
         .with_qualifier(qualifier);
         let expr =
             tidb_expr::column_resolver::rewrite_expr_resolved(expression, &resolver).map_err(|error| {
-                KvTableError::CheckConstraint {
-                    name: name.to_owned(),
-                    detail: format!("{error:?}"),
-                    eval: Some(error),
-                }
+                check_constraint_error(name, error)
             })?;
         if let Some(missing) = resolver.missing_name() {
             return Err(KvTableError::CheckConstraint {
@@ -2285,16 +2248,8 @@ impl TableCommon {
                 }
                 (value, _) => value,
             }
-            .map_err(|error| KvTableError::CheckConstraint {
-                name: constraint.name.clone(),
-                detail: format!("{error:?}"),
-                eval: Some(error),
-            })?;
-            match tidb_expr::truthy_of(&value).map_err(|error| KvTableError::CheckConstraint {
-                name: constraint.name.clone(),
-                detail: format!("{error:?}"),
-                eval: Some(error),
-            })? {
+            .map_err(|error| check_constraint_error(&constraint.name, error))?;
+            match tidb_expr::truthy_of(&value).map_err(|error| check_constraint_error(&constraint.name, error))? {
                 Some(false) => {
                     return Err(KvTableError::Mysql(
                         tidb_terror::MysqlError::from_terror(
@@ -2349,7 +2304,7 @@ impl TableCommon {
                 &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[]),
             )));
         }
-        let shard = ctx.map_or(0, |ctx| ctx.next_row_id_shard(n) as i64);
+        let shard = ctx.map_or(0, |ctx| ctx.get_row_id_shard_generator(n) as i64);
         let format = ShardIdFormat::of_row_id(shard_bits);
         Ok((format.compose(shard, base), format.compose(shard, max)))
     }
@@ -2607,7 +2562,7 @@ impl TableCommon {
                 TableHandle::Common(bytes) => tidb_rowcodec::Handle::Common(vec![bytes.clone()]),
             })
         });
-        encode_table_row_with_values(
+        encode_table_row(
             Some(zone),
             &values,
             &ids,
@@ -2635,21 +2590,6 @@ impl TableCommon {
             zone,
             self.use_new_collation,
         )
-    }
-
-    /// Go `temptable.TruncateLocalTemporaryTable` / `newTemporaryTableFrom
-    /// TableInfo`: the replacement is the `TableInfo` cloned under a new
-    /// global id (`StatePublic`), with `NewAllocatorFromTempTblInfo`'s
-    /// in-memory allocator; its rows start empty.
-    pub fn truncate_local_temporary_table(&mut self, table_id: i64) {
-        debug_assert_eq!(self.temp_table_type(), tidb_model::TempTableType::LOCAL);
-        self.update_meta_cloned(|meta| {
-            meta.id = table_id;
-            meta.state = tidb_model::SchemaState::PUBLIC;
-        });
-        self.table_id = table_id;
-        self.use_local_temporary_auto_id();
-        self.auto_random_id = AutoIdAllocator::new().into();
     }
 
     /// Sets the table's name, used to qualify a duplicate-key error.
@@ -2789,11 +2729,11 @@ impl TableCommon {
     /// Go `VisibleCols()`: the columns a user can name or see (Go `Cols()`
     /// without the `Hidden` ones), with their offsets in [`Self::columns`].
     #[must_use]
-    pub fn visible_columns(&self) -> Vec<(usize, &crate::column::Column)> {
+    pub fn visible_cols(&self) -> Vec<(usize, &crate::column::Column)> {
         self.visible_offsets.iter().map(|offset| (*offset, &self.public_columns[*offset])).collect()
     }
 
-    /// [`Self::visible_columns`] as shared `(name, type)` pairs.
+    /// [`Self::visible_cols`] as shared `(name, type)` pairs.
     pub fn visible_column_list(&self) -> Arc<[(String, tidb_datatype::FieldType)]> {
         Arc::clone(self.derived.visible_column_list.get_or_init(|| {
             self.visible_offsets
@@ -2823,23 +2763,10 @@ impl TableCommon {
         self.derived.source_columns.get_or_init(|| Arc::new(build()))
     }
 
-    /// The offsets of [`Self::visible_columns`].
+    /// The offsets of [`Self::visible_cols`].
     #[must_use]
     pub fn visible_offsets(&self) -> &[usize] {
         &self.visible_offsets
-    }
-
-    /// The stored row whose visible columns hold `visible`, in order, and
-    /// whose hidden columns are NULL until their generation fills them.
-    #[must_use]
-    pub fn stored_row(&self, visible: Vec<Datum>) -> Vec<Datum> {
-        let mut row = vec![Datum::Null; self.public_columns.len().max(visible.len())];
-        let mut offsets = (0..row.len()).filter(|offset| !self.is_hidden(*offset));
-        for value in visible {
-            let offset = offsets.next().expect("a stored row has room for every visible value");
-            row[offset] = value;
-        }
-        row
     }
 
     /// Columns carried by Go's logical `DataSource`, including hidden
@@ -3084,7 +3011,7 @@ impl TableCommon {
             let handle = self.handle_of_row(row, &zone, 0, None)?;
             let key = Key::from_bytes(encode_row_key_with_handle(
                 physical_id,
-                &handle.record_handle(),
+                &handle,
             ));
             if !seen.insert(key.as_bytes().to_vec()) {
                 // Two rows in one VALUES list would otherwise overwrite one
@@ -3391,18 +3318,10 @@ impl TableCommon {
             row,
             &context,
         )
-        .map_err(|error| KvTableError::CheckConstraint {
-            name: condition.name.clone(),
-            detail: format!("{error:?}"),
-            eval: Some(error),
-        })?;
+        .map_err(|error| check_constraint_error(&condition.name, error))?;
         tidb_expr::truthy_of(&value)
             .map(|truthy| truthy.unwrap_or(false))
-            .map_err(|error| KvTableError::CheckConstraint {
-                name: condition.name.clone(),
-                detail: format!("{error:?}"),
-                eval: Some(error),
-            })
+            .map_err(|error| check_constraint_error(&condition.name, error))
     }
 
     /// Whether a partial index is safe to use as a foreign-key covering key.
@@ -3422,7 +3341,7 @@ impl TableCommon {
         fn collect(expr: &tidb_ast::Expr, not_null: &mut HashSet<String>) -> bool {
             match expr {
                 tidb_ast::Expr::Paren(inner) => collect(inner, not_null),
-                tidb_ast::Expr::Binary(tidb_ast::BinaryOp::LogicAnd, left, right) => {
+                tidb_ast::Expr::Binary(tidb_ast::Op::LogicAnd, left, right) => {
                     collect(left, not_null) && collect(right, not_null)
                 }
                 tidb_ast::Expr::Is {
@@ -3467,15 +3386,6 @@ impl TableCommon {
     /// The indexes the planner may use: the visible ones.
     pub fn plan_indexes(&self) -> impl Iterator<Item = &Index> {
         self.indexes.iter().filter(|index| !index.read().invisible)
-    }
-
-    /// The indexes Go's `tryPointGetPlan`/`tryBatchPointGetPlan` may pin: a
-    /// planner-visible one that is not partial (`idxInfo.HasCondition()`),
-    /// since a partial index holds only the rows its predicate admits and
-    /// the fast plan has no residual to notice a row it never stored.
-    pub fn point_get_indexes(&self) -> impl Iterator<Item = &Index> {
-        self.plan_indexes()
-            .filter(|index| !self.index_has_condition(index.read().id))
     }
 
     /// Marks the column at `offset` as the table's handle column, which Go
@@ -3634,7 +3544,7 @@ impl TableCommon {
             None
         };
         if let Some(handler) = &temporary {
-            if handler.get_committed_size() + handler.get_dirty_size() > ctx.tmp_table_max_size() {
+            if handler.get_committed_size() + handler.get_dirty_size() > ctx.get_temporary_table_size_limit() {
                 return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
                     &crate::table_errors::ERR_TEMP_TABLE_FULL
                         .gen_with_stack_by_args(&[self.name().into()]),
@@ -3722,7 +3632,7 @@ impl TableCommon {
             };
             self.check_row_constraint_with_datum(row, ctx)?;
             let row = write_row.as_deref().unwrap_or(row);
-            let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()));
+            let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle));
             // A locally staged tombstone sets no presumption: the row was
             // deleted inside this transaction, and the reinsert overwrites it
             // (Go's `len(v) == 0` arm).
@@ -3734,7 +3644,7 @@ impl TableCommon {
             };
             let row_encoding = stats_ctx.map_or_else(
                 tidb_tblctx::RowEncodingConfig::default,
-                tidb_tblctx::MutateContext::row_encoding_config,
+                tidb_tblctx::MutateContext::get_row_encoding_config,
             );
             let value = self.encode_row_value(row, &zone, row_encoding, &handle)?;
             // The presumption goes with the encoded write: a failed encode
@@ -3745,7 +3655,7 @@ impl TableCommon {
             }
             let pessimistic = stats_ctx.is_some_and(|ctx| ctx.pessimistic_transaction());
             if let Some(stats_ctx) = stats_ctx {
-                stats_ctx.staged_writes().note_table(self.table_id);
+                stats_ctx.get_mutate_buffers().note_table(self.table_id);
             }
             let create_idx_opt = opt.get_create_idx_opt();
             store
@@ -3783,7 +3693,7 @@ impl TableCommon {
             Ok(())
         })?;
         if let Some(stats_ctx) = stats_ctx {
-            stats_ctx.update_delta_for_table(physical_id, 1, 1);
+            stats_ctx.update_physical_table_delta(physical_id, 1, 1);
         }
         Ok(handle)
     }
@@ -3798,7 +3708,7 @@ impl TableCommon {
         self.indexes.as_ref().clone()
     }
 
-    /// [`TableCommon::index_entry_keys`] for the executor's `admin_check`: the entry
+    /// [`TableCommon::index_entries_for_write`] for the executor's `admin_check`: the entry
     /// keys one row's values encode to under `index`, each with its
     /// `distinct` flag.
     pub fn index_keys_for_check(
@@ -3841,7 +3751,7 @@ impl TableCommon {
     /// Go `NewRowDecoder`: the decoder that writes a stored row's `outputs`
     /// (column offsets, or `None` for `_tidb_rowid`) into a chunk; `None`
     /// when one is a virtual column, whose value needs the row.
-    pub fn chunk_decoder(&self, outputs: Box<[Option<usize>]>) -> Option<ChunkDecoder> {
+    pub fn new_row_decoder(&self, outputs: Box<[Option<usize>]>) -> Option<ChunkDecoder> {
         #[cfg(any(test, feature = "test-util"))]
         CHUNK_DECODERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let virtual_column = |offset: &usize| {
@@ -3992,9 +3902,9 @@ impl TableCommon {
             self.check_data_for_modify_column(new_data, Some(ctx))?;
             self.check_row_constraint_with_datum(new_data, ctx)?;
             self.rebuild_update_record_indices(store, old_data, new_data, handle, physical_id, &zone, opt, ctx)?;
-            let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()));
-            let value = self.encode_row_value(new_data, &zone, ctx.row_encoding_config(), handle)?;
-            ctx.staged_writes().note_table(self.table_id);
+            let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle));
+            let value = self.encode_row_value(new_data, &zone, ctx.get_row_encoding_config(), handle)?;
+            ctx.get_mutate_buffers().note_table(self.table_id);
             // Go `updateRecordForceAssertNotExist`: "Assert the key doesn't
             // exist while it actually exists", on a client connection.
             let assertion = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/updateRecordForceAssertNotExist").is_some()
@@ -4011,7 +3921,7 @@ impl TableCommon {
             }
             Ok(())
         })?;
-        ctx.update_delta_for_table(physical_id, 0, 1);
+        ctx.update_physical_table_delta(physical_id, 0, 1);
         Ok(())
     }
 
@@ -4113,7 +4023,7 @@ impl TableCommon {
         let row = write_row.as_deref().unwrap_or(row);
         Self::with_staging(store, |sh| {
             let zone = ctx.session_zone();
-            ctx.staged_writes().note_table(self.table_id);
+            ctx.get_mutate_buffers().note_table(self.table_id);
             self.remove_row_data(store, physical_id, handle, ctx)?;
             self.remove_row_indices(store, row, handle, physical_id, &zone, ctx.connection_id())?;
             mutation_checker::inject_mutation_error(physical_id, store, sh)?;
@@ -4123,7 +4033,7 @@ impl TableCommon {
             }
             Ok(())
         })?;
-        ctx.update_delta_for_table(physical_id, -1, 1);
+        ctx.update_physical_table_delta(physical_id, -1, 1);
         Ok(())
     }
 
@@ -4135,7 +4045,7 @@ impl TableCommon {
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
-        let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()));
+        let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle));
         // "Assert the key doesn't exist while it actually exists", on a
         // client connection.
         let assertion = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/removeRecordForceAssertNotExist").is_some()
@@ -4190,16 +4100,16 @@ fn primary_duplicate_hint(
 
 /// The text a clustered-key duplicate reports: the key columns joined by `-`,
 /// as Go's `ErrKeyExists` formats them. Every part goes through the one
-/// [`datum_text`] renderer, so a composite key can never disagree with a
+/// [`Datum::text`] renderer, so a composite key can never disagree with a
 /// single-column one about how a value prints.
 fn clustered_key_text(table: &TableCommon, row: &[Datum]) -> String {
     if let Some(offset) = table.pk_handle_offset {
-        return row.get(offset).map(datum_text).unwrap_or_default();
+        return row.get(offset).and_then(Datum::text).unwrap_or_default();
     }
     // Go reports the values the handle holds, so a prefix key column shows
     // only its leading part (`TruncateIndexValues`), through the renderer of
     // every other index (`genIndexKeyStrs`).
-    index_entries::duplicate_value_text_parts(table.common_handle_offsets.iter().enumerate().map(
+    index_entries::duplicate_value_text(table.common_handle_offsets.iter().enumerate().map(
         |(position, offset)| {
             let value = row.get(*offset).unwrap_or(&Datum::Null);
             match (
@@ -4213,37 +4123,6 @@ fn clustered_key_text(table: &TableCommon, row: &[Datum]) -> String {
             }
         },
     ))
-}
-
-/// A datum as MySQL prints it inside an error message.
-pub fn datum_text(value: &Datum) -> String {
-    match value {
-        Datum::Int(value) => value.to_string(),
-        Datum::UInt(value) => value.to_string(),
-        // Go formats a FLOAT with 32-bit precision, so the shortest text that
-        // round-trips as an f32 -- not the f64 widening of it.
-        Datum::Float32(value) => value.to_string(),
-        Datum::Real(value) => value.to_string(),
-        Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
-        Datum::Decimal(value) => value.to_string(),
-        Datum::Time(value) => value.to_string(),
-        Datum::Duration(value) => value.to_string(),
-        Datum::Enum(value, _) => value.to_string(),
-        Datum::Set(value, _) => value.to_string(),
-        // Go's `Datum.ToString` reaches `BinaryLiteral.ToString()`, which is
-        // `string(b)` -- the RAW BYTES. It is deliberately not the `String()`
-        // form (`0x...`) that this type's `Display` renders.
-        Datum::Bit(value) | Datum::BinaryLiteral(value) => {
-            String::from_utf8_lossy(value.as_bytes()).into_owned()
-        }
-        Datum::Json(value) => value.to_string(),
-        Datum::VectorFloat32(value) => value.to_string(),
-        // Go's `KindNull` arm is the empty string; the remaining kinds are
-        // its `default` error arm, which no stored column value reaches.
-        Datum::Null => String::new(),
-        other => format!("{other:?}"),
-    }
 }
 
 /// The value a NULL takes when a column is rewritten to `TIMESTAMP NOT NULL`.
@@ -4299,7 +4178,10 @@ pub fn hypo_table(
     database: &str,
     table: &TableCommon,
 ) -> Option<TableCommon> {
-    let (info, _) = hypo.table_info_for(database, &table.read_meta());
+    hypo_table_from(hypo.get_hypo_index_table_info(database, &table.read_meta()).0)
+}
+
+fn hypo_table_from(info: Option<tidb_model::TableInfo>) -> Option<TableCommon> {
     crate::table_from_meta::table_from_meta(&info?, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
 }
 
@@ -4313,11 +4195,9 @@ pub fn hypo_kv_indexes(
     database: &str,
     table: &TableCommon,
 ) -> Vec<Index> {
-    let (info, indexes) = hypo.table_info_for(database, &table.read_meta());
-    let hypo_table = info.and_then(|info| {
-        crate::table_from_meta::table_from_meta(&info, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
-    });
-    let columns = hypo_table.as_ref().unwrap_or(table).deletable_columns();
+    let (info, indexes) = hypo.get_hypo_index_table_info(database, &table.read_meta());
+    let hypo_table = hypo_table_from(info);
+    let columns = hypo_table.as_ref().unwrap_or(table).deletable_cols();
     indexes
         .into_iter()
         .filter_map(|index| crate::table_from_meta::kv_index(&tidb_model::GoShared::new(index), columns).ok())

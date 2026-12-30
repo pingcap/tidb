@@ -442,7 +442,7 @@ fn convert_readonly_var_to_const(
 ) -> Expression {
     let var_name = match get_var.args.first() {
         Some(Expression::Constant(arg0)) if arg0.deferred_expr.is_none() => {
-            String::from_utf8_lossy(arg0.value.go_bytes()).into_owned()
+            arg0.value.get_string().into_owned()
         }
         _ => return Expression::ScalarFunction(get_var.into()),
     };
@@ -455,7 +455,7 @@ fn convert_readonly_var_to_const(
     let Ok(mut v) = ctx.eval_constant(&get_var) else {
         return get_var;
     };
-    if matches!(eval_ctx.get_uservar(&var_name), Some(Datum::BinaryLiteral(_))) {
+    if matches!(eval_ctx.get_user_var_val(&var_name), Some(Datum::BinaryLiteral(_))) {
         v = Datum::BinaryLiteral(v.go_bytes().to_vec().into());
     }
     let mut constant = crate::constant::Constant::default();

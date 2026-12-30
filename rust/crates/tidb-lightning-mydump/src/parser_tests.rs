@@ -176,7 +176,7 @@ fn test_chunk_parser_too_large_row() {
     // "hex literal source text longer than value limit"
     let (result, parser) = read(format!("INSERT INTO t VALUES (0x{})", "ab".repeat(LIMIT / 2)));
     result.unwrap();
-    assert_eq!(parser.last_row().row[0].sql_bytes().unwrap().len(), LIMIT / 2);
+    assert_eq!(parser.last_row().row[0].to_bytes().unwrap().len(), LIMIT / 2);
     // "source text too long"
     let (result, _) = read(format!("INSERT INTO t VALUES ('{}')", "d".repeat(2 * LIMIT)));
     assert_eq!(result, Err(CsvError::RowTooLarge));

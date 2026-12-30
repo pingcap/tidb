@@ -50,9 +50,8 @@ use tidb_unistore_cophandler::mpp_task::{MppRpcClient, MppTaskHandler};
 use tidb_proto::KvrpcKeyError;
 
 use crate::mvcc_store::{
-    CheckTxnStatusReq, MvccInfo, MvccStore, PessimisticLockReq, PrewriteReq, ReadContext,
+    MvccStore, ReadContext,
 };
-use tidb_unistore_dbreader::ScanReq;
 use tidb_unistore_kverrors::KvError;
 use crate::region_manager::{MockRegionManager, RegionCtx};
 
@@ -143,17 +142,7 @@ pub fn convert_to_key_error(err: &KvError) -> KvrpcKeyError {
                 lock_key: lock_key.clone(),
                 lock_ts: *lock_ts,
                 deadlock_key_hash: *deadlock_key_hash,
-                wait_chain: wait_chain
-                    .iter()
-                    .map(|entry| kvrpcpb::WaitForEntry {
-                        txn: entry.txn,
-                        wait_for_txn: entry.wait_for_txn,
-                        key_hash: entry.key_hash,
-                        key: entry.key.clone(),
-                        resource_group_tag: entry.resource_group_tag.clone(),
-                        ..kvrpcpb::WaitForEntry::default()
-                    })
-                    .collect(),
+                wait_chain: wait_chain.clone(),
                 ..kvrpcpb::Deadlock::default()
             }),
             ..KvrpcKeyError::default()
@@ -240,7 +229,7 @@ struct RequestDbReader<'a> {
 }
 
 impl tidb_unistore_dbreader::DbReader for RequestDbReader<'_> {
-    fn scan(&self, req: &tidb_unistore_dbreader::ScanReq) -> Vec<tidb_unistore_dbreader::KvPair> {
+    fn scan(&self, req: &kvrpcpb::ScanRequest) -> Vec<tidb_unistore_dbreader::KvPair> {
         self.store.scan_with(&self.ctx, req)
     }
 
@@ -333,7 +322,7 @@ impl SharedDbReader {
 }
 
 impl tidb_unistore_dbreader::DbReader for SharedDbReader {
-    fn scan(&self, req: &tidb_unistore_dbreader::ScanReq) -> Vec<tidb_unistore_dbreader::KvPair> {
+    fn scan(&self, req: &kvrpcpb::ScanRequest) -> Vec<tidb_unistore_dbreader::KvPair> {
         self.handler.store.db_reader_scan(&self.ctx, req)
     }
 
@@ -510,14 +499,7 @@ impl KvHandler {
         let ctx = req_ctx.read_context();
         let pairs = self.store.scan_with(
             &ctx,
-            &ScanReq {
-                start_key: req.start_key.clone(),
-                end_key: req.end_key.clone(),
-                limit: req.limit,
-                version: req.version,
-                sample_step: req.sample_step,
-                reverse: req.reverse,
-            },
+            req,
         );
         // Go `kvScanProcessor.Process(key, value, _ uint64)`: the KV scan
         // answers no commit ts; the coprocessor's scan reads it.
@@ -549,31 +531,7 @@ impl KvHandler {
     /// Go `Server.KvPrewrite`.
     pub fn kv_prewrite(&self, req: &kvrpcpb::PrewriteRequest) -> kvrpcpb::PrewriteResponse {
         let _req_ctx = region_checked!(self, req, kvrpcpb::PrewriteResponse);
-        let reduced = PrewriteReq {
-            mutations: req.mutations.clone(),
-            primary_lock: req.primary_lock.clone(),
-            start_version: req.start_version,
-            lock_ttl: req.lock_ttl,
-            for_update_ts: req.for_update_ts,
-            min_commit_ts: req.min_commit_ts,
-            max_commit_ts: req.max_commit_ts,
-            use_async_commit: req.use_async_commit,
-            try_one_pc: req.try_one_pc,
-            secondaries: req.secondaries.clone(),
-            pessimistic_actions: req.pessimistic_actions().collect(),
-            assertion_level: req.assertion_level,
-            for_update_ts_constraints: req
-                .for_update_ts_constraints
-                .iter()
-                .map(|constraint| {
-                    (
-                        usize::try_from(constraint.index).unwrap_or(usize::MAX),
-                        constraint.expected_for_update_ts,
-                    )
-                })
-                .collect(),
-        };
-        match self.store.prewrite_with_outcome(&reduced) {
+        match self.store.prewrite_with_outcome(req) {
             // Go `server.go:419-424`: the async-commit and 1PC context
             // fields ride the response.
             Ok(outcome) => kvrpcpb::PrewriteResponse {
@@ -700,7 +658,7 @@ impl KvHandler {
                 None,
             );
         }
-        self.pessimistic_lock_attempt(req, req.wait_timeout)
+        self.pessimistic_lock_attempt(req)
     }
 
     /// Go `Server.KvPessimisticLock` after `waiter.Wait()` answered `result`:
@@ -748,7 +706,10 @@ impl KvHandler {
             && (force || force_lock)
         {
             let (retry, retry_wait) =
-                self.pessimistic_lock_attempt(req, tidb_unistore_lockwaiter::LOCK_NO_WAIT);
+                self.pessimistic_lock_attempt(&kvrpcpb::PessimisticLockRequest {
+                    wait_timeout: tidb_unistore_lockwaiter::LOCK_NO_WAIT,
+                    ..req.clone()
+                });
             debug_assert!(retry_wait.is_none(), "a no-wait attempt parks no waiter");
             let still_locked = retry
                 .errors
@@ -776,7 +737,6 @@ impl KvHandler {
     fn pessimistic_lock_attempt(
         &self,
         req: &kvrpcpb::PessimisticLockRequest,
-        wait_timeout: i64,
     ) -> (
         kvrpcpb::PessimisticLockResponse,
         Option<PessimisticLockWait>,
@@ -797,28 +757,7 @@ impl KvHandler {
             };
             return (response, None);
         }
-        let reduced = PessimisticLockReq {
-            mutations: req.mutations.clone(),
-            primary_lock: req.primary_lock.clone(),
-            start_version: req.start_version,
-            for_update_ts: req.for_update_ts,
-            lock_ttl: req.lock_ttl,
-            return_values: req.return_values,
-            check_existence: req.check_existence,
-            lock_only_if_exists: req.lock_only_if_exists,
-            // kvrpcpb marks Force deprecated (ForceLock supersedes it), but
-            // Go unistore still reads req.Force -- so does this port.
-            #[allow(deprecated)]
-            force: req.force,
-            wait_timeout,
-            is_first_lock: req.is_first_lock,
-            resource_group_tag: req
-                .context
-                .as_ref()
-                .map(|context| context.resource_group_tag.clone())
-                .unwrap_or_default(),
-        };
-        let (result, waiter) = self.store.pessimistic_lock_with_waiter(&reduced);
+        let (result, waiter) = self.store.pessimistic_lock_with_waiter(req);
         let wait = match (&result, waiter) {
             (Err(KvError::Locked(locked)), Some(waiter)) => Some(PessimisticLockWait {
                 waiter,
@@ -955,16 +894,7 @@ impl KvHandler {
         req: &kvrpcpb::CheckTxnStatusRequest,
     ) -> kvrpcpb::CheckTxnStatusResponse {
         let _req_ctx = region_checked!(self, req, kvrpcpb::CheckTxnStatusResponse);
-        let reduced = CheckTxnStatusReq {
-            primary_key: req.primary_key.clone(),
-            lock_ts: req.lock_ts,
-            caller_start_ts: req.caller_start_ts,
-            current_ts: req.current_ts,
-            rollback_if_not_exist: req.rollback_if_not_exist,
-            force_sync_commit: req.force_sync_commit,
-            resolving_pessimistic_lock: req.resolving_pessimistic_lock,
-        };
-        match self.store.check_txn_status(&reduced) {
+        match self.store.check_txn_status(req) {
             Ok(status) => {
                 // Go's response: the surviving lock's ttl rides LockTtl, the
                 // lock itself LockInfo.
@@ -1149,7 +1079,7 @@ impl KvHandler {
     ) -> kvrpcpb::MvccGetByKeyResponse {
         let _req_ctx = region_checked!(self, req, kvrpcpb::MvccGetByKeyResponse);
         kvrpcpb::MvccGetByKeyResponse {
-            info: Some(mvcc_info_to_proto(self.store.mvcc_get_by_key(&req.key))),
+            info: Some(self.store.mvcc_get_by_key(&req.key)),
             ..kvrpcpb::MvccGetByKeyResponse::default()
         }
     }
@@ -1166,7 +1096,7 @@ impl KvHandler {
             .mvcc_get_by_start_ts(req_ctx.raw_start(), req_ctx.raw_end(), req.start_ts)
         {
             Some((info, key)) => kvrpcpb::MvccGetByStartTsResponse {
-                info: Some(mvcc_info_to_proto(info)),
+                info: Some(info),
                 key,
                 ..kvrpcpb::MvccGetByStartTsResponse::default()
             },
@@ -1438,40 +1368,6 @@ impl KvHandler {
     }
 }
 
-/// Go `MvccGetByKey`'s proto: the writes in the store's order and the
-/// parallel `Values` list of each write's start ts and short value.
-fn mvcc_info_to_proto(info: MvccInfo) -> kvrpcpb::MvccInfo {
-    let writes: Vec<kvrpcpb::MvccWrite> = info
-        .writes
-        .into_iter()
-        .map(|write| kvrpcpb::MvccWrite {
-            r#type: write.op,
-            start_ts: write.start_ts,
-            commit_ts: write.commit_ts,
-            short_value: write.short_value,
-            ..kvrpcpb::MvccWrite::default()
-        })
-        .collect();
-    let values = writes
-        .iter()
-        .map(|write| kvrpcpb::MvccValue {
-            start_ts: write.start_ts,
-            value: write.short_value.clone(),
-        })
-        .collect();
-    kvrpcpb::MvccInfo {
-        lock: info.lock.map(|lock| kvrpcpb::MvccLock {
-            r#type: lock.op,
-            start_ts: lock.start_ts,
-            primary: lock.primary,
-            short_value: lock.short_value,
-            ..kvrpcpb::MvccLock::default()
-        }),
-        writes,
-        values,
-    }
-}
-
 /// A store pair into the proto pair, error arm included.
 fn pair_to_proto(pair: tidb_unistore_dbreader::KvPair) -> kvrpcpb::KvPair {
     kvrpcpb::KvPair {
@@ -1725,7 +1621,7 @@ mod tests {
     /// error.
     #[test]
     fn a_request_reader_provides_readers_of_the_other_regions_this_store_leads() {
-        use tidb_unistore_dbreader::{DbReader, GetExtraDbReaderContext, ScanReq};
+        use tidb_unistore_dbreader::{DbReader, GetExtraDbReaderContext};
         let mut handler = KvHandler::default();
         for key in [b"a", b"m", b"z"] {
             put_committed(&mut handler, key, b"v", 10, 11);
@@ -1752,11 +1648,11 @@ mod tests {
         // An open-ended scan stops at the reader's region end.
         let scan = |reader: &dyn DbReader, start_key: &[u8]| {
             reader
-                .scan(&ScanReq {
+                .scan(&kvrpcpb::ScanRequest {
                     start_key: start_key.to_vec(),
                     version: 20,
                     limit: 10,
-                    ..ScanReq::default()
+                    ..kvrpcpb::ScanRequest::default()
                 })
                 .into_iter()
                 .map(|pair| pair.key)
@@ -1790,7 +1686,7 @@ mod tests {
     /// otherwise saw the rows with no commit ts.
     #[test]
     fn a_coprocessor_scan_does_not_read_through_committed_locks() {
-        use tidb_unistore_dbreader::{DbReader, ScanReq};
+        use tidb_unistore_dbreader::DbReader;
         let mut handler = KvHandler::default();
         let (start, commit_ts) = (10, 11);
         prewrite(&mut handler, vec![put(b"a", b"primary"), put(b"b", b"secondary")], start);
@@ -1807,11 +1703,11 @@ mod tests {
                 regions: &handler.regions,
                 store_id: req_ctx.store_id,
             }
-            .scan(&ScanReq {
+            .scan(&kvrpcpb::ScanRequest {
                 start_key: b"a".to_vec(),
                 version: 20,
                 limit: 10,
-                ..ScanReq::default()
+                ..kvrpcpb::ScanRequest::default()
             })
         };
         let cop = scan(req_ctx.cop_read_context());

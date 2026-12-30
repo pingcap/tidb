@@ -29,6 +29,9 @@ impl BindingSessions {
             factory: Arc::downgrade(factory),
         }
     }
+    fn factory(&self) -> Result<Arc<Domain>, String> {
+        self.factory.upgrade().ok_or_else(|| "binding session factory is stopped".to_owned())
+    }
     /// Go bindinfo `callWithSCtx`: the call runs on a session of the
     /// domain's pool (`do.sysSessionPool`), returned on success and destroyed
     /// on error.
@@ -36,10 +39,7 @@ impl BindingSessions {
         &self,
         f: impl FnOnce(&mut PooledBindingRunner) -> Result<T, String>,
     ) -> Result<T, String> {
-        let factory = self
-            .factory
-            .upgrade()
-            .ok_or("binding session factory is stopped")?;
+        let factory = self.factory()?;
         let mut result = None;
         let outcome = factory.advanced_sys_session_pool().with_session(|lease| {
             lease.with_session_context(|context| {
@@ -76,10 +76,7 @@ impl tidb_bindinfo::cluster_binding_seam::BindingSessionPool for BindingSessions
         })
     }
     fn gc(&self) -> Result<(), String> {
-        let factory = self
-            .factory
-            .upgrade()
-            .ok_or("binding session factory is stopped")?;
+        let factory = self.factory()?;
         let bindings = factory
             .binding_handle()
             .ok_or("binding cache is not installed")?;
@@ -267,7 +264,7 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
         })
     }
 
-    fn gen_brief_plan(
+    fn gen_brief_plan_with_sctx(
         &mut self,
         stmt: &tidb_ast::Stmt,
     ) -> Result<(String, String, Vec<Vec<String>>), tidb_driver_error::DriverError> {

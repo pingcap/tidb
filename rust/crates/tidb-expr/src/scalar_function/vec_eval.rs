@@ -622,6 +622,57 @@ pub(super) fn read_argument<'a>(
     })
 }
 
+/// A string argument: one literal for every row, or a value per row.
+pub(super) enum StringArgument<'a> {
+    Literal(Option<Cow<'a, [u8]>>),
+    Rows(ReadArgument<'a>),
+}
+
+impl<'a> StringArgument<'a> {
+    pub(super) fn read(arg: &'a Expression, ctx: &dyn Columns, input: &'a Chunk) -> Result<Self, EvalError> {
+        if let Some(literal) = arg.literal_string() {
+            return Ok(Self::Literal(literal.map(Cow::Borrowed)));
+        }
+        if let Expression::Constant(literal) = arg {
+            if literal.deferred_expr.is_none() && input.num_rows() != 0 {
+                return literal
+                    .eval_typed_as_on_row(ctx, tidb_chunk::row::Row::empty(), EvalType::String)
+                    .map(|value| Self::Literal(value.as_raw_bytes().map(|bytes| Cow::Owned(bytes.to_vec()))));
+            }
+        }
+        read_argument(arg, EvalType::String, ctx, input).map(Self::Rows)
+    }
+
+    pub(super) fn cells(&self) -> StringCells<'_> {
+        match self {
+            Self::Literal(value) => StringCells::Literal(value.as_deref()),
+            Self::Rows(value) => StringCells::Rows(value.cells()),
+        }
+    }
+}
+
+/// The borrowed cells of a [`StringArgument`].
+pub(super) enum StringCells<'a> {
+    Literal(Option<&'a [u8]>),
+    Rows(ReadArgumentCells<'a>),
+}
+
+impl StringCells<'_> {
+    pub(super) fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::Literal(bytes) => bytes.is_none(),
+            Self::Rows(cells) => cells.is_null(row),
+        }
+    }
+
+    pub(super) fn bytes(&self, row: usize) -> Option<&[u8]> {
+        match self {
+            Self::Literal(bytes) => *bytes,
+            Self::Rows(cells) => cells.bytes(row),
+        }
+    }
+}
+
 /// Read a unary function's input directly for the duration of its kernel.
 pub(super) fn with_argument_column<T>(
     expression: &Expression,

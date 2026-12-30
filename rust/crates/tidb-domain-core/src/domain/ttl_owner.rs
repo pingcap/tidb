@@ -69,12 +69,7 @@ impl Domain {
         if self.ttl_job_manager.get().is_some() {
             return None;
         }
-        // Go `ddl.GetID()`: the DDL uuid the server info publishes.
-        let id = self
-            .server_info()
-            .map(|syncer| syncer.get_local_server_info().static_info.id.clone())
-            .or_else(|| self.ddl.owner_manager().map(|owner| owner.id().to_owned()))
-            .unwrap_or_default();
+        let id = self.ddl_id();
         let ddl = Arc::clone(&self.ddl);
         let pool: Arc<dyn tidb_syssession::Pool<dyn crate::sys_session::DomainSysSession>> =
             self.advanced_sys_session_pool();

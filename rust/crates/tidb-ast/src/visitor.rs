@@ -43,14 +43,20 @@ pub trait VisitorRef {
 
 /// Whether `found` holds for an expression anywhere in `node`; the walk ends
 /// at the first one.
-pub fn any_expr(node: &impl Visitable, found: impl FnMut(&crate::Expr) -> bool) -> bool {
+pub fn any_expr(node: &impl Visitable, mut found: impl FnMut(&crate::Expr) -> bool) -> bool {
+    any_node(node, |node| node.downcast_ref().is_some_and(&mut found))
+}
+
+/// Whether `found` holds for `node` or a node anywhere under it; the walk ends
+/// at the first one.
+pub fn any_node(node: &impl Visitable, found: impl FnMut(&dyn Any) -> bool) -> bool {
     struct Finder<F> {
         matches: F,
         found: bool,
     }
-    impl<F: FnMut(&crate::Expr) -> bool> VisitorRef for Finder<F> {
+    impl<F: FnMut(&dyn Any) -> bool> VisitorRef for Finder<F> {
         fn enter(&mut self, node: &dyn Any) -> bool {
-            self.found = self.found || node.downcast_ref().is_some_and(&mut self.matches);
+            self.found = self.found || (self.matches)(node);
             self.found
         }
         fn leave(&mut self, _node: &dyn Any) -> bool {
@@ -70,6 +76,135 @@ pub trait Visitable: Any {
     /// [`Self::accept`] for a [`VisitorRef`], over the tree in place.
     fn accept_ref<V: VisitorRef>(&self, visitor: &mut V) -> bool;
 }
+
+/// Writes a node's two walks from what the node holds: `name: _` (`_` in a
+/// tuple) holds no node, everything else is a child, visited in the order
+/// given. Every field is named, so that a new one is not forgotten.
+///
+/// `struct` and `enum` are nodes of Go's, `leaf` one without children. A
+/// `part` is no node itself: its children are its owner's.
+macro_rules! visitable {
+    (leaf $($node:ty),+) => {
+        $($crate::visitor::visitable!(@impl node $node, leaf);)+
+    };
+    (part $node:ident $fields:tt) => {
+        $crate::visitor::visitable!(@impl part $node, struct $fields);
+    };
+    ($shape:ident $node:ident $held:tt) => {
+        $crate::visitor::visitable!(@impl node $node, $shape $held);
+    };
+    (@impl $role:ident $node:ty, $($shape:tt)+) => {
+        impl $crate::Visitable for $node {
+            fn accept<V: $crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+                $crate::visitor::visitable!(@$role self visitor {
+                    $crate::visitor::visitable!(@children accept self visitor $($shape)+);
+                })
+            }
+
+            fn accept_ref<V: $crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+                $crate::visitor::visitable!(@$role self visitor {
+                    $crate::visitor::visitable!(@children accept_ref self visitor $($shape)+);
+                })
+            }
+        }
+    };
+    (@node $self:tt $visitor:ident $children:block) => {{
+        if $visitor.enter($self) {
+            return $visitor.leave($self);
+        }
+        $children
+        $visitor.leave($self)
+    }};
+    (@part $self:tt $visitor:ident $children:block) => {{
+        $children
+        true
+    }};
+    (@children $accept:ident $self:tt $visitor:ident leaf) => {};
+    (@children $accept:ident $self:tt $visitor:ident struct $fields:tt) => {
+        let Self $fields = $self;
+        $crate::visitor::visitable!(@fields $accept $visitor $fields);
+    };
+    (@children $accept:ident $self:tt $visitor:ident enum {
+        $($variant:ident $(($($tuple:tt)*))? $({$($named:tt)*})?),* $(,)?
+    }) => {
+        match $self {$(
+            Self::$variant $(($($tuple)*))? $({$($named)*})? => {
+                $($crate::visitor::visitable!(@fields $accept $visitor ($($tuple)*));)?
+                $($crate::visitor::visitable!(@fields $accept $visitor ($($named)*));)?
+            }
+        )*}
+    };
+    (@fields $accept:ident $visitor:ident {$($fields:tt)*}) => {
+        $crate::visitor::visitable!(@fields $accept $visitor ($($fields)*));
+    };
+    (@fields $accept:ident $visitor:ident ($(..)?)) => {};
+    (@fields $accept:ident $visitor:ident ($($name:ident:)? _ $(, $($rest:tt)*)?)) => {
+        $crate::visitor::visitable!(@fields $accept $visitor ($($($rest)*)?));
+    };
+    (@fields $accept:ident $visitor:ident ($child:ident $(, $($rest:tt)*)?)) => {
+        if !$crate::Visitable::$accept($child, $visitor) {
+            return false;
+        }
+        $crate::visitor::visitable!(@fields $accept $visitor ($($($rest)*)?));
+    };
+}
+pub(crate) use visitable;
+
+impl<T: Visitable> Visitable for Box<T> {
+    fn accept<V: Visitor>(&mut self, visitor: &mut V) -> bool {
+        self.as_mut().accept(visitor)
+    }
+
+    fn accept_ref<V: VisitorRef>(&self, visitor: &mut V) -> bool {
+        self.as_ref().accept_ref(visitor)
+    }
+}
+
+macro_rules! lists_of_nodes {
+    ($([$($of:tt)*] $list:ty),+) => {$(
+        impl<$($of)*> Visitable for $list {
+            fn accept<V: Visitor>(&mut self, visitor: &mut V) -> bool {
+                self.iter_mut().all(|node| node.accept(visitor))
+            }
+
+            fn accept_ref<V: VisitorRef>(&self, visitor: &mut V) -> bool {
+                self.iter().all(|node| node.accept_ref(visitor))
+            }
+        }
+    )+};
+}
+lists_of_nodes!(
+    [T: Visitable] Option<T>,
+    [T: Visitable] Vec<T>,
+    [T: Visitable + Clone] crate::HintList<T>,
+    [] crate::SelectFieldList
+);
+
+impl<A: Visitable, B: Visitable> Visitable for (A, B) {
+    fn accept<V: Visitor>(&mut self, visitor: &mut V) -> bool {
+        self.0.accept(visitor) && self.1.accept(visitor)
+    }
+
+    fn accept_ref<V: VisitorRef>(&self, visitor: &mut V) -> bool {
+        self.0.accept_ref(visitor) && self.1.accept_ref(visitor)
+    }
+}
+
+/// What a pair holds beside a node: the name of a window, a length.
+macro_rules! no_node {
+    ($($held:ty),+) => {$(
+        impl Visitable for $held {
+            fn accept<V: Visitor>(&mut self, _: &mut V) -> bool {
+                true
+            }
+
+            fn accept_ref<V: VisitorRef>(&self, _: &mut V) -> bool {
+                true
+            }
+        }
+    )+};
+}
+no_node!(String, u64);
 
 #[cfg(test)]
 mod tests {
@@ -104,7 +239,7 @@ mod tests {
             when_clauses: vec![(
                 Expr::Int("1".into()),
                 Expr::Binary(
-                    crate::BinaryOp::Plus,
+                    crate::Op::Plus,
                     Box::new(Expr::Int("2".into())),
                     Box::new(Expr::Int("3".into())),
                 ),
@@ -188,7 +323,7 @@ mod tests {
     fn procedure_control_flow_reaches_nested_expressions() {
         let mut statement = ProcedureStatement::While {
             condition: Expr::Binary(
-                crate::BinaryOp::Lt,
+                crate::Op::Lt,
                 Box::new(Expr::Column(crate::name_path(["id"]))),
                 Box::new(Expr::Int("10".into())),
             ),
@@ -233,18 +368,4 @@ mod tests {
     }
 }
 
-impl crate::Visitable for tidb_parser_opcode::Op {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        visitor.leave(self)
-    }
-}
+visitable!(leaf tidb_parser_opcode::Op);

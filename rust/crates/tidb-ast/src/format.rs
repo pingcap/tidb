@@ -18,33 +18,21 @@
 use std::sync::Arc;
 
 use tidb_mysql::to_lowercase as identifier_to_lower;
-use tidb_parser_format::RestoreFlags;
+use tidb_parser_format::{RestoreCtx, RestoreFlags};
 
 /// The operator an expression restore is nested under (Go `RestoreCtx.
 /// ParentBinaryOp`), which decides whether a parenthesized child keeps its
 /// parentheses under `RestoreSkipRedundantParentheses`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RestoreParentOp {
-    /// An infix operator.
-    Binary(crate::BinaryOp),
-    /// `BETWEEN` (Go's restore-only opcode).
-    Between,
-    /// `IN`.
-    In,
-    /// `LIKE` / `ILIKE`.
-    Like,
-    /// `REGEXP`.
-    Regexp,
-    /// `IS [NOT] NULL`.
-    IsNull,
-    /// `IS [NOT] TRUE`.
-    IsTruth,
-    /// `IS [NOT] FALSE`.
-    IsFalsity,
-    /// `MEMBER OF`.
+    /// An operator of the grammar.
+    Op(crate::Op),
+    /// Go `restoreOpMemberOf`.
     MemberOf,
-    /// `COLLATE`.
+    /// Go `restoreOpCollate`.
     Collate,
+    /// Go `restoreOpBetween`.
+    Between,
 }
 
 /// Which side of its parent operator a child sits on (Go
@@ -61,44 +49,40 @@ impl RestoreParentOp {
     /// Go `restoreBinaryPrecedence`: MySQL operator precedence, larger binds
     /// tighter, 0 unknown.
     fn precedence(self) -> u8 {
-        use crate::BinaryOp as B;
+        use crate::Op;
         match self {
-            Self::Binary(op) => match op {
-                B::LogicOr => 1,
-                B::LogicXor => 2,
-                B::LogicAnd => 3,
-                B::Eq | B::Ne | B::NullEq | B::Lt | B::Le | B::Gt | B::Ge => 5,
-                B::BitOr => 6,
-                B::BitAnd => 7,
-                B::LeftShift | B::RightShift => 8,
-                B::Plus | B::Minus => 9,
-                B::Mul | B::Div | B::IntDiv | B::Mod => 10,
-                B::BitXor => 11,
+            Self::Op(op) => match op {
+                Op::LogicOr => 1,
+                Op::LogicXor => 2,
+                Op::LogicAnd => 3,
+                Op::Eq | Op::Ne | Op::NullEq | Op::Lt | Op::Le | Op::Gt | Op::Ge => 5,
+                Op::In | Op::Like | Op::Regexp | Op::IsNull | Op::IsTruth | Op::IsFalsity => 5,
+                Op::BitOr => 6,
+                Op::BitAnd => 7,
+                Op::LeftShift | Op::RightShift => 8,
+                Op::Plus | Op::Minus => 9,
+                Op::Mul | Op::Div | Op::IntDiv | Op::Mod => 10,
+                Op::BitXor => 11,
+                _ => 0,
             },
-            Self::In
-            | Self::Like
-            | Self::Regexp
-            | Self::IsNull
-            | Self::IsTruth
-            | Self::IsFalsity
-            | Self::MemberOf => 5,
+            Self::MemberOf => 5,
             Self::Between => 4,
             Self::Collate => 12,
         }
     }
 
     /// Go `isAssociativeRestoreOp`.
-    fn associative_with(self, child: Self) -> bool {
-        use crate::BinaryOp as B;
+    fn is_associative_restore_op(self, child: Self) -> bool {
+        use crate::Op;
         self == child
             && matches!(
                 self,
-                Self::Binary(B::LogicAnd | B::LogicOr | B::BitAnd | B::BitOr | B::BitXor)
+                Self::Op(Op::LogicAnd | Op::LogicOr | Op::BitAnd | Op::BitOr | Op::BitXor)
             )
     }
 
     /// Go `canRestoreBinaryChildWithoutParentheses`.
-    fn child_can_drop_parentheses(self, child: Self, side: RestoreParentSide) -> bool {
+    fn can_restore_binary_child_without_parentheses(self, child: Self, side: RestoreParentSide) -> bool {
         let (parent_precedence, child_precedence) = (self.precedence(), child.precedence());
         if parent_precedence == 0 || child_precedence == 0 {
             return false;
@@ -109,7 +93,7 @@ impl RestoreParentOp {
         if child_precedence < parent_precedence {
             return false;
         }
-        side == RestoreParentSide::Left || self.associative_with(child)
+        side == RestoreParentSide::Left || self.is_associative_restore_op(child)
     }
 }
 
@@ -214,7 +198,7 @@ impl RestoreContext {
         let Some((parent, side)) = self.parent else {
             return true;
         };
-        parent.child_can_drop_parentheses(child, side)
+        parent.can_restore_binary_child_without_parentheses(child, side)
     }
 
     /// Returns a context that qualifies unqualified table names with `database`.
@@ -273,6 +257,11 @@ impl RestoreContext {
         self.flags
     }
 
+    /// Go's `RestoreCtx` writing to `out` under these flags.
+    pub(crate) fn writer<'a>(&self, out: &'a mut String) -> RestoreCtx<&'a mut String> {
+        RestoreCtx::new(self.flags, out)
+    }
+
     /// Writes `write` plainly or inside the source special-comment envelope.
     pub fn write_with_tidb_special_comment(
         &self,
@@ -280,19 +269,10 @@ impl RestoreContext {
         feature_id: &str,
         write: impl FnOnce(&mut String),
     ) {
-        if self.flags.has_tidb_special_comment() {
-            out.push_str("/*T!");
-            if !feature_id.is_empty() {
-                out.push('[');
-                out.push_str(feature_id);
-                out.push(']');
-            }
-            out.push(' ');
-            write(out);
-            out.push_str(" */");
-        } else {
-            write(out);
-        }
+        let _: Result<(), std::convert::Infallible> = self.writer(out).write_with_special_comments(feature_id, |ctx| {
+            write(ctx.writer);
+            Ok(())
+        });
     }
 }
 

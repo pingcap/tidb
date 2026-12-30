@@ -102,7 +102,7 @@ fn writes_carry_nonpublic_columns_like_go() {
     // public columns its `Cols()` prefix.
     assert_eq!(table.columns().len(), 2);
     let ids = |columns: &[tidb_table::column::Column]| columns.iter().map(|c| c.read().id).collect::<Vec<_>>();
-    assert_eq!(ids(table.deletable_columns()), vec![1, 2, 3, 4]);
+    assert_eq!(ids(table.deletable_cols()), vec![1, 2, 3, 4]);
     assert_eq!(
         table.read_meta().columns.iter_deref().map(|c| c.read().offset).collect::<Vec<_>>(),
         vec![0, 1, 2, 3]

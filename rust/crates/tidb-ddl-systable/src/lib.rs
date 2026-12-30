@@ -118,12 +118,9 @@ impl SystemTableManager {
         &self,
         callback: impl FnOnce(&DdlSession) -> Result<T, SystemTableManagerError>,
     ) -> Result<T, SystemTableManagerError> {
-        let se = self
-            .se_pool
-            .get()
+        let pooled = tidb_ddl_session::PooledSession::get(Arc::clone(&self.se_pool))
             .map_err(|error| SystemTableManagerError::Sql(error.to_string()))?;
-        let result = callback(&DdlSession::new(Arc::clone(&se)));
-        self.se_pool.put(se);
+        let result = callback(&pooled.session());
         result
     }
 }

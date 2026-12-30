@@ -99,28 +99,11 @@ pub const CONFIG: &str = "CONFIG";
 /// The `RESTRICTED_` privilege prefix.
 const RESTRICTED_PRIV_PREFIX: &str = "RESTRICTED_";
 
-/// Go `vardef.SysVar.Scope`, narrowed to the distinction SEM makes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SysVarScope {
-    /// Go `vardef.ScopeNone`: the variable is read-only.
-    #[default]
-    None,
-    /// Go `vardef.ScopeGlobal`.
-    Global,
-    /// Go `vardef.ScopeSession`.
-    Session,
-    /// Go `vardef.ScopeInstance`.
-    Instance,
-    /// Any other scope combination; distinct from `None`, which is all SEM
-    /// checks.
-    Other,
-}
-
 /// Go `variable.SysVar`, narrowed to the two fields SEM reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SysVar {
-    /// Go `SysVar.Scope`.
-    pub scope: SysVarScope,
+    /// Go `SysVar.Scope`, a `vardef.ScopeFlag`.
+    pub scope: u8,
     /// Go `SysVar.Value`.
     pub value: String,
 }
@@ -511,17 +494,9 @@ struct VariableRegistry;
 
 impl SysVarRegistry for VariableRegistry {
     fn get_sys_var(&self, name: &str) -> Option<SysVar> {
-        use tidb_variable::sysvar::{SCOPE_GLOBAL, SCOPE_INSTANCE, SCOPE_NONE, SCOPE_SESSION};
         let definition = tidb_variable::sysvar::get_sys_var(name)?;
-        let scope = match definition.scope {
-            SCOPE_NONE => SysVarScope::None,
-            SCOPE_GLOBAL => SysVarScope::Global,
-            SCOPE_SESSION => SysVarScope::Session,
-            SCOPE_INSTANCE => SysVarScope::Instance,
-            _ => SysVarScope::Other,
-        };
         Some(SysVar {
-            scope,
+            scope: definition.scope,
             value: tidb_variable::sysvar::effective_default(definition),
         })
     }

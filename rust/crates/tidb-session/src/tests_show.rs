@@ -36,7 +36,7 @@ fn show_stats_extended_reports_the_go_removal_error() {
 /// executor hands back.
 fn texts(rows: &[Vec<Datum>]) -> Vec<Vec<String>> {
     rows.iter()
-        .map(|row| row.iter().map(|value| datum_text(value).unwrap()).collect())
+        .map(|row| row.iter().map(|value| value.text().unwrap()).collect())
         .collect()
 }
 
@@ -58,7 +58,7 @@ fn show_databases_and_tables() {
             assert_eq!(columns[0].0, "Database");
             assert_eq!(
                 rows.iter()
-                    .map(|row| datum_text(&row[0]).unwrap())
+                    .map(|row| row[0].text().unwrap())
                     .collect::<Vec<_>>(),
                 vec![
                     "INFORMATION_SCHEMA".to_owned(),
@@ -84,7 +84,7 @@ fn show_databases_and_tables() {
             assert_eq!(columns[0].0, "Database (%SCHEMA)");
             assert_eq!(
                 rows.iter()
-                    .map(|row| datum_text(&row[0]).unwrap())
+                    .map(|row| row[0].text().unwrap())
                     .collect::<Vec<_>>(),
                 vec!["INFORMATION_SCHEMA", "METRICS_SCHEMA", "PERFORMANCE_SCHEMA"]
             );
@@ -98,7 +98,7 @@ fn show_databases_and_tables() {
         StmtOutput::Rows { rows, .. } => {
             assert_eq!(
                 rows.iter()
-                    .map(|row| datum_text(&row[0]).unwrap())
+                    .map(|row| row[0].text().unwrap())
                     .collect::<Vec<_>>(),
                 vec!["INFORMATION_SCHEMA", "METRICS_SCHEMA", "PERFORMANCE_SCHEMA"]
             )
@@ -113,7 +113,7 @@ fn show_databases_and_tables() {
     {
         StmtOutput::Rows { rows, .. } => assert_eq!(
             rows.iter()
-                .map(|row| datum_text(&row[0]).unwrap())
+                .map(|row| row[0].text().unwrap())
                 .collect::<Vec<_>>(),
             vec!["INFORMATION_SCHEMA", "METRICS_SCHEMA", "PERFORMANCE_SCHEMA", "other"]
         ),
@@ -138,7 +138,7 @@ fn show_databases_and_tables() {
             assert_eq!(columns[0].0, "Tables_in_test");
             assert_eq!(
                 rows.iter()
-                    .map(|row| datum_text(&row[0]).unwrap())
+                    .map(|row| row[0].text().unwrap())
                     .collect::<Vec<_>>(),
                 vec!["alpha".to_owned(), "zeta".to_owned()]
             );
@@ -240,7 +240,7 @@ fn show_columns_and_describe() {
                     row.iter()
                         .map(|value| match value {
                             Datum::Null => "NULL".to_owned(),
-                            other => datum_text(other).unwrap_or_default(),
+                            other => other.text().unwrap_or_default(),
                         })
                         .collect::<Vec<_>>()
                 })
@@ -369,7 +369,7 @@ fn show_full_columns() {
                     row.iter()
                         .map(|value| match value {
                             Datum::Null => "NULL".to_owned(),
-                            other => datum_text(other).unwrap_or_default(),
+                            other => other.text().unwrap_or_default(),
                         })
                         .collect::<Vec<_>>()
                 })
@@ -439,8 +439,8 @@ fn show_create_table() {
                     columns.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
                     ["Table", "Create Table"]
                 );
-                assert_eq!(datum_text(&rows[0][0]).unwrap(), name);
-                datum_text(&rows[0][1]).unwrap()
+                assert_eq!(rows[0][0].text().unwrap(), name);
+                rows[0][1].text().unwrap()
             }
             other => panic!("expected rows, got {other:?}"),
         }
@@ -621,7 +621,7 @@ fn information_schema() {
                         .map(|value| match value {
                             Datum::Null => "<nil>".to_owned(),
                             Datum::Int(v) => v.to_string(),
-                            other => datum_text(other).unwrap_or_default(),
+                            other => other.text().unwrap_or_default(),
                         })
                         .collect::<Vec<_>>()
                 })
@@ -795,7 +795,7 @@ fn information_schema_jdbc_tables() {
                         .map(|value| match value {
                             Datum::Null => "<nil>".to_owned(),
                             Datum::Int(v) => v.to_string(),
-                            other => datum_text(other).unwrap_or_default(),
+                            other => other.text().unwrap_or_default(),
                         })
                         .collect::<Vec<_>>()
                 })
@@ -1195,8 +1195,8 @@ fn table_comments_round_trip_through_ddl_and_metadata() {
     {
         StmtOutput::Rows { rows, .. } => rows
             .iter()
-            .find(|row| datum_text(&row[2]).as_deref() == Some("commented"))
-            .and_then(|row| datum_text(&row[20]))
+            .find(|row| row[2].text().as_deref() == Some("commented"))
+            .and_then(|row| row[20].text())
             .expect("table comment row"),
         other => panic!("expected rows, got {other:?}"),
     };
@@ -1356,8 +1356,8 @@ fn show_status() {
                 ["Variable_name", "Value"]
             );
             assert_eq!(rows.len(), 1);
-            assert_eq!(datum_text(&rows[0][0]).unwrap(), "Ssl_cipher");
-            assert_eq!(datum_text(&rows[0][1]).unwrap(), "");
+            assert_eq!(rows[0][0].text().unwrap(), "Ssl_cipher");
+            assert_eq!(rows[0][1].text().unwrap(), "");
         }
         other => panic!("expected rows, got {other:?}"),
     }
@@ -2105,7 +2105,7 @@ fn show_create_table_matches_captured_go_tables() {
         else {
             panic!("{name} did not return rows");
         };
-        let text = datum_text(&rows[0][1]).unwrap();
+        let text = rows[0][1].text().unwrap();
         assert_eq!(text, *block, "SHOW CREATE TABLE information_schema.{name}");
     }
     assert!(

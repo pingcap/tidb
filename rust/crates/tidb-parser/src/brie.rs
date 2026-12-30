@@ -63,19 +63,11 @@ impl<'sql> Parser<'sql> {
             if self.is_op("*") {
                 self.advance();
             } else {
-                schemas.push(self.parse_identifier()?);
-                while self.is_op(",") {
-                    self.advance();
-                    schemas.push(self.parse_identifier()?);
-                }
+                schemas = self.parse_comma_list(Self::parse_identifier)?;
             }
         } else if self.is_kw(kw::TABLE) {
             self.advance();
-            tables.push(self.parse_table_name()?);
-            while self.is_op(",") {
-                self.advance();
-                tables.push(self.parse_table_name()?);
-            }
+            tables = self.parse_comma_list(Self::parse_table_name)?;
         } else {
             return Err(self.err_here("expected BACKUP/RESTORE DATABASE or TABLE"));
         }
@@ -309,21 +301,8 @@ impl<'sql> Parser<'sql> {
             return Ok(BrieOptionValue::Unsigned(number));
         };
         self.expect_kw(kw::AGO)?;
-        // Go `TimeUnitType.Duration`.
-        let microseconds: u64 = match unit.as_str() {
-            "MICROSECOND" => 1,
-            "SECOND" => 1_000_000,
-            "MINUTE" => 60_000_000,
-            "HOUR" => 3_600_000_000,
-            "DAY" => 86_400_000_000,
-            "WEEK" => 604_800_000_000,
-            _ => {
-                return Err(self.err_plain(&format!(
-                    "{unit} is not a constant time interval and cannot be used here"
-                )))
-            }
-        };
-        Ok(BrieOptionValue::MicrosecondsAgo(number.wrapping_mul(microseconds * 1_000)))
+        let unit = unit.duration().map_err(|error| self.err_plain(&error))?;
+        Ok(BrieOptionValue::MicrosecondsAgo(number.wrapping_mul(unit.as_nanos() as u64)))
     }
 
     /// Go `Boolean` or `OptionLevel`.

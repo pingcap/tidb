@@ -43,7 +43,6 @@ use tidb_exprctx::Columns;
 use tidb_hack::{go_to_lower, go_to_upper};
 
 pub use crate::memtable_infoschema_extractor::{InfoSchemaBaseExtractor, InfoSchemaExtractorKind};
-use tidb_planner_core_operator_physicalop::PhysicalPlan;
 
 /// Go `set.StringSet`, ordered so every rendering is deterministic.
 pub type StringSet = BTreeSet<String>;
@@ -114,15 +113,6 @@ fn datum_to_string(datum: &Datum) -> Option<String> {
         return Some(String::new());
     }
     datum.sql_string().ok()
-}
-
-/// Go `Datum.GetString`: the payload of a string datum, empty otherwise.
-fn datum_get_string(datum: &Datum) -> String {
-    match datum {
-        Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        _ => String::new(),
-    }
 }
 
 /// Go `regexp.QuoteMeta`.
@@ -508,7 +498,7 @@ impl ExtractHelper {
         if col_name != extract_col_name {
             return None;
         }
-        let value = datum_get_string(&datums[0]);
+        let value = datums[0].get_string().into_owned();
         match name {
             "eq" => Some((format!("^{}$", quote_meta(&value)), false)),
             "like" | "ilike" => {
@@ -589,14 +579,9 @@ impl ExtractHelper {
                 continue;
             };
             if !col_on_left {
-                fn_name = match fn_name.as_str() {
-                    "gt" => "lt",
-                    "ge" => "le",
-                    "lt" => "gt",
-                    "le" => "ge",
-                    other => other,
+                if let Some(symmetric) = tidb_expr::builtin_compare::symmetric_op(&fn_name) {
+                    fn_name = symmetric.to_owned();
                 }
-                .to_owned();
             }
             let Some(timestamp) = datum_to_unix_nanos(ctx, &datums[0], timezone, conservative_time_range) else {
                 remained.push(expr);
@@ -1598,10 +1583,10 @@ impl SlowQueryExtractor {
 
     /// Go `SlowQueryExtractor.decodeToTime`: the handle's first column read as a
     /// `Datetime`, its wall clock taken as UTC, in Unix nanoseconds.
-    fn decode_to_time(handle: &tidb_tablecodec::table_key::RecordHandle) -> Result<i64, String> {
-        use tidb_tablecodec::table_key::RecordHandle;
+    fn decode_to_time(handle: &tidb_tablecodec::table_key::TableHandle) -> Result<i64, String> {
+        use tidb_tablecodec::table_key::TableHandle;
         let encoded = match handle {
-            RecordHandle::Common(encoded) => encoded.as_slice(),
+            TableHandle::Common(encoded) => encoded.as_slice(),
             // Go `IntHandle.EncodedCol` panics; an int handle never reaches a
             // slow-query scan, whose handle is the common `time` column.
             _ => return Err("slow query handle is not a common handle".into()),
@@ -1609,12 +1594,10 @@ impl SlowQueryExtractor {
         // Go `coder.DecodeOne(handle.EncodedCol(0), 0, Datetime)`: a time key
         // column is its packed form under the uint flag.
         let (_, datum) = tidb_codec::decode_one(encoded).map_err(|error| format!("{error:?}"))?;
-        let packed = match datum {
-            tidb_datatype::Datum::UInt(packed) => packed,
-            tidb_datatype::Datum::Int(packed) => packed as u64,
-            tidb_datatype::Datum::Null => return Ok(0),
-            other => return Err(format!("invalid slow query time handle {other:?}")),
-        };
+        if datum.is_null() {
+            return Ok(0);
+        }
+        let packed = datum.uint_bits().ok_or_else(|| format!("invalid slow query time handle {datum:?}"))?;
         let time = tidb_datatype::Time::from_packed_uint(packed, tidb_datatype::TimeType::DateTime, 6)
             .map_err(|error| format!("{error:?}"))?;
         let Ok(datetime) = time.core_time().naive_datetime() else {
@@ -2177,9 +2160,9 @@ impl MemTableExtractor {
             }
             Self::HotRegionsHistoryTable(e) => {
                 !e.skip_request
-                    && uint_keeps(&e.region_ids, value("region_id"))
-                    && uint_keeps(&e.store_ids, value("store_id"))
-                    && uint_keeps(&e.peer_ids, value("peer_id"))
+                    && number_keeps(&e.region_ids, value("region_id"))
+                    && number_keeps(&e.store_ids, value("store_id"))
+                    && number_keeps(&e.peer_ids, value("peer_id"))
                     && bool_keeps(&e.is_learners, value("is_learner"))
                     && bool_keeps(&e.is_leaders, value("is_leader"))
                     && set_keeps(&e.hot_region_types, value("type"), false)
@@ -2188,7 +2171,7 @@ impl MemTableExtractor {
             Self::MetricSummaryTable(e) => {
                 !e.skip_request
                     && set_keeps(&e.metrics_names, value("metrics_name"), true)
-                    && float_keeps(&e.quantiles, value("quantile"))
+                    && number_keeps(&e.quantiles, value("quantile"))
             }
             Self::InspectionResultTable(e) => {
                 !e.skip_inspection
@@ -2199,7 +2182,7 @@ impl MemTableExtractor {
                 !e.skip_inspection
                     && set_keeps(&e.rules, value("rule"), true)
                     && set_keeps(&e.metric_names, value("metrics_name"), true)
-                    && float_keeps(&e.quantiles, value("quantile"))
+                    && number_keeps(&e.quantiles, value("quantile"))
             }
             Self::InspectionRuleTable(e) => {
                 !e.skip_request && set_keeps(&e.types, value("type"), true)
@@ -2224,8 +2207,8 @@ impl MemTableExtractor {
             }
             Self::TikvRegionPeers(e) => {
                 !e.skip_request
-                    && uint_keeps(&e.region_ids, value("region_id"))
-                    && uint_keeps(&e.store_ids, value("store_id"))
+                    && number_keeps(&e.region_ids, value("region_id"))
+                    && number_keeps(&e.store_ids, value("store_id"))
             }
             // Its readers list only what it names.
             Self::InfoSchema(e) => !e.skip_request,
@@ -2314,15 +2297,15 @@ fn set_keeps(set: &StringSet, value: Option<Option<String>>, to_lower: bool) -> 
     }
 }
 
-fn uint_keeps(ids: &[u64], value: Option<Option<String>>) -> bool {
-    if ids.is_empty() {
+fn number_keeps<T: std::str::FromStr + PartialEq>(numbers: &[T], value: Option<Option<String>>) -> bool {
+    if numbers.is_empty() {
         return true;
     }
     match value {
         None => true,
         Some(value) => value
-            .and_then(|value| value.parse::<u64>().ok())
-            .is_some_and(|id| ids.contains(&id)),
+            .and_then(|value| value.parse::<T>().ok())
+            .is_some_and(|number| numbers.contains(&number)),
     }
 }
 
@@ -2332,18 +2315,6 @@ fn bool_keeps(roles: &[bool], value: Option<Option<String>>) -> bool {
         Some(value) => value
             .and_then(|value| value.parse::<i64>().ok())
             .is_some_and(|role| roles.contains(&(role == 1))),
-    }
-}
-
-fn float_keeps(values: &[f64], value: Option<Option<String>>) -> bool {
-    if values.is_empty() {
-        return true;
-    }
-    match value {
-        None => true,
-        Some(value) => value
-            .and_then(|value| value.parse::<f64>().ok())
-            .is_some_and(|value| values.contains(&value)),
     }
 }
 
@@ -2383,39 +2354,6 @@ impl ClusterTableFilter {
     }
 }
 
-/// Every memory-table scan of `table` in `plan`, with its extractor.
-/// Every scan of the memory table `table` in `plan`, CTE bodies included.
-fn mem_table_scans<'a>(
-    plan: &'a PhysicalPlan,
-    table: &str,
-    out: &mut Vec<&'a tidb_planner_core_operator_physicalop::PhysicalMemTable>,
-) {
-    if let PhysicalPlan::MemTable(scan) = plan {
-        if scan.table.read().name.original().eq_ignore_ascii_case(table) {
-            out.push(scan);
-        }
-    }
-    if let PhysicalPlan::CTE(cte) = plan {
-        mem_table_scans(&cte.seed_plan, table, out);
-        if let Some(recursive) = &cte.recur_plan {
-            mem_table_scans(recursive, table, out);
-        }
-    }
-    for child in plan.children() {
-        mem_table_scans(child, table, out);
-    }
-}
-
-fn mem_table_extractors<'a>(
-    plan: &'a PhysicalPlan,
-    table: &str,
-    out: &mut Vec<Option<&'a MemTableExtractor>>,
-) {
-    let mut scans = Vec::new();
-    mem_table_scans(plan, table, &mut scans);
-    out.extend(scans.into_iter().map(extractor_of));
-}
-
 /// The concrete extractor behind a memory-table scan's Go
 /// `base.MemTablePredicateExtractor` (Go's type assertion).
 #[must_use]
@@ -2424,18 +2362,6 @@ pub fn extractor_of(scan: &tidb_planner_core_operator_physicalop::PhysicalMemTab
         .as_deref()?
         .as_any()
         .downcast_ref::<MemTableExtractor>()
-}
-
-/// Each `table` scan's routing needs, from its `ClusterTableExtractor`. A
-/// shared materialization must satisfy their union, self joins included.
-#[must_use]
-pub fn cluster_table_filters(plan: &PhysicalPlan, table: &str) -> Vec<ClusterTableFilter> {
-    let mut extractors = Vec::new();
-    mem_table_extractors(plan, table, &mut extractors);
-    extractors
-        .into_iter()
-        .map(ClusterTableFilter::of)
-        .collect()
 }
 
 /// Go `likeEscapeConst`: the ESCAPE byte of a LIKE/ILIKE function when it is

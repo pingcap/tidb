@@ -78,7 +78,7 @@ pub struct OptimizeServices<'a> {
 /// follows.
 #[must_use]
 pub fn adjust_optimization_flags(mut flags: u64, ctx: &StmtContext) -> u64 {
-    if ctx.stable_result_mode() {
+    if ctx.check_stable_result_mode() {
         flags |= flags::STABILIZE_RESULTS;
     }
     if ctx.straight_join_order() {
@@ -267,7 +267,7 @@ pub fn optimize_logical(
     // and records `StatsDerive` after it; the physical search that follows
     // this function takes the start over.
     let begin_physical_opt = Instant::now();
-    optimized.recursive_derive_stats_with_context(&[], &rule_context)?;
+    optimized.recursive_derive_stats(&[], &rule_context)?;
     ctx.phase_durations().finish_stats_derive(begin_physical_opt);
     let logical = prepare_possible_properties_for(ctx, optimized);
     Ok(logical)
@@ -292,11 +292,11 @@ fn check_cartesian_product(plan: &LogicalPlan) -> Result<(), PlanError> {
 
 /// Go `existsCartesianProduct`.
 fn exists_cartesian_product(plan: &LogicalPlan) -> bool {
-    use tidb_planner_core_base::LogicalJoinType;
+    use tidb_planner_core_base::JoinType;
     match plan {
         LogicalPlan::Join(join) if join.equal_conditions.is_empty() => matches!(
             join.join_type,
-            LogicalJoinType::Inner | LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter
+            JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter
         ),
         _ => plan.children().iter().any(exists_cartesian_product),
     }
@@ -463,7 +463,7 @@ fn physical_optimize(
     used_stats_recorder: &dyn UsedStatsRecorder,
 ) -> Result<(PhysicalPlan, f64), PlanError> {
     let coster = Ver2Coster::from_env(ctx.optimizer_cost_env())
-        .with_scan_penalty_vars(ctx.allow_prefer_range_scan(), ctx.get_index_force())
+        .with_scan_penalty_vars(ctx.get_allow_prefer_range_scan(), ctx.get_index_force())
         .with_cost_trace(ctx.traces_plan_cost());
     let evaluate = tidb_ranger::points::StatementRangerEvaluator(ctx);
     let mut dispatch = DispatchContext::new(ctx, plan_ids, &coster)
@@ -521,7 +521,7 @@ fn post_optimize(
     ctx: &StmtContext,
     col_ref_from_update_plan: &BTreeSet<i64>,
 ) -> Result<PhysicalPlan, PlanError> {
-    let physical = crate::post_optimize::eliminate_physical_projection_for_update(
+    let physical = crate::post_optimize::eliminate_physical_projection(
         physical,
         col_ref_from_update_plan,
     );
@@ -1150,7 +1150,7 @@ impl StatementCteOptimizer<'_> {
             optimized.memo_derive_stats_with_context(rule_context)?;
         } else {
             let begin_physical_opt = std::time::Instant::now();
-            optimized.recursive_derive_stats_with_context(&[], rule_context)?;
+            optimized.recursive_derive_stats(&[], rule_context)?;
             ctx.phase_durations()
                 .finish_stats_derive(begin_physical_opt);
         }
@@ -1928,7 +1928,7 @@ mod statistics_initialization_tests {
                 if !bound {
                     // Go buildFromBinOp deliberately returns no points on Eval error.
                     let comparison_ranges =
-                        tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+                        tidb_ranger::detacher::detach_cond_and_build_range_for_index(
                             std::slice::from_ref(&comparison),
                             std::slice::from_ref(&column),
                             &[-1],
@@ -1940,7 +1940,7 @@ mod statistics_initialization_tests {
                         .unwrap();
                     assert!(comparison_ranges.ranges.is_empty());
                 }
-                let direct = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+                let direct = tidb_ranger::detacher::detach_cond_and_build_range_for_index(
                     &source.pushed_down_conds,
                     &[column],
                     &[-1],

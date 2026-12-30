@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::select;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_proto::backup::File;
@@ -155,7 +156,7 @@ impl<'a> PipelineConcurrentBuilder<'a> {
                     (self.load_stats_physical, self.load_sys_table_physical);
                 s.spawn(move || {
                     if let Err(e) =
-                        after_table_restored(pctx, created_tables, stats_phys, sys_phys, &tx)
+                        after_table_restored_ch(pctx, created_tables, stats_phys, sys_phys, &tx)
                     {
                         first.set(e);
                     }
@@ -193,7 +194,7 @@ impl<'a> PipelineConcurrentBuilder<'a> {
 
 /// Go `afterTableRestoredCh`: the tables, less the ones a physical load
 /// already handled.
-fn after_table_restored(
+fn after_table_restored_ch(
     pctx: &Context,
     created_tables: &[Created],
     load_stats_physical: bool,

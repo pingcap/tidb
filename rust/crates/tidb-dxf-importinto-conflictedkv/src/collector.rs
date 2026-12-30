@@ -148,7 +148,7 @@ impl Collector {
 
     /// Go `GetCollectResult`.
     #[must_use]
-    pub fn collect_result(&self) -> &CollectResult {
+    pub fn get_collect_result(&self) -> &CollectResult {
         &self.handler.row_handler.result
     }
 

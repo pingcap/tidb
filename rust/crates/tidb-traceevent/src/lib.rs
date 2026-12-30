@@ -306,7 +306,7 @@ pub fn log_event(ctx: Option<&TraceContext>, event: &Event) {
 
     let logger = logutil::logger_with_trace_info(
         &logutil::bg_logger(),
-        ctx.and_then(TraceContext::trace_info),
+        ctx.and_then(TraceContext::trace_info_from_context),
     );
     logger.info(&format!("[trace-event] {}", event.name), &fields);
 }

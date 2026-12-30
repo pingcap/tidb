@@ -120,8 +120,8 @@ fn pruned_ids_impl(
     Ok(match &spec.kind {
         // Every row is in partition 0, so there is nothing to prune away.
         PartitionKind::None => None,
-        PartitionKind::Hash => prune_hash_ids(spec, pi, ranges, ctx),
-        PartitionKind::Key => prune_key_ids(spec, pi, ranges),
+        PartitionKind::Hash => get_used_hash_partitions(spec, pi, ranges, ctx),
+        PartitionKind::Key => get_used_key_partitions(spec, pi, ranges),
         // Go prunes `PARTITION BY RANGE` by the statement's predicates, not by
         // ranger intervals: see [`scalar_range_pruned_ids`].
         PartitionKind::Range { .. } => None,
@@ -162,7 +162,7 @@ fn pruned_ids_impl(
 /// interval over one KEY column is enumerated while its width is smaller than
 /// the partition count. A partial multi-column key may hash anywhere and
 /// remains a full scan.
-fn prune_key_ids(spec: &PartitionExpr, pi: &PartitionInfo, ranges: &[Range]) -> Option<Vec<i64>> {
+fn get_used_key_partitions(spec: &PartitionExpr, pi: &PartitionInfo, ranges: &[Range]) -> Option<Vec<i64>> {
     let ids = pi.definitions.map_visible(|definition| definition.id);
     let mut used = vec![false; ids.len()];
     for range in ranges {
@@ -419,7 +419,7 @@ fn compare_range_column_bound(
             Ordering::Greater
         }),
         Datum::MaxValue => Ok(Ordering::Less),
-        _ => tidb_expr::compare_datums_with_collation(bound, endpoint, collation)
+        _ => tidb_expr::compare_datums(bound, endpoint, collation)
             .map_err(tidb_table::partition_routing::RoutingError::Eval),
     }
 }
@@ -503,7 +503,7 @@ pub fn list_column_location_for_ranges(
                 return Ok(None);
             };
             let matches = if point {
-                tidb_expr::compare_datums_with_collation(
+                tidb_expr::compare_datums(
                     value,
                     &range.high_val[0],
                     field_type.collation(),
@@ -600,7 +600,7 @@ fn tuple_endpoint_order(
                 }
             }
             Datum::MaxValue => Ordering::Less,
-            _ => tidb_expr::compare_datums_with_collation(value, endpoint, field_type.collation())?,
+            _ => tidb_expr::compare_datums(value, endpoint, field_type.collation())?,
         };
         if order != Ordering::Equal {
             return Ok(order);
@@ -783,7 +783,7 @@ enum RangeMonotoneMode {
 /// Non-point enumeration is restricted to Go's bare integer-column branch;
 /// wider ranges keep the full scan, except BIT columns whose declared width
 /// proves that only the first `2^flen` hash values can occur.
-fn prune_hash_ids(
+fn get_used_hash_partitions(
     spec: &PartitionExpr,
     pi: &PartitionInfo,
     ranges: &[Range],
@@ -2115,13 +2115,7 @@ fn go_sort_search(n: usize, mut predicate: impl FnMut(usize) -> bool) -> usize {
 
 /// Go `opposite`: the comparison with its operands exchanged.
 fn opposite(op: &str) -> &str {
-    match op {
-        "lt" => "gt",
-        "gt" => "lt",
-        "le" => "ge",
-        "ge" => "le",
-        same => same,
-    }
+    tidb_expr::builtin_compare::symmetric_op(op).unwrap_or(op)
 }
 
 /// Go `partitionRangePruner`, with the walk over a condition that both of its

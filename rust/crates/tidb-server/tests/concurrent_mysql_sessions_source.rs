@@ -972,7 +972,7 @@ fn a_client_logs_in_over_the_unix_socket_like_go() {
     let contexts = factory.contexts.lock().unwrap();
     assert_eq!(contexts.len(), 1);
     assert_eq!(contexts[0].peer_addr, tidb_session::domain::peer_address::PeerAddress::Unix);
-    assert_eq!(contexts[0].peer_addr.host(), "localhost");
+    assert_eq!(contexts[0].peer_addr.peer_host(), "localhost");
     // A Unix socket negotiates no TLS: Go's `TLSConnectionState` stays nil.
     assert_eq!(contexts[0].tls_state, None);
     assert!(!path.exists(), "the socket file goes with the listener");

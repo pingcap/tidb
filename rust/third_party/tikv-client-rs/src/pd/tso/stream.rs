@@ -218,12 +218,6 @@ impl TsoStream {
         stream
     }
 
-    #[cfg(test)]
-    /// Go `getServerURL`.
-    pub(crate) fn server_url(&self) -> &str {
-        &self.server_url
-    }
-
     pub(crate) fn server_url_arc(&self) -> Arc<str> {
         Arc::clone(&self.server_url)
     }
@@ -348,11 +342,6 @@ impl TsoStream {
     }
 
 
-    #[cfg(test)]
-    /// The stream's internal ctx, cancelled when its receive loop ends.
-    pub(crate) fn ctx(&self) -> &Cancellation {
-        &self.cancel
-    }
 }
 
 type Responses =

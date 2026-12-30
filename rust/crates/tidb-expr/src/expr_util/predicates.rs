@@ -283,9 +283,9 @@ pub fn get_uint64_from_constant(expr: &Expression, ctx: &dyn Columns) -> Option<
     };
     let value = if let Some(marker) = constant.param_marker {
         let order = usize::try_from(marker.order).ok()?;
-        ctx.param_value(order).ok()?
+        ctx.get_param_value(order).ok()?
     } else if let Some(deferred) = constant.deferred_expr.as_deref() {
-        super::substitute::eval_once(deferred, ctx).ok()?
+        crate::eval_expression_once(deferred, ctx).ok()?
     } else {
         constant.value.clone()
     };
@@ -307,11 +307,7 @@ pub fn get_uint64_from_constant(expr: &Expression, ctx: &dyn Columns) -> Option<
 /// virtual generated column.
 #[must_use]
 pub fn contain_virtual_column(exprs: &[Expression]) -> bool {
-    exprs.iter().any(|expr| match expr {
-        Expression::Column(column) => column.virtual_expr.is_some(),
-        Expression::ScalarFunction(function) => contain_virtual_column(function.get_args()),
-        _ => false,
-    })
+    exprs.iter().any(|expr| has_column_with_condition(expr, &|column| column.virtual_expr.is_some()))
 }
 
 /// Go `ContainCorrelatedColumn` (`util.go:1652`): whether any expression reads
@@ -329,7 +325,7 @@ pub fn contain_correlated_column(exprs: &[Expression]) -> bool {
 ///
 /// Only the `->>` spelling -- which the parser produces as
 /// `JSON_UNQUOTE(CAST(JSON_EXTRACT(...) AS string))` -- can be pushed to TiKV.
-fn json_unquote_benefits_from_pushed_down(
+fn json_unquote_function_benefits_from_pushed_down(
     function: &crate::scalar_function::ScalarFunction,
 ) -> bool {
     let Some(Expression::ScalarFunction(child)) = function.get_args().first() else {
@@ -370,7 +366,7 @@ pub fn projection_benefits_from_pushed_down(exprs: &[Expression], input_schema_l
                     | "json_contains_path" | "json_extract" | "json_keys" | "json_search"
                     | "json_memberof" | "json_overlaps" => {}
                     "json_unquote" => {
-                        if !json_unquote_benefits_from_pushed_down(function) {
+                        if !json_unquote_function_benefits_from_pushed_down(function) {
                             return false;
                         }
                     }
@@ -448,23 +444,17 @@ pub fn remove_mutable_const(exprs: &mut [Expression], ctx: &dyn Columns) -> Resu
     Ok(())
 }
 
-/// Go `hasColumnWithCondition` (`util.go:2070`).
-fn has_column_with_condition_inner(e: &Expression, cond: &dyn Fn(&Column) -> bool) -> bool {
-    match e {
-        Expression::Column(column) => cond(column),
-        Expression::ScalarFunction(function) => function
-            .get_args()
-            .iter()
-            .any(|arg| has_column_with_condition_inner(arg, cond)),
-        _ => false,
-    }
-}
-
 /// Go `HasColumnWithCondition` (`util.go:2066`): whether `e` reads a column
 /// satisfying `cond`.
 #[must_use]
 pub fn has_column_with_condition(e: &Expression, cond: &dyn Fn(&Column) -> bool) -> bool {
-    has_column_with_condition_inner(e, cond)
+    match e {
+        Expression::Column(column) => cond(column),
+        Expression::ScalarFunction(function) => {
+            function.get_args().iter().any(|arg| has_column_with_condition(arg, cond))
+        }
+        _ => false,
+    }
 }
 
 /// Go `ConstExprConsiderPlanCache` (`util.go:2088`): whether `expr` may be

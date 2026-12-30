@@ -26,7 +26,7 @@ pub use reader::read_kv_files_async;
 pub use split::{cal_range_size, RangeSplitter, SplitGroup};
 pub use util::{
     bytes_max, bytes_min, clean_up_files, divide_merge_sort_data_files, plan_meta_path, prepared_meta_path,
-    subtask_meta_path, SortedKVMeta,
+    read_json_from_external_storage, subtask_meta_path, write_json_to_external_storage, SortedKVMeta,
 };
 
 /// The package's errors: a Go `*errors.Error` keeps its identity.

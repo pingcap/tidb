@@ -40,7 +40,7 @@ use tidb_kv::storage::{StagingHandle, TableStorage};
 use tidb_kv::Key;
 use tidb_tablecodec::table_key::{decode_index_id, decode_row_key, decode_table_id};
 use tidb_tablecodec::{
-    cut_datum_by_prefix_len, decode_column_value, decode_index_handle, decode_index_kv_refs,
+    cut_datum_by_prefix_len, decode_column_value, decode_index_handle, decode_index_kv,
     decode_current_temp_index_value, is_record_key, temp_index_key_to_index_key,
     temp_index_value_is_untouched, HandleStatus, INDEX_ID_MASK,
 };
@@ -143,9 +143,6 @@ impl TableCommon {
                 decode_index_handle(&m.key, &m.value, columns_len)
             }
             .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
-            let Some(index_handle) = index_handle else {
-                continue;
-            };
             // Go: the handle types can differ (issue 29520).
             let same_kind = index_handle.is_int() == insertion_handle.is_int();
             if same_kind && index_handle.encoded() != insertion_handle.encoded() {
@@ -197,11 +194,11 @@ impl TableCommon {
                 m.value.as_slice()
             };
             // When the key alone cannot give back the original value.
-            if value.is_empty() && self.index_needs_restored_data(index) {
+            if value.is_empty() && self.need_restored_data(index) {
                 continue;
             }
             let row_col_infos = super::index_entries::build_rowcodec_col_info_for_index_columns(&index.read(), &self.read_meta());
-            let decoded_index_values = decode_index_kv_refs(
+            let decoded_index_values = decode_index_kv(
                 use_new_collate,
                 &m.key,
                 value,

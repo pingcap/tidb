@@ -12,586 +12,161 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `pkg/executor/mem_reader.go`: the readers that produce the rows a
-//! transaction has written but not committed -- `memIndexReader` (:52),
-//! `memTableReader` (:238), `memIndexLookUpReader` (:692) and
-//! `memIndexMergeReader` (:809).
+//! `pkg/executor/mem_reader.go`: the rows a transaction has written and not
+//! committed, which `UnionScanExec` merges with the rows its reader finds in
+//! storage: [`MemTableReader`], [`MemIndexReader`], [`MemIndexLookUpReader`]
+//! and [`MemIndexMergeReader`].
 //!
-//! # What these readers actually are
+//! Each reads the transaction's memory buffer over the key ranges of the
+//! reader below the union scan and decodes the entries with the ordinary row
+//! and index decoders. A deleted key is an entry with an EMPTY value, which
+//! every reader skips; `union_scan.rs` uses the same buffer to drop the
+//! committed row.
 //!
-//! `UnionScanExec` answers a read inside a transaction by combining TWO
-//! sources: the storage read (a `TableReader`/`IndexReader`/`IndexLookUp`
-//! below it) and the rows the transaction itself has written. THIS file is
-//! only the second source. The merge of the two -- and therefore the rule
-//! that a dirty row SHADOWS the committed row with the same handle -- lives
-//! in `pkg/executor/union_scan.go`, which is NOT ported here.
+//! A table or an index read decodes an entry when the union scan asks for
+//! the next row, so a `LIMIT` evaluates the conditions of no more rows than
+//! it needs. Only a read whose rows need a sort of their own, and an index
+//! merge, collect them first.
 //!
-//! What IS here, and what the whole file exists for, is the *other* half of
-//! overlay semantics:
-//!
-//! * **The added/modified row.** Every entry the statement or an earlier
-//!   statement of the same transaction wrote sits in the transaction's memory
-//!   buffer, keyed exactly as it would be in storage. Reading it back is
-//!   reading the buffer over the same key ranges the storage read uses, and
-//!   decoding the bytes with the ordinary row/index decoders. A row INSERTed
-//!   and then UPDATEd in the same transaction has one buffer entry carrying
-//!   the latest value, so "added" and "modified" are the same case here.
-//! * **The deleted row.** A DELETE writes a TOMBSTONE: the key with an EMPTY
-//!   value. [`iter_txn_mem_buffer`] (Go :585) and both streaming iterators
-//!   (Go :913, :986) test `len(value) == 0` and SKIP the entry. That skip is
-//!   the deletion handling in its entirety on this side; `union_scan.go` uses
-//!   the same buffer independently to suppress the committed row.
-//! * **The cached / temporary-table overlay.** Go `getSnapIter` (:625) puts a
-//!   SECOND source under the buffer: `TemporaryTableData` for a temporary
-//!   table, or `cacheTable` for a cached table. When present it is unioned
-//!   with the buffer through `transaction.NewUnionIter(dirty, snapshot,
-//!   reverse)`, dirty winning on equal keys. That union is reused here from
-//!   [`tidb_store_driver_txn::union_iter::UnionIter`] rather than restated.
-//!
-//! # Reused rather than restated
-//!
-//! * [`tidb_store_driver_txn::union_iter::UnionIter`] IS Go
-//!   `pkg/store/driver/txn.NewUnionIter`, including its own tombstone
-//!   skipping and its dirty-wins-on-equal-key rule.
-//! * [`tidb_kv::iteration::KvIterator`] is Go `kv.Iterator`; [`ScanIter`]
-//!   is only its object-safe form (one fixed error type) so a range cursor
-//!   can be boxed.
-//! * [`MemTableDecoder`] is Go `memTableReader.decodeRecordKeyValue`
-//!   (:475), `decodeRowData` (:484) and `getRowData` (:501) over the union
-//!   scan's columns: a new-format value through `rowcodec.BytesDecoder`
-//!   ([`tidb_rowcodec::decode_row_to_old_bytes`]), a legacy one through
-//!   `CutRowNew` with the handle and NULL columns filled.
-//! * [`tidb_tablecodec::decode_index_kv_refs`] is Go `tablecodec.DecodeIndexKVEx`;
-//!   [`tidb_tablecodec::decode_index_handle`] is `tablecodec.DecodeIndexHandle`;
-//!   [`tidb_tablecodec::split_index_value`] is `tablecodec.SplitIndexValue`.
-//! * [`tidb_table::tables::TableHandle`] is Go `kv.Handle`. Go's
-//!   `kv.PartitionHandle` is [`MemHandle`] here, a handle plus an optional
-//!   partition id, because `TableHandle` deliberately has no partition arm.
-//!   `kv.NewHandleMap` is then a plain [`BTreeMap`].
-//!
-//! # Sequential here, concurrent there
-//!
-//! `mem_reader.go` is ALREADY sequential in Go: none of these four readers
-//! starts a goroutine. `getMemRows` walks its ranges on the calling
-//! goroutine, and `getMemRowsIter` returns a cursor the caller pulls. The
-//! only concurrency near this file is (a) the `IndexLookUpExecutor` /
-//! `IndexMergeReaderExecutor` workers that produced the `kvRanges` these
-//! readers are CONSTRUCTED from, which is [`crate::index_merge_reader`]'s
-//! business and already documented there, and (b) `tracing.StartRegion`,
-//! which is instrumentation.
-//!
-//! So nothing is lost to a sequential structure here, and there is no
-//! observable difference to state: the row ORDER a mem reader produces is
-//! fully determined by the range list and the buffer's key order in both
-//! languages, which is exactly why Go can build `memIndexLookUpReader` by
-//! running its index reader to completion first and only then opening the
-//! table reader over the handles it found.
-//!
-//! # Narrowings, every one named
-//!
-//! * **`compareExec`** (`pkg/executor/union_scan.go`) supplies `desc`,
-//!   `needExtraSorting` and `compare`. It IS now ported, as
-//!   [`crate::union_scan::CompareExec`], which implements [`RowComparator`];
-//!   the two flags stay constructor inputs because a mem reader is built
-//!   before the `UnionScanExec` that owns them. The `keepOrder &&
-//!   needExtraSorting` branch (:100, :406, :176) is ported around it exactly.
-//! * **`distsql.TableHandlesToKVRanges`** (`pkg/distsql/request_builder.go`)
-//!   turns the handles a partial reader found into record ranges (:769,
-//!   :1103). It is outside this Go package, so it is the
-//!   [`HandleRangeEncoder`] trait.
-//! * **`sessionctx.Context.Txn(true).GetMemBuffer()`** plus `getSnapIter`'s
-//!   `TemporaryTableData` / `cacheTable` choice is the [`MemBufferSource`]
-//!   trait: this tier has no session context to pull a live transaction out
-//!   of, and which buffer a statement reads is the session's fact, not this
-//!   file's.
-//! * `tracing.StartRegion`, `addedRowsLen`, and the `buf`/`decodeBuff`/
-//!   `resultRows` reuse buffers are instrumentation and allocation reuse with
-//!   no observable effect; not ported.
-//! * `memIndexLookUpReader.getMemRowsHandle` (:805) and
-//!   `memIndexMergeReader.getMemRowsHandle` (:1146) return an error in Go;
-//!   they are the same error here.
+//! Go reaches the buffer and the cached table's rows through the session;
+//! here they are the [`TxnMemBuffer`] each reader is built with.
 
-use std::sync::Arc;
-use tidb_executor_internal_exec::Executor;
-use tidb_expr::schema::Schema;
-use tidb_infoschema::SessionExtendedInfoSchema;
-use crate::driver::DriverError;
-use crate::builder::{embedded_index_scan, embedded_table_scan, resolve_expressions};
-use crate::index_merge_reader::build_partial_worker_kv_ranges;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use tidb_datatype::{Datum, FieldType, SessionTimeZone};
-use tidb_store_driver_txn::union_iter::UnionIter;
-use tidb_kv::{Handle as KvHandle, Key, KvIterator};
-
+use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::ExecError;
-use tidb_table::tables::TableHandle;
+use tidb_executor_internal_exec::Executor;
+use tidb_expr::expression::Expression;
+use tidb_expr::schema::Schema;
+use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_kv::mem_buffer::{MemBufferSnapshot, MemBufferSnapshotIter};
+use tidb_kv::{CommonHandle, Handle, Key, KeyRange, KvIterator, PartitionHandle};
+use tidb_model::{ColumnInfo, GoShared, TableInfo};
+use tidb_store_driver_txn::union_iter::UnionIter;
 use tidb_terror::MysqlError;
 
-/// A half-open `[start, end)` key interval, the crate's spelling of Go
-/// `kv.KeyRange`.
-pub type MemKeyRange = (Key, Key);
+use crate::builder::{embedded_index_scan, embedded_table_scan, resolve_expressions};
+use crate::driver::DriverError;
+use crate::index_merge_reader::build_partial_worker_kv_ranges;
+use crate::union_scan::{BuildAddedRows, CompareExec};
 
-/// What a memory-buffer read can fail with.
-#[derive(Debug)]
-pub enum MemReaderError {
-    /// The underlying buffer or snapshot iterator failed.
-    Iteration(String),
-    /// A key or value could not be decoded.
-    Decode(String),
-    /// A condition could not be evaluated, or a comparator failed.
-    Eval(Box<ExecError>),
-    /// Go's `errors.New` cases: an operation a reader does not implement.
-    Unsupported(&'static str),
+fn decode_error(error: impl std::fmt::Debug) -> ExecError {
+    ExecError::internal(format!("union scan added rows: {error:?}"))
 }
 
-impl From<ExecError> for MemReaderError {
-    fn from(error: ExecError) -> Self {
-        MemReaderError::Eval(Box::new(error))
-    }
-}
-
-/// Go `kv.Iterator`, in the object-safe form a boxed range cursor needs.
-///
-/// [`tidb_kv::iteration::KvIterator`] has an associated error type, so a
-/// `dyn KvIterator` cannot be unified across sources. This trait fixes the
-/// error to [`MemReaderError`] and is otherwise the same contract; the blanket
-/// [`KvIterator`] impl below is what lets a `Box<dyn ScanIter>` be fed
-/// straight into [`UnionIter`].
-pub trait ScanIter: Send {
-    /// Go `Valid`.
-    fn valid(&self) -> bool;
-    /// Go `Key`.
-    fn key(&self) -> &Key;
-    /// Go `Value`.
-    fn value(&self) -> &[u8];
-    /// Go `Next`.
-    fn advance(&mut self) -> Result<(), MemReaderError>;
-    /// Go `Close`.
-    fn close(&mut self);
-}
-
-impl KvIterator for Box<dyn ScanIter> {
-    type Error = MemReaderError;
-
-    fn valid(&self) -> bool {
-        (**self).valid()
-    }
-
-    fn key(&self) -> &Key {
-        (**self).key()
-    }
-
-    fn value(&self) -> &[u8] {
-        (**self).value()
-    }
-
-    fn next(&mut self) -> Result<(), Self::Error> {
-        (**self).advance()
-    }
-
-    fn close(&mut self) {
-        (**self).close();
-    }
-}
-
-/// A cursor over an already materialized entry list.
-///
-/// Go's buffer iterators are views over a live rbtree; a snapshot copy is what
-/// [`tidb_kv::mem_storage::MemIterator`] does too, and it is the shape a
-/// [`MemBufferSource`] implementation can always produce.
-pub struct VecScanIter {
-    entries: Vec<(Key, Vec<u8>)>,
-    position: usize,
-}
-
-impl VecScanIter {
-    /// Builds a cursor over `entries`, which must already be ordered in the
-    /// direction the caller asked for.
-    #[must_use]
-    pub fn new(entries: Vec<(Key, Vec<u8>)>) -> Self {
-        VecScanIter {
-            entries,
-            position: 0,
-        }
-    }
-}
-
-impl ScanIter for VecScanIter {
-    fn valid(&self) -> bool {
-        self.position < self.entries.len()
-    }
-
-    fn key(&self) -> &Key {
-        &self.entries[self.position].0
-    }
-
-    fn value(&self) -> &[u8] {
-        &self.entries[self.position].1
-    }
-
-    fn advance(&mut self) -> Result<(), MemReaderError> {
-        if !self.valid() {
-            return Err(MemReaderError::Iteration(
-                "iterator advanced past its end".to_owned(),
-            ));
-        }
-        self.position += 1;
-        Ok(())
-    }
-
-    fn close(&mut self) {
-        self.entries.clear();
-        self.position = 0;
-    }
-}
-
-/// boundary: Go `sessionctx.Context.Txn(true).GetMemBuffer()` together with
-/// `getSnapIter` (`pkg/executor/mem_reader.go:625`).
-///
-/// Go reaches the transaction's memory buffer through the session context and
-/// then decides, per range, whether a SECOND source sits under it:
-/// `SessionVars.TemporaryTableData` for a temporary table, else the
-/// `cacheTable` a cached table read carries. This tier has no session context,
-/// so both halves are asked of the caller. Everything above this trait --
-/// range order, the union, the tombstone rule, decoding -- is ported.
-pub trait MemBufferSource: Sync {
-    /// Go `txn.GetMemBuffer().SnapshotIter(start, end)`, or
-    /// `SnapshotIterReverse(end, start)` when `reverse`.
-    ///
-    /// "Snapshot" here is Go's name for the buffer content EXCLUDING an open
-    /// staging area, not for a storage snapshot.
-    fn snapshot_iter(
-        &self,
-        start: &Key,
-        end: &Key,
-        reverse: bool,
-    ) -> Result<Box<dyn ScanIter>, MemReaderError>;
-
-    /// Go `getSnapIter` (:625): the temporary-table or cached-table source
-    /// under the buffer, or `None` when the read has neither.
-    fn snap_cache_iter(
-        &self,
-        _start: &Key,
-        _end: &Key,
-        _reverse: bool,
-    ) -> Result<Option<Box<dyn ScanIter>>, MemReaderError> {
-        Ok(None)
-    }
-}
-
-/// Go `txn.GetMemBuffer().SnapshotIter` over the statement's snapshot of
-/// the buffer (`union_scan.go`'s `us.memBufSnap`).
-impl MemBufferSource for tidb_kv::mem_buffer::MemBufferSnapshot {
-    fn snapshot_iter(
-        &self,
-        start: &Key,
-        end: &Key,
-        reverse: bool,
-    ) -> Result<Box<dyn ScanIter>, MemReaderError> {
-        Ok(Box::new(VecScanIter::new(self.entries(start, end, reverse))))
-    }
-}
-
-/// Go `pkg/executor/union_scan.go` `compareExec.compare`: the ordering a
-/// `keepOrder` read restores -- index columns in `usedIndex` order, then the
-/// handle, each honoring `desc`.
-///
-/// No longer a boundary: [`crate::union_scan::CompareExec`] is that Go struct,
-/// ported, and implements this trait. The trait remains because a mem reader
-/// is CONSTRUCTED before the `UnionScanExec` that embeds the comparator.
-pub trait RowComparator {
-    /// Go `compareExec.compare(sc, a, b)`.
-    fn compare(&self, left: &[Datum], right: &[Datum]) -> Result<Ordering, MemReaderError>;
-}
-
-/// boundary: Go `distsql.TableHandlesToKVRanges`
-/// (`pkg/distsql/request_builder.go`).
-///
-/// Turning handles back into record ranges is request building, outside this
-/// Go package; [`MemIndexLookUpReader`] (:769) and [`MemIndexMergeReader`]
-/// (:1103) are the two callers.
-pub trait HandleRangeEncoder {
-    /// The record ranges covering `handles` under `physical_table_id`. Go
-    /// passes `0` for the id when the handles are partition handles that
-    /// already carry their own.
-    fn table_handles_to_kv_ranges(
-        &self,
-        physical_table_id: i64,
-        handles: &[MemHandle],
-    ) -> Result<Vec<MemKeyRange>, MemReaderError>;
-}
-
-/// Go `kv.Handle`, plus the partition id Go carries in `kv.PartitionHandle`.
-///
-/// [`TableHandle`] has no partition arm by design, so the partition id rides
-/// alongside. `None` is an ordinary handle; `Some(id)` is
-/// `kv.NewPartitionHandle(id, handle)`.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct MemHandle {
-    /// Go `kv.PartitionHandle.PartitionID`.
-    pub partition_id: Option<i64>,
-    /// The handle itself.
-    pub handle: TableHandle,
-}
-
-impl MemHandle {
-    /// An ordinary, non-partition handle.
-    #[must_use]
-    pub fn plain(handle: TableHandle) -> Self {
-        MemHandle {
-            partition_id: None,
-            handle,
-        }
-    }
-
-    /// Go `kv.NewPartitionHandle(partition_id, handle)`.
-    #[must_use]
-    pub fn in_partition(partition_id: i64, handle: TableHandle) -> Self {
-        MemHandle {
-            partition_id: Some(partition_id),
-            handle,
-        }
-    }
-}
-
-/// The cursor over ONE key range: the buffer alone, or the buffer unioned over
-/// the temporary/cached-table source.
-enum RangeCursor {
-    /// Go's `tmp` when `getSnapIter` returned nil.
-    Buffer(Box<dyn ScanIter>),
-    /// Go `transaction.NewUnionIter(tmp, snapCacheIter, reverse)`.
-    Union(Box<UnionIter<Box<dyn ScanIter>, Box<dyn ScanIter>>>),
-}
-
-impl RangeCursor {
-    fn valid(&self) -> bool {
-        match self {
-            RangeCursor::Buffer(iter) => iter.valid(),
-            RangeCursor::Union(iter) => iter.valid(),
-        }
-    }
-
-    fn key(&self) -> &Key {
-        match self {
-            RangeCursor::Buffer(iter) => iter.key(),
-            RangeCursor::Union(iter) => iter.key(),
-        }
-    }
-
-    fn value(&self) -> &[u8] {
-        match self {
-            RangeCursor::Buffer(iter) => iter.value(),
-            RangeCursor::Union(iter) => iter.value(),
-        }
-    }
-
-    fn advance(&mut self) -> Result<(), MemReaderError> {
-        match self {
-            RangeCursor::Buffer(iter) => iter.advance(),
-            RangeCursor::Union(iter) => iter.next(),
-        }
-    }
-
-    fn close(&mut self) {
-        match self {
-            RangeCursor::Buffer(iter) => iter.close(),
-            RangeCursor::Union(iter) => iter.close(),
-        }
-    }
-}
-
-/// Opens the cursor for one range: Go's body of `txnMemBufferIter.Valid`
-/// (:344) and of the loop in `iterTxnMemBuffer` (:585), which are identical.
-fn open_range<S: MemBufferSource>(
-    source: &S,
-    range: &MemKeyRange,
-    reverse: bool,
-) -> Result<RangeCursor, MemReaderError> {
-    let (start, end) = range;
-    let buffer = source.snapshot_iter(start, end, reverse)?;
-    match source.snap_cache_iter(start, end, reverse)? {
-        None => Ok(RangeCursor::Buffer(buffer)),
-        Some(snapshot) => match UnionIter::new(buffer, snapshot, reverse) {
-            Ok(union) => Ok(RangeCursor::Union(Box::new(union))),
-            Err(failure) => {
-                let (error, _, _) = failure.into_parts();
-                Err(error)
-            }
-        },
-    }
+/// What Go's readers iterate: `txn.GetMemBuffer()` as the statement found it,
+/// over the source `getSnapIter` (:625) puts under it -- the session's
+/// `TemporaryTableData`, or the `cacheTable` of a cached table.
+#[derive(Clone, Debug)]
+pub struct TxnMemBuffer {
+    /// Go `txn.GetMemBuffer()`.
+    pub mem_buffer: Arc<MemBufferSnapshot>,
+    /// Go `getSnapIter`'s source, `None` for an ordinary table.
+    pub snap_cache: Option<Arc<MemBufferSnapshot>>,
 }
 
 /// Go `txnMemBufferIter` (:319): one cursor over a LIST of ranges, opening
-/// each range's iterator lazily.
-///
-/// `valid` takes `&mut self` because Go's `Valid` mutates -- it advances
-/// `idx`, opens the next range's iterator, and parks an error in `iter.err`
-/// while still answering `true` so that the following `Next` reports it. Both
-/// behaviors are reproduced.
-pub struct TxnMemBufferIter<'a, S: MemBufferSource> {
-    source: &'a S,
-    ranges: Vec<MemKeyRange>,
-    index: usize,
-    current: Option<RangeCursor>,
+/// each range's iterator when it gets there.
+struct TxnMemBufferIter {
+    buffer: TxnMemBuffer,
+    kv_ranges: std::vec::IntoIter<KeyRange>,
+    curr: Option<UnionIter<MemBufferSnapshotIter, MemBufferSnapshotIter>>,
     reverse: bool,
-    error: Option<MemReaderError>,
 }
 
-impl<'a, S: MemBufferSource> TxnMemBufferIter<'a, S> {
+impl TxnMemBufferIter {
     /// Go `newTxnMemBufferIter` (:330).
-    pub fn new(source: &'a S, ranges: Vec<MemKeyRange>, reverse: bool) -> Self {
-        TxnMemBufferIter {
-            source,
-            ranges,
-            index: 0,
-            current: None,
-            reverse,
-            error: None,
-        }
+    fn new(buffer: TxnMemBuffer, kv_ranges: Vec<KeyRange>, reverse: bool) -> Self {
+        TxnMemBufferIter { buffer, kv_ranges: kv_ranges.into_iter(), curr: None, reverse }
+    }
+
+    /// The iterator Go's `Valid` opens over one range: `NewUnionIter` of the
+    /// buffer over `getSnapIter`'s source, which has nothing for an ordinary
+    /// table.
+    fn open(&self, range: &KeyRange) -> UnionIter<MemBufferSnapshotIter, MemBufferSnapshotIter> {
+        let KeyRange { start_key, end_key } = range;
+        let dirty = self.buffer.mem_buffer.snapshot_iter(start_key, end_key, self.reverse);
+        let snapshot = match &self.buffer.snap_cache {
+            Some(snap_cache) => snap_cache.snapshot_iter(start_key, end_key, self.reverse),
+            None => self.buffer.mem_buffer.snapshot_iter(end_key, start_key, self.reverse),
+        };
+        UnionIter::new(dirty, snapshot, self.reverse).unwrap_or_else(|error| match *error.error() {})
     }
 
     /// Go `Valid` (:344).
-    pub fn valid(&mut self) -> bool {
-        if self.error.is_some() {
-            return true;
+    fn valid(&mut self) -> bool {
+        while !self.curr.as_ref().is_some_and(KvIterator::valid) {
+            let Some(range) = self.kv_ranges.next() else {
+                return false;
+            };
+            self.curr = Some(self.open(&range));
         }
-        if let Some(current) = &self.current {
-            if current.valid() {
-                return true;
-            }
-            self.index += 1;
-        }
-        while self.index < self.ranges.len() {
-            let range = self.ranges[self.index].clone();
-            match open_range(self.source, &range, self.reverse) {
-                Ok(cursor) => {
-                    self.current = Some(cursor);
-                    if self
-                        .current
-                        .as_ref()
-                        .is_some_and(super::mem_reader::RangeCursor::valid)
-                    {
-                        return true;
-                    }
-                }
-                Err(error) => {
-                    // Go parks the error and answers `true`, so the caller's
-                    // following `Next` surfaces it.
-                    self.error = Some(error);
-                    return true;
-                }
-            }
-            self.index += 1;
-        }
-        false
+        true
     }
 
-    /// Go `Next` (:380). A cursor that is not valid is NOT an error: Go
-    /// returns nil, leaving the advance to the next `Valid`.
-    pub fn advance(&mut self) -> Result<(), MemReaderError> {
-        if let Some(error) = self.error.take() {
-            return Err(error);
-        }
-        match &mut self.current {
-            Some(cursor) if cursor.valid() => cursor.advance(),
-            _ => Ok(()),
-        }
+    /// Go `Key` and `Value` of a valid iterator.
+    fn entry(&self) -> (&Key, &[u8]) {
+        let curr = self.curr.as_ref().expect("a valid iterator is on a range");
+        (curr.key(), curr.value())
     }
 
-    /// Go `Key` (:392). Only valid after [`TxnMemBufferIter::valid`].
-    #[must_use]
-    pub fn key(&self) -> &Key {
-        self.current
-            .as_ref()
-            .expect("Key is only defined on a valid iterator")
-            .key()
-    }
-
-    /// Go `Value` (:396).
-    #[must_use]
-    pub fn value(&self) -> &[u8] {
-        self.current
-            .as_ref()
-            .expect("Value is only defined on a valid iterator")
-            .value()
-    }
-
-    /// Go `Close` (:400).
-    pub fn close(&mut self) {
-        if let Some(cursor) = &mut self.current {
-            cursor.close();
+    /// Go `Next` (:380).
+    fn next(&mut self) {
+        if let Some(curr) = &mut self.curr {
+            let Ok(()) = curr.next();
         }
     }
 }
 
-/// Go `iterTxnMemBuffer` (:585): walks every range's buffer entries in order
-/// and hands each LIVE key/value to `process`.
-///
-/// The one rule that is not bookkeeping is the tombstone skip: an entry whose
-/// value is empty is a key the transaction DELETED, and it is never passed on.
-pub fn iter_txn_mem_buffer<S, F>(
-    source: &S,
-    ranges: &[MemKeyRange],
+/// Go `iterTxnMemBuffer` (:585): hands each entry the transaction did not
+/// delete to `process`.
+fn iter_txn_mem_buffer(
+    buffer: &TxnMemBuffer,
+    kv_ranges: &[KeyRange],
     reverse: bool,
-    mut process: F,
-) -> Result<(), MemReaderError>
-where
-    S: MemBufferSource,
-    F: FnMut(&Key, &[u8]) -> Result<(), MemReaderError>,
-{
-    for range in ranges {
-        let mut cursor = open_range(source, range, reverse)?;
-        while cursor.valid() {
-            if !cursor.value().is_empty() {
-                process(cursor.key(), cursor.value())?;
-            }
-            cursor.advance()?;
+    mut process: impl FnMut(&Key, &[u8]) -> Result<(), ExecError>,
+) -> Result<(), ExecError> {
+    let mut iter = TxnMemBufferIter::new(buffer.clone(), kv_ranges.to_vec(), reverse);
+    while iter.valid() {
+        let (key, value) = iter.entry();
+        if !value.is_empty() {
+            process(key, value)?;
         }
-        cursor.close();
+        iter.next();
     }
     Ok(())
 }
 
 /// Go `memRowsIter` (:882): the cursor `UnionScanExec` pulls added rows from.
+/// Go's `Close` is the drop of the iterator.
 pub trait MemRowsIter: Send {
     /// Go `Next`. `None` is Go's `nil, nil` end of iteration.
-    fn next_row(&mut self) -> Result<Option<Vec<Datum>>, MemReaderError>;
-    /// Go `Close`, which releases the snapshot the cursor holds.
-    fn close(&mut self);
+    fn next(&mut self) -> Result<Option<Vec<Datum>>, ExecError>;
 }
 
-/// Go `defaultRowsIter` (:888): a cursor over an already materialized batch,
-/// which is what every `keepOrder && needExtraSorting` read produces.
+/// Go `defaultRowsIter` (:888): a cursor over rows already collected.
+#[derive(Default)]
 pub struct DefaultRowsIter {
-    data: Vec<Vec<Datum>>,
-    cursor: usize,
+    data: std::vec::IntoIter<Vec<Datum>>,
 }
 
 impl DefaultRowsIter {
     /// Builds the cursor over `data`.
     #[must_use]
     pub fn new(data: Vec<Vec<Datum>>) -> Self {
-        DefaultRowsIter { data, cursor: 0 }
+        DefaultRowsIter { data: data.into_iter() }
     }
 }
 
 impl MemRowsIter for DefaultRowsIter {
-    fn next_row(&mut self) -> Result<Option<Vec<Datum>>, MemReaderError> {
-        if self.cursor < self.data.len() {
-            let row = std::mem::take(&mut self.data[self.cursor]);
-            self.cursor += 1;
-            return Ok(Some(row));
-        }
-        Ok(None)
+    fn next(&mut self) -> Result<Option<Vec<Datum>>, ExecError> {
+        Ok(self.data.next())
     }
-
-    fn close(&mut self) {}
 }
 
-/// Go `memTableReader` (:238): the added rows of a TABLE read.
 /// Go `memTableReader`'s decoding state (`buildMemTableReader` :262):
 /// `columns` (the union scan's, `_tidb_rowid` and `_tidb_tid` included),
 /// `colIDs`, `pkColIDs` and `buffer.rd` (a `rowcodec.BytesDecoder` over
@@ -656,29 +231,20 @@ impl MemTableDecoder {
         tidb_codec::encode_value_in_timezone(&self.zone, &[datum]).map_err(|error| MysqlError::unknown(error.to_string()))
     }
 
-    /// An adapter over `decode_row_key`: the row key's handle as a table
-    /// handle.
-    fn record_handle(key: &[u8]) -> Result<TableHandle, MemReaderError> {
-        match tidb_tablecodec::table_key::decode_row_key(key)
-            .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?
-        {
-            tidb_tablecodec::table_key::RecordHandle::Int(value) => Ok(TableHandle::Int(value)),
-            tidb_tablecodec::table_key::RecordHandle::Common(encoded) => Ok(TableHandle::Common(encoded)),
-            other => Err(MemReaderError::Decode(format!("unexpected record handle {other:?}"))),
-        }
+    /// Go `tablecodec.DecodeRowKey`.
+    fn decode_row_key(key: &Key) -> Result<Handle, ExecError> {
+        tidb_tablecodec::table_key::decode_row_key(key.as_bytes()).map_err(decode_error)?.kv_handle().map_err(decode_error)
     }
 
     /// Go `decodeRecordKeyValue` (:475) and `decodeRowData` (:484).
-    fn decode_record(&self, ctx: &crate::StmtContext, key: &[u8], value: &[u8]) -> Result<(TableHandle, Vec<Datum>), MemReaderError> {
-        let handle = Self::record_handle(key)?;
-        let row = self.decode_row_data(ctx, &handle, value)?;
-        Ok((handle, row))
+    fn decode_record_key_value(&self, ctx: &crate::StmtContext, key: &Key, value: &[u8]) -> Result<Vec<Datum>, ExecError> {
+        self.get_row_data(ctx, &Self::decode_row_key(key)?, value)
     }
 
     fn decode_columns<'a>(
         &self,
         bytes_at: impl Fn(usize) -> &'a [u8],
-    ) -> Result<Vec<Datum>, MemReaderError> {
+    ) -> Result<Vec<Datum>, ExecError> {
         self.columns
             .iter()
             .enumerate()
@@ -688,7 +254,7 @@ impl MemTableDecoder {
                     &col.read().field_type,
                     Some(&self.zone),
                 )
-                .map_err(|error| MemReaderError::Decode(format!("{error:?}")))
+                .map_err(decode_error)
             })
             .collect()
     }
@@ -696,23 +262,15 @@ impl MemTableDecoder {
     /// Go `getRowData` (:501): a new-format row through the bytes decoder,
     /// an old one through `CutRowNew` with its handle and NULL columns
     /// filled.
-    fn decode_row_data(&self, ctx: &crate::StmtContext, handle: &TableHandle, value: &[u8]) -> Result<Vec<Datum>, MemReaderError> {
-        let decode = |error: String| MemReaderError::Decode(error);
-        let common = match handle {
-            TableHandle::Common(encoded) => Some(
-                tidb_kv::CommonHandle::new(encoded.clone()).map_err(|error| decode(format!("{error:?}")))?,
-            ),
-            TableHandle::Int(_) => None,
-        };
+    fn get_row_data(&self, ctx: &crate::StmtContext, handle: &Handle, value: &[u8]) -> Result<Vec<Datum>, ExecError> {
         if tidb_rowcodec::is_new_format(value) {
-            let rd_handle = match (handle, &common) {
-                (TableHandle::Int(value), _) => tidb_rowcodec::Handle::Int(*value),
-                (TableHandle::Common(_), Some(common)) => tidb_rowcodec::Handle::Common(
+            let rd_handle = match handle {
+                Handle::Common(common) => tidb_rowcodec::Handle::Common(
                     (0..self.pk_col_ids.len())
                         .map(|i| common.encoded_column(i).map(<[u8]>::to_vec).unwrap_or_default())
                         .collect(),
                 ),
-                (TableHandle::Common(_), None) => unreachable!("a common handle is decoded above"),
+                handle => tidb_rowcodec::Handle::Int(handle.int_value().ok_or_else(|| decode_error("a partition handle"))?),
             };
             let def_val = |i: usize| self.def_val(ctx, i);
             let columns = tidb_rowcodec::decode_row_to_old_bytes(
@@ -725,13 +283,13 @@ impl MemTableDecoder {
                 Some(&def_val),
             )
             .map_err(|error| match error {
-                tidb_rowcodec::RowPackageError::DefaultValue(error) => ExecError::Mysql(error).into(),
-                error => decode(format!("{error:?}")),
+                tidb_rowcodec::RowPackageError::DefaultValue(error) => ExecError::Mysql(error),
+                error => decode_error(error),
             })?;
             return self.decode_columns(|i| &columns[i]);
         }
         let cut = tidb_tablecodec::cut_table_row_refs(value, &self.col_ids)
-            .map_err(|error| decode(format!("{error:?}")))?;
+            .map_err(decode_error)?;
         let mut values: Vec<Option<Cow<'_, [u8]>>> = if cut.is_empty() {
             vec![None; self.col_ids.len()]
         } else {
@@ -742,7 +300,7 @@ impl MemTableDecoder {
             let col = col.read();
             let offset = self.col_ids[&col.id];
             if self.is_common_handle {
-                if let Some(common) = &common {
+                if let Handle::Common(common) = handle {
                     for (i, col_id) in self.pk_col_ids.iter().enumerate() {
                         // Only decode the handle when the value has no such
                         // column: a prefixed clustered index stores part of
@@ -756,17 +314,17 @@ impl MemTableDecoder {
             } else if (self.pk_is_handle && col.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
                 || col.id == tidb_model::column::EXTRA_HANDLE_ID
             {
-                let TableHandle::Int(value) = handle else {
-                    return Err(decode("an integer handle column over a common handle".into()));
-                };
+                let value = handle
+                    .int_value()
+                    .ok_or_else(|| decode_error("an integer handle column over a common handle"))?;
                 let datum = if col.field_type.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED) {
-                    Datum::UInt(*value as u64)
+                    Datum::UInt(value as u64)
                 } else {
-                    Datum::Int(*value)
+                    Datum::Int(value)
                 };
                 values[offset] = Some(Cow::Owned(
                     tidb_codec::encode_value_in_timezone(&self.zone, &[datum])
-                        .map_err(|error| decode(format!("{error:?}")))?,
+                        .map_err(decode_error)?,
                 ));
                 continue;
             }
@@ -780,116 +338,77 @@ impl MemTableDecoder {
     }
 }
 
-/// Go `memTableReader`: reads a table's uncommitted rows from the transaction's
-/// memory buffer for `UnionScan`.
+/// Go `memTableReader` (:238): the added rows of a TABLE read.
 pub struct MemTableReader {
-    /// Go `kvRanges`, already reversed by the builder when `desc` (:295).
-    kv_ranges: Vec<MemKeyRange>,
+    buffer: TxnMemBuffer,
+    /// Go `kvRanges`, reversed when `desc` (:295).
+    kv_ranges: Vec<KeyRange>,
     /// Go `columns`, `colIDs`, `pkColIDs` and `buffer.rd`.
     decoder: MemTableDecoder,
     /// Go `conditions`, evaluated as `expression.EvalBool` under `ctx`.
-    conditions: Vec<tidb_expr::expression::Expression>,
+    conditions: Vec<Expression>,
     ctx: crate::StmtContext,
     /// Go `compareExec.desc`.
     desc: bool,
-    /// Go `keepOrder`.
-    keep_order: bool,
-    /// Go `compareExec.needExtraSorting`.
-    need_extra_sorting: bool,
+    /// Go `compareExec` when `keepOrder && needExtraSorting`: the order the
+    /// rows are sorted in.
+    sort: Option<Arc<CompareExec>>,
 }
 
 impl MemTableReader {
-    /// Go `buildMemTableReader` (:262), minus the decoder construction the
-    /// caller has already done.
-    ///
-    /// `kv_ranges` is reversed here exactly as Go's builder reverses it for a
-    /// descending read (:295), so callers pass ascending ranges.
+    /// Go `buildMemTableReader` (:262), which reverses the ranges of a
+    /// descending read.
     #[must_use]
     pub fn new(
+        buffer: TxnMemBuffer,
         decoder: MemTableDecoder,
-        mut kv_ranges: Vec<MemKeyRange>,
-        conditions: Vec<tidb_expr::expression::Expression>,
+        mut kv_ranges: Vec<KeyRange>,
+        conditions: Vec<Expression>,
         ctx: crate::StmtContext,
         desc: bool,
-        keep_order: bool,
-        need_extra_sorting: bool,
+        sort: Option<Arc<CompareExec>>,
     ) -> Self {
         if desc {
             kv_ranges.reverse();
         }
-        MemTableReader {
-            kv_ranges,
-            decoder,
-            conditions,
-            ctx,
-            desc,
-            keep_order,
-            need_extra_sorting,
-        }
+        MemTableReader { buffer, kv_ranges, decoder, conditions, ctx, desc, sort }
     }
 
-    /// Replaces the ranges, as `memIndexMergeReader.getHandles` (:1050) does
-    /// before each partial read.
-    pub fn set_kv_ranges(&mut self, kv_ranges: Vec<MemKeyRange>) {
-        self.kv_ranges = kv_ranges;
-    }
-
-    /// Go `memTableReader.decodeRecordKeyValue` (:475) -> `decodeRowData`
-    /// (:484) -> `getRowData` (:501), all three of which
-    /// [`MemTableDecoder`] performs.
-    fn decode_record(&self, key: &Key, value: &[u8]) -> Result<Vec<Datum>, MemReaderError> {
-        self.decoder.decode_record(&self.ctx, key_bytes(key), value).map(|(_, row)| row)
+    /// An entry's row, when the conditions admit it.
+    fn row(&self, key: &Key, value: &[u8]) -> Result<Option<Vec<Datum>>, ExecError> {
+        let row = self.decoder.decode_record_key_value(&self.ctx, key, value)?;
+        Ok(admits(&self.ctx, &self.conditions, &row)?.then_some(row))
     }
 
     /// Go `memTableReader.getMemRows` (:434).
-    pub fn get_mem_rows<S: MemBufferSource>(
-        &mut self,
-        source: &S,
-        comparator: Option<&dyn RowComparator>,
-    ) -> Result<Vec<Vec<Datum>>, MemReaderError> {
-        let mut added_rows: Vec<Vec<Datum>> = Vec::new();
-        let this = &*self;
-        iter_txn_mem_buffer(source, &self.kv_ranges, self.desc, |key, value| {
-            let row = this.decoder.decode_record(&this.ctx, key_bytes(key), value).map(|(_, row)| row)?;
-            if !admits(&this.ctx, &this.conditions, &row)? {
-                return Ok(());
-            }
-            added_rows.push(row);
+    pub fn get_mem_rows(&self) -> Result<Vec<Vec<Datum>>, ExecError> {
+        let mut added_rows = Vec::new();
+        iter_txn_mem_buffer(&self.buffer, &self.kv_ranges, self.desc, |key, value| {
+            added_rows.extend(self.row(key, value)?);
             Ok(())
         })?;
-        if self.keep_order && self.need_extra_sorting {
-            sort_rows(&mut added_rows, comparator)?;
+        if let Some(compare_exec) = &self.sort {
+            sort_rows(&mut added_rows, compare_exec)?;
         }
         Ok(added_rows)
     }
 
     /// Go `memTableReader.getMemRowsIter` (:406).
-    pub fn get_mem_rows_iter<'a, S: MemBufferSource>(
-        &'a mut self,
-        source: &'a S,
-        comparator: Option<&dyn RowComparator>,
-    ) -> Result<Box<dyn MemRowsIter + 'a>, MemReaderError> {
-        if self.keep_order && self.need_extra_sorting {
-            let data = self.get_mem_rows(source, comparator)?;
-            return Ok(Box::new(DefaultRowsIter::new(data)));
+    pub fn get_mem_rows_iter(mut self) -> Result<Box<dyn MemRowsIter>, ExecError> {
+        // An extra sort needs every row first.
+        if self.sort.is_some() {
+            return Ok(Box::new(DefaultRowsIter::new(self.get_mem_rows()?)));
         }
-        let kv_iter = TxnMemBufferIter::new(source, self.kv_ranges.clone(), self.desc);
-        Ok(Box::new(MemRowsIterForTable {
-            kv_iter,
-            reader: self,
-        }))
+        let kv_iter = TxnMemBufferIter::new(self.buffer.clone(), std::mem::take(&mut self.kv_ranges), self.desc);
+        Ok(Box::new(MemRowsIterForTable { kv_iter, reader: self }))
     }
 
     /// Go `memTableReader.getMemRowsHandle` (:559), the entry
     /// `memIndexMergeReader` uses when a partial plan is a table scan.
-    pub fn get_mem_rows_handle<S: MemBufferSource>(
-        &self,
-        source: &S,
-    ) -> Result<Vec<MemHandle>, MemReaderError> {
+    fn get_mem_rows_handle(&self) -> Result<Vec<Handle>, ExecError> {
         let mut handles = Vec::new();
-        iter_txn_mem_buffer(source, &self.kv_ranges, self.desc, |key, _value| {
-            let handle = MemTableDecoder::record_handle(key_bytes(key))?;
-            handles.push(MemHandle::plain(handle));
+        iter_txn_mem_buffer(&self.buffer, &self.kv_ranges, self.desc, |key, _| {
+            handles.push(MemTableDecoder::decode_row_key(key)?);
             Ok(())
         })?;
         Ok(handles)
@@ -899,32 +418,23 @@ impl MemTableReader {
 /// Go `memRowsIterForTable` (:905): every value through
 /// [`MemTableDecoder`], Go's `decodeRecordKeyValue` fallback, which yields
 /// the same row as its `ChunkDecoder` path.
-struct MemRowsIterForTable<'a, S: MemBufferSource> {
-    kv_iter: TxnMemBufferIter<'a, S>,
-    reader: &'a mut MemTableReader,
+struct MemRowsIterForTable {
+    kv_iter: TxnMemBufferIter,
+    reader: MemTableReader,
 }
 
-impl<S: MemBufferSource> MemRowsIter for MemRowsIterForTable<'_, S> {
-    fn next_row(&mut self) -> Result<Option<Vec<Datum>>, MemReaderError> {
+impl MemRowsIter for MemRowsIterForTable {
+    fn next(&mut self) -> Result<Option<Vec<Datum>>, ExecError> {
         while self.kv_iter.valid() {
-            let key = self.kv_iter.key().clone();
-            let value = self.kv_iter.value().to_vec();
-            self.kv_iter.advance()?;
-            // The transaction deleted this key.
-            if value.is_empty() {
-                continue;
+            let (key, value) = self.kv_iter.entry();
+            // The transaction deleted an empty value's key.
+            let row = if value.is_empty() { Ok(None) } else { self.reader.row(key, value) };
+            self.kv_iter.next();
+            if let Some(row) = row? {
+                return Ok(Some(row));
             }
-            let row = self.reader.decode_record(&key, &value)?;
-            if !admits(&self.reader.ctx, &self.reader.conditions, &row)? {
-                continue;
-            }
-            return Ok(Some(row));
         }
         Ok(None)
-    }
-
-    fn close(&mut self) {
-        self.kv_iter.close();
     }
 }
 
@@ -1003,8 +513,9 @@ impl IndexDecodeMeta {
 
 /// Go `memIndexReader` (:52): the added ENTRIES of an index read.
 pub struct MemIndexReader {
-    /// Go `kvRanges`, reversed by the builder when `desc` (:80).
-    kv_ranges: Vec<MemKeyRange>,
+    buffer: TxnMemBuffer,
+    /// Go `kvRanges`, reversed when `desc` (:80).
+    kv_ranges: Vec<KeyRange>,
     meta: IndexDecodeMeta,
     /// Go `outputOffset`, the index-entry column each output column comes
     /// from.
@@ -1014,35 +525,39 @@ pub struct MemIndexReader {
     /// Go `partitionIDMap`.
     partition_id_map: BTreeSet<i64>,
     /// Go `conditions`, evaluated as `expression.EvalBool` under `ctx`.
-    conditions: Vec<tidb_expr::expression::Expression>,
+    conditions: Vec<Expression>,
     ctx: crate::StmtContext,
-    zone: SessionTimeZone,
+    zone: tidb_datatype::SessionTimeZone,
+    /// Go `compareExec.desc`.
     desc: bool,
-    keep_order: bool,
-    need_extra_sorting: bool,
+    /// Go `compareExec` when `keepOrder && needExtraSorting`: the order the
+    /// rows are sorted in.
+    sort: Option<Arc<CompareExec>>,
 }
 
 impl MemIndexReader {
-    /// Go `buildMemIndexReader` (:73).
+    /// Go `buildMemIndexReader` (:73), which reverses the ranges of a
+    /// descending read.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        buffer: TxnMemBuffer,
         meta: IndexDecodeMeta,
-        mut kv_ranges: Vec<MemKeyRange>,
+        mut kv_ranges: Vec<KeyRange>,
         output_offset: Vec<usize>,
         phys_tbl_id_idx: Option<usize>,
         partition_id_map: BTreeSet<i64>,
-        conditions: Vec<tidb_expr::expression::Expression>,
+        conditions: Vec<Expression>,
         ctx: crate::StmtContext,
-        zone: SessionTimeZone,
         desc: bool,
-        keep_order: bool,
-        need_extra_sorting: bool,
+        sort: Option<Arc<CompareExec>>,
     ) -> Self {
         if desc {
             kv_ranges.reverse();
         }
+        let zone = ctx.location();
         MemIndexReader {
+            buffer,
             kv_ranges,
             meta,
             output_offset,
@@ -1052,14 +567,22 @@ impl MemIndexReader {
             ctx,
             zone,
             desc,
-            keep_order,
-            need_extra_sorting,
+            sort,
         }
     }
 
-    /// Replaces the ranges, as `memIndexMergeReader.getHandles` (:1052) does.
-    pub fn set_kv_ranges(&mut self, kv_ranges: Vec<MemKeyRange>) {
-        self.kv_ranges = kv_ranges;
+    /// The reader of an index lookup or an index-merge partial, which reads
+    /// the entries' handles alone: Go's `outputOffset` of
+    /// `len(index.Columns)`, no conditions, and the ranges set for each group.
+    fn of_handles(
+        buffer: TxnMemBuffer,
+        meta: IndexDecodeMeta,
+        partition_id_map: BTreeSet<i64>,
+        ctx: crate::StmtContext,
+        desc: bool,
+    ) -> Self {
+        let output_offset = vec![meta.index_columns];
+        Self::new(buffer, meta, Vec::new(), output_offset, None, partition_id_map, Vec::new(), ctx, desc, None)
     }
 
     /// Go `decodeIndexKeyValue` (:192).
@@ -1068,18 +591,18 @@ impl MemIndexReader {
     /// that column exists in the SCHEMA but not in the index VALUE, because
     /// it is recovered from the key head, so every output offset AFTER it
     /// shifts down by one.
-    pub fn decode_index_key_value(
+    fn decode_index_key_value(
         &self,
         key: &Key,
         value: &[u8],
-    ) -> Result<Vec<Datum>, MemReaderError> {
-        let key = key_bytes(key);
+    ) -> Result<Vec<Datum>, ExecError> {
+        let key = key.as_bytes();
         let handle_status = if self.meta.types[self.meta.index_columns].is_unsigned() {
             tidb_tablecodec::HandleStatus::Unsigned
         } else {
             tidb_tablecodec::HandleStatus::Default
         };
-        let values = tidb_tablecodec::decode_index_kv_refs(
+        let values = tidb_tablecodec::decode_index_kv(
             self.meta.use_new_collation,
             key,
             value,
@@ -1087,7 +610,7 @@ impl MemIndexReader {
             handle_status,
             &self.meta.column_infos,
         )
-        .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?;
+        .map_err(decode_error)?;
 
         let phys_tbl_id_column_idx = self
             .phys_tbl_id_idx
@@ -1104,14 +627,14 @@ impl MemIndexReader {
                 offset
             };
             let encoded = values.get(offset).ok_or_else(|| {
-                MemReaderError::Decode(format!("index entry has no column at offset {offset}"))
+                decode_error(format!("index entry has no column at offset {offset}"))
             })?;
             let datum = tidb_tablecodec::decode_column_value(
                 encoded,
                 &self.meta.types[offset],
                 Some(&self.zone),
             )
-            .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?;
+            .map_err(decode_error)?;
             row.push(datum);
         }
         Ok(row)
@@ -1119,65 +642,49 @@ impl MemIndexReader {
 
     /// Whether a GLOBAL index entry belongs to a partition this read wants:
     /// Go `memRowsIterForIndex.Next` (:995).
-    fn global_entry_is_wanted(&self, value: &[u8]) -> Result<bool, MemReaderError> {
+    fn global_entry_is_wanted(&self, value: &[u8]) -> Result<bool, ExecError> {
         if !self.meta.global {
             return Ok(true);
         }
-        let segments = tidb_tablecodec::split_index_value(value)
-            .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?;
+        let segments = tidb_tablecodec::split_index_value(value).map_err(decode_error)?;
         let Some(encoded) = segments.partition_id else {
             return Ok(true);
         };
-        let (_, partition_id) = tidb_codec::decode_int(&encoded)
-            .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?;
+        let (_, partition_id) = tidb_codec::decode_int(&encoded).map_err(decode_error)?;
         Ok(self.partition_id_map.contains(&partition_id))
     }
 
-    /// Go `memIndexReader.getMemRows` (:152).
-    pub fn get_mem_rows<S: MemBufferSource>(
-        &mut self,
-        source: &S,
-        comparator: Option<&dyn RowComparator>,
-    ) -> Result<Vec<Vec<Datum>>, MemReaderError> {
-        let mut added_rows: Vec<Vec<Datum>> = Vec::new();
-        let ranges = self.kv_ranges.clone();
-        let desc = self.desc;
-        {
-            let reader = &*self;
-            let mut collected: Vec<Vec<Datum>> = Vec::new();
-            iter_txn_mem_buffer(source, &ranges, desc, |key, value| {
-                if reader.global_entry_is_wanted(value)? {
-                    collected.push(reader.decode_index_key_value(key, value)?);
-                }
-                Ok(())
-            })?;
-            for row in collected {
-                if admits(&self.ctx, &self.conditions, &row)? {
-                    added_rows.push(row);
-                }
-            }
+    /// An entry's row, when it is of a wanted partition and the conditions
+    /// admit it.
+    fn row(&self, key: &Key, value: &[u8]) -> Result<Option<Vec<Datum>>, ExecError> {
+        if !self.global_entry_is_wanted(value)? {
+            return Ok(None);
         }
-        if self.keep_order && self.need_extra_sorting {
-            sort_rows(&mut added_rows, comparator)?;
+        let row = self.decode_index_key_value(key, value)?;
+        Ok(admits(&self.ctx, &self.conditions, &row)?.then_some(row))
+    }
+
+    /// Go `memIndexReader.getMemRows` (:152).
+    fn get_mem_rows(&self) -> Result<Vec<Vec<Datum>>, ExecError> {
+        let mut added_rows = Vec::new();
+        iter_txn_mem_buffer(&self.buffer, &self.kv_ranges, self.desc, |key, value| {
+            added_rows.extend(self.row(key, value)?);
+            Ok(())
+        })?;
+        if let Some(compare_exec) = &self.sort {
+            sort_rows(&mut added_rows, compare_exec)?;
         }
         Ok(added_rows)
     }
 
     /// Go `memIndexReader.getMemRowsIter` (:100).
-    pub fn get_mem_rows_iter<'a, S: MemBufferSource>(
-        &'a mut self,
-        source: &'a S,
-        comparator: Option<&dyn RowComparator>,
-    ) -> Result<Box<dyn MemRowsIter + 'a>, MemReaderError> {
-        if self.keep_order && self.need_extra_sorting {
-            let data = self.get_mem_rows(source, comparator)?;
-            return Ok(Box::new(DefaultRowsIter::new(data)));
+    pub fn get_mem_rows_iter(mut self) -> Result<Box<dyn MemRowsIter>, ExecError> {
+        // An extra sort needs every row first.
+        if self.sort.is_some() {
+            return Ok(Box::new(DefaultRowsIter::new(self.get_mem_rows()?)));
         }
-        let kv_iter = TxnMemBufferIter::new(source, self.kv_ranges.clone(), self.desc);
-        Ok(Box::new(MemRowsIterForIndex {
-            kv_iter,
-            reader: self,
-        }))
+        let kv_iter = TxnMemBufferIter::new(self.buffer.clone(), std::mem::take(&mut self.kv_ranges), self.desc);
+        Ok(Box::new(MemRowsIterForIndex { kv_iter, reader: self }))
     }
 
     /// Go `memIndexReader.getMemRowsHandle` (:652).
@@ -1185,36 +692,23 @@ impl MemIndexReader {
     /// The YEAR fixup (issue 41827) is kept: `DecodeIndexHandle` hands back an
     /// INT handle for a YEAR-typed clustered key, which a common-handle table
     /// must re-encode as a common handle before the record key can be built.
-    pub fn get_mem_rows_handle<S: MemBufferSource>(
-        &self,
-        source: &S,
-    ) -> Result<Vec<MemHandle>, MemReaderError> {
+    fn get_mem_rows_handle(&self) -> Result<Vec<Handle>, ExecError> {
         let mut handles = Vec::new();
-        iter_txn_mem_buffer(source, &self.kv_ranges, self.desc, |key, value| {
-            let decoded = tidb_tablecodec::decode_index_handle(
-                key_bytes(key),
-                value,
-                self.meta.index_columns,
-            )
-            .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?;
-            let decoded = decoded.ok_or_else(|| {
-                MemReaderError::Decode("index key/value contains no handle".to_owned())
-            })?;
-            let mut handle = convert_handle(&decoded)?;
-            if self.meta.common_handle {
-                if let TableHandle::Int(value) = handle.handle {
-                    let encoded =
-                        tidb_codec::encode_key_in_timezone(&self.zone, &[Datum::Int(value)])
-                            .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?;
-                    handle.handle = TableHandle::Common(encoded);
-                }
+        iter_txn_mem_buffer(&self.buffer, &self.kv_ranges, self.desc, |key, value| {
+            let mut handle = tidb_tablecodec::decode_index_handle(key.as_bytes(), value, self.meta.index_columns)
+                .map_err(decode_error)?;
+            if let (true, Some(year)) = (self.meta.common_handle, handle.int_value()) {
+                let encoded = tidb_codec::encode_key_in_timezone(&self.zone, &[Datum::Int(year)])
+                    .map_err(decode_error)?;
+                let new_handle = CommonHandle::new(encoded).map_err(decode_error)?.into();
+                handle = match handle.partition_id() {
+                    Some(partition_id) => PartitionHandle::new(partition_id, Some(new_handle)).into(),
+                    None => new_handle,
+                };
             }
-            if let Some(partition_id) = handle.partition_id {
-                if !self.partition_id_map.contains(&partition_id) {
-                    return Ok(());
-                }
+            if handle.partition_id().is_none_or(|partition_id| self.partition_id_map.contains(&partition_id)) {
+                handles.push(handle);
             }
-            handles.push(handle);
             Ok(())
         })?;
         Ok(handles)
@@ -1222,101 +716,59 @@ impl MemIndexReader {
 }
 
 /// Go `memRowsIterForIndex` (:978).
-struct MemRowsIterForIndex<'a, S: MemBufferSource> {
-    kv_iter: TxnMemBufferIter<'a, S>,
-    reader: &'a mut MemIndexReader,
+struct MemRowsIterForIndex {
+    kv_iter: TxnMemBufferIter,
+    reader: MemIndexReader,
 }
 
-impl<S: MemBufferSource> MemRowsIter for MemRowsIterForIndex<'_, S> {
-    fn next_row(&mut self) -> Result<Option<Vec<Datum>>, MemReaderError> {
+impl MemRowsIter for MemRowsIterForIndex {
+    fn next(&mut self) -> Result<Option<Vec<Datum>>, ExecError> {
         while self.kv_iter.valid() {
-            let key = self.kv_iter.key().clone();
-            let value = self.kv_iter.value().to_vec();
-            self.kv_iter.advance()?;
-            // The transaction deleted this index entry.
-            if value.is_empty() {
-                continue;
+            let (key, value) = self.kv_iter.entry();
+            // The transaction deleted an empty value's key.
+            let row = if value.is_empty() { Ok(None) } else { self.reader.row(key, value) };
+            self.kv_iter.next();
+            if let Some(row) = row? {
+                return Ok(Some(row));
             }
-            if !self.reader.global_entry_is_wanted(&value)? {
-                continue;
-            }
-            let row = self.reader.decode_index_key_value(&key, &value)?;
-            if !admits(&self.reader.ctx, &self.reader.conditions, &row)? {
-                continue;
-            }
-            return Ok(Some(row));
         }
         Ok(None)
     }
-
-    fn close(&mut self) {
-        self.kv_iter.close();
-    }
 }
 
-/// Go `memIndexLookUpReader` (:692): read the index's added entries to get
-/// handles, then read the table's added rows at those handles.
+/// Go `memIndexLookUpReader` (:692): reads the handles of the index's added
+/// entries, then the table's added rows at those handles.
 pub struct MemIndexLookUpReader {
-    /// Go `idxReader`, whose `outputOffset` is `[len(index.Columns)]` so it
-    /// decodes ONLY the handle (:713).
-    index_reader: MemIndexReader,
-    /// Go `groupedKVRanges`: one range group per partition, or a single
-    /// group with the table's own physical id.
-    grouped_kv_ranges: Vec<(i64, Vec<MemKeyRange>)>,
+    table: GoShared<TableInfo>,
+    columns: Vec<GoShared<ColumnInfo>>,
+    conditions: Vec<Expression>,
+    /// Go `idxReader`.
+    idx_reader: MemIndexReader,
+    /// Go `groupedKVRanges`: the ranges of each partition, or one group under
+    /// the table's own physical id.
+    grouped_kv_ranges: Vec<(i64, Vec<KeyRange>)>,
+    /// Go `compareExec.desc`.
     desc: bool,
+    /// Go `compareExec` when `keepOrder && needExtraSorting`.
+    sort: Option<Arc<CompareExec>>,
 }
 
 impl MemIndexLookUpReader {
-    /// Go `buildMemIndexLookUpReader` (:711).
-    #[must_use]
-    pub fn new(
-        index_reader: MemIndexReader,
-        grouped_kv_ranges: Vec<(i64, Vec<MemKeyRange>)>,
-        desc: bool,
-    ) -> Self {
-        MemIndexLookUpReader {
-            index_reader,
-            grouped_kv_ranges,
-            desc,
+    /// Go `memIndexLookUpReader.getMemRowsIter` (:744).
+    pub fn get_mem_rows_iter(mut self) -> Result<Box<dyn MemRowsIter>, ExecError> {
+        let mut tbl_kv_ranges = Vec::new();
+        for (physical_table_id, ranges) in self.grouped_kv_ranges {
+            self.idx_reader.kv_ranges = ranges;
+            let handles = self.idx_reader.get_mem_rows_handle()?;
+            tbl_kv_ranges.extend(tidb_distsql::table_handles_to_kv_ranges(physical_table_id, &handles).0);
         }
-    }
-
-    /// Go `memIndexLookUpReader.getMemRowsIter` (:744), up to the point where
-    /// it hands off to a freshly built `memTableReader`.
-    ///
-    /// Returns the record ranges to read, or `None` for Go's "no handles at
-    /// all" short circuit, which returns an EMPTY `defaultRowsIter` (:772)
-    /// rather than reading the table.
-    pub fn table_kv_ranges<S: MemBufferSource>(
-        &mut self,
-        source: &S,
-        encoder: &dyn HandleRangeEncoder,
-    ) -> Result<Option<Vec<MemKeyRange>>, MemReaderError> {
-        let mut table_ranges = Vec::new();
-        let mut handle_count = 0usize;
-        for (physical_table_id, ranges) in self.grouped_kv_ranges.clone() {
-            self.index_reader.set_kv_ranges(ranges);
-            let handles = self.index_reader.get_mem_rows_handle(source)?;
-            if handles.is_empty() {
-                continue;
-            }
-            handle_count += handles.len();
-            table_ranges.extend(encoder.table_handles_to_kv_ranges(physical_table_id, &handles)?);
+        if tbl_kv_ranges.is_empty() {
+            return Ok(Box::new(DefaultRowsIter::default()));
         }
-        if handle_count == 0 {
-            return Ok(None);
-        }
-        if self.desc {
-            table_ranges.reverse();
-        }
-        Ok(Some(table_ranges))
-    }
-
-    /// Go `memIndexLookUpReader.getMemRowsHandle` (:805): an error in Go too.
-    pub fn get_mem_rows_handle(&self) -> Result<Vec<MemHandle>, MemReaderError> {
-        Err(MemReaderError::Unsupported(
-            "getMemRowsHandle has not been implemented for memIndexLookUpReader",
-        ))
+        let MemIndexReader { buffer, ctx, zone, .. } = self.idx_reader;
+        let decoder = MemTableDecoder::new(&self.table.read(), &self.columns, zone);
+        MemTableReader::new(buffer, decoder, tbl_kv_ranges, self.conditions, ctx, self.desc, self.sort)
+            .get_mem_rows_iter()
     }
 }
 
@@ -1331,155 +783,99 @@ pub enum MemReader {
 }
 
 impl MemReader {
-    fn set_kv_ranges(&mut self, ranges: Vec<MemKeyRange>) {
+    /// Go `getMemRowsHandle` over the `kvRanges` `getHandles` sets.
+    fn get_mem_rows_handle(&mut self, kv_ranges: Vec<KeyRange>) -> Result<Vec<Handle>, ExecError> {
         match self {
-            MemReader::Table(reader) => reader.set_kv_ranges(ranges),
-            MemReader::Index(reader) => reader.set_kv_ranges(ranges),
-        }
-    }
-
-    fn get_mem_rows_handle<S: MemBufferSource>(
-        &self,
-        source: &S,
-    ) -> Result<Vec<MemHandle>, MemReaderError> {
-        match self {
-            MemReader::Table(reader) => reader.get_mem_rows_handle(source),
-            MemReader::Index(reader) => reader.get_mem_rows_handle(source),
+            MemReader::Table(reader) => {
+                reader.kv_ranges = kv_ranges;
+                reader.get_mem_rows_handle()
+            }
+            MemReader::Index(reader) => {
+                reader.kv_ranges = kv_ranges;
+                reader.get_mem_rows_handle()
+            }
         }
     }
 }
 
 /// Go `memIndexMergeReader` (:809).
 pub struct MemIndexMergeReader {
-    /// Go `memReaders`, one per partial plan.
-    partial_readers: Vec<MemReader>,
-    /// Go `partialWorkerKVRanges`: per partial reader, the range groups it
-    /// reads, each tagged with its physical table id.
-    partial_kv_ranges: Vec<Vec<(i64, Vec<MemKeyRange>)>>,
+    buffer: TxnMemBuffer,
+    table: GoShared<TableInfo>,
+    /// Go `getPhysicalTableID(m.table)`: a partition under static pruning.
+    physical_table_id: i64,
+    columns: Vec<GoShared<ColumnInfo>>,
+    conditions: Vec<Expression>,
+    ctx: crate::StmtContext,
+    /// Go `memReaders`, one a partial plan.
+    mem_readers: Vec<MemReader>,
+    /// Go `partialWorkerKVRanges`: for each partial reader the range groups
+    /// it reads, each with its physical table id.
+    partial_worker_kv_ranges: Vec<Vec<(i64, Vec<KeyRange>)>>,
     /// Go `isIntersection`.
     is_intersection: bool,
     /// Go `partitionMode`.
     partition_mode: bool,
-    /// Go `keepOrder`.
-    keep_order: bool,
+    /// Go `compareExec` when `keepOrder`.
+    sort: Option<Arc<CompareExec>>,
 }
 
 impl MemIndexMergeReader {
-    /// Go `buildMemIndexMergeReader` (:826), minus the per-partial reader
-    /// construction the caller has already done.
-    #[must_use]
-    pub fn new(
-        partial_readers: Vec<MemReader>,
-        partial_kv_ranges: Vec<Vec<(i64, Vec<MemKeyRange>)>>,
-        is_intersection: bool,
-        partition_mode: bool,
-        keep_order: bool,
-    ) -> Self {
-        MemIndexMergeReader {
-            partial_readers,
-            partial_kv_ranges,
-            is_intersection,
-            partition_mode,
-            keep_order,
-        }
-    }
-
-    /// Go `memIndexMergeReader.getHandles` (:1044): the index-merge algebra
-    /// over the ADDED rows.
-    ///
-    /// Each partial reader contributes its handles; a handle's count is how
-    /// many partial readers produced it. A UNION keeps every handle, an
-    /// INTERSECTION keeps only those seen by every partial reader. Go's
-    /// `kv.NewHandleMap` iterates in handle order, and so does the
-    /// [`BTreeMap`] here.
-    ///
-    /// Note the counting quirk Go has and this keeps: the count is per
-    /// `(reader, range-group)` OCCURRENCE, so a handle a single partial
-    /// reader produced twice counts twice. That only matters for the
-    /// intersection test, and a well-formed index cannot produce the same
-    /// handle twice for one partial plan.
-    pub fn get_handles<S: MemBufferSource>(
-        &mut self,
-        source: &S,
-    ) -> Result<Vec<MemHandle>, MemReaderError> {
-        let mut counts: BTreeMap<MemHandle, usize> = BTreeMap::new();
-        for (position, reader) in self.partial_readers.iter_mut().enumerate() {
-            let groups = self
-                .partial_kv_ranges
-                .get(position)
-                .cloned()
-                .unwrap_or_default();
-            for (physical_table_id, ranges) in groups {
-                reader.set_kv_ranges(ranges);
-                for mut handle in reader.get_mem_rows_handle(source)? {
-                    if handle.partition_id.is_none() && self.partition_mode {
-                        handle.partition_id = Some(physical_table_id);
+    /// Go `memIndexMergeReader.getHandles` (:1044): a UNION keeps every
+    /// handle a partial reader found, an INTERSECTION those every one found.
+    fn get_handles(&mut self) -> Result<Vec<Handle>, ExecError> {
+        let mut h_map = tidb_kv::HandleMap::new();
+        let readers = self.mem_readers.len();
+        for (reader, groups) in self.mem_readers.iter_mut().zip(std::mem::take(&mut self.partial_worker_kv_ranges)) {
+            for (physical_table_id, kv_ranges) in groups {
+                for mut handle in reader.get_mem_rows_handle(kv_ranges)? {
+                    if self.partition_mode && handle.partition_id().is_none() {
+                        handle = PartitionHandle::new(physical_table_id, Some(handle)).into();
                     }
-                    *counts.entry(handle).or_insert(0) += 1;
+                    let count = h_map.get(&handle).copied().unwrap_or(0) + 1;
+                    h_map.set(handle, count);
                 }
             }
         }
-
-        let readers = self.partial_readers.len();
-        let mut handles = Vec::new();
-        for (handle, count) in counts {
-            if self.is_intersection && count != readers {
-                continue;
+        let mut handles = Vec::with_capacity(h_map.len());
+        h_map.range(|handle, count| {
+            if !self.is_intersection || *count == readers {
+                handles.push(handle.clone());
             }
-            handles.push(handle);
-        }
+            true
+        });
         Ok(handles)
     }
 
-    /// Go `memIndexMergeReader.getMemRows` (:1091) up to the record-range
-    /// hand-off.
-    ///
-    /// Go passes `0` as the physical id when `partitionMode`, because the
-    /// partition handles already carry theirs.
-    pub fn table_kv_ranges<S: MemBufferSource>(
-        &mut self,
-        source: &S,
-        physical_table_id: i64,
-        encoder: &dyn HandleRangeEncoder,
-    ) -> Result<Option<Vec<MemKeyRange>>, MemReaderError> {
-        let handles = self.get_handles(source)?;
-        if handles.is_empty() {
-            return Ok(None);
+    /// Go `memIndexMergeReader.getMemRows` (:1091).
+    fn get_mem_rows(mut self) -> Result<Vec<Vec<Datum>>, ExecError> {
+        let handles = self.get_handles()?;
+        // Go: a partition handle's `tid` is useless, so 0.
+        let table_id = if self.partition_mode { 0 } else { self.physical_table_id };
+        let (mut tbl_kv_ranges, _) = tidb_distsql::table_handles_to_kv_ranges(table_id, &handles);
+        // The handle map has no order; the buffer's keeps the rows' order the
+        // same from run to run.
+        tbl_kv_ranges.sort_by(|left, right| left.start_key.cmp(&right.start_key));
+        let decoder = MemTableDecoder::new(&self.table.read(), &self.columns, self.ctx.location());
+        let mem_tbl_reader =
+            MemTableReader::new(self.buffer, decoder, tbl_kv_ranges, self.conditions, self.ctx, false, None);
+        let mut rows = mem_tbl_reader.get_mem_rows()?;
+        // Unlike a table read's, these rows never have the order of the read.
+        if let Some(compare_exec) = &self.sort {
+            sort_rows(&mut rows, compare_exec)?;
         }
-        let id = if self.partition_mode {
-            0
-        } else {
-            physical_table_id
-        };
-        Ok(Some(encoder.table_handles_to_kv_ranges(id, &handles)?))
+        Ok(rows)
     }
 
-    /// Go's tail of `getMemRows` (:1132): the index-merge read sorts its rows
-    /// whenever `keepOrder`, WITHOUT setting `keepOrder` on the table reader
-    /// it built -- non-partitioned tables need reordering here too, because
-    /// the handles came out of a handle map rather than out of the index.
-    pub fn sort_rows_if_needed(
-        &self,
-        rows: &mut [Vec<Datum>],
-        comparator: Option<&dyn RowComparator>,
-    ) -> Result<(), MemReaderError> {
-        if !self.keep_order {
-            return Ok(());
-        }
-        sort_rows(rows, comparator)
-    }
-
-    /// Go `memIndexMergeReader.getMemRowsHandle` (:1146): an error in Go too.
-    pub fn get_mem_rows_handle(&self) -> Result<Vec<MemHandle>, MemReaderError> {
-        Err(MemReaderError::Unsupported(
-            "getMemRowsHandle has not been implemented for memIndexMergeReader",
-        ))
+    /// Go `memIndexMergeReader.getMemRowsIter` (:1036).
+    pub fn get_mem_rows_iter(self) -> Result<Box<dyn MemRowsIter>, ExecError> {
+        Ok(Box::new(DefaultRowsIter::new(self.get_mem_rows()?)))
     }
 }
 
 /// Go `expression.EvalBool(m.ctx.GetExprCtx().GetEvalCtx(),
 /// m.conditions, mutableRow.ToRow())`.
-fn admits(ctx: &crate::StmtContext, conditions: &[tidb_expr::expression::Expression], row: &[Datum]) -> Result<bool, MemReaderError> {
+fn admits(ctx: &crate::StmtContext, conditions: &[Expression], row: &[Datum]) -> Result<bool, ExecError> {
     if conditions.is_empty() {
         return Ok(true);
     }
@@ -1488,122 +884,82 @@ fn admits(ctx: &crate::StmtContext, conditions: &[tidb_expr::expression::Express
     Ok(matched)
 }
 
-/// Go's `slices.SortFunc(m.addedRows, m.compare)` calls (:177, :459, :1133).
-///
-/// Go records the LAST comparator error and still returns the (partly sorted)
-/// rows; a fallible comparator cannot drive `slice::sort_by` in Rust, so the
-/// error is raised instead. That is the one behavior difference, and it can
-/// only be reached on a comparison that Go would also have reported.
-fn sort_rows(
-    rows: &mut [Vec<Datum>],
-    comparator: Option<&dyn RowComparator>,
-) -> Result<(), MemReaderError> {
-    let Some(comparator) = comparator else {
-        return Ok(());
-    };
-    let mut failure = None;
-    rows.sort_by(|left, right| match comparator.compare(left, right) {
-        Ok(ordering) => ordering,
-        Err(error) => {
-            failure = Some(error);
+/// Go's `slices.SortFunc(m.addedRows, m.compare)` calls (:177, :459, :1133),
+/// which report the last comparison that failed.
+fn sort_rows(rows: &mut [Vec<Datum>], compare_exec: &CompareExec) -> Result<(), ExecError> {
+    let mut failure = Ok(());
+    rows.sort_by(|left, right| {
+        compare_exec.compare(left, right).unwrap_or_else(|error| {
+            failure = Err(error);
             Ordering::Equal
-        }
+        })
     });
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    failure
 }
 
-/// Bridges [`tidb_kv::Handle`] (what tablecodec decodes) to this crate's
-/// [`TableHandle`] plus Go's `kv.PartitionHandle` partition id.
-fn convert_handle(handle: &KvHandle) -> Result<MemHandle, MemReaderError> {
-    match handle {
-        KvHandle::Int(value) => Ok(MemHandle::plain(TableHandle::Int(value.value()))),
-        KvHandle::Common(value) => Ok(MemHandle::plain(TableHandle::Common(
-            value.encoded().to_vec(),
-        ))),
-        KvHandle::Partition(partition) => {
-            let inner = convert_handle(partition.inner())?;
-            Ok(MemHandle::in_partition(
-                partition.partition_id(),
-                inner.handle,
-            ))
-        }
-    }
+fn unexpected_child() -> ExecError {
+    ExecError::internal("unexpected union scan children")
 }
 
-/// The raw bytes of a key, for the decoders that take `&[u8]`.
-fn key_bytes(key: &Key) -> &[u8] {
-    key.as_ref()
+/// Go `keepOrder && needExtraSorting`: the order to sort the added rows in.
+fn extra_sorting(keep_order: bool, compare_exec: &Arc<CompareExec>) -> Option<Arc<CompareExec>> {
+    (keep_order && compare_exec.need_extra_sorting).then(|| Arc::clone(compare_exec))
 }
 
 /// Go `buildMemTableReader(ctx, us, x.kvRanges).getMemRowsIter(ctx)`: the
 /// buffered rows of the open `TableReaderExecutor` below a union scan, over
 /// its `kvRanges` and `columns`, filtered by the union scan's conditions
-/// without virtual columns and sorted by its `compareExec` when the order
-/// needs it.
+/// without virtual columns.
 pub(crate) fn build_mem_table_reader(
-    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
-    table: tidb_model::GoShared<tidb_model::TableInfo>,
-    conditions: Vec<tidb_expr::expression::Expression>,
+    buffer: TxnMemBuffer,
+    table: GoShared<TableInfo>,
+    conditions: Vec<Expression>,
     schema: &Schema,
     ctx: &crate::StmtContext,
     keep_order: bool,
-) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
+) -> Result<BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
     let ctx = ctx.clone();
-    Ok(Box::new(move |child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
+    Ok(Box::new(move |child: &mut dyn Executor, compare: &Arc<CompareExec>| {
         // Go `UnionScanExec.open`'s `*TableReaderExecutor` and `*MPPGather`
         // arms: the reader's `columns` over its `kvRanges`.
-        let reader = child
-            .union_scan_reader()
-            .ok_or_else(|| crate::ExecError::internal("unexpected union scan children"))?;
+        let reader = child.union_scan_reader().ok_or_else(unexpected_child)?;
         let (columns, kv_ranges) = if let Some(reader) = reader.downcast_ref::<crate::table_reader::TableReaderExecutor>() {
             (reader.columns(), reader.kv_ranges())
         } else if let Some(gather) = reader.downcast_ref::<crate::mpp_gather::MppGather>() {
             (gather.columns(), gather.kv_ranges())
         } else {
-            return Err(crate::ExecError::internal("unexpected union scan children"));
+            return Err(unexpected_child());
         };
-        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.location());
-        let kv_ranges = kv_ranges
-            .iter()
-            .map(|range| (range.start_key.clone(), range.end_key.clone()))
-            .collect();
-        let mut mem_reader = crate::mem_reader::MemTableReader::new(
-            decoder,
-            kv_ranges,
+        MemTableReader::new(
+            buffer.clone(),
+            MemTableDecoder::new(&table.read(), columns, ctx.location()),
+            kv_ranges.to_vec(),
             conditions.clone(),
             ctx.clone(),
             compare.desc,
-            keep_order,
-            compare.need_extra_sorting,
-        );
-        let rows = mem_reader
-            .get_mem_rows(&*mem_buf_snap, Some(compare))
-            .map_err(crate::union_scan::from_mem_reader_error)?;
-        Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
+            extra_sorting(keep_order, compare),
+        )
+        .get_mem_rows_iter()
     }))
 }
 
 /// Go `buildMemIndexMergeReader(ctx, us, x).getMemRowsIter(ctx)`: the
 /// handles each partial's mem reader finds in the buffer over its
-/// `partialWorkerKVRanges` (a union keeps them all, an intersection those
-/// every partial found), then the buffered rows of those handles decoded to
-/// the reader's `columns` under the union scan's conditions, ordered when the
-/// read keeps order.
+/// `partialWorkerKVRanges`, then the buffered rows of those handles decoded
+/// to the reader's `columns` under the union scan's conditions, ordered when
+/// the read keeps order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_mem_index_merge_reader(
-    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    buffer: TxnMemBuffer,
     table: &crate::TableCommon,
     merge: &tidb_planner_core_operator_physicalop::PhysicalIndexMergeReader,
-    conditions: Vec<tidb_expr::expression::Expression>,
+    conditions: Vec<Expression>,
     schema: &Schema,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     keep_order: bool,
-) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
+) -> Result<BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
     let table_meta = table.meta();
     let table_info = table.read_meta();
@@ -1625,163 +981,113 @@ pub(crate) fn build_mem_index_merge_reader(
         None
     };
     let partition_mode = pruned_partitions.is_some();
-    let mut partition_id_map = std::collections::BTreeSet::new();
+    let mut partition_id_map = BTreeSet::new();
     let mut partial_readers = Vec::with_capacity(merge.partial_plans_raw.len());
     for partial in &merge.partial_plans_raw {
         if let Some(scan) = embedded_index_scan(partial) {
-            let index = table_info
-                .indices
-                .iter_deref()
-                .find(|index| index.read().id == scan.index_id)
-                .map(|index| index.read().clone())
-                .ok_or_else(|| DriverError::unsupported("an index-merge partial's index is absent from its table"))?;
+            let index = crate::index_merge_reader::partial_index(&table_info, scan.index_id)?;
             if index.global {
                 if let Some(partitions) = &pruned_partitions {
                     partition_id_map.extend(partitions.iter().copied());
                 }
             }
-            let meta = crate::mem_reader::IndexDecodeMeta::new(&table_info, &index, tidb_datatype::new_collation_enabled());
-            let output_offset = vec![meta.index_columns];
-            partial_readers.push((Some((meta, output_offset)), scan.desc));
+            let meta = IndexDecodeMeta::new(&table_info, &index, tidb_datatype::new_collation_enabled());
+            partial_readers.push(Some((meta, scan.desc)));
         } else {
-            let scan = embedded_table_scan(partial)
+            embedded_table_scan(partial)
                 .ok_or_else(|| DriverError::unsupported("an index-merge partial has no scan"))?;
-            partial_readers.push((None, scan.desc));
+            partial_readers.push(None);
         }
     }
-    let partial_kv_ranges: Vec<Vec<(i64, Vec<crate::mem_reader::MemKeyRange>)>> =
-        build_partial_worker_kv_ranges(merge, &table_info, pruned_partitions.as_deref(), ctx)?
-            .into_iter()
-            .map(|groups| {
-                groups
-                    .into_iter()
-                    .map(|(pid, ranges)| (pid, ranges.into_iter().map(|range| (range.start_key, range.end_key)).collect()))
-                    .collect()
-            })
-            .collect();
+    let partial_worker_kv_ranges =
+        build_partial_worker_kv_ranges(merge, &table_info, pruned_partitions.as_deref(), ctx)?;
     let is_intersection = merge.is_intersection_type;
     let ctx = ctx.clone();
-    Ok(Box::new(move |_child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
-        let readers = partial_readers
+    Ok(Box::new(move |_child: &mut dyn Executor, compare: &Arc<CompareExec>| {
+        let mem_readers = partial_readers
             .iter()
-            .map(|(index, desc)| match index {
-                Some((meta, output_offset)) => crate::mem_reader::MemReader::Index(Box::new(crate::mem_reader::MemIndexReader::new(
+            .map(|index| match index {
+                Some((meta, desc)) => MemReader::Index(Box::new(MemIndexReader::of_handles(
+                    buffer.clone(),
                     meta.clone(),
-                    Vec::new(),
-                    output_offset.clone(),
-                    None,
                     partition_id_map.clone(),
-                    Vec::new(),
                     ctx.clone(),
-                    ctx.location(),
                     *desc,
-                    false,
-                    false,
                 ))),
-                None => crate::mem_reader::MemReader::Table(Box::new(crate::mem_reader::MemTableReader::new(
-                    crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.location()),
+                None => MemReader::Table(Box::new(MemTableReader::new(
+                    buffer.clone(),
+                    MemTableDecoder::new(&table_meta.read(), &columns, ctx.location()),
                     Vec::new(),
-                    conditions.clone(),
+                    Vec::new(),
                     ctx.clone(),
                     false,
-                    false,
-                    false,
+                    None,
                 ))),
             })
             .collect();
-        let mut merge_reader = crate::mem_reader::MemIndexMergeReader::new(
-            readers,
-            partial_kv_ranges.clone(),
+        MemIndexMergeReader {
+            buffer: buffer.clone(),
+            table: table_meta.clone(),
+            physical_table_id,
+            columns: columns.to_vec(),
+            conditions: conditions.clone(),
+            ctx: ctx.clone(),
+            mem_readers,
+            partial_worker_kv_ranges: partial_worker_kv_ranges.clone(),
             is_intersection,
             partition_mode,
-            keep_order,
-        );
-        let handles = merge_reader.get_handles(&*mem_buf_snap).map_err(crate::union_scan::from_mem_reader_error)?;
-        if handles.is_empty() {
-            return Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(Vec::new())) as Box<dyn crate::mem_reader::MemRowsIter>);
+            sort: keep_order.then(|| Arc::clone(compare)),
         }
-        let handles = handles
-            .into_iter()
-            .map(|handle| {
-                let inner = match handle.handle {
-                    tidb_table::tables::TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(value)),
-                    tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
-                        .map(tidb_kv::Handle::Common)
-                        .map_err(|error| crate::ExecError::internal(format!("{error:?}")))?,
-                };
-                Ok(match handle.partition_id {
-                    Some(partition_id) => tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(partition_id, Some(inner))),
-                    None => inner,
-                })
-            })
-            .collect::<Result<Vec<_>, crate::ExecError>>()?;
-        // Go: a partition handle's `tid` is useless, so 0.
-        let (tbl_kv_ranges, _) =
-            tidb_distsql::table_handles_to_kv_ranges(if partition_mode { 0 } else { physical_table_id }, &handles);
-        // Go's memTableReader here keeps no order; the merge sorts.
-        let mut mem_tbl_reader = crate::mem_reader::MemTableReader::new(
-            crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.location()),
-            tbl_kv_ranges.into_iter().map(|range| (range.start_key, range.end_key)).collect(),
-            conditions.clone(),
-            ctx.clone(),
-            false,
-            false,
-            false,
-        );
-        let mut rows = mem_tbl_reader.get_mem_rows(&*mem_buf_snap, None).map_err(crate::union_scan::from_mem_reader_error)?;
-        merge_reader.sort_rows_if_needed(&mut rows, Some(compare)).map_err(crate::union_scan::from_mem_reader_error)?;
-        Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
+        .get_mem_rows_iter()
     }))
+}
+
+fn index_decode_meta(table: &TableInfo, index_id: i64) -> Result<IndexDecodeMeta, DriverError> {
+    let index = table
+        .find_index_by_id(index_id)
+        .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
+    let index = index.read();
+    Ok(IndexDecodeMeta::new(table, &index, tidb_datatype::new_collation_enabled()))
 }
 
 /// Go `buildMemIndexReader(ctx, us, x).getMemRowsIter(ctx)`: the buffered
 /// entries of the index the open `IndexReaderExecutor` below a union scan
 /// reads, over its `kvRanges`, each decoded to its `outputColumns`.
 pub(crate) fn build_mem_index_reader(
-    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
-    table: &tidb_model::TableInfo,
+    buffer: TxnMemBuffer,
+    table: &TableInfo,
     index_id: i64,
-    conditions: Vec<tidb_expr::expression::Expression>,
+    conditions: Vec<Expression>,
     schema: &Schema,
     ctx: &crate::StmtContext,
     keep_order: bool,
-) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
+) -> Result<BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
-    let index = table
-        .indices
-        .iter_deref()
-        .find(|index| index.read().id == index_id)
-        .map(|index| index.read().clone())
-        .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
-    let meta = crate::mem_reader::IndexDecodeMeta::new(table, &index, tidb_datatype::new_collation_enabled());
+    let meta = index_decode_meta(table, index_id)?;
     // Go `us.physTblIDIdx`: the last `_tidb_tid` column.
     let phys_tbl_id_idx =
         schema.columns.iter().rposition(|column| column.id == tidb_model::column::EXTRA_PHYS_TBL_ID);
     let ctx = ctx.clone();
-    Ok(Box::new(move |child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
+    Ok(Box::new(move |child: &mut dyn Executor, compare: &Arc<CompareExec>| {
         let reader = child
             .union_scan_reader()
-            .and_then(|reader| reader.downcast_mut::<crate::index_reader::IndexReaderExecutor>())
-            .ok_or_else(|| crate::ExecError::internal("unexpected union scan children"))?;
+            .and_then(|reader| reader.downcast_ref::<crate::index_reader::IndexReaderExecutor>())
+            .ok_or_else(unexpected_child)?;
         let (kv_ranges, output_offsets) = reader.kv_ranges_and_output_offsets();
-        let mut mem_reader = crate::mem_reader::MemIndexReader::new(
+        MemIndexReader::new(
+            buffer.clone(),
             meta.clone(),
-            kv_ranges.iter().map(|range| (range.start_key.clone(), range.end_key.clone())).collect(),
+            kv_ranges.to_vec(),
             output_offsets.iter().map(|offset| *offset as usize).collect(),
             phys_tbl_id_idx,
             // Go `us.partitionIDMap = x.partitionIDMap`.
             reader.partition_id_map().clone(),
             conditions.clone(),
             ctx.clone(),
-            ctx.location(),
             compare.desc,
-            keep_order,
-            compare.need_extra_sorting,
-        );
-        let rows = mem_reader
-            .get_mem_rows(&*mem_buf_snap, Some(compare))
-            .map_err(crate::union_scan::from_mem_reader_error)?;
-        Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
+            extra_sorting(keep_order, compare),
+        )
+        .get_mem_rows_iter()
     }))
 }
 
@@ -1791,128 +1097,63 @@ pub(crate) fn build_mem_index_reader(
 /// `groupedKVRanges`), then the buffered rows of those handles, decoded over
 /// its `columns`.
 pub(crate) fn build_mem_index_lookup_reader(
-    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
-    table: tidb_model::GoShared<tidb_model::TableInfo>,
+    buffer: TxnMemBuffer,
+    table: GoShared<TableInfo>,
     index_id: i64,
-    conditions: Vec<tidb_expr::expression::Expression>,
+    conditions: Vec<Expression>,
     schema: &Schema,
     ctx: &crate::StmtContext,
     keep_order: bool,
-) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
+) -> Result<BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
-    let index = table
-        .read()
-        .indices
-        .iter_deref()
-        .find(|index| index.read().id == index_id)
-        .map(|index| index.read().clone())
-        .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
-    let meta = crate::mem_reader::IndexDecodeMeta::new(&table.read(), &index, tidb_datatype::new_collation_enabled());
+    let meta = index_decode_meta(&table.read(), index_id)?;
     let ctx = ctx.clone();
-    Ok(Box::new(move |child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
+    Ok(Box::new(move |child: &mut dyn Executor, compare: &Arc<CompareExec>| {
         let reader = child
             .union_scan_reader()
-            .and_then(|reader| reader.downcast_mut::<crate::index_lookup::IndexLookUpExecutor>())
-            .ok_or_else(|| crate::ExecError::internal("unexpected union scan children"))?;
-        let partition_id_map = reader.partition_id_map().clone();
+            .and_then(|reader| reader.downcast_ref::<crate::index_lookup::IndexLookUpExecutor>())
+            .ok_or_else(unexpected_child)?;
         let (groups, columns) = reader.grouped_kv_ranges_and_columns();
-        // Go's `memIdxReader`: the index entries' handles (`outputOffset`
-        // is the handle's), no conditions, ascending, a global index's of
-        // the union scan's `partitionIDMap`.
-        let mut idx_reader = crate::mem_reader::MemIndexReader::new(
-            meta.clone(),
-            Vec::new(),
-            vec![meta.index_columns],
-            None,
-            partition_id_map,
-            Vec::new(),
-            ctx.clone(),
-            ctx.location(),
-            false,
-            false,
-            false,
-        );
-        let mut tbl_kv_ranges = Vec::new();
-        let mut num_handles = 0;
-        for (physical_table_id, ranges) in groups {
-            idx_reader.set_kv_ranges(ranges.iter().map(|range| (range.start_key.clone(), range.end_key.clone())).collect());
-            let handles = idx_reader.get_mem_rows_handle(&*mem_buf_snap).map_err(crate::union_scan::from_mem_reader_error)?;
-            if handles.is_empty() {
-                continue;
-            }
-            num_handles += handles.len();
-            // A global index's handle is Go's `PartitionHandle`, whose rows
-            // `TableHandlesToKVRanges` reads in its partition.
-            let handles = handles
-                .into_iter()
-                .map(|handle| {
-                    let inner = match handle.handle {
-                        tidb_table::tables::TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(value)),
-                        tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
-                            .map(tidb_kv::Handle::Common)
-                            .map_err(|error| crate::ExecError::internal(format!("{error:?}")))?,
-                    };
-                    Ok(match handle.partition_id {
-                        Some(partition_id) => tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(partition_id, Some(inner))),
-                        None => inner,
-                    })
-                })
-                .collect::<Result<Vec<_>, crate::ExecError>>()?;
-            let (ranges, _) = tidb_distsql::table_handles_to_kv_ranges(physical_table_id, &handles);
-            tbl_kv_ranges.extend(ranges.into_iter().map(|range| (range.start_key, range.end_key)));
+        MemIndexLookUpReader {
+            table: table.clone(),
+            columns: columns.to_vec(),
+            conditions: conditions.clone(),
+            idx_reader: MemIndexReader::of_handles(
+                buffer.clone(),
+                meta.clone(),
+                reader.partition_id_map().clone(),
+                ctx.clone(),
+                false,
+            ),
+            grouped_kv_ranges: groups.into_iter().map(|(id, ranges)| (id, ranges.to_vec())).collect(),
+            desc: compare.desc,
+            sort: extra_sorting(keep_order, compare),
         }
-        if num_handles == 0 {
-            return Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(Vec::new())) as Box<dyn crate::mem_reader::MemRowsIter>);
-        }
-        // Go reverses the ranges for a descending read; `MemTableReader::new`
-        // does that.
-        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.location());
-        let mut mem_reader = crate::mem_reader::MemTableReader::new(
-            decoder,
-            tbl_kv_ranges,
-            conditions.clone(),
-            ctx.clone(),
-            compare.desc,
-            keep_order,
-            compare.need_extra_sorting,
-        );
-        let rows = mem_reader.get_mem_rows(&*mem_buf_snap, Some(compare)).map_err(crate::union_scan::from_mem_reader_error)?;
-        Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
+        .get_mem_rows_iter()
     }))
-}
-
-/// Go `UnionIter(memBuffer, cacheTable)`: the buffer's entries over the
-/// cached rows, its tombstones hiding theirs.
-pub(crate) fn union_cache_under_buffer(
-    cache: &tidb_kv::mem_buffer::MemBufferSnapshot,
-    buffer: &tidb_kv::mem_buffer::MemBufferSnapshot,
-) -> Arc<tidb_kv::mem_buffer::MemBufferSnapshot> {
-    let mut entries = cache.entries.clone();
-    entries.extend(buffer.entries.iter().map(|(key, value)| (key.clone(), value.clone())));
-    Arc::new(tidb_kv::mem_buffer::MemBufferSnapshot { entries })
 }
 
 /// Go `getSnapIter`'s `TemporaryTableData`: the session's temporary-table
 /// entries over `ranges`, when the session has any.
 pub(crate) fn temporary_table_snapshot(
     ctx: &crate::StmtContext,
-    ranges: &[(tidb_kv::Key, tidb_kv::Key)],
-) -> Result<Option<Arc<tidb_kv::mem_buffer::MemBufferSnapshot>>, DriverError> {
+    ranges: &[(Key, Key)],
+) -> Result<Option<Arc<MemBufferSnapshot>>, DriverError> {
     let Some(data) = ctx.temporary_table_data() else {
         return Ok(None);
     };
     let storage_err = |error: tidb_kv::storage::StorageError| DriverError::unsupported(format!("{error:?}"));
     let mut data = data.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut entries = std::collections::BTreeMap::new();
+    let mut entries = Vec::new();
     for (start, end) in ranges {
         let mut iter = data.iter(Some(start), Some(end)).map_err(storage_err)?;
         while iter.valid() {
-            entries.insert(iter.key().as_bytes().to_vec(), iter.value().to_vec());
+            entries.push((iter.key().clone(), iter.value().to_vec()));
             iter.next().map_err(storage_err)?;
         }
         iter.close();
     }
-    Ok(Some(Arc::new(tidb_kv::mem_buffer::MemBufferSnapshot { entries })))
+    Ok(Some(Arc::new(MemBufferSnapshot::new(entries))))
 }
 
 #[cfg(test)]
@@ -1923,7 +1164,7 @@ mod tests {
     fn legacy_record_decoding_keeps_wide_bytes_and_fills_missing_columns() {
         use tidb_datatype::{FieldType, FieldTypeCode};
         use tidb_model::{column::{ColumnInfo, EXTRA_HANDLE_ID}, go_runtime::GoShared, TableInfo};
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
 
         let columns = [
             (7, FieldTypeCode::Blob),
@@ -1937,161 +1178,74 @@ mod tests {
         }));
         let zone = tidb_datatype::SessionTimeZone::utc();
         let decoder = MemTableDecoder::new(&TableInfo::default(), &columns, zone.clone());
-        let key = encode_row_key_with_handle(5, &RecordHandle::Int(17));
+        let key = Key::from_bytes(encode_row_key_with_handle(5, &TableHandle::Int(17)));
         let value = Datum::Bytes(vec![0xff; 65_536]);
-        let encoded = tidb_tablecodec::encode_old_table_row(
-            Some(&zone),
-            std::slice::from_ref(&value),
-            &[7],
-        )
+        let encoded = tidb_tablecodec::encode_old_table_row(Some(&zone), std::slice::from_ref(&value), &[7])
         .unwrap();
-        let (handle, decoded) = decoder.decode_record(&crate::StmtContext::default(), &key, &encoded).unwrap();
-        assert_eq!(handle, TableHandle::Int(17));
+        let decoded = decoder.decode_record_key_value(&crate::StmtContext::default(), &key, &encoded).unwrap();
         assert_eq!(decoded[0].go_bytes(), value.go_bytes());
         assert_eq!(&decoded[1..], &[Datum::Null, Datum::Int(17)]);
 
-        let (_, empty) = decoder.decode_record(&crate::StmtContext::default(), &key, &[tidb_codec::NIL_FLAG]).unwrap();
+        let empty = decoder.decode_record_key_value(&crate::StmtContext::default(), &key, &[tidb_codec::NIL_FLAG]).unwrap();
         assert_eq!(empty, [Datum::Null, Datum::Null, Datum::Int(17)]);
     }
 
-    /// A [`MemBufferSource`] over a sorted map, with an optional second source
-    /// standing in for Go's `cacheTable`/`TemporaryTableData`.
-    ///
-    /// WRITTEN test support: Go's own coverage of these readers runs entirely
-    /// through `testkit` against a real transaction (`pkg/executor/union_scan_test.go`),
-    /// which has no dependency-closed counterpart here.
-    #[derive(Default)]
-    struct TestBuffer {
-        dirty: BTreeMap<Key, Vec<u8>>,
-        cache: Option<BTreeMap<Key, Vec<u8>>>,
+    fn key(name: &str) -> Key {
+        Key::from_bytes(name.as_bytes().to_vec())
     }
 
-    fn key(bytes: &[u8]) -> Key {
-        Key::from_bytes(bytes.to_vec())
+    fn range(start: &str, end: &str) -> KeyRange {
+        KeyRange { start_key: key(start), end_key: key(end) }
     }
 
-    fn collect(map: &BTreeMap<Key, Vec<u8>>, start: &Key, end: &Key, reverse: bool) -> VecScanIter {
-        let mut entries: Vec<(Key, Vec<u8>)> = map
-            .range(start.clone()..end.clone())
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        if reverse {
-            entries.reverse();
-        }
-        VecScanIter::new(entries)
+    fn snapshot(entries: &[(&str, &str)]) -> Arc<MemBufferSnapshot> {
+        Arc::new(MemBufferSnapshot::new(
+            entries.iter().map(|(name, value)| (key(name), value.as_bytes().to_vec())).collect(),
+        ))
     }
 
-    impl MemBufferSource for TestBuffer {
-        fn snapshot_iter(
-            &self,
-            start: &Key,
-            end: &Key,
-            reverse: bool,
-        ) -> Result<Box<dyn ScanIter>, MemReaderError> {
-            Ok(Box::new(collect(&self.dirty, start, end, reverse)))
-        }
-
-        fn snap_cache_iter(
-            &self,
-            start: &Key,
-            end: &Key,
-            reverse: bool,
-        ) -> Result<Option<Box<dyn ScanIter>>, MemReaderError> {
-            Ok(self
-                .cache
-                .as_ref()
-                .map(|cache| Box::new(collect(cache, start, end, reverse)) as Box<dyn ScanIter>))
-        }
-    }
-
-    fn drain(
-        source: &TestBuffer,
-        ranges: &[MemKeyRange],
-        reverse: bool,
-    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+    fn drain(buffer: &TxnMemBuffer, kv_ranges: &[KeyRange], reverse: bool) -> Vec<(String, String)> {
         let mut seen = Vec::new();
-        iter_txn_mem_buffer(source, ranges, reverse, |key, value| {
-            seen.push((key_bytes(key).to_vec(), value.to_vec()));
+        iter_txn_mem_buffer(buffer, kv_ranges, reverse, |key, value| {
+            let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+            seen.push((text(key.as_bytes()), text(value)));
             Ok(())
         })
         .unwrap();
         seen
     }
 
-    fn whole_range() -> Vec<MemKeyRange> {
-        vec![(key(b"a"), key(b"z"))]
+    fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+        entries.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
     }
 
-    /// The overlay case the file exists for: within one transaction a row is
-    /// ADDED, another is MODIFIED, and a third is DELETED.
+    /// Within one transaction a row is ADDED, another is MODIFIED, and a
+    /// third is DELETED, which writes its key with an EMPTY value.
     #[test]
     fn added_and_modified_rows_are_returned_and_deleted_rows_are_skipped() {
-        let mut dirty = BTreeMap::new();
-        dirty.insert(key(b"k1"), b"added".to_vec());
-        dirty.insert(key(b"k2"), b"modified".to_vec());
-        // A DELETE writes the key with an EMPTY value.
-        dirty.insert(key(b"k3"), Vec::new());
-        let source = TestBuffer { dirty, cache: None };
-
-        assert_eq!(
-            drain(&source, &whole_range(), false),
-            vec![
-                (b"k1".to_vec(), b"added".to_vec()),
-                (b"k2".to_vec(), b"modified".to_vec()),
-            ],
-            "the tombstone at k3 is never handed to the row decoder"
-        );
+        let buffer = TxnMemBuffer {
+            mem_buffer: snapshot(&[("k1", "added"), ("k2", "modified"), ("k3", "")]),
+            snap_cache: None,
+        };
+        assert_eq!(drain(&buffer, &[range("a", "z")], false), pairs(&[("k1", "added"), ("k2", "modified")]));
+        assert!(drain(&buffer, &[range("l", "z")], false).is_empty());
+        assert!(drain(&buffer, &[], false).is_empty());
     }
 
-    /// The streaming cursor must apply the same tombstone rule as the batch
-    /// walk, since `UnionScanExec` may take either path.
-    #[test]
-    fn the_streaming_cursor_skips_tombstones_too() {
-        let mut dirty = BTreeMap::new();
-        dirty.insert(key(b"k1"), Vec::new());
-        dirty.insert(key(b"k2"), b"live".to_vec());
-        let source = TestBuffer { dirty, cache: None };
-
-        let mut iter = TxnMemBufferIter::new(&source, whole_range(), false);
-        let mut live = Vec::new();
-        while iter.valid() {
-            let value = iter.value().to_vec();
-            let seen = key_bytes(iter.key()).to_vec();
-            iter.advance().unwrap();
-            if value.is_empty() {
-                continue;
-            }
-            live.push((seen, value));
-        }
-        iter.close();
-        assert_eq!(live, vec![(b"k2".to_vec(), b"live".to_vec())]);
-    }
-
-    /// Go's union puts the buffer OVER the cached/temporary-table source, so
-    /// a key written by this transaction wins, and a key it deleted is gone
-    /// even though the cache still has it.
+    /// Go's union puts the buffer OVER the cached or temporary table's
+    /// source: a key written by this transaction wins, and a key it deleted
+    /// is gone even though the source still has it. A temporary table's
+    /// source has tombstones of its own.
     #[test]
     fn the_buffer_shadows_the_cached_table_source() {
-        let mut dirty = BTreeMap::new();
-        dirty.insert(key(b"k2"), b"dirty".to_vec());
-        dirty.insert(key(b"k3"), Vec::new());
-        let mut cache = BTreeMap::new();
-        cache.insert(key(b"k1"), b"cached1".to_vec());
-        cache.insert(key(b"k2"), b"cached2".to_vec());
-        cache.insert(key(b"k3"), b"cached3".to_vec());
-        let source = TestBuffer {
-            dirty,
-            cache: Some(cache),
+        let buffer = TxnMemBuffer {
+            mem_buffer: snapshot(&[("k2", "dirty"), ("k3", "")]),
+            snap_cache: Some(snapshot(&[("k1", "cached1"), ("k2", "cached2"), ("k3", "cached3"), ("k4", "")])),
         };
-
-        assert_eq!(
-            drain(&source, &whole_range(), false),
-            vec![
-                (b"k1".to_vec(), b"cached1".to_vec()),
-                (b"k2".to_vec(), b"dirty".to_vec()),
-            ],
-            "k2 takes the transaction's value and k3's deletion hides the cached row"
-        );
+        let expected = [("k1", "cached1"), ("k2", "dirty")];
+        assert_eq!(drain(&buffer, &[range("a", "z")], false), pairs(&expected));
+        let reversed = [("k2", "dirty"), ("k1", "cached1")];
+        assert_eq!(drain(&buffer, &[range("a", "z")], true), pairs(&reversed));
     }
 
     /// Ranges are walked in list order, and each range in the requested
@@ -2099,153 +1253,11 @@ mod tests {
     /// range list depends on.
     #[test]
     fn ranges_are_walked_in_order_and_each_range_honors_the_direction() {
-        let mut dirty = BTreeMap::new();
-        for name in [&b"a1"[..], b"a2", b"b1", b"b2"] {
-            dirty.insert(key(name), name.to_vec());
-        }
-        let source = TestBuffer { dirty, cache: None };
-        let ascending = vec![(key(b"a"), key(b"b")), (key(b"b"), key(b"c"))];
-        let keys: Vec<Vec<u8>> = drain(&source, &ascending, false)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                b"a1".to_vec(),
-                b"a2".to_vec(),
-                b"b1".to_vec(),
-                b"b2".to_vec()
-            ]
-        );
-
-        let descending = vec![(key(b"b"), key(b"c")), (key(b"a"), key(b"b"))];
-        let keys: Vec<Vec<u8>> = drain(&source, &descending, true)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                b"b2".to_vec(),
-                b"b1".to_vec(),
-                b"a2".to_vec(),
-                b"a1".to_vec()
-            ],
-            "a descending read reverses both the range list and each range"
-        );
-    }
-
-    /// An empty range list and a range with no entries both yield nothing
-    /// without opening a cursor the caller can read from.
-    #[test]
-    fn an_empty_read_produces_no_rows() {
-        let source = TestBuffer::default();
-        assert!(drain(&source, &whole_range(), false).is_empty());
-        assert!(drain(&source, &[], false).is_empty());
-
-        let mut iter = TxnMemBufferIter::new(&source, whole_range(), false);
-        assert!(!iter.valid());
-        iter.close();
-    }
-
-    fn int(value: i64) -> MemHandle {
-        MemHandle::plain(TableHandle::Int(value))
-    }
-
-    /// Go's union keeps every handle any partial plan produced; the result is
-    /// in handle order because `kv.HandleMap` iteration is.
-    #[test]
-    fn an_index_merge_union_keeps_every_handle_in_handle_order() {
-        let handles = merge_handles(&[vec![int(3), int(1)], vec![int(2), int(3)]], false, false);
-        assert_eq!(handles, vec![int(1), int(2), int(3)]);
-    }
-
-    /// An intersection keeps only the handles EVERY partial plan produced.
-    #[test]
-    fn an_index_merge_intersection_keeps_only_shared_handles() {
-        let handles = merge_handles(&[vec![int(1), int(2)], vec![int(2), int(3)]], true, false);
-        assert_eq!(handles, vec![int(2)]);
-    }
-
-    /// In partition mode a bare handle picks up the range group's physical id,
-    /// which is what keeps two partitions' identical row ids distinct.
-    #[test]
-    fn partition_mode_tags_bare_handles_with_the_physical_table_id() {
-        let handles = merge_handles(&[vec![int(7)]], false, true);
-        assert_eq!(
-            handles,
-            vec![MemHandle::in_partition(100, TableHandle::Int(7))]
-        );
-    }
-
-    /// Reproduces `getHandles` over stubbed partial readers, since building
-    /// real ones needs encoded index entries.
-    fn merge_handles(
-        per_reader: &[Vec<MemHandle>],
-        is_intersection: bool,
-        partition_mode: bool,
-    ) -> Vec<MemHandle> {
-        let mut counts: BTreeMap<MemHandle, usize> = BTreeMap::new();
-        for reader_handles in per_reader {
-            for handle in reader_handles {
-                let mut handle = handle.clone();
-                if handle.partition_id.is_none() && partition_mode {
-                    handle.partition_id = Some(100);
-                }
-                *counts.entry(handle).or_insert(0) += 1;
-            }
-        }
-        let readers = per_reader.len();
-        counts
-            .into_iter()
-            .filter(|(_, count)| !is_intersection || *count == readers)
-            .map(|(handle, _)| handle)
-            .collect()
-    }
-
-    struct ByFirstColumn;
-
-    impl RowComparator for ByFirstColumn {
-        fn compare(&self, left: &[Datum], right: &[Datum]) -> Result<Ordering, MemReaderError> {
-            match (&left[0], &right[0]) {
-                (Datum::Int(a), Datum::Int(b)) => Ok(a.cmp(b)),
-                _ => Err(MemReaderError::Unsupported("only int rows are compared")),
-            }
-        }
-    }
-
-    /// `keepOrder && needExtraSorting` re-sorts the collected rows; without a
-    /// comparator the buffer order is kept unchanged.
-    #[test]
-    fn extra_sorting_orders_the_collected_rows() {
-        let mut rows = vec![
-            vec![Datum::Int(3)],
-            vec![Datum::Int(1)],
-            vec![Datum::Int(2)],
-        ];
-        sort_rows(&mut rows, Some(&ByFirstColumn)).unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                vec![Datum::Int(1)],
-                vec![Datum::Int(2)],
-                vec![Datum::Int(3)]
-            ]
-        );
-
-        let mut unchanged = vec![vec![Datum::Int(3)], vec![Datum::Int(1)]];
-        sort_rows(&mut unchanged, None).unwrap();
-        assert_eq!(unchanged, vec![vec![Datum::Int(3)], vec![Datum::Int(1)]]);
-    }
-
-    /// `defaultRowsIter` hands rows out once, in order, then reports the end.
-    #[test]
-    fn the_default_rows_iterator_drains_once() {
-        let mut iter = DefaultRowsIter::new(vec![vec![Datum::Int(1)], vec![Datum::Int(2)]]);
-        assert_eq!(iter.next_row().unwrap(), Some(vec![Datum::Int(1)]));
-        assert_eq!(iter.next_row().unwrap(), Some(vec![Datum::Int(2)]));
-        assert_eq!(iter.next_row().unwrap(), None);
-        iter.close();
+        let entries = [("a1", "1"), ("a2", "2"), ("b1", "3"), ("b2", "4")];
+        let buffer = TxnMemBuffer { mem_buffer: snapshot(&entries), snap_cache: None };
+        assert_eq!(drain(&buffer, &[range("a", "b"), range("b", "c")], false), pairs(&entries));
+        let mut descending = pairs(&entries);
+        descending.reverse();
+        assert_eq!(drain(&buffer, &[range("b", "c"), range("a", "b")], true), descending);
     }
 }

@@ -126,5 +126,5 @@ fn restored_database_query() {
 /// Go `mergeQuerys`.
 #[test]
 fn merged_batch_query() {
-    assert_eq!(merge_queries(&["a".into(), "b".into()]), "a;b;");
+    assert_eq!(merge_querys(&["a".into(), "b".into()]), "a;b;");
 }

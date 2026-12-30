@@ -18,38 +18,19 @@
 //! [`CompareFunctionClass`] is Go `compareFunctionClass`: `refineArgs`, then
 //! `GetAccurateCmpType` over the refined arguments, then `generateCmpSigs`.
 
-use crate::builtin_arithmetic::numeric_return_field_type;
 use crate::builtin_ext::GlCmpStringMode;
 use crate::constant::Constant;
 use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
 use std::cmp::Ordering;
-use tidb_ast::BinaryOp;
+use tidb_ast::Op;
 use tidb_datatype::{CollationCollator as _, Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
 
-/// The result `FieldType` Go's `compareFunctionClass.getFunction` derives, for
-/// the comparison scalar-function `name` (`eq`/`nulleq`/`ne`/`lt`/`le`/`gt`/
-/// `ge`). Returns `None` for any other function name.
+/// Go `symmetricOp`: `a op b` is equal to `b symmetricOp a`. `None` for a
+/// function that is no comparison.
 #[must_use]
-pub fn infer_compare_type(name: &str) -> Option<FieldType> {
-    match name {
-        "eq" | "nulleq" | "ne" | "lt" | "le" | "gt" | "ge" => {
-            let mut ret = numeric_return_field_type(EvalType::Int);
-            // generateCmpSigs: bf.tp.SetFlen(1).
-            ret.set_flen(1);
-            // All comparison names are in Go's booleanFunctions map.
-            ret.add_flags(FieldTypeFlags::IS_BOOLEAN);
-            Some(ret)
-        }
-        _ => None,
-    }
-}
-
-/// The comparison operators `refineArgs` runs for, and the operator each
-/// becomes when the constant is on the LEFT (Go `symmetricOp`,
-/// `pkg/expression/builtin_compare.go`).
-fn symmetric_op(name: &str) -> Option<&'static str> {
+pub fn symmetric_op(name: &str) -> Option<&'static str> {
     Some(match name {
         "lt" => "gt",
         "gt" => "lt",
@@ -478,7 +459,7 @@ fn allow_comparison_refinement(ctx: &dyn Columns, args: &[Expression], op: &str)
 /// MySQL's `NULL <=> non-NULL` result by replacing the comparison with
 /// `0 <=> 1`. The cast is deliberately performed once while the expression
 /// is built, so its truncation warning is not repeated for every input row.
-fn rewrite_invalid_duration_null_eq(
+fn handle_duration_type_comparison_for_null_eq(
     left: &mut Expression,
     right: &mut Expression,
     ctx: &dyn Columns,
@@ -784,24 +765,6 @@ fn adjust_year_in_place(side: &mut Expression) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn comparisons_are_boolean_longlong_flen1() {
-        for name in ["eq", "nulleq", "ne", "lt", "le", "gt", "ge"] {
-            let ret = infer_compare_type(name).unwrap();
-            assert_eq!(ret.code(), FieldTypeCode::LongLong, "{name}");
-            assert_eq!(ret.flen(), 1, "{name}");
-            assert!(!ret.is_unsigned(), "{name}");
-            assert_ne!(ret.flags() & FieldTypeFlags::IS_BOOLEAN, 0, "{name}");
-            assert_ne!(ret.flags() & FieldTypeFlags::BINARY, 0, "{name}");
-        }
-    }
-
-    #[test]
-    fn non_comparison_name_is_none() {
-        assert!(infer_compare_type("plus").is_none());
-        assert!(infer_compare_type("and").is_none());
-    }
 
     /// A warning sink, because the count and the text of what the refinement
     /// raises IS half of what is being ported: the values below all round
@@ -1293,7 +1256,7 @@ mod tests {
         let expr = crate::new_function::new_function_base(
             &sink,
             op,
-            infer_compare_type(op).unwrap(),
+            FieldType::new(FieldTypeCode::LongLong),
             vec![left, right],
         )
         .unwrap();
@@ -1387,7 +1350,7 @@ mod tests {
             crate::new_function::new_function_base(
                 &StrictSink,
                 "nulleq",
-                infer_compare_type("nulleq").unwrap(),
+                FieldType::new(FieldTypeCode::LongLong),
                 vec![duration_column(), string_constant("not-a-time")],
             ),
             Err(EvalError::TruncatedWrongValue(_))
@@ -1474,11 +1437,11 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+            fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
                 if order == 0 {
                     Ok(self.0.clone())
                 } else {
-                    Err(EvalError::Unsupported("unbound prepared parameter"))
+                    Err(EvalError::ParamIndexExceedParamCounts)
                 }
             }
         }
@@ -1734,8 +1697,8 @@ fn base_cmp_type(left: &FieldType, right: &FieldType) -> EvalType {
 /// comparison of these two operands is EVALUATED in, which is also the domain
 /// each side is cast into before the comparison runs.
 ///
-/// This is not the comparison's RESULT type -- that is always the ETInt of
-/// [`infer_compare_type`]. It is the domain, and any caller that has to
+/// This is not the comparison's RESULT type, which is always ETInt. It is the
+/// domain, and any caller that has to
 /// reproduce the comparison's own equality relation (rather than just run it)
 /// needs it: two values distinct in their own type can be EQUAL here, since
 /// `blob <cmp> int` compares as REAL and `'gO'` and `'W'` are both `0`.
@@ -2112,7 +2075,7 @@ impl CompareFunctionClass {
         let [left, right] = args.as_mut_slice() else {
             unreachable!("verifyArgs admits two arguments")
         };
-        if name == "nulleq" && rewrite_invalid_duration_null_eq(left, right, columns)? {
+        if name == "nulleq" && handle_duration_type_comparison_for_null_eq(left, right, columns)? {
             return Ok(());
         }
         let mirrored = symmetric_op(name).expect("a comparison operator");
@@ -2207,14 +2170,14 @@ impl crate::builtin::FunctionClass for CompareFunctionClass {
 /// Go `resOfLT`, `resOfLE`, `resOfGT`, `resOfGE`, `resOfEQ` and `resOfNE`.
 /// `<=>` is an equality: the comparers order two NULLs equal.
 #[inline]
-pub(crate) fn res_of(op: BinaryOp, order: Ordering) -> bool {
+pub(crate) fn res_of(op: Op, order: Ordering) -> bool {
     match op {
-        BinaryOp::Lt => order.is_lt(),
-        BinaryOp::Le => order.is_le(),
-        BinaryOp::Gt => order.is_gt(),
-        BinaryOp::Ge => order.is_ge(),
-        BinaryOp::Eq | BinaryOp::NullEq => order.is_eq(),
-        BinaryOp::Ne => order.is_ne(),
+        Op::Lt => order.is_lt(),
+        Op::Le => order.is_le(),
+        Op::Gt => order.is_gt(),
+        Op::Ge => order.is_ge(),
+        Op::Eq | Op::NullEq => order.is_eq(),
+        Op::Ne => order.is_ne(),
         _ => unreachable!("{op:?} is not a comparison"),
     }
 }
@@ -2224,7 +2187,7 @@ pub(crate) fn res_of(op: BinaryOp, order: Ordering) -> bool {
 /// `<=>` NULL.
 pub(crate) fn eval_comparison(
     function: &ScalarFunction,
-    op: BinaryOp,
+    op: Op,
     domain: EvalType,
     ctx: &dyn Columns,
     row: tidb_chunk::row::Row<'_>,
@@ -2234,7 +2197,7 @@ pub(crate) fn eval_comparison(
     };
     let compare = CompareFunc::of(domain, function.derived_collation());
     let (order, is_null) = compare.compare(ctx, lhs, rhs, row, row)?;
-    if is_null && op != BinaryOp::NullEq {
+    if is_null && op != Op::NullEq {
         return Ok(Datum::Null);
     }
     Ok(Datum::Int(i64::from(res_of(op, order))))
@@ -2272,7 +2235,7 @@ pub(crate) fn extremum(
             EvalType::String => {
                 let mut text = eval_string(value)?.unwrap_or_default();
                 if cmp_as_time {
-                    text = crate::builtin_ext::time_conversion_for_gl(cmp_as_date, text, ctx)?;
+                    text = crate::builtin_ext::do_time_conversion_for_gl(cmp_as_date, text, ctx)?;
                 }
                 Ok(Datum::new_string_datum(text))
             }
@@ -2282,7 +2245,7 @@ pub(crate) fn extremum(
     let mut best = read(&values[0])?;
     for value in &values[1..] {
         let value = read(value)?;
-        if crate::compare_datums_with_collation(&value, &best, collation)? == want {
+        if crate::compare_datums(&value, &best, collation)? == want {
             best = value;
         }
     }
@@ -2441,7 +2404,7 @@ impl CompareFunc {
                 eval_string_bytes(lhs)?.unwrap_or_default(),
                 eval_string_bytes(rhs)?.unwrap_or_default(),
             )),
-            _ => crate::compare_datums_with_collation(lhs, rhs, tidb_charset::Collation::Binary),
+            _ => crate::compare_datums(lhs, rhs, tidb_charset::Collation::Binary),
         }
     }
 

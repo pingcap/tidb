@@ -246,8 +246,8 @@ fn test_partial_result_4_distinct_agg_vector() {
 
     // first row
     {
-        use crate::func_first_row::{FirstRow, FirstRowKind, PartialResult4FirstRow};
-        let agg_func = FirstRow { base: base(), kind: FirstRowKind::VectorFloat32 };
+        use crate::func_first_row::{FirstRow, PartialResult4FirstRow};
+        let agg_func = FirstRow { base: base(), kind: crate::agg_func::ValueKind::VectorFloat32 };
         let mut pr = new_agg_partial_result(&agg_func);
         *partial::<PartialResult4FirstRow>(&mut pr) = PartialResult4FirstRow {
             is_null: false,
@@ -262,8 +262,8 @@ fn test_partial_result_4_distinct_agg_vector() {
 
     // max min
     {
-        use crate::func_max_min::{MaxMin, MaxMinKind, PartialResult4MaxMin};
-        let agg_func = MaxMin { base: base(), is_max: true, kind: MaxMinKind::VectorFloat32, collation: tidb_charset::Collation::DEFAULT };
+        use crate::func_max_min::{MaxMin, PartialResult4MaxMin};
+        let agg_func = MaxMin { base: base(), is_max: true, kind: crate::agg_func::ValueKind::VectorFloat32, collation: tidb_charset::Collation::DEFAULT };
         let mut pr = new_agg_partial_result(&agg_func);
         partial::<PartialResult4MaxMin>(&mut pr).val = Some(Datum::VectorFloat32(vector.clone()));
         let mut restored = round_trip_agg_partial_result(&agg_func, &mut pr);

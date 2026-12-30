@@ -19,7 +19,7 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::{Expression, SharedScalarFunction};
 use tidb_hack::shared::Shared;
 use tidb_kv::store_type::StoreType;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::LogicalJoin;
 use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_property::PhysicalProperty;
@@ -31,7 +31,7 @@ use crate::{base_physical_join_memory_usage, runtime_filter, BasePhysicalPlan};
 /// leaves a full outer join on V1.
 #[must_use]
 pub fn can_use_hash_join_v2(
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     left_join_keys: &[Column],
     is_null_eq: &[bool],
     has_na_join_keys: bool,
@@ -42,7 +42,7 @@ pub fn can_use_hash_join_v2(
         return false;
     }
     // Neither a null aware join, nor a cross join, nor NullEQ is supported yet.
-    join_type != LogicalJoinType::FullOuter
+    join_type != JoinType::FullOuter
         && !has_na_join_keys
         && !left_join_keys.is_empty()
         && !is_null_eq.contains(&true)
@@ -50,7 +50,7 @@ pub fn can_use_hash_join_v2(
 
 /// Go `IsGAForHashJoinV2`.
 fn is_ga_for_hash_join_v2(
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     left_join_keys: &[Column],
     is_null_eq: &[bool],
     has_na_join_keys: bool,
@@ -60,11 +60,11 @@ fn is_ga_for_hash_join_v2(
         && !is_null_eq.contains(&true)
         && matches!(
             join_type,
-            LogicalJoinType::Inner
-                | LogicalJoinType::LeftOuter
-                | LogicalJoinType::RightOuter
-                | LogicalJoinType::Semi
-                | LogicalJoinType::AntiSemi
+            JoinType::Inner
+                | JoinType::LeftOuter
+                | JoinType::RightOuter
+                | JoinType::Semi
+                | JoinType::AntiSemi
         )
 }
 
@@ -77,7 +77,7 @@ pub struct PhysicalHashJoin {
     /// candidate is created and retained as part of the cached plan.
     pub concurrency: usize,
     /// Go `BasePhysicalJoin.JoinType`.
-    pub join_type: LogicalJoinType,
+    pub join_type: JoinType,
     /// Go `BasePhysicalJoin.InnerChildIdx`.
     pub inner_child_idx: usize,
     /// Go `PhysicalHashJoin.UseOuterToBuild`.
@@ -117,7 +117,7 @@ impl Default for PhysicalHashJoin {
         Self {
             base: BasePhysicalPlan::default(),
             concurrency: 5,
-            join_type: LogicalJoinType::Inner,
+            join_type: JoinType::Inner,
             inner_child_idx: 1,
             use_outer_to_build: false,
             left_join_keys: Vec::new(),

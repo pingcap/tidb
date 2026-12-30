@@ -24,36 +24,6 @@
 
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 
-/// A restricted operation without a retained SQL session starts with the
-/// global values a new system session would inherit.
-pub fn restricted_transaction_options(
-    globals: &tidb_domain::global_sysvars::GlobalSysvars,
-) -> tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions {
-    options_from_getter(|name| {
-        globals
-            .get(name)
-            .expect("transaction options are registered")
-    })
-}
-
-fn options_from_getter<V: AsRef<str>>(
-    get: impl Fn(&str) -> V,
-) -> tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions {
-    use tidb_variable::varsutil::{tidb_opt_assertion_level, AssertionLevel};
-    use tidb_vardef::tidb_vars::{
-        TIDB_ENABLE1_PC, TIDB_ENABLE_ASYNC_COMMIT, TIDB_TXN_ASSERTION_LEVEL,
-    };
-    options_from_values(
-        get(TIDB_ENABLE_ASYNC_COMMIT).as_ref(),
-        get(TIDB_ENABLE1_PC).as_ref(),
-        match tidb_opt_assertion_level(get(TIDB_TXN_ASSERTION_LEVEL).as_ref()) {
-            AssertionLevel::Off => tidb_proto::KvrpcAssertionLevel::Off,
-            AssertionLevel::Fast => tidb_proto::KvrpcAssertionLevel::Fast,
-            AssertionLevel::Strict => tidb_proto::KvrpcAssertionLevel::Strict,
-        },
-    )
-}
-
 /// Reads only the transaction assertion level without allocating full options.
 #[must_use]
 pub fn assertion_level_on_txn_active(
@@ -137,7 +107,7 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
 
 /// The options built from the three session values a transaction captures;
 /// shared with the restricted operations that have no session.
-pub fn options_from_values(
+fn options_from_values(
     async_commit: &str,
     one_pc: &str,
     assertion_level: tidb_proto::KvrpcAssertionLevel,
@@ -152,7 +122,6 @@ pub fn options_from_values(
         temporary_tables: None,
         entry_size_limit: 0,
         guarantee_linearizability: true,
-        low_resolution_tso: false,
         backoff_lock_fast: tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
         backoff_weight: tikv_client::kv::DEF_BACKOFF_WEIGHT,
         disable_txn_file: false,

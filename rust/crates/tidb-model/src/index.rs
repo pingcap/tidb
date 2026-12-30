@@ -107,7 +107,7 @@ pub fn gen_unique_changing_index_name(table: &TableInfo, index: &IndexInfo) -> S
 }
 
 pub use tidb_ast::index_full_text::{
-    full_text_ngram_granularity, full_text_parser_sql_name, full_text_parser_type,
+    full_text_ngram_granularity, sql_name, full_text_parser_type,
     get_full_text_ngram_granularity_by_sql_name, get_full_text_parser_type_by_name,
     get_full_text_parser_type_by_sql_name, DEFAULT_FULL_TEXT_NGRAM_GRANULARITY,
     DEFAULT_FULL_TEXT_NGRAM_LOWER_CASE, DEFAULT_FULL_TEXT_NGRAM_MAX_GRAM,
@@ -1308,14 +1308,14 @@ mod tests {
     #[test]
     fn full_text_parser_names() {
         assert_eq!(
-            full_text_parser_sql_name(full_text_parser_type::STANDARD_V1),
+            sql_name(full_text_parser_type::STANDARD_V1),
             "STANDARD"
         );
         assert_eq!(
-            full_text_parser_sql_name(full_text_parser_type::MULTILINGUAL_V1),
+            sql_name(full_text_parser_type::MULTILINGUAL_V1),
             "MULTILINGUAL"
         );
-        assert_eq!(full_text_parser_sql_name("bogus"), "INVALID");
+        assert_eq!(sql_name("bogus"), "INVALID");
 
         // Reverse, case-insensitive.
         assert_eq!(
@@ -2026,16 +2026,16 @@ mod full_text_index_info_tests {
     /// Go `TestFullTextParserSQLNames`.
     #[test]
     fn test_full_text_parser_sql_names() {
-        for (parser_type, sql_name) in [
+        for (parser_type, name) in [
             (full_text_parser_type::STANDARD_V1, "STANDARD"),
             (full_text_parser_type::MULTILINGUAL_V1, "MULTILINGUAL"),
             (full_text_parser_type::NGRAM_V1, "NGRAM"),
             (full_text_parser_type::EXACT_VALUE_V1, "EXACT"),
             (full_text_parser_type::PATH_HIERARCHY_V1, "PATH_HIERARCHY"),
         ] {
-            assert_eq!(full_text_parser_sql_name(parser_type), sql_name);
-            assert_eq!(get_full_text_parser_type_by_sql_name(sql_name), parser_type);
-            assert_eq!(get_full_text_parser_type_by_sql_name(&sql_name.to_lowercase()), parser_type);
+            assert_eq!(sql_name(parser_type), name);
+            assert_eq!(get_full_text_parser_type_by_sql_name(name), parser_type);
+            assert_eq!(get_full_text_parser_type_by_sql_name(&name.to_lowercase()), parser_type);
             // Go `GetFullTextParserTypeByName` also takes the stored name.
             assert_eq!(get_full_text_parser_type_by_name(&parser_type.to_lowercase()), parser_type);
         }

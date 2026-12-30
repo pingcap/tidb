@@ -34,10 +34,7 @@ fn root_statement_preserves_source_text_and_position() {
 /// `pkg/parser/parser_test.go::TestSQLModeANSIQuotes`.
 #[test]
 fn test_sql_mode_ansi_quotes() {
-    let mode = SqlMode {
-        ansi_quotes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeANSIQuotes;
     for sql in [
         r#"CREATE TABLE "table" ("id" int)"#,
         r#"select * from t "tt""#,
@@ -610,7 +607,7 @@ fn prepared_statements() {
         tidb_ast::Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Execute {
             name: "stmt".to_owned(),
             using: vec![tidb_ast::Expr::Binary(
-                tidb_ast::BinaryOp::Plus,
+                tidb_ast::Op::Plus,
                 Box::new(tidb_ast::Expr::Int("1".into())),
                 Box::new(tidb_ast::Expr::Int("2".into())),
             )],
@@ -776,8 +773,8 @@ fn clustered_primary_key_restore() {
                 table.table_constraints.as_slice(),
                 [tidb_ast::TableConstraint::Index(index)]
                     if index.kind == tidb_ast::IndexConstraintKind::PrimaryKey
-                        && index.options.primary_key_storage
-                            == Some(tidb_ast::PrimaryKeyStorage::Clustered)
+                        && index.options.primary_key_tp
+                            == tidb_ast::PrimaryKeyType::Clustered
             ))
     ));
     let inline_pk = parse("create table t (a int primary key nonclustered)").expect("parse");
@@ -789,7 +786,7 @@ fn clustered_primary_key_restore() {
                 table.columns[0].options.as_slice(),
                 [tidb_ast::ColumnOption::InlineKey(tidb_ast::InlineKeyOption {
                     kind: tidb_ast::InlineKeyKind::Primary {
-                        storage: Some(tidb_ast::PrimaryKeyStorage::NonClustered),
+                        primary_key_tp: tidb_ast::PrimaryKeyType::NonClustered,
                     },
                     global: false,
                 })]
@@ -824,8 +821,8 @@ fn clustered_primary_key_preserves_prefix_index_parts() {
         panic!("expected clustered primary key");
     };
     assert_eq!(
-        index.options.primary_key_storage,
-        Some(tidb_ast::PrimaryKeyStorage::Clustered)
+        index.options.primary_key_tp,
+        tidb_ast::PrimaryKeyType::Clustered
     );
     assert_eq!(
         index.parts,

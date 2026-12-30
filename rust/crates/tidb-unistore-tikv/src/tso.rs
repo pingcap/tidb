@@ -106,15 +106,6 @@ impl Tso {
     }
 }
 
-/// The [`Tso`] as the lock resolver's timestamp authority: every call a
-/// fresh real TSO, which is exactly the trait's admission rule — the oracle
-/// can never repeat or synthesize, by construction.
-impl tidb_kv::lock::TimestampSource for Tso {
-    fn current_ts(&self) -> Result<u64, String> {
-        Ok(self.get_composed_ts())
-    }
-}
-
 /// The embedded node's oracle (Go `MockPD`'s TSO), shared by the store's
 /// MVCC layer and its PD client.
 #[derive(Clone, Debug, Default)]
@@ -182,14 +173,5 @@ mod tests {
         assert_eq!(tso.get_ts(), (200, 0), "a later millisecond resets");
         CLOCK.store(150, Ordering::SeqCst);
         assert_eq!(tso.get_ts(), (200, 1), "a BACKWARD clock only bumps");
-    }
-
-    #[test]
-    fn the_oracle_serves_the_resolvers_timestamp_trait() {
-        use tidb_kv::lock::TimestampSource;
-        let tso = Tso::with_clock(|| 9);
-        let first = tso.current_ts().expect("a ts");
-        let second = tso.current_ts().expect("a ts");
-        assert!(second > first, "fresh on every call, never repeated");
     }
 }

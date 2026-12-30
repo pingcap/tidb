@@ -43,32 +43,6 @@ pub(crate) fn parse_one_stmt(sql: &str, plan_digest: &str) -> Result<Stmt, Drive
     })
 }
 
-/// Go `bindableStmtType`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BindableStmtType {
-    Select,
-    SetOpr,
-    Delete,
-    Update,
-    Insert,
-}
-
-fn bindable_stmt_type(stmt: &Stmt) -> Option<BindableStmtType> {
-    match stmt {
-        Stmt::Query(query) => Some(match query.as_ref() {
-            tidb_ast::QueryStmt::Select(_) => BindableStmtType::Select,
-            tidb_ast::QueryStmt::SetOpr(_) => BindableStmtType::SetOpr,
-        }),
-        Stmt::Dml(dml) => match dml.as_ref() {
-            tidb_ast::DmlStmt::Delete(_) => Some(BindableStmtType::Delete),
-            tidb_ast::DmlStmt::Update(_) => Some(BindableStmtType::Update),
-            tidb_ast::DmlStmt::Insert(_) => Some(BindableStmtType::Insert),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// Go's `\(len:\d+\)$` over a summary sample the length limit cut.
 pub(crate) fn truncated_sample_text(query: &str) -> bool {
     let Some(open) = query.rfind("(len:") else {
@@ -169,7 +143,7 @@ pub trait SqlBindExec:
     /// kind, no temporary table, and identical once their hints are erased.
     /// Answers the normalized origin and its digest.
     fn check_bind_grammar(&mut self, origin: &Stmt, hinted: &Stmt) -> Result<(String, String), DriverError> {
-        let (Some(origin_type), Some(hinted_type)) = (bindable_stmt_type(origin), bindable_stmt_type(hinted)) else {
+        let (Some(origin_type), Some(hinted_type)) = (tidb_planner::preprocess::bindable_stmt_type(origin), tidb_planner::preprocess::bindable_stmt_type(hinted)) else {
             return Err(plain_error("create binding doesn't support this type of query"));
         };
         if origin_type != hinted_type {
@@ -315,7 +289,7 @@ pub trait SqlBindExec:
                             "can't find specified user variable: {name}"
                         )));
                     };
-                    tidb_datatype::datum_text::sysvar_datum_text(&found).unwrap_or_default()
+                    found.text().unwrap_or_default()
                 }
             };
             digests.extend(
@@ -331,7 +305,7 @@ pub trait SqlBindExec:
     /// Go `fetchRecordFromClusterStmtSummary`: the first recorded statement of
     /// a user (an empty sample user marks an internal query) of a bindable
     /// kind, as `(schema, query, plan hint, charset, collation)`.
-    fn fetch_record_from_statement_summary(
+    fn fetch_record_from_cluster_stmt_summary(
         &mut self,
         plan_digest: &str,
     ) -> Result<Option<(String, String, String, String, String)>, DriverError> {
@@ -351,7 +325,7 @@ pub trait SqlBindExec:
         for row in rows {
             let text = |index: usize| {
                 row.get(index)
-                    .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+                    .and_then(Datum::text)
                     .unwrap_or_default()
             };
             let stmt_type = text(0);
@@ -364,7 +338,7 @@ pub trait SqlBindExec:
                 let mut query = text(5);
                 // A prepared statement's sample carries its arguments.
                 let prepared = row.get(4).is_some_and(|value| {
-                    tidb_datatype::datum_text::sysvar_datum_text(value).is_some_and(|flag| flag == "1")
+                    value.text().is_some_and(|flag| flag == "1")
                 });
                 if prepared {
                     if let Some(index) = query.rfind("[arguments:") {
@@ -380,8 +354,8 @@ pub trait SqlBindExec:
     /// Go `getHintedStmtThroughPlanDigest`: the statement summary's sample of
     /// `plan_digest` with its plan's hints (`GenerateBindingSQL`), which
     /// `EXPLAIN '<plan digest>'` explains.
-    fn hinted_stmt_through_plan_digest(&mut self, plan_digest: &str) -> Result<Stmt, DriverError> {
-        let (schema, query, plan_hint) = match self.fetch_record_from_statement_summary(plan_digest)? {
+    fn get_hinted_stmt_through_plan_digest(&mut self, plan_digest: &str) -> Result<Stmt, DriverError> {
+        let (schema, query, plan_hint) = match self.fetch_record_from_cluster_stmt_summary(plan_digest)? {
             Some((schema, query, plan_hint, _, _)) if !query.is_empty() => (schema, query, plan_hint),
             _ => return Err(plain_error(&format!("can't find any plans for '{plan_digest}'"))),
         };
@@ -400,7 +374,7 @@ pub trait SqlBindExec:
         plan_digest: &str,
         handled_sql_digests: &mut std::collections::HashSet<String>,
     ) -> Result<Option<Binding>, DriverError> {
-        let record = self.fetch_record_from_statement_summary(plan_digest)?;
+        let record = self.fetch_record_from_cluster_stmt_summary(plan_digest)?;
         let (schema, query, plan_hint, charset, collation) = match record {
             Some(record) if !record.1.is_empty() => record,
             _ => {

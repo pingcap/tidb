@@ -504,14 +504,14 @@ fn test_refresh_last_analysis_duration() {
     kit.flush();
     kit.initialize();
     let before = kit.pq.peek().unwrap();
-    assert_eq!(before.indicators().last_analysis_duration, NO_ANALYSIS);
+    assert_eq!(before.get_indicators().last_analysis_duration, NO_ANALYSIS);
     kit.exec(&["analyze table t1", "analyze table t2"]);
     kit.tk.update_stats_cache().expect("statsHandle.Update");
     kit.pq.refresh_last_analysis_duration();
     for _ in 0..2 {
         let job = kit.pq.peek().unwrap();
-        assert_ne!(job.weight(), 0.0);
-        let duration = job.indicators().last_analysis_duration;
+        assert_ne!(job.get_weight(), 0.0);
+        let duration = job.get_indicators().last_analysis_duration;
         assert!(duration != 0 && duration != NO_ANALYSIS, "{duration}");
         kit.pq.pop().unwrap();
     }
@@ -547,7 +547,7 @@ fn process_dml_changes(connection: u64, partitioned: bool) {
     kit.exec(&["insert into t1 values (3), (4), (5), (6), (7), (8), (9), (10), (11)", "insert into t2 values (3)"]);
     kit.process_dml_changes();
     let job = kit.pq.peek().unwrap();
-    assert_ne!(job.weight(), 0.0);
+    assert_ne!(job.get_weight(), 0.0);
     assert_eq!(job.table_id(), t1);
 
     for i in 0..15 {
@@ -555,7 +555,7 @@ fn process_dml_changes(connection: u64, partitioned: bool) {
     }
     kit.process_dml_changes();
     let job = kit.pq.peek().unwrap();
-    assert_ne!(job.weight(), 0.0);
+    assert_ne!(job.get_weight(), 0.0);
     assert_eq!(job.table_id(), t2, "t2 should have higher weight due to smaller table size and more changes");
 }
 
@@ -595,7 +595,7 @@ fn test_process_dml_changes_with_running_jobs() {
     kit.exec(&["insert into t1 values (4), (5), (6), (7), (8), (9), (10), (11), (12), (13)"]);
     kit.process_dml_changes();
     let job = kit.pq.peek().unwrap();
-    assert_ne!(job.weight(), 0.0);
+    assert_ne!(job.get_weight(), 0.0);
     assert_eq!(job.table_id(), t1, "t1 has been removed from running jobs and should be in the queue");
 }
 

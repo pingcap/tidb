@@ -22,8 +22,7 @@
 //! to the store's `SplitRegions`; the answer is how many regions they created
 //! and the fraction that finished scattering.
 
-use tidb_table::tables::TableCommon;
-use tidb_table::tables::Index;
+use tidb_table::tables::{Index, TableCommon, TableHandle};
 use crate::{DriverError, ExecError, MysqlError, StmtContext};
 use tidb_tablecodec::table_key::encode_record_key;
 use tidb_util_regionsplit::{
@@ -69,10 +68,7 @@ pub fn split_region(
                 .gen_with_stack_by_args(&[]),
         ));
     }
-    let database = match &*stmt.table {
-        [database, _] => database.as_str(),
-        _ => current_db,
-    };
+    let (database, _) = tidb_ast::schema_and_name(&stmt.table, current_db);
     let meta = table.meta();
     let meta = meta.read();
     let converter = ValueConverter { catalog, current_db, table: (database, &meta), ctx };
@@ -80,15 +76,15 @@ pub fn split_region(
     let keys = match stmt.index.as_deref() {
         Some(index_name) if !index_name.is_empty() => {
             let (index, values) =
-                plan_index_split(stmt, index_name, table, table_name, &converter)?;
-            physical_ids(stmt, &meta)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
-                index_split_keys(table, &meta, index, physical_id, &values, &zone, keys)
+                build_split_index_region(stmt, index_name, table, table_name, &converter)?;
+            physical_ids(&meta, &stmt.partitions)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
+                index_split_keys(&meta, index, physical_id, &values, &zone, keys)
             })?
         }
         _ => {
-            let values = plan_table_split(stmt, table, &converter)?;
+            let values = build_split_table_region(stmt, table, &converter)?;
             let handle_cols = build_handle_cols_for_split(&meta)?;
-            physical_ids(stmt, &meta)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
+            physical_ids(&meta, &stmt.partitions)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
                 table_split_keys(&meta, &handle_cols, physical_id, &values, &zone, keys)
             })?
         }
@@ -166,7 +162,7 @@ enum SplitValues {
 }
 
 /// Go `buildSplitIndexRegion`.
-fn plan_index_split<'a>(
+fn build_split_index_region<'a>(
     stmt: &tidb_ast::SplitRegionStmt,
     index_name: &str,
     table: &'a TableCommon,
@@ -247,7 +243,7 @@ fn plan_index_split<'a>(
 }
 
 /// Go `buildSplitTableRegion` over `regionsplit.GetHandleColumnInfos`.
-fn plan_table_split(
+fn build_split_table_region(
     stmt: &tidb_ast::SplitRegionStmt,
     table: &TableCommon,
     converter: &ValueConverter<'_>,
@@ -325,19 +321,19 @@ fn checked_region_num(regions: i64, what: &str) -> Result<usize, DriverError> {
     Ok(regions as usize)
 }
 
-/// The physical tables the executor splits: the table itself, every
+/// The physical tables a statement on regions covers: the table itself, every
 /// partition, or the named ones.
-fn physical_ids(
-    stmt: &tidb_ast::SplitRegionStmt,
+pub(crate) fn physical_ids(
     tb_info: &tidb_model::TableInfo,
+    partitions: &[String],
 ) -> Result<Vec<i64>, DriverError> {
     let Some(pi) = tb_info.get_partition_info() else {
         return Ok(vec![tb_info.id]);
     };
-    if stmt.partitions.is_empty() {
+    if partitions.is_empty() {
         return Ok(pi.read().definitions.map_visible(|definition| definition.id));
     }
-    stmt.partitions
+    partitions
         .iter()
         .map(|name| Ok(tidb_table::partition_routing::find_partition_by_name(tb_info, name)?))
         .collect()
@@ -346,7 +342,6 @@ fn physical_ids(
 /// Go `getSplitIdxPhysicalKeysFromValueList` and
 /// `getSplitIdxPhysicalKeysFromBound`: `keys` with one physical table's after.
 fn index_split_keys(
-    table: &TableCommon,
     tb_info: &tidb_model::TableInfo,
     index: &Index,
     physical_id: i64,
@@ -358,9 +353,15 @@ fn index_split_keys(
         SplitValues::Lists(lists) => {
             get_split_idx_physical_start_and_other_idx_keys(tb_info, &index.read(), physical_id, &mut keys);
             for list in lists {
-                let key = table
-                    .split_index_key(index, list.clone(), physical_id, zone)
-                    .map_err(|error| DriverError::from(ExecError::from(error)))?;
+                let (key, _) = tidb_table::tables::gen_index_key(
+                    tb_info,
+                    &index.read(),
+                    physical_id,
+                    list.clone(),
+                    Some(&TableHandle::Int(i64::MIN)),
+                    zone,
+                )
+                .map_err(|error| DriverError::from(ExecError::from(error)))?;
                 keys.push(key);
             }
             Ok(keys)

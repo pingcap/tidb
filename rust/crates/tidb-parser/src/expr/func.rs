@@ -20,6 +20,7 @@
 //! This mirrors Go's `FunctionCallKeyword` / `FunctionCallNonKeyword` /
 //! `FunctionCallGeneric` production families in `pkg/parser/parser.y`.
 
+use tidb_ast::TimeUnitType;
 use super::*;
 use tidb_lexer::kw;
 
@@ -72,8 +73,7 @@ impl<'sql> Parser<'sql> {
 
     /// `EXTRACT '(' TimeUnit "FROM" Expression ')'`.
     pub(super) fn parse_extract(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let unit = self.parse_time_unit()?;
         self.expect_kw(kw::FROM)?;
         let value = self.parse_expression(prec::NONE)?;
@@ -86,86 +86,74 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Go `TimeUnit`: a [`Self::parse_timestamp_unit`] or a composite unit.
-    pub(crate) fn parse_time_unit(&mut self) -> PResult<String> {
-        let token = self.peek();
-        match token.keyword {
-            kw::SECOND_MICROSECOND
-            | kw::MINUTE_MICROSECOND
-            | kw::MINUTE_SECOND
-            | kw::HOUR_MICROSECOND
-            | kw::HOUR_SECOND
-            | kw::HOUR_MINUTE
-            | kw::DAY_MICROSECOND
-            | kw::DAY_SECOND
-            | kw::DAY_MINUTE
-            | kw::DAY_HOUR
-            | kw::YEAR_MONTH => Ok(self.bump().text.to_ascii_uppercase()),
-            _ => self.parse_timestamp_unit(),
-        }
+    pub(crate) fn parse_time_unit(&mut self) -> PResult<TimeUnitType> {
+        let unit = match self.peek().keyword {
+            kw::SECOND_MICROSECOND => TimeUnitType::SecondMicrosecond,
+            kw::MINUTE_MICROSECOND => TimeUnitType::MinuteMicrosecond,
+            kw::MINUTE_SECOND => TimeUnitType::MinuteSecond,
+            kw::HOUR_MICROSECOND => TimeUnitType::HourMicrosecond,
+            kw::HOUR_SECOND => TimeUnitType::HourSecond,
+            kw::HOUR_MINUTE => TimeUnitType::HourMinute,
+            kw::DAY_MICROSECOND => TimeUnitType::DayMicrosecond,
+            kw::DAY_SECOND => TimeUnitType::DaySecond,
+            kw::DAY_MINUTE => TimeUnitType::DayMinute,
+            kw::DAY_HOUR => TimeUnitType::DayHour,
+            kw::YEAR_MONTH => TimeUnitType::YearMonth,
+            _ => return self.parse_timestamp_unit(),
+        };
+        self.advance();
+        Ok(unit)
     }
 
     /// Go `TimestampUnit`: a single unit, also under its `SQL_TSI_` name.
-    pub(crate) fn parse_timestamp_unit(&mut self) -> PResult<String> {
+    pub(crate) fn parse_timestamp_unit(&mut self) -> PResult<TimeUnitType> {
         let unit = match self.peek().keyword {
-            kw::MICROSECOND => "MICROSECOND",
-            kw::SECOND | kw::SQL_TSI_SECOND => "SECOND",
-            kw::MINUTE | kw::SQL_TSI_MINUTE => "MINUTE",
-            kw::HOUR | kw::SQL_TSI_HOUR => "HOUR",
-            kw::DAY | kw::SQL_TSI_DAY => "DAY",
-            kw::WEEK | kw::SQL_TSI_WEEK => "WEEK",
-            kw::MONTH | kw::SQL_TSI_MONTH => "MONTH",
-            kw::QUARTER | kw::SQL_TSI_QUARTER => "QUARTER",
-            kw::YEAR | kw::SQL_TSI_YEAR => "YEAR",
+            kw::MICROSECOND => TimeUnitType::Microsecond,
+            kw::SECOND | kw::SQL_TSI_SECOND => TimeUnitType::Second,
+            kw::MINUTE | kw::SQL_TSI_MINUTE => TimeUnitType::Minute,
+            kw::HOUR | kw::SQL_TSI_HOUR => TimeUnitType::Hour,
+            kw::DAY | kw::SQL_TSI_DAY => TimeUnitType::Day,
+            kw::WEEK | kw::SQL_TSI_WEEK => TimeUnitType::Week,
+            kw::MONTH | kw::SQL_TSI_MONTH => TimeUnitType::Month,
+            kw::QUARTER | kw::SQL_TSI_QUARTER => TimeUnitType::Quarter,
+            kw::YEAR | kw::SQL_TSI_YEAR => TimeUnitType::Year,
             _ => return Err(self.err_here("expected a time unit")),
         };
         self.advance();
-        Ok(unit.to_owned())
+        Ok(unit)
+    }
+
+    /// `NAME(unit, expr, expr)`: the grammar both of the next two share.
+    fn parse_timestamp_unit_call(&mut self) -> PResult<(tidb_ast::Name, TimeUnitType, [Box<Expr>; 2])> {
+        let name = self.parse_call_name()?;
+        let unit = self.parse_timestamp_unit()?;
+        self.expect_op(",")?;
+        let first = self.parse_expression(prec::NONE)?;
+        self.expect_op(",")?;
+        let second = self.parse_expression(prec::NONE)?;
+        self.expect_op(")")?;
+        Ok((name, unit, [Box::new(first), Box::new(second)]))
     }
 
     /// `TIMESTAMPADD(unit, interval, datetime_expr)` — see
     /// `tidb_ast::Expr::TimestampAdd`'s own doc for why `unit` is a
     /// dedicated field, not an ordinary parsed argument expression.
     pub(crate) fn parse_timestamp_add(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
-        let unit = self.parse_timestamp_unit()?;
-        self.expect_op(",")?;
-        let interval = self.parse_expression(prec::NONE)?;
-        self.expect_op(",")?;
-        let expr = self.parse_expression(prec::NONE)?;
-        self.expect_op(")")?;
-        Ok(Expr::TimestampAdd {
-            name,
-            unit,
-            interval: Box::new(interval),
-            expr: Box::new(expr),
-        })
+        let (name, unit, [interval, expr]) = self.parse_timestamp_unit_call()?;
+        Ok(Expr::TimestampAdd { name, unit, interval, expr })
     }
 
     /// `TIMESTAMPDIFF(unit, expr1, expr2)` — see
     /// `tidb_ast::Expr::TimestampDiff`'s own doc.
     pub(crate) fn parse_timestamp_diff(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
-        let unit = self.parse_timestamp_unit()?;
-        self.expect_op(",")?;
-        let expr1 = self.parse_expression(prec::NONE)?;
-        self.expect_op(",")?;
-        let expr2 = self.parse_expression(prec::NONE)?;
-        self.expect_op(")")?;
-        Ok(Expr::TimestampDiff {
-            name,
-            unit,
-            expr1: Box::new(expr1),
-            expr2: Box::new(expr2),
-        })
+        let (name, unit, [expr1, expr2]) = self.parse_timestamp_unit_call()?;
+        Ok(Expr::TimestampDiff { name, unit, expr1, expr2 })
     }
 
     /// `DATE_ADD`/`DATE_SUB '(' Expression ',' "INTERVAL" Expression TimeUnit ')'`.
     pub(super) fn parse_date_arith(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let date = self.parse_expression(prec::NONE)?;
         self.expect_op(",")?;
         let interval = self.parse_interval_value()?;
@@ -180,8 +168,7 @@ impl<'sql> Parser<'sql> {
     /// `ADDDATE`/`SUBDATE`, whose second argument is an `INTERVAL` or a number
     /// of days, which Go reads as `INTERVAL n DAY`.
     pub(super) fn parse_adddate_or_subdate(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let date = self.parse_expression(prec::NONE)?;
         self.expect_op(",")?;
         let interval = if self.is_kw(kw::INTERVAL) {
@@ -208,8 +195,7 @@ impl<'sql> Parser<'sql> {
     /// `tidb_ast::Expr::GetFormat`'s own doc for why `TIMESTAMP` collapses
     /// into the SAME selector as `DATETIME`.
     pub(crate) fn parse_get_format(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let selector = if self.is_kw(kw::DATE) {
             self.advance();
             GetFormatSelector::Date
@@ -280,11 +266,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_row_constructor(&mut self) -> PResult<Expr> {
         self.advance(); // ROW
         self.expect_op("(")?;
-        let mut values = vec![self.parse_expression(prec::NONE)?];
-        while self.is_op(",") {
-            self.advance();
-            values.push(self.parse_expression(prec::NONE)?);
-        }
+        let values = self.parse_expr_list()?;
         if values.len() < 2 {
             return Err(self.err_here("ROW constructor requires at least 2 elements"));
         }
@@ -321,11 +303,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_char_func(&mut self) -> PResult<Expr> {
         self.advance(); // CHAR
         self.expect_op("(")?;
-        let mut args = vec![self.parse_expression(prec::NONE)?];
-        while self.is_op(",") {
-            self.advance();
-            args.push(self.parse_expression(prec::NONE)?);
-        }
+        let mut args = self.parse_expr_list()?;
         if self.is_kw(kw::USING) {
             self.advance();
             let charset = self.parse_charset_name()?;
@@ -351,8 +329,7 @@ impl<'sql> Parser<'sql> {
     /// (real TiDB's own grammar only accepts `LengthNum = intLit`, no
     /// general expression here).
     pub(crate) fn parse_weight_string(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let expr = self.parse_expression(prec::NONE)?;
         let as_type = if self.is_kw(kw::AS) {
             self.advance();
@@ -394,8 +371,7 @@ impl<'sql> Parser<'sql> {
     /// predicate operator while parsing `substr` itself — see
     /// `tidb_ast::Expr::Position`'s own doc.
     pub(crate) fn parse_position_func(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let substr = self.parse_expression(prec::PREDICATE + 1)?;
         self.expect_kw(kw::IN)?;
         let str = self.parse_expression(prec::NONE)?;
@@ -411,8 +387,7 @@ impl<'sql> Parser<'sql> {
     /// `(str FROM pos [FOR len])`, which are one call in Go.
     pub(super) fn parse_substring_func(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let mut args = vec![self.parse_expression(prec::NONE)?];
         let from = self.is_kw(kw::FROM);
         if from {
@@ -444,8 +419,7 @@ impl<'sql> Parser<'sql> {
     /// as `` TRIM(BOTH _UTF8MB4' ' FROM x) ``), so a plain
     /// [`Expr::String`], not [`Expr::RawString`].
     pub(crate) fn parse_trim(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let direction = if self.is_kw(kw::BOTH) {
             self.advance();
             Some(TrimDirection::Both)
@@ -586,11 +560,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_match_against(&mut self) -> PResult<Expr> {
         self.advance(); // MATCH
         self.expect_op("(")?;
-        let mut columns: Vec<tidb_ast::NamePath> = vec![self.parse_column_name()?.into()];
-        while self.is_op(",") {
-            self.advance();
-            columns.push(self.parse_column_name()?.into());
-        }
+        let columns: Vec<tidb_ast::NamePath> = self.parse_comma_list(|parser| Ok(parser.parse_column_name()?.into()))?;
         self.expect_op(")")?;
         self.expect_kw(kw::AGAINST)?;
         self.expect_op("(")?;
@@ -691,6 +661,6 @@ pub(super) enum Interval {
 fn days(n: Expr) -> Expr {
     Expr::Interval {
         value: Box::new(n),
-        unit: "DAY".to_owned(),
+        unit: TimeUnitType::Day,
     }
 }

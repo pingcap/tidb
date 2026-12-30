@@ -23,15 +23,7 @@ pub(super) fn vector(value: &Datum) -> Result<Option<VectorFloat32>, EvalError> 
     if matches!(value, Datum::Null) {
         return Ok(None);
     }
-    let target = FieldType::new(FieldTypeCode::VectorFloat32);
-    match value
-        .convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), tidb_datatype::SessionTimeZone::utc_ref())
-        .map_err(|error| EvalError::Vector(error.to_string()))
-        .and_then(|converted| match converted.error {
-            None => Ok(converted.value),
-            Some(error) => Err(EvalError::Vector(error.message().to_owned())),
-        })?
-    {
+    match crate::cast::cast_as_vector_float32(value, None, &FieldType::new(FieldTypeCode::VectorFloat32))? {
         Datum::VectorFloat32(value) => Ok(Some(value)),
         _ => unreachable!("a VectorFloat32 conversion returns a vector datum"),
     }
@@ -183,5 +175,15 @@ mod tests {
             rewritten.static_type().expect("vector result type").code(),
             FieldTypeCode::Double
         );
+    }
+
+    /// `builtinCastStringAsVectorFloat32Sig` reads its argument by
+    /// `EvalString`, so `x'5b312c325d'` is the text `[1,2]`.
+    #[test]
+    fn a_binary_literal_is_vector_text() {
+        let literal = Datum::BinaryLiteral(b"[1,2]".to_vec().into());
+        assert_eq!(eval_builtin_func("VEC_DIMS", &[literal.clone()]), Some(Ok(Datum::Int(2))));
+        let target = FieldType::new(FieldTypeCode::VectorFloat32);
+        assert_eq!(crate::cast::cast_as_vector_float32(&literal, None, &target), Ok(vector(vec![1.0, 2.0])));
     }
 }

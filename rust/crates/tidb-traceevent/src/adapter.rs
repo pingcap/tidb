@@ -297,7 +297,7 @@ pub(crate) fn handle_trace_control_extractor(
     context: &client_trace::TraceContext,
 ) -> TraceControlFlags {
     let mut flags = TraceControlFlags::default();
-    let enabled = tracing::enabled_categories();
+    let enabled = tracing::get_enabled_categories();
     if enabled.0 & TraceCategory::TIKV_REQUEST.0 != 0 {
         flags = flags.with(TraceControlFlags::TIKV_CATEGORY_REQUEST);
     }

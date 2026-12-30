@@ -82,24 +82,6 @@ impl Drop for StatusServer {
 /// lands, and Go answers `/schema` from `GetLatest()` each time.
 pub type SchemaSource = Arc<dyn Fn() -> tidb_infoschema::SessionExtendedInfoSchema + Send + Sync>;
 
-/// Binds and serves `GET /status` in a background thread.
-pub fn start_status_listener(
-    host: &str,
-    port: u16,
-    tracker: Arc<ConnectionTracker>,
-    version: String,
-    git_hash: String,
-) -> std::io::Result<StatusServer> {
-    start_status_listener_with_routes(
-        host,
-        port,
-        tracker,
-        version,
-        git_hash,
-        StatusRoutes::default(),
-    )
-}
-
 /// The routes a node can serve beyond `/status`, each `None` when this node
 /// has no source for it.
 #[derive(Default, Clone)]
@@ -126,7 +108,7 @@ pub struct StatusRoutes {
     /// The DDL history `/ddl/history` scans (Go reads the store's meta).
     pub ddl_history: Option<Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>,
     /// Go `TxnGCStatesHandler`'s store, whose PD answers `/txn-gc-states`.
-    pub transactions: Option<Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>>,
+    pub store: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
     /// Go `Domain.Reload`, which `/tiflash/replica?reload=true` runs first.
     pub schema_reload: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     /// Go `StatsHandle().DumpStatsToJSON(db, table, nil, dumpPartitionStats)`
@@ -213,8 +195,9 @@ pub enum StatsDumpRequest {
     },
 }
 
-/// Bind HTTP and generated gRPC routes on Go's shared status port.
-pub fn start_status_listener_with_routes(
+/// Binds and serves HTTP and the generated gRPC routes on Go's shared status
+/// port, in a background thread.
+pub fn start_status_listener(
     host: &str,
     port: u16,
     tracker: Arc<ConnectionTracker>,
@@ -225,7 +208,7 @@ pub fn start_status_listener_with_routes(
     // A refused TLS policy opens no port.
     crate::status_transport::tls_acceptor(&routes.security)?;
     let listener = crate::net_listen::listen_tcp(host, port, false)?;
-    serve_status_listener(listener, tracker, version, git_hash, routes)
+    start_status_server_and_rpc_server(listener, tracker, version, git_hash, routes)
 }
 
 /// Go `startStatusServerAndRPCServer`: serves the status port's routes on a
@@ -234,7 +217,7 @@ pub fn start_status_listener_with_routes(
 /// # Errors
 ///
 /// The cluster TLS policy's refusal or the listener's failure.
-pub(crate) fn serve_status_listener(
+pub(crate) fn start_status_server_and_rpc_server(
     listener: std::net::TcpListener,
     tracker: Arc<ConnectionTracker>,
     version: String,
@@ -918,13 +901,9 @@ fn with_profiling_request_log(r: &Request<'_>) {
 
 /// Go `serveError`.
 fn serve_error(code: u16, text: &str) -> axum::response::Response {
-    axum::http::Response::builder()
-        .status(code)
-        .header("content-type", "text/plain; charset=utf-8")
-        .header("x-go-pprof", "1")
-        .header("x-content-type-options", "nosniff")
-        .body(axum::body::Body::from(format!("{text}\n")))
-        .expect("status response headers")
+    let mut response = http_error(code, text);
+    response.headers_mut().insert("x-go-pprof", axum::http::HeaderValue::from_static("1"));
+    response
 }
 
 /// Go `/debug/zip` (`withProfilingRequestLog`): a zip of the process's
@@ -1048,27 +1027,7 @@ fn optimize_trace_response(r: &Request<'_>) -> axum::response::Response {
 fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response::Response {
     let is_forwarded = !query_value(r.query, "forward").is_empty();
     let routes = r.server;
-    let respond = |code: u16, content_type: &str, disposition: Option<String>, body: Vec<u8>| {
-        let mut builder = axum::http::Response::builder()
-            .status(code)
-            .header("content-type", content_type)
-            .header("content-length", body.len())
-            .header("connection", "close");
-        if let Some(disposition) = disposition {
-            builder = builder.header("content-disposition", disposition);
-        }
-        builder.body(axum::body::Body::from(body)).expect("status response headers")
-    };
-    // Go `handler.WriteError`.
-    let write_error = |message: String| respond(400, "text/plain; charset=utf-8", None, message.into_bytes());
-    let zip = |body: Vec<u8>| {
-        respond(
-            200,
-            "application/zip",
-            Some(format!("attachment; filename=\"{}.zip\"", file.downloaded_filename)),
-            body,
-        )
-    };
+    let zip = |body: Vec<u8>| zip_attachment(&file.downloaded_filename, body);
     let config = tidb_config::config_tree::config::get_global_config();
     let address = config.advertise_address.clone();
     let status_port = config.status.status_port;
@@ -1112,7 +1071,7 @@ fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response:
                 ("forwarded", tidb_log::Value::Bool(is_forwarded)),
             ],
         );
-        return respond(404, "text/plain; charset=utf-8", None, Vec::new());
+        return respond((404, "text/plain; charset=utf-8", String::new()));
     };
     // Ask every other TiDB server for the file.
     let topos = match syncer.get_all_tidb_topology() {
@@ -1171,12 +1130,11 @@ fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response:
         "can't find dump file in any remote server",
         vec![("filename", tidb_log::Value::Str(file.file_name.clone()))],
     );
-    respond(
+    respond((
         404,
         "text/plain; charset=utf-8",
-        None,
-        format!("can't find dump file {} in any remote server", file.file_name).into_bytes(),
-    )
+        format!("can't find dump file {} in any remote server", file.file_name),
+    ))
 }
 
 /// Go `handler.WriteData`: `json.MarshalIndent(data, "", " ")`, which is the
@@ -1226,6 +1184,10 @@ pub(crate) fn served<T>(source: &Option<T>) -> Result<&T, String> {
 pub(crate) fn respond((code, content_type, body): (u16, &str, String)) -> axum::response::Response {
     let response = axum::http::Response::builder().status(code);
     let response = if content_type.is_empty() { response } else { response.header("content-type", content_type) };
+    with_body(response, body.into_bytes())
+}
+
+fn with_body(response: axum::http::response::Builder, body: Vec<u8>) -> axum::response::Response {
     response
         .header("content-length", body.len())
         .header("connection", "close")
@@ -1233,8 +1195,16 @@ pub(crate) fn respond((code, content_type, body): (u16, &str, String)) -> axum::
         .expect("status response headers")
 }
 
+/// The zip file `{name}.zip` to download.
+pub(crate) fn zip_attachment(name: &str, body: Vec<u8>) -> axum::response::Response {
+    let response = axum::http::Response::builder()
+        .header("content-type", "application/zip")
+        .header("content-disposition", format!("attachment; filename=\"{name}.zip\""));
+    with_body(response, body)
+}
+
 /// Go `handler.WriteError`: 400 with the error text.
-fn write_error(message: String) -> axum::response::Response {
+pub(crate) fn write_error(message: String) -> axum::response::Response {
     respond((400, "text/plain; charset=utf-8", message))
 }
 
@@ -1383,7 +1353,7 @@ fn new_http_router(server: &StatusRoutes) -> Router<Handler> {
     }
 
     router.handle("/txn-gc-states", |r| {
-        respond(txn_gc_states_response(r.method, r.server.transactions.as_deref()))
+        respond(txn_gc_states_response(r.method, r.server.store.as_deref()))
     });
     // Go `fn.Wrap`'s `json.NewEncoder(w).Encode(config)`.
     router.handle("/config", |r| {
@@ -1792,13 +1762,7 @@ mod tests {
 
     #[test]
     fn peer_host_batch_drop_releases_the_listener() {
-        let server = start_status_listener(
-            "127.0.0.1",
-            0,
-            Arc::new(ConnectionTracker::default()),
-            "test".into(),
-            "test".into(),
-        )
+        let server = start_status_listener("127.0.0.1", 0, Arc::new(ConnectionTracker::default()), "test".into(), "test".into(), StatusRoutes::default())
         .unwrap();
         let address = server.local_addr();
         drop(server);
@@ -1813,13 +1777,7 @@ mod tests {
     /// log search reports the node's missing log location as a warning.
     #[test]
     fn status_port_serves_diagnostics_to_cluster_tables() {
-        let server = start_status_listener(
-            "127.0.0.1",
-            0,
-            Arc::new(ConnectionTracker::default()),
-            "test".into(),
-            "test".into(),
-        )
+        let server = start_status_listener("127.0.0.1", 0, Arc::new(ConnectionTracker::default()), "test".into(), "test".into(), StatusRoutes::default())
         .unwrap();
         let info = tidb_domain_serverinfo::serverinfo::ServerInfo {
             static_info: tidb_domain_serverinfo::serverinfo::StaticInfo {
@@ -1910,13 +1868,7 @@ mod tests {
 
     #[test]
     fn peer_host_batch_status_port_accepts_http2() {
-        let server = start_status_listener(
-            "127.0.0.1",
-            0,
-            Arc::new(ConnectionTracker::default()),
-            "test".into(),
-            "test".into(),
-        )
+        let server = start_status_listener("127.0.0.1", 0, Arc::new(ConnectionTracker::default()), "test".into(), "test".into(), StatusRoutes::default())
         .unwrap();
         let mut stream = std::net::TcpStream::connect(server.local_addr()).unwrap();
         stream
@@ -1947,7 +1899,7 @@ mod tests {
                 Ok(())
             }),
         );
-        let server = start_status_listener_with_routes(
+        let server = start_status_listener(
             "127.0.0.1",
             0,
             Arc::new(ConnectionTracker::default()),
@@ -2010,13 +1962,7 @@ mod tests {
     #[test]
     fn status_answers_gos_shape_and_other_paths_answer_404() {
         let tracker = Arc::new(ConnectionTracker::default());
-        let server = start_status_listener(
-            "127.0.0.1",
-            0,
-            Arc::clone(&tracker),
-            "8.0.11-TiDB-test".to_owned(),
-            "abc123".to_owned(),
-        )
+        let server = start_status_listener("127.0.0.1", 0, Arc::clone(&tracker), "8.0.11-TiDB-test".to_owned(), "abc123".to_owned(), StatusRoutes::default())
         .expect("binds");
         let addr = server.local_addr();
 
@@ -2217,14 +2163,15 @@ fn flash_replica_summary_response(query: &str, routes: &StatusRoutes) -> (u16, &
 /// `http.Error` 405 otherwise); the PD GC state of the store's keyspace.
 fn txn_gc_states_response(
     method: &str,
-    transactions: Option<&dyn tidb_domain_core::cluster_transactions::ClusterTransactions>,
+    store: Option<&dyn tidb_kv::kv_storage::Storage>,
 ) -> (u16, &'static str, String) {
     if method != "GET" {
         return (405, "text/plain; charset=utf-8", "This API only supports GET method\n".to_owned());
     }
-    let state = transactions
+    let state = store
+        .and_then(|store| store.as_helper_storage())
         .ok_or_else(|| "GC API only support storage with PD".to_owned())
-        .and_then(|transactions| transactions.get_gc_state());
+        .and_then(|store| store.get_gc_state());
     match state {
         // Go `WriteData` of `gc.GCState`, whose exported fields carry no
         // JSON tags.
@@ -2852,7 +2799,7 @@ mod schema_route_tests {
             job.id = 7;
             Ok(vec![job])
         }
-        fn get_ddl_info(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
+        fn get_ddl_info_with_new_txn(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
             Ok(tidb_ddl::ddl_history::DdlInfo::default())
         }
     }

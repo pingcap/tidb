@@ -605,14 +605,11 @@ fn extract_value_info(expr: &Expression) -> Option<ValueInfo> {
 
 /// Go `points2EqOrInCond` (`ranger.go:802`): points BACK into an EQ/IN
 /// (plus IS NULL arms for null points) over the column.
-fn points_to_eq_or_in_cond(
+fn points_2_eq_or_in_cond(
     points: &[Point],
     col: &tidb_expr::column::Column,
 ) -> Option<Expression> {
-    let ret_type = col
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
+    let ret_type = col.ret_type_or_bigint();
     let ctx = tidb_exprctx::NoColumns;
     let mut args: Vec<Expression> = vec![Expression::Column(col.clone())];
     let mut or_args: Vec<Expression> = Vec::new();
@@ -657,19 +654,16 @@ fn points_to_eq_or_in_cond(
 
 /// Go `ExtractEqAndInCondition`'s product.
 ///
-/// `new_conditions` carries borrowed conditions from the input slice wherever
-/// the extraction kept them verbatim (Go's `newConditions` shares the same
-/// expression pointers), and owns the ones it rebuilt. This runs once per
-/// cached-plan EXECUTE, so keeping the verbatim conditions borrowed avoids a
-/// full condition-tree deep clone on the hot path.
+/// A condition the extraction kept verbatim is still the caller's (Go shares
+/// the same expression pointers); only the rebuilt ones are new trees.
 #[derive(Debug, Default)]
 pub struct EqAndInExtraction<'a> {
     /// Go `accesses`: the leading equality chain, one per pinned column.
-    pub accesses: Vec<Expression>,
+    pub accesses: Vec<Condition<'a>>,
     /// Go `filters`: prefix-index access conditions that must ALSO filter.
-    pub filters: Vec<Expression>,
+    pub filters: Vec<Condition<'a>>,
     /// Go `newConditions`: the simplified condition set.
-    pub new_conditions: Vec<Cow<'a, Expression>>,
+    pub new_conditions: Vec<Condition<'a>>,
     /// Go `columnValues`.
     pub column_values: Vec<Option<ValueInfo>>,
     /// Go's trailing bool: an EMPTY merged range was proven.
@@ -690,70 +684,16 @@ fn contains_mutable_const(conditions: &[Condition<'_>]) -> bool {
 }
 
 /// Go `ExtractEqAndInCondition` (`detacher.go:732`).
+///
+/// `eval_expression` evaluates constants for the current statement.
 #[must_use]
 pub fn extract_eq_and_in_condition<'a>(
-    conditions: &'a [Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    regard_null_as_point: bool,
-) -> EqAndInExtraction<'a> {
-    extract_eq_and_in_condition_in(
-        conditions,
-        cols,
-        lengths,
-        regard_null_as_point,
-        &crate::points::evaluate_static,
-    )
-}
-
-/// [`extract_eq_and_in_condition`] with the current statement's constant
-/// evaluator.
-#[must_use]
-pub fn extract_eq_and_in_condition_in<'a>(
-    conditions: &'a [Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    regard_null_as_point: bool,
-    eval_expression: &ExpressionEvaluator<'_>,
-) -> EqAndInExtraction<'a> {
-    let conditions: Vec<_> = conditions.iter().map(Condition::Borrowed).collect();
-    let extraction = extract_eq_and_in(&conditions, cols, lengths, regard_null_as_point, eval_expression);
-    let owned = |conditions: Vec<Condition<'_>>| conditions.iter().map(Condition::to_expression).collect();
-    EqAndInExtraction {
-        accesses: owned(extraction.accesses),
-        filters: owned(extraction.filters),
-        new_conditions: extraction
-            .new_conditions
-            .into_iter()
-            .map(|condition| match condition {
-                Condition::Borrowed(expr) => Cow::Borrowed(expr),
-                rebuilt => Cow::Owned(rebuilt.to_expression()),
-            })
-            .collect(),
-        column_values: extraction.column_values,
-        empty_range: extraction.empty_range,
-        parameters_overwritten: extraction.parameters_overwritten,
-    }
-}
-
-/// [`EqAndInExtraction`] as the detacher reads it.
-#[derive(Default)]
-struct EqAndIn<'a> {
-    accesses: Vec<Condition<'a>>,
-    filters: Vec<Condition<'a>>,
-    new_conditions: Vec<Condition<'a>>,
-    column_values: Vec<Option<ValueInfo>>,
-    empty_range: bool,
-    parameters_overwritten: bool,
-}
-
-fn extract_eq_and_in<'a>(
     conditions: &[Condition<'a>],
     cols: &[tidb_expr::column::Column],
     lengths: &[i64],
     regard_null_as_point: bool,
     eval_expression: &ExpressionEvaluator<'_>,
-) -> EqAndIn<'a> {
+) -> EqAndInExtraction<'a> {
     let mut builder = Builder::new(eval_expression);
     // Per-call scratch, inline for the few columns and conditions an index
     // detach sees.
@@ -805,15 +745,15 @@ fn extract_eq_and_in<'a>(
         let built = builder.build(&cond.expr(), &new_tp, UNSPECIFIED_LENGTH, false);
         points[offset] = match super::points::intersection(&points[offset], &built, collator) {
             Ok(intersected) => intersected,
-            Err(_) => return EqAndIn::default(),
+            Err(_) => return EqAndInExtraction::default(),
         };
         if points[offset].is_empty() {
             // A provably false conjunction: the whole range is empty
             // (`a>@x and a<@y` is invalid only while @x >= @y).
-            return EqAndIn {
+            return EqAndInExtraction {
                 empty_range: true,
                 parameters_overwritten: contains_mutable_const(conditions),
-                ..EqAndIn::default()
+                ..EqAndInExtraction::default()
             };
         }
     }
@@ -850,15 +790,15 @@ fn extract_eq_and_in<'a>(
                 accesses[i] = None;
             }
             Some(single) if single.is_empty() => {
-                return EqAndIn {
+                return EqAndInExtraction {
                     empty_range: true,
                     parameters_overwritten: contains_mutable_const(conditions),
-                    ..EqAndIn::default()
+                    ..EqAndInExtraction::default()
                 };
             }
             Some(single) => {
                 // All intervals are single points: rebuild the EQ/IN.
-                let rebuilt = points_to_eq_or_in_cond(&single, &cols[i]);
+                let rebuilt = points_2_eq_or_in_cond(&single, &cols[i]);
                 let Some(rebuilt) = rebuilt else {
                     accesses[i] = None;
                     continue;
@@ -900,7 +840,7 @@ fn extract_eq_and_in<'a>(
         new_conditions = without(new_conditions, &chain);
     }
     let _ = range_point_cmp;
-    EqAndIn {
+    EqAndInExtraction {
         accesses: chain,
         filters,
         new_conditions,
@@ -1144,13 +1084,13 @@ impl RangeDetacher<'_> {
 
     /// Go `detachCNFCondAndBuildRangeForIndex` (`detacher.go:397`), both
     /// branches of `considerDNF`.
-    fn detach_cnf<'c>(
+    fn detach_cnf_cond_and_build_range_for_index<'c>(
         &mut self,
         conditions: &[Condition<'c>],
         consider_dnf: bool,
     ) -> Result<DetachRangeResult<Condition<'c>>, super::points::PointBuilderError> {
         let mut res = DetachRangeResult::default();
-        let mut extraction = extract_eq_and_in(
+        let mut extraction = extract_eq_and_in_condition(
             conditions,
             self.cols,
             self.lengths,
@@ -1288,7 +1228,7 @@ pub fn detach_simple_cond_and_build_range_for_index(
         fix_54337: options.fix_54337,
     };
     let conditions: Vec<_> = conditions.iter().map(Condition::Borrowed).collect();
-    let res = detacher.detach_cnf(&conditions, false)?.into_owned();
+    let res = detacher.detach_cnf_cond_and_build_range_for_index(&conditions, false)?.into_owned();
     Ok((res.ranges, res.access_conds, res.remained_conds))
 }
 
@@ -1361,7 +1301,7 @@ fn merge_two_cnf_ranges<'a>(
     let Some(mut merged) = range_result else {
         return other;
     };
-    let Some(mut other) = other else {
+    let Some(other) = other else {
         return Some(merged);
     };
     let mut try_heuristic = false;
@@ -1376,10 +1316,7 @@ fn merge_two_cnf_ranges<'a>(
             if other_is_subset {
                 return Some(other);
             }
-            match super::types::intersect_owned_ranges(
-                &mut other.range_result.ranges,
-                &mut merged.range_result.ranges,
-            ) {
+            match super::types::intersect_ranges(&other.range_result.ranges, &merged.range_result.ranges) {
                 None => try_heuristic = true,
                 Some(intersection) => {
                     merged.range_result.ranges = intersection;
@@ -1454,7 +1391,7 @@ impl RangeDetacher<'_> {
         let mut best: Option<CnfItemRangeResult<'c>> = None;
         let mut column_values: Vec<Option<ValueInfo>> = vec![None; self.cols.len()];
         for (i, cond) in conds.iter().enumerate() {
-            if !tidb_expr::simple_expr::has_any_column(&cond.expr()) {
+            if !tidb_expr::expr_util::has_column_with_condition(&cond.expr(), &|_| true) {
                 continue;
             }
             // Consecutive-merge OFF here: point ranges must stay points so
@@ -1781,7 +1718,7 @@ impl RangeDetacher<'_> {
     }
 
     /// Go `detachDNFCondAndBuildRangeForIndex` (`detacher.go:849`).
-    fn detach_dnf<'c>(
+    fn detach_dnf_cond_and_build_range_for_index<'c>(
         &mut self,
         condition: &Condition<'c>,
     ) -> Result<
@@ -1815,7 +1752,7 @@ impl RangeDetacher<'_> {
             .then(|| super::ranger::convert_string_ft_to_binary_collate(&self.new_tp_slice[0]));
         for (i, item) in dnf_items.iter().enumerate() {
             if item.is_call("and") {
-                let res = self.detach_cnf(&item.parts(flatten_cnf_conditions_ref), true)?;
+                let res = self.detach_cnf_cond_and_build_range_for_index(&item.parts(flatten_cnf_conditions_ref), true)?;
                 // An always-false DNF item is skipped.
                 if res.ranges.is_empty() {
                     continue;
@@ -1946,11 +1883,11 @@ impl RangeDetacher<'_> {
         &mut self,
         all_conds: &[Condition<'c>],
     ) -> Result<DetachRangeResult<Condition<'c>>, super::points::PointBuilderError> {
-        let [condition] = all_conds else { return self.detach_cnf(all_conds, true) };
+        let [condition] = all_conds else { return self.detach_cnf_cond_and_build_range_for_index(all_conds, true) };
         if !condition.is_call("or") {
-            return self.detach_cnf(all_conds, true);
+            return self.detach_cnf_cond_and_build_range_for_index(all_conds, true);
         }
-        let (ranges, access_conds, column_values, has_residual, min_access_conds) = self.detach_dnf(condition)?;
+        let (ranges, access_conds, column_values, has_residual, min_access_conds) = self.detach_dnf_cond_and_build_range_for_index(condition)?;
         Ok(DetachRangeResult {
             ranges,
             access_conds,
@@ -1967,27 +1904,11 @@ impl RangeDetacher<'_> {
 /// Go `DetachCondAndBuildRangeForIndex` (`detacher.go:1033`): the FULL
 /// entry with DNF consideration, consecutive-merge, and sort-key
 /// conversion.
+///
+/// It takes what Go reads from its `RangerContext`: the statement's
+/// quota-fallback handler, the current execution's values and the session's
+/// options.
 pub fn detach_cond_and_build_range_for_index(
-    conditions: &[Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    range_max_size: i64,
-) -> Result<DetachRangeResult, super::points::PointBuilderError> {
-    detach_cond_and_build_range_for_index_in(
-        conditions,
-        cols,
-        lengths,
-        range_max_size,
-        None,
-        &crate::points::evaluate_static,
-        RangerOptions::default(),
-    )
-}
-
-/// [`detach_cond_and_build_range_for_index`] with what Go reads from its
-/// `RangerContext`: the statement's quota-fallback handler, the current
-/// execution's values and the session's options.
-pub fn detach_cond_and_build_range_for_index_in(
     conditions: &[Expression],
     cols: &[tidb_expr::column::Column],
     lengths: &[i64],
@@ -2012,24 +1933,9 @@ pub fn detach_cond_and_build_range_for_index_in(
 
 /// Go `DetachCondAndBuildRangeForPartition`: no sort key, no
 /// consecutive-merge.
+///
+/// The bounds use the current execution's values.
 pub fn detach_cond_and_build_range_for_partition(
-    conditions: &[Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    range_max_size: i64,
-) -> Result<DetachRangeResult, super::points::PointBuilderError> {
-    detach_cond_and_build_range_for_partition_in(
-        conditions,
-        cols,
-        lengths,
-        range_max_size,
-        &crate::points::evaluate_static,
-        RangerOptions::default(),
-    )
-}
-
-/// Partition bounds use the same current values, without sort-key conversion.
-pub fn detach_cond_and_build_range_for_partition_in(
     conditions: &[Expression],
     cols: &[tidb_expr::column::Column],
     lengths: &[i64],
@@ -2075,7 +1981,7 @@ pub fn detach_partition_range_with_fallback_handler(
     .map(DetachRangeResult::into_owned)
 }
 
-/// [`detach_cond_and_build_range_for_index_in`] for a cached plan's rebuild,
+/// [`detach_cond_and_build_range_for_index`] for a cached plan's rebuild,
 /// which keeps the ranges and counts the conditions: no condition is copied.
 pub fn rebuild_range_for_index<'c>(
     conditions: &'c [Expression],
@@ -2232,7 +2138,7 @@ mod tests {
     }
 
     #[test]
-    fn cnf_intersection_reuses_owned_byte_bounds() {
+    fn cnf_intersection_keeps_the_tighter_bounds() {
         use crate::types::Range;
         use tidb_charset::Collation;
 
@@ -2251,20 +2157,12 @@ mod tests {
                 true,
             )
         };
-        let byte_buffer = |datum: &Datum| match datum {
-            Datum::Bytes(bytes) => bytes.as_ptr(),
-            _ => unreachable!(),
-        };
         let first = candidate(b"first", b"third");
         let second = candidate(b"second", b"upper");
-        let low = byte_buffer(&second.range_result.ranges[0].low_val[0]);
-        let high = byte_buffer(&first.range_result.ranges[0].high_val[0]);
         let merged = merge_two_cnf_ranges(&Condition::owned(int_const(1)), Some(first), Some(second), true).unwrap();
         let [range] = merged.range_result.ranges.as_slice() else {
             panic!("expected one intersection");
         };
-        assert_eq!(byte_buffer(&range.low_val[0]), low);
-        assert_eq!(byte_buffer(&range.high_val[0]), high);
         assert_eq!(range.low_val, [Datum::Bytes(b"second".to_vec())]);
         assert_eq!(range.high_val, [Datum::Bytes(b"third".to_vec())]);
         assert_eq!(merged.range_result.access_conds.len(), 1);
@@ -2323,7 +2221,7 @@ mod tests {
                 func(op, args)
             };
             let detach = |conditions: &[Expression], limit| {
-                detach_cond_and_build_range_for_index(conditions, &cols, &lengths, limit).map_err(|error| format!("{error:?}"))
+                detach_cond_and_build_range_for_index(conditions, &cols, &lengths, limit, None, &crate::points::evaluate_static, RangerOptions::default()).map_err(|error| format!("{error:?}"))
             };
             let mut arms = Vec::new();
             for (first, second) in [("ge", "le"), ("gt", "lt"), ("lt", "ge"), ("le", "gt")] {
@@ -2365,7 +2263,7 @@ mod tests {
             vec![a("eq", 1), or(vec![b("eq", 1), and(vec![b("gt", 4), b("lt", 9)])])],
             vec![a("ge", 1), a("le", 3), b("eq", 4)],
         ] {
-            let full = detach_cond_and_build_range_for_index(&conditions, &cols, &lengths, 0).unwrap();
+            let full = detach_cond_and_build_range_for_index(&conditions, &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default()).unwrap();
             let rebuilt = rebuild_range_for_index(
                 &conditions,
                 &cols,
@@ -2506,7 +2404,7 @@ mod tests {
             func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
             func("eq", vec![Expression::Column(b.clone()), int_const(2)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
         assert_eq!(result.accesses.len(), 2);
         assert!(
@@ -2522,19 +2420,23 @@ mod tests {
             "eq",
             vec![Expression::Column(b.clone()), int_const(2)],
         )];
-        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(result.accesses.is_empty());
         assert_eq!(result.new_conditions.len(), 1);
 
-        assert!(std::ptr::eq(result.new_conditions[0].as_ref(), &conds[0]));
+        assert!(matches!(result.new_conditions[0], Condition::Borrowed(kept) if std::ptr::eq(kept, &conds[0])));
 
         // a = 1 AND a = 2: provably empty.
         let conds = vec![
             func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
             func("eq", vec![Expression::Column(a.clone()), int_const(2)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(result.empty_range);
+    }
+
+    fn borrowed(conditions: &[Expression]) -> Vec<Condition<'_>> {
+        conditions.iter().map(Condition::Borrowed).collect()
     }
 
     /// Go's worked example: `a IN (1,2,3) AND a IN (2,3,4)` merges to
@@ -2563,10 +2465,11 @@ mod tests {
                 ],
             ),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
         assert_eq!(result.accesses.len(), 1);
-        let Expression::ScalarFunction(rebuilt) = &result.accesses[0] else {
+        let access = result.accesses[0].to_expression();
+        let Expression::ScalarFunction(rebuilt) = &access else {
             panic!("a rebuilt IN, got {:?}", result.accesses[0]);
         };
         assert_eq!(rebuilt.func_name.lowercase(), "in");
@@ -2586,10 +2489,11 @@ mod tests {
             func("ge", vec![Expression::Column(a.clone()), int_const(2)]),
             func("le", vec![Expression::Column(a.clone()), int_const(2)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
         assert_eq!(result.accesses.len(), 1, "{:?}", result.new_conditions);
-        let Expression::ScalarFunction(rebuilt) = &result.accesses[0] else {
+        let access = result.accesses[0].to_expression();
+        let Expression::ScalarFunction(rebuilt) = &access else {
             panic!("a rebuilt EQ");
         };
         assert_eq!(rebuilt.func_name.lowercase(), "eq");
@@ -2599,7 +2503,7 @@ mod tests {
             func("gt", vec![Expression::Column(a.clone()), int_const(1)]),
             func("lt", vec![Expression::Column(a.clone()), int_const(3)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert_eq!(result.accesses.len(), 1);
     }
 
@@ -2676,7 +2580,7 @@ mod tests {
         };
         let dnf = func("or", vec![arm(1, 2), arm(3, 4)]);
         let res =
-            detach_cond_and_build_range_for_index(&[dnf], &cols, &lengths, 0).expect("detaches");
+            detach_cond_and_build_range_for_index(&[dnf], &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default()).expect("detaches");
         assert!(res.is_dnf_cond);
         assert!(res.remained_conds.is_empty(), "{:?}", res.remained_conds);
         let shown: Vec<String> = res
@@ -2697,7 +2601,7 @@ mod tests {
                 func("eq", vec![Expression::Column(c), int_const(0)]),
             ],
         );
-        let res = detach_cond_and_build_range_for_index(&[poisoned.clone()], &cols, &lengths, 0)
+        let res = detach_cond_and_build_range_for_index(&[poisoned.clone()], &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default())
             .expect("detaches");
         assert!(res.is_dnf_cond);
         assert_eq!(res.remained_conds.len(), 1);
@@ -2725,7 +2629,7 @@ mod tests {
             func("eq", vec![Expression::Column(b.clone()), int_const(5)]),
         ];
         let res =
-            detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0).expect("detaches");
+            detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default()).expect("detaches");
         let shown: Vec<String> = res
             .ranges
             .iter()
@@ -2782,25 +2686,12 @@ pub fn extract_columns_from_expr(
     virtual_expr: Option<&tidb_expr::scalar_function::ScalarFunction>,
 ) -> Vec<tidb_expr::column::Column> {
     let mut fields: Vec<tidb_expr::column::Column> = Vec::new();
-    fn walk(
-        function: &tidb_expr::scalar_function::ScalarFunction,
-        fields: &mut Vec<tidb_expr::column::Column>,
-    ) {
-        for arg in &function.args {
-            match arg {
-                Expression::ScalarFunction(inner) => walk(inner, fields),
-                Expression::Column(column) => {
-                    if !column.in_column_array(&fields)
-                    {
-                        fields.push(column.clone());
-                    }
-                }
-                _ => {}
+    for arg in virtual_expr.into_iter().flat_map(|function| &function.args) {
+        tidb_expr::simple_expr::extract_columns_into(arg, None, &mut |column| {
+            if !column.in_column_array(&fields) {
+                fields.push(column.clone());
             }
-        }
-    }
-    if let Some(function) = virtual_expr {
-        walk(function, &mut fields);
+        });
     }
     fields
 }
@@ -2933,9 +2824,7 @@ fn eval_virtual_expr_at(
         match expression {
             Expression::Column(column) => Expression::Constant(tidb_expr::constant::Constant::new(
                 value.clone(),
-                (column.ret_type.clone().unwrap_or_else(|| {
-                    tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
-                })).into_inner(),
+                column.ret_type_or_bigint().into_inner(),
             )),
             Expression::ScalarFunction(function) => {
                 let mut rewritten = function.clone();
@@ -2997,10 +2886,7 @@ pub fn add_gc_column4_eq_cond(
         .and_then(|info| info.value.clone())
         .unwrap_or(Datum::Null);
     let evaluated = eval_virtual_expr_at(ctx, virtual_expr, &record)?;
-    let ret_type = cols[0]
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
+    let ret_type = cols[0].ret_type_or_bigint();
     let constant = Expression::Constant(tidb_expr::constant::Constant::new(
         evaluated.clone(),
         ret_type.clone().into_inner(),
@@ -3040,14 +2926,8 @@ pub fn add_gc_column4_in_cond(
         ));
     };
     let and_type = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny);
-    let shard_type = cols[0]
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
-    let column_type = in_column
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
+    let shard_type = cols[0].ret_type_or_bigint();
+    let column_type = in_column.ret_type_or_bigint();
     let mut and_or: Option<Expression> = None;
     for member in &function.args[1..] {
         if !matches!(member, Expression::Constant(_)) {

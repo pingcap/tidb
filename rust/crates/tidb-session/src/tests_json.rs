@@ -1352,7 +1352,7 @@ fn json_validation_results_render_as_json_booleans() {
 fn cast_as_json_keeps_gos_typed_names() {
     let mut session = Session::new();
     let text = |session: &mut Session, sql: &str| match session.run(sql) {
-        Ok(StmtResult::Rows(rows)) => Ok(datum_text(&rows[0][0]).unwrap()),
+        Ok(StmtResult::Rows(rows)) => Ok(rows[0][0].text().unwrap()),
         Ok(other) => panic!("expected rows, got {other:?}"),
         Err(error) => Err(format!("{error:?}")),
     };

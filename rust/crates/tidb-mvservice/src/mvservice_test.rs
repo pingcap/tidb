@@ -27,6 +27,7 @@ use tidb_timer::go_time::{GoTime, HOUR, MINUTE, SECOND};
 
 use crate::server_maintainer::{ServerDiscovery, ServerInfo};
 use crate::service::*;
+use crate::service_helper::{MVServiceSessionContext, SessionPool};
 use crate::service_settings::*;
 use crate::task_handler::*;
 use crate::test_helpers_test::*;
@@ -38,8 +39,8 @@ const MS: i64 = SECOND / 1000;
 pub(crate) struct MockSessionPool;
 
 impl SessionPool for MockSessionPool {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+    fn with_session(&self, _: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError> {
+        Err(MvsError::Other("mockSessionPool has no session".to_owned()))
     }
 }
 

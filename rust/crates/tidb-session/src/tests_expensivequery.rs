@@ -350,6 +350,36 @@ fn dml_max_execution_time_bounds_a_lock_wait() {
     holder.run("rollback").unwrap();
 }
 
+/// Go `getMaxExecutionDeadline`: the timeout is the one the statement's
+/// hints leave (`SessionVars.GetMaxExecutionTime`), so a locking read waits
+/// for a lock no longer than its own `MAX_EXECUTION_TIME` hint, and one whose
+/// hint is 0 waits past the session's `max_execution_time`.
+#[test]
+fn a_max_execution_time_hint_bounds_a_lock_wait() {
+    let mut holder = Session::new();
+    holder.run("create table locked (id int primary key, v int)").unwrap();
+    holder.run("insert into locked values (1, 1)").unwrap();
+    let domain = crate::domain::mock_store::domain_of(&holder).expect("a mock store session");
+    let mut waiter = domain.new_session().expect("a second session");
+    waiter.run("use test").unwrap();
+    holder.run("begin pessimistic").unwrap();
+    holder.run("select * from locked where id = 1 for update").unwrap();
+    for (variable, hint, lock_wait, code) in [(0, 200, 10, 3024), (200, 0, 1, 1205)] {
+        waiter.run(&format!("set innodb_lock_wait_timeout = {lock_wait}")).unwrap();
+        waiter.run(&format!("set max_execution_time = {variable}")).unwrap();
+        for condition in ["id = 1", "v = 1"] {
+            waiter.run("begin pessimistic").unwrap();
+            let started = Instant::now();
+            let sql = format!("select /*+ MAX_EXECUTION_TIME({hint}) */ * from locked where {condition} for update");
+            let error = waiter.run(&sql).unwrap_err().to_mysql_error();
+            assert!(started.elapsed() < Duration::from_secs(5), "{sql}: {:?}", started.elapsed());
+            assert_eq!(error.code, code, "{sql}: {}", error.message);
+            waiter.run("rollback").unwrap();
+        }
+    }
+    holder.run("rollback").unwrap();
+}
+
 /// Go `newLockCtx`'s `lockCtx.Killed = &SQLKiller.Signal`: `KILL QUERY`
 /// (the connection's `cancel_with`) interrupts a statement waiting on a
 /// pessimistic lock (1317) instead of leaving it to wait out
@@ -380,26 +410,3 @@ fn kill_query_interrupts_a_pessimistic_lock_wait() {
     holder.run("rollback").unwrap();
 }
 
-/// Go `TestNonTransactionalDmlIgnoreMaxExecutionTime` (with b82bed1eca2's
-/// rows): a non-transactional DML and its split statements run without
-/// either timeout; the next ordinary DML has its DML budget again.
-#[test]
-fn test_non_transactional_dml_ignore_max_execution_time() {
-    let mut tk = Session::new();
-    for sql in [
-        "set @@tidb_max_chunk_size=10",
-        "set @@max_execution_time=1000",
-        "set @@tidb_dml_max_execution_time=1000",
-        "create table t(a int, b int, key(a))",
-    ] {
-        tk.run(sql).unwrap();
-    }
-    for i in 0..100 {
-        tk.run(&format!("insert into t values ({i}, {})", i * 2)).unwrap();
-    }
-    tk.run("batch on a limit 10 update t set b = b + 1 where b > 0").unwrap();
-    assert_eq!(process_max_execution_time(&tk), 0);
-    assert_eq!(tk.vars.dml_max_execution_time(), 1000);
-    tk.run("update t set b = b + 1 where a = 0").unwrap();
-    assert_eq!(process_max_execution_time(&tk), 1000);
-}

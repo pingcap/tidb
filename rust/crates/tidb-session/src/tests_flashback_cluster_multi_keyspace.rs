@@ -292,7 +292,7 @@ fn a_queued_flashback_cancelled_after_a_retryable_error_past_the_close_restores_
     });
     let context = tidb_sessionctx::StmtContext::default().with_ddl_query(flashback_to(ts));
     let job =
-        tidb_ddl::cluster_ddl::flashback_cluster::flashback_cluster_job((ts >> 18) << 18, &context);
+        tidb_ddl::cluster_ddl::flashback_cluster::flashback_cluster((ts >> 18) << 18, &context);
     let error = session
         .ddl_for_test()
         .do_ddl_job_wrapper(&context, job)

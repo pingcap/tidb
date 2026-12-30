@@ -221,11 +221,11 @@ fn left_derived_select(sel: &SelectStmt) -> &SelectStmt {
 }
 
 /// Go `collectAndPredicates`.
-fn collect_and_predicates(expr: &Expr) -> Vec<(&tidb_ast::BinaryOp, &Expr, &Expr)> {
+fn collect_and_predicates(expr: &Expr) -> Vec<(&tidb_ast::Op, &Expr, &Expr)> {
     let Expr::Binary(op, l, r) = expr else {
         panic!("not a binary operation: {expr:?}");
     };
-    if *op != tidb_ast::BinaryOp::LogicAnd {
+    if *op != tidb_ast::Op::LogicAnd {
         return vec![(op, &**l, &**r)];
     }
     let mut out = collect_and_predicates(l);
@@ -424,8 +424,8 @@ fn test_build_m_log_delta_select_commit_ts_window() {
         };
         ts_value_by_op.insert(*op, value.parse::<u64>().unwrap());
     }
-    assert_eq!(ts_value_by_op.get(&tidb_ast::BinaryOp::Gt), Some(&10));
-    assert_eq!(ts_value_by_op.get(&tidb_ast::BinaryOp::Le), Some(&25));
+    assert_eq!(ts_value_by_op.get(&tidb_ast::Op::Gt), Some(&10));
+    assert_eq!(ts_value_by_op.get(&tidb_ast::Op::Le), Some(&25));
 }
 
 #[test]
@@ -535,11 +535,11 @@ fn require_output_col_names(output_names: &[tidb_datatype::FieldName], expected:
 }
 
 /// Go `collectPayloadComparisonOps`.
-fn collect_payload_comparison_ops(expr: &Expr) -> std::collections::HashMap<String, tidb_ast::BinaryOp> {
-    fn walk(node: &Expr, ops: &mut std::collections::HashMap<String, tidb_ast::BinaryOp>) {
+fn collect_payload_comparison_ops(expr: &Expr) -> std::collections::HashMap<String, tidb_ast::Op> {
+    fn walk(node: &Expr, ops: &mut std::collections::HashMap<String, tidb_ast::Op>) {
         match node {
             Expr::Binary(op, l, r) => {
-                if matches!(op, tidb_ast::BinaryOp::NullEq | tidb_ast::BinaryOp::Eq) {
+                if matches!(op, tidb_ast::Op::NullEq | tidb_ast::Op::Eq) {
                     let (left_table, left_col) = column_name_ref(l);
                     let (right_table, right_col) = column_name_ref(r);
                     assert_eq!(mview::DIFF_RECOMPUTED_ALIAS, left_table);
@@ -626,8 +626,8 @@ fn test_build_merge_source_select_join_operator_by_mv_nullability() {
         assert_eq!(left_col, right_col);
         op_by_mv_col.insert(right_col, *op);
     }
-    assert_eq!(op_by_mv_col["x"], tidb_ast::BinaryOp::Eq);
-    assert_eq!(op_by_mv_col["y"], tidb_ast::BinaryOp::NullEq);
+    assert_eq!(op_by_mv_col["x"], tidb_ast::Op::Eq);
+    assert_eq!(op_by_mv_col["y"], tidb_ast::Op::NullEq);
 }
 
 #[test]
@@ -731,7 +731,7 @@ fn test_full_update_lookup_index_hint_uses_all_supporting_indexes() {
         panic!("inner base side is not a table");
     };
     assert_eq!(base_table_name.hints.len(), 1);
-    assert_eq!(base_table_name.hints[0].kind, tidb_ast::IndexHintKind::Use);
+    assert_eq!(base_table_name.hints[0].kind, tidb_ast::IndexHintType::Use);
     assert_eq!(base_table_name.hints[0].scope, tidb_ast::IndexHintScope::All);
     assert_eq!(base_table_name.hints[0].indexes, index_names);
 }
@@ -1010,7 +1010,7 @@ fn test_build_complete_diff_source_layout() {
     let ctx = mview_test_context().with_full_outer_join(true);
     let (plan, _) = optimize_for_test_in(&ctx, &is, &res.diff_source_select);
     let hash_join = find_hash_join_plan(&plan).expect("hash join");
-    assert_eq!(hash_join.join_type, tidb_planner_core_base::LogicalJoinType::FullOuter);
+    assert_eq!(hash_join.join_type, tidb_planner_core_base::JoinType::FullOuter);
     // Go `RightIsBuildSide`.
     let right_is_build_side =
         if hash_join.use_outer_to_build { hash_join.inner_child_idx == 0 } else { hash_join.inner_child_idx != 0 };
@@ -1036,13 +1036,13 @@ fn test_build_complete_diff_source_layout() {
     assert_eq!(mview::DIFF_CURRENT_ALIAS, right_table);
     assert_eq!(left_col, right_col);
     assert_eq!("a", right_col);
-    assert_eq!(*join_predicates[0].0, tidb_ast::BinaryOp::Eq);
+    assert_eq!(*join_predicates[0].0, tidb_ast::Op::Eq);
     let payload_cmp_ops = collect_payload_comparison_ops(res.diff_source_select.where_clause.as_ref().expect("where"));
     assert_eq!(
         payload_cmp_ops,
         std::collections::HashMap::from([
-            ("cnt".to_owned(), tidb_ast::BinaryOp::Eq),
-            ("s".to_owned(), tidb_ast::BinaryOp::NullEq),
+            ("cnt".to_owned(), tidb_ast::Op::Eq),
+            ("s".to_owned(), tidb_ast::Op::NullEq),
         ])
     );
 }
@@ -1072,7 +1072,7 @@ fn test_build_complete_diff_source_nullable_group_key_uses_null_eq() {
     assert_eq!(mview::DIFF_CURRENT_ALIAS, right_table);
     assert_eq!(left_col, right_col);
     assert_eq!("a", right_col);
-    assert_eq!(*join_predicates[0].0, tidb_ast::BinaryOp::NullEq);
+    assert_eq!(*join_predicates[0].0, tidb_ast::Op::NullEq);
 }
 
 #[test]
@@ -1166,7 +1166,7 @@ fn test_build_complete_diff_source_string_payload() {
     // Group identity still follows the declared collation.
     let join_predicates = collect_and_predicates(res.diff_source_select.from.as_ref().unwrap().on.as_ref().expect("on"));
     assert_eq!(join_predicates.len(), 1);
-    assert_eq!(*join_predicates[0].0, tidb_ast::BinaryOp::NullEq);
+    assert_eq!(*join_predicates[0].0, tidb_ast::Op::NullEq);
     assert_eq!(column_name_ref(join_predicates[0].1).1, "g");
 
     let Some(Expr::Binary(_, _, changed)) = res.diff_source_select.where_clause.as_ref() else {
@@ -1181,11 +1181,11 @@ fn test_build_complete_diff_source_string_payload() {
     }
     let predicates = collect_and_predicates(inner);
     assert_eq!(predicates.len(), 3);
-    assert_eq!(*predicates[0].0, tidb_ast::BinaryOp::Eq);
+    assert_eq!(*predicates[0].0, tidb_ast::Op::Eq);
     assert_eq!(column_name_ref(predicates[0].1).1, "cnt");
     for (i, name) in ["mn", "mx"].into_iter().enumerate() {
         let (op, l, r) = predicates[i + 1];
-        let want = if name == "mn" { tidb_ast::BinaryOp::NullEq } else { tidb_ast::BinaryOp::Eq };
+        let want = if name == "mn" { tidb_ast::Op::NullEq } else { tidb_ast::Op::Eq };
         assert_eq!(*op, want, "{name}");
         for side in [l, r] {
             let Expr::Func { name: func, args, .. } = side else {

@@ -87,8 +87,8 @@ fn get_param_string(
             .map_err(|_| EvalError::ParamIndexExceedParamCounts)?;
         let value = ctx.get_param_value(index)?;
         // Go: a value `ToString` cannot render is NULL.
-        match value.sql_string() {
-            Ok(text) => result.append_bytes(text.as_bytes()),
+        match value.to_bytes() {
+            Ok(text) => result.append_bytes(&text),
             Err(_) => result.append_null(),
         }
     }
@@ -140,13 +140,7 @@ fn get_var(
 ) -> Result<(), EvalError> {
     let n = input.num_rows();
     let field = function.get_static_type().expect("variable result type");
-    let kind = match domain {
-        EvalType::Int if field.is_unsigned() => "uint",
-        EvalType::Int => "int",
-        EvalType::Real => "real",
-        EvalType::Decimal => "decimal",
-        _ => "string",
-    };
+    let unsigned = field.is_unsigned();
     let buf0 = vec_eval::argument(&function.args[0], EvalType::String, ctx, input)?;
     result.allocate_for_eval_type(domain, n);
     for i in 0..n {
@@ -157,8 +151,8 @@ fn get_var(
         let var_name = variable_name(&buf0, i);
         // Go `GetUserVarVal`, then `ToString` / `GetInt64` / `ToFloat64` /
         // `ToDecimal`; an unset variable is NULL.
-        let value = match ctx.get_uservar(&var_name) {
-            Some(value) => super::uservar_as_kind(kind, value, ctx)?,
+        let value = match ctx.get_user_var_val(&var_name) {
+            Some(value) => super::uservar_as_kind(domain, unsigned, value, ctx)?,
             None => Datum::Null,
         };
         vec_eval::put(result, i, domain, &value)?;

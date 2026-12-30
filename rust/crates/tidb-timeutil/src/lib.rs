@@ -15,15 +15,17 @@
 //! TiDB time-zone utilities and context-aware sleep.
 
 // Every test binary runs on jemalloc, as the server binary does.
+use tidb_gocontext::GoContext as _;
 #[cfg(test)]
 use tidb_jemalloc as _;
 
 pub mod timeutil_errors;
 mod time_zone;
 
+pub use tidb_datatype::SessionTimeZone;
 pub use time_zone::{
     construct_time_zone, get_system_tz, infer_system_tz, load_location, parse_time_zone,
-    set_system_tz, system_location, within_day_time_period, zone, zone_name, TimeZone,
+    set_system_tz, system_location, within_day_time_period, zone_name,
     TimeZoneError,
 };
 

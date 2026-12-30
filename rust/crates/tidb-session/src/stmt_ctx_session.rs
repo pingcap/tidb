@@ -230,11 +230,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn selected_lock_keys_ref(&self) -> &Option<tidb_sessionctx::select_lock::SelectedLockKeys> {
-        &self.selected_lock_keys
+        &self.selected_lock_keys.current
     }
 
     fn selected_lock_keys_mut(&mut self) -> &mut Option<tidb_sessionctx::select_lock::SelectedLockKeys> {
-        &mut self.selected_lock_keys
+        &mut self.selected_lock_keys.current
     }
 
     fn sequence_last_values_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>> {
@@ -293,8 +293,8 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.statement_keys_read
     }
 
-    fn statement_kind_ref(&self) -> &StatementKind {
-        &self.statement_kind
+    fn statement_class(&self) -> tidb_sessionctx::StatementClass {
+        self.statement_class
     }
 
     fn statement_result_authority_ref(&self) -> &std::cell::RefCell<Option<ResultMaterializationAuthority>> {

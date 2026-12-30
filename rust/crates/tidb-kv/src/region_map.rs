@@ -56,45 +56,18 @@ pub struct RegionMeta {
     pub approximate_keys: i64,
 }
 
-/// PD's `metapb.Peer` as the status port prints it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PdPeer {
-    /// `Peer.Id`.
-    pub id: u64,
-    /// `Peer.StoreId`.
-    pub store_id: u64,
-    /// `Peer.Role` (`metapb.PeerRole`).
-    pub role: i32,
-    /// `Peer.IsWitness`.
-    pub is_witness: bool,
-}
+/// Go `helper.TryGetPDHTTPClient`'s failure for a store without PD.
+pub const PD_HTTP_CLIENT_UNAVAILABLE: &str = "pd http client unavailable";
 
-/// PD's view of one region: `pd.Region` (`Meta` and `Leader`), as client-go
-/// `GetRegionByID` / `BatchScanRegions` answer it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PdRegion {
-    /// `Meta.Id`.
-    pub id: u64,
-    /// `Meta.StartKey`, decoded.
-    pub start_key: Vec<u8>,
-    /// `Meta.EndKey`, decoded.
-    pub end_key: Vec<u8>,
-    /// `Leader`.
-    pub leader: Option<PdPeer>,
-    /// `Meta.Peers`.
-    pub peers: Vec<PdPeer>,
-    /// `Meta.RegionEpoch` as `(ConfVer, Version)`.
-    pub region_epoch: Option<(u64, u64)>,
-}
-
-/// client-go `metapb.Store` as the DDL reads PD's store list: its id and
-/// labels, in PD metadata order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PdStoreMeta {
-    /// `Store.Id`.
-    pub id: u64,
-    /// `Store.Labels` as `(Key, Value)`.
-    pub labels: Vec<(String, String)>,
+/// Go `helper.TryGetPDHTTPClient`: `client`, the store's PD HTTP client,
+/// tagged with the helper's caller ID.
+///
+/// # Errors
+/// The store has no PD.
+pub fn try_get_pdhttp_client(client: Option<tikv_client::pd_http::Client>) -> Result<tikv_client::pd_http::Client, String> {
+    client
+        .map(|client| client.with_caller_id("tidb-store-helper"))
+        .ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())
 }
 
 /// Go `kv.SplittableStore` with the reads `SHOW TABLE ... REGIONS` and
@@ -173,27 +146,17 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
         None
     }
 
-    /// Go `w.store.(kv.StorageWithPD)` with a PD client: the keyspace its
-    /// GC states client is scoped to (`GetCodec().GetKeyspaceID()`), `None`
-    /// for a store without PD, which sets no GC barrier.
-    fn gc_states_keyspace_id(&self) -> Option<u32> {
+    /// client-go `RegionCache.PDClient()`, the client Go's
+    /// `kv.StorageWithPD.GetPDClient` answers too: `None` for a store
+    /// without PD.
+    fn pd_client(&self) -> Option<&dyn crate::pd_client::PdClient> {
         None
     }
 
-    /// Go `GetPDClient().GetGCStatesClient(keyspaceID).SetGCBarrier`.
-    fn set_gc_barrier(
-        &self,
-        _keyspace_id: u32,
-        _barrier_id: &str,
-        _barrier_ts: u64,
-        _ttl: std::time::Duration,
-    ) -> Result<(), String> {
-        Err("pd client unavailable".to_owned())
-    }
-
-    /// Go `GetPDClient().GetGCStatesClient(keyspaceID).DeleteGCBarrier`.
-    fn delete_gc_barrier(&self, _keyspace_id: u32, _barrier_id: &str) -> Result<(), String> {
-        Err("pd client unavailable".to_owned())
+    /// client-go `RegionCache.ListRegionIDsInKeyRange(bo, start, end)`: the
+    /// region holding `end` is listed too.
+    fn list_region_ids_in_key_range(&self, _start: &[u8], _end: &[u8]) -> Result<Vec<u64>, String> {
+        Err("region cache unavailable".to_owned())
     }
 
     /// client-go `RegionCache.LocateRegionByID`: the region's decoded
@@ -214,38 +177,10 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
         None
     }
 
-    /// client-go `RegionCache.PDClient().GetRegionByID(id)`: the region's
-    /// meta and leader. Only asked of a store whose
-    /// [`Self::tikv_store_count`] answered.
-    fn pd_region_by_id(&self, region_id: u64) -> Result<PdRegion, String> {
-        Err(format!("region cache unavailable: cannot get region {region_id}"))
-    }
-
     /// Go `kv.EtcdBackend.GetPDAddrs`: the PD addresses the store was opened
     /// with; Go's `not implemented` for a store that is no etcd backend.
     fn get_pd_addrs(&self) -> Result<Vec<String>, String> {
         Err("not implemented".to_owned())
-    }
-
-    /// client-go `pdClient.GetAllStores()`: every store PD knows. Only asked
-    /// of a store whose [`Self::tikv_store_count`] answered.
-    fn pd_get_all_stores(&self) -> Result<Vec<PdStoreMeta>, String> {
-        Err("region cache unavailable".to_owned())
-    }
-
-    /// client-go `pdClient.BatchScanRegions([{start, end}], -1,
-    /// opt.WithAllowFollowerHandle())` asked of PD itself: every region of
-    /// `[start, end)` with its meta, as PD has it now.
-    fn pd_batch_scan_regions(&self, start: &[u8], end: &[u8]) -> Result<Vec<PdRegion>, String> {
-        let _ = (start, end);
-        Err("region cache unavailable".to_owned())
-    }
-
-    /// client-go `pdClient.BatchScanRegions([{start, end}], -1)`: every
-    /// region of `[start, end)` with its meta and leader.
-    fn pd_scan_regions(&self, start: &[u8], end: &[u8]) -> Result<Vec<PdRegion>, String> {
-        let _ = (start, end);
-        Err("region cache unavailable".to_owned())
     }
 
     /// Go `ddl.flashbackToVersion` over `ddlutil.SendPrepareFlashbackToVersionRPC`:

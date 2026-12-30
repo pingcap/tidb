@@ -72,7 +72,7 @@ pub trait GlobalVarAccessor: crate::GlobalSysvarAccessor + std::fmt::Debug {
     ///
     /// # Errors
     /// Go's scope and validation errors.
-    fn set_instance(&self, name: &str, value: String) -> Result<(), VarError>;
+    fn set_instance_sys_var(&self, name: &str, value: String) -> Result<(), VarError>;
 
     /// `SET GLOBAL name = DEFAULT`.
     ///
@@ -269,7 +269,7 @@ impl GlobalVarAccessor for MockGlobalAccessor {
         self.store(name, value)
     }
 
-    fn set_instance(&self, name: &str, _value: String) -> Result<(), VarError> {
+    fn set_instance_sys_var(&self, name: &str, _value: String) -> Result<(), VarError> {
         crate::find_sys_var(name)?;
         Ok(())
     }

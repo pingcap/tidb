@@ -30,7 +30,7 @@ pub mod keyspaces;
 use std::collections::HashMap;
 use std::sync::{Arc, Once, PoisonError};
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tidb_autoid::cluster_auto_id::{
     get_auto_id_service_leader_etcd_path, AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc,
@@ -51,9 +51,6 @@ fn err_autoinc_read_failed() -> MysqlError {
 
 /// Go `batch`: the IDs each meta transaction reserves.
 const BATCH: i64 = 4000;
-
-/// How long each meta read and the commit may take.
-const META_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Go `autoIDKey`.
 type AutoIdKey = (i64, i64);
@@ -432,7 +429,7 @@ impl Service {
             self_addr,
             get_auto_id_service_leader_etcd_path(keyspace_id),
         ));
-        Self::new_with_manager_context(ctx, self_addr, leadership, Some(owner_cancel), store, keyspace_id)
+        Self::new_with_cli(ctx, self_addr, leadership, Some(owner_cancel), store, keyspace_id)
     }
 
     /// Go `newWithCli`: the service over `leadership`, which it campaigns
@@ -441,25 +438,10 @@ impl Service {
     /// # Errors
     ///
     /// The campaign cannot start.
-    pub fn new_with_manager(
-        self_addr: &str,
-        leadership: Arc<dyn tidb_owner::Manager>,
-        store: Arc<dyn Storage>,
-        keyspace_id: u32,
-    ) -> Result<Arc<Self>, String> {
-        Self::new_with_manager_context(
-            &tidb_gocontext::Context::background(),
-            self_addr,
-            leadership,
-            None,
-            store,
-            keyspace_id,
-        )
-    }
-
-    /// Go `newWithCli`'s body: a failed or canceled campaign closes the
-    /// service, revoking any ownership it gained, and answers the error.
-    fn new_with_manager_context(
+    ///
+    /// A failed or canceled campaign closes the service, revoking any ownership it
+    /// gained, and answers the error.
+    pub fn new_with_cli(
         ctx: &tidb_gocontext::Context,
         self_addr: &str,
         leadership: Arc<dyn tidb_owner::Manager>,
@@ -531,7 +513,6 @@ impl Service {
         ClusterAutoIdStore::over_key(
             Arc::clone(&self.store),
             tidb_meta::key::auto_increment_id_kv_key(db_id, tbl_id),
-            META_TIMEOUT,
         )
     }
 
@@ -771,6 +752,7 @@ impl AutoIdServiceRpc for Service {
 #[cfg(test)]
 mod autoid_test {
     use super::*;
+    use std::time::Duration;
 
     /// Go's `NullspaceID` keyspace of a classic store.
     const NULLSPACE: u32 = u32::MAX;
@@ -863,7 +845,7 @@ mod autoid_test {
                 }
             },
         );
-        let error = Service::new_with_manager_context(&ctx, "addr", manager.clone(), None, store(), NULLSPACE)
+        let error = Service::new_with_cli(&ctx, "addr", manager.clone(), None, store(), NULLSPACE)
             .err()
             .expect("canceled startup fails");
         assert_eq!(error, "context canceled");
@@ -873,12 +855,7 @@ mod autoid_test {
 
         // a failed campaign closes the service
         let manager = CampaignManager::new(Some("campaign failed"));
-        let error = Service::new_with_manager(
-            "addr",
-            Arc::clone(&manager) as Arc<dyn tidb_owner::Manager>,
-            store(),
-            NULLSPACE,
-        )
+        let error = Service::new_with_cli(&tidb_gocontext::Context::background(), "addr", Arc::clone(&manager) as Arc<dyn tidb_owner::Manager>, None, store(), NULLSPACE)
         .err()
         .expect("a failed campaign fails");
         assert_eq!(error, "campaign failed");
@@ -888,7 +865,7 @@ mod autoid_test {
         // runs once
         let manager = CampaignManager::new(None);
         let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
-        let service = Service::new_with_manager_context(&ctx, "addr", manager.clone(), None, store(), NULLSPACE).unwrap();
+        let service = Service::new_with_cli(&ctx, "addr", manager.clone(), None, store(), NULLSPACE).unwrap();
         cancel.cancel();
         assert!(service.is_owner());
         assert_eq!(manager.closes(), 0);
@@ -1113,7 +1090,7 @@ mod autoid_test {
             Some("autoid_test_grpc"),
             tidb_autoid::cluster_auto_id::AUTO_ID_LEADER_PATH,
         ));
-        let service = Service::new_with_manager(&addr, manager, store(), NULLSPACE).unwrap();
+        let service = Service::new_with_cli(&tidb_gocontext::Context::background(), &addr, manager, None, store(), NULLSPACE).unwrap();
         let mut i = 0;
         while !service.is_owner() {
             tidb_goruntime::proc::sleep(Duration::from_millis(100));

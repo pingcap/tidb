@@ -22,13 +22,10 @@
 //! It does not perform password verification, read the user table, establish
 //! TLS, or claim that a client is authenticated.
 
-use std::{fmt, io::Cursor};
+use std::fmt;
 
 use tidb_mysql::consts::AuthSwitchRequest;
-use tidb_protocol::{PacketError, PacketReader, PacketWriter};
-
-/// AuthMoreData packets begin with this marker before plugin-owned bytes.
-pub const AUTH_MORE_DATA_PREFIX: u8 = 0x01;
+use tidb_protocol::{PacketError, PacketWriter};
 
 /// The payload sent when the server asks a client to use another plugin.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,63 +103,6 @@ impl AuthSwitchRequest {
     }
 }
 
-/// An AuthMoreData envelope emitted by an authentication plugin.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AuthMoreData {
-    /// Opaque plugin-owned bytes after the protocol marker.
-    pub data: Vec<u8>,
-}
-
-impl AuthMoreData {
-    /// Constructs an AuthMoreData envelope without interpreting its bytes.
-    #[must_use]
-    pub fn new(data: impl Into<Vec<u8>>) -> Self {
-        Self { data: data.into() }
-    }
-
-    /// Encodes the unframed AuthMoreData payload.
-    #[must_use]
-    pub fn encode_payload(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(self.data.len() + 1);
-        payload.push(AUTH_MORE_DATA_PREFIX);
-        payload.extend_from_slice(&self.data);
-        payload
-    }
-
-    /// Encodes the envelope as one uncompressed packet at `sequence`.
-    pub fn encode_packet(&self, sequence: u8) -> Result<Vec<u8>, AuthExchangeError> {
-        frame_payload(&self.encode_payload(), sequence)
-    }
-
-    /// Parses an AuthMoreData payload and preserves all plugin bytes.
-    pub fn parse_payload(payload: &[u8]) -> Result<Self, AuthExchangeError> {
-        if payload.first().copied() != Some(AUTH_MORE_DATA_PREFIX) {
-            return Err(AuthExchangeError::UnexpectedHeader {
-                expected: AUTH_MORE_DATA_PREFIX,
-                received: payload.first().copied(),
-            });
-        }
-        Ok(Self::new(payload[1..].to_vec()))
-    }
-}
-
-/// The unframed response read from a client after a plugin exchange.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AuthClientResponse {
-    /// Opaque password/token response bytes from the client.
-    pub bytes: Vec<u8>,
-}
-
-impl AuthClientResponse {
-    /// Retains client bytes without hashing, comparing, or authenticating them.
-    #[must_use]
-    pub fn from_payload(payload: &[u8]) -> Self {
-        Self {
-            bytes: payload.to_vec(),
-        }
-    }
-}
-
 /// Errors raised while constructing or parsing authentication envelopes.
 #[derive(Debug)]
 pub enum AuthExchangeError {
@@ -237,20 +177,4 @@ fn frame_payload(payload: &[u8], sequence: u8) -> Result<Vec<u8>, AuthExchangeEr
         .map_err(AuthExchangeError::Packet)?;
     writer.flush().map_err(AuthExchangeError::Packet)?;
     Ok(framed)
-}
-
-/// Decodes one framed client auth response while retaining the packet boundary.
-pub fn decode_client_packet(
-    framed: &[u8],
-    sequence: u8,
-) -> Result<AuthClientResponse, AuthExchangeError> {
-    let mut reader = PacketReader::new(Cursor::new(framed));
-    reader.set_sequence(sequence);
-    let payload = reader.read_packet().map_err(AuthExchangeError::Packet)?;
-    if reader.get_ref().position() != reader.get_ref().get_ref().len() as u64 {
-        return Err(AuthExchangeError::Malformed(
-            "auth response contains trailing packet bytes",
-        ));
-    }
-    Ok(AuthClientResponse::from_payload(&payload))
 }

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use tidb_ast::CiString;
 use tidb_domain_affinity::{
-    AffinityGroupKeyRange, AffinityGroupState, AffinityGroupStates, AffinityGroups, PdAffinityClient, PdHttpError, RegionLabelRule,
+    AffinityGroupKeyRange, AffinityGroupState, AffinityGroupStates, AffinityGroups, PdAffinityClient, PdHttpError, LabelRule,
 };
 use tidb_domain_serverinfo::serverinfo_syncer::set_affinity_table_group_capability_for_test;
 use tidb_goruntime::sync::Mutex;
@@ -73,7 +73,7 @@ impl FakePdState {
         ids.filter_map(|id| {
             self.ranges.get(id).map(|ranges| {
                 let mut state = AffinityGroupState::default();
-                state.group.id = id.clone();
+                state.affinity_group.id = id.clone();
                 state.range_count = ranges.len() as i64;
                 (id.clone(), state)
             })
@@ -114,7 +114,7 @@ impl PdAffinityClient for FakePd {
         Ok(pd.states(ids.iter()))
     }
 
-    fn get_region_label_rules_by_ids(&self, rule_ids: &[String]) -> Result<Vec<RegionLabelRule>, PdHttpError> {
+    fn get_region_label_rules_by_ids(&self, rule_ids: &[String]) -> Result<Vec<LabelRule>, PdHttpError> {
         let mut pd = self.0.lock().unwrap();
         pd.before(OP_RANGES)?;
         let hex = tidb_goruntime::go_hex::encode_to_string;
@@ -126,7 +126,7 @@ impl PdAffinityClient for FakePd {
                     .iter()
                     .map(|range| serde_json::json!({"start_key": hex(&range.start_key), "end_key": hex(&range.end_key)}))
                     .collect();
-                Some(RegionLabelRule { id: rule_id.clone(), data: serde_json::Value::Array(data) })
+                Some(LabelRule { id: rule_id.clone(), data: serde_json::Value::Array(data), ..LabelRule::default() })
             })
             .collect())
     }
@@ -211,16 +211,11 @@ impl Env {
     /// Go `kv.RunInNewTxn` with a `meta.Mutator`.
     fn meta<T>(
         &self,
-        f: impl Fn(&tidb_meta::transaction::Mutator<&mut dyn tidb_meta::transaction::MetaTransaction>) -> tidb_meta::Result<T>,
+        f: impl Fn(&tidb_meta::transaction::Mutator<tidb_meta::transaction::KvTransaction<'_>>) -> tidb_meta::Result<T>,
     ) -> T {
         let mut res = None;
-        self.domain
-            .factory()
-            .meta_store
-            .get()
-            .unwrap()
-            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-                res = Some(f(&tidb_meta::transaction::Mutator::new(txn))?);
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**self.domain.factory().store.get().unwrap(), true, |_, txn| {
+                res = Some(f(&tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)))?);
                 Ok(())
             })
             .unwrap();
@@ -243,7 +238,7 @@ impl Env {
     }
 
     fn require_no_group(&self) {
-        assert!(self.meta(|meta| meta.affinity_table_groups()).is_empty());
+        assert!(self.meta(|meta| meta.list_affinity_table_groups()).is_empty());
         assert!(self.info_schema().all_affinity_table_groups().next().is_none());
     }
 
@@ -457,7 +452,7 @@ fn test_create_affinity_table_group_failures() {
         assert_eq!(job.type_, ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP);
         assert_eq!(job.state, JobState::ROLLBACK_DONE);
         assert!(e.info_schema().affinity_table_group_by_name(&CiString::new("g")).is_none());
-        assert_eq!(e.meta(|meta| meta.affinity_table_groups()), [keep.clone()]);
+        assert_eq!(e.meta(|meta| meta.list_affinity_table_groups()), [keep.clone()]);
         let mut expected = e.pd_groups(&keep);
         expected.extend(extra);
         assert_eq!(e.pd.snapshot(), expected);

@@ -46,7 +46,7 @@ pub(crate) struct InsertExec<'v, 'a> {
 
 /// One assignment of ON DUPLICATE KEY UPDATE.
 struct OnDuplicateAssignment {
-    /// The assigned column among the visible ones.
+    /// The assigned column.
     offset: usize,
     /// Built over Go's `Schema4OnDuplicate`.
     value: Expression,
@@ -58,10 +58,10 @@ struct OnDuplicateAssignment {
 /// Go `InsertExec.OnDuplicate` with its evaluation buffer.
 struct OnDuplicate {
     assignments: Vec<OnDuplicateAssignment>,
-    /// The assigned columns' stored offsets.
+    /// The assigned columns.
     assigned: Vec<usize>,
     on_update_now: PreparedOnUpdateNow,
-    /// The types of the visible columns.
+    /// The types of the columns, and of `_tidb_rowid` when it is named.
     column_types: Vec<FieldType>,
     /// How many fields Go appended to the SELECT for the assignments.
     extra_len: usize,
@@ -80,8 +80,7 @@ impl OnDuplicate {
         if on_duplicate.is_empty() {
             return Ok(None);
         }
-        let assigned: Vec<usize> =
-            on_duplicate.iter().map(|assignment| layout.visible_offsets[assignment.offset]).collect();
+        let assigned: Vec<usize> = on_duplicate.iter().map(|assignment| assignment.offset).collect();
         let column_types: Vec<FieldType> =
             layout.column_list.iter().map(|(_, field_type)| field_type.clone()).collect();
         Ok(Some(Self {
@@ -259,9 +258,10 @@ impl<'v, 'a> InsertExec<'v, 'a> {
         let ctx = e.ctx;
         let layout = e.layout;
         let extra_cols = e.extra_cols.get_mut(idx_in_batch).map(std::mem::take).unwrap_or_default();
-        // The statement's visible columns, then the extra handle.
+        // The table's public columns, then the extra handle.
+        let public = layout.table.logical_columns().len();
         let sql_row = |row: &[Datum], extra_handle: Option<Datum>| -> Vec<Datum> {
-            layout.visible_offsets.iter().map(|offset| row[*offset].clone()).chain(extra_handle).collect()
+            row[..public].iter().cloned().chain(extra_handle).collect()
         };
         let old_handle = layout.extra_handle_offset.map(|_| {
             Datum::Int(
@@ -289,7 +289,7 @@ impl<'v, 'a> InsertExec<'v, 'a> {
                         .take(on_duplicate.extra_len),
                 );
                 row4_update.extend_from_slice(&new_row);
-                let chunk = row_chunk(&row4_update, &on_duplicate.row_types)?;
+                let chunk = row_chunk(&row4_update, &on_duplicate.row_types);
                 let value = assignment
                     .value
                     .eval_datum(ctx, chunk.get_row(0))
@@ -298,13 +298,13 @@ impl<'v, 'a> InsertExec<'v, 'a> {
                 let value = cast_value_for_assignment(value, field_type, name, idx_in_batch, ctx)?;
                 complete_new_warnings(ctx, warn_cnt, &value, field_type, name, idx_in_batch);
                 warn_cnt = ctx.warning_count();
-                new_data[layout.visible_offsets[assignment.offset]] = value;
+                new_data[assignment.offset] = value;
             }
             Ok(())
         })();
         ctx.clear_current_insert_values();
         assigned?;
-        let updated = row_chunk(&sql_row(&new_data, old_handle), &on_duplicate.column_types)?;
+        let updated = row_chunk(&sql_row(&new_data, old_handle), &on_duplicate.column_types);
         on_duplicate.on_update_now.apply(old_row, &mut new_data, ctx, Some(updated.get_row(0)))?;
         let outcome = UpdateRecords::new(e.fk).with_mlogs(e.mlogs).write(
             e.catalog,

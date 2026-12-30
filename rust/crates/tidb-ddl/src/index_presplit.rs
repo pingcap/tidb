@@ -39,6 +39,14 @@ struct SplitArgs {
     regions_cnt: usize,
 }
 
+/// The table and the index a log line is about.
+fn table_index_fields(table: &TableInfo, index: &IndexInfo) -> [Field; 2] {
+    [
+        Field::string("table", table.name.lowercase()),
+        Field::string("index", index.name.lowercase()),
+    ]
+}
+
 /// Go `preSplitIndexRegions` under the step's context: a paused or cancelled
 /// job stops between two indexes with its cause.
 #[allow(clippy::too_many_arguments)]
@@ -65,7 +73,7 @@ pub(crate) fn pre_split_index_regions(
     };
     // Go `newReorgExprCtxWithReorgMeta`.
     let expr_ctx = tidb_ddl_build::table_info_build::default_ddl_statement_context()
-        .with_ddl_sql_mode(vars.sql_mode)
+        .with_sql_mode(tidb_mysql::SqlMode(vars.sql_mode))
         .with_lazy_clock(None, vars.time_zone.clone())
         .for_reorg();
     let auto_cfg = get_auto_pre_split_config();
@@ -80,10 +88,7 @@ pub(crate) fn pre_split_index_regions(
     for (idx_info, idx_arg) in all_index_infos.iter().zip(&index_args) {
         let idx_info = idx_info.read();
         let log = |level: Level, message: &str, more: &[Field]| {
-            let mut fields = vec![
-                Field::new("table", Value::Str(tbl_info.name.lowercase().to_owned())),
-                Field::new("index", Value::Str(idx_info.name.lowercase().to_owned())),
-            ];
+            let mut fields = table_index_fields(tbl_info, &idx_info).to_vec();
             fields.extend_from_slice(more);
             let logger = tidb_ddl_logutil::ddl_logger();
             match level {
@@ -258,14 +263,16 @@ fn gen_index_key(
     values: Vec<Datum>,
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<Vec<u8>, DdlPlanError> {
-    let encode = |error: String| DdlPlanError::Encode(error);
-    let table = tidb_table::table_from_meta::table_from_meta(tbl_info, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
-        .map_err(DdlPlanError::from_mysql_error)?;
-    let index = tidb_table::table_from_meta::kv_index(&GoShared::new(idx_info.clone()), table.deletable_columns())
-        .map_err(DdlPlanError::from_mysql_error)?;
-    table
-        .split_index_key(&index, values, physical_id, zone)
-        .map_err(|error| encode(format!("{error:?}")))
+    tidb_table::tables::gen_index_key(
+        tbl_info,
+        idx_info,
+        physical_id,
+        values,
+        Some(&tidb_table::tables::TableHandle::Int(i64::MIN)),
+        zone,
+    )
+    .map(|(key, _)| key)
+    .map_err(|error| DdlPlanError::Encode(format!("{error:?}")))
 }
 
 /// Go `splitIndexRegionAndWait`: how many regions the split made and how many
@@ -312,11 +319,11 @@ fn wait_scatter_region_finish(
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                 "wait scatter region failed",
                 &[
-                    Field::new("regionID", Value::U64(region_id)),
-                    Field::new("table", Value::Str(tbl_info.name.lowercase().to_owned())),
-                    Field::new("index", Value::Str(idx_info.name.lowercase().to_owned())),
-                    Field::new("error", Value::Str(error)),
-                ],
+                    &[Field::new("regionID", Value::U64(region_id))][..],
+                    &table_index_fields(tbl_info, idx_info),
+                    &[Field::new("error", Value::Str(error))],
+                ]
+                .concat(),
             ),
         }
     }

@@ -118,13 +118,9 @@ pub fn like_match_with_collation(
 /// pattern lowercasing must preserve escape markers and return the transformed
 /// marker (`'a'` becomes `'A'`); otherwise an escaped wildcard would change
 /// meaning.
-pub fn ilike_match(text: impl AsRef<[u8]>, pattern: impl AsRef<[u8]>, escape: u8) -> bool {
-    ilike_match_with_collation(text, pattern, escape, Collation::Utf8Mb4Bin)
-}
-
-/// Matches `ILIKE` using the binary wildcard implementation selected by the
-/// expression collation. Only the `binary` collation is byte-oriented.
-pub fn ilike_match_with_collation(
+///
+/// Only the `binary` collation matches wildcards byte by byte.
+pub fn ilike_match(
     text: impl AsRef<[u8]>,
     pattern: impl AsRef<[u8]>,
     escape: u8,
@@ -326,7 +322,7 @@ mod tests {
         ];
         for (input, pattern, escape, expected) in rows {
             assert_eq!(
-                ilike_match(input, pattern, escape),
+                ilike_match(input, pattern, escape, Collation::Utf8Mb4Bin),
                 expected == 1,
                 "input={input:?}, pattern={pattern:?}, escape={escape:?}"
             );
@@ -335,8 +331,8 @@ mod tests {
 
     #[test]
     fn ilike_zero_escape_lowers_ascii_without_disabling_wildcards() {
-        assert!(ilike_match("a%", "A%", 0));
-        assert!(ilike_match("a\\b", "A\\B", 0));
-        assert!(ilike_match("a_b", "A_B", 0));
+        assert!(ilike_match("a%", "A%", 0, Collation::Utf8Mb4Bin));
+        assert!(ilike_match("a\\b", "A\\B", 0, Collation::Utf8Mb4Bin));
+        assert!(ilike_match("a_b", "A_B", 0, Collation::Utf8Mb4Bin));
     }
 }

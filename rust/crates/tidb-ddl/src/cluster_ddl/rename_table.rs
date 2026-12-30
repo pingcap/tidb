@@ -73,7 +73,7 @@ fn extract_tbl_infos(
                 format!("{}.{}", new.schema.original(), new.name.original()).into(),
             ]),
         ),
-        _ => DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)),
+        _ => DdlPlanError::Admission(error),
     })?;
     if !admitted {
         return Ok(None);
@@ -407,12 +407,11 @@ fn check_and_rename_tables(
         }
     }
 
-    let label_table = LabelRuleTable::from_table_info(info);
     let old_rules = label_rules::get_old_label_rules(
         label_rules.manager(),
         label_rules.codec(),
-        &label_table,
-        &label_table.ids(),
+        info,
+        &tidb_ddl_build::partition::get_ids([&*info]),
         args.old_schema_name.lowercase(),
         info.name.lowercase(),
     )
@@ -445,7 +444,7 @@ fn check_and_rename_tables(
             label_rules::update_label_rules(
                 label_rules.codec(),
                 new_database.name.lowercase(),
-                &LabelRuleTable::from_table_info(info),
+                info,
                 &old_rules,
                 &old_rules.old_rule_ids(),
                 info.id,
@@ -544,7 +543,7 @@ fn adjust_referred_foreign_keys_after_rename(
         };
         let child = child.read();
         let name = referred.child_fk_name.lowercase();
-        if let Some(fk) = child.foreign_keys.iter_deref().find(|fk| fk.read().name.lowercase() == name) {
+        if let Some(fk) = tidb_model::find_fk_info_by_name(&child.foreign_keys, &name) {
             let mut fk = fk.write();
             fk.ref_schema = new_schema_name.clone();
             fk.ref_table = new_table_name.clone();

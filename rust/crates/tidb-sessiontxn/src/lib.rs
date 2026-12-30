@@ -29,7 +29,7 @@ pub mod failpoint;
 pub mod isolation;
 pub mod staleread;
 
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_terror::MysqlError;
 
@@ -153,13 +153,16 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     fn pessimistic_fair_locking(&self) -> bool;
     /// Go `isolation.NeedSetRCCheckTSFlag(sctx, node)`.
     fn need_set_rc_check_ts_flag(&self, node: &tidb_ast::Stmt) -> bool;
-    /// Whether the statement is a locking read (`SELECT ... FOR UPDATE`):
-    /// the snapshot handle takes it to route reads that lock in execution.
-    fn locking_read(&self) -> bool;
+    /// Go `TxnCtx`'s pessimistic lock cache.
+    fn pessimistic_lock_cache(&self) -> &tidb_kv::pessimistic_lock_cache::PessimisticLockCache;
     /// Go `newOracleFuture(ctx, sctx, txnScope)`, which `getForUpdateTs`
     /// and read committed's `prepareStmtTS` make the statement's
     /// timestamp from.
     fn oracle(&self) -> Oracle;
+    /// Go `TxnCtx.forUpdateTS`, which `SetForUpdateTS` advances; a
+    /// transaction that has none reads at its start timestamp
+    /// (`GetForUpdateTS`).
+    fn for_update_ts(&self) -> &tidb_variable::vars::CurrentTso;
     /// Go `sctx.GetStore().CurrentVersion(txnScope)`: a fresh TSO, which
     /// `updateForUpdateTS` makes the statement's for-update timestamp.
     ///
@@ -183,7 +186,7 @@ pub trait TxnContext: isolation::ProviderSessionVars {
 }
 
 /// A timestamp request already sent (see [`Oracle`]).
-pub use tidb_domain_core::cluster_transactions::TimestampFuture as OracleFuture;
+pub use tidb_kv::kv_storage::TimestampFuture as OracleFuture;
 
 /// Go `newOracleFuture(ctx, sctx, txnScope)` bound to the session: each
 /// call sends a timestamp request (`requestTsoFromPD`) and returns its
@@ -195,7 +198,7 @@ pub type Oracle = std::sync::Arc<dyn Fn() -> OracleFuture + Send + Sync>;
 /// the statement context that carries the advisor outlives the transaction
 /// (a retained plan keeps it), and the provider never outlives its
 /// transaction.
-pub type WeakTxnFuture = std::sync::Weak<dyn tidb_domain_core::cluster_transactions::TxnFuturePreparer>;
+pub type WeakTxnFuture = std::sync::Weak<dyn tidb_store_driver_txn::open_transaction::TxnFuturePreparer>;
 
 /// The transaction's future, weakly.
 #[must_use]
@@ -257,19 +260,6 @@ pub trait TxnContextProvider: Send {
     fn txn(&self) -> &dyn OpenClusterTransaction;
     /// The transaction, for its commit or rollback.
     fn into_txn(self: Box<Self>) -> Box<dyn OpenClusterTransaction>;
-    /// Go `GetStmtReadTS`: the read timestamp of a SELECT (not FOR UPDATE).
-    ///
-    /// # Errors
-    ///
-    /// The transaction could not be activated.
-    fn get_stmt_read_ts(&mut self, cx: &mut dyn TxnContext) -> Result<u64, MysqlError>;
-    /// Go `GetStmtForUpdateTS`: the timestamp of an INSERT / UPDATE /
-    /// DELETE or a SELECT ... FOR UPDATE.
-    ///
-    /// # Errors
-    ///
-    /// The transaction could not be activated.
-    fn get_stmt_for_update_ts(&mut self, cx: &mut dyn TxnContext) -> Result<u64, MysqlError>;
     /// Go `GetSnapshotWithStmtReadTS`.
     ///
     /// # Errors
@@ -278,7 +268,7 @@ pub trait TxnContextProvider: Send {
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError>;
+    ) -> Result<std::sync::Arc<dyn ClusterSnapshot>, MysqlError>;
     /// Go `GetSnapshotWithStmtForUpdateTS`.
     ///
     /// # Errors
@@ -287,7 +277,7 @@ pub trait TxnContextProvider: Send {
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError>;
+    ) -> Result<std::sync::Arc<dyn ClusterSnapshot>, MysqlError>;
     /// Whether one statement's `GetStmtReadTS` can lie below its
     /// `GetStmtForUpdateTS`, so Go `executorBuilder.getSnapshotTS` gives a
     /// locking statement's readers outside `SelectLock` a snapshot of their
@@ -378,7 +368,7 @@ pub trait TxnContextProvider: Send {
     ///
     /// The transaction could not be activated.
     fn activate_txn(&mut self) -> Result<&dyn OpenClusterTransaction, MysqlError> {
-        self.txn().activate().map_err(|error| error.to_mysql_error())?;
+        self.txn().activate().map_err(MysqlError::from)?;
         Ok(self.txn())
     }
 }

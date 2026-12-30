@@ -605,7 +605,7 @@ pub fn convert_json_2_tp(
             if code != expected {
                 return Err(err_invalid_json_for_func_index());
             }
-            let mut time = item.as_time(target.decimal()).map_err(json_eval_error)?;
+            let mut time = item.get_time_with_fsp(target.decimal()).map_err(json_eval_error)?;
             if target.code() == FieldTypeCode::Date {
                 time.set_kind(tidb_datatype::TimeType::Date);
                 // Go: "Truncate hh:mm:ss part if the type is Date."
@@ -672,16 +672,36 @@ fn json_eval_error(_: tidb_datatype::BinaryJSONError) -> EvalError {
 }
 
 /// Go `builtinCastStringAsVectorFloat32Sig.evalVectorFloat32`
-/// (`ParseVectorFloat32`) and `builtinCastVectorFloat32AsVectorFloat32Sig`:
-/// the vector, then `CheckDimsFitColumn` of the target's length.
-pub(crate) fn cast_as_vector_float32(v: Datum, target: &FieldType) -> Result<Datum, EvalError> {
+/// (`ParseVectorFloat32`), `builtinCastVectorFloat32AsVectorFloat32Sig` and,
+/// for any other type, `builtinCastUnsupportedAsVectorFloat32Sig`: the vector,
+/// then `CheckDimsFitColumn` of the target's length. A binary literal is text
+/// here (`EvalString`), though a column refuses one (`Datum.ConvertTo`).
+/// `source` is the operand's static type where the caller knows it.
+pub(crate) fn cast_as_vector_float32(
+    v: &Datum,
+    source: Option<&FieldType>,
+    target: &FieldType,
+) -> Result<Datum, EvalError> {
+    let text;
+    let v = if let Datum::BinaryLiteral(literal) = v {
+        text = Datum::Bytes(literal.as_bytes().to_vec());
+        &text
+    } else {
+        v
+    };
     let converted = v
         .convert_to_in_context(
             target,
             &tidb_datatype::ConversionContext::strict(),
             tidb_datatype::SessionTimeZone::utc_ref(),
         )
-        .map_err(|error| EvalError::Vector(error.to_string()))?;
+        .map_err(|error| match error {
+            DatumValueError::Unsupported(_, _) => {
+                let code = source.map_or_else(|| tidb_datatype::infer_param_type_from_datum(v).code(), FieldType::code);
+                EvalError::Vector(format!("cannot cast from {} to vector", tidb_datatype::type_str(code)))
+            }
+            error => EvalError::Vector(error.to_string()),
+        })?;
     match converted.error {
         None => Ok(converted.value),
         Some(error) => Err(EvalError::Vector(error.message().to_owned())),
@@ -848,24 +868,7 @@ fn eval_cast_value(
             if let Some(dimensions) = dimensions {
                 target.set_flen(*dimensions);
             }
-            let source_name = source
-                .map(|field_type| tidb_datatype::type_str(field_type.code()))
-                .unwrap_or("unspecified");
-            v.convert_to_in_context(
-                &target,
-                &tidb_datatype::ConversionContext::strict(),
-                tidb_datatype::SessionTimeZone::utc_ref(),
-            )
-            .map_err(|error| match error {
-                DatumValueError::Unsupported(_, _) => {
-                    EvalError::Vector(format!("cannot cast from {source_name} to vector"))
-                }
-                error => EvalError::Vector(error.to_string()),
-            })
-            .and_then(|converted| match converted.error {
-                None => Ok(converted.value),
-                Some(error) => Err(EvalError::Vector(error.message().to_owned())),
-            })
+            cast_as_vector_float32(&v, source, &target)
         }
         CastType::Time { fsp } => cast_to_duration(&v, source, ctx, fsp.unwrap_or(0)),
         CastType::Json => crate::builtin_ext::cast_as_json(&v),
@@ -904,7 +907,7 @@ fn cast_json_as_duration<'a>(
         }
         JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
             let time = value
-                .as_time(fsp)
+                .get_time_with_fsp(fsp)
                 .map_err(|_| EvalError::Unsupported("JSON time payload"))?;
             let duration = time
                 .to_duration()
@@ -1078,7 +1081,7 @@ pub(crate) fn cast_arg_as_duration(
     cast_to_duration(value, source, ctx, fsp)
 }
 
-fn datum_sql_string(value: &Datum) -> Result<String, EvalError> {
+pub(crate) fn datum_sql_string(value: &Datum) -> Result<String, EvalError> {
     value
         .sql_string()
         .map_err(|_| EvalError::Unsupported("invalid UTF-8 string coercion"))
@@ -1119,8 +1122,7 @@ fn year_zero_string(value: &Datum, source: Option<&tidb_datatype::FieldType>) ->
 /// decoding it as U+FFFD stops them where Go stops.
 fn string_text(value: &Datum) -> Option<std::borrow::Cow<'_, str>> {
     match value {
-        Datum::String(value) => Some(String::from_utf8_lossy(value.bytes())),
-        Datum::Bytes(value) => Some(String::from_utf8_lossy(value)),
+        Datum::String(_) | Datum::Bytes(_) => Some(value.get_string()),
         _ => None,
     }
 }
@@ -1368,40 +1370,8 @@ fn to_u64_unsigned(v: &Datum, ctx: &dyn crate::Columns) -> Result<u64, EvalError
     })
 }
 
-/// Scans a MySQL-style INTEGER numeric prefix: optional leading
-/// whitespace, optional sign, then a run of ASCII digits — stopping at
-/// the first non-digit (no `.`, no exponent; see [`to_i64_signed`]'s own
-/// doc for the confirming probe). `0` if no digit is found. Saturates to
-/// `i64::MIN`/`MAX` on overflow rather than replicating real TiDB's own
-/// exotic bit-reinterpretation for a string whose digit run exceeds even
-/// `u64` range (confirmed via `goeval`: `CAST('99999999999999999999' AS
-/// SIGNED)` — twenty `9`s — is `-1` in real TiDB, a `u64::MAX` value
-/// bit-reinterpreted as `i64`; this project deliberately does not
-/// replicate that, saturating to `i64::MAX` instead — a principled,
-/// documented divergence for a value nobody writes intentionally, not an
-/// oversight).
-/// Go `types.getValidIntPrefix` of a trimmed text for a cast: the sign and
-/// digits it starts with, or nothing when no digit follows the sign.
-///
-/// Separate from [`str_int_prefix`] because the truncation goes through
-/// `Context.HandleTruncate` and may be discarded, warned, or raised.
-fn valid_int_prefix(text: &str) -> &str {
-    let mut valid_len = 0;
-    for (i, byte) in text.bytes().enumerate() {
-        if (byte == b'+' || byte == b'-') && i == 0 {
-            continue;
-        }
-        if byte.is_ascii_digit() {
-            valid_len = i + 1;
-            continue;
-        }
-        break;
-    }
-    &text[..valid_len]
-}
-
 fn report_positive_string_signed_complement(text: &str, ctx: &dyn crate::Columns) {
-    let prefix = valid_int_prefix(text.trim());
+    let (prefix, _) = tidb_datatype::func_cast_int_prefix(text.trim().as_bytes());
     if prefix.starts_with('-') {
         return;
     }
@@ -1449,14 +1419,14 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
         return Ok(());
     };
     let text = text.trim();
-    let prefix = valid_int_prefix(text);
+    let (prefix, truncated) = tidb_datatype::func_cast_int_prefix(text.as_bytes());
     let handle_truncate = || {
         crate::expression_errors::handle_truncate(
             ctx,
             &tidb_datatype::types_errors::truncated_wrong_value_text("INTEGER", text),
         )
     };
-    let truncated = if prefix.is_empty() || prefix.len() != text.len() {
+    let truncated = if truncated {
         handle_truncate()
     } else {
         Ok(())
@@ -1493,7 +1463,7 @@ fn report_negative_string_unsigned(v: &Datum, ctx: &dyn crate::Columns) {
     let trimmed = text.trim();
     if trimmed.len() <= 1
         || !trimmed.starts_with('-')
-        || int_prefix_overflows(valid_int_prefix(trimmed))
+        || int_prefix_overflows(tidb_datatype::func_cast_int_prefix(trimmed.as_bytes()).0)
     {
         return;
     }
@@ -1503,12 +1473,10 @@ fn report_negative_string_unsigned(v: &Datum, ctx: &dyn crate::Columns) {
     );
 }
 
-/// Whether a [`valid_int_prefix`] is out of the range Go parses it in: BIGINT
-/// with a minus sign, BIGINT UNSIGNED without. An empty prefix is Go's `0`.
+/// Whether an integer prefix is out of the range Go parses it in: BIGINT with
+/// a minus sign, BIGINT UNSIGNED without.
 fn int_prefix_overflows(prefix: &str) -> bool {
-    if prefix.is_empty() {
-        false
-    } else if prefix.starts_with('-') {
+    if prefix.starts_with('-') {
         prefix.parse::<i64>().is_err()
     } else {
         prefix
@@ -1519,20 +1487,15 @@ fn int_prefix_overflows(prefix: &str) -> bool {
     }
 }
 
+/// Go `builtinCastStringAsIntSig`'s value: `StrToInt` of a text with a minus
+/// sign, else `StrToUint` whose bits the result keeps
+/// (`CAST('99999999999999999999' AS SIGNED)` is -1).
 pub(crate) fn str_int_prefix(s: &str) -> i64 {
-    let s = s.trim_start();
-    let (negative, rest) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return 0;
-    }
-    if negative {
-        format!("-{digits}").parse::<i64>().unwrap_or(i64::MIN)
+    let (prefix, _) = tidb_datatype::func_cast_int_prefix(s.trim().as_bytes());
+    if prefix.starts_with('-') {
+        prefix.parse().unwrap_or(i64::MIN)
     } else {
-        digits.parse::<u64>().map_or(-1, |value| value as i64)
+        prefix.parse::<u64>().unwrap_or(u64::MAX) as i64
     }
 }
 
@@ -1827,7 +1790,7 @@ fn cast_to_time_value_in(
     let dst_transition = |clock: &str| {
         EvalError::Conversion(
             tidb_datatype::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
-                .fast_gen_by_args(&[clock.into(), ctx.time_zone().dag_zone().0.into()]),
+                .fast_gen_by_args(&[clock.into(), ctx.time_zone().zone().0.into()]),
         )
     };
     let parsed = parse_time_by_source(v, &s, kind, fsp, ctx.type_flags(), &ctx.time_zone());
@@ -1956,7 +1919,7 @@ fn cast_json_as_time(
             // Go's native JSON calendar signature only changes type/FSP.
             // It neither rounds the packed clock nor runs Time.Convert.
             let mut time = value
-                .as_time(fsp.unwrap_or(6))
+                .get_time_with_fsp(fsp.unwrap_or(6))
                 .map_err(|_| EvalError::Unsupported("JSON calendar payload"))?;
             time.set_kind(kind);
             Ok(Some(time.truncated_for(kind)))
@@ -1970,11 +1933,7 @@ fn cast_json_as_time(
             cast_duration_as_time(&duration, ctx, kind, fsp, false)
         }
         _ => {
-            let label = match kind {
-                tidb_datatype::TimeType::Date => "date",
-                tidb_datatype::TimeType::DateTime => "datetime",
-                tidb_datatype::TimeType::Timestamp => "timestamp",
-            };
+            let label = tidb_datatype::type_str(kind.into());
             crate::expression_errors::handle_truncate(
                 ctx,
                 &tidb_datatype::types_errors::truncated_wrong_value_text(label, value),
@@ -2014,7 +1973,7 @@ fn cast_time_as_time(
     if adjusted {
         ctx.append_go_warning(
             &tidb_datatype::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION,
-            &format!("Timestamp is not valid, since it is in Daylight Saving Time transition '{:?}' for time zone '{}'", value.core_time(), zone.dag_zone().0),
+            &format!("Timestamp is not valid, since it is in Daylight Saving Time transition '{:?}' for time zone '{}'", value.core_time(), zone.zone().0),
         );
     }
     let time = match fsp {
@@ -2344,11 +2303,7 @@ fn year_source_value(v: &Datum, source: Option<&tidb_datatype::FieldType>) -> Op
     if source?.code() != tidb_datatype::FieldTypeCode::Year {
         return None;
     }
-    match v {
-        Datum::Int(value) => Some(*value),
-        Datum::UInt(value) => i64::try_from(*value).ok(),
-        _ => None,
-    }
+    v.int_bits()
 }
 
 /// Parses one cast operand into a `Time`, choosing the parser by SOURCE TYPE

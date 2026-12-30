@@ -69,10 +69,7 @@ fn string_literal_aliases() {
     // A string is an alias whatever it holds; the SQL mode says what it holds.
     let sql = r"select 1 'F\ETCH'";
     assert_eq!(r(sql), "SELECT 1 AS `FETCH`");
-    let mode = SqlMode {
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeNoBackslashEscapes;
     assert_eq!(
         parse_with_sql_mode(sql, mode).unwrap().restore(),
         r"SELECT 1 AS `F\ETCH`"
@@ -83,10 +80,7 @@ fn string_literal_aliases() {
 fn implicit_string_aliases_follow_sql_mode() {
     let sql = r"SELECT 1 'F\ETCH'";
     assert_eq!(r(sql), "SELECT 1 AS `FETCH`");
-    let mode = SqlMode {
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeNoBackslashEscapes;
     assert_eq!(
         parse_with_sql_mode(sql, mode).unwrap().restore(),
         r"SELECT 1 AS `F\ETCH`"
@@ -1086,7 +1080,7 @@ fn window_frame_bound_visits_its_expression_and_interval_unit() {
     struct FrameVisitor {
         in_bound: bool,
         expression_roots: usize,
-        unit: Option<String>,
+        unit: Option<tidb_ast::TimeUnitType>,
     }
 
     impl Visitor for FrameVisitor {
@@ -1097,7 +1091,7 @@ fn window_frame_bound_visits_its_expression_and_interval_unit() {
                 if let Some(expr) = node.downcast_ref::<Expr>() {
                     self.expression_roots += 1;
                     if let Expr::Interval { unit, .. } = expr {
-                        self.unit = Some(unit.clone());
+                        self.unit = Some(*unit);
                     }
                 }
             }
@@ -1125,7 +1119,7 @@ fn window_frame_bound_visits_its_expression_and_interval_unit() {
         let mut visitor = FrameVisitor::default();
         assert!(statement.accept(&mut visitor));
         assert_eq!(visitor.expression_roots, expression_roots, "{sql}");
-        assert_eq!(visitor.unit.as_deref(), unit, "{sql}");
+        assert_eq!(visitor.unit.map(tidb_ast::TimeUnitType::as_str), unit, "{sql}");
     }
 }
 

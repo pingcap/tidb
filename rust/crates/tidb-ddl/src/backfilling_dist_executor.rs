@@ -154,20 +154,18 @@ impl BackfillSubTaskMeta {
         serde_json::to_vec(&out)
     }
 
-    /// Go `BaseExternalMeta.WriteJSONToExternalStorage`: the external fields
-    /// to `ExternalPath`, when the meta has one.
+    /// Writes the external fields to `ExternalPath`, when the meta has one.
     ///
     /// # Errors
     /// The file could not be written.
-    pub fn write_external(
+    pub fn write_json_to_external_storage(
         &self,
         ctx: &tidb_gocontext::Context,
         store: &dyn tidb_objstore::storeapi::Storage,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if self.external_path.is_empty() {
-            return Ok(());
-        }
-        store.write_file(ctx, &self.external_path, &self.marshal_external_fields()?)?;
+        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || {
+            self.marshal_external_fields().expect("a meta of numbers and strings")
+        })?;
         Ok(())
     }
 }
@@ -184,20 +182,26 @@ pub fn write_external_backfill_sub_task_meta(
     external_path: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     subtask.external_path = external_path;
-    subtask.write_external(ctx, store)
+    subtask.write_json_to_external_storage(ctx, store)
 }
-/// Go `decodeBackfillSubTaskMeta`; the external reader supplies bytes from
-/// `storeapi.Storage.ReadFile`, when the task uses external metadata.
+/// Go `decodeBackfillSubTaskMeta`: the meta, with its external fields read
+/// from `ext_store` when the task has one.
+///
+/// # Errors
+/// The meta cannot be decoded, or its external file cannot be read.
 pub fn decode_backfill_sub_task_meta(
+    ctx: &tidb_gocontext::Context,
+    ext_store: Option<&dyn tidb_objstore::storeapi::Storage>,
     raw: &[u8],
-    read_external: Option<
-        &dyn Fn(&str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>,
-    >,
 ) -> Result<BackfillSubTaskMeta, Box<dyn std::error::Error + Send + Sync>> {
     let mut meta: BackfillSubTaskMeta = serde_json::from_slice(raw)?;
-    if let Some(read) = read_external.filter(|_| !meta.external_path.is_empty()) {
+    let external = match ext_store {
+        Some(store) => tidb_ingestor_globalsort::read_json_from_external_storage(ctx, store, &meta.external_path)?,
+        None => None,
+    };
+    if let Some(external) = external {
         let mut combined: serde_json::Value = serde_json::from_slice(raw)?;
-        let external: serde_json::Value = serde_json::from_slice(&read(&meta.external_path)?)?;
+        let external: serde_json::Value = serde_json::from_slice(&external)?;
         if let (Some(combined), Some(external)) = (combined.as_object_mut(), external.as_object()) {
             combined.extend(external.clone());
         }

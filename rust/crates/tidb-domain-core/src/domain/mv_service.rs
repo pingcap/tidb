@@ -26,11 +26,12 @@
 use std::sync::{Arc, Weak};
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_mvservice::{
-    MVService, MVServiceSessionContext, MVServiceSessionPool, MvsError, ServerInfo, SystemSessionPool,
+    MVService, MVServiceSessionContext, MvsError, ServerInfo, SessionPool,
 };
 
 use super::Domain;
@@ -69,7 +70,7 @@ impl Drop for MvServiceGuard {
 /// The domain's system sessions as the helper borrows them.
 struct DomainMvSessionPool(Weak<Domain>);
 
-impl MVServiceSessionPool for DomainMvSessionPool {
+impl SessionPool for DomainMvSessionPool {
     fn with_session(&self, f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError> {
         let domain = self.0.upgrade().ok_or_else(|| MvsError::Other("mv service: the domain is closed".to_owned()))?;
         let pool = domain.advanced_sys_session_pool();
@@ -110,7 +111,7 @@ impl Domain {
             let service = tidb_mvservice::register_mv_service(
                 ctx,
                 |id, handler| ddl_handler = Some((id, handler)),
-                Arc::new(SystemSessionPool(Arc::new(DomainMvSessionPool(Arc::downgrade(self))))),
+                Arc::new(DomainMvSessionPool(Arc::downgrade(self))),
                 tidb_mvservice::ServerViews {
                     local_server: Box::new(move || {
                         let domain = local.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
@@ -144,7 +145,7 @@ impl Domain {
     }
 
     /// Go `GetMVService`.
-    pub fn mv_service(self: &Arc<Self>) -> Arc<MVService> {
+    pub fn get_mv_service(self: &Arc<Self>) -> Arc<MVService> {
         Arc::clone(&self.mv_service_state().service)
     }
 

@@ -42,9 +42,9 @@ pub trait BuildContext {
     /// Go `ctx.GetCharsetInfo()`.
     fn connection_charset_info(&self) -> (&str, &str);
     /// Go `ctx.GetEvalCtx().SQLMode().HasNoUnsignedSubtractionMode()`.
-    fn no_unsigned_subtraction(&self) -> bool;
+    fn has_no_unsigned_subtraction_mode(&self) -> bool;
     /// Go `ctx.GetEvalCtx().GetDivPrecisionIncrement()`.
-    fn div_precision_increment(&self) -> i64;
+    fn get_div_precision_increment(&self) -> i64;
     /// Go `FoldConstant(ctx, expression)`.
     fn fold_constant(&self, expression: &mut Expression);
     /// Go `expression.Eval(ctx.GetEvalCtx(), chunk.Row{})`.
@@ -80,11 +80,11 @@ impl BuildContext for ColumnsBuildContext<'_> {
         self.0.connection_charset_info()
     }
 
-    fn no_unsigned_subtraction(&self) -> bool {
+    fn has_no_unsigned_subtraction_mode(&self) -> bool {
         self.0.no_unsigned_subtraction()
     }
 
-    fn div_precision_increment(&self) -> i64 {
+    fn get_div_precision_increment(&self) -> i64 {
         i64::from(self.0.div_precision_increment())
     }
 
@@ -116,11 +116,11 @@ impl<R: ColumnResolver> BuildContext for ResolverBuildContext<'_, R> {
         self.0.connection_charset_info()
     }
 
-    fn no_unsigned_subtraction(&self) -> bool {
+    fn has_no_unsigned_subtraction_mode(&self) -> bool {
         self.0.no_unsigned_subtraction()
     }
 
-    fn div_precision_increment(&self) -> i64 {
+    fn get_div_precision_increment(&self) -> i64 {
         i64::from(self.0.div_precision_increment())
     }
 
@@ -905,11 +905,11 @@ impl BuildContext for UnfoldedBuildContext {
         crate::collation_derive::connection_charset_info()
     }
 
-    fn no_unsigned_subtraction(&self) -> bool {
+    fn has_no_unsigned_subtraction_mode(&self) -> bool {
         false
     }
 
-    fn div_precision_increment(&self) -> i64 {
+    fn get_div_precision_increment(&self) -> i64 {
         4
     }
 

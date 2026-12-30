@@ -619,11 +619,17 @@ fn the_sql_port_opens_after_the_startup_statistics() {
     use std::net::{TcpListener, TcpStream};
 
     const LOAD: &str = "github.com/pingcap/tidb/pkg/statistics/handle/beforeInitStatsLite";
-    // Both held at once, so the two ports differ.
-    let ports = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
-    let [sql_port, status_port] = [0, 1].map(|index: usize| ports[index].local_addr().unwrap().port());
-    drop(ports);
+    // Below the ports a kernel hands out (Linux from 32768, macOS from 49152):
+    // such a port, freed for the server, can be anyone's next connection.
+    let first = 24_000 + (std::process::id() % 4_000) as u16 * 2;
+    let sql_port = (first..32_000)
+        .step_by(2)
+        .find(|port| [*port, port + 1].iter().all(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok()))
+        .expect("two free ports");
+    let status_port = sql_port + 1;
     let base = std::env::temp_dir().join(format!("tidb-server-init-stats-{}", std::process::id()));
+    let log_path = base.with_extension("log");
+    let log = std::fs::File::create(&log_path).unwrap();
     let file = ConfigFile::write("init_stats", &format!("tmp-storage-path = {base:?}\n"));
     let mut child = Command::new(env!("CARGO_BIN_EXE_tidb-server"))
         .env("GO_FAILPOINTS", format!("{LOAD}=pause;github.com/pingcap/tidb/pkg/server/enableTestAPI=return"))
@@ -631,19 +637,20 @@ fn the_sql_port_opens_after_the_startup_statistics() {
         .args(["--status-host", "127.0.0.1", "--status", &status_port.to_string()])
         .args(["--config", file.0.to_str().unwrap()])
         .args(crate::kernel_args())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
         .spawn()
         .expect("start tidb-server");
-    let until = |what: &str, mut done: Box<dyn FnMut() -> bool>| {
+    let mut until = |what: &str, port: u16| {
         let deadline = std::time::Instant::now() + Duration::from_secs(180);
-        while !done() {
-            assert!(std::time::Instant::now() < deadline, "{what}");
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            let exit = child.try_wait().unwrap();
+            assert!(exit.is_none() && std::time::Instant::now() < deadline, "{what}; the server's exit: {exit:?}");
             tidb_goruntime::proc::sleep(Duration::from_millis(20));
         }
     };
-    let result = std::panic::catch_unwind(|| {
-        until("the status port opens", Box::new(move || TcpStream::connect(("127.0.0.1", status_port)).is_ok()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        until("the status port opens", status_port);
         // Long enough for a server that does not wait to open its port.
         tidb_goruntime::proc::sleep(Duration::from_millis(200));
         assert!(TcpStream::connect(("127.0.0.1", sql_port)).is_err(), "the SQL port opened before the statistics");
@@ -652,12 +659,15 @@ fn the_sql_port_opens_after_the_startup_statistics() {
         let mut answer = String::new();
         release.read_to_string(&mut answer).unwrap();
         assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
-        until("the SQL port opens", Box::new(move || TcpStream::connect(("127.0.0.1", sql_port)).is_ok()));
-    });
+        until("the SQL port opens", sql_port);
+    }));
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&base);
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&log_path);
     if let Err(panic) = result {
+        eprintln!("the server's log:\n{log}");
         std::panic::resume_unwind(panic);
     }
 }

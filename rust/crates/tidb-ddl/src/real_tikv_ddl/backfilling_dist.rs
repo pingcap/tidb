@@ -13,6 +13,7 @@ use tidb_dxf::*;
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
 use tidb_dxf_scheduler::{BaseScheduler, Scheduler};
 use tidb_dxf_taskexecutor::{BaseTaskExecutor, TaskExecutor};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 type Error = Arc<dyn std::error::Error + Send + Sync>;
 fn plain(message: impl Into<String>) -> Error {
@@ -100,21 +101,12 @@ fn get_tbl_info<S: StoreClient>(
     ddl: &BackfillDdl<S>,
     job: &Job,
 ) -> Result<tidb_model::TableInfo, Error> {
-    reorg_transaction(
-        &ddl.opener,
-        &crate::job_ctx::internal_ddl_source(),
-        |meta, _, _, _| {
-            let raw = meta
-                .get(&tidb_meta::key::table_kv_key(job.schema_id, job.table_id))
-                .map_err(DdlPlanError::from)?
-                .ok_or_else(|| {
-                    ClusterDdlError::backfill_message(format!("table {} not found", job.table_id))
-                })?;
-            let table = serde_json::from_slice(&raw)
-                .map_err(|e| ClusterDdlError::backfill(&e))?;
-            Ok((table, Vec::new()))
-        },
-    )
+    run_in_new_txn(&crate::job_ctx::internal_ddl_ctx(), &ddl.opener, true, |txn| {
+        Mutator::new(KvTransaction::new(txn))
+            .table(job.schema_id, job.table_id)
+            .map_err(|error| DdlPlanError::from_cause(&error))?
+            .ok_or_else(|| ClusterDdlError::backfill_message(format!("table {} not found", job.table_id)))
+    })
     .map_err(|e| Arc::new(e) as Error)
 }
 /// The vardef values a DXF step executor's unset reorg fields fall back to:
@@ -127,37 +119,13 @@ pub(super) fn executor_vardef() -> Arc<tidb_vardef::VardefSnapshot> {
 }
 
 pub(super) fn reorg_for_task(meta: &BackfillTaskMeta, table: tidb_model::TableInfo) -> AddIndexReorg {
-    let physical_ids = table.get_partition_info().map_or_else(
-        || vec![table.id],
-        |p| {
-            p.read()
-                .definitions
-                .snapshot()
-                .iter()
-                .map(|d| d.id)
-                .collect()
-        },
-    );
     AddIndexReorg {
-        job_id: meta.job.id,
-        schema_name: meta.job.schema_name.clone(),
-        query: meta.job.query.clone(),
-        priority: meta.job.priority,
-        stage: ReorgStageRequest::Init,
-        table: Box::new(table),
         index_ids: meta.ele_ids.clone().unwrap_or_default(),
         merging: meta.merge_temp_index,
-        physical_ids,
-        batch_size: crate::cluster_ddl::add_index::job_batch_size(&meta.job, &executor_vardef()),
-        concurrency: crate::cluster_ddl::add_index::job_concurrency(&meta.job, &executor_vardef()),
-        session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&meta.job),
+        physical_ids: crate::cluster_ddl::add_index::physical_ids(&table),
         row_count: 0,
-        column: None,
         sub_job: None,
-        clean_up_global_index: false,
-        partition_phase: None,
-        schema_id: meta.job.schema_id,
-        metric: crate::backfill_metrics::JobMetricInfo::of(&meta.job),
+        ..AddIndexReorg::of_job(&meta.job, ReorgStageRequest::Init, table)
     }
 }
 /// Go `LitBackfillScheduler` with the framework base.
@@ -307,18 +275,9 @@ fn generate_read_index_plan<S: StoreClient>(
     let backfiller = ddl.new_backfiller();
     let mut metas = Vec::new();
     for id in &reorg.physical_ids {
-        let range = run_in_new_txn(
-            &ddl.opener,
-            &NewTxnOptions::of_job(reorg, ddl.opener.keyspace_id()),
-            |_, snapshot, buffer, _| {
-                Ok((
-                    table_range(backfiller.as_ref(), reorg, *id, snapshot, buffer)?,
-                    Vec::new(),
-                ))
-            },
-        )
-        .map_err(|e| Arc::new(e) as Error)?
-        .map_err(|e| plain(e.message))?;
+        let ver = ddl.opener.current_version().map_err(|e| plain(e.to_string()))?;
+        let store = snapshot_tables(reorg_snapshot(&ddl.opener, ver, reorg));
+        let range = table_backfill::get_table_range(&store, reorg.table.name.original(), *id).map_err(|e| plain(e.message))?;
         let Some((start, end)) = range else {
             continue;
         };
@@ -411,11 +370,8 @@ fn for_each_backfill_subtask_meta(
     mut f: impl FnMut(BackfillSubTaskMeta),
 ) -> Result<(), Error> {
     let metas = task_handle.get_previous_subtask_metas(task_id, step).map_err(|e| Arc::new(e) as Error)?;
-    let read = |path: &str| {
-        ext_store.read_file(ctx, path).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-    };
     for raw in metas {
-        let subtask = decode_backfill_sub_task_meta(&raw, Some(&read)).map_err(|error| {
+        let subtask = decode_backfill_sub_task_meta(ctx, Some(ext_store), &raw).map_err(|error| {
             tidb_ddl_logutil::ddl_logger()
                 .error("unmarshal error", &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))]);
             boxed(error)
@@ -841,16 +797,8 @@ fn task_indexes(table: &tidb_model::TableInfo, meta: &BackfillTaskMeta) -> Vec<t
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .filter_map(|id| table.indices.iter_deref().find(|index| index.read().id == *id).map(|index| index.read().clone()))
+        .filter_map(|id| table.find_index_by_id(*id).map(|index| index.read().clone()))
         .collect()
-}
-
-fn read_external_with<'a>(
-    ctx: &Context,
-    store: &'a dyn tidb_objstore::storeapi::Storage,
-) -> impl Fn(&str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> + 'a {
-    let ctx = ctx.clone();
-    move |path| store.read_file(&ctx, path).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
 }
 
 /// Go `mergeSortExecutor`.
@@ -883,8 +831,7 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
         let _ = &self.ddl;
         let recorded = RecordedObjStore::new(ctx, &self.cloud_store_uri, &self.summary, self.get_meter_recorder()).map_err(plain)?;
         let obj_store = Arc::clone(&recorded.store);
-        let read = read_external_with(ctx, obj_store.as_ref());
-        let mut sm = decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?;
+        let mut sm = decode_backfill_sub_task_meta(ctx, Some(obj_store.as_ref()), &subtask.meta)?;
         let sorted = Arc::new(Mutex::new(tidb_ingestor_globalsort::SortedKVMeta::default()));
         let on_writer_close: tidb_ingestor_simplesst::OnWriterCloseFunc = {
             let sorted = Arc::clone(&sorted);
@@ -1017,8 +964,7 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
         let meter_rec = self.get_meter_recorder();
         let recorded = RecordedObjStore::new(ctx, &self.cloud_store_uri, &self.summary, Arc::clone(&meter_rec)).map_err(plain)?;
         let obj_store = Arc::clone(&recorded.store);
-        let read = read_external_with(ctx, obj_store.as_ref());
-        let sm = decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?;
+        let sm = decode_backfill_sub_task_meta(ctx, Some(obj_store.as_ref()), &subtask.meta)?;
         let ingestor =
             self.ingestor.lock().unwrap().clone().ok_or_else(|| std::io::Error::other("ingestor not found"))?;
         // Go `ingestCollector`: since the region job might be retried, this
@@ -1177,9 +1123,7 @@ fn generate_merge_temp_index_plan<S: StoreClient>(
     for id in &reorg.index_ids {
         let index = reorg
             .table
-            .indices
-            .iter_deref()
-            .find(|index| index.read().id == *id)
+            .find_index_by_id(*id)
             .ok_or_else(|| plain(format!("index ID {id} not found")))?;
         let global = index.read().global;
         let physical_ids: Vec<i64> = match reorg.table.get_partition_info() {
@@ -1306,7 +1250,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         tidb_logutil::bg_logger().info("merge temp index executor run subtask", &[]);
         self.summary.reset();
         let meta = self.meta.read().unwrap().clone();
-        let sm = decode_backfill_sub_task_meta(&subtask.meta, None)?;
+        let sm = decode_backfill_sub_task_meta(ctx, None, &subtask.meta)?;
         // Go `initializeByMeta`: the index and physical table from the key.
         let start = sm.sorted_kv_meta.start_key.clone();
         let end = sm.sorted_kv_meta.end_key.clone();
@@ -1314,7 +1258,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         let index_id = tidb_tablecodec::table_key::decode_index_id(&start)
             .map_err(|e| Box::new(std::io::Error::other(e.to_string())) as tidb_dxf_execute::Error)?
             & tidb_tablecodec::INDEX_ID_MASK;
-        let Some(index) = self.table.indices.iter_deref().find(|index| index.read().id == index_id) else {
+        let Some(index) = self.table.find_index_by_id(index_id) else {
             return Err(Box::new(std::io::Error::other(format!("index (id={index_id}) not found"))));
         };
         let index = index.read();
@@ -1419,9 +1363,7 @@ fn check_duplicate_for_unique_index<S: StoreClient>(
         for id in &reorg.index_ids {
             let index = reorg
                 .table
-                .indices
-                .iter_deref()
-                .find(|index| index.read().id == *id)
+                .find_index_by_id(*id)
                 .ok_or_else(|| std::io::Error::other("unexpected error, can't find index info"))?;
             if !index.read().unique {
                 continue;
@@ -1821,13 +1763,8 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
         } else {
             None
         };
-        let mut sm = match &recorded {
-            Some(recorded) => {
-                let read = read_external_with(ctx, recorded.store.as_ref());
-                decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?
-            }
-            None => decode_backfill_sub_task_meta(&subtask.meta, None)?,
-        };
+        let ext_store = recorded.as_ref().map(|recorded| recorded.store.as_ref());
+        let mut sm = decode_backfill_sub_task_meta(ctx, ext_store, &subtask.meta)?;
         let mut reorg = reorg_for_task(&meta, self.table.clone_like_go());
         reorg.concurrency = self.get_resource().cpu.capacity() as usize;
         if let Some(recorded) = &recorded {
@@ -1886,9 +1823,7 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                 .iter()
                 .map(|id| {
                     self.table
-                        .indices
-                        .iter_deref()
-                        .find(|i| i.read().id == *id)
+                        .find_index_by_id(*id)
                         .unwrap()
                         .read()
                         .unique
@@ -2143,7 +2078,7 @@ mod modification_tests {
     /// Go `addindextest2.TestAlterJobOnDXF`: 32->256 batch, 16->1024 write
     /// speed on the already-running job; global sort only changes the batch.
     #[test]
-    fn test_alter_job_on_dxf() {
+    fn new_task_metadata_updates_the_running_limits() {
         for global in [false, true] {
             let mut meta = BackfillTaskMeta::default();
             let reorg = tidb_model::DDLReorgMeta::default();
@@ -2369,10 +2304,7 @@ pub(super) fn execute_dist_task<S: StoreClient>(
         }
         Err(error) => return Err(ClusterDdlError::backfill(&error)),
     };
-    let pool = sess_pool
-        .sess_pool()
-        .ok_or_else(|| ClusterDdlError::backfill_message("the DDL session pool has no sessions".to_owned()))?;
-    let sys_tbl_mgr = tidb_ddl_systable::SystemTableManager::new(pool);
+    let sys_tbl_mgr = crate::sys_tbl_mgr(sess_pool).map_err(|error| ClusterDdlError::backfill(&error))?;
     // Go `done`: closed when the task wait returns, which ends the modify loop.
     let (done_tx, done) = tidb_goruntime::chan::bounded::<()>(0);
     tidb_goruntime::thread::scope(|scope| {
@@ -2522,10 +2454,7 @@ fn wait_dist_task<S: StoreClient>(
                     let cloud = job.reorg_meta.as_ref().is_some_and(|m| m.read().use_cloud_storage);
                     if !cloud && !reorg.merging {
                         if let Err(error) = check_duplicate_for_unique_index(opener, reorg, job, vardef) {
-                            let mut cause = error.as_ref() as &(dyn std::error::Error + 'static);
-                            while let Some(source) = cause.source() {
-                                cause = source;
-                            }
+                            let cause = tidb_terror::root_cause(error.as_ref());
                             if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
                                 let error = tidb_terror::MysqlError::from_terror(error);
                                 return Ok(sql_failure(&error, rows));
@@ -2536,10 +2465,7 @@ fn wait_dist_task<S: StoreClient>(
                     return Ok(ReorgResult::Done(rows));
                 }
                 Err(tidb_dxf_handle::HandleError::Task(error)) => {
-                    let mut cause = error.as_ref() as &(dyn std::error::Error + 'static);
-                    while let Some(source) = cause.source() {
-                        cause = source;
-                    }
+                    let cause = tidb_terror::root_cause(error.as_ref());
                     if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
                         let error = tidb_terror::MysqlError::from_terror(error);
                         return Ok(sql_failure(&error, rows));

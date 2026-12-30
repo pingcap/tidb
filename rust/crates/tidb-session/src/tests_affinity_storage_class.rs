@@ -319,7 +319,7 @@ impl tidb_domain_affinity::PdAffinityClient for RecordingAffinityClient {
     fn get_region_label_rules_by_ids(
         &self,
         _: &[String],
-    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+    ) -> Result<Vec<tidb_domain_affinity::LabelRule>, tidb_domain_affinity::PdHttpError> {
         unreachable!("GetRegionLabelRulesByIDs")
     }
 
@@ -440,7 +440,7 @@ impl tidb_domain_affinity::PdAffinityClient for ScriptedAffinityClient {
     fn get_region_label_rules_by_ids(
         &self,
         _: &[String],
-    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+    ) -> Result<Vec<tidb_domain_affinity::LabelRule>, tidb_domain_affinity::PdHttpError> {
         unreachable!("GetRegionLabelRulesByIDs")
     }
 
@@ -465,9 +465,9 @@ fn affinity_state(
     affinity_regions: i64,
 ) -> tidb_domain_affinity::AffinityGroupState {
     let mut state = tidb_domain_affinity::AffinityGroupState::default();
-    state.group.leader_store_id = leader;
-    state.group.voter_store_ids = voters.to_vec();
-    state.group.balance_policy = policy.to_owned();
+    state.affinity_group.leader_store_id = leader;
+    state.affinity_group.voter_store_ids = voters.to_vec();
+    state.affinity_group.balance_policy = policy.to_owned();
     state.phase = phase.to_owned();
     state.region_count = regions;
     state.affinity_region_count = affinity_regions;

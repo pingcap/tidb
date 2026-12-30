@@ -214,7 +214,7 @@ fn get_last_gc_timestamp<C: StatsSessionContext + ?Sized>(sctx: &C) -> Result<u6
     let Some(value) = rows.first().and_then(|row| row.first()) else {
         return Ok(0);
     };
-    String::from_utf8_lossy(value.go_bytes())
+    value.get_string()
         .parse::<u64>()
         .map_err(|error| Box::new(error) as SqlExecError)
 }

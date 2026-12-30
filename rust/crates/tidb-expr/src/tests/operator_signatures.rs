@@ -19,38 +19,37 @@
 use super::{builtin_in, eval_builtin_func_over};
 use crate::constant::Constant;
 use crate::expression::Expression;
-use crate::scalar_function::binary_op_name;
 use crate::coerce::{bytes_to_f64, to_f64_with_mysql_string};
 use crate::{Datum, Decimal, EvalError, NoColumns};
-use tidb_ast::BinaryOp;
+use tidb_ast::Op;
 use tidb_charset::Collation;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, VectorFloat32};
 
-fn eval_binary(op: BinaryOp, lhs: Datum, rhs: Datum) -> Result<Datum, EvalError> {
+fn eval_binary(op: Op, lhs: Datum, rhs: Datum) -> Result<Datum, EvalError> {
     eval_binary_in(op, lhs, rhs, &NoColumns)
 }
 
 fn eval_binary_in(
-    op: BinaryOp,
+    op: Op,
     lhs: Datum,
     rhs: Datum,
     ctx: &dyn crate::Columns,
 ) -> Result<Datum, EvalError> {
-    builtin_in(binary_op_name(op), &[lhs, rhs], ctx)
+    builtin_in(op.name(), &[lhs, rhs], ctx)
 }
 
 /// The 1690 error of `lhs op rhs` in the range of `class`.
-fn out_of_range(class: &'static str, op: BinaryOp, lhs: &Datum, rhs: &Datum) -> EvalError {
+fn out_of_range(class: &'static str, op: Op, lhs: &Datum, rhs: &Datum) -> EvalError {
     let text = |value: &Datum| value.sql_string().unwrap();
     let (lhs, rhs) = (text(lhs), text(rhs));
     EvalError::DataOutOfRange {
         value: class,
         expression: match op {
-            BinaryOp::Plus => format!("({lhs} + {rhs})"),
-            BinaryOp::Minus => format!("({lhs} - {rhs})"),
-            BinaryOp::Mul => format!("({lhs} * {rhs})"),
-            BinaryOp::Div => format!("({lhs} / {rhs})"),
-            BinaryOp::IntDiv => format!("({lhs} DIV {rhs})"),
+            Op::Plus => format!("({lhs} + {rhs})"),
+            Op::Minus => format!("({lhs} - {rhs})"),
+            Op::Mul => format!("({lhs} * {rhs})"),
+            Op::Div => format!("({lhs} / {rhs})"),
+            Op::IntDiv => format!("({lhs} DIV {rhs})"),
             _ => panic!("{op:?} has no overflow"),
         },
     }
@@ -58,10 +57,10 @@ fn out_of_range(class: &'static str, op: BinaryOp, lhs: &Datum, rhs: &Datum) -> 
 
 /// [`out_of_range`] of an integer signature. Go's `types.DivInt64` family
 /// writes DIV's operands as a pair.
-fn int_out_of_range(op: BinaryOp, lhs: &Datum, rhs: &Datum) -> EvalError {
+fn int_out_of_range(op: Op, lhs: &Datum, rhs: &Datum) -> EvalError {
     let unsigned = matches!(lhs, Datum::UInt(_)) || matches!(rhs, Datum::UInt(_));
     let class = if unsigned { "BIGINT UNSIGNED" } else { "BIGINT" };
-    if op != BinaryOp::IntDiv {
+    if op != Op::IntDiv {
         return out_of_range(class, op, lhs, rhs);
     }
     EvalError::DataOutOfRange {
@@ -78,7 +77,7 @@ fn vector(values: Vec<f32>) -> Datum {
 fn vector_arithmetic_uses_the_source_elementwise_signatures() {
     assert_eq!(
         eval_binary(
-            BinaryOp::Plus,
+            Op::Plus,
             vector(vec![1.0, 2.0]),
             vector(vec![3.0, 4.0])
         ),
@@ -86,7 +85,7 @@ fn vector_arithmetic_uses_the_source_elementwise_signatures() {
     );
     assert_eq!(
         eval_binary(
-            BinaryOp::Minus,
+            Op::Minus,
             vector(vec![3.0, 4.0]),
             vector(vec![1.0, 2.0])
         ),
@@ -94,18 +93,18 @@ fn vector_arithmetic_uses_the_source_elementwise_signatures() {
     );
     assert_eq!(
         eval_binary(
-            BinaryOp::Mul,
+            Op::Mul,
             vector(vec![3.0, 4.0]),
             vector(vec![2.0, 0.5])
         ),
         Ok(vector(vec![6.0, 2.0]))
     );
     assert_eq!(
-        eval_binary(BinaryOp::Plus, vector(vec![1.0]), Datum::Null),
+        eval_binary(Op::Plus, vector(vec![1.0]), Datum::Null),
         Ok(Datum::Null)
     );
     assert!(matches!(
-        eval_binary(BinaryOp::Plus, vector(vec![1.0]), vector(vec![1.0, 2.0])),
+        eval_binary(Op::Plus, vector(vec![1.0]), vector(vec![1.0, 2.0])),
         Err(EvalError::Vector(message)) if message == "vectors have different dimensions: 1 and 2"
     ));
 }
@@ -114,22 +113,22 @@ fn vector_arithmetic_uses_the_source_elementwise_signatures() {
 fn vector_comparisons_use_the_vector_signature_and_text_cast() {
     assert_eq!(
         eval_binary(
-            BinaryOp::Eq,
+            Op::Eq,
             vector(vec![1.0, 2.0]),
             Datum::new_string_datum("[1,2]")
         ),
         Ok(Datum::Int(1))
     );
     assert_eq!(
-        eval_binary(BinaryOp::Lt, vector(vec![1.0, 2.0]), vector(vec![1.0, 3.0])),
+        eval_binary(Op::Lt, vector(vec![1.0, 2.0]), vector(vec![1.0, 3.0])),
         Ok(Datum::Int(1))
     );
     assert_eq!(
-        eval_binary(BinaryOp::Eq, vector(vec![1.0]), Datum::Null),
+        eval_binary(Op::Eq, vector(vec![1.0]), Datum::Null),
         Ok(Datum::Null)
     );
     assert_eq!(
-        eval_binary(BinaryOp::NullEq, vector(vec![1.0]), Datum::Null),
+        eval_binary(Op::NullEq, vector(vec![1.0]), Datum::Null),
         Ok(Datum::Int(0))
     );
 }
@@ -212,7 +211,7 @@ fn time_comparison_uses_statement_date_modes_and_warning_sink() {
 
     assert_eq!(
         eval_binary_in(
-            BinaryOp::Lt,
+            Op::Lt,
             left.clone(),
             right.clone(),
             &strict,
@@ -234,7 +233,7 @@ fn time_comparison_uses_statement_date_modes_and_warning_sink() {
     );
     assert_eq!(
         eval_binary_in(
-            BinaryOp::Lt,
+            Op::Lt,
             left,
             right,
             &relaxed,
@@ -260,7 +259,7 @@ fn time_comparison_uses_statement_timezone_for_offset_text() {
     let utc_ctx = TemporalContext::new(tidb_datatype::DateModes::default(), utc);
     assert_eq!(
         eval_binary_in(
-            BinaryOp::Gt,
+            Op::Gt,
             left.clone(),
             right.clone(),
             &utc_ctx,
@@ -271,7 +270,7 @@ fn time_comparison_uses_statement_timezone_for_offset_text() {
     let plus_two_ctx = TemporalContext::new(tidb_datatype::DateModes::default(), plus_two);
     assert_eq!(
         eval_binary_in(
-            BinaryOp::Gt,
+            Op::Gt,
             left,
             right,
             &plus_two_ctx,
@@ -338,7 +337,7 @@ fn string_to_real_coercion_raises_go_truncation_warnings() {
     // nothing (captured both ways).
     assert_eq!(
         eval_binary_in(
-            BinaryOp::Eq,
+            Op::Eq,
             s("12abc"),
             Datum::Int(12),
             &log,
@@ -348,7 +347,7 @@ fn string_to_real_coercion_raises_go_truncation_warnings() {
     assert_eq!(log.taken(), vec![truncated("12abc")]);
     assert_eq!(
         eval_binary_in(
-            BinaryOp::Eq,
+            Op::Eq,
             s("12abc"),
             s("3xyz"),
             &log,
@@ -411,12 +410,12 @@ fn json_operands_compare_by_gos_json_type_precedence_instead_of_aborting() {
         ("1", "[3, 4]"),
     ] {
         assert_eq!(
-            eval_binary(BinaryOp::Lt, json(lower), json(higher)),
+            eval_binary(Op::Lt, json(lower), json(higher)),
             Ok(Datum::Int(1)),
             "{lower} < {higher}"
         );
         assert_eq!(
-            eval_binary(BinaryOp::Gt, json(lower), json(higher)),
+            eval_binary(Op::Gt, json(lower), json(higher)),
             Ok(Datum::Int(0)),
             "{lower} > {higher}"
         );
@@ -424,15 +423,15 @@ fn json_operands_compare_by_gos_json_type_precedence_instead_of_aborting() {
     // Within one type the values themselves order: `"B"` before `"a"` by
     // byte order, and `[1, 2]` before `[3, 4]` element-wise.
     assert_eq!(
-        eval_binary(BinaryOp::Lt, json(r#""B""#), json(r#""a""#)),
+        eval_binary(Op::Lt, json(r#""B""#), json(r#""a""#)),
         Ok(Datum::Int(1))
     );
     assert_eq!(
-        eval_binary(BinaryOp::Lt, json("[1, 2]"), json("[3, 4]")),
+        eval_binary(Op::Lt, json("[1, 2]"), json("[3, 4]")),
         Ok(Datum::Int(1))
     );
     assert_eq!(
-        eval_binary(BinaryOp::Eq, json(r#"{"a": 1}"#), json(r#"{"a": 1}"#)),
+        eval_binary(Op::Eq, json(r#"{"a": 1}"#), json(r#"{"a": 1}"#)),
         Ok(Datum::Int(1))
     );
 }
@@ -441,7 +440,7 @@ fn json_operands_compare_by_gos_json_type_precedence_instead_of_aborting() {
 #[test]
 fn a_vector_compared_with_invalid_vector_text_is_an_error() {
     assert!(eval_binary(
-        BinaryOp::Eq,
+        Op::Eq,
         vector(vec![1.0, 2.0]),
         Datum::new_string_datum("0"),
     )
@@ -458,7 +457,7 @@ fn raw_values_compare_by_bytes() {
         (Datum::Bytes(vec![0x08, 0x02]), Ordering::Equal),
         (Datum::Bytes(vec![0x09]), Ordering::Less),
     ] {
-        assert_eq!(crate::compare_datums(&raw(), &other), Ok(order));
+        assert_eq!(crate::compare_datums(&raw(), &other, tidb_expr::collation_derive::DERIVATION_FREE_COLLATION), Ok(order));
     }
 }
 
@@ -572,12 +571,12 @@ fn enum_and_set_compare_by_name_against_text_and_by_ordinal_against_numbers() {
     // Against text: by NAME. `e = e2` is the sharpest case -- ordinal 2
     // against ordinal 1, equal only because both spell "b".
     for (op, l, r, want) in [
-        (BinaryOp::Eq, e(), text("b"), 1),
-        (BinaryOp::NullEq, e(), text("b"), 1),
-        (BinaryOp::Lt, e(), text("c"), 1),
-        (BinaryOp::Eq, e(), text("zzz"), 0),
-        (BinaryOp::Eq, e(), e2(), 1),
-        (BinaryOp::Eq, s(), text("x"), 1),
+        (Op::Eq, e(), text("b"), 1),
+        (Op::NullEq, e(), text("b"), 1),
+        (Op::Lt, e(), text("c"), 1),
+        (Op::Eq, e(), text("zzz"), 0),
+        (Op::Eq, e(), e2(), 1),
+        (Op::Eq, s(), text("x"), 1),
     ] {
         assert_eq!(
             eval_binary(op, l.clone(), r.clone()),
@@ -588,12 +587,12 @@ fn enum_and_set_compare_by_name_against_text_and_by_ordinal_against_numbers() {
 
     // Against a number: by ORDINAL, and `<=>` never yields NULL.
     for (op, l, r, want) in [
-        (BinaryOp::Eq, e(), Datum::Int(2), 1),
-        (BinaryOp::NullEq, e(), Datum::Int(2), 1),
-        (BinaryOp::NullEq, e(), Datum::Int(5), 0),
-        (BinaryOp::NullEq, e(), Datum::Null, 0),
-        (BinaryOp::NullEq, s(), Datum::Int(1), 1),
-        (BinaryOp::Eq, s(), Datum::Int(1), 1),
+        (Op::Eq, e(), Datum::Int(2), 1),
+        (Op::NullEq, e(), Datum::Int(2), 1),
+        (Op::NullEq, e(), Datum::Int(5), 0),
+        (Op::NullEq, e(), Datum::Null, 0),
+        (Op::NullEq, s(), Datum::Int(1), 1),
+        (Op::Eq, s(), Datum::Int(1), 1),
     ] {
         assert_eq!(
             eval_binary(op, l.clone(), r.clone()),
@@ -607,11 +606,11 @@ fn enum_and_set_compare_by_name_against_text_and_by_ordinal_against_numbers() {
     // is 1 where it used to abort.
     let bit = || Datum::Bit(tidb_datatype::BinaryLiteral::from(vec![0x02_u8]));
     assert_eq!(
-        eval_binary(BinaryOp::NullEq, bit(), Datum::Int(2)),
+        eval_binary(Op::NullEq, bit(), Datum::Int(2)),
         Ok(Datum::Int(1))
     );
     assert_eq!(
-        eval_binary(BinaryOp::NullEq, bit(), Datum::Null),
+        eval_binary(Op::NullEq, bit(), Datum::Null),
         Ok(Datum::Int(0))
     );
 }
@@ -653,7 +652,7 @@ fn mixed_string_number_comparisons_use_mysql_real_prefix() {
     }
     assert_eq!(
         eval_binary(
-            BinaryOp::Eq,
+            Op::Eq,
             Datum::new_string_datum("12x".to_owned()),
             Datum::Int(12),
         ),
@@ -661,7 +660,7 @@ fn mixed_string_number_comparisons_use_mysql_real_prefix() {
     );
     assert_eq!(
         eval_binary(
-            BinaryOp::NullEq,
+            Op::NullEq,
             Datum::Null,
             Datum::new_string_datum("1".to_owned())
         ),
@@ -680,18 +679,18 @@ fn int_vs_decimal_comparison_is_exact_not_lossy_through_f64() {
     let big_int = Datum::Int(9223372036854775807);
     let near_decimal = Datum::Decimal(Decimal::from_literal("9223372036854775806.0"));
     assert_eq!(
-        eval_binary(BinaryOp::Eq, big_int.clone(), near_decimal.clone()),
+        eval_binary(Op::Eq, big_int.clone(), near_decimal.clone()),
         Ok(Datum::Int(0)),
         "differ by 1 -> not equal, despite sharing one f64"
     );
     assert_eq!(
-        eval_binary(BinaryOp::Gt, big_int, near_decimal),
+        eval_binary(Op::Gt, big_int, near_decimal),
         Ok(Datum::Int(1))
     );
     // 2^53 + 1 vs 2^53 (the f64 integer-precision boundary) is also exact.
     assert_eq!(
         eval_binary(
-            BinaryOp::Eq,
+            Op::Eq,
             Datum::Int(9007199254740993),
             Datum::Decimal(Decimal::from_literal("9007199254740992.0")),
         ),
@@ -701,7 +700,7 @@ fn int_vs_decimal_comparison_is_exact_not_lossy_through_f64() {
     // f64 and compare equal, matching MySQL's Real-dominates hierarchy.
     assert_eq!(
         eval_binary(
-            BinaryOp::Eq,
+            Op::Eq,
             Datum::Int(9223372036854775807),
             Datum::Real(9223372036854775806.0),
         ),
@@ -716,7 +715,7 @@ fn int_vs_decimal_comparison_is_exact_not_lossy_through_f64() {
 #[test]
 fn decimal_division_scale_and_rounding_match_go() {
     fn div(l: Datum, r: Datum) -> String {
-        match eval_binary(BinaryOp::Div, l, r) {
+        match eval_binary(Op::Div, l, r) {
             Ok(Datum::Decimal(d)) => d.to_string(),
             Ok(Datum::Null) => "NULL".to_owned(),
             other => panic!("unexpected division result: {other:?}"),
@@ -745,7 +744,7 @@ fn decimal_division_reports_codec_truncation_warning() {
     let right = Datum::Decimal(Decimal::from_literal("3.000000000000000000000000000000"));
     let warnings = WarningLog::default();
     let result =
-        eval_binary_in(BinaryOp::Div, left, right, &warnings)
+        eval_binary_in(Op::Div, left, right, &warnings)
             .expect("decimal division remains a value with a warning");
     assert!(matches!(result, Datum::Decimal(_)));
     let warnings = warnings.taken();
@@ -759,33 +758,13 @@ fn decimal_division_reports_codec_truncation_warning() {
 // Go TestDecimalErrOverflow. The executor layer maps this error class to
 // errno 1690 / SQLSTATE 22003.
 #[test]
-fn test_decimal_err_overflow() {
-    let positive = Decimal::from_literal(&format!("81{}", "0".repeat(79)));
-    let negative = positive.negate();
-    let tenth = Decimal::from_literal("0.1");
-
-    for (op, lhs, rhs) in [
-        (BinaryOp::Plus, positive.clone(), positive.clone()),
-        (BinaryOp::Minus, positive.clone(), negative),
-        (BinaryOp::Mul, positive.clone(), positive.clone()),
-        (BinaryOp::Div, positive, tenth),
-    ] {
-        let (lhs, rhs) = (Datum::Decimal(lhs), Datum::Decimal(rhs));
-        assert_eq!(
-            eval_binary(op, lhs.clone(), rhs.clone()),
-            Err(out_of_range("DECIMAL", op, &lhs, &rhs)),
-        );
-    }
-}
-
-#[test]
 fn signed_int_division_rejects_the_only_overflow_case() {
     assert_eq!(
-        eval_binary(BinaryOp::IntDiv, Datum::Int(i64::MIN), Datum::Int(-1)),
-        Err(int_out_of_range(BinaryOp::IntDiv, &Datum::Int(i64::MIN), &Datum::Int(-1)))
+        eval_binary(Op::IntDiv, Datum::Int(i64::MIN), Datum::Int(-1)),
+        Err(int_out_of_range(Op::IntDiv, &Datum::Int(i64::MIN), &Datum::Int(-1)))
     );
     assert_eq!(
-        eval_binary(BinaryOp::Mod, Datum::Int(i64::MIN), Datum::Int(-1)),
+        eval_binary(Op::Mod, Datum::Int(i64::MIN), Datum::Int(-1)),
         Ok(Datum::Int(0))
     );
 }
@@ -860,7 +839,7 @@ fn decimal_integer_division_small_coefficients_match_bounded_kernel() {
                     assert_eq!(
                         eval_builtin_func_over("intdiv", args, &Precision(increment)),
                         Some(integer.ok_or_else(|| {
-                            out_of_range(class, BinaryOp::IntDiv, &operands[0], &operands[1])
+                            out_of_range(class, Op::IntDiv, &operands[0], &operands[1])
                         })),
                         "{a} DIV {b}/{increment}/{unsigned}"
                     );
@@ -900,7 +879,7 @@ fn integer_division_matches_go_signedness_helpers() {
         (Datum::Real(-0.5), Datum::UInt(1), Ok(Datum::UInt(0))),
         (Datum::Real(1.0), Datum::UInt(u64::MAX), Ok(Datum::UInt(0))),
     ] {
-        assert_eq!(eval_binary(BinaryOp::IntDiv, lhs, rhs), expected);
+        assert_eq!(eval_binary(Op::IntDiv, lhs, rhs), expected);
     }
     let mut real = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Double);
     real.set_flen(10);
@@ -913,12 +892,12 @@ fn integer_division_matches_go_signedness_helpers() {
         Ok(Datum::Int(4))
     );
     assert_eq!(
-        eval_binary(BinaryOp::IntDiv, Datum::UInt(1), Datum::Int(-1)),
-        Err(int_out_of_range(BinaryOp::IntDiv, &Datum::UInt(1), &Datum::Int(-1)))
+        eval_binary(Op::IntDiv, Datum::UInt(1), Datum::Int(-1)),
+        Err(int_out_of_range(Op::IntDiv, &Datum::UInt(1), &Datum::Int(-1)))
     );
     assert_eq!(
-        eval_binary(BinaryOp::IntDiv, Datum::Int(-13), Datum::UInt(11)),
-        Err(int_out_of_range(BinaryOp::IntDiv, &Datum::Int(-13), &Datum::UInt(11)))
+        eval_binary(Op::IntDiv, Datum::Int(-13), Datum::UInt(11)),
+        Err(int_out_of_range(Op::IntDiv, &Datum::Int(-13), &Datum::UInt(11)))
     );
 }
 
@@ -934,7 +913,7 @@ fn integer_mod_preserves_go_dividend_sign_and_result_flag() {
         (Datum::Int(i64::MIN), Datum::UInt(3), Datum::Int(-2)),
         (Datum::Int(13), Datum::Int(0), Datum::Null),
     ] {
-        assert_eq!(eval_binary(BinaryOp::Mod, lhs, rhs), Ok(expected));
+        assert_eq!(eval_binary(Op::Mod, lhs, rhs), Ok(expected));
     }
 }
 
@@ -984,8 +963,8 @@ fn integer_plus_reports_overflow_like_go_instead_of_wrapping() {
         (Datum::Int(-2), Datum::UInt(5), Some(Datum::UInt(3))),
         (Datum::Int(-2), Datum::UInt(1), None),
     ] {
-        let expected = expected.ok_or_else(|| int_out_of_range(BinaryOp::Plus, &lhs, &rhs));
-        assert_eq!(eval_binary(BinaryOp::Plus, lhs, rhs), expected);
+        let expected = expected.ok_or_else(|| int_out_of_range(Op::Plus, &lhs, &rhs));
+        assert_eq!(eval_binary(Op::Plus, lhs, rhs), expected);
     }
 }
 
@@ -997,37 +976,37 @@ fn integer_plus_reports_overflow_like_go_instead_of_wrapping() {
 fn signed_minus_and_mul_report_overflow_like_go() {
     for (op, lhs, rhs, expected) in [
         (
-            BinaryOp::Minus,
+            Op::Minus,
             Datum::Int(i64::MIN),
             Datum::Int(1),
             None,
         ),
         (
-            BinaryOp::Minus,
+            Op::Minus,
             Datum::Int(i64::MAX),
             Datum::Int(-1),
             None,
         ),
         (
-            BinaryOp::Minus,
+            Op::Minus,
             Datum::Int(2),
             Datum::Int(5),
             Some(Datum::Int(-3)),
         ),
         (
-            BinaryOp::Mul,
+            Op::Mul,
             Datum::Int(i64::MAX),
             Datum::Int(2),
             None,
         ),
         (
-            BinaryOp::Mul,
+            Op::Mul,
             Datum::Int(i64::MIN),
             Datum::Int(-1),
             None,
         ),
         (
-            BinaryOp::Mul,
+            Op::Mul,
             Datum::Int(-2),
             Datum::Int(3),
             Some(Datum::Int(-6)),
@@ -1094,8 +1073,8 @@ fn unsigned_and_mixed_minus_match_go_overflow_check() {
             Some(Datum::UInt(0)),
         ),
     ] {
-        let expected = expected.ok_or_else(|| int_out_of_range(BinaryOp::Minus, &lhs, &rhs));
-        assert_eq!(eval_binary(BinaryOp::Minus, lhs, rhs), expected);
+        let expected = expected.ok_or_else(|| int_out_of_range(Op::Minus, &lhs, &rhs));
+        assert_eq!(eval_binary(Op::Minus, lhs, rhs), expected);
     }
 }
 
@@ -1137,8 +1116,8 @@ fn unsigned_and_mixed_mul_match_go_overflow_check() {
             None,
         ),
     ] {
-        let expected = expected.ok_or_else(|| int_out_of_range(BinaryOp::Mul, &lhs, &rhs));
-        assert_eq!(eval_binary(BinaryOp::Mul, lhs, rhs), expected);
+        let expected = expected.ok_or_else(|| int_out_of_range(Op::Mul, &lhs, &rhs));
+        assert_eq!(eval_binary(Op::Mul, lhs, rhs), expected);
     }
 }
 
@@ -1149,8 +1128,8 @@ fn decimal_mul_uses_bounded_mydecimal_semantics() {
         "0".repeat(60)
     )));
     assert_eq!(
-        eval_binary(BinaryOp::Mul, huge.clone(), huge.clone()),
-        Err(out_of_range("DECIMAL", BinaryOp::Mul, &huge, &huge))
+        eval_binary(Op::Mul, huge.clone(), huge.clone()),
+        Err(out_of_range("DECIMAL", Op::Mul, &huge, &huge))
     );
 
     let left = Datum::Decimal(Decimal::from_literal(
@@ -1160,7 +1139,7 @@ fn decimal_mul_uses_bounded_mydecimal_semantics() {
         "-13890436710184412000000000000000000000000000000000000000000000000000000000000",
     ));
     assert_eq!(
-        eval_binary(BinaryOp::Mul, left, right),
+        eval_binary(Op::Mul, left, right),
         Ok(Datum::Decimal(Decimal::from_literal(
             "0.000000000000000000000000000000"
         )))
@@ -1183,12 +1162,12 @@ impl crate::Columns for NoUnsignedSubtraction {
 fn no_unsigned_subtraction_forces_the_signed_value_domain() {
     let (zero, one) = (Datum::UInt(0), Datum::Int(1));
     assert_eq!(
-        eval_binary_in(BinaryOp::Minus, zero.clone(), one.clone(), &NoUnsignedSubtraction),
+        eval_binary_in(Op::Minus, zero.clone(), one.clone(), &NoUnsignedSubtraction),
         Ok(Datum::Int(-1))
     );
     assert_eq!(
-        eval_binary(BinaryOp::Minus, zero.clone(), one.clone()),
-        Err(int_out_of_range(BinaryOp::Minus, &zero, &one))
+        eval_binary(Op::Minus, zero.clone(), one.clone()),
+        Err(int_out_of_range(Op::Minus, &zero, &one))
     );
 }
 

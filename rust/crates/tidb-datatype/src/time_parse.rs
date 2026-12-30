@@ -21,7 +21,7 @@ use smallvec::SmallVec;
 
 use tidb_goruntime::go_unicode::trim_space;
 
-use crate::mysql_time::{get_timezone_parts, TimezoneParts};
+use crate::mysql_time::{get_timezone, TimezoneSuffix};
 use crate::{
     check_fsp, from_go_time, get_frac_index, parse_frac, Converted,
     CoreTime, FieldTypeCode, ScalarConversionError, ScalarConversionEvent, Time,
@@ -277,6 +277,15 @@ pub fn adjust_year(year: i64, adjust_zero: bool) -> Result<i64, TimeError> {
     Ok(converted.value)
 }
 
+/// Go `adjustYear`: MySQL's two-digit year window.
+pub(crate) const fn adjust_two_digit_year(year: i64) -> i64 {
+    match year {
+        0..=69 => 2000 + year,
+        70..=99 => 1900 + year,
+        _ => year,
+    }
+}
+
 pub(crate) fn adjust_year_with_event(year: i64, adjust_zero: bool) -> Converted<i64> {
     if year == 0 && !adjust_zero {
         return Converted {
@@ -284,11 +293,7 @@ pub(crate) fn adjust_year_with_event(year: i64, adjust_zero: bool) -> Converted<
             event: None,
         };
     }
-    let adjusted = match year {
-        0..=69 => 2000 + year,
-        70..=99 => 1900 + year,
-        _ => year,
-    };
+    let adjusted = adjust_two_digit_year(year);
     let value = if adjusted < 0 {
         0
     } else {
@@ -328,18 +333,8 @@ pub fn parse_time_from_year(year: i64) -> Result<Time, TimeError> {
 
 /// Applies TiDB's string-named `TIMESTAMPDIFF` unit.
 pub fn timestamp_diff(unit: &str, start: Time, end: Time) -> Result<i64, TimeError> {
-    let interval = match unit.to_ascii_uppercase().as_str() {
-        "YEAR" => TimestampInterval::Year,
-        "QUARTER" => TimestampInterval::Quarter,
-        "MONTH" => TimestampInterval::Month,
-        "WEEK" => TimestampInterval::Week,
-        "DAY" => TimestampInterval::Day,
-        "HOUR" => TimestampInterval::Hour,
-        "MINUTE" => TimestampInterval::Minute,
-        "SECOND" => TimestampInterval::Second,
-        "MICROSECOND" => TimestampInterval::Microsecond,
-        _ => return Err(TimeError::InvalidUnit(unit.to_owned())),
-    };
+    let interval = TimestampInterval::from_name(unit.to_ascii_uppercase().as_bytes())
+        .ok_or_else(|| TimeError::InvalidUnit(unit.to_owned()))?;
     Ok(start.core_time().timestamp_diff(end.core_time(), interval))
 }
 
@@ -580,11 +575,9 @@ fn parse_composite_interval(
         index -= 1;
     }
     if final_index == 6 {
-        let mut value = matches.last().copied().unwrap_or("0").to_owned();
-        while value.len() < 6 {
-            value.push('0');
-        }
-        let (value, bad) = parse_signed(negative, &value);
+        let value = crate::fsp::align_frac(matches.last().copied().unwrap_or("0").as_bytes(), 6);
+        let digits = std::str::from_utf8(&value).expect("a numeric field is ASCII");
+        let (value, bad) = parse_signed(negative, digits);
         invalid |= bad;
         fields[6] = value;
     }
@@ -838,7 +831,7 @@ pub fn parse_datetime<TZ: TimeZone>(
 struct DatetimeFields<'a> {
     core: CoreTime,
     carry: bool,
-    timezone_suffix: Option<TimezoneParts<'a>>,
+    timezone_suffix: Option<TimezoneSuffix<'a>>,
     hhmmss: bool,
     truncated: bool,
 }
@@ -922,7 +915,7 @@ fn parse_datetime_fields<'a, TZ: TimeZone>(
     if !is_float && parts[0].len() <= 2 {
         let all_zero = fields.iter().all(|field| *field == 0) && fraction.is_empty();
         if !all_zero {
-            fields[0] = adjust_two_digit_year(fields[0]);
+            fields[0] = adjust_two_digit_year(i64::from(fields[0])) as i32;
         }
     }
 
@@ -1015,7 +1008,7 @@ type DateParts<'a> = SmallVec<[&'a [u8]; 7]>;
 fn datetime_parts(
     input: &[u8],
     is_float: bool,
-) -> (DateParts<'_>, &[u8], Option<TimezoneParts<'_>>, bool) {
+) -> (DateParts<'_>, &[u8], Option<TimezoneSuffix<'_>>, bool) {
     let (mut parts, mut fraction, mut timezone_suffix, truncated) = split_datetime(input);
     let no_absorb = |parts: &[&[u8]]| parts.len() > 5 || (parts.len() == 1 && parts[0].len() > 4);
 
@@ -1039,9 +1032,9 @@ fn datetime_parts(
     (parts, fraction, timezone_suffix, truncated)
 }
 
-fn split_datetime(input: &[u8]) -> (DateParts<'_>, &[u8], Option<TimezoneParts<'_>>, bool) {
+fn split_datetime(input: &[u8]) -> (DateParts<'_>, &[u8], Option<TimezoneSuffix<'_>>, bool) {
     let mut value = input;
-    let mut suffix = get_timezone_parts(value);
+    let mut suffix = get_timezone(value);
     if let Some(timezone) = &suffix {
         if timezone.index > 0 {
             let mut index = timezone.index;
@@ -1103,7 +1096,7 @@ fn parse_compact(input: &[u8], fields: &mut [i32; 6]) -> Result<(), TimeError> {
         offset += width;
     }
     if !matches!(input.len(), 8 | 14) {
-        fields[0] = adjust_two_digit_year(fields[0]);
+        fields[0] = adjust_two_digit_year(i64::from(fields[0])) as i32;
     }
     Ok(())
 }
@@ -1141,14 +1134,6 @@ fn checked_core(fields: [i32; 6], microsecond: i64) -> Result<CoreTime, TimeErro
         0,
     )
     .map(Time::core_time)
-}
-
-const fn adjust_two_digit_year(year: i32) -> i32 {
-    match year {
-        0..=69 => 2000 + year,
-        70..=99 => 1900 + year,
-        _ => year,
-    }
 }
 
 /// Parses TiDB's numeric datetime representation.

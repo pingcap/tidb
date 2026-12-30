@@ -38,6 +38,14 @@ pub trait AutoIdLeader: Send + Sync + 'static {
     fn leader(&self, path: &str) -> Result<Option<String>, Error>;
 }
 
+/// The error the service answers with in `errmsg`, if any.
+fn service_error(errmsg: &[u8]) -> Result<(), Error> {
+    if errmsg.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Service(String::from_utf8_lossy(errmsg).into_owned()))
+}
+
 /// Go WithFirstCreate over the AutoID leader election prefix.
 pub struct EtcdAutoIdLeader(pub Arc<EtcdClient>);
 impl AutoIdLeader for EtcdAutoIdLeader {
@@ -175,11 +183,7 @@ impl Discovery {
         match response {
             Ok(response) => {
                 let response = response.into_inner();
-                if !response.errmsg.is_empty() {
-                    return Err(Error::Service(
-                        String::from_utf8_lossy(&response.errmsg).into_owned(),
-                    ));
-                }
+                service_error(&response.errmsg)?;
                 Ok((response.min, response.max))
             }
             Err(status) => Err(self.rpc_error(call, generation, status).await),
@@ -207,11 +211,7 @@ impl Discovery {
         match response {
             Ok(response) => {
                 let response = response.into_inner();
-                if !response.errmsg.is_empty() {
-                    return Err(Error::Service(
-                        String::from_utf8_lossy(&response.errmsg).into_owned(),
-                    ));
-                }
+                service_error(&response.errmsg)?;
                 Ok(())
             }
             Err(status) => Err(self.rpc_error(call, generation, status).await),

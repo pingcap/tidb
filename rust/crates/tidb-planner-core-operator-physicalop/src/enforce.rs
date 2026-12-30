@@ -48,8 +48,8 @@ impl MppTask {
         fd: Option<&tidb_planner_property::FdSet>,
     ) -> Result<Box<MppTask>, PlanError> {
         if !tidb_planner_property::need_enforce_exchanger(
-            self.partition_type(),
-            self.hash_cols(),
+            self.get_partition_type(),
+            self.get_hash_cols(),
             required,
             fd,
         ) {
@@ -92,15 +92,7 @@ impl MppTask {
             .plan()
             .ok_or_else(|| PlanError::internal("MppTask.EnforceExchanger: empty plan"))?
             .deep_clone();
-        let exchange_type = match required.mpp_partition_tp.exchange_kind() {
-            tidb_planner_property::ExchangeKind::Broadcast => {
-                crate::ExchangeType::Broadcast
-            }
-            tidb_planner_property::ExchangeKind::Hash => crate::ExchangeType::Hash,
-            tidb_planner_property::ExchangeKind::PassThrough => {
-                crate::ExchangeType::PassThrough
-            }
-        };
+        let exchange_type = required.mpp_partition_tp.to_exchange_type();
         let sender = crate::PhysicalExchangeSender {
             hash_cols: required.mpp_partition_cols.clone(),
             compression_mode: session.map_or(tidb_vardef::modes::ExchangeCompressionMode::NONE, |session| session.mpp_exchange_compression_mode()),
@@ -140,30 +132,14 @@ impl MppTask {
 ///    its `ByItems` copied from `p.SortItems`, `IsPartialSort` from
 ///    `p.IsSortItemAllForPartition()`, and attached via
 ///    core's `attach2Task` Sort arm (Go `utilfuncp.Attach2Task4PhysicalSort`).
-pub fn enforce_property(
-    prop: &PhysicalProperty,
-    task: Task,
-    allocator: &PlanIdAllocator,
-    attacher: &dyn crate::task::TaskAttacher,
-) -> Result<Task, PlanError> {
-    enforce_property_in(
-        prop,
-        task,
-        allocator,
-        &tidb_ranger::points::evaluate_static,
-        None,
-        attacher,
-        None,
-    )
-}
-
-/// [`enforce_property`] with the statement's evaluator, MPP warning sink and
-/// core's attach hook.
+///
+/// `evaluate`, `mpp_warning_sink` and `attacher` are the statement's evaluator,
+/// its MPP warning sink and core's attach hook.
 ///
 /// # Errors
 ///
 /// The attachment's planner error.
-pub fn enforce_property_in(
+pub fn enforce_property(
     prop: &PhysicalProperty,
     mut task: Task,
     allocator: &PlanIdAllocator,
@@ -366,8 +342,8 @@ mod tests {
             enforced.stats_context.tbl_col_hists.as_ref().unwrap(), &source_stats,
         ));
         assert_eq!(enforced.stats_context.scale_ndv_skew_ratio, 0.25);
-        assert_eq!(enforced.partition_type(), MppPartitionType::Hash);
-        assert_eq!(enforced.hash_cols(), required.mpp_partition_cols.as_slice());
+        assert_eq!(enforced.get_partition_type(), MppPartitionType::Hash);
+        assert_eq!(enforced.get_hash_cols(), required.mpp_partition_cols.as_slice());
         let Some(PhysicalPlan::ExchangeReceiver(receiver)) = enforced.plan() else {
             panic!("the enforced MPP plan is an ExchangeReceiver");
         };

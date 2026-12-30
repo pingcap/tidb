@@ -23,7 +23,6 @@ mod copr_cache_source;
 mod coprocessor_request_source;
 mod default_datum_source;
 mod mock_response_iteration_source;
-mod paging_source;
 mod query_runtime_source;
 mod range_encoding_literals_source;
 mod read_bytes_ema_source;

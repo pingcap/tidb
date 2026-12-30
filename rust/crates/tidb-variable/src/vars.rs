@@ -183,12 +183,6 @@ impl ResolvedGlobals {
 
 pub use crate::VarError;
 
-impl crate::session_vars::SystemVars for SessionVars {
-    fn get_system(&self, name: &str) -> Option<String> {
-        SessionVars::get_system(self, name).ok()
-    }
-}
-
 /// A session's system-variable state: the variables it has overridden (Go's
 /// `SessionVars.systems`) plus the shared GLOBAL table.
 ///
@@ -235,6 +229,17 @@ impl CurrentTso {
         self.0.store(tso, std::sync::atomic::Ordering::Release);
     }
 
+    /// Go `TransactionContext.SetForUpdateTS`: the timestamp only advances.
+    pub fn advance(&self, tso: u64) {
+        self.0.fetch_max(tso, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The timestamp itself; zero when there is none.
+    #[must_use]
+    pub fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Clears the completed transaction from the session.
     pub fn clear(&self) {
         self.publish(0);
@@ -243,7 +248,7 @@ impl CurrentTso {
     /// Returns the signed value `TIDB_CURRENT_TSO()` exposes.
     #[must_use]
     pub fn value(&self) -> i64 {
-        i64::try_from(self.0.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(i64::MAX)
+        i64::try_from(self.get()).unwrap_or(i64::MAX)
     }
 }
 
@@ -262,17 +267,6 @@ enum TxnIsolationLevelOneShotState {
 enum LastTxnInfoValue {
     Ready(String),
     Started(u64),
-    Committed {
-        txn_scope: std::borrow::Cow<'static, str>,
-        start_ts: u64,
-        commit_ts: u64,
-        txn_commit_mode: &'static str,
-        async_commit_fallback: bool,
-        one_pc_fallback: bool,
-        err_msg: Option<String>,
-        pipelined: bool,
-        flush_wait_ms: i64,
-    },
 }
 
 impl Default for LastTxnInfoValue {
@@ -295,66 +289,6 @@ impl LastTxnInfo {
             LastTxnInfoValue::Started(start_ts) => format!(
                 r#"{{"txn_scope":"global","start_ts":{start_ts},"commit_ts":0,"txn_commit_mode":"","async_commit_fallback":false,"one_pc_fallback":false,"pipelined":false,"flush_wait_ms":0}}"#
             ),
-            LastTxnInfoValue::Committed {
-                txn_scope,
-                start_ts,
-                commit_ts,
-                txn_commit_mode,
-                async_commit_fallback,
-                one_pc_fallback,
-                err_msg,
-                pipelined,
-                flush_wait_ms,
-            } => {
-                if err_msg.as_deref().is_none_or(str::is_empty)
-                    && !txn_scope.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
-                    && !txn_commit_mode.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
-                {
-                    use std::fmt::Write as _;
-                    let mut out = String::with_capacity(192);
-                    let _ = write!(
-                        out,
-                        r#"{{"txn_scope":"{}","start_ts":{},"commit_ts":{},"txn_commit_mode":"{}","async_commit_fallback":{},"one_pc_fallback":{},"pipelined":{},"flush_wait_ms":{}}}"#,
-                        txn_scope,
-                        start_ts,
-                        commit_ts,
-                        txn_commit_mode,
-                        async_commit_fallback,
-                        one_pc_fallback,
-                        pipelined,
-                        flush_wait_ms,
-                    );
-                    out
-                } else {
-                    use std::fmt::Write as _;
-                    let scope_json = serde_json::to_string(txn_scope.as_ref())
-                        .expect("LastTxnInfo txn_scope marshals");
-                    let mode_json = serde_json::to_string(*txn_commit_mode)
-                        .expect("LastTxnInfo txn_commit_mode marshals");
-                    let mut out = String::with_capacity(224);
-                    let _ = write!(
-                        out,
-                        r#"{{"txn_scope":{},"start_ts":{},"commit_ts":{},"txn_commit_mode":{},"async_commit_fallback":{},"one_pc_fallback":{}"#,
-                        scope_json,
-                        start_ts,
-                        commit_ts,
-                        mode_json,
-                        async_commit_fallback,
-                        one_pc_fallback,
-                    );
-                    if let Some(err) = err_msg.as_deref().filter(|s| !s.is_empty()) {
-                        let err_json =
-                            serde_json::to_string(err).expect("LastTxnInfo error marshals");
-                        let _ = write!(out, r#","error":{}"#, err_json);
-                    }
-                    let _ = write!(
-                        out,
-                        r#","pipelined":{},"flush_wait_ms":{}}}"#,
-                        pipelined, flush_wait_ms,
-                    );
-                    out
-                }
-            }
         }
     }
 
@@ -370,33 +304,6 @@ impl LastTxnInfo {
             LastTxnInfoValue::Started(start_ts);
     }
 
-    /// Lazily records a committed transaction's `TxnInfo` without eager JSON formatting.
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_committed(
-        &self,
-        txn_scope: std::borrow::Cow<'static, str>,
-        start_ts: u64,
-        commit_ts: u64,
-        txn_commit_mode: &'static str,
-        async_commit_fallback: bool,
-        one_pc_fallback: bool,
-        err_msg: Option<String>,
-        pipelined: bool,
-        flush_wait_ms: i64,
-    ) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            LastTxnInfoValue::Committed {
-                txn_scope,
-                start_ts,
-                commit_ts,
-                txn_commit_mode,
-                async_commit_fallback,
-                one_pc_fallback,
-                err_msg,
-                pipelined,
-                flush_wait_ms,
-            };
-    }
 }
 
 /// A statement's log text, rendered when first read (Go's `fmt.Stringer`
@@ -505,7 +412,7 @@ pub struct SessionVars {
     /// Go's typed `SessionVars.MaxKeysRead`, maintained by the
     /// `tidb_max_keys_read` `SetSession` hook. The Go accessor returns this
     /// value only while a SELECT statement is active; callers pass that
-    /// statement-shape bit to [`Self::max_keys_read`].
+    /// statement-shape bit to [`Self::get_max_keys_read`].
     max_keys_read: u64,
     /// Go's typed `SessionVars.MaxExecutionTime`, maintained by the
     /// `max_execution_time` `SetSession` hook and read by statement contexts
@@ -1784,7 +1691,7 @@ impl SessionVars {
     /// Go `SessionVars.GetSplitRegionTimeout`: `tidb_wait_split_region_timeout`
     /// seconds.
     #[must_use]
-    pub fn split_region_timeout(&self) -> std::time::Duration {
+    pub fn get_split_region_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(
             self.system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_TIMEOUT)
                 .ok()
@@ -1864,7 +1771,7 @@ impl SessionVars {
     /// contexts observe the zero (unlimited) sentinel even when the session
     /// has configured a positive value.
     #[must_use]
-    pub const fn max_keys_read(&self, in_select_stmt: bool) -> u64 {
+    pub const fn get_max_keys_read(&self, in_select_stmt: bool) -> u64 {
         if in_select_stmt {
             self.max_keys_read
         } else {
@@ -2789,7 +2696,7 @@ impl SessionVars {
     /// `SET INSTANCE name = value`: writes the node-local tier, never this
     /// session's own copy (an instance-scoped variable has none).
     pub fn set_instance(&mut self, name: &str, value: String) -> Result<(), VarError> {
-        self.globals().set_instance(name, value)
+        self.globals().set_instance_sys_var(name, value)
     }
 
     /// Points this session at a different shared GLOBAL table for one
@@ -3561,11 +3468,7 @@ impl SessionVars {
         self.set_enable_redact_log(value.to_owned());
         // NOTE: switch of errors is a singleton, thus we can not set it for
         // different sessions (Go `errors.RedactLogEnabled.Store(val)`).
-        tidb_mysql::errors::set_redaction_mode(match value {
-            "ON" => tidb_mysql::errors::RedactionMode::Enabled,
-            "MARKER" => tidb_mysql::errors::RedactionMode::Marker,
-            _ => tidb_mysql::errors::RedactionMode::Disabled,
-        });
+        tidb_mysql::errors::set_redaction_mode(tidb_mysql::errors::RedactionMode::parse(value));
         // client-go reads the same singleton (`util/redact.NeedRedact`).
         tikv_client::redact::set_redact_log_mode(value);
         Ok(())
@@ -3733,47 +3636,5 @@ mod typed_session_field_tests {
         assert!(!vars.foreign_key_check_in_shared_lock());
         assert_eq!(vars.assertion_level(), default_assertion);
         assert_eq!(vars.idle_transaction_timeout(), 0);
-    }
-}
-
-#[cfg(test)]
-mod last_txn_info_lazy_tests {
-    use super::LastTxnInfo;
-    use std::borrow::Cow;
-
-    #[test]
-    fn test_last_txn_info_lazy_committed_json_parity() {
-        let info = LastTxnInfo::default();
-        info.set_committed(
-            Cow::Borrowed("global"),
-            100,
-            105,
-            "1pc",
-            false,
-            false,
-            None,
-            false,
-            0,
-        );
-        assert_eq!(
-            info.get(),
-            r#"{"txn_scope":"global","start_ts":100,"commit_ts":105,"txn_commit_mode":"1pc","async_commit_fallback":false,"one_pc_fallback":false,"pipelined":false,"flush_wait_ms":0}"#
-        );
-
-        info.set_committed(
-            Cow::Owned(r#"dc"1\a"#.to_owned()),
-            200,
-            0,
-            "async_commit",
-            true,
-            false,
-            Some(r#"write "conflict""#.to_owned()),
-            true,
-            12,
-        );
-        assert_eq!(
-            info.get(),
-            r#"{"txn_scope":"dc\"1\\a","start_ts":200,"commit_ts":0,"txn_commit_mode":"async_commit","async_commit_fallback":true,"one_pc_fallback":false,"error":"write \"conflict\"","pipelined":true,"flush_wait_ms":12}"#
-        );
     }
 }

@@ -3203,7 +3203,8 @@ fn explain_analyze_in_memory_debug_mode_prints_the_session_total() {
 /// queued, beside the select result's chunk. Go's `EXPLAIN ANALYZE` of a
 /// 3-row `t(a INT)` read prints `TableReader_5 ... 246 Bytes` or `245 Bytes`
 /// (gorun; the response's execution-detail durations are varints), where
-/// the select result's chunk alone is under 100.
+/// the select result's chunk alone is under 100. A request that takes a
+/// millisecond or more has 4 to 11 bytes more of them than a faster one.
 #[test]
 fn a_table_reader_charges_its_queued_coprocessor_responses() {
     let mut session = Session::new();
@@ -3218,7 +3219,7 @@ fn a_table_reader_charges_its_queued_coprocessor_responses() {
         .strip_suffix(" Bytes")
         .and_then(|bytes| bytes.parse().ok())
         .unwrap_or_else(|| panic!("{reader:?}"));
-    assert!((240..=256).contains(&bytes), "{reader:?}");
+    assert!((240..=262).contains(&bytes), "{reader:?}");
 }
 
 /// Go `(*PhysicalTopN).ToPB`: the TopN a reader carries is an executor of its

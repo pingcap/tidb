@@ -31,7 +31,7 @@ pub static LAST_REORG_META_FAST_REORG_DISABLED: std::sync::atomic::AtomicBool = 
 pub(crate) fn new_ddl_reorg_meta(context: &dyn DdlSessionContext) -> tidb_model::DDLReorgMeta {
     let vars = context.ddl_reorg_vars();
     tidb_model::DDLReorgMeta::new(
-        context.ddl_sql_mode() as u64,
+        context.sql_mode().0 as u64,
         tidb_model::TimeZoneLocation::new(vars.time_zone_name.clone(), vars.time_zone_offset),
         vars.resource_group_name.clone(),
     )
@@ -123,7 +123,7 @@ pub(crate) fn init_job_reorg_meta_from_variables(
         } else {
             vars.max_dist_task_nodes
         };
-        if crate::job_control::has_sys_db(job) {
+        if tidb_ddl_util::has_sys_db(job) {
             if meta.is_dist_reorg {
                 tidb_ddl_logutil::ddl_logger().info(
                     "cannot use distributed task execution on system DB",
@@ -185,15 +185,15 @@ pub fn get_table_size_by_id<S: tikv_client::PdClient>(
     store: &tidb_kv::driver::tikv_store::TikvStore<S>,
     table: &tidb_model::TableInfo,
 ) -> i64 {
-    let Some(pd_cli) = store.pd_http_client() else {
-        tidb_ddl_logutil::ddl_logger().warn(
-            "failed to get PD HTTP client for calculating table size",
-            &[
-                Field::new("tableID", Value::I64(table.id)),
-                Field::new("error", Value::Str("pd http client unavailable".to_owned())),
-            ],
-        );
-        return 0;
+    let pd_cli = match tidb_store_helper::try_get_pdhttp_client(store.pd_http_client()) {
+        Ok(pd_cli) => pd_cli,
+        Err(error) => {
+            tidb_ddl_logutil::ddl_logger().warn(
+                "failed to get PD HTTP client for calculating table size",
+                &[Field::new("tableID", Value::I64(table.id)), Field::new("error", Value::Str(error))],
+            );
+            return 0;
+        }
     };
     let pids: Vec<i64> = match table.get_partition_info() {
         Some(partition) => partition.read().definitions.snapshot().iter().map(|def| def.id).collect(),

@@ -466,7 +466,8 @@ impl Column {
         }
     }
 
-    /// Appends already-sliced raw cells in one column-wide pass.
+    /// Go `AppendCellFromRawData` for one column of many rows: appends
+    /// already-sliced raw cells in one column-wide pass.
     ///
     /// Go's join reconstruction keeps the destination column append-only while
     /// it visits a batch of build rows. Keep the backing vector and null
@@ -637,16 +638,6 @@ impl Column {
     pub fn get_my_decimal(&self, row_id: usize) -> MyDecimal {
         let bytes: [u8; MYDECIMAL_STRUCT_SIZE] = self.fixed_elem::<MYDECIMAL_STRUCT_SIZE>(row_id);
         MyDecimal::from_raw_bytes(bytes).expect("chunk decimal cell holds a valid MyDecimal")
-    }
-
-    /// Reads a fixed decimal cell directly as an i128 coefficient and scale.
-    /// Values outside that representation return `None` so callers can fall
-    /// back to [`Self::get_my_decimal`] without changing SQL semantics.
-    #[must_use]
-    pub fn get_my_decimal_i128_scaled(&self, row_id: usize) -> Option<(i128, u32)> {
-        let start = row_id * MYDECIMAL_STRUCT_SIZE;
-        let data = self.data.read();
-        MyDecimal::i128_scaled_from_raw_bytes(&data[start..start + MYDECIMAL_STRUCT_SIZE])
     }
 
     /// Borrows the packed decimal bytes once for a columnar hot loop. The
@@ -2763,59 +2754,6 @@ pub(crate) fn name_value_parts(cell: &[u8]) -> (&[u8], u64) {
     (name, u64::from_ne_bytes(*value))
 }
 
-/// Go `AppendCellFromRawData`: append one cell from a join row's packed raw
-/// stream and return the offset immediately after it.
-///
-/// Fixed-width cells occupy exactly the destination column's element width.
-/// Variable-width cells carry a native-endian uint32 length prefix followed by
-/// that many payload bytes. Nullity is intentionally not changed; the join
-/// probe appends its null bitmap bit separately before calling this function.
-pub fn append_cell_from_raw_data(
-    destination: &mut Column,
-    row_data: &[u8],
-    current_offset: usize,
-) -> usize {
-    if destination.is_fixed() {
-        let width = destination.elem_buffer_len();
-        let end = current_offset
-            .checked_add(width)
-            .expect("fixed raw-cell offset overflow");
-        let cell = &row_data[current_offset..end];
-        match width {
-            4 => destination
-                .data
-                .extend_from_array::<4>(cell.try_into().expect("four-byte cell")),
-            8 => destination
-                .data
-                .extend_from_array::<8>(cell.try_into().expect("eight-byte cell")),
-            40 => destination
-                .data
-                .extend_from_array::<40>(cell.try_into().expect("decimal cell")),
-            _ => destination.data.go_extend_from_slice(cell),
-        }
-        destination.length += 1;
-        return end;
-    }
-
-    let length_end = current_offset
-        .checked_add(4)
-        .expect("variable raw-cell length offset overflow");
-    let length = u32::from_ne_bytes(
-        row_data[current_offset..length_end]
-            .try_into()
-            .expect("four-byte variable cell length"),
-    ) as usize;
-    let end = length_end
-        .checked_add(length)
-        .expect("variable raw-cell offset overflow");
-    destination
-        .data
-        .extend_from_slice(&row_data[length_end..end]);
-    destination.offsets.go_push(destination.data.len() as i64);
-    destination.length += 1;
-    end
-}
-
 #[cfg(test)]
 #[path = "column_tests.rs"]
 mod tests;
@@ -3017,24 +2955,6 @@ impl RawCells<'_> {
             Some(_) => Ok(1),
             None => Err(tidb_datatype::BinaryJSONError::InvalidBinary),
         }
-    }
-
-    /// Go `GetJSON().GetKeys()` on a present JSON object. Other types
-    /// produce the SQL NULL result without reading their payload.
-    #[inline]
-    pub fn json_object_keys(
-        &self,
-        row: usize,
-    ) -> Result<Option<BinaryJSON>, tidb_datatype::BinaryJSONError> {
-        let range = self.column.var_byte_range(row);
-        let cell = &self.data[range.clone()];
-        let code = *cell
-            .first()
-            .expect("a JSON cell always carries its type code");
-        if code != tidb_datatype::JSON_TYPE_CODE_OBJECT {
-            return Ok(None);
-        }
-        BinaryJSON::encoded_keys(cell, self.json_layout(range)).map(Some)
     }
 
     /// Gets layout metadata recorded for the cell, without validating its payload.

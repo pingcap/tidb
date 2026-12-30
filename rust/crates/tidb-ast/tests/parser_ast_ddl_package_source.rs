@@ -1074,10 +1074,7 @@ fn affinity_policy_restore_respects_quote_flags() {
 
     let stmt = tidb_parser::parse_with_sql_mode(
         r#"ALTER TABLE t PARTITION p0 AFFINITY_POLICY = 'fi"\xed'"#,
-        tidb_lexer::SqlMode {
-            no_backslash_escapes: true,
-            ..Default::default()
-        },
+        tidb_mysql::ModeNoBackslashEscapes,
     )
     .unwrap();
     let action = first_alter_action(&stmt);

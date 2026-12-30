@@ -104,7 +104,7 @@ pub fn check_column_default_value(
         }
     }
     if !value.is_null() && field_type.code() == FieldTypeCode::Bit {
-        let bits = tidb_datatype::BinaryLiteral::from(value.sql_bytes().unwrap_or_default());
+        let bits = tidb_datatype::BinaryLiteral::from(value.to_bytes().unwrap_or_default());
         let number = bits.to_int();
         let width = field_type.flen();
         if number.is_truncated() || (width < 64 && number.value() >= 1 << width) {
@@ -357,7 +357,7 @@ pub fn get_default_value(
         tidb_datatype::FieldTypeCode::Bit => bit_column_default(&value, field_type, column)?,
         _ => value.clone(),
     };
-    let bytes = normalized.sql_bytes().map_err(|_| invalid())?;
+    let bytes = normalized.to_bytes().map_err(|_| invalid())?;
     Ok(Datum::new_collation_string_datum(bytes, field_type.collation()))
 }
 
@@ -394,7 +394,7 @@ pub fn convert_timestamp_default_val_to_utc(
     }
     time.convert_time_zone(zone, tidb_datatype::SessionTimeZone::utc_ref())
         .map_err(|_| invalid())?;
-    let bytes = Datum::new_time(time).sql_bytes().map_err(|_| invalid())?;
+    let bytes = Datum::new_time(time).to_bytes().map_err(|_| invalid())?;
     Ok(Datum::new_collation_string_datum(bytes, field_type.collation()))
 }
 
@@ -543,7 +543,7 @@ pub fn enum_set_column_default(value: &Datum, field_type: &FieldType) -> Option<
             }
         }
         _ => {
-            let mut text = value.sql_bytes().ok()?;
+            let mut text = value.to_bytes().ok()?;
             if is_set {
                 field_type.with_elems_visible(|elements| {
                     tidb_datatype::parse_set_name(elements, text.as_slice(), collator)
@@ -578,37 +578,9 @@ pub struct SettledColumnDefault {
     pub stored: Datum,
 }
 
-/// Compatibility entrypoint for callers that need only the typed value and
-/// have already applied `checkColumnDefaultValue` themselves.
-pub fn normalize_column_default(
-    value: Datum,
-    field_type: &FieldType,
-    column: &str,
-    zone: &tidb_datatype::SessionTimeZone,
-) -> Result<Datum, MysqlError> {
-    let stored = get_default_value(
-        value,
-        field_type,
-        column,
-        tidb_datatype::STRICT_FLAGS,
-        zone,
-        None,
-    )?;
-    let stored = pad_fixed_width_binary_default(stored, field_type);
-    check_default_value(
-        &stored,
-        field_type,
-        column,
-        tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-        tidb_datatype::STRICT_FLAGS,
-        zone,
-        None,
-    )
-}
-
 #[cfg(test)]
 mod normalize_default_tests {
-    use super::{enum_set_column_default, normalize_column_default};
+    use super::{enum_set_column_default, settle_column_default};
     use tidb_datatype::{BinaryLiteral, Datum, FieldType, FieldTypeCode, SessionTimeZone};
 use tidb_goruntime::GoString;
 
@@ -622,14 +594,15 @@ use tidb_goruntime::GoString;
             Datum::String(value) => assert_eq!(value.bytes(), [0xff]),
             other => panic!("expected a string default, got {other:?}"),
         }
-        let value = normalize_column_default(
+        let value = settle_column_default(
             Datum::new_binary_literal(BinaryLiteral::from(vec![0xff])),
             &enum_type,
             "e",
+            &tidb_metabuild::Context::new_non_strict_context(),
             SessionTimeZone::utc_ref(),
         )
         .expect("the raw ENUM member passes final strict validation");
-        assert_eq!(value.sql_bytes().unwrap(), [0xff]);
+        assert_eq!(value.stored.to_bytes().unwrap(), [0xff]);
 
         let mut set_type = FieldType::new(FieldTypeCode::Set);
         set_type.set_elems(vec![GoString::from([0xfe])]);
@@ -639,14 +612,15 @@ use tidb_goruntime::GoString;
             Datum::String(value) => assert_eq!(value.bytes(), [0xfe]),
             other => panic!("expected a string default, got {other:?}"),
         }
-        let value = normalize_column_default(
+        let value = settle_column_default(
             Datum::new_binary_literal(BinaryLiteral::from(vec![0xfe])),
             &set_type,
             "s",
+            &tidb_metabuild::Context::new_non_strict_context(),
             SessionTimeZone::utc_ref(),
         )
         .expect("the raw SET member passes final strict validation");
-        assert_eq!(value.sql_bytes().unwrap(), [0xfe]);
+        assert_eq!(value.stored.to_bytes().unwrap(), [0xfe]);
     }
 
     #[test]

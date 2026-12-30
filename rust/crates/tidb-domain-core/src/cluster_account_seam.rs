@@ -44,7 +44,7 @@
 
 use std::sync::Arc;
 
-use tidb_pd_client::EtcdClient;
+use tidb_pd_client::{EtcdClient, KEY_OP_DEFAULT_RETRY_CNT, PRIVILEGE_UPDATE_KEY};
 use tidb_privilege::PrivilegeRegistry;
 
 use crate::cluster_privileges::{priv_reload_event, PrivilegeEvent};
@@ -106,7 +106,7 @@ impl RealClusterAccountWriter {
 
 impl ClusterAccountWriter for RealClusterAccountWriter {
     fn notify_all_privileges_changed(&self) -> Result<(), tidb_terror::MysqlError> {
-        self.notify_update(&PrivilegeEvent {
+        self.notify_update_privilege(&PrivilegeEvent {
             all: true,
             ..PrivilegeEvent::default()
         })
@@ -119,7 +119,7 @@ impl ClusterAccountWriter for RealClusterAccountWriter {
     }
 
     fn notify_update_privilege(&self, users: &[String]) -> Result<(), tidb_terror::MysqlError> {
-        self.notify_update(&PrivilegeEvent {
+        self.notify_update_privilege(&PrivilegeEvent {
             user_list: users.to_vec(),
             ..PrivilegeEvent::default()
         })
@@ -129,7 +129,7 @@ impl ClusterAccountWriter for RealClusterAccountWriter {
 impl RealClusterAccountWriter {
     /// Go `Domain.notifyUpdatePrivilege`: the etcd announcement, stamped
     /// with this server's ID, then `privReloadEvent` on this node's handle.
-    fn notify_update(&self, event: &PrivilegeEvent) -> Result<(), tidb_terror::MysqlError> {
+    fn notify_update_privilege(&self, event: &PrivilegeEvent) -> Result<(), tidb_terror::MysqlError> {
         let event = PrivilegeEvent {
             server_id: (self.server_id)(),
             ..event.clone()
@@ -151,7 +151,11 @@ pub fn notify_privilege_update(notifier: Option<&EtcdClient>, event: &PrivilegeE
         return;
     };
     // Go `Domain.notifyUpdatePrivilege` is silent on success.
-    if let Err(error) = notifier.notify_privilege_update(&event.encode()) {
+    let (ctx, data) = (tidb_gocontext::Context::background(), event.encode());
+    let put = tidb_ddl_util::put_kv_to_etcd(
+        &ctx, notifier, KEY_OP_DEFAULT_RETRY_CNT, PRIVILEGE_UPDATE_KEY, data.as_bytes(), None,
+    );
+    if let Err(error) = put {
         tidb_logutil::bg_logger()
             .warn("notify update privilege failed", &[tidb_logutil::zap_error(error)]);
     }

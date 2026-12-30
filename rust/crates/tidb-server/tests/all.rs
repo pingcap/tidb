@@ -32,7 +32,6 @@ fn kernel_args() -> &'static [&'static str] {
 }
 
 mod auth_exchange_source;
-mod auth_plugin_registry_source;
 mod auth_socket_login_source;
 mod binary_params_source;
 mod concurrent_mysql_sessions_source;

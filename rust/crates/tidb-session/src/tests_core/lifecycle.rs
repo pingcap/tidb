@@ -108,7 +108,7 @@ fn statement_contexts_keep_one_session_memory_root() {
         "planning and execution account through the same active statement"
     );
     let _ = retained.consume(-128);
-    session.begin_statement_execution("SELECT 1").unwrap();
+    session.begin_statement_execution("SELECT 1");
     let next = session.statement_context(false).statement_memory();
     assert!(first.is_finished());
     assert!(!Arc::ptr_eq(first.stmt_tracker(), next.stmt_tracker()));
@@ -341,7 +341,7 @@ fn run_routes_session_statements() {
                 ["Variable_name", "Value"]
             );
             assert_eq!(rows.len(), 1);
-            assert_eq!(datum_text(&rows[0][0]).unwrap(), "autocommit");
+            assert_eq!(rows[0][0].text().unwrap(), "autocommit");
         }
         other => panic!("expected rows, got {other:?}"),
     }
@@ -497,11 +497,11 @@ fn update_and_delete_through_the_session() {
     );
     // Both are classified as writes, so the wire answers with an OK packet.
     assert_eq!(
-        session.statement_kind("UPDATE t SET a = 1").unwrap(),
+        session.statement_kind(&session.parse("UPDATE t SET a = 1").unwrap()),
         StmtKind::Write
     );
     assert_eq!(
-        session.statement_kind("DELETE FROM t").unwrap(),
+        session.statement_kind(&session.parse("DELETE FROM t").unwrap()),
         StmtKind::Write
     );
     // Go `NonTransactionalDMLExec` answers a BATCH with a result set (the
@@ -509,23 +509,19 @@ fn update_and_delete_through_the_session() {
     // routed it as a write refused it ("a write statement unexpectedly
     // produced rows").
     assert_eq!(
-        session
-            .statement_kind("BATCH ON a LIMIT 10 DELETE FROM t")
-            .unwrap(),
+        session.statement_kind(&session.parse("BATCH ON a LIMIT 10 DELETE FROM t").unwrap()),
         StmtKind::Query
     );
     assert_eq!(
-        session
-            .statement_kind("BATCH ON a LIMIT 10 DRY RUN UPDATE t SET a = 1")
-            .unwrap(),
+        session.statement_kind(&session.parse("BATCH ON a LIMIT 10 DRY RUN UPDATE t SET a = 1").unwrap()),
         StmtKind::Query
     );
     // Go `buildImportInto`: an import from files answers the job row, FROM
     // SELECT answers an OK packet.
     for sql in ["IMPORT INTO t FROM '/a.csv'", "IMPORT INTO t FROM 's3://b/a.csv' WITH DETACHED"] {
-        assert_eq!(session.statement_kind(sql).unwrap(), StmtKind::Query, "{sql}");
+        assert_eq!(session.statement_kind(&session.parse(sql).unwrap()), StmtKind::Query, "{sql}");
     }
-    assert_eq!(session.statement_kind("IMPORT INTO t FROM SELECT * FROM s").unwrap(), StmtKind::Write);
+    assert_eq!(session.statement_kind(&session.parse("IMPORT INTO t FROM SELECT * FROM s").unwrap()), StmtKind::Write);
 }
 
 /// The wire answers an `Admin`-bucket statement with an OK packet exactly when
@@ -552,7 +548,7 @@ fn an_admin_statement_answers_rows_only_when_go_plans_a_schema() {
         ("ADMIN CANCEL DDL JOBS 1", StmtKind::Query),
         ("HELP 'select'", StmtKind::Query),
     ] {
-        assert_eq!(session.statement_kind(sql).unwrap(), kind, "{sql}");
+        assert_eq!(session.statement_kind(&session.parse(sql).unwrap()), kind, "{sql}");
     }
 }
 
@@ -560,7 +556,7 @@ fn an_admin_statement_answers_rows_only_when_go_plans_a_schema() {
 fn mpp_statement_contexts_share_counters_until_completion() {
 
     let mut session = Session::new();
-    session.begin_statement_execution("select 1").unwrap();
+    session.begin_statement_execution("select 1");
     let context = session.statement_context(false);
     let request = tidb_executor::remote_scan::pushdown_statement_context(&context);
     let id = request.mpp_query_info.query_id(request.mpp_server_id);

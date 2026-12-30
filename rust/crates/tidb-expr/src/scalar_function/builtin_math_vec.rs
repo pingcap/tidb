@@ -168,8 +168,7 @@ pub(super) fn eval(
         Conv => crate::math_fn::conv(&values),
         _ => function
             .pb_builtin
-            .eval_values(function, values, ctx)
-            .map_err(|error| super::math_overflow_error(function, error, ctx)),
+            .eval_values(function, values, ctx),
     })
 }
 

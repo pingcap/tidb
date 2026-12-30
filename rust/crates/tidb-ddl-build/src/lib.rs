@@ -191,12 +191,12 @@ pub fn create_table_ttl_info(
 /// `TempTableType` from the statement's `TEMPORARY` keyword, refusing a
 /// GLOBAL temporary table that asked to preserve its rows on commit.
 pub fn set_temporary_type(
-    temporary: tidb_ast::CreateTableTemporary,
+    temporary: tidb_ast::TemporaryKeyword,
     on_commit_delete: bool,
 ) -> Result<tidb_model::TempTableType, MysqlError> {
     match temporary {
-        tidb_ast::CreateTableTemporary::None => Ok(tidb_model::TempTableType::NONE),
-        tidb_ast::CreateTableTemporary::Global => {
+        tidb_ast::TemporaryKeyword::None => Ok(tidb_model::TempTableType::NONE),
+        tidb_ast::TemporaryKeyword::Global => {
             if on_commit_delete {
                 Ok(tidb_model::TempTableType::GLOBAL)
             } else {
@@ -206,7 +206,7 @@ pub fn set_temporary_type(
                 ))
             }
         }
-        tidb_ast::CreateTableTemporary::Local => Ok(tidb_model::TempTableType::LOCAL),
+        tidb_ast::TemporaryKeyword::Local => Ok(tidb_model::TempTableType::LOCAL),
     }
 }
 
@@ -265,12 +265,6 @@ pub fn ttl_info_from_options(
             unit,
         } = option
         {
-            let interval_time_unit =
-                tidb_model::time_unit_type_from_keyword(unit).ok_or_else(|| {
-                    tidb_terror::MysqlError::unknown(format!(
-                        "`{unit}` is not a TTL interval unit"
-                    ))
-                })?;
             info = Some(tidb_model::TTLInfo {
                 column_name: tidb_ast::CiString::from(column.as_str()),
                 // Go `getTTLInfoInOptions` restores the magnitude with
@@ -285,7 +279,7 @@ pub fn ttl_info_from_options(
                     tidb_parser_format::RestoreFlags::STRING_SINGLE_QUOTES
                         | tidb_parser_format::RestoreFlags::NAME_BACK_QUOTES,
                 ),
-                interval_time_unit,
+                interval_time_unit: *unit as i64,
                 enable: true,
                 job_interval: default_job_interval.to_owned(),
             });

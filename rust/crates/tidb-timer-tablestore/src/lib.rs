@@ -25,14 +25,12 @@
 //! Narrowings, each named at its own definition site in [`store`]:
 //! - [`store::SqlExecutor`] for `pkg/util/sqlexec`'s `SQLExecutor` /
 //!   `RestrictedSQLExecutor` plus `DrainRecordSet`.
-//! - [`store::Row`] / [`store::Datum`] for `pkg/util/chunk.Row`.
 //! - [`store::SysSession`] / [`store::SessionPool`] are the package-owned
 //!   `tidb-syssession` types used directly, as Go imports
 //!   `pkg/session/syssession`.
 //! - [`store::SessionContext`] for `pkg/sessionctx.Context`'s session
 //!   variables, and [`store::TIME_ZONE`] for `sessionctx/vardef`.
 //! - `terror.Log` becomes a private logger call in [`store`].
-//! - [`sql::SqlArg`] for Go's `[]any` argument lists.
 //!
 //! Everything Go keeps unexported is `pub` here so the upstream in-package
 //! tests port as integration tests against the crate's public surface.

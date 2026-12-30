@@ -139,14 +139,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// chain: the duplicated key and its value.
 #[must_use]
 pub fn duplicate_key_and_value<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<(&'a [u8], &'a [u8])> {
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if let Some(Error::FoundDuplicateKeys { key, value, .. }) = error.downcast_ref::<Error>() {
-            return Some((key, value));
-        }
-        cause = error.source();
-    }
-    None
+    tidb_terror::error_chain(error).find_map(|error| match error.downcast_ref() {
+        Some(Error::FoundDuplicateKeys { key, value, .. }) => Some((key.as_slice(), value.as_slice())),
+        _ => None,
+    })
 }
 
 /// Go `io.ErrUnexpectedEOF`'s text.

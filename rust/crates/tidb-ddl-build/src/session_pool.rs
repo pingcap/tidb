@@ -26,21 +26,6 @@ pub struct ReorgSessionVars {
     pub time_zone: tidb_datatype::SessionTimeZone,
 }
 
-/// Go `TimeZoneLocation.GetLocation` as a session's time zone; `None` when
-/// the zone is unknown.
-#[must_use]
-pub fn session_time_zone(location: &tidb_model::TimeZoneLocation) -> Option<tidb_datatype::SessionTimeZone> {
-    let name = location.name.to_string();
-    if location.offset == 0 {
-        tidb_timeutil::load_location(&name).ok().map(Into::into)
-    } else {
-        Some(tidb_datatype::SessionTimeZone::Fixed {
-            name: name.into(),
-            offset_secs: location.offset as i32,
-        })
-    }
-}
-
 impl ReorgSessionVars {
     /// The job's reorganization variables.
     #[must_use]
@@ -49,8 +34,8 @@ impl ReorgSessionVars {
             .reorg_meta
             .as_ref()
             .and_then(|meta| meta.read().location.clone())
-            .and_then(|location| session_time_zone(&location.read()))
-            .unwrap_or_else(tidb_datatype::SessionTimeZone::utc);
+            .and_then(|location| location.read().get_location().ok())
+            .map_or_else(tidb_datatype::SessionTimeZone::utc, |zone| zone.read().clone());
         let sql_mode = job
             .reorg_meta
             .as_ref()
@@ -124,6 +109,23 @@ pub trait AutoPreSplitStatsProvider: Send + Sync {
     ) -> Result<Option<tidb_stats::Column>, tidb_terror::MysqlError>;
 }
 
+/// Go `ddl.sessPool` of a DDL that a node has started.
+///
+/// # Errors
+/// No node has bound the pool.
+pub fn sess_pool_of(source: &dyn DdlSessionPool) -> Result<std::sync::Arc<tidb_ddl_session::DynPool>, tidb_terror::MysqlError> {
+    source.sess_pool().ok_or_else(|| tidb_terror::MysqlError::unknown("the DDL session pool has no sessions"))
+}
+
+/// A session of [`sess_pool_of`], which goes back when it is dropped.
+///
+/// # Errors
+/// No node has bound the pool, or the session failed to open.
+pub fn pooled_session(source: &dyn DdlSessionPool) -> Result<tidb_ddl_session::PooledSession, tidb_terror::MysqlError> {
+    tidb_ddl_session::PooledSession::get(sess_pool_of(source)?)
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))
+}
+
 /// Go `pkg/ddl/session.Pool` as the DDL package uses it: the sessions the
 /// domain hands DDL, for a job the domain submits itself and for the data
 /// checks the owner runs as restricted SQL -- `checkModifyColumnData` and
@@ -161,7 +163,7 @@ pub trait DdlSessionPool: Send + Sync {
     /// Go `sessionctx.Context.GetAdvisoryLock`'s backend for the DDL
     /// worker's session (`w.sess`): each lock is an internal session of the
     /// domain. `None` where no node is bound.
-    fn advisory_lock_service(
+    fn get_advisory_lock(
         &self,
     ) -> Option<std::sync::Arc<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockService>> {
         None
@@ -210,11 +212,11 @@ pub trait DdlSessionPool: Send + Sync {
         &self,
         sql: &str,
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
-        self.exec_restricted_sql_with(sql, &[])
+        self.exec_restricted_sql_with(&[], sql, &[])
     }
 
     /// [`Self::exec_restricted_sql`] over Go's `%n` / `%?` template and its
-    /// arguments: `ExecRestrictedSQL(ctx, nil, sql, params...)`, which escapes
+    /// arguments: `ExecRestrictedSQL(ctx, opts, sql, params...)`, which escapes
     /// them as `sqlescape.EscapeSQL` does.
     ///
     /// # Errors
@@ -222,6 +224,7 @@ pub trait DdlSessionPool: Send + Sync {
     /// The escaping's error, or the statement's.
     fn exec_restricted_sql_with(
         &self,
+        opts: &[tidb_sqlexec::OptionFuncAlias],
         sql: &str,
         args: &[tidb_sqlescape::SqlArg<'_>],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
@@ -230,7 +233,7 @@ pub trait DdlSessionPool: Send + Sync {
             tidb_kv::INTERNAL_TXN_DDL,
         );
         self.restricted_sql_executor()
-            .exec_restricted_sql(&ctx, &[], sql, args)
+            .exec_restricted_sql(&ctx, opts, sql, args)
             .map(|(rows, _)| rows)
             .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
     }
@@ -246,16 +249,13 @@ pub trait DdlSessionPool: Send + Sync {
         let mut sql = "SELECT HIGH_PRIORITY variable_name, variable_value from mysql.global_variables where variable_name in (".to_owned();
         sql.push_str(&vec!["%?"; names.len()].join(", "));
         sql.push(')');
-        let args = names.iter().map(|name| tidb_sqlescape::SqlArg::String(name.as_bytes())).collect::<Vec<_>>();
+        let args = names.iter().map(|name| tidb_sqlescape::SqlArg::string(name.as_bytes())).collect::<Vec<_>>();
         Ok(self
-            .exec_restricted_sql_with(&sql, &args)?
+            .exec_restricted_sql_with(&[], &sql, &args)?
             .into_iter()
             .map(|row| {
                 let text = |datum: Option<&tidb_datatype::Datum>| {
-                    datum
-                        .and_then(tidb_datatype::Datum::as_string)
-                        .map(|text| String::from_utf8_lossy(text.bytes()).into_owned())
-                        .unwrap_or_default()
+                    datum.map(|datum| datum.get_string().into_owned()).unwrap_or_default()
                 };
                 (text(row.first()), text(row.get(1)))
             })
@@ -327,10 +327,10 @@ pub trait DdlSessionPool: Send + Sync {
 
     /// Go `w.sess` for one job step (`w.sess.Begin`): an internal session in
     /// an optimistic transaction that reads at the step's `start_ts` and
-    /// stages its writes, key flags included, into the step's `buffer`; the
+    /// writes, key flags included, into the MemDB of the step's `buffer`; the
     /// step commits them with its meta writes. Every statement of the step
     /// runs on the one session, as Go's do. Dropping the last handle ends the
-    /// session and leaves its writes in the step's buffer.
+    /// session and leaves its writes there.
     ///
     /// # Errors
     ///

@@ -55,6 +55,16 @@ pub struct JobSpec {
     pub id_allocated: bool,
 }
 
+/// Go `NotifyDDLOwnerByEtcd`: notifies the DDL owner to pick up new DDL jobs
+/// by etcd.
+pub fn notify_ddl_owner_by_etcd(ctx: &tidb_gocontext::Context, etcd_cli: Option<&tidb_pd_client::EtcdClient>) {
+    let Some(etcd_cli) = etcd_cli else { return };
+    let key = tidb_ddl_util::ADDING_DDL_JOB_NOTIFY_KEY;
+    if let Err(error) = tidb_ddl_util::put_kv_to_etcd(ctx, etcd_cli, 1, key, b"0", None) {
+        tidb_ddl_logutil::ddl_logger().info("notify new DDL job failed", &[tidb_logutil::zap_error(error)]);
+    }
+}
+
 /// Go `GenGlobalIDs`: transaction-local allocation over the locked global-ID
 /// key. The caller commits [`Self::mutation`] together with every inserted job
 /// row, preserving Go's allocation/insertion atomicity.
@@ -84,13 +94,13 @@ impl GlobalIdAllocator {
     }
 
     /// Go `GenGlobalIDs(count)`.
-    pub fn allocate(&mut self, count: i64) -> Result<Vec<i64>, JobSubmitError> {
-        let orig_id = self.advance(count)?;
+    pub fn gen_global_ids(&mut self, count: i64) -> Result<Vec<i64>, JobSubmitError> {
+        let orig_id = self.advance_global_ids(count)?;
         Ok((orig_id + 1..=self.current).collect())
     }
 
     /// Go `AdvanceGlobalIDs(n)`: the global ID before the advance.
-    pub fn advance(&mut self, count: i64) -> Result<i64, JobSubmitError> {
+    pub fn advance_global_ids(&mut self, count: i64) -> Result<i64, JobSubmitError> {
         let new_max = self
             .current
             .checked_add(count)
@@ -113,36 +123,6 @@ impl GlobalIdAllocator {
             .transpose()
             .map_err(Into::into)
     }
-}
-
-/// Plans Go `Mutator.GenGlobalID` without creating a persistent DDL job.
-/// Commit the returned mutation at this snapshot's timestamp before exposing
-/// the ID; a write conflict requires a fresh read and allocation.
-pub fn reserve_global_id<S: MetaSnapshot>(
-    snapshot: &mut S,
-) -> Result<(i64, BufferMutation), JobSubmitError> {
-    let mut allocator = GlobalIdAllocator::load(snapshot)?;
-    let id = allocator.allocate(1)?[0];
-    Ok((id, allocator.mutation()?.expect("one allocated global ID")))
-}
-
-/// Plans Go `Mutator.GenPlacementPolicyID`: the next id from the
-/// placement policies' own sequence. Commit the mutation before using it.
-pub fn reserve_placement_policy_id<S: MetaSnapshot>(
-    snapshot: &mut S,
-) -> Result<(i64, BufferMutation), JobSubmitError> {
-    let current = match snapshot.get(&key::policy_global_id_kv_key())? {
-        Some(stored) => value::parse_int_value(&stored)
-            .map_err(|error| JobSubmitError::Encode(format!("PolicyGlobalID: {error}")))?,
-        None => 0,
-    };
-    let id = current
-        .checked_add(1)
-        .ok_or(JobSubmitError::GlobalIdExhausted { wanted: i64::MAX })?;
-    Ok((
-        id,
-        BufferMutation::set(key::policy_global_id_kv_key(), value::encode_int_value(id))?,
-    ))
 }
 
 fn create_table_args(spec: &JobSpec) -> GoShared<tidb_model::CreateTableArgs> {
@@ -655,12 +635,8 @@ pub fn build_alter_table_mode_job(
     Ok(Some((job, args)))
 }
 
-/// Go `SubmitBatch`'s action-independent mutation of one job envelope.
-///
-/// BDR admission, flashback exclusion, and ID assignment require the submit
-/// transaction's metadata snapshot and are performed by the transaction-level
-/// planner. This function is deliberately limited to the exact per-job common
-/// state Go applies before allocating IDs.
+/// The body of Go `SubmitBatch`'s loop over the specs: one job's admission
+/// and envelope, before it has an ID.
 pub fn prepare_spec_for_submit(
     spec: &mut JobSpec,
     start_ts: u64,
@@ -703,14 +679,14 @@ pub fn prepare_spec_for_submit(
     }
     set_job_state_to_queueing(job);
 
-    let has_system_database = job
-        .get_involving_schema_info()
-        .snapshot()
-        .iter()
-        .any(|info| tidb_metadef::is_system_related_db(&info.database.to_utf8_lossy_go()));
-    if upgrading && !has_system_database {
-        job.state = JobState::PAUSING;
-        job.admin_operator = AdminCommandOperator::BY_SYSTEM;
+    if upgrading && !tidb_ddl_util::has_sys_db(job) {
+        let logger = tidb_ddl_logutil::ddl_upgrading_logger();
+        let job_field = |job: &Job| tidb_log::Field::string("job", job.to_string());
+        if let Err(error) = tidb_ddl_util::pause_running_job(job, AdminCommandOperator::BY_SYSTEM) {
+            logger.warn("pause user DDL by system failed", &[job_field(job), tidb_logutil::zap_error(&error)]);
+            return Err(JobSubmitError::Sql(tidb_terror::MysqlError::from_terror(&error)));
+        }
+        logger.info("pause user DDL by system successful", &[job_field(job)]);
     }
     Ok(())
 }
@@ -811,24 +787,6 @@ pub fn job_2_table_ids(spec: &JobSpec) -> String {
     }
 }
 
-/// Applies pinned Go `SubmitBatch`'s one-time admission and envelope mutation.
-/// This phase is deliberately outside the ID-allocation retry loop.
-pub fn prepare_submit_batch<S: MetaSnapshot>(
-    snapshot: &mut S,
-    specs: &mut [JobSpec],
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<(), JobSubmitError> {
-    if specs.is_empty() {
-        return Ok(());
-    }
-    let bdr_role = snapshot.get(&key::bdr_role_kv_key())?.unwrap_or_default();
-    for spec in specs.iter_mut() {
-        prepare_spec_for_submit(spec, start_ts, &bdr_role, upgrading)?;
-    }
-    Ok(())
-}
-
 /// Plans pinned Go's locked `GenGlobalIDs` and `assignGIDsForJobs` portion of
 /// one insertion attempt.
 pub fn plan_assign_global_ids<S: MetaSnapshot>(
@@ -842,7 +800,7 @@ pub fn plan_assign_global_ids<S: MetaSnapshot>(
         .map_err(|_| JobSubmitError::GlobalIdExhausted { wanted: i64::MAX })?;
     let mut allocator = GlobalIdAllocator::load(snapshot)?;
     check_affinity_table_group_id_budgets(&allocator, specs, count)?;
-    let ids = allocator.allocate(count)?;
+    let ids = allocator.gen_global_ids(count)?;
     assign_g_ids_for_jobs(specs, &ids);
     reserve_affinity_table_group_ids(&mut allocator, specs)?;
 
@@ -904,7 +862,7 @@ fn reserve_affinity_table_group_ids(
 ) -> Result<(), JobSubmitError> {
     for group in created_affinity_table_groups(specs) {
         let mut group = group.write();
-        group.start_id = allocator.advance(group.partitions * group.member_slots)? + 1;
+        group.start_id = allocator.advance_global_ids(group.partitions * group.member_slots)? + 1;
     }
     Ok(())
 }
@@ -973,56 +931,6 @@ fn fill_args_with_sub_jobs(spec: &mut JobSpec) {
             sub_job.write().fill_args(version);
         }
     }
-}
-
-/// Plans the ID-allocation portion of one pinned Go
-/// `GenGIDAndInsertJobsWithRetry` transaction attempt, then runs Go's
-/// `insertDDLJobs2Table` through `execute` (the submitting session's
-/// statements).
-///
-/// The callback runs at the same source boundary as Go: every ID is already
-/// assigned, but no job row has been inserted. Its cleanup runs immediately if
-/// the insert fails; callers pass it to [`finish_insert_attempt`] so a failed
-/// commit performs the same cleanup while a successful commit disarms it.
-pub fn plan_insert_attempt_with<S, F, Cleanup>(
-    snapshot: &mut S,
-    specs: &mut [JobSpec],
-    before_insert_with_assigned_ids: &mut F,
-    execute: &mut dyn FnMut(&str) -> Result<(), tidb_terror::MysqlError>,
-) -> Result<(Vec<BufferMutation>, Option<Cleanup>), JobSubmitError>
-where
-    S: MetaSnapshot,
-    F: FnMut(&[JobSpec]) -> Option<Cleanup>,
-    Cleanup: FnOnce(),
-{
-    let mutations = plan_assign_global_ids(snapshot, specs)?;
-    let cleanup = before_insert_with_assigned_ids(specs);
-    let inserted = insert_ddl_jobs_2_table(execute, specs);
-    if let Err(error) = inserted {
-        if let Some(cleanup) = cleanup {
-            cleanup();
-        }
-        return Err(error);
-    }
-    Ok((mutations, cleanup))
-}
-
-/// Completes one pinned Go insertion attempt's deferred cleanup contract.
-/// Failed attempts clean up their assigned-ID registrations; successful
-/// attempts retain them for the scheduler/waiter lifecycle.
-pub fn finish_insert_attempt<T, E, Cleanup>(
-    result: Result<T, E>,
-    cleanup: Option<Cleanup>,
-) -> Result<T, E>
-where
-    Cleanup: FnOnce(),
-{
-    if result.is_err() {
-        if let Some(cleanup) = cleanup {
-            cleanup();
-        }
-    }
-    result
 }
 
 /// Go `setJobStateToQueueing`.

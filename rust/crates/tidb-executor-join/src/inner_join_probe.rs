@@ -22,7 +22,7 @@ use crate::base_join_probe::{
     check_probe_killed, new_join_probe, BaseJoinProbe, JoinOtherCondition, ProbeContext, ProbeError, ProbeFilter,
     ProbeV2, BATCH_BUILD_ROW_SIZE,
 };
-use crate::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 
 /// V2 inner join: equality candidates, batch residual evaluation, late output reconstruction.
 pub struct InnerJoinProbe<'a> {

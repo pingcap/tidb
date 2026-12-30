@@ -14,24 +14,24 @@
 
 //! Scoped `ADMIN FLUSH PLAN_CACHE` grammar from Go's `parseAdminStmt`.
 
-use tidb_ast::AdminPlanCacheScope;
+use tidb_ast::StatementScope;
 use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
 /// Parses every Go plan-cache scope, including the default SESSION spelling.
-pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AdminPlanCacheScope>> {
+pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<StatementScope>> {
     if !parser.is_kw(kw::ADMIN) || !parser.is_kw_at(1, kw::FLUSH) {
         return Ok(None);
     }
     let (scope, scoped) = if parser.is_kw_at(2, kw::PLAN_CACHE) {
-        (AdminPlanCacheScope::Session, false)
+        (StatementScope::Session, false)
     } else if parser.is_kw_at(2, kw::SESSION) && parser.is_kw_at(3, kw::PLAN_CACHE) {
-        (AdminPlanCacheScope::Session, true)
+        (StatementScope::Session, true)
     } else if parser.is_kw_at(2, kw::INSTANCE) && parser.is_kw_at(3, kw::PLAN_CACHE) {
-        (AdminPlanCacheScope::Instance, true)
+        (StatementScope::Instance, true)
     } else if parser.is_kw_at(2, kw::GLOBAL) && parser.is_kw_at(3, kw::PLAN_CACHE) {
-        (AdminPlanCacheScope::Global, true)
+        (StatementScope::Global, true)
     } else {
         return Ok(None);
     };

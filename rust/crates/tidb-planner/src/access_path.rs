@@ -243,7 +243,7 @@ impl AccessPathDerivationContext<'_> {
             opt_prefix_index_single_scan: self.opt_prefix_index_single_scan,
             ..self.estimator_options.ranger_options()
         };
-        let detached = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+        let detached = tidb_ranger::detacher::detach_cond_and_build_range_for_index(
             conditions,
             columns,
             lengths,
@@ -488,10 +488,10 @@ pub fn get_possible_access_paths(
     } else {
         tidb_kv::store_type::StoreType::TiKv
     };
-    paths.push(AccessPath::table_path(store_type, is_common_handle, primary_index.clone()).into());
+    paths.push(AccessPath::fill_content_for_table_path(store_type, is_common_handle, primary_index.clone()).into());
     if table.has_tiflash_replica() || hypo_tiflash_replica {
         // Go `genTiFlashPath`.
-        paths.push(AccessPath::table_path(
+        paths.push(AccessPath::fill_content_for_table_path(
             tidb_kv::store_type::StoreType::TiFlash,
             is_common_handle,
             primary_index.clone(),
@@ -537,7 +537,7 @@ pub fn get_possible_access_paths(
             if !table.has_tiflash_replica() {
                 continue;
             }
-            let mut path = AccessPath::table_path(
+            let mut path = AccessPath::fill_content_for_table_path(
                 tidb_kv::store_type::StoreType::TiFlash,
                 is_common_handle,
                 primary_index.clone(),
@@ -564,9 +564,10 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
         table: &tidb_infoschema::table_source::SourceTable,
         public_paths: &[tidb_planner_util::path::SharedAccessPath],
         hints: &[tidb_ast::IndexHint],
-        comment_hints: &[tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint],
+        table_hints: Option<&mut tidb_hint::PlanHints>,
+        db_name: &str,
+        table_name: &str,
         remove_global_indexes: bool,
-        force_no_index_lookup_push_down: bool,
         session: IndexLookupPushDownSession,
         tikv_in_isolation_read: bool,
         isolation_read_engines_value: &str,
@@ -576,9 +577,10 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
             table,
             public_paths,
             hints,
-            comment_hints,
+            table_hints,
+            db_name,
+            table_name,
             remove_global_indexes,
-            force_no_index_lookup_push_down,
             session,
             tikv_in_isolation_read,
             isolation_read_engines_value,
@@ -700,23 +702,45 @@ fn check_auto_force_index_look_up_push_down(
     is_own_row_index && check_index_look_up_push_down_supported(table, index, session).is_ok()
 }
 
-/// Applies Go `getPossibleAccessPaths`' table-syntax and already-matched
-/// comment-style index-hint tail to an enumerated public-path list, returning
-/// Go's `available` paths. The warnings Go appends to the statement context
-/// go to `warnings` as (code, message), in Go's order.
+/// Applies Go `getPossibleAccessPaths`' index-hint tail to an enumerated
+/// public-path list, returning Go's `available` paths: the table-syntax
+/// `hints`, then those of `table_hints` that name `db_name` and `table_name`,
+/// the name the statement calls the table by (Go's `tblName`). The warnings Go
+/// appends to the statement context go to `warnings` as (code, message), in
+/// Go's order.
 pub fn apply_table_index_hints(
     table: &tidb_infoschema::table_source::SourceTable,
     public_paths: &[tidb_planner_util::path::SharedAccessPath],
     hints: &[tidb_ast::IndexHint],
-    comment_hints: &[tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint],
+    table_hints: Option<&mut tidb_hint::PlanHints>,
+    db_name: &str,
+    table_name: &str,
     remove_global_indexes: bool,
-    force_no_index_lookup_push_down: bool,
     session: IndexLookupPushDownSession,
     tikv_in_isolation_read: bool,
     isolation_read_engines_value: &str,
     warnings: &mut dyn FnMut(u16, String),
 ) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, tidb_planner_core_base::PlanError> {
-    use tidb_ast::{IndexHintKind, IndexHintScope};
+    use tidb_ast::{IndexHintType, IndexHintScope};
+
+    let (index_hint_list, no_index_lookup_push_down) = match table_hints {
+        Some(hints) => (hints.index_hint_list.as_mut_slice(), hints.no_index_lookup_pushdown.as_mut_slice()),
+        None => (&mut [][..], &mut [][..]),
+    };
+    // Go `forceNoIndexLookUpPushDown`: no other hint and no policy may push
+    // the lookup down.
+    let force_no_index_lookup_push_down = !no_index_lookup_push_down.is_empty() && {
+        let target = tidb_hint::HintedTable {
+            database_name: db_name.to_owned(),
+            table_name: table_name.to_string(),
+            ..tidb_hint::HintedTable::default()
+        };
+        no_index_lookup_push_down
+            .iter_mut()
+            .find(|hint| hint.matches(&target))
+            .map(|hint| hint.matched = true)
+            .is_some()
+    };
 
     // Go hands out pointers into `publicPaths`: a hint's flags land on the
     // shared path, and `available` lists those paths. Here `available` holds
@@ -754,32 +778,18 @@ pub fn apply_table_index_hints(
         }
     }
 
-    let table_hints = hints.iter().filter_map(|hint| {
-        if hint.scope != IndexHintScope::All {
-            return None;
-        }
-        Some((
-            hint.kind,
-            hint.indexes.as_slice(),
-            false,
-            false,
-            false,
-            false,
-        ))
-    });
-    let comment_hints = comment_hints.iter().map(|hint| {
-        (
-            hint.kind,
-            hint.index_names.as_slice(),
-            true,
-            hint.force_keep_order,
-            hint.force_no_keep_order,
-            hint.push_down_lookup,
-        )
-    });
-    for (kind, indexes, comment_style, force_keep_order, force_no_keep_order, push_down_lookup) in
-        table_hints.chain(comment_hints)
-    {
+    let table_syntax = hints
+        .iter()
+        .filter(|hint| hint.scope == IndexHintScope::All)
+        .map(|hint| (hint.kind, hint.indexes.as_slice(), false, false));
+    for hint in index_hint_list.iter_mut().filter(|hint| hint.matches(db_name, table_name)) {
+        hint.matched = true;
+    }
+    let comment_style = index_hint_list
+        .iter()
+        .filter(|hint| hint.matches(db_name, table_name))
+        .map(|hint| (hint.kind, hint.index_names.as_slice(), true, hint.should_push_down_index_look_up()));
+    for (kind, indexes, comment_style, push_down_lookup) in table_syntax.chain(comment_style) {
         has_scan_hint = true;
         // Go checks this before the ordinary empty-list handling. With TiKV
         // disabled, `USE INDEX ()` must leave the public TiFlash paths
@@ -788,7 +798,7 @@ pub fn apply_table_index_hints(
         if !tikv_in_isolation_read && indexes.is_empty() {
             continue;
         }
-        if indexes.is_empty() && kind != IndexHintKind::Ignore {
+        if indexes.is_empty() && kind != IndexHintType::Ignore {
             if let Some(position) = get_table_path(&public_paths) {
                 has_use_or_force = true;
                 public_paths[position].forced = true;
@@ -813,7 +823,7 @@ pub fn apply_table_index_hints(
                 ));
             };
             let path = &mut public_paths[position];
-            if kind == IndexHintKind::Ignore {
+            if kind == IndexHintType::Ignore {
                 if let Some(index) = &path.index {
                     ignored.insert(index.read().name.lowercase().to_owned());
                 }
@@ -831,10 +841,10 @@ pub fn apply_table_index_hints(
             }
             has_use_or_force = true;
             path.forced = true;
-            if force_keep_order {
+            if kind == IndexHintType::Order {
                 path.force_keep_order = true;
             }
-            if force_no_keep_order {
+            if kind == IndexHintType::NoOrder {
                 path.force_no_keep_order = true;
             }
             if push_down_lookup {
@@ -899,7 +909,7 @@ pub fn index_is_available_by_hints(
     comment_hints: &[tidb_ast::Hint],
     table_hints: &[tidb_ast::IndexHint],
 ) -> bool {
-    use tidb_ast::{HintKind, IndexHintKind, IndexHintScope};
+    use tidb_ast::{HintKind, IndexHintType, IndexHintScope};
 
     let matches_target = |name: &str| match index_name {
         Some(index) => tidb_mysql::lowercase_equal(index, name),
@@ -913,17 +923,17 @@ pub fn index_is_available_by_hints(
     let mut saw_hint = table_hints
         .iter()
         .any(|hint| hint.scope == IndexHintScope::All);
-    let mut apply = |kind: IndexHintKind, scope: IndexHintScope, indexes: &[String]| {
+    let mut apply = |kind: IndexHintType, scope: IndexHintScope, indexes: &[String]| {
         if scope != IndexHintScope::All {
             return None;
         }
-        if kind == IndexHintKind::Ignore && !indexes.is_empty() {
+        if kind == IndexHintType::Ignore && !indexes.is_empty() {
             is_ignore = true;
             if indexes.iter().any(|name| matches_target(name)) {
                 return Some(false);
             }
         }
-        if matches!(kind, IndexHintKind::Use | IndexHintKind::Force)
+        if matches!(kind, IndexHintType::Use | IndexHintType::Force)
             && !indexes.is_empty()
             && indexes.iter().any(|name| matches_target(name))
         {
@@ -943,9 +953,9 @@ pub fn index_is_available_by_hints(
         };
         // Go switches on `h.HintName.L`.
         let kind = match hint.lower_name().as_str() {
-            "use_index" => IndexHintKind::Use,
-            "ignore_index" => IndexHintKind::Ignore,
-            "force_index" => IndexHintKind::Force,
+            "use_index" => IndexHintType::Use,
+            "ignore_index" => IndexHintType::Ignore,
+            "force_index" => IndexHintType::Force,
             _ => continue,
         };
         // The fast path has a single table, so a hint without a database
@@ -1028,7 +1038,7 @@ mod enumeration_tests {
         let paths = get_possible_access_paths(&table(vec![index("i1")]), false);
         assert_eq!(
             paths[0],
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()
+            AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()
         );
         assert_eq!(paths.len(), 2);
     }
@@ -1102,7 +1112,7 @@ mod enumeration_tests {
         assert_eq!(
             paths,
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
             ]
         );
@@ -1139,8 +1149,8 @@ mod enumeration_tests {
         assert_eq!(
             paths,
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
                 tidb_planner_util::path::AccessPath::index_path(hypo).into(),
             ]
@@ -1219,7 +1229,7 @@ mod index_range_collation_tests {
         use super::{AccessPath, IsolationRead, filter_path_by_isolation_read};
         let tiflash_only = IsolationRead::new("tiflash", false);
         for db in ["mysql", "MYSQL", "sys", "workload_schema"] {
-            let mut paths = vec![AccessPath::table_path(
+            let mut paths = vec![AccessPath::fill_content_for_table_path(
                 tidb_kv::store_type::StoreType::TiKv,
                 true,
                 None,
@@ -1229,7 +1239,7 @@ mod index_range_collation_tests {
             assert_eq!(paths.len(), 1);
         }
 
-        let tidb_path = AccessPath::table_path(
+        let tidb_path = AccessPath::fill_content_for_table_path(
             tidb_kv::store_type::StoreType::TiDb,
             true,
             None,
@@ -1239,7 +1249,7 @@ mod index_range_collation_tests {
             .expect("StoreType::TiDb path must never be removed by isolation read");
         assert_eq!(paths.len(), 1);
 
-        let mut user_paths = vec![AccessPath::table_path(
+        let mut user_paths = vec![AccessPath::fill_content_for_table_path(
             tidb_kv::store_type::StoreType::TiKv,
             true,
             None,

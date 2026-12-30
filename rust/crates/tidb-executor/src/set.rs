@@ -44,7 +44,7 @@ pub fn execute_set(
                 continue;
             }
             let dt = eval(v, stmt_ctx)?;
-            let cs = datum_string(&dt)?;
+            let cs = dt.text().unwrap_or_default();
             set_charset(ctx, &cs, v.extend_value.as_deref(), is_set_names)?;
             continue;
         }
@@ -97,10 +97,7 @@ fn set_sys_variable(
                 } else {
                     format!("SUPER or {privilege}")
                 };
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                        .gen_with_stack_by_args(&[msg.into()]),
-                ));
+                return Err(DriverError::from(tidb_plannererrors::specific_access_denied(msg)));
             }
         }
     }
@@ -113,10 +110,7 @@ fn set_sys_variable(
             .privilege_manager()
             .request_dynamic_verification("RESTRICTED_VARIABLES_ADMIN", false)
     {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                .gen_with_stack_by_args(&["RESTRICTED_VARIABLES_ADMIN".into()]),
-        ));
+        return Err(DriverError::from(tidb_plannererrors::specific_access_denied("RESTRICTED_VARIABLES_ADMIN")));
     }
     if sys_var.is_noop() && !ctx.session_vars().enable_noop_variables() {
         // The variable is a noop. For compatibility we allow it to still be
@@ -133,10 +127,7 @@ fn set_sys_variable(
         // The planner checks explicit SET INSTANCE, but the implicit instance
         // write is only known here.
         if !v.is_instance && !ctx.privilege_manager().request_dynamic_verification("SYSTEM_VARIABLES_ADMIN", false) {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["SUPER or SYSTEM_VARIABLES_ADMIN".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("SUPER or SYSTEM_VARIABLES_ADMIN")));
         }
         // For backward compatibility we change the assignment to INSTANCE
         // and warn that this will not be supported in future
@@ -220,10 +211,7 @@ fn get_var_value(
             .global_value_for_session_default(&v.name)?);
     }
     let native_val = eval(v, stmt_ctx)?;
-    if native_val.is_null() {
-        return Ok(String::new());
-    }
-    datum_string(&native_val)
+    Ok(native_val.text().unwrap_or_default())
 }
 
 /// Go `v.Expr.Eval(evalCtx, chunk.Row{})`.
@@ -234,14 +222,6 @@ fn eval(v: &VarAssignment, stmt_ctx: &StmtContext) -> Result<tidb_datatype::Datu
         .ok_or_else(|| DriverError::unsupported("a SET value without an expression"))?;
     expr.eval_datum(stmt_ctx, tidb_chunk::row::Row::empty())
         .map_err(|error| DriverError::Exec(ExecError::Eval(error)))
-}
-
-/// Go `Datum.ToString`.
-fn datum_string(datum: &tidb_datatype::Datum) -> Result<String, DriverError> {
-    let bytes = datum
-        .sql_bytes()
-        .map_err(|error| DriverError::unsupported(error.to_string()))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Go `SetExecutor.setCharset`.

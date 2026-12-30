@@ -260,7 +260,7 @@ impl Refresher {
     }
 
     /// Go `GetPriorityQueueSnapshot`.
-    pub fn snapshot(&self) -> Result<PriorityQueueSnapshot, QueueError> {
+    pub fn get_priority_queue_snapshot(&self) -> Result<PriorityQueueSnapshot, QueueError> {
         self.jobs.snapshot()
     }
 

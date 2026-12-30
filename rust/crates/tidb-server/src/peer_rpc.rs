@@ -1712,11 +1712,11 @@ mod tests {
                 txn_holding_lock: 20,
                 key: tidb_tablecodec::table_key::encode_row_key_with_handle(
                     table_id,
-                    &tidb_tablecodec::table_key::RecordHandle::Int(9),
+                    &tidb_tablecodec::table_key::TableHandle::Int(9),
                 ),
             }],
         });
-        let server = crate::http_status::start_status_listener_with_routes(
+        let server = crate::http_status::start_status_listener(
             "127.0.0.1",
             0,
             Arc::new(crate::sql_node::ConnectionTracker::default()),
@@ -1927,7 +1927,7 @@ mod tests {
             privileges.clone(),
             Some(syncer),
         );
-        let server = crate::http_status::start_status_listener_with_routes(
+        let server = crate::http_status::start_status_listener(
             "127.0.0.1",
             0,
             Arc::new(crate::sql_node::ConnectionTracker::default()),
@@ -2238,7 +2238,7 @@ mod tests {
             privileges.clone(),
             None,
         );
-        let server = crate::http_status::start_status_listener_with_routes(
+        let server = crate::http_status::start_status_listener(
             "127.0.0.1",
             0,
             Arc::new(crate::sql_node::ConnectionTracker::default()),

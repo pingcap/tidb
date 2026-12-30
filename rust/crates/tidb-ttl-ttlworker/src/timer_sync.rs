@@ -14,6 +14,8 @@
 
 //! Go `pkg/ttl/ttlworker/timer_sync.go`.
 
+use tidb_timer_tablestore::store::mysql_time_to_go;
+use tidb_sqlescape::SqlArg;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +36,7 @@ use tidb_ttl::cache::ttlstatus::{row_to_table_status, select_from_ttl_table_stat
 use tidb_ttl_client::context::Context;
 
 use crate::session::{with_session, SessionPool};
-use crate::{mysql_time_to_go, str_arg, InfoSchema, Result, Session};
+use crate::{InfoSchema, Result, Session};
 
 /// Go `timerKeyPrefix`.
 pub const TIMER_KEY_PREFIX: &str = "/tidb/ttl/physical_table/";
@@ -162,7 +164,7 @@ impl TtlTimersSyncer {
             let mut found = false;
             with_session(pool.as_ref(), &mut |se| {
                 let rows = se
-                    .execute_sql(&ctx, "select 1 from mysql.tidb_ttl_job_history where job_id=%?", &[str_arg(&job_id)])
+                    .execute_sql(&ctx, "select 1 from mysql.tidb_ttl_job_history where job_id=%?", &[SqlArg::from(&job_id)])
                     .map_err(|err| err.to_string())?;
                 found = !rows.is_empty();
                 Ok(())
@@ -459,7 +461,7 @@ fn get_ttl_table_status(
 ) -> Result<Option<TableStatus>> {
     let pid = partition.map_or(tbl_info.id, |partition| partition.id);
     let (sql, args) = select_from_ttl_table_status_with_id(pid);
-    let args: Vec<_> = args.into_iter().map(tidb_datatype::Datum::new_int).collect();
+    let args: Vec<_> = args.into_iter().map(SqlArg::Signed).collect();
     let rows = se.execute_sql(ctx, &sql, &args).map_err(|err| err.to_string())?;
     let Some(row) = rows.first() else {
         return Ok(None);

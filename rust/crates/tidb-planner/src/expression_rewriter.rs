@@ -87,12 +87,6 @@
 //!   `CTEClass.IsInApply` on a `*CTEClass` SHARED between the producer and every
 //!   consumer. The logical tree deliberately holds no shared handle on a child
 //!   edge, so there is nothing here to write through; the call site is marked.
-//! * `hint.TableHintInfo` / `SetPreferredJoinTypeAndOrder`
-//!   (`logical_plan_builder.go:5714`, `5844`). Join and aggregation hint
-//!   preference is a `hint.TableHintInfo` field copy; the hint info struct is
-//!   not transcreated. [`RewriterHints`] carries the three fields the ported
-//!   bodies actually read (`PreferAggType`, `PreferAggToCop`,
-//!   `PreferJoinType`'s rewrite bit) so the semantics survive.
 //! * `expression.CheckAndDeriveCollationFromExprs` and
 //!   `collate.CompatibleCollate` (`expression/collation.go`). The compare-subquery
 //!   collation check is an input to this module's decisions rather than its
@@ -139,7 +133,7 @@ use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::{column_refs, compose_cnf_condition, compose_dnf_condition};
 use tidb_exprctx::Columns;
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::aggregation::{build_distinct_for_schema, LogicalAggregation};
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::join::{can_deduplicate_join_key, expose_outer_handle, LogicalJoin};
@@ -256,33 +250,6 @@ impl Default for RewriterSessionFlags {
     }
 }
 
-/// The slice of `hint.TableHintInfo` the ported bodies read; see the module
-/// header's boundary note.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RewriterHints {
-    /// Go `TableHintInfo.PreferAggType`, copied onto every aggregation this
-    /// module builds.
-    pub prefer_agg_type: u32,
-    /// Go `TableHintInfo.PreferAggToCop`.
-    pub prefer_agg_to_cop: bool,
-    /// Go `PlanHints.PreferLimitToCop`, read by `buildLimit`.
-    pub prefer_limit_to_cop: bool,
-}
-
-
-impl RewriterHints {
-    /// Adapts Go `PlanHints` to the fields the builder and rewriter consume.
-    #[must_use]
-    pub const fn from_plan_hints(hints: &tidb_hint::PlanHints) -> Self {
-        Self {
-            prefer_agg_type: hints.prefer_agg_type,
-            prefer_agg_to_cop: hints.prefer_agg_to_cop,
-            prefer_limit_to_cop: hints.prefer_limit_to_cop,
-        }
-    }
-
-}
-
 /// Everything the rewriter needs from its surroundings: the expression
 /// builder's context, the two id counters, and the session state.
 pub struct RewriterEnv<'a, C: Columns> {
@@ -296,15 +263,13 @@ pub struct RewriterEnv<'a, C: Columns> {
     pub select_offset: i32,
     /// Go `SessionVars`, narrowed.
     pub flags: RewriterSessionFlags,
-    /// Go `b.TableHints()`, narrowed.
-    pub hints: RewriterHints,
-    /// Go `b.TableHints()`'s join half. Go stamps the subquery-created joins
+    /// Go `b.TableHints()`. Go stamps the subquery-created joins
     /// with `SetPreferredJoinTypeAndOrder(b.TableHints())` — the apply built
     /// by `buildSemiApply` (`logical_plan_builder.go:5760`) and the rewritten
     /// join+agg inside it — so a `TIDB_INLJ(t)` hint on the outer table names
     /// the probe side of an `IN`-subquery join even though the join was never
     /// written in the FROM clause.
-    pub join_hints: std::sync::Arc<tidb_planner_util::misc::JoinHints>,
+    pub table_hints: std::sync::Arc<tidb_planner_util::misc::TableHints>,
     /// Go `b.optFlag`, for the bits these builders set
     /// ([`crate::plan_builder::PlanBuilder::rewriter_opt_flags`]).
     pub opt_flags: &'a std::cell::Cell<u64>,
@@ -409,9 +374,14 @@ pub use tidb_planner_core_operator_logicalop::correlated_misc::{
 /// Go recurses; this walks an explicit stack.
 #[must_use]
 pub fn has_cte_consumer_in_sub_plan(plan: &LogicalPlan) -> bool {
+    any_operator(plan, |node| matches!(node, LogicalPlan::CTE(_)))
+}
+
+/// Whether `found` holds for an operator of the tree.
+fn any_operator(plan: &LogicalPlan, found: impl Fn(&LogicalPlan) -> bool) -> bool {
     let mut stack = vec![plan];
     while let Some(node) = stack.pop() {
-        if matches!(node, LogicalPlan::CTE(_)) {
+        if found(node) {
             return true;
         }
         stack.extend(node.children().iter());
@@ -425,14 +395,7 @@ pub fn has_cte_consumer_in_sub_plan(plan: &LogicalPlan) -> bool {
 /// Go recurses; this walks an explicit stack.
 #[must_use]
 pub fn has_limit(plan: &LogicalPlan) -> bool {
-    let mut stack = vec![plan];
-    while let Some(node) = stack.pop() {
-        if matches!(node, LogicalPlan::Limit(_)) {
-            return true;
-        }
-        stack.extend(node.children().iter());
-    }
-    false
+    any_operator(plan, |node| matches!(node, LogicalPlan::Limit(_)))
 }
 
 /// Go `expression.ExprNotNull(ctx, expr)` (`expression/expression.go:335`):
@@ -545,44 +508,6 @@ pub enum ScalarSubqueryOutcome {
     },
 }
 
-/// The already-rewritten pieces of `ast.CompareSubqueryExpr` that
-/// [`ExpressionRewriter::handle_compare_subquery`] needs; the AST walk that
-/// produces them is a boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CompareOp {
-    /// Go `opcode.EQ`.
-    Eq,
-    /// Go `opcode.NE`.
-    Ne,
-    /// Go `opcode.NullEQ`.
-    NullEq,
-    /// Go `opcode.LT`.
-    Lt,
-    /// Go `opcode.LE`.
-    Le,
-    /// Go `opcode.GT`.
-    Gt,
-    /// Go `opcode.GE`.
-    Ge,
-}
-
-impl CompareOp {
-    /// Go `opcode.Op.String()`, which is the function name
-    /// `handleOtherComparableSubq` builds the comparison with.
-    #[must_use]
-    pub const fn func_name(self) -> &'static str {
-        match self {
-            Self::Eq => "eq",
-            Self::Ne => "ne",
-            Self::NullEq => "nulleq",
-            Self::Lt => "lt",
-            Self::Le => "le",
-            Self::Gt => "gt",
-            Self::Ge => "ge",
-        }
-    }
-}
-
 impl<C: Columns> Drop for ExpressionRewriter<'_, C> {
     /// Go `StatementContext.SetHintWarning`: each hint warning the rewrite raised --
     /// `NO_DECORRELATE()` inapplicable or in conflict with
@@ -690,13 +615,13 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         &self,
         l: &Expression,
         r: &Expression,
-        op: tidb_ast::BinaryOp,
+        op: tidb_ast::Op,
     ) -> Result<Expression, RewriteError> {
         leave::construct_binary_op_function(
             l,
             r,
             op,
-            &|op, left, right| self.new_function(tidb_expr::scalar_function::binary_op_name(op), tiny(), vec![left, right]),
+            &|op, left, right| self.new_function(op.name(), tiny(), vec![left, right]),
             &|conditions, name| {
                 if name == "and" { compose_cnf_condition(conditions) } else { compose_dnf_condition(conditions) }
                     .expect("a row comparison has at least one pair")
@@ -726,8 +651,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             cte.contain_recursive_forbidden_operator.set(true);
         }
         let mut agg = build_distinct_for_schema(self.env.plan_ids, child, output, names, keys);
-        agg.prefer_agg_type = self.env.hints.prefer_agg_type;
-        agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
+        agg.set_hints(&self.env.table_hints.plan_hints.read().unwrap());
         LogicalPlan::Aggregation(Box::new(agg))
     }
 
@@ -741,7 +665,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         no_decorrelate: bool,
     ) -> Result<(LogicalPlan, Vec<Column>), RewriteError> {
         attach_subquery_to_join_right(join_plan, |right| {
-            self.build_apply_with_join_type(right, np, LogicalJoinType::LeftOuter, no_decorrelate)
+            self.build_apply_with_join_type(right, np, JoinType::LeftOuter, no_decorrelate)
         })
     }
 
@@ -778,7 +702,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         &self,
         outer: LogicalPlan,
         mut inner: LogicalPlan,
-        tp: LogicalJoinType,
+        tp: JoinType,
         mark_no_decorrelate: bool,
     ) -> Result<LogicalPlan, RewriteError> {
         // Go `buildApplyWithJoinType` turns these rules on only when it really
@@ -790,7 +714,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 | flags::BUILD_KEY_INFO
                 | flags::DECORRELATE
                 | flags::CONSTANT_PROPAGATION;
-            if tp == LogicalJoinType::LeftOuter {
+            if tp == JoinType::LeftOuter {
                 turned_on |= flags::ELIMINATE_OUTER_JOIN;
             }
             self.env.opt_flags.set(self.env.opt_flags.get() | turned_on);
@@ -800,7 +724,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let outer_len = outer_schema.len();
         let mut schema = merge_schema(Some(&outer_schema), Some(inner_schema))
             .ok_or(RewriteError::MissingSchema)?;
-        if tp == LogicalJoinType::LeftOuter {
+        if tp == JoinType::LeftOuter {
             // Go `util.ResetNotNullFlag(ap.Schema(), outerLen, ap.Schema().Len())`.
             for col in &mut schema.columns[outer_len..] {
                 if let Some(ty) = col.ret_type.as_deref_mut() {
@@ -819,7 +743,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         // Go `ap.LogicalJoin.SetPreferredJoinTypeAndOrder(b.TableHints())`.
         crate::plan_builder::from::set_preferred_join_type_and_order(
             &mut apply.join,
-            &self.env.join_hints,
+            &self.env.table_hints,
             (outer.output_names(), outer.query_block_offset()),
             (inner.output_names(), inner.query_block_offset()),
             self.env.ctx,
@@ -866,10 +790,10 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             .collect();
 
         let join_type = match (as_scalar, not) {
-            (false, false) => LogicalJoinType::Semi,
-            (false, true) => LogicalJoinType::AntiSemi,
-            (true, false) => LogicalJoinType::LeftOuterSemi,
-            (true, true) => LogicalJoinType::AntiLeftOuterSemi,
+            (false, false) => JoinType::Semi,
+            (false, true) => JoinType::AntiSemi,
+            (true, false) => JoinType::LeftOuterSemi,
+            (true, true) => JoinType::AntiLeftOuterSemi,
         };
         let base = self.env.base(LogicalJoin::TYPE);
         let mut join = LogicalJoin::new(base, join_type);
@@ -880,7 +804,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         }
         if !force_rewrite
             && !self.env.flags.enable_semi_join_rewrite
-            && join_type == LogicalJoinType::Semi
+            && join_type == JoinType::Semi
         {
             if let Some(signals) = self.env.alternative_logical_plan_signals() {
                 signals.semi_join_rewrite.store(true, std::sync::atomic::Ordering::Release);
@@ -903,7 +827,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             let right_names = inner.output_names().to_vec();
             crate::plan_builder::from::set_preferred_join_type_and_order(
                 &mut join,
-                &self.env.join_hints,
+                &self.env.table_hints,
                 (&left_names, outer.query_block_offset()),
                 (&right_names, inner.query_block_offset()),
                 self.env.ctx,
@@ -1033,7 +957,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 }
             }
         }
-        let condition = self.construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Eq)?;
+        let condition = self.construct_binary_op_function(&l, &r, tidb_ast::Op::Eq)?;
         let as_scalar = self.as_scalar;
         self.build_semi_apply(
             outer,
@@ -1083,7 +1007,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         outer: LogicalPlan,
         lexpr: &Expression,
         mut np: LogicalPlan,
-        op: CompareOp,
+        op: tidb_ast::Op,
         all: bool,
         hint_flags: u64,
     ) -> Result<LogicalPlan, RewriteError> {
@@ -1100,7 +1024,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         );
 
         // Go: only `(a,b,c) = any (...)` and `(a,b,c) != all (...)` may be rows.
-        let can_multi_col = (!all && op == CompareOp::Eq) || (all && op == CompareOp::Ne);
+        let can_multi_col = (!all && op == tidb_ast::Op::Eq) || (all && op == tidb_ast::Op::Ne);
         let l_len = get_row_len(lexpr);
         if !can_multi_col && (l_len != 1 || np_schema.len() != 1) {
             return Err(RewriteError::Eval(tidb_exprctx::EvalError::OperandColumns(1)));
@@ -1113,15 +1037,15 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let rexpr = self.row_of_schema(&np_schema)?;
         // Go: "Lexpr cannot compare with rexpr by different collate".
         tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
-            op.func_name(),
+            op.name(),
             tidb_datatype::EvalType::Int,
             &[lexpr.clone(), rexpr.clone()],
         )
         .map_err(RewriteError::Eval)?;
 
         let mut plan = match op {
-            CompareOp::Eq if all => self.handle_eq_all(outer, lexpr, &rexpr, np, no_decorrelate)?,
-            CompareOp::Eq => {
+            tidb_ast::Op::Eq if all => self.handle_eq_all(outer, lexpr, &rexpr, np, no_decorrelate)?,
+            tidb_ast::Op::Eq => {
                 // `a = any(subq)` is `a in (subq)`.
                 self.as_scalar = true;
                 self.build_semi_apply_from_equal_subq(
@@ -1133,7 +1057,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                     no_decorrelate,
                 )?
             }
-            CompareOp::Ne if all => {
+            tidb_ast::Op::Ne if all => {
                 // `a != all(subq)` is `a not in (subq)`.
                 self.as_scalar = true;
                 self.build_semi_apply_from_equal_subq(
@@ -1145,19 +1069,19 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                     no_decorrelate,
                 )?
             }
-            CompareOp::Ne => self.handle_ne_any(outer, lexpr, &rexpr, np, no_decorrelate)?,
-            CompareOp::NullEq => return Err(RewriteError::NullEqQuantifierUnsupported),
+            tidb_ast::Op::Ne => self.handle_ne_any(outer, lexpr, &rexpr, np, no_decorrelate)?,
+            tidb_ast::Op::NullEq => return Err(RewriteError::NullEqQuantifierUnsupported),
             _ => {
                 // Go: `< all` and `> any` need MIN; `> all` and `< any` need MAX.
-                let use_min = (matches!(op, CompareOp::Lt | CompareOp::Le) && all)
-                    || (matches!(op, CompareOp::Gt | CompareOp::Ge) && !all);
+                let use_min = (matches!(op, tidb_ast::Op::Lt | tidb_ast::Op::Le) && all)
+                    || (matches!(op, tidb_ast::Op::Gt | tidb_ast::Op::Ge) && !all);
                 self.handle_other_comparable_subq(
                     outer,
                     lexpr,
                     &rexpr,
                     np,
                     use_min,
-                    op.func_name(),
+                    op.name(),
                     all,
                     no_decorrelate,
                 )?
@@ -1191,28 +1115,13 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
     ) -> Result<LogicalPlan, RewriteError> {
         let func_name = if use_min { "min" } else { "max" };
         let func_max_or_min = self.new_agg_func(func_name, vec![rexpr.clone()], false)?;
-        let col_max_or_min = self.env.new_plan_column(func_max_or_min.ret_type().clone());
-        // Go `colMaxOrMin.SetCoercibility(rexpr.Coercibility())`.
-        col_max_or_min
-            .collation
-            .set_coercibility(tidb_expr::collation_derive::coercibility_of(rexpr));
-
-        let base = self.env.base(LogicalAggregation::TYPE);
-        let mut agg = LogicalAggregation::new(base, vec![func_max_or_min], Vec::new());
-        agg.prefer_agg_type = self.env.hints.prefer_agg_type;
-        agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
+        let (plan4_agg, columns) = self.build_subquery_agg(rexpr, vec![func_max_or_min], np);
+        let [col_max_or_min] = columns.try_into().expect("a column for each function");
         let cond = self.new_function_internal(
             cmp_func,
             tiny(),
-            vec![lexpr.clone(), Expression::Column(col_max_or_min.clone())],
+            vec![lexpr.clone(), Expression::Column(col_max_or_min)],
         )?;
-        let mut plan4_agg = LogicalPlan::Aggregation(Box::new(agg));
-        plan4_agg.set_children(vec![np]);
-        set_own_schema(
-            &mut plan4_agg,
-            Schema::new(vec![col_max_or_min]),
-            vec![FieldName::default()],
-        );
         self.build_quantifier_plan(
             outer,
             plan4_agg,
@@ -1330,18 +1239,14 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let join = self.build_apply_with_join_type(
             outer,
             plan4_agg,
-            LogicalJoinType::Inner,
+            JoinType::Inner,
             mark_no_decorrelate,
         )?;
         let join_schema = join.schema().ok_or(RewriteError::MissingSchema)?.clone();
         let mut proj_schema = Schema::new(join_schema.columns[..outer_schema_len].to_vec());
         let mut names = join.output_names()[..outer_schema_len].to_vec();
-        let mut exprs: Vec<Expression> = proj_schema
-            .columns
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect();
+        let mut exprs: Vec<Expression> = tidb_expr::column::column_2_exprs(&proj_schema
+            .columns);
         let cond_type = cond.static_type().cloned().unwrap_or_else(tiny);
         exprs.push(cond);
         proj_schema.append([self.env.new_plan_column(cond_type)]);
@@ -1432,6 +1337,22 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         )
     }
 
+    /// The aggregation of `funcs` over the subquery `np`, and their columns.
+    /// The first is the max or min that is compared, which keeps the
+    /// collation of the subquery's operand (Go
+    /// `colMaxOrMin.SetCoercibility(rexpr.Coercibility())`).
+    fn build_subquery_agg(&self, rexpr: &Expression, funcs: Vec<AggFuncDesc>, np: LogicalPlan) -> (LogicalPlan, Vec<Column>) {
+        let columns: Vec<_> = funcs.iter().map(|func| self.env.new_plan_column(func.ret_type().clone())).collect();
+        columns[0].collation.set_coercibility(tidb_expr::collation_derive::coercibility_of(rexpr));
+        let mut agg = LogicalAggregation::new(self.env.base(LogicalAggregation::TYPE), funcs, Vec::new());
+        agg.set_hints(&self.env.table_hints.plan_hints.read().unwrap());
+        let mut plan = LogicalPlan::Aggregation(Box::new(agg));
+        plan.set_children(vec![np]);
+        let names = vec![FieldName::default(); columns.len()];
+        set_own_schema(&mut plan, Schema::new(columns.clone()), names);
+        (plan, columns)
+    }
+
     /// The `max(rexpr), count(distinct rexpr)` aggregation both `!= ANY` and
     /// `= ALL` build over the inner plan.
     fn build_max_and_distinct_count_agg(
@@ -1441,24 +1362,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
     ) -> Result<(LogicalPlan, Column, Column), RewriteError> {
         let max_func = self.new_agg_func("max", vec![rexpr.clone()], false)?;
         let count_func = self.new_agg_func("count", vec![rexpr.clone()], true)?;
-        let max_col = self.env.new_plan_column(max_func.ret_type().clone());
-        // Go `maxResultCol.SetCoercibility(rexpr.Coercibility())`: the
-        // comparison against MAX keeps the subquery operand's collation.
-        max_col
-            .collation
-            .set_coercibility(tidb_expr::collation_derive::coercibility_of(rexpr));
-        let count_col = self.env.new_plan_column(count_func.ret_type().clone());
-        let base = self.env.base(LogicalAggregation::TYPE);
-        let mut agg = LogicalAggregation::new(base, vec![max_func, count_func], Vec::new());
-        agg.prefer_agg_type = self.env.hints.prefer_agg_type;
-        agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
-        let mut plan = LogicalPlan::Aggregation(Box::new(agg));
-        plan.set_children(vec![np]);
-        set_own_schema(
-            &mut plan,
-            Schema::new(vec![max_col.clone(), count_col.clone()]),
-            vec![FieldName::default(), FieldName::default()],
-        );
+        let (plan, columns) = self.build_subquery_agg(rexpr, vec![max_func, count_func], np);
+        let [max_col, count_col] = columns.try_into().expect("a column for each function");
         Ok((plan, max_col, count_col))
     }
 
@@ -1757,7 +1662,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 lhs = set_expr_column_in_operand(lhs);
                 rhs = mark_in_operand_expr(rhs);
             }
-            on_conds.push(self.construct_binary_op_function(&lhs, &rhs, tidb_ast::BinaryOp::Eq)?);
+            on_conds.push(self.construct_binary_op_function(&lhs, &rhs, tidb_ast::Op::Eq)?);
         }
         Ok(on_conds)
     }
@@ -1808,7 +1713,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         names.resize(schema.len(), FieldName::default());
 
         let base = self.env.base(LogicalJoin::TYPE);
-        let mut join = LogicalJoin::new(base, LogicalJoinType::Inner);
+        let mut join = LogicalJoin::new(base, JoinType::Inner);
         {
             let builder = self.env.builder();
             let opts = SubstituteOptions::new(&builder);
@@ -1836,7 +1741,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             let right_names = np.output_names().to_vec();
             crate::plan_builder::from::set_preferred_join_type_and_order(
                 &mut join,
-                &self.env.join_hints,
+                &self.env.table_hints,
                 (&left_names, outer.query_block_offset()),
                 (&right_names, np.query_block_offset()),
                 self.env.ctx,
@@ -1956,7 +1861,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         }
         let np_schema = np.schema().ok_or(RewriteError::MissingSchema)?.clone();
         let mut plan =
-            self.build_apply_with_join_type(outer, np, LogicalJoinType::LeftOuter, no_decorrelate)?;
+            self.build_apply_with_join_type(outer, np, JoinType::LeftOuter, no_decorrelate)?;
         if np_schema.len() > 1 {
             let row = self.row_of_schema(&np_schema)?;
             self.ctx_stack_append(row, FieldName::default());
@@ -1988,12 +1893,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         if schema.len() == 1 {
             return Ok(Expression::Column(schema.columns[0].clone()));
         }
-        let args: Vec<Expression> = schema
-            .columns
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect();
+        let args: Vec<Expression> = tidb_expr::column::column_2_exprs(&schema
+            .columns);
         let ret_type = args
             .first()
             .and_then(|arg| arg.static_type().cloned())
@@ -2036,7 +1937,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         }
         let base = BaseLogicalPlan::new(self.env.plan_ids, LogicalLimit::TYPE, offset);
         let mut limit = LogicalLimit::new(base, 0, 1);
-        limit.prefer_limit_to_cop = self.env.hints.prefer_limit_to_cop;
+        limit.prefer_limit_to_cop = self.env.table_hints.plan_hints.read().unwrap().prefer_limit_to_cop;
         limit.base.set_children(vec![child]);
         LogicalPlan::Limit(Box::new(limit))
     }
@@ -2081,7 +1982,7 @@ fn attach_subquery_to_join_right(
     // already applied to the join schema must be preserved. The appended
     // columns belong to the inner side for LEFT/FULL joins, so clear their
     // NotNull flag as well."
-    let nullable = matches!(join.join_type, LogicalJoinType::LeftOuter | LogicalJoinType::FullOuter);
+    let nullable = matches!(join.join_type, JoinType::LeftOuter | JoinType::FullOuter);
     let mut schema = join.base.base.schema().ok_or(RewriteError::MissingSchema)?.clone();
     let orig_len = schema.len();
     schema.columns.extend(hidden.iter().cloned());
@@ -2097,7 +1998,7 @@ fn attach_subquery_to_join_right(
     if let Some(full_schema) = join.full_schema.as_mut().filter(|schema| schema.len() == join.full_names.len()) {
         // "The FullSchema of a RIGHT JOIN is ordered as (right, left), so the
         // new right-side columns go after the existing right-side columns."
-        let insert_pos = if join.join_type == LogicalJoinType::RightOuter {
+        let insert_pos = if join.join_type == JoinType::RightOuter {
             full_schema.len() - left_full_len
         } else {
             full_schema.len()
@@ -2225,7 +2126,7 @@ fn can_probe_in_filter_inner(plan: &LogicalPlan) -> bool {
         LogicalPlan::Selection(selection) => selection.conditions.iter().all(stable),
         // The equal conditions are already column equalities.
         LogicalPlan::Join(join) => {
-            join.join_type == LogicalJoinType::Inner
+            join.join_type == JoinType::Inner
                 && join
                     .left_conditions
                     .iter()

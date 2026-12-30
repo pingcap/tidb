@@ -118,7 +118,7 @@ pub struct PessimisticTxn {
 
 impl PessimisticTxn {
     /// Go `DefaultPessimisticTxn` (Classic kernel: auto-commit off).
-    pub fn default_config() -> PessimisticTxn {
+    pub fn default_pessimistic_txn() -> PessimisticTxn {
         PessimisticTxn {
             max_retry_count: 256,
             deadlock_history_capacity: 10,
@@ -131,7 +131,7 @@ impl PessimisticTxn {
 
 impl Default for PessimisticTxn {
     fn default() -> Self {
-        PessimisticTxn::default_config()
+        PessimisticTxn::default_pessimistic_txn()
     }
 }
 

@@ -130,20 +130,20 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
 
     // The transaction is readable at the timestamp the prewrites derived, which
     // is the observable proof that the derivation was the real commit point.
-    let reader = opener
-        .begin_read_only()
-        .expect("open a reader after commit");
+    let reader = opener.get_snapshot(
+        tidb_kv::kv_storage::Storage::current_version(&opener).expect("a timestamp after commit"),
+    );
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0;
     // `>=`, not `>`: TiKV answers with `start_ts + 1`, and PD's very next
     // allocation can be exactly that value. A snapshot at `commit_ts` still
     // sees the commit, which is the whole reason async commit may claim it.
-    assert!(reader.start_ts() >= *receipt);
+    assert!(reader.read_ts() >= *receipt);
     for (key, expected) in [
         (ASYNC_PRIMARY_KEY, b"async-v1".as_slice()),
         (ASYNC_SECONDARY_KEY, b"async-v2".as_slice()),
     ] {
         let read = reader
-            .snapshot_get(key, &call)
+            .get(key, &call)
             .expect("read back an async-committed key");
         assert_eq!(read.value.as_deref(), Some(expected));
     }
@@ -213,11 +213,11 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
     );
     println!("one_pc_realtikv phase=no_commit_rpc rpcs={labels:?}");
 
-    let reader = opener
-        .begin_read_only()
-        .expect("open a reader after commit");
+    let reader = opener.get_snapshot(
+        tidb_kv::kv_storage::Storage::current_version(&opener).expect("a timestamp after commit"),
+    );
     let read = reader
-        .snapshot_get(ONE_PC_KEY, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
+        .get(ONE_PC_KEY, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), RPC_TIMEOUT).0)
         .expect("read back the 1PC-committed key");
     assert_eq!(read.value.as_deref(), Some(b"one-pc-v1".as_slice()));
 

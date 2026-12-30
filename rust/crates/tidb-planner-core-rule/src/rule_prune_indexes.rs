@@ -135,7 +135,7 @@ fn score_index_path(
             .is_single_scan
             .unwrap_or_else(|| {
                 declared.is_some()
-                    && tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(source, metadata, false)
+                    && tidb_planner_core_operator_logicalop::data_source::is_single_scan(source, metadata, false)
             }),
         columns: declared.map_or(0, Vec::len),
         index_id: metadata.read().id,
@@ -411,7 +411,7 @@ pub fn prune_data_source_with_options(
             continue;
         };
         let single =
-            tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(source, &index, prefix_single_scan);
+            tidb_planner_core_operator_logicalop::data_source::is_single_scan(source, &index, prefix_single_scan);
         source.all_possible_access_paths[position].is_single_scan = Some(single);
     }
     let effective_threshold = if threshold == 0 {
@@ -495,7 +495,7 @@ mod tests {
             ..DataSource::default()
         };
         source.all_possible_access_paths = vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
         ];
@@ -510,7 +510,7 @@ mod tests {
         assert_eq!(
             source.all_possible_access_paths,
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             ]
         );
@@ -537,14 +537,14 @@ mod tests {
     #[test]
     fn a_named_index_merge_path_survives_without_a_score() {
         let mut source = source();
-        source.index_merge_hints = vec![tidb_planner_core_operator_logicalop::data_source::DataSourceIndexMergeHint {
+        source.index_merge_hints = vec![tidb_hint::HintedIndex {
             index_names: vec!["IDX_B".to_owned()],
             ..Default::default()
         }];
         assert_eq!(
             prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 1, false),
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             ]
@@ -564,7 +564,7 @@ mod tests {
         assert_eq!(
             prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 0, false),
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
             ]
         );
@@ -584,7 +584,7 @@ mod tests {
                 ..tidb_model::IndexInfo::default()
             }))
             .collect());
-        source.all_possible_access_paths = std::iter::once(AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None))
+        source.all_possible_access_paths = std::iter::once(AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None))
         .chain(source.table_indices().iter().map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone())))
         .map(Into::into)
         .collect();

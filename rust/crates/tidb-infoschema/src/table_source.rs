@@ -351,7 +351,7 @@ pub trait TableSource {
 
     /// Go `UsedHypoTiFlashReplicas`: the session declared a hypothetical
     /// TiFlash replica for this table and the statement is an `EXPLAIN`.
-    fn uses_hypo_tiflash_replicas(&self, _db_name: &str, _table_name: &str) -> bool {
+    fn used_hypo_tiflash_replicas(&self, _db_name: &str, _table_name: &str) -> bool {
         false
     }
 

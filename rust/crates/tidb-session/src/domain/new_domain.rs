@@ -66,8 +66,6 @@ pub struct DomainOptions<'a, S: StoreClient> {
     pub auto_id_service: Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>,
     /// Go `kv.SplittableStore` and the region cache.
     pub region_store: Arc<dyn tidb_kv::region_map::RegionStore>,
-    /// Go `store.GetClient()`.
-    pub kv_client: Arc<dyn tidb_kv::Client>,
     /// Go's `CLUSTER_INFO` retrievers of the store's servers.
     pub discovery: Arc<dyn tidb_domain::cluster_topology::ClusterDiscovery>,
     /// The resource manager behind Go `store.GetPDClient()`.
@@ -249,7 +247,7 @@ fn global_info_syncer_init<S: StoreClient>(
     };
     let server_info = Arc::new(
         Syncer::new_with_status_endpoint_claim(info, options.etcd.as_ref().map(etcd_ops), config.report_status)
-            .with_min_start_ts_etcd(min_start_ts_etcd.map(etcd_ops)),
+            .get_etcd_client_for_min_start_ts(min_start_ts_etcd.map(etcd_ops)),
     );
     if !options.users.global_vars().vardef().is_per_keyspace() {
         set_global_syncer(Some(Arc::clone(&server_info)));
@@ -288,7 +286,7 @@ fn report_min_start_ts<S: StoreClient + 'static>(
         let internal = processes
             .internal_session_start_ts(|id| tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
         // Go `store.CurrentVersion(kv.GlobalTxnScope)`.
-        let version = opener.store().get_timestamp_async().wait()?;
+        let version = tidb_kv::kv_storage::Oracle::get_timestamp(&opener)?;
         let max_wait = globals
             .get("tidb_gc_max_wait_time")
             .map_err(|error| format!("{error:?}"))?
@@ -350,7 +348,7 @@ where
     let (txn_timeout, read_timeout) = (*txn_timeout, *read_timeout);
     let store = opener.store();
     let (startup, startup_lease_grant_ts) =
-        tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(opener, read_timeout)
+        tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(opener)
             .map_err(engine_error)?;
     let schema_version = startup.schema_meta_version();
     // One registry for the whole domain, so every connection inserting into
@@ -358,7 +356,7 @@ where
     // owner's and the statistics writers' `mysql.*` rows and the reload's
     // rebases use it too.
     let node_auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
-        tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), txn_timeout)
+        tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone())
             .with_service(Arc::clone(&options.auto_id_service)),
     );
     let (catalog, reloader, schema_validator) = crate::domain::real_tikv_node::spawn_catalog_reloader(
@@ -466,7 +464,6 @@ where
         Arc::new(crate::cluster_sysvar_writer::RealClusterSysvarWriter::new(
             Arc::new(opener.clone()),
             users.global_vars(),
-            txn_timeout,
             etcd.clone(),
             Arc::clone(&ddl_session_pool) as _,
         )),
@@ -479,7 +476,7 @@ where
     )
     .with_global_config_syncer(global_config_keeper.syncer())
     .with_mpp_client(mpp_client)
-    .with_kv_client(Arc::clone(&options.kv_client))
+    .with_kv_client(options.opener.copr_store().get_client())
     .with_region_store(Arc::clone(&options.region_store))
     .with_server_info(Arc::clone(&server_info))
     .with_connection_ids(options.connection_ids.clone().unwrap_or_else(|| {
@@ -515,7 +512,7 @@ where
         factory.install_etcd_client(Arc::clone(client));
     }
     factory.set_stats_lease(config.stats_lease.slow_save_interval());
-    factory.install_meta_store(Arc::new(opener.clone()), txn_timeout, Arc::clone(&ddl_session_pool) as _);
+    factory.install_store(Arc::new(opener.clone()), Arc::clone(&ddl_session_pool) as _);
     let factory = factory.shared();
     if options.cross_keyspaces {
         crate::domain::cross_ks::install_cross_ks_runtime_factory(&factory, config).map_err(engine_error)?;
@@ -628,7 +625,7 @@ where
         &resource_groups.store,
         &resource_groups.controller,
     );
-    factory.start_ru_stats_writer(Arc::new(options.opener.clone()), options.txn_timeout);
+    factory.start_ru_stats_writer(Arc::new(options.opener.clone()));
     let replica_read_checker =
         crate::domain::cluster_topology::ReplicaReadChecker::start(cluster_topology, options.users.global_vars())
             .map_err(engine_error)?;

@@ -24,9 +24,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use tidb_chunk::{chunk::Chunk, chunk_in_disk::DataInDiskByChunks, column::get_fixed_len};
+use tidb_chunk::{chunk::Chunk, chunk_in_disk::DataInDiskByChunks};
 use tidb_codec::JoinKeyColumns;
-use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, RuntimeCollator};
+use tidb_datatype::{FieldType, FieldTypeFlags};
 use tidb_driver_error::panic_recovery::{recover_and_log, recover_worker_panic};
 use tidb_driver_error::ExecError;
 use tidb_execdetails::runtime_stats::{ExecutorRuntimeStatsSource, HashStateRuntimeStats, JoinedRowsRuntimeStats};
@@ -59,9 +59,9 @@ use crate::hash_table_v2::{
     SharedHashTableSlots, SubTable, MINIMAL_HASH_TABLE_LEN,
 };
 use crate::inner_join_probe::InnerJoinProbe;
-use crate::join_row_table::{RowLayoutMeta, RowTable, RowTableSegment};
-use crate::join_table_meta::{ColumnType, JoinTableMeta};
-use crate::joiner::JoinType;
+use crate::join_row_table::{RowTable, RowTableSegment};
+use crate::join_table_meta::{new_table_meta, JoinTableMeta};
+use tidb_planner_core_base::JoinType;
 use crate::outer_join_probe::OuterJoinProbe;
 use crate::row_table_builder::{BuildContext, BuildFilter, PartitionInfo, RowTableBuildError, RowTableBuilder};
 use crate::tagged_ptr::TagPtrHelper;
@@ -421,7 +421,7 @@ impl HashJoinCtxV2 {
         match self.join_type {
             JoinType::Inner => true,
             JoinType::LeftOuter => !self.right_as_build_side,
-            JoinType::RightOuter | JoinType::SemiJoin => self.right_as_build_side,
+            JoinType::RightOuter | JoinType::Semi => self.right_as_build_side,
             _ => false,
         }
     }
@@ -776,7 +776,7 @@ fn build_error(error: RowTableBuildError) -> ExecError {
 /// `HashJoinCtx`, and the queues of `splitAndAppendToRowTable`.
 #[derive(Clone)]
 struct BuildWorkerRun {
-    meta: Arc<RowLayoutMeta>,
+    meta: Arc<JoinTableMeta>,
     partition: PartitionInfo,
     key_serializer: Arc<JoinKeyColumns>,
     build_filter: Option<BuildFilter>,
@@ -1331,7 +1331,7 @@ impl HashJoinV2Build {
                         return Ok(());
                     }
                     memory.check().map_err(ExecError::from)?;
-                    task.slots.as_slots().build_segments_with_mode(
+                    task.slots.as_slots().build_segments(
                         &mut task.segments,
                         &tag_helper,
                         task.atomic,
@@ -1416,8 +1416,7 @@ struct HashJoinV2Shared<C> {
     context: C,
     memory: StatementMemory,
     ctx: HashJoinCtxV2,
-    table_meta: JoinTableMeta,
-    layout: RowLayoutMeta,
+    meta: JoinTableMeta,
     build_keys: JoinKeyColumns,
     probe_keys: JoinKeyColumns,
     probe_key_nullable: Vec<bool>,
@@ -1435,9 +1434,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Shared<C> {
         let ctx = ProbeContext {
             spill: Some(&state.spill),
             hash_table: &build.hash_table_context.hash_table,
-            meta: &self.layout,
-            column_count_needed_for_other_condition: self.table_meta.column_count_needed_for_other_condition,
-            total_column_number: self.table_meta.total_column_number,
+            meta: &self.meta,
             tag_helper: build.hash_table_context.tag_helper,
             partition_number: build.ctx.partition_number,
             partition_mask_offset: build.ctx.partition_mask_offset,
@@ -1477,10 +1474,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Shared<C> {
         match plan.join_type {
             JoinType::Inner => probe!(InnerJoinProbe),
             JoinType::LeftOuter | JoinType::RightOuter => probe!(OuterJoinProbe, plan.join_type),
-            JoinType::SemiJoin => probe!(SemiJoinProbe),
-            JoinType::AntiSemiJoin => probe!(AntiSemiJoinProbe),
-            JoinType::LeftOuterSemiJoin => probe!(LeftOuterSemiJoinProbe),
-            JoinType::AntiLeftOuterSemiJoin => probe!(AntiLeftOuterSemiJoinProbe),
+            JoinType::Semi => probe!(SemiJoinProbe),
+            JoinType::AntiSemi => probe!(AntiSemiJoinProbe),
+            JoinType::LeftOuterSemi => probe!(LeftOuterSemiJoinProbe),
+            JoinType::AntiLeftOuterSemi => probe!(AntiLeftOuterSemiJoinProbe),
             JoinType::FullOuter => unreachable!("unsupported join type"),
         }
     }
@@ -1508,7 +1505,7 @@ impl BuildState {
         input: BuildInput<'_>,
     ) -> Result<(), ExecError> {
         let partition = PartitionInfo::new(shared.plan.concurrency);
-        let mut context = BuildContext::new(&shared.layout, partition, &shared.build_keys);
+        let mut context = BuildContext::new(&shared.meta, partition, &shared.build_keys);
         context.build_filter = shared.build_filter.as_ref();
         self.build.fetch_and_build_hash_table(input, &context, &shared.memory, Some(&mut self.spill))?;
         Ok(())
@@ -1657,7 +1654,7 @@ impl<C> HashJoinV2Exec<C> {
         if plan.concurrency == 0 || plan.build_key_indices.is_empty() {
             return Err(ExecError::internal("V2 requires workers and equality keys"));
         }
-        if matches!(plan.join_type, JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin)
+        if matches!(plan.join_type, JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi)
             && !plan.right_as_build_side
         {
             return Err(ExecError::internal("Go outer-semi V2 requires a right build child"));
@@ -1669,35 +1666,23 @@ impl<C> HashJoinV2Exec<C> {
         Ok(())
     }
 
-    /// Go `newTableMeta` over the build child, with the row layout it means.
-    fn table_meta(&self, need_scan: bool) -> Result<(JoinTableMeta, RowLayoutMeta), ExecError> {
+    /// Go `newTableMeta` over the build child.
+    fn table_meta(&self, need_scan: bool) -> Result<JoinTableMeta, ExecError> {
         let plan = &*self.plan;
-        let build_types = self.child_types(true)?;
         let (used, other) = if plan.right_as_build_side {
             (&plan.r_used, &plan.r_used_in_other_condition)
         } else {
             (&plan.l_used, &plan.l_used_in_other_condition)
         };
-        let mut table_meta = JoinTableMeta::new(
+        Ok(new_table_meta(
             &plan.build_key_indices,
-            &field_categories(build_types)?,
-            &field_categories(&plan.build_key_types)?,
-            &field_categories(&plan.probe_key_types)?,
+            self.child_types(true)?,
+            &plan.build_key_types,
+            &plan.probe_key_types,
             (!plan.other_condition.is_empty()).then_some(other.as_slice()),
             Some(used),
             need_scan,
-        );
-        let widths: Vec<_> = table_meta
-            .row_columns_order
-            .iter()
-            .map(|&column| usize::try_from(get_fixed_len(&build_types[column])).ok())
-            .collect();
-        // Native Float has four-byte row storage but an eight-byte encoded key.
-        // Use the chunk ABI, not the abstract category's width, for saved rows.
-        table_meta.is_fixed_length = widths.iter().all(Option::is_some);
-        table_meta.row_length = if table_meta.is_fixed_length { widths.iter().flatten().sum() } else { 0 };
-        let layout = RowLayoutMeta::from_join_table_meta(&table_meta, widths);
-        Ok((table_meta, layout))
+        ))
     }
 }
 
@@ -1715,8 +1700,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Exec<C> {
         ctx.has_build_filter = !plan.build_filter.is_empty();
         ctx.has_other_condition = !plan.other_condition.is_empty();
         ctx.need_scan_row_table_after_probe_done = match plan.join_type {
-            JoinType::Inner | JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => false,
-            JoinType::LeftOuter | JoinType::SemiJoin | JoinType::AntiSemiJoin => !plan.right_as_build_side,
+            JoinType::Inner | JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => false,
+            JoinType::LeftOuter | JoinType::Semi | JoinType::AntiSemi => !plan.right_as_build_side,
             JoinType::RightOuter => plan.right_as_build_side,
             JoinType::FullOuter => return Err(ExecError::internal("a version 2 hash join is no full outer join")),
         };
@@ -1728,7 +1713,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Exec<C> {
         if self.memory.tmp_storage_on_oom() && ctx.partition_number > 1 {
             ctx.init_max_spill_round();
         }
-        let (table_meta, layout) = self.table_meta(ctx.need_scan_row_table_after_probe_done)?;
+        let meta = self.table_meta(ctx.need_scan_row_table_after_probe_done)?;
         let is_not_null = |field: &FieldType| field.flags() & FieldTypeFlags::NOT_NULL != 0;
         let not_null: Vec<_> = self.child_types(true)?.iter().map(is_not_null).collect();
         let mem_tracker =
@@ -1749,7 +1734,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Exec<C> {
         let keys = |indices: &[usize], types: &[FieldType]| JoinKeyColumns {
             indices: indices.to_vec(),
             types: types.to_vec(),
-            modes: table_meta.serialize_modes.clone(),
+            modes: meta.serialize_modes.clone(),
         };
         let filter = |filter: &[Expression]| {
             (!filter.is_empty()).then(|| JoinFilter::new(self.context.clone(), filter.to_vec(), plan.vectorized))
@@ -1758,7 +1743,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Exec<C> {
             context: self.context.clone(),
             memory: self.memory.clone(),
             ctx,
-            layout,
             build_keys: keys(&plan.build_key_indices, &plan.build_key_types),
             probe_keys: keys(&plan.probe_key_indices, &plan.probe_key_types),
             probe_key_nullable: plan.probe_key_types.iter().map(|field| !is_not_null(field)).collect(),
@@ -1771,7 +1755,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Exec<C> {
                 .flat_map(|child| child.ret_field_types().iter().cloned())
                 .collect(),
             max_chunk_size: self.meta.max_chunk_size(),
-            table_meta,
+            meta,
             plan,
         }));
         Ok(())
@@ -2261,64 +2245,6 @@ impl<C> Drop for HashJoinV2Exec<C> {
     fn drop(&mut self) {
         let _ = self.close_owned();
     }
-}
-
-fn field_categories(fields: &[FieldType]) -> Result<Vec<ColumnType>, ExecError> {
-    fields
-        .iter()
-        .map(|field| {
-            Ok(match field.code() {
-                FieldTypeCode::Tiny
-                | FieldTypeCode::Short
-                | FieldTypeCode::Int24
-                | FieldTypeCode::Long
-                | FieldTypeCode::LongLong => {
-                    if field.flags() & FieldTypeFlags::UNSIGNED != 0 {
-                        ColumnType::UnsignedInt
-                    } else {
-                        ColumnType::Int
-                    }
-                }
-                FieldTypeCode::Year => ColumnType::Year,
-                FieldTypeCode::Duration => ColumnType::Duration,
-                FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
-                    ColumnType::DateTime
-                }
-                FieldTypeCode::Float | FieldTypeCode::Double => ColumnType::Float,
-                FieldTypeCode::Varchar
-                | FieldTypeCode::VarString
-                | FieldTypeCode::String
-                | FieldTypeCode::Blob
-                | FieldTypeCode::TinyBlob
-                | FieldTypeCode::MediumBlob
-                | FieldTypeCode::LongBlob => {
-                    if field.runtime_collator().can_use_raw_mem_as_key() {
-                        ColumnType::BinaryString
-                    } else {
-                        ColumnType::String
-                    }
-                }
-                FieldTypeCode::NewDecimal => ColumnType::Decimal,
-                FieldTypeCode::Enum => {
-                    if field.flags() & FieldTypeFlags::ENUM_SET_AS_INT != 0 {
-                        ColumnType::EnumInt
-                    } else {
-                        ColumnType::Enum
-                    }
-                }
-                FieldTypeCode::Set => ColumnType::Set,
-                FieldTypeCode::Json => ColumnType::Json,
-                FieldTypeCode::VectorFloat32 => ColumnType::VectorFloat32,
-                FieldTypeCode::Bit => ColumnType::Bit,
-                FieldTypeCode::Null => ColumnType::Null,
-                other => {
-                    return Err(ExecError::unsupported(format!(
-                        "V2 native row metadata for {other:?}"
-                    )))
-                }
-            })
-        })
-        .collect()
 }
 
 /// Go `issue59377Intest`.

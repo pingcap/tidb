@@ -558,10 +558,155 @@ impl SummaryValue {
     }
 }
 
-#[derive(Debug)]
-struct SummaryVecInner {
+/// What a metric counts, as a registry exports it.
+pub trait MetricValue {
+    /// The type of the metric's family.
+    const TYPE: MetricType;
+
+    /// Writes the value into `metric`.
+    fn write(&self, metric: &mut Metric);
+}
+
+impl<V: MetricValue> MetricValue for &V {
+    const TYPE: MetricType = V::TYPE;
+
+    fn write(&self, metric: &mut Metric) {
+        (**self).write(metric);
+    }
+}
+
+/// Go `prometheus.MustNewConstMetric(.., prometheus.CounterValue, value, ..)`.
+#[derive(Clone, Copy, Debug)]
+pub struct ConstCounter(pub f64);
+
+impl MetricValue for ConstCounter {
+    const TYPE: MetricType = MetricType::COUNTER;
+
+    fn write(&self, metric: &mut Metric) {
+        let mut counter = prometheus::proto::Counter::default();
+        counter.set_value(self.0);
+        metric.set_counter(counter);
+    }
+}
+
+/// Go `prometheus.MustNewConstMetric(.., prometheus.GaugeValue, value, ..)`.
+#[derive(Clone, Copy, Debug)]
+pub struct ConstGauge(pub f64);
+
+impl MetricValue for ConstGauge {
+    const TYPE: MetricType = MetricType::GAUGE;
+
+    fn write(&self, metric: &mut Metric) {
+        let mut gauge = prometheus::proto::Gauge::default();
+        gauge.set_value(self.0);
+        metric.set_gauge(gauge);
+    }
+}
+
+/// One label of a metric.
+pub fn label_pair(name: impl Into<String>, value: impl Into<String>) -> LabelPair {
+    let mut pair = LabelPair::default();
+    pair.set_name(name.into());
+    pair.set_value(value.into());
+    pair
+}
+
+impl MetricValue for SummaryValue {
+    const TYPE: MetricType = MetricType::SUMMARY;
+
+    fn write(&self, metric: &mut Metric) {
+        let (count, sum) = self.snapshot();
+        let mut summary = Summary::default();
+        summary.set_sample_count(count);
+        summary.set_sample_sum(sum);
+        metric.set_summary(summary);
+    }
+}
+
+/// The metrics of `desc`: one for the variable-label values of each of `children`.
+pub fn metric_family<'a, V: MetricValue>(
+    desc: &Desc,
+    children: impl IntoIterator<Item = (&'a [String], V)>,
+) -> MetricFamily {
+    let mut family = MetricFamily::default();
+    family.set_name(desc.fq_name.clone());
+    family.set_help(desc.help.clone());
+    family.set_field_type(V::TYPE);
+    for (values, value) in children {
+        let mut labels = desc.const_label_pairs.clone();
+        labels.extend(desc.variable_labels.iter().zip(values).map(|(name, value)| label_pair(name, value)));
+        labels.sort();
+        let mut metric = Metric::default();
+        metric.set_label(labels.into());
+        value.write(&mut metric);
+        family.mut_metric().push(metric);
+    }
+    family
+}
+
+/// Go `prometheus.MetricVec`: the children of a vector by their
+/// variable-label values.
+struct MetricVec<V> {
     desc: Desc,
-    children: Mutex<BTreeMap<Vec<String>, Arc<SummaryValue>>>,
+    children: Mutex<BTreeMap<Vec<String>, Arc<V>>>,
+}
+
+impl<V> fmt::Debug for MetricVec<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetricVec")
+            .field("name", &self.desc.fq_name)
+            .field("labels", &self.desc.variable_labels)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<V: MetricValue> MetricVec<V> {
+    fn new(opts: Opts, variable_labels: &[&str]) -> prometheus::Result<Arc<Self>> {
+        let desc = Desc::new(
+            opts.fq_name(),
+            opts.help,
+            variable_labels.iter().map(|label| (*label).to_owned()).collect(),
+            opts.const_labels,
+        )?;
+        Ok(Arc::new(Self { desc, children: Mutex::default() }))
+    }
+
+    fn children(&self) -> std::sync::MutexGuard<'_, BTreeMap<Vec<String>, Arc<V>>> {
+        self.children.lock().expect("metric vector lock poisoned")
+    }
+
+    fn key(&self, values: &[&str]) -> prometheus::Result<Vec<String>> {
+        if values.len() != self.desc.variable_labels.len() {
+            return Err(prometheus::Error::InconsistentCardinality {
+                expect: self.desc.variable_labels.len(),
+                got: values.len(),
+            });
+        }
+        Ok(values.iter().map(|value| (*value).to_owned()).collect())
+    }
+
+    /// Go `GetMetricWithLabelValues`; `new` makes a child that is not there.
+    fn get_metric_with_label_values(&self, values: &[&str], new: impl FnOnce() -> V) -> prometheus::Result<Arc<V>> {
+        let key = self.key(values)?;
+        Ok(Arc::clone(self.children().entry(key).or_insert_with(|| Arc::new(new()))))
+    }
+
+    /// Go `DeleteLabelValues`.
+    fn remove_label_values(&self, values: &[&str]) -> prometheus::Result<()> {
+        let key = self.key(values)?;
+        match self.children().remove(&key) {
+            Some(_) => Ok(()),
+            None => Err(prometheus::Error::Msg("metric label values not found".to_owned())),
+        }
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let children = self.children();
+        if children.is_empty() {
+            return Vec::new();
+        }
+        vec![metric_family(&self.desc, children.iter().map(|(values, value)| (values.as_slice(), &**value)))]
+    }
 }
 
 /// A no-quantile Prometheus summary vector matching client-go's summary use.
@@ -569,74 +714,25 @@ struct SummaryVecInner {
 /// `rust-prometheus` does not provide a summary collector. The client-go
 /// package does not configure quantiles, so this implementation retains the
 /// exact summary count/sum exposition without inventing histogram buckets.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SummaryVec {
-    inner: Arc<SummaryVecInner>,
-}
-
-impl fmt::Debug for SummaryVec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SummaryVec")
-            .field("name", &self.inner.desc.fq_name)
-            .field("labels", &self.inner.desc.variable_labels)
-            .finish_non_exhaustive()
-    }
+    inner: Arc<MetricVec<SummaryValue>>,
 }
 
 impl SummaryVec {
-    fn new(opts: Opts, variable_labels: &[&str]) -> prometheus::Result<Self> {
-        let desc = Desc::new(
-            opts.fq_name(),
-            opts.help,
-            variable_labels
-                .iter()
-                .map(|label| (*label).to_owned())
-                .collect(),
-            opts.const_labels,
-        )?;
-        Ok(Self {
-            inner: Arc::new(SummaryVecInner {
-                desc,
-                children: Mutex::new(BTreeMap::new()),
-            }),
-        })
+    /// Creates a new summary vector.
+    pub fn new(opts: Opts, variable_labels: &[&str]) -> prometheus::Result<Self> {
+        Ok(Self { inner: MetricVec::new(opts, variable_labels)? })
     }
 
     /// Returns the child for the ordered variable-label values.
     pub fn with_label_values(&self, values: &[&str]) -> prometheus::Result<SummaryObserver> {
-        if values.len() != self.inner.desc.variable_labels.len() {
-            return Err(prometheus::Error::InconsistentCardinality {
-                expect: self.inner.desc.variable_labels.len(),
-                got: values.len(),
-            });
-        }
-        let key: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
-        let state = self
-            .inner
-            .children
-            .lock()
-            .expect("summary vector lock poisoned")
-            .entry(key)
-            .or_default()
-            .clone();
+        let state = self.inner.get_metric_with_label_values(values, SummaryValue::default)?;
         Ok(SummaryObserver { state })
     }
 
     fn remove_label_values(&self, values: &[&str]) -> prometheus::Result<()> {
-        if values.len() != self.inner.desc.variable_labels.len() {
-            return Err(prometheus::Error::InconsistentCardinality {
-                expect: self.inner.desc.variable_labels.len(),
-                got: values.len(),
-            });
-        }
-        let key: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
-        self.inner
-            .children
-            .lock()
-            .expect("summary vector lock poisoned")
-            .remove(&key)
-            .ok_or_else(|| prometheus::Error::Msg("summary label values not found".to_owned()))?;
-        Ok(())
+        self.inner.remove_label_values(values)
     }
 }
 
@@ -646,53 +742,8 @@ impl Collector for SummaryVec {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let children = self
-            .inner
-            .children
-            .lock()
-            .expect("summary vector lock poisoned");
-        if children.is_empty() {
-            return Vec::new();
-        }
-
-        let mut family = MetricFamily::default();
-        family.set_name(self.inner.desc.fq_name.clone());
-        family.set_help(self.inner.desc.help.clone());
-        family.set_field_type(MetricType::SUMMARY);
-        for (values, state) in children.iter() {
-            let mut pairs = self.inner.desc.const_label_pairs.clone();
-            pairs.extend(
-                self.inner
-                    .desc
-                    .variable_labels
-                    .iter()
-                    .zip(values)
-                    .map(|(name, value)| label_pair(name, value)),
-            );
-            pairs.sort();
-
-            let (count, sum) = state.snapshot();
-            let mut summary = Summary::default();
-            summary.set_sample_count(count);
-            summary.set_sample_sum(sum);
-            let mut metric = Metric::default();
-            set_metric_labels(&mut metric, pairs);
-            metric.set_summary(summary);
-            family.mut_metric().push(metric);
-        }
-        vec![family]
+        self.inner.collect()
     }
-}
-
-fn label_pair(name: &str, value: &str) -> LabelPair {
-    let mut pair = LabelPair::default();
-    pair.set_name(name.to_owned());
-    pair.set_value(value.to_owned());
-    pair
-}
-
-fn set_metric_labels(metric: &mut Metric, labels: Vec<LabelPair>) {
-    metric.set_label(labels.into());
 }
 
 /// One bound child of a [`SummaryVec`].
@@ -808,8 +859,12 @@ impl ShardedHistogramValue {
     fn sample_sum(&self) -> f64 {
         self.snapshot().0
     }
+}
 
-    fn to_proto(&self) -> ProtoHistogram {
+impl MetricValue for ShardedHistogramValue {
+    const TYPE: MetricType = MetricType::HISTOGRAM;
+
+    fn write(&self, metric: &mut Metric) {
         let (sum, bucket_counts) = self.snapshot();
         let count = bucket_counts.iter().copied().fold(0, u64::wrapping_add);
         let mut cumulative = 0u64;
@@ -825,7 +880,7 @@ impl ShardedHistogramValue {
         proto.set_sample_count(count);
         proto.set_sample_sum(sum);
         proto.set_bucket(proto_buckets.into());
-        proto
+        metric.set_histogram(proto);
     }
 }
 
@@ -896,83 +951,28 @@ impl Collector for ShardedHistogram {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let Some(desc) = &self.desc else {
-            return Vec::new();
-        };
-        let mut family = MetricFamily::default();
-        family.set_name(desc.fq_name.clone());
-        family.set_help(desc.help.clone());
-        family.set_field_type(MetricType::HISTOGRAM);
-        let mut metric = Metric::default();
-        set_metric_labels(&mut metric, desc.const_label_pairs.clone());
-        metric.set_histogram(self.state.to_proto());
-        family.mut_metric().push(metric);
-        vec![family]
+        self.desc.as_deref().map(|desc| metric_family(desc, [(&[][..], &*self.state)])).into_iter().collect()
     }
-}
-
-#[derive(Debug)]
-struct ShardedHistogramVecInner {
-    desc: Desc,
-    upper_bounds: Box<[f64]>,
-    children: Mutex<BTreeMap<Vec<String>, Arc<ShardedHistogramValue>>>,
 }
 
 /// Cache-line-sharded Prometheus histogram vector.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ShardedHistogramVec {
-    inner: Arc<ShardedHistogramVecInner>,
-}
-
-impl fmt::Debug for ShardedHistogramVec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ShardedHistogramVec")
-            .field("name", &self.inner.desc.fq_name)
-            .field("labels", &self.inner.desc.variable_labels)
-            .finish_non_exhaustive()
-    }
+    inner: Arc<MetricVec<ShardedHistogramValue>>,
+    upper_bounds: Arc<[f64]>,
 }
 
 impl ShardedHistogramVec {
     /// Creates a new sharded histogram vector.
     pub fn new(opts: HistogramOpts, variable_labels: &[&str]) -> prometheus::Result<Self> {
-        let buckets = validate_and_extract_buckets(opts.buckets)?;
-        let desc = Desc::new(
-            opts.common_opts.fq_name(),
-            opts.common_opts.help,
-            variable_labels.iter().map(|label| (*label).to_owned()).collect(),
-            opts.common_opts.const_labels,
-        )?;
-        Ok(Self {
-            inner: Arc::new(ShardedHistogramVecInner {
-                desc,
-                upper_bounds: buckets.into_boxed_slice(),
-                children: Mutex::new(BTreeMap::new()),
-            }),
-        })
+        let upper_bounds = validate_and_extract_buckets(opts.buckets)?.into();
+        Ok(Self { inner: MetricVec::new(opts.common_opts, variable_labels)?, upper_bounds })
     }
 
     /// Returns the child histogram for the given label values.
-    pub fn get_metric_with_label_values(
-        &self,
-        values: &[&str],
-    ) -> prometheus::Result<ShardedHistogram> {
-        if values.len() != self.inner.desc.variable_labels.len() {
-            return Err(prometheus::Error::InconsistentCardinality {
-                expect: self.inner.desc.variable_labels.len(),
-                got: values.len(),
-            });
-        }
-        let key: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
-        let state = self
-            .inner
-            .children
-            .lock()
-            .expect("histogram vector lock poisoned")
-            .entry(key)
-            .or_insert_with(|| Arc::new(ShardedHistogramValue::new(&self.inner.upper_bounds)))
-            .clone();
-        Ok(ShardedHistogram { desc: None, state })
+    pub fn get_metric_with_label_values(&self, values: &[&str]) -> prometheus::Result<ShardedHistogram> {
+        let new = || ShardedHistogramValue::new(&self.upper_bounds);
+        Ok(ShardedHistogram { desc: None, state: self.inner.get_metric_with_label_values(values, new)? })
     }
 
     /// Panicking convenience wrapper matching `prometheus::HistogramVec::with_label_values`.
@@ -983,20 +983,7 @@ impl ShardedHistogramVec {
 
     /// Removes one child series by label values.
     pub fn remove_label_values(&self, values: &[&str]) -> prometheus::Result<()> {
-        if values.len() != self.inner.desc.variable_labels.len() {
-            return Err(prometheus::Error::InconsistentCardinality {
-                expect: self.inner.desc.variable_labels.len(),
-                got: values.len(),
-            });
-        }
-        let key: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
-        self.inner
-            .children
-            .lock()
-            .expect("histogram vector lock poisoned")
-            .remove(&key)
-            .ok_or_else(|| prometheus::Error::Msg("histogram label values not found".to_owned()))?;
-        Ok(())
+        self.inner.remove_label_values(values)
     }
 }
 
@@ -1006,35 +993,7 @@ impl Collector for ShardedHistogramVec {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let children = self
-            .inner
-            .children
-            .lock()
-            .expect("histogram vector lock poisoned");
-        if children.is_empty() {
-            return Vec::new();
-        }
-        let mut family = MetricFamily::default();
-        family.set_name(self.inner.desc.fq_name.clone());
-        family.set_help(self.inner.desc.help.clone());
-        family.set_field_type(MetricType::HISTOGRAM);
-        for (values, state) in children.iter() {
-            let mut pairs = self.inner.desc.const_label_pairs.clone();
-            pairs.extend(
-                self.inner
-                    .desc
-                    .variable_labels
-                    .iter()
-                    .zip(values)
-                    .map(|(name, value)| label_pair(name, value)),
-            );
-            pairs.sort();
-            let mut metric = Metric::default();
-            set_metric_labels(&mut metric, pairs);
-            metric.set_histogram(state.to_proto());
-            family.mut_metric().push(metric);
-        }
-        vec![family]
+        self.inner.collect()
     }
 }
 
@@ -1062,11 +1021,13 @@ impl ShardedCounterValue {
         self.slots.for_each(|counters| total = total.wrapping_add(thread_counters::read(&counters[0])));
         total
     }
+}
 
-    fn to_proto(&self) -> prometheus::proto::Counter {
-        let mut counter = prometheus::proto::Counter::default();
-        counter.set_value(self.get() as f64);
-        counter
+impl MetricValue for ShardedCounterValue {
+    const TYPE: MetricType = MetricType::COUNTER;
+
+    fn write(&self, metric: &mut Metric) {
+        ConstCounter(self.get() as f64).write(metric);
     }
 }
 
@@ -1110,71 +1071,25 @@ impl Collector for ShardedCounter {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let Some(desc) = &self.desc else {
-            return Vec::new();
-        };
-        let mut family = MetricFamily::default();
-        family.set_name(desc.fq_name.clone());
-        family.set_help(desc.help.clone());
-        family.set_field_type(MetricType::COUNTER);
-        let mut metric = Metric::default();
-        set_metric_labels(&mut metric, desc.const_label_pairs.clone());
-        metric.set_counter(self.state.to_proto());
-        family.mut_metric().push(metric);
-        vec![family]
+        self.desc.as_deref().map(|desc| metric_family(desc, [(&[][..], &*self.state)])).into_iter().collect()
     }
-}
-
-#[derive(Debug)]
-struct ShardedCounterVecInner {
-    desc: Desc,
-    children: Mutex<BTreeMap<Vec<String>, Arc<ShardedCounterValue>>>,
 }
 
 /// Cache-line-sharded Prometheus counter vector (see [`ShardedCounter`]).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ShardedCounterVec {
-    inner: Arc<ShardedCounterVecInner>,
-}
-
-impl fmt::Debug for ShardedCounterVec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ShardedCounterVec")
-            .field("name", &self.inner.desc.fq_name)
-            .field("labels", &self.inner.desc.variable_labels)
-            .finish_non_exhaustive()
-    }
+    inner: Arc<MetricVec<ShardedCounterValue>>,
 }
 
 impl ShardedCounterVec {
     /// Creates a new sharded counter vector.
     pub fn new(opts: Opts, variable_labels: &[&str]) -> prometheus::Result<Self> {
-        let desc = Desc::new(
-            opts.fq_name(),
-            opts.help,
-            variable_labels.iter().map(|label| (*label).to_owned()).collect(),
-            opts.const_labels,
-        )?;
-        Ok(Self { inner: Arc::new(ShardedCounterVecInner { desc, children: Mutex::new(BTreeMap::new()) }) })
+        Ok(Self { inner: MetricVec::new(opts, variable_labels)? })
     }
 
     /// Returns the child counter for the given label values.
     pub fn get_metric_with_label_values(&self, values: &[&str]) -> prometheus::Result<ShardedCounter> {
-        if values.len() != self.inner.desc.variable_labels.len() {
-            return Err(prometheus::Error::InconsistentCardinality {
-                expect: self.inner.desc.variable_labels.len(),
-                got: values.len(),
-            });
-        }
-        let key: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
-        let state = self
-            .inner
-            .children
-            .lock()
-            .expect("counter vector lock poisoned")
-            .entry(key)
-            .or_default()
-            .clone();
+        let state = self.inner.get_metric_with_label_values(values, ShardedCounterValue::default)?;
         Ok(ShardedCounter { desc: None, state })
     }
 
@@ -1188,7 +1103,7 @@ impl ShardedCounterVec {
     /// exports none until a label set is asked for again (a child kept
     /// from before counts on but is no longer exported).
     pub fn reset(&self) {
-        self.inner.children.lock().expect("counter vector lock poisoned").clear();
+        self.inner.children().clear();
     }
 }
 
@@ -1198,31 +1113,7 @@ impl Collector for ShardedCounterVec {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let children = self.inner.children.lock().expect("counter vector lock poisoned");
-        if children.is_empty() {
-            return Vec::new();
-        }
-        let mut family = MetricFamily::default();
-        family.set_name(self.inner.desc.fq_name.clone());
-        family.set_help(self.inner.desc.help.clone());
-        family.set_field_type(MetricType::COUNTER);
-        for (values, state) in children.iter() {
-            let mut pairs = self.inner.desc.const_label_pairs.clone();
-            pairs.extend(
-                self.inner
-                    .desc
-                    .variable_labels
-                    .iter()
-                    .zip(values)
-                    .map(|(name, value)| label_pair(name, value)),
-            );
-            pairs.sort();
-            let mut metric = Metric::default();
-            set_metric_labels(&mut metric, pairs);
-            metric.set_counter(state.to_proto());
-            family.mut_metric().push(metric);
-        }
-        vec![family]
+        self.inner.collect()
     }
 }
 
@@ -2049,7 +1940,9 @@ mod tests {
         for observed in [0.5, 2.0, 7.0] {
             value.observe(observed);
         }
-        let proto = value.to_proto();
+        let mut metric = Metric::default();
+        value.write(&mut metric);
+        let proto = metric.get_histogram();
         assert_eq!(proto.get_sample_count(), 3);
         assert_eq!(proto.get_sample_sum(), 9.5);
         let cumulative: Vec<u64> = proto.get_bucket().iter().map(|bucket| bucket.cumulative_count()).collect();

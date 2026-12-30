@@ -19,6 +19,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context as GoContext};
 use tidb_goruntime::chan::{after, bounded, never, Receiver, Sender};
 use tidb_goruntime::proc::JoinHandle;
@@ -95,7 +96,7 @@ pub struct EtcdNotifier {
 }
 
 /// Go `NewEtcdNotifier`: creates a notifier based on etcd.
-pub fn new_etcd_timer_watch_event_notifier(cluster_id: u64, etcd: Arc<EtcdClient>) -> Arc<EtcdNotifier> {
+pub fn new_etcd_notifier(cluster_id: u64, etcd: Arc<EtcdClient>) -> Arc<EtcdNotifier> {
     let key_prefix = format!("/tidb/timer/cluster/{cluster_id}/notify/");
     let key = format!("{key_prefix}{}", new_uuid_hex());
     let inner = Notifier::start(key, Arc::clone(&etcd) as Arc<dyn NotifyEtcd>);

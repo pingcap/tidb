@@ -28,7 +28,7 @@ impl EnteredAffinityClient {
 }
 
 impl PdAffinityClient for EnteredAffinityClient {
-    fn get_region_label_rules_by_ids(&self, ids: &[String]) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, PdHttpError> {
+    fn get_region_label_rules_by_ids(&self, ids: &[String]) -> Result<Vec<tidb_domain_affinity::LabelRule>, PdHttpError> {
         self.client().get_region_label_rules_by_ids(ids)
     }
 

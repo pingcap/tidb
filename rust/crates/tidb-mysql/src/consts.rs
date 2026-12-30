@@ -671,9 +671,7 @@ impl Priority {
     pub const fn restore(self) -> &'static str {
         match self {
             Self::None => "",
-            Self::Low => "LOW_PRIORITY",
-            Self::High => "HIGH_PRIORITY",
-            Self::Delayed => "DELAYED",
+            _ => self.as_name(),
         }
     }
 }

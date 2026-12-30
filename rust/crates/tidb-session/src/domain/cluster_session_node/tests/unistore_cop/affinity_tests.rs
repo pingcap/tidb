@@ -185,8 +185,8 @@ impl PdAffinityClient for TruncateAffinityPdClient {
             .filter_map(|id| {
                 rules.get(id).map(|ranges| {
                     let mut state = AffinityGroupState::default();
-                    state.group.id = id.clone();
-                    state.group.balance_policy = policies.get(id).cloned().unwrap_or_default();
+                    state.affinity_group.id = id.clone();
+                    state.affinity_group.balance_policy = policies.get(id).cloned().unwrap_or_default();
                     state.range_count = ranges.len() as i64;
                     (id.clone(), state)
                 })
@@ -207,7 +207,7 @@ impl PdAffinityClient for TruncateAffinityPdClient {
     fn get_region_label_rules_by_ids(
         &self,
         _: &[String],
-    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, PdHttpError> {
+    ) -> Result<Vec<tidb_domain_affinity::LabelRule>, PdHttpError> {
         unreachable!("GetRegionLabelRulesByIDs")
     }
 
@@ -279,8 +279,8 @@ impl AffinityDdlTest {
         let schema_id = self.schema_id;
         let session = self.tk.session();
         let domain = session.domain_services().unwrap().domain.upgrade().unwrap();
-        let ts = domain.transactions.fresh_timestamp().unwrap();
-        let mut meta = domain.get_snapshot_meta(ts).unwrap();
+        let ts = domain.transactions.store().get_oracle().get_timestamp().unwrap();
+        let mut meta = domain.get_snapshot_meta(ts);
         tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.table(schema_id, id)).unwrap()
     }
 
@@ -747,13 +747,8 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
         if old_affinity {
             old_mv = with_affinity(&old_mv, "table");
             let schema_id = s.schema_id;
-            s.stack
-                .factory
-                .meta_store
-                .get()
-                .unwrap()
-                .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-                    tidb_meta::transaction::Mutator::new(txn).update_table(schema_id, &mut old_mv.clone_like_go())?;
+            tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**s.stack.factory.store.get().unwrap(), true, |_, txn| {
+                    tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).update_table(schema_id, &mut old_mv.clone_like_go())?;
                     Ok(())
                 })
                 .unwrap();
@@ -764,7 +759,7 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
             "test",
             shadow_name,
             &old_mv,
-            tidb_ast::CreateTableTemporary::None,
+            tidb_ast::TemporaryKeyword::None,
             false,
         )
         .unwrap();
@@ -1369,7 +1364,7 @@ fn alter_affinity_policy(
 fn affinity_policies(ids: &[String]) -> Vec<String> {
     let groups = tidb_domain_affinity::get_groups(ids).unwrap();
     ids.iter()
-        .map(|id| groups.get(id).map_or_else(|| "missing".to_owned(), |group| group.group.balance_policy.clone()))
+        .map(|id| groups.get(id).map_or_else(|| "missing".to_owned(), |group| group.balance_policy.clone()))
         .collect()
 }
 

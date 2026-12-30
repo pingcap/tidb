@@ -15,15 +15,14 @@
 //! The production catalog load: one real transaction, one PD timestamp, one
 //! consistent view of the cluster's schema.
 
-use std::time::Duration;
 
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::StorageError;
-use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
+use tidb_kv::kv_storage::Storage;
 use tidb_kv::Key;
 
 use crate::catalog_reload::ReloadedCatalog;
-use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot, PagedMetaSnapshot};
+use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot};
 use tidb_infoschema::SessionExtendedInfoSchema;
 
 
@@ -37,8 +36,8 @@ fn coordinator_catalog_error(error: tidb_kv::Error) -> ClusterCatalogError {
     }
 }
 
-/// [`coordinator_catalog_error`] for a read through the executor's
-/// [`ClusterSnapshot`] seam, whose typed failures are already SQL errors.
+/// A snapshot read's failure as a catalog load reports it: a typed failure is
+/// already a SQL error.
 fn storage_catalog_error(error: StorageError) -> ClusterCatalogError {
     match error {
         StorageError::Sql(error) => ClusterCatalogError::Sql(error),
@@ -46,104 +45,13 @@ fn storage_catalog_error(error: StorageError) -> ClusterCatalogError {
     }
 }
 
-/// One live transaction seen as a meta-key snapshot.
-///
-/// Holding the transaction for the whole load is the point: every key the
-/// loader reads is served at the same `start_ts`.
-pub struct TransactionMetaSnapshot<'transaction> {
-    transaction: &'transaction mut dyn Transaction,
-    /// One read request's deadline. Go bounds each storage request, not the
-    /// statement issuing them: every cop task takes
-    /// `TiKVClient.CoprReqTimeout` (default 120s,
-    /// `pkg/store/copr/coprocessor.go:1791`) and client-go stamps its own
-    /// read timeout on every kv RPC -- thousands of requests in one ANALYZE
-    /// or catalog load race thousands of clocks, never one. So this is a
-    /// *template*, stamped fresh per `get`/`scan_prefix`; holding one context
-    /// for the whole load made the total budget equal to a single request's,
-    /// and a catalog-plus-full-scan read of a real cluster blew it before its
-    /// first page came back.
-    timeout: Duration,
-}
-
-impl<'transaction> TransactionMetaSnapshot<'transaction> {
-    /// Binds one transaction and the per-request deadline every read stamps.
-    pub fn new(transaction: &'transaction mut dyn Transaction, timeout: Duration) -> Self {
-        Self {
-            transaction,
-            timeout,
-        }
-    }
-}
-
-impl MetaSnapshot for TransactionMetaSnapshot<'_> {
-    /// Go `Loader.LoadWithTS(startTS)`: the timestamp used by the schema load.
-    fn start_ts(&self) -> u64 {
-        self.transaction.start_ts()
-    }
-
-    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-        self.transaction
-            .get(key, &call)
-            .map_err(coordinator_catalog_error)
-    }
-
-    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        // Go `structure`'s `[prefix, prefix.PrefixNext())`.
-        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-        self.transaction
-            .scan(prefix, &end, None, &call)
-            .map_err(coordinator_catalog_error)
-    }
-
-    fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-        self.transaction
-            .scan(start, end, None, &call)
-            .map_err(coordinator_catalog_error)
-    }
-}
-
-impl PagedMetaSnapshot for TransactionMetaSnapshot<'_> {
-    fn scan_page(
-        &mut self,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-    ) -> Result<MetaPairs, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-        self.transaction
-            .scan(start, end, Some(limit), &call)
-            .map_err(coordinator_catalog_error)
-    }
-}
-
-impl tidb_infoschema::cluster_catalog::RegionPagedMetaSnapshot for TransactionMetaSnapshot<'_> {
-    fn scan_regions(
-        &mut self,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<Vec<SnapshotScanRegion>, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-        self.transaction
-            .scan_regions(start, end, &call)
-            .map_err(coordinator_catalog_error)
-    }
-}
-
 /// One open transaction's read handle seen as a meta-key snapshot.
 ///
-/// [`TransactionMetaSnapshot`] borrows the transaction itself, which is right
-/// for a load that owns its transaction outright. An index change cannot do
-/// that: it has to read the catalog AND walk the table's rows through the
-/// executor's own [`ClusterSnapshot`] seam, and both must be served at the one
-/// timestamp whose write set they end up in. This adapter is what makes the
-/// two the same read: a `SessionTransaction` hands out as many
-/// [`ClusterSnapshot`] handles as are needed, all on the one transaction, and
-/// this turns one of them back into the loader's interface.
+/// A transaction hands out as many [`ClusterSnapshot`] handles as are needed,
+/// so a statement reads the catalog and walks the table's rows at the one
+/// timestamp whose write set they end up in.
 pub struct SnapshotMetaSnapshot {
-    snapshot: Box<dyn ClusterSnapshot>,
+    snapshot: std::sync::Arc<dyn ClusterSnapshot>,
     /// The node's auto-ID service client.
     auto_ids: Option<std::sync::Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>,
     /// The node's latest schema image (see
@@ -153,13 +61,13 @@ pub struct SnapshotMetaSnapshot {
 
 impl SnapshotMetaSnapshot {
     /// Returns the same snapshot after reading metadata, so rows share its timestamp.
-    pub fn into_snapshot(self) -> Box<dyn ClusterSnapshot> {
+    pub fn into_snapshot(self) -> std::sync::Arc<dyn ClusterSnapshot> {
         self.snapshot
     }
 
     /// Binds one read handle.
     #[must_use]
-    pub fn new(snapshot: Box<dyn ClusterSnapshot>) -> Self {
+    pub fn new(snapshot: std::sync::Arc<dyn ClusterSnapshot>) -> Self {
         Self {
             snapshot,
             auto_ids: None,
@@ -230,32 +138,9 @@ impl MetaSnapshot for SnapshotMetaSnapshot {
     }
 }
 
-impl PagedMetaSnapshot for SnapshotMetaSnapshot {
-    fn scan_page(
-        &mut self,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-    ) -> Result<MetaPairs, ClusterCatalogError> {
-        self.snapshot
-            .scan(
-                &Key::from_bytes(start.to_vec()),
-                &Key::from_bytes(end.to_vec()),
-                Some(limit),
-            )
-            .map_err(storage_catalog_error)
-    }
-}
-
-/// Loads the whole cluster catalog through one fresh transaction.
-///
-/// The transaction is opened for reading only and finished without writes, so
-/// the load leaves no locks behind and consumes exactly one PD timestamp.
-pub fn load_catalog_from_cluster(
-    opener: &dyn Storage,
-    timeout: Duration,
-) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
-    load_catalog_at_for_mode(opener, timeout, false, &|_| false).map(|(catalog, _)| catalog)
+/// Loads the whole cluster catalog from one fresh snapshot.
+pub fn load_catalog_from_cluster(store: &dyn Storage) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
+    load_catalog_at_for_mode(store, false, &|_| false).map(|(catalog, _)| catalog)
 }
 
 /// [`load_catalog_from_cluster`] together with the PD timestamp the load read
@@ -264,60 +149,71 @@ pub fn load_catalog_from_cluster(
 /// first lease (`schemaValidator.Update(version, ...)`, `:494`) before the
 /// node serves any statement.
 pub fn load_catalog_from_cluster_at(
-    opener: &dyn Storage,
-    timeout: Duration,
+    store: &dyn Storage,
 ) -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
-    load_catalog_with_filter_at(opener, timeout, &|_| false)
+    load_catalog_with_filter_at(store, &|_| false)
 }
 
 /// [`load_catalog_from_cluster_at`] without the schemas that
 /// `skip_load_schema` (Go `Filter.SkipLoadSchema`) answers true for.
 pub fn load_catalog_with_filter_at(
-    opener: &dyn Storage,
-    timeout: Duration,
+    store: &dyn Storage,
     skip_load_schema: &dyn Fn(&tidb_model::db::DBInfo) -> bool,
 ) -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
     let use_v2 = tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire) > 0;
-    load_catalog_at_for_mode(opener, timeout, use_v2, skip_load_schema)
+    load_catalog_at_for_mode(store, use_v2, skip_load_schema)
 }
 
 /// Go Loader.shouldUseV2: domain startup may prepare a lazy image; raw
 /// metadata consumers without a table factory require the complete image.
 fn load_catalog_at_for_mode(
-    opener: &dyn Storage,
-    timeout: Duration,
+    store: &dyn Storage,
     use_v2: bool,
     skip_load_schema: &dyn Fn(&tidb_model::db::DBInfo) -> bool,
 ) -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
-    load_with_ts(opener, &|mut transaction| {
-        let lease_grant_ts = transaction.start_ts();
+    reload_with_ts(store, &|snapshot| {
+        let lease_grant_ts = snapshot.start_ts();
         let mut catalog = {
-            let mut snapshot = TransactionMetaSnapshot::new(transaction.as_mut(), timeout);
             let _total = tidb_metrics::domain::LOAD_SCHEMA_DURATION_TOTAL.start_timer();
-            crate::catalog_reload::load_info_schema_with_filter(&mut snapshot, use_v2, skip_load_schema)?
+            crate::catalog_reload::load_info_schema_with_filter(snapshot, use_v2, skip_load_schema)?
         };
         if catalog.schema_meta_version() > 0 {
-            catalog.set_schema_commit_ts(tidb_meta::transaction::get_schema_diff_commit_ts(opener, catalog.schema_meta_version(), lease_grant_ts).unwrap_or(0));
+            catalog.set_schema_commit_ts(tidb_meta::transaction::get_schema_diff_commit_ts(store, catalog.schema_meta_version(), lease_grant_ts).unwrap_or(0));
         }
-        transaction
-            .rollback()
-            .map_err(coordinator_catalog_error)?;
         Ok((catalog, lease_grant_ts))
     })
 }
 
-/// Go `Syncer.Reload`'s two `LoadWithTS` calls: `load` at a fresh timestamp,
-/// and while FLASHBACK CLUSTER holds the regions, again at the latest
-/// timestamp before the flashback; counted in `LoadSchemaCounter`.
-fn load_with_ts<T>(
-    opener: &dyn Storage,
-    load: &dyn Fn(Box<dyn Transaction>) -> Result<T, ClusterCatalogError>,
+/// The snapshot Go `Loader.LoadWithTS(startTS)` reads the metadata of:
+/// `store.GetSnapshot(startTS)` under `kv.TiKVClientReadTimeout`, whose reads
+/// `meta.NewReader` makes internal metadata requests.
+#[must_use]
+pub fn loader_snapshot(store: &dyn Storage, start_ts: u64) -> SnapshotMetaSnapshot {
+    let snapshot = store.get_snapshot(start_ts);
+    // "Using the KV timeout read feature to address the issue of potential
+    // DDL lease expiration when the meta region leader is slow."
+    snapshot.set_snapshot_read_options(tidb_kv::SnapshotReadOptions { read_timeout_ms: 3000, ..Default::default() });
+    snapshot.set_request_source(&tidb_kv::RequestSource {
+        internal: true,
+        source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
+        ..tidb_kv::RequestSource::default()
+    });
+    SnapshotMetaSnapshot::new(snapshot)
+}
+
+/// Go `Syncer.Reload`'s two `LoadWithTS` calls: `load` at the current
+/// version, and while FLASHBACK CLUSTER holds the regions, again at the
+/// latest timestamp before the flashback; counted in `LoadSchemaCounter`.
+fn reload_with_ts<T>(
+    store: &dyn Storage,
+    load: &dyn Fn(&mut SnapshotMetaSnapshot) -> Result<T, ClusterCatalogError>,
 ) -> Result<T, ClusterCatalogError> {
-    let mut loaded = load(opener.begin_read_only().map_err(coordinator_catalog_error)?);
+    let version = store.current_version().map_err(coordinator_catalog_error)?;
+    let mut loaded = load(&mut loader_snapshot(store, version));
     if let Err(error) = &loaded {
         let version = get_flashback_start_ts_from_error_msg(error);
         if version != 0 {
-            loaded = load(opener.begin_read_only_at(version - 1).map_err(coordinator_catalog_error)?);
+            loaded = load(&mut loader_snapshot(store, version - 1));
         }
     }
     let counted = if loaded.is_ok() { "succ" } else { "failed" };
@@ -335,33 +231,23 @@ fn get_flashback_start_ts_from_error_msg(error: &ClusterCatalogError) -> u64 {
     }
 }
 
-/// Brings one loaded catalog up to date through one fresh transaction.
+/// Brings one loaded catalog up to date from one fresh snapshot.
 ///
 /// One PD timestamp per pass, exactly like the startup load: the version, the
 /// diffs, and any object a diff points at are all read at that one timestamp,
-/// so a pass never publishes a blend of two schema versions. The transaction
-/// is read-only and finished without writes, leaving no locks behind.
+/// so a pass never publishes a blend of two schema versions.
 pub fn reload(
-    opener: &dyn Storage,
-    timeout: Duration,
+    store: &dyn Storage,
     current: &SessionExtendedInfoSchema,
     cache: &crate::catalog_watch::InfoCache,
 ) -> Result<ReloadedCatalogAt, ClusterCatalogError> {
-    load_with_ts(opener, &|mut transaction| {
-        let lease_grant_ts = transaction.start_ts();
-        let reloaded = {
-            // The node's allocator registry, so an applied rebase diff drops the
-            // ranges reserved before it (see `catalog_reload`).
-            let mut snapshot = TransactionMetaSnapshot::new(transaction.as_mut(), timeout);
-            // Go `getTimestampForSchemaVersionWithNonEmptyDiff`: the commit TS of
-            // the version's schema diff, set before the image is built.
-            cache.reload_with_ts_at(&mut snapshot, current, &|version| {
-                tidb_meta::transaction::get_schema_diff_commit_ts(opener, version, lease_grant_ts).unwrap_or(0)
-            })?
-        };
-        transaction
-            .rollback()
-            .map_err(coordinator_catalog_error)?;
+    reload_with_ts(store, &|snapshot| {
+        let lease_grant_ts = snapshot.start_ts();
+        // Go `getTimestampForSchemaVersionWithNonEmptyDiff`: the commit TS of
+        // the version's schema diff, set before the image is built.
+        let reloaded = cache.reload_with_ts_at(snapshot, current, &|version| {
+            tidb_meta::transaction::get_schema_diff_commit_ts(store, version, lease_grant_ts).unwrap_or(0)
+        })?;
         Ok(ReloadedCatalogAt {
             lease_grant_ts,
             reloaded,
@@ -460,73 +346,40 @@ mod tests {
     struct FlashbackStore;
 
     impl Storage for FlashbackStore {
-        fn begin(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
+        fn begin(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
             unreachable!()
         }
-        fn begin_read_only(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
-            self.begin_read_only_at(FLASHBACK_START_TS + 20)
+        fn current_version(&self) -> Result<u64, tidb_kv::Error> {
+            Ok(FLASHBACK_START_TS + 20)
         }
-        fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
-            Ok(Box::new(FlashbackTxn(start_ts)))
+        fn get_snapshot(&self, ver: u64) -> std::sync::Arc<dyn ClusterSnapshot> {
+            std::sync::Arc::new(FlashbackSnapshot(ver))
         }
     }
 
-    struct FlashbackTxn(u64);
+    #[derive(Debug)]
+    struct FlashbackSnapshot(u64);
 
-    impl FlashbackTxn {
-        fn read<T: Default>(&self) -> Result<T, tidb_kv::Error> {
+    impl FlashbackSnapshot {
+        fn read<T: Default>(&self) -> Result<T, StorageError> {
             if self.0 >= FLASHBACK_START_TS {
-                return Err(format!(
+                return Err(StorageError::Backend(format!(
                     "region 4 is in flashback progress, FlashbackStartTS is {FLASHBACK_START_TS}"
-                )
-                .into());
+                )));
             }
             Ok(T::default())
         }
     }
 
-    impl Transaction for FlashbackTxn {
+    impl ClusterSnapshot for FlashbackSnapshot {
+        fn get(&self, _: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+            self.read()
+        }
+        fn scan(&self, _: &Key, _: &Key, _: Option<usize>) -> Result<MetaPairs, StorageError> {
+            self.read()
+        }
         fn start_ts(&self) -> u64 {
             self.0
-        }
-        fn set_request_source(&mut self, _: &tidb_kv::RequestSource) {}
-        fn set_write_level(&mut self, _: tidb_kv::TxnWriteLevel) {}
-        fn set_snapshot_runtime_stats(&mut self, _: tidb_kv::SnapshotRuntimeStatsHandle) {}
-        fn set_commit_details(&mut self, _: tikv_client::util::SharedCommitDetails) {}
-        fn get(&mut self, _: &[u8], _: &tidb_gocontext::Context) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
-            self.read()
-        }
-        fn scan(
-            &mut self,
-            _: &[u8],
-            _: &[u8],
-            _: Option<usize>,
-            _: &tidb_gocontext::Context,
-        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
-            self.read()
-        }
-        fn scan_regions(
-            &mut self,
-            _: &[u8],
-            _: &[u8],
-            _: &tidb_gocontext::Context,
-        ) -> Result<Vec<SnapshotScanRegion>, tidb_kv::Error> {
-            self.read()
-        }
-        fn stage(
-            &mut self,
-            _: tidb_kv::transaction::BufferMutation,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            unreachable!()
-        }
-        fn commit(
-            self: Box<Self>,
-            _: &tidb_gocontext::Context,
-        ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-            unreachable!()
-        }
-        fn rollback(self: Box<Self>) -> Result<(), tidb_kv::Error> {
-            Ok(())
         }
     }
 
@@ -534,11 +387,10 @@ mod tests {
     /// loads again at the timestamp before the flashback.
     #[test]
     fn a_load_during_flashback_reads_before_it() {
-        let timeout = Duration::from_secs(1);
-        let (catalog, at) = load_catalog_from_cluster_at(&FlashbackStore, timeout).unwrap();
+        let (catalog, at) = load_catalog_from_cluster_at(&FlashbackStore).unwrap();
         assert_eq!(at, FLASHBACK_START_TS - 1);
         let cache = crate::catalog_watch::InfoCache::new(catalog.clone());
-        let reloaded = reload(&FlashbackStore, timeout, &catalog, &cache).unwrap();
+        let reloaded = reload(&FlashbackStore, &catalog, &cache).unwrap();
         assert_eq!(reloaded.lease_grant_ts, FLASHBACK_START_TS - 1);
 
         for (message, version) in [

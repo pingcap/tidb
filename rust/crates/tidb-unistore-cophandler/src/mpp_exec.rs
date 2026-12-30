@@ -46,10 +46,10 @@ use tidb_proto::coprocessor;
 use tidb_proto::kvrpcpb::ScanDetailV2;
 use tidb_proto::metapb;
 use tidb_proto::tipb;
-use tidb_tablecodec::table_key::RecordHandle;
+use tidb_tablecodec::table_key::TableHandle;
 use tidb_kv::{CommonHandle, Handle, IntHandle, Key};
 use tidb_unistore_dbreader::{
-    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
+    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult,
 };
 
 use crate::eval_context::RequestEvalContext;
@@ -294,13 +294,14 @@ fn scan_range(
     } else {
         (range.start.to_vec(), range.end.to_vec())
     };
-    db_reader.scan(&ScanReq {
+    db_reader.scan(&tidb_proto::kvrpcpb::ScanRequest {
         start_key,
         end_key,
         limit: u32::MAX,
         version: start_ts,
         sample_step: 0,
         reverse: desc,
+        ..Default::default()
     })
 }
 
@@ -365,16 +366,13 @@ impl TableRowDecoder {
         // Go `tablecodec.DecodeRowKey`: an int handle answers directly, a
         // common handle carries the clustered primary key's datums.
         let (handle, common_handle) = match tidb_tablecodec::table_key::decode_row_key(key) {
-            Ok(RecordHandle::Int(handle)) => (handle, None),
-            Ok(RecordHandle::Common(encoded)) => {
+            Ok(TableHandle::Int(handle)) => (handle, None),
+            Ok(TableHandle::Common(encoded)) => {
                 let count = self.primary_column_ids.len();
                 match tidb_codec::decode(&encoded, count) {
                     Ok(datums) => (0, Some(datums)),
                     Err(err) => return Err(other(format!("invalid common handle: {err:?}"))),
                 }
-            }
-            Ok(RecordHandle::Partition { .. }) => {
-                return Err(other("partitioned scans are a later course of this port".to_owned()))
             }
             Err(err) => return Err(other(format!("invalid record key: {err:?}"))),
         };
@@ -942,7 +940,7 @@ impl<'a> IndexScanExec<'a> {
         let physical_key = key;
         let decoded_key = decode_index_keyspace_prefix(key).map_err(other)?;
         let key = decoded_key.as_ref();
-        let values = tidb_tablecodec::decode_index_kv_refs(
+        let values = tidb_tablecodec::decode_index_kv(
             true,
             key,
             value,
@@ -976,7 +974,7 @@ impl<'a> IndexScanExec<'a> {
         if self.common_handle_key_idx.is_some_and(|idx| idx >= values.len()) {
             let handle = tidb_tablecodec::decode_index_handle(key, value, self.num_idx_cols)
                 .map_err(|error| other(format!("invalid index handle: {error:?}")))?;
-            let Some(Handle::Common(common_handle)) = handle else {
+            let Handle::Common(common_handle) = handle else {
                 return Err(other("common handle expected".to_owned()));
             };
             row.push(Datum::Bytes(common_handle.encoded().to_vec()));
@@ -2046,7 +2044,7 @@ impl JoinExec<'_> {
         if let Some(err) = converted.error {
             return Err(CopExecError::from(err).into());
         }
-        converted.value.sql_bytes().map_err(|err| MppExecError::Other(err.to_string()))
+        converted.value.to_bytes().map_err(|err| MppExecError::Other(err.to_string()))
     }
 
     /// Go `buildHashTable`.

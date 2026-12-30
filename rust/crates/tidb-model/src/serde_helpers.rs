@@ -136,162 +136,6 @@ impl<T: Serialize> Serialize for GoValueSlice<T> {
     }
 }
 
-/// An owned Go slice of pointers with nil/allocation and null-element identity.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GoPointerSlice<T>(Option<Vec<Option<T>>>);
-
-impl<T> GoPointerSlice<T> {
-    /// Constructs an allocated slice of non-null pointers.
-    pub fn from_values(values: Vec<T>) -> Self {
-        Self(Some(values.into_iter().map(Some).collect()))
-    }
-
-    /// Constructs an allocated slice that may contain null pointers.
-    pub fn from_nullable(values: Vec<Option<T>>) -> Self {
-        Self(Some(values))
-    }
-
-    /// Returns whether the Go slice is non-nil.
-    #[must_use]
-    pub fn is_allocated(&self) -> bool {
-        self.0.is_some()
-    }
-
-    /// Returns the source `len`, for which nil and empty are both zero.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.as_ref().map_or(0, Vec::len)
-    }
-
-    /// Returns whether the source length is zero.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Clears elements without changing nil versus allocated-empty identity.
-    pub fn clear(&mut self) {
-        if let Some(values) = &mut self.0 {
-            values.clear();
-        }
-    }
-
-    /// Appends a non-null pointer, allocating the slice when nil.
-    pub fn push(&mut self, value: T) {
-        self.0.get_or_insert_with(Vec::new).push(Some(value));
-    }
-
-    /// Iterates non-null pointees. Encountering a null pointer panics at the
-    /// same dereference boundary as the corresponding Go algorithm.
-    pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.0
-            .iter()
-            .flatten()
-            .map(|value| value.as_ref().expect("nil pointer in Go slice"))
-    }
-
-    /// Iterates mutable non-null pointees, preserving pointer positions.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.0
-            .get_or_insert_with(Vec::new)
-            .iter_mut()
-            .map(|value| value.as_mut().expect("nil pointer in Go slice"))
-    }
-
-    /// Exposes nullable elements to tests and codecs that own the pointer
-    /// boundary rather than dereferencing it.
-    pub fn nullable(&self) -> Option<&[Option<T>]> {
-        self.0.as_deref()
-    }
-}
-
-impl<T> From<Vec<T>> for GoPointerSlice<T> {
-    fn from(values: Vec<T>) -> Self {
-        Self::from_values(values)
-    }
-}
-
-/// Iterator that dereferences Go pointer-slice elements at the use site.
-pub struct GoPointerIter<'a, T>(std::slice::Iter<'a, Option<T>>);
-
-impl<'a, T> Iterator for GoPointerIter<'a, T> {
-    type Item = &'a T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0
-            .next()
-            .map(|value| value.as_ref().expect("nil pointer in Go slice"))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<T> ExactSizeIterator for GoPointerIter<'_, T> {}
-
-/// Mutable iterator that dereferences Go pointer-slice elements at the use
-/// site.
-pub struct GoPointerIterMut<'a, T>(std::slice::IterMut<'a, Option<T>>);
-
-impl<'a, T> Iterator for GoPointerIterMut<'a, T> {
-    type Item = &'a mut T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0
-            .next()
-            .map(|value| value.as_mut().expect("nil pointer in Go slice"))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<T> ExactSizeIterator for GoPointerIterMut<'_, T> {}
-
-impl<'a, T> IntoIterator for &'a GoPointerSlice<T> {
-    type Item = &'a T;
-    type IntoIter = GoPointerIter<'a, T>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        GoPointerIter(self.0.as_deref().unwrap_or_default().iter())
-    }
-}
-
-impl<'a, T> IntoIterator for &'a mut GoPointerSlice<T> {
-    type Item = &'a mut T;
-    type IntoIter = GoPointerIterMut<'a, T>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        GoPointerIterMut(self.0.get_or_insert_with(Vec::new).iter_mut())
-    }
-}
-
-impl<T> std::ops::Index<usize> for GoPointerSlice<T> {
-    type Output = T;
-
-    fn index(&self, index: usize) -> &Self::Output {
-        self.0.as_ref().expect("index of nil Go pointer slice")[index]
-            .as_ref()
-            .expect("nil pointer in Go slice")
-    }
-}
-
-impl<T> std::ops::IndexMut<usize> for GoPointerSlice<T> {
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        self.0.as_mut().expect("index of nil Go pointer slice")[index]
-            .as_mut()
-            .expect("nil pointer in Go slice")
-    }
-}
-
-impl<T: Serialize> Serialize for GoPointerSlice<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
 /// A JSON object's members in the order of the text.
 pub struct RawObjectMembers<'de>(pub Vec<(String, &'de RawValue)>);
 
@@ -405,7 +249,7 @@ where
 /// Each value is then decoded through an independent deserializer. A semantic
 /// error in one member therefore cannot poison the parent stream, allowing the
 /// caller to retain Go's first error and still process every later member.
-pub(crate) fn deserialize_go_object<'de, D, V>(
+pub fn deserialize_go_object<'de, D, V>(
     deserializer: D,
     visitor: V,
 ) -> Result<V::Value, D::Error>
@@ -425,6 +269,7 @@ where
 /// structs. Values are buffered as raw members first, so duplicate keys retain
 /// source order and a recoverable value error does not prevent later fields
 /// from being applied, matching `encoding/json`.
+#[macro_export]
 macro_rules! impl_go_json_merge_object {
     ($type:ty, $destination:ident, $map:ident, $key:ident, { $($body:tt)* }) => {
         impl $crate::serde_helpers::GoJsonMerge for $type {
@@ -475,7 +320,7 @@ macro_rules! impl_go_json_merge_object {
     };
 }
 
-pub(crate) use impl_go_json_merge_object;
+pub use impl_go_json_merge_object;
 
 /// Implements fresh-value `Deserialize` through [`GoJsonMerge`]. A JSON null
 /// leaves the Go zero value unchanged; every non-null value is delegated to
@@ -599,7 +444,7 @@ where
 
 /// Detects a fatal custom-unmarshal error after it crosses nested raw-member
 /// decoder boundaries.
-pub(crate) fn is_fatal_json_error(error: &impl std::fmt::Display) -> bool {
+pub fn is_fatal_json_error(error: &impl std::fmt::Display) -> bool {
     error.to_string().contains(FATAL_JSON_ERROR_PREFIX)
 }
 
@@ -613,7 +458,7 @@ pub(crate) fn normalize_fatal_json_error(error: serde_json::Error) -> serde_json
 }
 
 /// Receiver-mutating object decoder used by Go `json.Unmarshal` ports.
-pub(crate) trait GoJsonMerge {
+pub trait GoJsonMerge {
     /// Decodes one non-null JSON object into the existing receiver.
     fn go_json_merge<'de, D>(&mut self, deserializer: D) -> Result<(), D::Error>
     where
@@ -625,7 +470,7 @@ pub(crate) trait GoJsonMerge {
 /// the receiver as it is, and the fields before a failing one stay assigned.
 /// The raw members are kept (no `serde_json::Value`), so duplicate keys, a
 /// number above `u64` and the members after an error behave as in Go.
-pub(crate) fn go_json_unmarshal<T: GoJsonMerge>(receiver: &mut T, bytes: &[u8]) -> Result<(), serde_json::Error> {
+pub fn go_json_unmarshal<T: GoJsonMerge>(receiver: &mut T, bytes: &[u8]) -> Result<(), serde_json::Error> {
     let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
     if raw.get() == "null" {
         return Ok(());
@@ -733,44 +578,82 @@ where
 {
     type Value = ();
 
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        struct ValueMergeVisitor<'a, T>(&'a mut T);
-
-        impl<'de, T> Visitor<'de> for ValueMergeVisitor<'_, T>
-        where
-            T: GoJsonMerge,
-        {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or a JSON object")
-            }
-
-            fn visit_none<E>(self) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<(), D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                self.0.go_json_merge(deserializer)
-            }
-        }
-
-        deserializer.deserialize_option(ValueMergeVisitor(self.0))
+        deserialize_nullable(self, deserializer)
     }
 }
 
+impl<'de, T> Nullable<'de> for ValueMergeSeed<'_, T>
+where
+    T: GoJsonMerge,
+{
+    const EXPECTED: &'static str = "null or a JSON object";
+
+    fn clear(self) {}
+
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        self.0.go_json_merge(deserializer)
+    }
+}
+
+/// A destination JSON `null` clears and any other value is read into.
+pub(crate) trait Nullable<'de>: Sized {
+    /// What serde's type error says was expected.
+    const EXPECTED: &'static str;
+
+    /// The field holds `null`.
+    fn clear(self);
+
+    /// The field holds a value.
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>;
+}
+
+/// Reads `null` or a value into `destination`.
+pub(crate) fn deserialize_nullable<'de, N, D>(destination: N, deserializer: D) -> Result<(), D::Error>
+where
+    N: Nullable<'de>,
+    D: Deserializer<'de>,
+{
+    struct NullableVisitor<N>(N);
+
+    impl<'de, N: Nullable<'de>> Visitor<'de> for NullableVisitor<N> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(N::EXPECTED)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            self.0.clear();
+            Ok(())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            self.0.clear();
+            Ok(())
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            self.0.read(deserializer)
+        }
+    }
+
+    deserializer.deserialize_option(NullableVisitor(destination))
+}
+
 /// Deserializes a non-pointer field while treating JSON null as a no-op.
-pub(crate) struct NullNoopSeed<'a, T>(pub(crate) &'a mut T);
+pub struct NullNoopSeed<'a, T>(pub &'a mut T);
 
 impl<'de, T> DeserializeSeed<'de> for NullNoopSeed<'_, T>
 where
@@ -782,36 +665,24 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct NullNoopVisitor<'a, T>(&'a mut T);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de, T> Visitor<'de> for NullNoopVisitor<'_, T>
-        where
-            T: Deserialize<'de>,
-        {
-            type Value = ();
+impl<'de, T> Nullable<'de> for NullNoopSeed<'_, T>
+where
+    T: Deserialize<'de>,
+{
+    const EXPECTED: &'static str = "null or a value of the destination field type";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or a value of the destination field type")
-            }
+    fn clear(self) {}
 
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                *self.0 = T::deserialize(deserializer)?;
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_option(NullNoopVisitor(self.0))
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        *self.0 = T::deserialize(deserializer)?;
+        Ok(())
     }
 }
 
@@ -866,48 +737,30 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct AtomicSharedPointerVisitor<'a, T> {
-            destination: &'a mut Option<GoShared<T>>,
-            zero: fn() -> T,
-        }
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de, T> Visitor<'de> for AtomicSharedPointerVisitor<'_, T>
-        where
-            T: Deserialize<'de>,
-        {
-            type Value = ();
+impl<'de, T> Nullable<'de> for OptionSharedAtomicReplaceSeed<'_, T>
+where
+    T: Deserialize<'de>,
+{
+    const EXPECTED: &'static str = "null or a shared custom-unmarshal pointer value";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or a shared custom-unmarshal pointer value")
-            }
+    fn clear(self) {
+        *self.destination = None;
+    }
 
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.destination = None;
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.destination = None;
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let destination = self
-                    .destination
-                    .get_or_insert_with(|| GoShared::new((self.zero)()));
-                let replacement = T::deserialize(deserializer)?;
-                *destination.write() = replacement;
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_option(AtomicSharedPointerVisitor {
-            destination: self.destination,
-            zero: self.zero,
-        })
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let destination = self
+            .destination
+            .get_or_insert_with(|| GoShared::new((self.zero)()));
+        let replacement = T::deserialize(deserializer)?;
+        *destination.write() = replacement;
+        Ok(())
     }
 }
 
@@ -924,38 +777,26 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct NullDefaultVisitor<'a, T>(&'a mut T);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de, T> Visitor<'de> for NullDefaultVisitor<'_, T>
-        where
-            T: Default + Deserialize<'de>,
-        {
-            type Value = ();
+impl<'de, T> Nullable<'de> for NullDefaultSeed<'_, T>
+where
+    T: Default + Deserialize<'de>,
+{
+    const EXPECTED: &'static str = "null or a value of the destination field type";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or a value of the destination field type")
-            }
+    fn clear(self) {
+        *self.0 = T::default();
+    }
 
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = T::default();
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = T::default();
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                *self.0 = T::deserialize(deserializer)?;
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_option(NullDefaultVisitor(self.0))
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        *self.0 = T::deserialize(deserializer)?;
+        Ok(())
     }
 }
 
@@ -972,39 +813,27 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct OptionBoxMergeVisitor<'a, T>(&'a mut Option<Box<T>>);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de, T> Visitor<'de> for OptionBoxMergeVisitor<'_, T>
-        where
-            T: Default + GoJsonMerge,
-        {
-            type Value = ();
+impl<'de, T> Nullable<'de> for OptionBoxMergeSeed<'_, T>
+where
+    T: Default + GoJsonMerge,
+{
+    const EXPECTED: &'static str = "null or a JSON object";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or a JSON object")
-            }
+    fn clear(self) {
+        *self.0 = None;
+    }
 
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                self.0
-                    .get_or_insert_with(|| Box::new(T::default()))
-                    .go_json_merge(deserializer)
-            }
-        }
-
-        deserializer.deserialize_option(OptionBoxMergeVisitor(self.0))
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        self.0
+            .get_or_insert_with(|| Box::new(T::default()))
+            .go_json_merge(deserializer)
     }
 }
 
@@ -1023,38 +852,26 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct SharedMergeVisitor<'a, T>(&'a mut Option<GoShared<T>>);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de, T> Visitor<'de> for SharedMergeVisitor<'_, T>
-        where
-            T: Default + GoJsonMerge,
-        {
-            type Value = ();
+impl<'de, T> Nullable<'de> for OptionSharedMergeSeed<'_, T>
+where
+    T: Default + GoJsonMerge,
+{
+    const EXPECTED: &'static str = "null or a shared JSON object";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or a shared JSON object")
-            }
+    fn clear(self) {
+        *self.0 = None;
+    }
 
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let pointer = self.0.get_or_insert_with(|| GoShared::new(T::default()));
-                pointer.write().go_json_merge(deserializer)
-            }
-        }
-
-        deserializer.deserialize_option(SharedMergeVisitor(self.0))
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let pointer = self.0.get_or_insert_with(|| GoShared::new(T::default()));
+        pointer.write().go_json_merge(deserializer)
     }
 }
 
@@ -1074,40 +891,28 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct SharedScalarVisitor<'a, T>(&'a mut Option<GoShared<T>>);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de, T> Visitor<'de> for SharedScalarVisitor<'_, T>
-        where
-            T: Default + Deserialize<'de>,
-        {
-            type Value = ();
+impl<'de, T> Nullable<'de> for OptionSharedScalarSeed<'_, T>
+where
+    T: Default + Deserialize<'de>,
+{
+    const EXPECTED: &'static str = "null or a shared scalar pointer value";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or a shared scalar pointer value")
-            }
+    fn clear(self) {
+        *self.0 = None;
+    }
 
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let destination = self.0.get_or_insert_with(|| GoShared::new(T::default()));
-                let decoded = T::deserialize(deserializer)?;
-                *destination.write() = decoded;
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_option(SharedScalarVisitor(self.0))
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let destination = self.0.get_or_insert_with(|| GoShared::new(T::default()));
+        let decoded = T::deserialize(deserializer)?;
+        *destination.write() = decoded;
+        Ok(())
     }
 }
 
@@ -1126,72 +931,60 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct SharedPointerSliceVisitor<'a, T>(&'a mut GoSharedPointerSlice<T>);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de, T> Visitor<'de> for SharedPointerSliceVisitor<'_, T>
-        where
-            T: Default + GoJsonMerge,
-        {
-            type Value = ();
+impl<'de, T> Nullable<'de> for SharedPointerSliceSeed<'_, T>
+where
+    T: Default + GoJsonMerge,
+{
+    const EXPECTED: &'static str = "null or an array of shared nullable JSON objects";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or an array of shared nullable JSON objects")
+    fn clear(self) {
+        *self.0 = GoSharedPointerSlice::default();
+    }
+
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
+        let mut first_error = None;
+        let decoded_len = elements.len();
+        for (index, raw) in elements.into_iter().enumerate() {
+            // Go exposes/reuses the slot before decoding the element.
+            // That preserves the old len on a fatal return, reaches
+            // initialized pointers hidden between len and cap, and
+            // writes the old backing prefix before a later grow.
+            self.0.prepare_decode_slot(index);
+            if raw.get() == "null" {
+                self.0.set_decode_slot(index, None);
+                continue;
             }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = GoSharedPointerSlice::default();
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = GoSharedPointerSlice::default();
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
-                let mut first_error = None;
-                let decoded_len = elements.len();
-                for (index, raw) in elements.into_iter().enumerate() {
-                    // Go exposes/reuses the slot before decoding the element.
-                    // That preserves the old len on a fatal return, reaches
-                    // initialized pointers hidden between len and cap, and
-                    // writes the old backing prefix before a later grow.
-                    self.0.prepare_decode_slot(index);
-                    if raw.get() == "null" {
-                        self.0.set_decode_slot(index, None);
-                        continue;
-                    }
-                    let pointer = self.0.decode_slot(index).unwrap_or_else(|| {
-                        let pointer = GoShared::new(T::default());
-                        self.0.set_decode_slot(index, Some(pointer.clone()));
-                        pointer
-                    });
-                    let mut element = serde_json::Deserializer::from_str(raw.get());
-                    let result = pointer
-                        .write()
-                        .go_json_merge(&mut element)
-                        .and_then(|()| element.end());
-                    if let Err(error) = result {
-                        if is_fatal_json_error(&error) {
-                            return Err(serde::de::Error::custom(error));
-                        }
-                        first_error.get_or_insert_with(|| error.to_string());
-                        continue;
-                    }
-                }
-                self.0.finish_decode(decoded_len);
-                if let Some(error) = first_error {
+            let pointer = self.0.decode_slot(index).unwrap_or_else(|| {
+                let pointer = GoShared::new(T::default());
+                self.0.set_decode_slot(index, Some(pointer.clone()));
+                pointer
+            });
+            let mut element = serde_json::Deserializer::from_str(raw.get());
+            let result = pointer
+                .write()
+                .go_json_merge(&mut element)
+                .and_then(|()| element.end());
+            if let Err(error) = result {
+                if is_fatal_json_error(&error) {
                     return Err(serde::de::Error::custom(error));
                 }
-                Ok(())
+                first_error.get_or_insert_with(|| error.to_string());
+                continue;
             }
         }
-
-        deserializer.deserialize_option(SharedPointerSliceVisitor(self.0))
+        self.0.finish_decode(decoded_len);
+        if let Some(error) = first_error {
+            return Err(serde::de::Error::custom(error));
+        }
+        Ok(())
     }
 }
 
@@ -1226,61 +1019,49 @@ impl<'de> DeserializeSeed<'de> for SharedCiStringSliceSeed<'_> {
     where
         D: Deserializer<'de>,
     {
-        struct CiStringSliceVisitor<'a>(&'a mut GoSharedSlice<tidb_ast::CiString>);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de> Visitor<'de> for CiStringSliceVisitor<'_> {
-            type Value = ();
+impl<'de> Nullable<'de> for SharedCiStringSliceSeed<'_> {
+    const EXPECTED: &'static str = "null or an array of ast.CIStr values";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or an array of ast.CIStr values")
+    fn clear(self) {
+        *self.0 = GoSharedSlice::default();
+    }
+
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
+        let decoded_len = elements.len();
+        for (index, raw) in elements.into_iter().enumerate() {
+            let capacity = go_64_slice_decode_capacity(
+                self.0.capacity(),
+                index + 1,
+                32,
+                GoSliceElementLayout::PointerBearing,
+            );
+            self.0.prepare_decode_slot(index, capacity);
+            if raw.get() == "null" {
+                continue;
             }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = GoSharedSlice::default();
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = GoSharedSlice::default();
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
-                let decoded_len = elements.len();
-                for (index, raw) in elements.into_iter().enumerate() {
-                    let capacity = go_64_slice_decode_capacity(
-                        self.0.capacity(),
-                        index + 1,
-                        32,
-                        GoSliceElementLayout::PointerBearing,
-                    );
-                    self.0.prepare_decode_slot(index, capacity);
-                    if raw.get() == "null" {
-                        continue;
-                    }
-                    let mut result = Ok(());
-                    self.0.update(index, |value| {
-                        let mut element = serde_json::Deserializer::from_str(raw.get());
-                        result = value
-                            .go_json_merge(&mut element)
-                            .and_then(|()| element.end());
-                    });
-                    if let Err(error) = result {
-                        return Err(serde::de::Error::custom(format!(
-                            "{FATAL_JSON_ERROR_PREFIX}{error}"
-                        )));
-                    }
-                }
-                self.0.finish_decode(decoded_len);
-                Ok(())
+            let mut result = Ok(());
+            self.0.update(index, |value| {
+                let mut element = serde_json::Deserializer::from_str(raw.get());
+                result = value
+                    .go_json_merge(&mut element)
+                    .and_then(|()| element.end());
+            });
+            if let Err(error) = result {
+                return Err(serde::de::Error::custom(format!(
+                    "{FATAL_JSON_ERROR_PREFIX}{error}"
+                )));
             }
         }
-
-        deserializer.deserialize_option(CiStringSliceVisitor(self.0))
+        self.0.finish_decode(decoded_len);
+        Ok(())
     }
 }
 
@@ -1299,61 +1080,49 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct ValueSliceVisitor<'a, T>(&'a mut Option<Vec<T>>);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de, T> Visitor<'de> for ValueSliceVisitor<'_, T>
-        where
-            T: Default + Deserialize<'de>,
-        {
-            type Value = ();
+impl<'de, T> Nullable<'de> for OptionValueSliceSeed<'_, T>
+where
+    T: Default + Deserialize<'de>,
+{
+    const EXPECTED: &'static str = "null or an array of JSON values";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or an array of JSON values")
-            }
+    fn clear(self) {
+        *self.0 = None;
+    }
 
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
-                let mut existing = self.0.take().unwrap_or_default().into_iter();
-                let mut decoded = Vec::with_capacity(elements.len());
-                let mut first_error = None;
-                for raw in elements {
-                    let mut value = existing.next().unwrap_or_default();
-                    if raw.get() != "null" {
-                        let mut element = serde_json::Deserializer::from_str(raw.get());
-                        match T::deserialize(&mut element).and_then(|value| {
-                            element.end()?;
-                            Ok(value)
-                        }) {
-                            Ok(element_value) => value = element_value,
-                            Err(error) => {
-                                first_error.get_or_insert_with(|| error.to_string());
-                            }
-                        }
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
+        let mut existing = self.0.take().unwrap_or_default().into_iter();
+        let mut decoded = Vec::with_capacity(elements.len());
+        let mut first_error = None;
+        for raw in elements {
+            let mut value = existing.next().unwrap_or_default();
+            if raw.get() != "null" {
+                let mut element = serde_json::Deserializer::from_str(raw.get());
+                match T::deserialize(&mut element).and_then(|value| {
+                    element.end()?;
+                    Ok(value)
+                }) {
+                    Ok(element_value) => value = element_value,
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| error.to_string());
                     }
-                    decoded.push(value);
                 }
-                *self.0 = Some(decoded);
-                if let Some(error) = first_error {
-                    return Err(serde::de::Error::custom(error));
-                }
-                Ok(())
             }
+            decoded.push(value);
         }
-
-        deserializer.deserialize_option(ValueSliceVisitor(self.0))
+        *self.0 = Some(decoded);
+        if let Some(error) = first_error {
+            return Err(serde::de::Error::custom(error));
+        }
+        Ok(())
     }
 }
 
@@ -1371,75 +1140,64 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct ObjectSliceVisitor<'a, T>(&'a mut Option<Vec<T>>);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de, T> Visitor<'de> for ObjectSliceVisitor<'_, T>
-        where
-            T: Default + GoJsonMerge,
-        {
-            type Value = ();
+impl<'de, T> Nullable<'de> for OptionObjectSliceSeed<'_, T>
+where
+    T: Default + GoJsonMerge,
+{
+    const EXPECTED: &'static str = "null or an array of JSON objects";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or an array of JSON objects")
-            }
+    fn clear(self) {
+        *self.0 = None;
+    }
 
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
-                let mut existing = self.0.take().unwrap_or_default().into_iter();
-                let mut decoded = Vec::with_capacity(elements.len());
-                let mut first_error = None;
-                for raw in elements {
-                    let mut value = existing.next().unwrap_or_default();
-                    if raw.get() != "null" {
-                        let mut element = serde_json::Deserializer::from_str(raw.get());
-                        if let Err(error) = value
-                            .go_json_merge(&mut element)
-                            .and_then(|()| element.end())
-                        {
-                            if is_fatal_json_error(&error) {
-                                decoded.push(value);
-                                *self.0 = Some(decoded);
-                                return Err(serde::de::Error::custom(error));
-                            }
-                            first_error.get_or_insert_with(|| error.to_string());
-                        }
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
+        let mut existing = self.0.take().unwrap_or_default().into_iter();
+        let mut decoded = Vec::with_capacity(elements.len());
+        let mut first_error = None;
+        for raw in elements {
+            let mut value = existing.next().unwrap_or_default();
+            if raw.get() != "null" {
+                let mut element = serde_json::Deserializer::from_str(raw.get());
+                if let Err(error) = value
+                    .go_json_merge(&mut element)
+                    .and_then(|()| element.end())
+                {
+                    if is_fatal_json_error(&error) {
+                        decoded.push(value);
+                        *self.0 = Some(decoded);
+                        return Err(serde::de::Error::custom(error));
                     }
-                    decoded.push(value);
+                    first_error.get_or_insert_with(|| error.to_string());
                 }
-                *self.0 = Some(decoded);
-                if let Some(error) = first_error {
-                    return Err(serde::de::Error::custom(error));
-                }
-                Ok(())
             }
+            decoded.push(value);
         }
-
-        deserializer.deserialize_option(ObjectSliceVisitor(self.0))
+        *self.0 = Some(decoded);
+        if let Some(error) = first_error {
+            return Err(serde::de::Error::custom(error));
+        }
+        Ok(())
     }
 }
 
 /// Merges a JSON object into an aliasable Go `map[string]V`, retaining the
 /// existing map allocation and its entries when the incoming object omits a
 /// key. JSON null clears the map pointer.
-pub(crate) struct OptionSharedGoStringMapMergeSeed<'a, V>(
-    pub(crate) &'a mut Option<GoShared<BTreeMap<String, V>>>,
+pub(crate) struct OptionSharedGoStringMapMergeSeed<'a, K, V>(
+    pub(crate) &'a mut Option<GoShared<BTreeMap<K, V>>>,
 );
 
-impl<'de, V> DeserializeSeed<'de> for OptionSharedGoStringMapMergeSeed<'_, V>
+impl<'de, K, V> DeserializeSeed<'de> for OptionSharedGoStringMapMergeSeed<'_, K, V>
 where
+    K: Ord + Deserialize<'de>,
     V: Default + Deserialize<'de>,
 {
     type Value = ();
@@ -1448,14 +1206,15 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct SharedMapVisitor<'a, V> {
-            destination: &'a mut Option<GoShared<BTreeMap<String, V>>>,
-            marker: PhantomData<V>,
+        struct SharedMapVisitor<'a, K, V> {
+            destination: &'a mut Option<GoShared<BTreeMap<K, V>>>,
+            marker: PhantomData<(K, V)>,
         }
 
-        impl<'de, V> Visitor<'de> for SharedMapVisitor<'_, V>
+        impl<'de, K, V> Visitor<'de> for SharedMapVisitor<'_, K, V>
         where
-            V: Default + Deserialize<'de>,
+            K: Ord + Deserialize<'de>,
+    V: Default + Deserialize<'de>,
         {
             type Value = ();
 
@@ -1489,7 +1248,7 @@ where
                     .get_or_insert_with(|| GoShared::new(BTreeMap::new()));
                 let mut destination = destination.write();
                 let mut first_error = None;
-                while let Some(key) = map.next_key::<String>()? {
+                while let Some(key) = map.next_key::<K>()? {
                     let mut value = V::default();
                     match map.next_value_seed(NullDefaultSeed(&mut value)) {
                         Ok(()) => {
@@ -1516,7 +1275,7 @@ where
 }
 
 /// Consumes one unknown JSON field, matching Go's default unknown-field rule.
-pub(crate) fn ignore_unknown<'de, A>(map: &mut A) -> Result<(), A::Error>
+pub fn ignore_unknown<'de, A>(map: &mut A) -> Result<(), A::Error>
 where
     A: MapAccess<'de>,
 {

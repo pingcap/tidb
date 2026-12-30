@@ -159,35 +159,6 @@ pub fn vec_eval_bool<C: Columns>(
     filter_physical_rows(ctx, vec_enabled, filters, input, selected, nulls, false)
 }
 
-/// Go `VecEvalBool` on a uniquely held chunk without cloning input columns.
-pub fn vec_eval_bool_in_place<C: Columns>(
-    ctx: &C,
-    vec_enabled: bool,
-    filters: &[Expression],
-    input: &mut Chunk,
-    selected: Vec<bool>,
-    nulls: Vec<bool>,
-) -> Result<(Vec<bool>, Vec<bool>), EvalError> {
-    filter_physical_rows_in_place_with_eval(
-        ctx,
-        vec_enabled,
-        filters,
-        input,
-        selected,
-        nulls,
-        false,
-        |filter, field, ctx, chunk, result| {
-            crate::scalar_function::vec_eval::eval_into(
-                filter,
-                field.eval_type(),
-                ctx,
-                chunk,
-                result,
-            )
-        },
-    )
-}
-
 /// Restores the caller's original selection vector on every exit path
 /// (normal return, error, or panic), mirroring Go `VecEvalBool`'s
 /// `defer input.SetSel(oldSel)`.
@@ -844,7 +815,7 @@ mod tests {
             None
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
             assert_eq!(order, 0);
             self.reads.set(self.reads.get() + 1);
             self.value.clone()
@@ -968,7 +939,7 @@ mod tests {
     fn constant_batch_error_preserves_input_owners_and_skips_empty_input() {
         let suite = EvaluatorSuite::new(vec![input_column(0), parameter(long())], false);
         for rows in [0, 3] {
-            let error = EvalError::Unsupported("unbound prepared parameter");
+            let error = EvalError::ParamIndexExceedParamCounts;
             let ctx = CountedParameter {
                 value: Err(error.clone()),
                 reads: Cell::new(0),
@@ -1046,7 +1017,7 @@ mod tests {
             }
         }
         let ctx = CountedParameter {
-            value: Err(EvalError::Unsupported("unbound prepared parameter")),
+            value: Err(EvalError::ParamIndexExceedParamCounts),
             reads: Cell::new(0),
         };
         let mut input = Chunk::new_chunk_with_capacity(&[long()], 1);
@@ -1208,7 +1179,7 @@ mod tests {
             None
         }
 
-        fn get_uservar(&self, name: &str) -> Option<Datum> {
+        fn get_user_var_val(&self, name: &str) -> Option<Datum> {
             self.0.get(&name.to_ascii_lowercase())
         }
 

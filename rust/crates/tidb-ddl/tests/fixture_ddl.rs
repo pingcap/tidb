@@ -211,8 +211,6 @@ impl ExecutorStore for FixtureDdl<'_> {
     fn open_meta(&self) -> Result<StatementMeta<MetaStore>, MysqlError> {
         Ok(StatementMeta {
             snapshot: (**self.store.lock().unwrap()).clone(),
-            start_ts: self.start_ts,
-            upgrading: self.upgrading,
             transaction: None,
         })
     }
@@ -228,6 +226,10 @@ impl ExecutorStore for FixtureDdl<'_> {
         _context: &dyn DdlSessionContext,
         mut spec: JobSpec,
     ) -> Result<ClusterDdlReport, MysqlError> {
+        // Go `SubmitBatch`'s admission.
+        let bdr_role = tidb_infoschema::cluster_catalog::MetaSnapshot::get(&mut **self.store.lock().unwrap(), &tidb_meta::key::bdr_role_kv_key()).unwrap().unwrap_or_default();
+        tidb_ddl_jobsubmit::prepare_spec_for_submit(&mut spec, self.start_ts, &bdr_role, self.upgrading)
+            .map_err(|error| self.refuse(error.into()))?;
         self.submitted.lock().unwrap().push(spec.job.type_);
         if let Some(error) = &self.job_error {
             return Err(error.clone());
@@ -289,7 +291,7 @@ impl ExecutorStore for FixtureDdl<'_> {
         1
     }
 
-    fn tiflash_store_count(&self) -> Result<u64, String> {
+    fn get_tiflash_store_count(&self) -> Result<u64, String> {
         Ok(self.tiflash_stores)
     }
 

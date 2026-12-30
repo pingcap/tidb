@@ -67,14 +67,9 @@ pub static ERR_TOO_MANY_DATA_FILES: LazyLock<TerrorError> = LazyLock::new(|| {
 pub fn is_kv_disk_full_error(err: &(dyn Error + 'static)) -> bool {
     // Go `goerrors.Is(err, ErrKVDiskFull)`, then `goerrors.As(err, &tErr)` and
     // `errors.Cause`: the first `*errors.Error` along the chain decides.
-    let mut cause = Some(err);
-    while let Some(error) = cause {
-        if let Some(t_err) = error.downcast_ref::<TerrorError>() {
-            return t_err.id() == ERR_KV_DISK_FULL.id();
-        }
-        cause = error.source();
-    }
-    false
+    tidb_terror::error_chain(err)
+        .find_map(|error| error.downcast_ref::<TerrorError>())
+        .is_some_and(|t_err| t_err.id() == ERR_KV_DISK_FULL.id())
 }
 
 /// Go `HTTPStatusError`: a nextgen write or ingest request failed with a

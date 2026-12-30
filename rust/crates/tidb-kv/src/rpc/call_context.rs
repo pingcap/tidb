@@ -27,14 +27,16 @@ struct RpcInterceptorCtxKey;
 struct ClientScopeKey;
 
 /// client-go `interceptor.WithRPCInterceptor`: `ctx` with the statement's
-/// RPC interceptor bound (an unset option leaves `ctx` as it is).
+/// RPC interceptor bound. An unset option leaves `ctx` as it is, and so does
+/// one that passes through now: Go gives a statement no `KvExecCounter` while
+/// Top SQL is off.
 #[must_use]
 pub fn with_rpc_interceptor(ctx: &Context, interceptor: crate::option::RpcInterceptorOption) -> Context {
     match interceptor.0 {
-        Some(interceptor) => {
+        Some(interceptor) if !interceptor.is_passthrough() => {
             Context::with_value::<RpcInterceptorCtxKey, tikv_client::RpcInterceptorHandle>(ctx, interceptor)
         }
-        None => ctx.clone(),
+        _ => ctx.clone(),
     }
 }
 

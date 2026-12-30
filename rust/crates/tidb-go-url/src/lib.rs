@@ -16,7 +16,7 @@ mod parse;
 mod values;
 
 pub use escape::{path_escape, path_escape_string, path_unescape, query_escape, query_escape_string, query_unescape};
-pub use parse::{parse, parse_request_uri};
+pub use parse::{parse};
 pub use values::{parse_query, Values};
 
 use std::borrow::Cow;

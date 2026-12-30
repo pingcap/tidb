@@ -22,42 +22,26 @@ use super::*;
 /// 1846 lands as an error-level warning.
 pub(super) fn resolve_alter_algorithm(
     spec: &tidb_ast::AlterTableAction,
-    specify: tidb_ast::AlterTableAlgorithm,
+    specify: tidb_ast::AlgorithmType,
     context: &dyn DdlSessionContext,
-) -> Result<(), DdlAdmissionError> {
-    use tidb_ast::{AlterTableAction, AlterTableAlgorithm};
-    fn name(algorithm: AlterTableAlgorithm) -> &'static str {
-        match algorithm {
-            AlterTableAlgorithm::Default => "DEFAULT",
-            AlterTableAlgorithm::Copy => "COPY",
-            AlterTableAlgorithm::Inplace => "INPLACE",
-            AlterTableAlgorithm::Instant => "INSTANT",
-        }
-    }
-    fn rank(algorithm: AlterTableAlgorithm) -> u8 {
-        match algorithm {
-            AlterTableAlgorithm::Default => 0,
-            AlterTableAlgorithm::Copy => 1,
-            AlterTableAlgorithm::Inplace => 2,
-            AlterTableAlgorithm::Instant => 3,
-        }
-    }
+) -> Result<(), tidb_terror::MysqlError> {
+    use tidb_ast::{AlterTableAction, AlgorithmType};
     let supported = match spec {
         AlterTableAction::AddIndexConstraint(_)
         | AlterTableAction::AddForeignKey(_)
-        | AlterTableAction::AddCheck(_) => AlterTableAlgorithm::Inplace,
-        _ => AlterTableAlgorithm::Instant,
+        | AlterTableAction::AddCheck(_) => AlgorithmType::Inplace,
+        _ => AlgorithmType::Instant,
     };
-    if specify == AlterTableAlgorithm::Default || specify == supported {
+    if specify == AlgorithmType::Default || specify == supported {
         return Ok(());
     }
     let message = format!(
         "ALGORITHM={specify} is not supported. Reason: Cannot alter table by {specify}. Try ALGORITHM={supported}.",
-        specify = name(specify),
-        supported = name(supported),
+        specify = specify.sql(),
+        supported = supported.sql(),
     );
-    if rank(specify) > rank(supported) {
-        return Err(DdlAdmissionError::from_terror(
+    if specify > supported {
+        return Err(tidb_terror::MysqlError::from_terror(
             &tidb_dbterror::ERR_ALTER_OPERATION_NOT_SUPPORTED.gen_with_stack(message),
         ));
     }

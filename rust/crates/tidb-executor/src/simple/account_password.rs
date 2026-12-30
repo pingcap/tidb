@@ -96,10 +96,6 @@ fn build_additional_password_entry(old_pwd: &str, user: &str, host: &str) -> Res
     Ok(format!("\"additional_password\": {}", tidb_goruntime::go_json_literal(old_pwd)))
 }
 
-fn specific_access_denied(privilege: &'static str) -> DriverError {
-    DriverError::from(tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&[privilege.into()]))
-}
-
 fn dual_password_unsupported(plugin: &str) -> DriverError {
     DriverError::from(tidb_terror::MysqlError::unknown(format!(
         "Dual password is not supported for users authenticating with plugin '{plugin}'"
@@ -149,7 +145,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         let synthetic_specs;
         let specs: &[tidb_ast::CreateUserSpec] =
             if alter.user_function_auth.is_some() || alter.user_function_dual_password.is_some() {
-                let (user, host) = self.own_account()?;
+                let (user, host) = super::account::own_account(self.current_identity())?;
                 synthetic_specs = [tidb_ast::CreateUserSpec {
                     user: tidb_ast::UserSpec { current_user: false, user, host },
                     auth: alter.user_function_auth.clone().map(tidb_ast::CreateUserAuth::By),
@@ -228,13 +224,13 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             let need_admin_priv_check = !(alter_current_user && alter_password) && !self_service_dual_pwd;
             let may_alter_users = has_create_user_priv || has_system_schema_priv;
             if need_admin_priv_check && !may_alter_users {
-                return Err(specific_access_denied("CREATE USER"));
+                return Err(DriverError::from(tidb_plannererrors::specific_access_denied("CREATE USER")));
             }
             if self_service_dual_pwd
                 && !may_alter_users
                 && !self.has_dynamic_privilege("APPLICATION_PASSWORD_ADMIN", false)
             {
-                return Err(specific_access_denied("APPLICATION_PASSWORD_ADMIN"));
+                return Err(DriverError::from(tidb_plannererrors::specific_access_denied("APPLICATION_PASSWORD_ADMIN")));
             }
             if !exists {
                 failed_users.push(format!("'{user}'@'{host}'"));
@@ -378,7 +374,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             if let Some(count) = max_user_connections {
                 // need `CREATE USER` privilege for the operation of modifying max_user_connections.
                 if !has_create_user_priv {
-                    return Err(specific_access_denied("CREATE USER"));
+                    return Err(DriverError::from(tidb_plannererrors::specific_access_denied("CREATE USER")));
                 }
                 fields.push(format!("max_user_connections={count}"));
             }
@@ -535,7 +531,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 tidb_mysql::SelectPriv,
             )
         {
-            let (caller, caller_host) = self.own_account()?;
+            let (caller, caller_host) = super::account::own_account(self.current_identity())?;
             return Err(DriverError::from(tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&["SELECT".into(), caller.into(), caller_host.into(), (tidb_mysql::consts::UserTable.to_owned()).into()])));
         }
         let row = self.show_create_user_row(&user, &host)?;
@@ -612,15 +608,12 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             ),
         )?;
         let require_clause = match require_rows.as_slice() {
-            [row] => tidb_privilege::global_priv_require_str(&super::account_tables::datum_text(&row[0])),
+            [row] => tidb_privilege::global_priv_require_str(&row[0].text().unwrap_or_default()),
             _ => "NONE".to_owned(),
         };
         // Go: the account's user and host are escaped as identifiers.
         let sql_mode = self.session_vars().sql_mode();
-        let escape = |value: &str| {
-            String::from_utf8(tidb_stringutil::escape(value.as_bytes(), sql_mode))
-                .expect("quoting UTF-8 preserves UTF-8")
-        };
+        let escape = |value: &str| tidb_stringutil::escape(value, sql_mode);
         let account = format!("{}@{}", escape(&user), escape(&host));
         let show_str = format!(
             "CREATE USER {account} IDENTIFIED WITH '{plugin}'{auth_clause} REQUIRE {require_clause}{token_issuer}{max_user_connections} {expire_clause} ACCOUNT {account_clause} PASSWORD HISTORY {history} PASSWORD REUSE INTERVAL {reuse_interval}{failed_login_attempts}{password_lock_time}{attribute_clause}"
@@ -699,7 +692,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 }
                 (spec.user.clone(), spec.host.clone())
             }
-            _ => self.own_account()?,
+            _ => super::account::own_account(self.current_identity())?,
         };
         // Self-service SET PASSWORD ... RETAIN CURRENT PASSWORD requires
         // APPLICATION_PASSWORD_ADMIN (CREATE USER or the UPDATE privilege on
@@ -714,7 +707,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                     tidb_mysql::UpdatePriv,
                 ))
         {
-            return Err(specific_access_denied("APPLICATION_PASSWORD_ADMIN"));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("APPLICATION_PASSWORD_ADMIN")));
         }
         let Some((auth_plugin, current_auth_string)) = self.user_exists_internal(&user, &host)? else {
             return Err(DriverError::from(tidb_exeerrors::ERR_PASSWORD_NO_MATCH.gen_with_stack_by_args(&[])));

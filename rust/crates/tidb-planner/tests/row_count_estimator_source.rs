@@ -49,7 +49,7 @@ use tidb_charset::Collation;
 use tidb_planner_cardinality::row_count_estimator::{equal_row_count_on_column, get_index_row_count_for_stats_v2, get_row_count_by_column_ranges, ColumnRange, EstimatorOptions};
 use tidb_planner_property::stats_info::IndexRowCounts;
 use tidb_ranger::Range;
-use tidb_stats::cmsketch::{encode_integer_datum_value, CmsSketch, TopN};
+use tidb_stats::cmsketch::{query_value, CmsSketch, TopN};
 use tidb_stats::histogram::{Bucket, Histogram};
 
 const REALTIME: i64 = 127;
@@ -882,7 +882,7 @@ fn column_v1() -> tidb_stats::column::Column {
     let mut cms = CmsSketch::new(5, 2048);
     for (value, count) in V1_CMS_INSERTS {
         let encoded =
-            encode_integer_datum_value(&Datum::Int(*value)).expect("integer datums always encode");
+            tidb_codec::encode_value(&[Datum::Int(*value)]).expect("integer datums always encode");
         cms.insert_bytes_by_count(&encoded, *count);
     }
     tidb_stats::column::Column {
@@ -911,8 +911,7 @@ fn source_v1_cmsketch_queries_match_go() {
         (500, 0),
         (-7, 0),
     ] {
-        let got = cms
-            .query_integer_datum(None, &Datum::Int(value))
+        let got = query_value(Some(cms), None, &Datum::Int(value), None)
             .expect("integer datums always encode");
         assert_eq!(got, want, "CMSketch query for {value}");
     }

@@ -14,14 +14,14 @@
 
 //! Go `pkg/ttl/ttlworker/job.go`.
 
-use tidb_datatype::Datum;
+use tidb_sqlescape::SqlArg;
 use tidb_timer::go_time::GoTime;
 use tidb_ttl::cache::table::PhysicalTable;
 use tidb_ttl::cache::ttlstatus::JobStatus;
 use tidb_ttl::session::{SessionError, TxnMode};
 
 use crate::job_manager::TtlSummary;
-use crate::{str_arg, wrap_execute_sql, Result, Session};
+use crate::{wrap_execute_sql, Result, Session};
 
 /// Go `finishJobTemplate`.
 pub const FINISH_JOB_TEMPLATE: &str = "UPDATE mysql.tidb_ttl_table_status
@@ -71,63 +71,63 @@ pub const FINISH_JOB_HISTORY_TEMPLATE: &str = "UPDATE mysql.tidb_ttl_job_history
 	WHERE job_id = %?";
 
 /// Go `finishJobSQL`.
-pub fn finish_job_sql(table_id: i64, finish_time: &GoTime, summary: &str, job_id: &str) -> (&'static str, Vec<Datum>) {
+pub fn finish_job_sql<'a>(table_id: i64, finish_time: &GoTime, summary: &'a str, job_id: &'a str) -> (&'static str, Vec<SqlArg<'a>>) {
     (
         FINISH_JOB_TEMPLATE,
         vec![
-            str_arg(&finish_time.format_date_time()),
-            str_arg(summary),
-            Datum::new_int(table_id),
-            str_arg(job_id),
+            SqlArg::from(finish_time.format_date_time()),
+            SqlArg::from(summary),
+            SqlArg::Signed(table_id),
+            SqlArg::from(job_id),
         ],
     )
 }
 
 /// Go `removeTaskForJob`.
-pub fn remove_task_for_job(job_id: &str) -> (&'static str, Vec<Datum>) {
-    (REMOVE_TASK_FOR_JOB_TEMPLATE, vec![str_arg(job_id)])
+pub fn remove_task_for_job<'a>(job_id: &'a str) -> (&'static str, Vec<SqlArg<'a>>) {
+    (REMOVE_TASK_FOR_JOB_TEMPLATE, vec![SqlArg::from(job_id)])
 }
 
 /// Go `createJobHistorySQL`.
-pub fn create_job_history_sql(
-    job_id: &str,
-    tbl: &PhysicalTable,
+pub fn create_job_history_sql<'a>(
+    job_id: &'a str,
+    tbl: &'a PhysicalTable,
     expire: &GoTime,
     now: &GoTime,
-) -> (&'static str, Vec<Datum>) {
+) -> (&'static str, Vec<SqlArg<'a>>) {
     let partition_name = if tbl.partition.original().is_empty() {
-        Datum::Null
+        SqlArg::Null
     } else {
-        str_arg(tbl.partition.original())
+        SqlArg::from(tbl.partition.original())
     };
     (
         CREATE_JOB_HISTORY_ROW_TEMPLATE,
         vec![
-            str_arg(job_id),
-            Datum::new_int(tbl.id),
-            Datum::new_int(tbl.table_info.read().id),
-            str_arg(tbl.schema.original()),
-            str_arg(&tbl.name_original()),
+            SqlArg::from(job_id),
+            SqlArg::Signed(tbl.id),
+            SqlArg::Signed(tbl.table_info.read().id),
+            SqlArg::from(tbl.schema.original()),
+            SqlArg::from(tbl.name_original()),
             partition_name,
-            str_arg(&now.format_date_time()),
-            str_arg(&expire.format_date_time()),
-            str_arg(JobStatus::RUNNING),
+            SqlArg::from(now.format_date_time()),
+            SqlArg::from(expire.format_date_time()),
+            SqlArg::from(JobStatus::RUNNING),
         ],
     )
 }
 
 /// Go `finishJobHistorySQL`.
-pub fn finish_job_history_sql(job_id: &str, finish_time: &GoTime, summary: &TtlSummary) -> (&'static str, Vec<Datum>) {
+pub fn finish_job_history_sql<'a>(job_id: &'a str, finish_time: &GoTime, summary: &'a TtlSummary) -> (&'static str, Vec<SqlArg<'a>>) {
     (
         FINISH_JOB_HISTORY_TEMPLATE,
         vec![
-            str_arg(&finish_time.format_date_time()),
-            str_arg(&summary.summary_text),
-            Datum::UInt(summary.total_rows),
-            Datum::UInt(summary.success_rows),
-            Datum::UInt(summary.error_rows),
-            str_arg(JobStatus::FINISHED),
-            str_arg(job_id),
+            SqlArg::from(finish_time.format_date_time()),
+            SqlArg::from(&summary.summary_text),
+            SqlArg::Unsigned(summary.total_rows),
+            SqlArg::Unsigned(summary.success_rows),
+            SqlArg::Unsigned(summary.error_rows),
+            SqlArg::from(JobStatus::FINISHED),
+            SqlArg::from(job_id),
         ],
     )
 }
@@ -161,7 +161,7 @@ impl TtlJob {
         // even when it's canceled, we'll need to update the states, so use another context
         se.run_in_txn(&tidb_gocontext::Context::background(), 
             &mut || {
-                let execute = |(sql, args): (&str, Vec<Datum>)| {
+                let execute = |(sql, args): (&str, Vec<SqlArg<'_>>)| {
                     se.execute_sql(&tidb_gocontext::Context::background(), sql, &args)
                         .map(drop)
                         .map_err(|err| SessionError(wrap_execute_sql(err, sql)))

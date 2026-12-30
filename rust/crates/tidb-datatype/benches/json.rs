@@ -21,7 +21,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use tidb_datatype::{
-    decode_escaped_unicode, merge_binary_json, merge_patch_binary_json, BinaryJSON,
+    merge_binary_json, merge_patch_binary_json, unquote_json_string, BinaryJSON,
 };
 
 const ITERATIONS: usize = 10_000;
@@ -47,7 +47,7 @@ fn main() {
 
     measure("BenchmarkDecodeEscapedUnicode", || {
         black_box(
-            decode_escaped_unicode(black_box(b"D83DDE0A"))
+            unquote_json_string(black_box("\\uD83D\\uDE0A"))
                 .expect("static escaped Unicode benchmark input"),
         );
     });

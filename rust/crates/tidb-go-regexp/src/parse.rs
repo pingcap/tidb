@@ -310,7 +310,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn invalid_range(text: &str) -> String {
+pub(crate) fn invalid_range(text: &str) -> String {
     format!("invalid character class range: `{text}`")
 }
 

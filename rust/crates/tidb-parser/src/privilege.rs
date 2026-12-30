@@ -72,11 +72,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::ON)?;
         let local_user = self.parse_user_spec()?;
         self.expect_kw(kw::TO)?;
-        let mut external_users = vec![self.parse_user_spec()?];
-        while self.is_op(",") {
-            self.advance();
-            external_users.push(self.parse_user_spec()?);
-        }
+        let external_users = self.parse_comma_list(Self::parse_user_spec)?;
         let with_grant = self.parse_with_grant_option_opt()?;
         Ok(GrantProxyStmt {
             local_user,
@@ -126,11 +122,7 @@ impl<'sql> Parser<'sql> {
         let object_type = self.parse_grant_object_type();
         let level = self.parse_grant_level()?;
         self.expect_kw(kw::TO)?;
-        let mut users = vec![self.parse_create_user_spec()?];
-        while self.is_op(",") {
-            self.advance();
-            users.push(self.parse_create_user_spec()?);
-        }
+        let users = self.parse_comma_list(Self::parse_create_user_spec)?;
         let tls_options = if self.is_kw(kw::REQUIRE) {
             self.advance();
             self.parse_require_list()?
@@ -149,12 +141,7 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_username_list(&mut self) -> PResult<Vec<tidb_ast::UserSpec>> {
-        let mut users = vec![self.parse_user_spec()?];
-        while self.is_op(",") {
-            self.advance();
-            users.push(self.parse_user_spec()?);
-        }
-        Ok(users)
+        self.parse_comma_list(Self::parse_user_spec)
     }
 
     /// Go `RevokeStmt` and `RevokeRoleStmt`. `REVOKE ALL, GRANT OPTION FROM
@@ -189,11 +176,7 @@ impl<'sql> Parser<'sql> {
         let object_type = self.parse_grant_object_type();
         let level = self.parse_grant_level()?;
         self.expect_kw(kw::FROM)?;
-        let mut users = vec![self.parse_create_user_spec()?];
-        while self.is_op(",") {
-            self.advance();
-            users.push(self.parse_create_user_spec()?);
-        }
+        let users = self.parse_comma_list(Self::parse_create_user_spec)?;
         Ok(AdminStmt::Revoke(Box::new(RevokeStmt {
             privileges: self.convert_to_priv(items)?,
             object_type,
@@ -204,12 +187,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `RoleOrPrivElemList`.
     fn parse_role_or_priv_list(&mut self) -> PResult<Vec<RoleOrPriv>> {
-        let mut items = vec![self.parse_role_or_priv()?];
-        while self.is_op(",") {
-            self.advance();
-            items.push(self.parse_role_or_priv()?);
-        }
-        Ok(items)
+        self.parse_comma_list(Self::parse_role_or_priv)
     }
 
     /// The error of a finished statement; a token that cannot follow it comes
@@ -359,11 +337,7 @@ impl<'sql> Parser<'sql> {
         let mut columns = Vec::new();
         if self.is_op("(") {
             self.advance();
-            columns.push(self.parse_column_name()?);
-            while self.is_op(",") {
-                self.advance();
-                columns.push(self.parse_column_name()?);
-            }
+            columns = self.parse_comma_list(Self::parse_column_name)?;
             self.expect_op(")")?;
         }
         Ok(RoleOrPriv::Privilege(GrantPrivilege {

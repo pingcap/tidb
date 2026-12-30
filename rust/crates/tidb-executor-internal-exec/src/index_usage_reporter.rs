@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use tikv_client::CmdType;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_expr::schema::Schema;
@@ -69,7 +70,7 @@ impl<'a> IndexUsageReporter<'a> {
         let Some(collector) = self.collector else {
             return;
         };
-        let Some(table_rows) = real_table_row_count(stats) else {
+        let Some(table_rows) = get_table_row_count(stats) else {
             return;
         };
         let (kv_requests, accessed_rows) = self
@@ -125,7 +126,7 @@ impl<'a> IndexUsageReporter<'a> {
         let Some(collector) = self.collector else {
             return;
         };
-        let table_rows = real_table_row_count(stats).unwrap_or(i32::MAX as u64);
+        let table_rows = get_table_row_count(stats).unwrap_or(i32::MAX as u64);
         collector.update(
             logical_table_id,
             index_id,
@@ -136,7 +137,7 @@ impl<'a> IndexUsageReporter<'a> {
 
 /// Go `getTableRowCount`: the statement's `UsedStatsInfo` entry, unless its
 /// statistics were pseudo (`Version == PseudoVersion`).
-fn real_table_row_count(stats: Option<&SharedUsedStatsInfo>) -> Option<u64> {
+fn get_table_row_count(stats: Option<&SharedUsedStatsInfo>) -> Option<u64> {
     let stats = stats?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if stats.version == 0 {
         return None;
@@ -159,15 +160,6 @@ pub fn get_cluster_index_id(table: &TableCommon) -> Option<i64> {
             .find(|index| index.clustered_primary)
             .map_or(0, |index| index.read().id),
     )
-}
-
-/// Which point read a point executor's snapshot statistics came from.
-#[derive(Clone, Copy)]
-pub enum PointCommand {
-    /// `PointGet`.
-    Get,
-    /// `BatchPointGet`.
-    BatchGet,
 }
 
 /// A point reader's own `SnapshotRuntimeStats` (Go `runtimeStatsWithSnapshot`),
@@ -201,7 +193,7 @@ pub struct PointIndexUsageExec {
     stats: Option<SharedUsedStatsInfo>,
     collector: Option<Arc<StmtIndexUsageCollector>>,
     index_id: Option<i64>,
-    command: PointCommand,
+    command: CmdType,
     snapshot_stats: Option<PointSnapshotStats>,
     /// Whether `Close` already returned the snapshot to the transaction's
     /// own statistics; Go installs the reader's stats once, in `Init`.
@@ -220,7 +212,7 @@ impl PointIndexUsageExec {
         stats: Option<SharedUsedStatsInfo>,
         collector: Option<Arc<StmtIndexUsageCollector>>,
         index_id: Option<i64>,
-        command: PointCommand,
+        command: CmdType,
         snapshot_stats: Option<PointSnapshotStats>,
     ) -> Self {
         Self {
@@ -247,15 +239,13 @@ impl PointIndexUsageExec {
         // Go `GetCmdRPCCount(CmdGet / CmdBatchGet)` of the reader's own
         // stats; without them, the RPCs the transaction's stats saw since open.
         let kv_requests = match &self.snapshot_stats {
-            Some(snapshot) => snapshot.stats.rpc_count(match self.command {
-                PointCommand::Get => tikv_client::SnapshotRpcCommand::Get,
-                PointCommand::BatchGet => tikv_client::SnapshotRpcCommand::BatchGet,
-            }),
+            Some(snapshot) => snapshot.stats.rpc_count(self.command),
             None => {
                 let after = self.store.as_mut().map_or(self.before, |store| store.point_rpc_counts());
-                match self.command {
-                    PointCommand::Get => after.0.wrapping_sub(self.before.0),
-                    PointCommand::BatchGet => after.1.wrapping_sub(self.before.1),
+                if self.command == CmdType::Get {
+                    after.0.wrapping_sub(self.before.0)
+                } else {
+                    after.1.wrapping_sub(self.before.1)
                 }
             }
         };
@@ -303,7 +293,7 @@ impl Executor for PointIndexUsageExec {
         let Some(PointIndexUsageRecreate { store, collector, snapshot_stats }) = recreate.index_usage.take() else {
             return false;
         };
-        if !matches!(self.command, PointCommand::Get) {
+        if !matches!(self.command, CmdType::Get) {
             return false;
         }
         self.store = Some(store);
@@ -317,7 +307,7 @@ impl Executor for PointIndexUsageExec {
     }
 
     fn kept_for_reuse(&mut self) -> bool {
-        if !matches!(self.command, PointCommand::Get) || !self.child.kept_for_reuse() {
+        if !matches!(self.command, CmdType::Get) || !self.child.kept_for_reuse() {
             return false;
         }
         self.store = None;

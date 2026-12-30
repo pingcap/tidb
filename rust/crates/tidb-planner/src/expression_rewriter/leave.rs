@@ -29,9 +29,9 @@ use tidb_expr::constant::Constant;
 use tidb_expr::constant_fold::ConstantFoldMode;
 use tidb_exprctx::context::JsonError;
 use tidb_expr::expression::{Expression, ScalarFunction};
-use tidb_expr::scalar_function::{binary_op_name, unary_op_name};
+use tidb_expr::scalar_function::unary_op_name;
 use tidb_exprctx::EvalError;
-use tidb_ast::{BinaryOp, Expr, GetFormatSelector, IsTarget, UnaryOp};
+use tidb_ast::{Op, Expr, GetFormatSelector, IsTarget, };
 use tidb_datatype::{
     Datum, EvalType, FieldType, FieldTypeCode,
 };
@@ -343,11 +343,11 @@ fn in_to_expression(
         let left = &args[0];
         let mut equalities = Vec::with_capacity(args.len() - 1);
         for right in &args[1..] {
-            equalities.push(compare(left, right, BinaryOp::Eq, resolver)?);
+            equalities.push(compare(left, right, Op::Eq, resolver)?);
         }
         let call = compose_conditions(equalities, "or", resolver);
         return if not {
-            new_function(unary_op_name(UnaryOp::Not), vec![call], resolver)
+            new_function(unary_op_name(Op::NotSymbol), vec![call], resolver)
         } else {
             Ok(call)
         };
@@ -411,16 +411,16 @@ fn between_to_expression(
     // then folds over two constants, so `'a' BETWEEN 'g' AND 'f'` is a
     // constant false and the scan becomes a TableDual. Only the
     // joining function is the rewriter's own `newFunction`.
-    let compare = |op: BinaryOp, left: Expression, right: Expression| {
-        let name = binary_op_name(op);
+    let compare = |op: Op, left: Expression, right: Expression| {
+        let name = op.name();
         let class = tidb_expr::builtin::funcs(name).expect("builtin.go registers the operator");
         expression_new_function(class, name, vec![left, right], resolver)
     };
-    let lower = compare(BinaryOp::Ge, value.clone(), low)?;
-    let upper = compare(BinaryOp::Le, value, high)?;
+    let lower = compare(Op::Ge, value.clone(), low)?;
+    let upper = compare(Op::Le, value, high)?;
     let function = new_function("and", vec![lower, upper], resolver)?;
     if not {
-        return new_function(unary_op_name(UnaryOp::Not), vec![function], resolver);
+        return new_function(unary_op_name(Op::NotSymbol), vec![function], resolver);
     }
     Ok(function)
 }
@@ -627,7 +627,7 @@ fn not_to_expression(
 
 /// `NOT` over a built call, through `newFunction`.
 fn negated(call: Expression, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
-    let name = unary_op_name(UnaryOp::Not);
+    let name = unary_op_name(Op::NotSymbol);
     let class = tidb_expr::builtin::funcs(name).expect("builtin_op.go registers NOT");
     class_function(class, name, vec![call], resolver)
 }
@@ -716,7 +716,7 @@ fn match_against_to_like(
         ));
     }
     let search_text = resolver.eval_constant(&against)?;
-    let search_text = match search_text {
+    let search_text = match &search_text {
         // NULL search yields NULL, which keeps three-valued logic under NOT.
         Datum::Null => {
             return Ok(Expression::Constant(Constant::new(
@@ -724,7 +724,7 @@ fn match_against_to_like(
                 FieldType::new(FieldTypeCode::Tiny),
             )));
         }
-        Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
+        Datum::String(_) => search_text.get_string().into_owned(),
         _ => {
             return Err(EvalError::NotImplemented(
                 "MATCH...AGAINST with non-string search expression".into(),
@@ -779,12 +779,12 @@ fn match_against_to_builtin(
 }
 
 fn binary_expression(
-    op: BinaryOp,
+    op: Op,
     left: Expression,
     right: Expression,
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
-    new_function(binary_op_name(op), vec![left, right], resolver)
+    new_function(op.name(), vec![left, right], resolver)
 }
 
 /// Go `ResolveType4Between` (`pkg/expression/builtin_compare.go:395`), which
@@ -876,8 +876,8 @@ fn wrap_between_arguments(
 pub(super) fn construct_binary_op_function<E: From<EvalError>>(
     l: &Expression,
     r: &Expression,
-    op: BinaryOp,
-    new_function: &impl Fn(BinaryOp, Expression, Expression) -> Result<Expression, E>,
+    op: Op,
+    new_function: &impl Fn(Op, Expression, Expression) -> Result<Expression, E>,
     compose: &impl Fn(Vec<Expression>, &str) -> Expression,
 ) -> Result<Expression, E> {
     let (l_len, r_len) = (tidb_expr::expr_util::get_row_len(l), tidb_expr::expr_util::get_row_len(r));
@@ -886,23 +886,23 @@ pub(super) fn construct_binary_op_function<E: From<EvalError>>(
     } else if r_len != l_len {
         return Err(EvalError::OperandColumns(l_len).into());
     }
-    let pair = |op: BinaryOp, i: usize| -> Result<Expression, E> {
+    let pair = |op: Op, i: usize| -> Result<Expression, E> {
         let arg = |row| tidb_expr::expr_util::get_func_arg(row, i).expect("a row has its length's arguments");
         construct_binary_op_function(arg(l), arg(r), op, new_function, compose)
     };
-    if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::NullEq) {
+    if matches!(op, Op::Eq | Op::Ne | Op::NullEq) {
         let funcs = (0..l_len).map(|i| pair(op, i)).collect::<Result<_, _>>()?;
-        return Ok(compose(funcs, if op == BinaryOp::Ne { "or" } else { "and" }));
+        return Ok(compose(funcs, if op == Op::Ne { "or" } else { "and" }));
     }
     let mut result_dnf_list = Vec::with_capacity(l_len);
     for i in 0..l_len {
         let mut expr_list = Vec::with_capacity(i + 1);
         for j in 0..i {
-            expr_list.push(pair(BinaryOp::Eq, j)?);
+            expr_list.push(pair(Op::Eq, j)?);
         }
         let degenerated_op = match op {
-            BinaryOp::Ge if i + 1 < l_len => BinaryOp::Gt,
-            BinaryOp::Le if i + 1 < l_len => BinaryOp::Lt,
+            Op::Ge if i + 1 < l_len => Op::Gt,
+            Op::Le if i + 1 < l_len => Op::Lt,
             _ => op,
         };
         expr_list.push(pair(degenerated_op, i)?);
@@ -912,7 +912,7 @@ pub(super) fn construct_binary_op_function<E: From<EvalError>>(
 }
 
 /// [`construct_binary_op_function`] over a rewriter step's own context.
-fn compare(l: &Expression, r: &Expression, op: BinaryOp, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+fn compare(l: &Expression, r: &Expression, op: Op, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
     construct_binary_op_function(
         l,
         r,
@@ -1029,15 +1029,23 @@ fn resolved_cast_target(
     Ok(ret_type)
 }
 
+/// A DATETIME's or TIME's fsp in a CAST is at most 6.
+pub(crate) fn check_cast_fsp(fsp: i64) -> Result<(), EvalError> {
+    if fsp <= 6 {
+        return Ok(());
+    }
+    Err(EvalError::InvalidTypeDeclaration {
+        code: 1426,
+        message: format!("Too-big precision {fsp} specified for 'CAST'. Maximum is 6."),
+    })
+}
+
 /// Go `expressionRewriter.checkTimePrecision`: a TIME target's fsp is at
 /// most 6. (A DECIMAL or DATETIME target is the preprocessor's
 /// `checkFuncCastExpr`.)
 fn check_time_precision(cast: &tidb_ast::CastExpr) -> Result<(), EvalError> {
     match cast.cast_type {
-        tidb_ast::CastType::Time { fsp: Some(fsp) } if fsp > 6 => Err(EvalError::InvalidTypeDeclaration {
-            code: 1426,
-            message: format!("Too-big precision {fsp} specified for 'CAST'. Maximum is 6."),
-        }),
+        tidb_ast::CastType::Time { fsp: Some(fsp) } => check_cast_fsp(fsp),
         _ => Ok(()),
     }
 }
@@ -1140,7 +1148,7 @@ pub(crate) fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Resul
     match expr {
         Expr::Paren(inner) => rewrite_expr_resolved(inner, resolver),
         Expr::Binary(op, lhs, rhs) => {
-            let mode = if matches!(op, BinaryOp::LogicAnd | BinaryOp::LogicOr) {
+            let mode = if matches!(op, Op::LogicAnd | Op::LogicOr) {
                 ConstantFoldMode::Try
             } else {
                 ConstantFoldMode::Normal
@@ -1154,13 +1162,13 @@ pub(crate) fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Resul
             // by element (a folded scalar subquery is a built row).
             if matches!(
                 op,
-                BinaryOp::Eq
-                    | BinaryOp::Ne
-                    | BinaryOp::NullEq
-                    | BinaryOp::Lt
-                    | BinaryOp::Le
-                    | BinaryOp::Gt
-                    | BinaryOp::Ge
+                Op::Eq
+                    | Op::Ne
+                    | Op::NullEq
+                    | Op::Lt
+                    | Op::Le
+                    | Op::Gt
+                    | Op::Ge
             ) {
                 return compare(&left, &right, *op, resolver);
             } else {
@@ -1234,7 +1242,7 @@ fn rewrite_leaf_literal(
                 Datum::Int(value) => (value.unsigned_abs(), false),
                 _ => unreachable!("an integer literal's datum"),
             };
-            let printed_len = value.checked_ilog10().map_or(1, |digits| digits as usize + 1);
+            let printed_len = tidb_mathutil::str_len_of_uint64_fast(value);
             Ok(Expression::Constant(Constant::new(
                 datum,
                 int_literal_type(printed_len, unsigned),
@@ -1289,7 +1297,7 @@ fn rewrite_leaf_literal(
             )))
         }
         Expr::CharsetBinary { charset, value } => rewrite_charset_binary(charset, value, resolver),
-        Expr::UserVar(name) => rewrite_get_user_variable(name, resolver),
+        Expr::UserVar(name) => rewrite_user_variable(name, resolver),
         Expr::Assign { name, value } => rewrite_set_user_variable(name, value, resolver),
         Expr::Collate { expr: collated, collation } => rewrite_set_collation(expr, collated, collation, resolver),
         Expr::CharsetString { charset, value } => rewrite_charset_string(charset, value, resolver),
@@ -1313,7 +1321,7 @@ fn rewrite_param_marker(order: &usize, state: &tidb_ast::ParamSlot, resolver: &i
     });
     let datum = match installed {
         Some(value) => value,
-        None => resolver.param_value(*order)?,
+        None => resolver.get_param_value(*order)?,
     };
     let value = tidb_expr::expr_util::ParamMarkerValue {
         datum,
@@ -1406,7 +1414,7 @@ fn rewrite_charset_binary(charset: &str, value: &Expr, resolver: &impl ColumnRes
 }
 
 /// Go `rewriteUserVariable`, for a read.
-fn rewrite_get_user_variable(name: &str, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+fn rewrite_user_variable(name: &str, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
     // A rebuild would read the value an assignment left behind.
     skip_alternative_logical_plans(resolver);
     use tidb_variable::user_vars::UserVarsReader;
@@ -1533,7 +1541,7 @@ fn rewrite_charset_string(charset: &str, value: &str, resolver: &impl ColumnReso
     // Go `adjustUTF8MB4Collation`: a `_utf8mb4` introducer takes the
     // session's `default_collation_for_utf8mb4`.
     if charset == "utf8mb4" {
-        collation_name = resolver.default_collation_for_utf8mb4();
+        collation_name = resolver.get_default_collation_for_utf8mb4();
     }
     let collation = tidb_charset::Collation::from_name(&collation_name)
         .ok_or(EvalError::Unsupported("unknown character introducer"))?;
@@ -1653,7 +1661,7 @@ fn pattern_like_or_ilike_to_expression(
     if let Some(exact) = exact_match_pattern(&expr, &pattern, escape)? {
         let (charset, collation) = resolver.connection_charset_info();
         let exact = Expression::Constant(string_constant(exact, charset, collation));
-        let op = if not { BinaryOp::Ne } else { BinaryOp::Eq };
+        let op = if not { Op::Ne } else { Op::Eq };
         return compare(&expr, &exact, op, resolver);
     }
     let escape = Expression::Constant(Constant::new(
@@ -1683,7 +1691,7 @@ fn exact_match_pattern(
     if !expr.static_type().is_some_and(|field_type| field_type.eval_type().is_string_kind()) {
         return Ok(None);
     }
-    let text = value.sql_bytes().map_err(|_| EvalError::Unsupported("a LIKE pattern without a string form"))?;
+    let text = value.to_bytes().map_err(|_| EvalError::Unsupported("a LIKE pattern without a string form"))?;
     let (weights, types) = tidb_stringutil::compile_pattern(&text, escape);
     Ok(tidb_stringutil::is_exact_match(&types)
         .then(|| weights.into_iter().collect::<String>().into_bytes()))
@@ -1711,7 +1719,7 @@ fn case_to_expression(
     if let Some(value) = value {
         for branch in args.chunks_exact_mut(2) {
             let when = std::mem::replace(&mut branch[0], Expression::Constant(Constant::new_null()));
-            branch[0] = binary_expression(BinaryOp::Eq, value.clone(), when, resolver)?;
+            branch[0] = binary_expression(Op::Eq, value.clone(), when, resolver)?;
         }
     }
     new_function("case", args, resolver)
@@ -1741,11 +1749,11 @@ fn is_true_to_scalar_func(
 
 /// Go `unaryOpToExpression`: "expression (+ a) is equal to a".
 fn unary_op_to_expression(
-    op: UnaryOp,
+    op: Op,
     arg: Expression,
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
-    if matches!(op, UnaryOp::Plus) {
+    if matches!(op, Op::Plus) {
         return Ok(arg);
     }
     check_args_not_multi_column_row(std::slice::from_ref(&arg))?;
@@ -1754,7 +1762,7 @@ fn unary_op_to_expression(
 
 /// Go `setExprRetType`: overwrites the result type of a node (the caller
 /// owns a clone, so a shared column definition is not touched).
-fn set_expression_ret_type(expression: &mut Expression, ret_type: FieldType) {
+fn set_expr_ret_type(expression: &mut Expression, ret_type: FieldType) {
     match expression {
         Expression::Column(column) => column.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
         Expression::CorrelatedColumn(column) => column.column.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
@@ -1830,7 +1838,7 @@ fn finish_function_call(
     if lowered == "nullif" && rewritten.len() == 2 {
         let second = rewritten.pop().expect("two arguments");
         let first = rewritten.pop().expect("two arguments");
-        let condition = binary_expression(BinaryOp::Eq, first.clone(), second, resolver)?;
+        let condition = binary_expression(Op::Eq, first.clone(), second, resolver)?;
         let mut value = first;
         if let Some(mut value_type) = value.static_type().cloned() {
             value_type.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
@@ -1838,7 +1846,7 @@ fn finish_function_call(
                 value_type.set_charset_name("binary");
                 value_type.set_collation_name("binary");
             }
-            set_expression_ret_type(&mut value, value_type);
+            set_expr_ret_type(&mut value, value_type);
         }
         let null = Expression::Constant(Constant::new(
             Datum::Null,
@@ -2014,7 +2022,7 @@ fn func_call_with_own_grammar(
         // EXTRACT's evaluator selects the value's datetime/duration signature
         // from this unit and the second argument's static type.
         Expr::Extract { unit, value, .. } => {
-            ("extract", vec![keyword_constant(unit), rewrite_expr_resolved(value, resolver)?])
+            ("extract", vec![keyword_constant(unit.as_str()), rewrite_expr_resolved(value, resolver)?])
         }
         // The first GET_FORMAT argument is grammar, not an expression. Go's
         // parser turns it into the signature's first ETString constant and
@@ -2048,7 +2056,7 @@ fn func_call_with_own_grammar(
             ..
         } => {
             let args = vec![
-                keyword_constant(unit),
+                keyword_constant(unit.as_str()),
                 rewrite_expr_resolved(interval, resolver)?,
                 rewrite_expr_resolved(expr, resolver)?,
             ];
@@ -2056,7 +2064,7 @@ fn func_call_with_own_grammar(
         }
         Expr::TimestampDiff { unit, expr1, expr2, .. } => {
             let args = vec![
-                keyword_constant(unit),
+                keyword_constant(unit.as_str()),
                 rewrite_expr_resolved(expr1, resolver)?,
                 rewrite_expr_resolved(expr2, resolver)?,
             ];
@@ -2278,7 +2286,7 @@ fn func_call_to_expression(name: &str, args: &[Expr], resolver: &impl ColumnReso
     }
     if matches!(lowered.as_str(), "date_add" | "date_sub" | "adddate" | "subdate") {
         if let [date, Expr::Interval { value, unit }] = args {
-            return date_add_call(&lowered, (date, value, unit), resolver, &child_resolver);
+            return date_add_call(&lowered, (date, value, *unit), resolver, &child_resolver);
         }
     }
     if lowered == "char_func" {
@@ -2342,14 +2350,9 @@ fn sequence_call(
     resolver: &impl ColumnResolver,
     child_resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
-    let (schema, sequence) = match path.as_slice() {
-        [schema, sequence] => (tidb_hack::go_to_lower(schema.as_str()), sequence.as_str()),
-        [sequence] => (
-            tidb_hack::go_to_lower(&resolver.current_database().unwrap_or_default()),
-            sequence.as_str(),
-        ),
-        _ => return Err(EvalError::Unsupported("a sequence name has one or two parts")),
-    };
+    let current_database = resolver.current_database().unwrap_or_default();
+    let (schema, sequence) = tidb_ast::schema_and_name(path, &current_database);
+    let schema = tidb_hack::go_to_lower(schema);
     // A DDL's expression has no plan context: Go looks its
     // names up only where the DDL does.
     if resolver.has_plan_ctx() {
@@ -2383,47 +2386,14 @@ fn sequence_call(
 #[inline(never)]
 fn date_add_call(
     lowered: &str,
-    (date, value, unit): (&Expr, &Expr, &str),
+    (date, value, unit): (&Expr, &Expr, tidb_ast::TimeUnitType),
     resolver: &impl ColumnResolver,
     child_resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
-    let unit = unit.to_ascii_uppercase();
-    // Only the units `date_add` itself implements are built.
-    // The composite units
-    // (`HOUR_MINUTE`, `DAY_SECOND`, `YEAR_MONTH`, ...) ARE
-    // built — `time_fn::calendar::date_add` handles them via
-    // `composite_spec`.
-    if !matches!(
-        unit.as_str(),
-        "DAY"
-            | "WEEK"
-            | "MONTH"
-            | "QUARTER"
-            | "YEAR"
-            | "HOUR"
-            | "MINUTE"
-            | "SECOND"
-            | "MICROSECOND"
-            | "YEAR_MONTH"
-            | "DAY_HOUR"
-            | "DAY_MINUTE"
-            | "DAY_SECOND"
-            | "DAY_MICROSECOND"
-            | "HOUR_MINUTE"
-            | "HOUR_SECOND"
-            | "HOUR_MICROSECOND"
-            | "MINUTE_SECOND"
-            | "MINUTE_MICROSECOND"
-            | "SECOND_MICROSECOND"
-    ) {
-        return Err(EvalError::Unsupported(
-            "this INTERVAL unit is not yet built for chunk evaluation",
-        ));
-    }
     let args = vec![
         rewrite_expr_resolved(date, child_resolver)?,
         rewrite_expr_resolved(value, child_resolver)?,
-        keyword_constant(&unit),
+        keyword_constant(unit.as_str()),
     ];
     let class = tidb_expr::builtin::funcs(lowered)
         .expect("builtin_time.go registers the DATE_ADD family");
@@ -2493,7 +2463,7 @@ fn char_call(
 mod tests {
     use super::*;
     use tidb_exprctx::context::NoColumns;
-    use tidb_ast::{BinaryOp, UnaryOp};
+    use tidb_ast::{Op, };
     use tidb_chunk::chunk::Chunk;
 
     struct PreparedValues(Vec<Datum>);
@@ -2503,11 +2473,11 @@ mod tests {
             None
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
             self.0
                 .get(order)
                 .cloned()
-                .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+                .ok_or(EvalError::ParamIndexExceedParamCounts)
         }
     }
 
@@ -2520,8 +2490,8 @@ mod tests {
             tidb_datatype::SessionTimeZone::utc()
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
-            tidb_exprctx::Columns::param_value(self, order)
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
+            tidb_exprctx::Columns::get_param_value(self, order)
         }
 
         fn fold_constant(&self, expression: &mut Expression, mode: ConstantFoldMode) {
@@ -3061,23 +3031,23 @@ mod tests {
     fn rewrite_and_eval_arithmetic() {
         // 1 + 1
         let one = || Box::new(Expr::Int("1".into()));
-        let plus = Expr::Binary(BinaryOp::Plus, one(), one());
+        let plus = Expr::Binary(Op::Plus, one(), one());
         assert_eq!(eval_const(&plus), Datum::Int(2));
 
         // 2 * 3 - 1  ==  (2*3) - 1  == 5
         let two = Box::new(Expr::Int("2".into()));
         let three = Box::new(Expr::Int("3".into()));
-        let mul = Box::new(Expr::Binary(BinaryOp::Mul, two, three));
-        let minus = Expr::Binary(BinaryOp::Minus, mul, one());
+        let mul = Box::new(Expr::Binary(Op::Mul, two, three));
+        let minus = Expr::Binary(Op::Minus, mul, one());
         assert_eq!(eval_const(&minus), Datum::Int(5));
 
         // -(1 + 1) == -2, through a paren
         let paren = Box::new(Expr::Paren(Box::new(Expr::Binary(
-            BinaryOp::Plus,
+            Op::Plus,
             one(),
             one(),
         ))));
-        let neg = Expr::Unary(UnaryOp::Minus, paren);
+        let neg = Expr::Unary(Op::Minus, paren);
         assert_eq!(eval_const(&neg), Datum::Int(-2));
     }
 
@@ -3108,7 +3078,7 @@ mod tests {
         }
 
         let expression = Expr::Binary(
-            BinaryOp::Mul,
+            Op::Mul,
             Box::new(Expr::Column(tidb_ast::name_path(["price"]))),
             Box::new(Expr::Column(tidb_ast::name_path(["qty"]))),
         );
@@ -3131,9 +3101,9 @@ mod tests {
     #[test]
     fn power_wraps_integer_expressions_as_real() {
         let minus = Expr::Binary(
-            BinaryOp::Minus,
+            Op::Minus,
             Box::new(Expr::Binary(
-                BinaryOp::Minus,
+                Op::Minus,
                 Box::new(Expr::Int("5".into())),
                 Box::new(Expr::Int("1".into())),
             )),
@@ -3177,7 +3147,7 @@ mod tests {
         let two = || Box::new(Expr::Int("2".into()));
 
         // 1 < 2: comparison ret type is LongLong with flen 1 (boolean).
-        let lt = rewrite_expr(&Expr::Binary(BinaryOp::Lt, one(), two())).unwrap();
+        let lt = rewrite_expr(&Expr::Binary(Op::Lt, one(), two())).unwrap();
         let Expression::ScalarFunction(f) = &lt else {
             panic!("expected a scalar function");
         };
@@ -3187,27 +3157,27 @@ mod tests {
         assert_ne!(ret.flags() & FieldTypeFlags::IS_BOOLEAN, 0);
 
         // 1 AND 2: logic ret type is also flen 1.
-        let and = rewrite_expr(&Expr::Binary(BinaryOp::LogicAnd, one(), two())).unwrap();
+        let and = rewrite_expr(&Expr::Binary(Op::LogicAnd, one(), two())).unwrap();
         let Expression::ScalarFunction(f) = &and else {
             panic!("expected a scalar function");
         };
         assert_eq!(f.ret_type.as_deref().unwrap().flen(), 1);
 
         // 1 & 2: bit ops are unsigned LongLong.
-        let band = rewrite_expr(&Expr::Binary(BinaryOp::BitAnd, one(), two())).unwrap();
+        let band = rewrite_expr(&Expr::Binary(Op::BitAnd, one(), two())).unwrap();
         let Expression::ScalarFunction(f) = &band else {
             panic!("expected a scalar function");
         };
         assert!(f.ret_type.as_deref().unwrap().is_unsigned());
 
         // NOT 1: flen 1; ~1: unsigned.
-        let not = rewrite_expr(&Expr::Unary(UnaryOp::Not, one())).unwrap();
+        let not = rewrite_expr(&Expr::Unary(Op::NotSymbol, one())).unwrap();
         let Expression::ScalarFunction(f) = &not else {
             panic!("expected a scalar function");
         };
         assert_eq!(f.ret_type.as_deref().unwrap().flen(), 1);
 
-        let neg = rewrite_expr(&Expr::Unary(UnaryOp::BitNeg, one())).unwrap();
+        let neg = rewrite_expr(&Expr::Unary(Op::BitNeg, one())).unwrap();
         let Expression::ScalarFunction(f) = &neg else {
             panic!("expected a scalar function");
         };
@@ -3239,7 +3209,7 @@ mod tests {
         }
 
         let expression = Expr::Binary(
-            BinaryOp::Gt,
+            Op::Gt,
             Box::new(Expr::Int("3".into())),
             Box::new(Expr::Column(tidb_ast::name_path(["scalar"]))),
         );

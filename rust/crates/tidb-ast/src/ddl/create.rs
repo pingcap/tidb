@@ -19,30 +19,26 @@
 //! SPLIT, CTAS, and the global-temporary `ON COMMIT` tail. The element grammar
 //! and shared payloads deliberately remain in their owning leaves.
 
-use crate::util::back_quote;
 use crate::{QueryStmt, RestoreContext};
 
-use super::{ColumnDef, CreateTableSplit, TableConstraint, TableOption, TablePartitioning};
+use super::field_type::RestoreMember;
+use super::{ColumnDef, ColumnTypeArg, CreateTableSplit, TableConstraint, TableOption, TablePartitioning};
 
-/// The temporary-table modifier of a `CREATE TABLE` declaration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreateTableTemporary {
-    /// An ordinary persistent table.
+/// Go `ast.TemporaryKeyword`: the temporary modifier of `CREATE TABLE` and
+/// `DROP TABLE`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TemporaryKeyword {
+    /// Go `TemporaryNone`.
+    #[default]
     None,
-    /// `CREATE TEMPORARY TABLE`, whose session-local catalog is not modelled.
-    Local,
-    /// `CREATE GLOBAL TEMPORARY TABLE`, which always carries an `ON COMMIT`
-    /// policy in the Go grammar.
+    /// Go `TemporaryGlobal`.
     Global,
+    /// Go `TemporaryLocal`.
+    Local,
 }
 
-/// Go's `OnDuplicateKeyHandlingType` as attached to a `CREATE TABLE ...
-/// [IGNORE|REPLACE] AS <result-set>` statement.
-///
-/// The policy belongs to CTAS rather than to the base table declaration: Go
-/// only restores it when `CreateTableStmt.Select` is non-nil. Keeping it in
-/// the same payload as the result source prevents a dangling `IGNORE` from
-/// being restored for the source-accepted `CREATE TABLE t IGNORE` form.
+/// Go `ast.OnDuplicateKeyHandlingType`: how `CREATE TABLE ... SELECT` and
+/// `LOAD DATA` handle a duplicate key.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OnDuplicateKeyHandlingType {
     /// The source's ordinary error-on-duplicate policy; restores as `AS`.
@@ -79,10 +75,10 @@ pub struct CreateTableAsQuery {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTableStmt {
     /// The declaration's temporary-table kind.
-    pub temporary: CreateTableTemporary,
+    pub temporary: TemporaryKeyword,
     /// The global temporary table's required `ON COMMIT` policy. `true` is
     /// `DELETE ROWS`; `false` is `PRESERVE ROWS`. It is meaningful only for
-    /// [`CreateTableTemporary::Global`], mirroring Go's `OnCommitDelete`
+    /// [`TemporaryKeyword::Global`], mirroring Go's `OnCommitDelete`
     /// field.
     pub on_commit_delete: bool,
     /// Whether `IF NOT EXISTS` was specified.
@@ -129,10 +125,16 @@ pub struct CreateTableStmt {
 
 impl CreateTableStmt {
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
+        self.restore_with_members(out, context, &mut ColumnTypeArg::restore_text);
+    }
+
+    /// Go `CreateTableStmt.Restore`, with `member` writing the ENUM and SET
+    /// members.
+    fn restore_with_members(&self, out: &mut String, context: &RestoreContext, member: &mut RestoreMember<'_>) {
         out.push_str(match self.temporary {
-            CreateTableTemporary::None => "CREATE TABLE ",
-            CreateTableTemporary::Local => "CREATE TEMPORARY TABLE ",
-            CreateTableTemporary::Global => "CREATE GLOBAL TEMPORARY TABLE ",
+            TemporaryKeyword::None => "CREATE TABLE ",
+            TemporaryKeyword::Local => "CREATE TEMPORARY TABLE ",
+            TemporaryKeyword::Global => "CREATE GLOBAL TEMPORARY TABLE ",
         });
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
@@ -141,7 +143,7 @@ impl CreateTableStmt {
         if let Some(source) = &self.like_table {
             out.push_str(" LIKE ");
             crate::select::restore_table_name(source, out, context);
-            if self.temporary == CreateTableTemporary::Global {
+            if self.temporary == TemporaryKeyword::Global {
                 out.push_str(if self.on_commit_delete {
                     " ON COMMIT DELETE ROWS"
                 } else {
@@ -158,7 +160,7 @@ impl CreateTableStmt {
                     out.push(',');
                 }
                 first = false;
-                c.restore_into_with_context(out, context);
+                c.restore_with_members(out, context, member);
             }
             // Table-level constraints restore in WRITTEN order (like table
             // options below) — confirmed via `godump restore` on several
@@ -212,7 +214,7 @@ impl CreateTableStmt {
             });
             ctas.query.restore_into_with_context(out, context);
         }
-        if self.temporary == CreateTableTemporary::Global {
+        if self.temporary == TemporaryKeyword::Global {
             out.push_str(if self.on_commit_delete {
                 " ON COMMIT DELETE ROWS"
             } else {
@@ -221,330 +223,24 @@ impl CreateTableStmt {
         }
     }
 
-    /// Restores a CREATE TABLE statement without requiring arbitrary ENUM/SET
-    /// members to be valid UTF-8. Ordinary statements continue to use the
-    /// existing String sink; this path is selected by the parser differential
-    /// ring when it needs the Go AST's raw byte contract.
+    /// The statement's bytes, its ENUM and SET members as they were written
+    /// even where they are not UTF-8.
     pub(crate) fn restore_into_bytes(&self, out: &mut Vec<u8>, context: &RestoreContext) {
-        out.extend_from_slice(match self.temporary {
-            CreateTableTemporary::None => b"CREATE TABLE ".as_slice(),
-            CreateTableTemporary::Local => b"CREATE TEMPORARY TABLE ".as_slice(),
-            CreateTableTemporary::Global => b"CREATE GLOBAL TEMPORARY TABLE ".as_slice(),
+        let mut text = String::new();
+        self.restore_with_members(&mut text, context, &mut |text, member| {
+            out.extend_from_slice(text.as_bytes());
+            text.clear();
+            member.restore_bytes(out);
         });
-        if self.if_not_exists {
-            out.extend_from_slice(b"IF NOT EXISTS ");
-        }
-        push_name_path_bytes(out, &self.name);
-        if let Some(source) = &self.like_table {
-            out.extend_from_slice(b" LIKE ");
-            push_name_path_bytes(out, source);
-            if self.temporary == CreateTableTemporary::Global {
-                out.extend_from_slice(if self.on_commit_delete {
-                    b" ON COMMIT DELETE ROWS"
-                } else {
-                    b" ON COMMIT PRESERVE ROWS"
-                });
-            }
-            return;
-        }
-        if !self.columns.is_empty() || !self.table_constraints.is_empty() {
-            out.extend_from_slice(b" (");
-            let mut first = true;
-            for column in &self.columns {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                column.restore_into_bytes(out, context);
-            }
-            for constraint in &self.table_constraints {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                let mut text = String::new();
-                match constraint {
-                    TableConstraint::Index(value) => {
-                        value.restore_into_with_context(&mut text, context)
-                    }
-                    TableConstraint::Check(value) => {
-                        value.restore_into_with_context(&mut text, context)
-                    }
-                    TableConstraint::ForeignKey(value) => {
-                        value.restore_into_with_context(&mut text, context)
-                    }
-                }
-                out.extend_from_slice(text.as_bytes());
-            }
-            out.push(b')');
-        }
-        for option in &self.table_options {
-            out.push(b' ');
-            let mut text = String::new();
-            option.restore_into_with_context(&mut text, context);
-            out.extend_from_slice(text.as_bytes());
-        }
-        if let Some(partitioning) = &self.partitioning {
-            let mut text = String::new();
-            partitioning.restore_into_with_context(&mut text, context);
-            out.extend_from_slice(text.as_bytes());
-        }
-        for split in &self.splits {
-            out.push(b' ');
-            let mut text = String::new();
-            split.restore_into(&mut text);
-            out.extend_from_slice(text.as_bytes());
-        }
-        if let Some(ctas) = &self.ctas {
-            out.extend_from_slice(match ctas.on_duplicate {
-                OnDuplicateKeyHandlingType::Error => b" AS".as_slice(),
-                OnDuplicateKeyHandlingType::Ignore => b" IGNORE AS".as_slice(),
-                OnDuplicateKeyHandlingType::Replace => b" REPLACE AS".as_slice(),
-            });
-            let mut text = String::new();
-            ctas.query.restore_into(&mut text);
-            out.extend_from_slice(text.as_bytes());
-        }
-        if self.temporary == CreateTableTemporary::Global {
-            out.extend_from_slice(if self.on_commit_delete {
-                b" ON COMMIT DELETE ROWS"
-            } else {
-                b" ON COMMIT PRESERVE ROWS"
-            });
-        }
+        out.extend_from_slice(text.as_bytes());
     }
 }
 
-fn push_name_path_bytes(out: &mut Vec<u8>, path: &[crate::Name]) {
-    for (index, part) in path.iter().enumerate() {
-        if index > 0 {
-            out.push(b'.');
-        }
-        out.extend_from_slice(back_quote(part).as_bytes());
-    }
-}
+crate::visitable!(leaf TemporaryKeyword);
+crate::visitable!(leaf OnDuplicateKeyHandlingType);
+crate::visitable!(struct CreateTableAsQuery { on_duplicate, query });
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
-impl crate::Visitable for CreateTableTemporary {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Local => {}
-            Self::Global => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Local => {}
-            Self::Global => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for OnDuplicateKeyHandlingType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Error => {}
-            Self::Ignore => {}
-            Self::Replace => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Error => {}
-            Self::Ignore => {}
-            Self::Replace => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CreateTableAsQuery {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            on_duplicate,
-            query,
-        } = self;
-        if !crate::Visitable::accept(on_duplicate, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(query.as_mut(), visitor) {
-            return false;
-        }
-        let _ = on_duplicate;
-        let _ = query;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            on_duplicate,
-            query,
-        } = self;
-        if !crate::Visitable::accept_ref(on_duplicate, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
-            return false;
-        }
-        let _ = on_duplicate;
-        let _ = query;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CreateTableStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            temporary,
-            on_commit_delete,
-            if_not_exists,
-            name,
-            like_table,
-            columns,
-            table_constraints,
-            table_options,
-            partitioning,
-            splits,
-            ctas,
-        } = self;
-        if !crate::Visitable::accept(temporary, visitor) {
-            return false;
-        }
-        for value in columns.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in table_constraints.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in table_options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = partitioning.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        for value in splits.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = ctas.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = temporary;
-        let _ = on_commit_delete;
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = like_table;
-        let _ = columns;
-        let _ = table_constraints;
-        let _ = table_options;
-        let _ = partitioning;
-        let _ = splits;
-        let _ = ctas;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            temporary,
-            on_commit_delete,
-            if_not_exists,
-            name,
-            like_table,
-            columns,
-            table_constraints,
-            table_options,
-            partitioning,
-            splits,
-            ctas,
-        } = self;
-        if !crate::Visitable::accept_ref(temporary, visitor) {
-            return false;
-        }
-        for value in columns.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in table_constraints.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in table_options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = partitioning.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        for value in splits.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = ctas.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = temporary;
-        let _ = on_commit_delete;
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = like_table;
-        let _ = columns;
-        let _ = table_constraints;
-        let _ = table_options;
-        let _ = partitioning;
-        let _ = splits;
-        let _ = ctas;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct CreateTableStmt {
+    temporary, on_commit_delete: _, if_not_exists: _, name: _, like_table: _, columns,
+    table_constraints, table_options, partitioning, splits, ctas,
+});

@@ -26,8 +26,9 @@ use std::sync::LazyLock;
 use tidb_goruntime::sync::Mutex;
 
 use prometheus::core::{Collector as PromCollector, Desc};
-use prometheus::proto::{Gauge, LabelPair, Metric, MetricFamily, MetricType};
+use prometheus::proto::MetricFamily;
 use prometheus::{CounterVec, GaugeVec, Opts};
+use tikv_client::metrics::{metric_family, ConstGauge};
 use tidb_dxf::{SubtaskBase, TaskBase, SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING};
 
 const NAMESPACE_TIDB: &str = "tidb";
@@ -132,35 +133,11 @@ fn desc(name: &str, help: &str, labels: &[&str], const_labels: &HashMap<String, 
     .expect("valid metric description")
 }
 
-/// Go `prometheus.MustNewConstMetric(desc, GaugeValue, value, labels...)`.
-fn gauge(desc: &Desc, value: f64, label_values: &[String]) -> Metric {
-    let mut labels: Vec<LabelPair> = desc
-        .const_label_pairs
-        .iter()
-        .cloned()
-        .chain(desc.variable_labels.iter().zip(label_values).map(|(name, value)| {
-            let mut pair = LabelPair::default();
-            pair.set_name(name.clone());
-            pair.set_value(value.clone());
-            pair
-        }))
-        .collect();
-    labels.sort_by(|left, right| left.name().cmp(right.name()));
-    let mut gauge = Gauge::default();
-    gauge.set_value(value);
-    let mut metric = Metric::default();
-    metric.set_label(labels);
-    metric.set_gauge(gauge);
-    metric
-}
+/// Gauges by the values of their labels.
+type Gauges = Vec<(Vec<String>, f64)>;
 
-fn family(desc: &Desc, metrics: Vec<Metric>) -> MetricFamily {
-    let mut family = MetricFamily::default();
-    family.set_name(desc.fq_name.clone());
-    family.set_help(desc.help.clone());
-    family.set_field_type(MetricType::GAUGE);
-    *family.mut_metric() = metrics;
-    family
+fn family(desc: &Desc, gauges: &Gauges) -> MetricFamily {
+    metric_family(desc, gauges.iter().map(|(labels, value)| (labels.as_slice(), ConstGauge(*value))))
 }
 
 impl Collector {
@@ -192,20 +169,17 @@ impl Collector {
     }
 
     /// Go `collectTasks`: the number of tasks of each type in each state.
-    fn collect_tasks(&self, tasks: &[TaskBase]) -> Vec<Metric> {
+    fn collect_tasks(tasks: &[TaskBase]) -> Gauges {
         let mut counts: HashMap<(String, String), usize> = HashMap::new();
         for task in tasks {
             *counts.entry((task.tp.to_string(), task.state.to_string())).or_default() += 1;
         }
-        counts
-            .into_iter()
-            .map(|((tp, state), count)| gauge(&self.tasks, count as f64, &[tp, state]))
-            .collect()
+        counts.into_iter().map(|((tp, state), count)| (vec![tp, state], count as f64)).collect()
     }
 
     /// Go `collectSubtasks`: the subtasks of each task on each node in each
     /// state, and each pending or running subtask's duration.
-    fn collect_subtasks(&self, subtasks: &[SubtaskBase]) -> (Vec<Metric>, Vec<Metric>) {
+    fn collect_subtasks(subtasks: &[SubtaskBase]) -> (Gauges, Gauges) {
         let mut counts: HashMap<(i64, String, String), usize> = HashMap::new();
         let mut task_type: HashMap<i64, String> = HashMap::new();
         let mut durations = Vec::new();
@@ -225,16 +199,15 @@ impl Collector {
             };
             if let Some(since) = since {
                 let seconds = (now - since.with_timezone(&chrono::Utc)).num_milliseconds() as f64 / 1000.0;
-                durations.push(gauge(
-                    &self.subtask_duration,
-                    seconds,
-                    &[
+                durations.push((
+                    vec![
                         subtask.tp.to_string(),
                         subtask.task_id.to_string(),
                         subtask.state.to_string(),
                         subtask.id.to_string(),
                         subtask.exec_id.clone(),
                     ],
+                    seconds,
                 ));
             }
         }
@@ -242,7 +215,7 @@ impl Collector {
             .into_iter()
             .map(|((task_id, exec_id, state), count)| {
                 let tp = task_type.get(&task_id).cloned().unwrap_or_default();
-                gauge(&self.subtasks, count as f64, &[tp, task_id.to_string(), state, exec_id])
+                (vec![tp, task_id.to_string(), state, exec_id], count as f64)
             })
             .collect();
         (metrics, durations)
@@ -260,12 +233,12 @@ impl PromCollector for Collector {
         let info = self.info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut families = Vec::new();
         if let Some(tasks) = &info.0 {
-            families.push(family(&self.tasks, self.collect_tasks(tasks)));
+            families.push(family(&self.tasks, &Self::collect_tasks(tasks)));
         }
         if let Some(subtasks) = &info.1 {
-            let (counts, durations) = self.collect_subtasks(subtasks);
-            families.push(family(&self.subtasks, counts));
-            families.push(family(&self.subtask_duration, durations));
+            let (counts, durations) = Self::collect_subtasks(subtasks);
+            families.push(family(&self.subtasks, &counts));
+            families.push(family(&self.subtask_duration, &durations));
         }
         families
     }

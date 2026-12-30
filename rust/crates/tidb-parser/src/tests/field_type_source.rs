@@ -401,10 +401,7 @@ fn field_type_argument_arity_matches_go() {
 /// FLOAT only under REAL_AS_FLOAT. CREATE and ALTER share this field-type leaf.
 #[test]
 fn real_as_float_sql_mode_matches_go() {
-    let mode = SqlMode {
-        real_as_float: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeRealAsFloat;
     assert_eq!(
         parse_with_sql_mode("create table t(a real)", mode)
             .expect("REAL_AS_FLOAT CREATE source row")
@@ -507,4 +504,19 @@ fn enum_gbk_binary_members_restore_raw_bytes() {
         second.restore_bytes(),
         b"CREATE TABLE `t` (`a` ENUM('a','\x91')) DEFAULT CHARACTER SET = GBK"
     );
+}
+
+/// Go has one `CreateTableStmt.Restore`: the bytes of a statement that is
+/// UTF-8 are its text.
+#[test]
+fn restore_bytes_writes_what_restore_writes() {
+    for (sql, restored) in [
+        (r"create table t(a enum('x\\y', 'it''s'))", r"CREATE TABLE `t` (`a` ENUM('x\y','it''s'))"),
+        ("create table t(a set('p')) as select 1", "CREATE TABLE `t` (`a` SET('p')) AS SELECT 1"),
+        ("create temporary table a.b like c.d", "CREATE TEMPORARY TABLE `a`.`b` LIKE `c`.`d`"),
+    ] {
+        let statement = parse(sql).expect("parse");
+        assert_eq!(statement.restore(), restored);
+        assert_eq!(String::from_utf8(statement.restore_bytes()).unwrap(), restored);
+    }
 }

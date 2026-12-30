@@ -23,7 +23,7 @@
 //! writers of an object take turns from their first PD write until they
 //! committed or put PD back ([`journal::Prepared::write`]).
 
-use tidb_meta::MetaStore;
+use crate::journal::MetaStore;
 
 use crate::journal::{self, Attempt, Planned, Refusal, TxnRead};
 use crate::pd::PdObjects;

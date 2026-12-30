@@ -11,6 +11,13 @@ pub const MAX_BLOCK_SIZE: usize = 128 << 20;
 pub const INITIAL_BLOCK_SIZE: usize = 4 * 1024;
 const VALUE_LOG_HEADER_SIZE: usize = 8 + 8 + 4;
 
+/// Where `block` holds the value whose log header ends at `address`.
+fn value_range(block: &[u8], address: ArenaAddress) -> std::ops::Range<usize> {
+    let end = address.block_offset as usize - VALUE_LOG_HEADER_SIZE;
+    let length = u32::from_le_bytes(block[end..end + 4].try_into().unwrap());
+    end - length as usize..end
+}
+
 pub const NULL_ADDRESS: ArenaAddress = ArenaAddress::new(u32::MAX, u32::MAX);
 pub const NULL_U64_ADDRESS: u64 = u64::MAX;
 pub const BAD_ADDRESS: ArenaAddress = ArenaAddress::new(u32::MAX - 1, u32::MAX);
@@ -307,26 +314,19 @@ impl MemdbValueLog {
     }
 
     pub fn value(&self, address: ArenaAddress) -> &[u8] {
-        let header_offset = address.block_offset as usize - VALUE_LOG_HEADER_SIZE;
         let block = &self.arena.blocks[address.block_index as usize].buffer;
-        let value_length =
-            u32::from_le_bytes(block[header_offset..header_offset + 4].try_into().unwrap())
-                as usize;
-        if value_length == 0 {
-            return TOMBSTONE;
+        match value_range(block, address) {
+            value if value.is_empty() => TOMBSTONE,
+            value => &block[value],
         }
-        &block[header_offset - value_length..header_offset]
     }
 
     /// Go `GetValue` for a caller that writes through the returned slice
     /// (ART's in-place value swap).
     pub fn value_mut(&mut self, address: ArenaAddress) -> &mut [u8] {
-        let header_offset = address.block_offset as usize - VALUE_LOG_HEADER_SIZE;
         let block = &mut self.arena.blocks[address.block_index as usize].buffer;
-        let value_length =
-            u32::from_le_bytes(block[header_offset..header_offset + 4].try_into().unwrap())
-                as usize;
-        &mut block[header_offset - value_length..header_offset]
+        let value = value_range(block, address);
+        &mut block[value]
     }
 
     pub fn snapshot_value(

@@ -397,39 +397,7 @@ impl PartitionType {
     }
 }
 
-/// An explicitly requested primary-key storage layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrimaryKeyStorage {
-    /// Clustered primary key.
-    Clustered,
-    /// Non-clustered primary key.
-    NonClustered,
-    /// An unrecognized raw value from a persisted catalog or wire payload.
-    Unknown(i64),
-}
-
-impl PrimaryKeyStorage {
-    /// Go `ast.PrimaryKeyType`, whose zero is `PrimaryKeyTypeDefault`.
-    #[must_use]
-    pub const fn tp(self) -> i64 {
-        match self {
-            Self::Clustered => 1,
-            Self::NonClustered => 2,
-            Self::Unknown(value) => value,
-        }
-    }
-
-    /// Returns the canonical source spelling.
-    pub const fn sql(self) -> &'static str {
-        match self {
-            Self::Clustered => "CLUSTERED",
-            Self::NonClustered => "NONCLUSTERED",
-            Self::Unknown(_) => "",
-        }
-    }
-}
-
-/// The complete source primary-key type, including its zero value.
+/// Go `ast.PrimaryKeyType`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PrimaryKeyType {
     /// No explicit storage choice.
@@ -444,6 +412,17 @@ pub enum PrimaryKeyType {
 }
 
 impl PrimaryKeyType {
+    /// The number Go stores.
+    #[must_use]
+    pub const fn tp(self) -> i64 {
+        match self {
+            Self::Default => 0,
+            Self::Clustered => 1,
+            Self::NonClustered => 2,
+            Self::Unknown(value) => value,
+        }
+    }
+
     /// Returns the source spelling, empty for the default.
     pub const fn sql(self) -> &'static str {
         match self {
@@ -567,75 +546,60 @@ impl ReferOptionType {
     }
 }
 
-/// A runaway-query action tag.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RunawayActionType {
-    /// No action; source string conversion falls back to dry-run.
-    #[default]
-    None,
-    /// Record only.
-    DryRun,
-    /// Throttle.
-    Cooldown,
-    /// Terminate.
-    Kill,
-    /// Switch resource group.
-    SwitchGroup,
-    /// An unrecognized raw value from a persisted catalog or wire payload.
-    Unknown(i64),
-}
+/// Go `ast.RunawayActionType`, an `int32`: a stored value this version does not
+/// know is kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RunawayActionType(pub i32);
 
 impl RunawayActionType {
-    /// Returns the source spelling, including its zero-value fallback.
-    pub const fn sql(self) -> &'static str {
+    /// Go `RunawayActionNone`.
+    pub const NONE: Self = Self(0);
+    /// Go `RunawayActionDryRun`.
+    pub const DRY_RUN: Self = Self(1);
+    /// Go `RunawayActionCooldown`.
+    pub const COOLDOWN: Self = Self(2);
+    /// Go `RunawayActionKill`.
+    pub const KILL: Self = Self(3);
+    /// Go `RunawayActionSwitchGroup`.
+    pub const SWITCH_GROUP: Self = Self(4);
+
+    /// Go's `String()` spelling.
+    pub fn sql(self) -> &'static str {
         match self {
-            Self::None | Self::DryRun => "DRYRUN",
-            Self::Cooldown => "COOLDOWN",
-            Self::Kill => "KILL",
-            Self::SwitchGroup => "SWITCH_GROUP",
-            Self::Unknown(_) => "DRYRUN",
+            Self::DRY_RUN => "DRYRUN",
+            Self::COOLDOWN => "COOLDOWN",
+            Self::KILL => "KILL",
+            Self::SWITCH_GROUP => "SWITCH_GROUP",
+            _ => "DRYRUN",
         }
     }
 }
 
-/// A runaway-query watch tag.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RunawayWatchType {
-    /// No watch.
-    #[default]
-    None,
-    /// Exact SQL.
-    Exact,
-    /// Similar SQL.
-    Similar,
-    /// Plan digest.
-    Plan,
-    /// An unrecognized raw value from a persisted catalog or wire payload.
-    Unknown(i64),
-}
+/// Go `ast.RunawayWatchType`, an `int32`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RunawayWatchType(pub i32);
 
 impl RunawayWatchType {
-    /// Returns the canonical source spelling.
-    pub const fn sql(self) -> &'static str {
+    /// Go `WatchNone`.
+    pub const NONE: Self = Self(0);
+    /// Go `WatchExact`.
+    pub const EXACT: Self = Self(1);
+    /// Go `WatchSimilar`.
+    pub const SIMILAR: Self = Self(2);
+    /// Go `WatchPlan`.
+    pub const PLAN: Self = Self(3);
+
+    /// Go's `String()` spelling.
+    pub fn sql(self) -> &'static str {
         match self {
-            Self::None => "NONE",
-            Self::Exact => "EXACT",
-            Self::Similar => "SIMILAR",
-            Self::Plan => "PLAN",
-            Self::Unknown(_) => "NONE",
+            Self::EXACT => "EXACT",
+            Self::SIMILAR => "SIMILAR",
+            Self::PLAN => "PLAN",
+            _ => "NONE",
         }
     }
-}
-
-/// The three resource-group runaway option families.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunawayOptionType {
-    /// Threshold rule.
-    Rule,
-    /// Action.
-    Action,
-    /// Watch.
-    Watch,
 }
 
 /// Which columns an analyze statement selects (Go `ast.ColumnChoice`, a
@@ -728,352 +692,35 @@ pub const fn priority_value_to_name(value: u64) -> &'static str {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct CiString { original: _, lowercase: _ });
+crate::visitable!(struct TableLockType(_));
+crate::visitable!(struct ViewAlgorithm(_));
+crate::visitable!(struct ViewSecurity(_));
+crate::visitable!(struct ViewCheckOption(_));
+crate::visitable!(struct PartitionType(_));
 
-impl crate::Visitable for CiString {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            original,
-            lowercase,
-        } = self;
-        let _ = original;
-        let _ = lowercase;
-        visitor.leave(self)
-    }
+crate::visitable!(enum PrimaryKeyType {
+    Default,
+    Clustered,
+    NonClustered,
+    Unknown(_),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            original,
-            lowercase,
-        } = self;
-        let _ = original;
-        let _ = lowercase;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct IndexType(_));
 
-impl crate::Visitable for TableLockType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
+crate::visitable!(enum ReferOptionType {
+    NoOption,
+    Restrict,
+    Cascade,
+    SetNull,
+    NoAction,
+    SetDefault,
+    Unknown(_),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ViewAlgorithm {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ViewSecurity {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ViewCheckOption {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for PartitionType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for PrimaryKeyStorage {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Clustered => {}
-            Self::NonClustered => {}
-            Self::Unknown(_) => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Clustered => {}
-            Self::NonClustered => {}
-            Self::Unknown(_) => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for PrimaryKeyType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::Clustered => {}
-            Self::NonClustered => {}
-            Self::Unknown(_) => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::Clustered => {}
-            Self::NonClustered => {}
-            Self::Unknown(_) => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for IndexType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ReferOptionType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::NoOption => {}
-            Self::Restrict => {}
-            Self::Cascade => {}
-            Self::SetNull => {}
-            Self::NoAction => {}
-            Self::SetDefault => {}
-            Self::Unknown(_) => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::NoOption => {}
-            Self::Restrict => {}
-            Self::Cascade => {}
-            Self::SetNull => {}
-            Self::NoAction => {}
-            Self::SetDefault => {}
-            Self::Unknown(_) => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for RunawayActionType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::DryRun => {}
-            Self::Cooldown => {}
-            Self::Kill => {}
-            Self::SwitchGroup => {}
-            Self::Unknown(_) => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::DryRun => {}
-            Self::Cooldown => {}
-            Self::Kill => {}
-            Self::SwitchGroup => {}
-            Self::Unknown(_) => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for RunawayWatchType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Exact => {}
-            Self::Similar => {}
-            Self::Plan => {}
-            Self::Unknown(_) => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Exact => {}
-            Self::Similar => {}
-            Self::Plan => {}
-            Self::Unknown(_) => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for RunawayOptionType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Rule => {}
-            Self::Action => {}
-            Self::Watch => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Rule => {}
-            Self::Action => {}
-            Self::Watch => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ColumnChoice {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self(value) = self;
-        let _ = value;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct RunawayActionType(_));
+crate::visitable!(struct RunawayWatchType(_));
+crate::visitable!(struct ColumnChoice(_));
 
 #[cfg(test)]
 mod tests {
@@ -1225,8 +872,8 @@ mod tests {
         assert_eq!(PrimaryKeyType::Default.sql(), "");
         assert_eq!(IndexType::INVALID.sql(), "");
         assert_eq!(ReferOptionType::NoOption.sql(), "");
-        assert_eq!(RunawayActionType::None.sql(), "DRYRUN");
-        assert_eq!(RunawayWatchType::None.sql(), "NONE");
+        assert_eq!(RunawayActionType::NONE.sql(), "DRYRUN");
+        assert_eq!(RunawayWatchType::NONE.sql(), "NONE");
         assert_eq!(ColumnChoice::DEFAULT.sql(), "DEFAULT");
         assert_eq!(priority_value_to_name(LOW_PRIORITY_VALUE), "LOW");
         assert_eq!(priority_value_to_name(MEDIUM_PRIORITY_VALUE), "MEDIUM");

@@ -55,8 +55,6 @@ pub const CHECKSUM_RETRY_TIME: i32 = 8;
 pub const CHECKSUM_WAIT_INTERVAL: Duration = Duration::from_secs(1);
 /// Go `ChecksumMaxWaitInterval`.
 pub const CHECKSUM_MAX_WAIT_INTERVAL: Duration = Duration::from_secs(30);
-const RECOVERY_MAX_ATTEMPTS: i32 = 16;
-const RECOVERY_DELAY_TIME: Duration = Duration::from_secs(30);
 const RAW_CLIENT_MAX_ATTEMPTS: i32 = 5;
 const RAW_CLIENT_DELAY_TIME: Duration = Duration::from_millis(500);
 const RAW_CLIENT_MAX_DELAY_TIME: Duration = Duration::from_secs(5);
@@ -396,18 +394,6 @@ pub fn new_disk_check_backoff_strategy() -> BackoffStrategyImpl {
         with_delay_time(RESET_TS_WAIT_INTERVAL),
         with_error_context(Arc::new(ErrorContext::new_zero_retry("disk check"))),
         with_retry_error_func(build_is_retry_err_func(retry_errs, vec![])),
-        with_non_retry_error_func(always_false()),
-    ])
-}
-
-/// Go `NewRecoveryBackoffStrategy`.
-#[must_use]
-pub fn new_recovery_backoff_strategy(is_retry: ErrFn) -> BackoffStrategyImpl {
-    new_backoff_strategy(vec![
-        with_remaining_attempts(RECOVERY_MAX_ATTEMPTS),
-        with_delay_time(RECOVERY_DELAY_TIME),
-        with_error_context(Arc::new(ErrorContext::new_zero_retry("recovery"))),
-        with_retry_error_func(is_retry),
         with_non_retry_error_func(always_false()),
     ])
 }

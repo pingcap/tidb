@@ -23,6 +23,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_model::{Job, PolicyInfo};
@@ -42,7 +43,7 @@ use crate::conn::{get_all_tikv_stores_with_retry, StoreBehavior};
 use crate::errors::{self, Result};
 use crate::glue::{Domain, Glue};
 use crate::metautil;
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 use crate::pdutil::{ClusterConfig, PdController};
 use crate::restore::import_client::ImportClient;
 use crate::restore::internal::prealloc_db::{new_db, PolicyMap, DB};
@@ -1067,16 +1068,6 @@ impl SnapClient {
         self.databases.values().map(|d| (d.info.id, d)).collect()
     }
 
-    /// Go `GetTableMap`: by table ID.
-    #[must_use]
-    pub fn get_table_map(&self) -> HashMap<i64, &metautil::Table> {
-        self.databases
-            .values()
-            .flat_map(|d| d.tables.iter())
-            .filter_map(|t| t.info.as_ref().map(|i| (i.id, t)))
-            .collect()
-    }
-
     /// Go `HasBackedUpSysDB`: backups since BR 5.1.0 hold the system tables.
     #[must_use]
     pub fn has_backed_up_sys_db(&self) -> bool {
@@ -1260,7 +1251,7 @@ impl SnapClient {
         if self.batch_ddl_size > MIN_BATCH_DDL_SIZE && !self.db_pool.is_empty() {
             match self.create_tables_batch(ctx, plans, new_ts) {
                 Ok(tables) => return Ok(tables),
-                Err(err) if !crate::utils::retry::fall_back_to_create_table(err.as_ref()) => {
+                Err(err) if !crate::utils::retry::fall_back_2_create_table(err.as_ref()) => {
                     return Err(err)
                 }
                 Err(_) => tidb_log::info("fall back to the sequential create table", &[]),

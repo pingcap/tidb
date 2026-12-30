@@ -40,11 +40,7 @@ fn const_arg(datum: Datum) -> Expression {
         Datum::String(_) | Datum::Bytes(_) => text_ft(),
         Datum::Decimal(_) => FieldType::new(C::NewDecimal),
         Datum::Duration(_) => FieldType::new(C::Duration),
-        Datum::Time(time) => match time.kind() {
-            tidb_datatype::TimeType::Date => FieldType::new(C::Date),
-            tidb_datatype::TimeType::Timestamp => FieldType::new(C::Timestamp),
-            tidb_datatype::TimeType::DateTime => FieldType::new(C::Datetime),
-        },
+        Datum::Time(time) => FieldType::new(time.kind().into()),
         Datum::Json(_) => FieldType::new(C::Json),
         other => panic!("no test mapping for {other:?}"),
     };

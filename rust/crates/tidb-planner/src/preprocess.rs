@@ -80,14 +80,40 @@ impl CteScope {
 /// Go `preprocessor.stmtTp`: the kind of the statement node entered last
 /// (a nested statement sets it and nothing restores it).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum StmtType {
+pub enum StmtType {
+    /// Go `TypeInvalid`.
     #[default]
     Invalid,
+    /// Go `TypeSelect`.
     Select,
+    /// Only [`bindable_stmt_type`] tells a set operation apart.
+    SetOpr,
+    /// Go `TypeDelete`.
     Delete,
+    /// Go `TypeUpdate`.
     Update,
+    /// Go `TypeInsert`.
     Insert,
+    /// Go `TypeShow`.
     Show,
+}
+
+/// Go `bindableStmtType`.
+#[must_use]
+pub fn bindable_stmt_type(stmt: &tidb_ast::Stmt) -> Option<StmtType> {
+    match stmt {
+        tidb_ast::Stmt::Query(query) => Some(match query.as_ref() {
+            tidb_ast::QueryStmt::Select(_) => StmtType::Select,
+            tidb_ast::QueryStmt::SetOpr(_) => StmtType::SetOpr,
+        }),
+        tidb_ast::Stmt::Dml(dml) => match dml.as_ref() {
+            tidb_ast::DmlStmt::Delete(_) => Some(StmtType::Delete),
+            tidb_ast::DmlStmt::Update(_) => Some(StmtType::Update),
+            tidb_ast::DmlStmt::Insert(_) => Some(StmtType::Insert),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The session facts Go's `preprocessor` reads through its `sctx`.
@@ -156,7 +182,7 @@ pub trait PreprocessContext {
     /// Go `p.ensureInfoSchema().SchemaByName(db)` (bf712cf67f6): the
     /// database's stored name when it exists and is read-only in the
     /// statement's schema.
-    fn read_only_schema(&self, _db: &str) -> Option<String> {
+    fn schema_by_name(&self, _db: &str) -> Option<String> {
         None
     }
     /// Go `GetLatestISWithoutSessExt().SchemaByName(db).ReadOnly`
@@ -623,30 +649,18 @@ impl Preprocessor<'_> {
     }
 
     fn collect_table_name(&mut self, name: &[tidb_ast::Name]) {
-        let (schema, table) = match name {
-            [table] => (tidb_ast::Name::default(), table),
-            [schema, table] => (tidb_ast::lower_name(schema), table),
-            _ => return,
-        };
+        let (schema, table) = tidb_ast::schema_and_name(name, "");
         self.result.select_reads_table |= matches!(self.stmt_tp, StmtType::Select);
         self.result
             .table_names
-            .push((schema, tidb_ast::lower_name(table)));
+            .push((tidb_ast::lower_name(schema), tidb_ast::lower_name(table)));
     }
 
     /// Go `handleTableName`'s schema fill for a repair lookup: the lowered
     /// schema (the current one for a bare name, `ErrNoDB` without one) and
     /// table names.
     fn repair_table_name(&self, path: &[tidb_ast::Name]) -> Result<(String, String), PlanError> {
-        let (schema, name) = match path {
-            [schema, name] => (schema.as_str(), name.as_str()),
-            [name] if !self.ctx.current_db().is_empty() => (self.ctx.current_db(), name.as_str()),
-            _ => {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                ));
-            }
-        };
+        let (schema, name) = tidb_infoschema::split_table_path(path, self.ctx.current_db())?;
         Ok((
             tidb_ast::CiString::new(schema).lowercase().to_owned(),
             tidb_ast::CiString::new(name).lowercase().to_owned(),
@@ -712,7 +726,7 @@ impl Preprocessor<'_> {
             }
         }
         if let DdlStmt::DropTable(drop) = ddl {
-            if drop.temporary == tidb_ast::DropTemporary::Global {
+            if drop.temporary == tidb_ast::TemporaryKeyword::Global {
                 for path in &drop.names {
                     if self.ctx.is_not_global_temporary_table(path)? {
                         return Err(PlanError::from(
@@ -1029,11 +1043,7 @@ impl Preprocessor<'_> {
         }
         let db = path_schema(path, self.ctx.current_db());
         if let Some(name) = self.ctx.latest_read_only_schema(&db) {
-            if !self.ctx.can_write_read_only_schema(&go_to_lower(&name)) {
-                self.err = Some(PlanError::from(
-                    tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.into()]),
-                ));
-            }
+            self.refuse_read_only_schema(name);
         }
     }
 
@@ -1249,9 +1259,17 @@ impl Preprocessor<'_> {
         if self.err.is_some() {
             return;
         }
-        if self.ctx.read_only_schema(&db).is_some() && !self.ctx.can_write_read_only_schema(&go_to_lower(&db)) {
+        if self.ctx.schema_by_name(&db).is_some() {
+            self.refuse_read_only_schema(db);
+        }
+    }
+
+    /// The error of a write to the read-only `schema`, unless the session may
+    /// write it.
+    fn refuse_read_only_schema(&mut self, schema: String) {
+        if !self.ctx.can_write_read_only_schema(&go_to_lower(&schema)) {
             self.err = Some(PlanError::from(
-                tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[db.into()]),
+                tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[schema.into()]),
             ));
         }
     }
@@ -1299,27 +1317,15 @@ pub fn schema_read_only_checker(stmt: &tidb_ast::Stmt, ctx: &dyn PreprocessConte
 /// on its type and on the session.
 #[must_use]
 pub fn stmt_may_have_schema_read_only_target(stmt: &tidb_ast::Stmt) -> bool {
-    struct Finder(bool);
-    impl tidb_ast::VisitorRef for Finder {
-        fn enter(&mut self, node: &dyn Any) -> bool {
-            self.0 |= match node.downcast_ref::<tidb_ast::SelectStmt>() {
-                Some(select) => select.lock.is_some(),
-                None => {
-                    node.is::<tidb_ast::DmlStmt>()
-                        || node.is::<tidb_ast::DdlStmt>()
-                        || node.is::<tidb_ast::AdminStmt>()
-                        || node.is::<tidb_ast::ImportIntoStmt>()
-                }
-            };
-            self.0
+    tidb_ast::any_node(stmt, |node| match node.downcast_ref::<tidb_ast::SelectStmt>() {
+        Some(select) => select.lock.is_some(),
+        None => {
+            node.is::<tidb_ast::DmlStmt>()
+                || node.is::<tidb_ast::DdlStmt>()
+                || node.is::<tidb_ast::AdminStmt>()
+                || node.is::<tidb_ast::ImportIntoStmt>()
         }
-        fn leave(&mut self, _node: &dyn Any) -> bool {
-            !self.0
-        }
-    }
-    let mut finder = Finder(false);
-    stmt.accept_ref(&mut finder);
-    finder.0
+    })
 }
 
 /// The base tables of a FROM, outer join sources only (Go
@@ -1414,10 +1420,7 @@ fn check_func_cast_expr(cast: &tidb_ast::CastExpr) -> Result<(), tidb_exprctx::E
                 cast.expr.restore()
             ),
         )),
-        CastType::DateTime { fsp: Some(fsp) } if fsp > 6 => Err(invalid(
-            1426,
-            format!("Too-big precision {fsp} specified for 'CAST'. Maximum is 6."),
-        )),
+        CastType::DateTime { fsp: Some(fsp) } => crate::expression_rewriter::leave::check_cast_fsp(fsp),
         _ => Ok(()),
     }
 }
@@ -1463,37 +1466,6 @@ pub fn pin_current_database(
             tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
         )
     })
-}
-
-/// Physical read sources in traversal order. Qualified names always name a
-/// table, even when a visible CTE has the same name. Binding matching keeps its
-/// separate, deliberately unfiltered syntactic table-name collection.
-#[must_use]
-pub fn collect_physical_table_refs(stmt: &tidb_ast::Stmt) -> Vec<tidb_ast::NamePath> {
-    #[derive(Default)]
-    struct Collector {
-        refs: Vec<tidb_ast::NamePath>,
-        scope: CteScope,
-    }
-    impl tidb_ast::VisitorRef for Collector {
-        fn enter(&mut self, node: &dyn Any) -> bool {
-            self.scope.enter(node);
-            if let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() {
-                if !self.scope.contains(&table_ref.name) {
-                    self.refs.push(table_ref.name.clone());
-                }
-            }
-            false
-        }
-
-        fn leave(&mut self, node: &dyn Any) -> bool {
-            self.scope.leave(node);
-            true
-        }
-    }
-    let mut collector = Collector::default();
-    stmt.accept_ref(&mut collector);
-    collector.refs
 }
 
 /// Go `preprocessor.handleTableName` (`pkg/planner/core/preprocess.go:1758`):
@@ -1636,7 +1608,6 @@ fn statement_table_names(node: &mut dyn Any, visit: &mut dyn FnMut(&mut tidb_ast
             AdminStmt::RefreshMaterializedView(refresh) => visit(&mut refresh.view_name),
             AdminStmt::PurgeMaterializedViewLog(purge) => visit(&mut purge.table),
             AdminStmt::AnalyzeTable(analyze) => analyze.tables.iter_mut().for_each(visit),
-            AdminStmt::AnalyzeIncremental(analyze) => analyze.tables.iter_mut().for_each(visit),
             AdminStmt::AdminCheck(check) => match &mut **check {
                 AdminCheckStmt::Table { tables } => tables.iter_mut().for_each(visit),
                 AdminCheckStmt::Index { table, .. } => visit(table),
@@ -1822,11 +1793,7 @@ pub fn resolve_show_stmt(
     }
     if let Some(table) = node.table.as_mut() {
         if let [name] = table.as_slice() {
-            if current_db.is_empty() {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                ));
-            }
+            let current_db = tidb_infoschema::selected_database(current_db)?;
             *table = tidb_ast::name_path([current_db, name.as_str()]);
         }
     }
@@ -1850,7 +1817,7 @@ pub fn resolve_show_stmt(
 
 use tidb_ast::{
     AlterPartitionAction, AlterTableAction, ColumnDef, ColumnOption, ColumnTypeArg,
-    CreateTableStmt, CreateTableTemporary, DdlStmt, IndexConstraintKind, IndexPart, Stmt,
+    CreateTableStmt, TemporaryKeyword, DdlStmt, IndexConstraintKind, IndexPart, Stmt,
     TableConstraint, TableOption,
 };
 use tidb_datatype::FieldTypeCode;
@@ -1925,7 +1892,7 @@ pub fn check_ddl_grammar(stmt: &Stmt, strict: bool) -> Result<(), MysqlError> {
             }
             check_index_info(&create.name, &create.parts)
         }
-        DdlStmt::AlterTable(alter) => check_alter_table(alter),
+        DdlStmt::AlterTable(alter) => check_alter_table_grammar(alter),
         _ => Ok(()),
     }
 }
@@ -2062,7 +2029,7 @@ fn check_create_table(create: &CreateTableStmt, strict: bool) -> Result<(), Mysq
 
 /// Go `checkCreateTableGrammar`, and the CREATE TABLE's constraint nodes.
 fn check_create_table_grammar(create: &CreateTableStmt, strict: bool) -> Result<(), MysqlError> {
-    let temporary = create.temporary != CreateTableTemporary::None;
+    let temporary = create.temporary != TemporaryKeyword::None;
     if temporary {
         for option in &create.table_options {
             match option {
@@ -2246,7 +2213,7 @@ pub fn check_unsupported_table_options(options: &[TableOption]) -> Result<(), My
 }
 
 /// Go `checkAlterTableGrammar`.
-fn check_alter_table(alter: &tidb_ast::AlterTableStmt) -> Result<(), MysqlError> {
+fn check_alter_table_grammar(alter: &tidb_ast::AlterTableStmt) -> Result<(), MysqlError> {
     check_table_name(tidb_ast::path_name(&alter.name))?;
     for action in &alter.actions {
         if let AlterTableAction::RenameTable { new_name } = action {
@@ -2737,17 +2704,9 @@ fn check_auto_increment(create: &CreateTableStmt) -> Result<(), MysqlError> {
 /// Go `checkContainDotColumn`: a column written `db.t.c` must name the
 /// table being created.
 fn check_contain_dot_column(create: &CreateTableStmt) -> Result<(), MysqlError> {
-    let table = tidb_ast::path_name(&create.name);
-    let schema = match create.name.as_slice() {
-        [schema, _] => schema.as_str(),
-        _ => "",
-    };
+    let (schema, table) = tidb_ast::schema_and_name(&create.name, "");
     for column in &create.columns {
-        let (column_schema, column_table) = match column.qualifier.as_slice() {
-            [table] => ("", table.as_str()),
-            [schema, table] => (schema.as_str(), table.as_str()),
-            _ => ("", ""),
-        };
+        let (column_schema, column_table) = tidb_ast::schema_and_name(&column.qualifier, "");
         if !column_schema.is_empty() && column_schema != schema {
             return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_WRONG_DB_NAME.gen_with_stack_by_args(&[column_schema.into()]),
@@ -2864,13 +2823,13 @@ mod preprocessor_tests {
 
     #[test]
     fn name_const_requires_the_source_literal_shapes() {
-        use tidb_ast::{BinaryOp, Expr, UnaryOp};
+        use tidb_ast::{Op, Expr, };
 
         let string = || Expr::String("hello".to_owned());
         let int = || Expr::Int("1".into());
         assert!(check_name_const_args(&[string(), int()]).is_ok());
         assert!(
-            check_name_const_args(&[string(), Expr::Unary(UnaryOp::Minus, Box::new(int()))])
+            check_name_const_args(&[string(), Expr::Unary(Op::Minus, Box::new(int()))])
                 .is_ok()
         );
 
@@ -2879,7 +2838,7 @@ mod preprocessor_tests {
             vec![string(), Expr::Column(tidb_ast::name_path(["b"]))],
             vec![
                 string(),
-                Expr::Binary(BinaryOp::Plus, Box::new(int()), Box::new(int())),
+                Expr::Binary(Op::Plus, Box::new(int()), Box::new(int())),
             ],
             vec![
                 Expr::Func {
@@ -2997,7 +2956,7 @@ pub fn validate_query_usage(
 
     let mut visitor = QueryUsage {
         error: None,
-        oracle_mode: ctx.ddl_sql_mode() & tidb_mysql::ModeOracle.0 != 0,
+        oracle_mode: ctx.sql_mode() & tidb_mysql::ModeOracle != tidb_mysql::ModeNone,
     };
     tidb_ast::Visitable::accept_ref(query, &mut visitor);
     visitor.error.map_or(Ok(()), |error| Err(error.into()))
@@ -3084,7 +3043,7 @@ pub fn check_create_view_with_select(
 /// (`checkReferInfoForTemporaryTable`).
 pub fn check_create_table_like_source(
     source: &tidb_model::TableInfo,
-    temporary: tidb_ast::CreateTableTemporary,
+    temporary: tidb_ast::TemporaryKeyword,
 ) -> Result<(), tidb_terror::MysqlError> {
     if source.temp_table_type != tidb_model::TempTableType::NONE {
         return Err(tidb_terror::MysqlError::from_terror(
@@ -3092,7 +3051,7 @@ pub fn check_create_table_like_source(
                 .gen_with_stack_by_args(&["create table like".into()]),
         ));
     }
-    if temporary == tidb_ast::CreateTableTemporary::None {
+    if temporary == tidb_ast::TemporaryKeyword::None {
         return Ok(());
     }
     if source.auto_random_bits != 0 {

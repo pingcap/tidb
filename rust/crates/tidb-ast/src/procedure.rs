@@ -14,7 +14,7 @@
 
 //! Stored-procedure AST transcreated from `pkg/parser/ast/procedure.go`.
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{push_name_path, restore_list, write_name, write_string};
 use crate::{ColumnType, Expr, Stmt};
 
 /// A stored-procedure parameter direction.
@@ -46,7 +46,7 @@ impl ProcedureParameter {
             ProcedureParameterMode::Out => " OUT ",
             ProcedureParameterMode::InOut => " INOUT ",
         });
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         out.push(' ');
         self.ty.restore_compact_into(out);
     }
@@ -81,9 +81,8 @@ impl ProcedureHandlerCondition {
         match self {
             Self::ErrorCode(code) => out.push_str(&code.to_string()),
             Self::SqlState(state) => {
-                out.push_str("SQLSTATE '");
-                out.push_str(&double_quotes(state));
-                out.push('\'');
+                out.push_str("SQLSTATE ");
+                write_string(out, state);
             }
             Self::SqlWarning => out.push_str("SQLWARNING"),
             Self::NotFound => out.push_str("NOT FOUND"),
@@ -127,12 +126,7 @@ impl ProcedureDeclaration {
         out.push_str("DECLARE ");
         match self {
             Self::Variable { names, ty, default } => {
-                for (index, name) in names.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&back_quote(name));
-                }
+                restore_list(out, names.iter(), ",", |out, name| write_name(out, name));
                 out.push(' ');
                 ty.restore_compact_into(out);
                 if let Some(default) = default {
@@ -155,12 +149,7 @@ impl ProcedureDeclaration {
                     ProcedureHandlerAction::Exit => "EXIT ",
                 });
                 out.push_str("HANDLER FOR ");
-                for (index, condition) in conditions.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    condition.restore_into(out);
-                }
+                restore_list(out, conditions.iter(), ", ", |out, condition| condition.restore_into(out));
                 out.push(' ');
                 body.restore_into(out, context);
             }
@@ -283,14 +272,11 @@ impl ProcedureStatement {
                 else_statements,
             } => {
                 out.push_str("IF ");
-                for (index, (condition, statements)) in branches.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str("ELSEIF ");
-                    }
+                restore_list(out, branches.iter(), "ELSEIF ", |out, (condition, statements)| {
                     condition.restore_into(out);
                     out.push_str(" THEN ");
                     restore_statement_list(out, context, statements);
-                }
+                });
                 if !else_statements.is_empty() {
                     out.push_str("ELSE ");
                     restore_statement_list(out, context, else_statements);
@@ -340,25 +326,18 @@ impl ProcedureStatement {
                 out.push_str("FETCH ");
                 out.push_str(&cursor.to_ascii_uppercase());
                 out.push_str(" INTO ");
-                for (index, variable) in variables.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&variable.to_ascii_uppercase());
-                }
+                restore_list(out, variables.iter(), ", ", |out, variable| out.push_str(&variable.to_ascii_uppercase()));
             }
             Self::Label { name, statement } => {
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(": ");
                 statement.restore_into(out, context);
                 out.push(' ');
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::Jump { leave, name } => {
                 out.push_str(if *leave { "LEAVE " } else { "ITERATE " });
-                out.push('\'');
-                out.push_str(&double_quotes(name));
-                out.push('\'');
+                write_string(out, name);
             }
             Self::Sql(statement) => statement.restore_into_with_context(out, context),
         }
@@ -409,12 +388,7 @@ impl CreateProcedureStmt {
         }
         push_name_path(out, &self.name);
         out.push('(');
-        for (index, parameter) in self.parameters.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            parameter.restore_into(out);
-        }
+        restore_list(out, self.parameters.iter(), ",", |out, parameter| parameter.restore_into(out));
         out.push_str(") ");
         self.body.restore_into(out, context);
     }
@@ -439,625 +413,40 @@ impl DropProcedureStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(leaf ProcedureParameterMode);
+crate::visitable!(struct ProcedureParameter { mode, name: _, ty });
+crate::visitable!(leaf ProcedureHandlerAction);
 
-impl crate::Visitable for ProcedureParameterMode {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::In => {}
-            Self::Out => {}
-            Self::InOut => {}
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(enum ProcedureHandlerCondition {
+    ErrorCode(_),
+    SqlState(_),
+    SqlWarning,
+    NotFound,
+    SqlException,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::In => {}
-            Self::Out => {}
-            Self::InOut => {}
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum ProcedureDeclaration {
+    Variable { names: _, ty, default },
+    Cursor { name: _, query },
+    Handler { action, conditions, body },
+});
 
-impl crate::Visitable for ProcedureParameter {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { mode, name, ty } = self;
-        if !crate::Visitable::accept(mode, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(ty, visitor) {
-            return false;
-        }
-        let _ = mode;
-        let _ = name;
-        let _ = ty;
-        visitor.leave(self)
-    }
+crate::visitable!(struct ProcedureWhen { expression, statements });
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { mode, name, ty } = self;
-        if !crate::Visitable::accept_ref(mode, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(ty, visitor) {
-            return false;
-        }
-        let _ = mode;
-        let _ = name;
-        let _ = ty;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum ProcedureStatement {
+    Block { declarations, statements },
+    If { branches, else_statements },
+    SimpleCase { value, when, else_statements },
+    SearchedCase { when, else_statements },
+    Repeat { body, condition },
+    While { condition, body },
+    OpenCursor(_),
+    CloseCursor(_),
+    FetchInto { cursor: _, variables: _ },
+    Label { name: _, statement },
+    Jump { leave: _, name: _ },
+    Sql(child),
+});
 
-impl crate::Visitable for ProcedureHandlerAction {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Continue => {}
-            Self::Exit => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Continue => {}
-            Self::Exit => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ProcedureHandlerCondition {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::ErrorCode(field_0) => {
-                let _ = field_0;
-            }
-            Self::SqlState(field_0) => {
-                let _ = field_0;
-            }
-            Self::SqlWarning => {}
-            Self::NotFound => {}
-            Self::SqlException => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::ErrorCode(field_0) => {
-                let _ = field_0;
-            }
-            Self::SqlState(field_0) => {
-                let _ = field_0;
-            }
-            Self::SqlWarning => {}
-            Self::NotFound => {}
-            Self::SqlException => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ProcedureDeclaration {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Variable { names, ty, default } => {
-                if !crate::Visitable::accept(ty, visitor) {
-                    return false;
-                }
-                if let Some(value) = default.as_mut() {
-                    if !crate::Visitable::accept(value.as_mut(), visitor) {
-                        return false;
-                    }
-                }
-                let _ = names;
-                let _ = ty;
-                let _ = default;
-            }
-            Self::Cursor { name, query } => {
-                if !crate::Visitable::accept(query.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = query;
-            }
-            Self::Handler {
-                action,
-                conditions,
-                body,
-            } => {
-                if !crate::Visitable::accept(action, visitor) {
-                    return false;
-                }
-                for value in conditions.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                if !crate::Visitable::accept(body.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = action;
-                let _ = conditions;
-                let _ = body;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Variable { names, ty, default } => {
-                if !crate::Visitable::accept_ref(ty, visitor) {
-                    return false;
-                }
-                if let Some(value) = default.as_ref() {
-                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
-                        return false;
-                    }
-                }
-                let _ = names;
-                let _ = ty;
-                let _ = default;
-            }
-            Self::Cursor { name, query } => {
-                if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = query;
-            }
-            Self::Handler {
-                action,
-                conditions,
-                body,
-            } => {
-                if !crate::Visitable::accept_ref(action, visitor) {
-                    return false;
-                }
-                for value in conditions.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                if !crate::Visitable::accept_ref(body.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = action;
-                let _ = conditions;
-                let _ = body;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ProcedureWhen {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            expression,
-            statements,
-        } = self;
-        if !crate::Visitable::accept(expression, visitor) {
-            return false;
-        }
-        for value in statements.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = expression;
-        let _ = statements;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            expression,
-            statements,
-        } = self;
-        if !crate::Visitable::accept_ref(expression, visitor) {
-            return false;
-        }
-        for value in statements.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = expression;
-        let _ = statements;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ProcedureStatement {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Block {
-                declarations,
-                statements,
-            } => {
-                for value in declarations.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in statements.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = declarations;
-                let _ = statements;
-            }
-            Self::If {
-                branches,
-                else_statements,
-            } => {
-                for value in branches.iter_mut() {
-                    if !crate::Visitable::accept(&mut value.0, visitor) {
-                        return false;
-                    }
-                    for value in &mut value.1.iter_mut() {
-                        if !crate::Visitable::accept(value, visitor) {
-                            return false;
-                        }
-                    }
-                }
-                for value in else_statements.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = branches;
-                let _ = else_statements;
-            }
-            Self::SimpleCase {
-                value,
-                when,
-                else_statements,
-            } => {
-                if !crate::Visitable::accept(value, visitor) {
-                    return false;
-                }
-                for value in when.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in else_statements.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = value;
-                let _ = when;
-                let _ = else_statements;
-            }
-            Self::SearchedCase {
-                when,
-                else_statements,
-            } => {
-                for value in when.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in else_statements.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = when;
-                let _ = else_statements;
-            }
-            Self::Repeat { body, condition } => {
-                for value in body.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                if !crate::Visitable::accept(condition, visitor) {
-                    return false;
-                }
-                let _ = body;
-                let _ = condition;
-            }
-            Self::While { condition, body } => {
-                if !crate::Visitable::accept(condition, visitor) {
-                    return false;
-                }
-                for value in body.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = condition;
-                let _ = body;
-            }
-            Self::OpenCursor(field_0) => {
-                let _ = field_0;
-            }
-            Self::CloseCursor(field_0) => {
-                let _ = field_0;
-            }
-            Self::FetchInto { cursor, variables } => {
-                let _ = cursor;
-                let _ = variables;
-            }
-            Self::Label { name, statement } => {
-                if !crate::Visitable::accept(statement.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = statement;
-            }
-            Self::Jump { leave, name } => {
-                let _ = leave;
-                let _ = name;
-            }
-            Self::Sql(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Block {
-                declarations,
-                statements,
-            } => {
-                for value in declarations.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in statements.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = declarations;
-                let _ = statements;
-            }
-            Self::If {
-                branches,
-                else_statements,
-            } => {
-                for value in branches.iter() {
-                    if !crate::Visitable::accept_ref(&value.0, visitor) {
-                        return false;
-                    }
-                    for value in value.1.iter() {
-                        if !crate::Visitable::accept_ref(value, visitor) {
-                            return false;
-                        }
-                    }
-                }
-                for value in else_statements.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = branches;
-                let _ = else_statements;
-            }
-            Self::SimpleCase {
-                value,
-                when,
-                else_statements,
-            } => {
-                if !crate::Visitable::accept_ref(value, visitor) {
-                    return false;
-                }
-                for value in when.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in else_statements.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = value;
-                let _ = when;
-                let _ = else_statements;
-            }
-            Self::SearchedCase {
-                when,
-                else_statements,
-            } => {
-                for value in when.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in else_statements.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = when;
-                let _ = else_statements;
-            }
-            Self::Repeat { body, condition } => {
-                for value in body.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                if !crate::Visitable::accept_ref(condition, visitor) {
-                    return false;
-                }
-                let _ = body;
-                let _ = condition;
-            }
-            Self::While { condition, body } => {
-                if !crate::Visitable::accept_ref(condition, visitor) {
-                    return false;
-                }
-                for value in body.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = condition;
-                let _ = body;
-            }
-            Self::OpenCursor(field_0) => {
-                let _ = field_0;
-            }
-            Self::CloseCursor(field_0) => {
-                let _ = field_0;
-            }
-            Self::FetchInto { cursor, variables } => {
-                let _ = cursor;
-                let _ = variables;
-            }
-            Self::Label { name, statement } => {
-                if !crate::Visitable::accept_ref(statement.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = name;
-                let _ = statement;
-            }
-            Self::Jump { leave, name } => {
-                let _ = leave;
-                let _ = name;
-            }
-            Self::Sql(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CreateProcedureStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            if_not_exists,
-            name,
-            parameters,
-            body,
-        } = self;
-        for value in parameters.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept(body.as_mut(), visitor) {
-            return false;
-        }
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = parameters;
-        let _ = body;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            if_not_exists,
-            name,
-            parameters,
-            body,
-        } = self;
-        for value in parameters.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if !crate::Visitable::accept_ref(body.as_ref(), visitor) {
-            return false;
-        }
-        let _ = if_not_exists;
-        let _ = name;
-        let _ = parameters;
-        let _ = body;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for DropProcedureStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { if_exists, name } = self;
-        let _ = if_exists;
-        let _ = name;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { if_exists, name } = self;
-        let _ = if_exists;
-        let _ = name;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct CreateProcedureStmt { if_not_exists: _, name: _, parameters, body });
+crate::visitable!(struct DropProcedureStmt { if_exists: _, name: _ });

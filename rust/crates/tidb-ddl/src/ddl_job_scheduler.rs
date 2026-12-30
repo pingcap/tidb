@@ -38,6 +38,18 @@ pub fn get_jobs_by_sql(
         "get_job",
         &[],
     )?;
+    jobs_of_rows(&rows)
+}
+
+/// Go `GetAllDDLJobs`' statement.
+pub const GET_ALL_DDL_JOBS_SQL: &str = "select job_meta from mysql.tidb_ddl_job where 1 order by job_id";
+
+/// The jobs of `job_meta` rows, as Go's `getJobsBySQL` decodes them.
+///
+/// # Errors
+///
+/// A job that does not decode.
+pub fn jobs_of_rows(rows: &[Vec<tidb_datatype::Datum>]) -> Result<Vec<tidb_model::Job>, tidb_terror::MysqlError> {
     rows.iter()
         .map(|row| {
             let mut job = tidb_model::Job::default();

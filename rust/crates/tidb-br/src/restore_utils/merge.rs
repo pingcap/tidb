@@ -197,7 +197,7 @@ mod tests {
     use std::sync::Arc;
 
     use tidb_tablecodec::table_key::encode_index_seek_key;
-    use tidb_tablecodec::table_key::RecordHandle;
+    use tidb_tablecodec::table_key::TableHandle;
     use tidb_codec::{encode_int, INT_FLAG};
     use tidb_tablecodec::table_key::encode_row_key;
 
@@ -241,8 +241,8 @@ mod tests {
                 Arc::new(BackupFile {
                     name: format!("{index}_write.sst"),
                     sha256: vec![index as u8; 32],
-                    start_key: encode_row_key(1, &RecordHandle::Int(index).encoded()),
-                    end_key: encode_row_key(1, &RecordHandle::Int(index + 1).encoded()),
+                    start_key: encode_row_key(1, &TableHandle::Int(index).encoded()),
+                    end_key: encode_row_key(1, &TableHandle::Int(index + 1).encoded()),
                     start_version: 41,
                     end_version: 79,
                     crc64xor: 17,
@@ -265,11 +265,11 @@ mod tests {
         assert_eq!(ranges.len(), 1);
         assert_eq!(
             ranges[0].start_key(),
-            encode_row_key(2, &RecordHandle::Int(0).encoded())
+            encode_row_key(2, &TableHandle::Int(0).encoded())
         );
         assert_eq!(
             ranges[0].end_key(),
-            encode_row_key(2, &RecordHandle::Int(3).encoded())
+            encode_row_key(2, &TableHandle::Int(3).encoded())
         );
         for (actual, expected) in ranges[0].files().iter().zip(&files) {
             assert!(
@@ -620,7 +620,7 @@ mod tests {
     /// already-encoded handle, which is what Go's `EncodeRowKey` does.
     #[test]
     fn row_key_framing() {
-        let handle = RecordHandle::Int(7);
+        let handle = TableHandle::Int(7);
         assert_eq!(
             encode_row_key(1, &handle.encoded()),
             tidb_tablecodec::table_key::encode_row_key_with_handle(1, &handle)

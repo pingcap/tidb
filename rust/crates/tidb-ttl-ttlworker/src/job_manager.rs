@@ -14,6 +14,10 @@
 
 //! Go `pkg/ttl/ttlworker/job_manager.go`.
 
+use tidb_timer_tablestore::store::mysql_time_to_go;
+use tidb_sqlescape::SqlArg;
+use tidb_datatype::DatumRow as _;
+use tidb_gocontext::GoContext as _;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -28,14 +32,13 @@ use tidb_pd_client::EtcdClient;
 use tidb_timer::client::new_default_timer_client;
 use tidb_timer::go_time::GoTime;
 use tidb_timer::store::TimerStore;
-use tidb_timeutil::TimeZone;
 use tidb_ttl::cache::infoschema::InfoSchemaCache;
 use tidb_ttl::cache::table::{KeyLocation, PhysicalTable, RegionCache};
 use tidb_ttl::cache::task::{self as cache_task, TaskStatus};
 use tidb_ttl::cache::ttlstatus::{
     row_to_table_status, select_from_ttl_table_status_with_id, JobStatus, TableStatus, TableStatusCache,
 };
-use tidb_ttl::session::{ResultRow, SessionError, TxnMode};
+use tidb_ttl::session::{SessionError, TxnMode};
 use tidb_ttl_client::command::{
     new_command_client, new_mock_command_client, CmdRequest, CommandClient, TriggerNewTTLJobRequest,
     TriggerNewTTLJobResponse, TriggerNewTTLJobTableResult,
@@ -48,12 +51,12 @@ use crate::config::*;
 use crate::job::{create_job_history_sql, TtlJob};
 use crate::scan::Task;
 use crate::session::{eval_expire_time, with_session, SessionPool, SysSessionPool};
-use crate::task_manager::{cache_args, get_max_running_tasks_limit, new_task_manager, TaskManager};
+use crate::task_manager::{get_max_running_tasks_limit, new_task_manager, TaskManager};
 use crate::timer::{new_ttl_timer_runtime, within_ttl_job_schedule_window, TtlJobAdapter, TtlJobTrace, TtlTimerRuntime};
 use crate::timer_sync::{new_ttl_timer_syncer, TtlTimersSyncer};
 use crate::worker::{BaseWorker, WorkerStatus};
 use crate::{
-    go_time_to_mysql, int_field, mysql_time_to_go, session_now, str_arg, uint_field, wrap_execute_sql, Result,
+    go_time_to_mysql, int_field, session_now, uint_field, wrap_execute_sql, Result,
     Session, Store, SysSessionContext,
 };
 
@@ -96,41 +99,41 @@ pub const TTL_TABLE_STATUS_GC_WITHOUT_ID_TEMPLATE: &str =
     "DELETE FROM mysql.tidb_ttl_table_status WHERE current_job_status IS NULL";
 
 /// Go `insertNewTableIntoStatusSQL`.
-pub fn insert_new_table_into_status_sql(table_id: i64, parent_table_id: i64) -> (&'static str, Vec<Datum>) {
+pub fn insert_new_table_into_status_sql(table_id: i64, parent_table_id: i64) -> (&'static str, Vec<SqlArg<'static>>) {
     (
         INSERT_NEW_TABLE_INTO_STATUS_TEMPLATE,
-        vec![Datum::new_int(table_id), Datum::new_int(parent_table_id)],
+        vec![SqlArg::Signed(table_id), SqlArg::Signed(parent_table_id)],
     )
 }
 
 /// Go `setTableStatusOwnerSQL`.
-pub fn set_table_status_owner_sql(
-    uuid: &str,
+pub fn set_table_status_owner_sql<'a>(
+    uuid: &'a str,
     table_id: i64,
     job_start: &GoTime,
     now: &GoTime,
     current_job_ttl_expire: &GoTime,
-    id: &str,
-) -> (&'static str, Vec<Datum>) {
+    id: &'a str,
+) -> (&'static str, Vec<SqlArg<'a>>) {
     (
         SET_TABLE_STATUS_OWNER_TEMPLATE,
         vec![
-            str_arg(uuid),
-            str_arg(id),
-            str_arg(&job_start.format_date_time()),
-            str_arg(&now.format_date_time()),
-            str_arg(&current_job_ttl_expire.format_date_time()),
-            str_arg(&now.format_date_time()),
-            Datum::new_int(table_id),
+            SqlArg::from(uuid),
+            SqlArg::from(id),
+            SqlArg::from(job_start.format_date_time()),
+            SqlArg::from(now.format_date_time()),
+            SqlArg::from(current_job_ttl_expire.format_date_time()),
+            SqlArg::from(now.format_date_time()),
+            SqlArg::Signed(table_id),
         ],
     )
 }
 
 /// Go `updateHeartBeatSQL`.
-pub fn update_heart_beat_sql(table_id: i64, now: &GoTime, id: &str) -> (&'static str, Vec<Datum>) {
+pub fn update_heart_beat_sql<'a>(table_id: i64, now: &GoTime, id: &'a str) -> (&'static str, Vec<SqlArg<'a>>) {
     (
         UPDATE_HEART_BEAT_TEMPLATE,
-        vec![str_arg(&now.format_date_time()), Datum::new_int(table_id), str_arg(id)],
+        vec![SqlArg::from(now.format_date_time()), SqlArg::Signed(table_id), SqlArg::from(id)],
     )
 }
 
@@ -217,7 +220,7 @@ pub struct SubmitTtlManagerJobRequest {
 
 /// A table status datetime, resolved as Go's `RowToTableStatus(loc, row)`
 /// resolves it; Go's zero time for NULL.
-fn status_time(time: &Option<Time>, location: &TimeZone) -> GoTime {
+fn status_time(time: &Option<Time>, location: &SessionTimeZone) -> GoTime {
     time.map_or_else(GoTime::zero, |time| mysql_time_to_go(time, location))
 }
 
@@ -453,7 +456,7 @@ impl JobManagerState {
         self.info_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn exec(&self, se: &Session, sql: &str, args: &[Datum]) -> Result<Vec<crate::Row>> {
+    fn exec(&self, se: &Session, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>> {
         se.execute_sql(&self.ctx, sql, args).map_err(|err| wrap_execute_sql(err, sql))
     }
 
@@ -943,7 +946,7 @@ impl JobManagerState {
     fn find_all_tasks_for_job(&self, se: &Session, job_id: &str) -> Result<Vec<Task>> {
         let (timeout_job_ctx, cancel) = Context::with_timeout(&self.ctx, TTL_INTERNAL_SQL_TIMEOUT);
         let (sql, args) = cache_task::select_from_ttl_task_with_job_id(job_id);
-        let rows = se.execute_sql(&timeout_job_ctx, &sql, &cache_args(args));
+        let rows = se.execute_sql(&timeout_job_ctx, &sql, &args);
         cancel.cancel();
         let rows = match rows {
             Ok(rows) => rows,
@@ -1340,7 +1343,7 @@ impl JobManagerState {
                         scan_index_id,
                     )
                     .map_err(|err| SessionError(format!("encode scan task: {err}")))?;
-                    self.exec(se, sql, &cache_args(args)).map_err(SessionError)?;
+                    self.exec(se, sql, &args).map_err(SessionError)?;
                 }
 
                 Ok(())
@@ -1361,7 +1364,7 @@ impl JobManagerState {
         parent_table_id: i64,
         create_if_not_exist: bool,
     ) -> Result<Option<TableStatus>> {
-        let int_args = |args: Vec<i64>| args.into_iter().map(Datum::new_int).collect::<Vec<_>>();
+        let int_args = |args: Vec<i64>| args.into_iter().map(SqlArg::Signed).collect::<Vec<_>>();
         let (sql, args) = select_from_ttl_table_status_with_id(physical_id);
         // use ` FOR UPDATE NOWAIT`, then if the new job has been locked by other nodes, it will return:
         // [tikv:3572]Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
@@ -1744,7 +1747,7 @@ impl ManagerJobAdapter {
             .execute_sql(
                 ctx,
                 "select summary_text, status from mysql.tidb_ttl_job_history where table_id=%? AND parent_table_id=%? AND job_id=%?",
-                &[Datum::new_int(physical_id), Datum::new_int(table_id), str_arg(request_id)],
+                &[SqlArg::Signed(physical_id), SqlArg::Signed(table_id), SqlArg::from(request_id)],
             )
             .map_err(|err| err.to_string())?;
 

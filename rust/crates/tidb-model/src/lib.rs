@@ -60,7 +60,7 @@ pub use bdr::{
     ts_convert_2_time, ActionBDRMap, BDRActionMap, DDLBDRType, ACTION_BDR_MAP, BDR_ACTION_MAP,
 };
 pub use column::{
-    gen_removing_obj_name, gen_unique_changing_column_name, ChangeStateInfo, ColumnInfo,
+    find_column_info, gen_removing_obj_name, gen_unique_changing_column_name, ChangeStateInfo, ColumnInfo,
 };
 pub use db::{less_db_info, DBInfo};
 pub use engine_attribute::{
@@ -86,7 +86,7 @@ pub use index::{
 pub use job::{
     AdminCommandOperator, HistoryInfo, InvolvingSchemaInfo,
     InvolvingSchemaInfoMode, Job, JobMeta, JobPauseReason, JobResumeReason, JobW, JobWarnings,
-    MultiSchemaInfo, PersistedRawJson, ResolvedTimeZone, SubJob, TimeZoneLocation, TraceInfo,
+    MultiSchemaInfo, PersistedRawJson, SubJob, TimeZoneLocation, TraceInfo,
 };
 pub use job_args::{
     fill_roll_back_args_for_add_column, fill_rollback_args_for_add_partition,
@@ -107,7 +107,7 @@ pub use job_args::{
     get_set_default_value_args, get_set_tiflash_replica_args, get_shard_row_id_args,
     get_table_column_args, get_table_partition_args, get_truncate_table_args,
     get_update_tiflash_replica_status_args, index_arg_columnar_index_type,
-    get_rename_tables_args_from_v_1, AddCheckConstraintArgs, AddForeignKeyArgs,
+    get_rename_tables_args_from_v1, AddCheckConstraintArgs, AddForeignKeyArgs,
     AlterIndexVisibilityArgs, AlterSequenceArgs, AlterTTLInfoArgs, AlterTableAffinityArgs, AlterTableAffinityPolicyArgs,
     AlterTableAttributesArgs, AlterTableModeArgs, AlterTablePartitionArgs, AlterTablePlacementArgs,
     AlterTableSetRegionSplitPolicyArgs, BatchCreateTableArgs, CheckConstraintArgs,
@@ -145,15 +145,15 @@ pub use affinity_table_group::{
     MAX_AFFINITY_TABLE_GROUP_MEMBER_SLOTS, MAX_AFFINITY_TABLE_GROUP_PARTITIONS,
 };
 pub use resource_group::{
-    ResourceGroupBackgroundSettings, ResourceGroupInfo, ResourceGroupRunawayAction,
-    ResourceGroupRunawaySettings, ResourceGroupRunawayWatch, ResourceGroupSettings,
-    ResourceGroupShared, DEFAULT_RESOURCE_GROUP_NAME,
+    ResourceGroupBackgroundSettings, ResourceGroupInfo,
+    ResourceGroupRunawaySettings, ResourceGroupSettings,
+    DEFAULT_RESOURCE_GROUP_NAME,
 };
 pub use schema_diff::{AffectedOption, SchemaDiff};
 pub use schema_state::SchemaState;
 pub use table::{
     find_fk_info_by_name, get_idx_changing_field_type, new_table_affinity_info_with_level,
-    time_unit_type_from_keyword, time_unit_type_keyword, SessionInfo, StatsLoadItem, TTLInfo,
+    SessionInfo, StatsLoadItem, TTLInfo,
     TableAffinityInfo, TableCacheStatusType, TableItemID, TableLockInfo, TableLockState,
     TableLockTpInfo, TableNameInfo, TempTableType, TiFlashReplicaInfo, ViewInfo,
     DEFAULT_TTL_JOB_INTERVAL, OLD_DEFAULT_TTL_JOB_INTERVAL, STARTER_DEFAULT_TTL_JOB_INTERVAL,

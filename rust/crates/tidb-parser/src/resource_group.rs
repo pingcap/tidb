@@ -16,9 +16,9 @@
 use tidb_ast::{
     AlterResourceGroupStmt, CreateResourceGroupStmt, DropResourceGroupStmt,
     ResourceGroupBackgroundOption, ResourceGroupBurstable, ResourceGroupOption,
-    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayAction,
+    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayActionOption,
     ResourceGroupRunawayOption, ResourceGroupRunawayRule, ResourceGroupRunawayWatch,
-    RunawayWatchType,
+    RunawayActionType, RunawayWatchType,
 };
 use tidb_lexer::kw;
 
@@ -120,7 +120,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             ResourceGroupOption::QueryLimit(self.parse_resource_group_list(
                 Self::parse_runaway_option,
-                duplicate_runaway_option,
+                check_runaway_append,
                 "Dupliated runaway options specified",
             )?)
         } else if self.is_kw(kw::BACKGROUND) {
@@ -219,30 +219,30 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Go `ResourceGroupRunawayActionOption`.
-    pub(crate) fn parse_runaway_action(&mut self) -> PResult<ResourceGroupRunawayAction> {
-        let action = match self.peek().keyword {
-            kw::DRYRUN => ResourceGroupRunawayAction::DryRun,
-            kw::COOLDOWN => ResourceGroupRunawayAction::Cooldown,
-            kw::KILL => ResourceGroupRunawayAction::Kill,
-            kw::SWITCH_GROUP => {
-                self.advance();
-                self.expect_op("(")?;
-                let name = self.parse_resource_group_name()?;
-                self.expect_op(")")?;
-                return Ok(ResourceGroupRunawayAction::SwitchGroup(name));
-            }
+    pub(crate) fn parse_runaway_action(&mut self) -> PResult<ResourceGroupRunawayActionOption> {
+        let r#type = match self.peek().keyword {
+            kw::DRYRUN => RunawayActionType::DRY_RUN,
+            kw::COOLDOWN => RunawayActionType::COOLDOWN,
+            kw::KILL => RunawayActionType::KILL,
+            kw::SWITCH_GROUP => RunawayActionType::SWITCH_GROUP,
             _ => return Err(self.err_here("expected a runaway action")),
         };
         self.advance();
-        Ok(action)
+        let mut switch_group_name = String::new();
+        if r#type == RunawayActionType::SWITCH_GROUP {
+            self.expect_op("(")?;
+            switch_group_name = self.parse_resource_group_name()?;
+            self.expect_op(")")?;
+        }
+        Ok(ResourceGroupRunawayActionOption { r#type, switch_group_name })
     }
 
     /// Go `ResourceGroupRunawayWatchOption`.
     pub(crate) fn parse_runaway_watch_type(&mut self) -> PResult<RunawayWatchType> {
         let watch_type = match self.peek().keyword {
-            kw::EXACT => RunawayWatchType::Exact,
-            kw::SIMILAR => RunawayWatchType::Similar,
-            kw::PLAN => RunawayWatchType::Plan,
+            kw::EXACT => RunawayWatchType::EXACT,
+            kw::SIMILAR => RunawayWatchType::SIMILAR,
+            kw::PLAN => RunawayWatchType::PLAN,
             _ => return Err(self.err_here("expected SIMILAR, EXACT, or PLAN")),
         };
         self.advance();
@@ -259,7 +259,7 @@ impl<'sql> Parser<'sql> {
 }
 
 /// Go `CheckRunawayAppend`: every rule may stand, one action and one watch.
-fn duplicate_runaway_option(
+fn check_runaway_append(
     existing: &ResourceGroupRunawayOption,
     candidate: &ResourceGroupRunawayOption,
 ) -> bool {

@@ -264,24 +264,26 @@ impl GcBarrierDaemon {
     /// Go `setGCBarrier`.
     pub(crate) fn set_gc_barrier(&self, ctx: &Context, keyspace_name: &str, read_ts: u64) -> Result<(), String> {
         let store = self.param.store.as_ref();
-        let Some(pd_cli) = store.and_then(|store| store.pd_client()) else {
+        let Some((store, pd_cli)) = store.and_then(|store| Some((store, store.get_pd_client()?))) else {
             return Err("GC barrier requires a storage with PD".to_owned());
         };
-        let store = store.expect("a PD client comes from a store");
         let ks_id = if keyspace_name.is_empty() || keyspace_name == store.get_keyspace() {
-            store.keyspace_id()
+            store.get_codec().context_keyspace_id().unwrap_or(tikv_client::tikv::NULLSPACE_ID)
         } else {
             let cached = self.ks_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(keyspace_name).copied();
             match cached {
                 Some(id) => id,
                 None => {
-                    let id = pd_cli.load_keyspace_id(ctx, keyspace_name)?;
+                    let id = pd_cli.load_keyspace(ctx, keyspace_name).map_err(|error| error.to_string())?.get_id();
                     self.ks_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(keyspace_name.to_owned(), id);
                     id
                 }
             }
         };
-        pd_cli.set_gc_barrier(ctx, ks_id, &gc_barrier_id(read_ts), read_ts, read(&GC_BARRIER_TTL))
+        pd_cli
+            .set_gc_barrier(ctx, ks_id, &gc_barrier_id(read_ts), read_ts, read(&GC_BARRIER_TTL))
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 }
 

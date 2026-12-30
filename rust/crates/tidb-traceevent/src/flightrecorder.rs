@@ -523,7 +523,7 @@ pub(crate) fn parse_categories(categories: &[String]) -> TraceCategory {
             sub = true;
             continue;
         }
-        let parsed = TraceCategory::parse(name);
+        let parsed = TraceCategory::parse_trace_category(name);
         if sub {
             result = TraceCategory(result.0 & !parsed.0);
         } else {

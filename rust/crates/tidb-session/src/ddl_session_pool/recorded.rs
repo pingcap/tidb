@@ -49,7 +49,7 @@ impl RecordedDdlSession {
             let handler = &stack.handler;
             handler
                 .store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: before
                         .iter()
                         .map(|(key, value)| tidb_proto::KvrpcMutation {
@@ -114,9 +114,7 @@ impl RecordedDdlSession {
                 // Go `jobContext.schemaVersionManager` over the session's
                 // store: a generated version lands in the store the
                 // recording diffs.
-                schema_ver: std::sync::Arc::new(tidb_ddl::SchemaVersionManager::new(std::sync::Arc::new(
-                    tidb_store_driver_txn::meta_txn::MetaStore::new(std::sync::Arc::new(self.opener.clone()), Duration::from_secs(20)),
-                ))),
+                schema_ver: std::sync::Arc::new(tidb_ddl::SchemaVersionManager::new(std::sync::Arc::new(self.opener.clone()))),
                 seq_allocator: Default::default(),
                 unsynced_jobs: Default::default(),
                 advisory_locks: Default::default(),
@@ -153,14 +151,10 @@ impl RecordedDdlSession {
         &self,
         mutations: &mut Vec<BufferMutation>,
     ) -> Result<(), DdlPlanError> {
-        use tidb_domain_core::cluster_transactions::{
-            ClusterTransactions, RealClusterTransactions,
-        };
         use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
-        let transactions =
-            RealClusterTransactions::new(self.opener.clone(), Duration::from_secs(20));
-        let at = transactions.fresh_timestamp().map_err(error)?;
-        let snapshot = transactions.open_snapshot_at(at, "").map_err(error)?;
+        use tidb_kv::kv_storage::Storage as _;
+        let at = self.opener.current_version().map_err(|e| error(e.to_string()))?;
+        let snapshot = Arc::new(self.opener.get_snapshot(at));
         let after: BTreeMap<_, _> = pairs(&mut SnapshotMetaSnapshot::new(snapshot))?
             .into_iter()
             .collect();
@@ -227,7 +221,7 @@ impl RecordedDdlSession {
         };
         let mut job = tidb_model::Job::default();
         job.decode(row[0].go_bytes()).map_err(error)?;
-        let text = |datum: &tidb_datatype::Datum| String::from_utf8_lossy(datum.go_bytes()).into_owned();
+        let text = |datum: &tidb_datatype::Datum| datum.get_string().into_owned();
         let mut active = tidb_ddl_systable::ddl_job_table::ActiveDdlJob::from_job(job);
         active.reorg = row[1].get_int64() != 0;
         active.schema_ids = text(&row[2]);

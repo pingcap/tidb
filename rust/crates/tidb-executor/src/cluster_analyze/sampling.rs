@@ -156,22 +156,7 @@ impl SamplingSchema {
         for (key_position, position) in self.handle_positions.iter().copied().enumerate() {
             let column = self.columns[position].read();
             let mut value = row[position].clone();
-            tidb_tablecodec::truncate_index_value(
-                &mut value,
-                &tidb_tablecodec::IndexColumn {
-                    offset: position,
-                    length: self.primary_lengths[key_position],
-                    use_changing_type: false,
-                },
-                &tidb_tablecodec::TableColumn {
-                    id: column.id,
-                    offset: position,
-                    field_type: column.field_type.clone(),
-                    primary_key: true,
-                    changing_field_type: None,
-                },
-            )
-            .map_err(|e| Error::Encode(e.to_string()))?;
+            tidb_tablecodec::cut_datum_by_prefix_len(&mut value, self.primary_lengths[key_position], &column.field_type);
             if let Some(collation) = crate::analyze::AnalyzedColumn::sampling_collation(
                 &column.field_type,
                 "primary key",
@@ -259,7 +244,7 @@ impl SamplingSchema {
         let data = tipb::AnalyzeReq {
             tp: Some(tipb::AnalyzeType::TypeFullSampling as i32),
             flags: Some(flags),
-            time_zone_offset: Some(ctx.time_zone().dag_zone().1),
+            time_zone_offset: Some(ctx.time_zone().zone().1),
             col_req: Some(tipb::AnalyzeColumnsReq {
                 bucket_size: Some(options.histogram.num_buckets as i64),
                 sample_size: Some(options.num_samples as i64),
@@ -347,17 +332,13 @@ pub(crate) fn adaptive_anlayze_dist_sql_concurrency(
     if configured > 0 {
         return configured as u64;
     }
-    let Some(pd_cli) = pd_http_client else {
-        tidb_logutil::bg_logger().warn(
-            "fail to TryGetPDHTTPClient",
-            &[tidb_log::Field::new(
-                "error",
-                tidb_log::Value::Str("pd http client unavailable".to_owned()),
-            )],
-        );
-        return concurrency_for_stores(0);
+    let pd_cli = match tidb_store_helper::try_get_pdhttp_client(pd_http_client) {
+        Ok(pd_cli) => pd_cli,
+        Err(error) => {
+            tidb_logutil::bg_logger().warn("fail to TryGetPDHTTPClient", &[tidb_logutil::zap_error(error)]);
+            return concurrency_for_stores(0);
+        }
     };
-    let pd_cli = pd_cli.with_caller_id("tidb-store-helper");
     let count = (|| -> Result<u64, String> {
         let stores_stat = tidb_kv::driver::tikv_store::block_on_pd(async {
             tokio::time::timeout(timeout, pd_cli.get_stores())
@@ -426,7 +407,6 @@ pub(crate) fn analyze_table<S>(
     snapshot: u64,
     selected_columns: Option<&std::collections::HashSet<i64>>,
     concurrency: u64,
-    timeout: std::time::Duration,
     killer: &tidb_sqlkiller::SqlKiller,
     resource_group: &str,
     progress: &(dyn Fn(i64) + Sync),
@@ -476,7 +456,6 @@ where
                 statement,
                 snapshot,
                 concurrency,
-                timeout,
                 cancellation.clone(),
                 resource_group,
                 ndv_jobs,
@@ -493,7 +472,6 @@ where
             options,
             concurrency,
             statement.store_batch_size,
-            timeout,
             cancellation.clone(),
             resource_group,
             progress,
@@ -534,7 +512,6 @@ fn handle_ndv_for_special_indexes<S>(
     statement: &super::AnalyzeStatement,
     snapshot: u64,
     concurrency: u64,
-    timeout: std::time::Duration,
     cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     resource_group: &str,
     ndv_jobs: Option<(&dyn crate::real_tikv_analyze::AnalyzeJobLifecycle, &crate::real_tikv_analyze::AnalyzeJobSpec)>,
@@ -613,14 +590,13 @@ where
                             index.column_positions.len(),
                             primary,
                             statement.eval_context.push_down_flags(),
-                            statement.eval_context.session_zone().dag_zone().1,
+                            statement.eval_context.session_zone().zone().1,
                         ),
                         num_buckets: 1,
                         num_topn: 0,
                         concurrency,
                         snapshot,
                         analyze_snapshot: statement.analyze_snapshot,
-                        timeout,
                         cancellation: cancellation.clone(),
                         resource_group,
                         in_restricted_sql: statement.auto_analyze,
@@ -737,7 +713,6 @@ pub(super) fn collect_regions<S>(
     options: &AnalyzeOptions,
     concurrency: u64,
     store_batch_size: i64,
-    timeout: std::time::Duration,
     cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     resource_group: &str,
     progress: &(dyn Fn(i64) + Sync),
@@ -754,7 +729,7 @@ where
     let error = |e: String| AnalyzeError::unsupported(e);
     let policy = SamplePolicy::new_row_sample_collector(options.num_samples as usize, request.sample_rate)
         .ok_or_else(|| error("invalid ANALYZE sample policy".to_owned()))?;
-    let transport = native_transport(opener, timeout).map_err(error)?;
+    let transport = opener.copr_store().transport();
     let (read_ts, isolation) = read_policy(snapshot_enabled, snapshot);
     let mut builder = tidb_distsql::RequestBuilder::new();
     builder
@@ -1065,7 +1040,6 @@ mod tests {
         let plan = AnalyzePlan::new(
             vec![crate::analyze::AnalyzedColumn {
                 id: 7,
-                name: "a".to_owned(),
                 field_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                 collation: None,
             }],
@@ -1109,28 +1083,6 @@ mod tests {
         malformed.fm_sketch.pop();
         assert!(schema.project_collector(&plan, malformed).is_err());
     }
-}
-
-/// Go's ANALYZE sends its sampling and index requests through the store's
-/// coprocessor client (`copr.CopClient` over the `KVStore`): here the node's
-/// client-rust store, which the opener carries.
-pub(crate) fn native_transport<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
-    timeout: std::time::Duration,
-) -> Result<
-    tidb_copr::cop_paging::NativeCopTransport<dyn tidb_copr::cop_store::NativeCopStore>,
-    String,
-> {
-    let store = opener
-        .cop_store()
-        .ok_or_else(|| "ANALYZE needs the node's store".to_owned())?;
-    Ok(tidb_copr::cop_paging::NativeCopTransport::new(
-        std::sync::Arc::clone(store),
-        tidb_copr::cop_paging::CopRuntimeConfig {
-            default_timeout: timeout,
-            ..Default::default()
-        },
-    ))
 }
 
 /// Go `defer e.memTracker.Release(...)` / `Detach()`: an ANALYZE job's

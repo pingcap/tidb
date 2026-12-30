@@ -5,12 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Go's standard context package: a cancellation tree with Done, Err, WithCancel and WithTimeout."
+description = "Go's context package on goroutines: Done as a channel and AfterFunc over the client's shared Context."
 
 [lints]
 workspace = true
 
 [dependencies]
+gostd = { path = "../../third_party/tikv-client-rs/gostd", package = "tikv-client-gostd" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 
 [dev-dependencies]

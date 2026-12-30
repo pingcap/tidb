@@ -31,14 +31,12 @@ mod binary_literal;
 pub mod types_errors;
 pub mod collate_errors;
 pub mod current_time;
-pub mod char_length;
-mod collation;
+pub mod collation;
 pub mod sort_key_pattern;
 mod compare;
 pub mod conversion_context;
 mod datum_row;
 pub use datum_row::DatumRow;
-pub mod datum_text;
 mod convert;
 mod core_time;
 mod datum;
@@ -59,7 +57,6 @@ mod mydecimal;
 mod mysql_time;
 mod numeric_helper;
 mod overflow;
-mod packed_time;
 mod session_time_zone;
 mod source_string;
 mod str_to_date;
@@ -87,7 +84,7 @@ mod overflow_tests;
 
 
 pub use binary_json::{
-    compare_binary_json, decode_escaped_unicode, json_marshal_string_bytes_to, json_marshal_string_to,
+    compare_binary_json, json_marshal_string_bytes_to, json_marshal_string_to,
     quote_json_string, unquote_json_string, unquote_json_string_bytes_to, unquote_string,
     BinaryJSON, BinaryJSONError,
     BinaryJSONValue, CheckedJSONKeys, EncodedJSONLayout, JSONKeyArray, Opaque, ValidatedBinaryJSONRef,
@@ -98,7 +95,7 @@ pub use binary_json::{
 };
 pub use binary_json_ops::{
     contains_binary_json, like_matches, merge_binary_json, merge_patch_binary_json,
-    overlaps_binary_json, peek_binary_json_len, EncodedJSONSelection, JSONModifyType, JSONSearchMode,
+    overlaps_binary_json, EncodedJSONSelection, JSONModifyType, JSONSearchMode,
 };
 pub use binary_literal::{
     parse_bit_str, parse_hex_str, BinaryLiteral, BinaryLiteralIntOutcome, BinaryLiteralParseError,
@@ -108,10 +105,10 @@ pub(crate) use tidb_charset::{charset, encoding_base};
 pub(crate) use tidb_charset::{Charset, Collation, CollationInfo};
 pub(crate) use tidb_charset::TransformOp;
 
-pub(crate) use tidb_charset::{find_encoding, find_encoding_take_utf8_as_noop, Encoding, EncodingResult, EncodingType};
+pub(crate) use tidb_charset::{find_encoding, find_encoding_take_utf8_as_noop, Encoding, EncodingResult};
 
-pub use char_length::{produce_char_value, DataTooLongError};
 pub use collation::{
+    go_rune_count,
     CollationCollator,
     binary_collation_name, binary_collator, collation_id_to_name, collation_name_to_id,
     collation_to_proto, compatible_collate, get_binary_collator, get_binary_collator_slice,
@@ -133,10 +130,10 @@ pub use convert::{
     convert_uint_to_int, convert_uint_to_uint, float_string_to_integer_string, float_warning_input,
     integer_signed_lower_bound, integer_signed_upper_bound, integer_unsigned_upper_bound,
     json_to_decimal, json_to_float, json_to_int, json_to_int64, number_to_duration,
-    parse_duration_in_context, parse_duration_with_flags, round_integer_string, scalar_to_string, str_to_datetime,
+    parse_duration_in_context, round_integer_string, str_to_datetime,
     str_to_duration, str_to_float, str_to_int, str_to_uint, valid_float_prefix,
-    valid_integer_prefix, Converted, DurationOrTime, NumericPrefix,
-    ScalarConversionError, ScalarConversionEvent, ScalarStringValue,
+    func_cast_int_prefix, get_valid_int_prefix, Converted, IntPrefix, DurationOrTime, NumericPrefix,
+    ScalarConversionError, ScalarConversionEvent,
 };
 pub use core_time::{
     calc_daynr, calc_days_in_year, calc_weekday, get_date_from_daynr, get_last_day, is_leap_year,
@@ -145,7 +142,7 @@ pub use core_time::{
 pub use datum::{
     clone_row, datums_contain_null, datums_to_bytes, datums_to_string, datums_to_str_no_err,
     datums_to_str_no_err_smart, estimated_mem_usage, is_printable, sort_datums,
-    unwrap_from_single_quotes, unwrap_from_single_quotes_ref, wrap_in_single_quotes, wrap_str_in_single_quotes, Datum,
+    unwrap_from_single_quotes, wrap_in_single_quotes, wrap_key_in_single_quotes, Datum,
     DatumKind, DatumStringError, DatumValueError, StringDatum, EMPTY_DATUM_SIZE,
 };
 pub use datum_convert::{
@@ -205,22 +202,20 @@ pub use mydecimal::{
 };
 pub use mysql_time::{
     from_go_time, date_fsp, format_int_width, get_frac_index, get_fsp, get_timezone,
-    round_datetime_fraction, truncate_datetime_fraction, Time, TimeError, TimeType, TimezoneSuffix,
+    round_frac, truncate_frac, Time, TimeError, TimeType, TimezoneSuffix,
 };
 pub use numeric_helper::{
-    decimal_length_to_precision, get_max_float, precision_to_length_no_truncation, round,
-    round_float, string_to_int, truncate, truncate_float, truncate_float_to_string, FloatOverflow,
-    StringToIntError,
+    decimal_length2_precision, get_max_float, precision2_length_no_truncation, round,
+    round_float, truncate, truncate_float, truncate_float_to_string, FloatOverflow,
 };
 pub use overflow::{
     add_duration, add_int64, add_integer, add_uint64, div_int64, div_int_with_uint,
     div_uint_with_int, mul_int64, mul_integer, mul_uint64, sub_duration, sub_int64,
     sub_int_with_uint, sub_uint64, sub_uint_with_int, OverflowError,
 };
-pub use packed_time::{PackedTime, PackedTimeError, PackedTimeParts};
 pub use session_time_zone::{SessionTimeZone, SessionTimeZoneOffset};
 pub use source_string::{HackedStr, PlainStr, SourceString};
-pub use str_to_date::{get_format_type, get_format_type_bytes, is_go_punctuation};
+pub use str_to_date::{get_format_type, is_go_punctuation};
 pub use time_parse::{
     adjust_year, extract_datetime_num, extract_duration_num, extract_duration_value, is_clock_unit,
     is_date_format, is_date_unit, is_microsecond_unit, parse_date_format, parse_datetime,

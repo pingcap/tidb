@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_table::tables::AutoRandomError;
-use tidb_autoid::AutoIdError;
 use tidb_terror::MysqlError;
 
 /// Go `extractAutoRandomBitsFromColDef` with `AutoRandomShardBitsNormalize`
@@ -56,15 +54,3 @@ pub fn extract_auto_random_bits_from_col_def(
     Ok((shard_bits, range_bits))
 }
 
-/// Maps the allocator-layer AUTO_RANDOM failure to TiDB's client error.
-pub fn rebase_error(error: AutoRandomError) -> MysqlError {
-    match error {
-        AutoRandomError::NotApplicable => tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[("alter auto_random_base of a non auto_random table".to_owned()).to_string().into()])),
-        AutoRandomError::RebaseOverflow { base, maximum } => tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[(format!(
-                "alter auto_random_base to {base} overflows the incremental bits, max allowed base is {maximum}"
-            )).to_string().into()])),
-        AutoRandomError::InvalidDefinition(reason) => tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[reason.to_string().into()])),
-        AutoRandomError::AutoId(AutoIdError::Exhausted) => tidb_terror::MysqlError::from_terror(&tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[])),
-        AutoRandomError::AutoId(AutoIdError::Store(error)) => error.into(),
-    }
-}

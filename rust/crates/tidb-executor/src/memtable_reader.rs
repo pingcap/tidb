@@ -544,10 +544,7 @@ impl MemTableRetriever for InstanceStateRetriever {
         if table.go_lower_eq("METRICS_SUMMARY") || table.go_lower_eq("METRICS_SUMMARY_BY_LABEL") {
             // Go checks PROCESS before it looks at the extractor.
             if !self.viewer.process_scoped {
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                        .gen_with_stack_by_args(&["PROCESS".into()]),
-                ));
+                return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
             }
             let Some(Extractor::MetricSummaryTable(extractor)) = &read.extractor else {
                 return Ok(Vec::new());
@@ -723,10 +720,7 @@ pub fn statement_summary_rows(
         .stmt_summary_enable_persistent;
     if table_name.go_lower_eq("STATEMENTS_SUMMARY_EVICTED") {
         if !has_process {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["PROCESS".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
         }
         if keyspace.is_some() {
             return Ok(Vec::new());
@@ -914,10 +908,7 @@ pub fn set_data_for_client_errors_summary(
         && (table_name.go_lower_eq("CLIENT_ERRORS_SUMMARY_GLOBAL")
             || table_name.go_lower_eq("CLIENT_ERRORS_SUMMARY_BY_HOST"))
     {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                .gen_with_stack_by_args(&["PROCESS".into()]),
-        ));
+        return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
     }
 
     let mut rows = Vec::new();
@@ -942,6 +933,25 @@ pub fn set_data_for_client_errors_summary(
 
 
 
+/// Go `ProcessInfo.ToRowForShow`: the columns of `SHOW [FULL] PROCESSLIST`,
+/// taken out of `row`.
+pub fn to_row_for_show(row: &mut process::ProcessRow, full: bool) -> Vec<Datum> {
+    let text = |value: &mut String| Datum::Bytes(std::mem::take(value).into_bytes());
+    vec![
+        Datum::UInt(row.id),
+        text(&mut row.user),
+        text(&mut row.host),
+        if row.db.is_empty() { Datum::Null } else { text(&mut row.db) },
+        text(&mut row.command),
+        Datum::Int(i64::try_from(row.time).unwrap_or(i64::MAX)),
+        text(&mut row.state),
+        row.info.take().map_or(Datum::Null, |info| {
+            let info = tidb_sessmgr::truncate_process_info(&info, full);
+            Datum::Bytes(tidb_hack::raw_bytes::str_to_bytes(&info).into_owned())
+        }),
+    ]
+}
+
 /// Go `ProcessInfo.ToRow` for each row: the columns of
 /// `information_schema.PROCESSLIST`.
 pub fn format_process_rows(
@@ -949,7 +959,7 @@ pub fn format_process_rows(
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Vec<Vec<Datum>> {
     rows.into_iter()
-        .map(|row| {
+        .map(|mut row| {
             let txn_start = if row.cur_txn_start_ts == 0 {
                 String::new()
             } else {
@@ -961,26 +971,8 @@ pub fn format_process_rows(
                     row.cur_txn_start_ts
                 )
             };
-            vec![
-                Datum::UInt(row.id),
-                Datum::Bytes(row.user.into_bytes()),
-                Datum::Bytes(row.host.into_bytes()),
-                if row.db.is_empty() {
-                    Datum::Null
-                } else {
-                    Datum::Bytes(row.db.into_bytes())
-                },
-                Datum::Bytes(row.command.into_bytes()),
-                Datum::Int(i64::try_from(row.time).unwrap_or(i64::MAX)),
-                // Go `ToRowForShow`: `serverStatus2Str(pi.State)`, a string
-                // even when no status bit is set.
-                Datum::Bytes(row.state.into_bytes()),
-                match row.info {
-                    Some(info) => {
-                        Datum::Bytes(tidb_hack::raw_bytes::str_to_bytes(&info).into_owned())
-                    }
-                    None => Datum::Null,
-                },
+            let mut columns = to_row_for_show(&mut row, true);
+            columns.extend([
                 Datum::Bytes(row.digest.into_bytes()),
                 Datum::Int(row.mem_bytes),
                 // MEM_ARBITRATION
@@ -1004,7 +996,8 @@ pub fn format_process_rows(
                 Datum::Int(row.cpu_usages.tidb_cpu_time),
                 // TIKV_CPU
                 Datum::Int(row.cpu_usages.tikv_cpu_time),
-            ]
+            ]);
+            columns
         })
         .collect()
 }

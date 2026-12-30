@@ -193,7 +193,7 @@ fn datasource_prunes_partial_paths_and_marks_the_ordinary_cached_plan() {
         }),
     ]);
     source.all_possible_access_paths = vec![
-        AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+        AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
         tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
         tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
     ];
@@ -202,7 +202,7 @@ fn datasource_prunes_partial_paths_and_marks_the_ordinary_cached_plan() {
     assert_eq!(
         source.all_possible_access_paths,
         vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
         ]
     );

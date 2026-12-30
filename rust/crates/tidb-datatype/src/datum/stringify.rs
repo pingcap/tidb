@@ -25,39 +25,33 @@ use tidb_goruntime::go_hex::{append_uppercase, encode_uppercase_to_string as enc
 
 use super::{Datum, DatumKind, DatumStringError, DatumValueError};
 
-/// Escapes backslashes and single quotes, then surrounds the bytes with
-/// single quotes. This is the byte-preserving form of parser driver's
-/// `WrapInSingleQuotes`.
-#[must_use]
-pub fn wrap_in_single_quotes(value: &[u8]) -> Vec<u8> {
-    quote_value_expr(value)
-}
-
 /// Go parser driver's `WrapInSingleQuotes`: `value` as a SQL string literal.
 #[must_use]
-pub fn wrap_str_in_single_quotes(value: &str) -> String {
-    String::from_utf8(wrap_in_single_quotes(value.as_bytes())).expect("only ASCII bytes are added")
+pub fn wrap_in_single_quotes(value: &str) -> String {
+    String::from_utf8(quote_value_expr(value.as_bytes())).expect("only ASCII bytes are added")
 }
 
-/// Reverses [`wrap_in_single_quotes`]. Bytes without surrounding single
-/// quotes are returned unchanged.
+/// [`wrap_in_single_quotes`] for a collation key, whose bytes need not be
+/// UTF-8.
 #[must_use]
-pub fn unwrap_from_single_quotes(value: &[u8]) -> Vec<u8> {
-    unwrap_from_single_quotes_ref(value).into_owned()
+pub fn wrap_key_in_single_quotes(key: &[u8]) -> Vec<u8> {
+    quote_value_expr(key)
 }
 
-/// Removes the outer quotes and collapses doubled backslashes and quotes.
-/// Borrows the original bytes when the remaining text has no doubled escapes.
+/// Go parser driver's `UnwrapFromSingleQuotes`: `value` without its outer
+/// quotes, its doubled backslashes and quotes collapsed. Text that is not
+/// quoted at both ends is returned unchanged.
 #[must_use]
 #[inline]
-pub fn unwrap_from_single_quotes_ref(value: &[u8]) -> Cow<'_, [u8]> {
-    let [b'\'', body @ .., b'\''] = value else {
+pub fn unwrap_from_single_quotes(value: &str) -> Cow<'_, str> {
+    let Some(body) = value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) else {
         return Cow::Borrowed(value);
     };
-    let Some(first) = memchr2(b'\'', b'\\', body) else {
-        return Cow::Borrowed(body);
-    };
-    unescape_single_quoted_body(body, first)
+    let unescaped = memchr2(b'\'', b'\\', body.as_bytes()).map(|first| unescape_single_quoted_body(body.as_bytes(), first));
+    match unescaped {
+        Some(Cow::Owned(text)) => Cow::Owned(String::from_utf8(text).expect("only ASCII bytes are removed")),
+        _ => Cow::Borrowed(body),
+    }
 }
 
 fn unescape_single_quoted_body(body: &[u8], first: usize) -> Cow<'_, [u8]> {
@@ -176,13 +170,10 @@ impl Datum {
         }
     }
 
-    /// Byte-authoritative Go `Datum.ToString`. Go strings, ENUMs, SETs, and
-    /// binary literals may contain arbitrary bytes and remain unchanged.
-    pub fn sql_bytes(&self) -> Result<Vec<u8>, DatumStringError> {
-        Ok(self.sql_text()?.into_owned())
-    }
-
-    fn sql_text(&self) -> Result<Cow<'_, [u8]>, DatumStringError> {
+    /// Go `Datum.ToString`, as bytes: Go strings, ENUMs, SETs, and binary
+    /// literals may contain arbitrary bytes and remain unchanged. NULL is
+    /// empty.
+    pub fn to_bytes_ref(&self) -> Result<Cow<'_, [u8]>, DatumStringError> {
         let value = match self {
             Self::Int(value) => value.to_string().into_bytes(),
             Self::UInt(value) => value.to_string().into_bytes(),
@@ -217,11 +208,22 @@ impl Datum {
         Ok(Cow::Owned(value))
     }
 
-    /// UTF-8 convenience projection of [`Self::sql_bytes`]. Invalid source
+    /// UTF-8 convenience projection of [`Self::to_bytes`]. Invalid source
     /// bytes return an error rather than being silently replaced.
     pub fn sql_string(&self) -> Result<String, DatumStringError> {
-        String::from_utf8(self.sql_bytes()?)
+        String::from_utf8(self.to_bytes()?)
             .map_err(|error| DatumStringError::InvalidUtf8(error.utf8_error()))
+    }
+
+    /// The value's text, `None` for NULL: what Go reads with `Row.GetString`
+    /// from a text column, or `Datum.ToString`. A byte that is not UTF-8 is
+    /// shown as U+FFFD.
+    pub fn text(&self) -> Option<String> {
+        if self.is_null() {
+            return None;
+        }
+        let bytes = self.to_bytes_ref().ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// Source `Datum.TruncatedStringify` used by EXPLAIN and diagnostics:
@@ -257,7 +259,7 @@ impl Datum {
                 tidb_go_strconv::format_float(f64::from(*value as f32), b'g', -1, 32).into_bytes()
             }
             Self::BinaryLiteral(value) | Self::Bit(value) => value.to_hex_bytes(),
-            other => return other.sql_text(),
+            other => return other.to_bytes_ref(),
         };
         Ok(Cow::Owned(value))
     }
@@ -339,7 +341,7 @@ pub fn datums_to_bytes(
                 _ => {}
             }
         }
-        let text = datum.sql_text()?;
+        let text = datum.to_bytes_ref()?;
         let length = text.len();
         let text = &text[..length.min(LOG_DATUM_LEN)];
         let mut number = itoa::Buffer::new();
@@ -589,13 +591,13 @@ mod tests {
         assert_eq!(embedded_nul.sql_string().unwrap().as_bytes(), b"a\0b");
 
         let raw_enum = Datum::new_enum(crate::MysqlEnum::new([0xff], 1), crate::Collation::Binary);
-        assert_eq!(raw_enum.sql_bytes().unwrap(), [0xff]);
+        assert_eq!(raw_enum.to_bytes().unwrap(), [0xff]);
         assert_eq!(raw_enum.to_bytes().unwrap(), [0xff]);
         assert!(raw_enum.sql_string().is_err());
         assert_eq!(raw_enum.label(), "ENUM_HEX:FF");
 
         let raw_set = Datum::new_set(crate::MysqlSet::new([0xfe], 1), crate::Collation::Binary);
-        assert_eq!(raw_set.sql_bytes().unwrap(), [0xfe]);
+        assert_eq!(raw_set.to_bytes().unwrap(), [0xfe]);
         assert_eq!(raw_set.to_bytes().unwrap(), [0xfe]);
         assert!(raw_set.sql_string().is_err());
         assert_eq!(raw_set.label(), "SET_HEX:FE");

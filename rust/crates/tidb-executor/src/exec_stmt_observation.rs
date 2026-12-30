@@ -438,7 +438,7 @@ impl LazyStatement<'_> {
     }
 }
 impl StmtExecLazyInfo for LazyStatement<'_> {
-    fn original_sql(&self) -> String {
+    fn get_original_sql(&self) -> String {
         tidb_variable::vars::StatementText::text(self.sql).to_owned()
     }
     fn encoded_plan(&self) -> Result<(String, String), EncodedPlanError> {
@@ -452,16 +452,16 @@ impl StmtExecLazyInfo for LazyStatement<'_> {
         });
         Ok((self.rendered().0.clone(), plan_hint.clone()))
     }
-    fn binary_plan(&self) -> String {
+    fn get_binary_plan(&self) -> String {
         if !self.binary_plan_enabled {
             return String::new();
         }
         self.rendered().1.clone()
     }
-    fn plan_digest(&self) -> String {
+    fn get_plan_digest(&self) -> String {
         self.plan_digest.to_string()
     }
-    fn binding_sql_and_digest(&self) -> (String, String) {
+    fn get_binding_sql_and_digest(&self) -> (String, String) {
         self.binding.sql_and_digest(self.current_db)
     }
 }
@@ -514,7 +514,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// The statement's warnings as the slow log prints them.
     fn slow_log_warnings(&self) -> Vec<tidb_variable::slow_log::JSONSQLWarnForSlowLog>;
     /// Go `StatementContext.WarningCount()`.
-    fn statement_warning_count(&self) -> usize;
+    fn warning_count(&self) -> usize;
     /// Go `SQLCPUUsages.GetCPUUsages().TikvCPUTime` of the point readers.
     fn sql_tikv_cpu_time(&self) -> i64;
     /// Go `StmtCtx.PlanCacheUnqualified()`.
@@ -549,23 +549,12 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
 
     /// Go `SessionVars.EnableRedactLog`, one of `OFF`, `ON` and `MARKER`.
     fn redact_log_mode(&self) -> &'static str {
-        let mode = self.session_vars().enable_redact_log();
-        if mode.eq_ignore_ascii_case("ON") {
-            "ON"
-        } else if mode.eq_ignore_ascii_case("MARKER") {
-            "MARKER"
-        } else {
-            "OFF"
-        }
+        self.redact_mode().as_str()
     }
 
-    /// Go `SessionVars.EnableRedactLog` as the parser's redact mode.
-    fn redact_mode(&self) -> tidb_parser::RedactMode {
-        match self.redact_log_mode() {
-            "ON" => tidb_parser::RedactMode::Enabled,
-            "MARKER" => tidb_parser::RedactMode::Marker,
-            _ => tidb_parser::RedactMode::Disabled,
-        }
+    /// Go `SessionVars.EnableRedactLog` as a mode.
+    fn redact_mode(&self) -> tidb_parser::RedactionMode {
+        tidb_parser::RedactionMode::parse(self.session_vars().enable_redact_log())
     }
 
     /// Go `PlanCacheParamList.String`: the prepared execution's arguments,
@@ -1199,7 +1188,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             user: &self.summary_user_str(),
             is_internal,
             succeed: succeeded,
-            warning_count: i64::from(u32::try_from(self.statement_warning_count()).unwrap_or(u32::MAX)),
+            warning_count: i64::from(u32::try_from(self.warning_count()).unwrap_or(u32::MAX)),
             affected_rows,
             total_latency: elapsed,
             parse_latency: phases.parse,
@@ -1452,7 +1441,7 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
     /// Go `GetPlanReplayerHandle().GetTasks()`; `None` without a handle.
     fn plan_replayer_capture_tasks(&self) -> Option<Vec<tidb_replayer::PlanReplayerTaskKey>>;
     /// Go `GetPlanReplayerHandle().SendTask(dumpTask)`.
-    fn send_plan_replayer_task(&self, task: tidb_domain::plan_replayer::PlanReplayerDumpTask);
+    fn send_task(&self, task: tidb_domain::plan_replayer::PlanReplayerDumpTask);
     /// Go `sessionBindHandle.GetAllSessionBindings()` as the nine fields
     /// `dumpSessionBindRecords` writes per binding.
     fn session_binding_records(&self) -> Vec<Vec<String>>;
@@ -1533,7 +1522,7 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         start_ts: u64,
         is_continues_capture: bool,
     ) {
-        self.send_plan_replayer_task(tidb_domain::plan_replayer::PlanReplayerDumpTask {
+        self.send_task(tidb_domain::plan_replayer::PlanReplayerDumpTask {
             key,
             start_ts,
             session_bindings: self.session_binding_records(),

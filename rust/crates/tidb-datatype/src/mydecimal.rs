@@ -1470,7 +1470,7 @@ impl MyDecimal {
         let fraction_words = digits_to_words(i32::from(self.digits_frac)) as usize;
         // The last fractional word is right-padded with zeroes to a complete
         // base-1e9 word. Remove only that storage padding, off that word
-        // with a 32-bit division (see `i128_scaled_from_raw_bytes`); the
+        // with a 32-bit division; the
         // remaining coefficient is exactly the value at `digits_frac` scale.
         let fraction_padding =
             fraction_words * DIGITS_PER_WORD as usize - usize::try_from(self.digits_frac).ok()?;
@@ -1529,58 +1529,6 @@ impl MyDecimal {
             value.negative = false;
         }
         Some(value)
-    }
-
-    /// Reads the signed base-10 coefficient and scale directly from the
-    /// 40-byte Go `MyDecimal` chunk layout. This is equivalent to
-    /// [`Self::from_raw_bytes`] followed by [`Self::to_i128_scaled`], while
-    /// avoiding construction and zero-initialization of the nine-word
-    /// decimal buffer on fixed-scale aggregate hot paths.
-    pub fn i128_scaled_from_raw_bytes(bytes: &[u8]) -> Option<(i128, u32)> {
-        if bytes.len() != MYDECIMAL_STRUCT_SIZE || bytes[3] > 1 {
-            return None;
-        }
-        let digits_int = bytes[0] as i8;
-        let digits_frac = bytes[1] as i8;
-        let result_frac = bytes[2] as i8;
-        if digits_int < 0 || digits_frac < 0 || result_frac < 0 {
-            return None;
-        }
-        let integer_words = digits_to_words(i32::from(digits_int)) as usize;
-        let fraction_words = digits_to_words(i32::from(digits_frac)) as usize;
-        let used_words = integer_words.checked_add(fraction_words)?;
-        if used_words > MAX_WORD_BUF_LEN {
-            return None;
-        }
-        // A fraction word holds nine digits; the digits past `digits_frac`
-        // are zero padding. Trim them off the LAST word with one 32-bit
-        // division instead of dividing the assembled i128 (a 128-bit
-        // division per cell in an aggregate's hot loop): the prefix words
-        // contribute a multiple of the trimmed power, so the two agree.
-        let fraction_padding =
-            fraction_words * DIGITS_PER_WORD as usize - usize::try_from(digits_frac).ok()?;
-        let mut magnitude = 0_i128;
-        let words = bytes[4..4 + used_words * 4].as_chunks::<4>().0;
-        for (index, chunk) in words.iter().enumerate() {
-            let word = i32::from_ne_bytes(*chunk);
-            if !(0..WORD_BASE as i32).contains(&word) {
-                return None;
-            }
-            if fraction_padding > 0 && index + 1 == used_words {
-                let kept = POWERS10[DIGITS_PER_WORD as usize - fraction_padding];
-                magnitude = magnitude
-                    .checked_mul(i128::from(kept))?
-                    .checked_add(i128::from(word / POWERS10[fraction_padding]))?;
-            } else {
-                magnitude = magnitude
-                    .checked_mul(i128::from(WORD_BASE))?
-                    .checked_add(i128::from(word))?;
-            }
-        }
-        if bytes[3] == 1 {
-            magnitude = magnitude.checked_neg()?;
-        }
-        Some((magnitude, digits_frac as u32))
     }
 
     /// The exact 40 bytes a Go chunk `NewDecimal` cell stores (Go copies the
@@ -2213,7 +2161,7 @@ fn zero_my_decimal_with_frac(frac: i8) -> MyDecimal {
 
 /// Go `add2`: `a + b + carry` in base `wordBase`, where `b + carry` may exceed
 /// one word. Only [`decimal_mul`] needs it.
-fn add_word_2(a: i32, b: i32, carry: i32) -> (i32, i32) {
+fn add_2(a: i32, b: i32, carry: i32) -> (i32, i32) {
     let mut sum = i64::from(a) + i64::from(b) + i64::from(carry);
     let mut new_carry = 0;
     while sum >= WORD_BASE as i64 && new_carry < 2 {
@@ -2234,7 +2182,7 @@ fn sub_word(a: i32, b: i32, carry: i32) -> (i32, i32) {
 }
 
 /// Go `sub2`: [`sub_word`] whose new carry may be 2.
-fn sub_word_2(a: i32, b: i32, carry: i32) -> (i32, i32) {
+fn sub_2(a: i32, b: i32, carry: i32) -> (i32, i32) {
     let (diff, carry) = sub_word(a, b, carry);
     if diff < 0 {
         (diff + WORD_BASE as i32, carry + 1)
@@ -2529,7 +2477,7 @@ pub fn decimal_mul(from1: &MyDecimal, from2: &MyDecimal, to: &mut MyDecimal) -> 
             let p = i64::from(from1.word_buf[idx1 as usize]) * i64::from(from2.word_buf[idx2 as usize]);
             let hi = (p / WORD_BASE as i64) as i32;
             let lo = (p - i64::from(hi) * WORD_BASE as i64) as i32;
-            (to.word_buf[idx_to as usize], carry) = add_word_2(to.word_buf[idx_to as usize], lo, carry);
+            (to.word_buf[idx_to as usize], carry) = add_2(to.word_buf[idx_to as usize], lo, carry);
             carry += hi;
             idx2 -= 1;
             idx_to -= 1;
@@ -2538,7 +2486,7 @@ pub fn decimal_mul(from1: &MyDecimal, from2: &MyDecimal, to: &mut MyDecimal) -> 
             if idx_to < 0 {
                 return Some(DecimalError::Overflow);
             }
-            (to.word_buf[idx_to as usize], carry) = add_word_2(to.word_buf[idx_to as usize], 0, carry);
+            (to.word_buf[idx_to as usize], carry) = add_2(to.word_buf[idx_to as usize], 0, carry);
         }
         idx_to -= 1;
         while carry > 0 {
@@ -2724,7 +2672,7 @@ fn do_div_mod(
                 let x = guess * i64::from(by);
                 let hi = (x / BASE) as i32;
                 let lo = (x - i64::from(hi) * BASE) as i32;
-                (*word, carry) = sub_word_2(*word, lo, carry);
+                (*word, carry) = sub_2(*word, lo, carry);
                 carry += hi;
             }
 
@@ -3258,48 +3206,6 @@ mod tests {
             let restored = MyDecimal::from_raw_bytes(parsed.to_raw_bytes()).expect("valid bytes");
             assert_eq!(restored, parsed, "{value} survives the raw round-trip");
         }
-    }
-
-    #[test]
-    fn scaled_i128_reads_packed_words_without_decimal_text() {
-        for (input, coefficient, scale) in [
-            ("0", 0_i128, 0_u32),
-            ("0.01", 1, 2),
-            ("-12.3400", -123_400, 4),
-            ("1.5", 15, 1),
-            ("0.123456", 123_456, 6),
-            ("-7.12345678", -712_345_678, 8),
-            ("123456789.987654321", 123_456_789_987_654_321, 9),
-            ("42.1234567891", 421_234_567_891, 10),
-            (
-                "12345678901234567890.123456789012345678",
-                12_345_678_901_234_567_890_123_456_789_012_345_678,
-                18,
-            ),
-        ] {
-            let (value, error) = MyDecimal::from_string(input.as_bytes());
-            assert_eq!(error, None, "{input}");
-            assert_eq!(
-                value.to_i128_scaled(),
-                Some((coefficient, scale)),
-                "{input}"
-            );
-            assert_eq!(
-                MyDecimal::i128_scaled_from_raw_bytes(&value.to_raw_bytes()),
-                Some((coefficient, scale)),
-                "raw chunk cell: {input}"
-            );
-        }
-
-        let (too_wide, error) = MyDecimal::from_string(
-            b"999999999999999999999999999999999999999999999999999999999999999999999999999999999",
-        );
-        assert_eq!(error, None);
-        assert_eq!(too_wide.to_i128_scaled(), None);
-        assert_eq!(
-            MyDecimal::i128_scaled_from_raw_bytes(&too_wide.to_raw_bytes()),
-            None
-        );
     }
 
     #[test]

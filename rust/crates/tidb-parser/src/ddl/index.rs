@@ -14,11 +14,11 @@
 //! Shared index, index-part, and foreign-key action parser routines.
 
 use tidb_ast::{
-    AlterTableAlgorithm, AlterTableLockMode, CreateIndexStmt, ForeignKeyConstraintDefinition, FullTextParserSpec,
+    CreateIndexStmt, ForeignKeyConstraintDefinition, FullTextParserSpec,
     MatchType, ReferenceDef,
-    IndexAlgorithm, IndexConstraintDefinition, IndexConstraintKind, IndexKind, IndexLock,
+    IndexConstraintDefinition, IndexConstraintKind, IndexKind,
     IndexOnlineDdl, IndexOptions, IndexPart, IndexPreSplitRegions, IndexType, IndexVisibility,
-    PrimaryKeyStorage, ReferOptionType,
+    PrimaryKeyType, ReferOptionType,
 };
 use tidb_lexer::kw;
 
@@ -141,10 +141,10 @@ impl<'sql> Parser<'sql> {
                 options.visibility = Some(IndexVisibility::Invisible);
             } else if self.is_kw(kw::CLUSTERED) {
                 self.advance();
-                options.primary_key_storage = Some(PrimaryKeyStorage::Clustered);
+                options.primary_key_tp = PrimaryKeyType::Clustered;
             } else if self.is_kw(kw::NONCLUSTERED) {
                 self.advance();
-                options.primary_key_storage = Some(PrimaryKeyStorage::NonClustered);
+                options.primary_key_tp = PrimaryKeyType::NonClustered;
             } else if self.is_kw(kw::PRE_SPLIT_REGIONS) {
                 self.advance();
                 self.accept_eq();
@@ -183,7 +183,7 @@ impl<'sql> Parser<'sql> {
     /// Go `FullTextParserSpec`.
     pub(crate) fn parse_full_text_parser_spec(&mut self) -> PResult<FullTextParserSpec> {
         let mut spec = FullTextParserSpec::by_sql_name(&self.parse_identifier()?);
-        spec.no_backslash_escapes = self.no_backslash_escapes;
+        spec.no_backslash_escapes = self.sql_mode.has_no_backslash_escapes_mode();
         if self.is_op("(") {
             self.advance();
             loop {
@@ -248,13 +248,7 @@ impl<'sql> Parser<'sql> {
             if self.is_kw(kw::WITH) {
                 self.advance();
                 self.expect_op("(")?;
-                loop {
-                    parsers.push(self.parse_full_text_parser_spec()?);
-                    if !self.is_op(",") {
-                        break;
-                    }
-                    self.advance();
-                }
+                parsers = self.parse_comma_list(Self::parse_full_text_parser_spec)?;
                 self.expect_op(")")?;
             }
             parts.push(IndexPart::Column {
@@ -279,29 +273,15 @@ impl<'sql> Parser<'sql> {
         let mut online = IndexOnlineDdl::default();
         let lock_first = self.is_kw(kw::LOCK);
         if lock_first {
-            online.lock = self.parse_index_lock()?;
+            online.lock = self.parse_lock_clause()?;
         }
         if self.is_kw(kw::ALGORITHM) {
-            online.algorithm = match self.parse_algorithm_clause()? {
-                AlterTableAlgorithm::Default => None,
-                AlterTableAlgorithm::Copy => Some(IndexAlgorithm::Copy),
-                AlterTableAlgorithm::Inplace => Some(IndexAlgorithm::Inplace),
-                AlterTableAlgorithm::Instant => Some(IndexAlgorithm::Instant),
-            };
+            online.algorithm = self.parse_algorithm_clause()?;
             if !lock_first && self.is_kw(kw::LOCK) {
-                online.lock = self.parse_index_lock()?;
+                online.lock = self.parse_lock_clause()?;
             }
         }
         Ok(online)
-    }
-
-    fn parse_index_lock(&mut self) -> PResult<Option<IndexLock>> {
-        Ok(match self.parse_lock_clause()? {
-            AlterTableLockMode::Default => None,
-            AlterTableLockMode::None => Some(IndexLock::None),
-            AlterTableLockMode::Shared => Some(IndexLock::Shared),
-            AlterTableLockMode::Exclusive => Some(IndexLock::Exclusive),
-        })
     }
 
     /// Parses the index-bearing portion shared by CREATE TABLE constraints

@@ -20,7 +20,7 @@ use super::{chunk_e, e, eval_builtin_func};
 use crate::constant::{Constant, ParamMarker};
 use crate::expression::Expression;
 use crate::like::like_match_with_collation;
-use crate::regexp::{regexp_like, regexp_match};
+use crate::regexp::regexp_like;
 use crate::result_type::builtin_return_type;
 use crate::column_resolver::rewrite_expr;
 use crate::{Columns, Datum, EvalError, MysqlRng, NoColumns};
@@ -80,11 +80,7 @@ fn const_arg(datum: Datum) -> Expression {
         Datum::String(_) | Datum::Bytes(_) => text_ft(),
         Datum::Decimal(_) => FieldType::new(FieldTypeCode::NewDecimal),
         Datum::Duration(_) => FieldType::new(FieldTypeCode::Duration),
-        Datum::Time(time) => match time.kind() {
-            TimeType::Date => FieldType::new(FieldTypeCode::Date),
-            TimeType::DateTime => FieldType::new(FieldTypeCode::Datetime),
-            TimeType::Timestamp => FieldType::new(FieldTypeCode::Timestamp),
-        },
+        Datum::Time(time) => FieldType::new(time.kind().into()),
         Datum::Json(_) => FieldType::new(FieldTypeCode::Json),
         other => panic!("no test mapping for {other:?}"),
     };
@@ -1530,10 +1526,10 @@ fn json_schema_valid_cache_replaces_context_only_schema() {
             self.context_id
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
             (order == 0)
                 .then(|| self.schema.clone())
-                .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+                .ok_or(EvalError::ParamIndexExceedParamCounts)
         }
     }
 
@@ -1603,10 +1599,10 @@ fn json_modify_path_cache_replaces_context_only_paths() {
             self.context_id
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
             (order == 0)
                 .then(|| self.path.clone())
-                .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+                .ok_or(EvalError::ParamIndexExceedParamCounts)
         }
     }
 
@@ -1728,7 +1724,7 @@ fn regexp() {
         if is_err {
             assert!(
                 matches!(
-                    regexp_match(input, pattern),
+                    regexp_like(input, pattern, ""),
                     Err(EvalError::Conversion(_))
                 ),
                 "pattern {pattern:?}"

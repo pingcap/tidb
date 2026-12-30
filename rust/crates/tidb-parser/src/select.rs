@@ -70,13 +70,12 @@
 //! parsing on the WHOLE first term once it was already known there was
 //! no following set operator, too late to matter for this shape.
 
-use std::borrow::Cow;
 use tidb_lexer::kw;
 
 use tidb_ast::{
     Cte, Expr, Join, JoinNode, JoinType, Limit,
     OrderItem, QueryStmt, SampleMethod, SampleUnit, SelectField, SelectStatementKind, SelectStmt,
-    SetOp, SetOprStmt, SetOprTerm, SetOprTermBody, TableRef, TableSample, UnaryOp, WindowDef,
+    SetOp, SetOprStmt, SetOprTerm, SetOprTermBody, TableRef, TableSample, Op, WindowDef,
     WithClause,
 };
 use tidb_lexer::TokenKind;
@@ -141,11 +140,7 @@ impl<'sql> Parser<'sql> {
             let mut columns = Vec::new();
             if self.is_op("(") {
                 self.advance();
-                columns.push(self.parse_identifier()?);
-                while self.is_op(",") {
-                    self.advance();
-                    columns.push(self.parse_identifier()?);
-                }
+                columns = self.parse_comma_list(Self::parse_identifier)?;
                 self.expect_op(")")?;
             }
             self.expect_kw(kw::AS)?;
@@ -210,8 +205,7 @@ impl<'sql> Parser<'sql> {
         let mut query = tidb_ast::NodeBox::new(self.parse_sub_select_body()?);
         let end = self.peek().offset;
         if end > start {
-            let (encoding, text) = self.source_text(&self.source[start..end]);
-            query.set_text(encoding, text);
+            self.set_node_text(query.node_text_mut(), &self.source[start..end]);
         }
         self.expect_op(")")?;
         Ok(query)
@@ -300,7 +294,7 @@ impl<'sql> Parser<'sql> {
         let mut distinct = false;
         let mut all = false;
         let mut calc_found_rows = false;
-        let mut priority = tidb_ast::StatementPriority::None;
+        let mut priority = tidb_mysql::Priority::None;
         let mut sql_small_result = false;
         let mut sql_big_result = false;
         let mut sql_buffer_result = false;
@@ -327,13 +321,13 @@ impl<'sql> Parser<'sql> {
                 all = true;
             } else if self.is_kw(kw::HIGH_PRIORITY) {
                 self.advance();
-                priority = tidb_ast::StatementPriority::High;
+                priority = tidb_mysql::Priority::High;
             } else if self.is_kw(kw::LOW_PRIORITY) {
                 self.advance();
-                priority = tidb_ast::StatementPriority::Low;
+                priority = tidb_mysql::Priority::Low;
             } else if self.is_kw(kw::DELAYED) {
                 self.advance();
-                priority = tidb_ast::StatementPriority::Delayed;
+                priority = tidb_mysql::Priority::Delayed;
             } else if self.is_kw(kw::STRAIGHT_JOIN) {
                 self.advance();
                 straight_join = true;
@@ -456,7 +450,7 @@ impl<'sql> Parser<'sql> {
             with_before_braces: false,
             with: None,
             hints: Default::default(),
-            priority: tidb_ast::StatementPriority::None,
+            priority: tidb_mysql::Priority::None,
             sql_small_result: false,
             sql_big_result: false,
             sql_buffer_result: false,
@@ -493,22 +487,17 @@ impl<'sql> Parser<'sql> {
 
     fn parse_values_no_tail(&mut self) -> PResult<SelectStmt> {
         self.expect_kw(kw::VALUES)?;
-        let mut values = Vec::new();
-        loop {
-            self.expect_kw(kw::ROW)?;
-            values.push(self.parse_row_value()?);
-            if !self.is_op(",") {
-                break;
-            }
-            self.advance();
-        }
+        let values = self.parse_comma_list(|parser| {
+            parser.expect_kw(kw::ROW)?;
+            parser.parse_row_value(0)
+        })?;
         Ok(SelectStmt {
             kind: SelectStatementKind::Values,
             is_in_braces: false,
             with_before_braces: false,
             with: None,
             hints: Default::default(),
-            priority: tidb_ast::StatementPriority::None,
+            priority: tidb_mysql::Priority::None,
             sql_small_result: false,
             sql_big_result: false,
             sql_buffer_result: false,
@@ -540,18 +529,11 @@ impl<'sql> Parser<'sql> {
     /// parenthesized `OVER (...)` reference.
     fn parse_window_clause(&mut self) -> PResult<Vec<(String, WindowDef)>> {
         self.expect_kw(kw::WINDOW)?;
-        let mut windows = Vec::new();
-        loop {
-            let name = self.parse_identifier()?;
-            self.expect_kw(kw::AS)?;
-            let def = self.parse_window_def_body()?;
-            windows.push((name, def));
-            if self.is_op(",") {
-                self.advance();
-            } else {
-                break;
-            }
-        }
+        let windows = self.parse_comma_list(|parser| {
+            let name = parser.parse_identifier()?;
+            parser.expect_kw(kw::AS)?;
+            Ok((name, parser.parse_window_def_body()?))
+        })?;
         Ok(windows)
     }
 
@@ -650,10 +632,7 @@ impl<'sql> Parser<'sql> {
         }
         self.advance();
         self.expect_kw(kw::OUTFILE)?;
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here("expected a string literal after INTO OUTFILE"));
-        }
-        let file_name = self.bumped_string();
+        let file_name = self.parse_string_literal("expected a string literal after INTO OUTFILE")?;
         let fields = if self.is_kw(kw::FIELDS) || self.is_kw(kw::COLUMNS) {
             self.advance();
             self.parse_fields_clause()?
@@ -713,11 +692,7 @@ impl<'sql> Parser<'sql> {
         let mut of = Vec::new();
         if self.is_kw(kw::OF) {
             self.advance();
-            of.push(self.parse_table_name()?);
-            while self.is_op(",") {
-                self.advance();
-                of.push(self.parse_table_name()?);
-            }
+            of = self.parse_comma_list(Self::parse_table_name)?;
         }
         let wait = if self.is_kw(kw::NOWAIT) {
             self.advance();
@@ -805,12 +780,7 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_expr_list(&mut self) -> PResult<Vec<Expr>> {
-        let mut list = vec![self.parse_expression(prec::NONE)?];
-        while self.is_op(",") {
-            self.advance();
-            list.push(self.parse_expression(prec::NONE)?);
-        }
-        Ok(list)
+        self.parse_comma_list(|parser| parser.parse_expression(prec::NONE))
     }
 
     /// Parses `GROUP BY`'s own `expr [ASC|DESC], ...` list — each item
@@ -822,49 +792,27 @@ impl<'sql> Parser<'sql> {
     /// own doc for why that distinction matters even though both restore
     /// identically.
     fn parse_group_by_list(&mut self) -> PResult<Vec<tidb_ast::GroupByItem>> {
-        let mut items = Vec::new();
-        loop {
-            let expr = self.parse_expression(prec::NONE)?;
-            let desc = if self.is_kw(kw::ASC) {
-                self.advance();
-                Some(false)
-            } else if self.is_kw(kw::DESC) {
-                self.advance();
-                Some(true)
-            } else {
-                None
-            };
-            items.push(tidb_ast::GroupByItem { expr, desc });
-            if self.is_op(",") {
-                self.advance();
-            } else {
-                break;
-            }
+        self.parse_comma_list(|p| {
+            let expr = p.parse_expression(prec::NONE)?;
+            Ok(tidb_ast::GroupByItem { expr, desc: p.parse_order_direction() })
+        })
+    }
+
+    /// `[ASC | DESC]`: whether it was `DESC`, `None` when neither is written.
+    fn parse_order_direction(&mut self) -> Option<bool> {
+        let desc = self.is_kw(kw::DESC);
+        if !desc && !self.is_kw(kw::ASC) {
+            return None;
         }
-        Ok(items)
+        self.advance();
+        Some(desc)
     }
 
     pub(crate) fn parse_order_list(&mut self) -> PResult<Vec<OrderItem>> {
-        let mut items = Vec::new();
-        loop {
-            let expr = self.parse_expression(prec::NONE)?;
-            let desc = if self.is_kw(kw::ASC) {
-                self.advance();
-                false
-            } else if self.is_kw(kw::DESC) {
-                self.advance();
-                true
-            } else {
-                false
-            };
-            items.push(OrderItem { expr, desc });
-            if self.is_op(",") {
-                self.advance();
-            } else {
-                break;
-            }
-        }
-        Ok(items)
+        self.parse_comma_list(|p| {
+            let expr = p.parse_expression(prec::NONE)?;
+            Ok(OrderItem { expr, desc: p.parse_order_direction().unwrap_or(false) })
+        })
     }
 
     pub(crate) fn parse_limit_clause(&mut self) -> PResult<Limit> {
@@ -903,18 +851,17 @@ impl<'sql> Parser<'sql> {
 
     pub(crate) fn parse_select_list(&mut self) -> PResult<tidb_ast::SelectFieldList> {
         let mut fields = tidb_ast::SelectFieldList::default();
-        let encoding = Some(self.text_encoding());
         let (field, text, projection_offset) = self.parse_select_field()?;
-        fields.push_with_text_and_projection_offset(field, encoding, text, projection_offset);
+        fields.push_with_text_and_projection_offset(field, text, projection_offset);
         while self.is_op(",") {
             self.advance();
             let (field, text, projection_offset) = self.parse_select_field()?;
-            fields.push_with_text_and_projection_offset(field, encoding, text, projection_offset);
+            fields.push_with_text_and_projection_offset(field, text, projection_offset);
         }
         Ok(fields)
     }
 
-    fn parse_select_field(&mut self) -> PResult<(SelectField, Cow<'sql, [u8]>, Option<usize>)> {
+    fn parse_select_field(&mut self) -> PResult<(SelectField, tidb_ast::NodeText, Option<usize>)> {
         let start = self.peek().offset;
         let mut projection_offset = None;
         let field = if self.is_op("*") {
@@ -938,13 +885,8 @@ impl<'sql> Parser<'sql> {
             SelectField::Expr { expr, alias }
         };
         let end = self.peek().offset;
-        // Go `sf.SetText(p.connectionEncoding, strings.TrimSpace(..))`: the
-        // client's exact bytes, which `Text()` decodes.
-        let text = if end > start {
-            crate::raw_bytes::str_to_bytes(self.source[start..end].trim())
-        } else {
-            Cow::Borrowed(&[][..])
-        };
+        let mut text = tidb_ast::NodeText::default();
+        self.set_node_text(&mut text, self.source[start..end.max(start)].trim());
         Ok((field, text, projection_offset))
     }
 
@@ -1040,7 +982,7 @@ fn non_empty_alias(name: tidb_ast::Name) -> Option<tidb_ast::Name> {
 
 fn is_string_value_literal(expr: &Expr) -> bool {
     let mut inner = expr;
-    while let Expr::Paren(next) | Expr::Unary(UnaryOp::Plus, next) = inner {
+    while let Expr::Paren(next) | Expr::Unary(Op::Plus, next) = inner {
         inner = next;
     }
     matches!(inner, Expr::String(_))

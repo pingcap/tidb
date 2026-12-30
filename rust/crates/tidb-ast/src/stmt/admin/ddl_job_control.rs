@@ -14,6 +14,8 @@
 
 //! Typed payload for Go's shared `ADMIN {CANCEL|PAUSE|RESUME} DDL JOBS` path.
 
+use crate::util::restore_list;
+
 /// The three DDL-job queue controls which share Go's `parseAdminDDLJobs`
 /// helper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,68 +57,9 @@ impl AdminDdlJobControlStmt {
         out.push_str("ADMIN ");
         out.push_str(self.kind.restore_name());
         out.push_str(" DDL JOBS ");
-        for (index, job_id) in self.job_ids.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&job_id.to_string());
-        }
+        restore_list(out, self.job_ids.iter(), ", ", |out, job_id| out.push_str(&job_id.to_string()));
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
-impl crate::Visitable for AdminDdlJobControlKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Cancel => {}
-            Self::Pause => {}
-            Self::Resume => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Cancel => {}
-            Self::Pause => {}
-            Self::Resume => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for AdminDdlJobControlStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { kind, job_ids } = self;
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = job_ids;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { kind, job_ids } = self;
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = job_ids;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(leaf AdminDdlJobControlKind);
+crate::visitable!(struct AdminDdlJobControlStmt { kind, job_ids: _ });

@@ -290,48 +290,6 @@ impl CommandType {
     }
 }
 
-/// An owned request that client-go can encode as a `BatchCommands` entry.
-///
-/// This exactly covers the `ToBatchCommandsRequest` switch in
-/// `tikvrpc/tikvrpc.go`. Commands absent from that switch (for example
-/// `RawChecksum`, diagnostics, and streaming calls) intentionally have no
-/// variant here.
-#[allow(dead_code)]
-pub enum BatchCommandRequest {
-    Get(kvrpcpb::GetRequest),
-    Scan(kvrpcpb::ScanRequest),
-    Prewrite(kvrpcpb::PrewriteRequest),
-    Commit(kvrpcpb::CommitRequest),
-    Cleanup(kvrpcpb::CleanupRequest),
-    BatchGet(kvrpcpb::BatchGetRequest),
-    BatchRollback(kvrpcpb::BatchRollbackRequest),
-    ScanLock(kvrpcpb::ScanLockRequest),
-    ResolveLock(kvrpcpb::ResolveLockRequest),
-    Gc(kvrpcpb::GcRequest),
-    DeleteRange(kvrpcpb::DeleteRangeRequest),
-    RawGet(kvrpcpb::RawGetRequest),
-    RawBatchGet(kvrpcpb::RawBatchGetRequest),
-    RawPut(kvrpcpb::RawPutRequest),
-    RawBatchPut(kvrpcpb::RawBatchPutRequest),
-    RawDelete(kvrpcpb::RawDeleteRequest),
-    RawBatchDelete(kvrpcpb::RawBatchDeleteRequest),
-    RawDeleteRange(kvrpcpb::RawDeleteRangeRequest),
-    RawScan(kvrpcpb::RawScanRequest),
-    Coprocessor(coprocessor::Request),
-    PessimisticLock(kvrpcpb::PessimisticLockRequest),
-    PessimisticRollback(kvrpcpb::PessimisticRollbackRequest),
-    Empty(tikvpb::BatchCommandsEmptyRequest),
-    CheckTxnStatus(kvrpcpb::CheckTxnStatusRequest),
-    CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksRequest),
-    TxnHeartBeat(kvrpcpb::TxnHeartBeatRequest),
-    FlashbackToVersion(kvrpcpb::FlashbackToVersionRequest),
-    PrepareFlashbackToVersion(kvrpcpb::PrepareFlashbackToVersionRequest),
-    Flush(kvrpcpb::FlushRequest),
-    BufferBatchGet(kvrpcpb::BufferBatchGetRequest),
-    GetHealthFeedback(kvrpcpb::GetHealthFeedbackRequest),
-    BroadcastTxnStatus(kvrpcpb::BroadcastTxnStatusRequest),
-}
-
 /// Monotonic `BatchCommands` request-ID allocator.
 ///
 /// Client-go's batch builder increments from zero before it publishes an
@@ -736,31 +694,6 @@ impl BatchPendingResponses {
     }
 
     #[cfg(test)]
-    /// Marks every group entry sent after the outbound stream accepts its
-    /// protobuf envelope.
-    pub(crate) fn mark_sent(&self, ids: &[u64], now: gostd::time::Instant) {
-        for shard in self.shards.iter() {
-            if shard.count.load(Ordering::Acquire) == 0 {
-                continue;
-            }
-            let entries = shard.entries.lock().unwrap();
-            for id in ids {
-                if let Some(entry) = entries.get(id) {
-                    entry.telemetry.mark_sent(now);
-                }
-            }
-        }
-        if self.has_unassigned.load(Ordering::Acquire) {
-            let entries = self.unassigned.lock().unwrap();
-            for id in ids {
-                if let Some(entry) = entries.get(id) {
-                    entry.telemetry.mark_sent(now);
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
     fn take_any(&self, id: u64) -> Option<BatchPendingResponse> {
         {
             let mut entries = self.unassigned.lock().unwrap();
@@ -843,7 +776,7 @@ impl BatchPendingResponses {
 
     pub(crate) fn deliver_entry(
         entry: Option<BatchPendingResponse>,
-        response: Result<BatchCommandResponse>,
+        response: Result<BatchResponsePayload>,
         received_at: gostd::time::Instant,
         observe: impl FnOnce(&BatchRequestTelemetry),
         cancelled: impl FnOnce(&BatchRequestTelemetry, Option<BatchResponsePayload>),
@@ -857,7 +790,7 @@ impl BatchPendingResponses {
                     metrics.increment(BatchStreamRequestCounter::Retired);
                 }
                 match response {
-                    Ok(response) => match entry.sender.send(Ok(response.into_any())) {
+                    Ok(response) => match entry.sender.send(Ok(response)) {
                         Ok(()) => {
                             entry.telemetry.complete_at(None, received_at);
                             BatchResponseDisposition::Delivered
@@ -900,7 +833,7 @@ impl BatchPendingResponses {
     pub(crate) fn complete(
         &self,
         id: u64,
-        response: BatchCommandResponse,
+        response: BatchResponsePayload,
     ) -> BatchResponseDisposition {
         self.complete_result(id, Ok(response))
     }
@@ -911,7 +844,7 @@ impl BatchPendingResponses {
     pub(crate) fn complete_result(
         &self,
         id: u64,
-        response: Result<BatchCommandResponse>,
+        response: Result<BatchResponsePayload>,
     ) -> BatchResponseDisposition {
         self.complete_result_observed(id, response, |_| {}, |_, _| {})
     }
@@ -924,7 +857,7 @@ impl BatchPendingResponses {
     pub(crate) fn complete_result_observed(
         &self,
         id: u64,
-        response: Result<BatchCommandResponse>,
+        response: Result<BatchResponsePayload>,
         observe: impl FnOnce(&BatchRequestTelemetry),
         cancelled: impl FnOnce(&BatchRequestTelemetry, Option<BatchResponsePayload>),
     ) -> BatchResponseDisposition {
@@ -1146,413 +1079,69 @@ pub(crate) struct PendingBatchRequestStats {
     pub(crate) hanging_unconfirmed_count: usize,
 }
 
-impl BatchCommandRequest {
-    /// Converts an already-contextualized physical request into precisely the
-    /// subset client-go admits through `ToBatchCommandsRequest`: the typed
-    /// copy the batch path made before it encoded at submit
-    /// ([`EncodedBatchCommand::from_store_request`]), kept to prove the two
-    /// write the same bytes.
-    #[cfg(test)]
-    pub(crate) fn from_store_request(
-        request: &dyn super::Request,
-        patch: Option<&super::ResourceControlPatch>,
-    ) -> Option<Self> {
-        let request = request.as_any();
-        // client-go `ToBatchCommandsRequest` switches on the request's type
-        // once; here the type is read once and each arm's copy is made in a
-        // function of its own. Inlined, the arms' copies each kept a stack
-        // slot in the caller (29 requests of 300-630 bytes: 15 KB of stack
-        // in every dispatch, most of the page faults of a client goroutine
-        // on a new stack).
-        let type_id = std::any::Any::type_id(request);
-        macro_rules! contextual_request_variant {
-            ($($variant:ident($type:ty)),+ $(,)?) => {
-                $(if type_id == std::any::TypeId::of::<$type>() {
-                    #[inline(never)]
-                    fn convert(
-                        request: &$type,
-                        patch: Option<&super::ResourceControlPatch>,
-                    ) -> BatchCommandRequest {
-                        let mut request = request.clone();
-                        if let Some(patch) = patch {
-                            super::Request::apply_resource_control_patch(&mut request, patch);
-                        }
-                        super::request::fill_context_default_request_origin(&mut request.context);
-                        BatchCommandRequest::$variant(request)
-                    }
-                    return request.downcast_ref::<$type>().map(|request| convert(request, patch));
-                })+
-            };
-        }
-        contextual_request_variant!(
-            Get(kvrpcpb::GetRequest),
-            Scan(kvrpcpb::ScanRequest),
-            Prewrite(kvrpcpb::PrewriteRequest),
-            Commit(kvrpcpb::CommitRequest),
-            Cleanup(kvrpcpb::CleanupRequest),
-            BatchGet(kvrpcpb::BatchGetRequest),
-            BatchRollback(kvrpcpb::BatchRollbackRequest),
-            ScanLock(kvrpcpb::ScanLockRequest),
-            ResolveLock(kvrpcpb::ResolveLockRequest),
-            Gc(kvrpcpb::GcRequest),
-            DeleteRange(kvrpcpb::DeleteRangeRequest),
-            RawGet(kvrpcpb::RawGetRequest),
-            RawBatchGet(kvrpcpb::RawBatchGetRequest),
-            RawPut(kvrpcpb::RawPutRequest),
-            RawBatchPut(kvrpcpb::RawBatchPutRequest),
-            RawDelete(kvrpcpb::RawDeleteRequest),
-            RawBatchDelete(kvrpcpb::RawBatchDeleteRequest),
-            RawDeleteRange(kvrpcpb::RawDeleteRangeRequest),
-            RawScan(kvrpcpb::RawScanRequest),
-            Coprocessor(coprocessor::Request),
-            PessimisticLock(kvrpcpb::PessimisticLockRequest),
-            PessimisticRollback(kvrpcpb::PessimisticRollbackRequest),
-            CheckTxnStatus(kvrpcpb::CheckTxnStatusRequest),
-            CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksRequest),
-            TxnHeartBeat(kvrpcpb::TxnHeartBeatRequest),
-            FlashbackToVersion(kvrpcpb::FlashbackToVersionRequest),
-            PrepareFlashbackToVersion(kvrpcpb::PrepareFlashbackToVersionRequest),
-            Flush(kvrpcpb::FlushRequest),
-            BufferBatchGet(kvrpcpb::BufferBatchGetRequest)
-        );
-        if let Some(request) = request.downcast_ref::<tikvpb::BatchCommandsEmptyRequest>() {
-            return Some(Self::Empty(request.clone()));
-        }
-        if let Some(request) = request.downcast_ref::<kvrpcpb::GetHealthFeedbackRequest>() {
-            return Some(Self::GetHealthFeedback(request.clone()));
-        }
-        if let Some(request) = request.downcast_ref::<kvrpcpb::BroadcastTxnStatusRequest>() {
-            return Some(Self::BroadcastTxnStatus(request.clone()));
-        }
-        None
-    }
+/// Runs `$then` over the responses a batch carries whose variant has the name
+/// Go gives it.
+macro_rules! batch_responses {
+    ($then:ident) => {
+        $then!(
+            Get, Scan, Prewrite, Commit, Cleanup, BatchGet, BatchRollback, ScanLock, ResolveLock,
+            DeleteRange, RawGet, RawBatchGet, RawPut, RawBatchPut, RawDelete, RawBatchDelete,
+            RawDeleteRange, RawScan, Coprocessor, PessimisticLock, PessimisticRollback, Empty,
+            CheckTxnStatus, CheckSecondaryLocks, TxnHeartBeat, FlashbackToVersion,
+            PrepareFlashbackToVersion, Flush, BufferBatchGet, GetHealthFeedback, BroadcastTxnStatus
+        )
+    };
+}
 
-    #[cfg(test)]
-    /// The source `CmdType` paired with this concrete request payload.
-    pub const fn command_type(&self) -> CommandType {
-        match self {
-            Self::Get(_) => CommandType::Get,
-            Self::Scan(_) => CommandType::Scan,
-            Self::Prewrite(_) => CommandType::Prewrite,
-            Self::Commit(_) => CommandType::Commit,
-            Self::Cleanup(_) => CommandType::Cleanup,
-            Self::BatchGet(_) => CommandType::BatchGet,
-            Self::BatchRollback(_) => CommandType::BatchRollback,
-            Self::ScanLock(_) => CommandType::ScanLock,
-            Self::ResolveLock(_) => CommandType::ResolveLock,
-            Self::Gc(_) => CommandType::Gc,
-            Self::DeleteRange(_) => CommandType::DeleteRange,
-            Self::RawGet(_) => CommandType::RawGet,
-            Self::RawBatchGet(_) => CommandType::RawBatchGet,
-            Self::RawPut(_) => CommandType::RawPut,
-            Self::RawBatchPut(_) => CommandType::RawBatchPut,
-            Self::RawDelete(_) => CommandType::RawDelete,
-            Self::RawBatchDelete(_) => CommandType::RawBatchDelete,
-            Self::RawDeleteRange(_) => CommandType::RawDeleteRange,
-            Self::RawScan(_) => CommandType::RawScan,
-            Self::Coprocessor(_) => CommandType::Coprocessor,
-            Self::PessimisticLock(_) => CommandType::PessimisticLock,
-            Self::PessimisticRollback(_) => CommandType::PessimisticRollback,
-            Self::Empty(_) => CommandType::Empty,
-            Self::CheckTxnStatus(_) => CommandType::CheckTxnStatus,
-            Self::CheckSecondaryLocks(_) => CommandType::CheckSecondaryLocks,
-            Self::TxnHeartBeat(_) => CommandType::TxnHeartBeat,
-            Self::FlashbackToVersion(_) => CommandType::FlashbackToVersion,
-            Self::PrepareFlashbackToVersion(_) => CommandType::PrepareFlashbackToVersion,
-            Self::Flush(_) => CommandType::Flush,
-            Self::BufferBatchGet(_) => CommandType::BufferBatchGet,
-            Self::GetHealthFeedback(_) => CommandType::GetHealthFeedback,
-            Self::BroadcastTxnStatus(_) => CommandType::BroadcastTxnStatus,
-        }
+/// Go's `%T` of `BatchCommandsResponse_Response.GetCmd()`, as client-go's
+/// batch receive loop logs it: `<nil>` for an absent command.
+pub(crate) fn go_cmd_type(cmd: Option<&tikvpb::batch_commands_response::response::Cmd>) -> &'static str {
+    use tikvpb::batch_commands_response::response::Cmd;
+    macro_rules! go_type {
+        ($variant:expr) => {
+            concat!("*tikvpb.BatchCommandsResponse_Response_", $variant)
+        };
     }
+    let Some(cmd) = cmd else {
+        return "<nil>";
+    };
+    macro_rules! names {
+        ($($variant:ident),+) => {
+            match cmd {
+                $(Cmd::$variant(_) => go_type!(stringify!($variant)),)+
+                Cmd::Gc(_) => go_type!("GC"),
+                Cmd::Import(_) => go_type!("Import"),
+                Cmd::RawBatchScan(_) => go_type!("RawBatchScan"),
+                Cmd::RawCoprocessor(_) => go_type!("RawCoprocessor"),
+            }
+        };
+    }
+    batch_responses!(names)
+}
 
-    /// Source batch request-stage metrics are labeled by the store peer in
-    /// the request context, not by the pooled transport target.
-    pub(crate) fn store_id(&self) -> u64 {
-        macro_rules! contextual_store_id {
-            ($($variant:ident),+ $(,)?) => {
-                match self {
-                    $(Self::$variant(request) => request
-                        .context
-                        .as_ref()
-                        .and_then(|context| context.peer.as_ref())
-                        .map_or(0, |peer| peer.store_id),)+
-                    Self::Empty(_) => 0,
+/// client-go `FromBatchCommandsResponse`: the response message itself, as a
+/// unary call returns it.
+pub(crate) fn from_batch_commands_response(
+    response: tikvpb::batch_commands_response::Response,
+) -> Result<BatchResponsePayload> {
+    use tikvpb::batch_commands_response::response::Cmd;
+    let Some(cmd) = response.cmd else {
+        return Err(Error::StringError("Unknown command response".to_owned()));
+    };
+    macro_rules! boxed {
+        ($($variant:ident),+) => {
+            match cmd {
+                $(Cmd::$variant(response) => Box::new(response) as BatchResponsePayload,)+
+                Cmd::Gc(response) => Box::new(response),
+                // `ToBatchCommandsRequest` sends none of these, and client-go
+                // panics when a store answers with one.
+                Cmd::Import(_) | Cmd::RawBatchScan(_) | Cmd::RawCoprocessor(_) => {
+                    unreachable!("unexpected batch response command")
                 }
-            };
-        }
-        contextual_store_id!(
-            Get,
-            Scan,
-            Prewrite,
-            Commit,
-            Cleanup,
-            BatchGet,
-            BatchRollback,
-            ScanLock,
-            ResolveLock,
-            Gc,
-            DeleteRange,
-            RawGet,
-            RawBatchGet,
-            RawPut,
-            RawBatchPut,
-            RawDelete,
-            RawBatchDelete,
-            RawDeleteRange,
-            RawScan,
-            Coprocessor,
-            PessimisticLock,
-            PessimisticRollback,
-            CheckTxnStatus,
-            CheckSecondaryLocks,
-            TxnHeartBeat,
-            FlashbackToVersion,
-            PrepareFlashbackToVersion,
-            Flush,
-            BufferBatchGet,
-            GetHealthFeedback,
-            BroadcastTxnStatus,
-        )
-    }
-
-    /// Encode this request as the generated `BatchCommandsRequest` oneof.
-    pub fn into_proto(self) -> tikvpb::batch_commands_request::Request {
-        use tikvpb::batch_commands_request::request::Cmd;
-
-        let cmd = match self {
-            Self::Get(request) => Cmd::Get(request),
-            Self::Scan(request) => Cmd::Scan(request),
-            Self::Prewrite(request) => Cmd::Prewrite(request),
-            Self::Commit(request) => Cmd::Commit(request),
-            Self::Cleanup(request) => Cmd::Cleanup(request),
-            Self::BatchGet(request) => Cmd::BatchGet(request),
-            Self::BatchRollback(request) => Cmd::BatchRollback(request),
-            Self::ScanLock(request) => Cmd::ScanLock(request),
-            Self::ResolveLock(request) => Cmd::ResolveLock(request),
-            Self::Gc(request) => Cmd::Gc(request),
-            Self::DeleteRange(request) => Cmd::DeleteRange(request),
-            Self::RawGet(request) => Cmd::RawGet(request),
-            Self::RawBatchGet(request) => Cmd::RawBatchGet(request),
-            Self::RawPut(request) => Cmd::RawPut(request),
-            Self::RawBatchPut(request) => Cmd::RawBatchPut(request),
-            Self::RawDelete(request) => Cmd::RawDelete(request),
-            Self::RawBatchDelete(request) => Cmd::RawBatchDelete(request),
-            Self::RawDeleteRange(request) => Cmd::RawDeleteRange(request),
-            Self::RawScan(request) => Cmd::RawScan(request),
-            Self::Coprocessor(request) => Cmd::Coprocessor(request),
-            Self::PessimisticLock(request) => Cmd::PessimisticLock(request),
-            Self::PessimisticRollback(request) => Cmd::PessimisticRollback(request),
-            Self::Empty(request) => Cmd::Empty(request),
-            Self::CheckTxnStatus(request) => Cmd::CheckTxnStatus(request),
-            Self::CheckSecondaryLocks(request) => Cmd::CheckSecondaryLocks(request),
-            Self::TxnHeartBeat(request) => Cmd::TxnHeartBeat(request),
-            Self::FlashbackToVersion(request) => Cmd::FlashbackToVersion(request),
-            Self::PrepareFlashbackToVersion(request) => Cmd::PrepareFlashbackToVersion(request),
-            Self::Flush(request) => Cmd::Flush(request),
-            Self::BufferBatchGet(request) => Cmd::BufferBatchGet(request),
-            Self::GetHealthFeedback(request) => Cmd::GetHealthFeedback(request),
-            Self::BroadcastTxnStatus(request) => Cmd::BroadcastTxnStatus(request),
+            }
         };
-        tikvpb::batch_commands_request::Request { cmd: Some(cmd) }
     }
-}
-
-/// An owned response decoded from a `BatchCommands` entry.
-///
-/// This is the native equivalent of client-go's dynamic `Response` returned
-/// by `FromBatchCommandsResponse`. It covers exactly the response alternatives
-/// that the source accepts from batch transport.
-#[allow(dead_code)]
-pub enum BatchCommandResponse {
-    Get(kvrpcpb::GetResponse),
-    Scan(kvrpcpb::ScanResponse),
-    Prewrite(kvrpcpb::PrewriteResponse),
-    Commit(kvrpcpb::CommitResponse),
-    Cleanup(kvrpcpb::CleanupResponse),
-    BatchGet(kvrpcpb::BatchGetResponse),
-    BatchRollback(kvrpcpb::BatchRollbackResponse),
-    ScanLock(kvrpcpb::ScanLockResponse),
-    ResolveLock(kvrpcpb::ResolveLockResponse),
-    Gc(kvrpcpb::GcResponse),
-    DeleteRange(kvrpcpb::DeleteRangeResponse),
-    RawGet(kvrpcpb::RawGetResponse),
-    RawBatchGet(kvrpcpb::RawBatchGetResponse),
-    RawPut(kvrpcpb::RawPutResponse),
-    RawBatchPut(kvrpcpb::RawBatchPutResponse),
-    RawDelete(kvrpcpb::RawDeleteResponse),
-    RawBatchDelete(kvrpcpb::RawBatchDeleteResponse),
-    RawDeleteRange(kvrpcpb::RawDeleteRangeResponse),
-    RawScan(kvrpcpb::RawScanResponse),
-    Coprocessor(coprocessor::Response),
-    PessimisticLock(kvrpcpb::PessimisticLockResponse),
-    PessimisticRollback(kvrpcpb::PessimisticRollbackResponse),
-    Empty(tikvpb::BatchCommandsEmptyResponse),
-    CheckTxnStatus(kvrpcpb::CheckTxnStatusResponse),
-    CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksResponse),
-    TxnHeartBeat(kvrpcpb::TxnHeartBeatResponse),
-    FlashbackToVersion(kvrpcpb::FlashbackToVersionResponse),
-    PrepareFlashbackToVersion(kvrpcpb::PrepareFlashbackToVersionResponse),
-    Flush(kvrpcpb::FlushResponse),
-    BufferBatchGet(kvrpcpb::BufferBatchGetResponse),
-    GetHealthFeedback(kvrpcpb::GetHealthFeedbackResponse),
-    BroadcastTxnStatus(kvrpcpb::BroadcastTxnStatusResponse),
-}
-
-impl BatchCommandResponse {
-    /// Erases a successfully correlated batch response into the same native
-    /// response carrier used by the existing unary physical dispatch path.
-    pub(crate) fn into_any(self) -> BatchResponsePayload {
-        macro_rules! response_variant {
-            ($($variant:ident),+ $(,)?) => {
-                match self { $(Self::$variant(response) => Box::new(response),)+ }
-            };
-        }
-        response_variant!(
-            Get,
-            Scan,
-            Prewrite,
-            Commit,
-            Cleanup,
-            BatchGet,
-            BatchRollback,
-            ScanLock,
-            ResolveLock,
-            Gc,
-            DeleteRange,
-            RawGet,
-            RawBatchGet,
-            RawPut,
-            RawBatchPut,
-            RawDelete,
-            RawBatchDelete,
-            RawDeleteRange,
-            RawScan,
-            Coprocessor,
-            PessimisticLock,
-            PessimisticRollback,
-            Empty,
-            CheckTxnStatus,
-            CheckSecondaryLocks,
-            TxnHeartBeat,
-            FlashbackToVersion,
-            PrepareFlashbackToVersion,
-            Flush,
-            BufferBatchGet,
-            GetHealthFeedback,
-            BroadcastTxnStatus
-        )
-    }
-
-    /// Go's `%T` of `BatchCommandsResponse_Response.GetCmd()`, as client-go's
-    /// batch receive loop logs it: `<nil>` for an absent command.
-    pub(crate) fn go_cmd_type(
-        cmd: Option<&tikvpb::batch_commands_response::response::Cmd>,
-    ) -> &'static str {
-        use tikvpb::batch_commands_response::response::Cmd;
-
-        let Some(cmd) = cmd else {
-            return "<nil>";
-        };
-        match cmd {
-            Cmd::Get(_) => "*tikvpb.BatchCommandsResponse_Response_Get",
-            Cmd::Scan(_) => "*tikvpb.BatchCommandsResponse_Response_Scan",
-            Cmd::Prewrite(_) => "*tikvpb.BatchCommandsResponse_Response_Prewrite",
-            Cmd::Commit(_) => "*tikvpb.BatchCommandsResponse_Response_Commit",
-            Cmd::Import(_) => "*tikvpb.BatchCommandsResponse_Response_Import",
-            Cmd::Cleanup(_) => "*tikvpb.BatchCommandsResponse_Response_Cleanup",
-            Cmd::BatchGet(_) => "*tikvpb.BatchCommandsResponse_Response_BatchGet",
-            Cmd::BatchRollback(_) => "*tikvpb.BatchCommandsResponse_Response_BatchRollback",
-            Cmd::ScanLock(_) => "*tikvpb.BatchCommandsResponse_Response_ScanLock",
-            Cmd::ResolveLock(_) => "*tikvpb.BatchCommandsResponse_Response_ResolveLock",
-            Cmd::Gc(_) => "*tikvpb.BatchCommandsResponse_Response_GC",
-            Cmd::DeleteRange(_) => "*tikvpb.BatchCommandsResponse_Response_DeleteRange",
-            Cmd::RawGet(_) => "*tikvpb.BatchCommandsResponse_Response_RawGet",
-            Cmd::RawBatchGet(_) => "*tikvpb.BatchCommandsResponse_Response_RawBatchGet",
-            Cmd::RawPut(_) => "*tikvpb.BatchCommandsResponse_Response_RawPut",
-            Cmd::RawBatchPut(_) => "*tikvpb.BatchCommandsResponse_Response_RawBatchPut",
-            Cmd::RawDelete(_) => "*tikvpb.BatchCommandsResponse_Response_RawDelete",
-            Cmd::RawBatchDelete(_) => "*tikvpb.BatchCommandsResponse_Response_RawBatchDelete",
-            Cmd::RawScan(_) => "*tikvpb.BatchCommandsResponse_Response_RawScan",
-            Cmd::RawDeleteRange(_) => "*tikvpb.BatchCommandsResponse_Response_RawDeleteRange",
-            Cmd::RawBatchScan(_) => "*tikvpb.BatchCommandsResponse_Response_RawBatchScan",
-            Cmd::Coprocessor(_) => "*tikvpb.BatchCommandsResponse_Response_Coprocessor",
-            Cmd::PessimisticLock(_) => "*tikvpb.BatchCommandsResponse_Response_PessimisticLock",
-            Cmd::PessimisticRollback(_) => {
-                "*tikvpb.BatchCommandsResponse_Response_PessimisticRollback"
-            }
-            Cmd::CheckTxnStatus(_) => "*tikvpb.BatchCommandsResponse_Response_CheckTxnStatus",
-            Cmd::TxnHeartBeat(_) => "*tikvpb.BatchCommandsResponse_Response_TxnHeartBeat",
-            Cmd::CheckSecondaryLocks(_) => {
-                "*tikvpb.BatchCommandsResponse_Response_CheckSecondaryLocks"
-            }
-            Cmd::RawCoprocessor(_) => "*tikvpb.BatchCommandsResponse_Response_RawCoprocessor",
-            Cmd::FlashbackToVersion(_) => {
-                "*tikvpb.BatchCommandsResponse_Response_FlashbackToVersion"
-            }
-            Cmd::PrepareFlashbackToVersion(_) => {
-                "*tikvpb.BatchCommandsResponse_Response_PrepareFlashbackToVersion"
-            }
-            Cmd::Flush(_) => "*tikvpb.BatchCommandsResponse_Response_Flush",
-            Cmd::BufferBatchGet(_) => "*tikvpb.BatchCommandsResponse_Response_BufferBatchGet",
-            Cmd::GetHealthFeedback(_) => "*tikvpb.BatchCommandsResponse_Response_GetHealthFeedback",
-            Cmd::BroadcastTxnStatus(_) => {
-                "*tikvpb.BatchCommandsResponse_Response_BroadcastTxnStatus"
-            }
-            Cmd::Empty(_) => "*tikvpb.BatchCommandsResponse_Response_Empty",
-        }
-    }
-
-    /// Decode one generated response entry, rejecting an absent command as
-    /// client-go's `FromBatchCommandsResponse` does.
-    pub fn from_proto(response: tikvpb::batch_commands_response::Response) -> Result<Self> {
-        use tikvpb::batch_commands_response::response::Cmd;
-
-        match response.cmd {
-            Some(Cmd::Get(response)) => Ok(Self::Get(response)),
-            Some(Cmd::Scan(response)) => Ok(Self::Scan(response)),
-            Some(Cmd::Prewrite(response)) => Ok(Self::Prewrite(response)),
-            Some(Cmd::Commit(response)) => Ok(Self::Commit(response)),
-            Some(Cmd::Cleanup(response)) => Ok(Self::Cleanup(response)),
-            Some(Cmd::BatchGet(response)) => Ok(Self::BatchGet(response)),
-            Some(Cmd::BatchRollback(response)) => Ok(Self::BatchRollback(response)),
-            Some(Cmd::ScanLock(response)) => Ok(Self::ScanLock(response)),
-            Some(Cmd::ResolveLock(response)) => Ok(Self::ResolveLock(response)),
-            Some(Cmd::Gc(response)) => Ok(Self::Gc(response)),
-            Some(Cmd::DeleteRange(response)) => Ok(Self::DeleteRange(response)),
-            Some(Cmd::RawGet(response)) => Ok(Self::RawGet(response)),
-            Some(Cmd::RawBatchGet(response)) => Ok(Self::RawBatchGet(response)),
-            Some(Cmd::RawPut(response)) => Ok(Self::RawPut(response)),
-            Some(Cmd::RawBatchPut(response)) => Ok(Self::RawBatchPut(response)),
-            Some(Cmd::RawDelete(response)) => Ok(Self::RawDelete(response)),
-            Some(Cmd::RawBatchDelete(response)) => Ok(Self::RawBatchDelete(response)),
-            Some(Cmd::RawDeleteRange(response)) => Ok(Self::RawDeleteRange(response)),
-            Some(Cmd::RawScan(response)) => Ok(Self::RawScan(response)),
-            Some(Cmd::Coprocessor(response)) => Ok(Self::Coprocessor(response)),
-            Some(Cmd::PessimisticLock(response)) => Ok(Self::PessimisticLock(response)),
-            Some(Cmd::PessimisticRollback(response)) => Ok(Self::PessimisticRollback(response)),
-            Some(Cmd::Empty(response)) => Ok(Self::Empty(response)),
-            Some(Cmd::CheckTxnStatus(response)) => Ok(Self::CheckTxnStatus(response)),
-            Some(Cmd::CheckSecondaryLocks(response)) => Ok(Self::CheckSecondaryLocks(response)),
-            Some(Cmd::TxnHeartBeat(response)) => Ok(Self::TxnHeartBeat(response)),
-            Some(Cmd::FlashbackToVersion(response)) => Ok(Self::FlashbackToVersion(response)),
-            Some(Cmd::PrepareFlashbackToVersion(response)) => {
-                Ok(Self::PrepareFlashbackToVersion(response))
-            }
-            Some(Cmd::Flush(response)) => Ok(Self::Flush(response)),
-            Some(Cmd::BufferBatchGet(response)) => Ok(Self::BufferBatchGet(response)),
-            Some(Cmd::GetHealthFeedback(response)) => Ok(Self::GetHealthFeedback(response)),
-            Some(Cmd::BroadcastTxnStatus(response)) => Ok(Self::BroadcastTxnStatus(response)),
-            None => Err(Error::StringError("Unknown command response".to_owned())),
-            // These generated alternatives are absent from client-go's
-            // `ToBatchCommandsRequest` switch. Its response conversion
-            // reaches `panic("unreachable")` if a peer sends one for a
-            // request it could not have encoded.
-            Some(Cmd::Import(_) | Cmd::RawBatchScan(_) | Cmd::RawCoprocessor(_)) => {
-                unreachable!("unexpected batch response command")
-            }
-        }
-    }
+    Ok(batch_responses!(boxed))
 }
 
 #[cfg(test)]
@@ -1627,107 +1216,51 @@ mod tests {
         assert!(!CommandType::RawBatchDelete.is_raw_write());
     }
 
-    #[test]
-    fn batch_command_encoding_retains_source_oneof_and_identity() {
-        let get = BatchCommandRequest::Get(kvrpcpb::GetRequest {
-            key: b"key".to_vec(),
-            ..Default::default()
-        });
-        assert_eq!(get.command_type(), CommandType::Get);
-        assert!(matches!(
-            get.into_proto().cmd,
-            Some(tikvpb::batch_commands_request::request::Cmd::Get(request))
-                if request.key == b"key"
-        ));
-
-        let raw_put = BatchCommandRequest::RawPut(kvrpcpb::RawPutRequest {
-            key: b"key".to_vec(),
-            value: b"value".to_vec(),
-            ..Default::default()
-        });
-        assert_eq!(raw_put.command_type(), CommandType::RawPut);
-        assert!(matches!(
-            raw_put.into_proto().cmd,
-            Some(tikvpb::batch_commands_request::request::Cmd::RawPut(request))
-                if request.key == b"key" && request.value == b"value"
-        ));
-
-        let empty = BatchCommandRequest::Empty(tikvpb::BatchCommandsEmptyRequest {
-            test_id: 7,
-            delay_time: 11,
-        });
-        assert_eq!(empty.command_type(), CommandType::Empty);
-        assert!(matches!(
-            empty.into_proto().cmd,
-            Some(tikvpb::batch_commands_request::request::Cmd::Empty(request))
-                if request.test_id == 7 && request.delay_time == 11
-        ));
+    /// The command a batch carries for `request`, as TiKV decodes it.
+    fn sent(request: &dyn crate::store::Request) -> Option<tikvpb::batch_commands_request::request::Cmd> {
+        let encoded = EncodedBatchCommand::from_store_request(request, None)?;
+        let batch: tikvpb::BatchCommandsRequest =
+            prost::Message::decode(encoded.framed()).expect("a batch's repeated field");
+        batch.requests.into_iter().next()?.cmd
     }
 
     #[test]
-    fn batch_command_bridge_accepts_only_source_batchable_requests() {
-        let get = kvrpcpb::GetRequest {
-            key: b"key".to_vec(),
-            ..Default::default()
-        };
+    fn only_client_gos_batch_commands_have_a_batch_form() {
+        use tikvpb::batch_commands_request::request::Cmd;
+        assert!(matches!(sent(&get()), Some(Cmd::Get(request)) if request.key == b"test-key"));
+        let put = kvrpcpb::RawPutRequest { key: b"key".to_vec(), value: b"value".to_vec(), ..Default::default() };
         assert!(matches!(
-            BatchCommandRequest::from_store_request(&get, None),
-            Some(BatchCommandRequest::Get(request)) if request.key == b"key"
+            sent(&put),
+            Some(Cmd::RawPut(request)) if request.key == b"key" && request.value == b"value"
         ));
-
-        let empty = tikvpb::BatchCommandsEmptyRequest {
-            test_id: 7,
-            delay_time: 11,
-        };
         assert!(matches!(
-            BatchCommandRequest::from_store_request(&empty, None),
-            Some(BatchCommandRequest::Empty(request))
-                if request.test_id == 7 && request.delay_time == 11
+            sent(&empty(7)),
+            Some(Cmd::Empty(request)) if request.test_id == 7 && request.delay_time == 11
         ));
-
         // client-go's ToBatchCommandsRequest switch deliberately excludes
         // RawChecksum even though it is an ordinary physical RPC.
-        let checksum = kvrpcpb::RawChecksumRequest::default();
-        assert!(BatchCommandRequest::from_store_request(&checksum, None).is_none());
-
-        let response = BatchCommandResponse::Get(kvrpcpb::GetResponse {
-            value: b"value".to_vec(),
-            ..Default::default()
-        })
-        .into_any();
-        assert_eq!(
-            response
-                .downcast::<kvrpcpb::GetResponse>()
-                .expect("typed response carrier")
-                .value,
-            b"value"
-        );
+        assert!(sent(&kvrpcpb::RawChecksumRequest::default()).is_none());
     }
 
     #[test]
-    fn batch_command_response_decoding_preserves_known_oneofs() {
-        let response = tikvpb::batch_commands_response::Response {
-            cmd: Some(tikvpb::batch_commands_response::response::Cmd::RawGet(
-                kvrpcpb::RawGetResponse {
-                    value: b"value".to_vec(),
-                    ..Default::default()
-                },
-            )),
-        };
-        assert!(matches!(
-            BatchCommandResponse::from_proto(response),
-            Ok(BatchCommandResponse::RawGet(response)) if response.value == b"value"
-        ));
+    fn a_batch_response_is_its_native_message() {
+        use tikvpb::batch_commands_response::response::Cmd;
+        let received = |cmd| from_batch_commands_response(tikvpb::batch_commands_response::Response { cmd: Some(cmd) }).unwrap();
+        let raw_get = received(Cmd::RawGet(kvrpcpb::RawGetResponse { value: b"value".to_vec(), ..Default::default() }));
+        assert_eq!(raw_get.downcast::<kvrpcpb::RawGetResponse>().unwrap().value, b"value");
+        let empty = received(Cmd::Empty(tikvpb::BatchCommandsEmptyResponse { test_id: 7 }));
+        assert_eq!(empty.downcast::<tikvpb::BatchCommandsEmptyResponse>().unwrap().test_id, 7);
+    }
 
-        let empty = tikvpb::batch_commands_response::Response {
-            cmd: Some(tikvpb::batch_commands_response::response::Cmd::Empty(
-                tikvpb::BatchCommandsEmptyResponse { test_id: 7 },
-            )),
-        };
-        assert!(matches!(
-            BatchCommandResponse::from_proto(empty),
-            Ok(BatchCommandResponse::Empty(response)) if response.test_id == 7
-        ));
+    #[test]
+    fn response_commands_are_named_as_go_prints_them() {
+        use tikvpb::batch_commands_response::response::Cmd;
+        assert_eq!(go_cmd_type(None), "<nil>");
+        assert_eq!(
+            go_cmd_type(Some(&Cmd::PessimisticLock(Default::default()))),
+            "*tikvpb.BatchCommandsResponse_Response_PessimisticLock"
+        );
+        assert_eq!(go_cmd_type(Some(&Cmd::Gc(Default::default()))), "*tikvpb.BatchCommandsResponse_Response_GC");
     }
 
     #[test]
@@ -1742,7 +1275,7 @@ mod tests {
     async fn a_completed_batch_delivers_a_pointer_to_the_native_response() {
         let pending = BatchPendingResponses::new();
         let receiver = pending.register(1, "");
-        let response = BatchCommandResponse::Get(kvrpcpb::GetResponse {
+        let response = Box::new(kvrpcpb::GetResponse {
             value: vec![7; 256],
             ..Default::default()
         });
@@ -1767,7 +1300,7 @@ mod tests {
         assert_eq!(
             pending.complete(
                 7,
-                BatchCommandResponse::Empty(tikvpb::BatchCommandsEmptyResponse { test_id: 7 })
+                Box::new(tikvpb::BatchCommandsEmptyResponse { test_id: 7 })
             ),
             BatchResponseDisposition::Delivered
         );
@@ -1777,7 +1310,7 @@ mod tests {
         assert_eq!(
             pending.complete(
                 7,
-                BatchCommandResponse::Empty(tikvpb::BatchCommandsEmptyResponse { test_id: 7 })
+                Box::new(tikvpb::BatchCommandsEmptyResponse { test_id: 7 })
             ),
             BatchResponseDisposition::Outdated
         );
@@ -1794,7 +1327,7 @@ mod tests {
         assert_eq!(
             pending.complete(
                 1,
-                BatchCommandResponse::Empty(tikvpb::BatchCommandsEmptyResponse { test_id: 1 })
+                Box::new(tikvpb::BatchCommandsEmptyResponse { test_id: 1 })
             ),
             BatchResponseDisposition::Cancelled
         );
@@ -1812,56 +1345,41 @@ mod tests {
         );
     }
 
+    fn get() -> kvrpcpb::GetRequest {
+        kvrpcpb::GetRequest { key: b"test-key".to_vec(), ..Default::default() }
+    }
+
+    fn empty(test_id: u64) -> tikvpb::BatchCommandsEmptyRequest {
+        tikvpb::BatchCommandsEmptyRequest { test_id, delay_time: 11 }
+    }
+
+    fn command_bytes(request: &dyn crate::store::Request) -> Vec<u8> {
+        EncodedBatchCommand::from_store_request(request, None).expect("a batch command").framed().to_vec()
+    }
+
     fn owned_empty_command_bytes(test_id: u64) -> Vec<u8> {
-        prost::Message::encode_to_vec(
-            &BatchCommandRequest::Empty(tikvpb::BatchCommandsEmptyRequest {
-                test_id,
-                delay_time: 11,
-            })
-            .into_proto(),
-        )
+        command_bytes(&empty(test_id))
     }
 
     #[test]
     fn source_test_encoded_batch_cmd_size_and_marshal_to() {
-        let request = BatchCommandRequest::Empty(tikvpb::BatchCommandsEmptyRequest {
-            test_id: 7,
-            delay_time: 11,
-        })
-        .into_proto();
-        let size = prost::Message::encoded_len(&request);
-        let bytes = prost::Message::encode_to_vec(&request);
-        assert_eq!(bytes.len(), size);
+        let command = tikvpb::batch_commands_request::Request {
+            cmd: Some(tikvpb::batch_commands_request::request::Cmd::Empty(empty(7))),
+        };
+        let mut expected = Vec::new();
+        prost::encoding::message::encode(1, &command, &mut expected);
+        assert_eq!(owned_empty_command_bytes(7), expected);
     }
 
     #[test]
     fn source_test_encode_request_cmd_basic() {
-        let first = BatchCommandRequest::Get(kvrpcpb::GetRequest {
-            key: b"test-key".to_vec(),
-            ..Default::default()
-        })
-        .into_proto();
-        let second = BatchCommandRequest::Get(kvrpcpb::GetRequest {
-            key: b"test-key".to_vec(),
-            ..Default::default()
-        })
-        .into_proto();
-        assert_eq!(
-            prost::Message::encode_to_vec(&first),
-            prost::Message::encode_to_vec(&second)
-        );
+        assert_eq!(command_bytes(&get()), command_bytes(&get()));
     }
 
     #[test]
     fn source_test_encode_request_cmd_pool_reuse() {
         let empty = owned_empty_command_bytes(7);
-        let get = prost::Message::encode_to_vec(
-            &BatchCommandRequest::Get(kvrpcpb::GetRequest {
-                key: b"test-key".to_vec(),
-                ..Default::default()
-            })
-            .into_proto(),
-        );
+        let get = command_bytes(&get());
         assert!(!empty.is_empty());
         assert!(!get.is_empty());
         assert_ne!(empty, get);
@@ -1877,20 +1395,8 @@ mod tests {
 
     #[test]
     fn source_test_reuse_request_data_basic() {
-        let request = tikvpb::BatchCommandsEmptyRequest {
-            test_id: 7,
-            delay_time: 11,
-        };
-        let first = BatchCommandRequest::from_store_request(&request, None)
-            .unwrap()
-            .into_proto();
-        let second = BatchCommandRequest::from_store_request(&request, None)
-            .unwrap()
-            .into_proto();
-        assert_eq!(
-            prost::Message::encode_to_vec(&first),
-            prost::Message::encode_to_vec(&second)
-        );
+        let request = empty(7);
+        assert_eq!(command_bytes(&request), command_bytes(&request));
     }
 
     #[test]
@@ -1931,7 +1437,7 @@ mod tests {
     fn source_go_tikvrpc_TestBatchResponse() {
         let response = tikvpb::batch_commands_response::Response { cmd: None };
         assert!(matches!(
-            BatchCommandResponse::from_proto(response),
+            from_batch_commands_response(response),
             Err(Error::StringError(message)) if message == "Unknown command response"
         ));
     }
@@ -2053,17 +1559,6 @@ impl std::fmt::Debug for EncodedBatchCommand {
             .field("len", &self.framed.len())
             .field("store_id", &self.store_id)
             .finish()
-    }
-}
-
-impl From<BatchCommandRequest> for EncodedBatchCommand {
-    /// An owned typed command (the loop's own empty requests, tests).
-    fn from(request: BatchCommandRequest) -> Self {
-        let store_id = request.store_id();
-        let element = request.into_proto();
-        let mut framed = Vec::with_capacity(prost::encoding::message::encoded_len(1, &element));
-        prost::encoding::message::encode(1, &element, &mut framed);
-        Self { framed, store_id }
     }
 }
 

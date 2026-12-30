@@ -15,26 +15,21 @@
 //! Source-shaped tests for the dependency-closed part of
 //! `pkg/util/rowcodec/decoder.go`.
 
-use tidb_rowcodec::{decode_raw_int, decode_raw_uint, encode_raw_int, encode_raw_row, encode_raw_uint, RawRowValue, RowDecodeError, RowDecoder, RowLayout, ROW_CODEC_VERSION};
+use tidb_rowcodec::{decode_raw_int, decode_raw_uint, encode_raw_int, encode_raw_uint, RawRowValue, RowDecodeError, RowDecoder, RowLayout, ROW_CODEC_VERSION, RowChecksumPolicy, encode_row};
+use tidb_datatype::Datum;
+
+/// Encodes a row whose values are already in their column's stored form.
+fn encode(columns: &[(i64, Option<&[u8]>)], buffer: &mut Vec<u8>) {
+    let ids: Vec<i64> = columns.iter().map(|(id, _)| *id).collect();
+    let values: Vec<Datum> =
+        columns.iter().map(|(_, value)| value.map_or(Datum::Null, |bytes| Datum::new_bytes_datum(bytes.to_vec()))).collect();
+    encode_row(None, &ids, &values, &RowChecksumPolicy::None, buffer).unwrap();
+}
 
 #[test]
 fn raw_decoder_looks_up_sorted_partitions_without_typed_schema_state() {
     let mut encoded = Vec::new();
-    encode_raw_row(
-        &[
-            tidb_rowcodec::RawRowColumn {
-                id: 8,
-                value: Some(b"right"),
-            },
-            tidb_rowcodec::RawRowColumn { id: 2, value: None },
-            tidb_rowcodec::RawRowColumn {
-                id: 4,
-                value: Some(b"left"),
-            },
-            tidb_rowcodec::RawRowColumn { id: 1, value: None },
-        ],
-        &mut encoded,
-    );
+    encode(&[(8, Some(b"right")), (2, None), (4, Some(b"left")), (1, None)], &mut encoded);
     encoded.extend_from_slice(b"suffix");
 
     let (decoder, remainder) = RowDecoder::parse(&encoded).expect("source row decoding");

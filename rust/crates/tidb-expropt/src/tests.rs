@@ -183,7 +183,7 @@ impl SessionVars for MockSessionVars {
 
     fn set_last_insert_id(&self, _: u64) {}
 
-    fn hint_resource_group_name(&self) -> String {
+    fn get_hint_resource_group_name(&self) -> String {
         String::new()
     }
 }

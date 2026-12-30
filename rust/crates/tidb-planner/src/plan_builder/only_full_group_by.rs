@@ -24,41 +24,16 @@
 //! | [`PlanBuilder::check_only_full_group_by_without_group_clause`] | `checkOnlyFullGroupByWithOutGroupClause` (:3870) |
 //! | [`PlanBuilder::check_col_func_depend`] | `checkColFuncDepend` (:3574) |
 //! | [`build_where_func_depend`] | `buildWhereFuncDepend` (:3521) |
-//! | [`build_join_func_depend`] | `buildJoinFuncDepend` (:3538) |
+//! | [`PlanBuilder::build_join_func_depend`] | `buildJoinFuncDepend` (:3538) |
 //! | [`extract_single_value_col_names_from_where`] | `extractSingeValueColNamesFromWhere` (:3748) |
 //! | [`get_inner_from_parentheses_and_unary_plus`] | `getInnerFromParenthesesAndUnaryPlus` |
 //!
-//! # Harvest
-//!
-//! `tidb-executor`'s `driver/only_full_group_by.rs` is the whole rule already
-//! transcreated and validated against captured TiDB behaviour, and the bodies
-//! below are it. What CHANGED is only the scope binding: the driver keys a
-//! column on an offset into its own `FromScope`, and here the same offset is an
-//! index into the plan's [`FieldName`] slice — which is precisely what Go's
-//! `expression.FindFieldName(p.OutputNames(), ...)` returns. Every structural
-//! decision (what is exempt, what a bare column is, the clause labels, the
-//! error selection order) is the driver's, unchanged.
-//!
-//! The one place the two diverge is the JUSTIFICATION test. The driver reaches
-//! for `tidb-funcdep`'s strict closure, which is Go's NEW checker
-//! (`@@tidb_enable_new_only_full_group_by_check`, default OFF). Go's DEFAULT
-//! checker — the one `buildSelect` (`:4370`) actually calls, gated on
-//! `!OptimizerEnableNewOnlyFullGroupByCheck` — is `checkColFuncDepend`, the
-//! "some unique index is wholly determined" test, and THAT is what is ported
-//! here, against [`tidb_model::GoShared<tidb_model::IndexInfo>`]. The two agree on every case
-//! a candidate key covers and differ only on the generated-column and
-//! promoted-nullable-key relaxations, which are the new checker's alone.
+//! The DEFAULT checker, `checkColFuncDepend`: some unique index of the
+//! column's table is wholly determined. Go's new checker
+//! (`@@tidb_enable_new_only_full_group_by_check`) is `tidb-funcdep`'s closure.
 //!
 //! # Narrowings, by exact blocking Go symbol
 //!
-//! * `b.tblInfoFromCol(x.Left, lCol)` (`:3554`), which `buildJoinFuncDepend`
-//!   uses to decide which side of an `ON` equality is the left one. It calls
-//!   `ExtractTableList` over the resolve context, an explicitly dropped
-//!   narrowing of [`super`]. [`build_join_func_depend`] instead keeps the
-//!   equality in BOTH directions for an inner join and, for an outer join,
-//!   uses the join node's own left/right subtree membership of the written
-//!   table qualifier. An unqualified column on an outer join contributes
-//!   nothing rather than the wrong direction.
 //! * `ErrExprLoc`'s `ORDER BY` half over `sel.OrderBy.Items` when the item is a
 //!   `*ast.PositionExpr` — a positional ORDER BY names a select field that was
 //!   already checked in its own right, which is why
@@ -72,9 +47,8 @@
 use std::collections::{HashMap, HashSet};
 
 use tidb_ast::{
-    expression_deep_equal, BinaryOp, Expr, Join, JoinNode, JoinType, SelectStmt,
-    UnaryOp,
-};
+    expression_deep_equal, Op, Expr, Join, JoinNode, JoinType, SelectStmt,
+    };
 use tidb_datatype::{FieldName, FieldTypeFlags};
 
 use tidb_infoschema::table_source::TableSource;
@@ -258,7 +232,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             None => HashMap::new(),
         };
         let join_depend = match &select.from {
-            Some(from) => build_join_func_depend(from, names)?,
+            Some(from) => self.build_join_func_depend(from, names)?,
             None => HashMap::new(),
         };
         // Go keeps one place per column, the last it is read at
@@ -270,15 +244,25 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 None => last_places.push(offender),
             }
         }
+        let mut listed = Vec::new();
+        if let Some(from) = &select.from {
+            extract_table_list(from, &mut listed);
+        }
+        // Go `tblMap`: one determined column clears its whole table, under
+        // every alias the table has.
+        let mut determined_tables = HashSet::new();
         for offender in last_places {
             let Some(offset) = offender.offset else {
                 continue;
             };
             // Go `tblInfoFromCol` finds no table for a CTE's column, and such
             // a column is not reported.
-            let Some(table) = self.tbl_info_from_col(select.from.as_ref(), &names[offset]) else {
+            let Some(table) = self.tbl_info_from_col(&listed, &names[offset]) else {
                 continue;
             };
+            if table.is_some_and(|table| determined_tables.contains(&table.physical_table_id)) {
+                continue;
+            }
             if self.check_col_func_depend(
                 offset,
                 names,
@@ -287,6 +271,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 &where_depend,
                 &join_depend,
             ) {
+                determined_tables.extend(table.map(|table| table.physical_table_id));
                 continue;
             }
             // `:3577` a WITH ROLLUP select list goes through the rollup
@@ -409,9 +394,14 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             None => HashMap::new(),
         };
         let join_depend = match &select.from {
-            Some(from) => build_join_func_depend(from, names)?,
+            Some(from) => self.build_join_func_depend(from, names)?,
             None => HashMap::new(),
         };
+        let mut listed = Vec::new();
+        if let Some(from) = &select.from {
+            extract_table_list(from, &mut listed);
+        }
+        let mut determined_tables = HashSet::new();
         for offender in offenders {
             // Go: `FindFieldName(p.OutputNames(), colName)` failing is itself
             // 8123 -- a USING join's redundant `t2.a` included.
@@ -421,21 +411,19 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     &offender.name,
                 ));
             };
+            if pinned.contains(&offset) {
+                continue;
+            }
             // Go `tblInfoFromCol` finds no table for a CTE's column, and such
             // a column is not reported.
-            let Some(table) = self.tbl_info_from_col(select.from.as_ref(), &names[offset]) else {
+            let Some(table) = self.tbl_info_from_col(&listed, &names[offset]) else {
                 continue;
             };
-            if pinned.contains(&offset)
-                || self.check_col_func_depend(
-                    offset,
-                    names,
-                    table,
-                    &pinned,
-                    &where_depend,
-                    &join_depend,
-                )
-            {
+            if table.is_some_and(|table| determined_tables.contains(&table.physical_table_id)) {
+                continue;
+            }
+            if self.check_col_func_depend(offset, names, table, &pinned, &where_depend, &join_depend) {
+                determined_tables.extend(table.map(|table| table.physical_table_id));
                 continue;
             }
             return Err(err_field_not_in_aggregated_query(
@@ -446,9 +434,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         Ok(())
     }
 
-    /// Go `tblInfoFromCol(sel.From.TableRefs, name)`
-    /// (`logical_plan_builder.go:3467`): the table registered under the
-    /// column's visible table name in `ExtractTableList(from, true)`. A base
+    /// Go `tblInfoFromCol(from, name)` (`logical_plan_builder.go:3467`): the
+    /// table registered under the column's visible table name in `listed`,
+    /// which is `ExtractTableList(from, true)`. A base
     /// table answers for its alias, an aliased derived table for its FIRST
     /// inner table, and a name the resolve context does not know (a CTE)
     /// falls back to the schema lookup of `DBName.TblName`.
@@ -457,7 +445,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// whose `TableInfo` has no key to determine anything.
     fn tbl_info_from_col(
         &self,
-        from: Option<&Join>,
+        listed: &[ListedTable<'_>],
         name: &FieldName,
     ) -> Option<Option<&tidb_infoschema::table_source::SourceTable>> {
         // "when the Select is inside a view, it's not pre-processed, tnW is
@@ -466,8 +454,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if self.is_create_view {
             return None;
         }
-        let mut listed = Vec::new();
-        extract_table_list(from?, &mut listed);
         let entry = listed
             .iter()
             .find(|entry| entry.visible == name.names.table.lower)?;
@@ -482,6 +468,45 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             .unwrap_or_else(|| self.source.current_database());
         resolve(database, entry.table)
             .or_else(|| resolve(&name.names.database.original, &name.names.table.original))
+    }
+
+    /// Go `buildJoinFuncDepend(p, from)` (`logical_plan_builder.go:3538`).
+    ///
+    /// An INNER/CROSS join's `ON` equality holds in both directions; an outer
+    /// join's holds only from the NULL-supplying side towards the preserved
+    /// one, because the preserved side's row may pair with an all-NULL other
+    /// side. A left column whose table `tblInfoFromCol` does not find (a CTE's)
+    /// counts as the right side's, as in Go.
+    ///
+    /// # Errors
+    ///
+    /// As [`build_where_func_depend`], for the `ON` equalities.
+    fn build_join_func_depend(
+        &self,
+        join: &Join,
+        names: &[FieldName],
+    ) -> Result<HashMap<usize, usize>, PlanError> {
+        let Some(on) = &join.on else {
+            return Ok(HashMap::new());
+        };
+        let mut left_tables = Vec::new();
+        extract_table_list_node(&join.left, &mut left_tables);
+        let mut depend = HashMap::new();
+        for cond in split_where(on) {
+            let Some((mut left, mut right)) = build_func_depend_col(cond, names)? else {
+                continue;
+            };
+            if self.tbl_info_from_col(&left_tables, &names[left]).is_none() {
+                std::mem::swap(&mut left, &mut right);
+            }
+            if matches!(join.tp, JoinType::Cross | JoinType::Right) {
+                depend.insert(left, right);
+            }
+            if matches!(join.tp, JoinType::Cross | JoinType::Left) {
+                depend.insert(right, left);
+            }
+        }
+        Ok(depend)
     }
 
     /// Go `checkColFuncDepend(p, name, tblInfo, gbyOrSingleValueColNames,
@@ -513,12 +538,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // The column must be justified through a key OF ITS OWN TABLE, which
         // is what the qualifier on each probe below enforces.
         let determined = |column_name: &str| {
-            let column_name = column_name.to_ascii_lowercase();
             let path = tidb_ast::name_path(
                 [
                     name.names.database.original.as_str(),
                     name.names.table.original.as_str(),
-                    column_name.as_str(),
+                    column_name,
                 ]
                 .into_iter()
                 .filter(|part| !part.is_empty()),
@@ -580,82 +604,12 @@ pub fn build_where_func_depend(
 ) -> Result<HashMap<usize, usize>, PlanError> {
     let mut depend = HashMap::new();
     for cond in split_where(where_clause) {
-        if let Some((left, right)) = func_depend_col(cond, names)? {
+        if let Some((left, right)) = build_func_depend_col(cond, names)? {
             depend.insert(left, right);
             depend.insert(right, left);
         }
     }
     Ok(depend)
-}
-
-/// Go `buildJoinFuncDepend(p, from)` (`logical_plan_builder.go:3538`).
-///
-/// An INNER/CROSS join's `ON` equality holds in both directions; an outer
-/// join's holds only from the NULL-supplying side towards the preserved one,
-/// because the preserved side's row may pair with an all-NULL other side. See
-/// this module's narrowing for how the sides are decided without
-/// `tblInfoFromCol`.
-///
-/// # Errors
-///
-/// As [`build_where_func_depend`], for the `ON` equalities.
-pub fn build_join_func_depend(
-    join: &Join,
-    names: &[FieldName],
-) -> Result<HashMap<usize, usize>, PlanError> {
-    let Some(on) = &join.on else {
-        return Ok(HashMap::new());
-    };
-    let mut depend = HashMap::new();
-    for cond in split_where(on) {
-        let Some((mut left, mut right)) = func_depend_col(cond, names)? else {
-            continue;
-        };
-        // Go swaps when `tblInfoFromCol(x.Left, lCol) == nil`, i.e. when the
-        // first operand is NOT from the join's left subtree.
-        match join_side_of(join, left, names) {
-            Some(false) => std::mem::swap(&mut left, &mut right),
-            Some(true) => {}
-            // Neither side claims the column, so no direction is known and Go's
-            // swap decision cannot be reproduced; contributing nothing is the
-            // conservative arm.
-            None => continue,
-        }
-        match join.tp {
-            JoinType::Left => {
-                depend.insert(right, left);
-            }
-            JoinType::Right => {
-                depend.insert(left, right);
-            }
-            // Go's `ast.CrossJoin` covers the plain comma/INNER join.
-            _ => {
-                depend.insert(left, right);
-                depend.insert(right, left);
-            }
-        }
-    }
-    Ok(depend)
-}
-
-/// Whether the column at `offset` is written against the join's LEFT subtree
-/// (`Some(true)`), its right (`Some(false)`), or neither (`None`).
-fn join_side_of(join: &Join, offset: usize, names: &[FieldName]) -> Option<bool> {
-    let name = names.get(offset)?;
-    let table = name.names.table.lower.as_str();
-    let mut left_tables = Vec::new();
-    collect_table_names(&join.left, &mut left_tables);
-    if left_tables.iter().any(|found| found == table) {
-        return Some(true);
-    }
-    let mut right_tables = Vec::new();
-    if let Some(right) = &join.right {
-        collect_table_names(right, &mut right_tables);
-    }
-    right_tables
-        .iter()
-        .any(|found| found == table)
-        .then_some(false)
 }
 
 /// One entry of Go `ExtractTableList(from, asName=true)`: the lower-case name
@@ -720,39 +674,17 @@ fn extract_table_list_node<'a>(node: &'a JoinNode, out: &mut Vec<ListedTable<'a>
     }
 }
 
-fn collect_table_names(node: &JoinNode, out: &mut Vec<String>) {
-    match node {
-        JoinNode::Table(table_ref) => {
-            let visible = table_ref
-                .alias
-                .as_deref()
-                .or_else(|| table_ref.name.last().map(tidb_ast::Name::as_str))
-                .unwrap_or_default();
-            out.push(visible.to_ascii_lowercase());
-        }
-        JoinNode::Derived { alias, .. } => {
-            out.extend(alias.as_ref().map(|alias| alias.to_ascii_lowercase()));
-        }
-        JoinNode::Join(join) => {
-            collect_table_names(&join.left, out);
-            if let Some(right) = &join.right {
-                collect_table_names(right, out);
-            }
-        }
-    }
-}
-
 /// Go `buildFuncDependCol(p, cond)`: the two column offsets of a `col = col`.
 ///
 /// Go asserts the operands are `*ast.ColumnNameExpr` directly, so a
 /// parenthesized column is no dependency, and it then looks both up before
 /// reporting either as unknown (an ambiguous right operand wins over an
 /// unknown left one).
-fn func_depend_col(
+fn build_func_depend_col(
     cond: &Expr,
     names: &[FieldName],
 ) -> Result<Option<(usize, usize)>, PlanError> {
-    let Expr::Binary(BinaryOp::Eq, left, right) = cond else {
+    let Expr::Binary(Op::Eq, left, right) = cond else {
         return Ok(None);
     };
     let (Expr::Column(left), Expr::Column(right)) = (&**left, &**right) else {
@@ -785,7 +717,7 @@ fn split_where(where_clause: &Expr) -> Vec<&Expr> {
     while let Some(expr) = stack.pop() {
         match expr {
             Expr::Paren(inner) => stack.push(inner),
-            Expr::Binary(BinaryOp::LogicAnd, left, right) => {
+            Expr::Binary(Op::LogicAnd, left, right) => {
                 stack.push(right);
                 stack.push(left);
             }
@@ -805,7 +737,7 @@ fn split_where(where_clause: &Expr) -> Vec<&Expr> {
 pub fn extract_single_value_col_names_from_where(where_clause: &Expr) -> Vec<&Expr> {
     let mut found = Vec::new();
     for cond in split_where(where_clause) {
-        let Expr::Binary(BinaryOp::Eq, left, right) = cond else {
+        let Expr::Binary(Op::Eq, left, right) = cond else {
             continue;
         };
         if is_literal(right) {
@@ -911,7 +843,7 @@ fn qualified_name(offset: usize, names: &[FieldName]) -> String {
 #[must_use]
 pub fn get_inner_from_parentheses_and_unary_plus(expr: &Expr) -> &Expr {
     match expr {
-        Expr::Paren(inner) | Expr::Unary(UnaryOp::Plus, inner) => {
+        Expr::Paren(inner) | Expr::Unary(Op::Plus, inner) => {
             get_inner_from_parentheses_and_unary_plus(inner)
         }
         other => other,

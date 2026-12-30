@@ -14,7 +14,7 @@
 
 //! The `kvrpcpb.Context` of a coprocessor task's request.
 
-use tidb_kv::{map_replica_read_type, ClientReplicaReadType, KvRequestMetadata};
+use tidb_kv::{driver::options::get_tikv_replica_read_type, KvRequestMetadata};
 use tidb_proto::{KvrpcContext, KvrpcPeer, KvrpcRegionEpoch, KvrpcRequestOrigin, KvrpcResourceControlContext};
 
 use crate::region_task::RegionTaskEnvelope;
@@ -30,7 +30,7 @@ pub(super) fn build_tikv_unary_context(
     let stale_read = metadata.is_staleness && !task.meet_lock_fallback;
     let replica_read = !metadata.is_staleness
         && !task.meet_lock_fallback
-        && map_replica_read_type(metadata.replica_read.raw()) != ClientReplicaReadType::Leader;
+        && get_tikv_replica_read_type(metadata.replica_read) != tikv_client::kv::ReplicaReadType::Leader;
 
     let resource_group_tag = metadata
         .resource_group_tagger

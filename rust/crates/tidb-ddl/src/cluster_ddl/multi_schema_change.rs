@@ -490,12 +490,7 @@ pub(super) fn on_multi_schema_change(
             DdlPlanError::Encode("multi-schema change has no MultiSchemaInfo".to_owned()),
         ));
     };
-    let sub_jobs: Vec<GoShared<SubJob>> = info
-        .read()
-        .sub_jobs
-        .iter_handles()
-        .map(|sub| sub.expect("nil SubJob in MultiSchemaInfo.SubJobs"))
-        .collect();
+    let sub_jobs = sub_jobs_of(&active.job);
     let revertible = info.read().revertible;
     if revertible {
         if active.job.is_rollingback() {
@@ -551,7 +546,7 @@ pub(super) fn on_multi_schema_change(
             }
             // The last rolling-back sub-job is done.
             active.job.state = JobState::ROLLBACK_DONE;
-            return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+            return Ok(super::add_index::waiting_step(&active.job));
         }
 
         // Run the first sub-job that has not reached its revertible point.
@@ -874,7 +869,7 @@ fn finish_multi_schema_job(
         info,
         Vec::new(),
     );
-    Ok(action_step(job_only_write(active.job.id, Vec::new())))
+    Ok(super::add_index::waiting_step(&active.job))
 }
 
 /// Go `rollingBackMultiSchemaChange`: past the revertible point the job runs
@@ -887,14 +882,9 @@ pub(super) fn rolling_back_multi_schema_change(
     };
     if !info.read().revertible {
         active.job.state = JobState::RUNNING;
-        return Ok(job_control_step(&active.job));
+        return Ok(super::job_control_step(&active.job));
     }
-    let sub_jobs: Vec<GoShared<SubJob>> = info
-        .read()
-        .sub_jobs
-        .iter_handles()
-        .map(|sub| sub.expect("nil SubJob in MultiSchemaInfo.SubJobs"))
-        .collect();
+    let sub_jobs = sub_jobs_of(&active.job);
     flush_cancelling(&sub_jobs);
     active.job.state = JobState::ROLLINGBACK;
     Err(DdlPlanError::from(

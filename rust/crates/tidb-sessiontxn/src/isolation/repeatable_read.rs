@@ -14,9 +14,9 @@
 
 //! Go `pkg/sessiontxn/isolation/repeatable_read.go`.
 
-use super::txn_start_ts;
+use super::get_txn_start_ts;
 use crate::{error_action, no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_errno::errcode::ErrWriteConflict;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -56,8 +56,8 @@ impl PessimisticRRTxnContextProvider {
         }
     }
 
-    fn retry_snapshot(&self, locking: bool) -> Option<Result<Box<dyn ClusterSnapshot>, MysqlError>> {
-        self.retry_ts.map(|ts| self.txn.snapshot_at_for(ts, locking).map_err(MysqlError::unknown))
+    fn retry_snapshot(&self) -> Option<Result<Arc<dyn ClusterSnapshot>, MysqlError>> {
+        self.retry_ts.map(|ts| self.txn.snapshot_at(ts).map_err(MysqlError::from))
     }
 }
 
@@ -72,25 +72,15 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
 
     // Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`.
     fn on_pessimistic_stmt_start(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
-        self.txn.set_fair_locking(cx.pessimistic_fair_locking());
-        Ok(())
+        super::on_pessimistic_stmt_start(&*self.txn, cx)
     }
 
     fn on_pessimistic_stmt_end(
         &mut self,
-        _cx: &mut dyn TxnContext,
+        cx: &mut dyn TxnContext,
         is_successful: bool,
     ) -> Result<(), MysqlError> {
-        super::on_pessimistic_stmt_end(&*self.txn, is_successful)
-    }
-
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)
-    }
-
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)?;
-        Ok(self.txn.for_update_ts())
+        super::on_pessimistic_stmt_end(&*self.txn, cx, is_successful)
     }
 
     // Go `getStmtReadTS` is the start ts; `getForUpdateTs` a fresh one.
@@ -100,28 +90,26 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
 
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
-        cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        let locking = cx.locking_read();
-        self.retry_snapshot(locking).unwrap_or_else(|| {
-            self.txn.snapshot_for(locking).map_err(MysqlError::unknown)
-        })
+        _cx: &mut dyn TxnContext,
+    ) -> Result<Arc<dyn ClusterSnapshot>, MysqlError> {
+        // No retry moves Go's `getTxnStartTS`.
+        self.txn.snapshot().map_err(MysqlError::from)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        let locking = cx.locking_read();
-        self.retry_snapshot(locking).unwrap_or_else(|| {
+    ) -> Result<Arc<dyn ClusterSnapshot>, MysqlError> {
+        self.retry_snapshot().unwrap_or_else(|| {
             let source = super::for_update_ts_source(
                 Arc::clone(&self.optimize_for_not_fetching_latest_ts),
                 cx.oracle(),
                 cx.phase_durations(),
+                cx.for_update_ts().clone(),
             );
             self.txn
-                .deferred_statement_snapshot(locking, source)
-                .map_err(MysqlError::unknown)
+                .deferred_statement_snapshot(source)
+                .map_err(MysqlError::from)
         })
     }
 
@@ -154,11 +142,11 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     // With no lock error's timestamp, Go resets `forUpdateTS` to 0 and the
     // retry fetches a fresh one when it next reads (here, the deferred
     // snapshot's first read).
-    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
-        super::on_stmt_retry(&*self.txn);
+    fn on_stmt_retry(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
+        super::on_stmt_retry(cx);
         self.retry_ts = self.latest_for_update_ts;
         self.optimize_for_not_fetching_latest_ts.store(false, Ordering::Release);
-        self.txn.retry_fair_locking().map_err(MysqlError::unknown)
+        super::retry_fair_locking_if_needed(&*self.txn)
     }
 
     /// Go `handleAfterPessimisticLockError`: a write conflict within the
@@ -227,7 +215,7 @@ pub(crate) fn prepare_lock_error_retry(
                 Field::new("deadlockKeyHash", Value::U64(deadlock.deadlock_key_hash)),
             ],
         );
-        return txn.cancel_fair_locking().map_err(MysqlError::unknown);
+        return super::cancel_fair_locking_if_needed(txn);
     }
     if lock_err.code == ErrWriteConflict {
         let wait_time = cx.lock_wait_start_time().elapsed().unwrap_or_default();
@@ -240,7 +228,7 @@ pub(crate) fn prepare_lock_error_retry(
                 "pessimistic write conflict, retry statement",
                 &[
                     start_ts,
-                    Field::new("forUpdateTS", Value::U64(txn.for_update_ts())),
+                    Field::new("forUpdateTS", Value::U64(cx.for_update_ts().get().max(txn.start_ts()))),
                     Field::string("err", lock_err.error_string()),
                 ],
             );
@@ -250,19 +238,19 @@ pub(crate) fn prepare_lock_error_retry(
 }
 
 /// Go `updateForUpdateTS`: a fresh `CurrentVersion` becomes the
-/// transaction's for-update timestamp (`TxnCtx.SetForUpdateTS`,
-/// `txn.SetOption(kv.SnapshotTS, ...)`) and the provider's latest one.
+/// transaction's for-update timestamp (`TxnCtx.SetForUpdateTS`) and the
+/// provider's latest one.
 pub(crate) fn update_for_update_ts(
     txn: &dyn OpenClusterTransaction,
     cx: &dyn TxnContext,
     latest: &mut Option<u64>,
 ) -> Result<(), MysqlError> {
-    txn_start_ts(txn)?;
+    get_txn_start_ts(txn)?;
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/RequestTsoFromPD").is_some() {
         cx.tso_counters().tso_request_count_inc();
     }
     let version = cx.current_version()?;
-    txn.set_for_update_ts(version).map_err(MysqlError::unknown)?;
+    cx.for_update_ts().advance(version);
     *latest = Some(version);
     Ok(())
 }
@@ -330,55 +318,54 @@ mod tests {
     #[derive(Default)]
     struct RecordingTxn {
         calls: std::sync::Arc<Mutex<Vec<String>>>,
-        source: std::sync::Arc<Mutex<Option<tidb_domain_core::cluster_transactions::ForUpdateTsSource>>>,
+        source: std::sync::Arc<Mutex<Option<tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource>>>,
     }
 
     impl OpenClusterTransaction for RecordingTxn {
         fn start_ts(&self) -> u64 {
             10
         }
-        fn opened_at(&self) -> std::time::Instant {
-            std::time::Instant::now()
-        }
-        fn set_resource_group_name(&self, _name: &str) -> Result<(), String> {
+        fn set_resource_group_name(&self, _name: &str) -> Result<(), tidb_kv::storage::StorageError> {
             Ok(())
         }
-        fn set_statement_assertion_level(&self, _level: tidb_proto::KvrpcAssertionLevel) -> Result<(), String> {
+        fn set_statement_assertion_level(&self, _level: tidb_proto::KvrpcAssertionLevel) -> Result<(), tidb_kv::storage::StorageError> {
             Ok(())
         }
-        fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
-            Err("unused".to_owned())
+        fn snapshot(&self) -> Result<Arc<dyn ClusterSnapshot>, tidb_kv::storage::StorageError> {
+            Err(tidb_kv::storage::StorageError::Backend("unused".to_owned()))
         }
         fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, MysqlError> {
             Ok(0)
         }
-        fn rollback(self: Box<Self>) -> Result<(), String> {
+        fn rollback(self: Box<Self>) -> Result<(), tidb_kv::storage::StorageError> {
             Ok(())
         }
-        fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
-            self.calls.lock().unwrap().push(format!("SetForUpdateTS({timestamp})"));
-            Ok(())
+        fn is_in_fair_locking_mode(&self) -> bool {
+            true
         }
-        fn retry_fair_locking(&self) -> Result<(), String> {
+        fn retry_fair_locking(&self) -> Result<(), tidb_kv::storage::StorageError> {
             self.calls.lock().unwrap().push("RetryFairLocking".to_owned());
             Ok(())
         }
-        fn cancel_fair_locking(&self) -> Result<(), String> {
+        fn cancel_fair_locking(&self) -> Result<(), tidb_kv::storage::StorageError> {
             self.calls.lock().unwrap().push("CancelFairLocking".to_owned());
             Ok(())
         }
         fn deferred_statement_snapshot(
             &self,
-            _locking: bool,
-            source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
-        ) -> Result<Box<dyn ClusterSnapshot>, String> {
+            source: tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource,
+        ) -> Result<Arc<dyn ClusterSnapshot>, tidb_kv::storage::StorageError> {
             *self.source.lock().unwrap() = Some(source);
-            Err("captured".to_owned())
+            Err(tidb_kv::storage::StorageError::Backend("captured".to_owned()))
         }
     }
 
     #[derive(Default)]
     struct Cx {
+        /// Go `TxnCtx.forUpdateTS`.
+        for_update_ts: tidb_variable::vars::CurrentTso,
+        /// Go `TxnCtx`'s pessimistic lock cache.
+        pessimistic_lock_cache: tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
         /// How long the statement has waited for locks.
         waited: std::time::Duration,
         /// PD answers no timestamp.
@@ -414,11 +401,14 @@ mod tests {
         fn need_set_rc_check_ts_flag(&self, _node: &tidb_ast::Stmt) -> bool {
             false
         }
-        fn locking_read(&self) -> bool {
-            false
+        fn pessimistic_lock_cache(&self) -> &tidb_kv::pessimistic_lock_cache::PessimisticLockCache {
+            &self.pessimistic_lock_cache
         }
         fn oracle(&self) -> crate::Oracle {
             Arc::new(|| Box::new(|| Ok(42)))
+        }
+        fn for_update_ts(&self) -> &tidb_variable::vars::CurrentTso {
+            &self.for_update_ts
         }
         fn current_version(&self) -> Result<u64, MysqlError> {
             if self.no_version {
@@ -476,7 +466,6 @@ mod tests {
                     continue;
                 }
                 let txn = RecordingTxn::default();
-                let calls = std::sync::Arc::clone(&txn.calls);
                 let mut provider: Box<dyn TxnContextProvider> = if read_committed {
                     Box::new(crate::isolation::readcommitted::PessimisticRCTxnContextProvider::new(Box::new(txn)))
                 } else {
@@ -486,8 +475,8 @@ mod tests {
                 let point = StmtErrorHandlePoint::AfterPessimisticLock;
                 let answer = provider.on_stmt_error_for_next_action(&mut cx, point, error.clone()).unwrap_err();
                 assert_eq!((answer.code, &answer.message), (error.code, &error.message));
-                let expected: &[&str] = if moved && !read_committed { &["SetForUpdateTS(42)"] } else { &[] };
-                assert_eq!(*calls.lock().unwrap(), expected, "{error:?}");
+                let expected = if moved && !read_committed { 42 } else { 0 };
+                assert_eq!(cx.for_update_ts.get(), expected, "{error:?}");
             }
         }
     }
@@ -511,12 +500,13 @@ mod tests {
         assert!(matches!(action, crate::StmtErrorAction::RetryReady));
         provider.on_stmt_retry(&mut cx).unwrap();
         assert_eq!(provider.retry_ts, Some(42));
-        assert_eq!(*calls.lock().unwrap(), ["SetForUpdateTS(42)", "RetryFairLocking"]);
+        assert_eq!(cx.for_update_ts.get(), 42);
+        assert_eq!(*calls.lock().unwrap(), ["RetryFairLocking"]);
     }
 
     /// Go `handleAfterPessimisticLockError` of both pessimistic providers: a
-    /// single-statement deadlock cancels fair locking before the for-update
-    /// timestamp advances; a write conflict does not.
+    /// single-statement deadlock cancels fair locking, a write conflict does
+    /// not; either advances the for-update timestamp.
     #[test]
     fn a_single_statement_deadlock_leaves_fair_locking() {
         let deadlock = deadlock(true);
@@ -529,16 +519,15 @@ mod tests {
                 Box::new(PessimisticRRTxnContextProvider::new(Box::new(txn)))
             };
             let mut act = |error| {
-                let action = provider.on_stmt_error_for_next_action(
-                    &mut Cx::default(),
-                    StmtErrorHandlePoint::AfterPessimisticLock,
-                    error,
-                );
+                let mut cx = Cx::default();
+                let action =
+                    provider.on_stmt_error_for_next_action(&mut cx, StmtErrorHandlePoint::AfterPessimisticLock, error);
                 assert!(matches!(action, Ok(crate::StmtErrorAction::RetryReady)));
+                assert_eq!(cx.for_update_ts.get(), 42);
                 std::mem::take(&mut *calls.lock().unwrap())
             };
-            assert_eq!(act(lock_error_to_sql_error(&deadlock)), ["CancelFairLocking", "SetForUpdateTS(42)"]);
-            assert_eq!(act(write_conflict()), ["SetForUpdateTS(42)"]);
+            assert_eq!(act(lock_error_to_sql_error(&deadlock)), ["CancelFairLocking"]);
+            assert!(act(write_conflict()).is_empty());
         }
     }
 
@@ -579,17 +568,16 @@ mod tests {
         let txn = RecordingTxn::default();
         let source = std::sync::Arc::clone(&txn.source);
         let mut provider = PessimisticRRTxnContextProvider::new(Box::new(txn));
-        let mut cx = Cx::default();
-        let mut ask = |provider: &mut PessimisticRRTxnContextProvider| {
-            let _ = provider.get_snapshot_with_stmt_for_update_ts(&mut cx);
+        let ask = |provider: &mut PessimisticRRTxnContextProvider| {
+            let _ = provider.get_snapshot_with_stmt_for_update_ts(&mut Cx::default());
             (source.lock().unwrap().take().unwrap())().unwrap()
         };
-        assert_eq!(ask(&mut provider), Some(42));
+        assert_eq!(ask(&mut provider), 42);
         let advisor = provider.plan_advisor(false, false, false).unwrap();
         let point_get = PhysicalPlan::PointGet(Default::default());
         assert!(!advisor.advise_optimize_with_plan(&point_get, false));
-        assert_eq!(ask(&mut provider), None);
+        assert_eq!(ask(&mut provider), 0);
         provider.on_stmt_start(&mut Cx::default(), None).unwrap();
-        assert_eq!(ask(&mut provider), Some(42));
+        assert_eq!(ask(&mut provider), 42);
     }
 }

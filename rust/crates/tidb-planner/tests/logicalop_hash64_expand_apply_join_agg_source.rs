@@ -20,7 +20,7 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
 use tidb_planner_core_operator_logicalop::expand::LogicalExpand;
 use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
@@ -232,7 +232,7 @@ fn expand_hash64_equals_tracks_distinct_gby_size_sets_levels_and_generated_cols(
 /// empty on BOTH sides throughout.
 #[test]
 fn join_hash64_equals_tracks_join_type_condition_order_and_other_conditions() {
-    let build = |join_type: LogicalJoinType,
+    let build = |join_type: JoinType,
                  equal_lhs: i64,
                  equal_rhs: i64,
                  has_equal: bool,
@@ -251,26 +251,26 @@ fn join_hash64_equals_tracks_join_type_condition_order_and_other_conditions() {
         }
     };
     // la1 / la2: InnerJoin, EqualConditions=[eq(col1,col2)] (:748-761).
-    let p1 = build(LogicalJoinType::Inner, 1, 2, true, Vec::new());
-    let p2 = build(LogicalJoinType::Inner, 1, 2, true, Vec::new());
+    let p1 = build(JoinType::Inner, 1, 2, true, Vec::new());
+    let p2 = build(JoinType::Inner, 1, 2, true, Vec::new());
     assert_eq!(p1.hash64(None), p2.hash64(None));
     assert!(p1.equals(None, &p2, None));
 
     // JoinType -> AntiSemiJoin (:763-767).
-    let p2 = build(LogicalJoinType::AntiSemi, 1, 2, true, Vec::new());
+    let p2 = build(JoinType::AntiSemi, 1, 2, true, Vec::new());
     assert_ne!(p1.hash64(None), p2.hash64(None));
     assert!(!p1.equals(None, &p2, None));
 
     // Key sides swapped -> eq(col2,col1) (:772-776). Digests move because the
     // ARGUMENT ORDER of the scalar function changes its hash code.
-    let p2 = build(LogicalJoinType::Inner, 2, 1, true, Vec::new());
+    let p2 = build(JoinType::Inner, 2, 1, true, Vec::new());
     assert_ne!(p1.hash64(None), p2.hash64(None));
     assert!(!p1.equals(None, &p2, None));
 
     // EqualConditions emptied, OtherConditions=[eq(col1,col2)] (:778-785).
     // (Go names the variable `gt`; its function is `ast.EQ`, read at :780.)
     let p2 = build(
-        LogicalJoinType::Inner,
+        JoinType::Inner,
         1,
         2,
         false,
@@ -281,7 +281,7 @@ fn join_hash64_equals_tracks_join_type_condition_order_and_other_conditions() {
 
     // Both restored -> equal again (mirrors the :800-801 outcome with
     // non-empty keys; the []-vs-nil arm itself is the gap below).
-    let p2 = build(LogicalJoinType::Inner, 1, 2, true, Vec::new());
+    let p2 = build(JoinType::Inner, 1, 2, true, Vec::new());
     assert_eq!(p1.hash64(None), p2.hash64(None));
     assert!(p1.equals(None, &p2, None));
 }

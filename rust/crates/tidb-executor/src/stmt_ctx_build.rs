@@ -24,7 +24,7 @@
 use tidb_planner::stmt_ctx::PlannerStmtCtxData as _;
 use std::sync::Arc;
 
-use crate::sessionctx::StatementKind;
+use tidb_sessionctx::StatementClass;
 use std::collections::HashMap;
 use tidb_goruntime::sync::Mutex;
 
@@ -91,7 +91,7 @@ pub struct StatementVarSnapshot {
     /// at every statement start (`EnableRedactLog`, `AnalyzeVersion`);
     /// parsed once per variable-table generation
     /// like every other field here.
-    pub redact_sql: tidb_parser::RedactMode,
+    pub redact_sql: tidb_parser::RedactionMode,
     /// Go `SessionVars.AnalyzeVersion` (`tidb_analyze_version`).
     pub analyze_version: i64,
     /// Go `SessionVars.LockWaitTimeout` (`innodb_lock_wait_timeout`, in
@@ -425,14 +425,12 @@ fn session_stmt_vars(vars: &tidb_variable::SessionVars) -> tidb_sessionctx::Stmt
 
 /// Go `ResetContextOfStmt`'s `sc.Priority`: the statement's own priority,
 /// unless the instance forces one (`vardef.ForcePriority`).
-pub fn statement_priority(stmt: &tidb_ast::Stmt) -> tidb_ast::StatementPriority {
+pub fn statement_priority(stmt: &tidb_ast::Stmt) -> tidb_mysql::Priority {
     match tidb_mysql::Priority::from_enum(
         tidb_vardef::FORCE_PRIORITY.load(std::sync::atomic::Ordering::SeqCst),
     ) {
         tidb_mysql::Priority::None => crate::sessionctx::statement_priority_of(stmt),
-        tidb_mysql::Priority::Low => tidb_ast::StatementPriority::Low,
-        tidb_mysql::Priority::High => tidb_ast::StatementPriority::High,
-        tidb_mysql::Priority::Delayed => tidb_ast::StatementPriority::Delayed,
+        forced => forced,
     }
 }
 
@@ -475,15 +473,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         *self.selected_lock_keys_mut() = keys;
     }
 
-    /// Drains the current attempt's selected record keys for lock acquisition.
-    fn take_selected_lock_keys(&self) -> Vec<Vec<u8>> {
-        self.selected_lock_keys_ref()
-            .as_ref()
-            .map_or_else(Vec::new, tidb_sessionctx::select_lock::SelectedLockKeys::take)
-    }
-
-    /// Drains the current attempt's published keys, the unchanged matched
-    /// rows apart from the locking reads' (see
+    /// Drains the current attempt's unchanged keys (see
     /// [`crate::select_lock::TakenLocks`]).
     fn take_selected_locks(&self) -> tidb_sessionctx::select_lock::TakenLocks {
         self.selected_lock_keys_ref().as_ref().map_or_else(
@@ -670,6 +660,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         env.session.enable_tmp_storage_on_oom = tmp_storage_on_oom;
         env.session.mem_quota = mem_quota;
         env.session.enable_paging = enabled("tidb_enable_paging", true);
+        let paging_size = |name: &str, default: i64| {
+            let value = self.session_vars().system_value(name).unwrap_or_default();
+            tidb_variable::varsutil::tidb_opt_positive_int32(&value, default) as u64
+        };
+        env.session.min_paging_size =
+            paging_size(tidb_vardef::tidb_vars::TIDB_MIN_PAGING_SIZE, tidb_vardef::defaults::DEF_MIN_PAGING_SIZE);
+        env.session.max_paging_size =
+            paging_size(tidb_vardef::tidb_vars::TIDB_MAX_PAGING_SIZE, tidb_vardef::defaults::DEF_MAX_PAGING_SIZE);
         env.session.use_hash_join_v2 = self
             .session_vars()
             .system_value(tidb_vardef::tidb_vars::TIDB_HASH_JOIN_VERSION)
@@ -881,7 +879,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// mode has to travel with the statement; it travels on
     /// [`crate::StmtContext`], which every executor entry already
     /// takes, rather than on ~30 separate parameters.
-    fn scanner_sql_mode(&self) -> tidb_lexer::SqlMode {
+    fn scanner_sql_mode(&self) -> tidb_mysql::SqlMode {
         let vars = self.session_vars();
         let mut sql_mode = vars.sql_mode();
         // Go `session.ParseSQL`: an internal session (`isInternal`, Go
@@ -890,7 +888,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         if vars.restricted_sql {
             sql_mode = tidb_mysql::SqlMode(sql_mode.0 & !tidb_mysql::ModeNoBackslashEscapes.0);
         }
-        crate::scanner_sql_mode(sql_mode)
+        sql_mode
     }
 
     /// Parses one statement of THIS session, under the `sql_mode` in force
@@ -1055,7 +1053,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             scatter_region: self
                 .session_vars()
                 .scatter_region().to_owned(),
-            split_region_timeout: self.session_vars().split_region_timeout(),
+            split_region_timeout: self.session_vars().get_split_region_timeout(),
             time_zone_name,
             time_zone_offset,
             div_precision_increment: int_var(
@@ -1146,11 +1144,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         if !has_as_of && read_staleness == 0 {
             return Ok(());
         }
-        let (schema, name) = match create.name.as_slice() {
-            [schema, name] => (schema.as_str(), name.as_str()),
-            [name] => (self.session_vars().current_db.as_str(), name.as_str()),
-            _ => ("", ""),
-        };
+        let (schema, name) = tidb_ast::schema_and_name(&create.name, &self.session_vars().current_db);
         Err(DriverError::from(
             tidb_plannererrors::ERR_VIEW_INVALID.gen_with_stack_by_args(&[
                 schema.go_to_lower().into(),
@@ -1297,7 +1291,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 leader_read: vars.replica_read() == crate::ReplicaReadType::Leader,
                 staleness: vars.read_staleness() != 0,
                 historical_read: vars.snapshot_ts() != 0,
-                max_keys_read: vars.max_keys_read(true),
+                max_keys_read: vars.get_max_keys_read(true),
                 policy: match vars.index_lookup_push_down_policy() {
                     "force" => tidb_sessionctx::IndexLookUpPushDownPolicy::Force,
                     "affinity-force" => tidb_sessionctx::IndexLookUpPushDownPolicy::AffinityForce,
@@ -1306,11 +1300,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             },
             index_merge: vars.enable_index_merge(),
             primary_key_required: vars.primary_key_required(),
-            redact_sql: match vars.enable_redact_log() {
-                "ON" => tidb_parser::RedactMode::Enabled,
-                "MARKER" => tidb_parser::RedactMode::Marker,
-                _ => tidb_parser::RedactMode::Disabled,
-            },
+            redact_sql: tidb_parser::RedactionMode::parse(vars.enable_redact_log()),
             analyze_version: vars.analyze_version(),
             lock_wait_timeout_secs: vars.lock_wait_timeout() / 1000,
             replica_read: vars.replica_read(),
@@ -1656,7 +1646,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             mpp_query_info: Arc::clone(self.mpp_query_info_ref()),
             mpp_server_id: (self.server_id_getter_ref())(),
             handles: self.statement_session_handles(),
-            kv_exec_counter: self.statement_kv_exec_counter(),
             runaway: Arc::clone(self.statement_runaway_ref()),
             staged_writes: if self.has_statement_snapshot() {
                 std::sync::Arc::default()
@@ -1677,7 +1666,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 session_txn_future: self.session_txn_future(),
             }),
             locked_tables: self.locked_tables(),
-            ddl_sql_mode: snapshot.sql_mode.0,
+            sql_mode: snapshot.sql_mode,
         };
         let cache = self
             .session_vars()
@@ -1733,7 +1722,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
                     .with_keys_read(crate::KeysReadBudget::new(
                         Arc::clone(self.statement_keys_read_ref()),
-                        vars.max_keys_read(*self.statement_in_select_ref()),
+                        vars.get_max_keys_read(*self.statement_in_select_ref()),
                     ))
                     .with_brief_binary_plan(!self.binary_prepared_execution_ref())
                     .with_in_execute(*self.in_execute_ref())
@@ -1741,7 +1730,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     // The session's identity.
                     .with_current_db(current_db)
                     .with_user(vars.user.as_ref())
-                    .with_connection_info(vars.connection_info.as_ref())
+                    .connection_info(vars.connection_info.as_ref())
                     .with_active_roles(vars.user.as_ref().map(|_| &vars.active_roles))
                     .with_connection_id(vars.connection_id)
                     .with_user_vars(self.user_vars())
@@ -1924,12 +1913,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         if self.session_vars().in_set_session_states_stmt {
             return;
         }
-        self.session_vars_mut().prev_row_count = match self.statement_kind_ref() {
-            StatementKind::Select => -1,
+        self.session_vars_mut().prev_row_count = match self.statement_class() {
+            StatementClass::Select => -1,
             // Go reads `StmtCtx.AffectedRows()`, which a failed statement
             // leaves at whatever it managed to apply -- 0 for a statement
             // that never reached a row.
-            StatementKind::Dml => match result {
+            StatementClass::Insert | StatementClass::Update | StatementClass::Delete => match result {
                 Ok(StatementCompletion::Affected(rows)) => {
                     i64::try_from(*rows).unwrap_or(i64::MAX)
                 }
@@ -1940,7 +1929,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 }
                 _ => 0,
             },
-            StatementKind::Other => 0,
+            StatementClass::LoadData | StatementClass::Other => 0,
         };
     }
 }
@@ -1975,16 +1964,21 @@ impl From<&StmtOutput> for StatementCompletion {
 /// chunk bound as the statement that produced its rows.
 #[derive(Clone)]
 pub struct ResultMaterializationAuthority {
-    current_tso: Option<crate::CurrentTso>,
-    start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
+    /// The TSO the statement read at.
+    pub current_tso: Option<crate::CurrentTso>,
+    /// Keeps the statement's start TS from GC while the cursor reads.
+    pub start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
+    /// The statement's memory tracker.
+    pub memory: crate::StatementMemory,
+    /// Go `SessionVars.InitChunkSize`.
+    pub init_chunk_size: usize,
+    /// Go `SessionVars.MaxChunkSize`.
+    pub max_chunk_size: usize,
     /// The keyspace ID of the producing session's store, whose
     /// min-start-ts report the retained snapshot holds back; `None` for a
     /// caller that names none, which holds back every keyspace's (design
     /// §6.5).
-    keyspace_id: Option<u32>,
-    memory: crate::StatementMemory,
-    init_chunk_size: usize,
-    max_chunk_size: usize,
+    pub keyspace_id: Option<u32>,
 }
 
 impl ResultMaterializationAuthority {
@@ -2049,22 +2043,6 @@ impl ResultMaterializationAuthority {
         let mut authority = self.with_start_ts(current.value() as u64);
         authority.current_tso = Some(current);
         authority
-    }
-
-    /// Transfers the lazy activation handle to the cursor materializer.
-    pub fn take_current_tso(&mut self) -> Option<crate::CurrentTso> {
-        self.current_tso.take()
-    }
-
-    /// Transfers the pin to the connection-owned cursor without releasing it.
-    pub fn take_start_ts_guard(&mut self) -> Option<Arc<tidb_kv::StartTsGuard>> {
-        self.start_ts_guard.take()
-    }
-
-    /// Consumes the authority into its retained memory policy and chunk bounds.
-    #[must_use]
-    pub fn into_parts(self) -> (crate::StatementMemory, usize, usize) {
-        (self.memory, self.init_chunk_size, self.max_chunk_size)
     }
 
     /// The statement tracker retained by this authority.
@@ -2261,8 +2239,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_in_select_ref(&self) -> &bool;
     /// Go `SessionVars` / `StmtCtx` state `statement_keys_read`, read.
     fn statement_keys_read_ref(&self) -> &Arc<std::sync::atomic::AtomicU64>;
-    /// Go `SessionVars` / `StmtCtx` state `statement_kind`, read.
-    fn statement_kind_ref(&self) -> &StatementKind;
+    /// Go `StmtCtx`'s statement-kind flags, read.
+    fn statement_class(&self) -> StatementClass;
     /// Go `SessionVars` / `StmtCtx` state `statement_result_authority`, read.
     fn statement_result_authority_ref(&self) -> &std::cell::RefCell<Option<ResultMaterializationAuthority>>;
     /// Go `ProcessInfo.StmtCtx`: publishes a new statement's memory tracker

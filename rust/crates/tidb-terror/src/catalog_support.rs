@@ -53,6 +53,11 @@ pub fn std_err_msg(
     let catalog = tidb_mysql::errors::message_by_code(message_code)
         .copied()
         .expect("NewStdErr message code must exist in the parser/mysql catalog");
+    std_err_with_suffix(class, code, catalog, suffix)
+}
+
+/// Go `ErrClass.NewStdErr(code, Message(catalog.Raw + suffix, catalog.RedactArgPos...))`.
+pub fn std_err_with_suffix(class: Class, code: u16, catalog: ErrMessage, suffix: &str) -> TerrorError {
     let raw: &'static str = if suffix.is_empty() {
         catalog.raw
     } else {

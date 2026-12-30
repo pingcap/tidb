@@ -32,7 +32,7 @@ use crate::sessionctx::StmtOutput;
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
-use super::mview_refresh::{datum_i64, is_table_not_exists, plain, sys_sql};
+use super::mview_refresh::{is_table_not_exists, plain, sys_sql};
 use super::MvSession;
 
 /// Go master `mvTaskMonitorPollInterval`.
@@ -293,7 +293,7 @@ pub fn read_hist_cancel_request<S: MvSession>(
     if row.first().is_none_or(tidb_datatype::Datum::is_null) {
         return Ok((false, String::new()));
     }
-    Ok((true, row.get(1).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default()))
+    Ok((true, row.get(1).and_then(tidb_datatype::Datum::text).unwrap_or_default()))
 }
 
 
@@ -318,7 +318,7 @@ pub trait MviewTaskExec: MvSession {
         let mut sys = self.open_refresh_system_session()?;
         self.check_cancel_materialized_view_job_privilege(&mut sys, stmt)?;
         let job_id = u64::try_from(stmt.job_id).unwrap_or_default();
-        let requester_arg = if requester.is_empty() { SqlArg::Null } else { SqlArg::String(requester.as_bytes()) };
+        let requester_arg = if requester.is_empty() { SqlArg::Null } else { SqlArg::string(requester.as_bytes()) };
         let sql = match stmt.tp {
             // Go master `requestRefreshHistCancel`.
             CancelMaterializedViewJobType::Refresh => "UPDATE mysql.tidb_mview_refresh_hist\nSET CANCEL_REQUEST_TIME = NOW(6),\n\tCANCEL_REQUESTED_BY = %?\nWHERE REFRESH_JOB_ID = %?\n  AND REFRESH_STATUS = 'running'\n  AND CANCEL_REQUEST_TIME IS NULL",
@@ -356,7 +356,7 @@ pub trait MviewTaskExec: MvSession {
         };
         let rows = sys_sql(sys, sql, &[SqlArg::Unsigned(job_id)])
             .map_err(|error| if is_table_not_exists(&error) { plain(missing) } else { error })?;
-        let Some(id) = rows.first().and_then(|row| row.first()).and_then(datum_i64) else {
+        let Some(id) = rows.first().and_then(|row| row.first()).and_then(tidb_datatype::Datum::int_bits) else {
             return Err(cancel_materialized_view_job_user_error(stmt));
         };
         // Go master `resolveCancelRefreshJobPrivilegeTarget` /

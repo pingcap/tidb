@@ -280,13 +280,18 @@ impl TableTaskRecorder {
     pub fn record_table_task(&self, started: Instant, rows: usize) {
         let elapsed = started.elapsed();
         self.stats.record_table_task(elapsed);
-        if let Some(basic) = self.source.basic_runtime_stats(self.table_root_plan_id) {
-            basic.record_open(Duration::ZERO);
-            basic.record_next(elapsed, i64::try_from(rows).unwrap_or(i64::MAX));
-            // The reader is drained to its empty chunk.
-            basic.record_next(Duration::ZERO, 0);
-            basic.record_close(Duration::ZERO);
-        }
+        record_table_reader(&*self.source, self.table_root_plan_id, elapsed, rows);
+    }
+}
+
+/// The basic stats of one table task's reader, which returned `rows`.
+fn record_table_reader(source: &dyn ExecutorRuntimeStatsSource, plan_id: i64, elapsed: Duration, rows: usize) {
+    if let Some(basic) = source.basic_runtime_stats(plan_id) {
+        basic.record_open(Duration::ZERO);
+        basic.record_next(elapsed, i64::try_from(rows).unwrap_or(i64::MAX));
+        // The reader is drained to its empty chunk.
+        basic.record_next(Duration::ZERO, 0);
+        basic.record_close(Duration::ZERO);
     }
 }
 
@@ -464,12 +469,7 @@ impl IndexMergeStatsHandle {
     pub fn record_table_task(&self, wait: Duration, started: Instant, rows: usize) {
         let elapsed = started.elapsed();
         self.stats.record_table_task(wait, elapsed);
-        if let Some(basic) = self.source.basic_runtime_stats(self.table_root_plan_id) {
-            basic.record_open(Duration::ZERO);
-            basic.record_next(elapsed, i64::try_from(rows).unwrap_or(i64::MAX));
-            basic.record_next(Duration::ZERO, 0);
-            basic.record_close(Duration::ZERO);
-        }
+        record_table_reader(&*self.source, self.table_root_plan_id, elapsed, rows);
     }
 
     /// Go `RegisterStats(e.ID(), e.stats)` from `Close`; the next run starts

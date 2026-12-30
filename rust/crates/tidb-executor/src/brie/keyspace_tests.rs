@@ -39,7 +39,7 @@ impl NamedNode {
 }
 
 impl BrieNode for NamedNode {
-    fn storage(&self) -> Result<Arc<dyn tidb_br::glue::Storage>, String> {
+    fn storage(&self) -> Result<Arc<dyn tidb_kv::kv_storage::Storage>, String> {
         self.fail()
     }
 

@@ -21,6 +21,7 @@
 //! (`pkg/ddl/reorg.go`). Here the system-table writer uses one too, where Go
 //! writes `mysql.*` rows through an internal session's `INSERT`.
 
+use tidb_exprctx::TruncateFlags as _;
 use std::sync::{Arc, OnceLock, PoisonError};
 use tidb_goruntime::sync::Mutex;
 
@@ -349,8 +350,7 @@ impl Columns for StaticMutateContext {
         }
         ConversionFlags::default()
             .with_ignore_zero_date_err(true)
-            .with_ignore_truncate_err(self.truncate == Level::Ignore)
-            .with_truncate_as_warning(self.truncate == Level::Warn)
+            .with_truncate_level(self.truncate)
             .with_ignore_invalid_date_err(self.date_modes.allow_invalid_dates)
             .with_ignore_zero_in_date_err(true)
             .with_allow_negative_to_unsigned(true)
@@ -381,12 +381,7 @@ impl Columns for StaticMutateContext {
     }
 
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {
-        self.append_sql_warn(tidb_context::SqlWarn::from_error(
-            WarningLevel::Warning,
-            error.code,
-            error.message.clone(),
-            error.identity,
-        ));
+        self.append_sql_warn(tidb_context::SqlWarn::of_sql_error(WarningLevel::Warning, error));
     }
 
     fn date_modes(&self) -> DateModes {
@@ -413,7 +408,7 @@ impl Columns for StaticMutateContext {
         self.import.as_ref().map_or(0, |import| import.default_week_format)
     }
 
-    fn get_uservar(&self, name: &str) -> Option<Datum> {
+    fn get_user_var_val(&self, name: &str) -> Option<Datum> {
         let import = self.import.as_ref()?;
         import
             .user_vars
@@ -438,8 +433,7 @@ impl MutateContext for StaticMutateContext {
         tidb_util::misc::get_type_flags_for_insert(
             tidb_datatype::DEFAULT_STATEMENT_FLAGS
                 .with_allow_negative_to_unsigned(false)
-                .with_ignore_truncate_err(self.truncate == Level::Ignore)
-                .with_truncate_as_warning(self.truncate == Level::Warn),
+                .with_truncate_level(self.truncate),
             self.date_modes,
             self.strict,
         )
@@ -458,9 +452,9 @@ impl MutateContext for StaticMutateContext {
     }
 
     /// Go's static contexts carry no statistics support.
-    fn update_delta_for_table(&self, _physical_table_id: i64, _delta: i64, _count: i64) {}
+    fn update_physical_table_delta(&self, _physical_table_id: i64, _delta: i64, _count: i64) {}
 
-    fn staged_writes(&self) -> &StagedWrites {
+    fn get_mutate_buffers(&self) -> &StagedWrites {
         &self.shared.staged_writes
     }
 
@@ -491,7 +485,7 @@ impl MutateContext for StaticMutateContext {
 
     /// Go `NewRowIDShardGenerator` under `tidb_shard_allocate_step`'s
     /// unbounded default: one shard for the whole context.
-    fn next_row_id_shard(&self, _count: u64) -> u64 {
+    fn get_row_id_shard_generator(&self, _count: u64) -> u64 {
         *self
             .shared
             .row_id_shard
@@ -503,11 +497,11 @@ impl MutateContext for StaticMutateContext {
     }
 
     /// Go `DefTiDBTmpTableMaxSize`.
-    fn tmp_table_max_size(&self) -> i64 {
+    fn get_temporary_table_size_limit(&self) -> i64 {
         64 << 20
     }
 
-    fn row_encoding_config(&self) -> crate::RowEncodingConfig {
+    fn get_row_encoding_config(&self) -> crate::RowEncodingConfig {
         self.import
             .as_ref()
             .map_or_else(crate::RowEncodingConfig::default, |import| import.row_encoding)

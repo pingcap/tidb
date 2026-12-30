@@ -76,7 +76,7 @@ fn column_stream_resumes_header_and_payload_reads_at_the_requested_offsets() {
 
 /// The probe's `datum` text for a Rust datum.
 fn datum(d: &Datum) -> String {
-    let text = String::from_utf8_lossy(&d.sql_bytes().unwrap()).into_owned();
+    let text = String::from_utf8_lossy(&d.to_bytes().unwrap()).into_owned();
     let (kind, extra) = match d {
         Datum::Null => return "NULL".to_owned(),
         Datum::Int(_) => (1, String::new()),
@@ -236,7 +236,7 @@ fn dictionary_encoded_decimal() {
         let row = &parser.last_row().row;
         assert_eq!(row.len(), expected.len());
         for (datum, want) in row.iter().zip(expected) {
-            assert_eq!(String::from_utf8_lossy(&datum.sql_bytes().unwrap()), want);
+            assert_eq!(String::from_utf8_lossy(&datum.to_bytes().unwrap()), want);
         }
     }
 }

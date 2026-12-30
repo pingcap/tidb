@@ -411,7 +411,7 @@ impl Columns for CountedParameters {
     fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
-    fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+    fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
         self.0.lock().unwrap().push(order);
         Ok(Datum::Int(1))
     }
@@ -794,7 +794,7 @@ fn partition_update_error_precedes_aggregate_finalization_error() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn param_value(&self, _: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, _: usize) -> Result<Datum, EvalError> {
             Err(EvalError::UnknownColumn("later window update".into()))
         }
     }

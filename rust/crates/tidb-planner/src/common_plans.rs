@@ -485,6 +485,18 @@ pub struct MViewCompleteDeltaApply {
     pub root: Option<PhysicalPlan>,
 }
 
+impl MViewCompleteDeltaApply {
+    /// The operator over its optimized diff source, to run or to explain.
+    ///
+    /// # Errors
+    /// The optimizer has not filled it.
+    pub fn optimized_root(&self) -> Result<PhysicalPlan, tidb_terror::MysqlError> {
+        self.root
+            .clone()
+            .ok_or_else(|| tidb_terror::MysqlError::unknown("MViewCompleteDeltaApply: the plan is not optimized"))
+    }
+}
+
 /// Go `hasSequenceWrite`: whether `expr` calls NEXTVAL or SETVAL.
 fn has_sequence_write(expr: &tidb_expr::expression::Expression) -> bool {
     let tidb_expr::expression::Expression::ScalarFunction(function) = expr else {

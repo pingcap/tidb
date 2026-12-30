@@ -16,7 +16,7 @@
 //! context (Go `session.GetDistSQLCtx`).
 
 use tidb_distsql::remote_scan::PushdownStatementContext;
-use tidb_distsql::{DistSQLContext, PagingConfig, SessionContext};
+use tidb_distsql::{DistSQLContext, SessionContext};
 
 /// Go `DistSQLContext.EnablePaging`: the session's `tidb_enable_paging`.
 pub(crate) fn statement_paging(ctx: &crate::StmtContext) -> bool {
@@ -28,6 +28,7 @@ pub(crate) fn statement_paging(ctx: &crate::StmtContext) -> bool {
 pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
     let source = ctx.request_source();
     let policy = ctx.coprocessor_read_policy();
+    let session = &tidb_planner::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx).session;
     DistSQLContext {
         warning_handler: ctx.cop_warning_sink(),
         in_restricted_sql: source.internal,
@@ -44,11 +45,12 @@ pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
         rc_check_ts: ctx.rc_check_ts(),
         not_fill_cache: ctx.not_fill_cache(),
         dist_sql_concurrency: ctx.dist_sql_scan_concurrency(),
-        priority: get_kv_priority(ctx.statement_priority()),
-        paging: PagingConfig {
-            enabled: statement_paging(ctx),
+        priority: ctx.statement_priority(),
+        paging: tidb_kv::Paging {
+            enabled: session.enable_paging,
+            min_size: session.min_paging_size,
+            max_size: session.max_paging_size,
             size_bytes: crate::table_reader::paging_size_bytes(ctx),
-            ..PagingConfig::source_defaults()
         },
         store_batch_size: ctx.store_batch_size(),
         resource_group_name: ctx.resource_group_name().to_owned(),
@@ -96,23 +98,9 @@ pub fn pushdown_statement_context(ctx: &crate::StmtContext) -> PushdownStatement
 
 /// Go `SessionVars.TiFlashFineGrainedShuffleBatchSize`.
 pub(crate) fn tiflash_fine_grained_shuffle_batch_size(ctx: &crate::StmtContext) -> u64 {
-    match tidb_exprctx::Columns::sysvar(ctx, None, tidb_vardef::tidb_vars::TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE) {
-        Some(tidb_datatype::Datum::UInt(size)) => size,
-        Some(tidb_datatype::Datum::Int(size)) => u64::try_from(size).unwrap_or_default(),
-        _ => tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
-    }
+    tidb_exprctx::Columns::sysvar(ctx, None, tidb_vardef::tidb_vars::TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE)
+        .and_then(|size| size.uint_bits())
+        .unwrap_or(tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64)
 }
 
-/// Go `RequestBuilder.getKVPriority`: the AST priority enum projected onto
-/// the `mysql.PriorityEnum` the DistSQL context carries. `Delayed` maps to
-/// `NoPriority` only later, at the KV boundary, so the DistSQL context keeps
-/// the spelling the statement used.
-pub const fn get_kv_priority(priority: tidb_ast::StatementPriority) -> tidb_mysql::Priority {
-    match priority {
-        tidb_ast::StatementPriority::None => tidb_mysql::Priority::None,
-        tidb_ast::StatementPriority::Low => tidb_mysql::Priority::Low,
-        tidb_ast::StatementPriority::High => tidb_mysql::Priority::High,
-        tidb_ast::StatementPriority::Delayed => tidb_mysql::Priority::Delayed,
-    }
-}
 

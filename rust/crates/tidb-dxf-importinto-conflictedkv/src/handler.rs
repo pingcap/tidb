@@ -14,7 +14,9 @@ use tidb_gocontext::Context;
 use tidb_ingestor_simplesst::KVPair;
 use tidb_lightning_backend_kv::Pairs;
 use tidb_table::tables::{TableCommon, TableHandle};
-use tidb_kv::kv_storage::{Storage, Transaction};
+use tidb_kv::cluster_storage::ClusterSnapshot;
+use tidb_kv::kv_storage::Storage;
+use tidb_kv::Key;
 
 use crate::row_handle::KeyFilter;
 use crate::{other, Result};
@@ -210,7 +212,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
         let index_id = tidb_ingestor_globalsort::kv_group_2_index_id(&self.base.kv_group).map_err(|e| other(e.to_string()))?;
         let meta = self.base.target_table.meta();
         let meta = meta.read();
-        let Some(index) = meta.indices.iter_deref().find(|i| i.read().id == index_id) else {
+        let Some(index) = meta.find_index_by_id(index_id) else {
             // should not happen
             return Err(other(format!("index {index_id} in table {}", meta.name.original())));
         };
@@ -247,13 +249,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
         let key = decode_key(&self.base.keyspace, key)?;
         match &mut self.kind {
             KVHandlerKind::Data => {
-                let handle = match tidb_tablecodec::table_key::decode_row_key(&key).map_err(|e| other(e.to_string()))? {
-                    tidb_tablecodec::table_key::RecordHandle::Int(h) => TableHandle::Int(h),
-                    tidb_tablecodec::table_key::RecordHandle::Common(h) => TableHandle::Common(h),
-                    tidb_tablecodec::table_key::RecordHandle::Partition { .. } => {
-                        return Err(other("partition handle in a row key"));
-                    }
-                };
+                let handle = tidb_tablecodec::table_key::decode_row_key(&key).map_err(|e| other(e.to_string()))?;
                 self.base.encode_and_handle_row(ctx, &key, &handle, value, &mut self.row_handler)
             }
             KVHandlerKind::Index(h) => {
@@ -264,8 +260,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
                     return Err(other(format!("invalid table ID in key {}", tidb_redact::key(&key))));
                 }
                 let handle = tidb_tablecodec::decode_index_handle(&key, &value, h.index_columns)
-                    .map_err(|e| other(e.to_string()))?
-                    .ok_or_else(|| other("no handle in index key or value"))?;
+                    .map_err(|e| other(e.to_string()))?;
                 // The filter and the snapshot need the data row key.
                 let row_key = encode_data_row_key(table_id, &handle);
                 let handle = tidb_table::tables::TableHandle::from(&handle);
@@ -333,19 +328,10 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
 /// Go `encodeDataRowKey`: a partition handle's key is under its partition,
 /// like Go's `EncodeRecordKey`.
 pub(crate) fn encode_data_row_key(table_id: i64, handle: &tidb_kv::Handle) -> Vec<u8> {
-    let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(table_id);
-    tidb_tablecodec::table_key::encode_record_key(&prefix, &record_handle(handle))
-}
-
-fn record_handle(handle: &tidb_kv::Handle) -> tidb_tablecodec::table_key::RecordHandle {
-    use tidb_tablecodec::table_key::RecordHandle;
-    match handle {
-        tidb_kv::Handle::Int(h) => RecordHandle::Int(h.value()),
-        tidb_kv::Handle::Common(h) => RecordHandle::Common(h.encoded().to_vec()),
-        tidb_kv::Handle::Partition(p) => {
-            RecordHandle::Partition { partition_id: p.partition_id(), handle: Box::new(record_handle(p.inner())) }
-        }
-    }
+    tidb_tablecodec::table_key::encode_row_key_with_handle(
+        handle.partition_id().unwrap_or(table_id),
+        &TableHandle::from(handle),
+    )
 }
 
 /// Go `LazyRefreshedSnapshot`: a snapshot at a version refreshed at most
@@ -357,7 +343,7 @@ fn record_handle(handle: &tidb_kv::Handle) -> tidb_tablecodec::table_key::Record
 /// handled one by one.
 pub struct LazyRefreshedSnapshot {
     store: Arc<dyn Storage>,
-    snapshot: Option<Box<dyn Transaction>>,
+    snapshot: Option<Arc<dyn ClusterSnapshot>>,
     last_refresh_time: Instant,
     traffic_rec: Option<Arc<dyn TrafficRecorder>>,
 }
@@ -369,13 +355,13 @@ impl LazyRefreshedSnapshot {
         Self { store, snapshot: None, last_refresh_time: Instant::now(), traffic_rec }
     }
 
-    fn refresh_as_needed(&mut self) -> Result<&mut Box<dyn Transaction>> {
+    fn refresh_as_needed(&mut self) -> Result<&dyn ClusterSnapshot> {
         if self.snapshot.is_none() || self.last_refresh_time.elapsed() >= SNAPSHOT_REFRESH_INTERVAL {
-            let snapshot = self.store.begin_read_only().map_err(|e| other(e.to_string()))?;
-            self.snapshot = Some(snapshot);
+            let ver = self.store.current_version().map_err(|e| other(e.to_string()))?;
+            self.snapshot = Some(self.store.get_snapshot(ver));
             self.last_refresh_time = Instant::now();
         }
-        Ok(self.snapshot.as_mut().expect("refreshed above"))
+        Ok(self.snapshot.as_deref().expect("refreshed above"))
     }
 
     /// Go `BatchGet`: the keys that exist, with their values.
@@ -383,7 +369,8 @@ impl LazyRefreshedSnapshot {
     /// # Errors
     /// The snapshot could not be read.
     pub fn batch_get(&mut self, keys: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let res = self.refresh_as_needed()?.batch_get(keys, &store_call()).map_err(store_error)?;
+        let keys: Vec<Key> = keys.iter().map(|key| Key::from(key.clone())).collect();
+        let res = self.refresh_as_needed()?.batch_get(&keys).map_err(|error| store_error(Box::new(error)))?;
         if let Some(rec) = &self.traffic_rec {
             rec.inc_cluster_read_bytes(res.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum());
         }
@@ -418,5 +405,22 @@ pub(crate) fn is_retryable(e: &crate::Error) -> bool {
     match e.downcast_ref::<StoreError>() {
         Some(s) => s.retryable,
         None => tidb_lightning_common::is_retryable_error(e.as_ref()),
+    }
+}
+
+#[cfg(test)]
+mod encode_data_row_key_tests {
+    use tidb_kv::{Handle, IntHandle, PartitionHandle};
+    use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
+
+    /// Go `tablecodec.EncodeRecordKey`: a partition handle's row is under its
+    /// partition, any other under the table.
+    #[test]
+    fn a_partition_handle_names_its_own_table() {
+        let inner = Handle::from(IntHandle::new(9));
+        let key = |table_id| encode_row_key_with_handle(table_id, &TableHandle::Int(9));
+        assert_eq!(super::encode_data_row_key(7, &inner), key(7));
+        let partition = Handle::from(PartitionHandle::new(42, Some(inner)));
+        assert_eq!(super::encode_data_row_key(7, &partition), key(42));
     }
 }

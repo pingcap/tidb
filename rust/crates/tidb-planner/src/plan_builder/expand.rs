@@ -144,12 +144,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // `:149` the projection below: the child's own columns, then one fresh
         // column per DISTINCT group-by expression.
         let (distinct_gby_exprs, ref_positions) = deduplicate_gby_expression(&gby_items);
-        let mut proj_exprs: Vec<Expression> = schema
-            .columns
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect();
+        let mut proj_exprs: Vec<Expression> = tidb_expr::column::column_2_exprs(&schema
+            .columns);
         let mut proj_columns = schema.columns.clone();
         let mut distinct_gby_cols = Vec::with_capacity(distinct_gby_exprs.len());
         let mut distinct_gby_col_names = Vec::with_capacity(distinct_gby_exprs.len());
@@ -171,10 +167,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             );
             // `:174` "since we will change the nullability of source col, proj
             // it with a new col id."
-            let ret_type = expr
-                .static_type()
-                .cloned()
-                .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+            let ret_type = expr.static_type_or_bigint();
             let mut column = Column::new(self.column_ids.alloc(), ret_type);
             column.index = proj_columns.len() as i64;
             distinct_gby_col_names.push(name.clone());

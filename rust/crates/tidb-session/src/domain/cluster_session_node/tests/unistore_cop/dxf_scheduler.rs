@@ -528,7 +528,7 @@ fn test_manager_schedule_loop() {
                                 se,
                                 "update mysql.tidb_global_task set state=%?, step=%? where id=%?",
                                 &[
-                                    SqlArg::String(state.to_string().as_bytes()),
+                                    SqlArg::string(state.to_string().as_bytes()),
                                     SqlArg::Signed(step.0),
                                     SqlArg::Signed(task.base.id),
                                 ],

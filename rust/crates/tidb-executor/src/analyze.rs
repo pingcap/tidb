@@ -40,7 +40,7 @@ use tidb_codec::encode_value;
 use tidb_charset::Collation;
 use tidb_datatype::{CollationCollator, Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_stats::analyze::{AnalyzeOptions, HistogramOptions};
-use tidb_stats::builder::{build_hist_and_topn, SampleCollector, SampleItem, EMPTY_SAMPLE_ITEM_SIZE};
+use tidb_stats::builder::{build_hist_and_top_n, SampleCollector, SampleItem, EMPTY_SAMPLE_ITEM_SIZE};
 use tidb_stats::cmsketch::TopN;
 use tidb_stats::histogram::Histogram;
 use tidb_stats::row_sampler::RowSampleCollector;
@@ -241,9 +241,6 @@ impl AnalyzeStatement {
 pub struct AnalyzedColumn {
     /// Go `ColumnInfo.ID`, the `hist_id` the built histogram is stored under.
     pub id: i64,
-    /// The column's lowercase name, for a row source that addresses columns
-    /// by name.
-    pub name: String,
     /// The declared type, used by Go's prefix-index truncation rule.
     pub field_type: FieldType,
     /// The collation whose sort key replaces the value, when the column has
@@ -686,7 +683,7 @@ fn build_column(
         built_with.num_top_n = 0;
     }
     memory.flush_buffered();
-    let built = build_hist_and_topn(column.id, &collected, built_with, true);
+    let built = build_hist_and_top_n(column.id, &collected, built_with, true).map_err(|error| AnalyzeError::Encode(error.to_string()))?;
     memory.consume_final(&built.histogram, built.topn.as_ref());
     Ok(Some(AnalyzedHistogram {
         id: column.id,
@@ -742,7 +739,7 @@ fn build_index(
         built_with.num_top_n = 0;
     }
     memory.flush_buffered();
-    let built = build_hist_and_topn(index.id, &collected, built_with, false);
+    let built = build_hist_and_top_n(index.id, &collected, built_with, false).map_err(|error| AnalyzeError::Encode(error.to_string()))?;
     memory.consume_final(&built.histogram, built.topn.as_ref());
     Ok(AnalyzedHistogram {
         id: index.id,
@@ -892,7 +889,6 @@ pub(crate) mod tests {
         AnalyzePlan::new(
             vec![AnalyzedColumn {
                 id: 1,
-                name: "a".to_owned(),
                 field_type: FieldType::new(FieldTypeCode::LongLong),
                 collation: None,
             }],
@@ -926,7 +922,7 @@ pub(crate) mod tests {
             let Datum::Bytes(bytes) = datum else {
                 panic!("expected encoded sample")
             };
-            *datum = tidb_codec::decode_value(bytes).unwrap().1.decode_datum().unwrap();
+            *datum = tidb_codec::decode_one(bytes).unwrap().1;
         }
         let Some(Datum::Int(handle)) = row.last() else {
             panic!("expected handle")

@@ -14,6 +14,7 @@ use tidb_br::logutil;
 use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
 use tidb_goruntime::chan::{Receiver, Sender, bounded};
 use tidb_goruntime::sync::Mutex;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_ingestor_engineapi::Range;
 use tidb_log::{Field, Value};
@@ -196,7 +197,7 @@ impl Backend {
             }
             ts = allocated;
         }
-        engine.set_ts(ts)
+        engine.set_ts_before_import_engine(ts)
     }
     /// Go `Backend.ResetEngineSkipAllocTS`.
     pub fn reset_engine_skip_alloc_ts(&self, id: [u8; 16], generation: Option<u64>) -> Result<()> {
@@ -394,10 +395,7 @@ impl Ingestor {
         };
         let _paused = if self.cfg.pause_pd_scheduler_scope == PAUSE_PD_SCHEDULER_SCOPE_TABLE {
             tidb_log::info("pause pd scheduler of table scope", &[]);
-            let pd_http = self
-                .importer
-                .pd_http_client()
-                .ok_or_else(|| Error::Other("pd http client is not available".into()))?;
+            let pd_http = crate::region_job::available_pd_http(self.importer.pd_http_client())?;
             Some(
                 tidb_br::pdutil::pause_schedulers_by_key_range(pd_http, &encode(&start_key), &encode(&end_key))
                     .map_err(Error::Other)?,
@@ -708,7 +706,7 @@ impl Ingestor {
 
     /// Go `getRegionJobWorkerPool`: the pool whose workers take jobs from
     /// `source` and give them to `results`.
-    fn region_job_worker_pool(
+    fn get_region_job_worker_pool(
         self: &Arc<Self>,
         worker_ctx: &Context,
         balancer: Option<&Arc<StoreBalancer>>,
@@ -780,7 +778,7 @@ impl Ingestor {
         // in-flight work before the release waits for them to exit.
         let wctx = tidb_resourcemanager_pool_workerpool::Context::with_parent_receiver(worker_ctx.done());
         let (job_ctx, cancel_jobs) = Context::with_cancel(&worker_ctx);
-        let pool = self.region_job_worker_pool(&job_ctx, balancer.as_ref(), source.clone(), job_from_worker);
+        let pool = self.get_region_job_worker_pool(&job_ctx, balancer.as_ref(), source.clone(), job_from_worker);
         if let Some(external) = (engine as &dyn std::any::Any).downcast_ref::<tidb_ingestor_globalsort::Engine>() {
             external.resource().set_worker_pool(Arc::clone(&pool) as _);
         }
@@ -1397,10 +1395,7 @@ pub fn check_multi_ingest_support(
                     break;
                 }
                 Err(error) => {
-                    let mut cause: &(dyn std::error::Error + 'static) = &error;
-                    while let Some(source) = cause.source() {
-                        cause = source;
-                    }
+                    let cause = tidb_terror::root_cause(&error);
                     if cause
                         .downcast_ref::<tonic::Status>()
                         .is_some_and(|status| status.code() == tonic::Code::Unimplemented)

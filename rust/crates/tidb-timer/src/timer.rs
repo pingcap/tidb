@@ -18,7 +18,7 @@
 use std::fmt;
 
 use tidb_parser::duration::parse_config_duration;
-use tidb_timeutil::{parse_time_zone, TimeZone};
+use tidb_timeutil::{parse_time_zone, SessionTimeZone};
 
 use crate::cron;
 use crate::error::{Result, TimerError};
@@ -331,7 +331,7 @@ pub struct TimerRecord {
     /// Go `Version`, bumped on every update.
     pub version: u64,
     /// Go `Location`, the alias of the TiDB timezone.
-    pub location: Option<TimeZone>,
+    pub location: Option<SessionTimeZone>,
 }
 
 impl TimerRecord {

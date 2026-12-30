@@ -138,7 +138,7 @@ impl<PdC: PdClient> SyncSnapshot<PdC> {
     /// Set the resource-group tag callback for subsequent snapshot reads.
     pub fn set_resource_group_tagger(
         &mut self,
-        resource_group_tagger: Option<crate::SnapshotResourceGroupTagger>,
+        resource_group_tagger: Option<crate::ResourceGroupTagger>,
     ) {
         self.inner.set_resource_group_tagger(resource_group_tagger);
     }

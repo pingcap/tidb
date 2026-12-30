@@ -40,9 +40,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub(crate) fn time_range_for_summary_table(&mut self) -> QueryTimeRange {
         let default_duration = Duration::minutes(DEFAULT_SUMMARY_DURATION_MINUTES);
         let hint = self
+            .table_hints
             .plan_hints
-            .as_ref()
-            .and_then(|hints| hints.read().unwrap().time_range.clone())
+            .read()
+            .unwrap()
+            .time_range
+            .clone()
             .filter(|(from, to)| !from.is_empty() || !to.is_empty());
         let Some((from_hint, to_hint)) = hint else {
             let to = Local::now();

@@ -129,7 +129,7 @@ pub fn wrap_table_with_materialized_view_log(
 ) -> Result<MLogTable, KvTableError> {
     let base_meta = base.read_meta().clone();
     let mlog_meta = mlog.read_meta().clone();
-    let mlog_id = base_meta.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+    let mlog_id = base_meta.mlog_id();
     if mlog_id == 0 {
         return Err(error("wrap table with mlog: base table has no mlog info".to_owned()));
     }
@@ -151,10 +151,7 @@ pub fn wrap_table_with_materialized_view_log(
     validate_mlog_meta_column(&mlog_meta).map_err(|e| error(format!("wrap table with mlog: {e:?}")))?;
     let mut tracked_base_offsets = Vec::with_capacity(log_info.columns.len());
     for tracked in log_info.columns.iter() {
-        let offset = base_meta
-            .columns
-            .iter_deref()
-            .find(|column| column.read().name.lowercase() == tracked.lowercase())
+        let offset = tidb_model::find_column_info(&base_meta.columns, tracked.lowercase())
             .map(|column| column.read().offset)
             .ok_or_else(|| error(format!("wrap table with mlog: base column {} not found", tracked.original())))?;
         tracked_base_offsets.push(usize::try_from(offset).unwrap_or(usize::MAX));

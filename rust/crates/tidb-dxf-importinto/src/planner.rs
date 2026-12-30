@@ -16,7 +16,7 @@ use tidb_executor_importer::{ASTArgs, LoadDataController, Plan};
 use tidb_lightning_mydump::region::DEFAULT_BATCH_SIZE;
 
 use crate::proto::{
-    self, Checksum, CollectConflictsStepMeta, ConflictResolutionStepMeta, ImportStepMeta, KVGroupConflictInfos,
+    BaseExternalMeta as _, self, Checksum, CollectConflictsStepMeta, ConflictResolutionStepMeta, ImportStepMeta, KVGroupConflictInfos,
     MergeSortStepMeta, PostProcessStepMeta, TaskMeta, WriteIngestStepMeta,
 };
 use crate::{plain, Error};
@@ -165,23 +165,23 @@ impl LogicalPlan {
             match spec {
                 StepSpec::Import(m) => {
                     m.external_path = path;
-                    m.write_external(&ctx.ctx, store)?;
+                    m.write_json_to_external_storage(&ctx.ctx, store)?;
                 }
                 StepSpec::MergeSort(m) => {
                     m.external_path = path;
-                    m.write_external(&ctx.ctx, store)?;
+                    m.write_json_to_external_storage(&ctx.ctx, store)?;
                 }
                 StepSpec::WriteIngest(m) => {
                     m.external_path = path;
-                    m.write_external(&ctx.ctx, store)?;
+                    m.write_json_to_external_storage(&ctx.ctx, store)?;
                 }
                 StepSpec::CollectConflicts(m) => {
                     m.external_path = path;
-                    m.write_external(&ctx.ctx, store)?;
+                    m.write_json_to_external_storage(&ctx.ctx, store)?;
                 }
                 StepSpec::ConflictResolution(m) => {
                     m.external_path = path;
-                    m.write_external(&ctx.ctx, store)?;
+                    m.write_json_to_external_storage(&ctx.ctx, store)?;
                 }
             }
         }
@@ -315,7 +315,7 @@ pub fn ast_args_from_stmt(stmt: &str) -> Result<ASTArgs, Error> {
 /// # Errors
 /// The plan's table or statement is not usable.
 pub fn build_controller_for_plan(plan: &Plan, stmt: &str) -> Result<LoadDataController, Error> {
-    let meta = plan.table_info.clone().ok_or_else(|| plain("import plan has no table info"))?;
+    let meta = plan.target_table().map_err(plain)?.clone();
     let new_collate = plan.get_use_new_collate_or_default(tidb_datatype::new_collation_enabled());
     let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
         .map_err(|error| crate::driver(error.into()))?
@@ -366,7 +366,7 @@ fn read_prepared_chunk_map(
 ) -> Result<BTreeMap<i32, Vec<Chunk>>, Error> {
     let store = sort_store(ctx, plan)?;
     let mut meta = crate::proto::PreparedMeta { external_path: external_path.to_owned(), ..Default::default() };
-    let result = meta.read_external(ctx, store.as_ref());
+    let result = meta.read_json_from_external_storage(ctx, store.as_ref());
     store.close();
     result?;
     Ok(meta.chunk_map.unwrap_or_default())
@@ -396,7 +396,7 @@ fn get_sorted_kv_metas_of_encode_step(
     let mut indexes: BTreeMap<i64, SortedKVMeta> = BTreeMap::new();
     for bs in metas {
         let mut m: ImportStepMeta = proto::unmarshal(bs)?;
-        m.read_external(ctx, store)?;
+        m.read_json_from_external_storage(ctx, store)?;
         data.merge(&m.sorted_data_meta.unwrap_or_default());
         for (id, meta) in m.sorted_index_metas.unwrap_or_default() {
             match indexes.get_mut(&id) {
@@ -424,7 +424,7 @@ fn get_sorted_kv_metas_of_merge_step(
     let mut result: BTreeMap<String, SortedKVMeta> = BTreeMap::new();
     for bs in metas {
         let mut m: MergeSortStepMeta = proto::unmarshal(bs)?;
-        m.read_external(ctx, store)?;
+        m.read_json_from_external_storage(ctx, store)?;
         match result.get_mut(&m.kv_group) {
             Some(meta) => meta.merge(&m.sorted_kv_meta),
             None => {
@@ -707,7 +707,7 @@ fn collect_conflict_infos(
         if meta.recorded_conflict_kv_count == 0 {
             continue;
         }
-        meta.read_external(&ctx.ctx, store)?;
+        meta.read_json_from_external_storage(&ctx.ctx, store)?;
         m.add_data_conflict_info(&meta.sorted_data_meta.unwrap_or_default().conflict_info);
         for (id, kv_meta) in meta.sorted_index_metas.unwrap_or_default() {
             m.add_index_conflict_info(id, &kv_meta.conflict_info);
@@ -718,7 +718,7 @@ fn collect_conflict_infos(
         if meta.recorded_conflict_kv_count == 0 {
             continue;
         }
-        meta.read_external(&ctx.ctx, store)?;
+        meta.read_json_from_external_storage(&ctx.ctx, store)?;
         m.add_conflict_info(&meta.kv_group, &meta.sorted_kv_meta.conflict_info);
     }
     for bs in previous(ctx, IMPORT_STEP_WRITE_AND_INGEST) {
@@ -726,7 +726,7 @@ fn collect_conflict_infos(
         if meta.recorded_conflict_kv_count == 0 {
             continue;
         }
-        meta.read_external(&ctx.ctx, store)?;
+        meta.read_json_from_external_storage(&ctx.ctx, store)?;
         m.add_conflict_info(&meta.kv_group, &meta.sorted_kv_meta.conflict_info);
     }
     Ok(m)

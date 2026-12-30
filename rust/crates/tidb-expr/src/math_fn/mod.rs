@@ -308,6 +308,14 @@ pub(crate) fn sqrt(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError
     })
 }
 
+/// Go `ErrInvalidArgumentForLogarithm` (3020), a warning.
+pub(crate) fn warn_invalid_log(ctx: &dyn Columns) {
+    ctx.append_go_warning(
+        &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
+        "Invalid argument for logarithm",
+    );
+}
+
 pub(crate) fn ln(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
     let [v] = vals else {
         return Err(EvalError::Unsupported("bad function arity"));
@@ -316,10 +324,7 @@ pub(crate) fn ln(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> 
         // go `builtinLog1ArgSig`: a non-positive argument warns
         // `ErrInvalidArgumentForLogarithm` (3020) on its way to NULL.
         Some(x) if x <= 0.0 => {
-            ctx.append_go_warning(
-                &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
-                "Invalid argument for logarithm",
-            );
+            warn_invalid_log(ctx);
             Datum::Null
         }
         Some(x) => checked_ln(x),
@@ -339,10 +344,7 @@ pub(crate) fn log(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError>
             if base <= 0.0 || base == 1.0 || x <= 0.0 {
                 // go `builtinLog2ArgSig`: the invalid base/argument warns
                 // ErrInvalidArgumentForLogarithm (3020) on its way to NULL.
-                ctx.append_go_warning(
-                    &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
-                    "Invalid argument for logarithm",
-                );
+                warn_invalid_log(ctx);
                 return Ok(Datum::Null);
             }
             Ok(Datum::Real(go_exp_log::go_log(x) / go_exp_log::go_log(base)))
@@ -352,6 +354,11 @@ pub(crate) fn log(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError>
 }
 
 pub(crate) fn log2(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+    log_of_base(vals, ctx, go_exp_log::log2::<GO_MATH_FMA>)
+}
+
+/// LOG2 and LOG10: NULL with a warning for an argument that is not positive.
+fn log_of_base(vals: &[Datum], ctx: &dyn Columns, log: fn(f64) -> f64) -> Result<Datum, EvalError> {
     let [v] = vals else {
         return Err(EvalError::Unsupported("bad function arity"));
     };
@@ -361,34 +368,16 @@ pub(crate) fn log2(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError
         // like the 1-arg ln/log10 signatures (oracle g-err3: log2('x')
         // answers NULL with 1292 + 3020).
         Some(x) if x <= 0.0 => {
-            ctx.append_go_warning(
-                &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
-                "Invalid argument for logarithm",
-            );
+            warn_invalid_log(ctx);
             Datum::Null
         }
-        Some(x) => Datum::Real(go_exp_log::log2::<GO_MATH_FMA>(x)),
+        Some(x) => Datum::Real(log(x)),
         None => Datum::Null,
     })
 }
 
 pub(crate) fn log10(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    let [v] = vals else {
-        return Err(EvalError::Unsupported("bad function arity"));
-    };
-    Ok(match numeric_arg(v, ctx)? {
-        // go `builtinLog10Sig.evalReal`: a non-positive argument warns
-        // `ErrInvalidArgumentForLogarithm` (3020) on its way to NULL.
-        Some(x) if x <= 0.0 => {
-            ctx.append_go_warning(
-                &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
-                "Invalid argument for logarithm",
-            );
-            Datum::Null
-        }
-        Some(x) => Datum::Real(go_exp_log::go_log10(x)),
-        None => Datum::Null,
-    })
+    log_of_base(vals, ctx, go_exp_log::go_log10)
 }
 
 pub(crate) fn pow(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
@@ -570,6 +559,11 @@ pub(crate) fn atan2(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalErro
     Ok(Datum::Real(go_trig::go_atan2(y, x)))
 }
 
+/// The next value of the session's generator (Go `RAND()`).
+pub(crate) fn session_rand(cols: &dyn Columns) -> Result<Datum, EvalError> {
+    cols.rand_next().map(Datum::Real).ok_or(EvalError::Unsupported("RAND requires a session"))
+}
+
 /// The value-level half of [`eval_rand`], shared with the chunk-row bridge
 /// (`ScalarFunction::eval`), which has no `tidb_ast::Expr` to classify --
 /// its caller passes the constant-vs-row identity it already knows instead.
@@ -580,10 +574,7 @@ pub(crate) fn eval_rand_values(
     arg_is_constant: bool,
 ) -> Result<Datum, EvalError> {
     match vals {
-        [] => cols
-            .rand_next()
-            .map(Datum::Real)
-            .ok_or(EvalError::Unsupported("RAND requires a session")),
+        [] => session_rand(cols),
         [value] => {
             let seed = rand_seed(value, cols)?;
             if arg_is_constant {

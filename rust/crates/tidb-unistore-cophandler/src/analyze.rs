@@ -19,7 +19,7 @@ use mpp_exec::{pair_error, record_scanned_kv, MppExecError, TableRowDecoder};
 use tidb_datatype::Datum;
 use tidb_proto::kvrpcpb::{ExecDetailsV2, ScanDetailV2};
 use tidb_stats::row_sampler::{GlobalRowSampleRng, RowSampleBuilder, SamplePolicy};
-use tidb_unistore_dbreader::{DbReader, ScanReq};
+use tidb_unistore_dbreader::{DbReader};
 
 /// Go `dbreader.DBReader` as the ANALYZE handlers use it: the store, the
 /// request's ranges and start TS, and the scan detail NextGen reports.
@@ -40,13 +40,14 @@ impl AnalyzeReader<'_> {
         for range in &self.ranges {
             let mut cursor = range.start.to_vec();
             while cursor.as_slice() < range.end.as_ref() {
-                let pairs = self.store.scan(&ScanReq {
+                let pairs = self.store.scan(&tidb_proto::kvrpcpb::ScanRequest {
                     start_key: cursor,
                     end_key: range.end.to_vec(),
                     limit: 1024,
                     version: self.start_ts,
                     sample_step: 0,
                     reverse: false,
+                    ..Default::default()
                 });
                 let Some(last) = pairs.last() else {
                     break;
@@ -330,7 +331,7 @@ fn histogram_to_proto(histogram: &tidb_stats::Histogram) -> tipb::Histogram {
 mod tests {
     use super::*;
     use tidb_datatype::CollationCollator;
-    use tidb_tablecodec::table_key::RecordHandle;
+    use tidb_tablecodec::table_key::TableHandle;
     use tidb_unistore_tikv::mvcc_store::MvccStore;
 
     #[test]
@@ -380,7 +381,7 @@ mod tests {
             let mut key = prefix.clone();
             key.extend(tidb_codec::encode_key(&[Datum::Bytes(value.as_bytes().to_vec()), Datum::Int(id)]).unwrap());
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation { op: KvrpcOp::Put as i32, key: key.clone(), value: vec![0], ..Default::default() }],
                     primary_lock: key.clone(),
                     start_version: 10,
@@ -439,17 +440,17 @@ mod tests {
 
     fn check_full_sampling_group_slots(text: tidb_charset::Collation, collation_id: i32, value: &str) {
         use std::cell::RefCell;
-        use tidb_unistore_dbreader::{DbReader, KvPair, ScanReq};
+        use tidb_unistore_dbreader::{DbReader, KvPair};
 
         struct Rows(RefCell<Vec<KvPair>>);
         impl DbReader for Rows {
-            fn scan(&self, _request: &ScanReq) -> Vec<KvPair> {
+            fn scan(&self, _request: &tidb_proto::kvrpcpb::ScanRequest) -> Vec<KvPair> {
                 std::mem::take(&mut *self.0.borrow_mut())
             }
         }
 
         let key =
-            |id| tidb_tablecodec::table_key::encode_row_key_with_handle(42, &RecordHandle::Int(id));
+            |id| tidb_tablecodec::table_key::encode_row_key_with_handle(42, &TableHandle::Int(id));
         let row = [
             Datum::new_collation_string_datum(value, text),
             Datum::Null,
@@ -547,7 +548,7 @@ mod tests {
                 .unwrap(),
             );
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Put as i32,
                         key: key.clone(),

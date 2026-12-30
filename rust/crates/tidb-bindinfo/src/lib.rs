@@ -25,7 +25,6 @@
 use tidb_jemalloc as _;
 
 pub mod binding_stat;
-pub mod session_time_zone;
 pub mod binding;
 pub mod binding_cache;
 pub mod binding_operator;

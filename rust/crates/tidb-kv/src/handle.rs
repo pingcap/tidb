@@ -303,7 +303,7 @@ impl fmt::Display for CommonHandle {
 }
 
 impl PartitionHandle {
-    /// Creates a partition handle without changing the underlying handle.
+    /// Go `NewPartitionHandle`: a partition handle, without changing the underlying handle.
     pub fn new(partition_id: i64, handle: Option<Handle>) -> Self {
         Self {
             partition_id,
@@ -579,24 +579,22 @@ impl From<PartitionHandle> for Handle {
     }
 }
 
-enum MapKey<'a> {
+/// A row's handle without its partition, borrowed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandleRef<'a> {
+    /// An integer handle.
     Int(i64),
+    /// A common handle's encoding, its minimum-width padding included.
     Common(&'a [u8]),
 }
 
-impl<'a> MapKey<'a> {
-    fn from_handle(handle: &'a Handle) -> (Option<i64>, Self) {
-        let partition_id = handle.partition_id();
-        let mut inner = handle;
-        while let Handle::Partition(partition) = inner {
-            inner = partition.inner();
-        }
-        let key = match inner {
+impl<'a> From<&'a Handle> for HandleRef<'a> {
+    fn from(handle: &'a Handle) -> Self {
+        match handle {
             Handle::Int(handle) => Self::Int(handle.value()),
             Handle::Common(handle) => Self::Common(handle.encoded()),
-            Handle::Partition(_) => unreachable!("partition wrappers removed"),
-        };
-        (partition_id, key)
+            Handle::Partition(partition) => Self::from(partition.inner()),
+        }
     }
 }
 
@@ -760,36 +758,36 @@ impl<V> Default for HandleMap<V> {
 }
 
 impl<V> HandleMap<V> {
-    /// Creates an empty map.
+    /// Go `NewHandleMap`.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Returns the value having the same source Handle identity.
     pub fn get(&self, handle: &Handle) -> Option<&V> {
-        match MapKey::from_handle(handle) {
-            (None, MapKey::Int(key)) => self.ints.get(&key).map(|entry| &entry.1),
-            (None, MapKey::Common(key)) => self.common.get(key),
-            (Some(id), MapKey::Int(key)) => self
+        match (handle.partition_id(), HandleRef::from(handle)) {
+            (None, HandleRef::Int(key)) => self.ints.get(&key).map(|entry| &entry.1),
+            (None, HandleRef::Common(key)) => self.common.get(key),
+            (Some(id), HandleRef::Int(key)) => self
                 .partition_ints
                 .get(&id)?
                 .get(&key)
                 .map(|entry| &entry.1),
-            (Some(id), MapKey::Common(key)) => self.partition_common.get(&id)?.get(key),
+            (Some(id), HandleRef::Common(key)) => self.partition_common.get(&id)?.get(key),
         }
     }
 
     /// Inserts or overwrites a Handle value and returns the previous value.
     pub fn set(&mut self, handle: impl Into<Handle>, value: V) -> Option<V> {
         let handle = handle.into();
-        let old = match MapKey::from_handle(&handle) {
-            (None, MapKey::Int(key)) => self.ints.insert(key, (handle, value)),
-            (Some(id), MapKey::Int(key)) => self
+        let old = match (handle.partition_id(), HandleRef::from(&handle)) {
+            (None, HandleRef::Int(key)) => self.ints.insert(key, (handle, value)),
+            (Some(id), HandleRef::Int(key)) => self
                 .partition_ints
                 .entry(id)
                 .or_default()
                 .insert(key, (handle, value)),
-            (partition, MapKey::Common(key)) => {
+            (partition, HandleRef::Common(key)) => {
                 let map = match partition {
                     Some(id) => self.partition_common.entry(id).or_default(),
                     None => &mut self.common,
@@ -808,11 +806,11 @@ impl<V> HandleMap<V> {
 
     /// Deletes a Handle value and returns it when present.
     pub fn delete(&mut self, handle: &Handle) -> Option<V> {
-        let (removed, value) = match MapKey::from_handle(handle) {
-            (None, MapKey::Int(key)) => self.ints.remove(&key),
-            (None, MapKey::Common(key)) => self.common.remove(key),
-            (Some(id), MapKey::Int(key)) => self.partition_ints.get_mut(&id)?.remove(&key),
-            (Some(id), MapKey::Common(key)) => self.partition_common.get_mut(&id)?.remove(key),
+        let (removed, value) = match (handle.partition_id(), HandleRef::from(handle)) {
+            (None, HandleRef::Int(key)) => self.ints.remove(&key),
+            (None, HandleRef::Common(key)) => self.common.remove(key),
+            (Some(id), HandleRef::Int(key)) => self.partition_ints.get_mut(&id)?.remove(&key),
+            (Some(id), HandleRef::Common(key)) => self.partition_common.get_mut(&id)?.remove(key),
         }?;
         if let Some(common) = removed.as_common_handle() {
             self.common_extra_bytes -= Self::COMMON_EXTRA + common.len();
@@ -969,11 +967,11 @@ impl<V: tidb_hack::MapValueLayout> MemAwareHandleMap<V> {
     /// Returns a value by source handle identity.
     #[must_use]
     pub fn get(&self, handle: &Handle) -> Option<&V> {
-        match MapKey::from_handle(handle) {
-            (None, MapKey::Int(key)) => self.ints.get(&key),
-            (Some(id), MapKey::Int(key)) => self.partition_ints.get(&id)?.get(&key),
-            (None, MapKey::Common(key)) => self.strs.get(key).map(|entry| &entry.value),
-            (Some(id), MapKey::Common(key)) => self
+        match (handle.partition_id(), HandleRef::from(handle)) {
+            (None, HandleRef::Int(key)) => self.ints.get(&key),
+            (Some(id), HandleRef::Int(key)) => self.partition_ints.get(&id)?.get(&key),
+            (None, HandleRef::Common(key)) => self.strs.get(key).map(|entry| &entry.value),
+            (Some(id), HandleRef::Common(key)) => self
                 .partition_strs
                 .get(&id)?
                 .get(key)
@@ -1004,7 +1002,7 @@ impl<V: tidb_hack::MapValueLayout> MemAwareHandleMap<V> {
                 None => &mut self.strs,
             };
             map.set_with_borrowed_key(StrHandleValue { handle, value }, |entry| {
-                let (_, MapKey::Common(key)) = MapKey::from_handle(&entry.handle) else {
+                let HandleRef::Common(key) = HandleRef::from(&entry.handle) else {
                     unreachable!("integer handles use a separate map");
                 };
                 key

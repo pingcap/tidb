@@ -9,6 +9,7 @@ use tidb_driver_error::panic_recovery::{as_std_error, ErrorGroupWithRecover};
 use tidb_goruntime::sync::Mutex;
 use tidb_lightning_membuf::{Limiter, Reservation};
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_ingestor_simplesst::{KVPair, KVReader, CONCURRENT_READER_BUFFER_SIZE_PER_CONC, DEFAULT_READ_BUFFER_SIZE};
 use tidb_objstore::storeapi::Storage;

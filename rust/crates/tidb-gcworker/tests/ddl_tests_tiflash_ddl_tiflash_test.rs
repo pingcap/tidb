@@ -270,7 +270,7 @@ fn test_tiflash_reorg_partition() {
     let regions = tk.session().mock_region_manager_for_test();
     // Go `s.store.GetRegionCache().PDClient()`: it encodes the keys, with the
     // keyspace's prefix under NextGen.
-    let pd_cli = tk.session().region_store();
+    let store = tk.session().region_store();
     let hook = {
         let done = Arc::clone(&done);
         let regions = Arc::clone(&regions);
@@ -289,14 +289,24 @@ fn test_tiflash_reorg_partition() {
                     let stores = regions.get_all_stores();
                     for definition in definitions.iter() {
                         let (start_key, end_key) = tidb_tablecodec::table_key::get_table_handle_key_range(definition.id);
-                        for region in pd_cli.pd_batch_scan_regions(&start_key, &end_key).unwrap() {
+                        let regions_of_range = store
+                            .pd_client()
+                            .unwrap()
+                            .batch_scan_regions(
+                                &tidb_gocontext::Context::background(),
+                                &[tidb_proto::pdpb::KeyRange { start_key, end_key }],
+                                0,
+                                Default::default(),
+                            )
+                            .unwrap();
+                        for region in regions_of_range {
                             // similar as storeHasEngineTiFlashLabel
                             for store in &stores {
                                 if store.labels.iter().any(|label| {
                                     label.key == tidb_placement::ENGINE_LABEL_KEY
                                         && label.value == tidb_placement::ENGINE_LABEL_TIFLASH
                                 }) {
-                                    regions.add_peer(region.id, store.id, 1);
+                                    regions.add_peer(region.meta.id, store.id, 1);
                                 }
                             }
                         }

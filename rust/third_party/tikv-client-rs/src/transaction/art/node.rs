@@ -269,23 +269,21 @@ impl ArtNode {
     /// The key byte at slot `index` of a node4 / node16, or the slot of key
     /// byte `index` in a node48.
     pub(crate) fn key_at(self, a: &ArtAllocator, index: usize) -> u8 {
-        let offset = match self.kind {
+        self.bytes(a)[self.keys_offset() + index]
+    }
+
+    fn keys_offset(self) -> usize {
+        match self.kind {
             NodeKind::Node4 => NODE4_KEYS,
             NodeKind::Node16 => NODE16_KEYS,
             NodeKind::Node48 => NODE48_KEYS,
             _ => panic!("node kind has no keys"),
-        };
-        self.bytes(a)[offset + index]
+        }
     }
 
     fn set_key_at(self, a: &mut ArtAllocator, index: usize, key: u8) {
-        let offset = match self.kind {
-            NodeKind::Node4 => NODE4_KEYS,
-            NodeKind::Node16 => NODE16_KEYS,
-            NodeKind::Node48 => NODE48_KEYS,
-            _ => panic!("node kind has no keys"),
-        };
-        self.bytes_mut(a)[offset + index] = key;
+        let offset = self.keys_offset() + index;
+        self.bytes_mut(a)[offset] = key;
     }
 
     fn present(self, a: &ArtAllocator, word: usize) -> u64 {

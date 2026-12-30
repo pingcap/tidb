@@ -94,6 +94,29 @@ fn write_uncompressed_frame<W: Write>(
     Ok(())
 }
 
+/// Gives `write_frame` each frame of one logical payload, and advances
+/// `sequence` for every frame it accepts.
+#[inline]
+fn write_frames(
+    sequence: &mut u8,
+    payload: &[u8],
+    mut write_frame: impl FnMut(&[u8; 4], &[u8]) -> Result<(), PacketError>,
+) -> Result<(), PacketError> {
+    let mut remaining = payload;
+    loop {
+        let frame_len = remaining.len().min(MaxPayloadLen);
+        let header = PacketHeader::new(frame_len, *sequence)?.encode();
+        write_frame(&header, &remaining[..frame_len])?;
+        *sequence = sequence.wrapping_add(1);
+        remaining = &remaining[frame_len..];
+        // A full frame always needs one more read to determine whether the
+        // logical packet continues, including when no bytes remain.
+        if frame_len < MaxPayloadLen {
+            return Ok(());
+        }
+    }
+}
+
 impl<W: Write> PacketWriter<W> {
     /// Creates a writer whose first packet has sequence number zero.
     pub fn new(inner: W) -> Self {
@@ -122,20 +145,8 @@ impl<W: Write> PacketWriter<W> {
     /// `PacketIO.WritePacket`), an exact multiple receives a final zero-length
     /// frame so the reader can distinguish it from a continuation.
     pub fn write_packet(&mut self, payload: &[u8]) -> Result<(), PacketError> {
-        let mut remaining = payload;
-        loop {
-            let frame_len = remaining.len().min(MaxPayloadLen);
-            let header = PacketHeader::new(frame_len, self.sequence)?.encode();
-            write_uncompressed_frame(&mut self.inner, &header, &remaining[..frame_len])?;
-            self.sequence = self.sequence.wrapping_add(1);
-            remaining = &remaining[frame_len..];
-
-            // A full frame always needs one more read to determine whether the
-            // logical packet continues, including when no bytes remain.
-            if frame_len < MaxPayloadLen {
-                return Ok(());
-            }
-        }
+        let inner = &mut self.inner;
+        write_frames(&mut self.sequence, payload, |header, body| write_uncompressed_frame(inner, header, body))
     }
 
     /// Flushes all encoded bytes to the underlying stream.
@@ -506,7 +517,9 @@ impl<W: Write> PacketIoWriter<W> {
 
     /// Writes one logical payload and its terminating frame.
     pub fn write_packet(&mut self, payload: &[u8]) -> Result<(), PacketError> {
-        self.write_logical_payload(payload)
+        self.flush_pending_frames()?;
+        let output = &mut self.output;
+        write_frames(&mut self.sequence, payload, |header, body| output.write_frame(header, body))
     }
 
     /// Accepts a logical packet into the connection's reusable frame buffer.
@@ -515,22 +528,16 @@ impl<W: Write> PacketIoWriter<W> {
     /// envelope buffer instead of introducing another queue.
     pub fn buffer_packet(&mut self, payload: &[u8]) -> Result<(), PacketError> {
         if !matches!(self.output, PacketOutput::Uncompressed(_)) {
-            return self.write_logical_payload(payload);
+            return self.write_packet(payload);
         }
         let headers = (payload.len() / MaxPayloadLen + 1).saturating_mul(4);
         self.framed.reserve(payload.len().saturating_add(headers));
-        let mut remaining = payload;
-        loop {
-            let frame_len = remaining.len().min(MaxPayloadLen);
-            self.framed
-                .extend_from_slice(&PacketHeader::new(frame_len, self.sequence)?.encode());
-            self.framed.extend_from_slice(&remaining[..frame_len]);
-            self.sequence = self.sequence.wrapping_add(1);
-            remaining = &remaining[frame_len..];
-            if frame_len < MaxPayloadLen {
-                return Ok(());
-            }
-        }
+        let framed = &mut self.framed;
+        write_frames(&mut self.sequence, payload, |header, body| {
+            framed.extend_from_slice(header);
+            framed.extend_from_slice(body);
+            Ok(())
+        })
     }
 
     fn flush_pending_frames(&mut self) -> Result<(), PacketError> {
@@ -547,35 +554,6 @@ impl<W: Write> PacketIoWriter<W> {
         result.map_err(PacketError::from)
     }
 
-    /// Writes several logical payloads as one uncompressed transport write.
-    ///
-    /// The server result path commonly has a metadata packet, one row packet,
-    /// and a terminal EOF to emit together.  Coalescing their headers and
-    /// bodies here keeps the packet sequence unchanged while avoiding one
-    /// `Write::write_all` (and, for the connection stream, one mutex lock) per
-    /// frame.  Compressed connections retain the incremental writer because
-    /// compression envelopes are themselves a transport boundary.
-    pub fn write_packets(&mut self, payloads: &[&[u8]]) -> Result<(), PacketError> {
-        if !matches!(self.output, PacketOutput::Uncompressed(_)) {
-            for payload in payloads {
-                self.write_logical_payload(payload)?;
-            }
-            return Ok(());
-        }
-
-        self.flush_pending_frames()?;
-        let sequence = self.sequence;
-        for payload in payloads {
-            self.buffer_packet(payload)?;
-        }
-        let result = self.flush_pending_frames();
-        if result.is_err() {
-            // Preserve write_packets' all-or-error sequence contract.
-            self.sequence = sequence;
-        }
-        result
-    }
-
     /// Writes Go `PacketIO.WritePacket`'s source-shaped buffer.
     ///
     /// The first four bytes are reserved for the packet header and are not
@@ -585,22 +563,7 @@ impl<W: Write> PacketIoWriter<W> {
         let payload = packet.get(4..).ok_or(PacketError::PacketBufferTooShort {
             length: packet.len(),
         })?;
-        self.write_logical_payload(payload)
-    }
-
-    fn write_logical_payload(&mut self, payload: &[u8]) -> Result<(), PacketError> {
-        self.flush_pending_frames()?;
-        let mut remaining = payload;
-        loop {
-            let frame_len = remaining.len().min(MaxPayloadLen);
-            let header = PacketHeader::new(frame_len, self.sequence)?.encode();
-            self.output.write_frame(&header, &remaining[..frame_len])?;
-            self.sequence = self.sequence.wrapping_add(1);
-            remaining = &remaining[frame_len..];
-            if frame_len < MaxPayloadLen {
-                return Ok(());
-            }
-        }
+        self.write_packet(payload)
     }
 
     /// Flushes buffered bytes to the underlying stream.

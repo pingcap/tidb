@@ -184,20 +184,38 @@ pub(crate) fn internal_ddl_source() -> tidb_kv::RequestSource {
     }
 }
 
+/// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
+pub(crate) fn internal_ddl_ctx() -> tidb_gocontext::Context {
+    tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL)
+}
+
+/// Go `ddlCtx.jobContext(jobID).ddlJobSourceType()`.
+fn ddl_job_source_type(job_id: JobKey) -> String {
+    JOB_CTX_MAP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&job_id)
+        .map(|ctx| ctx.tp.clone())
+        .unwrap_or_default()
+        .into()
+}
+
 /// Go `kv.WithInternalSourceAndTaskType(ctx, jobContext.ddlJobSourceType(),
-/// kvutil.ExplicitTypeDDL)`: the source of the job's backfill reads and
-/// writes (`BackfillData`, `GetRangeEndKey`, `getTableRange`).
-pub(crate) fn backfill_request_source(job: JobKey) -> tidb_kv::RequestSource {
+/// kvutil.ExplicitTypeDDL)`: the context of a backfill batch.
+pub(crate) fn backfill_ctx(job_id: JobKey) -> tidb_gocontext::Context {
+    tidb_kv::with_internal_source_and_task_type(
+        &tidb_gocontext::Context::background(),
+        &ddl_job_source_type(job_id),
+        tikv_client::util::EXPLICIT_TYPE_DDL,
+    )
+}
+
+/// The same source of the job's snapshot reads (`GetRangeEndKey`,
+/// `getTableRange`).
+pub(crate) fn backfill_request_source(job_id: JobKey) -> tidb_kv::RequestSource {
     tidb_kv::RequestSource {
         internal: true,
-        // Go `ddlCtx.jobContext(jobID).ddlJobSourceType()`.
-        source_type: JOB_CTX_MAP
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&job)
-            .map(|ctx| ctx.tp.clone())
-            .unwrap_or_default()
-            .into(),
+        source_type: ddl_job_source_type(job_id).into(),
         explicit_source_type: tikv_client::util::EXPLICIT_TYPE_DDL.to_owned(),
     }
 }
@@ -376,12 +394,12 @@ pub struct SchemaVersionManager {
     unlocked: tidb_goruntime::sync::Condvar,
     /// Go `lockOwner`: the job ID holding the lock.
     lock_owner: std::sync::atomic::AtomicI64,
-    store: std::sync::Arc<dyn tidb_meta::MetaStore>,
+    store: std::sync::Arc<dyn tidb_kv::kv_storage::Storage>,
 }
 
 impl SchemaVersionManager {
     /// Go `newSchemaVersionManager`.
-    pub fn new(store: std::sync::Arc<dyn tidb_meta::MetaStore>) -> Self {
+    pub fn new(store: std::sync::Arc<dyn tidb_kv::kv_storage::Storage>) -> Self {
         Self {
             schema_version_mu: Mutex::new(None),
             unlocked: tidb_goruntime::sync::Condvar::new(),
@@ -396,17 +414,12 @@ impl SchemaVersionManager {
         self.lock_schema_version(job_id);
         let start = Instant::now();
         let mut schema_version = 0;
-        let result = self.store.run_in_new_txn(
-            &tidb_gocontext::Context::background(),
-            tidb_kv::INTERNAL_TXN_DDL,
-            true,
-            &mut |txn| {
-                schema_version = tidb_meta::transaction::Mutator::new(txn).gen_schema_version()?;
-                Ok(())
-            },
-        );
+        let result = tidb_kv::run_in_new_txn(&internal_ddl_ctx(), &*self.store, true, |_, txn| {
+            schema_version = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).gen_schema_version()?;
+            Ok(())
+        });
         tidb_metrics::ddl::observe_ddl_worker_operation("incr_schema_ver", "*", "*", start);
-        result.map(|()| schema_version)
+        result.map(|()| schema_version).map_err(|error| error.to_string())
     }
 
     /// Go `lockSchemaVersion`: a job that already holds the lock (a
@@ -452,33 +465,15 @@ impl std::fmt::Debug for SchemaVersionManager {
 #[cfg(test)]
 mod schema_version_manager_tests {
     use super::SchemaVersionManager;
-    use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
-
-    /// A store whose every transaction sees one counter (Go's
-    /// `GenSchemaVersion` in `kv.RunInNewTxn`).
-    struct CounterStore(AtomicI64);
-
-    impl tidb_meta::MetaStore for CounterStore {
-        fn run_in_new_txn(
-            &self,
-            _: &tidb_gocontext::Context,
-            _: &str,
-            _: bool,
-            _: &mut dyn FnMut(&mut dyn tidb_meta::transaction::MetaTransaction) -> Result<(), tidb_meta::MetaError>,
-        ) -> Result<(), String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
 
     /// Go `lockSchemaVersion` / `unlockSchemaVersion`: a second job waits
     /// until the first unlocks; the holder takes it again freely (a
     /// multi-schema change), and an unlock by a non-holder does nothing.
     #[test]
     fn one_job_holds_the_schema_version_until_it_unlocks() {
-        let manager = Arc::new(SchemaVersionManager::new(Arc::new(CounterStore(AtomicI64::new(0)))));
+        let manager = Arc::new(SchemaVersionManager::new(Arc::new(crate::job_txn::UnusedStore)));
         manager.lock_schema_version(1);
         manager.lock_schema_version(1);
         let (tx, rx) = tidb_goruntime::chan::unbounded();

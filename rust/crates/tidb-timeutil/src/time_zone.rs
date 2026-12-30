@@ -18,50 +18,12 @@ use std::fmt;
 use std::sync::Once;
 use tidb_goruntime::sync::RwLock;
 
-use chrono::{Local, Offset, TimeZone as _, Utc};
+use chrono::Utc;
 use tidb_go_zoneinfo::Location;
 
 use super::ERR_UNKNOWN_TIME_ZONE;
 use tidb_datatype::SessionTimeZone;
 use tidb_terror::TerrorError;
-
-/// The Rust shape of Go's `*time.Location`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TimeZone {
-    /// Go `time.Local` — the process-local zone (`"System"` to MySQL).
-    Local,
-    /// An IANA zone (Go `time.LoadLocation`).
-    Named(Location),
-    /// Go `time.FixedZone(name, offset)`.
-    Fixed {
-        /// The zone's display name; empty for pure-offset zones.
-        name: String,
-        /// Seconds east of UTC.
-        offset_secs: i32,
-    },
-}
-
-/// Go passes the one `*time.Location` around; the datum layer has its own shape
-/// of it, [`SessionTimeZone`].
-impl From<TimeZone> for SessionTimeZone {
-    fn from(zone: TimeZone) -> Self {
-        match zone {
-            TimeZone::Local => Self::Local,
-            TimeZone::Named(zone) => Self::Named(zone),
-            TimeZone::Fixed { name, offset_secs } => Self::Fixed { name: name.into(), offset_secs },
-        }
-    }
-}
-
-impl From<SessionTimeZone> for TimeZone {
-    fn from(zone: SessionTimeZone) -> Self {
-        match zone {
-            SessionTimeZone::Local => Self::Local,
-            SessionTimeZone::Named(zone) => Self::Named(zone),
-            SessionTimeZone::Fixed { name, offset_secs } => Self::Fixed { name: name.into_owned(), offset_secs },
-        }
-    }
-}
 
 /// Error mirroring the source's `fmt.Errorf` failures (`GetSystemTZ`,
 /// `LoadLocation`); the SQL-typed unknown-timezone error is
@@ -163,55 +125,35 @@ pub fn infer_system_tz() -> String {
     "UTC".to_string()
 }
 
-/// Loads a [`TimeZone`] by IANA name (Go `LoadLocation`; `"System"` is the
+/// Loads a [`SessionTimeZone`] by IANA name (Go `LoadLocation`; `"System"` is the
 /// local zone).
-pub fn load_location(name: &str) -> Result<TimeZone, TimeZoneError> {
+pub fn load_location(name: &str) -> Result<SessionTimeZone, TimeZoneError> {
     match name {
-        "" | "UTC" => return Ok(TimeZone::Named(Location::UTC)),
-        "Local" | "System" => return Ok(TimeZone::Local),
+        "" | "UTC" => return Ok(SessionTimeZone::Named(Location::UTC)),
+        "Local" | "System" => return Ok(SessionTimeZone::Local),
         _ => {}
     }
     Location::load(name)
-        .map(TimeZone::Named)
+        .map(SessionTimeZone::Named)
         .map_err(|_| TimeZoneError(format!("invalid name for timezone {name}")))
 }
 
 /// Returns TiDB's global timezone location (Go `SystemLocation`), the local
 /// zone if `systemTZ` doesn't resolve.
-pub fn system_location() -> TimeZone {
+pub fn system_location() -> SessionTimeZone {
     let name = SYSTEM_TZ.read().unwrap();
-    load_location(name.as_deref().unwrap_or("System")).unwrap_or(TimeZone::Local)
-}
-
-/// Returns the timezone name and its offset in seconds at the present moment
-/// (Go `Zone`); the local zone reports as `"System"` for MySQL compatibility.
-pub fn zone(loc: &TimeZone) -> (String, i64) {
-    match loc {
-        TimeZone::Local => (
-            "System".to_string(),
-            i64::from(Local::now().offset().fix().local_minus_utc()),
-        ),
-        TimeZone::Named(tz) => {
-            let offset = tz
-                .offset_from_utc_datetime(&Utc::now().naive_utc())
-                .fix()
-                .local_minus_utc();
-            (tz.name().to_string(), i64::from(offset))
-        }
-        TimeZone::Fixed { name, offset_secs } => (name.clone(), i64::from(*offset_secs)),
-    }
+    load_location(name.as_deref().unwrap_or("System")).unwrap_or(SessionTimeZone::Local)
 }
 
 /// Returns the zone name, or `"+08:00"`-style offset text when the name is
 /// empty, "including seconds when nonzero" (Go master `ZoneName`). As in the
 /// source, a *named* fixed zone returns its name directly, which may not be
 /// re-parsable by [`parse_time_zone`].
-pub fn zone_name(loc: &TimeZone) -> String {
+pub fn zone_name(loc: &SessionTimeZone) -> String {
     let offset = match loc {
-        TimeZone::Local => return "System".to_owned(),
-        TimeZone::Named(tz) => return tz.name().to_owned(),
-        TimeZone::Fixed { name, .. } if !name.is_empty() => return name.clone(),
-        TimeZone::Fixed { offset_secs, .. } => i64::from(*offset_secs),
+        SessionTimeZone::Local => return "System".to_owned(),
+        SessionTimeZone::Fixed { name, offset_secs } if name.is_empty() => i64::from(*offset_secs),
+        zone => return zone.name().to_owned(),
     };
     let (sign, offset) = if offset < 0 {
         ('-', -offset)
@@ -230,12 +172,12 @@ pub fn zone_name(loc: &TimeZone) -> String {
 /// Constructs a timezone by name when set (daylight saving handled by the
 /// named zone), otherwise by the offset in seconds east of UTC (Go
 /// `ConstructTimeZone`).
-pub fn construct_time_zone(name: &str, offset_secs: i32) -> Result<TimeZone, TimeZoneError> {
+pub fn construct_time_zone(name: &str, offset_secs: i32) -> Result<SessionTimeZone, TimeZoneError> {
     if !name.is_empty() {
         return load_location(name);
     }
-    Ok(TimeZone::Fixed {
-        name: String::new(),
+    Ok(SessionTimeZone::Fixed {
+        name: "".into(),
         offset_secs,
     })
 }
@@ -262,7 +204,7 @@ pub fn within_day_time_period(
 
 /// Parses a time-zone string: `SYSTEM`, an IANA name, or a `'+10:00'`-style
 /// offset within `[-12:59, +14:00]` (Go `ParseTimeZone`).
-pub fn parse_time_zone(s: &str) -> Result<TimeZone, TerrorError> {
+pub fn parse_time_zone(s: &str) -> Result<SessionTimeZone, TerrorError> {
     if s.eq_ignore_ascii_case("SYSTEM") {
         return Ok(system_location());
     }
@@ -287,8 +229,8 @@ pub fn parse_time_zone(s: &str) -> Result<TimeZone, TerrorError> {
             } else {
                 secs as i32
             };
-            return Ok(TimeZone::Fixed {
-                name: String::new(),
+            return Ok(SessionTimeZone::Fixed {
+                name: "".into(),
                 offset_secs: offset,
             });
         }
@@ -316,6 +258,7 @@ fn parse_duration_hms(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone as _;
     use tidb_goruntime::sync::Mutex;
 
     // $TZ and the system-tz global are process-wide; serialize the tests that
@@ -343,15 +286,15 @@ mod tests {
         std::env::set_var("TZ", "Asia/Shanghai");
         store_system_tz(&infer_system_tz());
         assert_eq!(get_system_tz().unwrap(), "Asia/Shanghai");
-        assert_eq!(zone(&system_location()).0, "Asia/Shanghai");
+        assert_eq!(system_location().zone().0, "Asia/Shanghai");
 
         std::env::set_var("TZ", "UTC");
         store_system_tz(&infer_system_tz());
-        assert_eq!(zone(&system_location()).0, "UTC");
+        assert_eq!(system_location().zone().0, "UTC");
 
         std::env::set_var("TZ", "");
         store_system_tz(&infer_system_tz());
-        assert_eq!(zone(&system_location()).0, "UTC");
+        assert_eq!(system_location().zone().0, "UTC");
         std::env::remove_var("TZ");
     }
 
@@ -398,7 +341,7 @@ mod tests {
         ];
         for (name, want_offset) in cases {
             let loc = parse_time_zone(name).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let (_, offset) = zone(&loc);
+            let (_, offset) = loc.zone();
             assert_eq!(offset, *want_offset, "{name}");
         }
 
@@ -420,19 +363,19 @@ mod tests {
         };
         assert_eq!(
             load_location("utc").ok(),
-            opens("utc").then(|| TimeZone::Named(Location::load("utc").unwrap()))
+            opens("utc").then(|| SessionTimeZone::Named(Location::load("utc").unwrap()))
         );
         assert_eq!(
             load_location("asia/shanghai").ok(),
             opens("asia/shanghai")
-                .then(|| TimeZone::Named(Location::load("asia/shanghai").unwrap()))
+                .then(|| SessionTimeZone::Named(Location::load("asia/shanghai").unwrap()))
         );
         assert!(load_location("../zoneinfo/UTC").is_err());
         assert!(load_location("no_such/zone").is_err());
         let _guard = ENV_LOCK.lock().unwrap();
         store_system_tz("Asia/Tokyo");
         if opens("utc") {
-            assert_eq!(zone(&parse_time_zone("utc").unwrap()).1, 0);
+            assert_eq!(parse_time_zone("utc").unwrap().zone().1, 0);
         } else {
             assert_eq!(
                 parse_time_zone("utc").unwrap_err().code(),
@@ -444,24 +387,24 @@ mod tests {
     /// Source: `pkg/util/timeutil/time_zone_test.go::TestZoneName`.
     #[test]
     fn test_zone_name() {
-        assert_eq!(zone_name(&TimeZone::Named(Location::UTC)), "UTC");
+        assert_eq!(zone_name(&SessionTimeZone::Named(Location::UTC)), "UTC");
         assert_eq!(
-            zone_name(&TimeZone::Fixed {
-                name: String::new(),
+            zone_name(&SessionTimeZone::Fixed {
+                name: "".into(),
                 offset_secs: 8 * 3600 + 30 * 60
             }),
             "+08:30"
         );
         assert_eq!(
-            zone_name(&TimeZone::Fixed {
-                name: String::new(),
+            zone_name(&SessionTimeZone::Fixed {
+                name: "".into(),
                 offset_secs: -(6 * 3600 + 15 * 60)
             }),
             "-06:15"
         );
         assert_eq!(
-            zone_name(&TimeZone::Fixed {
-                name: String::new(),
+            zone_name(&SessionTimeZone::Fixed {
+                name: "".into(),
                 offset_secs: 0
             }),
             "+00:00"
@@ -472,13 +415,13 @@ mod tests {
             (8 * 3600 + 30 * 60 + 45, "+08:30:45"),
             (-(6 * 3600 + 15 * 60 + 45), "-06:15:45"),
         ] {
-            assert_eq!(zone_name(&TimeZone::Fixed { name: String::new(), offset_secs }), expected);
+            assert_eq!(zone_name(&SessionTimeZone::Fixed { name: "".into(), offset_secs }), expected);
             // Go: an unnamed zone's name parses back to its offset.
-            assert_eq!(zone(&parse_time_zone(expected).unwrap()).1, i64::from(offset_secs), "{expected}");
+            assert_eq!(parse_time_zone(expected).unwrap().zone().1, i64::from(offset_secs), "{expected}");
         }
         assert_eq!(
-            zone_name(&TimeZone::Fixed {
-                name: "UTC+8".to_string(),
+            zone_name(&SessionTimeZone::Fixed {
+                name: "UTC+8".into(),
                 offset_secs: 8 * 3600
             }),
             "UTC+8"
@@ -488,20 +431,19 @@ mod tests {
     /// Source: `pkg/util/timeutil/time_zone_test.go::TestConstructTimeZone`.
     #[test]
     fn test_construct_time_zone() {
-        use chrono::TimeZone as _;
 
-        let to_utc = |loc: &TimeZone, y: i32, mo: u32, d: u32, h: u32| -> chrono::DateTime<Utc> {
+        let to_utc = |loc: &SessionTimeZone, y: i32, mo: u32, d: u32, h: u32| -> chrono::DateTime<Utc> {
             let naive = chrono::NaiveDate::from_ymd_opt(y, mo, d)
                 .unwrap()
                 .and_hms_opt(h, 0, 0)
                 .unwrap();
             match loc {
-                TimeZone::Fixed { offset_secs, .. } => {
+                SessionTimeZone::Fixed { offset_secs, .. } => {
                     let off = chrono::FixedOffset::east_opt(*offset_secs).unwrap();
                     off.from_local_datetime(&naive).unwrap().with_timezone(&Utc)
                 }
-                TimeZone::Named(tz) => tz.from_local_datetime(&naive).unwrap().with_timezone(&Utc),
-                TimeZone::Local => unreachable!(),
+                SessionTimeZone::Named(tz) => tz.from_local_datetime(&naive).unwrap().with_timezone(&Utc),
+                SessionTimeZone::Local => unreachable!(),
             }
         };
 

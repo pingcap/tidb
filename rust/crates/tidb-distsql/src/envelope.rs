@@ -119,67 +119,6 @@ impl RequestEnvelope {
         }
     }
 
-    /// Compatibility projection for shape-only callers.
-    ///
-    /// The canonical [`crate::RequestBuilder`] preserves source mutation order
-    /// by applying the small-limit rule in `set_dag_request` and the ordered
-    /// scan rule in `build`. This helper retains the older combined projection
-    /// for callers that do not own a builder.
-    ///
-    /// The projection has two source rules:
-    ///
-    /// * a one-executor ordered scan at the default session concurrency is
-    ///   reduced to two workers;
-    /// * a small limit on a plain scan or push-down index lookup uses one
-    ///   worker per key-range partition (or one when ranges are unset).
-    ///
-    /// Explicit session concurrency is preserved except where the source DAG
-    /// policy itself has already selected the minimal small-limit value.
-    #[must_use]
-    pub fn effective_concurrency(&self, default_concurrency: u64) -> u64 {
-        // Shape-only callers have no session-projection step, so zero uses the
-        // supplied session default here. RequestBuilder itself does not do
-        // this defaulting in Build.
-        let mut concurrency = if self.concurrency == 0 {
-            default_concurrency
-        } else {
-            self.concurrency
-        };
-
-        if self.executors.len() == 1
-            && self.keep_order
-            && concurrency == default_concurrency
-            && self.executors[0].kind.is_simple_scan()
-        {
-            concurrency = 2;
-        }
-
-        if self.executors.len() >= 2 {
-            let second = self.executors[1];
-            let small_limit = second
-                .limit
-                .is_some_and(|limit| limit < ESTIMATED_REGION_ROW_COUNT);
-            let index_lookup_pushdown = second
-                .parent_index
-                .filter(|index| *index > 0)
-                .and_then(|index| self.executors.get(index))
-                .is_some_and(|executor| executor.kind == ExecutorKind::IndexLookup);
-            let minimal_concurrency =
-                small_limit && (self.executors.len() == 2 || index_lookup_pushdown);
-            if minimal_concurrency {
-                // `SetDAGRequest` chooses the partition count before
-                // `SetFromSessionVars` applies the session upper bound. The
-                // final value therefore cannot exceed that bound.
-                concurrency = self.partition_count.max(1) as u64;
-                if default_concurrency != 0 {
-                    concurrency = concurrency.min(default_concurrency);
-                }
-            }
-        }
-
-        concurrency
-    }
-
     /// Returns the concurrency selected immediately by Go `SetDAGRequest`.
     ///
     /// This is intentionally separate from final `Build` policy because
@@ -216,12 +155,6 @@ impl RequestEnvelope {
             && row_count_upper_bound.is_none_or(|bound| second.limit.is_some_and(|limit| bound > limit));
         (small_limit && (scan_limit || (self.executors.len() > 2 && index_lookup_pushdown)))
             .then_some(partition_count.max(1) as u64)
-    }
-
-    /// Applies the only DAG rule owned by Go `Build` itself.
-    #[must_use]
-    pub fn build_concurrency(&self, current: u64, default_concurrency: u64) -> u64 {
-        build_dag_concurrency(self.is_single_scan(), self.keep_order, current, default_concurrency)
     }
 
     pub(crate) fn is_single_scan(&self) -> bool {

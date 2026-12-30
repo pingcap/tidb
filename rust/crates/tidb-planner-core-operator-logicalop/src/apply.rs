@@ -51,7 +51,7 @@ use tidb_expr::column::{Column, CorrelatedColumn};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_funcdep::FdSet;
 use tidb_intset::FastIntSet;
 use crate::correlated_misc::extract_correlated_cols_4_logical_plan;
@@ -88,7 +88,7 @@ impl LogicalApply {
 
     /// Go `LogicalApply.Init(ctx, offset)` (`logical_apply.go:50`).
     #[must_use]
-    pub fn new(base: BaseLogicalPlan, join_type: LogicalJoinType) -> Self {
+    pub fn new(base: BaseLogicalPlan, join_type: JoinType) -> Self {
         Self {
             join: LogicalJoin::new(base, join_type),
             cor_cols: Vec::new(),
@@ -146,7 +146,7 @@ impl LogicalApply {
         allow_eliminate_apply
             && !self.is_lateral
             && right_cols_empty
-            && matches!(self.join.join_type, LogicalJoinType::LeftOuter)
+            && matches!(self.join.join_type, JoinType::LeftOuter)
     }
 
     /// The part of Go `LogicalApply.PruneColumns` between its two children
@@ -230,16 +230,16 @@ impl LogicalApply {
         if self.is_lateral
             && matches!(
                 self.join.join_type,
-                LogicalJoinType::Inner | LogicalJoinType::LeftOuter
+                JoinType::Inner | JoinType::LeftOuter
             )
         {
             row_count = lateral_row_count.unwrap_or_else(|| left.row_count() * right.row_count());
-            if matches!(self.join.join_type, LogicalJoinType::LeftOuter) {
+            if matches!(self.join.join_type, JoinType::LeftOuter) {
                 row_count = row_count.max(left.row_count());
             }
         } else if matches!(
             self.join.join_type,
-            LogicalJoinType::Semi | LogicalJoinType::AntiSemi
+            JoinType::Semi | JoinType::AntiSemi
         ) {
             row_count *= SELECTION_FACTOR;
         }
@@ -250,7 +250,7 @@ impl LogicalApply {
             .collect();
         if matches!(
             self.join.join_type,
-            LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
         ) {
             if let Some(marker) = self_schema.columns.last() {
                 ndvs.retain(|(id, _)| *id != marker.unique_id);
@@ -271,7 +271,7 @@ impl LogicalApply {
     /// Go `LogicalApply.getGroupNDVs`.
     fn get_group_ndvs<'s>(&self, child_stats: &'s [StatsInfo]) -> &'s [tidb_planner_property::stats_info::GroupNdv] {
         match self.join.join_type {
-            LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi | LogicalJoinType::LeftOuter => {
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi | JoinType::LeftOuter => {
                 child_stats[0].group_ndvs()
             }
             _ => &[],
@@ -288,7 +288,7 @@ impl LogicalApply {
         if !self.is_lateral
             || !matches!(
                 self.join.join_type,
-                LogicalJoinType::Inner | LogicalJoinType::LeftOuter
+                JoinType::Inner | JoinType::LeftOuter
             )
         {
             return false;
@@ -308,9 +308,9 @@ impl LogicalApply {
     pub const fn col_groups_outer_side(&self) -> bool {
         matches!(
             self.join.join_type,
-            LogicalJoinType::LeftOuter
-                | LogicalJoinType::LeftOuterSemi
-                | LogicalJoinType::AntiLeftOuterSemi
+            JoinType::LeftOuter
+                | JoinType::LeftOuterSemi
+                | JoinType::AntiLeftOuterSemi
         )
     }
 
@@ -325,7 +325,7 @@ impl LogicalApply {
     pub fn can_pull_up_agg(&self, outer_schema: &Schema) -> bool {
         if !matches!(
             self.join.join_type,
-            LogicalJoinType::Inner | LogicalJoinType::LeftOuter
+            JoinType::Inner | JoinType::LeftOuter
         ) {
             return false;
         }
@@ -397,15 +397,15 @@ impl LogicalApply {
             })
             .collect();
         match join.join_type {
-            LogicalJoinType::Inner => join.extract_fd_for_inner_join(equivs, ctx),
-            LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter => join.extract_fd_for_outer_join(equivs, ctx),
-            LogicalJoinType::Semi => join.extract_fd_for_semi_join(equivs, ctx),
+            JoinType::Inner => join.extract_fd_for_inner_join(equivs, ctx),
+            JoinType::LeftOuter | JoinType::RightOuter => join.extract_fd_for_outer_join(equivs, ctx),
+            JoinType::Semi => join.extract_fd_for_semi_join(equivs, ctx),
             // "Only an uncorrelated, condition-free outer semi apply (i.e. an
             // uncorrelated EXISTS/NOT EXISTS) appends a boolean column whose
             // value is constant for the whole statement. Conditional outer
             // semi applies (for example scalarized IN/NOT IN) depend on the
             // current outer row."
-            LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
                 if self.cor_cols.is_empty()
                     && extract_correlated_cols_4_logical_plan(inner_plan).is_empty()
                     && join.equal_conditions.is_empty()

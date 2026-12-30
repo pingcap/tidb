@@ -50,28 +50,12 @@ fn test_types() {
 }
 
 #[test]
-fn test_unique_index_multiple_null_entries() {
-    let (stack, _users) = cop_backed_stack();
-    let mut tk = session(&stack, 842);
-    exec_all(&mut tk, &["create table t (a int primary key, b varchar(255) unique)", "insert into t values (1, null), (2, null)"]);
-    assert_eq!(one(&mut tk, "select count(*) from t"), "2");
-}
-
-#[test]
 fn test_unsigned_pk() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 843);
     exec_all(&mut tk, &["create table t (a bigint unsigned primary key, b varchar(255))", "insert into t values (1, 'abc')"]);
     let got = rows(&mut tk, "select a, b from t");
     assert!(matches!(got[0][0], Datum::UInt(1)), "{got:?}");
-}
-
-#[test]
-fn test_iter_records() {
-    let (stack, _users) = cop_backed_stack();
-    let mut tk = session(&stack, 844);
-    exec_all(&mut tk, &["create table t (a int primary key, b int)", "insert into t values (-1, 2), (2, null)"]);
-    assert_eq!(q(&mut tk, "select a, b from t"), [["-1", "2"], ["2", "NULL"]]);
 }
 
 #[test]

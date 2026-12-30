@@ -330,15 +330,13 @@ fn locate_key_partition<S: crate::generated_column::GeneratedColumnSlot>(
     names: &[String],
     num: u64,
 ) -> Result<usize, RoutingError> {
-    debug_assert!(num > 0, "DDL rejects PARTITIONS 0 before routing");
-    let mut hash = crc32fast::Hasher::new();
-    for name in names {
+    let values = names.iter().map(|name| {
         let offset = crate::generated_column::offset_of(columns, name).ok_or_else(|| {
             RoutingError::Conversion(format!("partition column '{name}' no longer exists"))
         })?;
-        update_key_partition_hash(&mut hash, row.get(offset).unwrap_or(&Datum::Null))?;
-    }
-    Ok((hash.finalize() as u64 % num) as usize)
+        Ok(row.get(offset).unwrap_or(&Datum::Null))
+    });
+    key_partition_of(values, num)
 }
 
 /// The pure KEY router is shared by write routing and exact point pruning.
@@ -346,10 +344,17 @@ pub fn locate_key_partition_for_tuple(
     tuple: &[Datum],
     num: u64,
 ) -> Result<usize, RoutingError> {
+    key_partition_of(tuple.iter().map(Ok), num)
+}
+
+fn key_partition_of<'a>(
+    values: impl Iterator<Item = Result<&'a Datum, RoutingError>>,
+    num: u64,
+) -> Result<usize, RoutingError> {
     debug_assert!(num > 0, "DDL rejects PARTITIONS 0 before routing");
     let mut hash = crc32fast::Hasher::new();
-    for value in tuple {
-        update_key_partition_hash(&mut hash, value)?;
+    for value in values {
+        update_key_partition_hash(&mut hash, value?)?;
     }
     Ok((hash.finalize() as u64 % num) as usize)
 }
@@ -461,7 +466,7 @@ pub(crate) fn range_columns_tuple_cmp(
             RangeColumnBound::MaxValue => return Ok(Ordering::Less),
             RangeColumnBound::Value(bound) => {
                 let order =
-                    tidb_expr::compare_datums_with_collation(value, bound, field_type.collation())
+                    tidb_expr::compare_datums(value, bound, field_type.collation())
                         .map_err(RoutingError::Eval)?;
                 if order != Ordering::Equal {
                     return Ok(order);
@@ -1099,7 +1104,7 @@ pub fn partition_expr_build_ctx() -> tidb_exprstatic::EvalContext {
                 .with_ignore_zero_in_date_err(true)
                 .with_ignore_invalid_date_err(true),
         ),
-        with_err_level_map(tidb_errctx::LevelMap::strict().with_level(
+        with_err_level_map(tidb_errctx::LevelMap::strict().with_err_group_level(
             tidb_errctx::ErrGroup::Truncate,
             tidb_errctx::Level::Ignore,
         )),

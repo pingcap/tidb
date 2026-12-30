@@ -39,7 +39,7 @@ use tidb_expr::schema::Schema;
 
 use tidb_planner_core_base::PlanIdAllocator;
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 
 use tidb_planner_core_operator_logicalop::aggregation::{LogicalAggregation, AGG_FUNC_MAX};
 use tidb_planner_core_operator_logicalop::cte::{CteClass, LogicalCTE};
@@ -292,7 +292,7 @@ fn a_sequence_refuses_to_cross_a_multi_child_operator() {
     let join = with_children(
         LogicalPlan::Join(Box::new(LogicalJoin::new(
             base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-            LogicalJoinType::Inner,
+            JoinType::Inner,
         ))),
         vec![data_source(&allocator, &[1]), data_source(&allocator, &[2])],
     );
@@ -826,7 +826,7 @@ fn only_an_enumerated_tiflash_path_refuses_the_derivation() {
             row_number_window(&allocator, "row_number", source),
         )
     };
-    let table = tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
+    let table = tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
 
     let replica_only = derive_top_n(&ctx, plan(vec![table.clone().into()]));
     assert_eq!(kind(&replica_only.children()[0].children()[0]), "TopN");
@@ -834,7 +834,7 @@ fn only_an_enumerated_tiflash_path_refuses_the_derivation() {
 
     let tiflash_path = derive_top_n(
         &ctx,
-        plan(vec![table.into(), tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]),
+        plan(vec![table.into(), tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]),
     );
     assert_eq!(kind(&tiflash_path.children()[0].children()[0]), "DataSource");
     tiflash_path.dismantle();
@@ -1033,7 +1033,7 @@ fn a_childless_join_panics_when_eliminating_outer_joins_like_go() {
     let ctx = test_context(&allocator);
     let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1]))),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     )));
 
     // Go `tryToEliminateOuterJoin` indexes `Children()[1^innerChildIdx]` and
@@ -1066,7 +1066,7 @@ fn a_selection_over_a_childless_outer_join_panics_when_converting_like_go() {
     let ctx = test_context(&allocator);
     let mut join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     );
     // Go's early gate requires a non-empty condition set before it indexes
     // the join children.
@@ -1094,7 +1094,7 @@ fn a_schemaless_left_child_panics_when_rewriting_semi_join_like_go() {
     };
     let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", None),
-        LogicalJoinType::Semi,
+        JoinType::Semi,
     )));
     let join = with_children(
         plan,

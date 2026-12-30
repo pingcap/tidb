@@ -501,7 +501,7 @@ impl TopNChunkHeap {
     }
 
     /// Go `compareRow`: the by-item order of two rows, from their cells.
-    fn compare(&self, a: Row<'_>, b: Row<'_>) -> Result<Ordering, ExecError> {
+    fn compare_row(&self, a: Row<'_>, b: Row<'_>) -> Result<Ordering, ExecError> {
         self.row_order.compare(a, b)
     }
 
@@ -518,14 +518,14 @@ impl TopNChunkHeap {
 
     /// Go `keyColumnsCompare`: the by-item order of two stored rows.
     pub fn key_columns_compare(&mut self, i: RowPtr, j: RowPtr) -> Ordering {
-        let compared = self.compare(self.stored_row(i), self.stored_row(j));
+        let compared = self.compare_row(self.stored_row(i), self.stored_row(j));
         self.recorded(compared)
     }
 
     /// Go `TopNExec.greaterRow`: strictly greater in by-item order. EQUAL is
     /// FALSE, which is what keeps a tie from evicting the incumbent.
     pub fn greater_row(&mut self, a: Row<'_>, b: Row<'_>) -> bool {
-        let compared = self.compare(a, b);
+        let compared = self.compare_row(a, b);
         self.recorded(compared) == Ordering::Greater
     }
 
@@ -606,7 +606,7 @@ impl TopNChunkHeap {
     /// Go `update`: a row strictly smaller than the heap's max evicts it, and
     /// the root is sifted back down.
     pub fn update(&mut self, new_row: Row<'_>) {
-        let compared = self.compare(self.stored_row(self.row_ptrs[0]), new_row);
+        let compared = self.compare_row(self.stored_row(self.row_ptrs[0]), new_row);
         if self.recorded(compared) == Ordering::Greater {
             // Evict heap max, keep the next row.
             let ptr = self.append_row(new_row);
@@ -801,7 +801,7 @@ impl TopNChunkHeap {
         // Go `slices.SortFunc(rowPtrs, keyColumnsCompare)`: the unstable
         // pdqsort, whose tie layout beyond 12 rows is its own.
         tidb_goruntime::go_pdqsort::go_sort_func_by(&mut order, |&a, &b| {
-            match self.compare(self.stored_row(ptrs[a]), self.stored_row(ptrs[b])) {
+            match self.compare_row(self.stored_row(ptrs[a]), self.stored_row(ptrs[b])) {
                 Ok(cmp) => cmp,
                 Err(err) => {
                     if sort_err.is_none() {

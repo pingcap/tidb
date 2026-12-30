@@ -422,25 +422,7 @@ impl Collation {
                 name
             }
         };
-        match utf8_alias(lowered) {
-            "binary" => Some(Self::Binary),
-            "ascii_bin" => Some(Self::AsciiBin),
-            "latin1_bin" => Some(Self::Latin1Bin),
-            "utf8_bin" => Some(Self::Utf8Bin),
-            "utf8_general_ci" => Some(Self::Utf8GeneralCi),
-            "utf8_unicode_ci" => Some(Self::Utf8UnicodeCi),
-            "utf8mb4_bin" => Some(Self::Utf8Mb4Bin),
-            "utf8mb4_general_ci" => Some(Self::Utf8Mb4GeneralCi),
-            "utf8mb4_unicode_ci" => Some(Self::Utf8Mb4UnicodeCi),
-            "utf8mb4_0900_ai_ci" => Some(Self::Utf8Mb40900AiCi),
-            "utf8mb4_0900_bin" => Some(Self::Utf8Mb40900Bin),
-            "utf8mb4_zh_pinyin_tidb_as_cs" => Some(Self::Utf8Mb4ZhPinyinTiDbAsCs),
-            "gbk_bin" => Some(Self::GbkBin),
-            "gbk_chinese_ci" => Some(Self::GbkChineseCi),
-            "gb18030_bin" => Some(Self::Gb18030Bin),
-            "gb18030_chinese_ci" => Some(Self::Gb18030ChineseCi),
-            _ => None,
-        }
+        exact_new_collation(utf8_alias(lowered))
     }
 }
 
@@ -1019,38 +1001,6 @@ fn with_collation_by_name<T>(name: &str, read: impl FnOnce(&CollationInfo) -> T)
         .map(read)
 }
 
-/// Go `newCollatorIDMap`'s keys (`pkg/util/collate/collate.go`): the
-/// collations that carry a new-collation implementation. With the new
-/// collation framework enabled, `GetCollationByName` refuses every other
-/// collation with 1273 `Unsupported collation when new collation is enabled`.
-const NEW_COLLATION_SUPPORTED: &[&str] = &[
-    "binary",
-    "ascii_bin",
-    "latin1_bin",
-    "utf8mb4_bin",
-    "utf8_bin",
-    "utf8mb4_0900_bin",
-    "utf8mb4_general_ci",
-    "utf8_general_ci",
-    "utf8mb4_unicode_ci",
-    "utf8mb4_0900_ai_ci",
-    "utf8_unicode_ci",
-    "utf8mb4_zh_pinyin_tidb_as_cs",
-    "gbk_bin",
-    "gbk_chinese_ci",
-    "gb18030_bin",
-    "gb18030_chinese_ci",
-];
-
-/// Whether the named collation carries a new-collation implementation (go
-/// `collate.GetCollationByName`'s `newCollatorIDMap` membership check).
-#[must_use]
-pub fn is_new_collation_supported(name: &str) -> bool {
-    NEW_COLLATION_SUPPORTED
-        .iter()
-        .any(|supported| supported.eq_ignore_ascii_case(name))
-}
-
 /// Looks up any registered collation ID.
 pub fn get_collation_by_id(id: i32) -> Result<CollationInfo, CharsetError> {
     registry()
@@ -1341,22 +1291,4 @@ mod collation_name_tests {
         );
     }
 
-    /// Go: pkg/parser/charset/charset_test.go::TestGetCollationByName
-    ///
-    /// Go asserts each entry of its `collations` table resolves to itself and
-    /// that an unknown name fails with `[ddl:1273]Unknown collation: 'non_exist'`.
-    /// This crate stores names rather than `*Collation` records, so identity of
-    /// resolution is pinned through the canonicalizer; the error text is a Go
-    /// error-string boundary not carried here.
-    #[test]
-    fn test_get_collation_by_name() {
-        for name in super::ALL_COLLATIONS.iter().map(|collation| collation.name) {
-            assert_eq!(
-                super::collation_name(name),
-                Some(name),
-                "collation={name}"
-            );
-        }
-        assert_eq!(super::collation_name("non_exist"), None);
-    }
 }

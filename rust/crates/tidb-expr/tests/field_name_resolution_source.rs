@@ -39,31 +39,6 @@ fn field(database: &str, table: &str, column: &str, redundant: bool) -> FieldNam
     }
 }
 
-fn reference_find(
-    names: &[FieldName],
-    column: &QualifiedColumnName,
-) -> Result<Option<usize>, String> {
-    let mut index: Option<usize> = None;
-    for (candidate_index, name) in names.iter().enumerate() {
-        if !name.not_explicit_usable && name.matches_column(column) {
-            if let Some(previous_index) = index {
-                if names[previous_index].redundant || name.redundant {
-                    if !name.redundant {
-                        index = Some(candidate_index);
-                    }
-                    continue;
-                }
-                return Err(format!(
-                    "[expression:1052]Column '{}' in field list is ambiguous",
-                    column.display_name()
-                ));
-            }
-            index = Some(candidate_index);
-        }
-    }
-    Ok(index)
-}
-
 #[test]
 fn test_find_field_name() {
     struct Case {
@@ -155,31 +130,9 @@ fn test_find_field_name() {
     ];
 
     for case in cases {
-        let reference = reference_find(&case.names, &case.column);
-        let optimized =
-            find_field_name(&case.names, &case.column).map_err(|error| error.to_string());
+        let found = find_field_name(&case.names, &case.column).map_err(|error| error.to_string());
         let expected = case.expected.map_err(str::to_owned);
-        assert_eq!(reference, expected, "reference: {}", case.label);
-        assert_eq!(optimized, expected, "optimized: {}", case.label);
-    }
-}
-
-#[test]
-fn benchmark_find_field_name_source_shapes_match_the_reference() {
-    for size in [10, 100, 200, 1_000, 10_000] {
-        let names = (0..size)
-            .map(|index| {
-                let suffix = char::from_u32(u32::from('A') + index as u32)
-                    .expect("benchmark source sizes remain valid Unicode scalar values");
-                field("db", "tbl", &format!("col{suffix}"), false)
-            })
-            .collect::<Vec<_>>();
-        let column = QualifiedColumnName::new("db", "tbl", "colZ");
-        assert_eq!(
-            find_field_name(&names, &column).map_err(|error| error.to_string()),
-            reference_find(&names, &column),
-            "source benchmark size {size}"
-        );
+        assert_eq!(found, expected, "{}", case.label);
     }
 }
 

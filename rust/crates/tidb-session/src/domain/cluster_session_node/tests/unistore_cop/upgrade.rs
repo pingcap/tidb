@@ -16,12 +16,14 @@
 //! is downgraded, then the next start upgrades it.
 
 use super::*;
-use crate::bootstrap::{TxnUpgradeStore, UpgradeStore};
 use crate::upgrade_def::CURRENT_BOOTSTRAP_VERSION;
 use crate::upgrade_run::{finish_bootstrap, get_start_mode, must_get_store_bootstrap_version};
 
-fn store(stack: &UnistoreClusterStack) -> TxnUpgradeStore<'_, tidb_unistore::mock::StorePdClient> {
-    TxnUpgradeStore::new(&stack.opener, Duration::from_secs(10))
+/// Go `RevertVersionAndVariables`' `m.FinishBootstrap(ver)`: the version in
+/// meta.
+fn set_store_bootstrap_version(stack: &UnistoreClusterStack, ver: i64) {
+    crate::bootstrap::mutate_meta_in_new_txn(&stack.opener, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |m| m.finish_bootstrap(ver))
+        .unwrap();
 }
 
 fn server_version(session: &mut Session) -> Vec<Vec<String>> {
@@ -50,17 +52,17 @@ fn revert_version_and_variables(session: &mut Session, ver: i64) {
 /// the upgrade mode, the upgrade runs on a new internal session, and
 /// `finishBootstrap` stamps the meta version.
 fn bootstrap_session(stack: &UnistoreClusterStack) {
-    let store = store(stack);
-    let ver = must_get_store_bootstrap_version(&store).unwrap();
+    let store = &stack.opener;
+    let ver = must_get_store_bootstrap_version(store).unwrap();
     assert_eq!(get_start_mode(ver), tidb_ddl::StartMode::Upgrade);
     crate::domain::cluster_session_node::run_upgrade(
         &stack.factory,
-        &store,
+        store,
         &tidb_ddl_serverstate::MemSyncer::new(),
-        crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Upgrade).unwrap(),
+        crate::upgrade_run::init_mdl_for_bootstrap(store, tidb_ddl::StartMode::Upgrade).unwrap(),
     )
     .expect("the upgrade runs");
-    finish_bootstrap(&store).unwrap();
+    finish_bootstrap(store).unwrap();
 }
 
 fn show_create_table(session: &mut Session, table: &str) -> String {
@@ -81,13 +83,13 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
     // bootstrap with currentBootstrapVersion
     assert_eq!(server_version(&mut se), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
     assert_eq!(
-        must_get_store_bootstrap_version(&store(&stack)).unwrap(),
+        must_get_store_bootstrap_version(&stack.opener).unwrap(),
         CURRENT_BOOTSTRAP_VERSION
     );
 
     // Do something to downgrade the store.
     // downgrade meta bootstrap version
-    store(&stack).finish_bootstrap(1).unwrap();
+    set_store_bootstrap_version(&stack, 1);
     rows(&mut se, r#"delete from mysql.TiDB where VARIABLE_NAME="tidb_server_version""#);
     rows(
         &mut se,
@@ -111,7 +113,7 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
     let mut se2 = stack.factory.open_session(session_context(92)).expect("session opens");
     assert_eq!(server_version(&mut se2), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
     assert_eq!(
-        must_get_store_bootstrap_version(&store(&stack)).unwrap(),
+        must_get_store_bootstrap_version(&stack.opener).unwrap(),
         CURRENT_BOOTSTRAP_VERSION
     );
 
@@ -143,9 +145,9 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
     let jobs_after_first = jobs.len();
     crate::domain::cluster_session_node::run_upgrade(
         &stack.factory,
-        &store(&stack),
+        &stack.opener,
         &tidb_ddl_serverstate::MemSyncer::new(),
-        crate::upgrade_run::init_mdl_for_bootstrap(&store(&stack), tidb_ddl::StartMode::Upgrade).unwrap(),
+        crate::upgrade_run::init_mdl_for_bootstrap(&stack.opener, tidb_ddl::StartMode::Upgrade).unwrap(),
     )
     .expect("the no-op upgrade runs");
     assert_eq!(displayed(rows(&mut se2, "admin show ddl jobs 1000")).len(), jobs_after_first);
@@ -155,7 +157,7 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
 fn upgrade_to_ver252_widens_the_binding_timestamps_like_go() {
     let (stack, _users) = cop_backed_stack();
     let mut se_v250 = stack.factory.open_session(session_context(93)).expect("session opens");
-    store(&stack).finish_bootstrap(250).unwrap();
+    set_store_bootstrap_version(&stack, 250);
     revert_version_and_variables(&mut se_v250, 250);
 
     let create_tbl_sql = show_create_table(&mut se_v250, "bind_info");
@@ -183,7 +185,7 @@ fn upgrade_to_ver252_widens_the_binding_timestamps_like_go() {
 fn upgrade_to_ver254_adds_the_runaway_watch_indexes_like_go() {
     let (stack, _users) = cop_backed_stack();
     let mut se_v253 = stack.factory.open_session(session_context(95)).expect("session opens");
-    store(&stack).finish_bootstrap(253).unwrap();
+    set_store_bootstrap_version(&stack, 253);
     revert_version_and_variables(&mut se_v253, 253);
 
     // Verify the indexes exist after bootstrap
@@ -216,7 +218,7 @@ fn check_bootstrapped_reads_the_flag_on_the_bootstrap_session() {
     let check = || {
         crate::domain::cluster_session_node::check_bootstrapped(
             &stack.factory,
-            &store(&stack),
+            &stack.opener,
             &tidb_ddl_serverstate::MemSyncer::new(),
         )
         .expect("the check runs")
@@ -301,7 +303,7 @@ fn upgrade_to_ver242_writes_the_cluster_id_like_go() {
     };
     assert_eq!(cluster_id_rows(&mut se), [[cluster_id.clone()]]);
 
-    store(&stack).finish_bootstrap(241).unwrap();
+    set_store_bootstrap_version(&stack, 241);
     revert_version_and_variables(&mut se, 241);
     rows(&mut se, "delete from mysql.tidb where VARIABLE_NAME='cluster_id'");
     assert!(cluster_id_rows(&mut se).is_empty());
@@ -318,7 +320,7 @@ fn upgrade_to_ver242_writes_the_cluster_id_like_go() {
 fn upgrade_backfills_only_missing_global_variables_like_go() {
     let (stack, _users) = cop_backed_stack();
     let mut se = stack.factory.open_session(session_context(99)).expect("session opens");
-    store(&stack).finish_bootstrap(254).unwrap();
+    set_store_bootstrap_version(&stack, 254);
     revert_version_and_variables(&mut se, 254);
     for name in [
         "tidb_analyze_default_num_buckets",
@@ -366,7 +368,7 @@ fn upgrade_backfills_only_missing_global_variables_like_go() {
 fn the_upgrade_runs_under_the_bootstrap_request_source() {
     let (stack, _users) = cop_backed_stack();
     let mut se_v250 = stack.factory.open_session(session_context(95)).expect("session opens");
-    store(&stack).finish_bootstrap(250).unwrap();
+    set_store_bootstrap_version(&stack, 250);
     revert_version_and_variables(&mut se_v250, 250);
     let sources: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sources);
@@ -388,9 +390,8 @@ fn the_upgrade_runs_under_the_bootstrap_request_source() {
 
 /// Go `TestInitLegacyECDSASessionToken` (`pkg/session/session_test.go`): a
 /// fresh bootstrap commits the one-way legacy ECDSA session-token gate and
-/// publishes it, and loading it again never undoes an observed transition.
-/// Go's injected commit and read failures have no seam here (`TxnUpgradeStore`
-/// runs on the real transaction opener).
+/// publishes it, a failed commit or read publishes nothing, and loading it
+/// again never undoes an observed transition.
 #[test]
 fn test_init_legacy_ecdsa_session_token() {
     let original = tidb_vardef::is_legacy_ecdsa_session_token_disabled();
@@ -400,18 +401,13 @@ fn test_init_legacy_ecdsa_session_token() {
     }
     let (stack, _users) = cop_backed_stack();
     assert!(tidb_vardef::is_legacy_ecdsa_session_token_disabled());
-    let meta = tidb_store_driver_txn::meta_txn::MetaStore::new(
-        std::sync::Arc::new(stack.opener.clone()),
-        Duration::from_secs(10),
-    );
     let mut disabled = false;
-    tidb_meta::MetaStore::run_in_new_txn(
-        &meta,
-        &tidb_gocontext::Context::background(),
-        tidb_kv::INTERNAL_TXN_BOOTSTRAP,
+    tidb_kv::run_in_new_txn(
+        &tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_BOOTSTRAP),
+        &stack.opener,
         false,
-        &mut |txn| {
-            disabled = tidb_meta::transaction::Mutator::new(txn).get_legacy_ecdsa_session_token_disabled()?;
+        |_, txn| {
+            disabled = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).get_legacy_ecdsa_session_token_disabled()?;
             Ok(())
         },
     )
@@ -419,13 +415,44 @@ fn test_init_legacy_ecdsa_session_token() {
     assert_eq!(disabled, tidb_config_kerneltype::is_classic());
 
     if tidb_config_kerneltype::is_classic() {
-        // A persisted gate is adopted on the next load, and a repeated fresh
-        // write is harmless.
+        use crate::bootstrap::init_legacy_ecdsa_session_token;
+        use tidb_vardef::is_legacy_ecdsa_session_token_disabled;
+        let (_pd, store) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         tidb_vardef::set_legacy_ecdsa_session_token_disabled(false);
-        crate::bootstrap::init_legacy_ecdsa_session_token(&store(&stack), false).unwrap();
-        assert!(tidb_vardef::is_legacy_ecdsa_session_token_disabled());
-        crate::bootstrap::init_legacy_ecdsa_session_token(&store(&stack), true).unwrap();
-        assert!(tidb_vardef::is_legacy_ecdsa_session_token_disabled());
+        // Existing clusters without the metadata key retain upgrade compatibility.
+        init_legacy_ecdsa_session_token(&store, false).unwrap();
+        assert!(!is_legacy_ecdsa_session_token_disabled());
+
+        let injected = "legacy session token metadata failure";
+        let error = || Some(tidb_terror::TerrorError::compatible(tidb_terror::TerrorCode::new(1105), injected));
+        let cfg = tidb_kv::InjectionConfig::default();
+        let failing_store = tidb_kv::new_injected_store(store.clone(), &cfg);
+        cfg.set_commit_error(error());
+        let failed = init_legacy_ecdsa_session_token(&failing_store, true).unwrap_err();
+        assert!(failed.contains(injected), "{failed}");
+        assert!(!is_legacy_ecdsa_session_token_disabled());
+        init_legacy_ecdsa_session_token(&store, false).unwrap();
+        assert!(!is_legacy_ecdsa_session_token_disabled());
+
+        cfg.set_commit_error(None);
+        cfg.set_get_error(error());
+        let failed = init_legacy_ecdsa_session_token(&failing_store, false).unwrap_err();
+        assert!(failed.contains(injected), "{failed}");
+        assert!(!is_legacy_ecdsa_session_token_disabled());
+
+        // Fresh bootstrap commits the transition before publishing it in memory.
+        cfg.set_get_error(None);
+        init_legacy_ecdsa_session_token(&failing_store, true).unwrap();
+        assert!(is_legacy_ecdsa_session_token_disabled());
+        tidb_vardef::set_legacy_ecdsa_session_token_disabled(false);
+        init_legacy_ecdsa_session_token(&store, false).unwrap();
+        assert!(is_legacy_ecdsa_session_token_disabled());
+        init_legacy_ecdsa_session_token(&store, true).unwrap();
+
+        // A missing flag from another store must never undo an observed transition.
+        let (_pd, empty_store) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
+        init_legacy_ecdsa_session_token(&empty_store, false).unwrap();
+        assert!(is_legacy_ecdsa_session_token_disabled());
     }
     tidb_vardef::set_legacy_ecdsa_session_token_disabled(original);
 }
@@ -436,11 +463,11 @@ fn test_init_legacy_ecdsa_session_token() {
 #[test]
 fn must_get_store_bootstrap_version_retries_transaction() {
     let (stack, _users) = cop_backed_stack();
-    store(&stack).finish_bootstrap(CURRENT_BOOTSTRAP_VERSION).unwrap();
+    set_store_bootstrap_version(&stack, CURRENT_BOOTSTRAP_VERSION);
 
     let _retry_once =
         tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn", r#"return("retry_once")"#);
-    assert_eq!(must_get_store_bootstrap_version(&store(&stack)).unwrap(), CURRENT_BOOTSTRAP_VERSION);
+    assert_eq!(must_get_store_bootstrap_version(&stack.opener).unwrap(), CURRENT_BOOTSTRAP_VERSION);
 }
 
 /// Go `TestUpgradeVersion284EnableTxnFile`
@@ -493,7 +520,7 @@ fn test_upgrade_version284_enable_txn_file() {
         });
 
         let mut se = stack.factory.open_session(session_context(110 + i as u64 * 2)).expect("session opens");
-        store(&stack).finish_bootstrap(UPGRADE_FROM_VERSION).unwrap();
+        set_store_bootstrap_version(&stack, UPGRADE_FROM_VERSION);
         revert_version_and_variables(&mut se, UPGRADE_FROM_VERSION);
         for (name, value) in [("tidb_disable_txn_file", tt.legacy_value), ("tidb_enable_txn_file", tt.new_value)] {
             if value.is_empty() {
@@ -504,12 +531,12 @@ fn test_upgrade_version284_enable_txn_file() {
         }
 
         if next_gen && tt.rollback {
-            let store = store(&stack);
+            let store = &stack.opener;
             let error = crate::domain::cluster_session_node::run_upgrade(
                 &stack.factory,
-                &store,
+                store,
                 &tidb_ddl_serverstate::MemSyncer::new(),
-                crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Upgrade).unwrap(),
+                crate::upgrade_run::init_mdl_for_bootstrap(store, tidb_ddl::StartMode::Upgrade).unwrap(),
             )
             .expect_err("the failed ver284 step stops the upgrade");
             assert!(format!("{error:?}").contains("upgradeToVer284 error"), "{}: {error:?}", tt.name);
@@ -659,7 +686,7 @@ fn test_upgrade_materialized_view_bootstrap() {
         for table_name in tables {
             rows(&mut se, &format!("DROP TABLE mysql.{table_name}"));
         }
-        store(&stack).finish_bootstrap(previous_version).unwrap();
+        set_store_bootstrap_version(&stack, previous_version);
         revert_version_and_variables(&mut se, previous_version);
         assert_eq!(server_version(&mut se), [[previous_version.to_string()]]);
 
@@ -716,7 +743,7 @@ fn test_upgrade_version317_operate_view_privilege() {
         &mut se,
         "ALTER TABLE mysql.tables_priv MODIFY COLUMN Table_priv SET('Select','Insert','Update','Delete','Create','Drop','Grant','Index','Alter','Create View','Show View','Trigger','References')",
     );
-    store(&stack).finish_bootstrap(317 - 1).unwrap();
+    set_store_bootstrap_version(&stack, 317 - 1);
     revert_version_and_variables(&mut se, 317 - 1);
 
     bootstrap_session(&stack);
@@ -750,7 +777,7 @@ fn test_adaptive_limit_scan_cluster_defaults() {
         se
     };
     let upgrade_from_316 = |se: &mut Session| {
-        store(&stack).finish_bootstrap(316).unwrap();
+        set_store_bootstrap_version(&stack, 316);
         revert_version_and_variables(se, 316);
         bootstrap_session(&stack);
         // Go's `BootstrapSession` answers a new domain, which loads the variables.
@@ -803,7 +830,7 @@ fn cloud_storage_allowed_endpoints_cluster_defaults() {
         assert_eq!(stored(&mut se), [[""]]);
         rows(&mut se, &setup);
         revert_version_and_variables(&mut se, 323);
-        store(&stack).finish_bootstrap(323).unwrap();
+        set_store_bootstrap_version(&stack, 323);
         let off = sem.then(|| {
             tidb_sem::enable();
             SemOff

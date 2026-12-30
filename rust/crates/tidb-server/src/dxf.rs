@@ -220,7 +220,10 @@ pub(crate) fn dxf_schedule_tune(r: &Request<'_>) -> Answer {
     let target_keyspace = &*form_value(&form, "keyspace");
     check_target_keyspace(target_keyspace)?;
     let domain = crate::http_status::served(&r.server.keyspace_domain).map_err(bad_request)?;
-    if let Err(error) = domain.transactions.load_keyspace(target_keyspace) {
+    let loaded = with_request_timeout(&Context::background(), |ctx| {
+        crate::keyspace_jobs::load_keyspace(&domain, ctx, target_keyspace)
+    });
+    if let Err(error) = loaded {
         bg_logger().warn(
             "failed to load keyspace from PD",
             &[Field::string("keyspace", target_keyspace), Field::string("error", error.clone())],
@@ -237,11 +240,13 @@ pub(crate) fn dxf_schedule_tune(r: &Request<'_>) -> Answer {
         }
         "POST" => {
             let factors = parse_tune_factors(&form).map_err(bad_request)?;
-            let store = domain.meta_store.get().ok_or_else(|| internal("store is not initialized"))?;
+            let store = domain.store.get().ok_or_else(|| internal("store is not initialized"))?;
             with_request_timeout(&Context::background(), |ctx| {
-                store.run_in_new_txn(ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
-                    tidb_meta::transaction::Mutator::new(txn).set_dxf_schedule_tune_factors(target_keyspace, &factors)
+                tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK), &**store, true, |_, txn| {
+                    Ok(tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn))
+                        .set_dxf_schedule_tune_factors(target_keyspace, &factors)?)
                 })
+                .map_err(|error| error.to_string())
             })
             .map_err(|error| {
                 bg_logger()

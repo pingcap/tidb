@@ -59,7 +59,7 @@ pub fn spawn_privilege_watch(
         eprintln!(
             "{{\"event\":\"privilege_watch_fired\",\"mod_revision\":{},\"value\":{}}}",
             event.mod_revision,
-            json_string(&String::from_utf8_lossy(&event.value))
+            tidb_goruntime::go_json_literal(&event.value)
         );
         // Go `decodePrivilegeEvent`, skipping this server's own events.
         let later = tidb_domain_core::cluster_privileges::decode_privilege_event(
@@ -106,12 +106,8 @@ pub fn spawn_sysvar_watch(
 fn emit_warning(event: &str, detail: &str) {
     eprintln!(
         "{{\"event\":\"{event}\",\"level\":\"warning\",\"error\":{}}}",
-        json_string(detail)
+        tidb_goruntime::go_json_literal(detail.as_bytes())
     );
-}
-
-fn json_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"unprintable\"".to_owned())
 }
 
 /// Every table's `(table_id, column_types)` a loaded catalog holds -- exactly
@@ -408,7 +404,6 @@ where
         Box::new(move |current| {
             match reload(
                 &transaction_opener,
-                PRODUCTION_CONTROL_PLANE_TIMEOUT,
                 current,
                 &loader,
             ) {

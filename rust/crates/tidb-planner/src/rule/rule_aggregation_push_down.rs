@@ -40,8 +40,8 @@ use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::extract_columns;
 use tidb_exprctx::NoColumns;
 
-use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_aggregation_of, AggInfoRef};
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_aggregation, AggInfoRef};
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_base::PlanError;
 
 use super::rule_aggregation_elimination::{convert_agg_to_proj, projection_over, try_to_eliminate_aggregation};
@@ -133,7 +133,7 @@ fn collect_agg_funcs(
     funcs: &[AggFuncDesc],
     l_schema: &Schema,
     r_schema: &Schema,
-    join_type: LogicalJoinType,
+    join_type: JoinType,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let mut left = Vec::new();
     let mut right = Vec::new();
@@ -143,13 +143,13 @@ fn collect_agg_funcs(
         }
         match get_agg_func_child_idx(agg_func, l_schema, r_schema) {
             0 => {
-                if join_type == LogicalJoinType::RightOuter && !check_all_args_column(agg_func) {
+                if join_type == JoinType::RightOuter && !check_all_args_column(agg_func) {
                     return None;
                 }
                 left.push(offset);
             }
             1 => {
-                if join_type == LogicalJoinType::LeftOuter && !check_all_args_column(agg_func) {
+                if join_type == JoinType::LeftOuter && !check_all_args_column(agg_func) {
                     return None;
                 }
                 right.push(offset);
@@ -157,8 +157,8 @@ fn collect_agg_funcs(
             // constant arguments: either side is fine, ideally the hash build
             // side
             2 => match join_type {
-                LogicalJoinType::LeftOuter => left.push(offset),
-                LogicalJoinType::RightOuter => right.push(offset),
+                JoinType::LeftOuter => left.push(offset),
+                JoinType::RightOuter => right.push(offset),
                 _ => right.push(offset),
             },
             _ => return None,
@@ -226,7 +226,7 @@ fn collect_gby_cols(
 fn check_valid_join(join: &LogicalJoin) -> bool {
     matches!(
         join.join_type,
-        LogicalJoinType::Inner | LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter
+        JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter
     )
 }
 
@@ -290,11 +290,7 @@ fn make_new_agg(
     let mut agg = LogicalAggregation::new(
         base,
         Vec::new(),
-        gby_cols
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect::<Vec<Expression>>(),
+        tidb_expr::column::column_2_exprs(gby_cols),
     );
     agg.prefer_agg_type = prefer_agg_type;
     agg.prefer_agg_to_cop = prefer_agg_to_cop;
@@ -383,8 +379,8 @@ fn try_to_push_down_agg(
         }
     }
     let join_type = join.join_type;
-    let null_generating = (join_type == LogicalJoinType::LeftOuter && child_idx == 1)
-        || (join_type == LogicalJoinType::RightOuter && child_idx == 0);
+    let null_generating = (join_type == JoinType::LeftOuter && child_idx == 1)
+        || (join_type == JoinType::RightOuter && child_idx == 0);
     let agg = make_new_agg(
         ctx,
         funcs,
@@ -408,8 +404,8 @@ fn try_to_push_down_agg(
             FieldType::new(FieldTypeCode::Long),
         ))].into();
     }
-    if (child_idx == 0 && join_type == LogicalJoinType::RightOuter)
-        || (child_idx == 1 && join_type == LogicalJoinType::LeftOuter)
+    if (child_idx == 0 && join_type == JoinType::RightOuter)
+        || (child_idx == 1 && join_type == JoinType::LeftOuter)
     {
         match get_default_values(ctx, agg, &child_schema) {
             Some(values) => join.default_values = values,
@@ -434,7 +430,7 @@ fn split_partial_agg(
         group_by_items: &agg.group_by_items,
         schema: agg.base.base.schema()?,
     };
-    let split = build_final_mode_aggregation_of(
+    let split = build_final_mode_aggregation(
         &NoColumns,
         ctx.column_allocator,
         original,
@@ -455,8 +451,7 @@ fn split_partial_agg(
         split.partial.agg_funcs,
         split.partial.group_by_items,
     );
-    pushed.prefer_agg_type = agg.prefer_agg_type;
-    pushed.prefer_agg_to_cop = agg.prefer_agg_to_cop;
+    pushed.copy_agg_hints(agg);
     pushed.base.base.set_schema(Some(split.partial.schema));
     Some(pushed)
 }
@@ -472,20 +467,15 @@ fn push_agg_cross_union(
     union_child: LogicalPlan,
 ) -> Result<LogicalPlan, PlanError> {
     let child_schema = union_child.schema_or_empty();
-    let child_exprs: Vec<Expression> = child_schema
-        .columns
-        .iter()
-        .cloned()
-        .map(Expression::Column)
-        .collect();
+    let child_exprs: Vec<Expression> = tidb_expr::column::column_2_exprs(&child_schema
+        .columns);
     let base = BaseLogicalPlan::new(
         ctx.allocator,
         LogicalAggregation::TYPE,
         agg.base.base.query_block_offset(),
     );
     let mut new_agg = LogicalAggregation::new(base, Vec::new(), Vec::new());
-    new_agg.prefer_agg_type = agg.prefer_agg_type;
-    new_agg.prefer_agg_to_cop = agg.prefer_agg_to_cop;
+    new_agg.copy_agg_hints(agg);
     new_agg.base.base.set_schema(Some(
         agg.base
             .base
@@ -833,11 +823,11 @@ fn push_down_over_join(
     let mut schema = merge_schema(new_l.schema(), new_r.schema())
         .ok_or_else(|| PlanError::internal("join schema merge failed"))?;
     match join.join_type {
-        LogicalJoinType::LeftOuter => {
+        JoinType::LeftOuter => {
             let end = schema.columns.len();
             tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, l_len, end);
         }
-        LogicalJoinType::RightOuter => {
+        JoinType::RightOuter => {
             tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, 0, l_len);
         }
         _ => {}
@@ -1078,7 +1068,7 @@ mod tests {
 
     fn join_node(
         allocator: &PlanIdAllocator,
-        join_type: LogicalJoinType,
+        join_type: JoinType,
         left: LogicalPlan,
         right: LogicalPlan,
         equality: Option<(i64, i64)>,
@@ -1172,7 +1162,7 @@ mod tests {
         allocator: &PlanIdAllocator,
         left: LogicalPlan,
         right: LogicalPlan,
-        join_type: LogicalJoinType,
+        join_type: JoinType,
         left_column: i64,
         right_column: i64,
     ) -> LogicalPlan {
@@ -1203,7 +1193,7 @@ mod tests {
     ) -> LogicalPlan {
         let join = join_node(
             allocator,
-            LogicalJoinType::Inner,
+            JoinType::Inner,
             left,
             right,
             Some((left_column, right_column)),
@@ -1223,7 +1213,7 @@ mod tests {
         context.allow_agg_push_down = true;
         let left = data_source(&allocator, 1, "a", 10.0);
         let right = data_source(&allocator, 2, "b", 10.0);
-        let plan = agg_over_join_tree(&allocator, left, right, LogicalJoinType::Inner, 1, 2);
+        let plan = agg_over_join_tree(&allocator, left, right, JoinType::Inner, 1, 2);
 
         let (optimized, changed) = AggregationPushDownSolver.optimize(&context, plan).unwrap();
         assert!(!changed);
@@ -1276,7 +1266,7 @@ mod tests {
         let context = test_context(&allocator);
         let left = data_source(&allocator, 1, "a", 10.0);
         let right = data_source(&allocator, 2, "b", 10.0);
-        let plan = agg_over_join_tree(&allocator, left, right, LogicalJoinType::Inner, 1, 2);
+        let plan = agg_over_join_tree(&allocator, left, right, JoinType::Inner, 1, 2);
 
         let (optimized, changed) = AggregationPushDownSolver.optimize(&context, plan).unwrap();
         assert!(!changed);
@@ -1300,7 +1290,7 @@ mod tests {
         let right = data_source(&allocator, 2, "b", 10.0);
         let join = join_node(
             &allocator,
-            LogicalJoinType::LeftOuter,
+            JoinType::LeftOuter,
             left,
             right,
             Some((1, 2)),
@@ -1347,7 +1337,7 @@ mod tests {
         }
         let join = join_node(
             &allocator,
-            LogicalJoinType::Inner,
+            JoinType::Inner,
             left,
             right,
             Some((1, 2)),
@@ -1374,7 +1364,7 @@ mod tests {
         let right = data_source(&allocator, 2, "b", 10.0);
         let join = join_node(
             &allocator,
-            LogicalJoinType::Inner,
+            JoinType::Inner,
             left,
             right,
             Some((1, 2)),

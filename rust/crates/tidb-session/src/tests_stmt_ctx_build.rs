@@ -247,47 +247,24 @@ fn range_count_threshold_uses_session_snapshot_and_refreshes_after_set() {
 
 
 #[test]
-fn selected_record_keys_reach_the_owner_from_query_and_dml_contexts() {
-    use tidb_executor::select_lock::SelectLockExec;
+fn unchanged_keys_reach_the_owner_from_query_and_dml_contexts() {
     use tidb_sessionctx::select_lock::SelectedLockKeys;
-    use tidb_executor::TableDualExec;
-    use tidb_executor_internal_exec::Executor;
-    use tidb_executor_internal_exec::ExecutorMeta;
 
     let mut session = Session::new();
-    assert!(session
-        .statement_context(false)
-        .selected_lock_keys()
-        .is_none());
+    assert!(session.statement_context(false).selected_lock_keys().is_none());
     session.set_selected_lock_keys(Some(SelectedLockKeys::default()));
     for is_dml in [false, true] {
-        let context = session.statement_context(is_dml);
-        let selected = context
-            .selected_lock_keys()
-            .expect("owner installed collector");
-        let source = TableDualExec::new(ExecutorMeta::new(Default::default(), 0, 1, 1), 1);
-        let mut exec = SelectLockExec::new(
-            Box::new(source),
-            vec![Box::new(|_| Ok(Some(b"selected-record".to_vec())))],
-            selected,
-        );
-        let mut chunk = exec.new_chunk();
-        exec.open().unwrap();
-        exec.next(&mut chunk).unwrap();
-        assert!(session.take_selected_lock_keys().is_empty());
-        exec.next(&mut chunk).unwrap();
-        assert_eq!(
-            session.take_selected_lock_keys(),
-            [b"selected-record".to_vec()]
-        );
-        exec.close().unwrap();
+        let keys = session.statement_context(is_dml).selected_lock_keys().expect("owner installed collector");
+        keys.add_unchanged_key_for_lock(b"both".to_vec(), true);
+        keys.add_unchanged_key_for_lock(b"both".to_vec(), false);
+        keys.add_unchanged_key_for_lock(b"shared".to_vec(), true);
+        let taken = session.take_selected_locks();
+        assert_eq!(taken.unchanged, [b"both".to_vec()]);
+        assert_eq!(taken.unchanged_shared, [b"shared".to_vec()]);
+        assert!(session.take_selected_locks().unchanged.is_empty());
     }
     session.set_selected_lock_keys(None);
-    assert!(session
-        .statement_context(false)
-        .selected_lock_keys()
-        .is_none());
-    assert!(session.take_selected_lock_keys().is_empty());
+    assert!(session.statement_context(false).selected_lock_keys().is_none());
 }
 
 #[test]
@@ -327,12 +304,12 @@ fn force_priority_overrides_the_statement_priority_like_go() {
     );
     assert_eq!(
         session.statement_context_for_stmt(&stmt, false).statement_priority(),
-        tidb_ast::StatementPriority::Low
+        tidb_mysql::Priority::Low
     );
     tidb_vardef::FORCE_PRIORITY.store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         session.statement_context_for_stmt(&stmt, false).statement_priority(),
-        tidb_ast::StatementPriority::High
+        tidb_mysql::Priority::High
     );
 }
 
@@ -345,12 +322,12 @@ fn statement_priority_and_no_cache_reach_the_statement_context() {
         &parse("select high_priority sql_no_cache id from t"),
         false,
     );
-    assert_eq!(ctx.statement_priority(), tidb_ast::StatementPriority::High);
+    assert_eq!(ctx.statement_priority(), tidb_mysql::Priority::High);
     assert!(ctx.not_fill_cache());
 
     let ctx =
         session.statement_context_for_stmt(&parse("update low_priority t set id = 1"), true);
-    assert_eq!(ctx.statement_priority(), tidb_ast::StatementPriority::Low);
+    assert_eq!(ctx.statement_priority(), tidb_mysql::Priority::Low);
     assert!(
         !ctx.not_fill_cache(),
         "NotFillCache is a SELECT-only modifier"
@@ -361,10 +338,10 @@ fn statement_priority_and_no_cache_reach_the_statement_context() {
         &parse("load data low_priority infile '/a.csv' into table t"),
         true,
     );
-    assert_eq!(ctx.statement_priority(), tidb_ast::StatementPriority::Low);
+    assert_eq!(ctx.statement_priority(), tidb_mysql::Priority::Low);
 
     let ctx = session.statement_context_for_stmt(&parse("select id from t"), false);
-    assert_eq!(ctx.statement_priority(), tidb_ast::StatementPriority::None);
+    assert_eq!(ctx.statement_priority(), tidb_mysql::Priority::None);
     assert!(!ctx.not_fill_cache());
 }
 
@@ -373,7 +350,7 @@ fn result_materialization_retains_the_statement_context_tracker() {
     let session = Session::new();
     let context = session.statement_context(false);
     let executing_memory = context.statement_memory();
-    let (retained_memory, _, _) = session.result_materialization_authority().into_parts();
+    let retained_memory = session.result_materialization_authority().memory;
 
     assert!(Arc::ptr_eq(
         executing_memory.stmt_tracker(),
@@ -415,7 +392,7 @@ fn read_consistency_session_distinguishes_stale_and_snapshot_modes() {
         panic!("expected rows");
     };
     session.run("COMMIT").unwrap();
-    let ts = String::from_utf8(rows[0][0].sql_bytes().unwrap()).unwrap();
+    let ts = String::from_utf8(rows[0][0].to_bytes().unwrap()).unwrap();
     assert!(
         !session
             .statement_context(false)
@@ -586,14 +563,14 @@ fn ddl_job_metadata_uses_the_session_snapshot() {
     assert_eq!(context.ddl_cdc_write_source(), 9);
     assert_eq!(context.ddl_reorg_priority(), 2);
     assert_eq!(context.ddl_session_alias(), "ddl-owner");
-    let original_mode = context.ddl_sql_mode();
-    for (mode, expected) in [("", 0), ("ANSI_QUOTES", tidb_mysql::ModeANSIQuotes.0)] {
+    let original_mode = context.sql_mode();
+    for (mode, expected) in [("", tidb_mysql::ModeNone), ("ANSI_QUOTES", tidb_mysql::ModeANSIQuotes)] {
         session.run(&format!("SET sql_mode = '{mode}'")).unwrap();
         for is_dml in [false, true] {
-            assert_eq!(session.statement_context(is_dml).ddl_sql_mode(), expected);
+            assert_eq!(session.statement_context(is_dml).sql_mode(), expected);
         }
         // Go's captured Job.SQLMode is independent of later SETs.
-        assert_eq!(context.ddl_sql_mode(), original_mode);
+        assert_eq!(context.sql_mode(), original_mode);
     }
 }
 

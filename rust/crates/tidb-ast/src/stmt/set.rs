@@ -15,7 +15,7 @@
 //! SET payloads translated from
 //! `pkg/parser/set_explain_parser.go` and `pkg/parser/ast/misc.go`.
 
-use crate::util::{back_quote, double_quotes, redact_url};
+use crate::util::{redact_url, restore_list, write_name, write_string};
 use crate::Expr;
 
 /// Go `ast.SetNames`: the [`VariableAssignment::name`] of a `SET NAMES`
@@ -41,12 +41,7 @@ pub struct SetStmt {
 impl SetStmt {
     pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("SET ");
-        for (index, variable) in self.variables.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            variable.restore_into(out, context);
-        }
+        restore_list(out, self.variables.iter(), ", ", |out, variable| variable.restore_into(out, context));
     }
 
     /// Go `SetStmt.SecureText`: the restore, which redacts the credentials
@@ -113,7 +108,7 @@ impl VariableAssignment {
         } else if self.name == SET_CHARSET {
             out.push_str("CHARSET ");
         } else {
-            out.push_str(&back_quote(&self.name));
+            write_name(out, &self.name);
             out.push('=');
         }
         match &self.value {
@@ -146,7 +141,7 @@ pub struct SetResourceGroupStmt {
 impl SetResourceGroupStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("SET RESOURCE GROUP ");
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
     }
 }
 
@@ -159,101 +154,12 @@ pub struct SetSessionStatesStmt {
 
 impl SetSessionStatesStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str("SET SESSION_STATES '");
-        out.push_str(&double_quotes(&self.session_states));
-        out.push('\'');
+        out.push_str("SET SESSION_STATES ");
+        write_string(out, &self.session_states);
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
-impl crate::Visitable for SetStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        for variable in &mut self.variables {
-            if !crate::Visitable::accept(variable, visitor) {
-                return false;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        for variable in &self.variables {
-            if !crate::Visitable::accept_ref(variable, visitor) {
-                return false;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for VariableAssignment {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        // Go `VariableAssignment.Accept` visits `Value` only.
-        if !crate::Visitable::accept(&mut self.value, visitor) {
-            return false;
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        // Go `VariableAssignment.Accept` visits `Value` only.
-        if !crate::Visitable::accept_ref(&self.value, visitor) {
-            return false;
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SetResourceGroupStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name } = self;
-        let _ = name;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name } = self;
-        let _ = name;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for SetSessionStatesStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { session_states } = self;
-        let _ = session_states;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { session_states } = self;
-        let _ = session_states;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct SetStmt { variables, .. });
+crate::visitable!(struct VariableAssignment { value, .. });
+crate::visitable!(struct SetResourceGroupStmt { name: _ });
+crate::visitable!(struct SetSessionStatesStmt { session_states: _ });

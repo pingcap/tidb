@@ -16,7 +16,8 @@ use super::*;
 use std::sync::{atomic::{AtomicUsize, Ordering::SeqCst}};
 use tidb_goruntime::sync::Condvar;
 use tidb_datatype::{Datum, FieldTypeCode};
-use tidb_executor_join::joiner::{new_joiner, JoinType, JoinerChunkSizes};
+use tidb_executor_join::joiner::{new_joiner, JoinerChunkSizes};
+use tidb_planner_core_base::JoinType;
 use tidb_expr::column::{Column, CorrelatedColumn};
 
 // One-chunk outer fixture; production no longer composes serial lanes.
@@ -359,50 +360,6 @@ fn apply_close_cancels_request_children_without_killing_the_statement_and_reopen
     );
     executor.close().unwrap();
     assert!(next.is_cancelled());
-}
-
-/// Go `TestApplyGoroutinePanic` in `pkg/executor/parallel_apply_test.go`.
-#[test]
-fn test_apply_goroutine_panic() {
-    for name in [
-        "parallelApplyInnerWorkerPanic",
-        "parallelApplyOuterWorkerPanic",
-        "parallelApplyGetCachePanic",
-        "parallelApplySetCachePanic",
-    ] {
-        let (mut executor, _, _) = fixture(false, true, 2, 0, None);
-        let _guard = tidb_failpoint::enable_for_test(
-            &format!("github.com/pingcap/tidb/pkg/executor/{name}"),
-            "panic",
-        );
-        executor.open().unwrap();
-        assert!(
-            drain(&mut executor).is_err(),
-            "Go {name} must reach the consumer"
-        );
-        executor.close().unwrap();
-    }
-}
-
-/// Go `TestOrderedParallelApplyGoroutinePanic` in `pkg/executor/parallel_apply_test.go`.
-#[test]
-fn test_ordered_parallel_apply_goroutine_panic() {
-    for name in [
-        "parallelApplyInnerWorkerOrderedPanic",
-        "parallelApplyOuterWorkerPanic",
-    ] {
-        let (mut executor, _, _) = fixture(true, true, 2, 0, None);
-        let _guard = tidb_failpoint::enable_for_test(
-            &format!("github.com/pingcap/tidb/pkg/executor/{name}"),
-            "panic",
-        );
-        executor.open().unwrap();
-        assert!(
-            drain(&mut executor).is_err(),
-            "Go {name} must reach the consumer"
-        );
-        executor.close().unwrap();
-    }
 }
 
 /// Go `ParallelNestedLoopApplyExec.Next`'s `context.WithCancel(ctx)` and

@@ -36,7 +36,6 @@ use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
 use tidb_model::{GoShared, GoSharedPointerSlice};
 use tidb_ast::{CiString, IndexOption, IndexPart, IndexType};
-use crate::table_info_build::{DdlAdmissionError, Refusal};
 use tidb_hack::GoCaseCompare;
 use tidb_context::WarnErr;
 use tidb_hack::GoToLower;
@@ -202,18 +201,18 @@ fn check_index_condition(
         tidb_ast::Expr::Binary(op, left, right) => {
             if !matches!(
                 op,
-                tidb_ast::BinaryOp::Eq
-                    | tidb_ast::BinaryOp::Ne
-                    | tidb_ast::BinaryOp::Gt
-                    | tidb_ast::BinaryOp::Lt
-                    | tidb_ast::BinaryOp::Ge
-                    | tidb_ast::BinaryOp::Le
+                tidb_ast::Op::Eq
+                    | tidb_ast::Op::Ne
+                    | tidb_ast::Op::Gt
+                    | tidb_ast::Op::Lt
+                    | tidb_ast::Op::Ge
+                    | tidb_ast::Op::Le
             ) {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
                         .gen_with_stack_by_args(&[(format!(
                             "binary operation {} is not supported",
-                            op.opcode().name()
+                            op.name()
                         ))
                         .into()]),
                 ));
@@ -310,10 +309,7 @@ fn check_index_condition(
                         }
                         return Ok(());
                     }
-                    if matches!(
-                        column_tp,
-                        Tp::Timestamp | Tp::Date | Tp::Duration | Tp::NewDate | Tp::Datetime
-                    ) || matches!(column_tp, Tp::Enum | Tp::Set)
+                    if column_tp.is_type_temporal() || matches!(column_tp, Tp::Enum | Tp::Set)
                     {
                         return Ok(());
                     }
@@ -1201,7 +1197,7 @@ pub fn build_index_info(
     index_option: Option<&IndexOption>,
     condition: Option<&tidb_ast::Expr>,
     state: SchemaState,
-) -> Refusal<IndexInfo> {
+) -> Result<IndexInfo, MysqlError> {
     crate::check_too_long_identifier(index_name.original())?;
     let mut idx_info = IndexInfo {
         name: index_name.clone(),
@@ -1257,12 +1253,12 @@ pub fn build_index_info(
 pub fn build_affect_column(
     idx_info: &IndexInfo,
     tbl_info: &TableInfo,
-) -> Refusal<GoSharedPointerSlice<IndexColumn>> {
+) -> Result<GoSharedPointerSlice<IndexColumn>, MysqlError> {
     if !idx_info.has_condition() {
         return Ok(GoSharedPointerSlice::default());
     }
     let columns = tidb_table::tables::extract_columns_from_condition(idx_info, tbl_info, true)
-        .map_err(DdlAdmissionError::plain)?;
+        .map_err(MysqlError::unknown)?;
     let columns = tidb_table::tables::dedup_index_columns(columns);
     Ok(GoSharedPointerSlice::from_handles(columns.into_iter().map(Some).collect()))
 }
@@ -1273,13 +1269,13 @@ pub fn build_affect_column(
 /// # Errors
 ///
 /// `ErrUnsupportedIndexType` for any other type.
-pub fn columnar_index_type_of(tp: IndexType) -> Refusal<ColumnarIndexType> {
+pub fn columnar_index_type_of(tp: IndexType) -> Result<ColumnarIndexType, MysqlError> {
     Ok(match tp {
         IndexType::VECTOR => ColumnarIndexType::VECTOR,
         IndexType::INVERTED => ColumnarIndexType::INVERTED,
         IndexType::FULLTEXT => ColumnarIndexType::FULLTEXT,
         _ => {
-            return Err(DdlAdmissionError::from_terror(
+            return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE.gen_with_stack_by_args(&[tp.sql().into()]),
             ))
         }
@@ -1289,14 +1285,14 @@ pub fn columnar_index_type_of(tp: IndexType) -> Refusal<ColumnarIndexType> {
 /// Go `CheckPKOnGeneratedColumn`: every key part names a public column, and
 /// none is a VIRTUAL generated column -- a hidden one is an expression index
 /// (3756), any other is 3106.
-pub fn check_pk_on_generated_column(tbl_info: &TableInfo, index_part_specifications: &[IndexPart]) -> Refusal<()> {
+pub fn check_pk_on_generated_column(tbl_info: &TableInfo, index_part_specifications: &[IndexPart]) -> Result<(), MysqlError> {
     check_pk_columns(tbl_info, index_part_specifications, false)
 }
 
 /// Go `checkPKColumns`: with `allow_adding`, a key part may name a column an
 /// earlier ADD COLUMN sub-job stopped at write reorganization, until the
 /// multi-schema change publishes all of its sub-jobs together.
-pub fn check_pk_columns(tbl_info: &TableInfo, parts: &[IndexPart], allow_adding: bool) -> Refusal<()> {
+pub fn check_pk_columns(tbl_info: &TableInfo, parts: &[IndexPart], allow_adding: bool) -> Result<(), MysqlError> {
     use tidb_model::SchemaState;
     for part in parts {
         let name = IndexPartSpecification::from(part).column;
@@ -1309,13 +1305,13 @@ pub fn check_pk_columns(tbl_info: &TableInfo, parts: &[IndexPart], allow_adding:
                     && !column.hidden)
         });
         let Some(column) = column else {
-            return Err(DdlAdmissionError::from_terror(
+            return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS.gen_with_stack_by_args(&[name.into()]),
             ));
         };
         let column = column.read();
         if column.is_virtual_generated() {
-            return Err(DdlAdmissionError::from_terror(&if column.hidden {
+            return Err(MysqlError::from_terror(&if column.hidden {
                 tidb_dbterror::ERR_FUNCTIONAL_INDEX_PRIMARY_KEY.gen_with_stack_by_args(&[])
             } else {
                 tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN
@@ -1390,9 +1386,9 @@ pub fn check_full_text_parser_column_type(
     col: &tidb_model::ColumnInfo,
     parser_type: &str,
 ) -> Result<(), MysqlError> {
-    use tidb_model::index::{full_text_parser_sql_name, full_text_parser_type};
+    use tidb_model::index::{sql_name, full_text_parser_type};
     let field_type = &col.field_type;
-    let sql_name = full_text_parser_sql_name(parser_type);
+    let sql_name = sql_name(parser_type);
     match parser_type {
         full_text_parser_type::EXACT_VALUE_V1 => {
             if is_full_text_text_column_type(field_type)

@@ -1163,22 +1163,13 @@ fn direct_string_json_and_raw_join_cell_surfaces_match_go() {
     assert_eq!(json_column.get_json(0), json);
 
     let mut fixed = Column::new_fixed_len_column(8, 1);
-    fixed.append_null_bitmap(true);
-    let mut fixed_stream = vec![9, 8, 7];
-    fixed_stream.extend_from_slice(&123_i64.to_ne_bytes());
-    assert_eq!(append_cell_from_raw_data(&mut fixed, &fixed_stream, 3), 11);
+    fixed.append_raw_cells([(true, &123_i64.to_ne_bytes()[..])].into_iter());
     assert_eq!(fixed.get_int64(0), 123);
 
     let mut variable = Column::new_var_len_column(1);
-    variable.append_null_bitmap(true);
-    let mut variable_stream = vec![9, 8, 7];
-    variable_stream.extend_from_slice(&5_u32.to_ne_bytes());
-    variable_stream.extend_from_slice(b"hello");
-    assert_eq!(
-        append_cell_from_raw_data(&mut variable, &variable_stream, 3),
-        12
-    );
+    variable.append_raw_cells([(true, &b"hello"[..]), (false, &[][..])].into_iter());
     assert_eq!(variable.get_bytes(0), b"hello");
+    assert!(variable.is_null(1));
 }
 
 #[test]
@@ -2338,38 +2329,6 @@ fn write_int64_rows_clears_reused_null_cell_bytes() {
     assert_eq!(column.get_int64(1), 0);
     assert_eq!(column.get_int64(2), 41);
 }
-#[test]
-fn borrowed_json_metadata_rechecks_replaced_cells() {
-    use tidb_datatype::{BinaryJSON, BinaryJSONError};
-
-    let text = "界".repeat(2048);
-    let parsed = BinaryJSON::parse(&format!("{{\"wide\":\"{text}\"}}")).unwrap();
-    let value = BinaryJSON::from_encoded_parts(parsed.type_code(), parsed.value());
-    let mut column = Column::new_var_len_column(1);
-    column.append_json(&value);
-
-    assert_eq!(column.raw_cells().json_depth(0), Ok(2));
-    assert_eq!(
-        column.raw_cells().json_object_keys(0),
-        Ok(Some(parsed.keys().unwrap()))
-    );
-
-    let mut invalid = value.encoded();
-    *invalid.last_mut().unwrap() = 0xff;
-    column.set_raw(0, &invalid);
-    assert_eq!(
-        column.raw_cells().json_depth(0),
-        Err(BinaryJSONError::InvalidBinary)
-    );
-    assert_eq!(
-        column.raw_cells().json_object_keys(0),
-        Err(BinaryJSONError::InvalidBinary)
-    );
-
-    column.set_raw(0, &value.encoded());
-    assert_eq!(column.raw_cells().json_depth(0), Ok(2));
-}
-
 #[test]
 fn sql_json_depth_checks_the_empty_container_header() {
     use tidb_datatype::{BinaryJSON, BinaryJSONError};

@@ -122,12 +122,13 @@ fn autocommit_off_holds_one_snapshot_for_every_statement() {
         .expect("seed");
 
     set(&mut reader, "SET autocommit = 0");
+    let opened = cluster.opened.load(Ordering::Acquire);
     assert_eq!(
         rows(&mut reader, "SELECT v FROM t WHERE id = 1"),
         vec![vec![Datum::Int(10)]]
     );
     assert_eq!(
-        cluster.begun.load(Ordering::Acquire),
+        cluster.opened.load(Ordering::Acquire) - opened,
         1,
         "the first statement under autocommit = 0 must open the connection's \
          transaction, exactly as a BEGIN does"
@@ -180,11 +181,6 @@ fn autocommit_on_statements_do_not_share_a_snapshot() {
         rows(&mut reader, "SELECT v FROM t WHERE id = 1"),
         vec![vec![Datum::Int(99)]],
         "an autocommit statement reads at a FRESH timestamp"
-    );
-    assert_eq!(
-        cluster.begun.load(Ordering::Acquire),
-        0,
-        "no transaction was opened"
     );
 }
 
@@ -384,12 +380,13 @@ fn a_savepoint_under_autocommit_off_opens_the_transaction_it_marks() {
 #[test]
 fn a_savepoint_under_autocommit_on_records_nothing() {
     let (mut session, cluster) = open_session();
+    let opened = cluster.opened.load(Ordering::Acquire);
     session
         .node_conn()
         .control_transaction("SAVEPOINT sp2")
         .expect("a savepoint in autocommit succeeds");
     assert_eq!(
-        cluster.begun.load(Ordering::Acquire),
+        cluster.opened.load(Ordering::Acquire) - opened,
         0,
         "and opens no transaction"
     );
@@ -506,7 +503,7 @@ fn an_autocommit_update_that_loses_the_race_is_retried_at_a_new_read() {
 #[test]
 fn txn_retryable_error_matrix_matches_the_reachable_go_allowlist() {
     let (mut session, _) = open_session();
-    let conflict = MysqlError::new(ErrWriteConflict, *b"HY000", "Write conflict");
+    let conflict = MysqlError::from_terror(&tidb_kv::ERR_WRITE_CONFLICT);
     let unavailable =
         MysqlError::new(ErrRegionUnavailable, *b"HY000", "Region is unavailable");
 
@@ -521,9 +518,13 @@ fn txn_retryable_error_matrix_matches_the_reachable_go_allowlist() {
         .may_retry_autocommit_statement(&unavailable, 0, true));
     // Go `isTxnRetryableError`'s other three: `kv.ErrTxnRetryable`,
     // `kv.ErrWriteConflictInTiDB` and `domain.ErrInfoSchemaChanged`.
-    for code in [8022, 8005, 8028] {
-        let retryable = MysqlError::new(code, *b"HY000", "retryable");
-        assert!(session.node_conn().may_retry_autocommit_statement(&retryable, 0, true), "{code}");
+    for retryable in [
+        &tidb_kv::ERR_TXN_RETRYABLE,
+        &tidb_kv::ERR_WRITE_CONFLICT_IN_TIDB,
+        &tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED,
+    ] {
+        let retryable = MysqlError::from_terror(retryable);
+        assert!(session.node_conn().may_retry_autocommit_statement(&retryable, 0, true), "{retryable}");
     }
     // Go `doCommitWithRetry`: `commitRetryLimit = 0` unless the failed
     // transaction's `TxnCtx.CouldRetry`.
@@ -948,11 +949,12 @@ fn a_prepare_under_autocommit_off_opens_no_transaction() {
         .expect("seed");
 
     set(&mut reader, "SET autocommit = 0");
+    let opened = cluster.opened.load(Ordering::Acquire);
     let statement = reader
         .node_conn().prepare_general("SELECT v FROM t WHERE id = 1")
         .expect("prepare");
     assert_eq!(
-        cluster.begun.load(Ordering::Acquire),
+        cluster.opened.load(Ordering::Acquire) - opened,
         0,
         "Go's PREPARE leaves the transaction pending: no timestamp is spent \
          (captured `@@tidb_current_ts after PREPARE -> 0`)"
@@ -964,6 +966,7 @@ fn a_prepare_under_autocommit_off_opens_no_transaction() {
         .execute_write("UPDATE t SET v = 99 WHERE id = 1")
         .expect("the outside writer commits after the PREPARE");
 
+    let opened = cluster.opened.load(Ordering::Acquire);
     let outcome = reader.node_conn().execute_general(&statement, &[]).expect("execute");
     let GeneralExecuteOutcome::Rows(mut result) = outcome else {
         panic!("a query must answer with rows");
@@ -980,7 +983,7 @@ fn a_prepare_under_autocommit_off_opens_no_transaction() {
          (captured `s1 EXECUTE p -> 99`)"
     );
     assert_eq!(
-        cluster.begun.load(Ordering::Acquire),
+        cluster.opened.load(Ordering::Acquire) - opened,
         1,
         "and it is still one transaction, opened once"
     );

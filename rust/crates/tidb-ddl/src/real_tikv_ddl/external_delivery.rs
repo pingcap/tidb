@@ -128,7 +128,7 @@ pub(crate) fn refusal<S: tidb_infoschema::cluster_catalog::MetaSnapshot>(
 /// Where a step's journal lives and who writes it.
 pub(crate) struct StepJournal {
     /// The keyspace's meta store, for the intents.
-    pub(crate) store: Arc<dyn tidb_meta::MetaStore>,
+    pub(crate) store: Arc<dyn tidb_ddl_pdjournal::journal::MetaStore>,
     /// The step's attempt: its op ID is the owner, the job and the step's
     /// start timestamp.
     pub(crate) attempt: Attempt,
@@ -140,7 +140,7 @@ pub(crate) struct ExternalDelivery {
     /// The step's journal: its store, its prepared intents, and its turn as
     /// this process's only writer of its objects until the step is over
     /// (declared first, so it is dropped before the attempt).
-    journal: Option<(tidb_ddl_pdjournal::Writing, Arc<dyn tidb_meta::MetaStore>, Prepared)>,
+    journal: Option<(tidb_ddl_pdjournal::Writing, Arc<dyn tidb_ddl_pdjournal::journal::MetaStore>, Prepared)>,
 }
 
 fn failed(context: &str, error: impl std::fmt::Display) -> String {

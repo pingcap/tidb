@@ -44,7 +44,7 @@ impl Drop for OptimisticAutoCommit {
     }
 }
 
-fn set_pessimistic_auto_commit(on: bool) {
+pub(super) fn set_pessimistic_auto_commit(on: bool) {
     tidb_config::config_tree::config::update_global(|config| {
         config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(on);
     });
@@ -247,11 +247,11 @@ impl SchemaDiffs {
 
     fn next(&mut self, tk: &mut Session) -> String {
         let domain = tk.domain_services().unwrap().domain.upgrade().unwrap();
-        let ts = domain.transactions.fresh_timestamp().unwrap();
-        let mut meta = domain.get_snapshot_meta(ts).unwrap();
+        let ts = domain.transactions.store().get_oracle().get_timestamp().unwrap();
+        let mut meta = domain.get_snapshot_meta(ts);
         let from = self.version + 1;
         let stored = tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| {
-            let versions = from..=reader.schema_version()?;
+            let versions = from..=reader.get_schema_version()?;
             versions.map(|version| reader.schema_diff(version)).collect::<Result<Vec<_>, _>>()
         })
         .unwrap();

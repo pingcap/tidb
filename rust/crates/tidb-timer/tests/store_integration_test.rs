@@ -42,7 +42,7 @@ use tidb_timer::timer::{
 };
 use tidb_timer::uuid::new_uuid_hex;
 use tidb_timer::TimerError;
-use tidb_timeutil::{load_location, set_system_tz, system_location, zone_name, TimeZone};
+use tidb_timeutil::{load_location, set_system_tz, system_location, zone_name, SessionTimeZone};
 
 const ONE_MINUTE: Duration = Duration::from_secs(60);
 
@@ -998,6 +998,6 @@ fn check_timer_record_location(record: &TimerRecord, tz: &str) {
 }
 
 /// Go's `time.UTC` location.
-fn utc_zone() -> TimeZone {
+fn utc_zone() -> SessionTimeZone {
     load_location("UTC").unwrap()
 }

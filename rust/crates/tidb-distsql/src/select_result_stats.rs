@@ -93,7 +93,7 @@ impl SelectResultRuntimeStats {
     }
 
     /// Go `selectResult.getOrCreateRuntimeStats`.
-    pub(crate) fn get_or_create<'a>(
+    pub(crate) fn get_or_create_runtime_stats<'a>(
         stats: &'a mut Option<Box<Self>>,
         metadata: &crate::SelectResultMetadata,
         cop_info: CopInfoOf<'_>,
@@ -532,10 +532,10 @@ impl DistSqlStats {
                 scan.map_or((0, 0), |scan| (scan.processed_keys, scan.processed_keys_size));
             tikv_client::metrics::observe_read_sli(read_keys as u64, read_time.as_secs_f64(), read_size as f64);
         }
-        SelectResultRuntimeStats::get_or_create(stats, metadata, cop_info).merge_cop_runtime_stats(cop_stats);
+        SelectResultRuntimeStats::get_or_create_runtime_stats(stats, metadata, cop_info).merge_cop_runtime_stats(cop_stats);
 
         let coll = &self.runtime_stats_coll;
-        let store_type = metadata.store_type.runtime_store_type();
+        let store_type = metadata.store_type;
         let plan_ids = &metadata.cop_plan_ids;
         let record_root = |summary: Option<&ExecutorExecutionSummary>| {
             if let Some(&plan_id) = plan_ids.last().filter(|plan_id| **plan_id > 0) {
@@ -670,10 +670,10 @@ impl DistSqlStats {
         let Some(root_plan_id) = metadata.root_plan_id.filter(|plan_id| *plan_id > 0) else {
             return;
         };
-        SelectResultRuntimeStats::get_or_create(stats, metadata, cop_info).merge_cop_runtime_stats(cop_stats);
+        SelectResultRuntimeStats::get_or_create_runtime_stats(stats, metadata, cop_info).merge_cop_runtime_stats(cop_stats);
         self.runtime_stats_coll.record_cop_stats(
             root_plan_id as i64,
-            metadata.store_type.runtime_store_type(),
+            metadata.store_type,
             cop_stats.scan_detail.as_ref(),
             cop_stats.time_detail,
             cop_stats.read_pool_task_details.as_ref(),

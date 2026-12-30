@@ -216,7 +216,7 @@ fn test_sql_read_backs_off_when_tikv_ignores_lock_hint() {
         client.armed.store(true, Ordering::SeqCst);
         // Go `context.WithValue(ctx, clientutil.ExecDetailsKey, detail)`.
         let detail = Arc::new(tikv_client::util::ExecDetails::default());
-        tk.must_query_with_exec_details(&detail, sql)
+        tk.must_query_with_context(&detail, sql)
             .check(expected);
         tk.session().set_store_client_hijacker(None);
 

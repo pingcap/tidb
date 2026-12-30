@@ -206,9 +206,7 @@ impl IndexReaderExecutor {
         let store = ctx
             .txn_store()
             .ok_or_else(|| ExecError::Internal("the index reader has no store".into()))?;
-        let client = store
-            .client()
-            .ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))?;
+        let client = crate::cop_client(store.as_ref())?;
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| ExecError::Internal("the index reader's table is absent from the catalog".into()))?;
@@ -225,27 +223,7 @@ impl IndexReaderExecutor {
                     .map_err(|_| ExecError::Internal("an index reader output column is absent from its plans".into()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let by_items = scan
-            .by_items
-            .iter()
-            .map(|item| {
-                let tidb_expr::expression::Expression::Column(column) = &item.expr else {
-                    return Err(ExecError::Internal("an index reader orders by a non-column".into()));
-                };
-                // Go `buildKeyColumns`: `schema.ColumnIndex(col)` of the
-                // reader's output.
-                let output = meta.schema();
-                let position = usize::try_from(output.column_index(column))
-                    .map_err(|_| ExecError::Internal("an index reader's order key is absent from its output".into()))?;
-                let mut column = output.columns[position].clone();
-                column.index = i64::try_from(position).unwrap_or(i64::MAX);
-                Ok(tidb_expression_aggregation::ByItems {
-                    expr: tidb_expr::expression::Expression::Column(column),
-                    desc: item.desc,
-                    nulls_high: item.nulls_high,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let by_items = crate::table_reader::by_items_at_output(&scan.by_items, meta.schema())?;
         let dummy = table_info.read().temp_table_type != tidb_model::TempTableType::NONE;
         Ok(Self {
             meta,
@@ -315,7 +293,7 @@ impl IndexReaderExecutor {
     /// Go `buildKVRangesForIndexReader`, with Go `e.ranges` as `Open` left
     /// them (rebuilt over the outer row under `corColInAccess`); `None` for
     /// the key ranges an index join's caller built.
-    fn build_kv_ranges(
+    fn build_kv_ranges_for_index_reader(
         &self,
     ) -> Result<(Vec<tidb_kv::KeyRange>, Option<Vec<tidb_ranger::types::Range>>), ExecError> {
         if let Some(fixed) = &self.fixed_kv_ranges {
@@ -442,7 +420,7 @@ impl Executor for IndexReaderExecutor {
     /// Go `IndexReaderExecutor.Open` / `open`.
     fn open(&mut self) -> Result<(), ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
-        let (mut kv_ranges, open_ranges) = self.build_kv_ranges()?;
+        let (mut kv_ranges, open_ranges) = self.build_kv_ranges_for_index_reader()?;
         // Go `ConstructDAGReq(b.sctx, v.IndexPlans, kv.TiKV)`, rebuilt here,
         // so a correlated filter reads the outer row as `corColInFilter` does.
         let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);

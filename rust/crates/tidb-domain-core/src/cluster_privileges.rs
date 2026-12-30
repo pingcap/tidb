@@ -705,7 +705,7 @@ mod tests {
         };
         let built = registry_from_cluster(&loaded);
         let account = ("bridge".to_owned(), "%".to_owned());
-        assert_eq!(built.registry.default_roles(&account).len(), 2);
+        assert_eq!(built.registry.get_default_roles(&account).len(), 2);
         assert_eq!(built.registry.granted_roles(&account).len(), 2);
     }
 
@@ -1000,8 +1000,8 @@ mod account_tls_batch_policy_controls {
             host: "127.%".into(),
             priv_json: r#"{"ssl_type":1}"#.into(),
         }]);
-        assert!(!registry.admits_account_tls("root", "127.0.0.1", false, false));
-        assert!(registry.admits_account_tls("root", "localhost", false, false));
+        assert!(!registry.admits_account_tls_peer("root", "127.0.0.1", false, false, None));
+        assert!(registry.admits_account_tls_peer("root", "localhost", false, false, None));
         for json in [
             "broken",
             r#"{"ssl_type":"1"}"#,
@@ -1016,7 +1016,7 @@ mod account_tls_batch_policy_controls {
                 priv_json: json.into(),
             }]);
             assert!(
-                !registry.admits_account_tls("root", "localhost", true, true),
+                !registry.admits_account_tls_peer("root", "localhost", true, true, None),
                 "{json}"
             );
         }
@@ -1032,7 +1032,7 @@ mod account_tls_batch_policy_controls {
                 priv_json: json.into(),
             }]);
             assert!(
-                !registry.admits_account_tls("root", "localhost", false, false),
+                !registry.admits_account_tls_peer("root", "localhost", false, false, None),
                 "{json}"
             );
         }
@@ -1049,7 +1049,7 @@ mod account_tls_batch_policy_controls {
                 priv_json: json.into(),
             }]);
             assert!(
-                registry.admits_account_tls("root", "localhost", false, false),
+                registry.admits_account_tls_peer("root", "localhost", false, false, None),
                 "{json}"
             );
         }

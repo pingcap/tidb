@@ -21,9 +21,9 @@ use tidb_jemalloc as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use prometheus::core::{Collector, MetricVec, MetricVecBuilder};
+use prometheus::core::Collector;
 use prometheus::{
-    exponential_buckets, proto, Counter, CounterVec, GaugeVec, Histogram, HistogramOpts,
+    exponential_buckets, Counter, CounterVec, GaugeVec, Histogram, HistogramOpts,
     HistogramVec, Opts,
 };
 
@@ -485,39 +485,6 @@ impl Metrics {
 /// Reads the current value of a counter.
 pub fn read_counter(counter: &Counter) -> f64 {
     counter.get()
-}
-
-/// Reads a histogram as its protocol metric representation.
-pub fn read_histogram(histogram: &Histogram) -> Option<proto::Metric> {
-    histogram
-        .collect()
-        .into_iter()
-        .next()?
-        .take_metric()
-        .into_iter()
-        .next()
-}
-
-fn metric_has_label(pairs: &[proto::LabelPair], labels: &HashMap<String, String>) -> bool {
-    pairs.iter().any(|pair| {
-        labels
-            .get(pair.name())
-            .is_some_and(|value| value == pair.value())
-    })
-}
-
-/// Sums counters having at least one matching label from `labels`.
-pub fn read_all_counters<T: MetricVecBuilder>(
-    metrics: &MetricVec<T>,
-    labels: &HashMap<String, String>,
-) -> f64 {
-    metrics
-        .collect()
-        .into_iter()
-        .flat_map(|mut family| family.take_metric())
-        .filter(|metric| metric_has_label(metric.get_label(), labels))
-        .map(|metric| metric.get_counter().get_value())
-        .sum()
 }
 
 /// Reads the sample sum of a histogram.

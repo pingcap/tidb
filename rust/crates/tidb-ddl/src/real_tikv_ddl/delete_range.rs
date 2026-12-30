@@ -21,11 +21,9 @@
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender, TrySendError};
 
-use tidb_kv::transaction::BufferMutation;
 
-use super::add_index_reorg::{run_in_new_txn, NewTxnOptions};
+use super::add_index_reorg::run_in_new_txn;
 use super::*;
-use tidb_infoschema::cluster_catalog::PagedMetaSnapshot;
 
 /// Go `delBatchSize`.
 const DEL_BATCH_SIZE: usize = 65536;
@@ -154,31 +152,18 @@ where
     let mut old_start_key = task.start_key.clone();
     loop {
         // One transaction deletes up to `delBatchSize` keys.
-        let options = NewTxnOptions {
-            retryable: false,
-            level: tidb_kv::TxnWriteLevel {
+        let ctx = crate::job_ctx::internal_ddl_ctx();
+        let next_start_key = run_in_new_txn(&ctx, opener, false, |txn| {
+            let pairs = txn.scan(&old_start_key, &task.end_key, Some(DEL_BATCH_SIZE), &ctx)?;
+            txn.set_write_level(tidb_kv::TxnWriteLevel {
                 disk_full_opt: tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull,
                 ..Default::default()
-            },
-            ..NewTxnOptions::new(crate::job_ctx::internal_ddl_source())
-        };
-        let next_start_key = run_in_new_txn(opener, &options, |meta, _, _, _| {
-            let pairs = meta
-                .scan_page(&old_start_key, &task.end_key, DEL_BATCH_SIZE)
-                .map_err(DdlPlanError::from)?;
-            let Some((last, _)) = pairs.last() else {
-                return Ok((None, Vec::new()));
-            };
-            let mut next = last.to_vec();
-            next.push(0);
-            let mut mutations = Vec::with_capacity(pairs.len());
-            for (key, _) in &pairs {
-                mutations.push(
-                    BufferMutation::delete(key.to_vec())
-                        .map_err(|error| ClusterDdlError::backfill(&error))?,
-                );
+            });
+            let next = pairs.last().map(|(last, _)| tidb_kv::Key::from(last.as_slice()).next().into_bytes());
+            for (key, _) in pairs {
+                txn.delete(key)?;
             }
-            Ok((Some(next), mutations))
+            Ok(next)
         })?;
         let Some(next_start_key) = next_start_key else {
             if let Err(error) = crate::ddl_delete_range::complete_delete_range(sctx.session().get_sql_executor(), task, true) {

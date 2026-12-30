@@ -200,8 +200,7 @@ pub fn decode_index_mvcc_data(index_info: &IndexInfo) -> Box<DecodeMvccFn<'_>> {
         let mut decode = |start_ts: u64, value: &[u8]| match tidb_tablecodec::decode_index_handle(key, value, columns) {
             Ok(handle) => {
                 err = None;
-                let handle = handle.map_or_else(String::new, |handle| handle.to_string());
-                datas.insert(start_ts.to_string(), BTreeMap::from([("handle".to_owned(), handle)]));
+                datas.insert(start_ts.to_string(), BTreeMap::from([("handle".to_owned(), handle.to_string())]));
             }
             Err(error) => err = Some(error.to_string()),
         };

@@ -12,6 +12,7 @@ autotests = false
 workspace = true
 
 [dependencies]
+tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
@@ -57,6 +58,7 @@ tidb-variable = { path = "../tidb-variable" }
 tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
+tidb-proto = { path = "../tidb-proto" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
@@ -67,7 +69,6 @@ tidb-unistore = { path = "../tidb-unistore", features = ["test-util"] }
 tidb-gocontext = { path = "../tidb-gocontext" }
 # Go `pkg/testkit` over a mock TiFlash (`ddl/tests/tiflash`'s GC tests).
 tidb-session = { path = "../tidb-session", features = ["failpoints", "testkit"] }
-tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 chrono = { workspace = true }
 tidb-unistore-tikv = { path = "../tidb-unistore-tikv" }

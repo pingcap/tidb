@@ -15,17 +15,12 @@
 //! The coprocessor read's per-node policy: Go `copr.CopClient`'s request
 //! settings that are not part of one `kv.Request`.
 
-use std::time::Duration;
-
-
 use super::ReadEngineGeneration;
 use crate::copr_cache::CoprCache;
 
 /// The coprocessor read's per-node policy.
 #[derive(Clone, Debug)]
 pub struct CopRuntimeConfig {
-    /// Per-RPC timeout used when the task has no request-local read timeout.
-    pub default_timeout: Duration,
     /// Storage generation used for paging read-byte accounting.
     pub read_engine_generation: ReadEngineGeneration,
     /// Initial shared read-byte prediction for one request runtime.
@@ -41,7 +36,6 @@ pub struct CopRuntimeConfig {
 impl Default for CopRuntimeConfig {
     fn default() -> Self {
         Self {
-            default_timeout: Duration::from_secs(60),
             read_engine_generation: ReadEngineGeneration::from_kernel_type(),
             seed_read_bytes: 0,
             shared_cache: None,

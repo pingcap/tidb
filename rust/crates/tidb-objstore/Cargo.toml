@@ -17,6 +17,7 @@ sha2 = { workspace = true }
 tidb-go-url = { path = "../tidb-go-url" }
 tidb-objstore-endpoint = { path = "../tidb-objstore-endpoint" }
 tidb-objstore-s3like = { path = "../tidb-objstore-s3like" }
+tidb-prefetch = { path = "../tidb-prefetch" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-aws-sdk = { path = "../tidb-aws-sdk" }
 tidb-failpoint = { path = "../tidb-failpoint" }
@@ -30,6 +31,7 @@ quick-xml = { version = "0.42", features = ["serialize"] }
 url = "2"
 percent-encoding = "2"
 flate2 = { workspace = true }
+futures = { workspace = true }
 opendal = { version = "0.60", features = ["services-s3", "services-azblob", "services-gcs", "services-oss"] }
 opendal-http-transport-reqwest = "0.60"
 async-trait.workspace = true

@@ -15,7 +15,7 @@
 //! Direct translation of `pkg/parser/ddl_load_data_parser.go`.
 
 use tidb_ast::{
-    ColumnOrUserVar, LoadDataFields, LoadDataLines, LoadDataOnDuplicate, LoadDataOption,
+    ColumnOrUserVar, LoadDataFields, LoadDataLines, OnDuplicateKeyHandlingType, LoadDataOption,
     LoadDataStmt,
 };
 use tidb_hack::raw_bytes;
@@ -46,24 +46,24 @@ impl<'sql> Parser<'sql> {
             false
         };
         self.expect_kw(kw::INFILE)?;
-        let path = self.parse_load_string_literal()?;
+        let path = self.parse_string_literal("expected LOAD DATA string literal")?;
         let format = if self.is_kw(kw::FORMAT) {
             self.advance();
-            Some(self.parse_load_string_literal()?)
+            Some(self.parse_string_literal("expected LOAD DATA string literal")?)
         } else {
             None
         };
         let mut on_duplicate = if self.is_kw(kw::REPLACE) {
             self.advance();
-            LoadDataOnDuplicate::Replace
+            OnDuplicateKeyHandlingType::Replace
         } else if self.is_kw(kw::IGNORE) {
             self.advance();
-            LoadDataOnDuplicate::Ignore
+            OnDuplicateKeyHandlingType::Ignore
         } else {
-            LoadDataOnDuplicate::Error
+            OnDuplicateKeyHandlingType::Error
         };
-        if local && on_duplicate == LoadDataOnDuplicate::Error {
-            on_duplicate = LoadDataOnDuplicate::Ignore;
+        if local && on_duplicate == OnDuplicateKeyHandlingType::Error {
+            on_duplicate = OnDuplicateKeyHandlingType::Ignore;
         }
         self.expect_kw(kw::INTO)?;
         self.expect_kw(kw::TABLE)?;
@@ -104,11 +104,7 @@ impl<'sql> Parser<'sql> {
 
         let column_assignments = if self.is_kw(kw::SET) {
             self.advance();
-            let mut assignments = vec![self.parse_load_data_set_item()?];
-            while self.is_op(",") {
-                self.advance();
-                assignments.push(self.parse_load_data_set_item()?);
-            }
+            let assignments = self.parse_comma_list(Self::parse_load_data_set_item)?;
             assignments
         } else {
             Vec::new()
@@ -207,17 +203,13 @@ impl<'sql> Parser<'sql> {
         }
         self.advance();
         if !self.is_op(")") {
-            loop {
-                columns.push(if self.at_user_variable() {
-                    ColumnOrUserVar::UserVar(self.bumped_at_name())
+            columns = self.parse_comma_list(|parser| {
+                Ok(if parser.at_user_variable() {
+                    ColumnOrUserVar::UserVar(parser.bumped_at_name())
                 } else {
-                    ColumnOrUserVar::Column(self.parse_column_name()?)
-                });
-                if !self.is_op(",") {
-                    break;
-                }
-                self.advance();
-            }
+                    ColumnOrUserVar::Column(parser.parse_column_name()?)
+                })
+            })?;
         }
         self.expect_op(")")?;
         Ok(columns)
@@ -253,22 +245,11 @@ impl<'sql> Parser<'sql> {
         Ok(LoadDataOption { name, value })
     }
 
-    fn parse_load_string_literal(&mut self) -> PResult<String> {
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here("expected LOAD DATA string literal"));
-        }
-        Ok(self.bumped_string())
-    }
-
     /// Go's `parseStringValue`: a regular quoted string, hexadecimal, or bit
     /// literal becomes the delimiter's string value before AST restore.
     fn parse_load_string_value(&mut self) -> PResult<String> {
-        let token = self.peek().clone();
-        match token.kind {
-            TokenKind::Str => {
-                self.advance();
-                Ok(self.decode_string(&token.text))
-            }
+        match self.peek().kind {
+            TokenKind::Str => Ok(self.bumped_string()),
             TokenKind::HexLit | TokenKind::BitLit => Ok(self.bumped_binary_string()),
             _ => Err(self.err_here("expected LOAD DATA string value")),
         }

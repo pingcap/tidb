@@ -26,23 +26,6 @@ pub const RETRY_BACKOFF_BASE_MS: u64 = 1;
 /// Maximum exponential-backoff bound, in milliseconds.
 pub const RETRY_BACKOFF_CAP_MS: u64 = 100;
 
-/// Returns whether a retryable failure should start another attempt.
-///
-/// `RunInNewTxn` iterates `i` over `0..MaxRetryCnt`.  A retryable failure at
-/// an earlier index continues the loop; a failure at the final index leaves
-/// that error as the return value after the range is exhausted.  This helper
-/// captures that deterministic count/error boundary without pretending to be
-/// the storage-facing transaction loop (which still owns begin, rollback,
-/// commit, logging, and jittered sleep).
-#[must_use]
-pub const fn should_retry_after_failure(
-    attempt: u32,
-    max_retry_count: u32,
-    retryable_error: bool,
-) -> bool {
-    retryable_error && attempt.saturating_add(1) < max_retry_count
-}
-
 /// Returns the exclusive upper bound passed to Go's `rand.Intn` by `BackOff`.
 ///
 /// The source computes `min(cap, base * 2^attempts)`, then samples a jitter

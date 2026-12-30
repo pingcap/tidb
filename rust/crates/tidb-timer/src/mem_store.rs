@@ -22,7 +22,7 @@ use tidb_goruntime::proc::JoinHandle;
 
 use tidb_goruntime::chan::{Sender, TrySendError, bounded};
 use tidb_goruntime::select_biased;
-use tidb_timeutil::{parse_time_zone, system_location, TimeZone};
+use tidb_timeutil::{parse_time_zone, system_location, SessionTimeZone};
 
 use crate::error::{Result, TimerError};
 use crate::store::{
@@ -355,7 +355,7 @@ impl Drop for MemTimerWatchEventNotifier {
 }
 
 /// Go `getMemStoreTimeZoneLoc`.
-pub fn get_mem_store_time_zone_loc(time_zone: &str) -> TimeZone {
+pub fn get_mem_store_time_zone_loc(time_zone: &str) -> SessionTimeZone {
     if time_zone.is_empty() {
         return system_location();
     }

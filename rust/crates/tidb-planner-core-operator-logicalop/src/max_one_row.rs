@@ -79,7 +79,7 @@ impl LogicalMaxOneRow {
     }
 
     /// Go `LogicalMaxOneRow.DeriveStats(_, selfSchema, _, reloads)`
-    /// (`logical_max_one_row.go:73`): [`singleton_stats`], regardless of what
+    /// (`logical_max_one_row.go:73`): [`get_singleton_stats`], regardless of what
     /// the child estimated.
     pub fn derive_stats(&mut self, self_schema: &Schema, reloads: &[bool]) -> (StatsInfo, bool) {
         let reload = reloads.len() == 1 && reloads[0];
@@ -88,7 +88,7 @@ impl LogicalMaxOneRow {
                 return (existing.clone(), false);
             }
         }
-        let stats = singleton_stats(self_schema);
+        let stats = get_singleton_stats(self_schema);
         self.base.base.set_stats(Some(stats.clone()));
         (stats, true)
     }
@@ -107,7 +107,7 @@ impl LogicalMaxOneRow {
 /// is "Exists and MaxOneRow produce at most one row, so we set the RowCount of
 /// stats one": one row, and every column at NDV 1.
 #[must_use]
-pub fn singleton_stats(schema: &Schema) -> StatsInfo {
+pub fn get_singleton_stats(schema: &Schema) -> StatsInfo {
     StatsInfo::new(
         1.0,
         schema.columns.iter().map(|col| (col.unique_id, 1.0_f64)),

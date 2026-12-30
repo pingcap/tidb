@@ -308,7 +308,7 @@ impl DataInDiskByChunks {
     }
 
     /// Go `getChunkSize`.
-    fn chunk_size(&self, chk_idx: usize) -> i64 {
+    fn get_chunk_size(&self, chk_idx: usize) -> i64 {
         if chk_idx == self.offset_of_each_chunk.len() - 1 {
             self.total_data_size - self.offset_of_each_chunk[chk_idx]
         } else {
@@ -319,7 +319,7 @@ impl DataInDiskByChunks {
     /// Go `readFromFisk` (Go's spelling): refills `buf` with chunk `chk_idx`.
     fn read_from_disk(&mut self, chk_idx: usize) -> Result<(), DiskError> {
         inject_chunk_in_disk_random_error()?;
-        let size = self.chunk_size(chk_idx) as usize;
+        let size = self.get_chunk_size(chk_idx) as usize;
         self.buf.clear();
         self.buf.resize(size, 0);
         // Go wraps the reader in an `io.SectionReader` at the chunk's offset

@@ -51,17 +51,8 @@ fn test_create_table_with_info() {
         vec![vec!["42042".to_owned()]]
     );
     let mut id = 0;
-    stack
-        .factory
-        .meta_store
-        .get()
-        .unwrap()
-        .run_in_new_txn(
-            &tidb_gocontext::Context::background(),
-            tidb_kv::INTERNAL_TXN_OTHERS,
-            true,
-            &mut |txn| {
-                id = tidb_meta::transaction::Mutator::new(txn).gen_global_id()?;
+    tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_OTHERS), &**stack.factory.store.get().unwrap(), true, |_, txn| {
+                id = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).gen_global_id()?;
                 Ok(())
             },
         )
@@ -124,7 +115,7 @@ fn test_create_table_like_placement_policy_isolation() {
         "test",
         "dst",
         &source,
-        tidb_ast::CreateTableTemporary::None,
+        tidb_ast::TemporaryKeyword::None,
         false,
     )
     .unwrap();

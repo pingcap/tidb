@@ -188,7 +188,7 @@ impl Session {
         sql: &str,
         arguments: &[tidb_sqlescape::SqlArg<'_>],
     ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
-        let option = tidb_sqlexec::exec_option(options);
+        let option = tidb_sqlexec::get_exec_option(options);
         if !option.use_cur_session {
             if let Some(executor) = self.restricted_sql_executor() {
                 let result = executor.exec_restricted_sql(context, options, sql, arguments);

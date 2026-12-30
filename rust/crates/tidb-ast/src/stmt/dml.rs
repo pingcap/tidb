@@ -13,7 +13,7 @@
 
 //! Data-manipulation statements and their shared restore boundary.
 
-use crate::util::push_name_path;
+use crate::util::{push_name_path, restore_list};
 use crate::{
     DeleteStmt, DistributeTableStmt, Expr, ImportIntoStmt, InsertStmt, LoadDataStmt,
     RestoreContext, UpdateStmt,
@@ -69,12 +69,7 @@ impl CallStmt {
         out.push_str("CALL ");
         push_name_path(out, &self.name);
         out.push('(');
-        for (index, arg) in self.args.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            arg.restore_into_with_context(out, context);
-        }
+        restore_list(out, self.args.iter(), ", ", |out, arg| arg.restore_into_with_context(out, context));
         out.push(')');
     }
 }
@@ -156,275 +151,24 @@ impl BatchDmlStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum DmlStmt {
+    Insert(child),
+    Update(child),
+    Delete(child),
+    ImportInto(child),
+    LoadData(child),
+    Batch(child),
+    DistributeTable(child),
+    Call(child),
+});
 
-impl crate::Visitable for DmlStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Insert(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Update(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Delete(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ImportInto(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::LoadData(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Batch(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DistributeTable(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Call(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-            }
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(struct CallStmt { args, .. });
+crate::visitable!(leaf BatchDmlDryRun);
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Insert(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Update(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Delete(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ImportInto(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::LoadData(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Batch(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DistributeTable(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Call(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-            }
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum BatchDml {
+    Insert(child),
+    Update(child),
+    Delete(child),
+});
 
-impl crate::Visitable for CallStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        for arg in &mut self.args {
-            if !crate::Visitable::accept(arg, visitor) {
-                return false;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        for arg in &self.args {
-            if !crate::Visitable::accept_ref(arg, visitor) {
-                return false;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for BatchDmlDryRun {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Query => {}
-            Self::SplitDml => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Query => {}
-            Self::SplitDml => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for BatchDml {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Insert(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Update(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Delete(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Insert(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Update(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Delete(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for BatchDmlStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            shard_column,
-            limit,
-            dry_run,
-            dml,
-        } = self;
-        if !crate::Visitable::accept(dry_run, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(dml, visitor) {
-            return false;
-        }
-        let _ = shard_column;
-        let _ = limit;
-        let _ = dry_run;
-        let _ = dml;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            shard_column,
-            limit,
-            dry_run,
-            dml,
-        } = self;
-        if !crate::Visitable::accept_ref(dry_run, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(dml, visitor) {
-            return false;
-        }
-        let _ = shard_column;
-        let _ = limit;
-        let _ = dry_run;
-        let _ = dml;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct BatchDmlStmt { shard_column: _, limit: _, dry_run, dml });

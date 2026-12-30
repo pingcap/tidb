@@ -739,6 +739,11 @@ impl TableInfo {
         self.get_column_by_id(id)
     }
 
+    /// The ID of the table's materialized view log, or zero.
+    pub fn mlog_id(&self) -> i64 {
+        self.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id)
+    }
+
     /// Go `FindIndexByName`: the index named `idx_name` (already lower-cased).
     pub fn find_index_by_name(&self, idx_name: &str) -> Option<GoShared<IndexInfo>> {
         self.indices

@@ -864,10 +864,10 @@ fn test_no_op_when_agg_value_unchanged() {
 }
 
 /// Go `tables.MockTableFromMeta` of a two-column view.
-struct MockTargetTable(Vec<crate::writer::TargetColumn>);
+struct MockTargetTable(Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>);
 
 impl crate::writer::TargetTable for MockTargetTable {
-    fn writable_cols(&self) -> Vec<crate::writer::TargetColumn> {
+    fn writable_cols(&self) -> Vec<tidb_model::GoShared<tidb_model::ColumnInfo>> {
         self.0.clone()
     }
 
@@ -908,6 +908,15 @@ impl crate::writer::TargetTable for MockTargetTable {
     }
 }
 
+fn target_column(name: &str, offset: i64, field_type: tidb_datatype::FieldType) -> tidb_model::GoShared<tidb_model::ColumnInfo> {
+    tidb_model::GoShared::new(tidb_model::ColumnInfo {
+        name: name.into(),
+        offset,
+        field_type,
+        ..tidb_model::ColumnInfo::default()
+    })
+}
+
 #[test]
 fn test_table_result_writer_column_offsets() {
     for (name, offsets, want_err) in [
@@ -917,8 +926,8 @@ fn test_table_result_writer_column_offsets() {
     ] {
         let tp = ft(FieldTypeCode::LongLong);
         let target = MockTargetTable(vec![
-            crate::writer::TargetColumn { name: "a".to_owned(), offset: offsets[0], field_type: tp.clone() },
-            crate::writer::TargetColumn { name: "b".to_owned(), offset: offsets[1], field_type: tp.clone() },
+            target_column("a", offsets[0], tp.clone()),
+            target_column("b", offsets[1], tp.clone()),
         ]);
         let mut handle_col = tidb_expr::column::Column::new(2, tp.clone());
         handle_col.index = 1;

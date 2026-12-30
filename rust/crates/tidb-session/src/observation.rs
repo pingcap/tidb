@@ -18,6 +18,7 @@
 //! which its RPCs charge and its summary and Top RU read. Plan digest and
 //! RPC/network/CPU measurements are not connected yet; their empty values do
 //! not certify those execution-detail contracts.
+use tidb_sessionctx::StatementClass;
 use crate::session_log::StatementFailure;
 use crate::*;
 use tidb_executor::exec_stmt_observation::{
@@ -36,8 +37,13 @@ pub(crate) struct PendingStatementExecDetails {
 }
 
 
-/// [`Session::statement_text`] of `sql` in the client encoding `client`.
-fn statement_text_in(sql: &str, client: tidb_charset::Encoding) -> std::borrow::Cow<'_, str> {
+/// [`Session::statement_text`] of `sql` in the client encoding `client`,
+/// its literals read as `NO_BACKSLASH_ESCAPES` has them.
+fn statement_text_in(
+    sql: &str,
+    client: tidb_charset::Encoding,
+    no_backslash_escapes: bool,
+) -> std::borrow::Cow<'_, str> {
     // Valid UTF-8 without control characters decodes to itself under a utf8,
     // latin1 or binary client and holds no non-printable literal.
     let printable =
@@ -58,6 +64,7 @@ fn statement_text_in(sql: &str, client: tidb_charset::Encoding) -> std::borrow::
         Some(client),
         tidb_hack::raw_bytes::str_to_bytes(sql).into_owned(),
     );
+    text.set_no_backslash_escapes(no_backslash_escapes);
     std::borrow::Cow::Owned(tidb_hack::raw_bytes::bytes_to_str(text.text()).into_owned())
 }
 
@@ -89,7 +96,11 @@ impl Session {
         if is_printable_ascii(sql.as_bytes()) {
             return std::borrow::Cow::Borrowed(sql);
         }
-        statement_text_in(sql, self.vars.build_parser_config().charset_client)
+        statement_text_in(
+            sql,
+            self.vars.build_parser_config().charset_client,
+            self.vars.sql_mode().has_no_backslash_escapes_mode(),
+        )
     }
 
     pub(crate) fn record_observation_parse(&mut self, sql: &str, duration: Duration) {
@@ -145,7 +156,7 @@ impl Session {
 
     /// Go `StatementContext.GetResultRowsCount`: the rows the statement's
     /// plan produced. An EXPLAIN's plan is its `Explain`, which has none.
-    fn result_rows_count(&self) -> i64 {
+    fn get_result_rows_count(&self) -> i64 {
         let cell = self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if cell.in_explain {
             return 0;
@@ -263,7 +274,10 @@ impl Session {
         self.statement_handles.release_decision_phases();
         let slot = self.statement_handles.statement_hooks.get_mut();
         match slot.as_mut().map(Arc::get_mut) {
-            Some(Some(hooks)) => hooks.phases = None,
+            Some(Some(hooks)) => {
+                hooks.phases = None;
+                hooks.kv_exec_counter = None;
+            }
             // Still shared (a statement context holds them): the session lets
             // go of its copy instead.
             Some(None) => *slot = None,
@@ -281,8 +295,8 @@ impl Session {
                 hooks.phases = Some(Arc::clone(&observation.phases));
             }
             keep_arc(&mut hooks.stats, &self.statement_stats);
-            if hooks.kv_exec_counter != observation.kv_exec_counter {
-                hooks.kv_exec_counter = observation.kv_exec_counter.clone();
+            if hooks.kv_exec_counter.as_ref() != Some(&observation.kv_exec_counter) {
+                hooks.kv_exec_counter = Some(observation.kv_exec_counter.clone());
             }
             if !std::ptr::eq(hooks.plan.as_ptr(), Arc::as_ptr(&self.process_plan_info)) {
                 hooks.plan = Arc::downgrade(&self.process_plan_info);
@@ -309,7 +323,7 @@ impl Session {
             *slot = Some(Arc::new(SessionStatementHooks {
                 phases: Some(Arc::clone(&observation.phases)),
                 stats: Arc::clone(&self.statement_stats),
-                kv_exec_counter: observation.kv_exec_counter.clone(),
+                kv_exec_counter: Some(observation.kv_exec_counter.clone()),
                 // The session owns its plan cell; a hook that outlives the
                 // statement (a plan context kept for deferred rendering) must
                 // not keep it.
@@ -381,8 +395,7 @@ impl Session {
             .take()
             .filter(|pending| &*pending.source.sql == sql);
         if pending.is_none() {
-            // `begin_statement` has counted this statement.
-            self.reset_stmt_trace_id(self.txn_statement_count.get().saturating_sub(1));
+            self.reset_stmt_trace_id();
         }
         let PendingStatementExecDetails { source, ctx } = pending.unwrap_or_else(|| PendingStatementExecDetails {
             ctx: self.ctx_exec_details.take().unwrap_or_default(),
@@ -434,11 +447,11 @@ impl Session {
         // The previous statement's per-statement state, reset in place where
         // nothing else holds it any more.
         self.release_statement_hooks_phases();
-        let (mut spent_cop_stats, mut phases) = self
+        let (mut spent_cop_stats, mut phases, kv_exec_counter) = self
             .statement_handles
             .spent_observation
             .take()
-            .map(|spent| (spent.cop_stats, spent.phases))
+            .map(|spent| (spent.cop_stats, spent.phases, spent.kv_exec_counter))
             .unwrap_or_default();
         self.statement_handles.compile_failed = false;
         self.statement_handles.ends_by_rollback = false;
@@ -454,7 +467,7 @@ impl Session {
             plan_replayer_continues_capture_valid: false,
             original_table_hints: Vec::new(),
             binding: Default::default(),
-            kv_exec_counter: Default::default(),
+            kv_exec_counter: kv_exec_counter.for_next_statement(),
             cop_stats: {
                 match std::sync::Arc::get_mut(&mut spent_cop_stats) {
                     Some(slot) => slot.reset(),
@@ -621,12 +634,14 @@ impl Session {
         // Every field is the statement's own, assigned in place: a handle
         // the previous statement already published is kept, not recounted.
         self.statement_kv_context.reset_lock_state();
+        let started = self.statement_observation.as_ref().map(|observation| observation.started);
         self.statement_kv_context.update(|context| {
             let tidb_kv::StatementKvContext {
                 caller_context: context_caller,
                 session_id,
                 killed: context_killed,
                 lock_expired: context_lock_expired,
+                process_start,
                 max_execution_deadline,
                 ru_details: context_ru,
                 exec_details: context_exec,
@@ -637,7 +652,7 @@ impl Session {
                 request_source_type,
                 txn_priority,
                 // The session sets its transaction's group per statement
-                // itself (`SessionTransaction::set_resource_group_name`).
+                // itself (`LazyTxn::set_resource_group_name`).
                 resource_group_name,
                 keyspace_name,
                 allow_shared_lock_upgrade: context_shared_lock_upgrade,
@@ -647,6 +662,7 @@ impl Session {
             *session_id = self.vars.connection_id;
             keep_or_set(context_killed, Some(killed));
             keep_or_set(context_lock_expired, lock_expired);
+            *process_start = started;
             *max_execution_deadline = None;
             keep_or_set(context_ru, Some(ru_details));
             keep_or_set(context_exec, Some(exec_details));
@@ -733,7 +749,7 @@ impl Session {
         // (`ExecuteInternal(ctx, sql)`, Go testkit's `MustQueryWithContext`),
         // hands the details it carries too.
         let ctx = self.ctx_exec_details.take().unwrap_or_default();
-        self.reset_stmt_trace_id(self.txn_statement_count.get());
+        self.reset_stmt_trace_id();
         self.publish_kv_context(&ctx.ru_details, &ctx.exec_details, &source.normalized, &source.digest, None);
         self.pending_statement_exec_details = Some(PendingStatementExecDetails { source, ctx });
     }
@@ -787,15 +803,6 @@ impl Session {
         self.ctx_exec_details = Some(details);
     }
 
-    /// The digest [`Self::context_with_initialized_exec_details`] computed for
-    /// the statement about to run, so its process info reuses it.
-    pub(crate) fn pending_statement_digest(&self, sql: &str) -> Option<Arc<str>> {
-        self.pending_statement_exec_details
-            .as_ref()
-            .filter(|pending| &*pending.source.sql == sql)
-            .map(|pending| Arc::clone(pending.source.digest.shared_str()))
-    }
-
     /// The session's statement ctx values, shared with the transactions and
     /// snapshots its statements use; see [`tidb_kv::StatementKvContextCell`].
     #[must_use]
@@ -826,8 +833,12 @@ impl Session {
         }
         // The SQL `PREPARE` parsed this text with the scanner's default client
         // (Go `PrepareExec`, `needReset` false), whose `Text()` it is.
-        let text = statement_text_in(sql, tidb_parser::ParserConfig::default().charset_client)
-            .into_owned();
+        let text = statement_text_in(
+            sql,
+            tidb_parser::ParserConfig::default().charset_client,
+            self.vars.sql_mode().has_no_backslash_escapes_mode(),
+        )
+        .into_owned();
         if let Some(observation) = &mut self.statement_observation {
             let (normalized, digest) = if text == sql {
                 (prepared_normalized.to_owned(), prepared_digest.clone())
@@ -966,7 +977,7 @@ impl Session {
             (Ok(StatementCompletion::Rows(Some(rows))), Some(observation)) if observation.label == "Select" => {
                 i64::try_from(*rows).unwrap_or(i64::MAX)
             }
-            _ => self.result_rows_count(),
+            _ => self.get_result_rows_count(),
         };
         let failure = result
             .as_ref()
@@ -977,75 +988,36 @@ impl Session {
 
     /// Starts observation when durable completion belongs outside Session.
     pub fn begin_routed_statement_observation(&mut self, sql: &str, stmt: &Stmt) {
-        self.begin_routed_statement_observation_retained(sql, stmt, None);
-    }
-
-    /// [`Self::begin_routed_statement_observation`]; `retained` is the
-    /// statement PREPARE kept when `stmt` is it (see
-    /// [`Self::observe_statement_node_retained`]).
-    fn begin_routed_statement_observation_retained(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
-        self.begin_statement_observation(sql);
-        // Go `inheritContextFromExecuteStmt`: an EXECUTE's body is prepared,
-        // whichever protocol carried it.
-        self.observe_statement_node_retained(stmt, self.binary_prepared_execution || self.in_prepare, retained);
         // The outer routed execution owns one LazyTxn.onStmtStart, including
         // transaction control and SET. Its inner executor only republishes.
         if self.routed_statement_observation_depth == 0 {
-            // A binary EXECUTE opened its boundary before its plan-cache
-            // lookup.
             if !self.context_of_stmt_reset {
-                self.promote_plan_origin();
+                self.reset_context_of_stmt(sql, stmt, None);
+                self.publish_statement_start(sql);
             }
-            self.begin_process_plan_info();
             // Go `ResetContextOfStmt` classifies the statement an EXECUTE runs.
-            self.routed_statement_kind = Some(crate::classify::statement_kind_of(self.execute_target(stmt)));
-            if let Some(guard) = &self.process {
-                let digest = self
-                    .statement_observation
-                    .as_ref()
-                    .map(|o| o.source.digest.shared_str());
-                guard.record_statement_started_with_digest(
-                    &self.statement_text(sql),
-                    digest,
-                    self.server_status_2_str_static(),
-                );
-            }
+            self.routed_statement_class = Some(crate::classify::statement_class_of(self.execute_target(stmt)));
         }
         self.routed_statement_observation_depth += 1;
     }
 
-    fn begin_prepared_routed_statement_observation_retained(
-        &mut self,
-        sql: &str,
-        stmt: &Stmt,
-        retained: Option<&Arc<Stmt>>,
-    ) {
-        self.begin_routed_statement_observation_retained(sql, stmt, retained);
-        if let Some(observation) = &mut self.statement_observation {
-            observation.prepared = true;
-        }
+    /// Runs what follows as part of the statement whose context
+    /// [`Self::reset_context_of_stmt`] reset: `ExplainExec` runs the DDL it
+    /// analyzes.
+    pub(crate) fn enter_nested_statement(&mut self) {
+        self.routed_statement_observation_depth += 1;
     }
 
-    /// Starts the outer durable scope for a binary prepared write, with its
-    /// PREPARE-time source.
-    pub fn begin_prepared_routed_statement_observation_with_source(
-        &mut self,
-        source: &Arc<tidb_sessionctx::StatementSource>,
-        stmt: &Stmt,
-        retained: Option<&Arc<Stmt>>,
-    ) {
-        self.context_with_initialized_exec_details_with_source(source);
-        self.begin_prepared_routed_statement_observation_retained(&source.sql, stmt, retained);
+    pub(crate) fn leave_nested_statement(&mut self) {
+        self.routed_statement_observation_depth -= 1;
+        self.context_of_stmt_reset = true;
     }
 
     /// Publishes one routed completion through the same summary/counter owner.
-    pub fn finish_routed_statement_observation(&mut self, succeeded: bool, affected_rows: u64) {
-        self.finish_routed_statement_observation_with_error(succeeded, affected_rows, None);
-    }
-
-    /// [`Self::finish_routed_statement_observation`] with the failed
-    /// statement's error, which Go logs and `recordLastQueryInfo` records.
-    pub fn finish_routed_statement_observation_with_error(
+    ///
+    /// `failure` is the failed statement's error, which Go logs and `recordLastQueryInfo`
+    /// records.
+    pub fn finish_routed_statement_observation(
         &mut self,
         succeeded: bool,
         affected_rows: u64,
@@ -1058,11 +1030,12 @@ impl Session {
         if self.routed_statement_observation_depth == 0 {
             // Go `ResetContextOfStmt`: after SET, DDL or transaction control
             // the next `ROW_COUNT()` reads 0 (captured: after SET).
-            if self.routed_statement_kind.take() == Some(crate::classify::StatementKind::Other)
+            if self.routed_statement_class.take().is_some_and(|class| !class.is_dml() && class != StatementClass::Select)
                 && !self.vars.in_set_session_states_stmt
             {
                 self.vars.prev_row_count = 0;
             }
+            self.context_of_stmt_reset = false;
             self.finish_routed_statement_warnings(succeeded);
             // Go files the statement's error with its warnings after
             // `FinishExecuteStmt`.
@@ -1070,7 +1043,7 @@ impl Session {
                 row.warning_level() == tidb_context::WarningLevel::Error
                     && failure.as_ref().is_some_and(|failure| failure.text.ends_with(row.message()))
             });
-            self.publish_statement_observation(succeeded, affected_rows, self.result_rows_count(), failure);
+            self.publish_statement_observation(succeeded, affected_rows, self.get_result_rows_count(), failure);
             self.warnings.extend(error_row);
             self.mark_planless_statement(succeeded);
             self.refresh_process_status();
@@ -1128,6 +1101,24 @@ impl Session {
         let sql_digest = if observation.source.normalized.is_empty() { "" } else { observation.source.digest.as_str() };
         self.trace_stmt_finish(sql_digest, &observation.label, succeeded, failure.as_ref().map(|failure| failure.text.as_str()));
         self.publish_observation_records(&observation, detached, succeeded, affected_rows, result_rows, failure);
+        self.end_statement_observation(observation);
+    }
+
+    /// Ends the observation of a statement that failed before there was an
+    /// `ExecStmt` to finish (Go `ExecuteStmt` returning a `Compile` error).
+    pub(crate) fn abandon_statement_observation(&mut self) {
+        if self.routed_statement_observation_depth != 0 {
+            return;
+        }
+        let Some(observation) = self.statement_observation.take() else {
+            return;
+        };
+        self.statement_stats.clear_ru_exec_context();
+        self.end_statement_observation(observation);
+        self.refresh_process_status();
+    }
+
+    fn end_statement_observation(&mut self, observation: StatementObservation) {
         // The statement is over: its privilege check's slot lets go of its
         // phases, and the next statement resets them in place once nothing
         // else holds them (Go resets its cached `StmtCtx`).
@@ -1143,6 +1134,7 @@ impl Session {
         self.statement_handles.spent_observation = Some(crate::SpentObservation {
             phases: observation.phases,
             cop_stats: observation.cop_stats,
+            kv_exec_counter: observation.kv_exec_counter,
             ctx: crate::user_table::StatementCtxDetails {
                 exec_details: observation.exec_details,
                 ru_details: observation.ru_details,
@@ -1199,7 +1191,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            observation.cop_stats.merge_owned_commit_details(commit_details);
+            observation.cop_stats.merge_exec_details(commit_details);
         }
         if let Some(details) = self.statement_kv_context.take_lock_details() {
             // Go `StmtCtx.MergeLockKeysExecDetails` and
@@ -1305,7 +1297,7 @@ impl Session {
         if prepared {
             return sql;
         }
-        tidb_parser::normalize(&sql, tidb_parser::RedactMode::Enabled)
+        tidb_parser::normalize(&sql, tidb_parser::RedactionMode::Enabled)
     }
 
     /// Go `executor.FormatSQL`.
@@ -1755,8 +1747,7 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
             0 => self.statement_txn_start_ts,
             start_ts => start_ts,
         };
-        let for_update_ts = u64::try_from(self.current_for_update_ts.value()).unwrap_or(0);
-        (start_ts, for_update_ts.max(start_ts))
+        (start_ts, self.current_for_update_ts.get().max(start_ts))
     }
 
     fn slow_log_warnings(&self) -> Vec<tidb_variable::slow_log::JSONSQLWarnForSlowLog> {
@@ -1772,7 +1763,7 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
             .collect()
     }
 
-    fn statement_warning_count(&self) -> usize {
+    fn warning_count(&self) -> usize {
         self.warnings.len()
     }
 
@@ -1875,7 +1866,8 @@ pub(crate) struct SessionStatementHooks {
     /// spent phases and resets them in place.
     phases: Option<Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>>,
     stats: Arc<tidb_topsql_stmtstats::StatementStats>,
-    kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
+    /// `None` once the statement has ended, as `phases`.
+    kv_exec_counter: Option<tidb_topsql_stmtstats::KvExecCounterHandle>,
     plan: std::sync::Weak<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>,
     source: Arc<tidb_sessionctx::StatementSource>,
     restricted_sql: bool,
@@ -1936,7 +1928,7 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
             }
         }
         // Go `observeStmtBeginForTopProfiling`.
-        let Some(plan) = self.plan.upgrade() else {
+        let (Some(plan), Some(kv_exec_counter)) = (self.plan.upgrade(), &self.kv_exec_counter) else {
             return;
         };
         // Read once: the plan text is copied only when Top Profiling
@@ -1956,7 +1948,7 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
         tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
             top_profiling,
             &self.stats,
-            &self.kv_exec_counter,
+            kv_exec_counter,
             &self.source.normalized,
             &self.source.digest,
             self.restricted_sql,
@@ -2029,7 +2021,7 @@ impl SessionStatementTagger {
 }
 
 impl tidb_kv::StatementTagger for SessionStatementTagger {
-    fn tag_builder(&self) -> tidb_kv::ResourceGroupTagBuilder {
+    fn get_resource_group_tagger(&self) -> tidb_kv::ResourceGroupTagBuilder {
         let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace.name_bytes());
         let mut digest = [0u8; 64];
         let len = self.plan_digest(&mut digest);

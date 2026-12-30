@@ -50,27 +50,6 @@ enum InlineProjection {
 }
 
 impl InlineProjection {
-    fn from_physical(output: &Schema, child: &Schema) -> Self {
-        // Go markChildrenUsedCols consumes resolved indexes, not UniqueID.
-        let mut marked = std::collections::BTreeMap::new();
-        for (original, column) in output.columns.iter().enumerate() {
-            let Ok(index) = usize::try_from(column.index) else {
-                return Self::Invalid;
-            };
-            if index >= child.len() {
-                return Self::Invalid;
-            }
-            marked.insert(index, original);
-        }
-        let mut used: Vec<_> = marked.into_iter().collect();
-        used.sort_by_key(|(_, original)| *original);
-        if used.len() == child.len() {
-            Self::Identity
-        } else {
-            Self::projected(used.into_iter().map(|(index, _)| index).collect())
-        }
-    }
-
     fn derive(output: &Schema, child: &Schema) -> Self {
         let Some(column_indexes) = child.columns_indices(&output.columns) else {
             return InlineProjection::Invalid;
@@ -139,18 +118,6 @@ impl LimitExec {
         Self::with_projection(meta, offset, count, child, inline_projection)
     }
 
-    /// Go `buildLimit`: use indexes resolved by the physical planner.
-    #[must_use]
-    pub fn from_physical(
-        meta: ExecutorMeta,
-        offset: u64,
-        count: u64,
-        child: Box<dyn Executor>,
-    ) -> Self {
-        let inline_projection = InlineProjection::from_physical(meta.schema(), child.schema());
-        Self::with_projection(meta, offset, count, child, inline_projection)
-    }
-
     fn with_projection(
         meta: ExecutorMeta,
         offset: u64,
@@ -176,7 +143,7 @@ impl LimitExec {
 
     /// Go `adjustRequiredRows`: include the rows still to skip, then cap the
     /// request by the remaining LIMIT window and this executor's chunk size.
-    fn set_child_required_rows(&mut self, parent_required_rows: usize) {
+    fn adjust_required_rows(&mut self, parent_required_rows: usize) {
         let max_chunk_size = self.max_chunk_size();
         let parent_required_rows = if (1..=max_chunk_size).contains(&parent_required_rows) {
             parent_required_rows
@@ -258,7 +225,7 @@ impl LimitExec {
         // in-window suffix (possibly truncated at end), as Go's
         // `Append(childResult, begin, end)` does.
         while !self.meet_first_batch {
-            self.set_child_required_rows(parent_required_rows);
+            self.adjust_required_rows(parent_required_rows);
             self.child.next(&mut self.child_result)?;
             let batch_size = u64::try_from(self.child_result.num_rows()).unwrap_or(u64::MAX);
             if batch_size == 0 {
@@ -286,7 +253,7 @@ impl LimitExec {
         // Past the offset: forward the next child chunk, truncated to `end`
         // (Go `TruncateTo` + `SwapColumns`/`ColumnSwapHelper`).
         self.child_result.reset();
-        self.set_child_required_rows(parent_required_rows);
+        self.adjust_required_rows(parent_required_rows);
         self.child.next(&mut self.child_result)?;
         let mut batch_size = u64::try_from(self.child_result.num_rows()).unwrap_or(u64::MAX);
         if batch_size == 0 {

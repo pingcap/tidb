@@ -717,7 +717,7 @@ pub(super) fn rewrite_range_bounds(
 mod tests {
     use tidb_ast::CiString;
     use tidb_tablecodec::table_key::{encode_index_seek_key, gen_table_index_prefix, gen_table_prefix};
-    use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+    use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
     use tidb_model::{IndexInfo, PartitionDefinition, PartitionInfo};
 
     use super::*;
@@ -1236,7 +1236,7 @@ mod tests {
     }
 
     fn row_key(table_id: i64, handle: i64) -> Vec<u8> {
-        encode_row_key_with_handle(table_id, &RecordHandle::Int(handle))
+        encode_row_key_with_handle(table_id, &TableHandle::Int(handle))
     }
 
     /// Go `TestFindMatchedRewriteRule` (`rewrite_rule_test.go`).

@@ -757,7 +757,7 @@ impl tidb_domain_affinity::PdAffinityClient for CountingAffinity {
     fn get_region_label_rules_by_ids(
         &self,
         _ids: &[String],
-    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+    ) -> Result<Vec<tidb_domain_affinity::LabelRule>, tidb_domain_affinity::PdHttpError> {
         self.count();
         Ok(Vec::new())
     }
@@ -1215,7 +1215,7 @@ fn a_resumed_flashback_without_a_pd_schedule_record_is_cancelled_on_a_multi_keys
     // 872f496b83): the job is queued as a node from before that refusal did.
     let context = tidb_sessionctx::StmtContext::default().with_ddl_query(sql);
     let job =
-        tidb_ddl::cluster_ddl::flashback_cluster::flashback_cluster_job((ts >> 18) << 18, &context);
+        tidb_ddl::cluster_ddl::flashback_cluster::flashback_cluster((ts >> 18) << 18, &context);
     let refused = session
         .ddl_for_test()
         .do_ddl_job_wrapper(&context, job)

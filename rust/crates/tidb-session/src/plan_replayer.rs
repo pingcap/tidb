@@ -563,7 +563,7 @@ impl tidb_executor::exec_stmt_observation::PlanReplayerCapture for Session {
         self.plan_replayer_handle().map(|handle| handle.collector.get_tasks())
     }
 
-    fn send_plan_replayer_task(&self, task: replayer::PlanReplayerDumpTask) {
+    fn send_task(&self, task: replayer::PlanReplayerDumpTask) {
         if let Some(handle) = self.plan_replayer_handle() {
             handle.send_task(task);
         }

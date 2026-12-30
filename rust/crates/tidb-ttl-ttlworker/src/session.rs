@@ -19,6 +19,8 @@
 //! the Rust internal session records its own deltas, so there is no
 //! collector to attach.
 
+use tidb_sqlescape::SqlArg;
+use tidb_datatype::DatumRow as _;
 use std::sync::Arc;
 
 use tidb_datatype::Datum;
@@ -26,10 +28,10 @@ use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_timer::go_time::GoTime;
 use tidb_ttl::cache::table::{new_physical_table, PhysicalTable};
-use tidb_ttl::session::{ResultRow, SessionError, TtlSession, TxnMode};
+use tidb_ttl::session::{SessionError, TtlSession, TxnMode};
 use tidb_ttl_metrics::{PhaseTracer, PhaseTracerExt, PHASE_CHECK_TTL, PHASE_OTHER, PHASE_QUERY};
 
-use crate::{session_now, str_arg, Result, Row, SctxRef, Session, SysSessionContext};
+use crate::{session_now, Result, SctxRef, Session, SysSessionContext};
 
 /// Go `syssession.Pool` as this package uses it, its session type erased.
 pub trait SessionPool: Send + Sync {
@@ -117,7 +119,7 @@ pub fn with_session(pool: &dyn SessionPool, f: &mut dyn FnMut(&Session) -> Resul
     pool.with_session(f)
 }
 
-fn exec(ctx: &tidb_gocontext::Context, se: &Session, sql: &str, args: &[Datum]) -> Result<Vec<Row>> {
+fn exec(ctx: &tidb_gocontext::Context, se: &Session, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>> {
     se.execute_sql(ctx, sql, args).map_err(|err| err.to_string())
 }
 
@@ -144,7 +146,7 @@ impl PreparedSession {
     /// Go `prepareSession`'s `restore`.
     fn restore(&self, se: &Session) -> Result<()> {
         let mut restore_err: Option<String> = None;
-        let mut restore_var = |name: &str, sql: &str, args: &[Datum]| {
+        let mut restore_var = |name: &str, sql: &str, args: &[SqlArg<'_>]| {
             let Err(err) = exec(&tidb_gocontext::Context::background(), se, sql, args) else {
                 return;
             };
@@ -164,13 +166,13 @@ impl PreparedSession {
             restore_var("tidb_enable_async_commit", "set tidb_enable_async_commit=OFF", &[]);
         }
         if self.restore_time_zone {
-            restore_var("time_zone", "set @@time_zone=%?", &[str_arg(&self.original_time_zone)]);
+            restore_var("time_zone", "set @@time_zone=%?", &[SqlArg::from(&self.original_time_zone)]);
         }
         if self.restore_isolation_read_engines {
             restore_var(
                 "tidb_isolation_read_engines",
                 "set tidb_isolation_read_engines=%?",
-                &[str_arg(&self.original_isolation_read_engines)],
+                &[SqlArg::from(&self.original_isolation_read_engines)],
             );
         }
         match restore_err {
@@ -310,14 +312,14 @@ pub fn new_scan_session<'a>(
             &tidb_gocontext::Context::background(),
             se,
             "set @@tidb_distsql_scan_concurrency=%?",
-            &[Datum::new_int(orig_concurrency)],
+            &[SqlArg::Signed(orig_concurrency)],
         )
         .err();
         if let Some(err) = &err {
             tidb_logutil::terror_log(err);
             se.avoid_reuse();
         }
-        if let Err(tmp_err) = exec(&tidb_gocontext::Context::background(), se, "set @@tidb_enable_paging=%?", &[Datum::new_int(i64::from(orig_paging))]) {
+        if let Err(tmp_err) = exec(&tidb_gocontext::Context::background(), se, "set @@tidb_enable_paging=%?", &[SqlArg::Signed(i64::from(orig_paging))]) {
             err = Some(match err {
                 Some(err) => format!("{err}; {tmp_err}"),
                 None => tmp_err,
@@ -361,7 +363,7 @@ impl TableSession<'_> {
         ctx: &tidb_gocontext::Context,
         tracer: Option<&PhaseTracer>,
         sql: &str,
-    ) -> (Vec<Row>, bool, Option<String>) {
+    ) -> (Vec<Vec<Datum>>, bool, Option<String>) {
         let restore_phase = tracer.phase();
         let result = self.execute_sql_with_check_inner(ctx, tracer, sql);
         tracer.enter_phase(&restore_phase);
@@ -373,7 +375,7 @@ impl TableSession<'_> {
         ctx: &tidb_gocontext::Context,
         tracer: Option<&PhaseTracer>,
         sql: &str,
-    ) -> (Vec<Row>, bool, Option<String>) {
+    ) -> (Vec<Vec<Datum>>, bool, Option<String>) {
         tracer.enter_phase(PHASE_OTHER);
         if !self.session.get_session_vars().vardef().enable_ttl_job().load(std::sync::atomic::Ordering::SeqCst) {
             return (Vec::new(), false, Some("global TTL job is disabled".to_owned()));
@@ -500,7 +502,7 @@ mod tests {
     use super::*;
     use crate::SessionVars;
     use tidb_goruntime::sync::Mutex;
-    use tidb_timeutil::TimeZone;
+    use tidb_timeutil::SessionTimeZone;
 
     /// Go `prepareSessionMock` with `failAfterExecuteSession` folded in: the
     /// session variables the TTL session setup reads and writes, and an
@@ -546,13 +548,13 @@ mod tests {
             state.seen = 0;
         }
 
-        fn apply(state: &mut MockState, sql: &str, args: &[Datum]) -> Result<Vec<Row>> {
-            let arg = || Row(args.to_vec()).get_string(0);
+        fn apply(state: &mut MockState, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>> {
+            let arg = || tidb_sqlescape::must_escape_sql_text("%?", args).trim_matches('\'').to_owned();
             let lower = sql.to_lowercase();
             match lower.as_str() {
-                "select @@time_zone" => return Ok(vec![Row(vec![str_arg(&state.time_zone)])]),
+                "select @@time_zone" => return Ok(vec![vec![Datum::new_string_datum(state.time_zone.clone().into_bytes())]]),
                 "select @@tidb_isolation_read_engines" => {
-                    return Ok(vec![Row(vec![str_arg(&state.isolation_read_engines)])]);
+                    return Ok(vec![vec![Datum::new_string_datum(state.isolation_read_engines.clone().into_bytes())]]);
                 }
                 "set tidb_enable_1pc=on" => state.enable_1pc = true,
                 "set tidb_enable_1pc=off" => state.enable_1pc = false,
@@ -588,8 +590,8 @@ mod tests {
         fn affected_rows(&self) -> u64 {
             0
         }
-        fn location(&self) -> TimeZone {
-            TimeZone::Local
+        fn location(&self) -> SessionTimeZone {
+            SessionTimeZone::Local
         }
         fn retry_limit(&self) -> i64 {
             self.state().retry_limit
@@ -619,7 +621,6 @@ mod tests {
     }
 
     impl tidb_ttl::session::Session for MockSession {
-        type Row = Row;
         type Store = crate::Store;
         type InfoSchema = crate::InfoSchemaRef;
         type SessionVars = dyn SessionVars;
@@ -639,7 +640,7 @@ mod tests {
         fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {
             unimplemented!()
         }
-        fn execute_sql(&self, _ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> tidb_ttl::session::Result<Vec<Row>> {
+        fn execute_sql(&self, _ctx: &tidb_gocontext::Context, sql: &str, args: &[SqlArg<'_>]) -> tidb_ttl::session::Result<Vec<Vec<Datum>>> {
             let mut state = self.state();
             let rows = Self::apply(&mut state, sql, args).map_err(tidb_ttl::session::SessionError);
             state.executed.push(sql.to_owned());
@@ -661,7 +662,7 @@ mod tests {
         ) -> tidb_ttl::session::Result<()> {
             unimplemented!()
         }
-        fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> tidb_ttl::session::Result<TimeZone> {
+        fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> tidb_ttl::session::Result<SessionTimeZone> {
             unimplemented!()
         }
         fn kill_stmt(&self) {}
@@ -671,8 +672,8 @@ mod tests {
         fn avoid_reuse(&self) {
             self.state().avoided = true;
         }
-        fn location(&self) -> TimeZone {
-            TimeZone::Local
+        fn location(&self) -> SessionTimeZone {
+            SessionTimeZone::Local
         }
     }
 

@@ -30,8 +30,8 @@ use crate::agg_func::AggFunc;
 #[test]
 fn null_decimal_spill_preserves_go_partial_result_payload() {
     use crate::agg_func::BaseAggFunc;
-    use crate::func_first_row::{FirstRow, FirstRowKind};
-    use crate::func_max_min::{MaxMin, MaxMinKind};
+    use crate::func_first_row::FirstRow;
+    use crate::func_max_min::MaxMin;
     use crate::spill_serialize_helper::SerializeHelper;
 
     let base = BaseAggFunc {
@@ -40,11 +40,11 @@ fn null_decimal_spill_preserves_go_partial_result_payload() {
         ret_tp: FieldType::new(FieldTypeCode::NewDecimal),
     };
     let cases: [(Box<dyn AggFunc>, &[u8]); 2] = [
-        (Box::new(FirstRow { base: base.clone(), kind: FirstRowKind::Decimal }), &[1, 1]),
+        (Box::new(FirstRow { base: base.clone(), kind: crate::agg_func::ValueKind::Decimal }), &[1, 1]),
         (Box::new(MaxMin {
             base,
             is_max: true,
-            kind: MaxMinKind::Decimal,
+            kind: crate::agg_func::ValueKind::Decimal,
             collation: tidb_charset::Collation::DEFAULT,
         }), &[1]),
     ];
@@ -119,7 +119,7 @@ fn string_spill_preserves_payload_when_null_or_reset() {
 #[test]
 fn first_row_integer_spill_preserves_null_payload() {
     use crate::agg_func::BaseAggFunc;
-    use crate::func_first_row::{FirstRow, FirstRowKind};
+    use crate::func_first_row::FirstRow;
     use crate::spill_serialize_helper::SerializeHelper;
 
     let function = FirstRow {
@@ -128,7 +128,7 @@ fn first_row_integer_spill_preserves_null_payload() {
             ordinal: 0,
             ret_tp: FieldType::new(FieldTypeCode::LongLong),
         },
-        kind: FirstRowKind::Int,
+        kind: crate::agg_func::ValueKind::Int,
     };
     let fields = [FieldType::new(FieldTypeCode::Blob)];
     let mut spill = Chunk::new_chunk_with_capacity(&fields, 1);
@@ -319,7 +319,7 @@ fn assert_datum_eq(actual: &Datum, expected: &Datum, what: &str) {
         assert_eq!(actual.nanoseconds(), expected.nanoseconds(), "{what}");
         return;
     }
-    let ordering = tidb_expr::compare_datums(actual, expected).expect("comparable datums");
+    let ordering = tidb_expr::compare_datums(actual, expected, tidb_charset::Collation::Utf8Mb4Bin).expect("comparable datums");
     assert_eq!(ordering, std::cmp::Ordering::Equal, "{what}: {actual:?} != {expected:?}");
 }
 
@@ -1664,7 +1664,7 @@ fn test_json_objectagg() {
             let mut entries = std::collections::BTreeMap::new();
             for i in 0..5 {
                 let key = data_gen(&FieldType::new(key_tp), i as usize);
-                let key_text = String::from_utf8(key.sql_bytes().expect("a key")).expect("utf8");
+                let key_text = String::from_utf8(key.to_bytes().expect("a key")).expect("utf8");
                 let fresh = !entries.contains_key(&key_text);
                 let value_bytes = match value_tp {
                     FieldTypeCode::String => chk.get_row(i as usize).get_bytes(1).len() as i64,
@@ -2082,7 +2082,7 @@ fn test_mem_value() {
     use FieldTypeCode as T;
     let value_bytes = |tp: T, row: usize| -> i64 {
         match tp {
-            T::String => data_gen(&FieldType::new(tp), row).sql_bytes().expect("bytes").len() as i64,
+            T::String => data_gen(&FieldType::new(tp), row).to_bytes().expect("bytes").len() as i64,
             T::Json => 8,
             _ => 0,
         }

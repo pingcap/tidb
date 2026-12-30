@@ -27,9 +27,10 @@ pub use self::client::ClientEventListener;
 pub use self::client::KvClient;
 pub use self::client::KvConnect;
 pub use self::client::KvRpcClient;
+pub(crate) use self::client::RpcClient;
 pub use self::client::TikvConnect;
 #[allow(unused_imports)]
-pub use self::command::{BatchCommandRequest, BatchCommandResponse, CommandType};
+pub use self::command::CommandType;
 pub use self::endpoint::EndpointType;
 pub use self::errors::HasKeyErrors;
 pub use self::errors::HasRegionError;
@@ -38,7 +39,7 @@ pub use self::errors::HasRegionErrors;
 pub use self::errors::RegionErrorResponse;
 pub(crate) use self::request::network_response_size;
 pub use self::request::Request;
-pub(crate) use self::request::{edit_request_context, exec_details_v2, exec_details_v2_mut, region_error_ref};
+pub(crate) use self::request::{edit_request_context, exec_details_v2, region_error_ref};
 #[allow(unused_imports)]
 pub use self::request::{
     get_default_request_origin, set_default_request_origin, BatchCoprocessorStreamRequest,
@@ -188,6 +189,16 @@ impl RegionStore {
         self
     }
 
+    /// Addresses `request` to this store's peer of the region, as the replica
+    /// selector chose to read it.
+    pub fn route(&self, request: &mut impl Request) -> Result<()> {
+        request.set_region_from_store(self)?;
+        request.set_replica_read(self.is_replica_read());
+        request.set_stale_read(self.stale_read);
+        request.set_busy_threshold_ms(self.busy_threshold_ms);
+        Ok(())
+    }
+
     pub(crate) fn with_busy_threshold(mut self, busy_threshold_ms: u32) -> Self {
         self.busy_threshold_ms = busy_threshold_ms;
         self
@@ -299,6 +310,19 @@ impl RegionStore {
         match (&self.region_with_leader.leader, &self.target_peer) {
             (Some(leader), Some(target)) => leader.id != target.id,
             _ => false,
+        }
+    }
+
+    /// client-go `replicaSelector.onSendSuccess`: the region keeps the proxy
+    /// that forwarded the request, and the peer that answered as its leader.
+    pub(crate) async fn on_send_success(&self, pd_client: &impl crate::pd::PdClient) {
+        if !self.forwarded_host.is_empty() {
+            if let Some(proxy_store_id) = self.physical_store_id {
+                pd_client.record_forwarding_proxy(self.region_with_leader.ver_id(), proxy_store_id).await;
+            }
+        }
+        if let Some(leader) = self.successful_forced_leader_peer() {
+            pd_client.switch_leader(self.region_with_leader.ver_id(), leader).await;
         }
     }
 

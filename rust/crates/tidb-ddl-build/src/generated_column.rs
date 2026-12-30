@@ -351,7 +351,7 @@ pub(crate) fn check_new_generated_column(
     expr: &tidb_ast::Expr,
     stored: bool,
     position: &tidb_ast::ColumnPosition,
-) -> crate::table_info_build::Refusal<()> {
+) -> Result<(), MysqlError> {
     let name = tidb_hack::go_to_lower(&column.name);
     crate::expression_index::check_illegal_fn_4_generated(ctx, tb_info, &name, crate::expression_index::GenType::Column, expr)?;
     if stored {

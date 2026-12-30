@@ -133,8 +133,7 @@ impl<S: tikv_client::PdClient> BackendCtxBuilder<S> {
         if let Some(backend) = injected.backend {
             return Ok(backend);
         }
-        let resources = env::lightning_env()
-            .ok_or_else(|| Error::Other("ingest environment is not initialized".into()))?;
+        let resources = initialized_env()?;
         let backend = backend.ok_or_else(|| Error::Other("missing local ingest backend".into()))?;
         Ok(LitBackendCtx::new(
             self.ctx,
@@ -153,6 +152,41 @@ impl<S: tikv_client::PdClient> BackendCtxBuilder<S> {
 pub fn gen_job_sort_path(job_id: i64, check_dup: bool) -> Result<std::path::PathBuf> {
     Ok(env::gen_ingest_temp_data_dir()?.join(env::encode_backend_tag(job_id, check_dup)))
 }
+
+fn initialized_env() -> Result<&'static env::LightningEnv> {
+    env::lightning_env().ok_or_else(|| Error::Other("ingest environment is not initialized".into()))
+}
+
+fn job_reorg_meta(job: &Job) -> Result<&tidb_model::GoShared<tidb_model::DDLReorgMeta>> {
+    Ok(job
+        .reorg_meta
+        .as_ref()
+        .ok_or_else(|| Error::Other("missing DDL reorganization metadata".into()))?)
+}
+
+/// Go `genConfig` with the worker concurrency the caller adjusted, if any.
+fn config_of(
+    meta: &tidb_model::DDLReorgMeta,
+    job_sort_path: std::path::PathBuf,
+    check_dup: bool,
+    concurrency: usize,
+    global_sort: bool,
+    adjusted_worker_concurrency: usize,
+) -> Result<tidb_ingestor_ingestctrl::local::BackendConfig> {
+    let cfg = crate::config::gen_config(
+        job_sort_path,
+        &initialized_env()?.mem_root,
+        check_dup,
+        meta.resource_group_name.to_utf8_lossy_go(),
+        concurrency,
+        global_sort,
+    );
+    if adjusted_worker_concurrency > 0 {
+        cfg.worker_concurrency.set(adjusted_worker_concurrency);
+    }
+    Ok(cfg)
+}
+
 /// Go `CreateLocalBackend`. The caller supplies `ReorgMeta.GetConcurrency`
 /// resolved against the process defaults, as the owner already does.
 pub fn create_local_backend<S: tikv_client::PdClient>(
@@ -164,24 +198,16 @@ pub fn create_local_backend<S: tikv_client::PdClient>(
     concurrency: usize,
     adjusted_worker_concurrency: usize,
 ) -> Result<Arc<Backend>> {
-    let resources = env::lightning_env()
-        .ok_or_else(|| Error::Other("ingest environment is not initialized".into()))?;
-    let meta = job
-        .reorg_meta
-        .as_ref()
-        .ok_or_else(|| Error::Other("missing DDL reorganization metadata".into()))?
-        .read();
-    let cfg = crate::config::gen_config(
+    let resources = initialized_env()?;
+    let meta = job_reorg_meta(job)?.read();
+    let cfg = config_of(
+        &meta,
         gen_job_sort_path(job.id, check_dup)?,
-        &resources.mem_root,
         has_unique,
-        meta.resource_group_name.to_utf8_lossy_go(),
         concurrency,
         meta.use_cloud_storage,
-    );
-    if adjusted_worker_concurrency > 0 {
-        cfg.worker_concurrency.set(adjusted_worker_concurrency);
-    }
+        adjusted_worker_concurrency,
+    )?;
     tidb_ddl_logutil::ddl_ingest_logger().info(
         "create local backend for adding index",
         &[
@@ -219,24 +245,8 @@ pub fn create_ingestor<S: tikv_client::PdClient>(
     concurrency: usize,
     adjusted_worker_concurrency: usize,
 ) -> Result<Arc<Ingestor>> {
-    let resources = env::lightning_env()
-        .ok_or_else(|| Error::Other("ingest environment is not initialized".into()))?;
-    let meta = job
-        .reorg_meta
-        .as_ref()
-        .ok_or_else(|| Error::Other("missing DDL reorganization metadata".into()))?
-        .read();
-    let cfg = crate::config::gen_config(
-        std::path::PathBuf::new(),
-        &resources.mem_root,
-        false,
-        meta.resource_group_name.to_utf8_lossy_go(),
-        concurrency,
-        true,
-    );
-    if adjusted_worker_concurrency > 0 {
-        cfg.worker_concurrency.set(adjusted_worker_concurrency);
-    }
+    let meta = job_reorg_meta(job)?.read();
+    let cfg = config_of(&meta, std::path::PathBuf::new(), false, concurrency, true, adjusted_worker_concurrency)?;
     tidb_ddl_logutil::ddl_ingest_logger().info(
         "create ingestor for globally sorted index data",
         &[keyspace_name_field(&store), Field::new("job ID", Value::I64(job.id))],

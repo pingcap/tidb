@@ -25,7 +25,7 @@ use tidb_domain_core::cluster_session::SkippedTable;
 use crate::StmtResult;
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType};
-use tidb_stats_handle_storage::cluster_stats_load::{ClusterStatsItem, ClusterTableStats};
+use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
 use tidb_model::column::{ColumnDefaultValue, ColumnInfo};
 use tidb_model::db::DBInfo;
 use tidb_model::index::{IndexColumn, IndexInfo};
@@ -280,18 +280,23 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
             .append_bucket(Datum::Int(1), Datum::Int(3_000_065), 3_000_065, 1);
         item
     };
-    let loaded_stats = ClusterTableStats {
-        table_id: table.id,
+    let mut hist_coll = tidb_stats::HistColl::new(table.id, 3_000_065, 0, 3, 0);
+    hist_coll.stats_version = 2;
+    let mut analyzed = tidb_stats::ColAndIdxExistenceMap::new(3, 0);
+    for item in [item(1, 3_000_065), item(2, 10), item(3, 3_000_065)] {
+        analyzed.insert_column(item.id, true);
+        hist_coll.set_column(item.id, item.to_column(table.id, &table).expect("a column of the table"));
+    }
+    let loaded_stats = Arc::new(tidb_stats::Table {
+        hist_coll,
+        existence_map: Some(Arc::new(tidb_goruntime::sync::RwLock::new(analyzed))),
         version,
-        snapshot: version,
         last_analyze_version: version,
         last_stats_hist_version: version,
-        modify_count: 0,
-        row_count: 3_000_065,
-        columns: vec![item(1, 3_000_065), item(2, 10), item(3, 3_000_065)],
-        indexes: Vec::new(),
-    };
-    let loaded_stats = loaded_stats.to_statistics_table(&table);
+        table_info_update_ts: table.update_ts,
+        is_pk_handle: table.pk_is_handle,
+        ..tidb_stats::Table::default()
+    });
     let table_id = table.id;
     assert!(!loaded_stats.hist_coll.pseudo);
     assert_eq!(
@@ -434,7 +439,7 @@ fn wide_sql_runs_on_cluster_storage_without_committing() {
     // The rows are staged, not committed: the cluster is untouched and the
     // session's buffer holds the bytes.
     assert_eq!(node.rows(), 0);
-    assert_eq!(session.node().buffer.len(), 3);
+    assert_eq!(session.node().txn.buffer().len(), 3);
 
     // The whole read path -- scan, WHERE, an expression over columns,
     // ORDER BY -- runs over the buffer-in-front-of-snapshot storage.
@@ -545,7 +550,7 @@ fn loaded_generated_columns_keep_virtual_and_stored_semantics() {
     node.committed.lock().unwrap().insert(
         tidb_tablecodec::table_key::encode_row_key_with_handle(
             101,
-            &tidb_tablecodec::table_key::RecordHandle::Int(9),
+            &tidb_tablecodec::table_key::TableHandle::Int(9),
         ),
         tidb_tablecodec::encode_table_row(None, &[Datum::Int(999)], &[3], true, None).unwrap(),
     );

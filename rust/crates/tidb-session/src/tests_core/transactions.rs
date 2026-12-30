@@ -828,6 +828,7 @@ fn historical_read_batch_snapshot_numeric_and_exclusive_settings_follow_go() {
 #[test]
 fn snapshot_selection_retains_schema_and_rolls_back_effective_ts_on_failure() {
     let mut session = Session::new();
+    set_gc_safe_point(&mut session);
     session.run("CREATE TABLE snapshot_schema (v INT)").unwrap();
     session
         .run("INSERT INTO snapshot_schema VALUES (7)")
@@ -835,11 +836,11 @@ fn snapshot_selection_retains_schema_and_rolls_back_effective_ts_on_failure() {
     let historical = session.shared_catalog().lock().unwrap().clone();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&calls);
-    session.set_snapshot_schema_provider(Arc::new(move |ts, group, validate| {
+    session.set_snapshot_schema_provider(Arc::new(move |ts, group| {
         observed
             .lock()
             .unwrap()
-            .push((ts, group.to_owned(), validate));
+            .push((ts, group.to_owned()));
         if ts == 200 {
             return Err(DriverError::unsupported("schema unavailable"));
         }
@@ -873,9 +874,9 @@ fn snapshot_selection_retains_schema_and_rolls_back_effective_ts_on_failure() {
     assert_eq!(
         *calls.lock().unwrap(),
         vec![
-            (100, "default".into(), true),
-            (200, "default".into(), true),
-            (100, "default".into(), false),
+            (100, "default".to_owned()),
+            (200, "default".to_owned()),
+            (100, "default".to_owned()),
         ]
     );
     session.run("SET tidb_snapshot=DEFAULT").unwrap();
@@ -911,17 +912,26 @@ fn snapshot_selection_retains_schema_and_rolls_back_effective_ts_on_failure() {
     );
 }
 
+/// `SET tidb_snapshot` compares the timestamp with the GC safe point (Go
+/// `gcutil.ValidateSnapshot`); this one is older than every timestamp here.
+fn set_gc_safe_point(session: &mut Session) {
+    session
+        .run("INSERT INTO mysql.tidb VALUES ('tikv_gc_safe_point', '19700101-00:00:00 +0000', '')")
+        .unwrap();
+}
+
 /// Go isolation snapshot tests: a statement snapshot never replaces the active txn.
 #[test]
 fn snapshot_provider_batch_preserves_transaction_writes_and_timestamp() {
     for mode in ["OPTIMISTIC", "PESSIMISTIC"] {
         let mut session = Session::new();
+        set_gc_safe_point(&mut session);
         session
             .run("CREATE TABLE sp_batch (id INT PRIMARY KEY, v INT)")
             .unwrap();
         session.run("INSERT INTO sp_batch VALUES (1,10)").unwrap();
         let historical = session.shared_catalog().lock().unwrap().clone();
-        session.set_snapshot_schema_provider(Arc::new(move |_, _, _| Ok(historical.clone())));
+        session.set_snapshot_schema_provider(Arc::new(move |_, _| Ok(historical.clone())));
         let store = session.transaction_store().expect("a node session has a store");
         session.set_historical_read_provider(Arc::new(move |ts, _, schema| {
             Ok(HistoricalRead {
@@ -963,12 +973,13 @@ fn snapshot_provider_batch_preserves_transaction_writes_and_timestamp() {
 #[test]
 fn snapshot_provider_batch_result_close_preserves_outer_transaction_and_cursor_pin() {
     let mut session = Session::new();
+    set_gc_safe_point(&mut session);
     session.run("CREATE TABLE sp_close (v INT)").unwrap();
     session
         .run("INSERT INTO sp_close VALUES (10),(11)")
         .unwrap();
     let historical = session.shared_catalog().lock().unwrap().clone();
-    session.set_snapshot_schema_provider(Arc::new(move |_, _, _| Ok(historical.clone())));
+    session.set_snapshot_schema_provider(Arc::new(move |_, _| Ok(historical.clone())));
     let store = session.transaction_store().expect("a node session has a store");
     session.set_historical_read_provider(Arc::new(move |ts, _, schema| {
         Ok(HistoricalRead {
@@ -988,7 +999,7 @@ fn snapshot_provider_batch_result_close_preserves_outer_transaction_and_cursor_p
     };
     assert!(tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&987654321));
     let mut authority = session.result_materialization_authority();
-    let cursor_pin = authority.take_start_ts_guard();
+    let cursor_pin = authority.start_ts_guard.take();
     result.close(&mut session).unwrap();
     result.close(&mut session).unwrap();
     assert!(session.in_transaction());

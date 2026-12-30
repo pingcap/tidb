@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 
 /// Go `writeTimeout`.

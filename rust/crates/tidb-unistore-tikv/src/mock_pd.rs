@@ -35,6 +35,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
+use tidb_kv::driver::gc::{AdvanceGcSafePointResult, AdvanceTxnSafePointResult, GcBarrierInfo, GcState};
 use tidb_proto::metapb;
 
 use crate::region_manager::MockRegionManager;
@@ -122,53 +123,6 @@ impl std::fmt::Display for GcStatesError {
 
 impl std::error::Error for GcStatesError {}
 
-/// pd-client `gc.AdvanceTxnSafePointResult`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AdvanceTxnSafePointResult {
-    /// `OldTxnSafePoint`.
-    pub old_txn_safe_point: u64,
-    /// `Target`.
-    pub target: u64,
-    /// `NewTxnSafePoint`.
-    pub new_txn_safe_point: u64,
-    /// `BlockerDescription`.
-    pub blocker_description: String,
-}
-
-/// pd-client `gc.AdvanceGCSafePointResult`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AdvanceGcSafePointResult {
-    /// `OldGCSafePoint`.
-    pub old_gc_safe_point: u64,
-    /// `Target`.
-    pub target: u64,
-    /// `NewGCSafePoint`.
-    pub new_gc_safe_point: u64,
-}
-
-/// pd-client `gc.GCBarrierInfo`, the TTL never expiring.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GcBarrierInfo {
-    /// `BarrierID`.
-    pub barrier_id: String,
-    /// `BarrierTS`.
-    pub barrier_ts: u64,
-}
-
-/// pd-client `gc.GCState`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GcState {
-    /// `KeyspaceID`.
-    pub keyspace_id: u32,
-    /// `TxnSafePoint`.
-    pub txn_safe_point: u64,
-    /// `GCSafePoint`.
-    pub gc_safe_point: u64,
-    /// The barriers, `None` when the call excluded them (Go
-    /// `HasGCBarriers() == false`).
-    pub gc_barriers: Option<Vec<GcBarrierInfo>>,
-}
-
 /// Go `gcState`.
 #[derive(Debug, Default)]
 struct KeyspaceGcState {
@@ -213,7 +167,7 @@ impl GcStatesManagerSimulator {
                 return Err(GcStatesError::GcWorkerTtl);
             }
             let res = self
-                .gc_internal_controller(NULL_KEYSPACE_ID)
+                .get_gc_internal_controller(NULL_KEYSPACE_ID)
                 .advance_txn_safe_point(safe_point)?;
             return Ok(res.new_txn_safe_point);
         }
@@ -235,7 +189,7 @@ impl GcStatesManagerSimulator {
 
     /// Go `GetGCInternalController`.
     #[must_use]
-    pub fn gc_internal_controller(&self, keyspace_id: u32) -> GcInternalController<'_> {
+    pub fn get_gc_internal_controller(&self, keyspace_id: u32) -> GcInternalController<'_> {
         GcInternalController {
             inner: self,
             keyspace_id,
@@ -244,7 +198,7 @@ impl GcStatesManagerSimulator {
 
     /// Go `GetGCStatesClient`.
     #[must_use]
-    pub fn gc_states_client(&self, keyspace_id: u32) -> GcStatesClient<'_> {
+    pub fn get_gc_states_client(&self, keyspace_id: u32) -> GcStatesClient<'_> {
         GcStatesClient {
             inner: self,
             keyspace_id,
@@ -451,6 +405,8 @@ impl GcStatesClient<'_> {
         let state = get_gc_state(&mut states, self.keyspace_id);
         GcState {
             keyspace_id: self.keyspace_id,
+            // The simulator's `NewGCStateWithGCBarriers` never sets it.
+            is_keyspace_level_gc: false,
             txn_safe_point: state.txn_safe_point,
             gc_safe_point: state.gc_safe_point,
             gc_barriers: (!exclude_gc_barriers).then(|| {
@@ -564,7 +520,7 @@ impl MockPd {
     #[must_use]
     pub fn get_gc_safe_point(&self) -> u64 {
         self.gc_states
-            .gc_states_client(NULL_KEYSPACE_ID)
+            .get_gc_states_client(NULL_KEYSPACE_ID)
             .get_gc_state(true)
             .gc_safe_point
     }
@@ -575,7 +531,7 @@ impl MockPd {
     pub fn update_gc_safe_point(&self, target: u64) -> Result<u64, GcStatesError> {
         match self
             .gc_states
-            .gc_internal_controller(NULL_KEYSPACE_ID)
+            .get_gc_internal_controller(NULL_KEYSPACE_ID)
             .advance_gc_safe_point(target)
         {
             Ok(res) => Ok(res.new_gc_safe_point),
@@ -693,8 +649,8 @@ mod tests {
         let m = GcStatesManagerSimulator::new();
         let never = Duration::MAX;
         for keyspace_id in [NULL_KEYSPACE_ID, 0, 1] {
-            let ctl = m.gc_internal_controller(keyspace_id);
-            let cli = m.gc_states_client(keyspace_id);
+            let ctl = m.get_gc_internal_controller(keyspace_id);
+            let cli = m.get_gc_states_client(keyspace_id);
 
             let s = cli.get_gc_state(false);
             assert_eq!((s.gc_safe_point, s.txn_safe_point), (0, 0));
@@ -792,11 +748,11 @@ mod tests {
     #[test]
     fn the_blocker_description_quotes_the_barrier_id_as_go_does() {
         let m = GcStatesManagerSimulator::new();
-        m.gc_states_client(NULL_KEYSPACE_ID)
+        m.get_gc_states_client(NULL_KEYSPACE_ID)
             .set_gc_barrier("b\"é", 5, Duration::MAX)
             .unwrap();
         let res = m
-            .gc_internal_controller(NULL_KEYSPACE_ID)
+            .get_gc_internal_controller(NULL_KEYSPACE_ID)
             .advance_txn_safe_point(9)
             .unwrap();
         assert_eq!(
@@ -844,7 +800,7 @@ mod tests {
             Arc::new(Tso::new()),
         );
         pd.gc_states()
-            .gc_internal_controller(NULL_KEYSPACE_ID)
+            .get_gc_internal_controller(NULL_KEYSPACE_ID)
             .advance_txn_safe_point(100)
             .unwrap();
         assert_eq!(pd.update_gc_safe_point(50), Ok(50));

@@ -41,7 +41,7 @@ use super::split::{
     SPLIT_RETRY_INTERVAL, SPLIT_RETRY_TIMES,
 };
 use crate::errors::{self, Error, Result};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 use crate::utils::backoff::{
     new_backoff_retry_all_error_strategy, new_backoff_retry_all_except_strategy, BackoffStrategy,
 };
@@ -298,7 +298,7 @@ impl PdSplitClient {
     ) -> Result<T> {
         self.runtime
             .go_block_on(f)
-            .map_err(crate::pdclient::from_client_error)
+            .map_err(tidb_kv::pd_client::from_client_error)
     }
 
     /// Go `needScatter`: checked once; an error scatters.

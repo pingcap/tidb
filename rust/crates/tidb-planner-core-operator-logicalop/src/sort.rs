@@ -32,9 +32,8 @@
 //!   [`crate::LogicalJoin::explain_info`] uses.
 //! * `ReplaceExprColumns` calls `ruleutil.ResolveExprAndReplace`, which is not
 //!   transcreated; it is absent rather than approximated.
-//! * `PushDownTopN` is a RECURSION into `Children()[0]`, so its local decision
-//!   lands here as [`LogicalSort::push_down_topn_decision`] and the walk
-//!   belongs to the enum-level driver.
+//! * `PushDownTopN` recurses into `Children()[0]`: it is the `Sort` arm of
+//!   the walk in [`crate::rewrite`].
 
 use std::collections::BTreeSet;
 
@@ -55,24 +54,6 @@ pub struct LogicalSort {
     pub base: BaseLogicalPlan,
     /// Go `ByItems []*util.ByItems`.
     pub by_items: Vec<ByItems>,
-}
-
-/// What [`LogicalSort::push_down_topn_decision`] tells the driver to do with
-/// the `LogicalTopN` a parent is pushing through this sort.
-///
-/// Go `LogicalSort.PushDownTopN` (`logical_sort.go:84`) expresses the same
-/// three outcomes by mutating `topN` and returning a child walk.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SortTopNPushDown {
-    /// Go's `topN == nil` branch: no TopN to push, fall through to the base
-    /// body, which pushes `nil` into the child and keeps this sort.
-    KeepSort,
-    /// Go's `topN.IsLimit()` branch: the pushed node is a bare limit, so it
-    /// ADOPTS this sort's `ByItems` and replaces the sort entirely.
-    AdoptByItemsAndDropSort,
-    /// A real TopN was pushed, so "this sort is useless" — Go's own comment —
-    /// and the TopN goes into the child unchanged.
-    DropSort,
 }
 
 impl LogicalSort {
@@ -141,17 +122,6 @@ impl LogicalSort {
                 vec![prop_cols]
             },
             has_tiflash,
-        }
-    }
-
-    /// Go `LogicalSort.PushDownTopN(topNLogicalPlan)`
-    /// (`logical_sort.go:84`)'s local decision; see [`SortTopNPushDown`].
-    #[must_use]
-    pub const fn push_down_topn_decision(pushed_is_limit: Option<bool>) -> SortTopNPushDown {
-        match pushed_is_limit {
-            None => SortTopNPushDown::KeepSort,
-            Some(true) => SortTopNPushDown::AdoptByItemsAndDropSort,
-            Some(false) => SortTopNPushDown::DropSort,
         }
     }
 

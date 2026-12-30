@@ -245,12 +245,12 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     /// statement boundary restores it, as Go's `ResetContextOfStmt` does,
     /// including after an execution error.
     ///
-    fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError>;
+    fn apply_binding_hints(&mut self, stmt: &Stmt, hints: &tidb_ast::HintList) -> Result<(), DriverError>;
     /// Resets Go `StmtCtx.ResourceGroupName` for one statement before its
     /// snapshot, transaction, planner, or executor is opened, and publishes
     /// it as the process list's `RESOURCE_GROUP` (Go `SetProcessInfo` reads
     /// the statement's group, hint included).
-    fn activate_statement_resource_group(&mut self, stmt: &Stmt);
+    fn activate_statement_resource_group(&mut self);
 /// Go `StmtCtx`'s message and affected rows for the OK packet.
     fn set_statement_result(&mut self, message: String, affected_rows: u64);
 

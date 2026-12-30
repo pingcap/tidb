@@ -46,7 +46,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use tidb_meta::MetaStore;
+use crate::journal::MetaStore;
 
 use crate::journal::{self, TxnRead};
 use crate::live;

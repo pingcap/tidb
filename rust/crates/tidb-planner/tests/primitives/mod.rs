@@ -39,7 +39,6 @@ mod physical_topn;
 mod physical_union_all;
 mod projection_elimination;
 mod row_count_column;
-mod row_size;
 mod selectivity_greedy;
 mod stats_info;
 mod task_type;

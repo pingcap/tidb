@@ -382,7 +382,7 @@ pub(super) fn on_create_affinity_table_group(
     check_supported_or(active, JobState::ROLLINGBACK)?;
     let groups = {
         let meta = txn.meta();
-        meta.affinity_table_groups().map_err(|error| job_meta_error(&meta, error))?
+        meta.list_affinity_table_groups().map_err(|error| job_meta_error(&meta, error))?
     };
     let name = group.read().name.clone();
     if groups.iter().any(|other| other.name.lowercase() == name.lowercase()) {
@@ -455,7 +455,7 @@ fn rollback_create_affinity_table_group(
     }
     active.job.state = JobState::ROLLBACK_DONE;
     active.job.schema_state = SchemaState::NONE;
-    Ok(job_control_step(&active.job))
+    Ok(super::job_control_step(&active.job))
 }
 
 /// Go `onDropAffinityTableGroup`: only moves forward after the group is

@@ -762,7 +762,7 @@ fn category_parsing() {
         ("tikv_write_details", TraceCategory::TIKV_WRITE_DETAILS),
         ("tikv_read_details", TraceCategory::TIKV_READ_DETAILS),
     ] {
-        assert_eq!(TraceCategory::parse(name), category);
+        assert_eq!(TraceCategory::parse_trace_category(name), category);
         assert_eq!(category.name(), name);
     }
 }
@@ -801,7 +801,7 @@ fn default_configuration() {
 #[test]
 fn trace_control_extractor() {
     let _guard = lock_global_state();
-    let old_categories = tidb_tracing::enabled_categories();
+    let old_categories = tidb_tracing::get_enabled_categories();
 
     let mut config = FlightRecorderConfig::default();
     config.initialize();

@@ -22,7 +22,7 @@ use tidb_proto::metapb;
 
 use crate::conn::{get_all_tikv_stores_with_retry, StoreBehavior};
 use crate::errors::{self, Result};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 
 /// A store event callback.
 pub type StoreCallback<'a> = Option<Box<dyn FnMut(&metapb::Store) + 'a>>;

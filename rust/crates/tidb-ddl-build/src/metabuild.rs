@@ -30,9 +30,9 @@ pub fn new_metabuild_context_with_sctx(ctx: &StmtContext) -> tidb_metabuild::Con
         with_expr_ctx(std::sync::Arc::new(ctx.clone())),
         with_enable_auto_increment_in_generated(ctx.auto_increment_in_generated()),
         with_primary_key_required(ctx.primary_key_required()),
-        with_clustered_index_def_mode(ctx.clustered_index_def_mode()),
-        with_shard_row_id_bits(ctx.shard_row_id_bits()),
-        with_pre_split_regions(ctx.pre_split_regions()),
+        with_clustered_index_def_mode(ctx.get_clustered_index_def_mode()),
+        with_shard_row_id_bits(ctx.get_shard_row_id_bits()),
+        with_pre_split_regions(ctx.get_pre_split_regions()),
         with_info_schema(
             ctx.latest_info_schema()
                 .map(|schema| schema.meta_only() as std::sync::Arc<dyn MetaOnlyInfoSchema>),
@@ -90,16 +90,12 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         StmtContext::ddl_query(self)
     }
 
-    fn ddl_sql_mode(&self) -> i64 {
-        StmtContext::ddl_sql_mode(self)
-    }
-
     fn build_parser_config(&self) -> tidb_parser::ParserConfig {
         self.parser_config()
     }
 
-    fn sql_mode(&self) -> tidb_lexer::SqlMode {
-        StmtContext::sql_mode(self)
+    fn sql_mode(&self) -> tidb_mysql::SqlMode {
+        (**self).sql_mode()
     }
 
     fn ddl_query_rewrite(&self) -> Option<(String, String)> {

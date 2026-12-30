@@ -75,7 +75,7 @@ impl KvTablePartitionReorg for TableCommon {
             },
         )?;
         let new_key = |target: i64, handle: &TableHandle| {
-            Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(target, &handle.record_handle()))
+            Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(target, &handle))
         };
         // A heap table's records may be in the new partition already: double
         // written, or another row under the same `_tidb_rowid` after an

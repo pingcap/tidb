@@ -135,7 +135,7 @@ impl AccessPath {
     /// Go `fillContentForTablePath` over a path of `store_type`: a
     /// common-handle table's path carries its PRIMARY index.
     #[must_use]
-    pub fn table_path(
+    pub fn fill_content_for_table_path(
         store_type: tidb_kv::store_type::StoreType,
         is_common_handle: bool,
         primary_index: Option<tidb_model::GoShared<tidb_model::IndexInfo>>,

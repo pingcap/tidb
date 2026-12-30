@@ -1,11 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::proto::kvrpcpb::{ExecutorInputs, Ruv2};
-use crate::util::sync::Mutex;
+use crate::proto::kvrpcpb::Ruv2;
 use crate::proto::resource_manager::Consumption;
 
 /// Go `uatomic.Float64`: an `f64` updated by compare-and-swap.
@@ -50,11 +49,8 @@ pub struct RuDetails {
     /// Go `uatomic.Duration`, in nanoseconds.
     ru_wait_duration: AtomicU64,
     tiflash_ru: AtomicF64,
-    tikv_ru_v2: AtomicF64,
-    /// Whether [`Self::raw_ru_v2`] may hold a value: an empty one is read
-    /// without taking its lock.
-    has_raw_ru_v2: AtomicBool,
-    raw_ru_v2: Mutex<Option<Ruv2>>,
+    /// The TiKV coprocessor response bytes TiDB has not drained yet.
+    coprocessor_response_bytes: AtomicU64,
 }
 
 fn duration_nanos(duration: Duration) -> u64 {
@@ -75,43 +71,28 @@ impl RuDetails {
         }
     }
 
-    fn raw_ru_v2_cloned(&self) -> Option<Ruv2> {
-        if !self.has_raw_ru_v2.load(Ordering::Acquire) {
-            return None;
-        }
-        self.raw_ru_v2.lock().unwrap().clone()
-    }
-
     pub fn cloned(&self) -> Self {
-        let raw = self.raw_ru_v2_cloned();
         Self {
             read_ru: AtomicF64::new(self.read_ru()),
             write_ru: AtomicF64::new(self.write_ru()),
             ru_wait_duration: AtomicU64::new(duration_nanos(self.ru_wait_duration())),
             tiflash_ru: AtomicF64::new(self.tiflash_ru()),
-            tikv_ru_v2: AtomicF64::new(self.tikv_ru_v2()),
-            has_raw_ru_v2: AtomicBool::new(raw.is_some()),
-            raw_ru_v2: Mutex::new(raw),
+            coprocessor_response_bytes: AtomicU64::new(self.coprocessor_response_bytes.load(Ordering::Acquire)),
         }
     }
 
     pub fn merge(&self, other: &Self) {
-        let raw = other.raw_ru_v2_cloned();
         self.read_ru.add(other.read_ru());
         self.write_ru.add(other.write_ru());
         self.add_wait_duration(other.ru_wait_duration());
         self.tiflash_ru.add(other.tiflash_ru());
-        self.tikv_ru_v2.add(other.tikv_ru_v2());
-        self.add_ru_v2(raw.as_ref());
+        self.coprocessor_response_bytes
+            .fetch_add(other.coprocessor_response_bytes.load(Ordering::Acquire), Ordering::AcqRel);
     }
 
     fn add_wait_duration(&self, duration: Duration) {
         self.ru_wait_duration
             .fetch_add(duration_nanos(duration), Ordering::AcqRel);
-    }
-
-    pub fn tikv_ru_v2(&self) -> f64 {
-        self.tikv_ru_v2.load()
     }
 
     /// Source `RUDetails.RRU`.
@@ -147,29 +128,25 @@ impl RuDetails {
         self.tiflash_ru.add(consumption.r_r_u + consumption.w_r_u);
     }
 
-    pub fn add_tikv_ru_v2(&self, delta: f64) {
-        if delta != 0.0 {
-            self.tikv_ru_v2.add(delta);
-        }
-    }
-
+    /// Go `AddRUV2`: accumulates the RU v2 field TiDB needs.
     pub fn add_ru_v2(&self, delta: Option<&Ruv2>) {
-        let Some(delta) = delta else {
-            return;
-        };
-        let mut raw = self.raw_ru_v2.lock().unwrap();
-        match raw.as_mut() {
-            Some(current) => merge_ru_v2(current, delta),
-            None => *raw = Some(delta.clone()),
+        let bytes = delta.map_or(0, |delta| delta.coprocessor_response_bytes);
+        if bytes != 0 {
+            self.coprocessor_response_bytes.fetch_add(bytes, Ordering::AcqRel);
         }
-        self.has_raw_ru_v2.store(true, Ordering::Release);
     }
 
+    /// Go `DrainRUV2`: returns the accumulated RU v2 field and clears it.
     pub fn drain_ru_v2(&self) -> Option<Ruv2> {
-        if !self.has_raw_ru_v2.load(Ordering::Acquire) {
+        // An empty counter is read without writing its cache line.
+        if self.coprocessor_response_bytes.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.raw_ru_v2.lock().unwrap().take()
+        let bytes = self.coprocessor_response_bytes.swap(0, Ordering::AcqRel);
+        (bytes != 0).then(|| Ruv2 {
+            coprocessor_response_bytes: bytes,
+            ..Default::default()
+        })
     }
 }
 
@@ -194,55 +171,6 @@ fn go_fixed_float(value: f64) -> String {
         "-Inf".to_owned()
     } else {
         format!("{value:.6}")
-    }
-}
-
-fn merge_ru_v2(dst: &mut Ruv2, src: &Ruv2) {
-    dst.kv_engine_cache_miss = dst
-        .kv_engine_cache_miss
-        .wrapping_add(src.kv_engine_cache_miss);
-    dst.coprocessor_executor_iterations = dst
-        .coprocessor_executor_iterations
-        .wrapping_add(src.coprocessor_executor_iterations);
-    dst.coprocessor_response_bytes = dst
-        .coprocessor_response_bytes
-        .wrapping_add(src.coprocessor_response_bytes);
-    dst.raftstore_store_write_trigger_wb_bytes = dst
-        .raftstore_store_write_trigger_wb_bytes
-        .wrapping_add(src.raftstore_store_write_trigger_wb_bytes);
-    dst.storage_processed_keys_batch_get = dst
-        .storage_processed_keys_batch_get
-        .wrapping_add(src.storage_processed_keys_batch_get);
-    dst.storage_processed_keys_get = dst
-        .storage_processed_keys_get
-        .wrapping_add(src.storage_processed_keys_get);
-    dst.read_rpc_count = dst.read_rpc_count.wrapping_add(src.read_rpc_count);
-    dst.write_rpc_count = dst.write_rpc_count.wrapping_add(src.write_rpc_count);
-    if let Some(src) = &src.executor_inputs {
-        let dst = dst
-            .executor_inputs
-            .get_or_insert_with(ExecutorInputs::default);
-        dst.tikv_coprocessor_executor_work_total_batch_index_scan = dst
-            .tikv_coprocessor_executor_work_total_batch_index_scan
-            .wrapping_add(src.tikv_coprocessor_executor_work_total_batch_index_scan);
-        dst.tikv_coprocessor_executor_work_total_batch_table_scan = dst
-            .tikv_coprocessor_executor_work_total_batch_table_scan
-            .wrapping_add(src.tikv_coprocessor_executor_work_total_batch_table_scan);
-        dst.tikv_coprocessor_executor_work_total_batch_selection = dst
-            .tikv_coprocessor_executor_work_total_batch_selection
-            .wrapping_add(src.tikv_coprocessor_executor_work_total_batch_selection);
-        dst.tikv_coprocessor_executor_work_total_batch_top_n = dst
-            .tikv_coprocessor_executor_work_total_batch_top_n
-            .wrapping_add(src.tikv_coprocessor_executor_work_total_batch_top_n);
-        dst.tikv_coprocessor_executor_work_total_batch_limit = dst
-            .tikv_coprocessor_executor_work_total_batch_limit
-            .wrapping_add(src.tikv_coprocessor_executor_work_total_batch_limit);
-        dst.tikv_coprocessor_executor_work_total_batch_simple_aggr = dst
-            .tikv_coprocessor_executor_work_total_batch_simple_aggr
-            .wrapping_add(src.tikv_coprocessor_executor_work_total_batch_simple_aggr);
-        dst.tikv_coprocessor_executor_work_total_batch_fast_hash_aggr = dst
-            .tikv_coprocessor_executor_work_total_batch_fast_hash_aggr
-            .wrapping_add(src.tikv_coprocessor_executor_work_total_batch_fast_hash_aggr);
     }
 }
 
@@ -285,18 +213,16 @@ mod tests {
             w_r_u: 4.0,
             ..Default::default()
         });
-        details.add_tikv_ru_v2(5.0);
         details.add_ru_v2(Some(&Ruv2 {
-            read_rpc_count: 1,
+            coprocessor_response_bytes: 1,
             ..Default::default()
         }));
         let cloned = details.cloned();
         assert_eq!(cloned.read_ru(), 4.0);
         assert_eq!(cloned.write_ru(), 6.0);
         assert_eq!(cloned.tiflash_ru(), 7.0);
-        assert_eq!(cloned.tikv_ru_v2(), 5.0);
-        assert_eq!(cloned.drain_ru_v2().unwrap().read_rpc_count, 1);
-        assert_eq!(details.drain_ru_v2().unwrap().read_rpc_count, 1);
+        assert_eq!(cloned.drain_ru_v2().unwrap().coprocessor_response_bytes, 1);
+        assert_eq!(details.drain_ru_v2().unwrap().coprocessor_response_bytes, 1);
         assert_eq!(
             details.to_string(),
             "RRU:4.000000, WRU:6.000000, WaitDuration:3ms"
@@ -312,9 +238,8 @@ mod tests {
     #[test]
     fn source_uncovered_self_merge_matches_atomic_go_implementation() {
         let details = Arc::new(RuDetails::new_with(1.0, 2.0, Duration::from_millis(3)));
-        details.add_tikv_ru_v2(5.0);
         details.add_ru_v2(Some(&Ruv2 {
-            read_rpc_count: 7,
+            coprocessor_response_bytes: 7,
             ..Default::default()
         }));
         let worker = details.clone();
@@ -325,14 +250,13 @@ mod tests {
                 worker.read_ru(),
                 worker.write_ru(),
                 worker.ru_wait_duration(),
-                worker.tikv_ru_v2(),
-                worker.drain_ru_v2().unwrap().read_rpc_count,
+                worker.drain_ru_v2().unwrap().coprocessor_response_bytes,
             ))
             .unwrap();
         });
         assert_eq!(
             receive.recv_timeout(StdDuration::from_secs(2)).unwrap(),
-            (2.0, 4.0, Duration::from_millis(6), 10.0, 14)
+            (2.0, 4.0, Duration::from_millis(6), 14)
         );
     }
 

@@ -14,26 +14,6 @@
 
 use std::fmt;
 
-/// Best-effort integer parsing failure from `types.strToInt`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StringToIntError {
-    /// No complete integer was present or trailing input remained.
-    Truncated,
-    /// The magnitude exceeded the signed/unsigned accumulator.
-    BadNumber,
-}
-
-impl fmt::Display for StringToIntError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncated => formatter.write_str("truncated"),
-            Self::BadNumber => formatter.write_str("bad number"),
-        }
-    }
-}
-
-impl std::error::Error for StringToIntError {}
-
 /// Overflow returned while narrowing a floating SQL value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FloatOverflow;
@@ -114,79 +94,23 @@ pub fn truncate_float_to_string(value: f64, decimal: i32) -> String {
     fixed_shortest(truncate(value, i64::from(decimal)))
 }
 
-/// Parses a signed integer in TiDB's best-effort mode.
-pub fn string_to_int(value: &str) -> Result<i64, (i64, StringToIntError)> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err((0, StringToIntError::Truncated));
-    }
-    let bytes = value.as_bytes();
-    let (negative, mut index) = match bytes[0] {
-        b'-' => (true, 1),
-        b'+' => (false, 1),
-        _ => (false, 0),
-    };
-    let mut magnitude = 0_u64;
-    let mut has_number = false;
-    let mut trailing = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if !byte.is_ascii_digit() {
-            trailing = true;
-            break;
-        }
-        has_number = true;
-        let Some(next) = magnitude
-            .checked_mul(10)
-            .and_then(|number| number.checked_add(u64::from(byte - b'0')))
-        else {
-            return Err((
-                if negative { i64::MIN } else { i64::MAX },
-                StringToIntError::BadNumber,
-            ));
-        };
-        magnitude = next;
-        index += 1;
-    }
-    if !has_number {
-        return Err((0, StringToIntError::Truncated));
-    }
-    let limit = i64::MAX as u64 + u64::from(negative);
-    if magnitude > limit {
-        return Err((
-            if negative { i64::MIN } else { i64::MAX },
-            StringToIntError::BadNumber,
-        ));
-    }
-    let output = if negative {
-        (0_u64.wrapping_sub(magnitude)) as i64
-    } else {
-        magnitude as i64
-    };
-    if trailing {
-        Err((output, StringToIntError::Truncated))
-    } else {
-        Ok(output)
-    }
-}
-
-/// Converts display length to decimal precision.
-pub const fn decimal_length_to_precision(mut length: i32, scale: i32, unsigned: bool) -> i32 {
+/// Go `DecimalLength2Precision`.
+pub const fn decimal_length2_precision(mut length: i64, scale: i64, has_unsigned_flag: bool) -> i64 {
     if scale > 0 {
         length -= 1;
     }
-    if unsigned || length > 0 {
+    if has_unsigned_flag || length > 0 {
         length -= 1;
     }
     length
 }
 
-/// Converts decimal precision to display length without truncation.
-pub const fn precision_to_length_no_truncation(mut length: i32, scale: i32, unsigned: bool) -> i32 {
+/// Go `Precision2LengthNoTruncation`.
+pub const fn precision2_length_no_truncation(mut length: i64, scale: i64, has_unsigned_flag: bool) -> i64 {
     if scale > 0 {
         length += 1;
     }
-    if unsigned || length > 0 {
+    if has_unsigned_flag || length > 0 {
         length += 1;
     }
     length
@@ -261,35 +185,6 @@ fn fixed_shortest(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_str_to_int() {
-        for (input, output, error) in [
-            ("9223372036854775806", 9_223_372_036_854_775_806, None),
-            ("9223372036854775807", i64::MAX, None),
-            (
-                "9223372036854775808",
-                i64::MAX,
-                Some(StringToIntError::BadNumber),
-            ),
-            ("-9223372036854775807", -9_223_372_036_854_775_807, None),
-            ("-9223372036854775808", i64::MIN, None),
-            (
-                "-9223372036854775809",
-                i64::MIN,
-                Some(StringToIntError::BadNumber),
-            ),
-        ] {
-            match (string_to_int(input), error) {
-                (Ok(actual), None) => assert_eq!(actual, output),
-                (Err((actual, actual_error)), Some(expected_error)) => {
-                    assert_eq!(actual, output);
-                    assert_eq!(actual_error, expected_error);
-                }
-                (actual, expected) => panic!("{input}: {actual:?} != {expected:?}"),
-            }
-        }
-    }
 
     #[test]
     fn test_round_float() {

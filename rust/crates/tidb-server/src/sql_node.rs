@@ -1220,7 +1220,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             DrainClients::Busy
         };
         let kill_sys_processes = || self.factory.kill_sys_processes();
-        let drain_result = drain_workers(workers, &active_sockets, clients, drain_client_wait, &kill_sys_processes);
+        let drain_result = drain_clients(workers, &active_sockets, clients, drain_client_wait, &kill_sys_processes);
         // Kill sys processes such as auto analyze. Otherwise, the server cannot exit until auto analyze is
         // finished (Go issue 40038).
         kill_sys_processes();
@@ -1500,7 +1500,7 @@ const CANCEL_CLIENT_WAIT: Duration = Duration::from_secs(1);
 /// Go `Server.DrainClients`: waits up to `grace` for the connections with
 /// work in progress and for the background commits of all, then kills every
 /// connection and gives them [`CANCEL_CLIENT_WAIT`] to quit.
-fn drain_workers(
+fn drain_clients(
     mut workers: Vec<WorkerHandle>,
     active_sockets: &ActiveSockets,
     clients: DrainClients,
@@ -2094,7 +2094,7 @@ mod tests {
         let (drained, drains) = mpsc::unbounded();
         let draining = Arc::clone(&sockets);
         let drain = std::thread::spawn(move || {
-            drain_workers(Vec::new(), &draining, DrainClients::Busy, Duration::from_secs(60), &|| {}).unwrap();
+            drain_clients(Vec::new(), &draining, DrainClients::Busy, Duration::from_secs(60), &|| {}).unwrap();
             drained.send(()).unwrap();
         });
         assert!(drains.recv_timeout(Duration::from_millis(100)).is_err(), "a commit still runs");

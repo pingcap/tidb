@@ -18,8 +18,8 @@
 
 use crate::{
     AlterTableAction, AlterTableStmt, ColumnDef, ColumnOption, ColumnPosition, CreateIndexStmt,
-    CreateTableStmt, CreateTableTemporary, DdlStmt, DropIndexStmt, DropTableStmt,
-    DropTemporary, Expr, ForeignKeyConstraintDefinition, MatchType, ReferenceDef,
+    CreateTableStmt, TemporaryKeyword, DdlStmt, DropIndexStmt, DropTableStmt,
+    Expr, ForeignKeyConstraintDefinition, MatchType, ReferenceDef,
     IndexConstraintDefinition, IndexConstraintKind, IndexKind, IndexPart, NodeBox, Stmt,
     TableConstraint, ViewCheckOption, ViewSecurity,
 };
@@ -169,7 +169,7 @@ fn bare_create_table(
     constraints: Vec<TableConstraint>,
 ) -> CreateTableStmt {
     CreateTableStmt {
-        temporary: CreateTableTemporary::None,
+        temporary: TemporaryKeyword::None,
         on_commit_delete: false,
         if_not_exists: false,
         name: crate::name_path(["t"]),
@@ -234,7 +234,7 @@ fn ddl_visitor_cover() {
         // {&DropTableStmt{Tables: []*TableName{{}, {}}}}
         (
             stmt_ddl(DdlStmt::DropTable(Box::new(DropTableStmt {
-                temporary: DropTemporary::None,
+                temporary: TemporaryKeyword::None,
                 if_exists: false,
                 names: vec![crate::NamePath::new(), crate::NamePath::new()],
             }))),

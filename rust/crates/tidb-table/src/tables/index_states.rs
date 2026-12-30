@@ -91,12 +91,7 @@ pub(super) fn encode_temp_value(
 }
 
 pub(super) fn txn_handle(handle: &TableHandle) -> Result<tidb_kv::Handle, KvTableError> {
-    Ok(match handle {
-        TableHandle::Int(value) => tidb_kv::IntHandle::new(*value).into(),
-        TableHandle::Common(bytes) => tidb_kv::CommonHandle::new(bytes.clone())
-            .map_err(|error| KvTableError::Encode(format!("{error:?}")))?
-            .into(),
-    })
+    handle.clone().kv_handle().map_err(|error| KvTableError::Encode(format!("{error:?}")))
 }
 
 impl IndexState {

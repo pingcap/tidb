@@ -34,92 +34,40 @@ use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
 use tidb_model::PlacementSettings;
 
-/// The table a `SHOW TABLE` statement names, reduced to what Go's region
-/// listing reads of its `TableInfo`.
-struct Target<'a> {
-    name: String,
-    id: i64,
-    /// `None` for a view, a sequence or a memory table, which have an id and
-    /// nothing else.
-    table: Option<&'a TableCommon>,
-}
-
 fn resolve<'a>(
     catalog: &'a SessionExtendedInfoSchema,
     database: &str,
     table_name: &str,
     what: &'static str,
-) -> Result<Target<'a>, DriverError> {
+) -> Result<&'a TableEntry, DriverError> {
     let entry = catalog.table_by_name(&database, &table_name)?;
-    let target = match entry {
-        TableEntry::Kv(table) => Target {
-            name: match table.name() {
-                name if name.is_empty() => table_name.to_owned(),
-                name => name,
-            },
-            id: table.table_id(),
-            table: Some(table),
-        },
-        TableEntry::View(view) => Target {
-            name: table_name.to_owned(),
-            id: view.read().id,
-            table: None,
-        },
-        TableEntry::Sequence(sequence) => Target {
-            name: table_name.to_owned(),
-            id: sequence.id,
-            table: None,
-        },
-    };
-    if target.table.is_some_and(TableCommon::is_temporary) {
+    if entry.base_table().is_some_and(TableCommon::is_temporary) {
         return Err(DriverError::from(
             tidb_plannererrors::ERR_OPT_ON_TEMPORARY_TABLE
                 .gen_with_stack_by_args(&[what.into()]),
         ));
     }
-    Ok(target)
+    Ok(entry)
 }
 
 /// The physical ids the statement covers, and whether a global index makes the
 /// logical table's own id part of them. Go `fetchShowTableRegions` and
 /// `fetchShowDistributions` share this resolution of `PARTITION (...)`.
-fn physical_ids(
-    target: &Target<'_>,
+fn covered_ids(
+    target: &TableEntry,
     partitions: &[String],
 ) -> Result<(Vec<i64>, bool), DriverError> {
-    let Some(pi) = target.table.and_then(|table| table.read_meta().get_partition_info()) else {
+    let Some(table) = target.base_table().filter(|table| table.read_meta().get_partition_info().is_some()) else {
         if !partitions.is_empty() {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
                     .gen_with_stack_by_args(&[]),
             ));
         }
-        return Ok((vec![target.id], false));
+        return Ok((vec![target.meta().read().id], false));
     };
-    let definitions = pi.read().definitions.snapshot();
-    let mut ids = Vec::new();
-    for name in partitions {
-        let definition = definitions
-            .iter()
-            .find(|definition| definition.name.lowercase().go_equal_fold(&name.go_to_lower()))
-            .ok_or_else(|| {
-                DriverError::from(
-                    tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(
-                        &[name.go_to_lower().into(), target.name.clone().into()],
-                    ),
-                )
-            })?;
-        ids.push(definition.id);
-    }
-    if ids.is_empty() {
-        ids = definitions
-            .iter()
-            .map(|definition| definition.id)
-            .collect();
-    }
-    let has_global_index = target
-        .table
-        .is_some_and(|table| table.indexes().iter().any(|index| index.read().global));
+    let ids = crate::split_region::physical_ids(&table.read_meta(), partitions)?;
+    let has_global_index = table.indexes().iter().any(|index| index.read().global);
     Ok((ids, has_global_index))
 }
 
@@ -213,9 +161,9 @@ fn collect(
 }
 
 /// Go `getPhysicalTableRegions`: the record range, then every index range.
-fn table_regions(
+fn get_physical_table_regions(
     store: &dyn RegionStore,
-    target: &Target<'_>,
+    target: &TableEntry,
     physical_id: i64,
     seen: &mut HashSet<u64>,
     rows: &mut Vec<Row>,
@@ -226,7 +174,7 @@ fn table_regions(
         record_prefix: tidb_tablecodec::table_key::gen_table_record_prefix(physical_id),
         index_prefix,
         index_id,
-        unsigned_int_handle: target.table.is_some_and(TableCommon::unsigned_pk_handle),
+        unsigned_int_handle: target.base_table().is_some_and(TableCommon::unsigned_pk_handle),
     };
     collect(
         store,
@@ -235,7 +183,7 @@ fn table_regions(
         seen,
         rows,
     )?;
-    for index in target.table.map_or(&[][..], TableCommon::indexes) {
+    for index in target.base_table().map_or(&[][..], TableCommon::indexes) {
         collect(
             store,
             tidb_tablecodec::get_table_index_key_range(physical_id, index.read().id),
@@ -251,7 +199,7 @@ fn table_regions(
 }
 
 /// Go `getPhysicalIndexRegions`.
-fn index_regions(
+fn get_physical_index_regions(
     store: &dyn RegionStore,
     index_id: i64,
     physical_id: i64,
@@ -300,13 +248,13 @@ pub fn get_policy_placement(
 /// prints it. A partition without a policy of its own inherits the table's.
 fn scheduling(
     catalog: &SessionExtendedInfoSchema,
-    target: &Target<'_>,
+    target: &TableEntry,
 ) -> Result<std::collections::HashMap<i64, (PlacementSettings, PlacementScheduleState)>, DriverError> {
     let table_placement =
-        get_policy_placement(catalog, target.table.and_then(TableCommon::placement_policy).as_ref())?;
+        get_policy_placement(catalog, target.base_table().and_then(TableCommon::placement_policy).as_ref())?;
     let mut schedule_state = ScheduleStates::new();
     let mut by_id = std::collections::HashMap::new();
-    match target.table.and_then(|table| table.read_meta().get_partition_info()) {
+    match target.base_table().and_then(|table| table.read_meta().get_partition_info()) {
         Some(pi) => {
             for definition in pi.read().definitions.snapshot() {
                 let state = fetch_schedule_state(&mut schedule_state, definition.id)?;
@@ -322,9 +270,9 @@ fn scheduling(
             }
         }
         None => {
-            let state = fetch_schedule_state(&mut schedule_state, target.id)?;
+            let state = fetch_schedule_state(&mut schedule_state, target.meta().read().id)?;
             if let Some(placement) = table_placement {
-                by_id.insert(target.id, (placement, state));
+                by_id.insert(target.meta().read().id, (placement, state));
             }
         }
     }
@@ -344,12 +292,12 @@ pub fn fetch_show_table_regions(
     index: Option<&str>,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
     let target = resolve(catalog, database, table_name, "show table regions")?;
-    let (mut physical_ids, has_global_index) = physical_ids(&target, partitions)?;
+    let (mut physical_ids, has_global_index) = covered_ids(target, partitions)?;
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
     match index.filter(|name| !name.is_empty()) {
         Some(name) => {
-            let found = target.table.and_then(|table| {
+            let found = target.base_table().and_then(|table| {
                 table
                     .indexes()
                     .iter()
@@ -358,23 +306,23 @@ pub fn fetch_show_table_regions(
             let Some(found) = found else {
                 return Err(DriverError::from(
                     tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST.gen_with_stack_by_args(
-                        &[name.to_owned().into(), target.name.clone().into()],
+                        &[name.to_owned().into(), target.stored_name().into()],
                     ),
                 ));
             };
             if found.read().global {
-                physical_ids = vec![target.id];
+                physical_ids = vec![target.meta().read().id];
             }
             for physical_id in physical_ids {
-                index_regions(store, found.read().id, physical_id, &mut seen, &mut rows)?;
+                get_physical_index_regions(store, found.read().id, physical_id, &mut seen, &mut rows)?;
             }
         }
         None => {
             if has_global_index {
-                physical_ids.insert(0, target.id);
+                physical_ids.insert(0, target.meta().read().id);
             }
             for physical_id in physical_ids {
-                table_regions(store, &target, physical_id, &mut seen, &mut rows)?;
+                get_physical_table_regions(store, target, physical_id, &mut seen, &mut rows)?;
             }
         }
     }
@@ -384,7 +332,7 @@ pub fn fetch_show_table_regions(
             .check_region_in_scattering(row.region.id)
             .map_err(|error| DriverError::Mysql(MysqlError::unknown(error)))?;
     }
-    let placements = scheduling(catalog, &target)?;
+    let placements = scheduling(catalog, target)?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -431,10 +379,10 @@ pub fn fetch_show_distributions(
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
     let target = resolve(catalog, database, table_name, "show table distributions")?;
     let scope = crate::region_keyspace::SchedulerScope::current()?;
-    let (physical_ids, _) = physical_ids(&target, partitions)?;
+    let (physical_ids, _) = covered_ids(target, partitions)?;
     // Go: the named partitions (lowercased) or every definition, else the
     // table's own lowercased name.
-    let partition_names: Vec<String> = match target.table.and_then(|table| table.read_meta().get_partition_info()) {
+    let partition_names: Vec<String> = match target.base_table().and_then(|table| table.read_meta().get_partition_info()) {
         Some(pi) if partitions.is_empty() => pi
             .read()
             .definitions
@@ -443,7 +391,7 @@ pub fn fetch_show_distributions(
             .map(|definition| definition.name.lowercase().to_owned())
             .collect(),
         Some(_) => partitions.iter().map(|name| name.go_to_lower()).collect(),
-        None => vec![target.name.go_to_lower()],
+        None => vec![target.meta().read().name.lowercase().to_owned()],
     };
     let mut rows = Vec::new();
     for (pid, partition_name) in physical_ids.into_iter().zip(partition_names) {

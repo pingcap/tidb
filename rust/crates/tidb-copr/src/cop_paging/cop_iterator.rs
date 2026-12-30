@@ -33,7 +33,7 @@ pub trait ReadState: Send + Sync {
     fn deliver(&self, keys_read: u64) -> Result<(), DeliverError>;
     /// Go `GetStoreBatchInfo`: the batched tasks their store answered, and
     /// those that fell back to their own requests.
-    fn store_batch_info(&self) -> (u64, u64);
+    fn get_store_batch_info(&self) -> (u64, u64);
     /// Go `copIteratorRuntimeStats.stats`.
     fn take_unconsumed_stats(&self) -> Vec<Box<ResponseRuntimeStats>>;
 }
@@ -502,7 +502,7 @@ impl<R: CopTaskSource> tidb_kv::Response for CopIterator<R> {
     fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
         self.info.map(|mut info| {
             if let Some(state) = &self.state {
-                (info.store_batched_num, info.store_batched_fallback_num) = state.store_batch_info();
+                (info.store_batched_num, info.store_batched_fallback_num) = state.get_store_batch_info();
             }
             info
         })

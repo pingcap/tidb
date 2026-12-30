@@ -40,22 +40,22 @@ fn go_parser_test_ddl_inline_key_global_local_rows() {
         (
             "create table t (a int key global)",
             "CREATE TABLE `t` (`a` INT PRIMARY KEY GLOBAL)",
-            InlineKeyOption::primary(None, true),
+            InlineKeyOption::primary(PrimaryKeyType::Default, true),
         ),
         (
             "create table t (a int key local)",
             "CREATE TABLE `t` (`a` INT PRIMARY KEY)",
-            InlineKeyOption::primary(None, false),
+            InlineKeyOption::primary(PrimaryKeyType::Default, false),
         ),
         (
             "create table t (a int primary key local)",
             "CREATE TABLE `t` (`a` INT PRIMARY KEY)",
-            InlineKeyOption::primary(None, false),
+            InlineKeyOption::primary(PrimaryKeyType::Default, false),
         ),
         (
             "create table t (a int primary key global)",
             "CREATE TABLE `t` (`a` INT PRIMARY KEY GLOBAL)",
-            InlineKeyOption::primary(None, true),
+            InlineKeyOption::primary(PrimaryKeyType::Default, true),
         ),
         (
             "create table t (a int unique local)",
@@ -107,7 +107,7 @@ fn inline_primary_storage_and_global_restore_with_go_special_comment_rules() {
         &first_inline_option(sql),
         ColumnOption::InlineKey(InlineKeyOption {
             kind: InlineKeyKind::Primary {
-                storage: Some(PrimaryKeyStorage::NonClustered),
+                primary_key_tp: PrimaryKeyType::NonClustered,
             },
             global: true,
         })

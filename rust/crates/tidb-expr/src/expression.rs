@@ -318,15 +318,8 @@ const NULL_REJECT_REJECT_NULL_TESTS: &[(&str, NullRejectTestMode)] = &[
 /// arguments, at any depth.
 #[must_use]
 pub fn is_eq_cond_from_in(expr: &Expression) -> bool {
-    fn has_in_operand(expr: &Expression) -> bool {
-        match expr {
-            Expression::Column(column) => column.in_operand,
-            Expression::ScalarFunction(function) => function.get_args().iter().any(has_in_operand),
-            _ => false,
-        }
-    }
-    matches!(expr, Expression::ScalarFunction(function)
-        if function.func_name.lowercase() == "eq" && function.get_args().iter().any(has_in_operand))
+    matches!(expr, Expression::ScalarFunction(function) if function.func_name.lowercase() == "eq")
+        && crate::expr_util::predicates::has_column_with_condition(expr, &|column| column.in_operand)
 }
 
 /// Proves whether a predicate can be true after every listed inner-side
@@ -643,6 +636,20 @@ pub fn eval_expr<T>(
 }
 
 impl Expression {
+    /// A string literal's bytes, `Some(None)` for a NULL literal; `None` for
+    /// everything whose value has to be evaluated.
+    pub(crate) fn literal_string(&self) -> Option<Option<&[u8]>> {
+        let Self::Constant(constant) = self else {
+            return None;
+        };
+        match constant.literal_value()? {
+            Datum::String(value) => Some(Some(value.bytes())),
+            Datum::Bytes(value) => Some(Some(value)),
+            Datum::Null => Some(None),
+            _ => None,
+        }
+    }
+
     /// The expression's own result type, for the places where Go changes it
     /// in place (`expr.GetType(ctx).AddFlag(...)`).
     pub fn ret_type_mut(&mut self) -> Option<&mut FieldType> {
@@ -985,6 +992,14 @@ impl Expression {
             }
         }
         value
+    }
+
+    /// The type of a column this expression becomes; bigint for an expression
+    /// that names none (Go's `GetType` never returns nil).
+    pub fn static_type_or_bigint(&self) -> tidb_datatype::FieldType {
+        self.static_type()
+            .cloned()
+            .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
     }
 
     /// Go `Expression.GetType` without an `EvalContext`: the expression's static

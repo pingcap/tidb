@@ -77,14 +77,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::DROP)?;
         self.expect_kw(kw::SEQUENCE)?;
         let if_exists = self.parse_if_exists()?;
-        let mut names = Vec::new();
-        loop {
-            names.push(self.parse_table_name()?);
-            if !self.is_op(",") {
-                break;
-            }
-            self.advance();
-        }
+        let names = self.parse_comma_list(Self::parse_table_name)?;
         Ok(DropSequenceStmt { if_exists, names })
     }
 

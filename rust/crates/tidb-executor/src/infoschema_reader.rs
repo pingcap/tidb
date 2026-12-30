@@ -373,7 +373,7 @@ pub fn table_rows(
         return set_data_from_check_constraints(catalog, visibility, &*ex()?, true).map(Some);
     }
     if name.go_lower_eq("KEYWORDS") {
-        return Ok(Some(keywords_rows()));
+        return Ok(Some(set_data_from_keywords()));
     }
     if name.go_lower_eq("TIFLASH_REPLICA") {
         return data_for_table_tiflash_replica(catalog, visibility).map(Some);
@@ -382,7 +382,7 @@ pub fn table_rows(
         return set_data_from_refer_const(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("CHARACTER_SETS") {
-        return Ok(Some(character_sets_rows()));
+        return Ok(Some(set_data_from_character_sets()));
     }
     if name.go_lower_eq("ENGINES") {
         return Ok(Some(engines_rows()));
@@ -400,7 +400,7 @@ pub fn table_rows(
         return set_data_from_indexes(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("METRICS_TABLES") {
-        return Ok(Some(metrics_tables_rows()));
+        return Ok(Some(set_data_for_metric_tables()));
     }
     if name.go_lower_eq("PARAMETERS") {
         return Ok(Some(parameters_rows()));
@@ -412,10 +412,10 @@ pub fn table_rows(
         return set_data_from_sequences(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("RESOURCE_GROUPS") {
-        return Ok(Some(resource_groups_rows(catalog)));
+        return Ok(Some(set_data_from_resource_groups(catalog)));
     }
     if name.go_lower_eq("COLLATIONS") {
-        return Ok(Some(collations_rows()));
+        return Ok(Some(set_data_from_collations()));
     }
     if name.go_lower_eq("COLLATION_CHARACTER_SET_APPLICABILITY") {
         return Ok(Some(
@@ -879,7 +879,7 @@ fn set_data_from_check_constraints(
 
 /// Go `setDataFromKeywords` (`infoschema_reader.go:4055`): `parser.Keywords`
 /// in its own order, RESERVED as 1 or 0.
-fn keywords_rows() -> Vec<Vec<Datum>> {
+fn set_data_from_keywords() -> Vec<Vec<Datum>> {
     tidb_lexer::KEYWORDS
         .iter()
         .map(|keyword| vec![text(keyword.word), Datum::Int(i64::from(keyword.reserved))])
@@ -980,7 +980,7 @@ fn set_data_from_partitions(
         // name, ordinal, method, expression, description, comment, policy
         // and storage class.
         let row = |id: i64, partition: Option<[Datum; 8]>| {
-            let row_count = stats_sizes.table_rows(id);
+            let row_count = stats_sizes.get_table_rows(id);
             let (data_length, index_length) = get_data_and_index_length(&*stats_sizes, &table, id, row_count);
             // Go: `uint64(0)` of a partition, NULL for an unpartitioned table.
             let zero = if partition.is_some() { Datum::UInt(0) } else { Datum::Null };
@@ -1144,7 +1144,7 @@ pub fn set_data_for_attributes(
             tidb_logutil::bg_logger()
                 .warn(message, &[tidb_log::Field::string("ID", &rule.id), tidb_logutil::zap_error(error)]);
         };
-        let (db_name, table_name, partition_name) = match check_label_rule(&rule) {
+        let (db_name, table_name, partition_name) = match check_rule(&rule) {
             Ok(names) => names,
             Err(error) => {
                 skipped("check table-rule failed", error);
@@ -1212,11 +1212,7 @@ pub fn ddl_jobs_rows(
     let mut rows = Vec::new();
     for job in jobs {
         let job_rows = crate::ddl_jobs::ddl_job_rows(job, false, catalog, tz);
-        let names = |cell: &Datum| match cell {
-            Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).go_to_lower(),
-            _ => String::new(),
-        };
-        let (schema, table) = (names(&job_rows[0][1]), names(&job_rows[0][2]));
+        let (schema, table) = (job_rows[0][1].get_string().go_to_lower(), job_rows[0][2].get_string().go_to_lower());
         if !visibility.allows(&schema, &table, PrivMask::Any) {
             continue;
         }
@@ -1237,7 +1233,7 @@ fn go_sprint_any(value: Option<&serde_json::Value>) -> String {
 
 /// Go `checkRule`: the schema, table and (possibly empty) partition a rule
 /// ID names, or why the rule is malformed.
-fn check_label_rule(
+fn check_rule(
     rule: &tidb_ddl_label::Rule,
 ) -> Result<(String, String, String), String> {
     use tidb_ddl_label::{ID_PREFIX, KEYSPACE_PREFIX};
@@ -1706,7 +1702,7 @@ fn type_cells(field_type: &FieldType) -> TypeCells {
         }
         _ if code.is_type_fractionable() => cells.datetime_precision = Datum::Int(decimal),
         _ if code.is_type_numeric() => {
-            cells.numeric_precision = Datum::Int(numeric_precision_of(field_type, flen));
+            cells.numeric_precision = Datum::Int(get_numeric_precision(field_type, flen));
             // FLOAT and DOUBLE report no scale when none was written.
             if !matches!(code, FieldTypeCode::Float | FieldTypeCode::Double)
                 || decimal != UNSPECIFIED_LENGTH
@@ -1744,7 +1740,7 @@ fn data_type_of(field_type: &FieldType) -> String {
 ///
 /// MEDIUMINT and BIGINT report a WIDER precision when unsigned; the MEDIUMINT
 /// pair is MySQL bug 69042, which TiDB reproduces deliberately.
-fn numeric_precision_of(field_type: &FieldType, flen: i64) -> i64 {
+fn get_numeric_precision(field_type: &FieldType, flen: i64) -> i64 {
     match field_type.code() {
         FieldTypeCode::Tiny => 3,
         FieldTypeCode::Short => 5,
@@ -1773,7 +1769,7 @@ fn numeric_precision_of(field_type: &FieldType, flen: i64) -> i64 {
 
 /// Go `setDataFromCharacterSets` (`infoschema_reader.go:1804`) over
 /// `charset.CharacterSetInfos`, name-sorted as `GetSupportedCharsets` sorts.
-fn character_sets_rows() -> Vec<Vec<Datum>> {
+fn set_data_from_character_sets() -> Vec<Vec<Datum>> {
     const CHARSETS: &[(&str, &str, i64)] = &[
         ("ascii", "US ASCII", 1),
         ("binary", "binary", 1),
@@ -1797,7 +1793,8 @@ fn character_sets_rows() -> Vec<Vec<Datum>> {
         .collect()
 }
 
-fn engines_rows() -> Vec<Vec<Datum>> {
+/// Go `memtableRetriever.setDataFromEngines`.
+pub(crate) fn engines_rows() -> Vec<Vec<Datum>> {
     // go `setDataForEngines`: the single InnoDB engine row this tier serves.
     vec![vec![
         text("InnoDB"),
@@ -1894,7 +1891,7 @@ fn set_data_from_index(schema: &str, table: &TableInfo, rows: &mut Vec<Vec<Datum
 
 /// Go `memtableRetriever.setDataForMetricTables`: one row per metric table,
 /// sorted by name, with the labels comma-joined.
-fn metrics_tables_rows() -> Vec<Vec<Datum>> {
+fn set_data_for_metric_tables() -> Vec<Vec<Datum>> {
     tidb_infoschema::metric_table_def::METRIC_TABLE_MAP
         .iter()
         .map(|(name, def)| {
@@ -1993,7 +1990,7 @@ fn go_sprint_json(value: &serde_json::Value) -> String {
 /// sent to TiFlash. TiFlash's parser does not know MySQL's `\Z` for ASCII SUB
 /// (0x1a) and reads it as a `Z`, so that escape is written `\x1a`.
 fn escape_tiflash_string_literal(value: &str) -> String {
-    let escaped = tidb_sqlescape::must_escape_sql_text("%?", &[tidb_sqlescape::SqlArg::String(value.as_bytes())]);
+    let escaped = tidb_sqlescape::must_escape_sql_text("%?", &[tidb_sqlescape::SqlArg::string(value.as_bytes())]);
     if !value.contains('\x1a') {
         return escaped;
     }
@@ -2182,7 +2179,7 @@ pub(crate) fn tiflash_system_table_rows(
 /// Go `memtableRetriever.setDataFromResourceGroups` over the groups the
 /// resource manager holds -- for this tier, the catalog's, as `onCreate`/
 /// `onAlterResourceGroup` register them (`NewGroupFromOptions`' shape).
-fn resource_groups_rows(catalog: &crate::SessionExtendedInfoSchema) -> Vec<Vec<Datum>> {
+fn set_data_from_resource_groups(catalog: &crate::SessionExtendedInfoSchema) -> Vec<Vec<Datum>> {
     let mut groups: Vec<_> = catalog.resource_groups().collect();
     groups.sort_by(|left, right| left.name.lowercase().cmp(right.name.lowercase()));
     groups.into_iter().map(resource_group_row).collect()
@@ -2223,7 +2220,7 @@ fn resource_group_row(group: &tidb_model::ResourceGroupInfo) -> Vec<Datum> {
             rules.push(format!("RU={}", runaway.request_unit));
         }
         query_limit = rules.join(", ");
-        use tidb_model::ResourceGroupRunawayAction as Action;
+        use tidb_ast::RunawayActionType as Action;
         match runaway.action {
             Action::DRY_RUN | Action::COOLDOWN | Action::KILL => {
                 query_limit.push_str(&format!(", ACTION={}", runaway.action.sql()));
@@ -2236,7 +2233,7 @@ fn resource_group_row(group: &tidb_model::ResourceGroupInfo) -> Vec<Datum> {
             _ => {}
         }
         // `NewGroupFromOptions` keeps a watch only for a watch type.
-        if runaway.watch_type != tidb_model::ResourceGroupRunawayWatch::NONE {
+        if runaway.watch_type != tidb_ast::RunawayWatchType::NONE {
             if runaway.watch_duration_ms > 0 {
                 query_limit.push_str(&format!(
                     ", WATCH={} DURATION='{}'",
@@ -2297,7 +2294,7 @@ fn resource_group_row(group: &tidb_model::ResourceGroupInfo) -> Vec<Datum> {
 /// Go `setDataFromCollations` (`infoschema_reader.go:1815`): IS_COMPILED is
 /// the fixed "Yes"; IS_DEFAULT is empty rather than "No" for a non-default
 /// collation — Go's own spelling.
-fn collations_rows() -> Vec<Vec<Datum>> {
+fn set_data_from_collations() -> Vec<Vec<Datum>> {
     tidb_datatype::supported_collations()
         .iter()
         .map(|c| {

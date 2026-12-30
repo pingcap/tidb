@@ -27,6 +27,7 @@ use tikv_client::proto::keyspacepb::KeyspaceMeta;
 use tikv_client::proto::metapb;
 
 use tidb_ddl::ddl_delete_range::DelRangeTask;
+pub use tidb_kv::driver::gc::{AdvanceGcSafePointResult, AdvanceTxnSafePointResult};
 
 /// An error from the GC worker or one of its collaborators, carrying the
 /// message Go's `errors.Trace` would have carried.
@@ -50,30 +51,6 @@ impl std::error::Error for GcError {}
 
 /// The worker's result type.
 pub type GcResult<T> = Result<T, GcError>;
-
-/// Go `pdgc.AdvanceTxnSafePointResult`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AdvanceTxnSafePointResult {
-    /// Go `OldTxnSafePoint`.
-    pub old_txn_safe_point: u64,
-    /// Go `Target`.
-    pub target: u64,
-    /// Go `NewTxnSafePoint`.
-    pub new_txn_safe_point: u64,
-    /// Go `BlockerDescription`.
-    pub blocker_description: String,
-}
-
-/// Go `pdgc.AdvanceGCSafePointResult`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AdvanceGcSafePointResult {
-    /// Go `OldGCSafePoint`.
-    pub old_gc_safe_point: u64,
-    /// Go `Target`.
-    pub target: u64,
-    /// Go `NewGCSafePoint`.
-    pub new_gc_safe_point: u64,
-}
 
 /// What the worker reads from Go's `kv.Storage`.
 pub trait GcStore: Send + Sync {

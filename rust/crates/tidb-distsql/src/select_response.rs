@@ -537,7 +537,7 @@ impl SelectResponseIter {
     /// Go `GetSelectResultConcurrency`: the workers the response's iterator
     /// reads with, `None` for one that is not a coprocessor's.
     #[must_use]
-    pub fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
+    pub fn get_select_result_concurrency(&self) -> Option<tidb_kv::CopInfo> {
         self.source.cop_info()
     }
 
@@ -598,27 +598,6 @@ impl SelectResponseIter {
         &mut self,
     ) -> Result<Option<SelectResultRow<Vec<Datum>>>, ResponseChannelError> {
         self.next_row_with_required_rows(1)
-    }
-
-    /// Returns the immutable field metadata owner for a decoded response
-    /// channel. Go's `selectResult` retains this metadata across result
-    /// batches; callers that keep a chunk-backed batch can therefore clone
-    /// the `Arc` instead of materializing another `Vec<FieldType>`.
-    #[must_use]
-    pub fn field_types_shared_for_channel(&self, channel_index: usize) -> Option<Arc<[FieldType]>> {
-        self.channels
-            .iter()
-            .find(|channel| channel.channel_index == channel_index)
-            .map(|channel| Arc::clone(&channel.field_types))
-            .or_else(|| {
-                if channel_index == self.intermediate_output_types.len() {
-                    Some(Arc::clone(&self.final_field_types))
-                } else {
-                    self.intermediate_output_types
-                        .get(channel_index)
-                        .map(Arc::clone)
-                }
-            })
     }
 
     /// Returns the next decoded row while forwarding the caller's remaining
@@ -906,7 +885,7 @@ impl SelectResponseIter {
         };
         let limiter_wait = source.limiter_wait_stats();
         if !limiter_wait.is_zero() {
-            SelectResultRuntimeStats::get_or_create(&mut self.stats, metadata, &|| source.cop_info())
+            SelectResultRuntimeStats::get_or_create_runtime_stats(&mut self.stats, metadata, &|| source.cop_info())
                 .limiter_wait
                 .merge(limiter_wait);
         }

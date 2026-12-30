@@ -15,7 +15,10 @@
 //! `pkg/parser/ast/dml.go` and the `TableOptimizerHint` grammar in
 //! `pkg/parser/hintparser.y`.
 
+use crate::util::restore_list;
 use super::*;
+use crate::expr::restore_keyword;
+use crate::RestoreFlags;
 use std::sync::Arc;
 
 /// A statement's optimizer hints or their table arguments. Clones retain
@@ -109,7 +112,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for HintList<T> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexHint {
     /// `USE` / `FORCE` / `IGNORE`.
-    pub kind: IndexHintKind,
+    pub kind: IndexHintType,
     /// The optional `FOR JOIN`/`FOR ORDER BY`/`FOR GROUP BY` scope
     /// qualifier restricting when the hint applies; `All` if omitted.
     pub scope: IndexHintScope,
@@ -121,16 +124,20 @@ pub struct IndexHint {
     pub indexes: Vec<String>,
 }
 
-/// [`IndexHint`]'s own kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexHintKind {
-    /// `USE INDEX` (or the `USE KEY` synonym, which normalizes to this on
-    /// restore, confirmed via `godump restore`).
+/// Go `ast.IndexHintType`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IndexHintType {
+    /// Go `HintUse`: `USE INDEX` or `USE KEY`.
+    #[default]
     Use,
-    /// `FORCE INDEX` (or `FORCE KEY`).
-    Force,
-    /// `IGNORE INDEX` (or `IGNORE KEY`).
+    /// Go `HintIgnore`: `IGNORE INDEX` or `IGNORE KEY`.
     Ignore,
+    /// Go `HintForce`: `FORCE INDEX` or `FORCE KEY`.
+    Force,
+    /// Go `HintOrderIndex`; only an optimizer hint spells it.
+    Order,
+    /// Go `HintNoOrderIndex`; only an optimizer hint spells it.
+    NoOrder,
 }
 
 /// [`IndexHint`]'s own optional scope qualifier.
@@ -363,91 +370,44 @@ pub enum LeadingElement {
     Group(Vec<LeadingElement>),
 }
 
-/// How Go's `RestoreCtx.WriteKeyWord` cases a keyword: `strings.ToUpper` /
-/// `strings.ToLower` under the keyword-case flags, as written otherwise.
-#[derive(Clone, Copy)]
-enum KeywordCase {
-    Upper,
-    Lower,
-    Written,
+fn restore_name(out: &mut String, name: &str, context: &RestoreContext) {
+    context.writer(out).write_name(name);
 }
 
-impl KeywordCase {
-    fn apply(self, keyword: &str) -> String {
-        match self {
-            Self::Upper => tidb_mysql::to_uppercase(keyword),
-            Self::Lower => tidb_mysql::to_lowercase(keyword),
-            Self::Written => keyword.to_owned(),
-        }
+/// `@qb `, when the hint names a query block.
+fn write_query_block(out: &mut String, qb_name: Option<&str>, context: &RestoreContext) {
+    if let Some(qb_name) = qb_name.filter(|name| !name.is_empty()) {
+        out.push('@');
+        restore_name(out, qb_name, context);
+        out.push(' ');
     }
 }
 
-/// How a hint's names and keywords restore.
-#[derive(Clone, Copy)]
-struct HintStyle {
-    keyword_case: KeywordCase,
-    back_quotes: bool,
-    schema_names: bool,
-}
-
-impl HintStyle {
-    const DEFAULT: Self = Self {
-        keyword_case: KeywordCase::Upper,
-        back_quotes: true,
-        schema_names: true,
-    };
-
-    fn write_name(self, out: &mut String, name: &str) {
-        if self.back_quotes {
-            out.push_str(&back_quote(name));
-        } else {
-            out.push_str(name);
-        }
-    }
-
-    /// `@qb `, when the hint names a query block.
-    fn write_query_block(self, out: &mut String, qb_name: Option<&str>) {
-        if let Some(qb_name) = qb_name.filter(|name| !name.is_empty()) {
-            out.push('@');
-            self.write_name(out, qb_name);
-            out.push(' ');
-        }
-    }
-}
-
-fn restore_hint_tables(out: &mut String, tables: &[HintTable], style: HintStyle) {
-    for (index, table) in tables.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        table.restore_into(out, style);
-    }
+fn restore_hint_tables(out: &mut String, tables: &[HintTable], context: &RestoreContext) {
+    restore_list(out, tables.iter(), ", ", |out, table| table.restore_into(out, context));
 }
 
 /// Go `LeadingList.RestoreWithQB`: the hint's query block goes to the first
 /// table, however deep.
-fn restore_leading_elements(
+fn restore_with_qb(
     out: &mut String,
     elements: &[LeadingElement],
     mut qb_name: Option<&str>,
-    style: HintStyle,
+    context: &RestoreContext,
 ) {
-    for (index, element) in elements.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
+    restore_list(out, elements.iter(), ", ", |out, element| {
         match element {
             LeadingElement::Table(table) => {
-                style.write_query_block(out, qb_name.take());
-                table.restore_into(out, style);
+                write_query_block(out, qb_name.take(), context);
+                table.restore_into(out, context);
             }
             LeadingElement::Group(group) => {
                 out.push('(');
-                restore_leading_elements(out, group, qb_name.take(), style);
+                restore_with_qb(out, group, qb_name.take(), context);
                 out.push(')');
             }
         }
-    }
+    });
 }
 
 /// The first table of a `LEADING` hint, however deep.
@@ -473,46 +433,12 @@ impl Hint {
     /// name keeps its written case and names are not back-quoted.
     pub fn restore_unflagged(&self) -> String {
         let mut out = String::new();
-        let style = HintStyle {
-            keyword_case: KeywordCase::Written,
-            back_quotes: false,
-            schema_names: true,
-        };
-        self.restore_into_styled(&mut out, self.written_name(), style);
+        self.restore_into_with_context(&mut out, &RestoreContext::new(RestoreFlags::from_bits(0)));
         out
     }
 
     pub(crate) fn restore_into(&self, out: &mut String) {
-        self.restore_into_styled(out, &self.name, HintStyle::DEFAULT);
-    }
-
-    /// Go `ctx.WriteKeyWord(n.HintName.String())`: the written name unless a
-    /// keyword-case flag recases it, as a binding's restore (no case flag)
-    /// keeps `use_index` lowercase.
-    pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
-        let flags = context.flags();
-        let case = if flags.has_keyword_uppercase() {
-            KeywordCase::Upper
-        } else if flags.has_keyword_lowercase() {
-            KeywordCase::Lower
-        } else {
-            KeywordCase::Written
-        };
-        let lowered;
-        let hint_name = match case {
-            KeywordCase::Upper => &self.name,
-            KeywordCase::Lower => {
-                lowered = tidb_mysql::to_lowercase(self.written_name());
-                &lowered
-            }
-            KeywordCase::Written => self.written_name(),
-        };
-        let style = HintStyle {
-            keyword_case: case,
-            back_quotes: flags.contains(crate::RestoreFlags::NAME_BACK_QUOTES),
-            schema_names: !flags.contains(crate::RestoreFlags::WITHOUT_SCHEMA_NAME),
-        };
-        self.restore_into_styled(out, hint_name, style);
+        self.restore_into_with_context(out, &RestoreContext::default());
     }
 
     /// Go `HintName.O` (`HintName.String()`): the name as written.
@@ -546,8 +472,11 @@ impl Hint {
         }
     }
 
-    fn restore_into_styled(&self, out: &mut String, hint_name: &str, style: HintStyle) {
-        out.push_str(hint_name);
+    /// Go `TableOptimizerHint.Restore`: `ctx.WriteKeyWord(n.HintName.String())`
+    /// writes the written name unless a keyword-case flag recases it, as a
+    /// binding's restore (no case flag) keeps `use_index` lowercase.
+    pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
+        restore_keyword(out, self.written_name(), context);
         out.push('(');
         // Go's scanner knows a hint by its uppercase name, but `Restore` by
         // the lowercase one, which for `HA\u{17F}H_JOIN` is no hint's: only
@@ -557,21 +486,21 @@ impl Hint {
         });
         let qb_name = self.target_qb_name();
         if known {
-            self.restore_arguments(out, qb_name, style);
+            self.restore_arguments(out, qb_name, context);
         } else {
-            style.write_query_block(out, qb_name);
+            write_query_block(out, qb_name, context);
         }
         out.push(')');
     }
 
-    fn restore_arguments(&self, out: &mut String, qb_name: Option<&str>, style: HintStyle) {
+    fn restore_arguments(&self, out: &mut String, qb_name: Option<&str>, context: &RestoreContext) {
         match &self.kind {
             // The hint-level query block goes to the first table, unless that
             // names its own.
             HintKind::Leading { elements, .. } => {
                 let on_table = first_leading_table(elements).is_some_and(|table| table.qb_name.is_some());
                 let qb_name = qb_name.filter(|_| !on_table);
-                return restore_leading_elements(out, elements, qb_name, style);
+                return restore_with_qb(out, elements, qb_name, context);
             }
             // These hints end right after the query block.
             HintKind::Nullary { .. } | HintKind::Tables { .. }
@@ -580,11 +509,11 @@ impl Hint {
             {
                 if let Some(qb_name) = qb_name {
                     out.push('@');
-                    style.write_name(out, qb_name);
+                    restore_name(out, qb_name, context);
                 }
                 return;
             }
-            _ => style.write_query_block(out, qb_name),
+            _ => write_query_block(out, qb_name, context),
         }
         match &self.kind {
             HintKind::Nullary { .. } | HintKind::Leading { .. } => {}
@@ -610,11 +539,11 @@ impl Hint {
                         | "NO_INDEX_HASH_JOIN"
                         | "NO_INDEX_MERGE_JOIN"
                 ) {
-                    restore_hint_tables(out, tables, style);
+                    restore_hint_tables(out, tables, context);
                 }
             }
             HintKind::Index { table, indexes, .. } => {
-                table.restore_into(out, style);
+                table.restore_into(out, context);
                 // Go writes the space with or without an index, but for
                 // NO_SKIP_SCAN.
                 let first = match self.name.as_str() {
@@ -627,46 +556,38 @@ impl Hint {
                 };
                 for (i, index) in indexes.iter().enumerate() {
                     out.push_str(if i == 0 { first } else { ", " });
-                    style.write_name(out, index);
+                    restore_name(out, index, context);
                 }
             }
             HintKind::SetVar { var_name, value } => {
                 out.push_str(var_name);
-                out.push_str(" = '");
-                out.push_str(&double_quotes(value));
-                out.push('\'');
+                out.push_str(" = ");
+                context.writer(out).write_string(value);
             }
             HintKind::Bool { value, .. } => out.push_str(if *value { "TRUE" } else { "FALSE" }),
-            HintKind::Name { name, .. } => style.write_name(out, name),
-            HintKind::Keyword { value, .. } => out.push_str(&style.keyword_case.apply(value)),
+            HintKind::Name { name, .. } => restore_name(out, name, context),
+            HintKind::Keyword { value, .. } => restore_keyword(out, value, context),
             HintKind::MemoryQuota { bytes, .. } => {
                 out.push_str(&(bytes / 1_048_576).to_string());
                 out.push_str(" MB");
             }
             HintKind::TimeRange { from, to } => {
-                out.push('\'');
-                out.push_str(&double_quotes(from));
-                out.push_str("', '");
-                out.push_str(&double_quotes(to));
-                out.push('\'');
+                context.writer(out).write_string(from);
+                out.push_str(", ");
+                context.writer(out).write_string(to);
             }
             HintKind::Number { .. } => out.push_str(&self.number_text()),
             HintKind::QbName { qb_name, views } => {
-                style.write_name(out, qb_name);
+                restore_name(out, qb_name, context);
                 if !views.is_empty() {
                     out.push_str(" , ");
-                    for (i, view) in views.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(". ");
-                        }
-                        view.restore_into(out, style);
-                    }
+                    restore_list(out, views.iter(), ". ", |out, view| view.restore_into(out, context));
                 }
             }
             HintKind::ReadFromStorage { store, tables, .. } => {
-                out.push_str(&style.keyword_case.apply(store));
+                restore_keyword(out, store, context);
                 out.push('[');
-                restore_hint_tables(out, tables, style);
+                restore_hint_tables(out, tables, context);
                 out.push(']');
             }
         }
@@ -684,439 +605,48 @@ impl Hint {
 }
 
 impl HintTable {
-    fn restore_into(&self, out: &mut String, style: HintStyle) {
-        if let Some(db) = self.db_name.as_deref().filter(|_| style.schema_names) {
-            style.write_name(out, db);
+    fn restore_into(&self, out: &mut String, context: &RestoreContext) {
+        if let Some(db) = self.db_name.as_deref().filter(|_| !context.flags().has_without_schema_name()) {
+            restore_name(out, db, context);
             out.push('.');
         }
-        style.write_name(out, &self.name);
+        restore_name(out, &self.name, context);
         if let Some(qb) = &self.qb_name {
             out.push('@');
-            style.write_name(out, qb);
+            restore_name(out, qb, context);
         }
         if !self.partitions.is_empty() {
-            out.push_str(match style.keyword_case {
-                KeywordCase::Lower => " partition(",
-                _ => " PARTITION(",
-            });
-            for (index, partition) in self.partitions.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                style.write_name(out, partition);
-            }
+            restore_keyword(out, " PARTITION(", context);
+            restore_list(out, self.partitions.iter(), ", ", |out, partition| restore_name(out, partition, context));
             out.push(')');
         }
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct IndexHint { kind, scope, indexes: _ });
+crate::visitable!(leaf IndexHintType);
+crate::visitable!(leaf IndexHintScope);
+crate::visitable!(struct Hint { name: _, written_name: _, kind });
 
-impl crate::Visitable for IndexHint {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            kind,
-            scope,
-            indexes,
-        } = self;
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(scope, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = scope;
-        let _ = indexes;
-        visitor.leave(self)
-    }
+crate::visitable!(enum HintKind {
+    Nullary { qb_name: _ },
+    Tables { qb_name: _, tables },
+    Leading { qb_name: _, elements },
+    Index { qb_name: _, table, indexes: _ },
+    SetVar { var_name: _, value: _ },
+    Bool { qb_name: _, value: _ },
+    Name { qb_name: _, name: _ },
+    Keyword { qb_name: _, value: _ },
+    MemoryQuota { qb_name: _, bytes: _ },
+    TimeRange { from: _, to: _ },
+    Number { qb_name: _, value: _ },
+    QbName { qb_name: _, views },
+    ReadFromStorage { qb_name: _, store: _, tables },
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            kind,
-            scope,
-            indexes,
-        } = self;
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(scope, visitor) {
-            return false;
-        }
-        let _ = kind;
-        let _ = scope;
-        let _ = indexes;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct HintTable { db_name: _, name: _, qb_name: _, partitions: _ });
 
-impl crate::Visitable for IndexHintKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Use => {}
-            Self::Force => {}
-            Self::Ignore => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Use => {}
-            Self::Force => {}
-            Self::Ignore => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for IndexHintScope {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::All => {}
-            Self::Join => {}
-            Self::OrderBy => {}
-            Self::GroupBy => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::All => {}
-            Self::Join => {}
-            Self::OrderBy => {}
-            Self::GroupBy => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for Hint {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            written_name,
-            kind,
-        } = self;
-        if !crate::Visitable::accept(kind, visitor) {
-            return false;
-        }
-        let _ = name;
-        let _ = written_name;
-        let _ = kind;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            written_name,
-            kind,
-        } = self;
-        if !crate::Visitable::accept_ref(kind, visitor) {
-            return false;
-        }
-        let _ = name;
-        let _ = written_name;
-        let _ = kind;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for HintKind {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Nullary { qb_name } => {
-                let _ = qb_name;
-            }
-            Self::Tables { qb_name, tables } => {
-                for value in tables.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = qb_name;
-                let _ = tables;
-            }
-            Self::Leading { qb_name, elements } => {
-                for value in elements.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = qb_name;
-                let _ = elements;
-            }
-            Self::Index {
-                qb_name,
-                table,
-                indexes,
-            } => {
-                if !crate::Visitable::accept(table, visitor) {
-                    return false;
-                }
-                let _ = qb_name;
-                let _ = table;
-                let _ = indexes;
-            }
-            Self::SetVar { var_name, value } => {
-                let _ = var_name;
-                let _ = value;
-            }
-            Self::Bool { qb_name, value } => {
-                let _ = qb_name;
-                let _ = value;
-            }
-            Self::Name { qb_name, name } => {
-                let _ = qb_name;
-                let _ = name;
-            }
-            Self::Keyword { qb_name, value } => {
-                let _ = qb_name;
-                let _ = value;
-            }
-            Self::MemoryQuota { qb_name, bytes } => {
-                let _ = qb_name;
-                let _ = bytes;
-            }
-            Self::TimeRange { from, to } => {
-                let _ = from;
-                let _ = to;
-            }
-            Self::Number { qb_name, value } => {
-                let _ = qb_name;
-                let _ = value;
-            }
-            Self::QbName { qb_name, views } => {
-                for value in views.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = qb_name;
-                let _ = views;
-            }
-            Self::ReadFromStorage {
-                qb_name,
-                store,
-                tables,
-            } => {
-                for value in tables.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = qb_name;
-                let _ = store;
-                let _ = tables;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Nullary { qb_name } => {
-                let _ = qb_name;
-            }
-            Self::Tables { qb_name, tables } => {
-                for value in tables.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = qb_name;
-                let _ = tables;
-            }
-            Self::Leading { qb_name, elements } => {
-                for value in elements.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = qb_name;
-                let _ = elements;
-            }
-            Self::Index {
-                qb_name,
-                table,
-                indexes,
-            } => {
-                if !crate::Visitable::accept_ref(table, visitor) {
-                    return false;
-                }
-                let _ = qb_name;
-                let _ = table;
-                let _ = indexes;
-            }
-            Self::SetVar { var_name, value } => {
-                let _ = var_name;
-                let _ = value;
-            }
-            Self::Bool { qb_name, value } => {
-                let _ = qb_name;
-                let _ = value;
-            }
-            Self::Name { qb_name, name } => {
-                let _ = qb_name;
-                let _ = name;
-            }
-            Self::Keyword { qb_name, value } => {
-                let _ = qb_name;
-                let _ = value;
-            }
-            Self::MemoryQuota { qb_name, bytes } => {
-                let _ = qb_name;
-                let _ = bytes;
-            }
-            Self::TimeRange { from, to } => {
-                let _ = from;
-                let _ = to;
-            }
-            Self::Number { qb_name, value } => {
-                let _ = qb_name;
-                let _ = value;
-            }
-            Self::QbName { qb_name, views } => {
-                for value in views.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = qb_name;
-                let _ = views;
-            }
-            Self::ReadFromStorage {
-                qb_name,
-                store,
-                tables,
-            } => {
-                for value in tables.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = qb_name;
-                let _ = store;
-                let _ = tables;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for HintTable {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            db_name,
-            name,
-            qb_name,
-            partitions,
-        } = self;
-        let _ = db_name;
-        let _ = name;
-        let _ = qb_name;
-        let _ = partitions;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            db_name,
-            name,
-            qb_name,
-            partitions,
-        } = self;
-        let _ = db_name;
-        let _ = name;
-        let _ = qb_name;
-        let _ = partitions;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for LeadingElement {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Group(field_0) => {
-                for value in field_0.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Group(field_0) => {
-                for value in field_0.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum LeadingElement {
+    Table(child),
+    Group(child),
+});

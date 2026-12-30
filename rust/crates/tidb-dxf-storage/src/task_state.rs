@@ -24,7 +24,9 @@ use tidb_dxf::{
     TASK_STATE_REVERTED, TASK_STATE_REVERTING, TASK_STATE_RUNNING, TASK_STATE_SUCCEED,
 };
 
-use crate::task_table::{serialize_err, sql_args, Arg};
+use tidb_sqlescape::SqlArg;
+
+use crate::task_table::serialize_err;
 use crate::{exec_sql, task_id_to_key, Result, SessionContext, StorageError, TaskManager};
 
 /// Go `TaskCancelMessage`: identifies user cancellation, because a
@@ -40,8 +42,8 @@ pub fn is_cancelled_err(err: Option<&(dyn Error + 'static)>) -> bool {
     err.is_some_and(|err| err.to_string().contains(TASK_CANCEL_MESSAGE))
 }
 
-fn state(state: &TaskState) -> Arg {
-    Arg::Str(state.to_string())
+fn state(state: &TaskState) -> SqlArg<'static> {
+    SqlArg::from(state.to_string())
 }
 
 impl TaskManager {
@@ -50,7 +52,7 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed; see [`cancel_task_by_field`].
     pub fn cancel_task(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
-        self.with_new_txn(ctx, &mut |se| cancel_task_by_field(ctx, se, Arg::Int(task_id)))
+        self.with_new_txn(ctx, &mut |se| cancel_task_by_field(ctx, se, SqlArg::Signed(task_id)))
     }
 
     /// Go `CancelTaskByKeySession`: cancels the task by key on `se`.
@@ -58,7 +60,7 @@ impl TaskManager {
     /// # Errors
     /// The statement failed; see [`cancel_task_by_field`].
     pub fn cancel_task_by_key_session(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, task_key: &str) -> Result<()> {
-        cancel_task_by_field(ctx, se, Arg::Str(task_key.to_owned()))
+        cancel_task_by_field(ctx, se, SqlArg::from(task_key))
     }
 
     /// Go `FailTask`.
@@ -68,8 +70,8 @@ impl TaskManager {
     pub fn fail_task(&self, ctx: &tidb_gocontext::Context, task_id: i64, current_state: &TaskState, task_err: Option<&(dyn Error + 'static)>) -> Result<()> {
         let args = [
             state(&TASK_STATE_FAILED),
-            Arg::OptBytes(serialize_err(task_err)),
-            Arg::Int(task_id),
+            SqlArg::Bytes(serialize_err(task_err).map(Into::into)),
+            SqlArg::Signed(task_id),
             state(current_state),
         ];
         self.execute_sql_with_new_session(ctx, "update mysql.tidb_global_task
@@ -77,7 +79,7 @@ impl TaskManager {
 			 error = %?,
 			 state_update_time = CURRENT_TIMESTAMP(),
 			 end_time = CURRENT_TIMESTAMP()
-		 where id = %? and state = %?", &sql_args(&args))?;
+		 where id = %? and state = %?", &args)?;
         Ok(())
     }
 
@@ -97,13 +99,13 @@ impl TaskManager {
         target_state: &TaskState,
         task_err: Option<&(dyn Error + 'static)>,
     ) -> Result<()> {
-        let args = [state(target_state), Arg::OptBytes(serialize_err(task_err)), Arg::Int(task_id), state(curr_state)];
+        let args = [state(target_state), SqlArg::Bytes(serialize_err(task_err).map(Into::into)), SqlArg::Signed(task_id), state(curr_state)];
         self.execute_sql_with_new_session(ctx, "
 		update mysql.tidb_global_task
 		set state = %?,
 			error = %?,
 			state_update_time = CURRENT_TIMESTAMP()
-		where id = %? and state = %?", &sql_args(&args))?;
+		where id = %? and state = %?", &args)?;
         Ok(())
     }
 
@@ -123,28 +125,28 @@ impl TaskManager {
         let err_bytes = serialize_err(task_err);
         self.with_new_txn(ctx, &mut |se| {
             let args =
-                [state(&TASK_STATE_PAUSING), Arg::OptBytes(err_bytes.clone()), Arg::Int(task_id), state(task_state)];
+                [state(&TASK_STATE_PAUSING), SqlArg::bytes(err_bytes.as_deref()), SqlArg::Signed(task_id), state(task_state)];
             exec_sql(ctx, se, "
 			update mysql.tidb_global_task
 			set state = %?,
 				error = %?,
 				state_update_time = CURRENT_TIMESTAMP()
-			where id = %? and state = %?", &sql_args(&args))?;
+			where id = %? and state = %?", &args)?;
             if se.affected_rows() == 0 {
                 return Err(StorageError::TaskChanged);
             }
             let args = [
-                Arg::Str(SUBTASK_STATE_PAUSED.to_string()),
-                Arg::Str(task_id_to_key(task_id)),
-                Arg::Int(step.0),
-                Arg::Str(SUBTASK_STATE_FAILED.to_string()),
+                SqlArg::from(SUBTASK_STATE_PAUSED.to_string()),
+                SqlArg::from(task_id_to_key(task_id)),
+                SqlArg::Signed(step.0),
+                SqlArg::from(SUBTASK_STATE_FAILED.to_string()),
             ];
             exec_sql(ctx, se, "
 			update mysql.tidb_background_subtask
 			set state = %?,
 				state_update_time = unix_timestamp(),
 				end_time = null
-			where task_key = %? and step = %? and state = %?", &sql_args(&args))?;
+			where task_key = %? and step = %? and state = %?", &args)?;
             Ok(())
         })
     }
@@ -167,12 +169,12 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed.
     pub fn reverted_task(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
-        let args = [state(&TASK_STATE_REVERTED), Arg::Int(task_id), state(&TASK_STATE_REVERTING)];
+        let args = [state(&TASK_STATE_REVERTED), SqlArg::Signed(task_id), state(&TASK_STATE_REVERTING)];
         self.execute_sql_with_new_session(ctx, "update mysql.tidb_global_task
 		 set state = %?,
 			 state_update_time = CURRENT_TIMESTAMP(),
 			 end_time = CURRENT_TIMESTAMP()
-		 where id = %? and state = %?", &sql_args(&args))?;
+		 where id = %? and state = %?", &args)?;
         Ok(())
     }
 
@@ -186,14 +188,14 @@ impl TaskManager {
         self.with_new_session(&mut |se| {
             let args = [
                 state(&TASK_STATE_PAUSING),
-                Arg::Str(task_key.to_owned()),
+                SqlArg::from(task_key),
                 state(&TASK_STATE_PENDING),
                 state(&TASK_STATE_RUNNING),
             ];
             exec_sql(ctx, se, "update mysql.tidb_global_task
 			 set state = %?,
 				 state_update_time = CURRENT_TIMESTAMP()
-			 where task_key = %? and state in (%?, %?)", &sql_args(&args))?;
+			 where task_key = %? and state in (%?, %?)", &args)?;
             if se.affected_rows() != 0 {
                 found = true;
             }
@@ -207,11 +209,11 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed.
     pub fn paused_task(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
-        let args = [state(&TASK_STATE_PAUSED), Arg::Int(task_id), state(&TASK_STATE_PAUSING)];
+        let args = [state(&TASK_STATE_PAUSED), SqlArg::Signed(task_id), state(&TASK_STATE_PAUSING)];
         self.execute_sql_with_new_session(ctx, "update mysql.tidb_global_task
 		 set state = %?,
 			 state_update_time = CURRENT_TIMESTAMP()
-		 where id = %? and state = %?", &sql_args(&args))?;
+		 where id = %? and state = %?", &args)?;
         Ok(())
     }
 
@@ -223,12 +225,12 @@ impl TaskManager {
     pub fn resume_task(&self, ctx: &tidb_gocontext::Context, task_key: &str) -> Result<bool> {
         let mut found = false;
         self.with_new_session(&mut |se| {
-            let args = [state(&TASK_STATE_RESUMING), Arg::Str(task_key.to_owned()), state(&TASK_STATE_PAUSED)];
+            let args = [state(&TASK_STATE_RESUMING), SqlArg::from(task_key), state(&TASK_STATE_PAUSED)];
             exec_sql(ctx, se, "update mysql.tidb_global_task
 		     set state = %?,
 			     error = null,
 			     state_update_time = CURRENT_TIMESTAMP()
-		     where task_key = %? and state = %?", &sql_args(&args))?;
+		     where task_key = %? and state = %?", &args)?;
             if se.affected_rows() != 0 {
                 found = true;
             }
@@ -242,12 +244,12 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed.
     pub fn resumed_task(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
-        let args = [state(&TASK_STATE_RUNNING), Arg::Int(task_id), state(&TASK_STATE_RESUMING)];
+        let args = [state(&TASK_STATE_RUNNING), SqlArg::Signed(task_id), state(&TASK_STATE_RESUMING)];
         self.execute_sql_with_new_session(ctx, "
 		update mysql.tidb_global_task
 		set state = %?,
 			state_update_time = CURRENT_TIMESTAMP()
-		where id = %? and state = %?", &sql_args(&args))?;
+		where id = %? and state = %?", &args)?;
         Ok(())
     }
 
@@ -270,11 +272,11 @@ impl TaskManager {
             }
             #[cfg(feature = "failpoints")]
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/storage/beforeMoveToModifying", &mut ());
-            let args = [state(&TASK_STATE_MODIFYING), Arg::Json(bytes.clone()), Arg::Int(task_id), state(&param.prev_state)];
+            let args = [state(&TASK_STATE_MODIFYING), SqlArg::raw_json(&bytes), SqlArg::Signed(task_id), state(&param.prev_state)];
             exec_sql(ctx, se, "
 			update mysql.tidb_global_task
 			set state = %?, modify_params = %?, state_update_time = CURRENT_TIMESTAMP()
-			where id = %? and state = %?", &sql_args(&args))?;
+			where id = %? and state = %?", &args)?;
             if se.affected_rows() == 0 {
                 // the txn is pessimistic, it's possible that another txn has
                 // changed the task state before this txn commits and there is no
@@ -297,10 +299,10 @@ impl TaskManager {
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/storage/beforeModifiedTask", &mut ());
             let args = [
                 state(prev_state),
-                Arg::Int(task.base.required_slots as i64),
-                Arg::Int(task.base.max_node_count as i64),
-                Arg::Bytes(task.meta.clone()),
-                Arg::Int(task.base.id),
+                SqlArg::Signed(task.base.required_slots as i64),
+                SqlArg::Signed(task.base.max_node_count as i64),
+                SqlArg::bytes(Some(&task.meta)),
+                SqlArg::Signed(task.base.id),
                 state(&TASK_STATE_MODIFYING),
             ];
             exec_sql(ctx, se, "
@@ -311,7 +313,7 @@ impl TaskManager {
 				meta = %?,
 			    modify_params = null,
 				state_update_time = CURRENT_TIMESTAMP()
-			where id = %? and state = %?", &sql_args(&args))?;
+			where id = %? and state = %?", &args)?;
             if se.affected_rows() == 0 {
                 // might be handled by other owner nodes, skip.
                 return Ok(());
@@ -320,16 +322,16 @@ impl TaskManager {
             // subtask might have different concurrency later, see TaskExecInfo, we
             // need to handle it too, but ok for now.
             let args = [
-                Arg::Int(task.base.required_slots as i64),
-                Arg::Str(task_id_to_key(task.base.id)),
-                Arg::Str(SUBTASK_STATE_PENDING.to_string()),
-                Arg::Str(SUBTASK_STATE_RUNNING.to_string()),
-                Arg::Str(SUBTASK_STATE_PAUSED.to_string()),
+                SqlArg::Signed(task.base.required_slots as i64),
+                SqlArg::from(task_id_to_key(task.base.id)),
+                SqlArg::from(SUBTASK_STATE_PENDING.to_string()),
+                SqlArg::from(SUBTASK_STATE_RUNNING.to_string()),
+                SqlArg::from(SUBTASK_STATE_PAUSED.to_string()),
             ];
             exec_sql(ctx, se, "
 			update mysql.tidb_background_subtask
 			set concurrency = %?, state_update_time = unix_timestamp()
-			where task_key = %? and state in (%?, %?, %?)", &sql_args(&args))?;
+			where task_key = %? and state in (%?, %?, %?)", &args)?;
             Ok(())
         })
     }
@@ -340,14 +342,14 @@ impl TaskManager {
     /// The session or the statement failed.
     pub fn succeed_task(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
         self.with_new_session(&mut |se| {
-            let args = [state(&TASK_STATE_SUCCEED), Arg::Int(STEP_DONE.0), Arg::Int(task_id), state(&TASK_STATE_RUNNING)];
+            let args = [state(&TASK_STATE_SUCCEED), SqlArg::Signed(STEP_DONE.0), SqlArg::Signed(task_id), state(&TASK_STATE_RUNNING)];
             exec_sql(ctx, se, "
 			update mysql.tidb_global_task
 			set state = %?,
 			    step = %?,
 			    state_update_time = CURRENT_TIMESTAMP(),
 			    end_time = CURRENT_TIMESTAMP()
-			where id = %? and state = %?", &sql_args(&args))?;
+			where id = %? and state = %?", &args)?;
             Ok(())
         })
     }
@@ -373,14 +375,14 @@ mod tests {
 /// Go master `cancelTaskByField` (f964de317be): locks the task row and moves
 /// a pending, running, awaiting-resolution or paused task to cancelling; a
 /// pausing, resuming or modifying task refuses, any other state is a no-op.
-/// An `Arg::Int` key is the task ID, an `Arg::Str` one its key.
+/// A signed key is the task ID, a string one its key.
 ///
 /// # Errors
 /// `TaskStateNotAllow` for a task in transition, `TaskChanged` when the
 /// update raced, or the statement failed.
-fn cancel_task_by_field(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, key_or_id: Arg) -> Result<()> {
+fn cancel_task_by_field(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, key_or_id: SqlArg<'_>) -> Result<()> {
     let (select_sql, update_sql) = match key_or_id {
-        Arg::Int(_) => (
+        SqlArg::Signed(_) => (
             "select state from mysql.tidb_global_task where id = %? for update",
             "update mysql.tidb_global_task set state = %?, state_update_time = CURRENT_TIMESTAMP() where id = %? and state = %?",
         ),
@@ -389,14 +391,14 @@ fn cancel_task_by_field(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, 
             "update mysql.tidb_global_task set state = %?, state_update_time = CURRENT_TIMESTAMP() where task_key = %? and state = %?",
         ),
     };
-    let rows = exec_sql(ctx, se, select_sql, &sql_args(std::slice::from_ref(&key_or_id)))?;
+    let rows = exec_sql(ctx, se, select_sql, std::slice::from_ref(&key_or_id))?;
     let Some(row) = rows.first() else {
         return Ok(());
     };
     let current = TaskState::new(row.get_string(0));
     if [&TASK_STATE_PENDING, &TASK_STATE_RUNNING, &TASK_STATE_AWAITING_RESOLUTION, &TASK_STATE_PAUSED].contains(&&current) {
         let args = [state(&TASK_STATE_CANCELLING), key_or_id, state(&current)];
-        exec_sql(ctx, se, update_sql, &sql_args(&args))?;
+        exec_sql(ctx, se, update_sql, &args)?;
         if se.affected_rows() == 0 {
             return Err(StorageError::TaskChanged);
         }

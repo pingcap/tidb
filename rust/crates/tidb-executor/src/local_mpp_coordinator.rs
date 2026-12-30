@@ -425,7 +425,7 @@ impl MppTaskGeneratorContext for GeneratorContext<'_> {
             // Go `MPPClient.ConstructMPPTasks`: `ctx = context.WithValue(ctx,
             // tikv.TxnStartKey(), req.StartTS)`.
             .with_txn_start_ts(self.start_ts);
-        let policy = tidb_tiflashcompute::DispatchPolicy::parse(
+        let policy = tidb_tiflashcompute::DispatchPolicy::get_dispatch_policy_by_str(
             &self.statement.tiflash_compute_dispatch_policy,
         )
         .map_err(PlanError::internal)?;
@@ -708,7 +708,7 @@ impl LocalMppCoordinator {
             report_execution_info,
             runtime_stats_coll: ctx.executor_runtime_stats_source().cloned(),
             ru_details: ctx.ru_details(),
-            ruv2_metrics: ctx.ruv2_metrics().cloned(),
+            ruv2_metrics: ctx.ruv2_metrics_from_context().cloned(),
             cancel_func: None,
         }
     }
@@ -977,7 +977,7 @@ impl LocalMppCoordinator {
         } else {
             String::new()
         };
-        for mpp_task in sink.mpp_sink_self_tasks() {
+        for mpp_task in sink.get_self_tasks() {
             if !mpp_task.partition_table_ids.is_empty() {
                 update_executor_table_id(dag_req.root_executor.as_mut(), true, &mpp_task.partition_table_ids)?;
             } else if !mpp_task.tiflash_static_prune {
@@ -1389,7 +1389,7 @@ impl tidb_kv::Response for LocalMppCoordinator {
 }
 
 impl MppGatherResponse for LocalMppCoordinator {
-    fn node_count(&self) -> usize {
+    fn get_node_cnt(&self) -> usize {
         self.node_cnt
     }
 

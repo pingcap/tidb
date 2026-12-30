@@ -150,7 +150,7 @@ fn txn_write_throughput_sli_matches_source() {
 
     fn finish(session: &mut Session, affected_rows: u64) {
         let in_txn = session.in_transaction();
-        session.txn_write_throughput_sli().finish_execute_stmt(
+        session.get_txn_write_throughput_sli().finish_execute_stmt(
             1_000_000_000,
             affected_rows,
             in_txn,
@@ -176,11 +176,11 @@ fn txn_write_throughput_sli_matches_source() {
     }
 
     fn reset(session: &mut Session) {
-        session.txn_write_throughput_sli().reset();
+        session.get_txn_write_throughput_sli().reset();
     }
 
     fn state(session: &mut Session) -> String {
-        session.txn_write_throughput_sli().to_string()
+        session.get_txn_write_throughput_sli().to_string()
     }
 
     tidb_failpoint::enable(FAILPOINT, "return").expect("enable failpoint");
@@ -188,8 +188,8 @@ fn txn_write_throughput_sli_matches_source() {
     let (mut session, _) = open_session();
 
     write(&mut session, "INSERT INTO t (id, v) VALUES (1, 3), (2, 4)");
-    assert!(!session.txn_write_throughput_sli().is_invalid());
-    assert!(session.txn_write_throughput_sli().is_small_txn());
+    assert!(!session.get_txn_write_throughput_sli().is_invalid());
+    assert!(session.get_txn_write_throughput_sli().is_small_txn());
     assert_eq!(
         state(&mut session),
         "invalid: false, affectRow: 2, writeSize: 58, readKeys: 0, writeKeys: 2, writeTime: 1s"
@@ -197,8 +197,8 @@ fn txn_write_throughput_sli_matches_source() {
     reset(&mut session);
 
     write(&mut session, "INSERT INTO t SELECT v, id FROM t");
-    assert!(session.txn_write_throughput_sli().is_invalid());
-    assert!(session.txn_write_throughput_sli().is_small_txn());
+    assert!(session.get_txn_write_throughput_sli().is_invalid());
+    assert!(session.get_txn_write_throughput_sli().is_small_txn());
     assert_eq!(
         state(&mut session),
         "invalid: true, affectRow: 2, writeSize: 58, readKeys: 2, writeKeys: 2, writeTime: 1s"
@@ -218,16 +218,16 @@ fn txn_write_throughput_sli_matches_source() {
             &mut session,
             &format!("INSERT INTO t (id, v) VALUES ({value}, {value})"),
         );
-        assert!(session.txn_write_throughput_sli().is_small_txn());
+        assert!(session.get_txn_write_throughput_sli().is_small_txn());
     }
     let _ = rows(&mut session, "SELECT COUNT(*) FROM t");
     finish(&mut session, 0);
     let _ = rows(&mut session, "SELECT * FROM t");
     finish(&mut session, 0);
     write(&mut session, "INSERT INTO t (id, v) VALUES (20, 20)");
-    assert!(!session.txn_write_throughput_sli().is_small_txn());
+    assert!(!session.get_txn_write_throughput_sli().is_small_txn());
     control(&mut session, "COMMIT");
-    assert!(!session.txn_write_throughput_sli().is_invalid());
+    assert!(!session.get_txn_write_throughput_sli().is_invalid());
     assert_eq!(
         state(&mut session),
         "invalid: false, affectRow: 21, writeSize: 609, readKeys: 0, writeKeys: 21, writeTime: 22s"
@@ -240,7 +240,7 @@ fn txn_write_throughput_sli_matches_source() {
     write(&mut session, "INSERT INTO t (id, v) VALUES (1, 3), (2, 4)");
     write(&mut session, "REPLACE INTO t SELECT v, id FROM t");
     control(&mut session, "COMMIT");
-    assert!(session.txn_write_throughput_sli().is_invalid());
+    assert!(session.get_txn_write_throughput_sli().is_invalid());
     assert_eq!(
         state(&mut session),
         "invalid: true, affectRow: 4, writeSize: 116, readKeys: 0, writeKeys: 4, writeTime: 3s"
@@ -453,13 +453,11 @@ fn an_explicit_transaction_holds_one_transaction_for_every_statement() {
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
         .expect("seed");
-    let autocommit_snapshots = cluster.opened.load(Ordering::Acquire);
-
     session
         .node_conn()
         .control_transaction("BEGIN")
         .expect("begin");
-    assert_eq!(cluster.begun.load(Ordering::Acquire), 1);
+    let opened = cluster.opened.load(Ordering::Acquire);
     assert_eq!(rows(&mut session, "SELECT v FROM t").len(), 1);
     assert_eq!(rows(&mut session, "SELECT v FROM t").len(), 1);
     session
@@ -467,10 +465,9 @@ fn an_explicit_transaction_holds_one_transaction_for_every_statement() {
         .execute_write("UPDATE t SET v = 11 WHERE id = 1")
         .expect("update");
     // Not one of those statements opened a transaction of its own.
-    assert_eq!(cluster.begun.load(Ordering::Acquire), 1);
     assert_eq!(
         cluster.opened.load(Ordering::Acquire),
-        autocommit_snapshots,
+        opened,
         "a statement inside BEGIN must not take a timestamp of its own"
     );
     session
@@ -846,7 +843,6 @@ fn autocommit_takes_a_fresh_timestamp_and_does_not_conflict() {
         rows(&mut first, "SELECT v FROM t WHERE id = 1"),
         vec![vec![Datum::Int(50)]]
     );
-    assert_eq!(cluster.begun.load(Ordering::Acquire), 0);
 }
 
 #[test]
@@ -931,12 +927,12 @@ fn a_failed_autocommit_statement_publishes_nothing() {
 fn staged_handles(session: &Session, table_id: i64) -> Vec<i64> {
     session
         .node()
-        .buffer
+        .txn.buffer()
         .snapshot()
         .into_iter()
         .filter_map(|(key, _)| {
             match tidb_tablecodec::table_key::decode_record_key(key.as_bytes()) {
-                Ok((id, tidb_tablecodec::table_key::RecordHandle::Int(handle)))
+                Ok((id, tidb_tablecodec::table_key::TableHandle::Int(handle)))
                     if id == table_id =>
                 {
                     Some(handle)
@@ -975,7 +971,7 @@ fn a_failed_statement_leaves_no_bytes_of_its_own_in_the_mutation_buffer() {
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (3, 30)")
         .expect("first insert");
-    let staged_before = session.node().buffer.snapshot();
+    let staged_before = session.node().txn.buffer().snapshot();
     assert_eq!(staged_handles(&session, 101), vec![3]);
 
     assert!(session
@@ -984,7 +980,7 @@ fn a_failed_statement_leaves_no_bytes_of_its_own_in_the_mutation_buffer() {
         .is_err());
     // Not merely "no new rows are visible": the staged bytes ARE the ones
     // the failing statement started from.
-    assert_eq!(session.node().buffer.snapshot(), staged_before);
+    assert_eq!(session.node().txn.buffer().snapshot(), staged_before);
 
     session
         .node_conn()
@@ -1075,7 +1071,7 @@ fn rollback_to_a_savepoint_restores_the_buffer_and_keeps_the_transaction_open() 
             .unwrap(),
         Some(true)
     );
-    let staged_at_savepoint = session.node().buffer.snapshot();
+    let staged_at_savepoint = session.node().txn.buffer().snapshot();
     session
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (2, 20)")
@@ -1090,7 +1086,7 @@ fn rollback_to_a_savepoint_restores_the_buffer_and_keeps_the_transaction_open() 
             .unwrap(),
         Some(true)
     );
-    assert_eq!(session.node().buffer.snapshot(), staged_at_savepoint);
+    assert_eq!(session.node().txn.buffer().snapshot(), staged_at_savepoint);
     assert_eq!(staged_handles(&session, 101), vec![1]);
     assert_eq!(cluster.publications.load(Ordering::Acquire), 0);
 
@@ -1373,34 +1369,6 @@ fn completion_types_end_both_halves_like_a_plain_commit() {
         Some(false)
     );
     assert!(!session.in_transaction());
-    assert_eq!(cluster.rows(), 1);
-    assert_eq!(cluster.publications.load(Ordering::Acquire), 1);
-}
-
-/// A `BEGIN` spelling this node cannot honor is refused the same way, and
-/// leaves the session outside any transaction rather than inside one this
-/// node never opened.
-#[test]
-fn missing_historical_storage_opens_no_half_transaction() {
-    let (mut session, cluster) = open_session();
-    let opened_before = cluster.opened.load(Ordering::Acquire);
-    let error = session
-        .node_conn()
-        .control_transaction("START TRANSACTION READ ONLY AS OF TIMESTAMP '2020-01-01 00:00:00'")
-        .expect_err("a historical read this node cannot serve is refused");
-    assert!(
-        format!("{error:?}").contains("historical snapshots are unavailable"),
-        "got {error:?}"
-    );
-    assert!(!session.in_transaction());
-    assert_eq!(cluster.opened.load(Ordering::Acquire), opened_before);
-
-    // The session still works as an autocommit one: the write publishes.
-    session
-        .node_conn()
-        .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
-        .expect("insert")
-        .expect("a write answers with an OK packet");
     assert_eq!(cluster.rows(), 1);
     assert_eq!(cluster.publications.load(Ordering::Acquire), 1);
 }

@@ -500,10 +500,7 @@ fn get_distinct_expr(
         } else {
             Column::new(
                 alloc.alloc(),
-                distinct_arg
-                    .static_type()
-                    .cloned()
-                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong)),
+                distinct_arg.static_type_or_bigint(),
             )
         };
         // 2. Add the group-by item if needed.
@@ -535,35 +532,6 @@ fn get_distinct_expr(
     ret.expect("getDistinctExpr always resolves through one of its three steps")
 }
 
-/// Go `BuildFinalModeAggregation` (`:600`). `None` is Go's
-/// `partial == nil, final == original` return: the aggregation must run in
-/// ONE phase (group_concat with order-by but no distinct, or a failed
-/// avg-split type inference).
-///
-/// `partial_is_cop` and `is_mpp_task` carry Go's meanings; the live callers
-/// in this port pass `(true, false)`, but every branch both flags gate is
-/// ported.
-#[allow(clippy::too_many_lines)] // Go's own comment: "This for loop is ugly".
-pub fn build_final_mode_aggregation(
-    ctx: &impl Columns,
-    alloc: &ColumnIdAllocator,
-    original: &AggInfo,
-    partial_is_cop: bool,
-    is_mpp_task: bool,
-) -> Option<FinalModeSplit> {
-    build_final_mode_aggregation_of(
-        ctx,
-        alloc,
-        AggInfoRef {
-            agg_funcs: &original.agg_funcs,
-            group_by_items: &original.group_by_items,
-            schema: &original.schema,
-        },
-        partial_is_cop,
-        is_mpp_task,
-    )
-}
-
 /// [`AggInfo`] borrowed from the aggregate being split: Go passes the
 /// operator's own slices.
 #[derive(Clone, Copy)]
@@ -576,8 +544,16 @@ pub struct AggInfoRef<'a> {
     pub schema: &'a Schema,
 }
 
-/// Go `BuildFinalModeAggregation` over borrowed parts.
-pub fn build_final_mode_aggregation_of(
+/// Go `BuildFinalModeAggregation` (`:600`). `None` is Go's
+/// `partial == nil, final == original` return: the aggregation must run in
+/// ONE phase (group_concat with order-by but no distinct, or a failed
+/// avg-split type inference).
+///
+/// `partial_is_cop` and `is_mpp_task` carry Go's meanings; the live callers
+/// in this port pass `(true, false)`, but every branch both flags gate is
+/// ported.
+#[allow(clippy::too_many_lines)] // Go's own comment: "This for loop is ugly".
+pub fn build_final_mode_aggregation(
     ctx: &impl Columns,
     alloc: &ColumnIdAllocator,
     original: AggInfoRef<'_>,
@@ -606,10 +582,7 @@ pub fn build_final_mode_aggregation_of(
         } else {
             Column::new(
                 alloc.alloc(),
-                gby_expr
-                    .static_type()
-                    .cloned()
-                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong)),
+                gby_expr.static_type_or_bigint(),
             )
         };
         partial_gby_schema.append([gby_col.clone()]);
@@ -1044,7 +1017,7 @@ pub fn new_partial_aggregate(
         group_by_items,
         schema: plan.schema().unwrap_or(&no_schema),
     };
-    let Some(mut split) = build_final_mode_aggregation_of(ctx, alloc, original, true, is_mpp) else {
+    let Some(mut split) = build_final_mode_aggregation(ctx, alloc, original, true, is_mpp) else {
         return Ok((None, plan));
     };
     // A stream aggregate whose split grew the group-by (a pushed distinct
@@ -1235,7 +1208,11 @@ mod tests {
             agg_funcs: vec![count],
             group_by_items: vec![Expression::Column(a.clone())],
         };
-        let split = build_final_mode_aggregation(&ctx(), &alloc, &original, true, false)
+        let split = build_final_mode_aggregation(&ctx(), &alloc, AggInfoRef {
+            agg_funcs: &(&original).agg_funcs,
+            group_by_items: &(&original).group_by_items,
+            schema: &(&original).schema,
+        }, true, false)
             .expect("two-phase");
 
         assert_eq!(split.partial.agg_funcs.len(), 1);
@@ -1274,7 +1251,11 @@ mod tests {
             agg_funcs: vec![avg],
             group_by_items: Vec::new(),
         };
-        let split = build_final_mode_aggregation(&ctx(), &alloc, &original, true, false)
+        let split = build_final_mode_aggregation(&ctx(), &alloc, AggInfoRef {
+            agg_funcs: &(&original).agg_funcs,
+            group_by_items: &(&original).group_by_items,
+            schema: &(&original).schema,
+        }, true, false)
             .expect("two-phase");
         let names_below: Vec<&str> = split
             .partial
@@ -1375,7 +1356,11 @@ mod tests {
             agg_funcs: vec![first_row, count],
             group_by_items: vec![Expression::Column(a.clone())],
         };
-        let mut split = build_final_mode_aggregation(&ctx(), &alloc, &original, true, false)
+        let mut split = build_final_mode_aggregation(&ctx(), &alloc, AggInfoRef {
+            agg_funcs: &(&original).agg_funcs,
+            group_by_items: &(&original).group_by_items,
+            schema: &(&original).schema,
+        }, true, false)
             .expect("two-phase");
         assert_eq!(split.partial.agg_funcs.len(), 2);
         let schema_before = split.partial.schema.columns.len();
@@ -1415,7 +1400,11 @@ mod tests {
             agg_funcs: vec![count],
             group_by_items: vec![Expression::Column(c.clone())],
         };
-        let split = build_final_mode_aggregation(&ctx(), &alloc, &original, true, false)
+        let split = build_final_mode_aggregation(&ctx(), &alloc, AggInfoRef {
+            agg_funcs: &(&original).agg_funcs,
+            group_by_items: &(&original).group_by_items,
+            schema: &(&original).schema,
+        }, true, false)
             .expect("two-phase");
         // A cop partial outputs group-by values through its schema: no
         // firstrow is added, so no partial functions at all.
@@ -1448,7 +1437,11 @@ mod tests {
             agg_funcs: vec![concat],
             group_by_items: Vec::new(),
         };
-        assert!(build_final_mode_aggregation(&ctx(), &alloc, &original, true, false).is_none());
+        assert!(build_final_mode_aggregation(&ctx(), &alloc, AggInfoRef {
+            agg_funcs: &(&original).agg_funcs,
+            group_by_items: &(&original).group_by_items,
+            schema: &(&original).schema,
+        }, true, false).is_none());
     }
 
     #[test]

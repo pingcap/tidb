@@ -24,7 +24,7 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_planner::flat_plan::flatten_physical_plan;
 use tidb_planner_core_operator_physicalop::{
-    BasePhysicalPlan, ColWithCmpFuncManager, IndexJoinCompareOp, PhysicalDmlRoot, PhysicalHashJoin, PhysicalIndexHashJoin,
+    BasePhysicalPlan, ColWithCmpFuncManager, PhysicalDmlRoot, PhysicalHashJoin, PhysicalIndexHashJoin,
     PhysicalIndexJoin, PhysicalLimit, PhysicalLock, PhysicalMemTable, PhysicalMergeJoin, PhysicalProjection,
     PhysicalSelection, PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
@@ -154,7 +154,7 @@ fn join(kind: &str, other_conditions: usize) -> PhysicalPlan {
             target_col: Column::new(1, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)),
             target_index_offset: 0,
             col_length: 0,
-            ops: vec![IndexJoinCompareOp::Ge; 5],
+            ops: vec!["ge"; 5],
             args: Vec::new(),
         }),
         ..Default::default()
@@ -298,7 +298,7 @@ fn test_join_state_and_type_contracts() {
 
     let mut plan = join("hash", 4);
     if let PhysicalPlan::HashJoin(join) = &mut plan {
-        join.join_type = LogicalJoinType::FullOuter;
+        join.join_type = JoinType::FullOuter;
     }
     let coll = RuntimeStatsColl::new(None);
     record_join_rows(&coll, 4);
@@ -569,7 +569,7 @@ fn test_index_join_range_expression_without_candidates() {
                 target_col: text_column(),
                 target_index_offset: 0,
                 col_length: 0,
-                ops: vec![IndexJoinCompareOp::Gt],
+                ops: vec!["gt"],
                 args: vec![md5()],
             });
             let coll = RuntimeStatsColl::new(None);

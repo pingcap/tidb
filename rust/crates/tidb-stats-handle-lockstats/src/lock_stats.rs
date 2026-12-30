@@ -35,15 +35,15 @@ pub trait StatsLockTransaction {
 
     /// Inserts the lock row and updates the matching `stats_meta.version` to
     /// this transaction's start timestamp. The meta update may affect no row.
-    fn insert_lock_and_update_meta_version(&mut self, table_id: i64) -> Result<(), Self::Error>;
+    fn insert_into_stats_table_locked_and_update_stats_version(&mut self, table_id: i64) -> Result<(), Self::Error>;
 
     /// Reads `(count, modify_count)` from one lock row; a missing row is
     /// `(0, 0)` in Go.
-    fn lock_delta(&mut self, table_id: i64) -> Result<(i64, i64), Self::Error>;
+    fn get_stats_delta_from_table_locked(&mut self, table_id: i64) -> Result<(i64, i64), Self::Error>;
 
     /// Merges a lock delta into `stats_meta`, setting its version to this
     /// transaction's start timestamp and clamping count at zero.
-    fn update_meta_delta(
+    fn update_delta(
         &mut self,
         table_id: i64,
         count_delta: i64,
@@ -87,12 +87,12 @@ pub fn add_locked_tables<T: StatsLockTransaction>(
         if locked.contains(&table_id) {
             skipped.push(table.full_name.clone());
         } else {
-            transaction.insert_lock_and_update_meta_version(table_id)?;
+            transaction.insert_into_stats_table_locked_and_update_stats_version(table_id)?;
         }
         if let Some(partitions) = &table.partition_info {
             for &partition_id in partitions.keys() {
                 if !locked.contains(&partition_id) {
-                    transaction.insert_lock_and_update_meta_version(partition_id)?;
+                    transaction.insert_into_stats_table_locked_and_update_stats_version(partition_id)?;
                 }
             }
         }
@@ -123,7 +123,7 @@ pub fn add_locked_partitions<T: StatsLockTransaction>(
         if locked.contains(&partition_id) {
             skipped.push(partition_name.clone());
         } else {
-            transaction.insert_lock_and_update_meta_version(partition_id)?;
+            transaction.insert_into_stats_table_locked_and_update_stats_version(partition_id)?;
         }
     }
     Ok(generate_stable_skipped_partitions_message(
@@ -200,8 +200,8 @@ fn update_stats_and_unlock_table<T: StatsLockTransaction>(
     transaction: &mut T,
     table_id: i64,
 ) -> Result<(), T::Error> {
-    let (count, modify_count) = transaction.lock_delta(table_id)?;
-    transaction.update_meta_delta(table_id, count, modify_count)?;
+    let (count, modify_count) = transaction.get_stats_delta_from_table_locked(table_id)?;
+    transaction.update_delta(table_id, count, modify_count)?;
     transaction.delete_lock(table_id)
 }
 
@@ -210,9 +210,9 @@ fn update_stats_and_unlock_partition<T: StatsLockTransaction>(
     partition_id: i64,
     table_id: i64,
 ) -> Result<(), T::Error> {
-    let (count, modify_count) = transaction.lock_delta(partition_id)?;
-    transaction.update_meta_delta(partition_id, count, modify_count)?;
-    transaction.update_meta_delta(table_id, count, modify_count)?;
+    let (count, modify_count) = transaction.get_stats_delta_from_table_locked(partition_id)?;
+    transaction.update_delta(partition_id, count, modify_count)?;
+    transaction.update_delta(table_id, count, modify_count)?;
     transaction.delete_lock(partition_id)
 }
 
@@ -279,7 +279,7 @@ mod tests {
             Ok(self.locks.keys().copied().collect())
         }
 
-        fn insert_lock_and_update_meta_version(
+        fn insert_into_stats_table_locked_and_update_stats_version(
             &mut self,
             table_id: i64,
         ) -> Result<(), Self::Error> {
@@ -290,11 +290,11 @@ mod tests {
             Ok(())
         }
 
-        fn lock_delta(&mut self, table_id: i64) -> Result<(i64, i64), Self::Error> {
+        fn get_stats_delta_from_table_locked(&mut self, table_id: i64) -> Result<(i64, i64), Self::Error> {
             Ok(self.locks.get(&table_id).copied().unwrap_or_default())
         }
 
-        fn update_meta_delta(
+        fn update_delta(
             &mut self,
             table_id: i64,
             count_delta: i64,

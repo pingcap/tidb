@@ -120,6 +120,14 @@ struct ClusterState {
     down_peers: HashSet<u64>,
 }
 
+impl ClusterState {
+    fn region_of(&self, key: &[u8]) -> Option<&RegionState> {
+        self.regions
+            .values()
+            .find(|region| region_contains(&region.meta.start_key, &region.meta.end_key, key))
+    }
+}
+
 #[derive(Clone)]
 pub struct Cluster {
     state: Arc<RwLock<ClusterState>>,
@@ -354,19 +362,12 @@ impl Cluster {
 
     pub fn region_by_key(&self, key: &[u8]) -> Option<RegionLookup> {
         let state = self.state.read().expect("cluster lock poisoned");
-        state
-            .regions
-            .values()
-            .find(|region| region_contains(&region.meta.start_key, &region.meta.end_key, key))
-            .map(|region| region_tuple(&state, region))
+        state.region_of(key).map(|region| region_tuple(&state, region))
     }
 
     pub fn previous_region_by_key(&self, key: &[u8]) -> Option<RegionLookup> {
         let state = self.state.read().expect("cluster lock poisoned");
-        let current = state
-            .regions
-            .values()
-            .find(|region| region_contains(&region.meta.start_key, &region.meta.end_key, key))?;
+        let current = state.region_of(key)?;
         if current.meta.start_key.is_empty() {
             return None;
         }

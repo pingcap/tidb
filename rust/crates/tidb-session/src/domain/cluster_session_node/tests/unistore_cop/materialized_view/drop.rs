@@ -24,8 +24,8 @@ fn count(session: &mut Session, sql: &str) -> String {
 /// Go `meta.NewReader(txn).GetDatabase(dbID)` in a new transaction.
 fn persisted_database_exists(session: &mut Session, db_id: i64) -> bool {
     let domain = session.domain_services().unwrap().domain.upgrade().unwrap();
-    let ts = domain.transactions.fresh_timestamp().unwrap();
-    let mut meta = domain.get_snapshot_meta(ts).unwrap();
+    let ts = domain.transactions.store().get_oracle().get_timestamp().unwrap();
+    let mut meta = domain.get_snapshot_meta(ts);
     tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.database(db_id)).unwrap().is_some()
 }
 

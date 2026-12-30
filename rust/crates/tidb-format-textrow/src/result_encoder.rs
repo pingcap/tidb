@@ -17,7 +17,8 @@
 
 use std::borrow::Cow;
 
-use tidb_charset::{Charset, Encoding, TransformOp};
+use tidb_charset::{find_encoding_take_utf8_as_noop, Charset, Encoding, TransformOp};
+use tidb_mysql::charset::charset_name_to_id;
 
 /// MySQL's default collation IDs used by TiDB's result metadata path.
 ///
@@ -25,74 +26,14 @@ use tidb_charset::{Charset, Encoding, TransformOp};
 /// `ResultEncoder` receives `dumpCharset`/`UpdateDataEncoding` values from
 /// column metadata and resolves them through `GetCharsetInfoByID`.
 pub const UTF8MB4_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::UTF8MB4DefaultCollationID as u16;
-/// The `utf8mb4_general_ci` collation ID.
-pub const UTF8MB4_GENERAL_CI_COLLATION_ID: u16 = 45;
-/// The `utf8mb4_unicode_ci` collation ID.
-pub const UTF8MB4_UNICODE_CI_COLLATION_ID: u16 = 224;
 /// The default collation ID for `latin1`.
 pub const LATIN1_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::Latin1DefaultCollationID as u16;
 /// The default collation ID for `ascii`.
 pub const ASCII_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::ASCIIDefaultCollationID as u16;
-/// The default collation ID for `utf8`/`utf8mb3`.
-pub const UTF8_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::UTF8DefaultCollationID as u16;
-/// The `utf8_general_ci` collation ID.
-pub const UTF8_GENERAL_CI_COLLATION_ID: u16 = 33;
-/// The `utf8_unicode_ci` collation ID.
-pub const UTF8_UNICODE_CI_COLLATION_ID: u16 = 192;
 /// The default collation ID for `binary`.
 pub const BINARY_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::BinaryDefaultCollationID as u16;
 /// The default `gbk_bin` collation ID.
 pub const GBK_DEFAULT_COLLATION_ID: u16 = 28;
-/// MySQL's GB18030 default collation ID.
-pub const GB18030_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::GB18030DefaultCollationID as u16;
-
-/// Character sets that can be emitted by the result protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResultCharset {
-    /// An unregistered result-charset spelling. Go's charset lookup falls
-    /// back to its binary encoder while retaining the spelling for the
-    /// metadata lookup, which returns charset number zero.
-    Unknown,
-    /// Byte-oriented binary result data.
-    Binary,
-    /// Seven-bit ASCII result data.
-    Ascii,
-    /// Single-byte Latin-1 result data.
-    Latin1,
-    /// Legacy three-byte UTF-8 result data.
-    Utf8,
-    /// Four-byte UTF-8 result data.
-    Utf8Mb4,
-    /// GBK/CP936 result data.
-    Gbk,
-    /// GB18030-2022 result data.
-    Gb18030,
-}
-
-impl ResultCharset {
-    fn from_datatype(charset: Charset) -> Self {
-        match charset {
-            Charset::Binary => Self::Binary,
-            Charset::Ascii => Self::Ascii,
-            Charset::Latin1 => Self::Latin1,
-            Charset::Utf8 => Self::Utf8,
-            Charset::Utf8Mb4 => Self::Utf8Mb4,
-            Charset::Gbk => Self::Gbk,
-            Charset::Gb18030 => Self::Gb18030,
-        }
-    }
-
-    fn encoding(self) -> Encoding {
-        match self {
-            Self::Ascii => Encoding::Ascii,
-            Self::Gbk => Encoding::Gbk,
-            Self::Gb18030 => Encoding::Gb18030,
-            // TiDB treats UTF-8 as binary and its Latin-1 result encoder
-            // passes bytes through. Unknown names also use binary.
-            _ => Encoding::Binary,
-        }
-    }
-}
 
 /// Go `IsStringColumnType`: whether a MySQL field type is a non-binary
 /// string-like type for text-protocol metadata charset rewriting. A vector
@@ -124,11 +65,13 @@ pub fn is_string_column_type(type_code: u8) -> bool {
 /// `@@character_set_results`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResultEncoder {
-    /// `None` is Go's `isNull`: the variable is unset.
-    result_charset: Option<ResultCharset>,
-    /// Go `dataEncoding`: the character set of the column being encoded.
-    data_charset: ResultCharset,
-    /// Go `dataIsBinary`.
+    encoding: Encoding,
+    /// The encoding of the column being encoded.
+    data_encoding: Encoding,
+    /// Go `CharsetNameToID(chsName)`: 0 for a name MySQL does not have.
+    charset_id: u16,
+    is_binary: bool,
+    is_null: bool,
     data_is_binary: bool,
 }
 
@@ -138,8 +81,11 @@ impl ResultEncoder {
     #[must_use]
     pub const fn null() -> Self {
         Self {
-            result_charset: None,
-            data_charset: ResultCharset::Binary,
+            encoding: Encoding::Binary,
+            data_encoding: Encoding::Binary,
+            charset_id: 0,
+            is_binary: false,
+            is_null: true,
             data_is_binary: false,
         }
     }
@@ -149,28 +95,21 @@ impl ResultEncoder {
     #[must_use]
     pub fn new(result_charset: &str) -> Self {
         Self {
-            result_charset: (!result_charset.is_empty()).then(|| {
-                Charset::from_name(result_charset)
-                    .map_or(ResultCharset::Unknown, ResultCharset::from_datatype)
-            }),
+            encoding: find_encoding_take_utf8_as_noop(result_charset),
+            charset_id: u16::from(charset_name_to_id(result_charset)),
+            is_binary: result_charset == "binary",
+            is_null: result_charset.is_empty(),
             ..Self::null()
         }
-    }
-
-    /// Returns the registered session result charset, or `None` for Go's
-    /// `@@character_set_results = NULL` state.
-    pub const fn result_charset(&self) -> Option<ResultCharset> {
-        self.result_charset
     }
 
     /// Whether a column's bytes can pass through without a charset lookup.
     #[inline]
     pub fn can_skip_data_encoding(&self, collation_id: u16) -> bool {
-        match self.result_charset {
-            Some(result) if result != ResultCharset::Binary => {
-                result.encoding() == Encoding::Binary
-            }
-            _ => collation_id == UTF8MB4_DEFAULT_COLLATION_ID,
+        if self.is_null || self.is_binary {
+            collation_id == UTF8MB4_DEFAULT_COLLATION_ID
+        } else {
+            matches!(self.encoding, Encoding::Binary | Encoding::Latin1)
         }
     }
 
@@ -181,35 +120,30 @@ impl ResultEncoder {
     /// the session result charset's default collation is advertised. An
     /// unknown session spelling produces Go's zero charset number.
     pub fn column_charset_id(&self, dump_charset: u16, is_string_col: bool) -> u16 {
-        let Some(result_charset) = self.result_charset else {
-            return dump_charset;
-        };
-        if !is_string_col || dump_charset == BINARY_DEFAULT_COLLATION_ID {
+        if self.is_null || !is_string_col || dump_charset == BINARY_DEFAULT_COLLATION_ID {
             return dump_charset;
         }
-        charset_default_collation_id(result_charset)
+        self.charset_id
     }
 
     /// Go `UpdateDataEncoding`: the collation ID of the column whose values
     /// [`Self::encode_data`] encodes next.
     pub fn update_data_encoding(&mut self, collation_id: u16) {
-        self.data_charset = Charset::from_collation_id(i32::from(collation_id)).map_or_else(
-            || {
-                tidb_logutil::bg_logger().warn(
-                    "unknown charset ID",
-                    &[tidb_logutil::zap_error(&format!("Unknown collation id {collation_id}"))],
-                );
-                ResultCharset::Utf8Mb4
-            },
-            ResultCharset::from_datatype,
-        );
+        let charset = Charset::from_collation_id(i32::from(collation_id)).unwrap_or_else(|| {
+            tidb_logutil::bg_logger().warn(
+                "unknown charset ID",
+                &[tidb_logutil::zap_error(&format!("Unknown collation id {collation_id}"))],
+            );
+            Charset::Utf8Mb4
+        });
+        self.data_encoding = find_encoding_take_utf8_as_noop(charset.name());
         self.data_is_binary = collation_id == BINARY_DEFAULT_COLLATION_ID;
     }
 
     /// Go `EncodeMeta`: encodes metadata such as a column name.
     #[must_use]
     pub fn encode_meta<'a>(&self, src: &'a [u8]) -> Cow<'a, [u8]> {
-        encode_with(src, self.result_charset.unwrap_or(ResultCharset::Binary))
+        encode_with(src, self.encoding)
     }
 
     /// Go `EncodeData`: encodes a row value. The column's character set is
@@ -217,35 +151,17 @@ impl ResultEncoder {
     /// binary, or when the column is binary.
     #[must_use]
     pub fn encode_data<'a>(&self, src: &'a [u8]) -> Cow<'a, [u8]> {
-        encode_with(
-            src,
-            match self.result_charset {
-                Some(result) if result != ResultCharset::Binary && !self.data_is_binary => result,
-                _ => self.data_charset,
-            },
-        )
+        if self.is_null || self.is_binary || self.data_is_binary {
+            encode_with(src, self.data_encoding)
+        } else {
+            encode_with(src, self.encoding)
+        }
     }
 }
 
-/// Go `encodeWith`: bytes `charset` cannot represent are replaced.
-fn encode_with(src: &[u8], charset: ResultCharset) -> Cow<'_, [u8]> {
-    match charset.encoding() {
-        Encoding::Binary => Cow::Borrowed(src),
-        encoding => encoding.transform_cow(src, TransformOp::ENCODE_REPLACE).0,
-    }
-}
-
-fn charset_default_collation_id(charset: ResultCharset) -> u16 {
-    match charset {
-        ResultCharset::Unknown => 0,
-        ResultCharset::Utf8Mb4 => UTF8MB4_DEFAULT_COLLATION_ID,
-        ResultCharset::Latin1 => LATIN1_DEFAULT_COLLATION_ID,
-        ResultCharset::Ascii => ASCII_DEFAULT_COLLATION_ID,
-        ResultCharset::Utf8 => UTF8_DEFAULT_COLLATION_ID,
-        ResultCharset::Binary => BINARY_DEFAULT_COLLATION_ID,
-        ResultCharset::Gbk => GBK_DEFAULT_COLLATION_ID,
-        ResultCharset::Gb18030 => GB18030_DEFAULT_COLLATION_ID,
-    }
+/// Go `encodeWith`: bytes `encoding` cannot represent are replaced.
+fn encode_with(src: &[u8], encoding: Encoding) -> Cow<'_, [u8]> {
+    encoding.transform_cow(src, TransformOp::ENCODE_REPLACE).0
 }
 
 #[cfg(test)]

@@ -304,7 +304,7 @@ impl<'a> OpenedEngine<'a> {
 
     /// Go `GetEngineUUID`.
     #[must_use]
-    pub fn uuid(&self) -> Uuid {
+    pub fn get_engine_uuid(&self) -> Uuid {
         self.engine.uuid
     }
 

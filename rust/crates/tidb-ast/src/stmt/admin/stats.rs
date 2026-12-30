@@ -15,6 +15,8 @@
 //! `LOAD STATS` and `DROP STATS`, mirroring Go's `LoadStatsStmt` and
 //! `DropStatsStmt` in `pkg/parser/ast/misc.go`.
 
+use crate::util::write_string;
+use crate::util::restore_list;
 use super::*;
 
 /// TiDB's `LOAD STATS 'path'` parser/restore envelope.
@@ -48,12 +50,7 @@ impl DropStatsStmt {
         }
         if !self.partitions.is_empty() {
             out.push_str(" PARTITION ");
-            for (index, partition) in self.partitions.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&crate::util::back_quote(partition));
-            }
+            restore_list(out, self.partitions.iter(), ",", |out, partition| write_name(out, partition));
         }
     }
 }
@@ -63,63 +60,9 @@ impl LoadStatsStmt {
         out.push_str("LOAD STATS ");
         // Go's `LoadStatsStmt.Restore` uses `WriteString`, unlike ordinary
         // scalar string expressions which use `_UTF8MB4` under default flags.
-        out.push('\'');
-        out.push_str(&double_quotes(&self.path));
-        out.push('\'');
+        write_string(out, &self.path);
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
-impl crate::Visitable for LoadStatsStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { path } = self;
-        let _ = path;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { path } = self;
-        let _ = path;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for DropStatsStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            tables,
-            global,
-            partitions,
-        } = self;
-        let _ = tables;
-        let _ = global;
-        let _ = partitions;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            tables,
-            global,
-            partitions,
-        } = self;
-        let _ = tables;
-        let _ = global;
-        let _ = partitions;
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(struct LoadStatsStmt { path: _ });
+crate::visitable!(struct DropStatsStmt { tables: _, global: _, partitions: _ });

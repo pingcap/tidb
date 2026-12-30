@@ -50,7 +50,7 @@ fn create_table_columns() {
     assert_eq!(
         ct.columns[0].options,
         vec![
-            ColumnOption::InlineKey(InlineKeyOption::primary(None, false)),
+            ColumnOption::InlineKey(InlineKeyOption::primary(tidb_ast::PrimaryKeyType::Default, false)),
             ColumnOption::AutoIncrement,
         ]
     );
@@ -394,7 +394,7 @@ fn create_local_temporary_table_restore() {
         parse("create temporary table tmp (a int)").unwrap(),
         CreateTable
     );
-    assert_eq!(stmt.temporary, tidb_ast::CreateTableTemporary::Local);
+    assert_eq!(stmt.temporary, tidb_ast::TemporaryKeyword::Local);
     assert_eq!(
         r("create temporary table tmp like source_t"),
         "CREATE TEMPORARY TABLE `tmp` LIKE `source_t`"
@@ -411,7 +411,7 @@ fn create_local_temporary_table_restore() {
         parse("create global temporary table tmp (a int) on commit preserve rows").unwrap(),
         CreateTable
     );
-    assert_eq!(stmt.temporary, tidb_ast::CreateTableTemporary::Global);
+    assert_eq!(stmt.temporary, tidb_ast::TemporaryKeyword::Global);
     assert!(!stmt.on_commit_delete);
     // Missing ON COMMIT remains invalid in the direct grammar. CTAS is a
     // shared `CreateTableStmt` result-set payload and is covered by
@@ -443,7 +443,7 @@ fn create_table_composite_primary_key() {
     assert_eq!(
         ct.columns[0].options,
         vec![ColumnOption::InlineKey(InlineKeyOption::primary(
-            None, false
+            tidb_ast::PrimaryKeyType::Default, false
         ))]
     );
 }

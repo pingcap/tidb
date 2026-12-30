@@ -126,7 +126,7 @@ fn parse_float(text: &str) -> Result<Threshold, String> {
 }
 
 /// Go `ParseSlowLogFieldValue`.
-fn parse_field_value(field: &str, value: &str) -> Result<Threshold, String> {
+fn parse_slow_log_field_value(field: &str, value: &str) -> Result<Threshold, String> {
     let Some((_, kind)) = FIELDS
         .iter()
         .find(|(name, _)| *name == field.to_lowercase())
@@ -222,7 +222,7 @@ fn parse_rule(raw: &str, allow_conn_id: bool) -> Result<Option<Rule>, String> {
     for (field, value) in matches {
         let field = field.trim().to_lowercase();
         let value = value.trim();
-        let threshold = parse_field_value(&field, value.trim_matches(['"', '\'']))
+        let threshold = parse_slow_log_field_value(&field, value.trim_matches(['"', '\'']))
             .map_err(|error| format!("invalid slow log format, value:{value}, err:{error}"))?;
         if field == "conn_id" {
             if !allow_conn_id {
@@ -245,7 +245,7 @@ fn parse_rule(raw: &str, allow_conn_id: bool) -> Result<Option<Rule>, String> {
 
 /// Go `parseSlowLogRuleSet`: the rules by ConnID (`None` for an unbound
 /// rule), in source order.
-fn parse_rule_set(raw: &str, allow_conn_id: bool) -> Result<Vec<(Option<u64>, Vec<Rule>)>, String> {
+fn parse_slow_log_rule_set(raw: &str, allow_conn_id: bool) -> Result<Vec<(Option<u64>, Vec<Rule>)>, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(Vec::new());
@@ -291,7 +291,7 @@ fn encode_rules(rules: &[Rule]) -> String {
 /// # Errors
 /// Go's message for a malformed rule set.
 pub fn session_rules(raw: &str) -> Result<String, String> {
-    let grouped = parse_rule_set(raw, false)?;
+    let grouped = parse_slow_log_rule_set(raw, false)?;
     Ok(grouped
         .iter()
         .find(|(id, _)| id.is_none())
@@ -305,7 +305,7 @@ pub fn session_rules(raw: &str) -> Result<String, String> {
 /// # Errors
 /// Go's message for a malformed rule set.
 pub fn global_rules(raw: &str) -> Result<String, String> {
-    let grouped = parse_rule_set(raw, true)?;
+    let grouped = parse_slow_log_rule_set(raw, true)?;
     Ok(grouped
         .iter()
         .map(|(_, rules)| encode_rules(rules))
@@ -572,7 +572,7 @@ impl EffectiveSlowLogRules {
     /// that does not parse contributes no rules, as Go keeps none for it.
     #[must_use]
     pub fn new(session_raw: &str, global_raw: &str, conn_id: u64) -> Self {
-        let session = parse_rule_set(session_raw, false)
+        let session = parse_slow_log_rule_set(session_raw, false)
             .unwrap_or_default()
             .into_iter()
             .find(|(id, _)| id.is_none())
@@ -580,7 +580,7 @@ impl EffectiveSlowLogRules {
             .unwrap_or_default();
         let mut connection = Vec::new();
         let mut cluster = Vec::new();
-        for (id, rules) in parse_rule_set(global_raw, true).unwrap_or_default() {
+        for (id, rules) in parse_slow_log_rule_set(global_raw, true).unwrap_or_default() {
             match id {
                 None => cluster = rules,
                 Some(id) if id == conn_id => connection = rules,

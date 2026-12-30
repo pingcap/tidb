@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::{encode_hash_datum, CodecError, SerializeMode, INT_FLAG, UINT_FLAG};
+
 mod bytes;
 mod datum;
 mod go_codec_port;
 mod join_keys_chunk;
+mod reference_keys;
 mod number;

@@ -74,7 +74,7 @@ fn test_dispatch_mv_index_kv_pairs() {
             for pair in rx {
                 // The handlers get the keys as the store has them.
                 let key = pair.key.strip_prefix(keyspace).unwrap();
-                let handle = tidb_tablecodec::decode_index_handle(key, &pair.value, 1).unwrap().unwrap();
+                let handle = tidb_tablecodec::decode_index_handle(key, &pair.value, 1).unwrap();
                 routes.entry(handle.encoded().to_vec()).or_default().push(handler_idx);
             }
         }

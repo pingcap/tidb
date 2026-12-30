@@ -153,71 +153,68 @@ impl KvIterator for ErrorIterator {
     }
 }
 
-type ManagedFlushFunction =
-    Arc<dyn Fn(u64, Arc<MemDb>, Option<Vec<u8>>) -> ManagedPipelinedFlushOutcome + Send + Sync>;
-type ManagedRemoteBatchGetFunction =
+type FlushFunc =
+    Arc<dyn Fn(u64, Arc<MemDb>, Option<Vec<u8>>) -> FlushOutcome + Send + Sync>;
+type BufferBatchGetter =
     Arc<dyn Fn(&[Vec<u8>]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, crate::Error> + Send + Sync>;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ManagedPipelinedFlushMetadata {
+pub(crate) struct FlushMetadata {
     pub generation: u64,
     pub primary_key: Option<Vec<u8>>,
     pub range_start: Option<Vec<u8>>,
     pub range_end: Option<Vec<u8>>,
 }
 
-pub(crate) struct ManagedPipelinedFlushOutcome {
-    pub metadata: ManagedPipelinedFlushMetadata,
+pub(crate) struct FlushOutcome {
+    pub metadata: FlushMetadata,
     pub result: Result<(), PipelinedError>,
 }
 
-struct ManagedPipelinedState {
-    flush: Option<ManagedFlushFunction>,
-    remote_batch_get: Option<ManagedRemoteBatchGetFunction>,
+/// client-go `PipelinedMemDB`: what a pipelined transaction's buffer keeps
+/// beside its mutable MemDB, which is the [`MemDb`] that owns this.
+struct PipelinedMemDb {
+    flush_func: Option<FlushFunc>,
+    buffer_batch_getter: Option<BufferBatchGetter>,
     flushing: Option<Arc<MemDb>>,
-    completion: Option<tokio::sync::oneshot::Receiver<ManagedPipelinedFlushOutcome>>,
+    completion: Option<tokio::sync::oneshot::Receiver<FlushOutcome>>,
     is_flushing: Arc<AtomicBool>,
     generation: u64,
-    accumulated_len: usize,
-    accumulated_size: usize,
-    accumulated_cache_hits: u64,
-    accumulated_cache_misses: u64,
+    len: usize,
+    size: usize,
+    hit_count: u64,
+    miss_count: u64,
     batch_get_cache: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    min_flush_keys: usize,
-    min_flush_memory: u64,
-    force_flush_memory: u64,
+    flush_option: FlushOption,
     mem_change_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     flush_wait_duration: Duration,
     started_at: Instant,
-    metadata: ManagedPipelinedFlushMetadata,
+    metadata: FlushMetadata,
 }
 
-impl ManagedPipelinedState {
-    fn new(flush: ManagedFlushFunction) -> Self {
-        let flush_option = new_flush_option();
+impl PipelinedMemDb {
+    fn new(flush: FlushFunc) -> Self {
         Self {
-            flush: Some(flush),
-            remote_batch_get: None,
+            flush_func: Some(flush),
+            buffer_batch_getter: None,
             flushing: None,
             completion: None,
             is_flushing: Arc::new(AtomicBool::new(false)),
             generation: 0,
-            accumulated_len: 0,
-            accumulated_size: 0,
-            accumulated_cache_hits: 0,
-            accumulated_cache_misses: 0,
+            len: 0,
+            size: 0,
+            hit_count: 0,
+            miss_count: 0,
             batch_get_cache: BTreeMap::new(),
-            min_flush_keys: flush_option.min_flush_keys,
-            min_flush_memory: flush_option.min_flush_mem_size,
-            force_flush_memory: flush_option.force_flush_mem_size_threshold,
+            flush_option: new_flush_option(),
             mem_change_hook: None,
             flush_wait_duration: Duration::ZERO,
             started_at: Instant::now(),
-            metadata: ManagedPipelinedFlushMetadata::default(),
+            metadata: FlushMetadata::default(),
         }
     }
 
-    fn apply_metadata(&mut self, metadata: ManagedPipelinedFlushMetadata) {
+    fn apply_metadata(&mut self, metadata: FlushMetadata) {
         self.metadata.generation = self.metadata.generation.max(metadata.generation);
         if self.metadata.primary_key.is_none() {
             self.metadata.primary_key = metadata.primary_key;
@@ -253,7 +250,7 @@ pub struct MemDb {
     /// their background flush result is observed. The mutex is client-go
     /// `PipelinedMemDB`'s; an ordinary MemDB pays one atomic load to see it
     /// absent, its own ART lock being client-go `artDBWithContext`'s.
-    managed_pipelined: OnceLock<Mutex<ManagedPipelinedState>>,
+    pipelined: OnceLock<Mutex<PipelinedMemDb>>,
 }
 
 impl Default for MemDb {
@@ -266,12 +263,12 @@ impl MemDb {
     pub fn new() -> Self {
         Self {
             art: Art::new(),
-            managed_pipelined: OnceLock::new(),
+            pipelined: OnceLock::new(),
         }
     }
 
-    fn pipelined(&self) -> Option<MutexGuard<'_, ManagedPipelinedState>> {
-        self.managed_pipelined
+    fn pipelined(&self) -> Option<MutexGuard<'_, PipelinedMemDb>> {
+        self.pipelined
             .get()
             .map(|state| state.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -282,29 +279,29 @@ impl MemDb {
         self.pipelined()?.flushing.clone()
     }
 
-    pub(crate) fn configure_managed_pipelined_flush<F>(&self, flush: F)
+    pub(crate) fn set_flush_func<F>(&self, flush: F)
     where
-        F: Fn(u64, Arc<MemDb>, Option<Vec<u8>>) -> ManagedPipelinedFlushOutcome
+        F: Fn(u64, Arc<MemDb>, Option<Vec<u8>>) -> FlushOutcome
             + Send
             + Sync
             + 'static,
     {
-        let flush: ManagedFlushFunction = Arc::new(flush);
+        let flush: FlushFunc = Arc::new(flush);
         if let Some(mut state) = self.pipelined() {
-            state.flush = Some(flush);
+            state.flush_func = Some(flush);
             return;
         }
-        let mut state = ManagedPipelinedState::new(flush);
+        let mut state = PipelinedMemDb::new(flush);
         state.mem_change_hook = self.art.take_memory_hook();
         let (entry_limit, _) = self.art.entry_size_limit();
         self.art.set_entry_size_limit(entry_limit, u64::MAX);
         assert!(
-            self.managed_pipelined.set(Mutex::new(state)).is_ok(),
+            self.pipelined.set(Mutex::new(state)).is_ok(),
             "one pipelined configuration at a time"
         );
     }
 
-    fn notify_managed_memory_change(&self) {
+    fn on_mem_change(&self) {
         let hook = self
             .pipelined()
             .and_then(|state| state.mem_change_hook.clone());
@@ -313,18 +310,18 @@ impl MemDb {
         }
     }
 
-    pub(crate) fn managed_pipelined_metadata(&self) -> ManagedPipelinedFlushMetadata {
+    pub(crate) fn flush_metadata(&self) -> FlushMetadata {
         self.pipelined()
             .map(|state| state.metadata.clone())
             .unwrap_or_default()
     }
 
     /// client-go `MemBuffer` of a pipelined transaction (`IsPipelined`).
-    pub fn is_managed_pipelined(&self) -> bool {
-        self.managed_pipelined.get().is_some()
+    pub fn is_pipelined(&self) -> bool {
+        self.pipelined.get().is_some()
     }
 
-    pub(crate) fn configure_managed_remote_batch_get<F>(&self, remote_batch_get: F)
+    pub(crate) fn set_buffer_batch_getter<F>(&self, buffer_batch_getter: F)
     where
         F: Fn(&[Vec<u8>]) -> crate::Result<BTreeMap<Vec<u8>, Vec<u8>>>
             + Send
@@ -332,12 +329,12 @@ impl MemDb {
             + 'static,
     {
         if let Some(mut state) = self.pipelined() {
-            state.remote_batch_get = Some(Arc::new(remote_batch_get));
+            state.buffer_batch_getter = Some(Arc::new(buffer_batch_getter));
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn set_managed_flush_thresholds(
+    pub(crate) fn set_flush_option(
         &self,
         min_keys: usize,
         min_memory: u64,
@@ -346,9 +343,11 @@ impl MemDb {
         let mut state = self
             .pipelined()
             .expect("managed pipelined MemDB is configured");
-        state.min_flush_keys = min_keys;
-        state.min_flush_memory = min_memory;
-        state.force_flush_memory = force_memory;
+        state.flush_option = FlushOption {
+            min_flush_keys: min_keys,
+            min_flush_mem_size: min_memory,
+            force_flush_mem_size_threshold: force_memory,
+        };
     }
 
     /// Read only the mutable and in-flight generations.
@@ -371,19 +370,19 @@ impl MemDb {
         match self.get_local(key) {
             Ok(value) => Ok(value),
             Err(StaticError::NotExist) => {
-                let (cached, remote_batch_get) = {
+                let (cached, buffer_batch_getter) = {
                     let Some(state) = self.pipelined() else {
                         return Err(StaticError::NotExist.into());
                     };
                     (
                         state.batch_get_cache.get(key).cloned(),
-                        state.remote_batch_get.clone(),
+                        state.buffer_batch_getter.clone(),
                     )
                 };
                 if let Some(value) = cached {
                     return value.ok_or(StaticError::NotExist.into());
                 }
-                remote_batch_get.ok_or(StaticError::Unknown)?(&[key.to_vec()])?
+                buffer_batch_getter.ok_or(StaticError::Unknown)?(&[key.to_vec()])?
                     .remove(key)
                     .ok_or(StaticError::NotExist.into())
             }
@@ -424,7 +423,7 @@ impl MemDb {
         &self,
         keys: &[Vec<u8>],
     ) -> crate::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
-        if self.len() == 0 && !self.is_managed_pipelined() {
+        if self.len() == 0 && !self.is_pipelined() {
             return Ok(BTreeMap::new());
         }
         let mut result = BTreeMap::new();
@@ -437,7 +436,7 @@ impl MemDb {
                     result.insert(key.clone(), value);
                 }
                 Err(StaticError::NotExist) => {
-                    if !self.is_managed_pipelined() {
+                    if !self.is_pipelined() {
                         continue;
                     }
                     // Source PipelinedMemDB.BatchGet never consumes its point-read
@@ -448,12 +447,12 @@ impl MemDb {
                 Err(error) => return Err(error.into()),
             }
         }
-        if self.is_managed_pipelined() {
-            let remote_batch_get = self
+        if self.is_pipelined() {
+            let buffer_batch_getter = self
                 .pipelined()
-                .and_then(|state| state.remote_batch_get.clone())
+                .and_then(|state| state.buffer_batch_getter.clone())
                 .ok_or(StaticError::Unknown)?;
-            let remote = remote_batch_get(&remote_keys)?;
+            let remote = buffer_batch_getter(&remote_keys)?;
             for key in remote_keys {
                 match remote.get(&key) {
                     Some(value) => {
@@ -491,18 +490,7 @@ impl MemDb {
             Err(StaticError::NotExist) => self
                 .flushing()
                 .ok_or(StaticError::NotExist)?
-                .get_flags_readonly(key),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn get_flags_readonly(&self, key: &[u8]) -> Result<KeyFlags, StaticError> {
-        match self.art.flags(key) {
-            Ok(flags) => Ok(flags),
-            Err(StaticError::NotExist) => self
-                .flushing()
-                .ok_or(StaticError::NotExist)?
-                .get_flags_readonly(key),
+                .get_flags(key),
             Err(error) => Err(error),
         }
     }
@@ -516,7 +504,7 @@ impl MemDb {
             return Err(Box::new(StaticError::CannotSetNilValue));
         }
         let result = self.art.set(key, Some(value), &[]);
-        self.notify_managed_memory_change();
+        self.on_mem_change();
         result
     }
 
@@ -530,13 +518,13 @@ impl MemDb {
             return Err(Box::new(StaticError::CannotSetNilValue));
         }
         let result = self.art.set(key, Some(value), operations);
-        self.notify_managed_memory_change();
+        self.on_mem_change();
         result
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let result = self.art.set(key, Some(&[]), &[]);
-        self.notify_managed_memory_change();
+        self.on_mem_change();
         result
     }
 
@@ -546,17 +534,17 @@ impl MemDb {
         operations: &[FlagsOp],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let result = self.art.set(key, Some(&[]), operations);
-        self.notify_managed_memory_change();
+        self.on_mem_change();
         result
     }
 
     pub fn update_flags(&self, key: &[u8], operations: &[FlagsOp]) {
         let _ = self.art.set(key, None, operations);
-        self.notify_managed_memory_change();
+        self.on_mem_change();
     }
 
     pub fn iter(&self, lower: Option<&[u8]>, upper: Option<&[u8]>) -> Box<dyn KvIterator> {
-        if self.is_managed_pipelined() {
+        if self.is_pipelined() {
             return Box::new(ErrorIterator {
                 error: "pipelined memdb does not support Iter",
             });
@@ -588,7 +576,7 @@ impl MemDb {
     }
 
     pub fn iter_reverse(&self, upper: Option<&[u8]>, lower: Option<&[u8]>) -> Box<dyn KvIterator> {
-        if self.is_managed_pipelined() {
+        if self.is_pipelined() {
             return Box::new(ErrorIterator {
                 error: "pipelined memdb does not support IterReverse",
             });
@@ -611,17 +599,17 @@ impl MemDb {
 
     pub fn cleanup(&self, handle: usize) {
         self.art.cleanup(handle);
-        self.notify_managed_memory_change();
+        self.on_mem_change();
     }
 
     pub fn release(&self, handle: usize) {
         self.art.release(handle);
-        self.notify_managed_memory_change();
+        self.on_mem_change();
     }
 
     pub fn snapshot(&self) -> MemDbSnapshot {
         assert!(
-            !self.is_managed_pipelined(),
+            !self.is_pipelined(),
             "GetSnapshot is not supported for PipelinedMemDB"
         );
         MemDbSnapshot {
@@ -635,6 +623,10 @@ impl MemDb {
     /// Deprecated source `SnapshotGetter` mapping. Unlike `GetSnapshot`, the
     /// deprecated getter does not perform the wrapper's sequence check.
     pub fn snapshot_getter(&self) -> MemDbSnapshot {
+        assert!(
+            !self.is_pipelined(),
+            "SnapshotGetter is not supported for PipelinedMemDB"
+        );
         MemDbSnapshot {
             snapshot: self.art.snapshot(),
             expected_sequence: self.art.snapshot_sequence(),
@@ -645,7 +637,7 @@ impl MemDb {
 
     pub fn get_memdb(&self) -> &Self {
         assert!(
-            !self.is_managed_pipelined(),
+            !self.is_pipelined(),
             "GetMemDB should not be invoked for PipelinedMemDB"
         );
         self
@@ -656,7 +648,7 @@ impl MemDb {
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> Box<dyn KvIterator> {
-        if self.is_managed_pipelined() {
+        if self.is_pipelined() {
             return Box::new(ErrorIterator {
                 error: "SnapshotIter is not supported for PipelinedMemDB",
             });
@@ -669,7 +661,7 @@ impl MemDb {
         upper: Option<&[u8]>,
         lower: Option<&[u8]>,
     ) -> Box<dyn KvIterator> {
-        if self.is_managed_pipelined() {
+        if self.is_pipelined() {
             return Box::new(ErrorIterator {
                 error: "SnapshotIter is not supported for PipelinedMemDB",
             });
@@ -684,7 +676,7 @@ impl MemDb {
         reverse: bool,
     ) -> BatchedSnapshotIterator {
         assert!(
-            !self.is_managed_pipelined(),
+            !self.is_pipelined(),
             "BatchedSnapshotIter is not supported for PipelinedMemDB"
         );
         self.snapshot().batched_iter(lower, upper, reverse)
@@ -697,7 +689,7 @@ impl MemDb {
         reverse: bool,
         function: impl FnMut(&[u8], &[u8]) -> Result<bool, &'static str>,
     ) -> Result<(), &'static str> {
-        if self.is_managed_pipelined() {
+        if self.is_pipelined() {
             return Err("pipelined memdb does not support ForEachInSnapshotRange");
         }
         self.snapshot().for_each(lower, upper, reverse, function)
@@ -705,7 +697,7 @@ impl MemDb {
 
     pub fn len(&self) -> usize {
         self.pipelined()
-            .map_or(0, |state| state.accumulated_len)
+            .map_or(0, |state| state.len)
             + self.art.len()
     }
 
@@ -715,7 +707,7 @@ impl MemDb {
 
     pub fn size(&self) -> usize {
         self.pipelined()
-            .map_or(0, |state| state.accumulated_size)
+            .map_or(0, |state| state.size)
             + self.art.size()
     }
 
@@ -723,18 +715,18 @@ impl MemDb {
         self.art.dirty()
             || self
                 .pipelined()
-                .is_some_and(|state| state.accumulated_len > 0)
+                .is_some_and(|state| state.len > 0)
     }
 
     pub fn cache_hit_count(&self) -> u64 {
         self.pipelined()
-            .map_or(0, |state| state.accumulated_cache_hits)
+            .map_or(0, |state| state.hit_count)
             + self.art.cache_hit_count()
     }
 
     pub fn cache_miss_count(&self) -> u64 {
         self.pipelined()
-            .map_or(0, |state| state.accumulated_cache_misses)
+            .map_or(0, |state| state.miss_count)
             + self.art.cache_miss_count()
     }
 
@@ -745,7 +737,7 @@ impl MemDb {
     pub fn set_entry_size_limit(&self, entry_limit: u64, buffer_limit: u64) {
         self.art.set_entry_size_limit(
             entry_limit,
-            if self.is_managed_pipelined() {
+            if self.is_pipelined() {
                 u64::MAX
             } else {
                 buffer_limit
@@ -759,7 +751,7 @@ impl MemDb {
 
     pub fn checkpoint(&self) -> MemdbCheckpoint {
         assert!(
-            !self.is_managed_pipelined(),
+            !self.is_pipelined(),
             "Checkpoint is not supported for PipelinedMemDB"
         );
         self.art.checkpoint()
@@ -767,16 +759,16 @@ impl MemDb {
 
     pub fn revert_to_checkpoint(&self, checkpoint: &MemdbCheckpoint) {
         assert!(
-            !self.is_managed_pipelined(),
+            !self.is_pipelined(),
             "RevertToCheckpoint is not supported for PipelinedMemDB"
         );
         self.art.revert_to_checkpoint(checkpoint);
-        self.notify_managed_memory_change();
+        self.on_mem_change();
     }
 
     pub fn inspect_stage(&self, handle: usize, function: impl FnMut(&[u8], KeyFlags, &[u8])) {
         assert!(
-            !self.is_managed_pipelined(),
+            !self.is_pipelined(),
             "InspectStage is not supported for PipelinedMemDB"
         );
         self.art.inspect_stage(handle, function);
@@ -785,11 +777,11 @@ impl MemDb {
     /// Go `MemDB.RemoveFromBuffer`, which the ART MemDB refuses.
     pub fn remove_from_buffer(&self, key: &[u8]) {
         assert!(
-            !self.is_managed_pipelined(),
+            !self.is_pipelined(),
             "RemoveFromBuffer is not supported for PipelinedMemDB"
         );
         self.art.remove_from_buffer(key);
-        self.notify_managed_memory_change();
+        self.on_mem_change();
     }
 
     pub fn set_memory_footprint_change_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
@@ -815,7 +807,7 @@ impl MemDb {
 
     pub fn reset(&self) {
         self.art.reset();
-        self.notify_managed_memory_change();
+        self.on_mem_change();
     }
 
     /// Release the value log while retaining keys and flags.
@@ -824,7 +816,7 @@ impl MemDb {
     /// validation, immediately before ordinary or transaction-file commit RPCs.
     pub fn discard_values(&self) {
         self.art.discard_values();
-        self.notify_managed_memory_change();
+        self.on_mem_change();
     }
 
     pub fn select_value_history(
@@ -838,7 +830,7 @@ impl MemDb {
     /// Go `PipelinedMemDB.FlushWait`: waits for the generation in flight, if
     /// any, and answers its result. The wait parks the goroutine without the
     /// pipelined lock: the flush may need work queued on this worker.
-    fn wait_for_managed_flush(&self) -> Result<(), PipelinedError> {
+    pub fn flush_wait(&self) -> Result<(), PipelinedError> {
         let Some(completion) = self.pipelined().and_then(|mut state| state.completion.take()) else {
             return Ok(());
         };
@@ -848,11 +840,13 @@ impl MemDb {
         let mut state = self.pipelined().expect("managed pipelined state remains installed");
         state.flush_wait_duration += started.elapsed();
         state.apply_metadata(outcome.metadata);
+        let mut unread = None;
         let result = match outcome.result {
             Err(PipelinedError::KeyExists(mut error)) => {
                 if let Some(flushing) = &state.flushing {
-                    if let Ok(value) = flushing.get_readonly(&error.already_exist.key) {
-                        error.value = value;
+                    match flushing.get_readonly(&error.already_exist.key) {
+                        Ok(value) => error.value = value,
+                        Err(missing) => unread = Some((missing, state.generation)),
                     }
                 }
                 Err(PipelinedError::KeyExists(error))
@@ -861,7 +855,13 @@ impl MemDb {
         };
         state.flushing = None;
         drop(state);
-        self.notify_managed_memory_change();
+        if let Some((error, generation)) = unread {
+            log::warn!(
+                error:% = error, generation = generation;
+                "[pipelined-dml] Getting value from flushingMemDB when AlreadyExist error occurs failed"
+            );
+        }
+        self.on_mem_change();
         result
     }
 
@@ -879,21 +879,12 @@ impl MemDb {
                 "there are stages unreleased when Flush is called",
             ));
         }
-        let memory = self.art.memory_footprint();
-        let needs_flush = memory >= state.min_flush_memory
-            && (self.art.len() >= state.min_flush_keys || memory >= state.force_flush_memory);
-        if !force && !needs_flush {
+        if !force && !self.need_flush(&state) {
             return Ok(false);
         }
         if state.flushing.is_some() {
-            if !force
-                && state.is_flushing.load(Ordering::Acquire)
-                && memory < state.force_flush_memory
-            {
-                return Ok(false);
-            }
             drop(state);
-            self.wait_for_managed_flush()?;
+            self.flush_wait()?;
             state = self
                 .pipelined()
                 .expect("managed pipelined state remains installed");
@@ -901,17 +892,17 @@ impl MemDb {
 
         let old = Arc::new(MemDb {
             art: self.art.take_generation(),
-            managed_pipelined: OnceLock::new(),
+            pipelined: OnceLock::new(),
         });
-        state.accumulated_len += old.len();
-        state.accumulated_size += old.size();
-        state.accumulated_cache_hits += old.cache_hit_count();
-        state.accumulated_cache_misses += old.cache_miss_count();
+        state.len += old.len();
+        state.size += old.size();
+        state.hit_count += old.cache_hit_count();
+        state.miss_count += old.cache_miss_count();
         state.generation = state.generation.saturating_add(1);
         let generation = state.generation;
         let primary_key = state.metadata.primary_key.clone();
         let flush = state
-            .flush
+            .flush_func
             .clone()
             .ok_or_else(|| PipelinedError::message("pipelined flush function is not configured"))?;
         let is_flushing = state.is_flushing.clone();
@@ -928,12 +919,27 @@ impl MemDb {
         });
         state.completion = Some(receiver);
         drop(state);
-        self.notify_managed_memory_change();
+        self.on_mem_change();
         Ok(true)
     }
 
-    pub fn flush_wait(&self) -> Result<(), PipelinedError> {
-        self.wait_for_managed_flush()
+    /// client-go `PipelinedMemDB.needFlush`: a buffer below the minimum memory
+    /// is kept, as is one below the minimum keys or behind a flush in flight
+    /// until its memory reaches the force threshold.
+    fn need_flush(&self, state: &PipelinedMemDb) -> bool {
+        let memory = self.art.memory_footprint();
+        let option = &state.flush_option;
+        memory >= option.min_flush_mem_size
+            && (memory >= option.force_flush_mem_size_threshold
+                || self.art.len() >= option.min_flush_keys
+                    && !state.is_flushing.load(Ordering::Acquire))
+    }
+
+    /// client-go `PipelinedMemDB.OnFlushing`.
+    #[cfg(test)]
+    fn on_flushing(&self) -> bool {
+        self.pipelined()
+            .is_some_and(|state| state.is_flushing.load(Ordering::Acquire))
     }
 
     pub fn metrics(&self) -> PipelinedMetrics {
@@ -947,8 +953,8 @@ impl MemDb {
             Some(state) => PipelinedMetrics {
                 flush_wait_duration: state.flush_wait_duration,
                 total_duration: state.started_at.elapsed(),
-                memdb_hit_count: state.accumulated_cache_hits + self.art.cache_hit_count(),
-                memdb_miss_count: state.accumulated_cache_misses + self.art.cache_miss_count(),
+                memdb_hit_count: state.hit_count + self.art.cache_hit_count(),
+                memdb_miss_count: state.miss_count + self.art.cache_miss_count(),
             },
         }
     }
@@ -1682,10 +1688,6 @@ fn new_flush_option() -> FlushOption {
     opt
 }
 
-type FlushFunction = Arc<dyn Fn(u64, Arc<MemDb>) -> Result<(), PipelinedError> + Send + Sync>;
-type RemoteBatchGetter =
-    Arc<dyn Fn(&[Vec<u8>]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, String> + Send + Sync>;
-
 /// Errors surfaced by pipelined flushing.
 ///
 /// `KeyExists` maps client-go's `ErrKeyExist`: after the server reports an
@@ -1766,428 +1768,6 @@ impl From<PipelinedError> for crate::Error {
             PipelinedError::KeyExists(error) => Self::KeyExists(error),
             PipelinedError::Message(message) => Self::StringError(message),
             PipelinedError::Client(error) => *error,
-        }
-    }
-}
-
-/// Native counterpart to client-go's pipelined MemDB.
-///
-/// The current generation remains mutable while an immutable `Arc<MemDb>` is
-/// handed to one flush worker. Reads prefer mutable state, then that flushing
-/// generation, then the caller-provided remote buffer getter.
-pub struct PipelinedMemDb {
-    mem: MemDb,
-    flushing: Option<Arc<MemDb>>,
-    completion: Option<tokio::sync::oneshot::Receiver<Result<(), PipelinedError>>>,
-    flush: FlushFunction,
-    remote_batch_get: RemoteBatchGetter,
-    accumulated_len: usize,
-    accumulated_size: usize,
-    generation: u64,
-    entry_limit: u64,
-    min_flush_keys: usize,
-    min_flush_memory: u64,
-    force_flush_memory: u64,
-    batch_cache: Option<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
-    mem_change_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-    is_flushing: Arc<AtomicBool>,
-    flush_wait_duration: Duration,
-    accumulated_cache_hits: u64,
-    accumulated_cache_misses: u64,
-    started_at: Instant,
-}
-
-impl PipelinedMemDb {
-    pub fn new(remote_batch_get: RemoteBatchGetter, flush: FlushFunction) -> Self {
-        let flush_option = new_flush_option();
-        Self {
-            mem: MemDb::new(),
-            flushing: None,
-            completion: None,
-            flush,
-            remote_batch_get,
-            accumulated_len: 0,
-            accumulated_size: 0,
-            generation: 0,
-            entry_limit: u64::MAX,
-            min_flush_keys: flush_option.min_flush_keys,
-            min_flush_memory: flush_option.min_flush_mem_size,
-            force_flush_memory: flush_option.force_flush_mem_size_threshold,
-            batch_cache: None,
-            mem_change_hook: None,
-            is_flushing: Arc::new(AtomicBool::new(false)),
-            flush_wait_duration: Duration::ZERO,
-            accumulated_cache_hits: 0,
-            accumulated_cache_misses: 0,
-            started_at: Instant::now(),
-        }
-    }
-
-    #[cfg(test)]
-    fn set_flush_thresholds(&mut self, min_keys: usize, min_memory: u64, force_memory: u64) {
-        self.min_flush_keys = min_keys;
-        self.min_flush_memory = min_memory;
-        self.force_flush_memory = force_memory;
-    }
-
-    pub fn dirty(&self) -> bool {
-        self.mem.dirty() || self.accumulated_len > 0
-    }
-
-    pub fn len(&self) -> usize {
-        self.accumulated_len + self.mem.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn size(&self) -> usize {
-        self.accumulated_size + self.mem.size()
-    }
-
-    pub fn memory_footprint(&self) -> u64 {
-        self.mem.memory_footprint()
-            + self
-                .flushing
-                .as_ref()
-                .map_or(0, |buffer| buffer.memory_footprint())
-    }
-
-    pub fn on_flushing(&self) -> bool {
-        self.is_flushing.load(Ordering::Acquire)
-    }
-
-    pub fn set_entry_size_limit(&mut self, entry_limit: u64) {
-        self.entry_limit = entry_limit;
-        self.mem.set_entry_size_limit(entry_limit, u64::MAX);
-    }
-
-    /// The source intentionally ignores its total-buffer argument because the
-    /// force-flush threshold is the buffer limit for pipelined mode.
-    pub fn set_entry_size_limits(&mut self, entry_limit: u64, _: u64) {
-        self.set_entry_size_limit(entry_limit);
-    }
-
-    pub fn set(
-        &mut self,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let result = self.mem.set(key, value);
-        self.on_mem_change();
-        result
-    }
-
-    pub fn set_with_flags(
-        &mut self,
-        key: &[u8],
-        value: &[u8],
-        flags: &[FlagsOp],
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let result = self.mem.set_with_flags(key, value, flags);
-        self.on_mem_change();
-        result
-    }
-
-    pub fn delete(&mut self, key: &[u8]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let result = self.mem.delete(key);
-        self.on_mem_change();
-        result
-    }
-
-    pub fn delete_with_flags(
-        &mut self,
-        key: &[u8],
-        flags: &[FlagsOp],
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let result = self.mem.delete_with_flags(key, flags);
-        self.on_mem_change();
-        result
-    }
-
-    pub fn get_local(&mut self, key: &[u8]) -> Result<Vec<u8>, StaticError> {
-        match self.mem.get_local(key) {
-            Ok(value) => Ok(value),
-            Err(StaticError::NotExist) => self
-                .flushing
-                .as_ref()
-                .ok_or(StaticError::NotExist)?
-                .get_readonly(key),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn get_flags(&mut self, key: &[u8]) -> Result<KeyFlags, StaticError> {
-        match self.mem.get_flags(key) {
-            Ok(flags) => Ok(flags),
-            Err(StaticError::NotExist) => self
-                .flushing
-                .as_ref()
-                .ok_or(StaticError::NotExist)?
-                .get_flags_readonly(key),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn update_flags(&mut self, key: &[u8], flags: &[FlagsOp]) {
-        self.mem.update_flags(key, flags);
-    }
-
-    pub fn get(&mut self, key: &[u8]) -> Result<Vec<u8>, String> {
-        match self.get_local(key) {
-            Ok(value) => Ok(value),
-            Err(StaticError::NotExist) => {
-                if let Some(cached) = self.batch_cache.as_ref().and_then(|cache| cache.get(key)) {
-                    return cached.clone().ok_or_else(|| "key not found".to_owned());
-                }
-                (self.remote_batch_get)(&[key.to_vec()])
-                    .map_err(|error| error.to_string())?
-                    .remove(key)
-                    .ok_or_else(|| "key not found".to_owned())
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    /// Pipelined MemDB, like its source counterpart, ignores read options and
-    /// returns zero commit timestamps for both local and flushed values.
-    pub fn get_entry(&mut self, key: &[u8], _: &[GetOption]) -> Result<ValueEntry, String> {
-        self.get(key).map(|value| ValueEntry::new(value, 0))
-    }
-
-    pub fn batch_get(&mut self, keys: &[Vec<u8>]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, String> {
-        let mut result = BTreeMap::new();
-        let mut remote_keys = Vec::new();
-        let mut cache_updates = BTreeMap::new();
-        for key in keys {
-            match self.get_local(key) {
-                Ok(value) => {
-                    cache_updates.insert(key.clone(), Some(value.clone()));
-                    result.insert(key.clone(), value);
-                }
-                Err(StaticError::NotExist) => remote_keys.push(key.clone()),
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        let remote = (self.remote_batch_get)(&remote_keys)?;
-        for key in remote_keys {
-            match remote.get(&key) {
-                Some(value) => {
-                    cache_updates.insert(key.clone(), Some(value.clone()));
-                    result.insert(key, value.clone());
-                }
-                None => {
-                    cache_updates.insert(key, None);
-                }
-            }
-        }
-        self.batch_cache
-            .get_or_insert_with(BTreeMap::new)
-            .extend(cache_updates);
-        Ok(result)
-    }
-
-    pub fn batch_get_entries(
-        &mut self,
-        keys: &[Vec<u8>],
-        _: &[GetOption],
-    ) -> Result<BTreeMap<Vec<u8>, ValueEntry>, String> {
-        self.batch_get(keys).map(|entries| {
-            entries
-                .into_iter()
-                .map(|(key, value)| (key, ValueEntry::new(value, 0)))
-                .collect()
-        })
-    }
-
-    pub fn staging(&mut self) -> usize {
-        self.mem.staging()
-    }
-
-    pub fn cleanup(&mut self, handle: usize) {
-        self.mem.cleanup(handle);
-    }
-
-    pub fn release(&mut self, handle: usize) {
-        self.mem.release(handle);
-    }
-
-    /// The source forbids callers from bypassing pipelined generations.
-    pub fn get_memdb(&mut self) -> ! {
-        panic!("GetMemDB should not be invoked for PipelinedMemDB")
-    }
-
-    pub fn iter(
-        &self,
-        _: Option<&[u8]>,
-        _: Option<&[u8]>,
-    ) -> Result<Box<dyn KvIterator>, &'static str> {
-        Err("pipelined memdb does not support Iter")
-    }
-
-    pub fn iter_reverse(
-        &self,
-        _: Option<&[u8]>,
-        _: Option<&[u8]>,
-    ) -> Result<Box<dyn KvIterator>, &'static str> {
-        Err("pipelined memdb does not support IterReverse")
-    }
-
-    pub fn for_each_in_snapshot_range(
-        &self,
-        _: Option<&[u8]>,
-        _: Option<&[u8]>,
-        _: bool,
-        _: impl FnMut(&[u8], &[u8]) -> Result<bool, &'static str>,
-    ) -> Result<(), &'static str> {
-        Err("pipelined memdb does not support ForEachInSnapshotRange")
-    }
-
-    pub fn snapshot_iter(&self, _: Option<&[u8]>, _: Option<&[u8]>) -> Box<dyn KvIterator> {
-        Box::new(ErrorIterator {
-            error: "SnapshotIter is not supported for PipelinedMemDB",
-        })
-    }
-
-    pub fn snapshot_iter_reverse(&self, _: Option<&[u8]>, _: Option<&[u8]>) -> Box<dyn KvIterator> {
-        Box::new(ErrorIterator {
-            error: "SnapshotIter is not supported for PipelinedMemDB",
-        })
-    }
-
-    pub fn snapshot_getter(&self) -> ! {
-        panic!("SnapshotGetter is not supported for PipelinedMemDB")
-    }
-
-    pub fn get_snapshot(&self) -> ! {
-        panic!("GetSnapshot is not supported for PipelinedMemDB")
-    }
-
-    pub fn remove_from_buffer(&mut self, _: &[u8]) -> ! {
-        panic!("RemoveFromBuffer is not supported for PipelinedMemDB")
-    }
-
-    pub fn inspect_stage(&self, _: usize, _: impl FnMut(&[u8], KeyFlags, &[u8])) -> ! {
-        panic!("InspectStage is not supported for PipelinedMemDB")
-    }
-
-    pub fn checkpoint(&self) -> ! {
-        panic!("Checkpoint is not supported for PipelinedMemDB")
-    }
-
-    pub fn revert_to_checkpoint(&mut self, _: &MemdbCheckpoint) -> ! {
-        panic!("RevertToCheckpoint is not supported for PipelinedMemDB")
-    }
-
-    pub fn batched_snapshot_iter(&self, _: Option<&[u8]>, _: Option<&[u8]>, _: bool) -> ! {
-        panic!("BatchedSnapshotIter is not supported for PipelinedMemDB")
-    }
-
-    pub fn set_memory_footprint_change_hook(&mut self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
-        self.mem_change_hook = Some(hook);
-    }
-
-    pub fn memory_hook_is_set(&self) -> bool {
-        self.mem_change_hook.is_some()
-    }
-
-    fn on_mem_change(&self) {
-        if let Some(hook) = &self.mem_change_hook {
-            hook(self.memory_footprint());
-        }
-    }
-
-    fn needs_flush(&self) -> bool {
-        let memory = self.mem.memory_footprint();
-        memory >= self.min_flush_memory
-            && (self.mem.len() >= self.min_flush_keys || memory >= self.force_flush_memory)
-    }
-
-    fn wait_for_flush(&mut self) -> Result<(), PipelinedError> {
-        let Some(completion) = self.completion.take() else {
-            return Ok(());
-        };
-        let start = Instant::now();
-        let result = crate::go::block_on(completion)
-            .map_err(|_| PipelinedError::message("pipelined flush worker disconnected"))?;
-        self.flush_wait_duration += start.elapsed();
-        let result = match result {
-            Err(PipelinedError::KeyExists(mut error)) => {
-                if let Some(flushing) = &self.flushing {
-                    if let Ok(value) = flushing.get_readonly(&error.already_exist.key) {
-                        error.value = value;
-                    }
-                }
-                Err(PipelinedError::KeyExists(error))
-            }
-            result => result,
-        };
-        self.flushing = None;
-        result
-    }
-
-    /// Flushes when the configured key/memory condition is met, or
-    /// unconditionally when `force` is true. A second flush waits for the
-    /// prior generation when the current buffer crossed the force threshold.
-    pub fn flush(&mut self, force: bool) -> Result<bool, PipelinedError> {
-        self.batch_cache = None;
-        if self.mem.is_staging() {
-            return Err(PipelinedError::message(
-                "there are stages unreleased when Flush is called",
-            ));
-        }
-        if !force && !self.needs_flush() {
-            return Ok(false);
-        }
-        if self.flushing.is_some() {
-            if !force
-                && self.is_flushing.load(Ordering::Acquire)
-                && self.mem.memory_footprint() < self.force_flush_memory
-            {
-                return Ok(false);
-            }
-            self.wait_for_flush()?;
-        }
-
-        let old = std::mem::take(&mut self.mem);
-        let old = Arc::new(old);
-        self.accumulated_len += old.len();
-        self.accumulated_size += old.size();
-        self.accumulated_cache_hits += old.cache_hit_count();
-        self.accumulated_cache_misses += old.cache_miss_count();
-        self.flushing = Some(old.clone());
-        self.mem = MemDb::new();
-        self.mem.set_entry_size_limit(self.entry_limit, u64::MAX);
-        self.generation += 1;
-        let generation = self.generation;
-        let flush = self.flush.clone();
-        let is_flushing = self.is_flushing.clone();
-        is_flushing.store(true, Ordering::Release);
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = crate::util::eval_failpoint("beforePipelinedFlush", |_| ());
-            let timer = crate::stats::PipelinedFlushTimer::start(old.len(), old.size());
-            let result = flush(generation, old);
-            drop(timer);
-            is_flushing.store(false, Ordering::Release);
-            let _ = sender.send(result);
-        });
-        self.completion = Some(receiver);
-        self.on_mem_change();
-        Ok(true)
-    }
-
-    pub fn flush_wait(&mut self) -> Result<(), PipelinedError> {
-        self.wait_for_flush()
-    }
-
-    pub fn metrics(&self) -> PipelinedMetrics {
-        PipelinedMetrics {
-            flush_wait_duration: self.flush_wait_duration,
-            total_duration: self.started_at.elapsed(),
-            memdb_hit_count: self.accumulated_cache_hits + self.mem.cache_hit_count(),
-            memdb_miss_count: self.accumulated_cache_misses + self.mem.cache_miss_count(),
         }
     }
 }
@@ -3071,24 +2651,46 @@ mod tests {
         assert!(!iterator.snapshot_valid);
     }
 
+    /// A pipelined MemDB over a flush of one generation, as client-go's tests
+    /// build it with `NewPipelinedMemDB`.
+    fn new_pipelined_mem_db(
+        buffer_batch_getter: impl Fn(&[Vec<u8>]) -> crate::Result<BTreeMap<Vec<u8>, Vec<u8>>>
+            + Send
+            + Sync
+            + 'static,
+        flush: impl Fn(u64, Arc<MemDb>) -> Result<(), PipelinedError> + Send + Sync + 'static,
+    ) -> MemDb {
+        let db = MemDb::new();
+        db.set_flush_func(move |generation, mem, _| FlushOutcome {
+            metadata: FlushMetadata { generation, ..Default::default() },
+            result: flush(generation, mem),
+        });
+        db.set_buffer_batch_getter(buffer_batch_getter);
+        db
+    }
+
+    fn empty_buffer_batch_getter(_: &[Vec<u8>]) -> crate::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        Ok(BTreeMap::new())
+    }
+
     #[test]
     fn pipelined_flush_preserves_read_precedence_generation_and_totals() {
         let remote = Arc::new(std::sync::Mutex::new(BTreeMap::<Vec<u8>, Vec<u8>>::new()));
         let remote_get = {
             let remote = remote.clone();
-            Arc::new(move |keys: &[Vec<u8>]| {
+            move |keys: &[Vec<u8>]| {
                 let remote = remote.lock().unwrap();
                 Ok(keys
                     .iter()
                     .filter_map(|key| remote.get(key).map(|value| (key.clone(), value.clone())))
                     .collect())
-            })
+            }
         };
         let generations = Arc::new(std::sync::Mutex::new(Vec::new()));
         let flush = {
             let remote = remote.clone();
             let generations = generations.clone();
-            Arc::new(move |generation, db: Arc<MemDb>| {
+            move |generation, db: Arc<MemDb>| {
                 let mut iterator = db.iter(None, None);
                 let mut remote = remote.lock().unwrap();
                 while iterator.valid() {
@@ -3103,10 +2705,10 @@ mod tests {
                 }
                 generations.lock().unwrap().push(generation);
                 Ok(())
-            })
+            }
         };
-        let mut db = PipelinedMemDb::new(remote_get, flush);
-        db.set_flush_thresholds(1, 1, 32);
+        let db = new_pipelined_mem_db(remote_get, flush);
+        db.set_flush_option(1, 1, 32);
         db.set(b"key", b"one").unwrap();
         assert!(db.flush(false).unwrap());
         assert_eq!(db.get_local(b"key").unwrap(), b"one");
@@ -3137,16 +2739,16 @@ mod tests {
         )])));
         let remote_get = {
             let remote = remote.clone();
-            Arc::new(move |keys: &[Vec<u8>]| {
+            move |keys: &[Vec<u8>]| {
                 let remote = remote.lock().unwrap();
                 Ok(keys
                     .iter()
                     .filter_map(|key| remote.get(key).map(|value| (key.clone(), value.clone())))
                     .collect())
-            })
+            }
         };
-        let flush: FlushFunction = Arc::new(|_, _| Ok(()));
-        let mut db = PipelinedMemDb::new(remote_get, flush);
+        let flush = |_, _: Arc<MemDb>| Ok(());
+        let db = new_pipelined_mem_db(remote_get, flush);
         let values = db
             .batch_get(&[b"remote".to_vec(), b"missing".to_vec()])
             .unwrap();
@@ -3160,9 +2762,8 @@ mod tests {
         assert!(!db.flush(false).unwrap());
         db.update_flags(b"flag", &[FlagsOp::SetKeyLocked]);
         assert!(db.get_flags(b"flag").unwrap().has_locked());
-        let empty_remote: RemoteBatchGetter = Arc::new(|_| Ok(BTreeMap::new()));
-        let flush: FlushFunction = Arc::new(|_, _| Ok(()));
-        let mut empty = PipelinedMemDb::new(empty_remote, flush);
+        let flush = |_, _: Arc<MemDb>| Ok(());
+        let empty = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
         assert!(empty.flush(true).unwrap());
         empty.flush_wait().unwrap();
         assert_eq!(empty.len(), 0);
@@ -3170,17 +2771,13 @@ mod tests {
 
     #[test]
     fn pipelined_unsupported_operations_preserve_source_error_and_panic_contracts() {
-        let remote: RemoteBatchGetter = Arc::new(|_| Ok(BTreeMap::new()));
-        let flush: FlushFunction = Arc::new(|_, _| Ok(()));
-        let mut db = PipelinedMemDb::new(remote, flush);
-        assert!(matches!(
-            db.iter(None, None),
-            Err("pipelined memdb does not support Iter")
-        ));
-        assert!(matches!(
-            db.iter_reverse(None, None),
+        let flush = |_, _: Arc<MemDb>| Ok(());
+        let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
+        assert_eq!(db.iter(None, None).next(), Err("pipelined memdb does not support Iter"));
+        assert_eq!(
+            db.iter_reverse(None, None).next(),
             Err("pipelined memdb does not support IterReverse")
-        ));
+        );
         assert_eq!(
             db.for_each_in_snapshot_range(None, None, false, |_, _| Ok(false)),
             Err("pipelined memdb does not support ForEachInSnapshotRange")
@@ -3209,11 +2806,19 @@ mod tests {
         }))
         .is_err());
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            db.get_snapshot();
+            db.snapshot();
         }))
         .is_err());
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             db.get_memdb();
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            db.inspect_stage(1, |_, _, _| ());
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            db.batched_snapshot_iter(None, None, false);
         }))
         .is_err());
     }
@@ -3225,8 +2830,8 @@ mod tests {
         let db = Arc::new(MemDb::new());
         let (read, was_read) = std::sync::mpsc::sync_channel::<()>(1);
         let was_read = Mutex::new(was_read);
-        db.configure_managed_pipelined_flush(move |generation, _, _| ManagedPipelinedFlushOutcome {
-            metadata: ManagedPipelinedFlushMetadata { generation, ..Default::default() },
+        db.set_flush_func(move |generation, _, _| FlushOutcome {
+            metadata: FlushMetadata { generation, ..Default::default() },
             result: was_read
                 .lock()
                 .unwrap()
@@ -3250,18 +2855,17 @@ mod tests {
 
     #[test]
     fn pipelined_flush_skip_wait_and_worker_error_match_source_scheduling() {
-        let remote: RemoteBatchGetter = Arc::new(|_| Ok(BTreeMap::new()));
         let (started_sender, started_receiver) = std::sync::mpsc::sync_channel(1);
         let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(1);
         let release_receiver = Arc::new(std::sync::Mutex::new(release_receiver));
-        let flush: FlushFunction = Arc::new(move |_, _| {
+        let flush = move |_, _: Arc<MemDb>| {
             started_sender.send(()).unwrap();
             release_receiver.lock().unwrap().recv().unwrap();
             Ok(())
-        });
-        let mut db = PipelinedMemDb::new(remote, flush);
+        };
+        let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
         // Go's ForceFlushMemSizeThreshold, above the ART's arena capacity.
-        db.set_flush_thresholds(1, 1, 128 * 1024 * 1024);
+        db.set_flush_option(1, 1, 128 * 1024 * 1024);
         db.set(b"first", b"value").unwrap();
         assert!(db.flush(false).unwrap());
         started_receiver.recv().unwrap();
@@ -3283,10 +2887,9 @@ mod tests {
         release_sender.send(()).unwrap();
         db.flush_wait().unwrap();
 
-        let remote: RemoteBatchGetter = Arc::new(|_| Ok(BTreeMap::new()));
-        let flush: FlushFunction = Arc::new(|_, _| Err(PipelinedError::message("flush failed")));
-        let mut failing = PipelinedMemDb::new(remote, flush);
-        failing.set_flush_thresholds(1, 1, 1);
+        let flush = |_, _: Arc<MemDb>| Err(PipelinedError::message("flush failed"));
+        let failing = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
+        failing.set_flush_option(1, 1, 1);
         failing.set(b"key", b"value").unwrap();
         assert!(failing.flush(false).unwrap());
         assert_eq!(
@@ -3294,17 +2897,16 @@ mod tests {
             "flush failed"
         );
 
-        let remote: RemoteBatchGetter = Arc::new(|_| Ok(BTreeMap::new()));
-        let flush: FlushFunction = Arc::new(|_, _| {
+        let flush = |_, _: Arc<MemDb>| {
             Err(PipelinedError::KeyExists(KeyExistsError {
                 already_exist: crate::proto::kvrpcpb::AlreadyExist {
                     key: b"key".to_vec(),
                 },
                 value: Vec::new(),
             }))
-        });
-        let mut duplicate = PipelinedMemDb::new(remote, flush);
-        duplicate.set_flush_thresholds(1, 1, 1);
+        };
+        let duplicate = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
+        duplicate.set_flush_option(1, 1, 1);
         duplicate.set(b"key", b"flushing-value").unwrap();
         assert!(duplicate.flush(false).unwrap());
         match duplicate.flush_wait().unwrap_err() {
@@ -3321,16 +2923,16 @@ mod tests {
         let store = Arc::new(MvccStore::new());
         let remote_get = {
             let store = store.clone();
-            Arc::new(move |keys: &[Vec<u8>]| {
+            move |keys: &[Vec<u8>]| {
                 Ok(keys
                     .iter()
                     .filter_map(|key| store.get(key, u64::MAX).map(|value| (key.clone(), value)))
                     .collect())
-            })
+            }
         };
         let flush = {
             let store = store.clone();
-            Arc::new(move |generation, db: Arc<MemDb>| {
+            move |generation, db: Arc<MemDb>| {
                 let mut iterator = db.iter(None, None);
                 let mut mutations = Vec::new();
                 while iterator.valid() {
@@ -3346,10 +2948,10 @@ mod tests {
                 store
                     .commit(generation * 2 + 1, generation * 2 + 2, mutations)
                     .map_err(|error| PipelinedError::message(error.to_string()))
-            })
+            }
         };
-        let mut db = PipelinedMemDb::new(remote_get, flush);
-        db.set_flush_thresholds(1, 1, 1);
+        let db = new_pipelined_mem_db(remote_get, flush);
+        db.set_flush_option(1, 1, 1);
         db.set(b"key", b"value").unwrap();
         assert!(db.flush(true).unwrap());
         db.flush_wait().unwrap();
@@ -3358,7 +2960,7 @@ mod tests {
         db.delete(b"key").unwrap();
         assert!(db.flush(true).unwrap());
         db.flush_wait().unwrap();
-        assert_eq!(db.get(b"key"), Err("key not found".to_owned()));
+        assert_eq!(db.get(b"key").map_err(static_error), Err(StaticError::NotExist));
     }
 
     #[allow(non_snake_case)]

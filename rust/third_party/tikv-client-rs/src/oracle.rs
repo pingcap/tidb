@@ -382,6 +382,14 @@ impl std::fmt::Debug for StoreOracle {
     }
 }
 
+/// The PD oracle boxes the PD client's own error: this keeps its type.
+fn client_error(error: OracleError) -> crate::Error {
+    match error.downcast::<crate::Error>() {
+        Ok(error) => *error,
+        Err(error) => crate::Error::StringError(error.to_string()),
+    }
+}
+
 impl StoreOracle {
     /// The store oracle over the store's PD oracle.
     pub fn over_pd_oracle(pd_oracle: std::sync::Arc<dyn Oracle>) -> Self {
@@ -416,6 +424,21 @@ impl StoreOracle {
             .clone()
     }
 
+    fn oracle(&self) -> Option<std::sync::Arc<dyn Oracle>> {
+        self.installed().or_else(|| self.pd_oracle.clone())
+    }
+
+    /// The timestamp of the PD client, for a store with no oracle.
+    async fn pd_timestamp<PdC: crate::PdClient + ?Sized>(
+        &self,
+        pd: &std::sync::Arc<PdC>,
+    ) -> crate::Result<crate::Timestamp> {
+        use crate::TimestampExt;
+        let timestamp = pd.clone().get_timestamp().await?;
+        self.observe_last_ts(timestamp.version());
+        Ok(timestamp)
+    }
+
     /// client-go `lr.store.GetOracle().GetLowResolutionTimestamp(ctx,
     /// &oracle.Option{TxnScope: oracle.GlobalTxnScope})`: the oracle's cached
     /// timestamp. A store with no oracle (a mock PD client) answers the PD
@@ -425,21 +448,14 @@ impl StoreOracle {
         pd: &std::sync::Arc<PdC>,
     ) -> crate::Result<u64> {
         use crate::TimestampExt;
-        match self.installed().or_else(|| self.pd_oracle.clone()) {
+        match self.oracle() {
             Some(oracle) => oracle
                 .get_low_resolution_timestamp(&OracleOption {
                     txn_scope: GLOBAL_TXN_SCOPE.into(),
                 })
                 .await
-                .map_err(|error| match error.downcast::<crate::Error>() {
-                    Ok(error) => *error,
-                    Err(error) => crate::Error::StringError(error.to_string()),
-                }),
-            None => {
-                let timestamp = pd.clone().get_timestamp().await?.version();
-                self.observe_last_ts(timestamp);
-                Ok(timestamp)
-            }
+                .map_err(client_error),
+            None => Ok(self.pd_timestamp(pd).await?.version()),
         }
     }
 
@@ -463,7 +479,7 @@ impl StoreOracle {
     /// oracle's last timestamp, or with no oracle the last PD timestamp read
     /// here; with none yet, expired (client-go `pdOracle.IsExpired`).
     pub fn is_expired(&self, lock_timestamp: u64, ttl: u64) -> bool {
-        match self.installed().or_else(|| self.pd_oracle.clone()) {
+        match self.oracle() {
             Some(oracle) => oracle.is_expired(
                 lock_timestamp,
                 ttl,
@@ -481,7 +497,7 @@ impl StoreOracle {
     /// until the lock expires against the same last timestamp; with none
     /// yet, 0 (client-go `pdOracle.UntilExpired`).
     pub fn until_expired(&self, lock_timestamp: u64, ttl: u64) -> i64 {
-        match self.installed().or_else(|| self.pd_oracle.clone()) {
+        match self.oracle() {
             Some(oracle) => oracle.until_expired(
                 lock_timestamp,
                 ttl,
@@ -554,23 +570,15 @@ impl StoreOracle {
         pd: &std::sync::Arc<PdC>,
     ) -> crate::Result<crate::Timestamp> {
         use crate::TimestampExt;
-        match self.installed().or_else(|| self.pd_oracle.clone()) {
+        match self.oracle() {
             Some(oracle) => oracle
                 .get_timestamp(&OracleOption {
                     txn_scope: GLOBAL_TXN_SCOPE.into(),
                 })
                 .await
                 .map(crate::Timestamp::from_version)
-                // The PD oracle boxes the PD client's own error: keep its type.
-                .map_err(|error| match error.downcast::<crate::Error>() {
-                    Ok(error) => *error,
-                    Err(error) => crate::Error::StringError(error.to_string()),
-                }),
-            None => {
-                let timestamp = pd.clone().get_timestamp().await?;
-                self.observe_last_ts(timestamp.version());
-                Ok(timestamp)
-            }
+                .map_err(client_error),
+            None => self.pd_timestamp(pd).await,
         }
     }
 }

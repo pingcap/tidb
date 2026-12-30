@@ -143,6 +143,28 @@ mod fix_a65;
 mod fix_a66;
 mod fix_a67;
 mod fix_a68;
+mod fix_a69;
+mod fix_a70;
+mod fix_a71;
+mod fix_a72;
+mod fix_a73;
+mod fix_a74;
+mod fix_a75;
+mod fix_a76;
+mod fix_a77;
+mod fix_a78;
+mod fix_a79;
+mod fix_a80;
+mod fix_a81;
+mod fix_a82;
+mod fix_a83;
+mod fix_a84;
+mod fix_a85;
+mod fix_a86;
+mod fix_a87;
+mod fix_a88;
+mod fix_a89;
+mod fix_a90;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;
@@ -211,6 +233,7 @@ mod subqueries;
 mod table_mode;
 mod table_round_trip;
 mod table_tables;
+mod temptable_ddl_test;
 mod tiflash_attach;
 mod tiflash_partition;
 mod trace_events;
@@ -2393,7 +2416,7 @@ fn assert_global_statistics_and_session_bindings_match_go(connection_id: u64) {
 /// The retry exists so the statement recomputes from the winner's committed
 /// row: Go re-runs it after `UpdateForUpdateTS`, and every read of the
 /// re-executed statement -- point get and range scan alike -- uses the new
-/// timestamp. This tier moved only the point path: `SessionSnapshot::start_ts`
+/// timestamp. This tier moved only the point path: the snapshot's `start_ts`
 /// answered the transaction's `start_ts` while ignoring the statement's
 /// `read_ts`, and that value is what stamps `request.snapshot_ts` for a
 /// pushdown (`tidb-executor/src/cluster_storage.rs`). A range-shaped DML
@@ -2641,13 +2664,13 @@ fn shared_update_record_uses_cluster_statement_buffer() {
         &mut session,
         "INSERT INTO test.merged_update VALUES (3,50,60)",
     );
-    let before = session.node().buffer.snapshot();
+    let before = session.node().txn.buffer().snapshot();
     let error = match session.node_conn().execute("UPDATE test.merged_update a JOIN test.merged_update b ON a.id=b.id SET a.id=IF(a.id=1,11,3) WHERE a.id<3") {
         Err(error) => error,
         Ok(_) => panic!("the later duplicate must fail the statement"),
     };
     assert_eq!(error.code, 1062);
-    assert_eq!(session.node().buffer.snapshot(), before);
+    assert_eq!(session.node().txn.buffer().snapshot(), before);
     session.node_conn().control_transaction("COMMIT").unwrap();
     let mut reader = stack.factory.open_session(session_context(684)).unwrap();
     assert_eq!(
@@ -3116,7 +3139,7 @@ fn deferred_uniqueness_batch_terminal_dml_error_aborts_prior_writes() {
     );
     assert!(!session.in_transaction());
     assert!(session.node().txn.explicit().is_none());
-    assert!(session.node().buffer.is_empty());
+    assert!(session.node().txn.buffer().is_empty());
     assert!(rows(&mut session, "SELECT * FROM t").is_empty());
     rows(&mut session, "INSERT INTO t VALUES (2)");
     assert_eq!(
@@ -5456,7 +5479,7 @@ fn delete_ranges_are_recorded_and_worked_off_like_go() {
     drop_k_start.push(0);
     let mut truncate_start = tidb_tablecodec::table_key::encode_row_key_with_handle(
         t1,
-        &tidb_tablecodec::table_key::RecordHandle::Int(1),
+        &tidb_tablecodec::table_key::TableHandle::Int(1),
     );
     truncate_start.push(0);
     let expected = vec![
@@ -6310,13 +6333,6 @@ fn gc_variables_live_in_mysql_tidb_as_go() {
     assert_eq!(query("select @@global.tidb_gc_life_time"), [["20m0s"]]);
 }
 
-/// Go `w.sess.Execute` inside the job step's transaction: a statement on the step session
-/// reads at the step's start timestamp and stages its rows into the step's
-/// buffer, publishing nothing itself; the rows appear when the step commits
-/// that buffer and vanish when it does not. The INSERT's presume-not-exist
-/// flag travels with the buffer, so a duplicate the optimistic statement did
-/// not check in place is refused at the step's commit.
-
 /// One statement on a DDL step session of its own (Go `w.sess.Execute` in
 /// the step's transaction), the session ended after it.
 fn exec_in_step_txn(
@@ -6596,7 +6612,7 @@ fn accelerate_user_creation_update_loads_users_as_they_log_in_like_go() {
     rows(&mut tk, "grant select on test.* to bbb");
     assert!(!select("bbb"));
     // bbb logs in: everything works as expected.
-    assert!(users.match_identity("bbb", "localhost").is_some());
+    assert!(users.auth_plugin_for_user("bbb", "localhost").is_some());
     assert!(select("bbb"));
 
     // 3. change the variable and check again
@@ -7493,6 +7509,49 @@ fn statement_context_answers_executor_session_vars() {
     );
 }
 
+/// Go `TestConcurrencyVariables`, and `TestNewSessionVars`' worker counts and
+/// batch sizes: a count left unset follows `tidb_executor_concurrency`.
+#[test]
+fn test_concurrency_variables() {
+    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+    use tidb_vardef::defaults::*;
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2283)).expect("session opens");
+    let context = |tk: &Session| tk.statement_context_of(false, false, true, true);
+    let executor = usize::try_from(DEF_EXECUTOR_CONCURRENCY).unwrap();
+    let shuffle = |tk: &Session| {
+        let options = context(tk).optimizer_cost_env().session.shuffle_options;
+        (options.window_concurrency, options.merge_join_concurrency, options.stream_agg_concurrency)
+    };
+    let ctx = context(&tk);
+    assert_eq!(ctx.executor_concurrency(), executor);
+    assert_eq!(ctx.index_lookup_concurrency(), executor);
+    assert_eq!(ctx.index_lookup_join_concurrency(), executor);
+    assert_eq!(ctx.projection_concurrency(), executor);
+    assert_eq!(ctx.hashagg_concurrency(), (executor, executor));
+    assert_eq!(ctx.optimizer_cost_env().session.hash_join_concurrency, DEF_EXECUTOR_CONCURRENCY as f64);
+    assert_eq!(ctx.optimizer_cost_env().session.union_concurrency, DEF_EXECUTOR_CONCURRENCY as f64);
+    assert_eq!(ctx.dist_sql_scan_concurrency(), DEF_DIST_SQL_SCAN_CONCURRENCY as u64);
+    assert_eq!(ctx.index_join_batch_size(), DEF_INDEX_JOIN_BATCH_SIZE as usize);
+    assert_eq!(ctx.index_lookup_size(), DEF_INDEX_LOOKUP_SIZE as usize);
+    assert_eq!(
+        shuffle(&tk),
+        (executor, DEF_TIDB_MERGE_JOIN_CONCURRENCY as usize, DEF_TIDB_STREAM_AGG_CONCURRENCY as usize)
+    );
+
+    rows(&mut tk, "set tidb_window_concurrency = 2");
+    rows(&mut tk, "set tidb_merge_join_concurrency = 2");
+    rows(&mut tk, "set tidb_streamagg_concurrency = 2");
+    assert_eq!(shuffle(&tk), (2, 2, 2));
+
+    let raised = executor + 1;
+    rows(&mut tk, &format!("set tidb_executor_concurrency = {raised}"));
+    let ctx = context(&tk);
+    assert_eq!(ctx.index_lookup_concurrency(), raised);
+    assert_eq!(ctx.index_lookup_join_concurrency(), raised);
+    assert_eq!(ctx.optimizer_cost_env().session.hash_join_concurrency, raised as f64);
+    assert_eq!(shuffle(&tk), (2, 2, 2));
+}
 
 /// Go `TestLoadDataMissingDefaults` (9919555d3a5): a field missing from a
 /// LOAD DATA row takes its column's default (a constant, an expression

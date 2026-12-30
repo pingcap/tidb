@@ -20,32 +20,17 @@
 //! (Go `KvExecCounter.RPCInterceptor`). Work client-rust detaches from the
 //! call (secondary commits, keep-alive) runs without it, as client-go runs it
 //! on `store.Ctx()`.
-//!
-//! It also records the pages a scan's regions answered, for ANALYZE's
-//! per-region fragments.
 
-use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use tikv_client::proto::kvrpcpb;
 use tikv_client::tikv::Request;
 use tikv_client::{RpcDispatchResult, RpcInterceptor, RpcNext, RpcNextBlocking};
 
 
-/// One page a scan's region answered.
-#[derive(Clone, Debug)]
-pub(crate) struct ScanPage {
-    pub(crate) region: tikv_client::RegionVerId,
-    pub(crate) end_key: Vec<u8>,
-    pub(crate) pairs: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-/// The transaction's current call and scan-page capture, shared with its
-/// interceptor.
+/// The transaction's current call, shared with its interceptor.
 #[derive(Clone, Default)]
 pub(crate) struct CallSlot(Arc<CallSlotState>);
 
@@ -66,13 +51,25 @@ impl BoundCall {
         self.deadline
             .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(std::time::Instant::now()))
     }
+
+    /// [`Self::remaining`], or the error of a call that has ended.
+    fn live_remaining(&self) -> Result<Duration, tikv_client::Error> {
+        if let Some(err) = self.context.err() {
+            return Err(match err {
+                tidb_gocontext::CtxError::DeadlineExceeded => deadline_exceeded(),
+                tidb_gocontext::CtxError::Canceled => tikv_client::Error::ContextCanceled,
+            });
+        }
+        match self.remaining() {
+            Duration::ZERO => Err(deadline_exceeded()),
+            remaining => Ok(remaining),
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct CallSlotState {
     call: Mutex<Option<BoundCall>>,
-    pages: Mutex<Option<Vec<ScanPage>>>,
-    capturing_pages: AtomicBool,
 }
 
 impl std::ops::Deref for CallSlot {
@@ -94,20 +91,6 @@ impl CallSlot {
         *self.call.lock().unwrap_or_else(PoisonError::into_inner) = Some(bound);
     }
 
-    /// Starts (`true`) or stops recording scan pages, returning what was
-    /// recorded.
-    pub(crate) fn capture_scan_pages(&self, capture: bool) -> Vec<ScanPage> {
-        let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
-        let recorded = pages.take().unwrap_or_default();
-        if capture {
-            *pages = Some(Vec::new());
-            self.capturing_pages.store(true, Ordering::Release);
-        } else {
-            self.capturing_pages.store(false, Ordering::Release);
-        }
-        recorded
-    }
-
     /// The interceptor that enforces the bound call.
     pub(crate) fn interceptor(&self) -> tikv_client::RpcInterceptorHandle {
         // The shared state is the interceptor: no allocation per call.
@@ -119,69 +102,6 @@ fn deadline_exceeded() -> tikv_client::Error {
     tikv_client::Error::StringError("context deadline exceeded".to_owned())
 }
 
-impl CallSlotState {
-    fn record_page(&self, request: &dyn Request, result: &RpcDispatchResult) {
-        if !self.capturing_pages.load(Ordering::Acquire) {
-            return;
-        }
-        let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(pages) = pages.as_mut() else {
-            return;
-        };
-        let Ok(response) = result else {
-            return;
-        };
-        let response = response.as_ref() as &dyn Any;
-        let page = if let Some(scan) = request.as_any().downcast_ref::<kvrpcpb::ScanRequest>() {
-            let Some(response) = response.downcast_ref::<kvrpcpb::ScanResponse>() else {
-                return;
-            };
-            if response.region_error.is_some() || response.error.is_some() {
-                return;
-            }
-            (
-                scan.context.as_ref(),
-                scan.end_key.clone(),
-                response
-                    .pairs
-                    .iter()
-                    .filter(|pair| pair.error.is_none())
-                    .map(|pair| (pair.key.clone(), pair.value.clone()))
-                    .collect(),
-            )
-        } else if let Some(get) = request.as_any().downcast_ref::<kvrpcpb::GetRequest>() {
-            // A scan pair met a lock: Go's scanner resolves it and reads the
-            // key again with a point Get (`scanner.go` `getData`), whose
-            // answer serves the row.
-            let Some(response) = response.downcast_ref::<kvrpcpb::GetResponse>() else {
-                return;
-            };
-            if response.region_error.is_some() || response.error.is_some() || response.not_found {
-                return;
-            }
-            (
-                get.context.as_ref(),
-                Vec::new(),
-                vec![(get.key.clone(), response.value.clone())],
-            )
-        } else {
-            return;
-        };
-        let (context, end_key, pairs) = page;
-        let context = context.cloned().unwrap_or_default();
-        let epoch = context.region_epoch.unwrap_or_default();
-        pages.push(ScanPage {
-            region: tikv_client::tikv::new_region_ver_id(
-                context.region_id,
-                epoch.conf_ver,
-                epoch.version,
-            ),
-            end_key,
-            pairs,
-        });
-    }
-}
-
 /// The interceptor a [`CallSlot`] hands out is its own shared state.
 impl RpcInterceptor for CallSlotState {
     fn name(&self) -> &str {
@@ -189,9 +109,6 @@ impl RpcInterceptor for CallSlotState {
     }
 
     fn is_passthrough(&self) -> bool {
-        if self.capturing_pages.load(Ordering::Acquire) {
-            return false;
-        }
         let guard = self.call.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(call) = guard.as_ref() else {
             return true;
@@ -214,21 +131,10 @@ impl RpcInterceptor for CallSlotState {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let result = match call {
+            match call {
                 None => next().await,
                 Some(call) => {
-                    if let Some(err) = call.context.err() {
-                        return Err(match err {
-                            tidb_gocontext::CtxError::DeadlineExceeded => deadline_exceeded(),
-                            tidb_gocontext::CtxError::Canceled => {
-                                tikv_client::Error::ContextCanceled
-                            }
-                        });
-                    }
-                    let remaining = call.remaining();
-                    if remaining.is_zero() {
-                        return Err(deadline_exceeded());
-                    }
+                    let remaining = call.live_remaining()?;
                     // Go `txn.SetOption(kv.RPCInterceptor, ...)`: the
                     // statement's interceptor (TopSQL's KV execution
                     // counter) runs around the send.
@@ -256,9 +162,7 @@ impl RpcInterceptor for CallSlotState {
                         }
                     }
                 }
-            };
-            self.record_page(request, &result);
-            result
+            }
         })
     }
 
@@ -284,19 +188,10 @@ impl RpcInterceptor for CallSlotState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let result = match call {
+        match call {
             None => next(),
             Some(call) => {
-                if let Some(err) = call.context.err() {
-                    return Err(match err {
-                        tidb_gocontext::CtxError::DeadlineExceeded => deadline_exceeded(),
-                        tidb_gocontext::CtxError::Canceled => tikv_client::Error::ContextCanceled,
-                    });
-                }
-                let remaining = call.remaining();
-                if remaining.is_zero() {
-                    return Err(deadline_exceeded());
-                }
+                let remaining = call.live_remaining()?;
                 let bounded = || match std::time::Instant::now().checked_add(remaining) {
                     Some(deadline) if remaining != Duration::MAX => {
                         tikv_client::go::with_rpc_deadline_blocking(deadline, next).map_err(|error| {
@@ -318,9 +213,7 @@ impl RpcInterceptor for CallSlotState {
                     Some(interceptor) => interceptor.wrap_blocking(target, request, &bounded),
                 }
             }
-        };
-        self.record_page(request, &result);
-        result
+        }
     }
 }
 
@@ -343,6 +236,8 @@ async fn with_deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::any::Any;
+    use tikv_client::proto::kvrpcpb;
 
     /// The synchronous form bounds the send by the call's deadline through
     /// the goroutine's RPC deadline, and answers its expiry as the async
@@ -416,10 +311,6 @@ mod tests {
         assert!(!interceptor.is_passthrough());
 
         slot.set(&plain);
-        assert!(interceptor.is_passthrough());
-        let _ = slot.capture_scan_pages(true);
-        assert!(!interceptor.is_passthrough());
-        let _ = slot.capture_scan_pages(false);
         assert!(interceptor.is_passthrough());
     }
 

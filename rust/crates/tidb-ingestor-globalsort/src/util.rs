@@ -159,6 +159,40 @@ pub fn bytes_max<'a>(a: &'a [u8], b: &'a [u8]) -> &'a [u8] {
     }
 }
 
+/// Go `BaseExternalMeta.WriteJSONToExternalStorage`: `external_fields`, a
+/// meta's JSON of the fields tagged `external:"true"`, to its `ExternalPath`,
+/// when it has one.
+///
+/// # Errors
+/// The file could not be written.
+pub fn write_json_to_external_storage(
+    ctx: &Context,
+    store: &dyn Storage,
+    external_path: &str,
+    external_fields: impl FnOnce() -> Vec<u8>,
+) -> tidb_objstore::error::Result<()> {
+    if external_path.is_empty() {
+        return Ok(());
+    }
+    store.write_file(ctx, external_path, &external_fields())
+}
+
+/// Go `BaseExternalMeta.ReadJSONFromExternalStorage`: the JSON at a meta's
+/// `ExternalPath`, `None` when it has none.
+///
+/// # Errors
+/// The file could not be read.
+pub fn read_json_from_external_storage(
+    ctx: &Context,
+    store: &dyn Storage,
+    external_path: &str,
+) -> tidb_objstore::error::Result<Option<Vec<u8>>> {
+    if external_path.is_empty() {
+        return Ok(None);
+    }
+    store.read_file(ctx, external_path).map(Some)
+}
+
 /// Go `PlanMetaPath`: `{task}/plan/{step}/{idx}/meta.json`, the external
 /// meta of the `idx`-th subtask the planner made for `step`.
 #[must_use]

@@ -46,15 +46,17 @@ pub enum MppPartitionType {
     Unknown(i32),
 }
 
-/// Exchange wire classification produced by the source mapping.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ExchangeKind {
-    /// Broadcast exchange.
-    Broadcast,
-    /// Hash exchange.
-    Hash,
-    /// Pass-through exchange, including `Any` and single-partition fallback.
+/// Go `tipb.ExchangeType`: the data exchange shape an MPP fragment's
+/// sender uses to hand rows to the next tier.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum ExchangeType {
+    /// Go `ExchangeType_PassThrough`: every row goes to one target task.
+    #[default]
     PassThrough,
+    /// Go `ExchangeType_Broadcast`: every row goes to every target task.
+    Broadcast,
+    /// Go `ExchangeType_Hash`: rows are partitioned by the sender's hash columns.
+    Hash,
 }
 
 impl MppPartitionType {
@@ -82,12 +84,12 @@ impl MppPartitionType {
         }
     }
 
-    /// Returns the source `ToExchangeType` mapping.
-    pub const fn exchange_kind(self) -> ExchangeKind {
+    /// Go `MPPPartitionType.ToExchangeType`.
+    pub const fn to_exchange_type(self) -> ExchangeType {
         match self {
-            Self::Broadcast => ExchangeKind::Broadcast,
-            Self::Hash => ExchangeKind::Hash,
-            Self::Any | Self::SinglePartition | Self::Unknown(_) => ExchangeKind::PassThrough,
+            Self::Broadcast => ExchangeType::Broadcast,
+            Self::Hash => ExchangeType::Hash,
+            Self::Any | Self::SinglePartition | Self::Unknown(_) => ExchangeType::PassThrough,
         }
     }
 }
@@ -708,35 +710,9 @@ pub fn columns_with_unique_ids(unique_ids: &[i64]) -> Vec<tidb_expr::column::Col
 }
 
 impl PhysicalProperty {
-    /// `property.NewPhysicalProperty`: a required order over `cols`, all in
+    /// Go `NewPhysicalProperty`: a required order over `cols`, all in
     /// the same direction.
     pub fn new(
-        task_tp: TaskType,
-        cols: &[tidb_expr::column::Column],
-        desc: bool,
-        expected_cnt: f64,
-        enforced: bool,
-    ) -> Self {
-        Self {
-            sort_items: cols.iter().map(|col| SortItem::new(col.clone(), desc)).collect(),
-            task_tp,
-            expected_cnt,
-            can_add_enforcer: enforced,
-            mpp_partition_cols: Vec::new(),
-            mpp_partition_tp: MppPartitionType::default(),
-            sort_items_for_partition: Vec::new(),
-            cte_producer_status: CteProducerStatus::default(),
-            vector_prop: VectorProperty::default(),
-            no_cop_push_down: false,
-            advisory_sort_items: Vec::new(),
-            index_join_prop: None,
-            partial_order_info: None,
-            skip_scan_info: None,
-        }
-    }
-
-    /// Go `NewPhysicalProperty`, retaining complete column values.
-    pub fn new_physical_property(
         task_tp: TaskType,
         cols: &[tidb_expr::column::Column],
         desc: bool,
@@ -836,19 +812,6 @@ impl PhysicalProperty {
     /// Go `IsFlashProp`.
     pub const fn is_flash_prop(&self) -> bool {
         matches!(self.task_tp, TaskType::Mpp)
-    }
-
-    /// Go `GetAllPossibleChildTaskTypes`.
-    pub fn get_all_possible_child_task_types(&self) -> Vec<TaskType> {
-        if self.task_tp == TaskType::Root {
-            vec![
-                TaskType::CopSingleRead,
-                TaskType::CopMultiRead,
-                TaskType::Root,
-            ]
-        } else {
-            vec![self.task_tp]
-        }
     }
 
     /// `IsSortItemEmpty`: whether the order property is empty.

@@ -4,7 +4,8 @@ use tidb_datatype::Datum;
 use tidb_lightning_backend_encode::{EncodingConfig, Encoder};
 use tidb_lightning_verification::{KvChecksum, KvPair};
 
-use crate::allocator::{AllocatorType, PanickingAllocators};
+use crate::allocator::PanickingAllocators;
+use tidb_autoid::AllocatorType;
 use crate::base::{BaseKVEncoder, EncodeError};
 
 /// Go `Pairs`: one or more encoded rows' KV pairs.
@@ -77,7 +78,7 @@ impl TableKVEncoder {
     }
 
     /// Go `GetEncoderIncrementalID`.
-    pub fn incremental_id(&mut self, id: i64) -> i64 {
+    pub fn get_encoder_incremental_id(&mut self, id: i64) -> i64 {
         self.base.auto_id_fn.apply(id)
     }
 
@@ -116,7 +117,7 @@ impl TableKVEncoder {
             base.eval_generated_columns(&mut record)
                 .map_err(|(column, error)| base.log_eval_gen_expr_failed(&column, error))?;
         }
-        let pairs = base.record_to_kv(&record, record_id, row_id)?;
+        let pairs = base.record_2_kv(&record, record_id, row_id)?;
         Ok(Pairs { pairs })
     }
 }

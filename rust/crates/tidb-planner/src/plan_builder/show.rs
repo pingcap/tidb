@@ -432,7 +432,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // Go `proj.SetOutputNames(np.OutputNames())`: the Show's columns lead
         // the stacked plan's names.
         let names = plan.output_names().iter().take(columns.len()).cloned().collect();
-        let exprs = columns.iter().cloned().map(Expression::Column).collect();
+        let exprs = tidb_expr::column::column_2_exprs(&columns);
         let mut projected = columns;
         for column in &mut projected {
             column.unique_id = self.column_ids.alloc();

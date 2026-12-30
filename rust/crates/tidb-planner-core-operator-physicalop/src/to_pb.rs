@@ -142,7 +142,7 @@ impl expr_to_pb::PushDownContext for PushDownCtx<'_, '_> {
     fn expr_string(&self, expr: &Expression) -> String {
         expression_string(self.ctx, expr)
     }
-    fn group_concat_max_len(&self) -> u64 {
+    fn get_group_concat_max_len(&self) -> u64 {
         self.ctx.group_concat_max_len
     }
 }
@@ -762,7 +762,7 @@ impl PhysicalHashJoin {
     /// both children's schemas.
     #[inline(never)] // one frame per operator: this recurses through the plan
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
-        use tidb_planner_core_base::LogicalJoinType;
+        use tidb_planner_core_base::JoinType;
 
         if !self.left_join_keys.is_empty() && !self.na_equal_conditions.is_empty() {
             return Err(PlanError::internal("join key and na join key can not both exist"));
@@ -800,7 +800,7 @@ impl PhysicalHashJoin {
         // for example, treat `null` as true.
         if matches!(
             self.join_type,
-            LogicalJoinType::AntiSemi | LogicalJoinType::AntiLeftOuterSemi | LogicalJoinType::LeftOuterSemi
+            JoinType::AntiSemi | JoinType::AntiLeftOuterSemi | JoinType::LeftOuterSemi
         ) {
             for condition in &self.other_conditions {
                 if tidb_expr::expression::is_eq_cond_from_in(condition) {
@@ -816,13 +816,13 @@ impl PhysicalHashJoin {
         let other_eq_conditions = expressions_to_pb_list(ctx, &other_eq_conditions_from_in, &merged)?;
 
         let pb_join_type = match self.join_type {
-            LogicalJoinType::LeftOuter => tipb::JoinType::TypeLeftOuterJoin,
-            LogicalJoinType::RightOuter => tipb::JoinType::TypeRightOuterJoin,
-            LogicalJoinType::FullOuter => tipb::JoinType::TypeFullOuterJoin,
-            LogicalJoinType::Semi => tipb::JoinType::TypeSemiJoin,
-            LogicalJoinType::AntiSemi => tipb::JoinType::TypeAntiSemiJoin,
-            LogicalJoinType::LeftOuterSemi => tipb::JoinType::TypeLeftOuterSemiJoin,
-            LogicalJoinType::AntiLeftOuterSemi => tipb::JoinType::TypeAntiLeftOuterSemiJoin,
+            JoinType::LeftOuter => tipb::JoinType::TypeLeftOuterJoin,
+            JoinType::RightOuter => tipb::JoinType::TypeRightOuterJoin,
+            JoinType::FullOuter => tipb::JoinType::TypeFullOuterJoin,
+            JoinType::Semi => tipb::JoinType::TypeSemiJoin,
+            JoinType::AntiSemi => tipb::JoinType::TypeAntiSemiJoin,
+            JoinType::LeftOuterSemi => tipb::JoinType::TypeLeftOuterSemiJoin,
+            JoinType::AntiLeftOuterSemi => tipb::JoinType::TypeAntiLeftOuterSemiJoin,
             _ => tipb::JoinType::TypeInnerJoin,
         };
 

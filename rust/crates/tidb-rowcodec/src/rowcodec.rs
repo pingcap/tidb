@@ -107,7 +107,7 @@ impl Handle {
     }
 }
 
-/// Checksum policy accepted by [`encode_row_with_checksum`].
+/// Checksum policy accepted by [`encode_row`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RowChecksumPolicy {
     /// Do not append checksum bytes.
@@ -308,35 +308,9 @@ impl From<CodecError> for RowPackageError {
     }
 }
 
-/// Encodes a typed new-format row without a checksum.
+/// Go `(*Encoder).Encode` with its `appendColVal` and `encodeRowCols`:
+/// appends a new-format row, with the checksum that `checksum` asks for.
 pub fn encode_row(
-    timezone: Option<&SessionTimeZone>,
-    column_ids: &[i64],
-    values: &[Datum],
-    buffer: &mut Vec<u8>,
-) -> Result<(), RowPackageError> {
-    encode_row_with_checksum(
-        timezone,
-        column_ids,
-        values,
-        &RowChecksumPolicy::None,
-        buffer,
-    )
-}
-
-/// Encodes a typed new-format row and applies the requested checksum policy.
-pub fn encode_row_with_checksum(
-    timezone: Option<&SessionTimeZone>,
-    column_ids: &[i64],
-    values: &[Datum],
-    checksum: &RowChecksumPolicy,
-    buffer: &mut Vec<u8>,
-) -> Result<(), RowPackageError> {
-    encode_row_with_values(timezone, column_ids, values, checksum, buffer)
-}
-
-/// Encodes a row whose datums may borrow their payloads.
-pub fn encode_row_with_values(
     timezone: Option<&SessionTimeZone>,
     column_ids: &[i64],
     values: &[impl Borrow<Datum>],
@@ -514,22 +488,7 @@ fn encode_value_datum(
 
 /// Decodes present and explicit-NULL columns into a map. Missing columns are
 /// omitted, matching Go `DatumMapDecoder`.
-pub fn decode_row_to_map(
-    row_data: &[u8],
-    columns: &[ColumnInfo],
-    timezone: Option<&SessionTimeZone>,
-    output: &mut BTreeMap<i64, Datum>,
-) -> Result<(), RowPackageError> {
-    decode_row_to_map_with_fields(
-        row_data,
-        columns.iter().map(|column| (column.id, &column.field_type)),
-        timezone,
-        output,
-    )
-}
-
-/// Decodes a row into an existing map using borrowed field metadata.
-pub fn decode_row_to_map_with_fields<'a>(
+pub fn decode_row_to_map<'a>(
     row_data: &[u8],
     fields: impl IntoIterator<Item = (i64, &'a FieldType)>,
     timezone: Option<&SessionTimeZone>,
@@ -1067,17 +1026,9 @@ fn checksum_datum_type_error(
     field_type: FieldTypeCode,
     expected: &'static str,
 ) -> RowPackageError {
-    let field_type = match field_type {
-        FieldTypeCode::Timestamp => "timestamp",
-        FieldTypeCode::Datetime => "datetime",
-        FieldTypeCode::Date => "date",
-        FieldTypeCode::NewDate => "newdate",
-        FieldTypeCode::NewDecimal => "decimal",
-        _ => "unknown",
-    };
     RowPackageError::ChecksumDatumType {
         datum: datum.string(),
-        field_type,
+        field_type: tidb_datatype::type_str(field_type),
         expected,
     }
 }

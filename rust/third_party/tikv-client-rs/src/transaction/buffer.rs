@@ -324,7 +324,7 @@ impl Buffer {
     pub fn get_primary_key(&self) -> Option<Key> {
         self.primary_key.clone().or_else(|| {
             self.memdb
-                .managed_pipelined_metadata()
+                .flush_metadata()
                 .primary_key
                 .map(Key::from)
         })
@@ -332,7 +332,7 @@ impl Buffer {
 
     /// Whether [`Self::get_primary_key`] names one, without copying it.
     pub(crate) fn has_primary_key(&self) -> bool {
-        self.primary_key.is_some() || self.memdb.managed_pipelined_metadata().primary_key.is_some()
+        self.primary_key.is_some() || self.memdb.flush_metadata().primary_key.is_some()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -423,7 +423,7 @@ impl Buffer {
 
     fn memdb_flags(&self, key: &Key) -> KeyFlags {
         self.memdb
-            .get_flags_readonly(&self.logical_key(key))
+            .get_flags(&self.logical_key(key))
             .unwrap_or_default()
     }
 
@@ -485,7 +485,7 @@ impl Buffer {
 
     /// Lock the given key if necessary.
     pub fn lock(&mut self, key: Key) {
-        self.lock_with_returned_value(key, false, None)
+        self.lock_with_returned_value(key, false, true)
             .expect("exclusive lock cannot violate lock-mode invariants");
     }
 
@@ -493,27 +493,26 @@ impl Buffer {
         &mut self,
         key: Key,
         shared: bool,
-        returned: Option<&crate::ReturnedValue>,
+        value_exists: bool,
     ) -> std::result::Result<(), &'static str> {
-        self.lock_with_returned_value_inner(key, shared, returned, false)
+        self.lock_with_returned_value_inner(key, shared, value_exists, false)
     }
 
     pub(crate) fn lock_with_returned_value_for_upgrade(
         &mut self,
         key: Key,
-        returned: Option<&crate::ReturnedValue>,
+        value_exists: bool,
     ) -> std::result::Result<(), &'static str> {
-        self.lock_with_returned_value_inner(key, false, returned, true)
+        self.lock_with_returned_value_inner(key, false, value_exists, true)
     }
 
     fn lock_with_returned_value_inner(
         &mut self,
         key: Key,
         shared: bool,
-        returned: Option<&crate::ReturnedValue>,
+        value_exists: bool,
         allow_shared_upgrade: bool,
     ) -> std::result::Result<(), &'static str> {
-        let returned_exists = returned.map(|value| value.exists);
         // LockContext returns values at for_update_ts to TiDB's lock cache.
         // They cannot populate the snapshot cache, which reads at start_ts.
         if shared {
@@ -530,7 +529,6 @@ impl Buffer {
         let effective_shared =
             shared && (!current_flags.has_locked() || current_flags.has_locked_in_share_mode());
         let logical_key = self.logical_key(&key);
-        let value_exists = returned_exists.unwrap_or(true);
         let value_flag = if value_exists {
             FlagsOp::SetKeyLockedValueExists
         } else {
@@ -557,7 +555,7 @@ impl Buffer {
     /// the primary key; an exclusive primary must already exist.
     #[cfg(test)]
     pub(crate) fn lock_shared(&mut self, key: Key) -> std::result::Result<(), &'static str> {
-        self.lock_with_returned_value(key, true, None)
+        self.lock_with_returned_value(key, true, true)
     }
 
     #[cfg(test)]
@@ -620,7 +618,7 @@ impl Buffer {
         let logical_key = self.logical_key(key);
         let preserve_constraint = self
             .memdb
-            .get_flags_readonly(&logical_key)
+            .get_flags(&logical_key)
             .is_ok_and(KeyFlags::has_need_constraint_check_in_prewrite);
         let mut operations = vec![
             FlagsOp::DelKeyLocked,
@@ -653,7 +651,7 @@ impl Buffer {
             .is_ok_and(|value| value.is_empty())
             && self
                 .memdb
-                .get_flags_readonly(&logical_key)
+                .get_flags(&logical_key)
                 .is_ok_and(|flags| !flags.has_presume_key_not_exists());
         let result = if was_plain_tombstone {
             self.memdb.set(&logical_key, &value)
@@ -734,7 +732,7 @@ impl Buffer {
         options: MutationOptions,
     ) -> Result<()> {
         let logical_key = self.logical_key(key);
-        if self.memdb.get_flags_readonly(&logical_key).is_err() {
+        if self.memdb.get_flags(&logical_key).is_err() {
             return Err(crate::Error::StringError(
                 "mutation options require an existing buffered mutation".to_owned(),
             ));
@@ -816,7 +814,7 @@ where
     F: FnOnce(BoundRange, u32) -> Fut,
     Fut: Future<Output = Result<Vec<KvPair>>>,
 {
-    if memdb.is_some_and(MemDb::is_managed_pipelined) {
+    if memdb.is_some_and(MemDb::is_pipelined) {
         return Err(crate::Error::StringError(
             "pipelined memdb does not support Iter".to_owned(),
         ));
@@ -1102,14 +1100,7 @@ mod tests {
         // locks the key in the MemDB and stages no value.
         let key: Key = b"record".to_vec().into();
         let mut buffer = Buffer::new(true);
-        let returned = crate::ReturnedValue {
-            value: b"new".to_vec(),
-            exists: true,
-            ..Default::default()
-        };
-        buffer
-            .lock_with_returned_value(key.clone(), false, Some(&returned))
-            .unwrap();
+        buffer.lock_with_returned_value(key.clone(), false, true).unwrap();
         assert!(buffer.memdb_flags(&key).has_locked());
         assert_eq!(buffer.local_value(&key), None);
     }

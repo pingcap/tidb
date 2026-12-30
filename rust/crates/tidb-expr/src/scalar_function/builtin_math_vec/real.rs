@@ -46,7 +46,7 @@ pub(super) fn eval(
         }),
         Log2Args => binary::<false>(function, ctx, input, output, |base, value| {
             if base <= 0.0 || base == 1.0 || value <= 0.0 {
-                warn_invalid_log(ctx);
+                crate::math_fn::warn_invalid_log(ctx);
                 Ok(None)
             } else {
                 Ok(Some(
@@ -134,20 +134,13 @@ fn outside_unit_interval(value: f64) -> bool {
     value < -1.0 || value > 1.0
 }
 
-fn warn_invalid_log(ctx: &dyn Columns) {
-    ctx.append_go_warning(
-        &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
-        "Invalid argument for logarithm",
-    );
-}
-
 fn logarithm(
     ctx: &dyn Columns,
     argument: f64,
     compute: impl Fn(f64) -> f64,
 ) -> Result<Option<f64>, EvalError> {
     if argument <= 0.0 {
-        warn_invalid_log(ctx);
+        crate::math_fn::warn_invalid_log(ctx);
         Ok(None)
     } else {
         Ok(Some(compute(argument)))

@@ -23,7 +23,7 @@ use tikv_client::interceptor::{
 };
 use tikv_client::retry::{context_with_txn_start_ts, txn_start_ts_from_context};
 use tikv_client::trace::{
-    current_trace_context, with_trace_context, with_trace_context_sync, TraceContext,
+    current_trace_context, with_trace_context, with_trace_context_blocking, TraceContext,
 };
 use tikv_client::util::{context_with_exec_details, exec_details_from_context, ExecDetails};
 use tokio::sync::oneshot;
@@ -51,7 +51,7 @@ fn check_handoff(nested: bool) {
                     background_rpc_cancellation().is_some(),
                 );
                 let inner = context_with_txn_start_ts(&TraceContext::new(), 73);
-                with_trace_context_sync(inner, || {
+                with_trace_context_blocking(inner, || {
                     send.send(initial).ok().unwrap();
                     // Resume the first stack while the second scope is still live.
                     proc::block_on(wait).unwrap();
@@ -108,7 +108,7 @@ fn parked_client_scopes_stay_with_their_goroutine() {
 fn plain_thread_keeps_poll_local_behavior() {
     super::super::store_runtime().unwrap();
     assert!(!proc::is_goroutine());
-    with_trace_context_sync(context_with_txn_start_ts(&TraceContext::new(), 19), || {
+    with_trace_context_blocking(context_with_txn_start_ts(&TraceContext::new(), 19), || {
         assert_eq!(
             txn_start_ts_from_context(&current_trace_context()),
             Some(19)
@@ -130,11 +130,11 @@ fn repeated_handoffs_release_completed_requests() {
             // the next iteration retains this request and all of its parents.
             let ctx = context_with_exec_details(&current_trace_context(), details);
             let (release, wait) = oneshot::channel();
-            let sibling = with_trace_context_sync(ctx, || {
+            let sibling = with_trace_context_blocking(ctx, || {
                 let (ready, parked) = oneshot::channel();
                 let sibling = proc::spawn_local(STACK, move || {
                     let inner = context_with_txn_start_ts(&current_trace_context(), 73);
-                    with_trace_context_sync(inner, || {
+                    with_trace_context_blocking(inner, || {
                         ready.send(()).unwrap();
                         proc::block_on(wait).unwrap();
                     });

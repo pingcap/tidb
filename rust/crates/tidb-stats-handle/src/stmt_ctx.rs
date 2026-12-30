@@ -21,25 +21,15 @@
 use std::collections::HashMap;
 use tidb_goruntime::chan::Receiver;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tidb_sessionctx::{StmtContext, StmtContextData};
 use tidb_stats::Table;
 use tidb_stats_handle_syncload::sync_load::SyncLoadOutcome;
 use crate::StatsHandle;
 
-/// Go `StmtCtx.StatsLoad`: the synchronous statistics loads one statement
-/// waits for.
-pub struct PendingStatisticsLoad {
-    /// Go `StatsLoad.ResultCh`.
-    pub receivers: Vec<Receiver<SyncLoadOutcome>>,
-    /// Go `StatsLoad.NeededItems`.
-    pub items: Vec<tidb_model::StatsLoadItem>,
-    /// Go `StatsLoad.Timeout`.
-    pub timeout: Duration,
-    /// Go `StatsLoad.LoadStartTime`.
-    pub started: Instant,
-}
+/// [`tidb_sessionctx::PendingStatisticsLoad`], typed.
+pub type PendingStatisticsLoad = tidb_sessionctx::PendingStatisticsLoad<Vec<Receiver<SyncLoadOutcome>>>;
 
 /// The statement context's statistics, typed.
 pub trait StatsStmtCtx {

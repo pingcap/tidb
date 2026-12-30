@@ -1738,53 +1738,42 @@ fn format_number_text(
     })
 }
 
-/// Rounds a typed numeric spelling half up, then adds the locale separators.
-/// Only the prefix retained at the clamped precision participates in the carry.
+/// Go `builtinFormatWithLocaleSig`'s `GetFormatFunc`: `number` rounded to the
+/// clamped precision, with the locale's separators.
 pub(crate) fn append_format_number(
     number: &mut Vec<u8>,
     precision: i64,
     style: tidb_mysql::locale::LocaleFormatStyle,
     output: &mut Vec<u8>,
 ) {
-    let precision = precision.clamp(0, FORMAT_MAX_DECIMALS) as usize;
-    let sign = usize::from(number.first() == Some(&b'-'));
-    let fraction = if number.get(sign).is_some_and(u8::is_ascii_digit) {
-        let mut point = memchr::memchr(b'.', number).unwrap_or(number.len());
-        let mut end = number.len().min(point + 1 + precision);
-        if number.get(end).is_some_and(|&digit| digit >= b'5') {
-            let mut carry = true;
-            for digit in number[sign..end].iter_mut().rev() {
-                match *digit {
-                    b'.' => {}
-                    b'9' => *digit = b'0',
-                    _ => {
-                        *digit += 1;
-                        carry = false;
-                        break;
-                    }
-                }
-            }
-            if carry {
-                number.insert(sign, b'1');
-                point += 1;
-                end += 1;
-            }
-        }
-        if sign != 0 {
-            output.push(b'-');
-        }
-        style.append_grouped_integer(&number[sign..point], output);
-        &number[(point + 1).min(end)..end]
-    } else {
-        // Go FormatByLocale treats NaN and infinities as unsigned zero.
-        output.push(b'0');
-        &[]
+    let precision = precision.clamp(0, FORMAT_MAX_DECIMALS);
+    round_format_args(number, precision as usize);
+    let number = std::str::from_utf8(number).expect("a numeric spelling is ASCII");
+    style.append_number(number, precision as u64, output);
+}
+
+/// Go `roundFormatArgs`: rounds the spelling half up at `max_num_decimals`.
+/// The digits past it stay, for the formatter to drop.
+fn round_format_args(number: &mut Vec<u8>, max_num_decimals: usize) {
+    let Some(point) = memchr::memchr(b'.', number) else {
+        return;
     };
-    if precision != 0 {
-        output.extend_from_slice(style.decimal_point.as_bytes());
-        output.extend_from_slice(fraction);
-        output.resize(output.len() + precision - fraction.len(), b'0');
+    let end = point + 1 + max_num_decimals;
+    if number.get(end).is_none_or(|&digit| digit < b'5') {
+        return;
     }
+    let sign = usize::from(number[0] == b'-');
+    for digit in number[sign..end].iter_mut().rev() {
+        match *digit {
+            b'.' => {}
+            b'9' => *digit = b'0',
+            _ => {
+                *digit += 1;
+                return;
+            }
+        }
+    }
+    number.insert(sign, b'1');
 }
 
 /// `CHAR(n1, n2, ...)` (parser-renamed `CHAR_FUNC`) ported from

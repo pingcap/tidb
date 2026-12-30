@@ -23,6 +23,7 @@
 use std::sync::Arc;
 
 use tidb_gocontext::Context;
+use tidb_kv::kv_storage::Storage;
 use tidb_model::{DBInfo, PolicyInfo, TableInfo};
 use tidb_sqlescape::SqlArg;
 
@@ -35,65 +36,6 @@ pub enum GlueClient {
     Clp,
     /// Go `ClientSql`: a BRIE statement.
     Sql,
-}
-
-/// Go `kv.Snapshot`: reads of the cluster at one timestamp.
-pub trait KvSnapshot: Send {
-    /// Go `Get`: `None` for a missing key.
-    ///
-    /// # Errors
-    /// The read error.
-    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>>;
-    /// Go `Iter` over `[start, end)`, up to `limit` pairs.
-    ///
-    /// # Errors
-    /// The read error.
-    fn scan(&mut self, start: &[u8], end: &[u8], limit: Option<usize>) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
-}
-
-/// Go `kv.Storage` and `tikv.Storage` of the cluster BR works on.
-pub trait Storage: Send + Sync {
-    /// Go `tikv.Storage`: the TiKV store.
-    fn tikv(&self) -> &tidb_kv::driver::tikv_store::TikvStore;
-    /// Go `GetSnapshot(kv.NewVersion(ts))`.
-    fn get_snapshot(&self, ts: u64) -> Box<dyn KvSnapshot>;
-    /// Go `CurrentVersion(kv.GlobalTxnScope)`.
-    ///
-    /// # Errors
-    /// PD's error.
-    fn current_version(&self) -> Result<u64>;
-    /// Go `GetClient`: the coprocessor client.
-    fn get_client(&self) -> Arc<dyn tidb_kv::Client>;
-    /// Go `GetCodec().GetKeyspaceID()`: `NullspaceID` without a keyspace.
-    fn keyspace_id(&self) -> u32;
-    /// Go `GetCodec().GetKeyspace()`: the keyspace's key prefix, empty
-    /// without one.
-    fn keyspace_prefix(&self) -> Vec<u8>;
-    /// Go `GetCodec().GetAPIVersion()`.
-    fn api_version(&self) -> i32;
-    /// Go `GetCodec().EncodeRange`: the range in the store's key space.
-    fn encode_range(&self, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let prefix = self.keyspace_prefix();
-        if prefix.is_empty() {
-            return (start.to_vec(), end.to_vec());
-        }
-        let encode = |k: &[u8]| [prefix.as_slice(), k].concat();
-        let end = if end.is_empty() {
-            // The keyspace's range ends at the next keyspace prefix.
-            let mut next = prefix.clone();
-            for i in (0..next.len()).rev() {
-                if next[i] < 0xff {
-                    next[i] += 1;
-                    next.truncate(i + 1);
-                    break;
-                }
-            }
-            next
-        } else {
-            encode(end)
-        };
-        (encode(start), end)
-    }
 }
 
 /// Go `prealloctableid.Allocator`: `meta.Mutator`'s global ID counter.

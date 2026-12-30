@@ -15,25 +15,9 @@
 //! `pkg/executor/union_scan.go`: `UnionScanExec` -- the operator that makes a
 //! transaction see its own uncommitted writes.
 //!
-//! # Completeness
-//!
-//! Every production symbol of the Go file is present: `UnionScanExec` (:38),
-//! `Open` (:75), `open` (:85), `Next` (:139), `Close` (:190), `getOneRow`
-//! (:201), `getSnapshotRow` (:242), `getAddedRow` (:283), `compareExec` (:294)
-//! and `compareExec.compare` (:310).
-//!
-//! ONE part of `open` is a boundary rather than a port: the type switch at
-//! :117-130 that picks WHICH memory reader supplies the added rows. It
-//! dispatches on `*TableReaderExecutor` / `*IndexReaderExecutor` /
-//! `*IndexLookUpExecutor` / `*IndexMergeReaderExecutor` / `*MPPGather` and
-//! calls `buildMemTableReader` / `buildMemIndexReader` /
-//! `buildMemIndexLookUpReader` / `buildMemIndexMergeReader`, all of which live
-//! in `pkg/executor/mem_reader.go` and read private fields (`x.kvRanges`) of
-//! executors that are not ported. The cursor those builders produce is
-//! therefore a constructor input here -- see [`UnionScanExec::new`] -- and
-//! [`crate::mem_reader`] is where the readers themselves already live. So:
-//! this module lands the MERGE complete, and names its one builder-shaped
-//! hole.
+//! `open` asks [`crate::mem_reader`] for the reader of the transaction's own
+//! rows that fits the reader below ([`BuildAddedRows`], Go's type switch at
+//! :117-130).
 //!
 //! # What the merge actually is
 //!
@@ -117,58 +101,11 @@
 //! the child's order, the added iterator's order, and `compare`.
 //!
 //! `memBuf.RLock()`/`RUnlock()` (:109, :140) guard the membuffer against a
-//! concurrent writer on the same transaction. Not modelled: this tier hands
-//! the buffer in through [`MemBufferSnapshotGetter`] and
-//! [`crate::mem_reader::MemRowsIter`], both `&self`, so there is no shared
-//! mutable buffer to lock.
-//!
-//! # Narrowings, every one named
-//!
-//! * **`kv.MemBuffer.SnapshotGetter()`** (`pkg/kv/kv.go:224`, implemented in
-//!   `pkg/store/driver/txn/unionstore_driver.go:138`) is
-//!   [`MemBufferSnapshotGetter`]. `us.memBuf` itself (:41) is only ever used
-//!   for `RLock`/`RUnlock`, so it has no counterpart.
-//! * **`buildMemTableReader` / `buildMemIndexReader` /
-//!   `buildMemIndexLookUpReader` / `buildMemIndexMergeReader`** and the
-//!   `reader.(type)` switch (:117-130), including the
-//!   `SelectionExec` unwrap at :91 and the
-//!   `fmt.Errorf("unexpected union scan children:%T")` default (:129): the
-//!   added-rows cursor is a constructor input. See "Completeness" above.
-//! * **`table.CastValue(ctx, datum, col, false, true)`** (:167) is
-//!   [`crate::driver::write_cast::cast_table_value`], which already models Go's
-//!   `forceIgnoreTruncate` switch and names this call site.
-//! * **`table.GetZeroValue`** (:173) is [`crate::bad_null::zero_value`].
-//! * **`Column.EvalVirtualColumn`** (:161) is `col.VirtualExpr.Eval(ctx, row)`
-//!   in Go (`pkg/expression/column.go`); here it is
-//!   [`tidb_expr::expression::Expression::eval`] over
-//!   [`tidb_expr::column::Column::virtual_expr`], which is the same call.
-//! * **`us.table.RecordPrefix()`** (:270) is a `table.Table`; this tier takes
-//!   the physical table id instead and encodes with
-//!   `tablecodec::encode_row_key_with_handle`, which produces the same bytes
-//!   as `EncodeRecordKey(t{id}_r, handle)`.
-//! * `tracing.StartRegionEx` / `trace.StartRegion` (:76, :95) are
-//!   instrumentation; not ported.
-//! * `us.partitionIDMap` (:68) and `us.keepOrder` (:70) are declared here but
-//!   READ only by `mem_reader.go`'s builders (`buildMemIndexReader` etc.).
-//!   They are kept as fields so the struct is complete, and
-//!   [`UnionScanExec::keep_order`] / [`UnionScanExec::partition_id_map`]
-//!   expose them to whoever builds the cursor.
-//!
-//! # Tests
-//!
-//! Upstream `pkg/executor/union_scan_test.go` is entirely `testkit` SQL
-//! (`TestUnionScanForMemBufferReader`, `TestIssue53951`, `TestIssue28073`,
-//! `TestIssue32422`, `TestSnapshotWithConcurrentWrite`) -- it drives a real
-//! session and store, which this tier has no counterpart for, so it cannot be
-//! transcreated row-for-row. `compareExec` has no unit test anywhere in the
-//! tree. The tests below are therefore WRITTEN, and each one pins a rule this
-//! header quotes a Go line for: the tie-goes-to-added rule (:223), the
-//! key-based suppression (:275), the `cacheTable` short circuit (:243), the
-//! refill loop's empty-chunk stop (:255), and `compare`'s desc negation
-//! (:322/:330).
+//! concurrent writer on the same transaction. The [`MemBufferSnapshot`] read
+//! here is the statement's own copy, so there is nothing to lock.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::MutRow;
@@ -178,7 +115,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_tablecodec::table_key::encode_row_key_with_handle;
-use tidb_kv::Key;
+use tidb_kv::mem_buffer::MemBufferSnapshot;
 
 use crate::bad_null::get_zero_value;
 use tidb_table::column::cast_value;
@@ -186,46 +123,8 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
 use tidb_executor_join::joiner::eval_bool;
 use tidb_table::tables::TableHandle;
-use crate::mem_reader::{MemReaderError, MemRowsIter, RowComparator};
+use crate::mem_reader::{DefaultRowsIter, MemRowsIter};
 use crate::StmtContext;
-
-/// Go's `err` from a memory-reader call, as an [`ExecError`].
-///
-/// `union_scan.go` propagates the mem readers' error unchanged (:132, :288);
-/// the two error types are separate in Rust only because the mem readers form
-/// their own module.
-pub(crate) fn from_mem_reader_error(error: MemReaderError) -> ExecError {
-    match error {
-        MemReaderError::Eval(inner) => *inner,
-        MemReaderError::Iteration(message) => {
-            ExecError::internal(format!("union scan added rows: {message}"))
-        }
-        MemReaderError::Decode(message) => {
-            ExecError::internal(format!("union scan added rows: {message}"))
-        }
-        MemReaderError::Unsupported(reason) => ExecError::unsupported(reason),
-    }
-}
-
-/// boundary: Go `kv.MemBuffer.SnapshotGetter()` (`pkg/kv/kv.go:224`),
-/// stored as `UnionScanExec.memBufSnap` (`union_scan.go:42`).
-///
-/// "Snapshot" is the membuffer's own word for its content excluding an open
-/// staging area; it is NOT a storage snapshot. `union_scan.go` uses it for
-/// exactly one question, at :272: *is there an entry for this record key?*
-///
-/// The value is returned rather than a bare bool so an implementation cannot
-/// quietly decide what a TOMBSTONE means. Go's rule at :272-276 is
-/// `err == nil` -> drop the snapshot row, and a delete's empty-valued entry
-/// satisfies that: the committed row must vanish. An implementation that
-/// reported `Ok(None)` for a tombstone would resurrect deleted rows, which is
-/// why this contract is written down here.
-pub trait MemBufferSnapshotGetter: Send {
-    /// Go `kv.Getter.Get(ctx, key)`. `Ok(None)` is Go's `kv.ErrNotExist`;
-    /// `Ok(Some(bytes))` is Go's `err == nil`, tombstones (empty `bytes`)
-    /// included.
-    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, ExecError>;
-}
 
 /// Go `compareExec` (`union_scan.go:294`): the order a union scan must merge
 /// in.
@@ -286,30 +185,6 @@ impl CompareExec {
     }
 }
 
-/// `compareExec` IS the comparator `mem_reader.go`'s `keepOrder &&
-/// needExtraSorting` sort uses -- Go reaches it through the embedded
-/// `compareExec` on the `UnionScanExec` the builders are handed
-/// (`mem_reader.go:100`, `:406`). With this file ported, the trait's one real
-/// implementation is right here.
-impl RowComparator for CompareExec {
-    fn compare(&self, left: &[Datum], right: &[Datum]) -> Result<Ordering, MemReaderError> {
-        CompareExec::compare(self, left, right).map_err(MemReaderError::from)
-    }
-}
-
-/// Go `*model.ColumnInfo` as `UnionScanExec.columns` (:46) uses it: the column
-/// id that identifies `ExtraPhysTblID`, and the type/flags/name that the
-/// virtual-column cast at :167-174 needs.
-#[derive(Clone, Debug)]
-pub struct UnionScanColumn {
-    /// Go `ColumnInfo.ID`, compared against `model.ExtraPhysTblID` at :103.
-    pub id: i64,
-    /// Go `ColumnInfo.Name.O`, only used to name a cast failure.
-    pub name: String,
-    /// Go `ColumnInfo.FieldType`, carrying the flags read at :172.
-    pub field_type: FieldType,
-}
-
 /// Go `UnionScanExec` (:38): "merges the rows from dirty table and the rows
 /// from distsql request."
 pub struct UnionScanExec<C: Columns> {
@@ -317,18 +192,17 @@ pub struct UnionScanExec<C: Columns> {
     meta: ExecutorMeta,
     /// Go `Children(0)`, the snapshot side.
     child: Box<dyn Executor>,
-    /// Go `memBufSnap` (:42).
-    mem_buf_snap: Box<dyn MemBufferSnapshotGetter>,
-    /// Go `addedRowsIter` (:49). See "Completeness" for why it arrives built.
+    /// Go `memBufSnap` (:42). A deleted key's entry is an empty value, which
+    /// drops the committed row as an updated one does.
+    mem_buf_snap: Arc<MemBufferSnapshot>,
+    /// Go `addedRowsIter` (:49), which `open` builds.
     added_rows_iter: Box<dyn MemRowsIter>,
-    build_added_rows: Option<BuildAddedRows>,
+    build_added_rows: BuildAddedRows,
     /// Go `conditionsWithVirCol` (:45), evaluated at :178.
     ///
     /// Go `conditions` (:44) is handed to the mem readers instead and is never
     /// read by this file; it belongs to the cursor above.
     conditions_with_vir_col: Vec<Expression>,
-    /// Go `columns` (:46).
-    columns: Vec<UnionScanColumn>,
     /// Go `table` (:47), narrowed to the physical id its `RecordPrefix()`
     /// encodes.
     table_record_id: i64,
@@ -340,12 +214,8 @@ pub struct UnionScanExec<C: Columns> {
     cache_table: bool,
     /// Go `physTblIDIdx` (:65), `-1` when unused.
     phys_tbl_id_idx: i64,
-    /// Go `partitionIDMap` (:68).
-    partition_id_map: BTreeSet<i64>,
-    /// Go `keepOrder` (:70).
-    keep_order: bool,
     /// Go embedded `compareExec` (:71).
-    compare_exec: CompareExec,
+    compare_exec: Arc<CompareExec>,
     /// Go `cursor4AddRows` (:50). `None` is Go's nil.
     cursor4_add_rows: Option<Vec<Datum>>,
     /// Go `snapshotRows` (:51).
@@ -363,12 +233,10 @@ pub struct UnionScanExec<C: Columns> {
     stmt: StmtContext,
 }
 
-/// Everything [`UnionScanExec::new`] needs; the Go builder
-/// (`pkg/executor/builder.go:1473` `buildUnionScanExec`) fills the same set.
 /// Go `UnionScanExec.open`'s `buildMem*Reader(us, x).getMemRowsIter(ctx)`
 /// over the reader `x` below the union scan.
 pub type BuildAddedRows =
-    Box<dyn FnMut(&mut dyn Executor, &CompareExec) -> Result<Box<dyn MemRowsIter>, ExecError> + Send>;
+    Box<dyn FnMut(&mut dyn Executor, &Arc<CompareExec>) -> Result<Box<dyn MemRowsIter>, ExecError> + Send>;
 
 /// What `UnionScanExec` is built from (Go `executorBuilder.buildUnionScanFromReader`).
 pub struct UnionScanSpec<C: Columns> {
@@ -377,26 +245,18 @@ pub struct UnionScanSpec<C: Columns> {
     /// Go `Children(0)`.
     pub child: Box<dyn Executor>,
     /// Go `us.memBufSnap`.
-    pub mem_buf_snap: Box<dyn MemBufferSnapshotGetter>,
-    /// Go `us.addedRowsIter`, already built by a `mem_reader.go` builder.
-    pub added_rows_iter: Box<dyn MemRowsIter>,
+    pub mem_buf_snap: Arc<MemBufferSnapshot>,
     /// Go `open`'s `buildMem*Reader(us, reader)`: the added rows built from
-    /// the reader below once it is open, replacing `added_rows_iter`.
-    pub build_added_rows: Option<BuildAddedRows>,
+    /// the reader below once it is open.
+    pub build_added_rows: BuildAddedRows,
     /// Go `us.conditionsWithVirCol`.
     pub conditions_with_vir_col: Vec<Expression>,
-    /// Go `us.columns`.
-    pub columns: Vec<UnionScanColumn>,
     /// The physical id behind Go `us.table.RecordPrefix()`.
     pub table_record_id: i64,
     /// Go `us.virtualColumnIndex`.
     pub virtual_column_index: Vec<usize>,
     /// Go `us.cacheTable != nil`.
     pub cache_table: bool,
-    /// Go `us.partitionIDMap`.
-    pub partition_id_map: BTreeSet<i64>,
-    /// Go `us.keepOrder`.
-    pub keep_order: bool,
     /// Go the embedded `compareExec`.
     pub compare_exec: CompareExec,
     /// The expression evaluation context.
@@ -414,17 +274,14 @@ impl<C: Columns> UnionScanExec<C> {
             meta: spec.meta,
             child: spec.child,
             mem_buf_snap: spec.mem_buf_snap,
-            added_rows_iter: spec.added_rows_iter,
+            added_rows_iter: Box::new(DefaultRowsIter::default()),
             build_added_rows: spec.build_added_rows,
             conditions_with_vir_col: spec.conditions_with_vir_col,
-            columns: spec.columns,
             table_record_id: spec.table_record_id,
             virtual_column_index: spec.virtual_column_index,
             cache_table: spec.cache_table,
             phys_tbl_id_idx: -1,
-            partition_id_map: spec.partition_id_map,
-            keep_order: spec.keep_order,
-            compare_exec: spec.compare_exec,
+            compare_exec: Arc::new(spec.compare_exec),
             cursor4_add_rows: None,
             snapshot_rows: Vec::new(),
             cursor4_snapshot_rows: 0,
@@ -432,20 +289,6 @@ impl<C: Columns> UnionScanExec<C> {
             ctx: spec.ctx,
             stmt: spec.stmt,
         }
-    }
-
-    /// Go `us.keepOrder` (:70): read by `mem_reader.go`'s builders, not by
-    /// this file.
-    #[must_use]
-    pub fn keep_order(&self) -> bool {
-        self.keep_order
-    }
-
-    /// Go `us.partitionIDMap` (:68): "only required by union scan with global
-    /// index", and read by `mem_reader.go`, not by this file.
-    #[must_use]
-    pub fn partition_id_map(&self) -> &BTreeSet<i64> {
-        &self.partition_id_map
     }
 
     /// Go `us.physTblIDIdx` (:65), as computed by `open` (:101-107).
@@ -458,49 +301,38 @@ impl<C: Columns> UnionScanExec<C> {
     ///
     /// `Ok(None)` is Go's `nil, nil` -- both sides exhausted.
     fn get_one_row(&mut self) -> Result<Option<Vec<Datum>>, ExecError> {
-        let snapshot_row = self.get_snapshot_row()?;
-        let added_row = self.get_added_row()?;
+        self.get_snapshot_row()?;
+        self.get_added_row()?;
 
-        // :211-229. `isSnapshotRow` starts false, exactly as Go's zero value,
-        // so the `snapshotRow == nil` arm (:216) leaves it false.
-        let (row, is_snapshot_row) = match (snapshot_row, added_row) {
-            (snapshot, None) => (snapshot, true),
-            (None, Some(added)) => (Some(added), false),
-            (Some(snapshot), Some(added)) => {
-                // :219-228. Strictly-less keeps the snapshot row; a TIE emits
-                // the added row.
-                let ordering = self.compare_exec.compare(&snapshot, &added)?;
-                if ordering == Ordering::Less {
-                    (Some(snapshot), true)
-                } else {
-                    (Some(added), false)
-                }
-            }
-        };
-
-        // :230-232.
-        let Some(row) = row else {
-            return Ok(None);
+        // :211-229. Strictly less keeps the snapshot row; a TIE emits the
+        // added row.
+        let snapshot_row = self.snapshot_rows.get_mut(self.cursor4_snapshot_rows);
+        let is_snapshot_row = match (&snapshot_row, &self.cursor4_add_rows) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(snapshot), Some(added)) => self.compare_exec.compare(snapshot, added)? == Ordering::Less,
         };
 
         // :234-238: only the side that won advances.
-        if is_snapshot_row {
-            self.cursor4_snapshot_rows += 1;
-        } else {
-            self.cursor4_add_rows = None;
+        if !is_snapshot_row {
+            return Ok(self.cursor4_add_rows.take());
         }
-        Ok(Some(row))
+        Ok(snapshot_row.map(|row| {
+            self.cursor4_snapshot_rows += 1;
+            std::mem::take(row)
+        }))
     }
 
-    /// Go `getSnapshotRow` (:242).
-    fn get_snapshot_row(&mut self) -> Result<Option<Vec<Datum>>, ExecError> {
+    /// Go `getSnapshotRow` (:242): puts the next snapshot row, if any, at
+    /// `cursor4_snapshot_rows`.
+    fn get_snapshot_row(&mut self) -> Result<(), ExecError> {
         // :243-246. A cached table read has no storage half at all.
         if self.cache_table {
-            return Ok(None);
+            return Ok(());
         }
         // :247-249. Still inside the current batch.
         if self.cursor4_snapshot_rows < self.snapshot_rows.len() {
-            return Ok(Some(self.snapshot_rows[self.cursor4_snapshot_rows].clone()));
+            return Ok(());
         }
         // :251-252.
         self.cursor4_snapshot_rows = 0;
@@ -520,13 +352,13 @@ impl<C: Columns> UnionScanExec<C> {
             // :255. An EMPTY CHILD CHUNK ends the scan -- not an empty
             // `snapshotRows`, which only means this batch was fully shadowed.
             if buffer.num_rows() == 0 {
-                break Ok(None);
+                break Ok(());
             }
             match self.collect_visible_snapshot_rows(&buffer) {
                 Err(error) => break Err(error),
                 Ok(()) => {
                     if !self.snapshot_rows.is_empty() {
-                        break Ok(Some(self.snapshot_rows[0].clone()));
+                        break Ok(());
                     }
                 }
             }
@@ -551,24 +383,17 @@ impl<C: Columns> UnionScanExec<C> {
                 .map_err(|error| ExecError::internal(format!("{error:?}")))?,
             );
             // :265-271.
-            let check_key = if self.phys_tbl_id_idx >= 0 {
-                let table_id =
-                    row.get_int64(usize::try_from(self.phys_tbl_id_idx).map_err(|_| {
-                        ExecError::internal("union scan: negative physical table id index")
-                    })?);
-                Key::from_bytes(encode_row_key_with_handle(
-                    table_id,
-                    &snapshot_handle.record_handle(),
-                ))
+            let table_id = if self.phys_tbl_id_idx >= 0 {
+                row.get_int64(usize::try_from(self.phys_tbl_id_idx).map_err(|_| {
+                    ExecError::internal("union scan: negative physical table id index")
+                })?)
             } else {
-                Key::from_bytes(encode_row_key_with_handle(
-                    self.table_record_id,
-                    &snapshot_handle.record_handle(),
-                ))
+                self.table_record_id
             };
+            let check_key = encode_row_key_with_handle(table_id, &snapshot_handle);
             // :272-276. Present in the membuffer -> this transaction owns the
             // handle, so the COMMITTED row is dropped.
-            if self.mem_buf_snap.get(&check_key)?.is_some() {
+            if self.mem_buf_snap.get(&check_key).is_some() {
                 continue;
             }
             // :277.
@@ -578,14 +403,11 @@ impl<C: Columns> UnionScanExec<C> {
     }
 
     /// Go `getAddedRow` (:283): one-slot lookahead over `addedRowsIter`.
-    fn get_added_row(&mut self) -> Result<Option<Vec<Datum>>, ExecError> {
+    fn get_added_row(&mut self) -> Result<(), ExecError> {
         if self.cursor4_add_rows.is_none() {
-            self.cursor4_add_rows = self
-                .added_rows_iter
-                .next_row()
-                .map_err(from_mem_reader_error)?;
+            self.cursor4_add_rows = self.added_rows_iter.next()?;
         }
-        Ok(self.cursor4_add_rows.clone())
+        Ok(())
     }
 
     /// Go's virtual-column block inside `Next` (:160-176).
@@ -601,20 +423,20 @@ impl<C: Columns> UnionScanExec<C> {
                 ExecError::internal("union scan: virtual column has no generating expression")
             })?;
             let datum = virtual_expr.eval(&self.ctx, mutable_row.to_row())?;
-            let info = self.columns.get(index).ok_or_else(|| {
-                ExecError::internal("union scan: virtual column index outside column list")
-            })?;
+            // Go `us.columns[idx]`'s type and name.
+            let field_type = &self.meta.ret_field_types()[index];
+            let name = column.orig_name.rsplit('.').next().unwrap_or_default();
             // :167. Go passes `returnErr=false, forceIgnoreTruncate=true`.
             let mut cast_datum =
-                cast_value(datum, &info.field_type, &info.name, &self.stmt, true)
+                cast_value(datum, field_type, name, &self.stmt, true)
                     .map_err(|error| ExecError::Mysql(error.to_mysql_error()))?;
             // :172-174. A NOT NULL (or PreventNullInsert) column that cast to
             // NULL takes its type's zero value instead.
-            let flags = info.field_type.flags();
+            let flags = field_type.flags();
             let not_null = flags & FieldTypeFlags::NOT_NULL != 0
                 || flags & FieldTypeFlags::PREVENT_NULL_INSERT != 0;
             if not_null && matches!(cast_datum, Datum::Null) {
-                cast_datum = get_zero_value(&info.field_type);
+                cast_datum = get_zero_value(field_type);
             }
             // :175.
             mutable_row.set_datum(index, &cast_datum);
@@ -632,14 +454,12 @@ impl<C: Columns + Send> UnionScanExec<C> {
     /// The added rows could not be built.
     pub fn open_self(&mut self) -> Result<(), ExecError> {
         // :117-131. The added rows of the reader below, over its ranges.
-        if let Some(build) = self.build_added_rows.as_mut() {
-            self.added_rows_iter = build(self.child.as_mut(), &self.compare_exec)?;
-        }
+        self.added_rows_iter = (self.build_added_rows)(self.child.as_mut(), &self.compare_exec)?;
 
         // :101-107. LAST matching column wins, because Go walks backwards and
         // breaks.
         self.phys_tbl_id_idx = -1;
-        for (index, column) in self.columns.iter().enumerate().rev() {
+        for (index, column) in self.meta.schema().columns.iter().enumerate().rev() {
             if column.id == tidb_model::column::EXTRA_PHYS_TBL_ID {
                 self.phys_tbl_id_idx = i64::try_from(index).map_err(|_| {
                     ExecError::internal("union scan: physical table id column index overflow")
@@ -701,7 +521,7 @@ impl<C: Columns + Send> Executor for UnionScanExec<C> {
         self.cursor4_add_rows = None;
         self.cursor4_snapshot_rows = 0;
         self.snapshot_rows.clear();
-        self.added_rows_iter.close();
+        self.added_rows_iter = Box::new(DefaultRowsIter::default());
         self.child.close()
     }
 
@@ -728,14 +548,11 @@ impl<C: Columns + Send> Executor for UnionScanExec<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
 
     use super::*;
     use tidb_datatype::FieldTypeCode;
     use tidb_expr::column::Column;
     use tidb_exprctx::NoColumns;
-
-    use crate::mem_reader::DefaultRowsIter;
 
     fn long() -> FieldType {
         FieldType::new(FieldTypeCode::Long)
@@ -822,34 +639,17 @@ mod tests {
         tidb_planner_util::handle_cols::HandleCols::Int(tidb_planner_util::handle_cols::IntHandleCols { col })
     }
 
-    /// The membuffer keys this transaction has written.
-    struct DirtyKeys(BTreeSet<Vec<u8>>);
-
-    impl DirtyKeys {
-        fn of(table_id: i64, handles: &[i64]) -> Self {
-            DirtyKeys(
-                handles
-                    .iter()
-                    .map(|handle| {
-                        encode_row_key_with_handle(
-                            table_id,
-                            &TableHandle::Int(*handle).record_handle(),
-                        )
-                    })
-                    .collect(),
-            )
-        }
+    /// The entries a transaction wrote for `handles`: tombstones, each an
+    /// empty value, which is what makes a DELETEd committed row vanish.
+    fn dirty_keys(table_id: i64, handles: &[i64]) -> Arc<MemBufferSnapshot> {
+        let key = |handle: &i64| encode_row_key_with_handle(table_id, &TableHandle::Int(*handle));
+        Arc::new(MemBufferSnapshot::new(
+            handles.iter().map(|handle| (tidb_kv::Key::from_bytes(key(handle)), Vec::new())).collect(),
+        ))
     }
 
-    impl MemBufferSnapshotGetter for DirtyKeys {
-        fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, ExecError> {
-            if self.0.contains(key.as_bytes()) {
-                // A tombstone is an EMPTY value with NO error, which is what
-                // makes a DELETEd committed row vanish (:272-276).
-                return Ok(Some(Vec::new()));
-            }
-            Ok(None)
-        }
+    fn added_rows(rows: Vec<Vec<Datum>>) -> BuildAddedRows {
+        Box::new(move |_, _| Ok(Box::new(DefaultRowsIter::new(rows.clone()))))
     }
 
     fn compare_exec(desc: bool) -> CompareExec {
@@ -888,27 +688,12 @@ mod tests {
             let mut exec = UnionScanExec::new(UnionScanSpec {
                 meta: meta.clone(),
                 child: Box::new(BatchSource::new(self.snapshot)),
-                mem_buf_snap: Box::new(DirtyKeys::of(TABLE_ID, &self.dirty)),
-                added_rows_iter: Box::new(DefaultRowsIter::new(self.added)),
-                build_added_rows: None,
+                mem_buf_snap: dirty_keys(TABLE_ID, &self.dirty),
+                build_added_rows: added_rows(self.added),
                 conditions_with_vir_col: Vec::new(),
-                columns: vec![
-                    UnionScanColumn {
-                        id: 1,
-                        name: "h".to_owned(),
-                        field_type: long(),
-                    },
-                    UnionScanColumn {
-                        id: 2,
-                        name: "v".to_owned(),
-                        field_type: long(),
-                    },
-                ],
                 table_record_id: TABLE_ID,
                 virtual_column_index: Vec::new(),
                 cache_table: self.cache_table,
-                partition_id_map: BTreeSet::new(),
-                keep_order: true,
                 compare_exec: compare_exec(self.desc),
                 ctx: NoColumns,
                 stmt: StmtContext::for_query(),
@@ -1057,36 +842,22 @@ mod tests {
     /// `ExtraPhysTblID` column wins.
     #[test]
     fn open_finds_the_last_extra_phys_tbl_id_column() {
-        let meta = meta();
+        let mut schema = Schema::default();
+        for (unique_id, id) in [(1, tidb_model::column::EXTRA_PHYS_TBL_ID), (2, 2), (3, tidb_model::column::EXTRA_PHYS_TBL_ID)] {
+            let mut column = Column::new(unique_id, long());
+            column.id = id;
+            schema.columns.push(column);
+        }
+        let meta = ExecutorMeta::new(schema, 1, 4, 32);
         let mut exec = UnionScanExec::new(UnionScanSpec {
             meta: meta.clone(),
             child: Box::new(BatchSource::new(Vec::new())),
-            mem_buf_snap: Box::new(DirtyKeys::of(1, &[])),
-            added_rows_iter: Box::new(DefaultRowsIter::new(Vec::new())),
-            build_added_rows: None,
+            mem_buf_snap: dirty_keys(1, &[]),
+            build_added_rows: added_rows(Vec::new()),
             conditions_with_vir_col: Vec::new(),
-            columns: vec![
-                UnionScanColumn {
-                    id: tidb_model::column::EXTRA_PHYS_TBL_ID,
-                    name: "_tidb_tid".to_owned(),
-                    field_type: long(),
-                },
-                UnionScanColumn {
-                    id: 2,
-                    name: "v".to_owned(),
-                    field_type: long(),
-                },
-                UnionScanColumn {
-                    id: tidb_model::column::EXTRA_PHYS_TBL_ID,
-                    name: "_tidb_tid".to_owned(),
-                    field_type: long(),
-                },
-            ],
             table_record_id: 1,
             virtual_column_index: Vec::new(),
             cache_table: false,
-            partition_id_map: BTreeSet::new(),
-            keep_order: false,
             compare_exec: compare_exec(false),
             ctx: NoColumns,
             stmt: StmtContext::for_query(),
@@ -1094,11 +865,5 @@ mod tests {
         assert_eq!(exec.phys_tbl_id_idx(), -1, "not set before open");
         exec.open().expect("open");
         assert_eq!(exec.phys_tbl_id_idx(), 2);
-    }
-}
-
-impl MemBufferSnapshotGetter for std::sync::Arc<tidb_kv::mem_buffer::MemBufferSnapshot> {
-    fn get(&self, key: &tidb_kv::Key) -> Result<Option<Vec<u8>>, crate::ExecError> {
-        Ok(tidb_kv::mem_buffer::MemBufferSnapshot::get(self, key))
     }
 }

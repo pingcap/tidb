@@ -20,7 +20,7 @@
 //! so each case constructs the typed AST state Go's parser would produce and
 //! asserts the same restored text through [`Expr::restore`].
 
-use tidb_ast::{BinaryOp, Expr, IsTarget, MatchModifier, NodeBox, QueryStmt, SelectField, SelectStatementKind, SelectStmt, Stmt, SysVarScope, UnaryOp};
+use tidb_ast::{Op, Expr, IsTarget, MatchModifier, NodeBox, QueryStmt, SelectField, SelectStatementKind, SelectStmt, Stmt, SysVarScope, };
 use tidb_parser_format::RestoreFlags;
 
 fn column(path: &[&str]) -> Expr {
@@ -147,7 +147,7 @@ fn expresions_visitor_cover() {
     );
 
     // BinaryOperationExpr{L, R}: 2/2.
-    let mut tree = Expr::Binary(BinaryOp::Plus, Box::new(mark("l")), Box::new(mark("r")));
+    let mut tree = Expr::Binary(Op::Plus, Box::new(mark("l")), Box::new(mark("r")));
     let mut counter = MarkCounter::default();
     assert!(tidb_ast::Visitable::accept(&mut tree, &mut counter));
     assert_eq!(
@@ -186,7 +186,7 @@ fn expresions_visitor_cover() {
     // expression; the subquery body is reachable as well, which Go models
     // by walking `Sel` — its own parser keeps `Sel == R` after rewriting.
     let mut tree = Expr::CompareSubquery {
-        op: BinaryOp::Eq,
+        op: Op::Eq,
         left: Box::new(mark("l")),
         all: false,
         subquery: scalar_select(mark("sub")),
@@ -267,7 +267,7 @@ fn expresions_visitor_cover() {
     assert_eq!(counter.counts_of("markr2"), 1);
 
     // UnaryOperationExpr{V}: 1/1.
-    let mut tree = Expr::Unary(UnaryOp::Minus, Box::new(mark("v")));
+    let mut tree = Expr::Unary(Op::Minus, Box::new(mark("v")));
     let mut counter = MarkCounter::default();
     assert!(tidb_ast::Visitable::accept(&mut tree, &mut counter));
     assert_eq!(counter.counts_of("markv"), 1);
@@ -288,18 +288,18 @@ fn expresions_visitor_cover() {
 #[test]
 fn unary_operation_expr_restore() {
     let double_unary =
-        |outer: UnaryOp, inner: UnaryOp| Expr::Unary(outer, Box::new(Expr::Unary(inner, Box::new(int("1")))));
+        |outer: Op, inner: Op| Expr::Unary(outer, Box::new(Expr::Unary(inner, Box::new(int("1")))));
     let cases: Vec<(Expr, &str)> = vec![
-        (double_unary(UnaryOp::Plus, UnaryOp::Plus), "++1"),
-        (double_unary(UnaryOp::Minus, UnaryOp::Minus), "--1"),
-        (double_unary(UnaryOp::Minus, UnaryOp::Plus), "-+1"),
-        (Expr::Unary(UnaryOp::Minus, Box::new(int("1"))), "-1"),
+        (double_unary(Op::Plus, Op::Plus), "++1"),
+        (double_unary(Op::Minus, Op::Minus), "--1"),
+        (double_unary(Op::Minus, Op::Plus), "-+1"),
+        (Expr::Unary(Op::Minus, Box::new(int("1"))), "-1"),
         (
-            Expr::Unary(UnaryOp::NotKeyword, Box::new(Expr::Bool(true))),
+            Expr::Unary(Op::NotKeyword, Box::new(Expr::Bool(true))),
             "NOT TRUE",
         ),
-        (Expr::Unary(UnaryOp::BitNeg, Box::new(int("3"))), "~3"),
-        (Expr::Unary(UnaryOp::Not, Box::new(Expr::Bool(true))), "!TRUE"),
+        (Expr::Unary(Op::BitNeg, Box::new(int("3"))), "~3"),
+        (Expr::Unary(Op::NotSymbol, Box::new(Expr::Bool(true))), "!TRUE"),
     ];
     for (expr, want) in cases {
         assert_eq!(expr.restore(), want);
@@ -448,7 +448,7 @@ fn case_expr() {
         (
             None,
             vec![(
-                Expr::Binary(BinaryOp::Ne, Box::new(string("a")), Box::new(int("1"))),
+                Expr::Binary(Op::Ne, Box::new(string("a")), Box::new(int("1"))),
                 Expr::Bool(true),
             )],
             Some(Expr::Bool(false)),
@@ -474,35 +474,35 @@ fn case_expr() {
 /// `pkg/parser/ast/expressions_test.go::TestBinaryOperationExpr`.
 #[test]
 fn binary_operation_expr() {
-    let cases: [(BinaryOp, Expr, Expr, &str); 18] = [
-        (BinaryOp::Ne, string("a"), int("1"), "_UTF8MB4'a'!=1"),
-        (BinaryOp::Ne, column(&["a"]), int("1"), "`a`!=1"),
-        (BinaryOp::Lt, int("3"), int("5"), "3<5"),
-        (BinaryOp::Gt, int("10"), int("5"), "10>5"),
-        (BinaryOp::Plus, int("3"), int("5"), "3+5"),
-        (BinaryOp::Minus, int("3"), int("5"), "3-5"),
-        (BinaryOp::Ne, column(&["a"]), int("5"), "`a`!=5"),
-        (BinaryOp::Eq, column(&["a"]), int("1"), "`a`=1"),
-        (BinaryOp::Mod, column(&["a"]), int("2"), "`a`%2"),
-        (BinaryOp::IntDiv, column(&["a"]), int("2"), "`a` DIV 2"),
-        (BinaryOp::LogicAnd, Expr::Bool(true), Expr::Bool(true), "TRUE AND TRUE"),
+    let cases: [(Op, Expr, Expr, &str); 18] = [
+        (Op::Ne, string("a"), int("1"), "_UTF8MB4'a'!=1"),
+        (Op::Ne, column(&["a"]), int("1"), "`a`!=1"),
+        (Op::Lt, int("3"), int("5"), "3<5"),
+        (Op::Gt, int("10"), int("5"), "10>5"),
+        (Op::Plus, int("3"), int("5"), "3+5"),
+        (Op::Minus, int("3"), int("5"), "3-5"),
+        (Op::Ne, column(&["a"]), int("5"), "`a`!=5"),
+        (Op::Eq, column(&["a"]), int("1"), "`a`=1"),
+        (Op::Mod, column(&["a"]), int("2"), "`a`%2"),
+        (Op::IntDiv, column(&["a"]), int("2"), "`a` DIV 2"),
+        (Op::LogicAnd, Expr::Bool(true), Expr::Bool(true), "TRUE AND TRUE"),
         (
-            BinaryOp::LogicOr,
+            Op::LogicOr,
             Expr::Bool(false),
             Expr::Bool(false),
             "FALSE OR FALSE",
         ),
         (
-            BinaryOp::LogicXor,
+            Op::LogicXor,
             Expr::Bool(true),
             Expr::Bool(false),
             "TRUE XOR FALSE",
         ),
-        (BinaryOp::BitAnd, int("3"), int("4"), "3&4"),
-        (BinaryOp::BitOr, int("5"), int("6"), "5|6"),
-        (BinaryOp::BitXor, int("7"), int("8"), "7^8"),
-        (BinaryOp::LeftShift, int("9"), int("10"), "9<<10"),
-        (BinaryOp::RightShift, int("11"), int("12"), "11>>12"),
+        (Op::BitAnd, int("3"), int("4"), "3&4"),
+        (Op::BitOr, int("5"), int("6"), "5|6"),
+        (Op::BitXor, int("7"), int("8"), "7^8"),
+        (Op::LeftShift, int("9"), int("10"), "9<<10"),
+        (Op::RightShift, int("11"), int("12"), "11>>12"),
     ];
     for (op, l, r, want) in cases {
         assert_eq!(Expr::Binary(op, Box::new(l), Box::new(r)).restore(), want);
@@ -513,15 +513,15 @@ fn binary_operation_expr() {
 #[test]
 fn binary_operation_expr_with_flags() {
     let flags = RestoreFlags::DEFAULT | RestoreFlags::SPACES_AROUND_BINARY_OPERATION;
-    let cases: [(BinaryOp, Expr, Expr, &str); 8] = [
-        (BinaryOp::Ne, string("a"), int("1"), "_UTF8MB4'a' != 1"),
-        (BinaryOp::Ne, column(&["a"]), int("1"), "`a` != 1"),
-        (BinaryOp::Lt, int("3"), int("5"), "3 < 5"),
-        (BinaryOp::Gt, int("10"), int("5"), "10 > 5"),
-        (BinaryOp::Plus, int("3"), int("5"), "3 + 5"),
-        (BinaryOp::Minus, int("3"), int("5"), "3 - 5"),
-        (BinaryOp::Ne, column(&["a"]), int("5"), "`a` != 5"),
-        (BinaryOp::Eq, column(&["a"]), int("1"), "`a` = 1"),
+    let cases: [(Op, Expr, Expr, &str); 8] = [
+        (Op::Ne, string("a"), int("1"), "_UTF8MB4'a' != 1"),
+        (Op::Ne, column(&["a"]), int("1"), "`a` != 1"),
+        (Op::Lt, int("3"), int("5"), "3 < 5"),
+        (Op::Gt, int("10"), int("5"), "10 > 5"),
+        (Op::Plus, int("3"), int("5"), "3 + 5"),
+        (Op::Minus, int("3"), int("5"), "3 - 5"),
+        (Op::Ne, column(&["a"]), int("5"), "`a` != 5"),
+        (Op::Eq, column(&["a"]), int("1"), "`a` = 1"),
     ];
     for (op, l, r, want) in cases {
         assert_eq!(
@@ -537,9 +537,9 @@ fn parentheses_expr() {
     // `(1+2)*3` keeps its explicit parentheses; `1+2*3` relies purely on
     // precedence — both are the source states Go's parser builds.
     let parenthesized = Expr::Binary(
-        BinaryOp::Mul,
+        Op::Mul,
         Box::new(Expr::Paren(Box::new(Expr::Binary(
-            BinaryOp::Plus,
+            Op::Plus,
             Box::new(int("1")),
             Box::new(int("2")),
         )))),
@@ -548,9 +548,9 @@ fn parentheses_expr() {
     assert_eq!(parenthesized.restore(), "(1+2)*3");
 
     let precedence = Expr::Binary(
-        BinaryOp::Plus,
+        Op::Plus,
         Box::new(int("1")),
-        Box::new(Expr::Binary(BinaryOp::Mul, Box::new(int("2")), Box::new(int("3")))),
+        Box::new(Expr::Binary(Op::Mul, Box::new(int("2")), Box::new(int("3")))),
     );
     assert_eq!(precedence.restore(), "1+2*3");
 }
@@ -569,7 +569,7 @@ fn when_clause() {
         ((int("1"), string("a")), "CASE WHEN 1 THEN _UTF8MB4'a' END"),
         (
             (
-                Expr::Binary(BinaryOp::Ne, Box::new(string("a")), Box::new(int("1"))),
+                Expr::Binary(Op::Ne, Box::new(string("a")), Box::new(int("1"))),
                 Expr::Bool(true),
             ),
             "CASE WHEN _UTF8MB4'a'!=1 THEN TRUE END",
@@ -667,7 +667,7 @@ fn values_expr() {
         origin_position: 0,
     };
     assert_eq!(values("a").restore(), "VALUES(`a`)");
-    let sum = Expr::Binary(BinaryOp::Plus, Box::new(values("a")), Box::new(values("b")));
+    let sum = Expr::Binary(Op::Plus, Box::new(values("a")), Box::new(values("b")));
     assert_eq!(sum.restore(), "VALUES(`a`)+VALUES(`b`)");
 }
 
@@ -791,11 +791,11 @@ fn variable_expr() {
     };
     let cases: [(Expr, &str); 13] = [
         (
-            Expr::Binary(BinaryOp::Gt, Box::new(user_var("a")), Box::new(int("1"))),
+            Expr::Binary(Op::Gt, Box::new(user_var("a")), Box::new(int("1"))),
             "@`a`>1",
         ),
         (
-            Expr::Binary(BinaryOp::Plus, Box::new(user_var("aB")), Box::new(int("1"))),
+            Expr::Binary(Op::Plus, Box::new(user_var("aB")), Box::new(int("1"))),
             "@`aB`+1",
         ),
         (
@@ -807,18 +807,18 @@ fn variable_expr() {
         ),
         (
             Expr::Binary(
-                BinaryOp::Eq,
+                Op::Eq,
                 Box::new(user_var("a`b")),
                 Box::new(int("4")),
             ),
             "@`a``b`=4",
         ),
         (
-            Expr::Binary(BinaryOp::Gt, Box::new(user_var("aBC")), Box::new(int("1"))),
+            Expr::Binary(Op::Gt, Box::new(user_var("aBC")), Box::new(int("1"))),
             "@`aBC`>1",
         ),
         (
-            Expr::Binary(BinaryOp::Plus, Box::new(user_var("a")), Box::new(int("1"))),
+            Expr::Binary(Op::Plus, Box::new(user_var("a")), Box::new(int("1"))),
             "@`a`+1",
         ),
         (user_var(""), "@``"),
@@ -827,7 +827,7 @@ fn variable_expr() {
         (sys_var(None, "var"), "@@`var`"),
         (
             Expr::Binary(
-                BinaryOp::Eq,
+                Op::Eq,
                 Box::new(sys_var(Some(SysVarScope::Global), "b")),
                 Box::new(string("foo")),
             ),
@@ -890,13 +890,13 @@ fn match_against_expr() {
     }
 
     // WHERE composition keeps bare operator punctuation.
-    for (op, joiner) in [(BinaryOp::LogicAnd, "AND"), (BinaryOp::LogicOr, "OR")] {
+    for (op, joiner) in [(Op::LogicAnd, "AND"), (Op::LogicOr, "OR")] {
         let match_expr = Expr::MatchAgainst {
             columns: vec![tidb_ast::name_path(["content"])],
             against: Box::new(string("search")),
             modifier: MatchModifier::None,
         };
-        let id_predicate = Expr::Binary(BinaryOp::Eq, Box::new(column(&["id"])), Box::new(int("1")));
+        let id_predicate = Expr::Binary(Op::Eq, Box::new(column(&["id"])), Box::new(int("1")));
         let where_expr = Expr::Binary(op, Box::new(match_expr), Box::new(id_predicate));
         let want = format!("MATCH (`content`) AGAINST (_UTF8MB4'search') {joiner} `id`=1");
         assert_eq!(where_expr.restore(), want);
@@ -906,14 +906,14 @@ fn match_against_expr() {
     let against = Expr::MatchAgainst {
         columns: vec![tidb_ast::name_path(["content"])],
         against: Box::new(Expr::Binary(
-            BinaryOp::BitOr,
+            Op::BitOr,
             Box::new(hex_literal("40404040")),
             Box::new(hex_literal("01020304")),
         )),
         modifier: MatchModifier::None,
     };
-    let id_predicate = Expr::Binary(BinaryOp::Eq, Box::new(column(&["id"])), Box::new(int("1")));
-    let where_expr = Expr::Binary(BinaryOp::LogicOr, Box::new(against), Box::new(id_predicate));
+    let id_predicate = Expr::Binary(Op::Eq, Box::new(column(&["id"])), Box::new(int("1")));
+    let where_expr = Expr::Binary(Op::LogicOr, Box::new(against), Box::new(id_predicate));
     assert_eq!(
         where_expr.restore(),
         "MATCH (`content`) AGAINST (x'40404040'|x'01020304') OR `id`=1"

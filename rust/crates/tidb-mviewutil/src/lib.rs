@@ -43,10 +43,6 @@ pub fn purge_advisory_lock_name(mlog_id: i64) -> String {
     format!("mlog_purge_{mlog_id}")
 }
 
-fn unsupported(message: &str) -> MysqlError {
-    MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message))
-}
-
 /// Go `CheckMaterializedViewSelect`: the SELECT clauses a materialized view
 /// does not support, checked before the planner builds the SELECT so they
 /// are not reported as unrelated planner errors.
@@ -60,19 +56,19 @@ pub fn check_materialized_view_select(select: &QueryStmt) -> Result<(), MysqlErr
         return Ok(());
     };
     if select.with.is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support common table expressions"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support common table expressions"));
     }
     if select.lock.is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support locking clauses"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support locking clauses"));
     }
     if select.into_outfile.is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support SELECT INTO"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support SELECT INTO"));
     }
     // DEFAULT(col) can change without generating log rows. FAST refresh also
     // evaluates the predicate against the log, which has its own column
     // defaults.
     if tidb_ast::any_expr(&**select, |expr| matches!(expr, tidb_ast::Expr::Default(_))) {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions"));
     }
     let Some(from) = &select.from else {
         return Ok(());
@@ -84,10 +80,10 @@ pub fn check_materialized_view_select(select: &QueryStmt) -> Result<(), MysqlErr
         return Ok(());
     };
     if table.as_of.is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support AS OF"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support AS OF"));
     }
     if table.sample.is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support TABLESAMPLE"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support TABLESAMPLE"));
     }
     Ok(())
 }
@@ -118,7 +114,7 @@ pub fn check_virtual_column_defaults(cols: &[ColumnInfo], used_cols: &[String]) 
         let expr = tidb_model::generated_expr::parse_expression(&text)
             .map_err(|error| MysqlError::unknown(error.compatibility_message(&text)))?;
         if tidb_ast::any_expr(&expr, |expr| matches!(expr, tidb_ast::Expr::Default(_))) {
-            return Err(unsupported(&format!(
+            return Err(tidb_dbterror::unsupported_ddl(&format!(
                 "CREATE MATERIALIZED VIEW does not support DEFAULT(column) in virtual generated column {}",
                 col.name.original()
             )));

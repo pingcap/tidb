@@ -30,7 +30,7 @@ use crate::wrap_cast::{
 };
 use crate::EvalError;
 use tidb_datatype::{
-    date_fsp, get_format_type_bytes, get_fsp, is_clock_unit, is_date_unit, is_microsecond_unit, Datum,
+    date_fsp, get_format_type, get_fsp, is_clock_unit, is_date_unit, is_microsecond_unit, Datum,
     EvalType, FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH,
 };
 use tidb_chunk::row::Row;
@@ -46,26 +46,20 @@ use tidb_terror::{TerrorCode, TerrorError};
 /// Go `Constant.EvalString` on an empty row: `None` is NULL. A byte that is not
 /// UTF-8 reads as U+FFFD.
 fn eval_string(ctx: &dyn BuildContext, arg: &Expression) -> Result<Option<String>, EvalError> {
+    Ok(eval_bytes(ctx, arg)?.map(|text| tidb_goruntime::go_utf8_text(&text).into_owned()))
+}
+
+fn eval_bytes(ctx: &dyn BuildContext, arg: &Expression) -> Result<Option<Vec<u8>>, EvalError> {
     match ctx.eval_constant(arg)? {
         Datum::Null => Ok(None),
-        value => value
-            .sql_bytes()
-            .map(|text| Some(tidb_goruntime::go_utf8_text(&text).into_owned()))
-            .map_err(|_| EvalError::Unsupported("the constant has no string form")),
+        value => value.to_bytes().map(Some).map_err(|_| EvalError::Unsupported("the constant has no string form")),
     }
 }
 
 /// Go `getExpressionFsp`.
 fn get_expression_fsp(ctx: &dyn BuildContext, expression: &Expression) -> Result<i64, EvalError> {
     if matches!(expression, Expression::Constant(_)) {
-        let value = ctx.eval_constant(expression)?;
-        if value.is_null() {
-            return Ok(0);
-        }
-        let text = value
-            .sql_bytes()
-            .map_err(|_| EvalError::Unsupported("the constant has no string form"))?;
-        return Ok(i64::from(get_fsp(&text)));
+        return Ok(eval_bytes(ctx, expression)?.map_or(0, |text| i64::from(get_fsp(&text))));
     }
     let wrapped =
         wrap_with_cast_as_time(ctx, expression.clone(), FieldType::new(FieldTypeCode::Datetime))?;
@@ -153,7 +147,7 @@ function_class!(
 );
 
 /// Go `timeDiffFunctionClass.getArgEvalTp`.
-fn time_diff_arg_eval_tp(field_tp: &FieldType) -> EvalType {
+fn get_arg_eval_tp(field_tp: &FieldType) -> EvalType {
     match field_tp.eval_type() {
         tp @ (EvalType::Duration | EvalType::Datetime | EvalType::Timestamp) => tp,
         _ => EvalType::String,
@@ -163,8 +157,8 @@ fn time_diff_arg_eval_tp(field_tp: &FieldType) -> EvalType {
 string_class!(
     /// Go `timeDiffFunctionClass`.
     TimeDiffFunctionClass, |func_name, ctx, args| {
-        let arg0_tp = time_diff_arg_eval_tp(&type_of(&args[0]));
-        let arg1_tp = time_diff_arg_eval_tp(&type_of(&args[1]));
+        let arg0_tp = get_arg_eval_tp(&type_of(&args[0]));
+        let arg1_tp = get_arg_eval_tp(&type_of(&args[1]));
         let arg0_dec = get_expression_fsp(ctx, &args[0])?;
         let arg1_dec = get_expression_fsp(ctx, &args[1])?;
         let fsp = arg0_dec.max(arg1_dec);
@@ -413,7 +407,7 @@ function_class!(
 );
 
 /// Go `strToDateFunctionClass.getRetTp`.
-fn str_to_date_ret_tp(ctx: &dyn BuildContext, arg: &Expression) -> (FieldTypeCode, i64) {
+fn get_ret_tp(ctx: &dyn BuildContext, arg: &Expression) -> (FieldTypeCode, i64) {
     let tp = FieldTypeCode::Datetime;
     if !matches!(arg, Expression::Constant(_)) {
         return (tp, MAX_FSP);
@@ -427,7 +421,7 @@ fn str_to_date_ret_tp(ctx: &dyn BuildContext, arg: &Expression) -> (FieldTypeCod
         return (tp, 0);
     }
     let format = format.go_bytes();
-    let tp = match get_format_type_bytes(format) {
+    let tp = match get_format_type(format) {
         (true, false) => FieldTypeCode::Duration,
         (false, true) => FieldTypeCode::Date,
         _ => tp,
@@ -439,7 +433,7 @@ fn str_to_date_ret_tp(ctx: &dyn BuildContext, arg: &Expression) -> (FieldTypeCod
 string_class!(
     /// Go `strToDateFunctionClass`.
     StrToDateFunctionClass, |func_name, ctx, args| {
-        let (ret_tp, fsp) = str_to_date_ret_tp(ctx, &args[1]);
+        let (ret_tp, fsp) = get_ret_tp(ctx, &args[1]);
         let arg_tps = [EvalType::String, EvalType::String];
         if ret_tp == FieldTypeCode::Duration {
             let mut bf =
@@ -1262,8 +1256,7 @@ pub(crate) struct TimestampLiteralFunctionClass;
 fn literal_function(ctx: &dyn BuildContext, args: Vec<Expression>, name: &str, kind: u8) -> Result<BaseBuiltinFunc, EvalError> {
     assert!(matches!(args[0], Expression::Constant(_)), "Unexpected parameter for temporal literal");
     // Go `dt.GetString()`: the parser's literal text is UTF-8.
-    let text = ctx.eval_constant(&args[0])?.sql_string()
-        .map_err(|_| EvalError::Unsupported("invalid UTF-8 string coercion"))?;
+    let text = crate::cast::datum_sql_string(&ctx.eval_constant(&args[0])?)?;
     let mut modes = ctx.date_modes();
     let zone = ctx.time_zone();
     // Go DATE's zero-mode checks belong to evalTime, after parsing at build.

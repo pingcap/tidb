@@ -38,7 +38,7 @@
 //! plus `buildSelectLock` (`planbuilder.go:1610`) as
 //! [`PlanBuilder::build_select_lock`], and `checkNonUniqTableAlias`
 //! (`preprocess.go:1139`) / `isTableAliasDuplicate` (`preprocess.go:1158`) as
-//! [`check_non_uniq_table_alias_in_join`] / [`is_table_alias_duplicate`], which a
+//! [`check_non_uniq_table_alias`] / [`is_table_alias_duplicate`], which a
 //! survey confirmed were not ported anywhere in the workspace.
 //!
 //! Join method selection belongs to physical planning. This builder owns
@@ -57,7 +57,7 @@
 //!
 //! # Boundaries, by exact Go symbol
 //!
-//! * `hint.PlanHints` / `hint.tidb_planner_util::misc::HintedTable`'s query-block matching is retained
+//! * `hint.PlanHints` / `hint.HintedTable`'s query-block matching is retained
 //!   for the SELECT builder's preorder offsets and `sel_N` names. View-path
 //!   hint resolution remains owned by `BuildDataSourceFromView`, as in Go.
 //! * `coreusage.ExtractCorColumnsBySchema4LogicalPlan`. Present, as
@@ -107,7 +107,7 @@ use tidb_model::TableInfoHolder;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use tidb_ast::{Join, JoinNode, JoinType, QueryStmt};
+use tidb_ast::{Join, JoinNode, QueryStmt};
 use tidb_datatype::{
     FieldName, FieldNameMetadata, FieldType, FieldTypeCode, FieldTypeFlags, IdentifierMetadata,
 };
@@ -118,7 +118,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::{merge_schema, Schema};
 
 use crate::expression_rewriter::{extract_cor_columns_by_schema_4_logical_plan, ClauseCode};
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::lock::LogicalLock;
@@ -150,21 +150,15 @@ pub use tidb_model::column::EXTRA_PHYS_TBL_ID_NAME;
 /// children have moved by then, so the names arrive as parameters.
 pub fn set_preferred_join_type_and_order(
     join: &mut LogicalJoin,
-    hints: &Arc<tidb_planner_util::misc::JoinHints>,
+    hints: &Arc<tidb_planner_util::misc::TableHints>,
     (left_names, left_offset): (&[FieldName], i32),
     (right_names, right_offset): (&[FieldName], i32),
     ctx: &dyn tidb_exprctx::Columns,
 ) {
     use tidb_hint::join_hint_flags as f;
 
-    let lhs = tidb_planner_util::misc::extract_table_alias(left_names).map(|alias| tidb_planner_util::misc::HintedTable {
-        select_offset: hints.alias_select_offset(left_offset),
-        ..alias
-    });
-    let rhs = tidb_planner_util::misc::extract_table_alias(right_names).map(|alias| tidb_planner_util::misc::HintedTable {
-        select_offset: hints.alias_select_offset(right_offset),
-        ..alias
-    });
+    let lhs = hints.extract_table_alias(left_names, left_offset);
+    let rhs = hints.extract_table_alias(right_names, right_offset);
     // Every arm is Go's: the symmetric hints set the same bit on the join and
     // on the side that named it; the index-join hints set the bit naming the
     // OTHER side as inner.
@@ -206,10 +200,7 @@ pub fn set_preferred_join_type_and_order(
             join.right_prefer_join_type |= hinted;
         }
     }
-    let straight_join_order = hints
-        .canonical
-        .as_ref()
-        .is_some_and(|canonical| canonical.read().unwrap().straight_join_order);
+    let straight_join_order = hints.plan_hints.read().unwrap().straight_join_order;
     let has_conflict = if !hints.advanced_join_hint || straight_join_order {
         tidb_hint::contain_different_join_types(join.prefer_join_type)
     } else {
@@ -229,24 +220,10 @@ pub fn set_preferred_join_type_and_order(
     // unlisted aliases float freely. ParsePlanHints empties the tables when
     // several LEADING hints or STRAIGHT_JOIN void them, so no join is marked
     // although the first hint's LeadingList stays.
-    if let Some(canonical) = &hints.canonical {
-        let aliases = [lhs.as_ref(), rhs.as_ref()]
-            .into_iter()
-            .flatten()
-            .map(|alias| tidb_hint::HintedTable {
-                database_name: hints.alias_database(alias).to_owned(),
-                table_name: alias.table_name.clone(),
-                select_offset: alias.select_offset,
-                ..tidb_hint::HintedTable::default()
-            })
-            .collect::<Vec<_>>();
-        let candidates = aliases.iter().map(Some).collect::<Vec<_>>();
-        let mut canonical = canonical.write().unwrap();
-        join.prefer_join_order = tidb_hint::PlanHints::match_table_name(
-            &candidates,
-            &mut canonical.leading_join_order,
-        );
-    }
+    join.prefer_join_order = tidb_hint::PlanHints::match_table_name(
+        &[lhs.as_ref(), rhs.as_ref()],
+        &mut hints.plan_hints.write().unwrap().leading_join_order,
+    );
     if join.prefer_join_type != 0 || join.prefer_join_order {
         join.hint_info = Some(Arc::clone(hints));
     }
@@ -380,17 +357,6 @@ pub fn is_immediate_lateral_table_source(node: &JoinNode) -> bool {
     }
 }
 
-/// Go `getTableRefsAlias(tableRefs)` (`preprocess.go:2389`), the READ half of
-/// `aliasChecker`; the DELETE-tagging half is a boundary above.
-#[must_use]
-pub fn table_refs_alias(node: &JoinNode) -> Option<&str> {
-    match node {
-        JoinNode::Join(join) => table_refs_alias(&join.left),
-        JoinNode::Table(table_ref) => table_ref.alias.as_deref(),
-        JoinNode::Derived { alias, .. } => alias.as_deref(),
-    }
-}
-
 /// Go `tableAliasKey` (`preprocess.go`): a bare alias, or the qualified name a
 /// schema-carrying `TableName` with no alias falls back to.
 type TableAliasKey = (String, String);
@@ -468,7 +434,7 @@ pub fn is_table_alias_duplicate(
 /// # Errors
 ///
 /// `ErrNonUniqTable` for the first duplicate alias found.
-pub fn check_non_uniq_table_alias_in_join(join: &Join, oracle_mode: bool) -> Result<(), PlanError> {
+pub fn check_non_uniq_table_alias(join: &Join, oracle_mode: bool) -> Result<(), PlanError> {
     if oracle_mode {
         return Ok(());
     }
@@ -527,7 +493,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         };
         // Go's preprocessor runs `checkNonUniqTableAlias` over each query
         // block's join tree before the block is built.
-        check_non_uniq_table_alias_in_join(join, self.ctx.ddl_sql_mode() & tidb_mysql::consts::ModeOracle.0 != 0)?;
+        check_non_uniq_table_alias(join, self.ctx.sql_mode() & tidb_mysql::ModeOracle != tidb_mysql::ModeNone)?;
         // Go `buildTableRefs` enters `buildResultSetNode(ctx, from, false)`.
         self.is_cte = false;
         let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);
@@ -682,7 +648,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // OUTER JOIN is enabled in volcano path only. 3) LATERAL is rejected
         // before the LogicalApply path can consume the join type and silently
         // turn it into an inner apply."
-        if join_node.tp == JoinType::Full {
+        if join_node.tp == tidb_ast::JoinType::Full {
             let not_supported = |what: &str| {
                 PlanError::from(tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[what.to_owned().into()]))
             };
@@ -758,7 +724,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // `:829` "The recursive part in CTE must not be on the right side of a
         // LEFT JOIN."
         if let LogicalPlan::CTETable(cte) = &right_plan {
-            if join_node.tp == JoinType::Left {
+            if join_node.tp == tidb_ast::JoinType::Left {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_CTERECURSIVE_FORBIDDEN_JOIN_ORDER
                         .gen_with_stack_by_args(&[(cte.name.clone()).into()]),
@@ -784,7 +750,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let mut join_plan = LogicalJoin::new(
             self.base(LogicalJoin::TYPE),
             // The join type is set below; `InnerJoin` is Go's zero value.
-            LogicalJoinType::Inner,
+            JoinType::Inner,
         );
         join_plan.straight_join = join_node.straight || self.in_straight_join;
         join_plan.base.set_children(vec![left_plan, right_plan]);
@@ -796,25 +762,25 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
         // `:843` The join type, and the nullability the outer side loses.
         match join_node.tp {
-            JoinType::Left => {
+            tidb_ast::JoinType::Left => {
                 self.opt_flag |= flags::ELIMINATE_OUTER_JOIN | flags::OUTER_JOIN_TO_SEMI_JOIN;
-                join_plan.join_type = LogicalJoinType::LeftOuter;
+                join_plan.join_type = JoinType::LeftOuter;
                 tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, left_len, schema_len);
             }
-            JoinType::Right => {
+            tidb_ast::JoinType::Right => {
                 self.opt_flag |= flags::ELIMINATE_OUTER_JOIN | flags::OUTER_JOIN_TO_SEMI_JOIN;
-                join_plan.join_type = LogicalJoinType::RightOuter;
+                join_plan.join_type = JoinType::RightOuter;
                 tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, 0, left_len);
             }
             // Go master: "The rule EliminateOuterJoin does not remove full
             // outer joins, but null-rejected predicates may simplify a full
             // outer join into a one-sided outer join or an inner join."
-            JoinType::Full => {
+            tidb_ast::JoinType::Full => {
                 self.opt_flag |= flags::ELIMINATE_OUTER_JOIN;
-                join_plan.join_type = LogicalJoinType::FullOuter;
+                join_plan.join_type = JoinType::FullOuter;
                 tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, 0, schema_len);
             }
-            JoinType::Cross => join_plan.join_type = LogicalJoinType::Inner,
+            tidb_ast::JoinType::Cross => join_plan.join_type = JoinType::Inner,
         }
         join_plan.base.base.set_schema(Some(schema));
         join_plan.base.base.set_output_names(names);
@@ -828,17 +794,17 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             left_full.unwrap_or_else(|| ((*left_schema).clone(), left_names.to_vec()));
         let (mut r_full_schema, mut r_full_names) =
             right_full.unwrap_or_else(|| ((*right_schema).clone(), right_names.to_vec()));
-        if join_node.tp == JoinType::Right {
+        if join_node.tp == tidb_ast::JoinType::Right {
             std::mem::swap(&mut l_full_schema, &mut r_full_schema);
             std::mem::swap(&mut l_full_names, &mut r_full_names);
         }
         let l_full_len = l_full_schema.columns.len();
         let mut full_schema =
             merge_schema(Some(&l_full_schema), Some(&r_full_schema)).unwrap_or_default();
-        if matches!(join_node.tp, JoinType::Left | JoinType::Right) {
+        if matches!(join_node.tp, tidb_ast::JoinType::Left | tidb_ast::JoinType::Right) {
             let full_len = full_schema.columns.len();
             tidb_planner_util::null_misc::reset_not_null_flag(&mut full_schema, l_full_len, full_len);
-        } else if join_node.tp == JoinType::Full {
+        } else if join_node.tp == tidb_ast::JoinType::Full {
             let full_len = full_schema.columns.len();
             tidb_planner_util::null_misc::reset_not_null_flag(&mut full_schema, 0, full_len);
         }
@@ -851,13 +817,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
         // `:900` "Set preferred join algorithm if some join hints is specified
         // by user."
-        let join_hints = self.join_hints.clone();
+        let table_hints = self.table_hints.clone();
         let child_offset =
             |index: usize, plan: &LogicalJoin| plan.base.children()[index].query_block_offset();
         let (left_offset, right_offset) = (child_offset(0, &join_plan), child_offset(1, &join_plan));
         set_preferred_join_type_and_order(
             &mut join_plan,
-            &join_hints,
+            &table_hints,
             (&left_names, left_offset),
             (&right_names, right_offset),
             self.ctx,
@@ -896,7 +862,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             // inner join, in order to apply possible decorrelate
             // optimizations. The ON clause is actually treated as a WHERE
             // clause now."
-            if join_plan.join_type == LogicalJoinType::Inner {
+            if join_plan.join_type == JoinType::Inner {
                 let mut selection =
                     LogicalSelection::new(self.base(LogicalSelection::TYPE), on_condition);
                 selection
@@ -973,14 +939,14 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // "Supports INNER JOIN, comma syntax (which the parser represents as
         // CrossJoin) and LEFT JOIN." (Go master d152e4b78d3)
         let join_type = match join_node.tp {
-            JoinType::Left => {
+            tidb_ast::JoinType::Left => {
                 // "Once the Apply is decorrelated into a plain LogicalJoin it
                 // becomes a candidate for the outer-join simplification rules,
                 // same as a non-LATERAL LEFT JOIN."
                 self.opt_flag |= flags::ELIMINATE_OUTER_JOIN | flags::OUTER_JOIN_TO_SEMI_JOIN;
-                LogicalJoinType::LeftOuter
+                JoinType::LeftOuter
             }
-            JoinType::Right => {
+            tidb_ast::JoinType::Right => {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_INVALID_LATERAL_JOIN
                         .gen_with_stack_by_args(&[
@@ -989,9 +955,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 ))
             }
             // Comma syntax and an explicit `INNER JOIN` are the same node.
-            JoinType::Cross => LogicalJoinType::Inner,
+            tidb_ast::JoinType::Cross => JoinType::Inner,
             // `buildJoin` refuses a LATERAL full outer join first.
-            JoinType::Full => unreachable!("FULL OUTER JOIN with LATERAL is refused before the apply"),
+            tidb_ast::JoinType::Full => unreachable!("FULL OUTER JOIN with LATERAL is refused before the apply"),
         };
 
         let outer_schema = match find_join_full_schema(&left_plan) {
@@ -1021,7 +987,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         apply.join.base.set_children(vec![left_plan, right_plan]);
 
         let mut schema = merge_schema(Some(&left_schema), Some(&right_schema)).unwrap_or_default();
-        if join_type == LogicalJoinType::LeftOuter {
+        if join_type == JoinType::LeftOuter {
             let schema_len = schema.len();
             tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, left_schema.len(), schema_len);
         }
@@ -1043,7 +1009,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             right_full.unwrap_or_else(|| ((*right_schema).clone(), right_names.to_vec()));
         let mut full_schema =
             merge_schema(Some(&l_full_schema), Some(&r_full_schema)).unwrap_or_default();
-        if join_type == LogicalJoinType::LeftOuter {
+        if join_type == JoinType::LeftOuter {
             let full_len = full_schema.len();
             tidb_planner_util::null_misc::reset_not_null_flag(&mut full_schema, l_full_schema.len(), full_len);
         }
@@ -1084,12 +1050,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             PlanError::internal("handleHelper does not hold both join children's maps")
         })?;
 
-        let join_hints = self.join_hints.clone();
+        let table_hints = self.table_hints.clone();
         let left_offset = apply.join.base.children()[0].query_block_offset();
         let right_offset = apply.join.base.children()[1].query_block_offset();
         set_preferred_join_type_and_order(
             &mut apply.join,
-            &join_hints,
+            &table_hints,
             (&left_names, left_offset),
             (&right_names, right_offset),
             self.ctx,
@@ -1134,7 +1100,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         p: &mut LogicalJoin,
         left: (&Schema, &[FieldName]),
         right: (&Schema, &[FieldName]),
-        join_tp: JoinType,
+        join_tp: tidb_ast::JoinType,
     ) -> Result<(), PlanError> {
         self.coalesce_common_columns(p, left, right, join_tp, None)
     }
@@ -1162,34 +1128,34 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         p: &mut LogicalJoin,
         left: (&Schema, &[FieldName]),
         right: (&Schema, &[FieldName]),
-        join_tp: JoinType,
+        join_tp: tidb_ast::JoinType,
         filter: Option<&mut BTreeMap<String, bool>>,
     ) -> Result<(), PlanError> {
         let mut lsc = left.0.clone();
         let mut rsc = right.0.clone();
         // The outer join's inner side is nullable in the coalesced output.
         match join_tp {
-            JoinType::Left => {
+            tidb_ast::JoinType::Left => {
                 let len = rsc.columns.len();
                 tidb_planner_util::null_misc::reset_not_null_flag(&mut rsc, 0, len);
             }
-            JoinType::Right => {
+            tidb_ast::JoinType::Right => {
                 let len = lsc.columns.len();
                 tidb_planner_util::null_misc::reset_not_null_flag(&mut lsc, 0, len);
             }
-            JoinType::Full => {
+            tidb_ast::JoinType::Full => {
                 let (left_len, right_len) = (lsc.columns.len(), rsc.columns.len());
                 tidb_planner_util::null_misc::reset_not_null_flag(&mut lsc, 0, left_len);
                 tidb_planner_util::null_misc::reset_not_null_flag(&mut rsc, 0, right_len);
             }
-            JoinType::Cross => {}
+            tidb_ast::JoinType::Cross => {}
         }
         // Go aliases `lColumns`/`rColumns` onto `lsc`/`rsc`'s slices and then
         // swaps the ALIASES for a RIGHT join while `lsc`/`rsc` keep their
         // original meaning — the final `conds` loop reads `lsc.Columns[i]` and
         // `rsc.Columns[i]`, NOT the aliases. Both are kept here for the same
         // reason.
-        let swapped = join_tp == JoinType::Right;
+        let swapped = join_tp == tidb_ast::JoinType::Right;
         let (mut l_columns, mut r_columns) = if swapped {
             (rsc.columns.clone(), lsc.columns.clone())
         } else {

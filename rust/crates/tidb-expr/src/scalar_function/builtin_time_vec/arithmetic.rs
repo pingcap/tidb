@@ -56,11 +56,7 @@ pub(super) fn eval(
                     let nanos = if a.kind() == TimeType::Timestamp
                         && b.kind() == TimeType::Timestamp
                     {
-                        a.sub(b, &ctx.time_zone())
-                            .map_err(|_| {
-                                EvalError::Unsupported("TIMEDIFF over an unconvertible TIMESTAMP")
-                            })?
-                            .nanoseconds()
+                        time_diff::subtract_timestamp(a, b, ctx)?.nanoseconds()
                     } else {
                         (a.core_time().calendar_micros() - b.core_time().calendar_micros())
                             .wrapping_mul(1_000)
@@ -168,7 +164,7 @@ pub(super) fn check_error(time: Time, zone: &SessionTimeZone) -> tidb_terror::Te
         Err(tidb_datatype::TimeError::TimestampInDSTTransition(_))
     ) {
         return types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
-            .fast_gen_by_args(&[core.to_string().into(), zone.dag_zone().0.into()]);
+            .fast_gen_by_args(&[core.to_string().into(), zone.zone().0.into()]);
     }
     types_errors::ERR_WRONG_VALUE.generate(tidb_datatype::types_errors::wrong_value_text("time", &core))
 }

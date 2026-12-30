@@ -1337,10 +1337,7 @@ fn add_column_ddl_initializes_statistics_like_go() {
             .1;
         let table = table.read();
         let column_id = |name: &str| {
-            table
-                .columns
-                .iter_deref()
-                .find(|column| column.read().name.lowercase() == name)
+            tidb_model::find_column_info(&table.columns, &name)
                 .expect("added column is published")
                 .read()
                 .id
@@ -5754,7 +5751,7 @@ fn a_storage_sessions_tables_carry_the_nodes_coprocessor_client() {
     // table read goes through.
     let has_client = opened
         .transaction_store()
-        .is_some_and(|store| store.client().is_some());
+        .is_some_and(|store| store.get_client().is_some());
     assert!(has_client);
 }
 
@@ -7033,7 +7030,7 @@ fn admin_show_ddl_reports_the_owner_and_running_jobs_like_go() {
         fn scan_history_ddl_jobs(&self, _: i64, _: i32) -> Result<Vec<tidb_model::Job>, String> {
             Ok(Vec::new())
         }
-        fn get_ddl_info(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
+        fn get_ddl_info_with_new_txn(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
             let job = |id, query: &str| {
                 let mut job = tidb_model::Job::default();
                 job.id = id;
@@ -7049,7 +7046,7 @@ fn admin_show_ddl_reports_the_owner_and_running_jobs_like_go() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1192)).unwrap();
     session.set_ddl_job_history_store(Arc::new(TwoJobs));
-    let info = tidb_ddl::ddl_history::DdlJobHistoryStore::get_ddl_info(&TwoJobs).unwrap();
+    let info = tidb_ddl::ddl_history::DdlJobHistoryStore::get_ddl_info_with_new_txn(&TwoJobs).unwrap();
     let server = stack.factory.server_info().unwrap().get_local_server_info();
     let row = displayed(rows(&mut session, "ADMIN SHOW DDL")).remove(0);
     assert_eq!(
@@ -7219,13 +7216,13 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
     {
         let _assert =
             tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/rule/assertSyncWaitFailed", "return(true)");
-        // Go's `MustExec` closes the result unread. Reading it would meet the
-        // real 1ms limit whenever the expensive-query ticker (100ms) fires.
-        let mut result = session
-            .node_conn()
-            .execute("select /*+ MAX_EXECUTION_TIME(1) */ * from test.t where c > 1")
-            .expect("the query runs");
-        result.source().close().expect("close");
+        // The failpoint panics on a wait that is not capped. A wait of that
+        // 1ms uses the statement's limit up: `ExecStmt.Exec` refuses it
+        // (`checkMaxExecutionTimeExceeded`) unless the load was faster.
+        match session.node_conn().execute("select /*+ MAX_EXECUTION_TIME(1) */ * from test.t where c > 1") {
+            Ok(mut result) => result.source().close().expect("close"),
+            Err(error) => assert_eq!(error.code, 3024, "{}", error.message),
+        }
     }
     rows(&mut session, "SET GLOBAL tidb_stats_load_pseudo_timeout = DEFAULT");
 }
@@ -7361,18 +7358,13 @@ fn ddl_jobs_never_reads_history_below_min_job_id() {
     tk.must_exec("use test");
     tk.must_exec("create table hist_bound_t (a int)");
     let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0].parse().unwrap();
-    stack
-        .factory
-        .meta_store
-        .get()
-        .unwrap()
-        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-            let mut txn = txn;
-            tidb_structure::TxStructure::new(&mut txn, tidb_tablecodec::table_key::META_PREFIX).h_set(
+    tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**stack.factory.store.get().unwrap(), false, |_, txn| {
+            let mut txn = tidb_meta::transaction::KvTransaction::new(txn);
+            Ok(tidb_structure::TxStructure::new(&mut txn, tidb_tablecodec::table_key::META_PREFIX).h_set(
                 tidb_meta::key::DDL_JOB_HISTORY,
                 &tidb_meta::key::job_id_key(1),
                 b"{not a job",
-            )
+            )?)
         })
         .unwrap();
     assert!(tk.exec_to_err("select count(*) from information_schema.ddl_jobs").is_some(), "an unbounded read decodes the entry");
@@ -7422,13 +7414,8 @@ fn cancelled_job_history_entry_too_large_drops_its_args() {
     // after the limit was lowered (the history table row went in first).
     let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0].parse().unwrap();
     let mut history = None;
-    stack
-        .factory
-        .meta_store
-        .get()
-        .unwrap()
-        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-            history = tidb_meta::transaction::Mutator::new(txn).get_history_ddl_job::<tidb_model::Job>(job_id)?;
+    tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**stack.factory.store.get().unwrap(), false, |_, txn| {
+            history = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).get_history_ddl_job::<tidb_model::Job>(job_id)?;
             Ok(())
         })
         .unwrap();
@@ -7607,13 +7594,9 @@ fn reorg_partition_backfills_only_a_primary_key_with_index_entries() {
         let have_entries = |index: i64| {
             let prefix = tidb_tablecodec::table_key::encode_table_index_prefix(pid, index);
             let mut found = false;
-            stack
-                .factory
-                .meta_store
-                .get()
-                .unwrap()
-                .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_OTHERS, true, &mut |txn| {
-                    found = !tidb_structure::transaction::RawTransaction::scan_prefix(txn, &prefix)?.is_empty();
+            tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_OTHERS), &**stack.factory.store.get().unwrap(), true, |_, txn| {
+                    let end = tidb_kv::Key::from_bytes(prefix.clone()).prefix_next();
+                    found = !txn.scan(&prefix, end.as_bytes(), Some(1), &tidb_gocontext::Context::background())?.is_empty();
                     Ok(())
                 })
                 .unwrap();

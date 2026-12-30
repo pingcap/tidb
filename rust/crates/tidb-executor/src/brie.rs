@@ -24,6 +24,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_ast::{BrieKind, BrieStmt};
 use tidb_datatype::{Datum, Time, TimeType};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 
 const CLEAR_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -632,10 +633,7 @@ pub fn require_brie_privilege(
             .privilege_manager()
             .request_dynamic_verification(privilege, false)
     {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                .gen_with_stack_by_args(&[format!("SUPER or {privilege}").into()]),
-        ));
+        return Err(DriverError::from(tidb_plannererrors::specific_access_denied(format!("SUPER or {privilege}"))));
     }
     Ok(())
 }
@@ -663,7 +661,7 @@ pub trait BrieNode: Send + Sync {
     ///
     /// # Errors
     /// The store cannot be reached.
-    fn storage(&self) -> Result<Arc<dyn tidb_br::glue::Storage>, String>;
+    fn storage(&self) -> Result<Arc<dyn tidb_kv::kv_storage::Storage>, String>;
     /// The node's domain.
     ///
     /// # Errors
@@ -711,7 +709,7 @@ impl tidb_br::glue::Glue for TidbGlue {
         self.node.create_session().map_err(glue_err)
     }
 
-    fn open(&self) -> tidb_br::errors::Result<Arc<dyn tidb_br::glue::Storage>> {
+    fn open(&self) -> tidb_br::errors::Result<Arc<dyn tidb_kv::kv_storage::Storage>> {
         self.node.storage().map_err(glue_err)
     }
 

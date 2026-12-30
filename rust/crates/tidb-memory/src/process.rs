@@ -42,13 +42,13 @@ pub fn server_memory_limit_origin_text() -> String {
 
 /// Go `memory.GetGlobalMemArbitratorWorkModeText`.
 #[must_use]
-pub fn global_mem_arbitrator_work_mode_text() -> String {
+pub fn get_global_mem_arbitrator_work_mode_text() -> String {
     read_text(&MEM_ARBITRATOR_WORK_MODE_TEXT, "disable")
 }
 
 /// Go `memory.GetGlobalMemArbitratorSoftLimitText`.
 #[must_use]
-pub fn global_mem_arbitrator_soft_limit_text() -> String {
+pub fn get_global_mem_arbitrator_soft_limit_text() -> String {
     read_text(&MEM_ARBITRATOR_SOFT_LIMIT_TEXT, "0")
 }
 
@@ -263,10 +263,7 @@ impl Drop for ProcessArbitratorRegistration {
 pub fn apply_process_memory_setting(name: &str, value: &str) -> Result<(), String> {
     validate_process_memory_setting(name, value)?;
     if name.eq_ignore_ascii_case("tidb_server_memory_limit_sess_min_size") {
-        let value = value
-            .parse::<u64>()
-            .map_err(|_| format!("invalid tidb_server_memory_limit_sess_min_size {value:?}"))?;
-        SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.store(value, SeqCst);
+        SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.store(parse_sess_min_size(value)?, SeqCst);
         return Ok(());
     }
     let server_memory_limit = name
@@ -326,11 +323,13 @@ pub fn validate_process_memory_setting(name: &str, value: &str) -> Result<(), St
         parse_server_memory_limit(value)?;
     }
     if name.eq_ignore_ascii_case("tidb_server_memory_limit_sess_min_size") {
-        value
-            .parse::<u64>()
-            .map_err(|_| format!("invalid tidb_server_memory_limit_sess_min_size {value:?}"))?;
+        parse_sess_min_size(value)?;
     }
     Ok(())
+}
+
+fn parse_sess_min_size(value: &str) -> Result<u64, String> {
+    value.parse().map_err(|_| format!("invalid tidb_server_memory_limit_sess_min_size {value:?}"))
 }
 
 /// Parses the SQL/config text form of `tidb_server_memory_limit`.

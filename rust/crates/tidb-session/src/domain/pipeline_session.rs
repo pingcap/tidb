@@ -21,9 +21,8 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 
-use crate::SessionRecordSet;
 
-use crate::domain::resultset_source::{ResultSetSource, StatementStatus};
+use crate::domain::resultset_source::ResultSetSource;
 
 /// Binds one `COM_STMT_EXECUTE` parameter list to the driver's datum domain.
 ///
@@ -184,7 +183,7 @@ pub fn result_set_fields(
         .collect::<Vec<_>>();
     // The display name is the one the executor resolved for the result,
     // which the integration results pin.
-    tidb_executor::adapter::col_names_to_result_field_metadata(
+    tidb_executor::adapter::col_names_2_result_fields(
         &schema,
         output_names.iter(),
         current_db,
@@ -234,58 +233,6 @@ pub fn affected_rows_source(count: u64) -> MaterializedResultSetSource {
         select_fields(&[("affected_rows".to_owned(), field_type)]),
         vec![vec![Datum::UInt(count)]],
     )
-}
-
-/// A prepared SELECT backed by the session-owned executor record set.
-/// Keeping the session borrow in this source lets the wire writer pull native
-/// chunks without first collecting every row into nested vectors.
-pub struct PreparedRecordSet<'a> {
-    state: SessionRecordSet<'a>,
-    field_types: Vec<FieldType>,
-}
-
-impl ResultSetSource for PreparedRecordSet<'_> {
-    fn statement_status(&self) -> Option<StatementStatus<'_>> {
-        Some(StatementStatus::of(self.state.session()))
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.state.new_chunk()
-    }
-
-    fn field_types(&self) -> &[FieldType] {
-        &self.field_types
-    }
-
-    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
-        self.state
-            .next(chunk)
-            .map_err(|error| error.to_mysql_error())
-    }
-
-    fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
-        Ok(result_set_fields(
-            self.state.columns(),
-            self.state.output_names(),
-        ))
-    }
-
-    fn column_infos(&self) -> Option<std::sync::Arc<crate::domain::resultset_source::ColumnInfoSlot>> {
-        self.state.column_infos().cloned()
-    }
-
-    fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        self.state.finish().map_err(|error| error.to_mysql_error())
-    }
-
-    fn close(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        self.state.close().map_err(|error| error.to_mysql_error())
-    }
-
-    fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
-        self.state.add_write_sql_resp_duration(duration);
-    }
-
 }
 
 /// A result whose rows are already computed.

@@ -164,7 +164,7 @@ fn ranges_total_datum_size(ranges: &super::types::Ranges) -> i64 {
 }
 
 /// Go `estimateMemUsageForPoints2Ranges` over this port's sizes.
-fn estimate_mem_usage_for_points_to_ranges(range_points: &[Point]) -> i64 {
+fn estimate_mem_usage_for_points_2_ranges(range_points: &[Point]) -> i64 {
     (super::types::EMPTY_RANGE_SIZE + 16) * range_points.len() as i64 / 2
         + points_total_datum_size(range_points)
 }
@@ -245,7 +245,7 @@ pub fn points_2_ranges(
         }
         converted => converted?,
     };
-    if range_max_size > 0 && estimate_mem_usage_for_points_to_ranges(&range_points) > range_max_size
+    if range_max_size > 0 && estimate_mem_usage_for_points_2_ranges(&range_points) > range_max_size
     {
         let full = if has_not_null {
             super::points::full_not_null_range()
@@ -286,7 +286,7 @@ pub fn points_2_table_ranges(
         evaluator,
         skip_plan_cache_reason,
     )?;
-    if range_max_size > 0 && estimate_mem_usage_for_points_to_ranges(&range_points) > range_max_size
+    if range_max_size > 0 && estimate_mem_usage_for_points_2_ranges(&range_points) > range_max_size
     {
         return Ok((super::points::full_int_range(new_tp.is_unsigned()), RangeFallback::Memory));
     }
@@ -522,7 +522,7 @@ pub fn union_ranges(
 
 /// Go `appendPoints2IndexRange`: widen one POINT range by one more
 /// column's points.
-fn append_points_to_index_range(origin: &Range, range_points: &[Point], ft: &FieldType) -> Ranges {
+fn append_points_2_index_range(origin: &Range, range_points: &[Point], ft: &FieldType) -> Ranges {
     let mut new_ranges = Ranges::with_capacity(range_points.len() / 2);
     let extra_collator = ft.collation();
     let mut i = 0;
@@ -589,7 +589,7 @@ pub fn append_points_2_ranges(
         if !o_range.is_point(regard_null_as_point) {
             new_index_ranges.push(o_range);
         } else {
-            new_index_ranges.extend(append_points_to_index_range(
+            new_index_ranges.extend(append_points_2_index_range(
                 &o_range,
                 &range_points,
                 new_tp,
@@ -727,20 +727,6 @@ fn build_column_range_impl<'a, E: std::borrow::Borrow<Expression>>(
 
 /// Go `BuildTableRange`: the int-handle PK's scan range.
 pub fn build_table_range<'a>(
-    access_conditions: &'a [Expression],
-    tp: &FieldType,
-    range_max_size: i64,
-) -> Result<ColumnRangeResult<'a>, PointBuilderError> {
-    build_table_range_in(
-        access_conditions,
-        tp,
-        range_max_size,
-        &crate::points::evaluate_static,
-    )
-}
-
-/// Build an integer-handle range from retained conditions in this execution.
-pub fn build_table_range_in<'a>(
     access_conditions: &'a [Expression],
     tp: &FieldType,
     range_max_size: i64,
@@ -915,35 +901,10 @@ pub fn range_single_col_to_string(
     }))
 }
 
+/// Go `driver.ValueExpr{Datum: value}.Restore`.
 fn restore_range_literal(value: &Datum) -> Result<String, String> {
-    match value {
-        Datum::Null => Ok("NULL".to_owned()),
-        Datum::Int(value) => Ok(value.to_string()),
-        Datum::UInt(value) => Ok(value.to_string()),
-        Datum::Decimal(value) => Ok(value.to_string()),
-        Datum::Real(value) => Ok(tidb_go_strconv::format_float(*value, b'e', -1, 64)),
-        Datum::Float32(value) => Ok(tidb_go_strconv::format_float(*value, b'e', -1, 32)),
-        Datum::String(value) => quote_range_bytes(value.bytes()),
-        Datum::Bytes(value) => quote_range_bytes(value),
-        Datum::BinaryLiteral(value) => Ok(value.to_bit_literal_string(true)),
-        Datum::Duration(value) => Ok(format!("'{value}'")),
-        Datum::Time(value) => Ok(format!("'{value}'")),
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err("Not implemented: range sentinel cannot be restored".to_owned())
-        }
-        Datum::Enum(_, _)
-        | Datum::Bit(_)
-        | Datum::Set(_, _)
-        | Datum::Json(_)
-        | Datum::Raw(_)
-        | Datum::VectorFloat32(_) => Err("Not implemented".to_owned()),
-    }
-}
-
-fn quote_range_bytes(bytes: &[u8]) -> Result<String, String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| format!("invalid UTF-8 string literal: {error}"))?;
-    Ok(tidb_datatype::wrap_str_in_single_quotes(text))
+    let text = value.restore_value_expr().map_err(|_| "Not implemented".to_owned())?;
+    String::from_utf8(text).map_err(|error| format!("invalid UTF-8 string literal: {error}"))
 }
 
 #[cfg(test)]
@@ -1076,7 +1037,7 @@ mod tests {
             func("gt", vec![a.clone(), int_const(1)]),
             func("lt", vec![a.clone(), int_const(5)]),
         ];
-        let result = build_table_range(&conds, &tp, 0).expect("builds");
+        let result = build_table_range(&conds, &tp, 0, &crate::points::evaluate_static).expect("builds");
         assert_eq!(shown(&result), ["(1,5)"]);
         assert_eq!(result.access_conds.len(), 2);
         assert!(result.remained_conds.is_empty());
@@ -1088,7 +1049,7 @@ mod tests {
 
         // `a != 3` over the table: two int-bounded ranges.
         let ne = vec![func("ne", vec![a.clone(), int_const(3)])];
-        let result = build_table_range(&ne, &tp, 0).expect("builds");
+        let result = build_table_range(&ne, &tp, 0, &crate::points::evaluate_static).expect("builds");
         assert_eq!(shown(&result), ["[-inf,3)", "(3,+inf]"]);
     }
 
@@ -1099,7 +1060,7 @@ mod tests {
     fn null_points_drop_from_table_ranges() {
         let tp = FieldType::new(FieldTypeCode::LongLong);
         let is_null = vec![func("isnull", vec![int_col(1)])];
-        let table = build_table_range(&is_null, &tp, 0).expect("builds");
+        let table = build_table_range(&is_null, &tp, 0, &crate::points::evaluate_static).expect("builds");
         assert!(table.ranges.is_empty(), "{:?}", shown(&table));
         let column = build_column_range(&is_null, &tp, UNSPECIFIED_LENGTH, 0).expect("builds");
         assert_eq!(shown(&column), ["[NULL,NULL]"]);

@@ -23,6 +23,17 @@ const MAX_ACTIVE_JOBS_REQUEST_BYTES: usize = 256 * 1024;
 /// Go `activeJobsBatchTimeout`.
 const ACTIVE_JOBS_BATCH_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
+/// Go `store.(kv.StorageWithPD).GetPDClient().LoadKeyspace`, which a store
+/// without PD skips.
+pub(crate) fn load_keyspace(
+    domain: &tidb_domain_core::domain::Domain,
+    ctx: &Context,
+    keyspace: &str,
+) -> Result<(), String> {
+    let Some(pd) = domain.transactions.store().get_pd_client() else { return Ok(()) };
+    pd.load_keyspace(ctx, keyspace).map(drop).map_err(|error| error.to_string())
+}
+
 /// Go `activeJobsRequestRunning`: "Admission is shared by all handlers so
 /// overlapping polls cannot multiply the per-request cold runtime work and its
 /// contention with DXF store opens."
@@ -263,9 +274,7 @@ impl KeyspaceActiveJobsHandler<'_> {
             // "Opening a new store retries missing keyspaces during
             // provisioning. An active-job check can report the missing
             // keyspace immediately."
-            domain
-                .transactions
-                .load_keyspace(target_ks)
+            load_keyspace(domain, ctx, target_ks)
                 .map_err(|error| format!("failed to load keyspace {target_ks} from PD: {error}"))?;
             domain.acquire_ks_runtime_with_context(ctx, target_ks, &holder)?
         };

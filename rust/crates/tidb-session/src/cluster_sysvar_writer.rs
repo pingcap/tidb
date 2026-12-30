@@ -18,13 +18,11 @@
 //! `mysql.global_variables`. The domain holds it as its `ClusterSysvarWriter`.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_domain_core::cluster_sysvar_seam::*;
-use tidb_meta::transaction::Mutator;
+use tidb_meta::transaction::{KvTransaction, Mutator};
 use tidb_pd_client::EtcdClient;
-use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
@@ -57,7 +55,6 @@ where
     pub fn new(
         opener: Arc<TikvStorage<S>>,
         live: GlobalSysvars,
-        timeout: Duration,
         notifier: Option<Arc<EtcdClient>>,
         sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     ) -> Self {
@@ -68,7 +65,7 @@ where
                 // Go `TiDBEnableMDL`'s `SetGlobal`.
                 let enable = tidb_vardef::option_values::tidb_opt_on(value);
                 if tidb_vardef::is_mdl_enabled(false) != enable {
-                    switch_mdl(&switch_opener, sess_pool.as_ref(), timeout, enable)?;
+                    switch_mdl(&switch_opener, sess_pool.as_ref(), enable)?;
                 }
                 Ok(())
             }),
@@ -87,34 +84,22 @@ where
 fn switch_mdl<S: StoreClient>(
     opener: &TikvStorage<S>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
-    timeout: Duration,
     enable: bool,
 ) -> Result<(), String> {
     if tidb_vardef::is_mdl_enabled(false) == enable {
         return Ok(());
     }
     // Check if there is any DDL running, on a session of `d.sessPool`.
-    let pool = sess_pool
-        .sess_pool()
-        .ok_or_else(|| "the DDL session pool has no sessions".to_owned())?;
-    let sess_ctx = pool.get().map_err(|error| error.to_string())?;
-    let checked = check_mdl_switchable(&tidb_ddl_session::Session::new(Arc::clone(&sess_ctx)), enable);
-    pool.put(sess_ctx);
-    checked?;
+    let pooled = tidb_ddl_build::session_pool::pooled_session(sess_pool).map_err(|error| error.message)?;
+    check_mdl_switchable(&pooled.session(), enable)?;
+    drop(pooled);
     tidb_vardef::set_enable_mdl(enable);
-    let mut storage = MetaTxnStorage::new(opener, timeout);
-    let context = tidb_kv::RunInNewTxnContext {
-        request_source: Some(tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL),
-            explicit_source_type: String::new(),
-        }),
-    };
-    let written = tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
-        let mutator = Mutator::new(&mut *transaction);
-        let old_enable = mutator.get_metadata_lock().map_err(MetaTxnError::from)?.unwrap_or(false);
+    let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL);
+    let written = tidb_kv::run_in_new_txn(&ctx, opener, true, |_, txn| {
+        let mutator = Mutator::new(KvTransaction::new(txn));
+        let old_enable = mutator.get_metadata_lock()?.unwrap_or(false);
         if old_enable != enable {
-            mutator.set_metadata_lock(enable).map_err(MetaTxnError::from)?;
+            mutator.set_metadata_lock(enable)?;
         }
         Ok(())
     });

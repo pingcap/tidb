@@ -19,7 +19,7 @@ pub mod readcommitted;
 pub mod repeatable_read;
 pub mod serializable;
 
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_terror::MysqlError;
 
 /// The `*variable.SessionVars` fields Go's providers read.
@@ -46,13 +46,13 @@ pub(crate) fn for_update_ts_source(
     keep: std::sync::Arc<std::sync::atomic::AtomicBool>,
     oracle: crate::Oracle,
     phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
-) -> tidb_domain_core::cluster_transactions::ForUpdateTsSource {
+    for_update_ts: tidb_variable::vars::CurrentTso,
+) -> tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource {
     std::sync::Arc::new(move || {
-        if keep.load(std::sync::atomic::Ordering::Acquire) {
-            Ok(None)
-        } else {
-            wait_ts(oracle(), &phase_durations).map(Some)
+        if !keep.load(std::sync::atomic::Ordering::Acquire) {
+            for_update_ts.advance(wait_ts(oracle(), &phase_durations)?);
         }
+        Ok(for_update_ts.get())
     })
 }
 
@@ -68,35 +68,62 @@ pub(crate) fn wait_ts(
     Ok(ts)
 }
 
+/// Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`.
+pub(crate) fn on_pessimistic_stmt_start(
+    txn: &dyn OpenClusterTransaction,
+    cx: &dyn crate::TxnContext,
+) -> Result<(), MysqlError> {
+    if cx.pessimistic_fair_locking() {
+        txn.start_fair_locking().map_err(MysqlError::from)?;
+    }
+    Ok(())
+}
+
 /// Go `basePessimisticTxnContextProvider.OnPessimisticStmtEnd`: the
 /// statement's fair-locking scope ends (done when it succeeded, cancelled
 /// when it failed), then its pessimistic lock cache joins the transaction's
 /// (`FlushStmtPessimisticLockCache`) or goes.
 pub(crate) fn on_pessimistic_stmt_end(
     txn: &dyn OpenClusterTransaction,
+    cx: &dyn crate::TxnContext,
     is_successful: bool,
 ) -> Result<(), MysqlError> {
-    txn.finish_pessimistic_statement(is_successful).map_err(MysqlError::unknown)?;
-    if let Some(cache) = txn.pessimistic_lock_cache() {
-        if is_successful {
-            cache.flush_stmt_pessimistic_lock_cache();
-        } else {
-            cache.clear_current_stmt_pessimistic_lock_cache();
-        }
+    if txn.is_in_fair_locking_mode() {
+        if is_successful { txn.done_fair_locking() } else { txn.cancel_fair_locking() }.map_err(MysqlError::from)?;
+    }
+    let cache = cx.pessimistic_lock_cache();
+    if is_successful {
+        cache.flush_stmt_pessimistic_lock_cache();
+    } else {
+        cache.clear_current_stmt_pessimistic_lock_cache();
+    }
+    Ok(())
+}
+
+/// Go `basePessimisticTxnContextProvider.retryFairLockingIfNeeded`.
+pub(crate) fn retry_fair_locking_if_needed(txn: &dyn OpenClusterTransaction) -> Result<(), MysqlError> {
+    if txn.is_in_fair_locking_mode() {
+        txn.retry_fair_locking().map_err(MysqlError::from)?;
+    }
+    Ok(())
+}
+
+/// Go `basePessimisticTxnContextProvider.cancelFairLockingIfNeeded`.
+pub(crate) fn cancel_fair_locking_if_needed(txn: &dyn OpenClusterTransaction) -> Result<(), MysqlError> {
+    if txn.is_in_fair_locking_mode() {
+        txn.cancel_fair_locking().map_err(MysqlError::from)?;
     }
     Ok(())
 }
 
 /// Go `baseTxnContextProvider.OnStmtRetry`: the retried statement's lock
 /// cache goes (`TxnCtx.CurrentStmtPessimisticLockCache = nil`).
-pub(crate) fn on_stmt_retry(txn: &dyn OpenClusterTransaction) {
-    if let Some(cache) = txn.pessimistic_lock_cache() {
-        cache.clear_current_stmt_pessimistic_lock_cache();
-    }
+pub(crate) fn on_stmt_retry(cx: &dyn crate::TxnContext) {
+    cx.pessimistic_lock_cache().clear_current_stmt_pessimistic_lock_cache();
 }
 
 /// Go `baseTxnContextProvider.getTxnStartTS`: activates the transaction.
-pub(crate) fn txn_start_ts(txn: &dyn OpenClusterTransaction) -> Result<u64, MysqlError> {
-    txn.activate().map_err(|error| error.to_mysql_error())?;
+pub(crate) fn get_txn_start_ts(txn: &dyn OpenClusterTransaction) -> Result<u64, MysqlError> {
+    txn.activate().map_err(MysqlError::from)?;
     Ok(txn.start_ts())
 }

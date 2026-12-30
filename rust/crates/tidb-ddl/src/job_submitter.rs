@@ -17,8 +17,8 @@
 //! CREATE TABLE jobs under `tidb_enable_fast_create_table`, and inserts the
 //! batch into the job table in one transaction.
 
+use tidb_gocontext::GoContext as _;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tidb_ddl_jobsubmit::JobSpec;
 use tidb_model::{ActionType, GoField, GoShared, InvolvingSchemaInfo, JobArgsValue};
@@ -109,27 +109,22 @@ pub(crate) struct JobSubmitter {
 impl JobSubmitter {
     /// Go `JobSubmitter.submitLoop`, started with the DDL.
     pub(crate) fn start<S>(
-        opener: Arc<TikvStorage<S>>,
+        store: Arc<TikvStorage<S>>,
         sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
-        timeout: Duration,
+        min_job_id_refresher: Arc<tidb_ddl_systable::MinJobIdRefresher>,
+        server_state_syncer: Arc<dyn tidb_ddl_serverstate::Syncer>,
         ddl_job_done_ch_map: Arc<DdlJobDoneChMap>,
-        server_state: Arc<dyn tidb_ddl_serverstate::Syncer>,
     ) -> Self
     where
         S: StoreClient + Send + Sync + 'static,
     {
         let (limit_job_ch, receiver) = tidb_goruntime::chan::bounded(BATCH_ADDING_JOBS);
+        let submitter =
+            SubmitLoop { store, sess_pool, min_job_id_refresher, server_state_syncer, ddl_job_done_ch_map };
         tidb_goruntime::go::Builder::new()
             .name("ddl-job-submitter".to_owned())
             .spawn(tidb_util::misc::recovered_or_quit("ddl", "submitLoop", move || {
-                submit_loop(
-                    receiver,
-                    &opener,
-                    sess_pool.as_ref(),
-                    timeout,
-                    &ddl_job_done_ch_map,
-                    server_state.as_ref(),
-                )
+                submitter.submit_loop(LimitJobCh(receiver));
             }))
             .expect("the DDL job submitter thread starts");
         Self { limit_job_ch }
@@ -143,11 +138,15 @@ impl JobSubmitter {
                 spec,
                 result_ch: vec![result_ch],
             })
-            .map_err(|_| ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned()))?;
+            .map_err(|_| stopped())?;
         result
             .recv()
-            .map_err(|_| ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned()))?
+            .map_err(|_| stopped())?
     }
+}
+
+fn stopped() -> ClusterDdlError {
+    ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned())
 }
 
 /// Go `executor.submitJobWithoutWaiting` (74567244061): writes a job to the
@@ -163,7 +162,6 @@ pub(crate) fn submit_job_without_waiting(
     ddl_job_done_ch_map: &Arc<DdlJobDoneChMap>,
     spec: JobSpec,
 ) -> Result<(i64, Arc<crate::real_tikv_ddl::JobDoneCh>), ClusterDdlError> {
-    let stopped = || ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned());
     let ctx_err = |ctx: &tidb_gocontext::Context| {
         ClusterDdlError::NotCommitted(ctx.err().map_or_else(|| "context canceled".to_owned(), |error| error.to_string()))
     };
@@ -206,176 +204,124 @@ pub(crate) fn submit_job_without_waiting(
     }
 }
 
-/// Go `submitLoop`: a job, and every job queued behind it, are one batch.
-fn submit_loop<S: StoreClient>(
-    receiver: tidb_goruntime::chan::Receiver<JobWrapper>,
-    opener: &Arc<TikvStorage<S>>,
-    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
-    timeout: Duration,
-    ddl_job_done_ch_map: &DdlJobDoneChMap,
-    server_state: &dyn tidb_ddl_serverstate::Syncer,
-) {
-    let mut ch = LimitJobCh(receiver);
-    while let Ok(job_w) = ch.0.recv() {
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", &mut ch);
-        let job_len = ch.len();
-        let mut job_ws = Vec::with_capacity(job_len + 1);
-        job_ws.push(job_w);
-        for _ in 0..job_len {
-            match ch.0.recv() {
-                Ok(job_w) => job_ws.push(job_w),
-                Err(_) => break,
-            }
-        }
-        add_batch_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
-    }
+/// Go `JobSubmitter` as its submit loop uses it.
+struct SubmitLoop<S: StoreClient> {
+    store: Arc<TikvStorage<S>>,
+    sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
+    min_job_id_refresher: Arc<tidb_ddl_systable::MinJobIdRefresher>,
+    server_state_syncer: Arc<dyn tidb_ddl_serverstate::Syncer>,
+    ddl_job_done_ch_map: Arc<DdlJobDoneChMap>,
 }
 
-/// Go `addBatchDDLJobs`.
-fn add_batch_ddl_jobs<S: StoreClient>(
-    mut job_ws: Vec<JobWrapper>,
-    opener: &Arc<TikvStorage<S>>,
-    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
-    timeout: Duration,
-    ddl_job_done_ch_map: &DdlJobDoneChMap,
-    server_state: &dyn tidb_ddl_serverstate::Syncer,
-) {
-    // BDR denies storage class interval recalculation, and a denied job fails
-    // its whole batch, so these background jobs are submitted apart from user
-    // DDL.
-    let (recalc_job_ws, other_job_ws) = split_storage_class_interval_recalc_jobs(job_ws);
-    if !recalc_job_ws.is_empty() && !other_job_ws.is_empty() {
-        add_batch_ddl_jobs(other_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
-        add_batch_ddl_jobs(recalc_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
-        return;
-    }
-    // A job creating an affinity table group fails if it would use up the
-    // global ID budget. Submit it alone so that it does not fail other jobs.
-    let mut other_job_ws = other_job_ws;
-    let group = other_job_ws
-        .iter()
-        .position(|job_w| job_w.spec.job.type_ == ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP);
-    if let Some(i) = group.filter(|_| other_job_ws.len() > 1) {
-        let after = other_job_ws.split_off(i + 1);
-        let group = other_job_ws.split_off(i);
-        for part in [other_job_ws, group, after] {
-            if !part.is_empty() {
-                add_batch_ddl_jobs(part, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
+impl<S: StoreClient> SubmitLoop<S> {
+    /// Go `submitLoop`: a job, and every job queued behind it, are one batch.
+    fn submit_loop(&self, mut ch: LimitJobCh) {
+        while let Ok(job_w) = ch.0.recv() {
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", &mut ch);
+            let job_len = ch.len();
+            let mut job_ws = Vec::with_capacity(job_len + 1);
+            job_ws.push(job_w);
+            for _ in 0..job_len {
+                match ch.0.recv() {
+                    Ok(job_w) => job_ws.push(job_w),
+                    Err(_) => break,
+                }
             }
+            self.add_batch_ddl_jobs(job_ws);
         }
-        return;
     }
-    let start = std::time::Instant::now();
-    // Each keyspace has its own value.
-    let vardef = sess_pool.vardef().unwrap_or_else(tidb_vardef::snapshot::process);
-    let fast_create = vardef.enable_fast_create_table().load(std::sync::atomic::Ordering::SeqCst);
-    if !recalc_job_ws.is_empty() {
-        // Go `SubmitBatch` admits every job the submitter writes. Rust's DDL
-        // builders admit theirs before delivering them; the recalculator's
-        // jobs, built on the owner, are admitted here.
-        let mut job_ws = recalc_job_ws;
-        if let Err(error) = admit_recalc_jobs(opener, server_state, &mut job_ws) {
-            for job_w in &job_ws {
-                job_w.notify_result(&Err(error.clone()));
+
+    /// Go `addBatchDDLJobs`.
+    fn add_batch_ddl_jobs(&self, job_ws: Vec<JobWrapper>) {
+        // BDR denies storage class interval recalculation, and a denied job
+        // fails its whole batch, so these background jobs are submitted apart
+        // from user DDL.
+        let (recalc_job_ws, other_job_ws) = split_storage_class_interval_recalc_jobs(job_ws);
+        if !recalc_job_ws.is_empty() && !other_job_ws.is_empty() {
+            self.add_batch_ddl_jobs(other_job_ws);
+            self.add_batch_ddl_jobs(recalc_job_ws);
+            return;
+        }
+        let mut job_ws = if recalc_job_ws.is_empty() { other_job_ws } else { recalc_job_ws };
+        // A job creating an affinity table group fails if it would use up the
+        // global ID budget. Submit it alone so that it does not fail other
+        // jobs.
+        let group = job_ws
+            .iter()
+            .position(|job_w| job_w.spec.job.type_ == ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP);
+        if let Some(i) = group.filter(|_| job_ws.len() > 1) {
+            let after = job_ws.split_off(i + 1);
+            let group = job_ws.split_off(i);
+            for part in [job_ws, group, after] {
+                if !part.is_empty() {
+                    self.add_batch_ddl_jobs(part);
+                }
             }
             return;
         }
-        insert_ddl_jobs(job_ws, opener, sess_pool, ddl_job_done_ch_map, fast_create, start);
-        return;
-    }
-    job_ws = other_job_ws;
-    if fast_create {
-        match merge_create_table_jobs(job_ws) {
-            Ok(merged) => job_ws = merged,
-            Err((error, unmerged)) => {
-                tidb_ddl_logutil::ddl_logger().warn(
-                    "failed to merge create table jobs",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(format!("{error:?}")))],
-                );
-                job_ws = unmerged;
+        let start_time = std::time::Instant::now();
+        let vardef = self.sess_pool.vardef().unwrap_or_else(tidb_vardef::snapshot::process);
+        let fast_create = vardef.enable_fast_create_table().load(std::sync::atomic::Ordering::SeqCst);
+        if fast_create {
+            match merge_create_table_jobs(job_ws) {
+                Ok(merged) => job_ws = merged,
+                Err((error, unmerged)) => {
+                    tidb_ddl_logutil::ddl_logger().warn(
+                        "failed to merge create table jobs",
+                        &[tidb_log::Field::new("error", tidb_log::Value::Str(format!("{error:?}")))],
+                    );
+                    job_ws = unmerged;
+                }
             }
         }
+        let result = self.add_batch_ddl_jobs_2_table(&mut job_ws);
+        let mut jobs = String::new();
+        for job_w in &job_ws {
+            job_w.notify_result(&result);
+            jobs.push_str(&job_w.spec.job.to_string());
+            jobs.push_str("; ");
+            tidb_metrics::ddl::observe_ddl_worker_operation(
+                "add_job",
+                &job_w.spec.job.type_.to_string(),
+                tidb_metrics::ret_label(&result),
+                start_time,
+            );
+        }
+        let jobs = tidb_log::Field::string("jobs", jobs);
+        match result {
+            Err(error) => tidb_ddl_logutil::ddl_logger()
+                .warn("add DDL jobs failed", &[jobs, tidb_logutil::zap_error(error)]),
+            Ok(()) => tidb_ddl_logutil::ddl_logger().info(
+                "add DDL jobs",
+                &[
+                    tidb_log::Field::new("batch count", tidb_log::Value::I64(job_ws.len() as i64)),
+                    jobs,
+                    tidb_log::Field::new("fast_create", tidb_log::Value::Bool(fast_create)),
+                ],
+            ),
+        }
     }
-    insert_ddl_jobs(job_ws, opener, sess_pool, ddl_job_done_ch_map, fast_create, start);
-}
 
-/// Go `addBatchDDLJobs2Table`'s write of an admitted batch.
-fn insert_ddl_jobs<S: StoreClient>(
-    mut job_ws: Vec<JobWrapper>,
-    opener: &Arc<TikvStorage<S>>,
-    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
-    ddl_job_done_ch_map: &DdlJobDoneChMap,
-    fast_create: bool,
-    start: std::time::Instant,
-) {
-    let mut specs: Vec<JobSpec> = job_ws
-        .iter_mut()
-        .map(|job_w| job_w.spec.clone())
-        .collect();
-    let result = crate::real_tikv_ddl::gen_gid_and_insert_jobs_with_retry(
-        Arc::clone(opener),
-        sess_pool,
-        &mut specs,
-        |specs| Some(ddl_job_done_ch_map.register_job_done_channels(specs)),
-    );
-    let mut jobs = String::new();
-    for (job_w, spec) in job_ws.iter_mut().zip(specs) {
-        job_w.spec = spec;
-        job_w.notify_result(&result);
-        jobs.push_str(&job_w.spec.job.to_string());
-        jobs.push_str("; ");
-        tidb_metrics::ddl::observe_ddl_worker_operation(
-            "add_job",
-            &job_w.spec.job.type_.to_string(),
-            tidb_metrics::ret_label(&result),
-            start,
-        );
-    }
-    let jobs = tidb_log::Field::string("jobs", jobs);
-    match result {
-        Err(error) => tidb_ddl_logutil::ddl_logger()
-            .warn("add DDL jobs failed", &[jobs, tidb_logutil::zap_error(error)]),
-        Ok(()) => tidb_ddl_logutil::ddl_logger().info(
-            "add DDL jobs",
-            &[
-                tidb_log::Field::new("batch count", tidb_log::Value::I64(job_ws.len() as i64)),
-                jobs,
-                tidb_log::Field::new("fast_create", tidb_log::Value::Bool(fast_create)),
-            ],
-        ),
-    }
-}
-
-/// Go `SubmitBatch`'s per-job admission (`prepare_submit_batch`) for the
-/// storage class interval recalculation jobs, over a snapshot of the current
-/// metadata: a BDR primary denies them with ErrBDRRestrictedDDL.
-fn admit_recalc_jobs<S: StoreClient>(
-    opener: &Arc<TikvStorage<S>>,
-    server_state: &dyn tidb_ddl_serverstate::Syncer,
-    job_ws: &mut [JobWrapper],
-) -> Result<(), ClusterDdlError> {
-    use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
-    use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
-    let preparation =
-        SessionTransaction::begin(Arc::clone(opener), crate::real_tikv_ddl::ddl_transaction_options())?;
-    let admitted = (|| {
-        let mut snapshot = SnapshotMetaSnapshot::new(
-            preparation.snapshot().map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?,
-        );
+    /// Go `addBatchDDLJobs2Table`: gets global job IDs and puts the DDL jobs
+    /// in the DDL job table.
+    fn add_batch_ddl_jobs_2_table(&self, job_ws: &mut [JobWrapper]) -> Result<(), ClusterDdlError> {
         let mut specs: Vec<JobSpec> = job_ws.iter().map(|job_w| job_w.spec.clone()).collect();
-        tidb_ddl_jobsubmit::prepare_submit_batch(
-            &mut snapshot,
+        let result = crate::real_tikv_ddl::submit_batch(
+            &tidb_gocontext::Context::background(),
+            &crate::real_tikv_ddl::SubmitOptions {
+                store: &self.store,
+                sess_pool: self.sess_pool.as_ref(),
+                min_job_id_refresher: &self.min_job_id_refresher,
+                server_state_syncer: self.server_state_syncer.as_ref(),
+            },
             &mut specs,
-            preparation.start_ts(),
-            server_state.is_upgrading_state(),
-        )?;
+            |specs| Some(self.ddl_job_done_ch_map.register_job_done_channels(specs)),
+        );
         for (job_w, spec) in job_ws.iter_mut().zip(specs) {
             job_w.spec = spec;
         }
-        Ok(())
-    })();
-    let _ = preparation.rollback();
-    admitted
+        result
+    }
 }
 
 /// Go `splitStorageClassIntervalRecalcJobs`.
@@ -804,10 +750,10 @@ mod tests {
                 merged_table_id: None,
             }))
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while done_map.load(1).is_some() {
             assert!(std::time::Instant::now() < deadline, "the late acknowledgement removes the done signal");
-            tidb_goruntime::proc::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
         }
     }
 

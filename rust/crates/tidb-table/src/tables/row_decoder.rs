@@ -81,7 +81,6 @@ pub struct RowDecoder {
     column_types: BTreeMap<i64, FieldType>,
     decoded_offsets: BTreeSet<usize>,
     generated_offsets: BTreeSet<usize>,
-    changing_dependencies: BTreeMap<usize, usize>,
     pk_handle_offset: Option<usize>,
     common_handle_offsets: Vec<usize>,
     common_handle_prefix_lengths: Vec<i64>,
@@ -500,7 +499,6 @@ impl RowDecoder {
             column_types,
             decoded_offsets,
             generated_offsets,
-            changing_dependencies: BTreeMap::new(),
             pk_handle_offset,
             common_handle_offsets,
             common_handle_prefix_lengths,
@@ -514,32 +512,6 @@ impl RowDecoder {
         })
     }
 
-    /// Marks `target_offset` as the changing form of `dependency_offset`.
-    /// Missing target bytes are cast from the dependency during full decode;
-    /// split-phase decode leaves the target for the DDL worker to set.
-    pub fn with_changing_column(
-        mut self,
-        target_offset: usize,
-        dependency_offset: usize,
-    ) -> Result<Self, KvTableError> {
-        if target_offset >= self.columns.len() || dependency_offset >= self.columns.len() {
-            return Err(KvTableError::Decode(
-                "changing-column dependency is outside the table schema".to_owned(),
-            ));
-        }
-        for offset in [target_offset, dependency_offset] {
-            self.decoded_offsets.insert(offset);
-            self.column_types.insert(
-                self.columns[offset].read().id,
-                self.columns[offset].read().field_type.clone(),
-            );
-        }
-        self.changing_dependencies
-            .insert(target_offset, dependency_offset);
-        self.v2_fast_path = false;
-        Ok(self)
-    }
-
     /// The ids of the columns the decoder decodes.
     pub fn decoded_column_ids(&self) -> impl Iterator<Item = i64> + '_ {
         self.column_types.keys().copied()
@@ -551,15 +523,6 @@ impl RowDecoder {
     /// `TableScan.Columns` after `ExpandVirtualColumn`.
     pub fn decoded_offsets(&self) -> Vec<usize> {
         self.decoded_offsets.iter().copied().collect()
-    }
-
-    /// The stored columns the decoder reads: its offsets less the generated ones.
-    pub fn physical_offsets(&self) -> Vec<usize> {
-        self.decoded_offsets
-            .iter()
-            .copied()
-            .filter(|offset| !self.generated_offsets.contains(offset))
-            .collect()
     }
 
     /// The handle a record `key` encodes.
@@ -579,7 +542,7 @@ impl RowDecoder {
         handle: &TableHandle,
         value: &[u8],
     ) -> Result<DecodedRow, KvTableError> {
-        let mut decoded = self.decode_existing_inner(handle, value, false)?;
+        let mut decoded = self.decode_existing(handle, value, false)?;
         self.eval_remaining(&mut decoded)?;
         Ok(decoded)
     }
@@ -587,14 +550,6 @@ impl RowDecoder {
     /// First phase of DDL column reorg: decodes existing values and ordinary
     /// defaults, but leaves changing and generated columns unevaluated.
     pub fn decode_existing(
-        &self,
-        handle: &TableHandle,
-        value: &[u8],
-    ) -> Result<DecodedRow, KvTableError> {
-        self.decode_existing_inner(handle, value, true)
-    }
-
-    fn decode_existing_inner(
         &self,
         handle: &TableHandle,
         value: &[u8],
@@ -641,16 +596,10 @@ impl RowDecoder {
             if by_id.contains_key(&column.read().id) {
                 continue;
             }
-            if self.generated_offsets.contains(offset)
-                || (split_phase && self.changing_dependencies.contains_key(offset))
-            {
+            if self.generated_offsets.contains(offset) {
                 continue;
             }
-            let value = if let Some(dependency) = self.changing_dependencies.get(offset) {
-                self.changing_value(*offset, *dependency, &by_id)?
-            } else {
-                self.origin_default(*offset)?
-            };
+            let value = self.origin_default(*offset)?;
             values[*offset] = value.clone();
             if split_phase {
                 by_id.insert(column.read().id, value);
@@ -672,27 +621,6 @@ impl RowDecoder {
         }
         column
             .origin_default_value(self.context.type_flags(), self.context.zone(), self.context.expression())
-    }
-
-    fn changing_value(
-        &self,
-        target_offset: usize,
-        dependency_offset: usize,
-        row: &BTreeMap<i64, Datum>,
-    ) -> Result<Datum, KvTableError> {
-        let dependency_id = self.columns[dependency_offset].read().id;
-        let Some(source) = row.get(&dependency_id) else {
-            return self.origin_default(target_offset);
-        };
-        crate::column::cast_table_value_with_flags(
-            source.clone(),
-            &self.columns[target_offset].read().field_type,
-            self.columns[target_offset].read().name.original(),
-            self.context.expression(),
-            self.context.type_flags(),
-            false,
-        )
-        .map_err(|error| KvTableError::Mysql(error.to_mysql_error()))
     }
 
     /// Updates both row representations before [`Self::eval_remaining`].
@@ -786,26 +714,8 @@ impl RowDecoder {
     ) -> Result<(TableHandle, Vec<Datum>), KvTableError> {
         let handle = self.record_handle(key)?;
         if self.v2_fast_path && tidb_rowcodec::is_new_format(value) {
-            let codec_handle = match &handle {
-                TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
-                TableHandle::Common(encoded) => {
-                    let common = tidb_kv::CommonHandle::new(encoded.clone())
-                        .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
-                    tidb_rowcodec::Handle::Common(
-                        self.common_handle_offsets
-                            .iter()
-                            .enumerate()
-                            .filter(|(position, _)| {
-                                self.common_handle_prefix_lengths.get(*position).copied()
-                                    == Some(UNSPECIFIED_LENGTH)
-                            })
-                            .filter_map(|(part, _)| {
-                                common.encoded_column(part).map(<[u8]>::to_vec)
-                            })
-                            .collect(),
-                    )
-                }
-            };
+            let codec_handle =
+                rowcodec_handle(&handle, &self.common_handle_offsets, &self.common_handle_prefix_lengths)?;
             let values = tidb_rowcodec::decode_row_to_datums(
                 value,
                 &self.v2_columns,
@@ -971,12 +881,7 @@ pub fn fill_row_checksum(
             .map(|offset| columns[*offset].read().id)
             .collect(),
     };
-    let kv_handle: tidb_kv::Handle = match handle {
-        TableHandle::Int(value) => tidb_kv::IntHandle::new(*value).into(),
-        TableHandle::Common(encoded) => CommonHandle::new(encoded.clone())
-            .map_err(|error| decode_error(&error))?
-            .into(),
-    };
+    let kv_handle = handle.clone().kv_handle().map_err(|error| decode_error(&error))?;
     tidb_tablecodec::decode_handle_to_datum_map(
         Some(&kv_handle),
         &handle_column_ids,
@@ -989,7 +894,7 @@ pub fn fill_row_checksum(
     for column in columns {
         let datum = match datums.remove(&column.read().id) {
             Some(datum) => datum,
-            None => column_origin_default_for_checksum(column, context)?,
+            None => get_col_origin_default_value(column, context)?,
         };
         row.columns.push(tidb_rowcodec::DatumColumn {
             id: column.read().id,
@@ -1006,7 +911,7 @@ pub fn fill_row_checksum(
 
 /// Go `table.GetColOriginDefaultValue` with its `getColDefaultValueFromNil`
 /// arms, under the statement's own strictness.
-fn column_origin_default_for_checksum(
+fn get_col_origin_default_value(
     column: &crate::column::Column,
     context: &RowDecodeContext,
 ) -> Result<Datum, KvTableError> {
@@ -1021,6 +926,28 @@ fn column_origin_default_for_checksum(
         context.expression(),
     )
     .map_err(KvTableError::from)
+}
+
+/// The handle columns a version-2 row leaves out: those a common handle keeps
+/// whole, not only a prefix of.
+pub(super) fn rowcodec_handle(
+    handle: &TableHandle,
+    offsets: &[usize],
+    prefix_lengths: &[i64],
+) -> Result<tidb_rowcodec::Handle, KvTableError> {
+    Ok(match handle {
+        TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
+        TableHandle::Common(encoded) => {
+            let common = CommonHandle::new(encoded.clone())
+                .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
+            tidb_rowcodec::Handle::Common(
+                (0..offsets.len())
+                    .filter(|part| prefix_lengths.get(*part).copied() == Some(UNSPECIFIED_LENGTH))
+                    .filter_map(|part| common.encoded_column(part).map(<[u8]>::to_vec))
+                    .collect(),
+            )
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1110,7 +1037,7 @@ mod tests {
         let types: Vec<_> = table.columns().iter().map(|column| column.read().field_type.clone()).collect();
         let outputs = (0..types.len()).map(Some).collect();
         let mut chunk = Chunk::new_chunk_with_capacity(&types, 1);
-        table.chunk_decoder(outputs).unwrap().decode_to_chunk(table, row, handle, &context, &mut chunk).unwrap();
+        table.new_row_decoder(outputs).unwrap().decode_to_chunk(table, row, handle, &context, &mut chunk).unwrap();
         let mut by_datums = Chunk::new_chunk_with_capacity(&types, 1);
         let datums = PointRowDecoder::new(table, 0..table.columns().len()).decode(table, handle, row, &context).unwrap();
         for (index, datum) in datums.iter().enumerate() {
@@ -1187,7 +1114,7 @@ mod tests {
         let types = [signed.clone(), signed.clone(), signed];
         let mut chunk = Chunk::new_chunk_with_capacity(&types, 1);
         let row = encode(&zone, &[1], &[Datum::Int(5)]);
-        let decoder = table.chunk_decoder([None, Some(0), None].into()).unwrap();
+        let decoder = table.new_row_decoder([None, Some(0), None].into()).unwrap();
         decoder.decode_to_chunk(&table, &row, &TableHandle::Int(3), &context(&zone), &mut chunk).unwrap();
         assert_eq!(chunk.get_row(0).get_datum_row(&types), [Datum::Int(3), Datum::Int(5), Datum::Int(3)]);
     }
@@ -1201,7 +1128,7 @@ mod tests {
         let damaged = [tidb_rowcodec::ROW_CODEC_VERSION, tidb_rowcodec::ROW_FLAG_CHECKSUM, 0, 0, 0, 0, 7];
         let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 1);
         let error =
-            table.chunk_decoder([Some(0)].into()).unwrap().decode_to_chunk(&table, &damaged, &handle, &context, &mut chunk).unwrap_err();
+            table.new_row_decoder([Some(0)].into()).unwrap().decode_to_chunk(&table, &damaged, &handle, &context, &mut chunk).unwrap_err();
         let expected = PointRowDecoder::new(&table, 0..table.columns().len()).decode(&table, &handle, &damaged, &context).unwrap_err();
         assert_eq!(format!("{error:?}"), format!("{expected:?}"));
         assert_eq!(chunk.num_rows(), 0);

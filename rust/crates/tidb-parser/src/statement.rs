@@ -407,11 +407,7 @@ impl<'sql> Parser<'sql> {
         self.advance(); // DROP
         self.advance(); // VIEW
         let if_exists = self.parse_if_exists()?;
-        let mut names = vec![self.parse_table_name()?];
-        while self.is_op(",") {
-            self.advance();
-            names.push(self.parse_table_name()?);
-        }
+        let names = self.parse_comma_list(Self::parse_table_name)?;
         if self.is_kw(kw::RESTRICT) || self.is_kw(kw::CASCADE) {
             self.advance();
         }
@@ -422,11 +418,7 @@ impl<'sql> Parser<'sql> {
     fn parse_drop_stats_stmt(&mut self) -> PResult<Stmt> {
         self.advance(); // DROP
         self.advance(); // STATS
-        let mut tables = vec![self.parse_table_name()?];
-        while self.is_op(",") {
-            self.advance();
-            tables.push(self.parse_table_name()?);
-        }
+        let tables = self.parse_comma_list(Self::parse_table_name)?;
         // GLOBAL or PARTITION follows one table only.
         let single = tables.len() == 1;
         let global = if single && self.is_kw(kw::GLOBAL) {
@@ -457,18 +449,10 @@ impl<'sql> Parser<'sql> {
         }
         self.advance(); // LOAD
         self.advance(); // STATS
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here("expected LOAD STATS path string"));
-        }
-        Ok(admin(AdminStmt::LoadStats(Box::new(LoadStatsStmt { path: self.bumped_string() }))))
+        Ok(admin(AdminStmt::LoadStats(Box::new(LoadStatsStmt { path: self.parse_string_literal("expected LOAD STATS path string")? }))))
     }
 
-    /// Go `parseAnalyzeTableStmt`.
     fn parse_analyze_stmt(&mut self) -> PResult<Stmt> {
-        let options = usize::from(self.is_kw_at(1, kw::NO_WRITE_TO_BINLOG) || self.is_kw_at(1, kw::LOCAL));
-        if self.is_kw_at(1 + options, kw::INCREMENTAL) {
-            return Ok(admin(AdminStmt::AnalyzeIncremental(Box::new(self.parse_analyze_incremental()?))));
-        }
         Ok(admin(AdminStmt::AnalyzeTable(Box::new(self.parse_analyze_table_stmt()?))))
     }
 
@@ -619,17 +603,12 @@ impl<'sql> Parser<'sql> {
         let mut using = Vec::new();
         if self.is_kw(kw::USING) {
             self.advance();
-            loop {
-                if !self.at_user_variable() {
-                    return Err(self.err_here("expected an @variable in USING"));
+            using = self.parse_comma_list(|parser| {
+                if !parser.at_user_variable() {
+                    return Err(parser.err_here("expected an @variable in USING"));
                 }
-                using.push(Expr::UserVar(self.bumped_at_name()));
-                if self.is_op(",") {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
+                Ok(Expr::UserVar(parser.bumped_at_name()))
+            })?;
         }
         Ok(session(SessionStmt::Execute { name, using }))
     }

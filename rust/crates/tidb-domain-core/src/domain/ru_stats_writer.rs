@@ -24,34 +24,26 @@
 //! `RUStats` meta key, and `sessPool` runs `ExecRCRestrictedSQL`.
 
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use tidb_domain::ru_stats::{
     ResourceGroupInfo, ResourceGroupWithRuStats, RuStatsDeps, RuStatsError, RuStatsWriter,
 };
-use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tikv_client::pd_resource_group::controller::ResourceGroupProvider;
 use tikv_client::pd_resource_manager::with_ru_stats;
-use tidb_meta::transaction::{Consumption, Mutator, RuStats};
+use tidb_meta::transaction::{new_reader, Consumption, KvTransaction, Mutator, RuStats, SnapshotReader};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
-use tidb_kv::{
-    run_in_new_txn, NewTxnStorage, NewTxnTransaction, RequestSource, RunInNewTxnContext,
-    INTERNAL_TXN_OTHERS,
-};
+use tidb_kv::kv_storage::Storage;
+use tidb_kv::{run_in_new_txn, INTERNAL_TXN_OTHERS};
 
+use super::runaway_owner::RunawaySessions;
 use super::{Domain, DomainWorker, UsageWorkerStop};
-
-/// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)`, the context
-/// `ExecRCRestrictedSQL` executes under (`runaway/record.go:401`).
-struct InternalTxnOthers;
 
 /// The production dependencies of Go's RU statistics writer.
 pub(super) struct ClusterRuStatsDeps<S: StoreClient> {
     /// The store, whose PD client reads the resource manager within the
     /// store's keyspace (Go `store.GetPDClient()`).
     opener: Arc<TikvStorage<S>>,
-    pool: Arc<crate::sys_session::DomainSysSessionPool>,
-    timeout: Duration,
+    pool: RunawaySessions,
 }
 
 impl<S> ClusterRuStatsDeps<S>
@@ -61,56 +53,23 @@ where
     pub(super) fn new(
         opener: Arc<TikvStorage<S>>,
         pool: Arc<crate::sys_session::DomainSysSessionPool>,
-        timeout: Duration,
     ) -> Self {
-        Self {
-            opener,
-            pool,
-            timeout,
-        }
+        Self { opener, pool: RunawaySessions(pool) }
     }
 
-    /// Go `runaway.ExecRCRestrictedSQL`: one pooled internal session, the
-    /// current-session option, the rows back.
-    fn exec_rc_restricted_sql(
-        &self,
-        sql: &str,
-        params: &[&str],
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, RuStatsError> {
-        use tidb_sqlexec::RestrictedSqlExecutor;
-        let arguments: Vec<tidb_sqlescape::SqlArg<'_>> = params
-            .iter()
-            .map(|param| tidb_sqlescape::SqlArg::String(param.as_bytes()))
-            .collect();
-        let use_current_session: tidb_sqlexec::OptionFuncAlias =
-            Arc::new(tidb_sqlexec::exec_option_use_cur_session);
-        self.pool
-            .with_session(|session| {
-                session
-                    .exec_restricted_sql(
-                        &InternalTxnOthers,
-                        &[use_current_session],
-                        sql,
-                        &arguments,
-                    )
-                    .map(|(rows, _)| rows)
-                    .map_err(|error| tidb_syssession::SysSessionError::new(error.to_string()))
-            })
-            .map_err(|error| RuStatsError::Other(format!("get session failed: {error}")))
+    /// Go `runaway.ExecRCRestrictedSQL(r.sessPool, sql, params)`.
+    fn restricted_sql(&self, sql: &str, params: &[&str]) -> Result<Vec<Vec<tidb_datatype::Datum>>, RuStatsError> {
+        let params: Vec<_> = params.iter().map(|param| tidb_sqlescape::SqlArg::string(param.as_bytes())).collect();
+        tidb_resourcegroup_runaway::record::exec_rc_restricted_sql(&self.pool, sql, &params).map_err(RuStatsError::Other)
     }
 
-    /// One read-only meta transaction, rolled back afterwards.
+    /// Go `meta.NewReader(store.GetSnapshot(kv.MaxVersion))`.
     fn read_meta<T>(
         &self,
-        read: impl FnOnce(&mut tidb_store_driver_txn::meta_txn::MetaTxn<S>) -> Result<T, RuStatsError>,
+        read: impl FnOnce(&Mutator<SnapshotReader>) -> tidb_meta::Result<T>,
     ) -> Result<T, RuStatsError> {
-        let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        let mut transaction = storage
-            .begin()
-            .map_err(|error| RuStatsError::Other(error.to_string()))?;
-        let result = read(&mut transaction);
-        let _ = NewTxnTransaction::rollback(&mut transaction);
-        result
+        read(&new_reader(self.opener.get_snapshot(u64::MAX)))
+            .map_err(|error| RuStatsError::Other(error.to_string()))
     }
 }
 
@@ -157,11 +116,7 @@ where
     /// is, and the original-case name is what the row keeps.
     fn resource_group_by_name(&self, name: &str) -> Option<ResourceGroupInfo> {
         let wanted = name.to_lowercase();
-        self.read_meta(|transaction| {
-            Mutator::new(transaction)
-                .resource_groups()
-                .map_err(|error| RuStatsError::Other(error.to_string()))
-        })
+        self.read_meta(|meta| meta.resource_groups())
         .ok()?
         .into_iter()
         .find(|group| group.name.lowercase() == wanted)
@@ -172,51 +127,33 @@ where
     }
 
     fn load_ru_stats(&self) -> Result<Option<RuStats>, RuStatsError> {
-        self.read_meta(|transaction| {
-            Mutator::new(transaction)
-                .ru_stats()
-                .map_err(|error| RuStatsError::Other(error.to_string()))
-        })
+        self.read_meta(|meta| meta.get_ru_stats())
     }
 
     /// Go `kv.RunInNewTxn(..., true, meta.NewMutator(txn).SetRUStats)`
     /// under `kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)`.
     fn persist_ru_stats(&self, stats: &RuStats) -> Result<(), RuStatsError> {
-        let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        let context = RunInNewTxnContext {
-            request_source: Some(RequestSource {
-                internal: true,
-                source_type: std::borrow::Cow::Borrowed(INTERNAL_TXN_OTHERS),
-                explicit_source_type: String::new(),
-            }),
-        };
-        run_in_new_txn(
-            &context,
-            &mut storage,
-            true,
-            |transaction| {
-                Mutator::new(&mut *transaction)
-                    .set_ru_stats(Some(stats))
-                    .map_err(MetaTxnError::from)
-            },
-        )
+        let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), INTERNAL_TXN_OTHERS);
+        run_in_new_txn(&ctx, &*self.opener, true, |_, txn| {
+            Ok(Mutator::new(KvTransaction::new(txn)).set_ru_stats(Some(stats))?)
+        })
         .map_err(|error| RuStatsError::Other(error.to_string()))
     }
 
     fn query_row_exists(&self, sql: &str, params: &[&str]) -> Result<bool, RuStatsError> {
-        Ok(!self.exec_rc_restricted_sql(sql, params)?.is_empty())
+        Ok(!self.restricted_sql(sql, params)?.is_empty())
     }
 
     fn query_single_count(&self, sql: &str) -> Result<Option<i64>, RuStatsError> {
         Ok(self
-            .exec_rc_restricted_sql(sql, &[])?
+            .restricted_sql(sql, &[])?
             .first()
             .and_then(|row| row.first())
             .map(tidb_datatype::Datum::get_int64))
     }
 
     fn exec_statement(&self, sql: &str) -> Result<(), RuStatsError> {
-        self.exec_rc_restricted_sql(sql, &[]).map(|_| ())
+        self.restricted_sql(sql, &[]).map(|_| ())
     }
 }
 

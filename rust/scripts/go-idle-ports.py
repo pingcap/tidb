@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rust ports nothing in Rust calls, beside the places Go calls them.
+"""Rust ports no program in Rust reaches, beside the places Go calls them.
 
     go-idle-ports.py GO_MASTER_TREE [CRATE_REGEX] [--all]
 
@@ -51,7 +51,8 @@ def main():
         sys.exit(__doc__)
     root = os.path.abspath(arguments[0])
     crates = re.compile(arguments[1] if len(arguments) > 1 else ".")
-    rows = [row for row in copy_audit().idle_ports(root) if crates.search(row[0]) and ("--all" in sys.argv or not row[3])]
+    rows = [(name, place, lines, live) for name, place, lines, live in copy_audit().idle_ports(root)
+            if crates.search(name) and ("--all" in sys.argv or not live)]
     flat = lambda name: name.split("::")[1].replace("_", "").lower()
     calls = go_callers(root, {flat(name) for name, *_ in rows})
     for name, place, lines, live in sorted(rows):

@@ -47,7 +47,7 @@ impl ClusterServerSession<'_> {
             }
             // Do not handle the case that ForUpdateTS is changed for
             // simplicity.
-            if transaction.for_update_ts() != start_ts {
+            if self.session.current_for_update_ts().get().max(start_ts) != start_ts {
                 return Ok(());
             }
         }
@@ -87,13 +87,13 @@ impl ClusterServerSession<'_> {
             return Ok(());
         }
         let transaction = self.node.txn.explicit().expect("checked above");
-        let mut snapshot = transaction.snapshot().map_err(MysqlError::unknown)?;
+        let snapshot = transaction.snapshot().map_err(MysqlError::from)?;
         let keyspace = self.session.keyspace_context();
-        set_resource_group_tagger_for_multi_stmt_prefetch(snapshot.as_mut(), sqls, keyspace);
+        set_resource_group_tagger_for_multi_stmt_prefetch(&*snapshot, sqls, keyspace);
         let to_keys = |keys: &[Vec<u8>]| keys.iter().cloned().map(tidb_kv::Key::from_bytes).collect::<Vec<_>>();
         let idx_vals = snapshot
             .batch_get(&to_keys(&idx_keys))
-            .map_err(|error| MysqlError::unknown(error.to_string()))?;
+            .map_err(MysqlError::from)?;
         for (idx_key, idx_val) in idx_vals {
             let handle = tidb_tablecodec::decode_handle_in_index_value(&idx_val)
                 .map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
@@ -117,7 +117,7 @@ impl ClusterServerSession<'_> {
             if let Err(error) = locked {
                 if matches!(&error, tidb_kv::storage::StorageError::Sql(error) if error.code == tidb_errno::errcode::ErrQueryInterrupted)
                 {
-                    return Err(MysqlError::unknown(error.to_string()));
+                    return Err(error.into());
                 }
                 // Suppress the lock error, we are not going to handle it
                 // here for simplicity.
@@ -129,7 +129,7 @@ impl ClusterServerSession<'_> {
         } else {
             snapshot
                 .batch_get(&to_keys(&row_keys))
-                .map_err(|error| MysqlError::unknown(error.to_string()))?;
+                .map_err(MysqlError::from)?;
         }
         Ok(())
     }
@@ -139,7 +139,7 @@ impl ClusterServerSession<'_> {
 /// prefetch's reads carry the whole query's SQL digest.
 /// `keyspace` is the session's (Go `keyspace.GetKeyspaceNameBytesBySettings()`).
 fn set_resource_group_tagger_for_multi_stmt_prefetch(
-    snapshot: &mut dyn ClusterSnapshot,
+    snapshot: &dyn ClusterSnapshot,
     sqls: &str,
     keyspace: std::sync::Arc<tidb_keyspace::KeyspaceContext>,
 ) {

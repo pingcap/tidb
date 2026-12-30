@@ -2,13 +2,13 @@
 //! [`crate::Stmt::Admin`]. The `AdminStmt` dispatch enum and its restore live
 //! here; each payload family lives in a sibling module below.
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{push_name_path, restore_list, write_name};
 use crate::{
     AlterInstanceStmt, AlterRangeStmt, CompactTableStmt, CreateUserCommentOrAttribute, CreateUserPasswordOption,
     CreateProcedureStmt, CreateUserSpec, DropProcedureStmt, RenameUserPair, RoleIdentity,
 };
 use crate::{
-    AddQueryWatchStmt, AnalyzeIncrementalStmt, AnalyzeTableStmt, BinlogStmt, BrieStmt,
+    AddQueryWatchStmt, AnalyzeTableStmt, BinlogStmt, BrieStmt,
     CalibrateResourceStmt, CreateBindingStmt, CreateStatisticsStmt, DropBindingStmt, DropQueryWatchStmt, ExplainForStmt, ExplainStmt, Expr, FlushStmt, KillStmt,
     RecommendIndexStmt, RefreshStatsStmt, ServerControlStmt, SetBindingStmt, SetConfigStmt,
     SplitRegionStmt,
@@ -40,7 +40,7 @@ pub use check::{
 };
 pub use ddl_job_alter::{AdminAlterDdlJobOption, AdminAlterDdlJobsStmt};
 pub use ddl_job_control::{AdminDdlJobControlKind, AdminDdlJobControlStmt};
-pub use flush_plan_cache::AdminPlanCacheScope;
+pub use flush_plan_cache::StatementScope;
 pub use grant::{
     GrantLevel, ObjectTypeType, GrantPrivilege, GrantProxyStmt, GrantStmt, RevokeStmt,
     };
@@ -119,7 +119,7 @@ pub enum AdminStmt {
     ///
     /// This is unrelated to ordinary `FLUSH` commands: Go owns it in the
     /// ADMIN statement family and carries an explicit statement scope.
-    FlushPlanCache(AdminPlanCacheScope),
+    FlushPlanCache(StatementScope),
     /// `DO expr [, expr ...]`.
     ///
     /// Go owns this in its simple-statement executor, but it parses alongside
@@ -173,8 +173,6 @@ pub enum AdminStmt {
     SetBinding(Box<SetBindingStmt>),
     /// `ANALYZE TABLE`.
     AnalyzeTable(Box<AnalyzeTableStmt>),
-    /// `ANALYZE INCREMENTAL TABLE`.
-    AnalyzeIncremental(Box<AnalyzeIncrementalStmt>),
     /// Traffic capture, replay, and job inspection/control.
     Traffic(Box<TrafficStmt>),
     /// `REFRESH STATS` for table, database, or global targets.
@@ -309,12 +307,7 @@ impl AdminStmt {
             Self::FlushPlanCache(scope) => scope.restore_into(out),
             Self::Do(exprs) => {
                 out.push_str("DO ");
-                for (index, expr) in exprs.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    expr.restore_into_with_context(out, context);
-                }
+                restore_list(out, exprs.iter(), ", ", |out, expr| expr.restore_into_with_context(out, context));
             }
             Self::Reload(kind) => {
                 out.push_str("ADMIN RELOAD ");
@@ -346,7 +339,7 @@ impl AdminStmt {
             Self::CreateStatistics(statement) => statement.restore_into(out, context),
             Self::DropStatistics(name) => {
                 out.push_str("DROP STATISTICS ");
-                out.push_str(&crate::util::back_quote(name));
+                write_name(out, name);
             }
             Self::ServerControl(statement) => statement.restore_into(out),
             Self::CancelDistributionJob(job_id) => {
@@ -364,7 +357,6 @@ impl AdminStmt {
             Self::DropBinding(binding) => binding.restore_into(out, context),
             Self::SetBinding(binding) => binding.restore_into(out, context),
             Self::AnalyzeTable(analyze) => analyze.restore_into(out, context),
-            Self::AnalyzeIncremental(analyze) => analyze.restore_into(out, context),
             Self::Traffic(traffic) => traffic.restore_into(out),
             Self::RefreshStats(refresh) => refresh.restore_into(out),
             Self::PurgeMaterializedViewLog(statement) => statement.restore_into(out, context),
@@ -403,14 +395,11 @@ impl AdminStmt {
             Self::SplitRegion(split) => split.restore_into(out, context),
             Self::RenameUser { pairs } => {
                 out.push_str("RENAME USER ");
-                for (index, pair) in pairs.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
+                restore_list(out, pairs.iter(), ", ", |out, pair| {
                     pair.old_user.restore_into(out);
                     out.push_str(" TO ");
                     pair.new_user.restore_into(out);
-                }
+                });
             }
             Self::CreateUser {
                 if_not_exists,
@@ -425,20 +414,10 @@ impl AdminStmt {
                 if *if_not_exists {
                     out.push_str("IF NOT EXISTS ");
                 }
-                for (index, user) in users.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    user.restore_into(out);
-                }
+                restore_list(out, users.iter(), ", ", |out, user| user.restore_into(out));
                 if !tls_options.is_empty() {
                     out.push_str(" REQUIRE ");
-                    for (index, option) in tls_options.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(" AND ");
-                        }
-                        option.restore_into(out);
-                    }
+                    restore_list(out, tls_options.iter(), " AND ", |out, option| option.restore_into(out));
                 }
                 if !resource_options.is_empty() {
                     out.push_str(" WITH");
@@ -459,7 +438,7 @@ impl AdminStmt {
                 }
                 if let Some(resource_group) = resource_group {
                     out.push_str(" RESOURCE GROUP ");
-                    out.push_str(&back_quote(resource_group));
+                    write_name(out, resource_group);
                 }
             }
             Self::CreateRole {
@@ -470,15 +449,12 @@ impl AdminStmt {
                 if *if_not_exists {
                     out.push_str("IF NOT EXISTS ");
                 }
-                for (index, role) in roles.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
+                restore_list(out, roles.iter(), ", ", |out, role| {
                     // Go keeps these as users, whose empty host it writes.
                     push_name_path(out, &[&role.role]);
                     out.push('@');
                     push_name_path(out, &[&role.host]);
-                }
+                });
             }
             Self::AlterUser(statement) => statement.restore_into(out),
             Self::DropUser {
@@ -490,12 +466,7 @@ impl AdminStmt {
                 if *if_exists {
                     out.push_str("IF EXISTS ");
                 }
-                for (index, user) in users.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    user.restore_into(out);
-                }
+                restore_list(out, users.iter(), ", ", |out, user| user.restore_into(out));
             }
             Self::CreateProcedure(procedure) => procedure.restore_into(out, context),
             Self::DropProcedure(procedure) => procedure.restore_into(out),
@@ -519,947 +490,86 @@ pub enum BdrRole {
     Secondary,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum AdminStmt {
+    Show(child),
+    Grant(child),
+    GrantProxy(child),
+    GrantRole(child),
+    Revoke(child),
+    RevokeRole(child),
+    Brie(child),
+    Trace(child),
+    ExplainFor(child),
+    Binlog(child),
+    Kill(child),
+    SetConfig(child),
+    RecommendIndex(child),
+    CreateStatistics(child),
+    DropStatistics(_),
+    ServerControl(child),
+    CancelDistributionJob(_),
+    CalibrateResource(child),
+    AddQueryWatch(child),
+    DropQueryWatch(child),
+    CancelImportJob(_),
+    Flush(child),
+    FlushPlanCache(child),
+    Do(child),
+    Reload(child),
+    SetBdrRole(child),
+    UnsetBdrRole,
+    ShowBdrRole,
+    ShowSlow(child),
+    ShowDdl,
+    ShowDdlJobs(child),
+    ShowDdlJobQueries(child),
+    DdlJobControl(child),
+    AlterDdlJobs(child),
+    ShowNextRowId(child),
+    CreateBinding(child),
+    DropBinding(child),
+    SetBinding(child),
+    AnalyzeTable(child),
+    Traffic(child),
+    PurgeMaterializedViewLog(child),
+    CancelMaterializedViewJob(child),
+    RefreshMaterializedView(child),
+    RefreshMaterializedViewImplement(child),
+    CompareMaterializedView(child),
+    RefreshStats(child),
+    AdminCheck(child),
+    AdminChecksum(child),
+    RepairAffinityTableGroup(child),
+    AdminRecoverIndex(child),
+    AdminCleanupIndex(child),
+    Plugins { enable: _, plugins: _ },
+    BindingControl(child),
+    CreateWorkloadSnapshot,
+    LockStats(child),
+    UnlockStats(child),
+    Explain(child),
+    PlanReplayer(child),
+    LoadStats(child),
+    DropStats(child),
+    SplitRegion(child),
+    RenameUser { pairs },
+    CreateUser {
+        if_not_exists: _,
+        users,
+        tls_options,
+        resource_options,
+        password_options,
+        comment_or_attribute,
+        resource_group: _,
+    },
+    CreateRole { if_not_exists: _, roles },
+    AlterUser(child),
+    DropUser { is_role: _, if_exists: _, users },
+    CreateProcedure(child),
+    DropProcedure(child),
+    AlterInstance(child),
+    AlterRange(child),
+    CompactTable(child),
+});
 
-impl crate::Visitable for AdminStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Show(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-            }
-            Self::Grant(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::GrantProxy(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::GrantRole(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Revoke(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RevokeRole(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Brie(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Trace(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ExplainFor(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Binlog(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Kill(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetConfig(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RecommendIndex(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CreateStatistics(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropStatistics(field_0) => {
-                let _ = field_0;
-            }
-            Self::ServerControl(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CancelDistributionJob(field_0) => {
-                let _ = field_0;
-            }
-            Self::CalibrateResource(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AddQueryWatch(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropQueryWatch(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CancelImportJob(field_0) => {
-                let _ = field_0;
-            }
-            Self::Flush(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::FlushPlanCache(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Do(field_0) => {
-                for value in field_0.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-            Self::Reload(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetBdrRole(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::UnsetBdrRole => {}
-            Self::ShowBdrRole => {}
-            Self::ShowSlow(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ShowDdl => {}
-            Self::ShowDdlJobs(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ShowDdlJobQueries(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DdlJobControl(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterDdlJobs(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ShowNextRowId(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CreateBinding(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropBinding(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetBinding(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AnalyzeTable(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AnalyzeIncremental(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Traffic(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::PurgeMaterializedViewLog(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-            }
-            Self::CancelMaterializedViewJob(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-            }
-            Self::RefreshMaterializedView(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-            }
-            Self::RefreshMaterializedViewImplement(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-            }
-            Self::CompareMaterializedView(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-            }
-            Self::RefreshStats(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AdminCheck(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AdminChecksum(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RepairAffinityTableGroup(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AdminRecoverIndex(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AdminCleanupIndex(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Plugins { enable, plugins } => {
-                let _ = enable;
-                let _ = plugins;
-            }
-            Self::BindingControl(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CreateWorkloadSnapshot => {}
-            Self::LockStats(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::UnlockStats(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Explain(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::PlanReplayer(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::LoadStats(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropStats(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SplitRegion(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RenameUser { pairs } => {
-                for value in pairs.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = pairs;
-            }
-            Self::CreateUser {
-                if_not_exists,
-                users,
-                tls_options,
-                resource_options,
-                password_options,
-                comment_or_attribute,
-                resource_group,
-            } => {
-                for value in users.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in tls_options.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in resource_options.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in password_options.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                if let Some(value) = comment_or_attribute.as_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = if_not_exists;
-                let _ = users;
-                let _ = tls_options;
-                let _ = resource_options;
-                let _ = password_options;
-                let _ = comment_or_attribute;
-                let _ = resource_group;
-            }
-            Self::CreateRole {
-                if_not_exists,
-                roles,
-            } => {
-                for value in roles.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = if_not_exists;
-                let _ = roles;
-            }
-            Self::AlterUser(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropUser {
-                is_role,
-                if_exists,
-                users,
-            } => {
-                for value in users.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = is_role;
-                let _ = if_exists;
-                let _ = users;
-            }
-            Self::CreateProcedure(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropProcedure(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterInstance(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterRange(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CompactTable(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Show(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-            }
-            Self::Grant(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::GrantProxy(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::GrantRole(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Revoke(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RevokeRole(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Brie(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Trace(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ExplainFor(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Binlog(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Kill(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetConfig(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RecommendIndex(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CreateStatistics(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropStatistics(field_0) => {
-                let _ = field_0;
-            }
-            Self::ServerControl(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CancelDistributionJob(field_0) => {
-                let _ = field_0;
-            }
-            Self::CalibrateResource(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AddQueryWatch(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropQueryWatch(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CancelImportJob(field_0) => {
-                let _ = field_0;
-            }
-            Self::Flush(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::FlushPlanCache(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Do(field_0) => {
-                for value in field_0.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = field_0;
-            }
-            Self::Reload(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetBdrRole(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::UnsetBdrRole => {}
-            Self::ShowBdrRole => {}
-            Self::ShowSlow(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ShowDdl => {}
-            Self::ShowDdlJobs(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ShowDdlJobQueries(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DdlJobControl(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterDdlJobs(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ShowNextRowId(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CreateBinding(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropBinding(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SetBinding(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AnalyzeTable(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AnalyzeIncremental(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Traffic(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::PurgeMaterializedViewLog(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-            }
-            Self::CancelMaterializedViewJob(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-            }
-            Self::RefreshMaterializedView(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-            }
-            Self::RefreshMaterializedViewImplement(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-            }
-            Self::CompareMaterializedView(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-            }
-            Self::RefreshStats(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AdminCheck(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AdminChecksum(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RepairAffinityTableGroup(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AdminRecoverIndex(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AdminCleanupIndex(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Plugins { enable, plugins } => {
-                let _ = enable;
-                let _ = plugins;
-            }
-            Self::BindingControl(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CreateWorkloadSnapshot => {}
-            Self::LockStats(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::UnlockStats(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Explain(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::PlanReplayer(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::LoadStats(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropStats(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::SplitRegion(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::RenameUser { pairs } => {
-                for value in pairs.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = pairs;
-            }
-            Self::CreateUser {
-                if_not_exists,
-                users,
-                tls_options,
-                resource_options,
-                password_options,
-                comment_or_attribute,
-                resource_group,
-            } => {
-                for value in users.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in tls_options.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in resource_options.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                for value in password_options.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                if let Some(value) = comment_or_attribute.as_ref() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = if_not_exists;
-                let _ = users;
-                let _ = tls_options;
-                let _ = resource_options;
-                let _ = password_options;
-                let _ = comment_or_attribute;
-                let _ = resource_group;
-            }
-            Self::CreateRole {
-                if_not_exists,
-                roles,
-            } => {
-                for value in roles.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = if_not_exists;
-                let _ = roles;
-            }
-            Self::AlterUser(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropUser {
-                is_role,
-                if_exists,
-                users,
-            } => {
-                for value in users.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = is_role;
-                let _ = if_exists;
-                let _ = users;
-            }
-            Self::CreateProcedure(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::DropProcedure(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterInstance(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::AlterRange(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::CompactTable(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for BdrRole {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Primary => {}
-            Self::Secondary => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Primary => {}
-            Self::Secondary => {}
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(leaf BdrRole);

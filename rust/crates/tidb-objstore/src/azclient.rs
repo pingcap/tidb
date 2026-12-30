@@ -100,9 +100,7 @@ impl AzureClient {
         let mut target = reqwest::Url::parse(&url_of_object_by_endpoint(&self.endpoint, &self.container, "")?)
             .map_err(|_| Error::other("invalid Azure endpoint"))?;
         target.query_pairs_mut().append_pair("restype", "container");
-        let req = http::Request::get(target.as_str())
-            .body(Vec::new())
-            .map_err(|_| Error::other("invalid Azure properties request"))?;
+        let req = properties_request(http::Method::GET, target.as_str())?;
         let response = self.send(req).await?;
         if !response.status().is_success() {
             return Err(Error::other(format!("Azure container properties: HTTP {}", response.status().as_u16())));
@@ -138,9 +136,7 @@ impl AzureClient {
         }
         let copy_id = Self::header(&resp, "x-ms-copy-id");
         loop {
-            let req = http::Request::head(dst_url.as_str())
-                .body(Vec::new())
-                .map_err(|_| Error::other("invalid Azure properties request"))?;
+            let req = properties_request(http::Method::HEAD, dst_url.as_str())?;
             let resp = self.send(req).await.map_err(|e| e.annotate("failed to check asynchronous copy status"))?;
             if !resp.status().is_success() {
                 return Err(Self::failure(resp).await.annotate("failed to check asynchronous copy status"));
@@ -182,6 +178,14 @@ impl AzureClient {
             }
         }
     }
+}
+
+fn properties_request(method: http::Method, url: &str) -> Result<http::Request<Vec<u8>>> {
+    http::Request::builder()
+        .method(method)
+        .uri(url)
+        .body(Vec::new())
+        .map_err(|_| Error::other("invalid Azure properties request"))
 }
 
 #[cfg(test)]

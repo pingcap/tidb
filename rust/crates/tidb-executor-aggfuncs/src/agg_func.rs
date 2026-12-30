@@ -24,7 +24,7 @@ use std::any::Any;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, MyDecimal, RoundMode};
+use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, MyDecimal, RoundMode};
 use tidb_driver_error::ExecError;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
@@ -361,5 +361,93 @@ pub(crate) fn get_type(expr: &tidb_expr::expression::Expression, ctx: &dyn Colum
     match expr {
         tidb_expr::expression::Expression::Constant(c) => c.get_type(ctx).map(std::borrow::Cow::into_owned).map_err(ExecError::Eval),
         other => other.static_type().cloned().ok_or_else(|| ExecError::internal("an aggregate argument has no type")),
+    }
+}
+
+/// The value type Go's `firstRow4X`, `maxMin4X` and `value4X` are written for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueKind {
+    /// `Int`.
+    Int,
+    /// `Uint`.
+    Uint,
+    /// `Float32`.
+    Float32,
+    /// `Float64`.
+    Float64,
+    /// `Decimal`.
+    Decimal,
+    /// `String`.
+    String,
+    /// `Time`.
+    Time,
+    /// `Duration`.
+    Duration,
+    /// `JSON`.
+    JSON,
+    /// `VectorFloat32`.
+    VectorFloat32,
+    /// `Enum`.
+    Enum,
+    /// `Set`.
+    Set,
+}
+
+impl ValueKind {
+    /// The type switch of Go's `buildFirstRow`, `buildMaxMin`,
+    /// `buildMaxMinCount` and `buildValueEvaluator`; `None` for a real that is
+    /// neither a `FLOAT` nor a `DOUBLE`.
+    #[must_use]
+    pub fn of(field_type: &FieldType) -> Option<Self> {
+        let eval_type = match field_type.code() {
+            FieldTypeCode::Enum => return Some(Self::Enum),
+            FieldTypeCode::Set => return Some(Self::Set),
+            FieldTypeCode::Bit => EvalType::String,
+            _ => field_type.eval_type(),
+        };
+        Some(match eval_type {
+            EvalType::Int if field_type.is_unsigned() => Self::Uint,
+            EvalType::Int => Self::Int,
+            EvalType::Real => match field_type.code() {
+                FieldTypeCode::Float => Self::Float32,
+                FieldTypeCode::Double => Self::Float64,
+                _ => return None,
+            },
+            EvalType::Decimal => Self::Decimal,
+            EvalType::String => Self::String,
+            EvalType::Datetime | EvalType::Timestamp => Self::Time,
+            EvalType::Duration => Self::Duration,
+            EvalType::Json => Self::JSON,
+            EvalType::VectorFloat32 => Self::VectorFloat32,
+        })
+    }
+
+    /// Whether Go keeps the value as an integer.
+    pub(crate) fn is_integer(self) -> bool {
+        matches!(self, Self::Int | Self::Uint)
+    }
+
+    /// The bytes Go counts for a stored variable-size value (`len(val)`,
+    /// `len(val.Value)`, `EstimatedMemUsage()`, `len(val.Name)`).
+    pub(crate) fn value_bytes(self, value: &Datum) -> i64 {
+        match (self, value) {
+            (Self::String, Datum::String(text)) => text.bytes().len() as i64,
+            (Self::String, Datum::Bytes(bytes)) => bytes.len() as i64,
+            (Self::JSON, Datum::Json(json)) => json.value().len() as i64,
+            (Self::VectorFloat32, Datum::VectorFloat32(vector)) => vector.estimated_mem_usage() as i64,
+            (Self::Enum, Datum::Enum(value, _)) => value.name().len() as i64,
+            (Self::Set, Datum::Set(value, _)) => value.name().len() as i64,
+            _ => 0,
+        }
+    }
+
+    /// Go's typed value: a `FLOAT` keeps a `float32`, an unsigned integer
+    /// its `uint64`.
+    pub(crate) fn store(self, value: Datum) -> Datum {
+        match (self, value) {
+            (Self::Float32, Datum::Real(value) | Datum::Float32(value)) => Datum::Float32(value as f32 as f64),
+            (Self::Uint, Datum::Int(value)) => Datum::UInt(value as u64),
+            (_, value) => value,
+        }
     }
 }

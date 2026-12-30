@@ -93,7 +93,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             tidb_planner_core_operator_logicalop::BaseLogicalPlan::new(
                 self.plan_ids,
                 LogicalProjection::TYPE,
-                self.select_offset(),
+                self.get_select_offset(),
             ),
             vec![Expression::Column(count_column.clone())],
         );

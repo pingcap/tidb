@@ -113,13 +113,7 @@ impl Time {
 
 /// Classifies whether a MySQL date format contains time and date fields.
 #[must_use]
-pub fn get_format_type(format: &str) -> (bool, bool) {
-    get_format_type_bytes(format.as_bytes())
-}
-
-/// Classifies a format using the original MySQL string bytes.
-#[must_use]
-pub fn get_format_type_bytes(format: &[u8]) -> (bool, bool) {
+pub fn get_format_type(format: &[u8]) -> (bool, bool) {
     let mut format = skip_whitespace(format);
     let mut is_duration = false;
     let mut is_date = false;
@@ -290,16 +284,9 @@ fn parse_year<'a>(
     limit: usize,
 ) -> Result<&'a [u8], TimeError> {
     let (year, digits, remaining) = parse_digits_with_len(input, limit)?;
-    parsed.year = if digits <= 2 { adjust_year(year) } else { year } as i32;
+    let year = i64::from(year);
+    parsed.year = if digits <= 2 { crate::time_parse::adjust_two_digit_year(year) } else { year } as i32;
     Ok(remaining)
-}
-
-fn adjust_year(year: u32) -> u32 {
-    match year {
-        0..=69 => 2000 + year,
-        70..=99 => 1900 + year,
-        _ => year,
-    }
 }
 
 fn parse_compound_time<'a>(
@@ -316,7 +303,7 @@ fn parse_compound_time<'a>(
     } else {
         hour as u8
     };
-    remaining = parse_separator(remaining)?;
+    remaining = parse_sep(remaining)?;
     if remaining.is_empty() {
         return Ok(remaining);
     }
@@ -326,7 +313,7 @@ fn parse_compound_time<'a>(
     }
     parsed.minute = minute as u8;
     remaining = next;
-    remaining = parse_separator(remaining)?;
+    remaining = parse_sep(remaining)?;
     if remaining.is_empty() {
         return Ok(remaining);
     }
@@ -350,7 +337,7 @@ fn parse_compound_time<'a>(
 }
 
 /// Go `parseSep`: an empty rest, blanks aside, ends the clock.
-fn parse_separator(input: &[u8]) -> Result<&[u8], TimeError> {
+fn parse_sep(input: &[u8]) -> Result<&[u8], TimeError> {
     let input = skip_whitespace(input);
     if input.is_empty() {
         return Ok(input);
@@ -863,14 +850,14 @@ mod tests {
     /// Complete translation of `pkg/types/time_test.go::TestGetFormatType`.
     #[test]
     fn test_get_format_type() {
-        assert_eq!(get_format_type("TEST"), (false, false));
-        assert_eq!(get_format_type("%y %m %d 2019 04 01"), (false, true));
-        assert_eq!(get_format_type("%h 30"), (true, false));
+        assert_eq!(get_format_type("TEST".as_bytes()), (false, false));
+        assert_eq!(get_format_type("%y %m %d 2019 04 01".as_bytes()), (false, true));
+        assert_eq!(get_format_type("%h 30".as_bytes()), (true, false));
     }
 
     #[test]
     fn get_format_type_supplemental_rows() {
-        assert_eq!(get_format_type("%Y-%m-%d %H:%i:%s"), (true, true));
-        assert_eq!(get_format_type("%"), (false, false));
+        assert_eq!(get_format_type("%Y-%m-%d %H:%i:%s".as_bytes()), (true, true));
+        assert_eq!(get_format_type("%".as_bytes()), (false, false));
     }
 }

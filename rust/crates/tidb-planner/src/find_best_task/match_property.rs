@@ -54,6 +54,19 @@ fn not_null(column: &Column) -> bool {
     column.ret_type.as_deref().is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::NOT_NULL))
 }
 
+/// Go `ds.TableInfo.Columns[index.Columns[0].Offset]`, read by `read`.
+pub(super) fn first_indexed_column<T>(
+    ds: &DataSource,
+    index: &tidb_model::IndexInfo,
+    read: impl FnOnce(&tidb_model::ColumnInfo) -> T,
+) -> Option<T> {
+    let offset = usize::try_from(index.columns.get(0)?.read().offset).ok()?;
+    let table = ds.table_info.as_ref()?.read();
+    let column = table.columns.get(offset)?;
+    let column = column.read();
+    Some(read(&column))
+}
+
 /// Go `matchProperty`: whether reading `path` satisfies the order `prop`
 /// requires, outright or through a merge sort over groups of its ranges.
 pub(super) fn match_property(ds: &DataSource, path: &AccessPath, prop: &PhysicalProperty) -> OrderMatch {
@@ -64,10 +77,7 @@ pub(super) fn match_property(ds: &DataSource, path: &AccessPath, prop: &Physical
     if let (Some(search), Some(index)) = (&prop.vector_prop.search_info, &path.index) {
         let index = index.read();
         if let Some(vector) = index.vector_info.as_ref() {
-            let column_id = index.columns.get(0).and_then(|column| {
-                let offset = usize::try_from(column.read().offset).ok()?;
-                ds.table_info.as_ref()?.read().columns.get(offset).map(|column| column.read().id)
-            });
+            let column_id = first_indexed_column(ds, &index, |column| column.id);
             let matched = column_id == Some(search.column.id)
                 && tidb_model::indexable_fn_name_to_distance_metric(&search.distance_fn_name.to_lowercase())
                     == Some(&*vector.read().distance_metric);

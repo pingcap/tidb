@@ -38,39 +38,6 @@ use crate::{
     GetOptions, Getter, Key, KvIterator, MemStorage, Mutator, Retriever,
 };
 
-
-/// Go `kv.Storage` as `kv.RunInNewTxn` reads through it.
-pub trait KvStorage: Send + Sync + fmt::Debug {
-    /// Go `kv.RunInNewTxn` of a read: `f` reads a new transaction's snapshot
-    /// at the transaction's start ts.
-    ///
-    /// # Errors
-    ///
-    /// The transaction's or `f`'s error.
-    fn run_in_new_txn(
-        &self,
-        f: &mut dyn FnMut(u64, &dyn TableStorage) -> Result<(), StorageError>,
-    ) -> Result<(), StorageError>;
-
-    /// Go `kv.RunInNewTxn(ctx, store, true, f)` of a write: each attempt is
-    /// a new optimistic transaction, `f` reading its snapshot at its start
-    /// ts and buffering its writes, which commit when `f` returns; a
-    /// retryable failure starts another attempt (Go's backoff loop), under
-    /// `source_type` (`kv.WithInternalSourceType`) and at `level`.
-    ///
-    /// # Errors
-    ///
-    /// `f`'s error, or the commit's.
-    fn run_in_new_write_txn(
-        &self,
-        _source_type: &str,
-        _level: crate::TxnWriteLevel,
-        _f: &mut dyn FnMut(u64, &dyn TableStorage) -> Result<(), StorageError>,
-    ) -> Result<(), StorageError> {
-        Err(StorageError::Backend("this storage runs no new write transaction".to_owned()))
-    }
-}
-
 /// A failure reported by a storage backend.
 ///
 /// Kept typed through the table and SQL adapters so a diagnostic's text never
@@ -89,16 +56,35 @@ pub enum StorageError {
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StorageError::Sql(error) => error.fmt(f),
-            StorageError::NotFound => self.to_mysql_error().fmt(f),
-            // Go passes a storage error up as it is: its text is its own.
+            // Go `err.Error()`, class and code included.
+            StorageError::Sql(error) => f.write_str(&error.error_string()),
+            StorageError::NotFound => f.write_str(&self.to_mysql_error().error_string()),
             StorageError::Backend(message) => f.write_str(message),
         }
     }
 }
 
+impl std::error::Error for StorageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StorageError::Sql(error) => Some(error),
+            StorageError::NotFound => Some(&*crate::kv_errors::ERR_NOT_EXIST),
+            StorageError::Backend(_) => None,
+        }
+    }
+}
 
 impl StorageError {
+    /// A TiDB error (Go `errors.Cause`) keeps its SQL identity; any other is
+    /// its text.
+    #[must_use]
+    pub fn from_kv_error(error: crate::Error) -> Self {
+        match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
+            Some(terror) => Self::Sql(tidb_terror::MysqlError::from_terror(terror)),
+            None => Self::Backend(error.to_string()),
+        }
+    }
+
     /// Go `ToSQLError`: an error with a TiDB identity keeps it (`kv.ErrNotExist`
     /// is 8021); any other is 1105 with its text.
     #[must_use]
@@ -108,6 +94,13 @@ impl StorageError {
             StorageError::NotFound => tidb_terror::MysqlError::from_terror(&crate::ERR_NOT_EXIST),
             StorageError::Backend(message) => tidb_terror::MysqlError::unknown(message.clone()),
         }
+    }
+}
+
+impl From<StorageError> for tidb_terror::MysqlError {
+    /// [`StorageError::to_mysql_error`].
+    fn from(error: StorageError) -> Self {
+        error.to_mysql_error()
     }
 }
 
@@ -499,7 +492,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// Go `kv.Storage.GetClient()`: the coprocessor client this backend's
     /// requests are sent through. `None` for a backend with no coprocessor,
     /// which is the in-process engine.
-    fn client(&self) -> Option<std::sync::Arc<dyn crate::Client>> {
+    fn get_client(&self) -> Option<std::sync::Arc<dyn crate::Client>> {
         None
     }
 
@@ -513,15 +506,25 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         None
     }
 
+    /// Go `driver.NewBufferBatchGetter(memBuffer, &PessimisticLockCacheGetter{..},
+    /// snapshot)`: this view with the pessimistic lock cache read between its
+    /// MemBuffer and its snapshot. `None` for a backend that takes no locks.
+    fn with_pessimistic_lock_cache(
+        &self,
+        _cache: std::sync::Arc<crate::pessimistic_lock_cache::PessimisticLockCache>,
+    ) -> Option<Box<dyn TableStorage>> {
+        None
+    }
+
     /// Go `sctx.GetStore()`: the storage new transactions begin on. `None`
     /// for a backend that has none, which is the in-process engine.
-    fn kv_storage(&self) -> Option<std::sync::Arc<dyn KvStorage>> {
+    fn kv_storage(&self) -> Option<std::sync::Arc<dyn crate::kv_storage::Storage>> {
         None
     }
 
     /// Go `kv.Storage.GetMPPClient()`: the client a TiFlash read's MPP
     /// tasks are dispatched through. `None` for a backend with no TiFlash.
-    fn mpp_client(&self) -> Option<std::sync::Arc<dyn crate::MppClient>> {
+    fn get_mpp_client(&self) -> Option<std::sync::Arc<dyn crate::MppClient>> {
         None
     }
 
@@ -609,7 +612,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// `isStaleness`): this backend's readers over `snapshot` alone, without
     /// the transaction's staged writes. `None` for a backend with no
     /// snapshot half.
-    fn snapshot_reader_at(&self, _snapshot: Box<dyn crate::cluster_storage::ClusterSnapshot>) -> Option<Box<dyn TableStorage>> {
+    fn snapshot_reader_at(&self, _snapshot: std::sync::Arc<dyn crate::cluster_storage::ClusterSnapshot>) -> Option<Box<dyn TableStorage>> {
         None
     }
 }
@@ -690,6 +693,26 @@ struct MemTableState {
     /// Go `memdb`'s staging stack: per open stage, every key this backend
     /// wrote with the value it held before (`None`: absent), oldest first.
     stages: Vec<Vec<(Key, Option<Vec<u8>>)>>,
+}
+
+impl MemTableState {
+    /// Records a write of `key` for the statement and its open stage, and
+    /// returns the size of the entry it takes away.
+    fn note_write(&mut self, key: &Key) -> u64 {
+        if let Some(staging) = &self.staging {
+            staging.writes.note_key(staging.table_id, key.as_bytes());
+        }
+        let previous = Getter::get(&mut self.inner, key, GetOptions::default())
+            .ok()
+            .map(|entry| entry.value.clone());
+        let size = previous
+            .as_ref()
+            .map_or(0, |value| (key.as_bytes().len() + value.len()) as u64);
+        if let Some(stage) = self.stages.last_mut() {
+            stage.push((key.clone(), previous));
+        }
+        size
+    }
 }
 
 impl MemTableStorage {
@@ -795,19 +818,8 @@ impl TableStorage for MemTableStorage {
 
     fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
         let mut st = self.state.write();
-        if let Some(staging) = &st.staging {
-            staging.writes.note_key(staging.table_id, key.as_bytes());
-        }
-        let previous = Getter::get(&mut st.inner, &key, GetOptions::default())
-            .ok()
-            .map(|entry| entry.value.clone());
-        let replaced = previous
-            .as_ref()
-            .map_or(0, |value| (key.as_bytes().len() + value.len()) as u64);
+        let replaced = st.note_write(&key);
         let added = (key.as_bytes().len() + value.len()) as u64;
-        if let Some(stage) = st.stages.last_mut() {
-            stage.push((key.clone(), previous));
-        }
         Mutator::set(&mut st.inner, key, value).map_err(StorageError::from)?;
         st.byte_size = st.byte_size.saturating_sub(replaced) + added;
         Ok(())
@@ -815,18 +827,7 @@ impl TableStorage for MemTableStorage {
 
     fn delete(&self, key: Key) -> Result<(), StorageError> {
         let mut st = self.state.write();
-        if let Some(staging) = &st.staging {
-            staging.writes.note_key(staging.table_id, key.as_bytes());
-        }
-        let previous = Getter::get(&mut st.inner, &key, GetOptions::default())
-            .ok()
-            .map(|entry| entry.value.clone());
-        let removed = previous
-            .as_ref()
-            .map_or(0, |value| (key.as_bytes().len() + value.len()) as u64);
-        if let Some(stage) = st.stages.last_mut() {
-            stage.push((key.clone(), previous));
-        }
+        let removed = st.note_write(&key);
         Mutator::delete(&mut st.inner, key).map_err(StorageError::from)?;
         st.byte_size = st.byte_size.saturating_sub(removed);
         Ok(())
@@ -1029,7 +1030,7 @@ mod tests {
         let not_found = StorageError::NotFound.to_mysql_error();
         assert_eq!(not_found, tidb_terror::MysqlError::from_terror(&crate::ERR_NOT_EXIST));
         assert_eq!(not_found.code, 8021);
-        assert_eq!(StorageError::NotFound.to_string(), not_found.to_string());
+        assert_eq!(StorageError::NotFound.to_string(), not_found.error_string());
         let backend = StorageError::Backend("scanner iterator is invalid".to_owned()).to_mysql_error();
         assert_eq!(backend.code, 1105);
         assert_eq!(backend.to_string(), "scanner iterator is invalid");

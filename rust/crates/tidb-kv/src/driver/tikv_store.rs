@@ -21,6 +21,7 @@
 //! `KVStore.GetPDHTTPClient`), which every PD HTTP API user reaches through
 //! it.
 
+use super::gc::GcState;
 use tikv_client::request::NULL_KEYSPACE_ID;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -47,23 +48,10 @@ pub fn pb_to_gc_state(pb: &tikv_client::proto::pdpb::GcState) -> GcState {
         is_keyspace_level_gc: pb.is_keyspace_level_gc,
         txn_safe_point: pb.txn_safe_point,
         gc_safe_point: pb.gc_safe_point,
+        gc_barriers: None,
     }
 }
 
-
-/// Go PD client `gc.GCState` without its GC barriers (which Go keeps
-/// unexported, so `json.Marshal` shows only these fields).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GcState {
-    /// Go `KeyspaceID`.
-    pub keyspace_id: u32,
-    /// Go `IsKeyspaceLevelGC`: whether the keyspace collects garbage by itself.
-    pub is_keyspace_level_gc: bool,
-    /// Go `TxnSafePoint`.
-    pub txn_safe_point: u64,
-    /// Go `GCSafePoint`.
-    pub gc_safe_point: u64,
-}
 
 /// Go `tikvStore`'s `*tikv.KVStore`, over any client-rust PD client: a real
 /// cluster's, or the embedded store's.
@@ -612,34 +600,6 @@ impl<PdC: PdClient> TikvStore<PdC> {
         self.store.get_min_safe_ts(txn_scope)
     }
 
-    /// Go `store.GetOracle().GetStaleTimestamp(ctx, oracle.GlobalTxnScope,
-    /// 0)`: the oracle's estimate of now from its last PD timestamp.
-    pub fn get_stale_timestamp(&self) -> Result<u64, String> {
-        let oracle = self.store.get_oracle();
-        self.block_on(async move {
-            oracle
-                .get_stale_timestamp(tikv_client::oracle::GLOBAL_TXN_SCOPE, 0)
-                .await
-                .map_err(|error| error.to_string())
-        })
-    }
-
-    /// Go `store.GetOracle().SetExternalTimestamp` with `Some`, and
-    /// `GetExternalTimestamp` with `None`.
-    pub fn external_timestamp(&self, value: Option<u64>) -> Result<u64, String> {
-        let oracle = self.store.get_oracle();
-        self.block_on(async move {
-            match value {
-                Some(timestamp) => oracle
-                    .set_external_timestamp(timestamp)
-                    .await
-                    .map(|()| timestamp),
-                None => oracle.get_external_timestamp().await,
-            }
-            .map_err(|error| error.to_string())
-        })
-    }
-
     /// PD's GC safe point for the store's keyspace (Go reads it from the GC
     /// state the store's PD client answers).
     pub fn gc_safe_point(&self) -> Result<u64, String> {
@@ -663,13 +623,18 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// The TiKV stores' client addresses, as the store's region cache reads
     /// them through PD.
     pub fn store_addresses(&self) -> Result<Vec<String>, String> {
+        self.addresses_of(tikv_client::tikv::EndpointType::TiKv)
+    }
+
+    /// The addresses of the stores of one kind that PD lists.
+    fn addresses_of(&self, endpoint_type: tikv_client::tikv::EndpointType) -> Result<Vec<String>, String> {
         let pd = self.store.pd_client();
         let stores = self
             .block_on(async move { pd.all_stores().await })
             .map_err(|error| error.to_string())?;
         Ok(stores
             .into_iter()
-            .filter(|store| store.endpoint_type == tikv_client::tikv::EndpointType::TiKv)
+            .filter(|store| store.endpoint_type == endpoint_type)
             .map(|store| store.target)
             .collect())
     }
@@ -681,14 +646,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount").is_some_and(|val| val.bool()) {
             return Ok(10);
         }
-        let pd = self.store.pd_client();
-        let stores = self
-            .block_on(async move { pd.all_stores().await })
-            .map_err(|error| error.to_string())?;
-        Ok(stores
-            .into_iter()
-            .filter(|store| store.endpoint_type == tikv_client::tikv::EndpointType::TiFlash)
-            .count() as u64)
+        Ok(self.addresses_of(tikv_client::tikv::EndpointType::TiFlash)?.len() as u64)
     }
 
     /// The store's identity in this process: transactions opened over it
@@ -897,7 +855,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
 
     /// Go `domain.setLowResolutionTSOUpdateInterval`:
     /// `store.GetOracle().SetLowResolutionTimestampUpdateInterval`.
-    pub fn set_low_resolution_timestamp_update_interval(
+    pub fn set_low_resolution_tso_update_interval(
         &self,
         interval: std::time::Duration,
     ) -> Result<(), String> {
@@ -910,13 +868,26 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// Go `oracle.GetLowResolutionTimestampAsync`: the oracle's cached last
     /// timestamp, refreshed every `tidb_low_resolution_tso_update_interval`.
     pub fn get_low_resolution_timestamp_async(&self) -> StoreTimestampFuture {
+        self.timestamp_future(|oracle, option| oracle.get_low_resolution_timestamp_async(option))
+    }
+
+    /// A request of the store's oracle in the global transaction scope. It is
+    /// handed to the TSO dispatcher here, whose locks may park a goroutine:
+    /// it holds no runtime guard.
+    fn timestamp_future(
+        &self,
+        request: impl FnOnce(
+            &dyn tikv_client::oracle::Oracle,
+            &tikv_client::oracle::OracleOption,
+        ) -> Box<dyn tikv_client::oracle::TimestampFuture>,
+    ) -> StoreTimestampFuture {
         let option = tikv_client::oracle::OracleOption {
             txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
         StoreTimestampFuture {
             io: self.io.clone(),
             future: tikv_client::transaction::in_runtime_unless_goroutine(self.runtime(), || {
-                self.store.get_oracle().get_low_resolution_timestamp_async(&option)
+                request(&*self.store.get_oracle(), &option)
             }),
         }
     }
@@ -935,17 +906,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// oracle.GlobalTxnScope})`: a timestamp request dispatched now on the
     /// store's oracle, waited for by [`StoreTimestampFuture::wait`].
     pub fn get_timestamp_async(&self) -> StoreTimestampFuture {
-        let option = tikv_client::oracle::OracleOption {
-            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
-        };
-        // The request is handed to the TSO dispatcher here, whose locks may
-        // park a goroutine: it holds no runtime guard.
-        StoreTimestampFuture {
-            io: self.io.clone(),
-            future: tikv_client::transaction::in_runtime_unless_goroutine(self.runtime(), || {
-                self.store.get_oracle().get_timestamp_async(&option)
-            }),
-        }
+        self.timestamp_future(|oracle, option| oracle.get_timestamp_async(option))
     }
 
     /// Go `KVStore.GetLockResolver().Resolving()`: the locks this store's
@@ -1189,7 +1150,7 @@ mod gc_state_tests {
         let mut pb = pdpb::GcState { txn_safe_point: 7, gc_safe_point: 5, ..Default::default() };
         assert_eq!(
             pb_to_gc_state(&pb),
-            GcState { keyspace_id: NULL_KEYSPACE_ID, is_keyspace_level_gc: false, txn_safe_point: 7, gc_safe_point: 5 }
+            GcState { keyspace_id: NULL_KEYSPACE_ID, is_keyspace_level_gc: false, txn_safe_point: 7, gc_safe_point: 5, gc_barriers: None }
         );
         pb.keyspace_scope = Some(pdpb::KeyspaceScope { keyspace: Some(pdpb::keyspace_scope::Keyspace::KeyspaceId(3)) });
         assert_eq!(pb_to_gc_state(&pb).keyspace_id, 3);

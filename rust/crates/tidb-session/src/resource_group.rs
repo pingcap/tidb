@@ -22,18 +22,17 @@
 use tidb_ast::{
     AlterResourceGroupStmt, CreateResourceGroupStmt, DropResourceGroupStmt,
     ResourceGroupBackgroundOption, ResourceGroupBurstable, ResourceGroupOption,
-    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayAction as AstRunawayAction,
+    ResourceGroupPriority, ResourceGroupRate, 
     ResourceGroupRunawayOption, ResourceGroupRunawayRule,
 };
 use tidb_config_configtypes::parse_duration;
-use tidb_ddl_resourcegroup::MAX_GROUP_NAME_LENGTH;
 use tidb_driver_error::DriverError;
 use tidb_terror::MysqlError;
 use tidb_hack::GoToLower;
 use tidb_model::{
     ResourceGroupBackgroundSettings, ResourceGroupInfo,
-    ResourceGroupRunawayAction as RunawayAction, ResourceGroupRunawaySettings,
-    ResourceGroupSettings, ResourceGroupShared, DEFAULT_RESOURCE_GROUP_NAME,
+    ResourceGroupRunawaySettings,
+    ResourceGroupSettings, GoShared, DEFAULT_RESOURCE_GROUP_NAME,
 };
 
 use crate::Session;
@@ -98,7 +97,7 @@ fn build_resource_group(
                     for option in options {
                         set_direct_resource_group_runaway_option(&mut runaway, option)?;
                     }
-                    Some(ResourceGroupShared::new(runaway))
+                    Some(GoShared::new(runaway))
                 };
             }
             ResourceGroupOption::Background(options) => {
@@ -114,7 +113,7 @@ fn build_resource_group(
                 for option in options {
                     set_direct_resource_group_background_option(&mut background, option)?;
                 }
-                settings.background = Some(ResourceGroupShared::new(background));
+                settings.background = Some(GoShared::new(background));
             }
         }
     }
@@ -140,14 +139,8 @@ fn set_direct_resource_group_runaway_option(
             settings.request_unit = *units;
         }
         ResourceGroupRunawayOption::Action(action) => {
-            let (action, switch_group) = match action {
-                AstRunawayAction::DryRun => (RunawayAction::DRY_RUN, String::new()),
-                AstRunawayAction::Cooldown => (RunawayAction::COOLDOWN, String::new()),
-                AstRunawayAction::Kill => (RunawayAction::KILL, String::new()),
-                AstRunawayAction::SwitchGroup(name) => (RunawayAction::SWITCH_GROUP, name.clone()),
-            };
-            settings.action = action;
-            settings.switch_group_name = switch_group;
+            settings.action = action.r#type;
+            settings.switch_group_name = action.switch_group_name.clone();
         }
         ResourceGroupRunawayOption::Watch(watch) => {
             settings.watch_type = watch.watch_type.into();
@@ -206,46 +199,11 @@ fn set_direct_resource_group_background_option(
     Ok(())
 }
 
-/// Go `checkResourceGroupValidation`: `resourcegroup.NewGroupFromOptions`'
-/// refusals for the options this tier builds.
+/// Go `checkResourceGroupValidation`.
 fn check_resource_group_validation(group: &ResourceGroupInfo) -> Result<(), DriverError> {
-    let Some(settings) = &group.settings else {
-        return Err(plain_error("invalid group settings"));
-    };
-    if group.name.lowercase().len() > MAX_GROUP_NAME_LENGTH {
-        return Err(plain_error("resource group name too long"));
-    }
-    if let Some(runaway) = &settings.runaway {
-        let runaway = runaway.read();
-        if runaway.exec_elapsed_time_ms == 0
-            && runaway.processed_keys == 0
-            && runaway.request_unit == 0
-        {
-            return Err(plain_error(
-                "please set at least one field(exec_elapsed_time_ms, processed_keys, ru)",
-            ));
-        }
-        if runaway.action == RunawayAction::NONE {
-            return Err(plain_error("unknown resource group runaway action"));
-        }
-        if runaway.action == RunawayAction::SWITCH_GROUP && runaway.switch_group_name.is_empty() {
-            return Err(plain_error(
-                "unknown resource group runaway switch group name",
-            ));
-        }
-    }
-    if settings.ru_rate > 0 {
-        if !settings.cpu_limiter.is_empty()
-            || !settings.io_read_bandwidth.is_empty()
-            || !settings.io_write_bandwidth.is_empty()
-        {
-            return Err(plain_error(
-                "cannot set RU mode and Raw mode options at the same time",
-            ));
-        }
-        return Ok(());
-    }
-    Err(plain_error("unknown resource group mode"))
+    tidb_ddl_resourcegroup::new_group_from_options(group.name.lowercase(), group.settings.as_deref())
+        .map(drop)
+        .map_err(|error| plain_error(&error.to_string()))
 }
 
 impl Session {
@@ -319,12 +277,8 @@ impl Session {
         let bound = if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
             self.current_identity()
                 .zip(self.privileges.as_ref())
-                .and_then(|((user, host), registry)| registry.user_attributes(user, host))
-                .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-                .and_then(|attributes| {
-                    attributes.get("resource_group").and_then(serde_json::Value::as_str).map(str::to_owned)
-                })
-                .filter(|group| !group.is_empty() && catalog.resource_group(group).is_some())
+                .and_then(|((user, host), registry)| registry.user_resource_group(user, host))
+                .filter(|group| catalog.resource_group(group).is_some())
         } else {
             None
         };
@@ -447,7 +401,7 @@ impl Session {
             if let Some(row) = rows.first() {
                 let user = row
                     .first()
-                    .map(crate::user_table::datum_text)
+                    .map(|datum| datum.text().unwrap_or_default())
                     .unwrap_or_default();
                 return Err(plain_error(&format!(
                     "user [{user}] depends on the resource group to drop"

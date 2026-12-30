@@ -170,6 +170,8 @@ fn get_masking_policy_by_id_from_sys_table(
     Ok(policies.into_iter().next())
 }
 
+const POLICIES_OF_TABLE: &str = " WHERE table_id = %? ORDER BY policy_id";
+
 /// Go `getMaskingPoliciesByTableIDFromSysTable`.
 pub(super) fn get_masking_policies_by_table_id_from_sys_table(
     txn: &JobTxn<'_>,
@@ -177,7 +179,7 @@ pub(super) fn get_masking_policies_by_table_id_from_sys_table(
 ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
     query_masking_policies_from_sys_table(
         txn,
-        " WHERE table_id = %? ORDER BY policy_id",
+        POLICIES_OF_TABLE,
         &[SqlArg::Signed(table_id)],
     )
 }
@@ -206,6 +208,27 @@ fn get_masking_policies_by_table_column_from_sys_table(
     )
 }
 
+fn table_of_masking_policy(
+    catalog: &SessionExtendedInfoSchema,
+    policy: &MaskingPolicyInfo,
+) -> Result<GoShared<TableInfo>, DdlPlanError> {
+    catalog.table_info_by_id(policy.table_id).ok_or_else(|| {
+        DdlPlanError::from(tidb_infoschema::err_table_not_exists(policy.db_name.original(), policy.table_name.original()))
+    })
+}
+
+fn column_of_masking_policy(
+    table: &TableInfo,
+    policy: &MaskingPolicyInfo,
+) -> Result<GoShared<tidb_model::ColumnInfo>, DdlPlanError> {
+    table.find_column_by_id(policy.column_id).ok_or_else(|| {
+        DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS.gen_with_stack_by_args(&[
+            policy.column_name.original().into(),
+            table.name.original().into(),
+        ]))
+    })
+}
+
 /// Go `validateMaskingPolicyTarget`: the policy's table and column as the
 /// latest schema has them, their names taken over.
 fn validate_masking_policy_target(
@@ -213,11 +236,7 @@ fn validate_masking_policy_target(
     policy: &mut MaskingPolicyInfo,
 ) -> Result<(), DdlPlanError> {
     // Go `is.TableByID`.
-    let Some(stored) = catalog.table_info_by_id(policy.table_id) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::err_table_not_exists(policy.db_name.original(), policy.table_name.original()),
-        ));
-    };
+    let stored = table_of_masking_policy(catalog, policy)?;
     let table = stored.read();
     let Some(schema) = catalog.schema_by_id(table.db_id) else {
         return Err(DdlPlanError::from(
@@ -226,14 +245,7 @@ fn validate_masking_policy_target(
         ));
     };
     let schema_name = schema.read().name.clone();
-    let Some(column) = table.find_column_by_id(policy.column_id) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS.gen_with_stack_by_args(&[
-                policy.column_name.original().into(),
-                table.name.original().into(),
-            ]),
-        ));
-    };
+    let column = column_of_masking_policy(&table, policy)?;
     let column = column.read();
     policy.db_name = schema_name.clone();
     policy.table_name = table.name.clone();
@@ -281,10 +293,14 @@ pub fn check_masking_policy_column(column: &ColumnInfo) -> Result<(), TerrorErro
             .gen_with_stack_by_args(&["masking policy on generated column".into()]));
     }
     if !is_masking_policy_supported_type(column.field_type.code()) {
-        return Err(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-            .gen_with_stack_by_args(&["masking policy on unsupported column type".into()]));
+        return Err(unsupported_masking_policy_column_type());
     }
     Ok(())
+}
+
+pub(crate) fn unsupported_masking_policy_column_type() -> TerrorError {
+    tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+        .gen_with_stack_by_args(&["masking policy on unsupported column type".into()])
 }
 
 /// Go `isMaskingPolicySupportedType`.
@@ -429,7 +445,7 @@ pub(super) fn restore_masking_policies_for_recovered_table(
         .read()
         .clone_like_go();
     let query = format!(
-        "{} WHERE table_id = %? ORDER BY policy_id",
+        "{}{POLICIES_OF_TABLE}",
         tidb_meta_masking::select_sql()
     );
     let rows = match read_at_snapshot(&query, &[SqlArg::Signed(table.id)]) {
@@ -894,20 +910,9 @@ fn validate_masking_policy_expression_of_job(
     policy: &MaskingPolicyInfo,
     expression: &str,
 ) -> Result<(), DdlPlanError> {
-    let Some(stored) = catalog.table_info_by_id(policy.table_id) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::err_table_not_exists(policy.db_name.original(), policy.table_name.original()),
-        ));
-    };
+    let stored = table_of_masking_policy(catalog, policy)?;
     let table = stored.read().clone_like_go();
-    let Some(column) = table.find_column_by_id(policy.column_id) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS.gen_with_stack_by_args(&[
-                policy.column_name.original().into(),
-                table.name.original().into(),
-            ]),
-        ));
-    };
+    let column = column_of_masking_policy(&table, policy)?;
     let column = column.read().clone_like_go();
     let expr = parse_masking_policy_expr(expression).map_err(DdlPlanError::plain_refusal)?;
     crate::worker::executor_masking::validate_masking_policy_expression(
@@ -927,7 +932,7 @@ fn finish_rescheduled_step(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let _ = txn;
-    Ok(action_step(job_only_write(active.job.id, Vec::new())))
+    Ok(super::add_index::waiting_step(&active.job))
 }
 
 /// Go `onAlterMaskingPolicy`.
@@ -1106,7 +1111,7 @@ fn build_rebound_masking_policy_query(
 ) -> Result<String, String> {
     let mut stmt = tidb_parser::parse_with_sql_mode_and_connection(
         &job.query.to_string(),
-        tidb_sessionctx::scanner_sql_mode(tidb_mysql::consts::SqlMode(job.sql_mode)),
+        tidb_mysql::SqlMode(job.sql_mode),
         &job.charset.to_string(),
         &job.collate.to_string(),
     )

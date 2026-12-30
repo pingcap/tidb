@@ -22,8 +22,8 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expression_aggregation::ByItems;
 use tidb_kv::store_type::StoreType;
-use tidb_planner_cardinality::row_size::{get_avg_row_size_data_in_disk_by_rows, RowSizeColumn};
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_cardinality::row_size::{estimate_col_width, get_avg_row_size_data_in_disk_by_rows};
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::{
     BatchPointGetPlan, ExchangeType, PhysicalApply, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexJoin,
     PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalMergeJoin,
@@ -57,10 +57,9 @@ const MPP_ENFORCED_DISCOUNT: f64 = 1_000_000_000.0;
 #[must_use]
 pub fn get_avg_row_size<'a>(columns: impl Iterator<Item = &'a Column>, stats: Option<&StatsInfo>) -> f64 {
     let Some(hist_coll) = stats.and_then(StatsInfo::hist_coll) else {
-        return columns.map(|column| RowSizeColumn::of(column, None).estimated_width.max(0.0)).sum();
+        return columns.map(|column| estimate_col_width(column).max(0.0)).sum();
     };
-    let columns: smallvec::SmallVec<[_; 8]> = columns.map(|column| RowSizeColumn::of(column, Some(hist_coll))).collect();
-    get_avg_row_size_data_in_disk_by_rows(&columns, hist_coll.pseudo, hist_coll.realtime_count).max(0.0)
+    get_avg_row_size_data_in_disk_by_rows(Some(hist_coll), columns).max(0.0)
 }
 
 /// [`get_avg_row_size`] of the plan's own columns.
@@ -273,6 +272,10 @@ pub struct CostSessionOpts {
     pub mem_quota: i64,
     /// `tidb_enable_paging`.
     pub enable_paging: bool,
+    /// Go `SessionVars.MinPagingSize` (`tidb_min_paging_size`).
+    pub min_paging_size: u64,
+    /// Go `SessionVars.MaxPagingSize` (`tidb_max_paging_size`).
+    pub max_paging_size: u64,
     /// Go `SessionVars.UseHashJoinV2`: `tidb_hash_join_version` selects the
     /// optimized hash join and the build supports it. The planner then
     /// enumerates Go's second shape for semi and anti-semi joins, the build
@@ -354,6 +357,8 @@ impl Default for CostSessionOpts {
             enable_tmp_storage_on_oom: true,
             mem_quota: 0,
             enable_paging: true,
+            min_paging_size: tidb_paging::MIN_PAGING_SIZE,
+            max_paging_size: tidb_paging::MIN_ALLOWED_MAX_PAGING_SIZE,
             use_hash_join_v2: true,
             mpp_allowed: true,
             mpp_enforced: false,
@@ -1210,7 +1215,7 @@ impl Ver2Coster {
             hash_build_cost_ver2(option, build_rows, build_row_size, build_keys.len() as f64, cpu_factor, mem_factor);
         let probe_filter_cost = filter_cost_ver2(option, probe_rows, num_functions(probe_filters), cpu_factor);
         let probe_hash_cost = hash_probe_cost_ver2(option, probe_rows, probe_keys.len() as f64, cpu_factor);
-        let scan_build_side_cost = if p.join_type == LogicalJoinType::FullOuter {
+        let scan_build_side_cost = if p.join_type == JoinType::FullOuter {
             // Probe tail still needs to scan build-side rows to emit unmatched rows.
             new_cost_ver2(option, cpu_factor, build_rows * cpu_factor.value(), || {
                 format!("scanBuildUnmatched({}*{cpu_factor})", V(build_rows))

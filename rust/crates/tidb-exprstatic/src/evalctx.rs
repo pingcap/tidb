@@ -34,7 +34,7 @@ use tidb_terror::TerrorError;
 use tidb_mysql::consts::{get_sql_mode, DefaultSQLMode, SqlMode};
 use tidb_context::WarnHandler;
 use tidb_context::{gen_context_id, SqlWarn, StaticWarnHandler, WarnAppender, WarnErr};
-use tidb_timeutil::{parse_time_zone, zone_name, TimeZone};
+use tidb_timeutil::{parse_time_zone, zone_name, SessionTimeZone};
 use tidb_vardef::defaults::{
     DEF_DEFAULT_WEEK_FORMAT, DEF_DIV_PRECISION_INCREMENT, DEF_GROUP_CONCAT_MAX_LEN,
     DEF_TIDB_REDACT_LOG, DEF_TIMESTAMP,
@@ -182,7 +182,7 @@ struct EvalCtxState {
     warn_handler: Arc<dyn WarnHandler + Send + Sync>,
     sql_mode: SqlMode,
     flags: ConversionFlags,
-    location: TimeZone,
+    location: SessionTimeZone,
     level_map: LevelMap,
     current_db: String,
     current_time: Arc<TimeOnce>,
@@ -227,7 +227,7 @@ pub fn with_type_flags(flags: ConversionFlags) -> EvalCtxOption {
 /// `intest.AssertNotNil(loc)` and its UTC fallback are dropped as
 /// unrepresentable.
 #[must_use]
-pub fn with_location(location: TimeZone) -> EvalCtxOption {
+pub fn with_location(location: SessionTimeZone) -> EvalCtxOption {
     EvalCtxOption::new(move |state| state.location = location)
 }
 
@@ -351,7 +351,7 @@ impl EvalContext {
             warn_handler: Arc::new(StaticWarnHandler::new(0)),
             sql_mode: default_sql_mode(),
             flags: STRICT_FLAGS,
-            location: TimeZone::Named(tidb_go_zoneinfo::Location::UTC),
+            location: SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC),
             level_map: LevelMap::strict(),
             current_db: String::new(),
             current_time: Arc::new(TimeOnce::new(None)),
@@ -418,7 +418,7 @@ impl EvalContext {
 
     /// Go `Location`.
     #[must_use]
-    pub fn location(&self) -> &TimeZone {
+    pub fn location(&self) -> &SessionTimeZone {
         &self.state.location
     }
 
@@ -563,7 +563,7 @@ impl EvalContext {
             match go_to_lower(name).as_str() {
                 TIME_ZONE => opts.push(with_location(session_vars.location())),
                 SQL_MODE_VAR => opts.push(with_sql_mode(session_vars.sql_mode())),
-                TIMESTAMP => opts.push(with_current_time(current_time_fn_from_string_val(val))),
+                TIMESTAMP => opts.push(with_current_time(current_time_func_from_string_val(val))),
                 MAX_ALLOWED_PACKET => {
                     opts.push(with_max_allowed_packet(session_vars.max_allowed_packet()));
                 }
@@ -599,7 +599,7 @@ impl EvalPropContext for EvalContext {
 }
 
 /// Go `EvalContext.currentTimeFuncFromStringVal`: reads `@@timestamp`.
-fn current_time_fn_from_string_val(val: &str) -> CurrentTimeFn {
+fn current_time_func_from_string_val(val: &str) -> CurrentTimeFn {
     let val = val.to_owned();
     Arc::new(move || {
         if val == DEF_TIMESTAMP {
@@ -630,7 +630,7 @@ fn current_time_fn_from_string_val(val: &str) -> CurrentTimeFn {
 /// of this package read after loading a system-variable map.
 pub trait SessionVarsSnapshot {
     /// Go `SessionVars.Location()`.
-    fn location(&self) -> TimeZone;
+    fn location(&self) -> SessionTimeZone;
     /// Go `SessionVars.SQLMode`.
     fn sql_mode(&self) -> SqlMode;
     /// Go `SessionVars.MaxAllowedPacket`.
@@ -666,8 +666,8 @@ fn session_value(vars: &SessionVars, name: &str) -> String {
 impl SessionVarsSnapshot for SessionVars {
     /// Go `SessionVars.Location()`: the `time_zone` its `SetSession`
     /// parsed (`timeutil.ParseTimeZone`, which names a fixed offset "").
-    fn location(&self) -> TimeZone {
-        parse_time_zone(&session_value(self, TIME_ZONE)).unwrap_or(TimeZone::Local)
+    fn location(&self) -> SessionTimeZone {
+        parse_time_zone(&session_value(self, TIME_ZONE)).unwrap_or(SessionTimeZone::Local)
     }
 
     fn sql_mode(&self) -> SqlMode {
@@ -766,7 +766,7 @@ pub trait StaticConvertibleEvalContext {
     /// Go `EvalContext.TypeCtx().Flags()`.
     fn type_flags(&self) -> ConversionFlags;
     /// Go `EvalContext.TypeCtx().Location()`.
-    fn location(&self) -> TimeZone;
+    fn location(&self) -> SessionTimeZone;
     /// Go `EvalContext.ErrCtx().LevelMap()`.
     fn err_level_map(&self) -> LevelMap;
     /// Go `EvalContext.CurrentDB`.
@@ -798,7 +798,7 @@ impl StaticConvertibleEvalContext for EvalContext {
         EvalContext::type_flags(self)
     }
 
-    fn location(&self) -> TimeZone {
+    fn location(&self) -> SessionTimeZone {
         EvalContext::location(self).clone()
     }
 
@@ -904,14 +904,14 @@ mod tests {
             .collect()
     }
 
-    fn tz(name: &str) -> TimeZone {
+    fn tz(name: &str) -> SessionTimeZone {
         tidb_timeutil::load_location(name).unwrap()
     }
 
     // Go `checkDefaultStaticEvalCtx`.
     fn check_default_static_eval_ctx(ctx: &EvalContext) {
         assert_eq!(ctx.sql_mode(), get_sql_mode(DefaultSQLMode).unwrap());
-        assert_eq!(*ctx.location(), TimeZone::Named(tidb_go_zoneinfo::Location::UTC));
+        assert_eq!(*ctx.location(), SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC));
         assert_eq!(ctx.type_flags(), STRICT_FLAGS);
         assert_eq!(ctx.type_ctx().flags(), STRICT_FLAGS);
         assert_eq!(ctx.type_ctx().location().name(), "UTC");
@@ -942,7 +942,7 @@ mod tests {
     // Go `evalCtxOptionsTestState`.
     struct EvalCtxOptionsTestState {
         now: DateTime<Utc>,
-        loc: TimeZone,
+        loc: SessionTimeZone,
         warn_handler: Arc<StaticWarnHandler>,
         user_vars: Arc<UserVars>,
         ddl_owner: Arc<AtomicBool>,
@@ -986,9 +986,9 @@ mod tests {
             ),
             with_err_level_map(
                 LevelMap::strict()
-                    .with_level(ErrGroup::BadNull, Level::Error)
-                    .with_level(ErrGroup::NoDefault, Level::Error)
-                    .with_level(ErrGroup::DividedByZero, Level::Warn),
+                    .with_err_group_level(ErrGroup::BadNull, Level::Error)
+                    .with_err_group_level(ErrGroup::NoDefault, Level::Error)
+                    .with_err_group_level(ErrGroup::DividedByZero, Level::Warn),
             ),
             with_location(state.loc.clone()),
             with_current_db("db1"),
@@ -1018,9 +1018,9 @@ mod tests {
         assert_eq!(
             ctx.err_level_map(),
             LevelMap::strict()
-                .with_level(ErrGroup::BadNull, Level::Error)
-                .with_level(ErrGroup::NoDefault, Level::Error)
-                .with_level(ErrGroup::DividedByZero, Level::Warn)
+                .with_err_group_level(ErrGroup::BadNull, Level::Error)
+                .with_err_group_level(ErrGroup::NoDefault, Level::Error)
+                .with_err_group_level(ErrGroup::DividedByZero, Level::Warn)
         );
         assert_eq!(*ctx.location(), state.loc);
         assert_eq!(ctx.current_db(), "db1");
@@ -1104,7 +1104,7 @@ mod tests {
         // The third succeeds.
         let got = ctx.current_time().unwrap();
         assert_eq!(got.timestamp_nanos_opt(), time.timestamp_nanos_opt());
-        assert_eq!(*ctx.location(), TimeZone::Named(tidb_go_zoneinfo::Location::UTC));
+        assert_eq!(*ctx.location(), SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
         // And is cached: the inner function is not called again.
@@ -1399,7 +1399,7 @@ mod tests {
                     .with_skip_ascii_check(true),
             ),
             with_err_level_map(LevelMap::strict()),
-            with_location(TimeZone::Named(tidb_go_zoneinfo::Location::UTC)),
+            with_location(SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)),
             with_current_db("db1"),
             with_current_time(Arc::new(|| Ok(Utc::now()))),
             with_max_allowed_packet(12345),
@@ -1653,12 +1653,7 @@ impl tidb_exprctx::Columns for EvalContext {
     }
 
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {
-        let warning = SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            error.code,
-            error.message.clone(),
-            error.identity,
-        );
+        let warning = SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, error);
         EvalContext::append_warning(self, warning.err);
     }
 

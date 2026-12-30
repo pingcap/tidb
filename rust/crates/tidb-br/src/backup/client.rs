@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use tidb_goruntime::chan::{bounded, unbounded, Receiver, Sender};
 use tidb_goruntime::select;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_model::{DBInfo, Job, TableInfo};
@@ -44,9 +45,11 @@ use crate::checkpoint::backup::{self as cpbackup, BackupRunner, CheckpointMetada
 use crate::conn::{get_all_tikv_stores_with_retry, StoreBehavior};
 use crate::errors::{self, Result, ERR_INVALID_ARGUMENT, ERR_KV_STORAGE};
 use crate::gc;
-use crate::glue::{Glue, Storage};
+use crate::glue::Glue;
+use tidb_kv::kv_storage::Storage;
+use tidb_meta::transaction::new_reader;
 use crate::metautil::{self, MetaItem, MetaWriter};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 use tikv_client::oracle::{compose_ts, extract_physical};
 use crate::rtree::{KeyRange, ProgressRange, ProgressRangeTree, RangeTree};
 use crate::utils::error_handling::{handle_backup_error, ErrorContext, ErrorHandlingStrategy};
@@ -120,8 +123,7 @@ impl ClientMgr for crate::conn::Mgr {
         ts: u64,
         locks: Vec<kvrpcpb::LockInfo>,
     ) -> Result<(Vec<u64>, Vec<u64>)> {
-        let storage = crate::conn::Mgr::get_storage(self);
-        let tikv = storage.tikv().clone();
+        let tikv = self.get_store().clone();
         let opts = tikv_client::txnkv::txnlock::ResolveLocksOptions {
             caller_start_ts: ts,
             locks,
@@ -143,12 +145,12 @@ impl ClientMgr for crate::conn::Mgr {
                     .resolve_locks_with_opts(&kvrpcpb::Context::default(), backoffer, opts)
                     .await
             })
-            .map_err(crate::pdclient::from_client_error)?;
+            .map_err(tidb_kv::pd_client::from_client_error)?;
         Ok((res.ignore_locks, res.access_locks))
     }
 
     fn runtime(&self) -> Arc<tokio::runtime::Runtime> {
-        Arc::clone(crate::conn::Mgr::get_storage(self).tikv().runtime())
+        Arc::clone(self.get_store().runtime())
     }
 }
 
@@ -1160,7 +1162,7 @@ pub fn build_backup_range_and_init_schema(
     backup_ts: u64,
     is_full_backup: bool,
 ) -> Result<(Vec<KeyRange>, Option<Schemas>, Vec<PlacementPolicy>)> {
-    let m = crate::metareader::new_reader(storage.as_ref(), backup_ts);
+    let m = new_reader(storage.get_snapshot(backup_ts));
     let meta_err = |e: tidb_meta::MetaError| errors::errorf(e.to_string());
     let mut policies = Vec::new();
     if is_full_backup {
@@ -1202,7 +1204,7 @@ pub fn build_backup_range_and_init_schema(
             for r in tidb_distsql::build_table_ranges(&table_range_spec(t))
                 .map_err(|e| errors::errorf(format!("{e:?}")))?
             {
-                let (start, end) = storage.encode_range(&r.start_key, &r.end_key);
+                let (start, end) = storage.get_codec().encode_range(&r.start_key, &r.end_key);
                 ranges.push(KeyRange::new(start, end));
             }
         }
@@ -1274,7 +1276,7 @@ pub fn build_backup_schemas(
     is_full_backup: bool,
     f: &mut dyn FnMut(DBInfo, Option<TableInfo>),
 ) -> Result<()> {
-    let m = crate::metareader::new_reader(storage.as_ref(), backup_ts);
+    let m = new_reader(storage.get_snapshot(backup_ts));
     let meta_err = |e: tidb_meta::MetaError| errors::errorf(e.to_string());
     for mut db in m.databases().map_err(meta_err)? {
         if !table_filter.match_schema(db.name.original())
@@ -1442,17 +1444,17 @@ pub fn write_backup_ddl_jobs(
     need_domain: bool,
 ) -> Result<()> {
     let meta_err = |e: tidb_meta::MetaError| errors::errorf(e.to_string());
-    let snap_meta = crate::metareader::new_reader(store.as_ref(), backup_ts);
-    let last_meta = crate::metareader::new_reader(store.as_ref(), last_backup_ts);
+    let snap_meta = new_reader(store.get_snapshot(backup_ts));
+    let last_meta = new_reader(store.get_snapshot(last_backup_ts));
     let last_schema_version = last_meta
         .get_schema_version_with_non_empty_diff()
         .map_err(meta_err)?;
     let backup_schema_version = snap_meta
         .get_schema_version_with_non_empty_diff()
         .map_err(meta_err)?;
-    let version = store.current_version()?;
+    let version = store.current_version().map_err(|error| errors::errorf(error.to_string()))?;
     let append_jobs = |jobs| jobs_between(jobs, last_schema_version, backup_schema_version);
-    let newest_meta = crate::metareader::new_reader(store.as_ref(), version);
+    let newest_meta = new_reader(store.get_snapshot(version));
     let mut all_jobs = Vec::new();
     g.use_one_shot_session(!need_domain, &mut |se| {
         all_jobs = se.get_all_ddl_jobs(&Context::background())?;

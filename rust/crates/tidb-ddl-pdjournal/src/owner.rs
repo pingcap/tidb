@@ -226,7 +226,7 @@ pub struct CutoverReport {
 /// # Errors
 /// PD or the journal could not be read, or the seeding not committed.
 pub fn seed_from_pd(
-    store: &dyn tidb_meta::MetaStore,
+    store: &dyn crate::journal::MetaStore,
     syncer: &InfoSyncer,
     catalog: &CatalogTables,
 ) -> Result<CutoverReport, String> {
@@ -277,7 +277,7 @@ pub fn seed_from_pd(
 /// build writes the keyspace's PD-only objects before (they are refused
 /// until the cutover); the variable is the operator's word that no older
 /// node does either. Each object held back is logged for the operator.
-fn cutover_if_asked(store: &dyn tidb_meta::MetaStore, syncer: &InfoSyncer, catalog: &CatalogTables) {
+fn cutover_if_asked(store: &dyn crate::journal::MetaStore, syncer: &InfoSyncer, catalog: &CatalogTables) {
     use tidb_log::{Field, Value};
     if !cutover_asked(syncer.keyspace_id()) {
         return;
@@ -313,7 +313,7 @@ fn cutover_if_asked(store: &dyn tidb_meta::MetaStore, syncer: &InfoSyncer, catal
 /// answers, which stops at the retirement or once the node no longer owns
 /// the DDL.
 pub fn with_scheduler(
-    store: Arc<dyn tidb_meta::MetaStore>,
+    store: Arc<dyn crate::journal::MetaStore>,
     info_syncer: SyncerOf,
     catalog: CatalogTables,
     owner: &Arc<dyn tidb_owner::Manager>,
@@ -333,7 +333,7 @@ pub fn with_scheduler(
 pub type SyncerOf = Arc<dyn Fn() -> Option<Arc<InfoSyncer>> + Send + Sync>;
 
 struct PdJournalDuties {
-    store: Arc<dyn tidb_meta::MetaStore>,
+    store: Arc<dyn crate::journal::MetaStore>,
     info_syncer: SyncerOf,
     catalog: CatalogTables,
     /// Weak: the owner manager holds this listener.

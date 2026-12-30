@@ -14,6 +14,7 @@
 
 //! Go `tests/realtikvtest/addindextest1`, over [`crate::realtikvtest`].
 
+use tidb_gocontext::GoContext as _;
 use crate::realtikvtest::Tk;
 
 /// Go `addindextest1.checkTmpDDLDir`: no stale file under a `tmp_ddl-` dir.

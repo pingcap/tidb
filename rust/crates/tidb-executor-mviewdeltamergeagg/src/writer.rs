@@ -16,28 +16,18 @@
 
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_driver_error::ExecError;
+use tidb_model::{ColumnInfo, GoShared};
 use tidb_planner_util::handle_cols::HandleCols;
 use tidb_kv::Handle;
 
 use crate::exec::{ChunkResult, MergeWriterStats, ResultWriter, RowOpType};
 use crate::merge::err;
 
-/// Go `table.Column` as the writer reads it.
-#[derive(Clone, Debug)]
-pub struct TargetColumn {
-    /// Go `Name.O`.
-    pub name: String,
-    /// Go `Offset`.
-    pub offset: usize,
-    /// Go `FieldType`.
-    pub field_type: FieldType,
-}
-
 /// Go `table.Table` with the session's transaction and table context, as
 /// `tableResultWriter` writes through them.
 pub trait TargetTable {
     /// Go `WritableCols()`.
-    fn writable_cols(&self) -> Vec<TargetColumn>;
+    fn writable_cols(&self) -> Vec<GoShared<ColumnInfo>>;
     /// Go `len(Cols())`: the public columns.
     fn public_col_count(&self) -> usize;
     /// Go `MViewRowCaster.CastInsert`: `row` in the table's column types.
@@ -109,13 +99,14 @@ pub(crate) fn build_table_result_writer<'a>(
     let mut col_ids = Vec::with_capacity(writable_cols.len());
     // Row buffers and touched flags use writable ordinals as physical column offsets.
     for (i, col) in writable_cols.iter().enumerate() {
-        if col.offset != i {
+        let col = col.read();
+        if col.offset != i as i64 {
             return Err(err(format!(
                 "target writable column `{}` offset {} != writable ordinal {i}",
-                col.name, col.offset
+                col.name.original(), col.offset
             )));
         }
-        col_ids.push(delta_agg_col_count + col.offset as i64);
+        col_ids.push(delta_agg_col_count + col.offset);
     }
     for i in 0..handle_cols.num_cols() {
         let handle_input_idx = handle_cols.get_col(i).index;
@@ -136,11 +127,12 @@ pub(crate) fn build_table_result_writer<'a>(
             )));
         }
         let input_tp = &child_types[col_id as usize];
-        let target_tp = &writable_cols[writable_idx].field_type;
+        let target = writable_cols[writable_idx].read();
+        let target_tp = &target.field_type;
         if !target_tp.equal(input_tp) {
             return Err(err(format!(
                 "target writable mapping[{writable_idx}]={col_id} type mismatch, target col `{}` expects {target_tp} but input is {input_tp}",
-                writable_cols[writable_idx].name
+                target.name.original()
             )));
         }
         output_to_writable[col_id as usize] = writable_idx as i64;
@@ -164,7 +156,7 @@ pub(crate) fn build_table_result_writer<'a>(
             agg_writable_ids.push(writable_idx as usize);
         }
     }
-    let writable_field_types: Vec<FieldType> = writable_cols.iter().map(|col| col.field_type.clone()).collect();
+    let writable_field_types: Vec<FieldType> = writable_cols.iter().map(|col| FieldType::clone(&col.read().field_type)).collect();
     let non_agg_writable_ids = (0..writable_cols.len()).filter(|&idx| !seen_writable[idx]).collect();
     let n = writable_cols.len();
     Ok(TableResultWriter {
@@ -253,7 +245,7 @@ impl TableResultWriter<'_> {
     pub(crate) fn for_touched_test(agg_writable_ids: Vec<usize>) -> Self {
         struct NoTable;
         impl TargetTable for NoTable {
-            fn writable_cols(&self) -> Vec<TargetColumn> {
+            fn writable_cols(&self) -> Vec<GoShared<ColumnInfo>> {
                 Vec::new()
             }
             fn public_col_count(&self) -> usize {

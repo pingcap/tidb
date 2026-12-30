@@ -344,7 +344,7 @@ fn test_ttl_pk_fallback_planner_contracts() {
     }
 }
 
-fn location(name: &str) -> tidb_timeutil::TimeZone {
+fn location(name: &str) -> tidb_timeutil::SessionTimeZone {
     tidb_timeutil::load_location(name).unwrap()
 }
 

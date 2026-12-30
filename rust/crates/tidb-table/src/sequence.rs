@@ -270,32 +270,23 @@ impl SequenceAllocator {
 #[cfg(test)]
 mod tests;
 
-/// A sequence in the catalog: the name, Go `SequenceInfo.Comment`, and its
-/// allocator.
+/// A sequence in the catalog: Go's `TableCommon` of one, its stored table and
+/// its allocator.
 ///
 /// The allocator is `Arc`-shared inside, so cloning this entry (as a staged
 /// catalog copy does) shares the counter rather than forking it.
 #[derive(Clone, Debug)]
 pub struct SequenceDef {
-    /// Go TableInfo.ID, stable across ALTER and distinct after DROP/CREATE.
-    pub id: i64,
-    /// The name as written, for `SHOW CREATE SEQUENCE` and `SHOW TABLES`.
-    pub name: String,
-    /// Go `model.SequenceInfo.Comment`, retained for sequence metadata and
-    /// appended to `SHOW CREATE SEQUENCE` when non-empty and exposed through
-    /// the shared information-schema sequence reader.
-    pub comment: String,
+    /// Go `TableCommon.meta`.
+    pub meta: tidb_model::GoShared<tidb_model::TableInfo>,
     /// The value source. See [`crate::sequence`].
     pub allocator: SequenceAllocator,
-    /// Go `TableInfo.UpdateTS`, the TSO of the job that created it (0 when
-    /// none was recorded).
-    pub update_ts: u64,
 }
 
 /// Go `tableCommon`'s `util.SequenceTable` half.
 impl tidb_util::misc::SequenceTable for SequenceDef {
     fn get_sequence_id(&self) -> i64 {
-        self.id
+        self.meta.read().id
     }
 
     fn get_sequence_next_val(

@@ -197,12 +197,7 @@ fn pb_column(expr: &tipb::Expr, column_types: &[FieldType]) -> Result<Expression
 ///
 /// A malformed literal, an out-of-range column, or a signature TiDB does not
 /// push (Go `getSignatureByPB`'s `default:` arm).
-pub fn pb_to_expr(expr: &tipb::Expr, column_types: &[FieldType]) -> Result<Expression, String> {
-    pb_to_expr_in(expr, column_types, tidb_datatype::SessionTimeZone::utc_ref())
-}
-
-/// Decode using the request timezone, including UTC TIMESTAMP wire literals.
-pub fn pb_to_expr_in(
+pub fn pb_to_expr(
     expr: &tipb::Expr,
     column_types: &[FieldType],
     zone: &tidb_datatype::SessionTimeZone,
@@ -240,7 +235,7 @@ pub fn pb_to_expr_in(
                 Expression::Constant(constant)
             }));
         } else {
-            args.push(pb_to_expr_in(child, column_types, zone)?);
+            args.push(pb_to_expr(child, column_types, zone)?);
         }
     }
     let sig = tipb::ScalarFuncSig::try_from(expr.sig.unwrap_or_default())
@@ -330,7 +325,7 @@ mod tests {
         ] {
             let child = call(sig, args, int_type.clone());
             let parent = call(IfInt, vec![integer(1), child, integer(0)], int_type.clone());
-            let expr = pb_to_expr(&parent, &[]).unwrap();
+            let expr = pb_to_expr(&parent, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
             assert_eq!(
                 expr.eval(&crate::NoColumns, row).unwrap(),
                 Datum::Int(expected),
@@ -354,11 +349,11 @@ mod tests {
                 vec![child, text("fallback")],
                 text("").field_type.unwrap(),
             );
-            let expr = pb_to_expr(&parent, &[]).unwrap();
+            let expr = pb_to_expr(&parent, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
             assert_eq!(
                 expr.eval(&crate::NoColumns, row)
                     .unwrap()
-                    .sql_bytes()
+                    .to_bytes()
                     .unwrap(),
                 expected.as_bytes()
             );
@@ -385,7 +380,7 @@ mod tests {
                 ..Default::default()
             };
             let expr =
-                pb_to_expr(&call(sig, vec![integer(-1), integer(right)], field), &[]).unwrap();
+                pb_to_expr(&call(sig, vec![integer(-1), integer(right)], field), &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
             assert_eq!(
                 expr.eval(&crate::NoColumns, tidb_chunk::row::Row::empty())
                     .unwrap(),
@@ -397,14 +392,11 @@ mod tests {
             flag: Some(32),
             ..Default::default()
         };
-        let expr = pb_to_expr(
-            &call(
+        let expr = pb_to_expr(&call(
                 tipb::ScalarFuncSig::MultiplyIntUnsigned,
                 vec![integer(-1), integer(-1)],
                 field,
-            ),
-            &[],
-        )
+            ), &[], tidb_datatype::SessionTimeZone::utc_ref())
         .unwrap();
         assert!(matches!(
             expr.eval(&crate::NoColumns, tidb_chunk::row::Row::empty()),
@@ -435,7 +427,7 @@ mod tests {
                 vec![integer(1), list],
                 int_type.clone(),
             );
-            assert!(pb_to_expr(&expr, &[]).is_err());
+            assert!(pb_to_expr(&expr, &[], tidb_datatype::SessionTimeZone::utc_ref()).is_err());
         }
         let list = tipb::Expr {
             tp: Some(tipb::ExprType::ValueList as i32),
@@ -447,7 +439,7 @@ mod tests {
             int_type,
         );
         assert_eq!(
-            pb_to_expr(&expr, &[])
+            pb_to_expr(&expr, &[], tidb_datatype::SessionTimeZone::utc_ref())
                 .unwrap()
                 .eval(&crate::NoColumns, tidb_chunk::row::Row::empty())
                 .unwrap(),
@@ -476,17 +468,14 @@ mod tests {
             PlusIntUnsignedUnsigned,
         ] {
             assert!(
-                pb_to_expr(
-                    &call(
+                pb_to_expr(&call(
                         sig,
                         vec![integer(1), integer(1)],
                         tipb::FieldType {
                             tp: Some(8),
                             ..Default::default()
                         }
-                    ),
-                    &[]
-                )
+                    ), &[], tidb_datatype::SessionTimeZone::utc_ref())
                 .is_err(),
                 "{sig:?}"
             );
@@ -498,7 +487,7 @@ mod tests {
         for collation in [46, 63] {
             let mut pb = text("123");
             pb.field_type.as_mut().unwrap().collate = Some(collation);
-            let expr = pb_to_expr(&pb, &[]).unwrap();
+            let expr = pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
             let Expression::Constant(constant) = expr else {
                 panic!("literal");
             };
@@ -508,7 +497,7 @@ mod tests {
                 Some(constant.ret_type.unwrap().collation())
             );
             pb.tp = Some(tipb::ExprType::Bytes as i32);
-            let Expression::Constant(constant) = pb_to_expr(&pb, &[]).unwrap() else {
+            let Expression::Constant(constant) = pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap() else {
                 panic!("literal");
             };
             assert!(matches!(constant.value, Datum::Bytes(_)));
@@ -521,7 +510,7 @@ mod tests {
             tp: Some(i32::MAX),
             ..Default::default()
         };
-        assert!(pb_to_expr(&pb, &[]).is_err());
+        assert!(pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).is_err());
     }
 
     #[test]
@@ -563,7 +552,7 @@ mod tests {
                     wire.to_packed_uint().unwrap()
                 );
                 let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[]);
-                let value = pb_to_expr_in(&pb, &[], &zone)
+                let value = pb_to_expr(&pb, &[], &zone)
                     .unwrap()
                     .eval(&crate::ZonedNoColumns(zone.clone()), row.to_row())
                     .unwrap();
@@ -592,7 +581,7 @@ mod tests {
         };
         let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[]);
         assert_eq!(
-            pb_to_expr(&pb, &[])
+            pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
                 .unwrap()
                 .eval(&crate::NoColumns, row.to_row())
                 .unwrap(),
@@ -610,7 +599,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            pb_to_expr(&pb, &[])
+            pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
                 .unwrap()
                 .eval(&crate::NoColumns, row.to_row())
                 .unwrap(),
@@ -644,7 +633,7 @@ mod tests {
             let pb = crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, tidb_datatype::SessionTimeZone::utc_ref())
                 .expr_to_pb(&literal)
                 .unwrap();
-            let decoded = pb_to_expr(&pb, &[]).unwrap();
+            let decoded = pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
             let value = decoded.eval(&crate::NoColumns, row.to_row()).unwrap();
             let Expression::Constant(literal) = literal else {
                 unreachable!()
@@ -665,7 +654,7 @@ mod tests {
             val: Some(tidb_codec::encode_value(&[Datum::Int(1)]).unwrap()),
             ..Default::default()
         };
-        assert!(pb_to_expr(&pb, &[]).is_err());
+        assert!(pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).is_err());
         let value = tidb_datatype::BinaryJSON::parse("{\"a\":1}").unwrap();
         let good = tipb::Expr {
             val: Some(tidb_codec::encode_value(&[Datum::Json(value.clone())]).unwrap()),
@@ -673,7 +662,7 @@ mod tests {
         };
         let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[]);
         assert_eq!(
-            pb_to_expr(&good, &[])
+            pb_to_expr(&good, &[], tidb_datatype::SessionTimeZone::utc_ref())
                 .unwrap()
                 .eval(&crate::NoColumns, row.to_row())
                 .unwrap(),
@@ -755,7 +744,7 @@ mod tests {
         ] {
             let pb = call(signature, args, result.clone());
             assert_eq!(
-                pb_to_expr(&pb, &[])
+                pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
                     .unwrap()
                     .eval(&crate::NoColumns, row.to_row())
                     .unwrap(),
@@ -805,7 +794,7 @@ mod tests {
         ] {
             let pb = call(signature, vec![text(unit), value], result.clone());
             assert_eq!(
-                pb_to_expr(&pb, &[])
+                pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
                     .unwrap()
                     .eval(&crate::NoColumns, row.to_row())
                     .unwrap(),
@@ -822,7 +811,7 @@ mod tests {
             vec![text("abc")],
             text("").field_type.unwrap(),
         );
-        let Expression::ScalarFunction(mut function) = pb_to_expr(&pb, &[]).unwrap() else {
+        let Expression::ScalarFunction(mut function) = pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap() else {
             panic!("scalar");
         };
         assert_eq!(function.pb_code(), tipb::ScalarFuncSig::UpperUtf8);
@@ -852,7 +841,7 @@ mod tests {
             vec![text("12.125")],
             tp.clone(),
         );
-        let expr = pb_to_expr(&pb, &[]).unwrap();
+        let expr = pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
         assert_eq!(expr.static_type(), Some(&pb_type_to_field_type(&tp)));
     }
     #[test]
@@ -871,7 +860,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let Expression::ScalarFunction(mut function) = pb_to_expr(&pb, &[]).unwrap() else {
+            let Expression::ScalarFunction(mut function) = pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap() else {
                 panic!("scalar")
             };
             function.args[0] = Expression::Constant(Constant::new(
@@ -917,7 +906,7 @@ mod tests {
                 },
             );
             assert_eq!(
-                pb_to_expr(&pb, &[])
+                pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
                     .unwrap()
                     .eval(&crate::NoColumns, row.to_row())
                     .unwrap(),
@@ -944,13 +933,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        let expr = pb_to_expr(
-            &pb,
-            &[
+        let expr = pb_to_expr(&pb, &[
                 FieldType::new(FieldTypeCode::Json),
                 FieldType::new(FieldTypeCode::LongLong),
-            ],
-        )
+            ], tidb_datatype::SessionTimeZone::utc_ref())
         .unwrap();
         for number in [2, 3] {
             let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[
@@ -1001,7 +987,7 @@ mod tests {
         }
         let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[]);
         assert_eq!(
-            pb_to_expr(&pb, &[])
+            pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
                 .unwrap()
                 .eval(&Strict, row.to_row())
                 .unwrap(),
@@ -1024,7 +1010,7 @@ mod tests {
                 },
             );
             assert_eq!(
-                pb_to_expr(&pb, &[])
+                pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
                     .unwrap()
                     .eval(&crate::NoColumns, row.to_row())
                     .unwrap(),

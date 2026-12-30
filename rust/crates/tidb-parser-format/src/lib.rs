@@ -21,7 +21,7 @@ use tidb_jemalloc as _;
 mod restore;
 
 pub use restore::{
-    CteRestorer, CteScope, RestoreCtx, RestoreFlags, RestoreWriter, GO_SIMPLE_CASE_UNICODE_VERSION,
+    RestoreCtx, RestoreFlags, RestoreWriter, GO_SIMPLE_CASE_UNICODE_VERSION,
 };
 
 use std::fmt;

@@ -1483,23 +1483,19 @@ fn source_go_internal_unionstore_union_store_test_TestUnionStoreIterReverse() {
     );
 }
 
-fn empty_remote_batch_getter() -> RemoteBatchGetter {
-    Arc::new(|_| Ok(BTreeMap::new()))
-}
-
 fn blocking_flush() -> (
-    FlushFunction,
+    impl Fn(u64, Arc<MemDb>) -> Result<(), PipelinedError> + Send + Sync + 'static,
     mpsc::Receiver<u64>,
     mpsc::SyncSender<()>,
 ) {
     let (started_sender, started_receiver) = mpsc::sync_channel(8);
     let (release_sender, release_receiver) = mpsc::sync_channel(8);
     let release_receiver = Arc::new(std::sync::Mutex::new(release_receiver));
-    let flush = Arc::new(move |generation, _: Arc<MemDb>| {
+    let flush = move |generation, _: Arc<MemDb>| {
         started_sender.send(generation).unwrap();
         release_receiver.lock().unwrap().recv().unwrap();
         Ok(())
-    });
+    };
     (flush, started_receiver, release_sender)
 }
 
@@ -1512,7 +1508,7 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushTrigger(
     // Will not flush when keys number >= MinFlushKeys and size <
     // MinFlushMemSize.
     let (flush, started, release) = blocking_flush();
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
     for i in 0..MIN_FLUSH_KEYS {
         let key = i.to_string().into_bytes();
         // (key + value) * MinFlushKeys < MinFlushMemSize
@@ -1521,8 +1517,8 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushTrigger(
         assert!(!db.flush(false).unwrap());
         assert!(!db.on_flushing());
     }
-    assert_eq!(db.mem.len(), MIN_FLUSH_KEYS);
-    assert!(db.mem.memory_footprint() < MIN_FLUSH_MEMORY);
+    assert_eq!(db.art.len(), MIN_FLUSH_KEYS);
+    assert!(db.art.memory_footprint() < MIN_FLUSH_MEMORY);
     assert!(started.try_recv().is_err());
     drop(release);
 
@@ -1530,7 +1526,7 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushTrigger(
     // MinFlushMemSize.
     avg_key_size = (MIN_FLUSH_MEMORY as usize / MIN_FLUSH_KEYS) / 2;
     let (flush, started, release) = blocking_flush();
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
     for i in 0..MIN_FLUSH_KEYS - 1 {
         let key = i.to_string().into_bytes();
         // (key + value) * (MinFlushKeys - 1) > MinFlushMemSize
@@ -1539,16 +1535,16 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushTrigger(
         assert!(!db.flush(false).unwrap());
         assert!(!db.on_flushing());
     }
-    assert!(db.mem.len() < MIN_FLUSH_KEYS);
-    assert!(db.mem.memory_footprint() > MIN_FLUSH_MEMORY);
-    assert!(db.mem.memory_footprint() < FORCE_FLUSH_MEMORY);
+    assert!(db.art.len() < MIN_FLUSH_KEYS);
+    assert!(db.art.memory_footprint() > MIN_FLUSH_MEMORY);
+    assert!(db.art.memory_footprint() < FORCE_FLUSH_MEMORY);
     assert!(started.try_recv().is_err());
     drop(release);
 
     // Flush when keys number >= MinFlushKeys and mem size >=
     // MinFlushMemSize.
     let (flush, started, release) = blocking_flush();
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
     for i in 0..MIN_FLUSH_KEYS {
         let key = i.to_string().into_bytes();
         let value = vec![0; avg_key_size * 2 - key.len() + 1];
@@ -1558,11 +1554,11 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushTrigger(
         assert_eq!(db.on_flushing(), i == MIN_FLUSH_KEYS - 1);
     }
     assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-    assert_eq!(db.mem.len(), 0);
-    assert_eq!(db.mem.size(), 0);
+    assert_eq!(db.art.len(), 0);
+    assert_eq!(db.art.size(), 0);
     // the flushing MemDB's length and size are added to the totals.
     assert_eq!(db.len(), MIN_FLUSH_KEYS);
-    assert_eq!(db.size(), db.flushing.as_ref().unwrap().size());
+    assert_eq!(db.size(), db.flushing().unwrap().size());
     release.send(()).unwrap();
     db.flush_wait().unwrap();
 }
@@ -1570,28 +1566,28 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushTrigger(
 #[test]
 fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushSkip() {
     let (flush, started, release) = blocking_flush();
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
     // Go's ForceFlushMemSizeThreshold: the ART's arena capacity stays below
     // it, so the second Flush is skipped for the ongoing one.
-    db.set_flush_thresholds(2, 1, 128 * 1024 * 1024);
+    db.set_flush_option(2, 1, 128 * 1024 * 1024);
     for key in [b"a", b"b"] {
         db.set(key, b"value").unwrap();
     }
     assert!(db.flush(false).unwrap());
     assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     assert!(db.on_flushing());
-    assert_eq!(db.mem.len(), 0);
+    assert_eq!(db.art.len(), 0);
     for key in [b"c", b"d"] {
         db.set(key, b"value").unwrap();
     }
     assert!(!db.flush(false).unwrap());
-    assert_eq!(db.mem.len(), 2);
+    assert_eq!(db.art.len(), 2);
     release.send(()).unwrap();
     db.flush_wait().unwrap();
     assert!(db.flush(false).unwrap());
     assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
-    assert_eq!(db.mem.len(), 0);
-    assert_eq!(db.accumulated_len, 4);
+    assert_eq!(db.art.len(), 0);
+    assert_eq!(db.pipelined().unwrap().len, 4);
     release.send(()).unwrap();
     db.flush_wait().unwrap();
 }
@@ -1599,15 +1595,15 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushSkip() {
 #[test]
 fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushBlock() {
     let (flush, started, release) = blocking_flush();
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
-    db.set_flush_thresholds(2, 1, 40);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
+    db.set_flush_option(2, 1, 40);
     for key in [b"a", b"b"] {
         db.set(key, b"value").unwrap();
     }
     assert!(db.flush(false).unwrap());
     assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     db.set(b"c", &[1; 48]).unwrap();
-    assert!(db.mem.memory_footprint() >= 40);
+    assert!(db.art.memory_footprint() >= 40);
 
     let (returned_sender, returned_receiver) = mpsc::sync_channel(1);
     std::thread::scope(|scope| {
@@ -1633,14 +1629,14 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushBlock() 
 #[test]
 fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushGet() {
     let (flush, started, release) = blocking_flush();
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
-    db.set_flush_thresholds(2, 1, 1_000);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
+    db.set_flush_option(2, 1, 1_000);
     db.set(b"key", b"value").unwrap();
     db.set(b"filler", b"value").unwrap();
     assert_eq!(db.get(b"key").unwrap(), b"value");
     assert!(db.flush(false).unwrap());
     assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-    assert_eq!(db.mem.get(b"key").map_err(static_error), Err(StaticError::NotExist));
+    assert_eq!(db.art.get(b"key"), Err(StaticError::NotExist));
     assert_eq!(db.get(b"key").unwrap(), b"value");
 
     release.send(()).unwrap();
@@ -1651,16 +1647,16 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushGet() {
     db.set(b"next-b", b"value").unwrap();
     assert!(db.flush(false).unwrap());
     assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
-    assert_eq!(db.get(b"key"), Err("key not found".to_owned()));
+    assert_eq!(db.get(b"key").map_err(static_error), Err(StaticError::NotExist));
     release.send(()).unwrap();
     db.flush_wait().unwrap();
 }
 
 #[test]
 fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushSize() {
-    let flush: FlushFunction = Arc::new(|_, _| Ok(()));
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
-    db.set_flush_thresholds(4, 1, 1_000);
+    let flush = |_, _: Arc<MemDb>| Ok(());
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
+    db.set_flush_option(4, 1, 1_000);
     let mut keys = 0;
     let mut size = 0;
     for number in 0..4 {
@@ -1673,8 +1669,8 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushSize() {
         assert_eq!(db.size(), size);
     }
     assert!(db.flush(false).unwrap());
-    assert_eq!(db.mem.len(), 0);
-    assert_eq!(db.mem.size(), 0);
+    assert_eq!(db.art.len(), 0);
+    assert_eq!(db.art.size(), 0);
     assert_eq!(db.len(), keys);
     assert_eq!(db.size(), size);
     for number in 4..8 {
@@ -1695,11 +1691,11 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushSize() {
 #[test]
 fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushGeneration() {
     let (generation_sender, generation_receiver) = mpsc::sync_channel(1);
-    let flush = Arc::new(move |generation, _: Arc<MemDb>| {
+    let flush = move |generation, _: Arc<MemDb>| {
         generation_sender.send(generation).unwrap();
         Ok(())
-    });
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
+    };
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
     for number in 0..100u64 {
         db.set(&[number as u8], &[number as u8]).unwrap();
         assert!(db.flush(true).unwrap());
@@ -1725,33 +1721,33 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestErrorIterator() {
             }
         }
     }
-    let flush: FlushFunction = Arc::new(|_, _| Ok(()));
-    let db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
+    let flush = |_, _: Arc<MemDb>| Ok(());
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
     assert!(returns_error(db.snapshot_iter(None, None)));
     assert!(returns_error(db.snapshot_iter_reverse(None, None)));
 }
 
 #[test]
 fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedAdjustFlushCondition() {
-    let flush: FlushFunction = Arc::new(|_, _| Ok(()));
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush.clone());
+    let flush = |_, _: Arc<MemDb>| Ok(());
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush.clone());
     db.set(b"key", b"value").unwrap();
     assert!(!db.flush(false).unwrap());
 
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush.clone());
-    db.set_flush_thresholds(1, 1, u64::MAX);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush.clone());
+    db.set_flush_option(1, 1, u64::MAX);
     db.set(b"key", b"value").unwrap();
     assert!(db.flush(false).unwrap());
     db.flush_wait().unwrap();
 
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush.clone());
-    db.set_flush_thresholds(2, 1, u64::MAX);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush.clone());
+    db.set_flush_option(2, 1, u64::MAX);
     db.set(b"key", b"value").unwrap();
     assert!(!db.flush(false).unwrap());
     db.flush_wait().unwrap();
 
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
-    db.set_flush_thresholds(2, 1, 2);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
+    db.set_flush_option(2, 1, 2);
     db.set(b"key", b"value").unwrap();
     assert!(db.flush(false).unwrap());
     db.flush_wait().unwrap();
@@ -1762,18 +1758,18 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestMemBufferBatchGetCache
     let remote = Arc::new(std::sync::Mutex::new(BTreeMap::<Vec<u8>, Vec<u8>>::new()));
     let remote_get = {
         let remote = remote.clone();
-        Arc::new(move |keys: &[Vec<u8>]| {
+        move |keys: &[Vec<u8>]| {
             let remote = remote.lock().unwrap();
             Ok(keys
                 .iter()
                 .filter_map(|key| remote.get(key).map(|value| (key.clone(), value.clone())))
                 .collect())
-        })
+        }
     };
     let (flush_done_sender, flush_done_receiver) = mpsc::sync_channel(8);
     let flush = {
         let remote = remote.clone();
-        Arc::new(move |_, db: Arc<MemDb>| {
+        move |_, db: Arc<MemDb>| {
             let mut iterator = db.iter(None, None);
             let mut remote = remote.lock().unwrap();
             while iterator.valid() {
@@ -1782,10 +1778,10 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestMemBufferBatchGetCache
             }
             flush_done_sender.send(()).unwrap();
             Ok(())
-        })
+        }
     };
-    let mut db = PipelinedMemDb::new(remote_get, flush);
-    let must_flush = |db: &mut PipelinedMemDb| {
+    let db = new_pipelined_mem_db(remote_get, flush);
+    let must_flush = |db: &MemDb| {
         assert!(db.flush(true).unwrap());
         flush_done_receiver
             .recv_timeout(Duration::from_secs(5))
@@ -1793,9 +1789,9 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestMemBufferBatchGetCache
     };
 
     db.set(b"k1", b"v11").unwrap();
-    must_flush(&mut db);
+    must_flush(&db);
     db.set(b"k2", b"v21").unwrap();
-    must_flush(&mut db);
+    must_flush(&db);
     assert_eq!(db.get_local(b"k1"), Err(StaticError::NotExist));
     assert_eq!(db.get_local(b"k2").unwrap(), b"v21");
     assert_eq!(
@@ -1807,29 +1803,29 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestMemBufferBatchGetCache
         ])
     );
     assert_eq!(
-        db.batch_cache.as_ref().unwrap().get(b"k1" as &[u8]),
+        db.pipelined().unwrap().batch_get_cache.get(b"k1" as &[u8]),
         Some(&Some(b"v11".to_vec()))
     );
     assert_eq!(
-        db.batch_cache.as_ref().unwrap().get(b"k2" as &[u8]),
+        db.pipelined().unwrap().batch_get_cache.get(b"k2" as &[u8]),
         Some(&Some(b"v21".to_vec()))
     );
     assert!(!db
-        .batch_cache
-        .as_ref()
+        .pipelined()
         .unwrap()
+        .batch_get_cache
         .contains_key(b"k3" as &[u8]));
     assert!(db.batch_get(&[b"k3".to_vec()]).unwrap().is_empty());
     assert_eq!(
-        db.batch_cache.as_ref().unwrap().get(b"k3" as &[u8]),
+        db.pipelined().unwrap().batch_get_cache.get(b"k3" as &[u8]),
         Some(&None)
     );
 
     db.delete(b"k1").unwrap();
     db.set(b"k2", b"v22").unwrap();
     db.delete(b"k3").unwrap();
-    must_flush(&mut db);
-    assert!(db.batch_cache.is_none());
+    must_flush(&db);
+    assert!(db.pipelined().unwrap().batch_get_cache.is_empty());
     assert_eq!(
         db.batch_get(&[
             b"k1".to_vec(),
@@ -1844,7 +1840,7 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestMemBufferBatchGetCache
             (b"k3".to_vec(), Vec::new()),
         ])
     );
-    let cache = db.batch_cache.as_ref().unwrap();
+    let cache = db.pipelined().unwrap().batch_get_cache.clone();
     assert_eq!(cache.get(b"k1" as &[u8]), Some(&Some(Vec::new())));
     assert_eq!(cache.get(b"k2" as &[u8]), Some(&Some(b"v22".to_vec())));
     assert_eq!(cache.get(b"k3" as &[u8]), Some(&Some(Vec::new())));
@@ -1860,11 +1856,11 @@ fn source_pipelined_batch_get_refreshes_remote_cache() {
     )])));
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let db = MemDb::new();
-    db.configure_managed_pipelined_flush(|_, _, _| ManagedPipelinedFlushOutcome {
-        metadata: ManagedPipelinedFlushMetadata::default(),
+    db.set_flush_func(|_, _, _| FlushOutcome {
+        metadata: FlushMetadata::default(),
         result: Ok(()),
     });
-    db.configure_managed_remote_batch_get({
+    db.set_buffer_batch_getter({
         let remote = remote.clone();
         let calls = calls.clone();
         move |keys| {
@@ -1902,11 +1898,11 @@ fn source_pipelined_batch_get_refreshes_remote_cache() {
 #[test]
 fn source_pipelined_get_returns_the_store_error() {
     let db = MemDb::new();
-    db.configure_managed_pipelined_flush(|_, _, _| ManagedPipelinedFlushOutcome {
-        metadata: ManagedPipelinedFlushMetadata::default(),
+    db.set_flush_func(|_, _, _| FlushOutcome {
+        metadata: FlushMetadata::default(),
         result: Ok(()),
     });
-    db.configure_managed_remote_batch_get(|_| Err(crate::Error::StringError("region unavailable".to_owned())));
+    db.set_buffer_batch_getter(|_| Err(crate::Error::StringError("region unavailable".to_owned())));
     let failed = |error: crate::Error| assert!(matches!(&error, crate::Error::StringError(text) if text == "region unavailable"), "{error:?}");
     failed(db.get(b"key").unwrap_err());
     failed(db.batch_get(&[b"key".to_vec()]).unwrap_err());
@@ -2142,17 +2138,17 @@ fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedAndFlush() {
     let remote = Arc::new(std::sync::Mutex::new(BTreeMap::<Vec<u8>, Vec<u8>>::new()));
     let remote_get = {
         let remote = remote.clone();
-        Arc::new(move |keys: &[Vec<u8>]| {
+        move |keys: &[Vec<u8>]| {
             let remote = remote.lock().unwrap();
             Ok(keys
                 .iter()
                 .filter_map(|key| remote.get(key).map(|value| (key.clone(), value.clone())))
                 .collect())
-        })
+        }
     };
     let flush = {
         let remote = remote.clone();
-        Arc::new(move |_, mem: Arc<MemDb>| {
+        move |_, mem: Arc<MemDb>| {
             let mut iterator = mem.iter(None, None);
             let mut remote = remote.lock().unwrap();
             while iterator.valid() {
@@ -2160,11 +2156,11 @@ fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedAndFlush() {
                 iterator.next().unwrap();
             }
             Ok(())
-        })
+        }
     };
-    let mut db = PipelinedMemDb::new(remote_get, flush);
+    let db = new_pipelined_mem_db(remote_get, flush);
     // Go's ForceFlushMemSizeThreshold, above the ART's arena capacity.
-    db.set_flush_thresholds(MIN_KEYS, 40, FORCE_FLUSH_MEMORY);
+    db.set_flush_option(MIN_KEYS, 40, FORCE_FLUSH_MEMORY);
     for index in 0..MIN_KEYS {
         let key = index.to_string().into_bytes();
         let value = vec![index as u8; 20];
@@ -2188,17 +2184,17 @@ fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedMemDBBufferGet(
     let remote = Arc::new(std::sync::Mutex::new(BTreeMap::<Vec<u8>, Vec<u8>>::new()));
     let remote_get = {
         let remote = remote.clone();
-        Arc::new(move |keys: &[Vec<u8>]| {
+        move |keys: &[Vec<u8>]| {
             let remote = remote.lock().unwrap();
             Ok(keys
                 .iter()
                 .filter_map(|key| remote.get(key).map(|value| (key.clone(), value.clone())))
                 .collect())
-        })
+        }
     };
     let flush = {
         let remote = remote.clone();
-        Arc::new(move |_, mem: Arc<MemDb>| {
+        move |_, mem: Arc<MemDb>| {
             let mut iterator = mem.iter(None, None);
             let mut remote = remote.lock().unwrap();
             while iterator.valid() {
@@ -2206,9 +2202,9 @@ fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedMemDBBufferGet(
                 iterator.next().unwrap();
             }
             Ok(())
-        })
+        }
     };
-    let mut db = PipelinedMemDb::new(remote_get, flush);
+    let db = new_pipelined_mem_db(remote_get, flush);
     for index in 0..100 {
         let key = index.to_string().into_bytes();
         db.set(&key, &key).unwrap();
@@ -2226,7 +2222,7 @@ fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedMemDBBufferGet(
 #[allow(non_snake_case)]
 fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedFlushBlock() {
     let (flush, started, release) = blocking_flush();
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
     db.set(b"key1", b"value1").unwrap();
     assert!(db.flush(true).unwrap());
     assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
@@ -2255,16 +2251,16 @@ fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedFlushBlock() {
 #[allow(non_snake_case)]
 fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedSkipFlushedLock() {
     let (flush, started, release) = blocking_flush();
-    let mut db = PipelinedMemDb::new(empty_remote_batch_getter(), flush);
+    let db = new_pipelined_mem_db(empty_buffer_batch_getter, flush);
     db.set(b"key1", b"value1").unwrap();
     assert!(db.flush(true).unwrap());
     assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-    assert_eq!(db.mem.get(b"key1").map_err(static_error), Err(StaticError::NotExist));
+    assert_eq!(db.art.get(b"key1"), Err(StaticError::NotExist));
     assert_eq!(db.get_local(b"key1").unwrap(), b"value1");
     assert_eq!(db.get(b"key1").unwrap(), b"value1");
     release.send(()).unwrap();
     db.flush_wait().unwrap();
-    assert_eq!(db.get(b"key1"), Err("key not found".to_owned()));
+    assert_eq!(db.get(b"key1").map_err(static_error), Err(StaticError::NotExist));
 }
 
 #[cfg(not(feature = "nextgen"))]
@@ -2279,18 +2275,18 @@ fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedPrefetch() {
     let remote_get = {
         let remote = remote.clone();
         let remote_calls = remote_calls.clone();
-        Arc::new(move |keys: &[Vec<u8>]| {
+        move |keys: &[Vec<u8>]| {
             remote_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let remote = remote.lock().unwrap();
             Ok(keys
                 .iter()
                 .filter_map(|key| remote.get(key).map(|value| (key.clone(), value.clone())))
                 .collect())
-        })
+        }
     };
     let flush = {
         let remote = remote.clone();
-        Arc::new(move |_, mem: Arc<MemDb>| {
+        move |_, mem: Arc<MemDb>| {
             let mut iterator = mem.iter(None, None);
             let mut remote = remote.lock().unwrap();
             while iterator.valid() {
@@ -2298,9 +2294,9 @@ fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedPrefetch() {
                 iterator.next().unwrap();
             }
             Ok(())
-        })
+        }
     };
-    let mut db = PipelinedMemDb::new(remote_get, flush);
+    let db = new_pipelined_mem_db(remote_get, flush);
     assert_eq!(
         db.batch_get(&[b"k1".to_vec(), b"missing".to_vec()])
             .unwrap(),

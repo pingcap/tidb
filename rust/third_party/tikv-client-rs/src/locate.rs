@@ -16,6 +16,7 @@ use arc_swap::ArcSwapOption;
 use crate::retry::RetryConfig;
 
 use crate::kv::ReplicaReadType;
+use crate::region_cache::StoreLiveness;
 use rand::seq::IndexedRandom;
 
 pub(crate) const SLOW_SCORE_THRESHOLD: u64 = 80;
@@ -576,21 +577,13 @@ const SCORE_NOT_SLOW: u8 = 1 << 4;
 /// deterministic and independent from cache locks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
-pub enum ReplicaLiveness {
-    Reachable,
-    Unreachable,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[doc(hidden)]
 pub struct ReplicaCandidate {
     pub peer_id: u64,
     pub is_leader: bool,
     pub is_learner: bool,
     pub label_matches: bool,
     pub is_slow: bool,
-    pub liveness: ReplicaLiveness,
+    pub liveness: StoreLiveness,
     pub attempts: u8,
     pub data_is_not_ready: bool,
     pub reported_busy: bool,
@@ -1125,7 +1118,7 @@ impl MixedReplicaSelection {
         } else {
             1
         };
-        if replica.liveness == ReplicaLiveness::Unreachable
+        if replica.liveness == StoreLiveness::Unreachable
             || replica.attempts >= max_attempts
             || (self.leader_only && !replica.is_leader)
         {
@@ -1640,7 +1633,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -1680,7 +1673,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -1719,7 +1712,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 1,
             data_is_not_ready: false,
             reported_busy: false,
@@ -1794,7 +1787,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -1824,7 +1817,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -1845,7 +1838,7 @@ mod tests {
         assert_eq!(selection.choose(&[leader, follower]), Some(leader));
 
         let unreachable_leader = ReplicaCandidate {
-            liveness: ReplicaLiveness::Unreachable,
+            liveness: StoreLiveness::Unreachable,
             ..leader
         };
         assert_eq!(
@@ -1875,7 +1868,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: true,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -1919,7 +1912,7 @@ mod tests {
             is_learner: false,
             label_matches: true,
             is_slow: false,
-            liveness: ReplicaLiveness::Unreachable,
+            liveness: StoreLiveness::Unreachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -1929,7 +1922,7 @@ mod tests {
             peer_id: 2,
             is_leader: true,
             label_matches: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             ..down
         };
         let selection = MixedReplicaSelection {
@@ -1951,7 +1944,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Unreachable,
+            liveness: StoreLiveness::Unreachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -1961,7 +1954,7 @@ mod tests {
             peer_id: 2,
             is_leader: false,
             label_matches: true,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             ..leader
         };
         let selection = MixedReplicaSelection {
@@ -1991,7 +1984,7 @@ mod tests {
             is_learner: false,
             label_matches: true,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -2044,7 +2037,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -2118,7 +2111,7 @@ mod tests {
                 is_learner: false,
                 label_matches: false,
                 is_slow: false,
-                liveness: ReplicaLiveness::Reachable,
+                liveness: StoreLiveness::Reachable,
                 attempts: 0,
                 data_is_not_ready: false,
                 reported_busy: false,
@@ -2140,7 +2133,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: state.attempts(2),
             data_is_not_ready: state.data_is_not_ready(2),
             reported_busy: false,
@@ -2202,7 +2195,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -2211,13 +2204,13 @@ mod tests {
         let unknown = ReplicaCandidate {
             peer_id: 2,
             is_leader: false,
-            liveness: ReplicaLiveness::Unknown,
+            liveness: StoreLiveness::Unknown,
             ..reachable
         };
         let unreachable = ReplicaCandidate {
             peer_id: 3,
             is_leader: false,
-            liveness: ReplicaLiveness::Unreachable,
+            liveness: StoreLiveness::Unreachable,
             ..reachable
         };
         let selection = MixedReplicaSelection {
@@ -2241,7 +2234,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Unknown,
+            liveness: StoreLiveness::Unknown,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -2257,7 +2250,7 @@ mod tests {
         assert_eq!(selection.choose(&[unknown]), Some(unknown));
         assert_eq!(
             selection.choose(&[ReplicaCandidate {
-                liveness: ReplicaLiveness::Unreachable,
+                liveness: StoreLiveness::Unreachable,
                 ..unknown
             }]),
             None
@@ -2306,7 +2299,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -2353,7 +2346,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -2395,7 +2388,7 @@ mod tests {
             is_learner: false,
             label_matches: true,
             is_slow: true,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -2452,7 +2445,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: false,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,
@@ -2465,7 +2458,7 @@ mod tests {
         };
         let down_learner = ReplicaCandidate {
             peer_id: 3,
-            liveness: ReplicaLiveness::Unreachable,
+            liveness: StoreLiveness::Unreachable,
             ..learner
         };
         let selection = MixedReplicaSelection {
@@ -2490,7 +2483,7 @@ mod tests {
             is_learner: false,
             label_matches: false,
             is_slow: true,
-            liveness: ReplicaLiveness::Reachable,
+            liveness: StoreLiveness::Reachable,
             attempts: 0,
             data_is_not_ready: false,
             reported_busy: false,

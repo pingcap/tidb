@@ -62,8 +62,8 @@ impl ClusterSnapshot for MockedSnapshot {
     }
 }
 
-fn snapshot(data: &[(Vec<u8>, &str)]) -> Box<dyn ClusterSnapshot> {
-    Box::new(MockedSnapshot(
+fn snapshot(data: &[(Vec<u8>, &str)]) -> Arc<dyn ClusterSnapshot> {
+    Arc::new(MockedSnapshot(
         data.iter()
             .map(|(key, value)| (key.clone(), value.as_bytes().to_vec()))
             .collect(),

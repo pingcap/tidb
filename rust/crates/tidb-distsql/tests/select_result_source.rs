@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use prost::Message;
 use tidb_chunk::chunk::Chunk as DecodedChunk;
 use tidb_chunk::codec::Codec as ChunkCodec;
-use tidb_codec::{VALUE_COMPACT_BYTES_FLAG, VALUE_VARINT_FLAG};
+use tidb_codec::{COMPACT_BYTES_FLAG, VARINT_FLAG};
 use tidb_datatype::{BinaryJSON, Datum, FieldType, FieldTypeCode, VectorFloat32};
 use tidb_distsql::select_with_runtime_stats;
 use tidb_copr::response_channel::ResponseChannel;
@@ -56,11 +56,11 @@ fn default_chunk(rows: &[Vec<Cell<'_>>]) -> Chunk {
             match cell {
                 Cell::Int(value) => {
                     assert!(*value >= 0 && *value < 64);
-                    data.extend_from_slice(&[VALUE_VARINT_FLAG, (*value as u8) << 1]);
+                    data.extend_from_slice(&[VARINT_FLAG, (*value as u8) << 1]);
                 }
                 Cell::Str(value) => {
                     assert!(value.len() < 64);
-                    data.extend_from_slice(&[VALUE_COMPACT_BYTES_FLAG, (value.len() as u8) << 1]);
+                    data.extend_from_slice(&[COMPACT_BYTES_FLAG, (value.len() as u8) << 1]);
                     data.extend_from_slice(value.as_bytes());
                 }
             }
@@ -255,7 +255,7 @@ fn type_chunk_response_coalesces_small_chunks_to_required_rows() {
 fn default_decimal_chunk_keeps_go_from_bin_layout() {
     let decimal = FieldType::new(FieldTypeCode::NewDecimal).with_decimal(2);
     let fields = vec![decimal, int_type()];
-    let mut data = vec![tidb_codec::VALUE_DECIMAL_FLAG];
+    let mut data = vec![tidb_codec::DECIMAL_FLAG];
     tidb_codec::encode_decimal_fixed(
         &mut data,
         &tidb_datatype::Decimal::from_literal("0.05"),
@@ -263,7 +263,7 @@ fn default_decimal_chunk_keeps_go_from_bin_layout() {
         2,
     )
     .unwrap();
-    data.extend_from_slice(&[VALUE_VARINT_FLAG, 14, tidb_codec::VALUE_DECIMAL_FLAG]);
+    data.extend_from_slice(&[VARINT_FLAG, 14, tidb_codec::DECIMAL_FLAG]);
     tidb_codec::encode_decimal_fixed(
         &mut data,
         &tidb_datatype::Decimal::from_literal("1.235"),
@@ -272,10 +272,10 @@ fn default_decimal_chunk_keeps_go_from_bin_layout() {
     )
     .unwrap();
     data.extend_from_slice(&[
-        VALUE_VARINT_FLAG,
+        VARINT_FLAG,
         16,
-        tidb_codec::VALUE_NIL_FLAG,
-        VALUE_VARINT_FLAG,
+        tidb_codec::NIL_FLAG,
+        VARINT_FLAG,
         18,
     ]);
     let response = SelectResponse {
@@ -320,7 +320,7 @@ fn default_chunk_decode_error_preserves_preceding_chunks() {
         chunks: vec![
             default_chunk(&[vec![Cell::Int(3), Cell::Int(4)]]),
             Chunk {
-                rows_data: Some(vec![VALUE_VARINT_FLAG, 10, VALUE_VARINT_FLAG].into()),
+                rows_data: Some(vec![VARINT_FLAG, 10, VARINT_FLAG].into()),
                 ..Default::default()
             },
         ],

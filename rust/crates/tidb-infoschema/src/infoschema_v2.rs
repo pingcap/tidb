@@ -66,6 +66,21 @@ pub trait TableLoader: Send + Sync {
     ) -> Result<Vec<GoShared<TableInfo>>, ClusterCatalogError>;
 }
 
+/// Go `retryOnFlashbackInProgress`: retries `f` while table metadata cannot
+/// be read during flashback.
+fn retry_on_flashback_in_progress<T>(
+    mut f: impl FnMut() -> Result<T, ClusterCatalogError>,
+) -> Result<T, ClusterCatalogError> {
+    loop {
+        match f() {
+            Err(error) if error.to_string().contains("in flashback progress") => {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
+            }
+            result => return result,
+        }
+    }
+}
+
 // Tombstones retain their identity payload, as Go tableItem does, so GC can
 // remove the matching by-ID entry even after a drop or full-load reset.
 #[derive(Clone, Debug)]
@@ -181,7 +196,7 @@ impl<K: Ord + Clone, V: Clone> Versions<K, V> {
     /// still need, unless the pivot is a tombstone with nothing older left.
     /// Collected keys reach `on_batch` `batch_size` at a time; it returns
     /// whether to go on.
-    fn gc_visit_old_keys(
+    fn gc_visit_old_items(
         &self,
         cut: i64,
         batch_size: usize,
@@ -227,13 +242,13 @@ impl<K: Ord + Clone, V: Clone> Versions<K, V> {
             (batcher.on_batch)(batcher.dels);
         }
     }
-    /// Go `gcDrainBTree`: removes the records [`Self::gc_visit_old_keys`]
+    /// Go `gcDrainBTree`: removes the records [`Self::gc_visit_old_items`]
     /// collects -- one batch, or every batch when `drain_all` -- and returns
     /// them. One write lock covers the scan and the removal, so no live
     /// record can replace a collected key in between.
-    fn gc_drain(&mut self, cut: i64, batch_size: usize, drain_all: bool) -> Vec<((K, i64), VersionRecord<V>)> {
+    fn gc_drain_b_tree(&mut self, cut: i64, batch_size: usize, drain_all: bool) -> Vec<((K, i64), VersionRecord<V>)> {
         let mut keys = Vec::new();
-        self.gc_visit_old_keys(cut, batch_size, |batch| {
+        self.gc_visit_old_items(cut, batch_size, |batch| {
             keys.extend(batch);
             drain_all
         });
@@ -547,33 +562,29 @@ impl Data {
     /// Go `Data.gcOldFKVersion`: one batch of old referred foreign keys.
     pub fn gc_old_fk_version(&self, version: i64) -> usize {
         let mut idx = self.indexes.write().unwrap();
-        idx.referred_foreign_keys.gc_drain(version, GC_BATCH_SIZE, false).len()
-    }
-    /// Go `Data.GCOldVersion`: removes up to one batch of every index's
-    /// records older than `version`; returns the count and the by-name size.
-    pub fn gc_old_version(&self, version: i64) -> (usize, usize) {
-        self.gc_old_version_inner(version, false)
+        idx.referred_foreign_keys.gc_drain_b_tree(version, GC_BATCH_SIZE, false).len()
     }
     /// Go `Data.gcOldVersionAll`: [`Self::gc_old_version`] drained to the
     /// end, as the background compaction runs it.
     pub fn gc_old_version_all(&self, version: i64) -> (usize, usize) {
-        self.gc_old_version_inner(version, true)
+        self.gc_old_version(version, true)
     }
-    /// Go `Data.gcOldVersion`.
-    fn gc_old_version_inner(&self, version: i64, drain_all: bool) -> (usize, usize) {
+    /// Go `Data.GCOldVersion`: removes up to one batch of every index's
+    /// records older than `version`; returns the count and the by-name size.
+    pub fn gc_old_version(&self, version: i64, drain_all: bool) -> (usize, usize) {
         let mut idx = self.indexes.write().unwrap();
-        let mut deleted = idx.by_name.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
-        let by_id = idx.by_id.gc_drain(version, GC_BATCH_SIZE, drain_all);
+        let mut deleted = idx.by_name.gc_drain_b_tree(version, GC_BATCH_SIZE, drain_all).len();
+        let by_id = idx.by_id.gc_drain_b_tree(version, GC_BATCH_SIZE, drain_all);
         deleted += by_id.len();
-        deleted += idx.table_info_resident.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
-        deleted += idx.pid2tid.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
-        deleted += idx.schema_map.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
-        deleted += idx.schema_id2name.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
-        deleted += idx.referred_foreign_keys.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
+        deleted += idx.table_info_resident.gc_drain_b_tree(version, GC_BATCH_SIZE, drain_all).len();
+        deleted += idx.pid2tid.gc_drain_b_tree(version, GC_BATCH_SIZE, drain_all).len();
+        deleted += idx.schema_map.gc_drain_b_tree(version, GC_BATCH_SIZE, drain_all).len();
+        deleted += idx.schema_id2name.gc_drain_b_tree(version, GC_BATCH_SIZE, drain_all).len();
+        deleted += idx.referred_foreign_keys.gc_drain_b_tree(version, GC_BATCH_SIZE, drain_all).len();
         // This index represents Go base infoSchema.globalTemporaryTableIDs.
         // Retain only history still reachable by a cached schema, just as the
         // Go base maps are released with their InfoSchema images.
-        idx.global_temporary_tables.gc_drain(version, usize::MAX, true);
+        idx.global_temporary_tables.gc_drain_b_tree(version, usize::MAX, true);
         let total = idx.by_name.0.len();
         drop(idx);
         // Go's by-ID batch callback: a collected live item's table leaves
@@ -746,17 +757,6 @@ impl InfoSchemaV2 {
         }
         self.keep_alive();
         let item = self.table_item_by_id(id)?;
-        if is_special_db(item.db_name.lowercase()) {
-            return self
-                .data
-                .indexes
-                .read()
-                .unwrap()
-                .specials
-                .get(item.db_name.lowercase())
-                .and_then(|(_, tables)| tables.get(item.table_name.lowercase()))
-                .cloned();
-        }
         self.table_for_item(&item, refill.unwrap_or(false)).ok()
     }
     /// The table an item names, by its id (Go `TableByID` reads by id, so
@@ -824,14 +824,8 @@ impl InfoSchemaV2 {
             }
         };
         if owner {
-            let result = loop {
-                match self.loader.load_table(db_id, table_id, self.ts) {
-                    Err(e) if e.to_string().contains("in flashback progress") => {
-                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200))
-                    }
-                    result => break result.map(Arc::new),
-                }
-            };
+            let result =
+                retry_on_flashback_in_progress(|| self.loader.load_table(db_id, table_id, self.ts)).map(Arc::new);
             *call.result.lock().unwrap() = Some(result.clone());
             self.data.loads.lock().unwrap().remove(&key);
             call.ready.notify_all();
@@ -926,14 +920,7 @@ impl InfoSchemaV2 {
         let Some(db) = self.schema_by_name(schema) else {
             return Ok(Vec::new());
         };
-        loop {
-            match self.loader.list_tables(db.read().id, self.ts) {
-                Err(e) if e.to_string().contains("in flashback progress") => {
-                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200))
-                }
-                result => return result,
-            }
-        }
+        retry_on_flashback_in_progress(|| self.loader.list_tables(db.read().id, self.ts))
     }
     /// Go `infoschemaV2.SchemaSimpleTableInfos`: resident names, no table loads.
     pub fn schema_simple_table_infos(&self, schema: &str) -> Vec<TableItem> {

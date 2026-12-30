@@ -47,7 +47,7 @@ use tidb_ast::{
     AlterTableStmt, CreateIndexStmt, CreateTableStmt, DatabaseOption,
     IndexConstraintDefinition, IndexConstraintKind,
 };
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_ddl_notifier::SchemaChangeEvent;
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
@@ -71,23 +71,7 @@ use tidb_context::WarningLevel;
 use tidb_hack::GoToLower;
 use tidb_ddl_build::column_types::resolve_charset_collation;
 
-use tidb_ddl_build::table_info_build::DdlAdmissionError;
 
-
-
-/// One column sub-action of a multi-action `ALTER TABLE`.
-/// A vector, inverted (columnar) or full-text index as Go
-/// `createColumnarIndex` receives it: the statement's name, key parts and
-/// index option, checked against the stored table by the plan.
-#[derive(Clone, Debug)]
-pub struct ColumnarIndexSpec {
-    /// Go `indexName`; empty is anonymous.
-    pub index_name: String,
-    /// Go `indexPartSpecifications`.
-    pub parts: Vec<tidb_ast::IndexPart>,
-    /// Go `indexOption`, its `Tp` as `checkIndexGrammar` leaves it.
-    pub option: tidb_ast::IndexOption,
-}
 
 /// The session a DDL statement runs in (Go's `sessionctx.Context` as
 /// `pkg/ddl` reads it), shared by the jobs the statement builds.
@@ -139,44 +123,16 @@ fn checked_refusal(code: u16, message: impl Into<String>) -> DdlPlanError {
 }
 
 fn coded_refusal(proto: &'static TerrorError, message: impl Into<String>) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_terror(
+    DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
         &proto.gen_with_stack(message.into()),
     ))
 }
 
 /// A statement's `[schema.]name` as `(schema, name)`, the schema defaulting
 /// to `default_schema` (Go `preprocess`'s `handleTableName`).
-pub fn split_name(
-    path: &[tidb_ast::Name],
-    default_schema: &str,
-    what: &str,
-) -> Result<(String, String), DdlAdmissionError> {
-    match path {
-        // Go `preprocess.go handleTableName`, the ONE pass every statement's
-        // table names go through:
-        //
-        //     if tn.Schema.L == "" {
-        //         currentDB := p.sctx.GetSessionVars().CurrentDB
-        //         if currentDB == "" { p.err = ErrNoDB; return }
-        //         tn.Schema = ast.NewCIStr(currentDB)
-        //     }
-        //
-        // The refusal comes BEFORE the `inCreateOrDropTable` handling there,
-        // so `CREATE` is not exempt. Filling an EMPTY schema in instead left
-        // this tier looking a table up in the database called `""`, which
-        // answered `1049 Unknown database ''` where TiDB answers 1046 -- and
-        // on a node that defaulted its sessions into `test`, the same
-        // statement had silently created the table in the wrong schema.
-        [object] if default_schema.is_empty() => Err(DdlAdmissionError::from_terror(
-            &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-        )),
-        [object] => Ok((default_schema.to_owned(), object.to_string())),
-        [schema, object] => Ok((schema.to_string(), object.to_string())),
-        _ => Err(DdlAdmissionError::plain(format!(
-            "{what} name `{}` is not a `[schema.]name` path",
-            path.join(".")
-        ))),
-    }
+pub fn split_name(path: &[tidb_ast::Name], default_schema: &str) -> Result<(String, String), tidb_terror::MysqlError> {
+    let (schema, name) = tidb_infoschema::split_table_path(path, default_schema)?;
+    Ok((schema.to_owned(), name.to_owned()))
 }
 
 /// One worker transaction decoded from a persisted active DDL job.
@@ -341,18 +297,15 @@ pub use job_worker::{job_need_gc, transit_one_job_step};
 use schema_version::{set_schema_diff_for_multi_infos, update_schema_version};
 pub(crate) mod recover_table;
 pub use recover_table::{
-    get_drop_or_truncate_table_info_from_jobs_by_store, get_gc_safe_point, get_recover_snapshot_ts, DdlStepWorker,
-    SnapshotMetaAt,
+    get_drop_or_truncate_table_info_from_jobs_by_store, get_gc_safe_point, get_recover_snapshot_ts, snapshot_table,
+    DdlStepWorker,
 };
 
 /// Go `sysTblMgr.GetMDLVer` on the scheduler's session pool: the version a
 /// step of the job published that no owner has seen synchronized yet.
 pub fn get_mdl_ver(worker: &DdlStepWorker, ddl_job_id: i64) -> Result<Option<i64>, DdlPlanError> {
-    let pool = worker
-        .sess_pool
-        .sess_pool()
-        .ok_or_else(|| DdlPlanError::Encode("the DDL session pool has no sessions".to_owned()))?;
-    match tidb_ddl_systable::Manager::get_mdl_ver(&tidb_ddl_systable::SystemTableManager::new(pool), ddl_job_id) {
+    let manager = crate::sys_tbl_mgr(&*worker.sess_pool).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+    match tidb_ddl_systable::Manager::get_mdl_ver(&manager, ddl_job_id) {
         Ok(version) => Ok(Some(version)),
         Err(tidb_ddl_systable::SystemTableManagerError::NotFound) => Ok(None),
         Err(error) => {
@@ -399,7 +352,7 @@ fn pd_step_error(context: Option<&str>, error: String) -> DdlPlanError {
     if let Some(coded) = tidb_domain_infosync::pd_http::http_service_error(&error) {
         return DdlPlanError::Source(coded);
     }
-    DdlPlanError::Admission(DdlAdmissionError::plain(match context {
+    DdlPlanError::Admission(tidb_terror::MysqlError::unknown(match context {
             Some(context) => format!("{context}: {error}"),
             None => error,
         },
@@ -683,11 +636,7 @@ impl MdlInfoUpdate {
                 "can't find ddl job {ddl_job_id}"
             ))));
         };
-        let ids = match ids {
-            Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
-            _ => String::new(),
-        };
+        let ids = ids.get_string();
         let sql = if self.omit_owner_id {
             format!(
                 "replace into mysql.tidb_mdl_info (job_id, version, table_ids) values ({ddl_job_id}, {schema_version}, '{ids}')"
@@ -721,7 +670,7 @@ impl MdlInfoUpdate {
 /// The names and post-exchange physical IDs Go uses to swap the standalone
 /// table and partition label rules in PD; shared with the in-process tier.
 use tidb_ddl_build::label_rules::ExchangePartitionLabelSwap;
-use tidb_ddl_build::label_rules::{self, LabelRuleTable, LabelRuleWrite};
+use tidb_ddl_build::label_rules::{self, LabelRuleWrite};
 
 /// Go's wrapping of a failed label-rule write.
 const LABEL_RULES_NOTIFY_ERROR: &str = "failed to notify PD the label rules";
@@ -801,7 +750,7 @@ impl LabelRuleSteps {
             self.manager(),
             self.codec(),
             &schema.go_to_lower(),
-            &LabelRuleTable::from_table_info(table),
+            table,
             ids,
         )
         .map_err(|error| pd_step_error(None, error))?;
@@ -825,7 +774,7 @@ fn read_auto_id<S: MetaSnapshot>(snapshot: &mut S, key: &[u8]) -> Result<i64, Dd
 
 /// A lock job's refusal as the planner reports it.
 fn lock_plan_error(error: tidb_terror::MysqlError) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error))
+    DdlPlanError::Admission(error)
 }
 
 fn refuse_non_base_table(
@@ -904,7 +853,7 @@ fn async_notify_event(
         .map_err(|error| DdlPlanError::Encode(error.to_string()))
         .and_then(|event| {
             use tidb_sqlescape::SqlArg;
-            let args = [SqlArg::Signed(job.id), SqlArg::Signed(sub_job_id), SqlArg::Bytes(Some(&event))];
+            let args = [SqlArg::Signed(job.id), SqlArg::Signed(sub_job_id), SqlArg::bytes(Some(&event))];
             txn.execute(tidb_ddl_notifier::TABLE_STORE_INSERT, "ddl_notifier", &args)
                 .map_err(DdlPlanError::from_mysql_error)
         })

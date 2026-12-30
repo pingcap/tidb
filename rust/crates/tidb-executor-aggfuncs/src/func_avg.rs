@@ -17,9 +17,8 @@
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::{Datum, Decimal, MyDecimal, MYDECIMAL_STRUCT_SIZE};
+use tidb_datatype::{Datum, Decimal, MYDECIMAL_STRUCT_SIZE};
 use tidb_driver_error::ExecError;
-use tidb_goruntime::GoString;
 use tidb_mysql::consts::MaxDecimalScale;
 use tidb_set::{Float64SetWithMemoryUsage, StringToDecimalMapWithMemoryUsage};
 
@@ -27,7 +26,10 @@ use crate::agg_func::{
     deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc,
     PartialResult, SlidingWindowAggFunc,
 };
-use crate::func_sum::{decimal_add, decimal_sub, eval_decimal, eval_real, round_half_up};
+use crate::func_sum::{
+    decimal_add, decimal_sub, eval_decimal, eval_real, insert_distinct_decimals, insert_distinct_reals,
+    merge_distinct_decimals, merge_distinct_reals, round_half_up,
+};
 use crate::spill_serialize_helper::SerializeHelper;
 
 /// Go `DefPartialResult4AvgDecimalSize`.
@@ -76,9 +78,10 @@ pub struct PartialResult4AvgDistinctFloat64 {
 fn eval_count(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, row: Row<'_>) -> Result<Option<i64>, ExecError> {
     Ok(match base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
         Datum::Null => None,
-        Datum::Int(value) => Some(value),
-        Datum::UInt(value) => Some(value as i64),
-        _ => return Err(ExecError::internal("a partial AVG's count is not an integer")),
+        count => match count.int_bits() {
+            None => return Err(ExecError::internal("a partial AVG's count is not an integer")),
+            count => count,
+        },
     })
 }
 
@@ -263,23 +266,7 @@ impl BaseAvgDistinct4Decimal {
 
     fn update(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4AvgDistinctDecimal>(pr);
-        let mut mem_delta = 0;
-        for row in rows_in_group {
-            let Some(input) = eval_decimal(&self.base, sctx, *row)? else {
-                continue;
-            };
-            let hash = input
-                .to_hash_key()?;
-            let key_str = GoString::from(hash.into_vec());
-            if p.val_set.get(&key_str).is_some() {
-                continue;
-            }
-            let key_len = key_str.len() as i64;
-            mem_delta += p.val_set.insert(key_str, Box::new(input.to_my_decimal()))
-                + key_len
-                + MYDECIMAL_STRUCT_SIZE as i64;
-        }
-        Ok(mem_delta)
+        insert_distinct_decimals(&self.base, sctx, rows_in_group, &mut p.val_set)
     }
 
     fn append_final(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
@@ -317,20 +304,7 @@ impl BaseAvgDistinct4Decimal {
     }
 
     fn merge(&self, src: &mut PartialResult, dst: &mut PartialResult) -> i64 {
-        let source: Vec<(GoString, MyDecimal)> = partial::<PartialResult4AvgDistinctDecimal>(src)
-            .val_set
-            .iter()
-            .map(|(key, val)| (key.clone(), (**val).clone()))
-            .collect();
-        let d = partial::<PartialResult4AvgDistinctDecimal>(dst);
-        let mut mem_delta = 0;
-        for (key, val) in source {
-            if d.val_set.get(&key).is_some() {
-                continue;
-            }
-            mem_delta += d.val_set.insert(key, Box::new(val));
-        }
-        mem_delta
+        merge_distinct_decimals(&partial::<PartialResult4AvgDistinctDecimal>(src).val_set, &mut partial::<PartialResult4AvgDistinctDecimal>(dst).val_set)
     }
 }
 
@@ -506,17 +480,7 @@ impl BaseAvgDistinct4Float64 {
 
     fn update(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4AvgDistinctFloat64>(pr);
-        let mut mem_delta = 0;
-        for row in rows_in_group {
-            let Some(input) = eval_real(&self.base, sctx, *row)? else {
-                continue;
-            };
-            if p.val_set.contains(input) {
-                continue;
-            }
-            mem_delta += p.val_set.insert(input);
-        }
-        Ok(mem_delta)
+        insert_distinct_reals(&self.base, sctx, rows_in_group, &mut p.val_set)
     }
 
     fn append_final(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
@@ -549,16 +513,7 @@ impl BaseAvgDistinct4Float64 {
     }
 
     fn merge(&self, src: &mut PartialResult, dst: &mut PartialResult) -> i64 {
-        let source: Vec<f64> = partial::<PartialResult4AvgDistinctFloat64>(src).val_set.iter().collect();
-        let d = partial::<PartialResult4AvgDistinctFloat64>(dst);
-        let mut mem_delta = 0;
-        for val in source {
-            if d.val_set.contains(val) {
-                continue;
-            }
-            mem_delta += d.val_set.insert(val);
-        }
-        mem_delta
+        merge_distinct_reals(&partial::<PartialResult4AvgDistinctFloat64>(src).val_set, &mut partial::<PartialResult4AvgDistinctFloat64>(dst).val_set)
     }
 }
 

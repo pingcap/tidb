@@ -929,44 +929,23 @@ impl ScanDetail {
         let Some(detail) = detail else {
             return;
         };
-        self.total_keys = self.total_keys.wrapping_add(detail.total_versions as i64);
-        self.total_keys_size = self
-            .total_keys_size
-            .wrapping_add(detail.total_versions_size as i64);
-        self.processed_keys = self
-            .processed_keys
-            .wrapping_add(detail.processed_versions as i64);
-        self.processed_keys_size = self
-            .processed_keys_size
-            .wrapping_add(detail.processed_versions_size as i64);
-        self.rocksdb_delete_skipped_count = self
-            .rocksdb_delete_skipped_count
-            .wrapping_add(detail.rocksdb_delete_skipped_count);
-        self.rocksdb_key_skipped_count = self
-            .rocksdb_key_skipped_count
-            .wrapping_add(detail.rocksdb_key_skipped_count);
-        self.rocksdb_block_cache_hit_count = self
-            .rocksdb_block_cache_hit_count
-            .wrapping_add(detail.rocksdb_block_cache_hit_count);
-        self.rocksdb_block_read_count = self
-            .rocksdb_block_read_count
-            .wrapping_add(detail.rocksdb_block_read_count);
-        self.rocksdb_block_read_bytes = self
-            .rocksdb_block_read_bytes
-            .wrapping_add(detail.rocksdb_block_read_byte);
-        self.rocksdb_block_read_duration += Duration::from_nanos(detail.rocksdb_block_read_nanos);
-        self.get_snapshot_duration += Duration::from_nanos(detail.get_snapshot_nanos);
-        self.ia_cache_hit_count = self
-            .ia_cache_hit_count
-            .wrapping_add(detail.ia_cache_hit_count);
-        self.ia_remote_read_segment_count = self
-            .ia_remote_read_segment_count
-            .wrapping_add(detail.ia_remote_read_segment_count);
-        self.ia_remote_read_segment_bytes = self
-            .ia_remote_read_segment_bytes
-            .wrapping_add(detail.ia_remote_read_segment_bytes);
-        self.ia_remote_read_segment_duration +=
-            Duration::from_nanos(detail.ia_remote_read_segment_nanos);
+        self.merge(&Self {
+            total_keys: detail.total_versions as i64,
+            total_keys_size: detail.total_versions_size as i64,
+            processed_keys: detail.processed_versions as i64,
+            processed_keys_size: detail.processed_versions_size as i64,
+            rocksdb_delete_skipped_count: detail.rocksdb_delete_skipped_count,
+            rocksdb_key_skipped_count: detail.rocksdb_key_skipped_count,
+            rocksdb_block_cache_hit_count: detail.rocksdb_block_cache_hit_count,
+            rocksdb_block_read_count: detail.rocksdb_block_read_count,
+            rocksdb_block_read_bytes: detail.rocksdb_block_read_byte,
+            rocksdb_block_read_duration: Duration::from_nanos(detail.rocksdb_block_read_nanos),
+            get_snapshot_duration: Duration::from_nanos(detail.get_snapshot_nanos),
+            ia_cache_hit_count: detail.ia_cache_hit_count,
+            ia_remote_read_segment_count: detail.ia_remote_read_segment_count,
+            ia_remote_read_segment_bytes: detail.ia_remote_read_segment_bytes,
+            ia_remote_read_segment_duration: Duration::from_nanos(detail.ia_remote_read_segment_nanos),
+        });
     }
 }
 
@@ -1287,7 +1266,7 @@ mod tests {
     #![allow(non_snake_case)]
 
     use super::*;
-    use crate::proto::kvrpcpb::{ExecutorInputs, PoolTaskDetails as PbPoolTaskDetails, Ruv2};
+    use crate::proto::kvrpcpb::{PoolTaskDetails as PbPoolTaskDetails, Ruv2};
     use crate::proto::resource_manager::Consumption;
     use crate::util::RuDetails;
 
@@ -1335,96 +1314,56 @@ mod tests {
         Duration::from_millis(value)
     }
 
-    #[test]
-    fn source_go_util_execdetails_test_TestRUDetailsDrainRUV2() {
-        let details = RuDetails::new();
-        details.add_ru_v2(Some(&Ruv2 {
-            read_rpc_count: 1,
-            storage_processed_keys_batch_get: 2,
-            executor_inputs: Some(ExecutorInputs {
-                tikv_coprocessor_executor_work_total_batch_selection: 3,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }));
-        details.add_ru_v2(Some(&Ruv2 {
-            write_rpc_count: 4,
-            storage_processed_keys_get: 5,
-            raftstore_store_write_trigger_wb_bytes: 6,
-            executor_inputs: Some(ExecutorInputs {
-                tikv_coprocessor_executor_work_total_batch_selection: 7,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }));
-        let drained = details.drain_ru_v2().unwrap();
-        assert_eq!(drained.read_rpc_count, 1);
-        assert_eq!(drained.write_rpc_count, 4);
-        assert_eq!(drained.storage_processed_keys_batch_get, 2);
-        assert_eq!(drained.storage_processed_keys_get, 5);
-        assert_eq!(drained.raftstore_store_write_trigger_wb_bytes, 6);
-        assert_eq!(
-            drained
-                .executor_inputs
-                .unwrap()
-                .tikv_coprocessor_executor_work_total_batch_selection,
-            10
-        );
-        assert!(details.drain_ru_v2().is_none());
+    fn response_bytes(coprocessor_response_bytes: u64) -> Ruv2 {
+        Ruv2 { coprocessor_response_bytes, ..Default::default() }
     }
 
     #[test]
-    fn source_go_util_execdetails_test_TestRUDetailsCloneAndMergeRawRUV2() {
+    fn source_go_util_execdetails_test_TestRUDetailsDrainRUV2() {
+        let details = RuDetails::new();
+        details.add_ru_v2(Some(&Ruv2 { read_rpc_count: 1, ..response_bytes(2) }));
+        details.add_ru_v2(Some(&Ruv2 { write_rpc_count: 4, ..response_bytes(5) }));
+        assert_eq!(details.drain_ru_v2(), Some(response_bytes(7)));
+        assert_eq!(details.drain_ru_v2(), None);
+    }
+
+    #[test]
+    fn source_go_util_execdetails_test_TestRUDetailsConcurrentAddAndDrainRUV2() {
+        const WRITERS: u64 = 4;
+        const ADDS_PER_WRITER: u64 = 250;
+        let details = RuDetails::new();
+        let drain = || details.drain_ru_v2().map_or(0, |drained| drained.coprocessor_response_bytes);
+        let mut total = 0;
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|_| {
+                    scope.spawn(|| (0..ADDS_PER_WRITER).for_each(|_| details.add_ru_v2(Some(&response_bytes(3)))))
+                })
+                .collect();
+            while !writers.iter().all(|writer| writer.is_finished()) {
+                total += drain();
+            }
+        });
+        assert_eq!(total + drain(), 3 * WRITERS * ADDS_PER_WRITER);
+        assert_eq!(details.drain_ru_v2(), None);
+    }
+
+    #[test]
+    fn source_go_util_execdetails_test_TestRUDetailsCloneAndMergeRUV2() {
         let original = RuDetails::new();
-        original.add_ru_v2(Some(&Ruv2 {
-            read_rpc_count: 1,
-            executor_inputs: Some(ExecutorInputs {
-                tikv_coprocessor_executor_work_total_batch_index_scan: 2,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }));
+        original.add_ru_v2(Some(&response_bytes(2)));
         let cloned = original.cloned();
-        cloned.add_ru_v2(Some(&Ruv2 {
-            write_rpc_count: 3,
-            ..Default::default()
-        }));
-        let original_raw = original.drain_ru_v2().unwrap();
-        assert_eq!(original_raw.read_rpc_count, 1);
-        assert_eq!(original_raw.write_rpc_count, 0);
-        assert_eq!(
-            original_raw
-                .executor_inputs
-                .unwrap()
-                .tikv_coprocessor_executor_work_total_batch_index_scan,
-            2
-        );
-        let clone_raw = cloned.drain_ru_v2().unwrap();
-        assert_eq!(clone_raw.read_rpc_count, 1);
-        assert_eq!(clone_raw.write_rpc_count, 3);
-        assert_eq!(
-            clone_raw
-                .executor_inputs
-                .unwrap()
-                .tikv_coprocessor_executor_work_total_batch_index_scan,
-            2
-        );
+        cloned.add_ru_v2(Some(&response_bytes(3)));
+        assert_eq!(original.drain_ru_v2(), Some(response_bytes(2)));
+        assert_eq!(cloned.drain_ru_v2(), Some(response_bytes(5)));
 
         let left = RuDetails::new();
-        left.add_ru_v2(Some(&Ruv2 {
-            read_rpc_count: 5,
-            ..Default::default()
-        }));
+        left.add_ru_v2(Some(&response_bytes(5)));
         let right = RuDetails::new();
-        right.add_ru_v2(Some(&Ruv2 {
-            write_rpc_count: 7,
-            ..Default::default()
-        }));
+        right.add_ru_v2(Some(&response_bytes(7)));
         left.merge(&right);
-        let merged = left.drain_ru_v2().unwrap();
-        assert_eq!(merged.read_rpc_count, 5);
-        assert_eq!(merged.write_rpc_count, 7);
-        assert_eq!(right.drain_ru_v2().unwrap().write_rpc_count, 7);
+        assert_eq!(left.drain_ru_v2(), Some(response_bytes(12)));
+        assert_eq!(right.drain_ru_v2(), Some(response_bytes(7)));
     }
 
     fn full_pool_details() -> PoolTaskDetails {

@@ -43,7 +43,6 @@ pub mod cluster_storage;
 pub mod batch_getter;
 mod cache_db;
 mod checker;
-mod client;
 pub mod tikv_errors;
 mod counter;
 pub mod driver;
@@ -56,6 +55,7 @@ mod iteration;
 pub mod key;
 pub mod key_flags;
 pub mod kv_storage;
+pub mod table_info_cache;
 mod keyspace;
 mod kv_api;
 mod kv_contract;
@@ -66,6 +66,7 @@ mod mem_storage;
 mod mpp;
 pub mod new_txn;
 mod option;
+pub mod pd_client;
 mod resource_group;
 pub mod retry;
 pub mod rpc;
@@ -94,30 +95,23 @@ pub use checker::{
     REQ_SUB_TYPE_TOP_N, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_INDEX,
     REQ_TYPE_SELECT,
 };
-pub use client::{
-    endpoint_type, map_replica_read_type, BackoffMetadata,
-    ClientReplicaReadType, EndpointType,
-};
 pub use counter::{get_int64, inc_int64, CounterError, CounterStorage};
 pub use error::{
-    gen_key_exists_err, is_err_not_found, is_txn_retryable_error, ERR_ASSERTION_FAILED,
+    gen_key_exists_err, is_err_not_found, is_txn_retryable_error, is_txn_retryable_identity, ERR_ASSERTION_FAILED,
     ERR_CANNOT_SET_NIL_VALUE, ERR_ENTRY_TOO_LARGE, ERR_INVALID_TXN, ERR_KEY_EXISTS,
     ERR_KEY_TOO_LARGE, ERR_LOCK_EXPIRE, ERR_NOT_EXIST, ERR_NOT_IMPLEMENTED, ERR_SHARED_LOCK_LOST,
     ERR_TXN_RETRYABLE, ERR_TXN_TOO_LARGE, ERR_WRITE_CONFLICT, ERR_WRITE_CONFLICT_IN_TIDB,
     TXN_RETRYABLE_MARK,
 };
 pub use farmhash::fingerprint64;
-pub use fault_injection::{
-    new_injected_storage, new_injected_store, InjectedSnapshot, InjectedStore, InjectedTransaction,
-    InjectionConfig, KvSnapshot, KvStorage, KvTransaction,
-};
+pub use fault_injection::{new_injected_store, InjectedStore, InjectionConfig};
 pub use gc_state::StoreVisibility;
-pub use handle::{
+pub use handle::{HandleRef,
     CommonHandle, Handle, HandleCompareError, HandleMap, IntHandle, MemAwareHandleMap,
     PartitionHandle,
 };
 pub use inner_txn::{
-    get_min_inner_txn_start_ts, long_running_inner_txn, long_running_inner_txns,
+    long_running_inner_txn,
     print_long_time_internal_txn, report_min_start_ts, ActiveStartTs, InnerTxnStartTsBox,
     LongRunningInnerTxn, PerKeyspace, StartTsGuard, ACTIVE_START_TS, GLOBAL_INNER_TXN_START_TS,
     TIME_TO_PRINT_LONG_INTERNAL_TXN,
@@ -127,18 +121,15 @@ pub use key::{key_range_slice_mem_usage, Entry, Key, KeyRange};
 pub use key_flags::{AssertionState, FlagsOp, KeyFlags};
 pub use keyspace::{is_system_ks, is_user_ks, SYSTEM_KEYSPACE};
 pub use kv_api::{
-    CopErrorResponse,
-    batch_get_value, get_value, Client, ClientSendOption, Driver, EmptyIterator, EmptyRetriever,
-    EmptyRetrieverError, EtcdBackend, FairLockingController, MemBuffer, Mutator, Response,
-    ResultSubset, Retriever, RetrieverMutator, Snapshot, SnapshotInterceptor, SplittableStore,
-    StagingHandle, Storage, StorageWithPd, Transaction,
+    Client, ClientSendOption, CopErrorResponse, Mutator, Response, Retriever, RetrieverMutator, StagingHandle,
 };
+pub use store_type::StoreType;
 pub use kv_contract::{
     DmlRunawayChecker,
-    find_keys_in_stage, new_copr_request_limiter, new_query_cop_store_limiter,
+    new_copr_request_limiter, new_query_cop_store_limiter,
     set_txn_entry_size_limit, set_txn_total_size_limit, txn_entry_size_limit, txn_total_size_limit,
     CoprRequestLimiter, CoprocessorRequestAdjuster, IsolationLevel, Paging, PartitionIdAndRanges,
-    PartitionedKeyRanges, Priority, QueryCopStoreLimiter, Request, RequestType, RunawayChecker, RunawayCheckerDeriver, StoreLabel, StoreType, TxnWriteLevel, WriteRunawayChecker, DEFAULT_TXN_ENTRY_SIZE_LIMIT,
+    PartitionedKeyRanges, Priority, QueryCopStoreLimiter, Request, RequestType, RunawayChecker, RunawayCheckerDeriver, StoreLabel, TxnWriteLevel, WriteRunawayChecker, DEFAULT_TXN_ENTRY_SIZE_LIMIT,
     DEFAULT_TXN_TOTAL_SIZE_LIMIT, GLOBAL_REPLICA_SCOPE, SUPER_LARGE_TXN_SIZE, UNCOMMITTED_INDEX_KV_FLAG,
 };
 pub use kv_request::{
@@ -151,12 +142,10 @@ pub use kv_response::{
 pub use mem_storage::{MemIterator, MemStorage, MemStorageError};
 pub use mpp::{CancelMppTasksParam, MppBuildTasksRequest, MppClient, MppCoordinator, MppDispatchRequest, MppError, MppQueryId, MppRpcError, MppStoreTask, MppStreamResponse, MppTask, MppTaskLocation, MppTaskState, MppVersion};
 pub use new_txn::{
-    run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, NewTxnError,
-    NewTxnStorage, NewTxnTransaction, RunInNewTxnContext, TxnOptionValue, TxnResourceGroup,
-    MAX_RETRY_COUNT,
+    run_in_new_txn, set_txn_resource_group, MAX_RETRY_CNT,
 };
 pub use option::{
-    get_internal_source_type, OptionKey, PessimisticLockResourceGroupTagger, ReplicaReadType,
+    get_internal_source_type, PessimisticLockResourceGroupTagger, ReplicaReadType,
     RequestSource, RpcInterceptorOption, SnapshotReadOptions, SnapshotRuntimeStatsHandle, SqlDigestTagger, KeyspaceSqlDigestTagger, StatementKvContext, WriteRunawayPolicy, StatementTagger,
     StatementKvContextCell, StatementLockDetails, StatementResourceGroupTagger, StatementTaggers, TxnSizeLimits, INTERNAL_DDL_NOTIFIER,
     INTERNAL_DIST_TASK, INTERNAL_IMPORT_INTO, INTERNAL_LOAD_DATA, INTERNAL_TIMER,
@@ -165,18 +154,18 @@ pub use option::{
     INTERNAL_TXN_GC, INTERNAL_TXN_LIGHTNING, INTERNAL_TXN_META, INTERNAL_TXN_OTHERS,
     INTERNAL_TXN_PRIVILEGE, INTERNAL_TXN_STATS, INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
     INTERNAL_TXN_SYS_VAR, INTERNAL_TXN_TELEMETRY, INTERNAL_TXN_TOOLS, INTERNAL_TXN_TRACE,
-    INTERNAL_TXN_MVIEW_MAINTENANCE, INTERNAL_TXN_TTL, INTERNAL_TXN_WORKLOAD_LEARNING, trace_context, with_internal_source_type,
+    INTERNAL_TXN_MVIEW_MAINTENANCE, INTERNAL_TXN_TTL, INTERNAL_TXN_WORKLOAD_LEARNING, trace_context, with_internal_source_and_task_type, with_internal_source_type,
     TraceContextKey,
 };
 pub use resource_group::{
     resource_group_name_cow, set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
 };
 pub use retry::{
-    back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms, should_retry_after_failure,
+    back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms, 
     RETRY_BACKOFF_BASE_MS, RETRY_BACKOFF_CAP_MS,
 };
 pub use rpc::CancelHandle;
-pub use txn_scope::{TxnScopeVar, GLOBAL_TXN_SCOPE, LOCAL_TXN_SCOPE};
+pub use txn_scope::{GLOBAL_TXN_SCOPE, LOCAL_TXN_SCOPE};
 pub use txn_source::{
     get_cdc_write_source, get_lossy_ddl_reorg_source, is_cdc_write_source_set,
     is_lossy_ddl_reorg_source_set, set_cdc_write_source, set_lossy_ddl_reorg_source,

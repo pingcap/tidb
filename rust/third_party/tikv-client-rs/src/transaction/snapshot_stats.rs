@@ -18,19 +18,16 @@ use crate::request::{ApiV2Codec, KeyMode};
 use crate::store::Request;
 use crate::util::{format_duration, ScanDetail, TimeDetail};
 
-/// Snapshot RPC commands that contribute to [`SnapshotRuntimeStats`].
-///
-/// This is the native counterpart of client-go's `tikvrpc.CmdType` values
-/// observed by `SnapshotRuntimeStats.GetCmdRPCCount`.
+/// client-go `tikvrpc.CmdType`: the commands a snapshot's reads send.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum SnapshotRpcCommand {
+pub enum CmdType {
     Get,
     BatchGet,
     BufferBatchGet,
     Scan,
 }
 
-impl fmt::Display for SnapshotRpcCommand {
+impl fmt::Display for CmdType {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Get => "Get",
@@ -53,22 +50,22 @@ struct RpcRuntimeStat {
 struct RpcStats([Option<RpcRuntimeStat>; 4]);
 
 impl RpcStats {
-    const COMMANDS: [SnapshotRpcCommand; 4] = [
-        SnapshotRpcCommand::Get,
-        SnapshotRpcCommand::BatchGet,
-        SnapshotRpcCommand::BufferBatchGet,
-        SnapshotRpcCommand::Scan,
+    const COMMANDS: [CmdType; 4] = [
+        CmdType::Get,
+        CmdType::BatchGet,
+        CmdType::BufferBatchGet,
+        CmdType::Scan,
     ];
 
-    fn get(&self, command: SnapshotRpcCommand) -> Option<&RpcRuntimeStat> {
+    fn get(&self, command: CmdType) -> Option<&RpcRuntimeStat> {
         self.0[command as usize].as_ref()
     }
 
-    fn entry(&mut self, command: SnapshotRpcCommand) -> &mut RpcRuntimeStat {
+    fn entry(&mut self, command: CmdType) -> &mut RpcRuntimeStat {
         self.0[command as usize].get_or_insert_with(RpcRuntimeStat::default)
     }
 
-    fn iter(&self) -> impl Iterator<Item = (SnapshotRpcCommand, &RpcRuntimeStat)> {
+    fn iter(&self) -> impl Iterator<Item = (CmdType, &RpcRuntimeStat)> {
         Self::COMMANDS
             .into_iter()
             .zip(&self.0)
@@ -276,7 +273,7 @@ impl SnapshotRuntimeStats {
     }
 
     /// Return the number of completed physical RPCs for `command`.
-    pub fn rpc_count(&self, command: SnapshotRpcCommand) -> u64 {
+    pub fn rpc_count(&self, command: CmdType) -> u64 {
         self.inner()
             .rpc
             .get(command)
@@ -285,7 +282,7 @@ impl SnapshotRuntimeStats {
 
     /// Return the cumulative transport duration for completed physical RPCs
     /// for `command`.
-    pub fn rpc_duration(&self, command: SnapshotRpcCommand) -> Duration {
+    pub fn rpc_duration(&self, command: CmdType) -> Duration {
         self.inner()
             .rpc
             .get(command)
@@ -400,7 +397,7 @@ impl SnapshotRuntimeStats {
     }
 
     #[cfg(test)]
-    fn record_rpc(&self, command: SnapshotRpcCommand, duration: Duration) {
+    fn record_rpc(&self, command: CmdType, duration: Duration) {
         let mut inner = self.inner();
         let stat = inner.rpc.entry(command);
         stat.count += 1;
@@ -415,7 +412,7 @@ impl SnapshotRuntimeStats {
 
     fn record_rpc_and_point_response(
         &self,
-        rpc: Option<(SnapshotRpcCommand, Duration)>,
+        rpc: Option<(CmdType, Duration)>,
         point: Option<(Option<&kvrpcpb::ExecDetailsV2>, u64)>,
     ) {
         if rpc.is_none() && point.is_none() {
@@ -491,16 +488,16 @@ impl SnapshotReadHook {
     pub(crate) fn start(
         &self,
         request: &dyn Request,
-    ) -> Option<(SnapshotRpcCommand, gostd::time::Instant)> {
+    ) -> Option<(CmdType, gostd::time::Instant)> {
         self.stats.as_ref()?;
-        snapshot_rpc_command(request).map(|command| (command, gostd::time::Instant::now()))
+        cmd_type(request).map(|command| (command, gostd::time::Instant::now()))
     }
 
     /// After the transport call.
     pub(crate) fn finish(
         &self,
         request: &dyn Request,
-        started: Option<(SnapshotRpcCommand, gostd::time::Instant)>,
+        started: Option<(CmdType, gostd::time::Instant)>,
         result: &RpcDispatchResult,
     ) {
         let rpc = started.map(|(command, started)| (command, started.elapsed()));
@@ -687,16 +684,16 @@ fn logical_point_key_len(request: &dyn Request, key: &[u8]) -> Option<usize> {
         .map(|key| key.len())
 }
 
-fn snapshot_rpc_command(request: &dyn Request) -> Option<SnapshotRpcCommand> {
+pub(super) fn cmd_type(request: &dyn Request) -> Option<CmdType> {
     let request = request.as_any();
     if request.is::<kvrpcpb::GetRequest>() {
-        Some(SnapshotRpcCommand::Get)
+        Some(CmdType::Get)
     } else if request.is::<kvrpcpb::BatchGetRequest>() {
-        Some(SnapshotRpcCommand::BatchGet)
+        Some(CmdType::BatchGet)
     } else if request.is::<kvrpcpb::BufferBatchGetRequest>() {
-        Some(SnapshotRpcCommand::BufferBatchGet)
+        Some(CmdType::BufferBatchGet)
     } else if request.is::<kvrpcpb::ScanRequest>() {
-        Some(SnapshotRpcCommand::Scan)
+        Some(CmdType::Scan)
     } else {
         None
     }
@@ -898,7 +895,7 @@ mod tests {
 
     fn assert_clone_and_merge_preserve_independent_rpc_totals() {
         let stats = SnapshotRuntimeStats::new();
-        stats.record_rpc(SnapshotRpcCommand::Get, Duration::from_millis(3));
+        stats.record_rpc(CmdType::Get, Duration::from_millis(3));
         stats.record_exec_detail(&kvrpcpb::ExecDetailsV2 {
             time_detail: Some(kvrpcpb::TimeDetail {
                 process_wall_time_ms: 4,
@@ -914,11 +911,11 @@ mod tests {
         stats.record_backoff("regionMiss", Duration::from_millis(7));
         stats.region_requests().record_error("region_not_found");
         let cloned = stats.clone();
-        stats.record_rpc(SnapshotRpcCommand::Get, Duration::from_millis(2));
+        stats.record_rpc(CmdType::Get, Duration::from_millis(2));
 
-        assert_eq!(cloned.rpc_count(SnapshotRpcCommand::Get), 1);
+        assert_eq!(cloned.rpc_count(CmdType::Get), 1);
         assert_eq!(
-            cloned.rpc_duration(SnapshotRpcCommand::Get),
+            cloned.rpc_duration(CmdType::Get),
             Duration::from_millis(3)
         );
         assert_eq!(cloned.time_detail().process_time, Duration::from_millis(4));
@@ -935,9 +932,9 @@ mod tests {
         );
 
         cloned.merge(&stats);
-        assert_eq!(cloned.rpc_count(SnapshotRpcCommand::Get), 3);
+        assert_eq!(cloned.rpc_count(CmdType::Get), 3);
         assert_eq!(
-            cloned.rpc_duration(SnapshotRpcCommand::Get),
+            cloned.rpc_duration(CmdType::Get),
             Duration::from_millis(8)
         );
         assert_eq!(cloned.time_detail().process_time, Duration::from_millis(8));
@@ -956,7 +953,7 @@ mod tests {
 
     fn assert_display_matches_client_go_runtime_stat_format() {
         let stats = SnapshotRuntimeStats::new();
-        stats.record_rpc(SnapshotRpcCommand::Get, Duration::from_nanos(9_412_345));
+        stats.record_rpc(CmdType::Get, Duration::from_nanos(9_412_345));
         stats.region_requests().record_error("region_not_found");
         stats.record_backoff("regionMiss", Duration::from_nanos(10_412_345));
         stats.record_resolve_lock(Duration::from_nanos(100_450));

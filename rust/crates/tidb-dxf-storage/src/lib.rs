@@ -214,9 +214,9 @@ pub trait SessionContext: tidb_syssession::SessionContext + std::any::Any {
     /// Go `GetStore().GetKeyspace()`: the keyspace of the session's store.
     fn store_keyspace(&self) -> String;
     /// Go `GetStore()`, through its metadata transaction interface.
-    fn get_store(&self) -> Arc<dyn tidb_meta::MetaStore>;
+    fn get_store(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
     /// Go `GetSQLServer()`.
-    fn sql_server(&self) -> Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>>;
+    fn get_sql_server(&self) -> Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>>;
     /// Go `ddl.AlterTableMode(domain.GetDomain(se).DDLExecutor(), se, mode,
     /// schemaID, tableID)`: the job is submitted under this session.
     ///

@@ -263,9 +263,7 @@ fn init_stats_histograms_4_chunk(
         if row.get_int64(1) > 0 {
             let Some(idx_info) = target
                 .table
-                .indices
-                .iter_deref()
-                .find(|index| index.read().id == id)
+                .find_index_by_id(id)
             else {
                 continue;
             };

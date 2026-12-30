@@ -243,14 +243,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// A table reference's schema and name, the current database filling a
     /// missing schema.
     pub(super) fn update_table_path(&self, table: &TableRef) -> Result<(String, String), PlanError> {
-        match table.name.as_slice() {
-            [_] if self.source.current_database().is_empty() => Err(PlanError::from(
-                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-            )),
-            [name] => Ok((self.source.current_database().to_owned(), name.to_string())),
-            [database, name] => Ok((database.to_string(), name.to_string())),
-            _ => Err(PlanError::internal("a table reference has no name")),
-        }
+        let (schema, name) = tidb_infoschema::split_table_path(&table.name, self.source.current_database())?;
+        Ok((schema.to_owned(), name.to_owned()))
     }
 
     /// Go `buildUpdateLists`'s `foundListItem` loop: the updatable table the
@@ -405,7 +399,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             let mut markers = BTreeMap::new();
             markers.insert(MarkerKind::Column, schema.columns.clone());
             let rewritten = self.rewrite_scalar(&scratch, &schema, &names, &markers)?;
-            self.check_masking_state_writes(&plan, None)?;
+            self.check_masking_policy_state_write(&plan, None)?;
             check_not_multi_column_row(&rewritten)?;
             // Go `checkMaskingPolicyRestrictOnAssignment`: "Assigning a
             // column to itself writes nothing new."

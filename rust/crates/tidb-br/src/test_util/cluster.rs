@@ -22,13 +22,14 @@ use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::Datum;
 use tidb_gocontext::Context;
+use tidb_kv::kv_storage::Storage;
 use tidb_model::{DBInfo, PolicyInfo, TableInfo};
 use tidb_sqlescape::SqlArg;
 
 use crate::errors::{self, Result};
 use crate::glue::{
     CreateTableConfig, Domain, GlobalIdAllocator, Glue, GlueClient, InfoSchema, LabelRule,
-    Progress, Session, Storage,
+    Progress, Session,
 };
 
 /// What the cluster holds and what was done to it.

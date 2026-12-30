@@ -54,7 +54,7 @@ impl<'sql> Parser<'sql> {
                 ("DOUBLE", false, false, false)
             } else if self.is_kw(kw::REAL) {
                 (
-                    if self.real_as_float {
+                    if self.sql_mode.has_real_as_float_mode() {
                         "FLOAT"
                     } else {
                         "DOUBLE"

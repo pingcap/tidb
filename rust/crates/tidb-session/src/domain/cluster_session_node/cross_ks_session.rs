@@ -11,15 +11,13 @@ pub struct CrossKsSessionResources {
     /// Go `store` transaction interface.
     pub transactions: Arc<dyn ClusterTransactions>,
     /// Go `meta.NewReader`/`NewMutator` over the target store.
-    pub meta_store: Arc<dyn tidb_meta::MetaStore>,
+    pub store: Arc<dyn tidb_kv::kv_storage::Storage>,
     /// Go `infoCache`, populated by `issyncer.NewCrossKSSyncer`.
     pub info_cache: Arc<InfoCache>,
     /// Go `schemaValidator` for the target keyspace.
     pub schema_validator: Arc<SchemaValidator>,
     /// Go `schemaCoordinator`'s related-table tracking.
     pub schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
-    /// Go `store.GetClient`.
-    pub kv_client: Option<Arc<dyn tidb_kv::Client>>,
     /// Go `store.GetMPPClient`.
     pub mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     /// Go `Domain.GetKSGlobalVarAccessor`: the target keyspace's global
@@ -38,23 +36,16 @@ pub fn create_cross_ks_session(
     connection_id: u64,
 ) -> Result<Session, MysqlError> {
     let transactions = target.transactions.clone();
-    create_cross_ks_session_over(
-        current_keyspace,
-        target,
-        connection_id,
-        transactions,
-        MutationBuffer::new(),
-    )
+    create_cross_ks_session_over(current_keyspace, target, connection_id, transactions)
 }
 
-/// [`create_cross_ks_session`] over the given transactions and buffer (Go:
-/// a target session whose `kv.Transaction` is a DDL step's).
+/// [`create_cross_ks_session`] over the given transactions (Go: a target
+/// session whose `kv.Transaction` is a DDL step's).
 pub(crate) fn create_cross_ks_session_over(
     current_keyspace: &str,
     target: Arc<CrossKsSessionResources>,
     connection_id: u64,
     transactions: Arc<dyn ClusterTransactions>,
-    buffer: MutationBuffer,
 ) -> Result<Session, MysqlError> {
     if current_keyspace == target.keyspace {
         return Err(MysqlError::unknown(
@@ -63,16 +54,15 @@ pub(crate) fn create_cross_ks_session_over(
     }
     let slot = Arc::new(SwappableSnapshot::new());
     let handle: Arc<dyn ClusterSnapshot> = slot.clone();
+    let buffer = MutationBuffer::new();
     let mut storage = ClusterTableStorage::new(buffer.clone(), handle);
-    if let Some(client) = &target.kv_client {
-        storage = storage.with_client(client.clone());
+    if let Some(client) = target.store.get_client() {
+        storage = storage.with_client(client);
     }
     if let Some(client) = &target.mpp_client {
         storage = storage.with_mpp_client(client.clone());
     }
-    storage = storage.with_kv_storage(Arc::new(
-        tidb_domain_core::cluster_transactions::ClusterKvStorage(transactions.clone()),
-    ));
+    storage = storage.with_kv_storage(transactions.kv_storage());
     let loaded = target.info_cache.get_latest();
     let validator = target.schema_validator.clone();
     let node = Box::new(NodeConn {
@@ -103,7 +93,6 @@ pub(crate) fn create_cross_ks_session_over(
             });
             move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
         }),
-        buffer,
         connection_id,
         parked_local_infile: None,
         new_txn_in_stmt: None,
@@ -112,10 +101,7 @@ pub(crate) fn create_cross_ks_session_over(
     let mut session = Session::over_catalog(crate::SharedCatalog::new((*loaded).clone()), node);
     session.cross_ks = true;
     session.set_transaction_store(Box::new(storage));
-    session.set_global_id_generator(Arc::new(ClusterGlobalIds {
-        transactions: transactions.clone(),
-        global_vars: target.global_vars.instance().clone(),
-    }));
+    session.set_store(target.store.clone());
     session.enable_privilege_bypass();
     session.set_connection_id(connection_id);
     // The session's own process entry: a system process that KILL reaches
@@ -133,7 +119,7 @@ pub(crate) fn create_cross_ks_session_over(
         target.schema_pins.clone(),
         connection_id,
     )));
-    session.set_min_safe_ts_provider(Arc::new(move |scope| transactions.min_safe_ts(scope)));
+    session.set_min_safe_ts_provider(Arc::new(move |scope| transactions.store().get_min_safe_ts(scope)));
     let catalogs = target.info_cache.clone();
     session.set_cluster_schema_version_source(Arc::new(move || {
         catalogs.get_latest().schema_meta_version()

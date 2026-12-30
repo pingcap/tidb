@@ -311,7 +311,7 @@ pub fn set_charset_collation_flen_decimal(
         // Go `adjustBlobTypesFlen` takes the column's charset; a type without
         // one was resolved to `binary` above.
         let column_charset = field_type.charset_name().to_owned();
-        adjust_blob_flen(field_type, code, flen, &column_charset)?;
+        adjust_blob_types_flen(field_type, code, flen, &column_charset)?;
     }
     Ok(())
 }
@@ -464,7 +464,7 @@ pub fn check_too_big_field_length_and_try_auto_convert(
     let flen = field_type.flen();
     let charset = field_type.charset_name().to_owned();
     field_type.set_code(FieldTypeCode::Blob);
-    adjust_blob_flen(field_type, FieldTypeCode::Blob, flen, &charset)?;
+    adjust_blob_types_flen(field_type, FieldTypeCode::Blob, flen, &charset)?;
     let (from, to) = if charset == BINARY_CHARSET {
         ("VARBINARY", "BLOB")
     } else {
@@ -477,7 +477,7 @@ pub fn check_too_big_field_length_and_try_auto_convert(
 
 /// Go `adjustBlobTypesFlen`: a declared `BLOB(n)`/`TEXT(n)` becomes whichever
 /// member of the family actually holds `n` characters of this charset.
-fn adjust_blob_flen(
+fn adjust_blob_types_flen(
     field_type: &mut FieldType,
     code: FieldTypeCode,
     flen: i64,

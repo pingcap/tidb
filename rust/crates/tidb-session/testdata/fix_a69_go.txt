@@ -1,0 +1,108 @@
+## a_hidden_column_in_an_insert
+create table t (a int primary key, b int, c int, index i((a + b)))
+insert into t (a, b) values (1, 2)
+insert into t (a, b) values (1, 5) on duplicate key update c = values(`_v$_i_0`)
+select * from t
+=> ROWS 1|2|6
+insert into t (a, b) values (1, 5) on duplicate key update c = values(`_V$_I_0`) + c, b = 9
+select * from t
+=> ROWS 1|9|12
+insert into t (a, b) values (2, `_V$_i_0`)
+=> ERR 1054 Unknown column '_V$_i_0' in 'field list'
+insert into t (a, b) values (2, `_V$_i_0` + 1)
+=> ERR 1054 Unknown column '_V$_i_0' in 'field list'
+insert into t set a = 2, b = a + 1, c = b * 2
+select * from t
+=> ROWS 1|9|12;2|3|6
+insert into t (a, `_V$_i_0`) values (3, 1)
+=> ERR 1054 Unknown column '_V$_i_0' in 'field list'
+insert into t set a = 3, `_V$_i_0` = 1
+=> ERR 1054 Unknown column '_V$_i_0' in 'field list'
+insert into t values (1, 1, 1) on duplicate key update `_V$_i_0` = 1
+=> ERR 1054 Unknown column '_V$_i_0' in 'field list'
+insert into t values (1, 1, 1) on duplicate key update b = `_V$_i_0`
+=> ERR 1054 Unknown column '_V$_i_0' in 'field list'
+insert into t values (1, 1, 1) on duplicate key update b = `_V$_i_0` + 1
+=> ERR 1054 Unknown column '_V$_i_0' in 'field list'
+insert into t values (4, default(`_V$_i_0`), 1)
+=> ERR 3105 The value specified for generated column 'b' in table 't' is not allowed.
+insert into t values (1, 1, 1) on duplicate key update b = default(`_V$_i_0`)
+insert into t values (1, 1, 1, 1)
+=> ERR 1136 Column count doesn't match value count at row 1
+insert into t select 1, 1, 1 on duplicate key update c = values(`_v$_i_0`)
+select * from t
+=> ROWS 1|NULL|2;2|3|6
+insert into t select 5, 6
+=> ERR 1136 Column count doesn't match value count at row 1
+insert into t select 5, 6, 7
+insert into t select a, b, c from t s on duplicate key update c = s.c + t.c + 100
+select * from t
+=> ROWS 1|NULL|104;2|3|112;5|6|114
+select a from t use index (i) where a + b = 11
+=> ROWS 5
+prepare p from 'insert into t values (?, ?, ?) on duplicate key update c = values(`_v$_i_0`) + ?'
+set @a = 5, @b = 2, @c = 3, @d = 1000
+execute p using @a, @b, @c, @d
+execute p using @a, @b, @c, @d
+select * from t
+=> ROWS 1|NULL|104;2|3|112;5|6|1007
+replace into t values (5, 1, 1)
+select * from t
+=> ROWS 1|NULL|104;2|3|112;5|1|1
+## a_column_after_an_expression_index
+create table t (a int, b int, index i((a + 1)))
+alter table t add column c int default 3
+alter table t add column d int as (c * 10)
+insert into t (a, c) values (1, 7)
+insert into t (a) values (2)
+insert into t set a = 3, b = 4, c = a + b
+insert into t (a, b, c) select a + 10, b, c + 1 from t
+select * from t order by a
+=> ROWS 1|NULL|7|70;2|NULL|3|30;3|4|7|70;11|NULL|8|80;12|NULL|4|40;13|4|8|80
+create unique index u on t (a)
+insert into t (a, b, c) values (1, 5, 6) on duplicate key update b = values(b), c = values(c) + values(d)
+insert into t (a, b, c) values (2, 5, 6) on duplicate key update c = c + d
+insert into t (a, b, c) select 3, 8, 9 on duplicate key update c = values(c) + t.d
+select * from t order by a
+=> ROWS 1|5|66|660;2|NULL|33|330;3|4|79|790;11|NULL|8|80;12|NULL|4|40;13|4|8|80
+replace into t (a, c) values (11, 1)
+select * from t order by a
+=> ROWS 1|5|66|660;2|NULL|33|330;3|4|79|790;11|NULL|1|10;12|NULL|4|40;13|4|8|80
+alter table t add index j((c + d))
+insert into t (a, c) values (20, 2), (21, 4)
+select a, c, d from t use index (j) where c + d in (22, 44)
+=> ROWS 12|4|40;20|2|20;21|4|40
+insert into t (a, c) values (20, 5) on duplicate key update c = 6
+select a, c, d from t use index (j) where c + d in (22, 44, 66)
+=> ROWS 12|4|40;20|6|60;21|4|40
+admin check table t
+## an_array_index_before_a_column
+create table t (a int primary key, j json, n int, index m((cast(j as unsigned array))))
+alter table t add column k int default 1
+insert into t (a, j) values (1, '[1, 2]')
+insert into t set a = 2, j = '[2, 3]', n = a + 1, k = n + 1
+insert into t (a, j) values (1, '[4]') on duplicate key update k = k + 10, j = values(j)
+insert into t (a, j) values (2, '[5]') on duplicate key update k = k + 10, n = values(k)
+insert into t (a, j) values (3, '["x"]')
+=> ERR 3903 Invalid JSON value for CAST for expression index 'm'
+select * from t order by a
+=> ROWS 1|[4]|NULL|11;2|[2, 3]|1|14
+select a from t use index (m) where 4 member of (j)
+=> ROWS 1
+select a from t use index (m) where 2 member of (j)
+=> ROWS 2
+admin check table t
+## a_row_id_beside_a_hidden_column
+set @@tidb_opt_write_row_id = 1
+create table t (a int, b int, unique u((a + 1)))
+alter table t add column c int default 5
+insert into t (a, b, _tidb_rowid) values (1, 1, 10)
+insert into t (_tidb_rowid, a) values (20, 2)
+select *, _tidb_rowid from t order by a
+=> ROWS 1|1|5|10;2|NULL|5|20
+insert into t (a, b, _tidb_rowid) values (1, 2, 30) on duplicate key update b = values(b) + _tidb_rowid, c = values(_tidb_rowid)
+=> ERR 1054 Unknown column '_tidb_rowid' in 'field list'
+insert into t (a, b, _tidb_rowid) values (1, 2, 30) on duplicate key update b = values(b) + c
+replace into t (a, _tidb_rowid) values (2, 40)
+select *, _tidb_rowid from t order by a
+=> ROWS 1|7|5|10;2|NULL|5|40

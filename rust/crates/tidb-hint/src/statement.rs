@@ -14,79 +14,46 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use tidb_goruntime::sync::RwLock;
 
 use tidb_ast::{CiString, Hint, HintKind, IndexType};
 use tidb_datatype::UNSPECIFIED_LENGTH;
+use tidb_terror::MysqlError;
 use tidb_model::{GoShared, GoSharedPointerSlice, IndexColumn, IndexInfo, SchemaState};
 
-/// One warning returned by Go `ParseStmtHints`/`ParsePlanHints`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HintWarning {
-    /// MySQL warning code. Ordinary source `errors.NewNoStackError` warnings
-    /// use 1105; conflicting hints use 3126.
-    pub code: u16,
-    /// Warning message.
-    pub message: String,
-    /// The Go error's class and code; `None` for a plain `errors.New`.
-    pub identity: Option<tidb_terror::TerrorIdentity>,
+/// A warning Go raises as a plain `errors.NewNoStackError`.
+pub(crate) fn ordinary(message: impl Into<String>) -> MysqlError {
+    MysqlError::unknown(message)
 }
 
-impl HintWarning {
-    pub(crate) fn ordinary(message: impl Into<String>) -> Self {
-        Self {
-            code: 1105,
-            message: message.into(),
-            identity: None,
-        }
-    }
-
-    /// Go `plannererrors.ErrWarnConflictingHint`.
-    pub(crate) fn err_warn_conflicting_hint(hint: impl Into<String>) -> Self {
-        Self::of(
-            &tidb_plannererrors::ERR_WARN_CONFLICTING_HINT,
-            format!("Hint {} is ignored as conflicting/duplicated.", hint.into()),
-        )
-    }
-
-    /// Go `plannererrors.ErrInternal`.
-    pub(crate) fn optimizer(message: impl Into<String>) -> Self {
-        Self::of(&tidb_plannererrors::ERR_INTERNAL, message.into())
-    }
-
-    /// A warning raised as the Go error `proto`.
-    pub fn of(proto: &tidb_terror::TerrorError, message: String) -> Self {
-        Self {
-            code: u16::try_from(proto.code().value()).expect("a MySQL error code"),
-            message,
-            identity: Some(proto.identity()),
-        }
-    }
+/// Go `plannererrors.ErrWarnConflictingHint`.
+pub(crate) fn err_warn_conflicting_hint(hint: impl std::fmt::Display) -> MysqlError {
+    raised_as(
+        &tidb_plannererrors::ERR_WARN_CONFLICTING_HINT,
+        format!("Hint {hint} is ignored as conflicting/duplicated."),
+    )
 }
 
-/// Go `RestrictedHintChecker`.
-pub type RestrictedHintChecker = fn(&str) -> Option<HintWarning>;
+/// Go `plannererrors.ErrInternal`.
+pub(crate) fn optimizer(message: impl Into<String>) -> MysqlError {
+    raised_as(&tidb_plannererrors::ERR_INTERNAL, message)
+}
 
-static RESTRICTED_HINT_CHECKER: RwLock<Option<RestrictedHintChecker>> = RwLock::new(None);
-
-/// Go `RegisterRestrictedHintChecker`.
-pub fn register_restricted_hint_checker(checker: RestrictedHintChecker) {
-    *RESTRICTED_HINT_CHECKER
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(checker);
+/// A warning raised as the Go error `proto`.
+pub(crate) fn raised_as(proto: &tidb_terror::TerrorError, message: impl Into<String>) -> MysqlError {
+    MysqlError::from_owned_terror(proto.generate(message.into()))
 }
 
 /// Go `setVarHintChecker` callback.
 pub trait SetVarHintChecker {
     /// Returns whether the variable may be used and an optional warning.
-    fn check(&mut self, variable_name: &str, hint_name: &str) -> (bool, Option<HintWarning>);
+    fn check(&mut self, variable_name: &str, hint_name: &str) -> (bool, Option<MysqlError>);
 }
 
 impl<F> SetVarHintChecker for F
 where
-    F: FnMut(&str, &str) -> (bool, Option<HintWarning>),
+    F: FnMut(&str, &str) -> (bool, Option<MysqlError>),
 {
-    fn check(&mut self, variable_name: &str, hint_name: &str) -> (bool, Option<HintWarning>) {
+    fn check(&mut self, variable_name: &str, hint_name: &str) -> (bool, Option<MysqlError>) {
         self(variable_name, hint_name)
     }
 }
@@ -201,7 +168,9 @@ impl StmtHints {
     }
 }
 
-pub(crate) fn should_warn_restricted(lower_name: &str) -> bool {
+/// Go `shouldWarnRestrictedHintInParseStmtHints`: the others warn when the
+/// plan's hints are parsed.
+pub(crate) fn should_warn_restricted_hint_in_parse_stmt_hints(lower_name: &str) -> bool {
     matches!(
         lower_name,
         "memory_quota"
@@ -220,27 +189,23 @@ pub(crate) fn should_warn_restricted(lower_name: &str) -> bool {
     )
 }
 
-pub(crate) fn filter_restricted(
+/// Go `filterRestrictedHints`, with the checker Go's planner registers
+/// (`RegisterRestrictedHintChecker(semv2.IsRestrictedHint)`).
+pub(crate) fn filter_restricted_hints(
     hints: &[Hint],
     should_warn: impl Fn(&str) -> bool,
-) -> (Cow<'_, [Hint]>, Vec<HintWarning>) {
-    if hints.is_empty() {
-        return (Cow::Borrowed(hints), Vec::new());
-    }
-    let checker = *RESTRICTED_HINT_CHECKER
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(checker) = checker else {
-        return (Cow::Borrowed(hints), Vec::new());
-    };
+) -> (Cow<'_, [Hint]>, Vec<MysqlError>) {
     let mut filtered = None;
     let mut warnings = Vec::new();
+    if hints.is_empty() || !tidb_sem_v2::is_enabled() {
+        return (Cow::Borrowed(hints), warnings);
+    }
     for (i, hint) in hints.iter().enumerate() {
         let name = tidb_mysql::to_lowercase_cow(hint.written_name());
-        if let Some(warning) = checker(&name) {
+        if let Err(message) = tidb_sem_v2::is_restricted_hint(&name) {
             filtered.get_or_insert_with(|| hints[..i].to_vec());
             if should_warn(&name) {
-                warnings.push(warning);
+                warnings.push(ordinary(message));
             }
         } else if let Some(accepted) = &mut filtered {
             accepted.push(hint.clone());
@@ -287,14 +252,14 @@ pub fn parse_stmt_hints<S, H>(
     hypo_index_checker: &mut H,
     current_database: &str,
     replica_read_follower: u8,
-) -> (StmtHints, Vec<usize>, Vec<HintWarning>)
+) -> (StmtHints, Vec<usize>, Vec<MysqlError>)
 where
     S: SetVarHintChecker,
     H: HypoIndexChecker,
 {
     let hints = source.as_ref();
     let query_has_hints = !hints.is_empty();
-    let (hints, mut warnings) = filter_restricted(hints, should_warn_restricted);
+    let (hints, mut warnings) = filter_restricted_hints(hints, should_warn_restricted_hint_in_parse_stmt_hints);
     let mut result = StmtHints {
         query_has_hints,
         ..StmtHints::default()
@@ -352,7 +317,7 @@ where
                     continue;
                 };
                 if tables.len() < 3 {
-                    warnings.push(HintWarning::ordinary(
+                    warnings.push(ordinary(
                         "Invalid HYPO_INDEX hint, valid usage: HYPO_INDEX(tableName, indexName, cols...)",
                     ));
                     continue;
@@ -377,7 +342,7 @@ where
                             ..IndexColumn::default()
                         }))),
                         Err(error) => {
-                            warnings.push(HintWarning::ordinary(format!(
+                            warnings.push(ordinary(format!(
                                 "invalid HYPO_INDEX hint: {error}"
                             )));
                             invalid = true;
@@ -410,7 +375,7 @@ where
                     continue;
                 }
                 if result.set_vars.contains_key(var_name) {
-                    warnings.push(HintWarning::err_warn_conflicting_hint(format!(
+                    warnings.push(err_warn_conflicting_hint(format!(
                         "{}({var_name}={value})",
                         hint.written_name()
                     )));
@@ -431,20 +396,20 @@ where
             unreachable!("MEMORY_QUOTA parser shape")
         };
         if memory_quota.count > 1 {
-            warnings.push(HintWarning::ordinary(format!(
+            warnings.push(ordinary(format!(
                 "MEMORY_QUOTA() is defined more than once, only the last definition takes effect: MEMORY_QUOTA({bytes})"
             )));
         }
         if bytes < 0 {
             memory_quota.last = None;
-            warnings.push(HintWarning::ordinary(
+            warnings.push(ordinary(
                 "The use of MEMORY_QUOTA hint is invalid, valid usage: MEMORY_QUOTA(10 MB) or MEMORY_QUOTA(10 GB)",
             ));
         } else {
             result.has_mem_quota_hint = true;
             result.mem_quota_query = bytes;
             if bytes == 0 {
-                warnings.push(HintWarning::ordinary(
+                warnings.push(ordinary(
                     "Setting the MEMORY_QUOTA to 0 means no memory limit",
                 ));
             }
@@ -472,7 +437,7 @@ where
         (&read_consistent_replica, "READ_CONSISTENT_REPLICA"),
     ] {
         if occurrences.count > 1 {
-            warnings.push(HintWarning::ordinary(format!(
+            warnings.push(ordinary(format!(
                 "{display}() is defined more than once, only the last definition takes effect"
             )));
         }
@@ -488,7 +453,7 @@ where
             unreachable!("MAX_EXECUTION_TIME parser shape")
         };
         if max_execution_time.count > 1 {
-            warnings.push(HintWarning::ordinary(format!(
+            warnings.push(ordinary(format!(
                 "MAX_EXECUTION_TIME() is defined more than once, only the last definition takes effect: MAX_EXECUTION_TIME({})",
                 value as u64
             )));
@@ -501,7 +466,7 @@ where
             unreachable!("RESOURCE_GROUP parser shape")
         };
         if resource_group.count > 1 {
-            warnings.push(HintWarning::ordinary(format!(
+            warnings.push(ordinary(format!(
                 "RESOURCE_GROUP() is defined more than once, only the last definition takes effect: RESOURCE_GROUP({name})"
             )));
         }
@@ -510,7 +475,7 @@ where
     }
     if let Some(value) = nth_plan {
         if nth_plan_count > 1 {
-            warnings.push(HintWarning::ordinary(format!(
+            warnings.push(ordinary(format!(
                 "NTH_PLAN() is defined more than once, only the last definition takes effect: NTH_PLAN({value})"
             )));
         }
@@ -519,7 +484,7 @@ where
         result.force_nth_plan = value;
         if value < 1 {
             result.force_nth_plan = -1;
-            warnings.push(HintWarning::ordinary(
+            warnings.push(ordinary(
                 "the hintdata for NTH_PLAN() is too small, hint ignored",
             ));
         }
@@ -556,7 +521,7 @@ fn apply_last_bool(
     display: &str,
     present: &mut bool,
     target: &mut bool,
-    warnings: &mut Vec<HintWarning>,
+    warnings: &mut Vec<MysqlError>,
 ) {
     let Some(offset) = occurrences.last else {
         return;
@@ -565,7 +530,7 @@ fn apply_last_bool(
         unreachable!("boolean hint parser shape")
     };
     if occurrences.count > 1 {
-        warnings.push(HintWarning::ordinary(format!(
+        warnings.push(ordinary(format!(
             "{display}() is defined more than once, only the last definition takes effect: {display}({value})"
         )));
     }
@@ -635,7 +600,7 @@ mod tests {
     /// values to -1, so `NTH_PLAN(0)` never leaves an "enabled" zero behind.
     #[test]
     fn nth_plan_zero_clamps_to_disabled() {
-        fn accept_set_var(_: &str, _: &str) -> (bool, Option<HintWarning>) {
+        fn accept_set_var(_: &str, _: &str) -> (bool, Option<MysqlError>) {
             (true, None)
         }
         fn reject_column(_: &str, _: &str, _: &str) -> Result<i64, String> {
@@ -653,7 +618,7 @@ mod tests {
     /// with uppercase.
     #[test]
     fn hypo_index_database_key_is_lowercased() {
-        fn accept_set_var(_: &str, _: &str) -> (bool, Option<HintWarning>) {
+        fn accept_set_var(_: &str, _: &str) -> (bool, Option<MysqlError>) {
             (true, None)
         }
         let hints = vec![Hint {
@@ -691,7 +656,7 @@ mod tests {
     /// checker and the hypo-index key keep its uppercase.
     #[test]
     fn hypo_index_current_database_key_keeps_its_case() {
-        fn accept_set_var(_: &str, _: &str) -> (bool, Option<HintWarning>) {
+        fn accept_set_var(_: &str, _: &str) -> (bool, Option<MysqlError>) {
             (true, None)
         }
         let hints = vec![Hint {

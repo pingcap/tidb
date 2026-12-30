@@ -30,9 +30,11 @@ use tidb_proto::metapb;
 use crate::config::KvConfig;
 use crate::errors::{self, Result, ERR_PD_INVALID_RESPONSE};
 use crate::gc;
-use crate::glue::{Domain, Glue, Storage};
+use crate::glue::{Domain, Glue};
+use tidb_kv::kv_storage::Storage;
 
-use crate::pdclient::{PdClient, TikvPdClient};
+use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_kv::pd_client::PdClient;
 use crate::pdutil::PdController;
 use crate::utils::backoff::new_aggressive_pd_backoff_strategy;
 use crate::utils::retry::with_retry;
@@ -311,6 +313,8 @@ pub struct Mgr {
     pub pd_controller: Arc<PdController>,
     dom: Option<Arc<dyn Domain>>,
     storage: Arc<dyn Storage>,
+    /// Go `tikvStore`: used to access TiKV specific interfaces.
+    tikv_store: TikvStore,
     owns_storage: bool,
     gc_manager: Arc<dyn gc::Manager>,
     /// Go's embedded `*utils.StoreManager`.
@@ -345,12 +349,16 @@ impl Mgr {
     pub fn new(ctx: &Context, g: &dyn Glue, opts: MgrOptions<'_>) -> Result<Self> {
         tidb_log::info("new mgr", &[Field::new("pdAddrs", Value::Str(format!("{:?}", opts.pd_addrs)))]);
         let storage = g.open()?;
-        let pd_client: Arc<dyn PdClient> = Arc::new(TikvPdClient::new(storage.tikv().clone()));
-        let pd_http = storage
-            .tikv()
-            .pd_http_client()
-            .ok_or_else(|| errors::new(&errors::ERR_KV_NOT_TIKV))?;
-        let runtime = Arc::clone(storage.tikv().runtime());
+        // Go `tikvStorage, ok := storage.(tikv.Storage)`.
+        let tikv_store = storage
+            .as_any()
+            .and_then(|storage| storage.downcast_ref::<tidb_store_driver_txn::transaction::TikvStorage>())
+            .ok_or_else(|| errors::new(&errors::ERR_KV_NOT_TIKV))?
+            .store()
+            .clone();
+        let pd_client: Arc<dyn PdClient> = Arc::new(tikv_store.clone());
+        let pd_http = tikv_store.pd_http_client().ok_or_else(|| errors::new(&errors::ERR_KV_NOT_TIKV))?;
+        let runtime = Arc::clone(tikv_store.runtime());
         let controller = PdController::new(Arc::clone(&pd_client), pd_http, Arc::clone(&runtime)).inspect_err(|err| {
             tidb_log::error("failed to create pd controller", &[Field::new("error", Value::Str(err.to_string()))]);
         })?;
@@ -380,12 +388,13 @@ impl Mgr {
         } else {
             None
         };
-        let gc_manager = gc::new_manager(Arc::clone(&pd_client), storage.keyspace_id());
+        let gc_manager = gc::new_manager(Arc::clone(&pd_client), storage.get_codec().context_keyspace_id().unwrap_or(gc::NULLSPACE_ID));
         let store_manager = StoreManager::new(Arc::clone(&pd_client), opts.keepalive, opts.security, runtime);
         Ok(Self {
             pd_controller: Arc::new(controller),
             dom,
             storage,
+            tikv_store,
             owns_storage: g.owns_storage(),
             gc_manager,
             store_manager,
@@ -410,7 +419,13 @@ impl Mgr {
         self.pd_controller.get_pd_client()
     }
 
-    /// Go `GetStorage` and `GetStore`.
+    /// Go `GetStore`: the TiKV store.
+    #[must_use]
+    pub fn get_store(&self) -> &TikvStore {
+        &self.tikv_store
+    }
+
+    /// Go `GetStorage`.
     #[must_use]
     pub fn get_storage(&self) -> &Arc<dyn Storage> {
         &self.storage

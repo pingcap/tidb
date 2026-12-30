@@ -72,10 +72,7 @@ impl ViewerState {
             return Ok(Vec::new());
         }
         if !self.config_scoped {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["CONFIG".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("CONFIG")));
         }
         let client = self.cluster_config.clone().ok_or_else(|| {
             DriverError::unsupported("CLUSTER_CONFIG live retrieval is not installed")
@@ -196,10 +193,7 @@ impl ViewerState {
         };
         let tenant = self.keyspace.as_deref().map(crate::cluster_log_keyspace::TenantRecords::of);
         if !self.process_scoped {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["PROCESS".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
         }
         let refusal = if extractor.start_time == 0 {
             Some("denied to scan logs, please specified the start time, such as `time > '2020-01-01 00:00:00'`")
@@ -531,10 +525,7 @@ impl ViewerState {
             "TIDB_TRX" => self.tidb_trx_rows(ctx, registry, needs("CURRENT_SQL_DIGEST_TEXT"))?,
             "DEADLOCKS" => {
                 if !self.has_process {
-                    return Err(DriverError::from(
-                        tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                            .gen_with_stack_by_args(&["PROCESS".into()]),
-                    ));
+                    return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
                 }
                 self.deadlock_history_rows(ctx, catalog, 
                     needs("CURRENT_SQL_DIGEST_TEXT"),
@@ -594,7 +585,7 @@ use tidb_charset::Collation;
         // transactions for database read-only draining; preserve
         // client-visible TIDB_TRX rows."
         if login_username.is_none() {
-            transactions.extend(registry.internal_transaction_snapshot());
+            transactions.extend(registry.show_internal_txn_list());
         }
         let transactions: Vec<_> = transactions
             .into_iter()
@@ -719,10 +710,7 @@ use tidb_charset::Collation;
         use tidb_datatype::Datum;
 
         if !self.has_process {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["PROCESS".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
         }
         let Some(provider) = self.data_lock_waits.as_ref().map(std::sync::Arc::clone) else {
             return Ok(Vec::new());
@@ -750,12 +738,7 @@ use tidb_charset::Collation;
             waits
                 .iter()
                 .map(|wait| {
-                    tidb_keydecoder::decode_key(&wait.key, catalog)
-                        .inspect_err(|error| {
-                            ctx.logger().warn("decode key failed", &[tidb_logutil::zap_error(error.to_string())]);
-                        })
-                        .ok()
-                        .and_then(|decoded| serde_json::to_vec(&decoded).ok())
+                    decoded_key_info(ctx, &wait.key, catalog)
                         .map(Datum::Bytes)
                         .unwrap_or(Datum::Null)
                 })
@@ -912,15 +895,7 @@ use tidb_charset::Collation;
                             let key_info = if item.key.is_empty() || !needs_key_info {
                                 Datum::Null
                             } else {
-                                tidb_keydecoder::decode_key(
-                                    &item.key,
-                                    catalog.expect("requested key metadata"),
-                                )
-                                .inspect_err(|error| {
-                                    ctx.logger().warn("decode key failed", &[tidb_logutil::zap_error(error.to_string())]);
-                                })
-                                .ok()
-                                .and_then(|decoded| serde_json::to_vec(&decoded).ok())
+                                decoded_key_info(ctx, &item.key, catalog.expect("requested key metadata"))
                                 .map(|json| {
                                     Datum::String(StringDatum::new(json, Collation::DEFAULT))
                                 })
@@ -964,16 +939,13 @@ use tidb_charset::Collation;
             return Ok(Vec::new());
         }
         if !self.process_scoped {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["PROCESS".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
         }
         // Go `infoschema.GetPDServerInfo`, whose per-member failures are
         // warnings.
         let mut warnings: Vec<String> = Vec::new();
         let pd_servers = match &self.cluster_topology {
-            Some(topology) => topology.pd_servers(&mut warnings),
+            Some(topology) => topology.get_pd_server_info(&mut warnings),
             None => Ok(Vec::new()),
         };
         for warning in &warnings {
@@ -1011,16 +983,24 @@ use tidb_charset::Collation;
             (self.process_scoped, "PROCESS", ServerInfoType::SystemInfo)
         };
         if !allowed {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&[name.to_owned().into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied(name.to_owned())));
         }
         let extractors = [extractor
             .and_then(tidb_planner::memtable_predicate_extractor::MemTableExtractor::as_cluster_table)
             .cloned()
             .unwrap_or_default()];
         self.cluster_server_info_rows(ctx, tp, &extractors)
+    }
+}
+
+/// `KEY_INFO` of a locked key: what the key decodes to, as JSON.
+fn decoded_key_info(ctx: &crate::StmtContext, key: &[u8], catalog: &SessionExtendedInfoSchema) -> Option<Vec<u8>> {
+    match tidb_keydecoder::decode_key(key, catalog) {
+        Ok(decoded) => serde_json::to_vec(&decoded).ok(),
+        Err(error) => {
+            ctx.logger().warn("decode key failed", &[tidb_logutil::zap_error(error.to_string())]);
+            None
+        }
     }
 }
 
@@ -1112,20 +1092,7 @@ impl tidb_kv::Client for LocalTiDbCopClient {
         }
         let dag = tidb_proto::tipb::DagRequest::decode(metadata.data.as_deref().unwrap_or_default())
             .map_err(|error| error.to_string())?;
-        let ranges: Vec<_> = metadata
-            .key_ranges
-            .as_ref()
-            .map(|ranges| {
-                ranges
-                    .first_partition_ranges()
-                    .iter()
-                    .map(|range| tidb_proto::coprocessor::KeyRange {
-                        start: range.start_key.as_bytes().to_vec().into(),
-                        end: range.end_key.as_bytes().to_vec().into(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let ranges: Vec<_> = crate::cluster_peer::cop_key_ranges(metadata);
         let ctx = tidb_sessionctx::StmtContext::for_query().with_time_zone(self.zone.clone());
         let mut builder = crate::coprocessor::PBPlanBuilder::new(&ctx, &ranges);
         // Go `buildErrorResponse`'s `OtherError`, which copr reports as
@@ -1308,10 +1275,7 @@ impl ClusterTablesRetriever {
         }
         // CLUSTER_INFO: Go `memtableRetriever.retrieve` needs PROCESS.
         if !self.viewer.process_scoped {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["PROCESS".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
         }
         self.viewer.cluster_info_rows(ctx)
     }

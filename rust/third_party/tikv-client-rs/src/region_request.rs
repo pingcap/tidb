@@ -511,23 +511,15 @@ impl RegionRequestRuntimeStats {
     }
 
     pub fn command_rpc_count(&self, command: CommandType) -> u32 {
-        self.inner
-            .lock()
-            .expect("region request stats lock poisoned")
-            .rpc_stats
-            .iter()
-            .find(|stats| stats.command == command)
-            .map_or(0, |stats| stats.count)
+        self.of_command(command).map_or(0, |stats| stats.count)
     }
 
     pub fn command_rpc_duration(&self, command: CommandType) -> Duration {
-        self.inner
-            .lock()
-            .expect("region request stats lock poisoned")
-            .rpc_stats
-            .iter()
-            .find(|stats| stats.command == command)
-            .map_or(Duration::ZERO, |stats| stats.consume)
+        self.of_command(command).map_or(Duration::ZERO, |stats| stats.consume)
+    }
+
+    fn of_command(&self, command: CommandType) -> Option<RpcRuntimeStats> {
+        self.rpc_stats().into_iter().find(|stats| stats.command == command)
     }
 
     pub fn rpc_stats(&self) -> Vec<RpcRuntimeStats> {

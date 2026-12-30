@@ -113,14 +113,9 @@ pub fn execute_set_role(
             "SET ROLE requires a server front end with a privilege registry",
         ));
     }
-    let account = ctx
-        .session_vars()
-        .user
-        .as_deref()
-        .map(|user| (user.auth_username.clone(), user.auth_hostname.clone()))
-        .ok_or_else(|| {
-            DriverError::unsupported("CURRENT_USER requires a session with an authenticated identity")
-        })?;
+    let account = account::own_account(
+        ctx.session_vars().user.as_deref().map(|user| (user.auth_username.as_str(), user.auth_hostname.as_str())),
+    )?;
     let checker = ctx.privilege_manager();
     let granted = |roles: &[tidb_ast::RoleIdentity]| -> Result<Vec<(String, String)>, DriverError> {
         roles
@@ -141,11 +136,11 @@ pub fn execute_set_role(
             })
             .collect()
     };
-    let active = match &stmt.selection {
-        tidb_ast::SetRoleSelection::None => Vec::new(),
-        tidb_ast::SetRoleSelection::All => checker.get_all_roles(&account.0, &account.1),
-        tidb_ast::SetRoleSelection::Default => checker.get_default_roles(&account.0, &account.1),
-        tidb_ast::SetRoleSelection::AllExcept(excluded) => {
+    let active = match &stmt.set_role_opt {
+        tidb_ast::SetRoleStmtType::None => Vec::new(),
+        tidb_ast::SetRoleStmtType::All => checker.get_all_roles(&account.0, &account.1),
+        tidb_ast::SetRoleStmtType::Default => checker.get_default_roles(&account.0, &account.1),
+        tidb_ast::SetRoleStmtType::AllExcept(excluded) => {
             let excluded = granted(excluded)?;
             checker
                 .get_all_roles(&account.0, &account.1)
@@ -153,7 +148,7 @@ pub fn execute_set_role(
                 .filter(|role| !excluded.contains(role))
                 .collect()
         }
-        tidb_ast::SetRoleSelection::Roles(roles) => granted(roles)?,
+        tidb_ast::SetRoleStmtType::Regular(roles) => granted(roles)?,
     };
     ctx.session_vars_mut().active_roles = std::sync::Arc::new(active);
     Ok(())
@@ -179,7 +174,7 @@ pub fn broadcast(
         }),
         ..Default::default()
     };
-    let (time_zone_name, time_zone_offset) = ctx.location().dag_zone();
+    let (time_zone_name, time_zone_offset) = ctx.location().zone();
     let dag_req = tipb::DagRequest {
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),

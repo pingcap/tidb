@@ -31,7 +31,7 @@ use crate::service::{
     DEFAULT_MV_PURGE_TASK_TIMEOUT, DEFAULT_MV_REFRESH_TASK_CONCURRENCY_RATIO, DEFAULT_MV_REFRESH_TASK_TIMEOUT,
     DEFAULT_MV_TASK_RETRY_BASE, DEFAULT_MV_TASK_RETRY_MAX, DEFAULT_SERVER_REFRESH_INTERVAL,
 };
-use crate::task_handler::SessionPool;
+use crate::service_helper::SessionPool;
 use crate::time_proxy::{mvs_now, unix_milli};
 
 /// Go `Config`: how an [`MVService`] is built. Durations are nanoseconds.

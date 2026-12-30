@@ -47,7 +47,6 @@ pub mod server;
 pub mod session;
 pub mod stats;
 pub mod stmtsummary;
-pub mod summary;
 pub mod telemetry;
 /// Go `pkg/timer/metrics`.
 pub mod timer;

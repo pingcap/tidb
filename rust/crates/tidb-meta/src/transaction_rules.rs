@@ -26,15 +26,14 @@ pub fn split_range_int64_max(count: i64) -> Vec<(String, String)> {
 /// ranges using between one and fifteen independent snapshots. The callback is
 /// serialized exactly as Go's `mu.Lock` region, while decoding and scanning
 /// remain concurrent.
-pub fn iter_all_tables<S, C, F>(
-    store: &S,
+pub fn iter_all_tables<C, F>(
+    store: &dyn tidb_kv::kv_storage::Storage,
     start_ts: u64,
     concurrency: i32,
     cancelled: &C,
     visit: F,
 ) -> Result<()>
 where
-    S: MetaSnapshotStore,
     C: Fn() -> bool + Sync,
     F: FnMut(&TableInfo) -> Result<()> + Send,
 {
@@ -48,7 +47,7 @@ where
     // starting the corresponding worker.
     let snapshots: Vec<_> = (0..concurrency)
         .map(|_| {
-            let mut snapshot = store.snapshot(start_ts);
+            let mut snapshot = SnapshotReader(store.get_snapshot(start_ts));
             snapshot.mark_internal_meta_request();
             snapshot
         })
@@ -65,13 +64,11 @@ where
                     tidb_codec::encode_bytes(&mut logical_start, range_start.as_bytes());
                     let mut logical_end = b"DB:".to_vec();
                     tidb_codec::encode_bytes(&mut logical_end, range_end.as_bytes());
-                    let encoded_start = tidb_tablecodec::table_key::encode_meta_key_prefix(&logical_start);
-                    let encoded_end = tidb_tablecodec::table_key::encode_meta_key_prefix(&logical_end);
 
-                    snapshot.iterate_range(
-                        &encoded_start,
-                        &encoded_end,
-                        &mut |encoded_key, encoded_value| {
+                    crate::transaction::meta_structure(&mut snapshot).iterate_hash_with_bounded_key(
+                        &logical_start,
+                        &logical_end,
+                        &mut |database_key, field, encoded_value| {
                             // An error from another worker cancels this worker;
                             // the originating error remains the one returned.
                             if stop.load(Ordering::Acquire) {
@@ -80,17 +77,10 @@ where
                             if cancelled() {
                                 return Err(MetaError::Cancelled);
                             }
-                            // Go deliberately skips malformed unrelated keys
-                            // inside the bounded raw range.
-                            let Ok((database_key, field)) =
-                                tidb_tablecodec::table_key::decode_meta_key(encoded_key)
-                            else {
-                                return Ok(());
-                            };
                             if !field.starts_with(key::TABLE_PREFIX.as_bytes()) {
                                 return Ok(());
                             }
-                            let database_id = key::parse_db_key(&database_key)?;
+                            let database_id = key::parse_db_key(database_key)?;
                             let table = value::parse_table_info(encoded_value, database_id)?;
                             let mut callback = callback.lock().map_err(|_| {
                                 MetaError::Storage("IterAllTables callback mutex poisoned".into())

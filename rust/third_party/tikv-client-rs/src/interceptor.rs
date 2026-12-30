@@ -589,6 +589,7 @@ mod tests {
             &self,
             _: &crate::proto::tikvpb::tikv_client::TikvClient<crate::go::transport::Channel>,
             _: std::time::Duration,
+            _: &str,
         ) -> Result<Box<dyn Any>> {
             unreachable!("interceptor unit test does not use transport dispatch")
         }

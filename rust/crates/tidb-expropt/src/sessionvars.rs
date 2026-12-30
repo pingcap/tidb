@@ -59,7 +59,7 @@ pub trait SessionVars: Any + Send + Sync {
     }
     /// Go `getHintResourceGroupName(vars)`: the statement's resource group,
     /// a `RESOURCE_GROUP()` hint's first.
-    fn hint_resource_group_name(&self) -> String {
+    fn get_hint_resource_group_name(&self) -> String {
         String::new()
     }
     /// Go `SessionVars.SetUserVarVal` (and `SetStringUserVar`, whose
@@ -99,19 +99,19 @@ pub trait SessionVars: Any + Send + Sync {
         None
     }
     /// Go `SessionVars.SequenceState.UpdateState(sequenceID, value)`.
-    fn update_sequence_state(&self, sequence_id: i64, value: i64) {
+    fn update_state(&self, sequence_id: i64, value: i64) {
         let _ = (sequence_id, value);
     }
     /// Go `SessionVars.SequenceState.GetLastValue(sequenceID)`: the value
     /// `NEXTVAL` last returned in this session, if any.
-    fn sequence_last_value(&self, sequence_id: i64) -> Option<i64> {
+    fn get_last_value(&self, sequence_id: i64) -> Option<i64> {
         let _ = sequence_id;
         None
     }
     /// Go `StatementContext.GetOrStoreStmtCache(StmtSafeTSCacheKey, minSafeTS)`: the
     /// min SafeTS the statement stored first, storing `min_safe_ts` when it
     /// stored none.
-    fn get_or_store_stmt_safe_ts(&self, min_safe_ts: u64) -> u64 {
+    fn get_or_store_stmt_cache(&self, min_safe_ts: u64) -> u64 {
         min_safe_ts
     }
     /// Go `StmtCtx.FTSFunctionIsUsed = true`, set where `FTS_MATCH_WORD()`

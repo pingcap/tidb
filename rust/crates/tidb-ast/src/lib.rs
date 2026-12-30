@@ -223,6 +223,17 @@ pub fn path_name(path: &[Name]) -> &str {
     path.last().map_or("", |part| part.as_str())
 }
 
+/// The schema and name a table path writes, as Go's `ast.TableName` holds
+/// them once `handleTableName` has filled an unwritten schema.
+#[must_use]
+pub fn schema_and_name<'a>(path: &'a [Name], default_schema: &'a str) -> (&'a str, &'a str) {
+    let schema = match path {
+        [.., schema, _] if !schema.is_empty() => schema.as_str(),
+        _ => default_schema,
+    };
+    (schema, path_name(path))
+}
+
 pub mod ast_errors;
 #[path = "stmt/admin.rs"]
 mod admin;
@@ -247,6 +258,8 @@ mod flush;
 mod format;
 /// Go `index_full_text.go`.
 pub mod index_full_text;
+mod functions;
+pub use functions::TimeUnitType;
 mod label;
 pub use label::RECOMMEND_INDEX_STMT_LABEL;
 #[path = "stmt/load_data.rs"]
@@ -285,17 +298,18 @@ mod transaction;
 mod user;
 mod util;
 mod visitor;
+pub(crate) use visitor::visitable;
 
 pub use admin::{
     AdminAlterDdlJobOption, AdminAlterDdlJobsStmt, AdminBindingControlKind, AdminCheckHandleRange,
     AdminCheckStmt, AdminChecksumStmt, CleanupTableLockStmt, AdminDdlJobControlKind,
-    AdminDdlJobControlStmt, AdminPlanCacheScope, AdminRecoverIndexStmt, AdminReloadKind,
+    AdminDdlJobControlStmt, StatementScope, AdminRecoverIndexStmt, AdminReloadKind,
     AdminShowDdlJobQueriesStmt, AdminShowDdlJobsStmt, AdminShowNextRowIdStmt, AdminShowSlowMode,
     AdminShowSlowStmt, AdminShowSlowTopScope, AdminStmt, BdrRole, DropStatsStmt, GrantLevel,
     ObjectTypeType, GrantPrivilege, GrantProxyStmt, GrantRoleStmt, GrantStmt, LoadStatsStmt,
     PlanReplayerStmt, PlanReplayerTarget, RevokeRoleStmt, RevokeStmt, };
 pub use analyze::{
-    AnalyzeIncrementalStmt, AnalyzeOption, AnalyzeOptionKind, AnalyzeTableStmt, AnalyzeTarget,
+    AnalyzeOption, AnalyzeOptionType, AnalyzeTableStmt, AnalyzeTarget,
     HistogramOperation,
 };
 pub use base::{IntoSourceBytes, NodeBox, NodeText};
@@ -321,7 +335,7 @@ pub use flush::{FlushLogType, FlushStmt, FlushStmtType};
 pub use format::RestoreContext;
 use tidb_parser_format::RestoreFlags;
 pub use load_data::{
-    ColumnOrUserVar, LoadDataFields, LoadDataLines, LoadDataOnDuplicate, LoadDataOption,
+    ColumnOrUserVar, LoadDataFields, LoadDataLines, LoadDataOption,
     LoadDataStmt,
 };
 pub use masking::{
@@ -344,7 +358,7 @@ pub use mview::{
     RefreshMaterializedViewObserveType, RefreshMaterializedViewStmt,
     CANCEL_MATERIALIZED_VIEW_REFRESH_JOB_COMMAND,
 };
-use tidb_parser_opcode::Op;
+pub use tidb_parser_opcode::Op;
 pub use affinity_table_group::{
     CreateAffinityTableGroupStmt, DropAffinityTableGroupStmt, RepairAffinityTableGroupStmt,
 };
@@ -358,7 +372,7 @@ pub use resource_group::{
     AddQueryWatchStmt, AlterResourceGroupStmt, CreateResourceGroupStmt, DropQueryWatchStmt,
     DropResourceGroupStmt, QueryWatchOption, QueryWatchRemoveTarget, QueryWatchTextOption,
     ResourceGroupBackgroundOption, ResourceGroupBurstable, ResourceGroupOption,
-    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayAction,
+    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayActionOption,
     ResourceGroupRunawayOption, ResourceGroupRunawayRule, ResourceGroupRunawayWatch,
 };
 pub use select::*;
@@ -367,8 +381,8 @@ pub use sequence::{
     JobSequenceOption, SequenceOption,
 };
 pub use session::{
-    DefaultRoleSelection, RoleIdentity, SessionStmt, SetDefaultRoleStmt, SetPasswordStmt,
-    SetRoleSelection, SetRoleStmt,
+    RoleIdentity, SessionStmt, SetDefaultRoleStmt, SetPasswordStmt,
+    SetRoleStmt, SetRoleStmtType,
 };
 pub use set::{
     SetResourceGroupStmt, SetSessionStatesStmt, SetStmt, VariableAssignment, SET_CHARSET,
@@ -387,7 +401,7 @@ pub use user::{
     UserSpec,
 };
 pub use util::{back_quote, push_name_path, redact_url, INVALID_URL_PLACEHOLDER, REDACTED_VALUE};
-pub use visitor::{any_expr, Visitable, Visitor, VisitorRef};
+pub use visitor::{any_expr, any_node, Visitable, Visitor, VisitorRef};
 
 /// Parser payload for an optional `BINARY` modifier.
 ///
@@ -612,146 +626,20 @@ pub enum PrepareSource {
     Var(String),
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum Stmt {
+    Query(child),
+    Dml(child),
+    Ddl(child),
+    Admin(child),
+    Session(child),
+});
 
-impl crate::Visitable for Stmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Query(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Dml(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Ddl(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Admin(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Session(field_0) => {
-                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(leaf TransactionMode);
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Query(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Dml(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Ddl(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Admin(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::Session(field_0) => {
-                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for TransactionMode {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::Optimistic => {}
-            Self::Pessimistic => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::Optimistic => {}
-            Self::Pessimistic => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for PrepareSource {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Sql(field_0) => {
-                let _ = field_0;
-            }
-            Self::Var(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Sql(field_0) => {
-                let _ = field_0;
-            }
-            Self::Var(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-// END GENERATED AST VISITOR IMPLEMENTATIONS
+crate::visitable!(enum PrepareSource {
+    Sql(_),
+    Var(_),
+});
 
 // Source-package unit-test ports (`pkg/parser/ast` Go tests). Sibling crates
 // register their `tests_<area>` modules the same way. Parser-driven Restore

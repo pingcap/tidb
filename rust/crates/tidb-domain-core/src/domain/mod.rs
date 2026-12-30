@@ -18,7 +18,6 @@
 //! sessions hold, is the parent module.
 
 pub mod ddl_notifier;
-mod meta_snapshot_store;
 mod ru_stats_writer;
 pub mod workload_learning;
 pub mod plan_replayer_owner;
@@ -36,21 +35,21 @@ pub mod stats_maintenance;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
-use tidb_datatype::{wrap_str_in_single_quotes, DatumRow as _};
+use tidb_datatype::{wrap_in_single_quotes, DatumRow as _};
+use tidb_variable::session_vars::PartitionPruneMode;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{Datelike, Timelike, Utc};
+use chrono::Utc;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_infoschema_isvalidator::SchemaValidator;
-use tidb_terror::MysqlError;
 use tidb_table::table_from_meta::TableAutoIds;
 use tidb_ddl::worker::ClusterDdl;
 use tidb_domain::global_sysvars::GlobalSysvars;
-use tidb_stats_handle_syncload::stats_watch::SharedStats;
+use tidb_stats_handle_syncload::stats_watch::{LoadedItem, SharedStats};
 use tidb_sessmgr::ProcessRegistry;
 use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_privilege::PrivilegeRegistry;
@@ -69,18 +68,19 @@ use crate::util::is_analyze_table_sql;
 
 /// The node's lock-wait reader for `DATA_LOCK_WAITS`.
 pub struct ClusterDataLockWaits {
-    transactions: Arc<dyn ClusterTransactions>,
+    store: Arc<dyn tidb_kv::kv_storage::Storage>,
 }
 
-/// The node's client of the cluster's TiFlash stores.
-pub struct ClusterTiFlashClient {
-    /// The node's transactions, which reach TiFlash.
-    pub transactions: Arc<dyn ClusterTransactions>,
-}
+/// The store as Go's executors assert it (`store.(helper.Storage)`) before
+/// they send a request to a TiFlash store.
+pub struct ClusterTiFlashClient(pub Arc<dyn tidb_kv::kv_storage::Storage>);
 
 impl tidb_kv::tiflash_client::TiFlashClient for ClusterTiFlashClient {
     fn get_tiflash_system_table(&self, address: &str, sql: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-        self.transactions.get_tiflash_system_table(address, sql, timeout)
+        self.0
+            .as_helper_storage()
+            .ok_or_else(|| "Get tiflash system tables can only run with tikv compatible storage".to_owned())?
+            .get_tiflash_system_table(address, sql, timeout)
     }
 
     fn compact(
@@ -90,11 +90,14 @@ impl tidb_kv::tiflash_client::TiFlashClient for ClusterTiFlashClient {
         request: tikv_client::proto::kvrpcpb::CompactRequest,
         timeout: Duration,
     ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
-        self.transactions.compact(ctx, address, request, timeout)
+        self.0
+            .as_helper_storage()
+            .ok_or_else(|| tikv_client::Error::StringError(tidb_kv::tiflash_client::COMPACT_NEEDS_TIKV.to_owned()))?
+            .compact(ctx, address, request, timeout)
     }
 
     fn keyspace_id(&self) -> u32 {
-        self.transactions.keyspace_id()
+        self.0.get_codec().context_keyspace_id().unwrap_or(tikv_client::tikv::NULLSPACE_ID)
     }
 }
 
@@ -215,18 +218,18 @@ impl SessionSizeReads<'_> {
 }
 
 /// Go `buildInTableIDsString`.
-fn in_table_ids(ids: &[i64]) -> String {
+fn build_in_table_ids_string(ids: &[i64]) -> String {
     let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
     format!("table_id in ({})", ids.join(","))
 }
 
 impl SessionSizeReads<'_> {
     /// Go `getRowCountTables`.
-    fn read_row_counts(&self, ids: &[i64]) -> Result<Vec<(i64, u64)>, String> {
+    fn get_row_count_tables(&self, ids: &[i64]) -> Result<Vec<(i64, u64)>, String> {
         let sql = if ids.is_empty() {
             "select table_id, count from mysql.stats_meta".to_owned()
         } else {
-            format!("select table_id, count from mysql.stats_meta where {}", in_table_ids(ids))
+            format!("select table_id, count from mysql.stats_meta where {}", build_in_table_ids_string(ids))
         };
         Ok(self
             .rows(&sql)?
@@ -236,7 +239,7 @@ impl SessionSizeReads<'_> {
     }
 
     /// Go `getColLengthTables`.
-    fn read_column_lengths(&self, ids: &[i64]) -> Result<Vec<(TableHistId, u64)>, String> {
+    fn get_col_length_tables(&self, ids: &[i64]) -> Result<Vec<(TableHistId, u64)>, String> {
         // Signals that mysql.stats_histograms is about to be read, letting tests
         // assert that TABLE_ROWS-only queries skip this read. See issue #69818.
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/statistics/handle/storage/getColLengthTables", &mut ());
@@ -246,7 +249,7 @@ impl SessionSizeReads<'_> {
         } else {
             format!(
                 "select table_id, hist_id, tot_col_size from mysql.stats_histograms where is_index = 0 and {}",
-                in_table_ids(ids)
+                build_in_table_ids_string(ids)
             )
         };
         Ok(self
@@ -272,9 +275,9 @@ impl TableStorageStatsProvider for ClusterTableStorageStatsProvider {
                 session_pool: pool.as_ref(),
             },
         };
-        let table_rows = source.read_row_counts(physical_ids)?;
+        let table_rows = source.get_row_count_tables(physical_ids)?;
         let column_lengths = if need_col_length {
-            source.read_column_lengths(physical_ids)?
+            source.get_col_length_tables(physical_ids)?
         } else {
             Vec::new()
         };
@@ -362,17 +365,26 @@ impl ClusterApproximateTableCountProvider {
         table_name: &str,
         partition_name: &str,
     ) -> (f64, bool) {
-        match self.transactions.record_region_stats(ctx, tid) {
+        let Some((store, pd_cli)) = self
+            .transactions
+            .store()
+            .as_helper_storage()
+            .and_then(|store| Some((store, store.get_pd_http_client()?)))
+        else {
+            return (0.0, false);
+        };
+        let stats = tidb_pdhelper::load_record_region_stats(ctx, &pd_cli, store.get_codec(), tid);
+        match tidb_kv::driver::tikv_store::block_on_store_runtime(stats).and_then(|stats| stats) {
             // If this table is not small, we directly use the count from PD,
             // since for a small table, it's possible that it's data is in the
             // same region with part of another large table. Thus, we use the
             // number of the regions of the table's table KV to decide whether
             // the table is small.
-            Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
+            Ok(stats) if stats.count > 2 => (stats.storage_keys as f64, true),
             // Otherwise, we use count(*) to calc it's size, since it's very
             // small, the table data can be filled in no more than 2 regions.
-            Ok(Some(_)) => self.count_table_rows(ctx, db_name, table_name, partition_name),
-            Ok(None) | Err(_) => (0.0, false),
+            Ok(_) => self.count_table_rows(ctx, db_name, table_name, partition_name),
+            Err(_) => (0.0, false),
         }
     }
 
@@ -651,7 +663,13 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
                     continue;
                 }
                 if !analyzed {
-                    self.stats.publish_empty_column(item.table_id, item.id, &table);
+                    // Go: a fake column for the pseudo estimation; otherwise
+                    // the load is asked for again though the column has not
+                    // been analyzed.
+                    if let Some(info) = table.find_column_by_id(item.id) {
+                        let empty = tidb_stats::empty_column(item.table_id, table.pk_is_handle, info);
+                        self.stats.update_cached_item(item.table_id, LoadedItem::Column(empty), requested.full_load);
+                    }
                     continue;
                 }
             }
@@ -681,7 +699,9 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
                 // contribute to read latency.
                 tidb_stats_handle_metrics::READ_STATS_HISTOGRAM
                     .observe(started.elapsed().as_millis() as f64);
-                self.stats.update_item(item.table_id, loaded, &table);
+                if let Some(loaded) = LoadedItem::new(&loaded, item.table_id, &table) {
+                    self.stats.update_cached_item(item.table_id, loaded, requested.full_load);
+                }
             }
         }
         // The domain publication above is authoritative for every session.
@@ -691,7 +711,18 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
 
 impl tidb_kv::lock_waits::DataLockWaitsProvider for ClusterDataLockWaits {
     fn lock_waits(&self) -> Result<Vec<tidb_kv::lock_waits::DataLockWait>, String> {
-        self.transactions.lock_waits().map(|entries| {
+        // Go `dataLockWaitsTableRetriever.initialize`.
+        let mut entries = self.store.get_lock_waits()?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks").is_none() {
+            let resolving = self.store.as_helper_storage().map(|store| store.resolving()).unwrap_or_default();
+            entries.extend(resolving.into_iter().map(|lock| tidb_proto::KvrpcWaitForEntry {
+                txn: lock.txn_id,
+                wait_for_txn: lock.lock_txn_id,
+                key: lock.key,
+                ..tidb_proto::KvrpcWaitForEntry::default()
+            }));
+        }
+        Ok({
             entries
                 .into_iter()
                 .map(|entry| tidb_kv::lock_waits::DataLockWait {
@@ -870,8 +901,8 @@ pub struct Domain {
     workload_learning_worker: std::sync::OnceLock<workload_learning::WorkloadLearningWorker>,
     /// Go `TelemetryLoop`'s goroutine.
     telemetry_worker: std::sync::OnceLock<telemetry::TelemetryWorker>,
-    /// Go `Domain.store`, used for retryable metadata transactions.
-    pub meta_store: std::sync::OnceLock<Arc<dyn tidb_meta::MetaStore>>,
+    /// Go `Domain.store`.
+    pub store: std::sync::OnceLock<Arc<dyn tidb_kv::kv_storage::Storage>>,
     /// The DDL job history reader `ADMIN SHOW DDL JOBS` uses.
     pub ddl_job_history_store:
         std::sync::OnceLock<Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>,
@@ -1156,7 +1187,7 @@ impl Domain {
         // later keyspace's domain does not take the slot over. PD keeps one
         // external timestamp per cluster, so only the configured keyspace
         // writes it: for every other keyspace it is a process variable.
-        let external_timestamp = Arc::new(ClusterExternalTimestamp(Arc::clone(&transactions)));
+        let external_timestamp = Arc::new(ClusterExternalTimestamp(transactions.kv_storage()));
         if global_vars.vardef().is_per_keyspace() {
             global_vars.set_external_timestamp_provider(external_timestamp);
         } else {
@@ -1210,13 +1241,15 @@ impl Domain {
             let transactions = transactions.clone();
             let data = catalog.data.clone();
             move |value| {
-                use tidb_kv::storage::KvStorage;
                 let bytes = tidb_variable::varsutil::parse_byte_size(value).map(|(bytes, _)| bytes)
                     .or_else(|| value.parse::<u64>().ok()).ok_or_else(|| "invalid schema cache size".to_owned())?;
-                let key = tidb_structure::encode_string_data_key(tidb_tablecodec::table_key::META_PREFIX, tidb_meta::key::SCHEMA_CACHE_SIZE);
-                crate::cluster_transactions::ClusterKvStorage(transactions.clone()).run_in_new_write_txn(
-                    tidb_kv::INTERNAL_TXN_DDL, tidb_kv::TxnWriteLevel::META_MUTATOR, &mut |_, txn| txn.set(key.clone().into(), bytes.to_string().into_bytes())
-                ).map_err(|error| error.to_string())?;
+                let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL);
+                tidb_kv::run_in_new_txn(&ctx, transactions.store(), true, |_, txn| {
+                    tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn))
+                        .set_schema_cache_size(bytes)?;
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())?;
                 if bytes > 0 { data.set_cache_capacity(bytes); }
                 Ok(())
             }
@@ -1225,7 +1258,7 @@ impl Domain {
         let stats_usage = Arc::new(tidb_stats_handle_usage::StatsUsageHandle::new());
         stats_usage.start_worker();
         let data_lock_waits = Arc::new(ClusterDataLockWaits {
-            transactions: Arc::clone(&transactions),
+            store: transactions.kv_storage(),
         });
         let (expensive_query_exit, expensive_query_exited) = tidb_goruntime::chan::unbounded();
         let approximate_table_counts = Arc::new(ClusterApproximateTableCountProvider::new(
@@ -1294,7 +1327,7 @@ impl Domain {
             ru_stats_writer: std::sync::OnceLock::new(),
             workload_learning_worker: std::sync::OnceLock::new(),
             telemetry_worker: std::sync::OnceLock::new(),
-            meta_store: std::sync::OnceLock::new(),
+            store: std::sync::OnceLock::new(),
             ddl_job_history_store: std::sync::OnceLock::new(),
             auto_analyze_worker: std::sync::OnceLock::new(),
             stop_auto_analyze: std::sync::atomic::AtomicBool::new(false),
@@ -1391,11 +1424,7 @@ impl Domain {
         let prune_mode = get(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE)?;
         Ok(tidb_stats_handle_autoanalyze_refresher::RefreshParameters {
             auto_analyze_ratio: get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO)?,
-            prune_mode: if prune_mode.eq_ignore_ascii_case("static") {
-                tidb_stats_handle_autoanalyze_priorityqueue::PartitionPruneMode::Static
-            } else {
-                tidb_stats_handle_autoanalyze_priorityqueue::PartitionPruneMode::Dynamic
-            },
+            prune_mode: PartitionPruneMode::from_str_value(&prune_mode),
             start_time: get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_START_TIME)?,
             end_time: get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_END_TIME)?,
             max_concurrency: get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_CONCURRENCY)?
@@ -1473,7 +1502,7 @@ impl Domain {
             .global_vars
             .get(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE)
             .map_err(|error| format!("{error:?}"))?;
-        let is_dynamic_mode = prune_mode.eq_ignore_ascii_case("dynamic");
+        let is_dynamic_mode = PartitionPruneMode::from_str_value(&prune_mode) == PartitionPruneMode::Dynamic;
         let Some(partition) = table.get_partition_info() else {
             return handle.table_json(database_name, table, table.id);
         };
@@ -1775,7 +1804,6 @@ impl Domain {
     pub fn start_ru_stats_writer<S>(
         self: &Arc<Self>,
         opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
-        timeout: Duration,
     ) where
         S: tidb_store_driver_txn::transaction::StoreClient
             + tikv_client::pd_resource_group::controller::ResourceGroupProvider
@@ -1784,32 +1812,23 @@ impl Domain {
         if self.ru_stats_writer.get().is_some() {
             return;
         }
-        let deps = ru_stats_writer::ClusterRuStatsDeps::new(
-            opener,
-            self.advanced_sys_session_pool(),
-            timeout,
-        );
+        let deps = ru_stats_writer::ClusterRuStatsDeps::new(opener, self.advanced_sys_session_pool());
         let _ = self
             .ru_stats_writer
             .set(ru_stats_writer::RuStatsWriterWorker::start(self, deps));
     }
 
-    /// Installs the transactions over TiKV meta, which the DDL job history is
-    /// read through too.
-    pub fn install_meta_store<S>(
+    /// Sets Go `Domain.store`, which the DDL job history is read through too.
+    pub fn install_store<S>(
         &self,
         opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
-        timeout: Duration,
         ddl_session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     ) where
         S: tidb_store_driver_txn::transaction::StoreClient + 'static,
     {
-        let _ = self.meta_store.set(Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(
-            Arc::clone(&opener), timeout,
-        )));
-        // Go reads the DDL jobs through the same meta store.
+        let _ = self.store.set(Arc::clone(&opener) as Arc<dyn tidb_kv::kv_storage::Storage>);
         let _ = self.ddl_job_history_store.set(Arc::new(
-            ddl_job_history_store::ClusterDdlJobHistoryStore::new(opener, timeout, ddl_session_pool),
+            ddl_job_history_store::ClusterDdlJobHistoryStore::new(opener, ddl_session_pool),
         ));
     }
 
@@ -2540,9 +2559,9 @@ impl Domain {
 
     /// Go `Domain.GetSnapshotMeta(startTS)`: a meta reader over the store's
     /// snapshot at `start_ts`.
-    pub fn get_snapshot_meta(&self, start_ts: u64) -> Result<SnapshotMetaSnapshot, String> {
-        let snapshot = self.transactions.open_snapshot_at(start_ts, "default")?;
-        Ok(SnapshotMetaSnapshot::new(snapshot))
+    #[must_use]
+    pub fn get_snapshot_meta(&self, start_ts: u64) -> SnapshotMetaSnapshot {
+        SnapshotMetaSnapshot::new(self.transactions.store().get_snapshot(start_ts))
     }
 
     /// The process list of every connection this factory has open.
@@ -3179,23 +3198,6 @@ pub fn persist_column_stats_usage_batches(
     Ok(())
 }
 
-/// `value` as a TIMESTAMP in UTC.
-pub fn system_time_timestamp(value: SystemTime) -> Result<tidb_datatype::Time, String> {
-    let value: chrono::DateTime<chrono::Utc> = value.into();
-    tidb_datatype::Time::from_date_checked(
-        value.year(),
-        i32::try_from(value.month()).expect("month fits in i32"),
-        i32::try_from(value.day()).expect("day fits in i32"),
-        i32::try_from(value.hour()).expect("hour fits in i32"),
-        i32::try_from(value.minute()).expect("minute fits in i32"),
-        i32::try_from(value.second()).expect("second fits in i32"),
-        0,
-        tidb_datatype::TimeType::Timestamp,
-        6,
-    )
-    .map_err(|error| error.to_string())
-}
-
 pub(crate) fn stats_delta_table(catalog: &SessionExtendedInfoSchema, physical_id: i64) -> Option<(String, Option<i64>)> {
     let table = catalog.physical_table_info_by_id(physical_id)?;
     let table = table.read();
@@ -3231,66 +3233,6 @@ impl Domain {
     /// Go `Domain.InfoSyncer().GetSessionManager()`: the node's process registry.
     pub fn session_manager(&self) -> Arc<dyn tidb_sessmgr::processinfo::SessionManager> {
         Arc::new(self.processes.clone())
-    }
-}
-
-/// The node's global ID allocator (Go `meta.GenGlobalIDs`).
-pub struct ClusterGlobalIds {
-    /// The node's transactions.
-    pub transactions: Arc<dyn ClusterTransactions>,
-    /// The node's global system variables.
-    pub global_vars: GlobalSysvars,
-}
-
-impl std::fmt::Debug for ClusterGlobalIds {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ClusterGlobalIds")
-    }
-}
-
-impl GlobalIdGenerator for ClusterGlobalIds {
-    fn gen_global_id(&self) -> Result<i64, tidb_driver_error::DriverError> {
-        // Go `allocateTableID`'s `kv.WithInternalSourceType(ctx,
-        // kv.InternalTxnCacheTable)`.
-        let source = tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_CACHE_TABLE),
-            ..Default::default()
-        };
-        let allocate_once = || -> Result<i64, MysqlError> {
-            let snapshot = self
-                .transactions
-                .open_snapshot("default")
-                .map_err(MysqlError::unknown)?;
-            snapshot.set_request_source(&source);
-            let read_ts = snapshot.start_ts();
-            let (id, mutation) = tidb_ddl_jobsubmit::reserve_global_id(
-                &mut SnapshotMetaSnapshot::new(snapshot),
-            )
-            .map_err(|error| MysqlError::unknown(error.to_string()))?;
-            self.transactions.commit_optimistic_mutations(
-                vec![mutation],
-                read_ts,
-                "default",
-                tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions {
-                    request_source: Some(source.clone()),
-                    ..crate::session_transaction::restricted_transaction_options(&self.global_vars)
-                },
-            )?;
-            Ok(id)
-        };
-        let mut attempt = 0;
-        loop {
-            match allocate_once() {
-                Err(error) if error.code == 9007 && attempt + 1 < tidb_kv::MAX_RETRY_COUNT => {
-                    tidb_kv::back_off(attempt);
-                    attempt += 1;
-                }
-                result => {
-                    return result.map_err(tidb_driver_error::DriverError::from)
-                }
-            }
-        }
     }
 }
 
@@ -3342,7 +3284,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
         use tidb_stats_handle_autoanalyze_exec::{
             get_auto_analyze_parameters, parse_auto_analyze_ratio, AutoAnalyzeSessionContext,
         };
-        use tidb_stats_handle_autoanalyze_priorityqueue::{PartitionPruneMode, QueueSession};
+        use tidb_stats_handle_autoanalyze_priorityqueue::QueueSession;
         let mut session = None;
         tidb_stats_handle_util::call_with_sctx(
             self.session_pool.as_ref(),
@@ -3354,11 +3296,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
                 let locked = tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
                 session = Some(QueueSession {
                     locked_tables: locked.into_iter().collect(),
-                    prune_mode: if AutoAnalyzeSessionContext::partition_prune_mode(sctx).eq_ignore_ascii_case("static") {
-                        PartitionPruneMode::Static
-                    } else {
-                        PartitionPruneMode::Dynamic
-                    },
+                    prune_mode: PartitionPruneMode::from_str_value(&AutoAnalyzeSessionContext::partition_prune_mode(sctx)),
                     auto_analyze_ratio: parse_auto_analyze_ratio(ratio),
                     analyze_version: i32::try_from(tidb_stats_handle_util::StatsSessionContext::analyze_version(sctx))?,
                     current_ts: tidb_stats_handle_util::get_start_ts(sctx)?,
@@ -3403,7 +3341,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
             .map(|database| database.id)
             .collect();
         tidb_meta::transaction::iter_all_tables(
-            &meta_snapshot_store::ClusterMetaSnapshotStore(factory.transactions.as_ref()),
+            factory.transactions.store(),
             current_ts,
             (tidb_cpu::get_cpu_count() / 2) as i32,
             &|| false,
@@ -3478,8 +3416,8 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         table: &str,
         partitions: &[String],
     ) -> Result<i64, String> {
-        let schema = wrap_str_in_single_quotes(schema);
-        let table = wrap_str_in_single_quotes(table);
+        let schema = wrap_in_single_quotes(schema);
+        let table = wrap_in_single_quotes(table);
         let sql = if partitions.is_empty() {
             format!(
                 "SELECT TIMESTAMPDIFF(SECOND, start_time, CURRENT_TIMESTAMP) FROM mysql.analyze_jobs WHERE table_schema = {schema} AND table_name = {table} AND state = 'failed' AND partition_name = '' ORDER BY id DESC LIMIT 1"
@@ -3487,7 +3425,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         } else {
             let partitions = partitions
                 .iter()
-                .map(|partition| wrap_str_in_single_quotes(partition))
+                .map(|partition| wrap_in_single_quotes(partition))
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
@@ -3513,14 +3451,14 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         table: &str,
         partitions: &[String],
     ) -> Result<i64, String> {
-        let schema = wrap_str_in_single_quotes(schema);
-        let table = wrap_str_in_single_quotes(table);
+        let schema = wrap_in_single_quotes(schema);
+        let table = wrap_in_single_quotes(table);
         let predicate = if partitions.is_empty() {
             "partition_name = ''".to_owned()
         } else {
             let partitions = partitions
                 .iter()
-                .map(|partition| wrap_str_in_single_quotes(partition))
+                .map(|partition| wrap_in_single_quotes(partition))
                 .collect::<Vec<_>>()
                 .join(",");
             format!("partition_name IN ({partitions})")
@@ -3601,27 +3539,19 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
     }
 }
 
-struct ClusterExternalTimestamp(Arc<dyn ClusterTransactions>);
+struct ClusterExternalTimestamp(Arc<dyn tidb_kv::kv_storage::Storage>);
 impl std::fmt::Debug for ClusterExternalTimestamp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ClusterExternalTimestamp")
     }
 }
 
-/// Go `kv.RunInNewTxn(sctx.GetStore(), ..., m.GenGlobalID())`: one id from
-/// meta's global allocator, in its own transaction on the session's store
-/// (the local temporary table DDL's ids, `newTemporaryTableFromTableInfo`).
-pub trait GlobalIdGenerator: Send + Sync {
-    /// One id from meta's global allocator.
-    fn gen_global_id(&self) -> Result<i64, tidb_driver_error::DriverError>;
-}
-
 impl tidb_variable::vars::ExternalTimestampProvider for ClusterExternalTimestamp {
     fn get(&self) -> Result<u64, String> {
-        self.0.external_timestamp(None)
+        self.0.get_oracle().get_external_timestamp()
     }
     fn set(&self, ts: u64) -> Result<(), String> {
-        self.0.external_timestamp(Some(ts)).map(|_| ())
+        self.0.get_oracle().set_external_timestamp(ts)
     }
 }
 
@@ -3805,7 +3735,7 @@ impl TiDBTableValues {
                 session,
                 tidb_kv::INTERNAL_TXN_SYS_VAR,
                 "SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?",
-                &[tidb_sqlescape::SqlArg::String(name.as_bytes())],
+                &[tidb_sqlescape::SqlArg::string(name.as_bytes())],
             )
         })?;
         tidb_domain::sysvar_cache::tidb_table_value(name, &rows).map_err(|error| error.to_string())
@@ -3828,9 +3758,9 @@ impl TiDBTableValues {
                     &[],
                     "REPLACE INTO mysql.tidb (variable_name, variable_value, comment) VALUES (%?, %?, %?)",
                     &[
-                        tidb_sqlescape::SqlArg::String(name.as_bytes()),
-                        tidb_sqlescape::SqlArg::String(value.as_bytes()),
-                        tidb_sqlescape::SqlArg::String(comment.as_bytes()),
+                        tidb_sqlescape::SqlArg::string(name.as_bytes()),
+                        tidb_sqlescape::SqlArg::string(value.as_bytes()),
+                        tidb_sqlescape::SqlArg::string(comment.as_bytes()),
                     ],
                 )
                 .map(drop)

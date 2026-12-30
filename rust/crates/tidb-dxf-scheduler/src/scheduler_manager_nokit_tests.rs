@@ -23,6 +23,7 @@ use tidb_dxf::{
     TASK_STATE_PAUSING, TASK_STATE_PENDING, TASK_STATE_REVERTED, TASK_STATE_REVERTING, TASK_STATE_SUCCEED, TASK_TYPE_EXAMPLE,
 };
 use tidb_dxf_storage::StorageError;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 
 use super::Manager;

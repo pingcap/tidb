@@ -12,6 +12,7 @@ description = "TiDB domain: Go pkg/domain's Domain and the cluster services it o
 test-util = []
 
 [dependencies]
+tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-util = { path = "../tidb-util" }
 arc-swap = "1.9.2"
 tidb-goruntime = { path = "../tidb-goruntime" }
@@ -121,6 +122,7 @@ serde_json.workspace = true
 workspace = true
 
 [dev-dependencies]
+prometheus = { version = "0.14", default-features = false }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-planner-init = { path = "../tidb-planner-init" }

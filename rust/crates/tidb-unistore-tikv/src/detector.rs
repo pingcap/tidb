@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tidb_unistore_lockwaiter::WaitForEntry;
+use tidb_proto::deadlock::WaitForEntry;
 
 /// Go `diagnosticContext`: the key and resource-group tag carried into the
 /// wait chain for diagnostics.
@@ -87,6 +87,7 @@ impl TxnKeyHashPair {
             key: self.diag_ctx.key.clone(),
             resource_group_tag: self.diag_ctx.resource_group_tag.clone(),
             wait_for_txn: self.txn,
+            ..WaitForEntry::default()
         }
     }
 }
@@ -158,6 +159,7 @@ impl Detector {
                     key_hash,
                     resource_group_tag: diag_ctx.resource_group_tag.clone(),
                     wait_for_txn,
+                    ..WaitForEntry::default()
                 });
                 Some(err)
             }
@@ -328,7 +330,7 @@ impl Detector {
 #[cfg(test)]
 mod tests {
     use super::{Detector, DiagnosticContext};
-    use tidb_unistore_lockwaiter::WaitForEntry;
+    use tidb_proto::deadlock::WaitForEntry;
     use std::time::Duration;
 
     fn diag(key: &str, tag: &str) -> DiagnosticContext {

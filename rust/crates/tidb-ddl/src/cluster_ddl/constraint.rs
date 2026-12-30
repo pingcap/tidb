@@ -132,10 +132,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
         let (job, constraint_name) = {
             let stored = stored.read();
-            let constraint = stored
-                .constraints
-                .iter_deref()
-                .find(|constraint| constraint.read().name.lowercase() == name.go_to_lower())
+            let constraint = stored.find_constraint_info_by_name(&name.go_to_lower())
                 .ok_or_else(|| tidb_dbterror::ERR_CONSTRAINT_NOT_FOUND.gen_with_stack_by_args(&[name.into()]))?;
             let constraint_name = constraint.read().name.clone();
             (self.table_job(action, &schema, &stored), constraint_name)
@@ -306,7 +303,7 @@ pub(super) fn on_alter_check_constraint(
                 constraint.write().state = SchemaState::PUBLIC;
             }
             // Go's switch has no default: the job stays as it is.
-            _ => return Ok(action_step(job_only_write(active.job.id, Vec::new()))),
+            _ => return Ok(super::add_index::waiting_step(&active.job)),
         }
     } else {
         constraint.write().enforced = enforced;
@@ -413,8 +410,7 @@ fn verify_remain_records_for_check_constraint(
     let rows = txn
         .session()
         .pool
-        .exec_restricted_sql(&sql)
-        .map_err(|error| DdlPlanError::from(tidb_ddl_build::foreign_key::refusal(error)))?;
+        .exec_restricted_sql(&sql)?;
     if !rows.is_empty() {
         return Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED
             .gen_with_stack_by_args(&[constraint.read().name.lowercase().into()])

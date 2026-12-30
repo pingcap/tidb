@@ -20,7 +20,7 @@ use tidb_execdetails::ruv2_metrics::RUV2Metrics;
 use tidb_kv::store_type::StoreType;
 use tidb_planner::common_plans::{ExplainRuOperatorResult, ExplainRuResult};
 use tidb_planner::flat_plan::{FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree};
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_physicalop::shuffle::PartitionSplitterType;
 use tidb_expr::expression::Expression;
@@ -945,7 +945,7 @@ pub(crate) fn statement_ru_join_contract_for_plan(plan: &PhysicalPlan) -> Option
         }
         _ => return None,
     };
-    (join_type != LogicalJoinType::FullOuter).then_some(contract)
+    (join_type != JoinType::FullOuter).then_some(contract)
 }
 
 fn index_join_contract(join: &PhysicalIndexJoin, key_slots: usize) -> StatementRuJoinContract<'_> {

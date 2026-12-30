@@ -115,10 +115,14 @@ pub fn append_eof_packet(payload: &mut Vec<u8>, options: &ResultSetOptions) {
         );
         return;
     }
+    append_eof(payload, options.protocol_41.then_some([options.warnings, options.status_flags]));
+}
+
+/// Go `writeEOF`'s payload for a peer without `CLIENT_DEPRECATE_EOF`.
+pub(crate) fn append_eof(payload: &mut Vec<u8>, warnings_and_status: Option<[u16; 2]>) {
     payload.push(EOFHeader);
-    if options.protocol_41 {
-        payload.extend_from_slice(&options.warnings.to_le_bytes());
-        payload.extend_from_slice(&options.status_flags.to_le_bytes());
+    for word in warnings_and_status.into_iter().flatten() {
+        payload.extend_from_slice(&word.to_le_bytes());
     }
 }
 

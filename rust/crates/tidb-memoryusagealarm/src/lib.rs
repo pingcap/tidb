@@ -1120,9 +1120,9 @@ mod tests {
                 ("affected rows", "0"),
             ])
         );
-        info.redact_sql = tidb_parser::RedactMode::Marker;
+        info.redact_sql = tidb_parser::RedactionMode::Marker;
         assert_eq!(fields(&info, true)[6].1, "select * from table where `a` > ‹1›");
-        info.redact_sql = tidb_parser::RedactMode::Disabled;
+        info.redact_sql = tidb_parser::RedactionMode::Disabled;
 
         info.info = "\0".repeat(1024 * 9);
         let cut = &fields(&info, true)[6].1;

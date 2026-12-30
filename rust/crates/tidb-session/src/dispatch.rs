@@ -33,7 +33,7 @@ use tidb_driver_error::DriverError;
 pub(crate) use tidb_executor::compiler::explain::variant_name;
 use crate::record_set::{PendingExecution, PendingQuery, QueryTransactionEnd};
 use crate::{
-    statement_kind_of, Session, StatementKind, StmtOutput, WarningLevel,
+    statement_class_of, Session, StatementClass, StmtOutput,
 };
 
 /// The `SELECT <exprs>` whose execution is Go `buildDo`'s Projection over a
@@ -471,10 +471,7 @@ impl MdlTableLocks<'_> {
 /// Go `plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, name.O)`.
 fn view_invalid(catalog: &tidb_infoschema::SessionExtendedInfoSchema, (db, view): &(String, String)) -> DriverError {
     let db_name = catalog.schema_by_name(db).map_or_else(|| db.clone(), |db| db.read().name.original().to_owned());
-    let view_name = match catalog.shared_table_in(db, view) {
-        Some(tidb_infoschema::TableEntry::View(view)) => view.read().name.original().to_owned(),
-        _ => view.clone(),
-    };
+    let view_name = catalog.shared_table_in(db, view).map_or_else(|| view.clone(), |entry| entry.stored_name());
     DriverError::from(tidb_plannererrors::ERR_VIEW_INVALID.gen_with_stack_by_args(&[db_name.into(), view_name.into()]))
 }
 
@@ -551,7 +548,7 @@ fn update_schema(
                     new.id != old.id || new.update_ts != old.update_ts
                 }
             }
-            (Sequence(new), Some(Sequence(old))) => new.id != old.id,
+            (Sequence(new), Some(Sequence(old))) => new.meta.read().id != old.meta.read().id,
             _ => true,
         };
         let new_id = match entry.as_ref() {
@@ -589,10 +586,7 @@ fn update_schema(
                 if index.state != tidb_model::SchemaState::PUBLIC {
                     continue;
                 }
-                let found = old
-                    .indices
-                    .iter_deref()
-                    .find(|old_index| old_index.read().name.lowercase() == index.name.lowercase())
+                let found = old.find_index_by_name(index.name.lowercase())
                     .map(|old_index| old_index.read().id);
                 if found != Some(index.id) {
                     let copy = copy.get_or_insert_with(|| new.clone_like_go());
@@ -606,10 +600,7 @@ fn update_schema(
                 if column.state != tidb_model::SchemaState::PUBLIC {
                     continue;
                 }
-                let old_column = old
-                    .columns
-                    .iter_deref()
-                    .find(|old_column| old_column.read().name.lowercase() == column.name.lowercase());
+                let old_column = tidb_model::find_column_info(&old.columns, column.name.lowercase());
                 if old_column.is_some_and(|old_column| old_column.read().id != column.id) {
                     tidb_log::info(
                         "public column changed",
@@ -664,6 +655,16 @@ fn has_new_column_id(old: &tidb_model::TableInfo, new: &tidb_model::TableInfo) -
         col.state == tidb_model::SchemaState::PUBLIC && !public(old, col.id)
     })
 }
+
+/// Go `plannererrors.ErrAsOf.FastGenWithCause`.
+pub(crate) fn as_of_error(cause: &str) -> DriverError {
+    DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
+}
+
+/// Go `staleReadProcessor`'s refusals of a stale read in a transaction, and
+/// of one after `SET TRANSACTION READ ONLY AS OF`.
+const AS_OF_IN_TXN: &str = "as of timestamp can't be set in transaction.";
+const AS_OF_OVER_TXN_READ_TS: &str = "can't use select as of while already set transaction as of";
 
 /// Go `staleReadProcessor.OnSelectTable`'s refusal of a statement naming two
 /// different instants.
@@ -758,30 +759,6 @@ impl Session {
                 assert_eq!((ts >> 18) / 1000, value.int() as u64, "different tso");
             }
         }
-        // Go `executor.newLockCtx`: process start time plus the statement's
-        // timeout (`getMaxExecutionDeadline`, Go `ExecStmt.getMaxExecutionTime`).
-        let dml_ms = self.vars.dml_max_execution_time();
-        let max_ms = match stmt {
-            Stmt::Query(_) => {
-                if self.stmt_hints.has_max_execution_time { self.stmt_hints.max_execution_time }
-                else { self.vars.max_execution_time() }
-            }
-            Stmt::Dml(dml) if dml_ms > 0 => {
-                let exempt = tidb_executor::stmt_ctx_build::ResetContextOfStmt::dml_timeout_exempt(self);
-                let batch = match dml.as_ref() {
-                    DmlStmt::Insert(_) => exempt.batch_insert,
-                    DmlStmt::Delete(_) => exempt.batch_delete,
-                    _ => false,
-                };
-                if exempt.all || batch { 0 } else { dml_ms }
-            }
-            _ => 0,
-        };
-        let max_execution_deadline = (max_ms > 0).then(|| {
-            let elapsed = self.statement_observation.as_ref().map_or(std::time::Duration::ZERO, |obs| obs.started.elapsed());
-            std::time::SystemTime::now() - elapsed + std::time::Duration::from_millis(max_ms)
-        });
-        self.statement_kv_context.update(|kv_context| kv_context.max_execution_deadline = max_execution_deadline);
         tidb_executor::adapter::check_no_delay_snapshot_writes(self, stmt)?;
         self.check_local_temporary_ddl(stmt)?;
         if matches!(stmt, Stmt::Ddl(_)) && !self.ddl_preserves_transaction(stmt) {
@@ -1009,6 +986,7 @@ impl Session {
     /// Parses and runs one statement (Go `session.ExecuteStmt` after `Parse`).
     pub fn execute_statement(&mut self, sql: &str) -> Result<StmtOutput, DriverError> {
         let stmt = self.parse_at_statement_boundary(sql)?;
+        self.check_optimized_stmt(sql, &stmt)?;
         self.execute_parsed_statement(sql, stmt, None, BroughtPlan::None)
     }
 
@@ -1021,7 +999,8 @@ impl Session {
         sql: &str,
     ) -> Result<StmtOutput, DriverError> {
         self.begin_text_statement_boundary(&stmt);
-        self.execute_parsed_statement(sql, stmt, None, BroughtPlan::None)
+        self.check_optimized_stmt(sql, &stmt)
+            .and_then(|()| self.execute_parsed_statement(sql, stmt, None, BroughtPlan::None))
             .map_err(|error| self.redact_exec_error(error))
     }
 
@@ -1109,13 +1088,14 @@ impl Session {
             check_compile = true;
         });
 
-        let opened = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, digest, column_infos, .. }| {
+        let opened = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, binding_hints, physical, digest, column_infos, .. }| {
             self.hints_from_cached_plan = cache_hit;
+            self.statement_handles.binding_hints = binding_hints.cloned();
             self.apply_set_var_hints(statement)?;
-            self.activate_statement_resource_group(statement);
+            self.activate_statement_resource_group();
             self.check_table_privilege_requests(prepared.privilege_requests())?;
             self.vars.statement_insert_id = 0;
-            self.statement_kind = StatementKind::Select;
+            self.statement_class = StatementClass::Select;
             self.statement_read_only = statement.is_read_only(true);
             // With autocommit off the read joins a transaction.
             self.begin_implicit_transaction()?;
@@ -1166,10 +1146,11 @@ impl Session {
     ) -> Result<PendingExecution, DriverError> {
         let mut used = false;
         let output = execution
-            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, .. }| {
+            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, binding_hints, physical, .. }| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
                 self.append_planning_warnings(execution.take_planning_warnings());
                 self.hints_from_cached_plan = execution.cache_hit();
+                self.statement_handles.binding_hints = binding_hints.cloned();
                 self.prepare_parsed_statement_with_optional_physical_plan(
                     sql,
                     statement.clone(),
@@ -1219,7 +1200,7 @@ impl Session {
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
     ) -> Result<StmtOutput, DriverError> {
         let output = execution
-            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, digest, preprocessed, .. }| {
+            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, binding_hints, physical, digest, preprocessed, .. }| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
                 // Go `GetPlanFromPlanCache`: `stmtCtx.SetPlanDigest` with the
                 // cache entry's digest, once the statement's context is reset.
@@ -1229,6 +1210,7 @@ impl Session {
                 }
                 self.append_planning_warnings(execution.take_planning_warnings());
                 self.hints_from_cached_plan = execution.cache_hit();
+                self.statement_handles.binding_hints = binding_hints.cloned();
                 self.statement_handles.staged_preprocess = self.cached_dml_preprocess(preprocessed, statement);
                 let output = self.execute_parsed_statement(
                     sql,
@@ -1324,12 +1306,8 @@ impl Session {
             let mut names = std::borrow::Cow::Borrowed(names);
             if let Stmt::Admin(admin) = stmt {
                 if let tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) = admin.as_ref() {
-                    let (db, table) = match purge.table.as_slice() {
-                        [table] => (String::new(), table.to_string()),
-                        [db, table] => (db.to_string(), table.to_string()),
-                        _ => (String::new(), String::new()),
-                    };
-                    names.to_mut().push((tidb_ast::lower_name(&db), tidb_ast::lower_name(&table)));
+                    let (db, table) = tidb_ast::schema_and_name(&purge.table, "");
+                    names.to_mut().push((tidb_ast::lower_name(db), tidb_ast::lower_name(table)));
                 }
             }
             // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`): a write
@@ -1518,7 +1496,7 @@ impl Session {
         };
         let (base_name, base_id, mlog_id) = {
             let info = base.read_meta();
-            let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+            let mlog_id = info.mlog_id();
             if info.state != tidb_model::SchemaState::PUBLIC || mlog_id == 0 {
                 return Ok(None);
             }
@@ -1576,10 +1554,7 @@ impl Session {
         let mut evaluated: Option<u64> = None;
         let mut resolved: Option<u64> = None;
         for expr in &visitor.taken {
-            let ts = match expr {
-                Some(expr) => self.calculate_as_of_ts_expr(expr)?,
-                None => 0,
-            };
+            let ts = self.parse_and_validate_as_of(expr.as_ref())?;
             if ts > 0 && resolved.is_none() {
                 resolved = Some(ts);
             }
@@ -1598,15 +1573,11 @@ impl Session {
         let ts = resolved.expect("at least one as-of expression");
         if self.vars.txn_read_ts() != 0 {
             if let Some(provider) = &self.snapshot_schema_provider {
-                provider(ts, self.current_resource_group(), false)?;
+                provider(ts, self.current_resource_group())?;
             }
             self.vars.use_txn_read_ts();
             self.cleanup_txn_read_ts();
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[
-                    "can't use select as of while already set transaction as of".into(),
-                ]),
-            ));
+            return Err(as_of_error(AS_OF_OVER_TXN_READ_TS));
         }
         let output = self.run_statement_as_of(ts, stripped, true);
         Some(output).transpose()
@@ -1651,9 +1622,7 @@ impl Session {
     ) -> Result<PendingExecution, DriverError> {
         let lasts = is_staleness && !self.is_autocommit();
         self.open_stale_transaction(ts, is_staleness, !self.is_autocommit())?;
-        self.running_as_of = true;
         let outcome = self.execute_parsed_statement_inner("", stripped, None, None, BroughtPlan::None);
-        self.running_as_of = false;
         match outcome {
             Ok(PendingExecution::Query(mut query)) => {
                 query.transaction_end = if self.is_autocommit() || self.vars.snapshot_ts() != 0 {
@@ -1694,8 +1663,7 @@ impl Session {
         sql: &str,
         compiled: Option<&mut crate::identity::CompiledStmt>,
     ) -> Result<crate::OpenedStatement, DriverError> {
-        self.begin_statement_execution(sql)?;
-        self.begin_text_statement_boundary(&stmt);
+        self.begin_statement(sql, &stmt);
         // Go `Compile`'s `CountStmtNode`, once the query is planned.
         let count = self.stmt_node_count(&stmt);
         let result =
@@ -1756,6 +1724,13 @@ impl Session {
         result
     }
 
+    /// What Go's `planner.Optimize` asks of a statement before it plans it:
+    /// `allowInReadOnlyMode`, then `PlanBuilder.Build`'s `checkSEMStmt`.
+    pub(crate) fn check_optimized_stmt(&self, sql: &str, stmt: &Stmt) -> Result<(), DriverError> {
+        self.validate_statement_read_only_mode(stmt)?;
+        self.check_sem_stmt(sql, stmt)
+    }
+
     fn prepare_parsed_statement_compile_phase(
         &mut self,
         sql: &str,
@@ -1777,10 +1752,10 @@ impl Session {
         // compiles (an EXECUTE's prepared statement).
         self.stmt_ctx_shared
             .set_preserve_found_rows(self.vars.stmt_type_is_do || preserve_found_rows(&stmt));
-        self.check_sem_stmt(sql, &stmt)?;
-        self.validate_statement_read_only_mode(&stmt)?;
-        for warning in tidb_planner::optimize::filter_sem_restricted_hints(&mut stmt) {
-            self.append_warning(WarningLevel::Warning, 1105, warning);
+        // The connection checked the statement it compiles; what an EXECUTE
+        // runs is optimized and built here.
+        if prepared.is_some() {
+            self.check_optimized_stmt(sql, &stmt)?;
         }
         // Go's `Preprocess` walks the AST once per statement and answers
         // every table-shaped question from that pass (`preprocess.go`); the
@@ -1825,8 +1800,6 @@ impl Session {
         } else if !self.readonly_user_vars.is_empty() {
             self.readonly_user_vars = std::sync::Arc::default();
         }
-        self.validate_statement_in_txn(&stmt, self.server_status_in_trans())?;
-        self.validate_statement_read_only_in_staleness(&stmt)?;
         if self.vars.snapshot_ts() != 0
             && self.in_transaction()
             && self.historical_read_ts() != Some(self.vars.snapshot_ts())
@@ -1898,11 +1871,7 @@ impl Session {
             }
         }
         if scan.has_as_of && in_txn {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[
-                    "as of timestamp can't be set in transaction.".into(),
-                ]),
-            ));
+            return Err(as_of_error(AS_OF_IN_TXN));
         }
         self.statement_handles.preprocessed = true;
         if scan.has_as_of {
@@ -2185,10 +2154,9 @@ impl Session {
         compiled: ExecStmt,
         sql: &str,
     ) -> Result<crate::OpenedStatement, DriverError> {
-        let result = self.begin_statement_execution(sql).and_then(|()| {
-            self.reset_exec_stmt_for_retry(&compiled);
-            self.open_compiled_query(compiled, None)
-        });
+        self.begin_statement_execution(sql);
+        self.reset_exec_stmt_for_retry(&compiled);
+        let result = self.open_compiled_query(compiled, None);
         self.return_opened_record_set(result)
     }
 
@@ -2234,14 +2202,13 @@ impl Session {
         sql: &str,
     ) -> Result<StmtOutput, DriverError> {
         let compiled = *kept;
-        self.run_with_columns_using(sql, false, move |session| {
-            session.reset_exec_stmt_for_retry(&compiled);
-            let output = session.exec_compiled_dml(compiled, None)?;
+        self.begin_statement_execution(sql);
+        self.reset_exec_stmt_for_retry(&compiled);
+        let result = self.exec_compiled_dml(compiled, None).inspect(|_| {
             // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`.
-            let _ = session.statement_pool_chunk(&[]);
-            Ok(output)
-        })
-        .map(|(output, _)| output)
+            let _ = self.statement_pool_chunk(&[]);
+        });
+        self.finish_statement_execution(result)
     }
 
     // Go keys memory arbitration by StatementContext.SQLDigest's normalized
@@ -2252,7 +2219,7 @@ impl Session {
             // `begin_statement_execution` normalized this statement already.
             self.statement_normalized_sql
                 .take()
-                .unwrap_or_else(|| tidb_parser::normalize(sql, tidb_parser::RedactMode::Enabled))
+                .unwrap_or_else(|| tidb_parser::normalize(sql, tidb_parser::RedactionMode::Enabled))
         } else {
             String::new()
         };
@@ -2267,7 +2234,7 @@ impl Session {
             .vars
             .keys_examined
             .saturating_add(finished.load(std::sync::atomic::Ordering::Relaxed));
-        self.statement_in_select = self.statement_kind == StatementKind::Select;
+        self.statement_in_select = self.statement_class == StatementClass::Select;
     }
 
 
@@ -2341,14 +2308,7 @@ impl Session {
                 self.assert_txn_manager_info_schema(None);
             });
         }
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
-            self.record_assert("assertTxnManagerInRunStmt");
-            self.assert_txn_manager_info_schema(None);
-        });
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
-            self.record_assert("assertTxnManagerAfterBuildExecutor");
-            self.assert_txn_manager_info_schema(None);
-        });
+        self.assert_run_statement_path();
     }
 
     /// The current database one statement runs under, shared with the
@@ -2539,7 +2499,8 @@ impl Session {
         // variable, which is where Go applies it too: the optimizer installs
         // it, and expression rewriting -- the `@@x` reads below -- happens
         // after.
-        self.apply_set_var_hints(&stmt)?;
+        let handed_over = self.statement_handles.prepared_binding.take();
+        self.apply_set_var_hints(handed_over.as_deref().map_or(&stmt, |(_, origin)| origin))?;
         // Go first applies the statement's own StmtHints, then tries the
         // matched binding and applies that binding's StmtHints before
         // optimizing the replacement tree. Prepared execution has already
@@ -2563,41 +2524,42 @@ impl Session {
             privileges_checked,
             warnings_start,
         };
-        let (binding, origin, bound) = match (matched, self.statement_handles.prepared_binding.take()) {
+        match (matched, handed_over) {
             (Some(mut binding), _) => match binding.statement.take() {
-                Some(bound) => (binding, stmt, bound),
-                None => return self.compile_and_execute(run, stmt, Some(&binding), select_plan, dml_plan),
+                Some(bound) => self.compile_with_binding(run, stmt, bound, &binding, select_plan, dml_plan),
+                None => self.compile_and_execute(run, stmt, Some(&binding), select_plan, dml_plan),
             },
             (None, Some(handed_over)) => {
                 let (binding, origin) = *handed_over;
-                (binding, origin, stmt)
+                self.compile_with_binding(run, origin, stmt, &binding, select_plan, dml_plan)
             }
-            (None, None) => return self.compile_and_execute(run, stmt, None, select_plan, dml_plan),
-        };
-        // Go `optimizeNoCache` plans the statement with the binding's hints,
-        // and when they give no plan, as it was written.
-        let own_hints = match prepared {
-            None => {
-                let own_hints = self.stmt_hints.clone();
-                self.apply_set_var_hints(&bound)?;
-                Some(own_hints)
-            }
-            Some(_) => None,
-        };
-        let error = match self.compile_and_execute(run, bound, Some(&binding), select_plan, dml_plan) {
+            (None, None) => self.compile_and_execute(run, stmt, None, select_plan, dml_plan),
+        }
+    }
+
+    /// Go `optimizeNoCache` of `bound`, which `binding` rewrote from `origin`:
+    /// it is planned with the binding's hints, and when they give no plan, as
+    /// it was written.
+    #[inline(never)] // a frame of its own: seldom run beside its caller
+    fn compile_with_binding(
+        &mut self,
+        run: CompileInputs<'_>,
+        origin: Stmt,
+        bound: Stmt,
+        binding: &tidb_planner::optimize::SqlBinding,
+        select_plan: Option<RetainedSelectPlan<'_>>,
+        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+    ) -> Result<PendingExecution, DriverError> {
+        let own_hints = self.stmt_hints.clone();
+        self.apply_binding_hints(&bound, &binding.stmt_hints().hints)?;
+        let error = match self.compile_and_execute(run, bound, Some(binding), select_plan, dml_plan) {
             Err(error) if binding.pending() => error,
             result => return result,
         };
         for warning in binding.fail(&error) {
             self.append_sql_warning(warning);
         }
-        match own_hints {
-            Some(own_hints) => self.stmt_hints = own_hints,
-            None => {
-                self.stmt_hints = tidb_hint::StmtHints::default();
-                self.apply_set_var_hints(&origin)?;
-            }
-        }
+        self.stmt_hints = own_hints;
         self.compile_and_execute(CompileInputs { non_prepared: None, ..run }, origin, None, None, None)
     }
 
@@ -2741,7 +2703,7 @@ impl Session {
         // Go applies the effective statement's RESOURCE_GROUP hint only
         // after binding selection.  Activating the original tree first can
         // leak its group (and warning) when a binding supplies another hint.
-        self.activate_statement_resource_group(&stmt);
+        self.activate_statement_resource_group();
         self.bind_variables(&mut stmt)?;
         self.try_add_extra_limit(&mut stmt);
         // Only an allocating INSERT sets it; every other statement reports 0.
@@ -2764,7 +2726,7 @@ impl Session {
         // With autocommit OFF a read or a write joins a transaction rather
         // than standing alone; DDL is left out because it commits the open
         // transaction instead of joining it.
-        if self.statement_kind != StatementKind::Other {
+        if self.statement_class.is_dml() || self.statement_class == StatementClass::Select {
             self.begin_implicit_transaction()?;
         }
         // Go's `CheckPrivilege` runs on the `visitInfo` the planner
@@ -2961,7 +2923,7 @@ impl Session {
     /// Go `ResetContextOfStmt`'s classification of a statement, `EXECUTE`'s
     /// prepared one included: its `In*Stmt` bits and `StmtCtx.IsReadOnly`.
     pub(crate) fn classify_statement(&mut self, stmt: &Stmt) {
-        self.statement_kind = statement_kind_of(stmt);
+        self.statement_class = statement_class_of(stmt);
         self.statement_read_only = stmt.is_read_only(true);
     }
 
@@ -3090,6 +3052,7 @@ impl Session {
                 None => return Ok(0),
             }
         };
+        self.validate_snapshot_read_ts(ts, true)?;
         self.snapshot_info_schema_at(ts)?;
         Ok(ts)
     }
@@ -3116,9 +3079,6 @@ impl Session {
         DriverError,
     > {
         use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
-        let as_of_error = |cause: &str| {
-            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
-        };
         if !reads_as_select(statement) || preprocessed.table_names.is_empty() {
             return Ok((None, None));
         }
@@ -3126,7 +3086,7 @@ impl Session {
         // transaction a protocol PREPARE plans under leaves clear.
         if self.server_status_in_trans() {
             if preprocessed.has_as_of {
-                return Err(as_of_error("as of timestamp can't be set in transaction."));
+                return Err(as_of_error(AS_OF_IN_TXN));
             }
             return Ok((None, None));
         }
@@ -3136,14 +3096,11 @@ impl Session {
         }
         let mut tables = tables.into_iter();
         // The first table evaluates the processor.
-        let stmt_ts = match tables.next().flatten() {
-            Some(expr) => self.calculate_as_of_ts_expr(&expr)?,
-            None => 0,
-        };
+        let stmt_ts = self.parse_and_validate_as_of(tables.next().flatten().as_ref())?;
         // Go `evaluateFromStmtTSOrSysVariable`.
         let txn_read_ts = self.vars.use_txn_read_ts();
         if txn_read_ts > 0 && stmt_ts > 0 {
-            return Err(as_of_error("can't use select as of while already set transaction as of"));
+            return Err(as_of_error(AS_OF_OVER_TXN_READ_TS));
         }
         let (ts, evaluator) = if stmt_ts > 0 {
             (stmt_ts, Some(SnapshotTsEvaluator::AsOf))
@@ -3164,10 +3121,7 @@ impl Session {
         };
         // Every later table names the statement's instant.
         for expr in tables {
-            let table_ts = match expr {
-                Some(expr) => self.calculate_as_of_ts_expr(&expr)?,
-                None => 0,
-            };
+            let table_ts = self.parse_and_validate_as_of(expr.as_ref())?;
             if table_ts != stmt_ts {
                 return Err(different_as_of_time());
             }
@@ -3180,7 +3134,7 @@ impl Session {
 
     /// Go `GetSessionSnapshotInfoSchema`: the information schema at `ts`,
     /// the one `@@tx_read_ts` or `tidb_snapshot` already loaded when it is
-    /// that instant's. The store refuses a future ts.
+    /// that instant's.
     fn snapshot_info_schema_at(&mut self, ts: u64) -> Result<SessionExtendedInfoSchema, DriverError> {
         if let Some((selected, catalog)) = &self.snapshot_schema {
             if *selected == ts {
@@ -3190,7 +3144,7 @@ impl Session {
         let provider = self.snapshot_schema_provider.clone().ok_or_else(|| {
             DriverError::unsupported("stale reads require the store's snapshot schema provider")
         })?;
-        provider(ts, self.current_resource_group(), false)
+        provider(ts, self.current_resource_group())
     }
 
     /// Takes what the statement an EXECUTE runs kept from its PREPARE: the
@@ -3215,11 +3169,8 @@ impl Session {
         evaluator: tidb_planner::plan_cache_utils::SnapshotTsEvaluator,
     ) -> Result<u64, DriverError> {
         use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
-        let as_of_error = |cause: &str| {
-            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
-        };
         if self.server_status_in_trans() {
-            return Err(as_of_error("as of timestamp can't be set in transaction."));
+            return Err(as_of_error(AS_OF_IN_TXN));
         }
         let stmt_ts = match evaluator {
             SnapshotTsEvaluator::AsOf => unreachable!("the statement's own AS OF is evaluated with it"),
@@ -3228,7 +3179,7 @@ impl Session {
         };
         // Go `evaluateFromStmtTSOrSysVariable`.
         if self.vars.use_txn_read_ts() > 0 {
-            return Err(as_of_error("can't use select as of while already set transaction as of"));
+            return Err(as_of_error(AS_OF_OVER_TXN_READ_TS));
         }
         Ok(stmt_ts)
     }
@@ -3273,9 +3224,7 @@ impl Session {
         })?;
         // Go `CalculateTsWithReadStaleness`: `now + readStaleness`, clamped
         // by `CalAppropriateTime` between it and `now` at the stores' min
-        // SafeTS (`GetStmtMinSafeTime`; zero without a store). A read above
-        // the SafeTS is validated when its snapshot opens
-        // (`ValidateSnapshotReadTS`).
+        // SafeTS (`GetStmtMinSafeTime`; zero without a store).
         let staleness_ms = i64::try_from(seconds.unsigned_abs().saturating_mul(1000)).unwrap_or(i64::MAX);
         let now_physical = tikv_client::oracle::extract_physical(now_ts);
         let min_physical = now_physical.saturating_sub(staleness_ms).max(0);
@@ -3285,7 +3234,12 @@ impl Session {
             .map_or(0, |provider| provider(&tidb_config::tikvcfg::get_txn_scope_from_config()));
         let safe_physical = tikv_client::oracle::extract_physical(min_safe_ts);
         let read_physical = safe_physical.clamp(min_physical, now_physical);
-        Ok(tikv_client::oracle::compose_ts(read_physical, 0))
+        let read_ts = tikv_client::oracle::compose_ts(read_physical, 0);
+        // Above the min safe ts it is not known to be safe to read.
+        if read_physical > safe_physical {
+            self.validate_snapshot_read_ts(read_ts, true)?;
+        }
+        Ok(read_ts)
     }
 }
 

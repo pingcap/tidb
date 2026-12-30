@@ -525,9 +525,9 @@ impl StringSet {
         result
     }
 
-    /// Returns original values from `right` whose lower/upper-case form is in
-    /// this set.
-    pub fn intersection_with_case(&self, right: &Self, to_lower: bool) -> Self {
+    /// Go `StringSet.IntersectionWithLower`: the values of `right` whose
+    /// lower-case (or upper-case) form is in this set.
+    pub fn intersection_with_lower(&self, right: &Self, to_lower: bool) -> Self {
         let mut result = Self::new([] as [GoString; 0]);
         let mut ascii = Vec::new();
         for original in &right.values {
@@ -1253,11 +1253,11 @@ mod tests {
             malformed.clone(),
         ]);
         let lower = StringSet::new(["abc", "i", "��"]);
-        assert_eq!(lower.intersection_with_case(&original, true), original);
+        assert_eq!(lower.intersection_with_lower(&original, true), original);
 
         let original = StringSet::new([GoString::from("abC"), GoString::from("ſ"), malformed]);
         let upper = StringSet::new(["ABC", "S", "��"]);
-        assert_eq!(upper.intersection_with_case(&original, false), original);
+        assert_eq!(upper.intersection_with_lower(&original, false), original);
     }
 
     #[test]

@@ -44,14 +44,6 @@ fn install_import_node(
     ))));
 }
 
-/// Starts the convergence node: wide SQL over cluster storage and cluster
-/// accounts, served on the MySQL port.
-pub fn run_cluster_session_node(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
-    let spill_storage = crate::open_spill_storage(&config)?;
-    let memory_arbitrator = crate::MemoryArbitratorAuthority::open(&config)?;
-    run_cluster_session_node_with_spill(config, spill_storage, memory_arbitrator.arbitrator())
-}
-
 /// Go `realtikvtest.CreateMockStoreAndDomainAndSetup`: the node's store and
 /// domain over a running cluster, as `BootstrapSession` leaves them (the DXF
 /// loop started), without the MySQL listener, the status port or the GC
@@ -115,9 +107,7 @@ pub(crate) fn brie_node(
     authority: &tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
 ) -> Arc<dyn tidb_executor::brie::BrieNode> {
     Arc::new(crate::brie_node::TikvBrieNode::new(
-        authority.tikv_store().clone(),
         authority.transaction_opener(),
-        Arc::new(tidb_copr::cop_client::CopClient::new(authority.transport_factory())),
         Arc::clone(&stack.factory),
     ))
 }
@@ -168,7 +158,7 @@ pub(crate) fn setup_auto_id_service(
 
 use tidb_go_net::join_host_port;
 
-pub(crate) fn run_cluster_session_node_with_spill(
+pub(crate) fn run_cluster_session_node(
     config: NodeConfig,
     spill_storage: Arc<tidb_spill_storage::SpillStorage>,
     memory_arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,

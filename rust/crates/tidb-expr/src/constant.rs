@@ -128,26 +128,15 @@ impl Constant {
     ) -> Result<std::borrow::Cow<'_, FieldType>, EvalError> {
         if let Some(marker) = self.param_marker {
             let order = usize::try_from(marker.order)
-                .map_err(|_| EvalError::Unsupported("unbound prepared parameter"))?;
+                .map_err(|_| EvalError::ParamIndexExceedParamCounts)?;
             return Ok(std::borrow::Cow::Owned(
-                tidb_datatype::infer_param_type_from_datum(&ctx.param_value(order)?),
+                tidb_datatype::infer_param_type_from_datum(&ctx.get_param_value(order)?),
             ));
         }
         self.ret_type
             .as_deref()
             .map(std::borrow::Cow::Borrowed)
             .ok_or(EvalError::Unsupported("constant has no result type"))
-    }
-
-    /// Evaluates Go's typed Constant entrypoint in its current result domain.
-    /// Typed evaluation reads the raw deferred value; generic Eval's ConvertTo
-    /// would incorrectly fit decimal shape and alter conversion diagnostics.
-    pub fn eval_typed_on_row(
-        &self,
-        ctx: &dyn crate::Columns,
-        row: tidb_chunk::row::Row<'_>,
-    ) -> Result<Datum, EvalError> {
-        self.eval_typed_as_on_row(ctx, row, self.get_type(ctx)?.eval_type())
     }
 
     /// Calls the requested typed entrypoint, which can differ from this
@@ -163,8 +152,8 @@ impl Constant {
         // `GetType` over `ParamMarker.GetUserVar`), so it is read once.
         let (field, value) = if let Some(marker) = self.param_marker {
             let order = usize::try_from(marker.order)
-                .map_err(|_| EvalError::Unsupported("unbound prepared parameter"))?;
-            let value = ctx.param_value(order)?;
+                .map_err(|_| EvalError::ParamIndexExceedParamCounts)?;
+            let value = ctx.get_param_value(order)?;
             // A number's inferred type is its own: neither NULL nor hybrid,
             // so its value is its `EvalInt` or `EvalReal`.
             match (target, &value) {
@@ -236,7 +225,7 @@ impl Constant {
                 _ => Err(EvalError::Unsupported("constant is not in its real domain")),
             },
             EvalType::String => Ok(Datum::String(tidb_datatype::StringDatum::new(
-                value.sql_bytes().map_err(|_| {
+                value.to_bytes().map_err(|_| {
                     EvalError::Unsupported("constant cannot be converted to string")
                 })?,
                 field
@@ -358,10 +347,10 @@ impl Constant {
             let order = usize::try_from(marker.order).map_err(|_| {
                 (
                     self.value.clone(),
-                    EvalError::Unsupported("unbound prepared parameter"),
+                    EvalError::ParamIndexExceedParamCounts,
                 )
             })?;
-            ctx.param_value(order)
+            ctx.get_param_value(order)
                 .map_err(|error| (self.value.clone(), error))?
         } else if let Some(deferred) = self.deferred_expr.as_deref() {
             evaluate_deferred(deferred).map_err(|error| (self.value.clone(), error))?
@@ -514,12 +503,7 @@ impl<C: crate::Columns + ?Sized> tidb_context::ConversionWarningAppender
 {
     fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
         let warning = warning.to_sql_error();
-        self.0.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
+        self.0.append_sql_warn(tidb_context::SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, &warning));
     }
 }
 
@@ -561,11 +545,11 @@ mod tests {
             None
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
             self.0
                 .get(order)
                 .cloned()
-                .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+                .ok_or(EvalError::ParamIndexExceedParamCounts)
         }
     }
 

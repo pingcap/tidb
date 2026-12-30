@@ -222,7 +222,7 @@ impl NativeCopStore for MockCopStore {
         Ok(())
     }
 
-    fn backoff_lock_fast(
+    fn backoff_with_max_sleep_txn_lock_fast(
         &self,
         _backoffer: &CopBackoffer,
         _max_sleep_ms: u64,
@@ -665,7 +665,10 @@ fn test_store_batch_cop_rpc_timeout() {
         worker.handle(task).unwrap();
         store.sent(|sent| sent.timeout)[0]
     };
-    let per_task = CopRuntimeConfig::default().default_timeout;
+    let per_task = Duration::from_secs(90);
+    tidb_config::config_tree::config::update_global(|config| {
+        config.tikv_client.copr_req_timeout = per_task.as_nanos() as i64;
+    });
     // TiKV runs a serial store batch under the top task's deadline.
     assert_eq!(timeout_for(true, 0), per_task * 4);
     assert_eq!(timeout_for(true, 500), Duration::from_secs(2));
@@ -994,7 +997,7 @@ fn visibility_failures_keep_gos_codes() {
 /// Go `ingestctrl.TestDoChecksumWithTikv` through `checksum.Executor.Execute`:
 /// the worker backoffer must receive the executor's per-request variables.
 #[test]
-fn test_do_checksum_with_tikv() {
+fn a_backoffer_shares_the_requests_variables() {
     let variables = Arc::new(tikv_client::Variables { backoff_weight: 30, ..Default::default() });
     let request = TransportRequest::new(Default::default(), Arc::new(CancelHandle::default()))
         .with_variables(Arc::clone(&variables))
@@ -1071,10 +1074,15 @@ fn a_request_carries_the_statements_context() {
 /// Go `SendReqCtx(..., getEndPointType(task.storeType), ...)`.
 #[test]
 fn a_task_goes_to_its_kind_of_store() {
-    for (store_type, endpoint_type) in [
-        (tidb_kv::StoreType::TiKv, tikv_client::EndpointType::TiKv),
-        (tidb_kv::StoreType::TiFlash, tikv_client::EndpointType::TiFlash),
+    let config = tidb_config::config_tree::config::retain_global_config();
+    for (disaggregated_tiflash, store_type, endpoint_type) in [
+        (false, tidb_kv::StoreType::TiKv, tikv_client::EndpointType::TiKv),
+        (false, tidb_kv::StoreType::TiFlash, tikv_client::EndpointType::TiFlash),
+        (true, tidb_kv::StoreType::TiFlash, tikv_client::EndpointType::TiFlashCompute),
     ] {
+        let mut current = (*config).clone();
+        current.disaggregated_tiflash = disaggregated_tiflash;
+        tidb_config::config_tree::config::store_global_config(current);
         let store = Arc::new(MockCopStore::new(&[], |_, _| Ok(Default::default())));
         let mut request = metadata(&[("a", "z")]);
         request.store_type = store_type;
@@ -1083,6 +1091,7 @@ fn a_task_goes_to_its_kind_of_store() {
         worker.handle(task).unwrap();
         assert_eq!(store.sent(|sent| sent.endpoint_type), [endpoint_type]);
     }
+    tidb_config::config_tree::config::store_global_config(config);
 }
 
 /// Go `CopClient.Send`: batch and TiDB coprocessor requests have clients of

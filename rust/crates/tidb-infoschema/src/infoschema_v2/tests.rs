@@ -818,7 +818,7 @@ fn gc_old_version_removes_matching_tombstones() {
     is.data.remove(&item("testDB", &table, 4), 5);
     // By name and by ID: the v2 record and the v3 tombstone under the v4
     // pivot (an ordinary table leaves no resident history).
-    assert_eq!(is.data.gc_old_version(5), (4, 2));
+    assert_eq!(is.data.gc_old_version(5, false), (4, 2));
     let idx = is.data.indexes.read().unwrap();
     assert_eq!(idx.by_name.0.len(), 2);
     assert_eq!(idx.by_id.0.len(), 2);
@@ -1075,10 +1075,7 @@ fn v2_sequence_snapshot_loads_sequences_lazily() {
             info: GoShared::new(info.clone()),
             size: 100,
             table: Arc::new(TableEntry::Sequence(tidb_table::sequence::SequenceDef {
-                id: 10,
-                name: "seq".into(),
-                comment: String::new(),
-                update_ts: 0,
+                meta: GoShared::new(info.clone()),
                 allocator: tidb_table::sequence::SequenceAllocator::new(spec),
             })),
         },
@@ -1135,7 +1132,7 @@ fn v2_temporary_and_lock_enumeration_remains_lazy() {
     assert_eq!(schema.global_temporary_table_ids().len(), 1);
     // Go base-map history is released with old schemas. The shared native
     // identity index retains its cutoff pivot and removes older versions.
-    data.gc_old_version(4);
+    data.gc_old_version(4, false);
     assert!(newer.global_temporary_table_names().is_empty());
     assert!(data
         .indexes
@@ -1721,13 +1718,13 @@ fn test_gc_old_version_truncate_and_resident() {
     let expected = Some(("testDB".to_owned(), "t1".to_owned()));
     assert_eq!(old.table_item_by_id(truncated[0].0).as_ref().map(names), expected);
     assert_eq!(data.recent_min_ts.load(Ordering::SeqCst), 200);
-    data.gc_old_version(truncated[0].1);
+    data.gc_old_version(truncated[0].1, false);
     assert_eq!(old.table_item_by_id(truncated[0].0).as_ref().map(names), expected);
 
     // GC past every truncate keeps only the latest table, in the table
     // cache too.
     let cut = ver + 1;
-    let (deleted, total) = data.gc_old_version(cut);
+    let (deleted, total) = data.gc_old_version(cut, false);
     assert!(deleted > 0);
     assert_eq!(total, 1);
     assert_eq!(data.indexes.read().unwrap().by_name.0.len(), 1);
@@ -1754,7 +1751,7 @@ fn test_gc_old_version_truncate_and_resident() {
     // Two old tables (add + tomb) and the current one.
     assert_eq!(resident_len(), 5);
     let cut = ver + 1;
-    data.gc_old_version(cut);
+    data.gc_old_version(cut, false);
     assert_eq!(resident_len(), 1);
     assert_eq!(affinity_lists(&data, cut), [("testdb".to_owned(), vec![sp.read().id])]);
 
@@ -1768,7 +1765,7 @@ fn test_gc_old_version_truncate_and_resident() {
     data.remove(&item("testDB", &cur, ver), ver);
     data.add_table_info(item_of("testDB", &renamed, ver), renamed.clone());
     let cut = ver + 1;
-    data.gc_old_version(cut);
+    data.gc_old_version(cut, false);
     is.schema_meta_version = cut;
     assert_eq!(is.table_item_by_id(cur_id).unwrap().table_name.original(), "t1_renamed");
     assert_eq!(is.table_item_by_name("testDB", "t1_renamed").unwrap().table_id, cur_id);
@@ -1781,7 +1778,7 @@ fn test_gc_old_version_truncate_and_resident() {
     bt.set(("testdb".into(), 999), 2, None);
     let collect = |bt: &Versions<(String, i64), GoShared<TableInfo>>| {
         let mut dels = Vec::new();
-        bt.gc_visit_old_keys(10, 1, |batch| {
+        bt.gc_visit_old_items(10, 1, |batch| {
             dels = batch;
             false
         });
@@ -1804,11 +1801,11 @@ fn test_gc_old_version_truncate_and_resident() {
         let (data, cur_ver, done, gc_runs) =
             (Arc::clone(&data), Arc::clone(&cur_ver), Arc::clone(&done), Arc::clone(&gc_runs));
         std::thread::spawn(move || {
-            data.gc_old_version(cur_ver.load(Ordering::SeqCst));
+            data.gc_old_version(cur_ver.load(Ordering::SeqCst), false);
             gc_runs.fetch_add(1, Ordering::SeqCst);
             started_tx.send(()).unwrap();
             while !done.load(Ordering::SeqCst) {
-                data.gc_old_version(cur_ver.load(Ordering::SeqCst));
+                data.gc_old_version(cur_ver.load(Ordering::SeqCst), false);
                 gc_runs.fetch_add(1, Ordering::SeqCst);
             }
         })
@@ -1824,7 +1821,7 @@ fn test_gc_old_version_truncate_and_resident() {
     done.store(true, Ordering::SeqCst);
     worker.join().unwrap();
     assert!(gc_runs.load(Ordering::SeqCst) > 0);
-    data.gc_old_version(ver + 1);
+    data.gc_old_version(ver + 1, false);
     assert_eq!(resident_len(), 1);
 
     // 6. A partitioned table's truncate and its database's drop.
@@ -1874,10 +1871,10 @@ fn test_gc_old_version_truncate_and_resident() {
     let part_names = Some(("tempdb".to_owned(), "t_part".to_owned()));
     assert_eq!(old_part.table_item_by_partition_id(5002).as_ref().map(names), part_names);
     assert_eq!(data.recent_min_ts.load(Ordering::SeqCst), 100);
-    data.gc_old_version(part_create_ver);
+    data.gc_old_version(part_create_ver, false);
     assert_eq!(old_part.table_id_by_partition_id(5001), Some(400));
     assert_eq!(old_part.table_item_by_partition_id(5002).as_ref().map(names), part_names);
-    data.gc_old_version(ver + 1);
+    data.gc_old_version(ver + 1, false);
     assert_eq!(pid2tid_len(), 2);
     is.schema_meta_version = ver + 1;
     assert_eq!(is.table_id_by_partition_id(5003), Some(401));
@@ -1888,7 +1885,7 @@ fn test_gc_old_version_truncate_and_resident() {
     data.remove(&item_of("tempdb", &new_part, ver), ver);
     temp_db.name = CiString::new("tempdb");
     data.delete_db(&temp_db, ver);
-    data.gc_old_version(ver + 1);
+    data.gc_old_version(ver + 1, false);
     assert_eq!(data.indexes.read().unwrap().schema_map.0.len(), 1);
     assert_eq!(data.indexes.read().unwrap().schema_id2name.0.len(), 1);
     is.schema_meta_version = ver + 1;
@@ -1907,7 +1904,7 @@ fn test_gc_old_version_truncate_and_resident() {
         }
     }
     let mut batch_sizes = Vec::new();
-    drain.indexes.read().unwrap().pid2tid.gc_visit_old_keys(3, GC_BATCH_SIZE, |batch| {
+    drain.indexes.read().unwrap().pid2tid.gc_visit_old_items(3, GC_BATCH_SIZE, |batch| {
         batch_sizes.push(batch.len());
         true
     });
@@ -1988,4 +1985,27 @@ fn a_table_id_is_resolved_once_per_image() {
     let answered = receiver.recv_timeout(std::time::Duration::from_secs(10));
     drop(indexes);
     assert!(Arc::ptr_eq(&answered.expect("answered from the pins").expect("filed"), &found));
+}
+
+/// Go `testRetryOnFlashbackInProgress`. Go's third case cancels the ctx,
+/// which the loaders here do not take.
+#[test]
+fn test_retry_on_flashback_in_progress() {
+    let mut attempts = 0;
+    let result = retry_on_flashback_in_progress(|| {
+        attempts += 1;
+        if attempts == 1 {
+            return Err(ClusterCatalogError::Snapshot("region 1 is in flashback progress, FlashbackStartTS is 1".into()));
+        }
+        Ok(attempts)
+    });
+    assert_eq!((result.unwrap(), attempts), (2, 2));
+
+    let mut attempts = 0;
+    let result = retry_on_flashback_in_progress(|| -> Result<(), _> {
+        attempts += 1;
+        Err(ClusterCatalogError::Snapshot("context canceled".into()))
+    });
+    assert!(matches!(result, Err(ClusterCatalogError::Snapshot(message)) if message == "context canceled"));
+    assert_eq!(attempts, 1);
 }

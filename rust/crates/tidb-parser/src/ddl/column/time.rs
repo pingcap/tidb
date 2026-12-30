@@ -106,14 +106,7 @@ impl<'sql> Parser<'sql> {
         }
         self.advance();
 
-        let mut args = Vec::new();
-        if self.is_op("(") {
-            self.advance();
-            if accepts_fraction && self.peek().kind == TokenKind::IntLit {
-                args.push(Expr::Int(tidb_ast::Name::new(&*self.bump().text)));
-            }
-            self.expect_op(")")?;
-        }
+        let args = self.parse_precision_args(accepts_fraction)?;
         Ok(Expr::Func {
             name: name.into(),
             args,

@@ -36,7 +36,7 @@ pub use exec::{
     RowOpType,
 };
 pub use merge_minmax::matches_output_type;
-pub use writer::{TargetColumn, TargetTable};
+pub use writer::TargetTable;
 pub use recompute::{
     MinMaxBatchBuildRequest, MinMaxBatchExecBuilder, MinMaxBatchLookupContent, MinMaxRecomputeExec,
     MinMaxRecomputeSingleRowExec, MinMaxRecomputeSingleRowWorker, MinMaxRecomputeSpec, MinMaxRecomputeStrategy,

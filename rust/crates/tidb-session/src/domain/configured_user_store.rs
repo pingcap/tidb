@@ -446,7 +446,7 @@ impl ConfiguredUserStore {
     /// stored account a user logs in as from `remote_host`, `None` when no
     /// account matches; in skip-grant mode the requested user and host.
     #[must_use]
-    pub fn match_identity_account(&self, username: &str, remote_host: &str) -> Option<(String, String)> {
+    pub fn match_identity(&self, username: &str, remote_host: &str) -> Option<(String, String)> {
         if self.skip_with_grant {
             return Some((username.to_owned(), remote_host.to_owned()));
         }
@@ -528,11 +528,11 @@ impl ConfiguredUserStore {
     /// empty for "no user plugin set, assuming MySQL Native Password". In
     /// skip-grant mode every request is native password.
     #[must_use]
-    pub fn match_identity(&self, username: &str, remote_host: &str) -> Option<String> {
+    pub fn auth_plugin_for_user(&self, username: &str, remote_host: &str) -> Option<String> {
         if self.skip_with_grant {
             return Some(DEFAULT_AUTH_PLUGIN.to_owned());
         }
-        let (user, host) = self.match_identity_account(username, remote_host)?;
+        let (user, host) = self.match_identity(username, remote_host)?;
         let (authentication_string, plugin, _) = self.accounts.login_credentials(&user, &host)?;
         Some(
             tidb_privilege::get_auth_plugin_for_connection(&plugin, &authentication_string)
@@ -725,7 +725,7 @@ impl ConfiguredUserStore {
         let session_token = auth_plugin == tidb_mysql::consts::AuthTiDBSessionToken;
         // Go `session.Auth`: an identity `MatchIdentity` cannot find is
         // access denied before anything else.
-        let Some((user, host)) = self.match_identity_account(username, remote_host) else {
+        let Some((user, host)) = self.match_identity(username, remote_host) else {
             return Err(AuthenticationFailure::AccessDenied);
         };
         if self.skip_with_grant {
@@ -930,12 +930,12 @@ mod account_tls_batch_admission_controls {
         let users = ConfiguredUserStore::from_accounts(registry);
         let login = |from: &str| users.authenticate("u", from, &[0; 20], &[], TransportKind::PlainTcp);
         let account = Some(("u".to_owned(), "localh%".to_owned()));
-        assert_eq!(users.match_identity_account("u", "127.0.0.1"), account);
+        assert_eq!(users.match_identity("u", "127.0.0.1"), account);
         assert_eq!(login("127.0.0.1").unwrap().host(), "localh%");
-        assert_eq!(users.match_identity_account("nobody", "127.0.0.1"), None);
+        assert_eq!(users.match_identity("nobody", "127.0.0.1"), None);
         users.global_vars().set("skip_name_resolve", "ON".to_owned()).unwrap();
-        assert_eq!(users.match_identity_account("u", "127.0.0.1"), None);
+        assert_eq!(users.match_identity("u", "127.0.0.1"), None);
         assert_eq!(login("127.0.0.1").unwrap_err(), AuthenticationFailure::AccessDenied);
-        assert_eq!(users.match_identity_account("u", "localhost"), account);
+        assert_eq!(users.match_identity("u", "localhost"), account);
     }
 }

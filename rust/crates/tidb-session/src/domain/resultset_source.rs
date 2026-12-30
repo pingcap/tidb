@@ -23,6 +23,7 @@ use tidb_executor::adapter::ResultFieldMetadata;
 pub use tidb_planner_core_operator_physicalop::ExecMemo as ColumnInfoSlot;
 
 /// Statement values read at the metadata/terminal boundary, not before Next.
+#[derive(Clone)]
 pub struct StatementStatus<'a> {
     /// Warnings produced so far, including during Next/Finish.
     pub warnings: u16,
@@ -33,7 +34,7 @@ pub struct StatementStatus<'a> {
     /// Statement's insert identifier.
     pub last_insert_id: u64,
     /// Statement informational text.
-    pub info: &'a [u8],
+    pub info: std::borrow::Cow<'a, [u8]>,
 }
 
 impl<'a> StatementStatus<'a> {
@@ -44,8 +45,23 @@ impl<'a> StatementStatus<'a> {
             status: crate::domain::wire_status::session_status(session),
             affected_rows: session.affected_rows(),
             last_insert_id: session.statement_insert_id(),
-            info: session.statement_message().as_bytes(),
+            info: session.statement_message().as_bytes().into(),
         }
+    }
+
+    /// A status with no statement values.
+    pub const fn new(warnings: u16, status: tidb_variable::wire_status::WireStatus) -> Self {
+        Self { warnings, status, affected_rows: 0, last_insert_id: 0, info: std::borrow::Cow::Borrowed(&[]) }
+    }
+
+    /// The status on its own.
+    pub fn into_owned(self) -> StatementStatus<'static> {
+        StatementStatus { info: self.info.into_owned().into(), ..self }
+    }
+
+    /// The status read from `self`.
+    pub fn as_ref(&self) -> StatementStatus<'_> {
+        StatementStatus { info: std::borrow::Cow::Borrowed(&self.info), ..*self }
     }
 }
 

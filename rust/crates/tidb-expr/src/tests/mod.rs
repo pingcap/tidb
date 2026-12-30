@@ -997,13 +997,14 @@ fn right_and_rpad_sig_source_vectors_preserve_scalar_boundaries() {
             ],
             false,
             true,
+            3,
             &NoColumns,
         )
         .unwrap(),
         Datum::new_bytes_datum(vec![b'a', b'b', 0xff])
     );
     assert_eq!(
-        string_packet::pad(&[], false, false, &NoColumns),
+        string_packet::pad(&[], false, false, 0, &NoColumns),
         Err(EvalError::Unsupported("bad LPAD/RPAD arguments"))
     );
 }
@@ -1877,7 +1878,7 @@ fn builtin_other_type_conversion_source_scalars() {
             None
         }
 
-        fn get_uservar(&self, name: &str) -> Option<Datum> {
+        fn get_user_var_val(&self, name: &str) -> Option<Datum> {
             (name.eq_ignore_ascii_case("a")).then(|| self.0.clone())
         }
     }
@@ -2182,7 +2183,7 @@ fn out_of_domain_is_unsupported() {
     // `gorun`: an unset/session-less `@x` reads as `NULL`, unlike
     // `@@sysvar`'s deliberately narrower, error-on-unknown-name
     // domain) — `eval`'s stateless `NoColumns` resolver has no
-    // session at all, which `Columns::get_uservar`'s own default
+    // session at all, which `Columns::get_user_var_val`'s own default
     // collapses to the SAME `NULL` a real session's genuinely-unset
     // variable would give, not an error.
     assert_eq!(

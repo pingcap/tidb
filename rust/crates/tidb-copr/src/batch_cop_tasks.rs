@@ -335,7 +335,7 @@ async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
     let mut retry_num = 0;
     let stores_str = loop {
         retry_num += 1;
-        let fetcher = tidb_tiflashcompute::global_topo_fetcher()
+        let fetcher = tidb_tiflashcompute::get_global_topo_fetcher()
             .ok_or_else(|| TopologyError::from("TiFlash compute topology fetcher is not initialized"))?;
         let stores_str = tokio::task::spawn_blocking(move || fetcher.fetch_and_get_topo())
             .await
