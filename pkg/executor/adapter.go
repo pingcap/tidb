@@ -1258,6 +1258,8 @@ func (a *ExecStmt) runPessimisticSelectForUpdate(ctx context.Context, e exec.Exe
 	return nil, err
 }
 
+// checkWriteAllowed rejects writes in historical read mode (tidb_snapshot)
+// or when the session uses low-resolution timestamps (tidb_low_resolution_tso).
 // Check the caller's session before delegating writes to a system session with its own settings.
 func checkWriteAllowed(vars *variable.SessionVars) error {
 	if vars.SnapshotTS != 0 {
