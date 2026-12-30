@@ -1400,6 +1400,72 @@ near	tikv-client-rs::flush_shards tikv-client-rs::raw_key_shards	80
 near	tikv-client-rs::get_key_ttl_secs tikv-client-rs::put_with_ttl	50
 near	tikv-client-rs::prewrite tikv-client-rs::prewrite_one_pc	76
 near	tikv-client-rs::raw_key_shards tikv-client-rs::shards	76
+owner	aggfunc	2
+owner	aggkind	2
+owner	analyzeexec	2
+owner	analyzeresults	2
+owner	bucketprefix	2
+owner	checksumstats	2
+owner	collationinfo	2
+owner	cpuusage	2
+owner	cpuusages	2
+owner	createtableconfig	2
+owner	diskusage	2
+owner	distsqlcontext	2
+owner	errgroup	2
+owner	errorcontext	2
+owner	executioncontext	2
+owner	exprcontext	4
+owner	fieldname	2
+owner	fileinfo	2
+owner	filemeta	2
+owner	globalvaraccessor	2
+owner	handlecols	2
+owner	ignorewarn	2
+owner	importclient	2
+owner	indexpartspecification	2
+owner	infocache	3
+owner	infoschema	4
+owner	insertvalues	2
+owner	isolationread	2
+owner	logfile	2
+owner	memstorage	2
+owner	mergesortstepexecutor	2
+owner	metawriter	2
+owner	mppcoordinator	2
+owner	mppdispatchrequest	2
+owner	partitioninfo	2
+owner	pdclient	3
+owner	processcputimeupdater	2
+owner	projectionoutput	2
+owner	requestbuilder	2
+owner	resourcegroupinfo	2
+owner	resourcepool	3
+owner	runtimestate	2
+owner	scanworker	2
+owner	selectresult	2
+owner	sessioncontext	10
+owner	sessionmanager	3
+owner	sessionpool	7
+owner	sessionvars	3
+owner	sourcetable	3
+owner	spilldiskaction	2
+owner	spillstatus	4
+owner	staginghandle	2
+owner	statementscope	2
+owner	statslocktable	2
+owner	stmtresult	2
+owner	sysvar	2
+owner	tableentry	2
+owner	tablenamew	2
+owner	tablesource	2
+owner	taskqueue	3
+owner	tiflashreplicamanager	2
+owner	traceinfo	2
+owner	txnmode	2
+owner	userinfo	2
+owner	warnappender	2
+owner	windowframe	2
 part	tidb-datatype::convert_to_decimal_target tidb-datatype::convert_to_reported	53	the refusals of an unconvertible value beside different conversions
 part	tidb-datatype::convert_to_duration_target tidb-datatype::convert_to_reported	53	the refusals of an unconvertible value beside different conversions
 part	tidb-datatype::convert_to_reported tidb-datatype::convert_to_vector_float32	53	the refusals of an unconvertible value beside different conversions

@@ -594,6 +594,16 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         go = {"a/x.go": "package a\n\ntype LockWait struct {\n}\n"}
         self.assertEqual(found("LockWait", "txn wait_for_txn key tag", go), set())
 
+    def test_a_go_type_with_two_owners(self):
+        rust = {"a/src/lib.rs": "pub trait WarnAppender {\n    fn append(&self);\n}\npub struct State {\n    n: u64,\n}\n",
+                "b/src/lib.rs": "pub struct WarnAppender {\n    level: u8,\n}\nstruct State {\n    m: u8,\n}\n"}
+        types = "package p\n\ntype WarnAppender interface {\n}\n\ntype State struct {\n}\n"
+        owned = lambda go: {key for kind, key in self.found(rust, go) if kind == "owner"}
+        self.assertEqual(owned({"x/x.go": types}), {"warnappender"})
+        # Go has two as well, or none.
+        self.assertEqual(owned({"x/x.go": types, "y/y.go": types}), set())
+        self.assertEqual(owned({}), set())
+
     def test_an_enum_turned_into_its_copy(self):
         one = "pub enum Lane {\n    Fast,\n    Slow,\n    Parked,\n}\n"
         two = "pub enum Track {\n    Fast,\n    Slow,\n    Parked,\n}\n"

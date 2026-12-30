@@ -48,6 +48,10 @@ proto   a struct repeats a generated protobuf message (`src/generated` of a
         make 60% of both, or five that make 85% of its own. Go hands the
         message itself on. A name that Go declares too is Go's own type,
         unless it is the message's.
+owner   more places declare a type of this name (two words or more) than Go
+        packages do: one Go type has one Rust type, and a crate that needs it
+        depends on the crate that ports it. A type that ports another package's,
+        or is ours alone, has a name of its own.
 cast    two enums model one thing: a function turns each variant of one into the
         variant of that name of the other, and they share 60% of the variants
         of the larger; or two functions write such a conversion of two enums.
@@ -137,7 +141,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -1067,6 +1071,20 @@ def messages():
                         yield m.group(2), f"{os.path.relpath(path, os.path.dirname(root))}:{code.count(chr(10), 0, m.start()) + 1}", fields
 
 
+def owners(declared):
+    """(name, places): the types of this name are more than Go's."""
+    places, words = collections.defaultdict(list), {}
+    for path, _, code in sources(CRATES):
+        if not FOR_TESTS.search(path):
+            for m in TYPE_ITEM.finditer(code):
+                name = m.group(2).lower()
+                words[name] = max(words.get(name, 0), len(re.findall(r'[A-Z]+(?![a-z])|[A-Z][a-z0-9]*', m.group(2))))
+                places[name].append(f"{path}:{code.count(chr(10), 0, m.start()) + 1}")
+    for name, here in places.items():
+        if words[name] >= 2 and name in declared and len(here) > len(declared[name]):
+            yield name, here
+
+
 def protobuf_copies(types, declared):
     """(struct, the message it repeats, fields shared, place, place)."""
     known = [each for each in messages() if len(each[2]) >= 2]
@@ -1406,6 +1424,10 @@ def copies(tree):
     for one, message, size, here, there in protobuf_copies(types, declared):
         found["proto", f"{one} {message}"] = size, f"{here} {there}"
 
+    # A Go type with more than one owner.
+    for name, places in owners(declared):
+        found["owner", name] = len(places), " ".join(places)
+
     # An enum written again, and turned into the first.
     for one, two, size, places in casts(declared):
         found["cast", f"{one} {two}"] = size, " ".join(places)
@@ -1483,7 +1505,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "proto", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
+        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]
