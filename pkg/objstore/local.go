@@ -411,7 +411,7 @@ func copyFile(ctx context.Context, from, to string) (err error) {
 	defer func() {
 		_ = os.Remove(tmpPath)
 	}()
-	if err = copyContent(ctx, dst, src); err != nil {
+	if err = copyContent(ctx, dst, src, localCopyChunkSize); err != nil {
 		_ = dst.Close()
 		return errors.Trace(err)
 	}
@@ -430,14 +430,14 @@ func copyFile(ctx context.Context, from, to string) (err error) {
 	return errors.Trace(os.Link(tmpPath, to))
 }
 
-// copyContent copies src to dst in chunks and checks ctx between the chunks,
+// copyContent copies src to dst in chunks of chunkSize bytes and checks ctx between the chunks,
 // so a large copy can be interrupted.
-func copyContent(ctx context.Context, dst, src *os.File) error {
+func copyContent(ctx context.Context, dst io.Writer, src io.Reader, chunkSize int64) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		_, err := io.CopyN(dst, src, localCopyChunkSize)
+		_, err := io.CopyN(dst, src, chunkSize)
 		if err == io.EOF {
 			return nil
 		}

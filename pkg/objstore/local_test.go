@@ -332,6 +332,30 @@ func TestLocalCopyFrom(t *testing.T) {
 	entries, err = os.ReadDir(filepath.Join(dst.Base(), "f"))
 	require.NoError(t, err)
 	require.Empty(t, entries)
+
+	// Content larger than a chunk is copied completely, also when its size is a multiple of the chunk size.
+	for _, size := range []int{7, 8, 9, 16, 19} {
+		content := bytes.Repeat([]byte("abcde"), 4)[:size]
+		var out bytes.Buffer
+		require.NoError(t, copyContent(ctx, &out, bytes.NewReader(content), 8))
+		require.Equal(t, content, out.Bytes())
+	}
+	// A copy cancelled while a chunk is copied stops before the next chunk.
+	chunkCtx, cancelChunk := context.WithCancel(ctx)
+	defer cancelChunk()
+	var out bytes.Buffer
+	in := io.TeeReader(strings.NewReader("0123456789abcdef"), writerFunc(func(p []byte) (int, error) {
+		cancelChunk()
+		return len(p), nil
+	}))
+	require.ErrorIs(t, copyContent(chunkCtx, &out, in, 8), context.Canceled)
+	require.Equal(t, "01234567", out.String())
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) {
+	return f(p)
 }
 
 func TestWalkDirWithSoftLinkFile(t *testing.T) {
