@@ -24,7 +24,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/apipb"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
-	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
@@ -45,7 +44,7 @@ var _ pd.Client = new(pdClient)
 
 type pdClient struct {
 	*us.MockPD
-	pd.ResourceManagerClient
+	infosync.MockResourceManagerClient
 	*mockKeyspaceManager
 
 	globalConfig      map[string]string
@@ -63,12 +62,12 @@ func newPDClient(pd *us.MockPD, addrs []string, currentKeyspaceID uint32, cluste
 		panic(fmt.Sprintf("failed to create mock keyspace manager, err: %+v", err))
 	}
 	res := &pdClient{
-		MockPD:                pd,
-		ResourceManagerClient: infosync.NewMockResourceManagerClient(currentKeyspaceID),
-		mockKeyspaceManager:   keyspaceManager,
-		globalConfig:          make(map[string]string),
-		addrs:                 normalizeMockPDAddrs(addrs),
-		currentKeyspaceID:     currentKeyspaceID,
+		MockPD:                    pd,
+		MockResourceManagerClient: infosync.NewMockResourceManagerClient(currentKeyspaceID),
+		mockKeyspaceManager:       keyspaceManager,
+		globalConfig:              make(map[string]string),
+		addrs:                     normalizeMockPDAddrs(addrs),
+		currentKeyspaceID:         currentKeyspaceID,
 	}
 	return res
 }
@@ -365,14 +364,6 @@ func (c *pdClient) GetLocalTSWithinKeyspace(ctx context.Context, dcLocation stri
 
 func (c *pdClient) GetLocalTSWithinKeyspaceAsync(ctx context.Context, dcLocation string, keyspaceID uint32) tso.TSFuture {
 	return nil
-}
-
-func (c *pdClient) Get(ctx context.Context, key []byte, opts ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
-	return nil, nil
-}
-
-func (c *pdClient) Put(ctx context.Context, key []byte, value []byte, opts ...opt.MetaStorageOption) (*meta_storagepb.PutResponse, error) {
-	return nil, nil
 }
 
 func (c *pdClient) GetMinTS(ctx context.Context) (int64, int64, error) {
