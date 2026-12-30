@@ -322,6 +322,26 @@ class GoCopyAudit(unittest.TestCase):
                 "b/src/main.rs": "fn main() { a::run(a::It); }\n"}
         self.assertEqual(self.found(rust, called), set())
 
+    def test_types_no_program_reaches(self):
+        dead = lambda rust, go=None: {key for kind, key in self.copies(rust, go) if kind == "dead"}
+        kept = "pub struct Kept { inner: Inner }\nstruct Inner { id: u64 }\n"
+        rust = {"a/src/lib.rs": kept + "pub struct Spare { id: u64 }\nimpl Spare {}\n",
+                "b/src/main.rs": "pub use a::Spare;\nfn main() { let kept: Option<a::Kept> = None; }\n"}
+        # An import and its own `impl` are no use of it.
+        self.assertEqual(dead(rust), {"a::Spare"})
+        # A type of Go's is judged by its functions.
+        self.assertEqual(dead(rust, {"x/x.go": "package x\n\ntype Spare[T any] struct {\n}\n"}), set())
+        rust["b/src/main.rs"] = "fn main() { let kept: Option<(a::Kept, a::Spare)> = None; }\n"
+        self.assertEqual(dead(rust), set())
+        # A trait that only its implementations name, and whose methods nothing calls.
+        rust["a/src/lib.rs"] = kept + "pub trait Paged {\n    fn page(&self);\n}\nimpl<T: Copy> Paged for Kept<T> {\n    fn page(&self) {}\n}\n"
+        rust["b/src/main.rs"] = "use a::Paged;\nfn main() { let kept: Option<a::Kept> = None; }\n"
+        self.assertEqual(dead(rust), {"a::Paged"})
+        rust["b/src/main.rs"] = "use a::Paged;\nfn main() { let kept: a::Kept = None; kept.page(); }\n"
+        self.assertEqual(dead(rust), set())
+        rust["b/src/main.rs"] = "fn main() { let kept: Option<(a::Kept, &dyn a::Paged)> = None; }\n"
+        self.assertEqual(dead(rust), set())
+
     def test_code_no_program_reaches(self):
         body = "(it: &It) -> u64 {{\n        {call}(it);\n        it.count()\n    }}\n"
         function = lambda name, call: f"pub fn {name}" + body.format(call=call)
@@ -368,7 +388,7 @@ class GoCopyAudit(unittest.TestCase):
         self.assertEqual(dead(rust), set())
         # A trait from elsewhere that has the name of one here.
         rust = {"c/src/lib.rs": "pub trait Visitor { fn visit(&self); }\npub struct It;\nimpl other::Visitor for It {\n    "
-                + function("second", "open") + "}\n", "b/src/main.rs": "fn main() { c::It; }\n"}
+                + function("second", "open") + "}\n", "b/src/main.rs": "fn main() { let it: &dyn c::Visitor = &c::It; }\n"}
         self.assertEqual(dead(rust), set())
         # Support for tests has only tests to call it.
         rust = {"c/src/lib.rs": function("mock_row", "open"), "b/src/main.rs": "fn main() {}\n"}

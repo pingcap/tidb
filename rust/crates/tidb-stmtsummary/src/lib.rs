@@ -41,8 +41,6 @@
 //! `Arc<Mutex<`[`evicted::StmtSummaryByDigestEvicted`]`>>` implements;
 //! [`statement_summary::StmtSummaryByDigestMap::new`] wires that implementation
 //! in, as Go's `newStmtSummaryByDigestMap` does.
-//! [`statement_summary::NoopEvictedSink`] remains for maps built through
-//! [`statement_summary::StmtSummaryByDigestMap::new_stmt_summary_by_digest_map`].
 //!
 //! Narrowings applied to `statement_summary.go` itself:
 //!

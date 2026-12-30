@@ -2753,7 +2753,7 @@ mod schema_sync_tests {
     }
 
     fn worker_without_mdl(recover: bool, remove_mdl_table: bool) {
-        use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+        use tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot;
         use tidb_meta::{key, value};
         use tidb_model::{
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
@@ -2787,8 +2787,8 @@ mod schema_sync_tests {
         let timeout = Duration::from_secs(5);
         tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
         tidb_vardef::set_enable_mdl(false);
-        let mut tx = opener.begin().unwrap();
-        let mut snapshot = TransactionMetaSnapshot::new(&mut *tx, timeout);
+        let tx = opener.begin().unwrap();
+        let mut snapshot = loader_snapshot(&opener, tx.start_ts());
         let catalog = tidb_infoschema::cluster_catalog::load_info_schema(&mut snapshot).unwrap();
         let before = catalog.schema_meta_version();
         let mut job = Job::default();
@@ -2906,9 +2906,9 @@ mod schema_sync_tests {
         // Each phase generates the version after the stored counter (Go
         // `GenSchemaVersion`), past any reserved version without a diff.
         let start = {
-            let mut tx = opener.begin().unwrap();
+            let tx = opener.begin().unwrap();
             let raw = tidb_infoschema::cluster_catalog::MetaSnapshot::get(
-                &mut TransactionMetaSnapshot::new(&mut *tx, timeout),
+                &mut loader_snapshot(&opener, tx.start_ts()),
                 &key::schema_version_kv_key(),
             )
                 .unwrap()
@@ -3581,9 +3581,9 @@ mod schema_sync_tests {
         // generates no schema version.
         let raw_schema_version = || {
             use tidb_infoschema::cluster_catalog::MetaSnapshot;
-            use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
-            let mut tx = opener.begin().unwrap();
-            let raw = TransactionMetaSnapshot::new(&mut *tx, timeout)
+            use tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot;
+            let tx = opener.begin().unwrap();
+            let raw = loader_snapshot(&opener, tx.start_ts())
                 .get(&tidb_meta::key::schema_version_kv_key())
                 .unwrap()
                 .unwrap();
@@ -3774,9 +3774,9 @@ mod schema_sync_tests {
         // its own transaction, Go `setSchemaVersion`) carries no diff.
         {
             use tidb_infoschema::cluster_catalog::MetaSnapshot;
-            use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
-            let mut tx = opener.begin().unwrap();
-            let mut snapshot = TransactionMetaSnapshot::new(&mut *tx, timeout);
+            use tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot;
+            let tx = opener.begin().unwrap();
+            let mut snapshot = loader_snapshot(&opener, tx.start_ts());
             let raw = snapshot.get(&tidb_meta::key::schema_version_kv_key()).unwrap().unwrap();
             let raw = String::from_utf8(raw).unwrap().parse::<i64>().unwrap();
             for version in before_panic_version + 1..=raw {

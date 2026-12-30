@@ -26,21 +26,6 @@ use tidb_stats_handle_util::{exec_rows, StatsSessionContext};
 use tidb_model::TableItemID;
 
 
-/// One SQL statement in pinned Go `storage.UpdateStatsMeta`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StatsDeltaStatement {
-    /// Locks existing `stats_table_locked` rows selected by table ID.
-    LockLocked(Vec<i64>),
-    /// Locks existing `stats_meta` rows selected by table ID.
-    LockUnlocked(Vec<i64>),
-    /// Upserts every locked-table delta in one statement.
-    UpsertLocked(Vec<crate::DeltaUpdate>),
-    /// Upserts nonnegative unlocked deltas in one statement.
-    UpsertUnlockedPositive(Vec<crate::DeltaUpdate>),
-    /// Upserts negative unlocked deltas in one statement.
-    UpsertUnlockedNegative(Vec<crate::DeltaUpdate>),
-}
-
 /// One batch of Go `DumpColStatsUsageEntries`: a single upsert that advances
 /// a stored `last_used_at` only once the throttle interval has passed.
 pub fn dump_col_stats_usage_batch<C: StatsSessionContext + ?Sized>(

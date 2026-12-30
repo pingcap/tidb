@@ -87,6 +87,8 @@ idle    the port of a Go function, by its name or by the first words of its
         A function Go itself only tests is allowed.
 dead    a function no program reaches that ports nothing: remove it. One that
         another unreached function calls is part of that one, so not listed.
+        Also a type that no program names and Go does not declare; a re-export
+        is no use of it.
 
 All but `std`, `twin`, `idle` and `dead` also compare the crates with the vendored client
 (third_party/tikv-client-rs); `words`, `list` and `type` compare the client with
@@ -411,7 +413,7 @@ TABLE = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s
 TYPE = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(struct|enum|trait)\s+(\w+)[^;{(]*\{', re.M)
 MEMBER = {"struct": re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:'), "enum": re.compile(r'^\s*([A-Z]\w*)\b'),
           "trait": re.compile(r'.*\bfn\s+(\w+)')}
-GO_TYPE = re.compile(r'^type\s+(\w+)\s', re.M)
+GO_TYPE = re.compile(r'^type\s+(\w+)[\s\[]', re.M)
 
 
 @functools.lru_cache
@@ -482,6 +484,7 @@ def go_types(tree):
     return packages
 
 
+TRAIT = re.compile(r'\btrait\s+(\w+)[^;{]*\{')
 TRAIT_IMPL = re.compile(r'^[ \t]*(?:unsafe\s+)?impl\b[^{};]*\bfor\b[^{};]*\{', re.M)
 SERDE = re.compile(r'#\[(?:serde|cfg_attr)\([^\]]*\]')
 
@@ -566,7 +569,7 @@ def items():
 
 
 def reached():
-    """(the functions, the places of those a program can reach). A name reaches
+    """(the functions, the places of those a program can reach, the types none can). A name reaches
     every function that has it, in its own crate or in one that it names; a
     method also needs its type; the method of a trait from elsewhere, such as
     `fmt`, needs only that."""
@@ -658,7 +661,7 @@ def reached_in(_):
         item = work.pop()
         for word in item.words:
             mention(word, item.crate, file_of(item))
-    return functions, {functions[which].place for which in live}
+    return functions, {functions[which].place for which in live}, [item for which, item in enumerate(types) if which not in live_types]
 
 
 def parts_of(functions, ports):
@@ -695,10 +698,26 @@ def parts_of(functions, ports):
     return parts
 
 
+def idle_traits():
+    """(trait, place) of those that no code asks for: only imports and
+    implementations name them, and nothing calls a method of theirs."""
+    asked, called, traits = set(), set(), []
+    for path, text, code in sources(CRATES):
+        code = IMPORT.sub(lambda m: re.sub(r'\S', ' ', m.group(0)), code)
+        called.update(CALLED_ON.findall(code), IN_PATH.findall(code))
+        for m in TRAIT.finditer(code):
+            body = code[m.end():shape.close(code, m.end() - 1)]
+            traits.append((m.group(1), path, set(re.findall(r'\bfn\s+(\w+)', body))))
+        # Of a header `impl<bounds> Trait for`, only the bounds ask for a trait.
+        rest = re.sub(r'\btrait\s+\w+', 'trait', TRAIT_IMPL.sub(lambda m: re.sub(r'\w+\s*(?:<[^{}]*>)?\s+for\b', 'for', m.group(0), count=1), code))
+        asked.update(WORD.findall(rest))
+    return [(name, path) for name, path, methods in traits if name not in asked and not methods & called]
+
+
 def unreached(tree):
     """(kind, function, place, code lines, live functions that cite the same Go
     function) of the functions no program reaches."""
-    go, called, (functions, live) = go_functions(tree), called_in_go(tree), reached()
+    go, called, (functions, live, types) = go_functions(tree), called_in_go(tree), reached()
     owners, citing, idle = {item.place: item.owner for item in functions}, collections.defaultdict(list), {}
     for path, text, code, start, name, _, _ in functions_of(CRATES):
         place, doc = f"{path}:{text.count(chr(10), 0, start) + 1}", shape.doc_start(text, start)
@@ -708,12 +727,27 @@ def unreached(tree):
         elif place in owners:
             idle[place] = {source.split(' (')[0].split('.')[-1].lower() for source in ports(name, owners[place], text, doc, go)}
     parts = parts_of([item for item in functions if item.place not in live], {place for place, names in idle.items() if names})
+    told = set()
     for item in functions:
         names = idle.get(item.place)
         if names is not None and item.place not in parts and item.lines >= IDLE_LINES and not FOR_TESTS.search(f"{item.place} {item.name}") \
                 and (not names or names & called):
+            told.add((item.crate, item.owner))
             yield ("idle" if names else "dead"), f"{item.crate}::{item.name}", item.place, item.lines, \
                 [place for name in sorted(names) for place in citing[name]]
+    # A type of Go's is judged by its functions, as is one with a function told
+    # above, and one that other unreached code names is part of that code.
+    declared = go_types(tree)
+    named = collections.defaultdict(set)
+    for item in (*(item for item in functions if item.place not in live), *types):
+        for word in item.words:
+            named[word.lstrip('.:')].add(item.owner or item.name)
+    for item in types:
+        if item.name.lower() not in declared and (item.crate, item.name) not in told and not named[item.name] - {item.name} and not FOR_TESTS.search(f"{item.place} {item.name}".lower()):
+            yield "dead", f"{item.crate}::{item.name}", item.place, 1, []
+    for name, place in idle_traits():
+        if name.lower() not in declared and not FOR_TESTS.search(f"{place} {name}".lower()):
+            yield "dead", f"{place.split(os.sep)[0]}::{name}", place, 1, []
 
 
 def idle_ports(tree):
@@ -763,7 +797,7 @@ def twins(tree):
     in_go = collections.Counter(
         meaning(re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', '_', source.split(' (')[0].split('.')[-1]))
         for owners in go_functions(tree).values() for sources_ in owners.values() for source in sources_)
-    functions, live = reached()
+    functions, live, _ = reached()
     signatures = {f"{path}:{text.count(chr(10), 0, start) + 1}": signature(code, start, brace)
                   for path, text, code, start, _, brace, _ in functions_of(CRATES)}
     groups = collections.defaultdict(list)

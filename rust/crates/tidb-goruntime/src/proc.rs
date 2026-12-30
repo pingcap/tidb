@@ -2872,41 +2872,6 @@ pub fn set_priority(priority: Priority) {
     }
 }
 
-/// A future a [`Dedicated`] thread runs.
-pub type DedicatedJob = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-/// A thread of its own that runs futures as local tasks of a current-thread
-/// runtime for background services. It
-/// hosts a client's long-lived goroutines that hand work to each other
-/// (a dispatcher and its connections): one thread keeps every hand-off a
-/// local queue push, and keeping them off the goroutine workers means a
-/// running goroutine never delays them.
-pub struct Dedicated {
-    jobs: tokio::sync::mpsc::UnboundedSender<DedicatedJob>,
-}
-
-impl Dedicated {
-    /// Starts the thread, named `name`.
-    pub fn start(name: &str) -> std::io::Result<Self> {
-        let (jobs, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DedicatedJob>();
-        std::thread::Builder::new().name(name.to_owned()).spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("dedicated runtime");
-            tokio::task::LocalSet::new().block_on(&runtime, async move {
-                while let Some(job) = receiver.recv().await {
-                    drop(tokio::task::spawn_local(job));
-                }
-            });
-        })?;
-        Ok(Self { jobs })
-    }
-
-    /// Go `go f()` onto this thread.
-    pub fn spawn(&self, job: DedicatedJob) {
-        // The thread runs as long as the process: a send cannot fail.
-        let _ = self.jobs.send(job);
-    }
-}
-
 /// The workers (Go's Ps), started on first use.
 struct Workers {
     next_io: AtomicUsize,

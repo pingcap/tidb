@@ -17,8 +17,6 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-#[path = "arena_source.rs"]
-mod arena_source;
 #[path = "digester_source.rs"]
 mod digester_source;
 #[path = "parser_source.rs"]

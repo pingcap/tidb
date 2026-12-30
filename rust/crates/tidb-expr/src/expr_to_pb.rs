@@ -359,16 +359,6 @@ pub fn to_pb_field_type_with_check(
     Ok(to_pb_field_type(ft))
 }
 
-/// What Go `NewPBConverter(client, ctx)` is handed: the statement's
-/// `exprctx.EvalContext`, whose constants, parameters and correlated bindings
-/// `ExprToPB` reads ([`crate::Columns`]), plus the expression pushdown
-/// blacklist every conversion is gated by. Go reads the blacklist from the
-/// global `DefaultExprPushDownBlacklist`; this tier captures it per statement,
-/// so the statement's context answers it.
-pub trait PbConverterContext: crate::Columns + Send + Sync {}
-
-impl<T: crate::Columns + Send + Sync + ?Sized> PbConverterContext for T {}
-
 /// Go `PbConverter.conOrCorColToPBExpr`: every deferred constant (a parameter
 /// marker or a value bound at execution) and every correlated column under
 /// `expression` becomes the constant `context` holds for it now. The caller

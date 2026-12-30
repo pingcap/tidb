@@ -73,20 +73,6 @@ use tidb_ddl_build::column_types::resolve_charset_collation;
 
 
 
-/// One column sub-action of a multi-action `ALTER TABLE`.
-/// A vector, inverted (columnar) or full-text index as Go
-/// `createColumnarIndex` receives it: the statement's name, key parts and
-/// index option, checked against the stored table by the plan.
-#[derive(Clone, Debug)]
-pub struct ColumnarIndexSpec {
-    /// Go `indexName`; empty is anonymous.
-    pub index_name: String,
-    /// Go `indexPartSpecifications`.
-    pub parts: Vec<tidb_ast::IndexPart>,
-    /// Go `indexOption`, its `Tp` as `checkIndexGrammar` leaves it.
-    pub option: tidb_ast::IndexOption,
-}
-
 /// The session a DDL statement runs in (Go's `sessionctx.Context` as
 /// `pkg/ddl` reads it), shared by the jobs the statement builds.
 pub type DdlContext = std::sync::Arc<dyn DdlSessionContext>;

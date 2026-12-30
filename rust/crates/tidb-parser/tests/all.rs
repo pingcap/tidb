@@ -18,7 +18,6 @@
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
-mod arena_source;
 mod parser_auth_package_source;
 mod parser_digester_source;
 mod parser_duration_package_source;

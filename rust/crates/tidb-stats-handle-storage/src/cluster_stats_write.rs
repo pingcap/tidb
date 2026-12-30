@@ -265,25 +265,6 @@ pub fn save_stats_item_sql(
 
 
 
-/// One SQL statement from pinned Go `InsertTableStats2KV`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum InsertTableStatsStatement {
-    /// `INSERT IGNORE` of the physical table's metadata row.
-    Meta {
-        /// New table or partition physical ID.
-        physical_id: i64,
-    },
-    /// `INSERT IGNORE` of one column or index histogram placeholder.
-    Histogram {
-        /// New table or partition physical ID.
-        physical_id: i64,
-        /// Whether the placeholder belongs to an index rather than a column.
-        is_index: bool,
-        /// Column or index ID.
-        hist_id: i64,
-    },
-}
-
 /// Go `convertBoundToBlob`: `Datum.ConvertTo(TypeBlob)`.
 ///
 /// An index bound and a new-collation string bound are already `Bytes` and

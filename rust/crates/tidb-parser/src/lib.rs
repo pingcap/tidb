@@ -30,7 +30,6 @@ use tidb_lexer::kw;
 mod admin;
 mod analyze;
 pub mod parser_errors;
-pub mod arena;
 pub mod auth;
 mod binding;
 mod brie;

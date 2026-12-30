@@ -1492,24 +1492,6 @@ pub trait EvictedSink: Send {
     fn clear(&mut self);
 }
 
-/// The [`EvictedSink`] for maps built through
-/// [`StmtSummaryByDigestMap::new_stmt_summary_by_digest_map`] that keep no rollup: drops
-/// everything.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoopEvictedSink;
-
-impl EvictedSink for NoopEvictedSink {
-    fn add_evicted(
-        &mut self,
-        _key: &StmtDigestKey,
-        _value: &Arc<Mutex<StmtSummaryByDigest>>,
-        _history_size: usize,
-    ) {
-    }
-
-    fn clear(&mut self) {}
-}
-
 /// The plan text of a sampled plan, empty when it cannot be decoded.
 pub(crate) fn decode_sample_plan(plan: &[u8], query: &str) -> Vec<u8> {
     tidb_plancodec::decode_plan(plan).unwrap_or_else(|error| {

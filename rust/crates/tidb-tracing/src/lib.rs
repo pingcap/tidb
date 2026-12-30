@@ -281,11 +281,6 @@ pub trait Sink: std::any::Any + Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
-/// Go `FlightRecorder`, which is exactly a [`Sink`].
-pub trait FlightRecorder: Sink {}
-
-impl<T: Sink> FlightRecorder for T {}
-
 /// Go `tracing.TraceInfo`: the SQL tracing identity of a statement.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TraceInfo {

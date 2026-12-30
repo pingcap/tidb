@@ -149,63 +149,6 @@ impl GroupingMetadata {
     }
 }
 
-/// Pure scalar implementation of TiDB's rewritten `GROUPING` function.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GroupingFunction {
-    metadata: Option<GroupingMetadata>,
-}
-
-impl GroupingFunction {
-    /// Constructs an uninitialized function, matching a freshly built Go
-    /// `BuiltinGroupingImplSig` before `SetMetadata` runs.
-    pub fn uninitialized() -> Self {
-        Self::default()
-    }
-
-    /// Constructs a function with validated planner metadata.
-    pub fn with_metadata(
-        mode: GroupingMode,
-        grouping_marks: Vec<BTreeSet<u64>>,
-    ) -> Result<Self, GroupingMetadataError> {
-        let mut function = Self::uninitialized();
-        function.set_metadata(mode, grouping_marks)?;
-        Ok(function)
-    }
-
-    /// Installs planner metadata.  A failed replacement leaves the function
-    /// uninitialized, matching Go's `SetMetadata` failure state.
-    pub fn set_metadata(
-        &mut self,
-        mode: GroupingMode,
-        grouping_marks: Vec<BTreeSet<u64>>,
-    ) -> Result<(), GroupingMetadataError> {
-        self.metadata = None;
-        let metadata = GroupingMetadata::new(mode, grouping_marks)?;
-        self.metadata = Some(metadata);
-        Ok(())
-    }
-
-    /// Returns validated metadata, or the source uninitialized error.
-    pub fn metadata(&self) -> Result<&GroupingMetadata, GroupingMetadataError> {
-        self.metadata
-            .as_ref()
-            .ok_or(GroupingMetadataError::Uninitialized)
-    }
-
-    /// Returns the selected mode, if metadata has been installed.
-    pub fn mode(&self) -> Result<GroupingMode, GroupingMetadataError> {
-        Ok(self.metadata()?.mode())
-    }
-
-    /// Evaluates one grouping id using the source algorithm.
-    ///
-    /// The Go signature returns an `int64` carrying an unsigned result flag;
-    /// this typed leaf exposes the same bits directly as `u64`.
-    pub fn eval(&self, grouping_id: u64) -> Result<u64, GroupingMetadataError> {
-        Ok(self.metadata()?.eval(grouping_id))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,10 +186,10 @@ mod tests {
         ];
 
         for (grouping_id, mode, grouping_ids, expected) in rows {
-            let grouping = GroupingFunction::with_metadata(mode, vec![marks(grouping_ids)])
+            let grouping = GroupingMetadata::new(mode, vec![marks(grouping_ids)])
                 .expect("source metadata is valid");
             assert_eq!(
-                grouping.eval(grouping_id).unwrap(),
+                grouping.eval(grouping_id),
                 expected,
                 "mode={mode:?} id={grouping_id} marks={grouping_ids:?}"
             );
@@ -285,25 +228,8 @@ mod tests {
 
         // Numeric-set mode accepts an empty set: no grouping id is needed for
         // that argument, so every row is marked as grouped (`1`).
-        let grouping =
-            GroupingFunction::with_metadata(GroupingMode::NumericSet, vec![marks(&[])]).unwrap();
-        assert_eq!(grouping.eval(0).unwrap(), 1);
+        let grouping = GroupingMetadata::new(GroupingMode::NumericSet, vec![marks(&[])]).unwrap();
+        assert_eq!(grouping.eval(0), 1);
 
-        let mut uninitialized = GroupingFunction::uninitialized();
-        assert_eq!(
-            uninitialized.eval(1),
-            Err(GroupingMetadataError::Uninitialized)
-        );
-        assert_eq!(
-            uninitialized.metadata(),
-            Err(GroupingMetadataError::Uninitialized)
-        );
-        assert!(uninitialized
-            .set_metadata(GroupingMode::BitAnd, vec![marks(&[1, 2])])
-            .is_err());
-        assert_eq!(
-            uninitialized.eval(1),
-            Err(GroupingMetadataError::Uninitialized)
-        );
     }
 }

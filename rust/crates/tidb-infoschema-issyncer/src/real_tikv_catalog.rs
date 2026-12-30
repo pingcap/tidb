@@ -15,15 +15,14 @@
 //! The production catalog load: one real transaction, one PD timestamp, one
 //! consistent view of the cluster's schema.
 
-use std::time::Duration;
 
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::StorageError;
-use tidb_kv::kv_storage::{Storage, Transaction};
+use tidb_kv::kv_storage::Storage;
 use tidb_kv::Key;
 
 use crate::catalog_reload::ReloadedCatalog;
-use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot, PagedMetaSnapshot};
+use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot};
 use tidb_infoschema::SessionExtendedInfoSchema;
 
 
@@ -37,8 +36,8 @@ fn coordinator_catalog_error(error: tidb_kv::Error) -> ClusterCatalogError {
     }
 }
 
-/// [`coordinator_catalog_error`] for a read through the executor's
-/// [`ClusterSnapshot`] seam, whose typed failures are already SQL errors.
+/// A snapshot read's failure as a catalog load reports it: a typed failure is
+/// already a SQL error.
 fn storage_catalog_error(error: StorageError) -> ClusterCatalogError {
     match error {
         StorageError::Sql(error) => ClusterCatalogError::Sql(error),
@@ -46,89 +45,11 @@ fn storage_catalog_error(error: StorageError) -> ClusterCatalogError {
     }
 }
 
-/// One live transaction seen as a meta-key snapshot.
-///
-/// Holding the transaction for the whole load is the point: every key the
-/// loader reads is served at the same `start_ts`.
-pub struct TransactionMetaSnapshot<'transaction> {
-    transaction: &'transaction mut dyn Transaction,
-    /// One read request's deadline. Go bounds each storage request, not the
-    /// statement issuing them: every cop task takes
-    /// `TiKVClient.CoprReqTimeout` (default 120s,
-    /// `pkg/store/copr/coprocessor.go:1791`) and client-go stamps its own
-    /// read timeout on every kv RPC -- thousands of requests in one ANALYZE
-    /// or catalog load race thousands of clocks, never one. So this is a
-    /// *template*, stamped fresh per `get`/`scan_prefix`; holding one context
-    /// for the whole load made the total budget equal to a single request's,
-    /// and a catalog-plus-full-scan read of a real cluster blew it before its
-    /// first page came back.
-    timeout: Duration,
-}
-
-impl<'transaction> TransactionMetaSnapshot<'transaction> {
-    /// Binds one transaction and the per-request deadline every read stamps.
-    pub fn new(transaction: &'transaction mut dyn Transaction, timeout: Duration) -> Self {
-        Self {
-            transaction,
-            timeout,
-        }
-    }
-}
-
-impl MetaSnapshot for TransactionMetaSnapshot<'_> {
-    /// Go `Loader.LoadWithTS(startTS)`: the timestamp used by the schema load.
-    fn start_ts(&self) -> u64 {
-        self.transaction.start_ts()
-    }
-
-    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-        self.transaction
-            .get(key, &call)
-            .map_err(coordinator_catalog_error)
-    }
-
-    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        // Go `structure`'s `[prefix, prefix.PrefixNext())`.
-        let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-        self.transaction
-            .scan(prefix, &end, None, &call)
-            .map_err(coordinator_catalog_error)
-    }
-
-    fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-        self.transaction
-            .scan(start, end, None, &call)
-            .map_err(coordinator_catalog_error)
-    }
-}
-
-impl PagedMetaSnapshot for TransactionMetaSnapshot<'_> {
-    fn scan_page(
-        &mut self,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-    ) -> Result<MetaPairs, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-        self.transaction
-            .scan(start, end, Some(limit), &call)
-            .map_err(coordinator_catalog_error)
-    }
-}
-
 /// One open transaction's read handle seen as a meta-key snapshot.
 ///
-/// [`TransactionMetaSnapshot`] borrows the transaction itself, which is right
-/// for a load that owns its transaction outright. An index change cannot do
-/// that: it has to read the catalog AND walk the table's rows through the
-/// executor's own [`ClusterSnapshot`] seam, and both must be served at the one
-/// timestamp whose write set they end up in. This adapter is what makes the
-/// two the same read: a transaction hands out as many
-/// [`ClusterSnapshot`] handles as are needed, all on the one transaction, and
-/// this turns one of them back into the loader's interface.
+/// A transaction hands out as many [`ClusterSnapshot`] handles as are needed,
+/// so a statement reads the catalog and walks the table's rows at the one
+/// timestamp whose write set they end up in.
 pub struct SnapshotMetaSnapshot {
     snapshot: std::sync::Arc<dyn ClusterSnapshot>,
     /// The node's auto-ID service client.
@@ -214,23 +135,6 @@ impl MetaSnapshot for SnapshotMetaSnapshot {
 
     fn auto_id_client(&self) -> Option<&std::sync::Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>> {
         self.auto_ids.as_ref()
-    }
-}
-
-impl PagedMetaSnapshot for SnapshotMetaSnapshot {
-    fn scan_page(
-        &mut self,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-    ) -> Result<MetaPairs, ClusterCatalogError> {
-        self.snapshot
-            .scan(
-                &Key::from_bytes(start.to_vec()),
-                &Key::from_bytes(end.to_vec()),
-                Some(limit),
-            )
-            .map_err(storage_catalog_error)
     }
 }
 
@@ -442,7 +346,7 @@ mod tests {
     struct FlashbackStore;
 
     impl Storage for FlashbackStore {
-        fn begin(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
+        fn begin(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
             unreachable!()
         }
         fn current_version(&self) -> Result<u64, tidb_kv::Error> {

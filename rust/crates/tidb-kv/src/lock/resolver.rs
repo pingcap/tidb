@@ -15,51 +15,8 @@
 //! The lock-resolution results TiDB's reads keep: client-rust's resolver
 //! (the store's `GetLockResolver()`) does the resolving.
 
-use std::fmt;
-use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_proto::KvrpcContext;
-
-/// Exact timestamp authority injected by the caller.
-pub trait TimestampSource: fmt::Debug {
-    /// Returns a fresh real TSO value on every call.
-    ///
-    /// Wall-clock synthesis and replaying a previously returned TSO are not
-    /// admitted. Callers may require a second value after a slow status RPC.
-    fn current_ts(&self) -> Result<u64, String>;
-}
-
-/// One-shot injected TSO for paths that can prove they need only one value.
-#[derive(Debug)]
-pub struct FixedTimestampSource {
-    timestamp: Mutex<Option<u64>>,
-}
-
-impl FixedTimestampSource {
-    /// Creates a source that returns `timestamp` exactly once.
-    #[must_use]
-    pub const fn new(timestamp: u64) -> Self {
-        Self {
-            timestamp: Mutex::new(Some(timestamp)),
-        }
-    }
-}
-
-impl TimestampSource for FixedTimestampSource {
-    fn current_ts(&self) -> Result<u64, String> {
-        let timestamp = self
-            .timestamp
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take()
-            .ok_or_else(|| "one-shot timestamp source is exhausted".to_owned())?;
-        if timestamp == 0 {
-            return Err("current timestamp must be a real nonzero TSO".to_owned());
-        }
-        Ok(timestamp)
-    }
-}
 
 /// Bounded outcome returned to DistSQL's same-task retry owner.
 ///
@@ -153,8 +110,3 @@ impl SnapshotLockSet {
     }
 }
 
-impl<T: TimestampSource + ?Sized> TimestampSource for Arc<T> {
-    fn current_ts(&self) -> Result<u64, String> {
-        (**self).current_ts()
-    }
-}

@@ -18,4 +18,4 @@
 
 mod resolver;
 
-pub use resolver::{FixedTimestampSource, LockRecoveryResult, SnapshotLockSet, TimestampSource};
+pub use resolver::{LockRecoveryResult, SnapshotLockSet};

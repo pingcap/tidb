@@ -145,7 +145,7 @@ pub use new_txn::{
     run_in_new_txn, set_txn_resource_group, MAX_RETRY_CNT,
 };
 pub use option::{
-    get_internal_source_type, OptionKey, PessimisticLockResourceGroupTagger, ReplicaReadType,
+    get_internal_source_type, PessimisticLockResourceGroupTagger, ReplicaReadType,
     RequestSource, RpcInterceptorOption, SnapshotReadOptions, SnapshotRuntimeStatsHandle, SqlDigestTagger, StatementKvContext, WriteRunawayPolicy, StatementTagger,
     StatementKvContextCell, StatementLockDetails, StatementResourceGroupTagger, StatementTaggers, TxnSizeLimits, INTERNAL_DDL_NOTIFIER,
     INTERNAL_DIST_TASK, INTERNAL_IMPORT_INTO, INTERNAL_LOAD_DATA, INTERNAL_TIMER,
