@@ -382,7 +382,18 @@ func (e *MViewCompleteDeltaApplyExec) applyChunk(
 			if err != nil {
 				return err
 			}
-			if err := e.TargetTable.UpdateRecord(tableCtx, txn, handle, e.oldRow, e.newRow, e.touched); err != nil {
+			if e.commonHandleChanged() {
+				// Like a regular UPDATE of a clustered key, rebuild the row and all
+				// secondary indexes. Even an unchanged encoded handle can have new
+				// original string bytes stored in the index values.
+				if err := e.TargetTable.RemoveRecord(tableCtx, txn, handle, e.oldRow); err != nil {
+					return err
+				}
+				_, err = e.TargetTable.AddRecord(tableCtx, txn, e.newRow, table.IsUpdate, table.DupKeyCheckLazy)
+			} else {
+				err = e.TargetTable.UpdateRecord(tableCtx, txn, handle, e.oldRow, e.newRow, e.touched)
+			}
+			if err != nil {
 				return err
 			}
 		default:
@@ -390,6 +401,18 @@ func (e *MViewCompleteDeltaApplyExec) applyChunk(
 		}
 	}
 	return nil
+}
+
+func (e *MViewCompleteDeltaApplyExec) commonHandleChanged() bool {
+	if !e.TargetTable.Meta().IsCommonHandle {
+		return false
+	}
+	for _, idx := range e.currTouchedIdxes {
+		if e.touched[idx] && mysql.HasPriKeyFlag(e.writableFieldTypes[idx].GetFlag()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *MViewCompleteDeltaApplyExec) collectChunkUpdateRows(ops []int64) (int, error) {

@@ -580,7 +580,7 @@ func TestBuildMergeSourceSelectJoinOperatorByMVNullability(t *testing.T) {
 		State: model.StatePublic,
 		Columns: []*model.ColumnInfo{
 			mkCol(1, "a", 0, mysql.TypeLong),
-			mkCol(2, "b", 1, mysql.TypeLong),
+			mkCol(2, "b", 1, mysql.TypeVarchar),
 		},
 		MaterializedViewBase: &model.MaterializedViewBaseInfo{MLogID: mlogID},
 	}
@@ -590,7 +590,7 @@ func TestBuildMergeSourceSelectJoinOperatorByMVNullability(t *testing.T) {
 		State: model.StatePublic,
 		Columns: []*model.ColumnInfo{
 			mkCol(1, "a", 0, mysql.TypeLong),
-			mkCol(2, "b", 1, mysql.TypeLong),
+			mkCol(2, "b", 1, mysql.TypeVarchar),
 			mkCol(3, model.MaterializedViewLogDMLTypeColumnName, 2, mysql.TypeVarchar),
 			mkCol(4, model.MaterializedViewLogOldNewColumnName, 3, mysql.TypeTiny),
 		},
@@ -605,7 +605,7 @@ func TestBuildMergeSourceSelectJoinOperatorByMVNullability(t *testing.T) {
 		State: model.StatePublic,
 		Columns: []*model.ColumnInfo{
 			mkCol(1, "x", 0, mysql.TypeLong),
-			mkCol(2, "y", 1, mysql.TypeLong),
+			mkCol(2, "y", 1, mysql.TypeVarchar),
 			mkCol(3, "cnt", 2, mysql.TypeLonglong),
 		},
 		MaterializedView: &model.MaterializedViewInfo{
@@ -614,6 +614,10 @@ func TestBuildMergeSourceSelectJoinOperatorByMVNullability(t *testing.T) {
 		},
 	}
 	mv.Columns[0].FieldType.AddFlag(mysql.NotNullFlag)
+	for _, tbl := range []*model.TableInfo{base, mlog, mv} {
+		tbl.Columns[1].FieldType.SetCharset("utf8mb4")
+		tbl.Columns[1].FieldType.SetCollate("utf8mb4_general_ci")
+	}
 
 	is := infoschema.MockInfoSchema([]*model.TableInfo{base, mlog, mv})
 	domain.GetDomain(sctx).MockInfoCacheAndLoadInfoSchema(is)
@@ -645,6 +649,27 @@ func TestBuildMergeSourceSelectJoinOperatorByMVNullability(t *testing.T) {
 	}
 	require.Equal(t, opcode.EQ, opByMVCol["x"])
 	require.Equal(t, opcode.NullEQ, opByMVCol["y"])
+
+	fields := res.MergeSourceSelect.Fields.Fields[res.DeltaColumnCount:]
+	tbl, col := columnNameRef(t, fields[0].Expr)
+	require.Equal(t, deltaTableAlias, tbl)
+	require.Equal(t, "x", col)
+	key, ok := fields[1].Expr.(*ast.FuncCallExpr)
+	require.True(t, ok)
+	require.Equal(t, ast.Ifnull, key.FnName.L)
+	require.Len(t, key.Args, 2)
+	for i, want := range []string{mvTableAlias, deltaTableAlias} {
+		tbl, col := columnNameRef(t, key.Args[i])
+		require.Equal(t, want, tbl)
+		require.Equal(t, "y", col)
+	}
+
+	plan, _, err := optimizeForTest(sctx, is)(context.Background(), res.MergeSourceSelect)
+	require.NoError(t, err)
+	projection, ok := plan.(*physicalop.PhysicalProjection)
+	require.True(t, ok, "expected a projection over the merge join, got %T", plan)
+	pushDownCtx := expression.NewPushDownContextFromSessionVars(sctx.GetExprCtx().GetEvalCtx(), sctx.GetSessionVars(), sctx.GetClient())
+	require.True(t, expression.CanExprsPushDown(pushDownCtx, projection.Exprs, kv.TiFlash))
 }
 
 func TestBuildMinMaxHasRemovedGate(t *testing.T) {
@@ -1513,13 +1538,16 @@ func testBuildCompleteDiffSourceStringPayload(t *testing.T) {
 	changed, ok := where.R.(*ast.UnaryOperationExpr)
 	require.True(t, ok)
 	predicates := collectAndPredicates(t, changed.V)
-	require.Len(t, predicates, 3)
-	require.Equal(t, opcode.EQ, predicates[0].Op)
-	_, countCol := columnNameRef(t, predicates[0].L)
-	require.Equal(t, "cnt", countCol)
-	for i, name := range []string{"mn", "mx"} {
-		pred := predicates[i+1]
-		if name == "mn" {
+	require.Len(t, predicates, 4)
+	for i, name := range []string{"g", "cnt", "mn", "mx"} {
+		pred := predicates[i]
+		if name == "cnt" {
+			require.Equal(t, opcode.EQ, pred.Op)
+			_, countCol := columnNameRef(t, pred.L)
+			require.Equal(t, name, countCol)
+			continue
+		}
+		if name != "mx" {
 			require.Equal(t, opcode.NullEQ, pred.Op)
 		} else {
 			require.Equal(t, opcode.EQ, pred.Op)

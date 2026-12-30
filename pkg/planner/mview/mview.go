@@ -1664,7 +1664,8 @@ func buildMLogDeltaSelect(
 //
 //	SELECT
 //	  delta.<all delta payload cols>,
-//	  delta.<group-key mv columns>,   -- projected from delta side to keep changed groups
+//	  IFNULL(mv.g, delta.g),          -- non-binary string group keys
+//	  delta.<other group keys>,
 //	  mv.<non-group-key mv columns>,
 //	  mv._tidb_rowid AS __mview_mv_rowid  -- only for extra row-id handle tables
 //	FROM (<stage-1 delta select>) AS delta
@@ -1768,10 +1769,17 @@ func buildMergeSourceSelect(
 
 	for i, col := range mvCols {
 		if _, ok := groupKeySet[i]; ok {
-			fields = append(fields, &ast.SelectField{
-				Expr:   qualColExpr(deltaTableAlias, col.Name.O),
-				AsName: col.Name,
-			})
+			var key ast.ExprNode = qualColExpr(deltaTableAlias, col.Name.O)
+			if types.IsNonBinaryStr(&col.FieldType) {
+				// Collation-equal keys can have different bytes. Preserve the stored key for
+				// UPDATE and DELETE (including the MLog old row). A matched NULL key is
+				// NULL on both sides of <=>, so IFNULL also handles nullable keys.
+				key = &ast.FuncCallExpr{
+					FnName: ast.NewCIStr(ast.Ifnull),
+					Args:   []ast.ExprNode{qualColExpr(mvTableAlias, col.Name.O), key},
+				}
+			}
+			fields = append(fields, &ast.SelectField{Expr: key, AsName: col.Name})
 			continue
 		}
 		fields = append(fields, &ast.SelectField{
@@ -2601,8 +2609,8 @@ func buildCompleteDiffOpExpr(recomputedMarkerExpr, currentMarkerExpr ast.ExprNod
 	}
 }
 
-// buildCompleteDiffPayloadEqExpr compares non-group-key payload columns between recomputed and current sides.
-// Group-key columns are excluded because they are already used by the full outer join condition.
+// buildCompleteDiffPayloadEqExpr compares the columns that can change within a matched group.
+// The join establishes group identity, but non-binary string keys can still differ in bytes.
 // Nullable columns use NULL-safe equality; NOT NULL columns use normal equality to keep the
 // generated expression simpler. String payloads compare HEX values to detect changed bytes
 // while keeping the filter compatible with TiFlash.
@@ -2620,7 +2628,7 @@ func buildCompleteDiffPayloadEqExpr(
 		if col == nil {
 			continue
 		}
-		if _, ok := groupKeySet[i]; ok {
+		if _, ok := groupKeySet[i]; ok && !types.IsNonBinaryStr(&col.FieldType) {
 			continue
 		}
 		colName := col.Name.O
