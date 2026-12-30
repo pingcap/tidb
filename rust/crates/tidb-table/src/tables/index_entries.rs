@@ -36,7 +36,7 @@ use tidb_tablecodec::{
     datum_with_prefix_len, decode_handle_in_index_value, TempIndexValueElem,
     encode_truncated_index_key, generate_index_value, render_index_values_from_columns,
     skip_index_key_columns,
-    index_kv_is_unique, IndexValueHandle,
+    index_kv_is_unique,
 };
 use tidb_kv::{AssertionOp, CommonHandle, Key};
 
@@ -402,8 +402,7 @@ impl TableCommon {
                 let row_physical_id = if index.read().global {
                     tidb_tablecodec::decode_index_handle(&key, &value, index.column_offsets.len())
                         .map_err(|e| KvTableError::Decode(format!("{e:?}")))?
-                        .as_ref()
-                        .and_then(tidb_kv::Handle::partition_id)
+                        .partition_id()
                         .unwrap_or(physical_id)
                 } else {
                     physical_id
@@ -907,11 +906,11 @@ impl TableCommon {
     ) -> Result<Vec<u8>, KvTableError> {
         let common_bytes;
         let handle = match handle {
-            TableHandle::Int(value) => IndexValueHandle::Int(*value),
+            TableHandle::Int(value) => tidb_kv::HandleRef::Int(*value),
             TableHandle::Common(bytes) => {
                 common_bytes = CommonHandle::normalize_encoding(Cow::Borrowed(bytes))
                     .map_err(|e| KvTableError::Encode(format!("{e:?}")))?;
-                IndexValueHandle::Common(&common_bytes)
+                tidb_kv::HandleRef::Common(&common_bytes)
             }
         };
         let need_restored_data = self.need_restored_data(index);

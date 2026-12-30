@@ -544,8 +544,7 @@ fn new_err_found_index_conflict_records(
         tidb_goruntime::sprint_slice(values.iter().map(|v| String::from_utf8_lossy(v)));
     // Go `TableKVDecoder.DecodeHandleFromIndex`.
     let handle = match tidb_tablecodec::decode_index_handle(key, value, index.column_offsets.len()) {
-        Ok(Some(handle)) => handle,
-        Ok(None) => return Error::Other("no handle in index key or value".to_owned()),
+        Ok(handle) => handle,
         Err(error) => return Error::Other(error.to_string()),
     };
     Error::Ingest(tidb_lightning_common::errors::ERR_FOUND_INDEX_CONFLICT_RECORDS.fast_gen_by_args(&[

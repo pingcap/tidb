@@ -143,9 +143,6 @@ impl TableCommon {
                 decode_index_handle(&m.key, &m.value, columns_len)
             }
             .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
-            let Some(index_handle) = index_handle else {
-                continue;
-            };
             // Go: the handle types can differ (issue 29520).
             let same_kind = index_handle.is_int() == insertion_handle.is_int();
             if same_kind && index_handle.encoded() != insertion_handle.encoded() {

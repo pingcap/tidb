@@ -260,8 +260,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
                     return Err(other(format!("invalid table ID in key {}", tidb_redact::key(&key))));
                 }
                 let handle = tidb_tablecodec::decode_index_handle(&key, &value, h.index_columns)
-                    .map_err(|e| other(e.to_string()))?
-                    .ok_or_else(|| other("no handle in index key or value"))?;
+                    .map_err(|e| other(e.to_string()))?;
                 // The filter and the snapshot need the data row key.
                 let row_key = encode_data_row_key(table_id, &handle);
                 let handle = tidb_table::tables::TableHandle::from(&handle);
@@ -406,5 +405,22 @@ pub(crate) fn is_retryable(e: &crate::Error) -> bool {
     match e.downcast_ref::<StoreError>() {
         Some(s) => s.retryable,
         None => tidb_lightning_common::is_retryable_error(e.as_ref()),
+    }
+}
+
+#[cfg(test)]
+mod encode_data_row_key_tests {
+    use tidb_kv::{Handle, IntHandle, PartitionHandle};
+    use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
+
+    /// Go `tablecodec.EncodeRecordKey`: a partition handle's row is under its
+    /// partition, any other under the table.
+    #[test]
+    fn a_partition_handle_names_its_own_table() {
+        let inner = Handle::from(IntHandle::new(9));
+        let key = |table_id| encode_row_key_with_handle(table_id, &TableHandle::Int(9));
+        assert_eq!(super::encode_data_row_key(7, &inner), key(7));
+        let partition = Handle::from(PartitionHandle::new(42, Some(inner)));
+        assert_eq!(super::encode_data_row_key(7, &partition), key(42));
     }
 }

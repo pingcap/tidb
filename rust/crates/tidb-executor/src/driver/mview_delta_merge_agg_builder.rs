@@ -356,11 +356,10 @@ fn exec_error(error: super::DriverError) -> ExecError {
 
 /// The table layer's handle of a `kv.Handle`.
 fn table_handle(handle: &tidb_kv::Handle) -> Result<tidb_table::tables::TableHandle, ExecError> {
-    match handle {
-        tidb_kv::Handle::Int(_) => Ok(tidb_table::tables::TableHandle::Int(handle.int_value().expect("an int handle"))),
-        tidb_kv::Handle::Common(common) => Ok(tidb_table::tables::TableHandle::Common(common.encoded().to_vec())),
-        tidb_kv::Handle::Partition(_) => Err(ExecError::internal("MViewDeltaMerge does not write partition handles")),
+    if handle.partition_id().is_some() {
+        return Err(ExecError::internal("MViewDeltaMerge does not write partition handles"));
     }
+    Ok(handle.into())
 }
 
 impl TargetTable for SessionTargetTable<'_> {

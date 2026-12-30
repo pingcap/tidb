@@ -107,7 +107,7 @@ fn index_value(
         distinct,
         untouched,
         indexed_values,
-        tidb_tablecodec::IndexValueHandle::from(handle),
+        tidb_kv::HandleRef::from(handle),
         partition_id,
         handle_restored_data,
     )
@@ -877,7 +877,7 @@ fn test_decode_index_handle_with_partition_id_in_key_and_value() {
     encode_int(&mut value, 42);
     value.resize(10, 0);
     value[0] = 0;
-    let handle = decode_index_handle(&key, &value, 1).unwrap().unwrap();
+    let handle = decode_index_handle(&key, &value, 1).unwrap();
     let expected = partition_handle(42, int_handle(999));
     assert!(handle.equal(&expected));
     let Handle::Partition(partition) = handle else {

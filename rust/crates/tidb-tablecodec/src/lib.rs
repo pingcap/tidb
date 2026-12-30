@@ -23,7 +23,7 @@ use tidb_jemalloc as _;
 
 pub mod table_key;
 pub use table_index::{
-    clone_datum_by_prefix_len, cut_index_key_refs, datum_with_prefix_len, decode_index_kv, encode_truncated_index_key, skip_index_key_columns, IndexValueHandle, decode_current_temp_index_value, decode_temp_index_value_refs, render_index_values_from_columns, TempIndexValueElemRef,
+    clone_datum_by_prefix_len, cut_index_key_refs, datum_with_prefix_len, decode_index_kv, encode_truncated_index_key, skip_index_key_columns, decode_current_temp_index_value, decode_temp_index_value_refs, render_index_values_from_columns, TempIndexValueElemRef,
 };
 pub mod tablecodec_errors;
 mod table_index;

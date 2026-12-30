@@ -33,7 +33,7 @@ use tidb_goruntime::GoString;
 
 use crate::{
     BinaryJSON, BinaryJSONError, BinaryLiteral, Charset, Collation, CollationCollator,
-    ConversionFlags, Converted, Decimal, Encoding, EncodingResult, EncodingType, MySqlDuration,
+    ConversionFlags, Converted, Decimal, Encoding, EncodingResult, MySqlDuration,
     MysqlEnum, MysqlSet, Time, TransformOp, VectorFloat32,
 };
 
@@ -1020,8 +1020,8 @@ const SIZE_OF_MYSQL_TIME: usize = 8;
 
 fn datum_encoding(flags: ConversionFlags, charset: &str) -> Option<Encoding> {
     let mut encoding = crate::find_encoding(charset);
-    if (encoding.encoding_type() == EncodingType::Utf8 && flags.skip_utf8_check())
-        || (encoding.encoding_type() == EncodingType::Ascii && flags.skip_ascii_check())
+    if (encoding == Encoding::Utf8 && flags.skip_utf8_check())
+        || (encoding == Encoding::Ascii && flags.skip_ascii_check())
     {
         return None;
     }

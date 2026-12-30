@@ -152,7 +152,8 @@ pub struct DecodedKey {
     /// Physical index ID.
     pub index_id: i64,
     #[serde(rename = "partition_handle", skip_serializing_if = "is_false")]
-    /// Whether the source returned a partition-wrapped handle.
+    /// Whether the handle is partition-wrapped; a record key's never is, in
+    /// Go too.
     pub is_partition_handle: bool,
 }
 

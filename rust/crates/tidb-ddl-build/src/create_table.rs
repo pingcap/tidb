@@ -21,7 +21,7 @@ use std::collections::HashSet;
 
 use tidb_ast::{
     CheckConstraintDefinition, CiString, ColumnDef, ColumnOption, CreateTableStmt, Expr, IndexConstraintKind,
-    IndexKind, IndexOption, IndexPart, IndexType, ReferenceDef, TableConstraint, TableOption,
+    IndexOption, IndexPart, IndexType, ReferenceDef, TableConstraint, TableOption,
 };
 use tidb_context::WarnErr;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
@@ -111,13 +111,7 @@ impl<'a> Constraint<'a> {
     fn table(constraint: &'a TableConstraint) -> Result<Self, MysqlError> {
         Ok(match constraint {
             TableConstraint::Index(definition) => {
-                let kind = match definition.kind {
-                    IndexConstraintKind::Fulltext => IndexKind::Fulltext,
-                    IndexConstraintKind::Vector => IndexKind::Vector,
-                    IndexConstraintKind::Columnar => IndexKind::Columnar,
-                    _ => IndexKind::Ordinary,
-                };
-                let (is_columnar, index_tp) = check_index_grammar(kind, &definition.options, &definition.parts)?;
+                let (is_columnar, index_tp) = check_index_grammar(definition.kind.into(), &definition.options, &definition.parts)?;
                 let tp = match definition.kind {
                     _ if is_columnar => ConstraintType::Columnar,
                     IndexConstraintKind::PrimaryKey => ConstraintType::PrimaryKey,

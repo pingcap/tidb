@@ -973,7 +973,7 @@ impl<'a> IndexScanExec<'a> {
         if self.common_handle_key_idx.is_some_and(|idx| idx >= values.len()) {
             let handle = tidb_tablecodec::decode_index_handle(key, value, self.num_idx_cols)
                 .map_err(|error| other(format!("invalid index handle: {error:?}")))?;
-            let Some(Handle::Common(common_handle)) = handle else {
+            let Handle::Common(common_handle) = handle else {
                 return Err(other("common handle expected".to_owned()));
             };
             row.push(Datum::Bytes(common_handle.encoded().to_vec()));

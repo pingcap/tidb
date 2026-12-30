@@ -105,7 +105,7 @@ pub(crate) use tidb_charset::{charset, encoding_base};
 pub(crate) use tidb_charset::{Charset, Collation, CollationInfo};
 pub(crate) use tidb_charset::TransformOp;
 
-pub(crate) use tidb_charset::{find_encoding, find_encoding_take_utf8_as_noop, Encoding, EncodingResult, EncodingType};
+pub(crate) use tidb_charset::{find_encoding, find_encoding_take_utf8_as_noop, Encoding, EncodingResult};
 
 pub use collation::{
     go_rune_count,

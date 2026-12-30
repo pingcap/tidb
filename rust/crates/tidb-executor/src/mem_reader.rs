@@ -696,8 +696,7 @@ impl MemIndexReader {
         let mut handles = Vec::new();
         iter_txn_mem_buffer(&self.buffer, &self.kv_ranges, self.desc, |key, value| {
             let mut handle = tidb_tablecodec::decode_index_handle(key.as_bytes(), value, self.meta.index_columns)
-                .map_err(decode_error)?
-                .ok_or_else(|| decode_error("index key/value contains no handle"))?;
+                .map_err(decode_error)?;
             if let (true, Some(year)) = (self.meta.common_handle, handle.int_value()) {
                 let encoded = tidb_codec::encode_key_in_timezone(&self.zone, &[Datum::Int(year)])
                     .map_err(decode_error)?;

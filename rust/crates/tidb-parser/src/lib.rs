@@ -1035,7 +1035,7 @@ impl<'sql> Parser<'sql> {
         let (utf8_lit, error) = client
             .transform(&source, TransformOp::DECODE_REPLACE)
             .into_parts();
-        let same_encoding = client.encoding_type() == self.charset_connection.encoding_type();
+        let same_encoding = client == self.charset_connection;
         let error = error.map(|error| LiteralConversionError {
             error,
             refused: self.strict_mode && same_encoding,

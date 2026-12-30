@@ -357,6 +357,24 @@ pub enum IndexConstraintKind {
     Columnar,
 }
 
+/// The `CREATE INDEX` class of an index declared in a table or added by
+/// `ALTER TABLE`.
+impl From<IndexConstraintKind> for IndexKind {
+    fn from(kind: IndexConstraintKind) -> Self {
+        match kind {
+            IndexConstraintKind::Key | IndexConstraintKind::Index => Self::Ordinary,
+            IndexConstraintKind::PrimaryKey
+            | IndexConstraintKind::Unique
+            | IndexConstraintKind::UniqueKey
+            | IndexConstraintKind::UniqueIndex => Self::Unique,
+            IndexConstraintKind::Fulltext => Self::Fulltext,
+            IndexConstraintKind::Spatial => Self::Spatial,
+            IndexConstraintKind::Vector => Self::Vector,
+            IndexConstraintKind::Columnar => Self::Columnar,
+        }
+    }
+}
+
 impl IndexConstraintKind {
     fn sql(self) -> &'static str {
         match self {

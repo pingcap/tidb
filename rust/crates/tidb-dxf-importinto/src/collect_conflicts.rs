@@ -272,8 +272,7 @@ pub(crate) fn dispatch_mv_index_kv_pairs(
         };
         let key = tidb_dxf_importinto_conflictedkv::decode_key(keyspace, &pair.key)?;
         let handle = tidb_tablecodec::decode_index_handle(key, &pair.value, index_columns)
-            .map_err(|e| plain(e.to_string()))?
-            .ok_or_else(|| plain("no handle in index key or value"))?;
+            .map_err(|e| plain(e.to_string()))?;
         // Keep all index KVs for one row in the same handler.
         let idx = crc32fast::hash(&handle.encoded()) as usize % handler_txs.len();
         tidb_goruntime::select! {

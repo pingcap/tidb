@@ -40,7 +40,7 @@ pub use encoding_base::{TransformOp, TransformResult};
 pub use encoding_table::{lookup_encoding, HtmlEncoding, HtmlEncodingError};
 pub use multibyte_encoding::{
     count_valid_bytes, count_valid_bytes_decode, find_encoding, find_encoding_take_utf8_as_noop,
-    is_supported_encoding, Encoding, EncodingError, EncodingResult, EncodingType,
+    is_supported_encoding, Encoding, EncodingError, EncodingResult,
 };
 pub use utf8_encoding::{
     Utf8Encoding, Utf8Mb3StrictEncoding, Utf8Op, Utf8TransformError, Utf8TransformResult,

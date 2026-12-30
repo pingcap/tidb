@@ -299,18 +299,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                     self.create_primary_key(ident, &index_statement(ident, index, tidb_ast::IndexKind::Unique))?;
                 }
                 AlterTableAction::AddIndexConstraint(index) => {
-                    let kind = match index.kind {
-                        IndexConstraintKind::Key | IndexConstraintKind::Index => tidb_ast::IndexKind::Ordinary,
-                        IndexConstraintKind::Unique
-                        | IndexConstraintKind::UniqueKey
-                        | IndexConstraintKind::UniqueIndex
-                        | IndexConstraintKind::PrimaryKey => tidb_ast::IndexKind::Unique,
-                        IndexConstraintKind::Fulltext => tidb_ast::IndexKind::Fulltext,
-                        IndexConstraintKind::Vector => tidb_ast::IndexKind::Vector,
-                        IndexConstraintKind::Columnar => tidb_ast::IndexKind::Columnar,
-                        IndexConstraintKind::Spatial => tidb_ast::IndexKind::Spatial,
-                    };
-                    self.create_index(&index_statement(ident, index, kind))?;
+                    self.create_index(&index_statement(ident, index, index.kind.into()))?;
                 }
                 AlterTableAction::AddForeignKey(definition) => self.create_foreign_key(ident, definition)?,
                 AlterTableAction::AddCheck(definition) => {

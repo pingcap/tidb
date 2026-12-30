@@ -413,8 +413,7 @@ fn fetch_temp_index_vals(
             if element.handle.is_none() {
                 element.handle = Some(
                     tidb_tablecodec::decode_index_handle(key.as_bytes(), element.value, index.column_offsets.len())
-                        .map_err(decode_error)?
-                        .ok_or_else(|| KvTableError::Decode("temporary entry names no row".to_owned()))?,
+                        .map_err(decode_error)?,
                 );
             }
         }

@@ -22,7 +22,7 @@ use crate::table_key::ID_LEN;
 use tidb_datatype::{
     is_bin_collation, Datum, FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone, StringDatum, UNSPECIFIED_LENGTH,
 };
-use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
+use tidb_kv::{HandleRef, CommonHandle, Handle, IntHandle, PartitionHandle};
 use tidb_model::{get_idx_changing_field_type, IndexColumn, IndexInfo, TableInfo};
 
 use crate::table_row::{decode_column_value, TableRowError};
@@ -525,7 +525,7 @@ pub fn decode_index_handle(
     key: &[u8],
     value: &[u8],
     columns_len: usize,
-) -> Result<Option<Handle>, TableIndexError> {
+) -> Result<Handle, TableIndexError> {
     let suffix = skip_index_key_columns(key, columns_len)?;
     if !suffix.is_empty() {
         let mut handle = decode_handle_in_index_key(suffix)?;
@@ -535,12 +535,10 @@ pub fn decode_index_handle(
                 handle = partition_handle(partition_id, inner_handle(&handle).clone());
             }
         }
-        return Ok(Some(handle));
+        return Ok(handle);
     }
-    if value.len() >= ID_LEN {
-        return decode_handle_in_index_value(value);
-    }
-    Err(TableIndexError::Invalid("no handle in index key or value"))
+    let handle = if value.len() >= ID_LEN { decode_handle_in_index_value(value)? } else { None };
+    handle.ok_or(TableIndexError::Invalid("no handle in index key or value"))
 }
 
 /// Reports whether an index value carries a unique-index handle.
@@ -806,25 +804,6 @@ pub fn encode_truncated_index_key<'a>(
     Ok((key, distinct))
 }
 
-/// The parts of a row handle used by the index value encoder.
-#[derive(Clone, Copy)]
-pub enum IndexValueHandle<'a> {
-    /// An integer handle.
-    Int(i64),
-    /// A validated common handle including its minimum-width padding.
-    Common(&'a [u8]),
-}
-
-impl<'a> From<&'a Handle> for IndexValueHandle<'a> {
-    fn from(handle: &'a Handle) -> Self {
-        match inner_handle(handle) {
-            Handle::Int(handle) => Self::Int(handle.value()),
-            Handle::Common(handle) => Self::Common(handle.encoded()),
-            Handle::Partition(_) => unreachable!("inner_handle removes partition wrappers"),
-        }
-    }
-}
-
 /// Generates the selected legacy, extensible V0, or common-handle V1 index
 /// value.
 #[allow(clippy::too_many_arguments)]
@@ -837,7 +816,7 @@ pub fn generate_index_value(
     distinct: bool,
     untouched: bool,
     indexed_values: &[impl Borrow<Datum>],
-    handle: IndexValueHandle<'_>,
+    handle: HandleRef<'_>,
     partition_id: i64,
     handle_restored_data: &[Datum],
 ) -> Result<Vec<u8>, TableIndexError> {
@@ -879,11 +858,11 @@ fn generate_index_value_v0(
     distinct: bool,
     untouched: bool,
     indexed_values: &[impl Borrow<Datum>],
-    handle: IndexValueHandle<'_>,
+    handle: HandleRef<'_>,
     partition_id: i64,
 ) -> Result<Vec<u8>, TableIndexError> {
     let int_handle = match handle {
-        IndexValueHandle::Int(value) if distinct => Some(value),
+        HandleRef::Int(value) if distinct => Some(value),
         _ => None,
     };
     if !index.global && !need_restored_data {
@@ -905,7 +884,7 @@ fn generate_index_value_v0(
         }
     }
     let common_handle = match handle {
-        IndexValueHandle::Common(bytes) if distinct => Some(bytes),
+        HandleRef::Common(bytes) if distinct => Some(bytes),
         _ => None,
     };
     let common_len = common_handle.map_or(0, |bytes| COMMON_HANDLE_HEADER_LEN + bytes.len());
@@ -963,18 +942,18 @@ fn generate_index_value_v1(
     distinct: bool,
     untouched: bool,
     indexed_values: &[impl Borrow<Datum>],
-    handle: IndexValueHandle<'_>,
+    handle: HandleRef<'_>,
     partition_id: i64,
     handle_restored_data: &[Datum],
 ) -> Result<Vec<u8>, TableIndexError> {
     let int_bytes;
     let encoded_handle = if distinct {
         Some(match handle {
-            IndexValueHandle::Int(value) => {
+            HandleRef::Int(value) => {
                 int_bytes = tidb_codec::encode_int_to_cmp_uint(value).to_be_bytes();
                 int_bytes.as_slice()
             }
-            IndexValueHandle::Common(bytes) => bytes,
+            HandleRef::Common(bytes) => bytes,
         })
     } else {
         None
@@ -1664,7 +1643,7 @@ mod source_tests {
             distinct,
             untouched,
             indexed_values,
-            IndexValueHandle::from(handle),
+            HandleRef::from(handle),
             partition_id,
             handle_restored_data,
         )
@@ -1773,7 +1752,7 @@ mod source_tests {
             assert_eq!(a, Datum::Int(3));
             assert_eq!(b, Datum::Int(2));
 
-            let decoded_handle = decode_index_handle(&key, &value, 1).unwrap().unwrap();
+            let decoded_handle = decode_index_handle(&key, &value, 1).unwrap();
             assert!(!decoded_handle.is_int());
             assert_eq!(
                 decoded_handle.encoded(),
@@ -1884,7 +1863,7 @@ mod source_tests {
                 let (_, primary) = decode_one(&decoded[1]).unwrap();
                 assert_eq!(indexed, Datum::Int(1));
                 assert_eq!(primary.as_raw_bytes().unwrap(), b"abc");
-                let decoded_handle = decode_index_handle(&key, value, 1).unwrap().unwrap();
+                let decoded_handle = decode_index_handle(&key, value, 1).unwrap();
                 assert!(!decoded_handle.is_int());
                 assert_eq!(
                     decoded_handle.encoded(),
@@ -2081,7 +2060,6 @@ mod source_tests {
         assert_eq!(b, Datum::Int(2));
         assert_eq!(
             decode_index_handle(&key, &value, 1)
-                .unwrap()
                 .unwrap()
                 .encoded(),
             handle.encoded()

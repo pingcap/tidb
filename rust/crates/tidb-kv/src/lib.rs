@@ -111,7 +111,7 @@ pub use error::{
 pub use farmhash::fingerprint64;
 pub use fault_injection::{new_injected_store, InjectedStore, InjectionConfig};
 pub use gc_state::StoreVisibility;
-pub use handle::{
+pub use handle::{HandleRef,
     CommonHandle, Handle, HandleCompareError, HandleMap, IntHandle, MemAwareHandleMap,
     PartitionHandle,
 };
