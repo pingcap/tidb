@@ -868,6 +868,13 @@ list	tidb-lexer::KEYWORDS_RESERVED tidb-lexer::RESERVED_KEYWORDS	233	the second 
 list	tidb-model::TIME_UNIT_TYPES tidb-planner::date_add_call	20	a list of units and a rule per unit
 list	tidb-model::TIME_UNIT_TYPES tidb-ttl::as_str	20	names to print and names to accept
 list	tidb-mysql::PRIVILEGE_NAMES tidb-parser::parse_priv_type	34	names to print and words to parse
+mirror	tidb-executor-windows::WindowPlan tidb-ast::WindowSpec	3	the executor's input with its columns resolved to offsets, not the written window
+mirror	tidb-executor::StatisticsIndex tidb-model::IndexInfo	3	the arguments of one STATISTICS row, which the integer primary key fills without an IndexInfo
+mirror	tidb-parser-types::SharedSliceSeed tidb-model::SharedScalarSliceSeed	3	decodes a slice of another element type with other null rules; tidb-parser-types is below tidb-model
+mirror	tidb-planner-core-operator-physicalop::UpdateAssign tidb-ast::CreateMaskingPolicyStmt	3	a resolved assignment of UPDATE; the masking policy statement only shares three common words
+mirror	tidb-planner::ExpandedSelect tidb-ast::SelectStmt	5	what buildSelect writes back into the statement, kept apart until the view's text is built
+mirror	tidb-planner::PointOutputColumn tidb-model::ColumnInfo	3	an output column of the point plan: a result name and type, which may be an expression's
+mirror	tidb-session::BootstrapView tidb-ast::CreateViewStmt	3	the constant table of the two bootstrap views, with static texts
 name	all_of	2	different functions that share a name
 name	append_float	2	read: same name, different job
 name	apply_predicate_simplification	2	one calls the other and turns its error or session into this layer's type
