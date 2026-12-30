@@ -1386,7 +1386,7 @@ func (b *builtinWeekOfYearSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, r
 		if result.IsNull(i) {
 			continue
 		}
-		if ds[i].IsZero() {
+		if ds[i].IsZero() || ds[i].InvalidZero() {
 			if err = handleInvalidTimeError(ctx, types.ErrWrongValue.GenWithStackByArgs(types.DateTimeStr, ds[i].String())); err != nil {
 				return err
 			}

@@ -599,6 +599,27 @@ func TestVectorizedTimeFormatEmptyFormatReturnsNull(t *testing.T) {
 	require.Equal(t, "01:02:03", result.GetString(1))
 }
 
+func TestVecWeekOfYearIncompleteDateReturnsNull(t *testing.T) {
+	ctx := createContext(t)
+	datetimeType := types.NewFieldType(mysql.TypeDatetime)
+	datetimeType.SetDecimal(0)
+	col0 := &Column{RetType: datetimeType, Index: 0}
+	f, err := funcs[ast.WeekOfYear].getFunction(ctx, []Expression{col0})
+	require.NoError(t, err)
+	require.True(t, f.vectorized() && f.isChildrenVectorized())
+
+	input := chunk.NewChunkWithCapacity([]*types.FieldType{datetimeType}, 2)
+	input.AppendTime(0, types.NewTime(types.FromDate(2024, 1, 0, 0, 0, 0, 0), mysql.TypeDatetime, 0))
+	input.AppendTime(0, types.NewTime(types.FromDate(2024, 1, 1, 0, 0, 0, 0), mysql.TypeDatetime, 0))
+
+	result := chunk.NewColumn(types.NewFieldType(mysql.TypeLonglong), 2)
+	require.NoError(t, vecEvalType(ctx, f, types.ETInt, input, result))
+	require.Equal(t, 2, result.Rows())
+	require.True(t, result.IsNull(0))
+	require.False(t, result.IsNull(1))
+	require.Equal(t, int64(1), result.GetInt64(1))
+}
+
 func BenchmarkVectorizedBuiltinTimeEvalOneVec(b *testing.B) {
 	benchmarkVectorizedEvalOneVec(b, vecBuiltinTimeCases)
 }
