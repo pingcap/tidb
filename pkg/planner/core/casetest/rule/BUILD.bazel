@@ -19,7 +19,11 @@ go_test(
     ],
     data = glob(["testdata/**"]),
     flaky = True,
+<<<<<<< HEAD
     shard_count = 25,
+=======
+    shard_count = 29,
+>>>>>>> 62c036ff635 (planner: try a greedy join order by output rows as an alternative logical plan (#65907))
     deps = [
         "//pkg/config",
         "//pkg/domain",
@@ -29,6 +33,7 @@ go_test(
         "//pkg/parser/ast",
         "//pkg/parser/mysql",
         "//pkg/planner/util/coreusage",
+        "//pkg/session/sessmgr",
         "//pkg/testkit",
         "//pkg/testkit/testdata",
         "//pkg/testkit/testmain",

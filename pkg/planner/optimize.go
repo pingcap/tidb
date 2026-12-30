@@ -605,6 +605,43 @@ func shouldTryCorrelateRound(sessVars *variable.SessionVars) bool {
 		sessVars.StmtCtx.AlternativeLogicalPlanPreferCorrelate
 }
 
+<<<<<<< HEAD
+=======
+func shouldTrySemiJoinRewriteRound(sessVars *variable.SessionVars) bool {
+	return sessVars.EnableAlternativeLogicalPlans &&
+		sessVars.StmtCtx.AlternativeLogicalPlanSemiJoinRewrite &&
+		!sessVars.EnableSemiJoinRewrite
+}
+
+func shouldTryGreedyOutputRowsRound(sessVars *variable.SessionVars) bool {
+	return sessVars.EnableAlternativeLogicalPlans &&
+		sessVars.StmtCtx.AlternativeLogicalPlanGreedyOutputRows == stmtctx.AlternativeRoundEligible
+}
+
+// shouldTryEngineRestrictedRounds holds the gates shared by the tikv-only and
+// tiflash-only rounds. They fire only when round 1's plan actually mixes TiKV
+// and TiFlash reads (a homogeneous plan was never costed as a whole), never
+// when a READ_FROM_STORAGE hint pins an engine (the cost comparison must not
+// override an explicit user choice), and never under enforced MPP (its cost
+// discount would make the cross-round comparison meaningless).
+func shouldTryEngineRestrictedRounds(sessVars *variable.SessionVars) bool {
+	return sessVars.EnableAlternativeLogicalPlans &&
+		sessVars.StmtCtx.AlternativeLogicalPlanMixedStorageEngines &&
+		!sessVars.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint &&
+		!sessVars.IsMPPEnforced()
+}
+
+func shouldTryTiKVOnlyRound(sessVars *variable.SessionVars) bool {
+	return shouldTryEngineRestrictedRounds(sessVars)
+}
+
+func shouldTryTiFlashOnlyRound(sessVars *variable.SessionVars) bool {
+	return shouldTryEngineRestrictedRounds(sessVars) &&
+		!sessVars.StmtCtx.AlternativeLogicalPlanMissingTiFlashPath &&
+		sessVars.IsMPPAllowed()
+}
+
+>>>>>>> 62c036ff635 (planner: try a greedy join order by output rows as an alternative logical plan (#65907))
 // alternativeRound describes one alternative logical-plan round.
 // adjustFlag adjusts the optimization flags for the round.
 // enabled returns true when the round should be attempted.
@@ -629,6 +666,29 @@ var alternativeRounds = [...]alternativeRound{
 		enabled:    shouldTryNonDecorrelationRound,
 	},
 	{
+<<<<<<< HEAD
+=======
+		name:       "order-aware-reorder",
+		adjustFlag: func(flag uint64) uint64 { return flag | rule.FlagOrderAwareJoinReorder },
+		enabled:    shouldTryOrderAwareReorderRound,
+	},
+	{
+		// greedy-output-rows: rebuild with greedy join reorder costing each join
+		// group input by its estimated output rows. By default an input also
+		// counts the rows below it, so a small aggregation over a large join is
+		// joined last even when it could drive index lookups into the other
+		// inputs. Round 1 arms this round when a greedy group of at least three
+		// inputs has an input costed above its output rows.
+		name:    "greedy-output-rows",
+		enabled: shouldTryGreedyOutputRowsRound,
+		setup: func(sv *variable.SessionVars) func() {
+			sv.StmtCtx.AlternativeLogicalPlanGreedyOutputRows = stmtctx.AlternativeRoundActive
+			// This round is enabled only when round 1 made it eligible.
+			return func() { sv.StmtCtx.AlternativeLogicalPlanGreedyOutputRows = stmtctx.AlternativeRoundEligible }
+		},
+	},
+	{
+>>>>>>> 62c036ff635 (planner: try a greedy join order by output rows as an alternative logical plan (#65907))
 		name:       "correlate",
 		adjustFlag: func(flag uint64) uint64 { return flag | rule.FlagCorrelate },
 		enabled:    shouldTryCorrelateRound,
