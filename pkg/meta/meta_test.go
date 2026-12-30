@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -262,6 +263,14 @@ func TestAffinityTableGroup(t *testing.T) {
 
 	require.NoError(t, m.CreateAffinityTableGroup(group))
 	require.Error(t, m.CreateAffinityTableGroup(group))
+	for i := range int64(2) {
+		slot, err := m.AllocAffinityTableGroupSlot(group.ID)
+		require.NoError(t, err)
+		require.Equal(t, i, slot)
+	}
+	slot, err := m.GetAffinityTableGroupNextSlot(group.ID)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, slot)
 	group.State = model.StateDeleteOnly
 	require.NoError(t, m.UpdateAffinityTableGroup(group))
 	got, err = m.GetAffinityTableGroup(group.ID)
@@ -271,7 +280,27 @@ func TestAffinityTableGroup(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []*model.AffinityTableGroupInfo{group}, groups)
 
+	// The group and its next slot are two KVs, and dropping removes both.
+	countKVs := func() (count int) {
+		prefix := kv.Key("m")
+		it, err := txn.Iter(prefix, prefix.PrefixNext())
+		require.NoError(t, err)
+		defer it.Close()
+		for it.Valid() {
+			if strings.Contains(string(it.Key()), "ATG:10") {
+				count++
+			}
+			require.NoError(t, it.Next())
+		}
+		return count
+	}
+	require.Equal(t, 2, countKVs())
 	require.NoError(t, m.DropAffinityTableGroup(group.ID))
+	require.Zero(t, countKVs())
+	// A missing counter must not be taken for a new one.
+	_, err = m.AllocAffinityTableGroupSlot(group.ID)
+	require.ErrorContains(t, err, "no member slot counter")
+	require.Zero(t, countKVs())
 	groups, err = m.ListAffinityTableGroups()
 	require.NoError(t, err)
 	require.Empty(t, groups)
