@@ -178,7 +178,7 @@ pub(super) fn on_alter_sequence(
     // Go: nothing changes and nothing restarts -- done, nothing published.
     if altered == old && restart.is_none() {
         active.job.state = JobState::DONE;
-        return Ok(job_control_step(&active.job));
+        return Ok(super::job_control_step(&active.job));
     }
     let increment = altered.increment;
     info.sequence = Some(GoShared::new(altered));

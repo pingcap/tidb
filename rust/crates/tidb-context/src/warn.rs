@@ -115,6 +115,18 @@ impl SqlWarn {
         Self::new(level, err)
     }
 
+    /// The warning Go's `StmtCtx` keeps for `error`.
+    #[must_use]
+    pub fn of_error(level: super::WarningLevel, error: &tidb_terror::MysqlError) -> Self {
+        Self::from_error(level, error.code, error.message.clone(), error.identity)
+    }
+
+    /// [`Self::of_error`] of the wire error the lower crates raise.
+    #[must_use]
+    pub fn of_sql_error(level: super::WarningLevel, error: &tidb_mysql::errors::SqlError) -> Self {
+        Self::from_error(level, error.code, error.message.clone(), error.identity)
+    }
+
     /// The warning Go keeps for an error raised with `code` and `message`:
     /// its terror `identity` when it has one (Go's class and code), else
     /// [`Self::with_code`].

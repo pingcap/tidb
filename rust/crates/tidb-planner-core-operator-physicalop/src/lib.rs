@@ -464,7 +464,7 @@ impl PhysicalProjection {
     /// A projection of `schema`'s columns, unchanged, over `plan`.
     #[must_use]
     pub fn of_columns(plan: PhysicalPlan, schema: tidb_expr::schema::Schema, allocator: &PlanIdAllocator) -> Self {
-        let exprs = schema.columns.iter().cloned().map(tidb_expr::expression::Expression::Column).collect();
+        let exprs = tidb_expr::column::column_2_exprs(&schema.columns);
         let offset = plan.query_block_offset();
         Self::over(plan, exprs, schema, offset, allocator)
     }

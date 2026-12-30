@@ -275,12 +275,7 @@ fn handle_generation_truncate(
         flags.truncate_as_warning(),
     )
     .handle(Some(mysql_to_sql_error(&reported)), |warning| {
-        ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
+        ctx.append_sql_warn(tidb_context::SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, &warning));
     });
     if pending.is_some() {
         return Err(error);

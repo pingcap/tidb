@@ -455,7 +455,7 @@ fn rollback_create_affinity_table_group(
     }
     active.job.state = JobState::ROLLBACK_DONE;
     active.job.schema_state = SchemaState::NONE;
-    Ok(job_control_step(&active.job))
+    Ok(super::job_control_step(&active.job))
 }
 
 /// Go `onDropAffinityTableGroup`: only moves forward after the group is

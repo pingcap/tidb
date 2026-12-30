@@ -303,7 +303,7 @@ pub(super) fn on_alter_check_constraint(
                 constraint.write().state = SchemaState::PUBLIC;
             }
             // Go's switch has no default: the job stays as it is.
-            _ => return Ok(action_step(job_only_write(active.job.id, Vec::new()))),
+            _ => return Ok(super::add_index::waiting_step(&active.job)),
         }
     } else {
         constraint.write().enforced = enforced;

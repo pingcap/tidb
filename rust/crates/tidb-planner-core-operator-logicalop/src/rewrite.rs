@@ -182,12 +182,8 @@ pub fn wrap_with_projection(
         .schema_shared()
         .cloned()
         .ok_or_else(|| PlanError::internal("LogicalJoin.getProj: child has no schema"))?;
-    let expressions = schema
-        .columns
-        .iter()
-        .cloned()
-        .map(Expression::Column)
-        .collect();
+    let expressions = tidb_expr::column::column_2_exprs(&schema
+        .columns);
     let query_block_offset = child.base().base.query_block_offset();
     let owned = std::mem::replace(child, LogicalPlan::TableDual(Box::new(LogicalTableDual::default())));
     let mut projection = LogicalProjection::new(
@@ -1263,7 +1259,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 let base = &node.base().base;
                 let mut projection = LogicalProjection::new(
                     BaseLogicalPlan::new(self.ctx.allocator, LogicalProjection::TYPE, base.query_block_offset()),
-                    parent_used_cols.iter().cloned().map(Expression::Column).collect(),
+                    tidb_expr::column::column_2_exprs(&parent_used_cols),
                 );
                 projection.base.base.set_stats_shared(base.stats_shared().cloned());
                 projection.base.base.set_schema(Some(Schema::new(parent_used_cols)));
@@ -1380,12 +1376,8 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                         ) {
                             return child;
                         }
-                        let expressions = schema
-                            .columns
-                            .iter()
-                            .cloned()
-                            .map(Expression::Column)
-                            .collect();
+                        let expressions = tidb_expr::column::column_2_exprs(&schema
+                            .columns);
                         let mut projection = LogicalProjection::new(
                             BaseLogicalPlan::new(
                                 self.ctx.allocator,

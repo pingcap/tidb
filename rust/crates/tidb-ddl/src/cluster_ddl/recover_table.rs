@@ -398,12 +398,7 @@ pub(super) fn on_recover_table(
             active.job.fill_args(Some(args.clone()));
             active.job.schema_state = SchemaState::WRITE_ONLY;
             table.write().state = SchemaState::WRITE_ONLY;
-            Ok(PersistedDdlActionStep {
-                write: job_only_write(active.job.id, Vec::new()),
-                update_raw_args: true,
-                run_error: None,
-                reorg: None,
-            })
+            Ok(super::add_index::waiting_step(&active.job))
         }
         SchemaState::WRITE_ONLY => {
             // write only -> public
@@ -462,12 +457,7 @@ pub(super) fn on_recover_table(
             write.created_id = Some(table_info.id);
             write.placement_bundles = placement_bundles;
             write.label_rules = label_rules.steps;
-            Ok(PersistedDdlActionStep {
-                write,
-                update_raw_args: true,
-                run_error: None,
-                reorg: None,
-            })
+            Ok(super::add_index::action_step(write))
         }
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
@@ -513,12 +503,7 @@ pub(super) fn on_recover_schema(
             active.job.fill_args(Some(args.clone()));
             schema_info.write().state = SchemaState::WRITE_ONLY;
             active.job.schema_state = SchemaState::WRITE_ONLY;
-            Ok(PersistedDdlActionStep {
-                write: job_only_write(active.job.id, Vec::new()),
-                update_raw_args: true,
-                run_error: None,
-                reorg: None,
-            })
+            Ok(super::add_index::waiting_step(&active.job))
         }
         SchemaState::WRITE_ONLY => {
             // write only -> public: recover the schema and its tables.
@@ -648,12 +633,7 @@ pub(super) fn on_recover_schema(
             write.created_id = Some(schema_id);
             write.placement_bundles = placement_bundles;
             write.label_rules = label_rules.steps;
-            Ok(PersistedDdlActionStep {
-                write,
-                update_raw_args: true,
-                run_error: None,
-                reorg: None,
-            })
+            Ok(super::add_index::action_step(write))
         }
         // We can't enter here.
         state => Err(unknown(format!("invalid db state {state}"))),

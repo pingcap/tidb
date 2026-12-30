@@ -19,7 +19,7 @@
 //! its writes must fit the partition), then, after the optional row
 //! validation, swaps the partition's and the table's physical ids.
 
-use super::add_index::{action_step, AddIndexReorg, ReorgOutcome};
+use super::add_index::{reorg_step, action_step, AddIndexReorg, ReorgOutcome};
 use super::add_index::{ReorgResult, ReorgStageRequest};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::table::job_args;
@@ -309,11 +309,7 @@ pub(super) fn on_exchange_table_partition(
                     check_constraints: tidb_vardef::ENABLE_CHECK_CONSTRAINT
                         .load(std::sync::atomic::Ordering::Relaxed),
                 };
-                return Ok(PersistedDdlActionStep {
-                    write: job_only_write(active.job.id, Vec::new()),
-                    update_raw_args: false,
-                    run_error: None,
-                    reorg: Some(AddIndexReorg {
+                return Ok(reorg_step(&active.job, AddIndexReorg {
                         job_id: active.job.id,
                         schema_name: active.job.schema_name.clone(),
                         query: active.job.query.clone(),
@@ -333,16 +329,13 @@ pub(super) fn on_exchange_table_partition(
                         partition_phase: None,
                         schema_id: active.job.schema_id,
                         metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
-                    }),
-                });
+                    }));
             }
             Some(ReorgResult::Checked(Some(error))) => {
                 active.job.state = JobState::ROLLINGBACK;
                 return Ok(PersistedDdlActionStep {
-                    write: job_only_write(active.job.id, Vec::new()),
-                    update_raw_args: false,
                     run_error: Some(reorg_failure(error.code, &error.message, error.identity)),
-                    reorg: None,
+                    ..super::job_control_step(&active.job)
                 });
             }
             Some(ReorgResult::Checked(None)) => {}

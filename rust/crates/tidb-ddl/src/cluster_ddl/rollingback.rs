@@ -28,7 +28,7 @@ fn cancel_or_go_on(
         return Err(cancelled_ddl_job(active));
     }
     active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
+    Ok(super::job_control_step(&active.job))
 }
 
 /// Go `cancelOnlyNotHandledJob`: only a job no step has handled can be
@@ -333,7 +333,7 @@ pub(super) fn rolling_back_drop_constraint(
     // Can not rollback like drop other element, so just continue to drop
     // constraint.
     active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
+    Ok(super::job_control_step(&active.job))
 }
 
 /// Go `rollingBackAlterConstraint`.

@@ -127,7 +127,7 @@ pub(super) fn on_alter_table_mode(
         | tidb_model::TableMode::RESTORE => {
             if info.mode == target {
                 active.job.state = JobState::DONE;
-                return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+                return Ok(super::add_index::waiting_step(&active.job));
             }
             // Go `alterTableMode`: directly to the target mode.
             if !info.mode.can_transition_to(target) {

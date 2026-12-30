@@ -29,7 +29,7 @@
 
 use tidb_model::job_enums::modify_type;
 
-use super::add_index::{action_step, do_reorg_work_for_create_index, get_partition_ids, reorg_step, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{waiting_step, action_step, do_reorg_work_for_create_index, get_partition_ids, reorg_step, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
 use super::table::{job_args, revertible_point_with_table, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -2308,7 +2308,7 @@ fn precheck_for_varchar_to_char(
             Ok(with_args(
                 active,
                 args,
-                action_step(job_only_write(active.job.id, Vec::new())),
+                waiting_step(&active.job),
             ))
         }
         Some(Some(_)) => {
@@ -2916,7 +2916,7 @@ fn do_modify_column_index_reorg(
                     return Ok(with_args(
                         active,
                         args,
-                        action_step(job_only_write(active.job.id, Vec::new())),
+                        waiting_step(&active.job),
                     ));
                 }
                 if stage == tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX {
@@ -2949,7 +2949,7 @@ fn do_modify_column_index_reorg(
                 return Ok(with_args(
                     active,
                     args,
-                    action_step(job_only_write(active.job.id, Vec::new())),
+                    waiting_step(&active.job),
                 ));
             }
             if analyze_state(&active.job) == tidb_model::reorg::analyze_state::RUNNING {
@@ -2957,7 +2957,7 @@ fn do_modify_column_index_reorg(
                 return Ok(with_args(
                     active,
                     args,
-                    action_step(job_only_write(active.job.id, Vec::new())),
+                    waiting_step(&active.job),
                 ));
             }
             // Analyze done or skipped: the new type takes over.
@@ -3223,7 +3223,7 @@ fn do_modify_column_type_with_data(
                             return Ok(with_args(
                                 active,
                                 args,
-                                action_step(job_only_write(active.job.id, Vec::new())),
+                                waiting_step(&active.job),
                             ));
                         }
                     }
@@ -3258,7 +3258,7 @@ fn do_modify_column_type_with_data(
                 return Ok(with_args(
                     active,
                     args,
-                    action_step(job_only_write(active.job.id, Vec::new())),
+                    waiting_step(&active.job),
                 ));
             }
             if analyze_state(&active.job) == tidb_model::reorg::analyze_state::RUNNING {
@@ -3266,7 +3266,7 @@ fn do_modify_column_type_with_data(
                 return Ok(with_args(
                     active,
                     args,
-                    action_step(job_only_write(active.job.id, Vec::new())),
+                    waiting_step(&active.job),
                 ));
             }
             // Analyze done or skipped: swap the changing objects in.
@@ -3430,7 +3430,7 @@ fn do_reorg_work_for_modify_column(
         )),
         Some(ReorgResult::Initialized(version)) => {
             active.job.snapshot_version = *version;
-            ColumnReorgVisit::Step(action_step(job_only_write(active.job.id, Vec::new())))
+            ColumnReorgVisit::Step(waiting_step(&active.job))
         }
         None | Some(ReorgResult::Interrupted) => {
             let handle = add_index::get_ddl_reorg_handle(snapshot, active)?;
@@ -3444,7 +3444,7 @@ fn do_reorg_work_for_modify_column(
         }
         Some(ReorgResult::Progress(rows)) => {
             active.job.row_count = *rows;
-            ColumnReorgVisit::Step(action_step(job_only_write(active.job.id, Vec::new())))
+            ColumnReorgVisit::Step(waiting_step(&active.job))
         }
         Some(ReorgResult::Skipped) => ColumnReorgVisit::Done,
         Some(ReorgResult::Done(rows)) => {
@@ -3523,7 +3523,7 @@ pub(super) fn rollingback_modify_column(
     // Go `IsRollbackable`: a modify-column job is not once it is public.
     if active.job.schema_state == SchemaState::PUBLIC {
         active.job.state = JobState::RUNNING;
-        return Ok(job_control_step(&active.job));
+        return Ok(super::job_control_step(&active.job));
     }
     let args = job_args(active, tidb_model::get_modify_column_args)?;
     let mut args = args.read().clone();
@@ -3541,16 +3541,14 @@ pub(super) fn rollingback_modify_column(
                 if has_modify_flag(&target.old.read()) {
                     active.job.state = JobState::ROLLINGBACK;
                     return Ok(PersistedDdlActionStep {
-                        write: job_only_write(active.job.id, Vec::new()),
-                        update_raw_args: false,
                         run_error: Some(cancelled()),
-                        reorg: None,
+                        ..super::job_control_step(&active.job)
                     });
                 }
                 return Err(cancelled_ddl_job(active));
             }
             active.job.state = JobState::RUNNING;
-            Ok(job_control_step(&active.job))
+            Ok(super::job_control_step(&active.job))
         }
         _ => {
             if args.changing_column.is_none() {
@@ -3558,10 +3556,8 @@ pub(super) fn rollingback_modify_column(
             }
             active.job.state = JobState::ROLLINGBACK;
             Ok(PersistedDdlActionStep {
-                write: job_only_write(active.job.id, Vec::new()),
-                update_raw_args: false,
                 run_error: Some(cancelled()),
-                reorg: None,
+                ..super::job_control_step(&active.job)
             })
         }
     }

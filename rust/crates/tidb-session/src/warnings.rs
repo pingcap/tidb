@@ -436,7 +436,7 @@ impl Session {
     ) {
         let mut carried = self.statement_parse_warnings.clone();
         carried.extend(fallback_error.map(|error| {
-            SqlWarn::from_error(WarningLevel::Error, error.code, error.message.clone(), error.identity)
+            SqlWarn::of_error(WarningLevel::Error, &error)
         }));
         self.warnings.clone_from(&carried);
         self.parse_warnings = (!carried.is_empty()).then_some((0, carried));
@@ -446,12 +446,7 @@ impl Session {
     /// Go `StatementContext.AppendError(prevErr)`: the binary protocol's TiFlash
     /// fallback files the timeout after its re-run.
     pub fn append_statement_error(&mut self, error: &tidb_terror::MysqlError) {
-        self.append_sql_warning(SqlWarn::from_error(
-            WarningLevel::Error,
-            error.code,
-            error.message.clone(),
-            error.identity,
-        ));
+        self.append_sql_warning(SqlWarn::of_error(WarningLevel::Error, &error));
     }
 
     /// Go `delete(IsolationReadEngines, kv.TiFlash)` around the fallback's

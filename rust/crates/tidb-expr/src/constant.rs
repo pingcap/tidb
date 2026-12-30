@@ -503,12 +503,7 @@ impl<C: crate::Columns + ?Sized> tidb_context::ConversionWarningAppender
 {
     fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
         let warning = warning.to_sql_error();
-        self.0.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
+        self.0.append_sql_warn(tidb_context::SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, &warning));
     }
 }
 

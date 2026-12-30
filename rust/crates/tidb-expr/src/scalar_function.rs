@@ -1637,12 +1637,7 @@ fn cast_string_as_decimal(
                 crate::Level::Error => return Err(EvalError::Conversion(error)),
                 crate::Level::Warn => {
                     let warning = error.to_sql_error();
-                    ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                        tidb_context::WarningLevel::Warning,
-                        warning.code,
-                        warning.message.clone(),
-                        warning.identity,
-                    ));
+                    ctx.append_sql_warn(tidb_context::SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, &warning));
                 }
                 crate::Level::Ignore => {}
             }
@@ -1672,12 +1667,7 @@ fn cast_string_as_decimal(
         }
         match ctx.truncate_level() {
             crate::Level::Error => return Err(EvalError::Conversion(error)),
-            crate::Level::Warn => ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                sql_error.code,
-                sql_error.message.clone(),
-                sql_error.identity,
-            )),
+            crate::Level::Warn => ctx.append_sql_warn(tidb_context::SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, &sql_error)),
             crate::Level::Ignore => {}
         }
     }

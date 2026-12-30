@@ -295,12 +295,7 @@ fn handle_raw_cast_error(
             identity: reported.identity,
         }),
         |warning| {
-            ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                warning.code,
-                warning.message.clone(),
-                warning.identity,
-            ))
+            ctx.append_sql_warn(tidb_context::SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, &warning))
         },
     );
     if pending.is_some() && !force_ignore_truncate {
@@ -505,12 +500,7 @@ fn cast_contextual_value(
     for warning in warnings.0.into_inner() {
         let reported =
             completion.complete_warning(warning.to_sql_error(), warning_source, field, column, row);
-        ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            reported.code,
-            reported.message.clone(),
-            reported.identity,
-        ));
+        ctx.append_sql_warn(tidb_context::SqlWarn::of_error(tidb_context::WarningLevel::Warning, &reported));
     }
     let converted = match result {
         Ok(converted) => converted,
@@ -569,12 +559,7 @@ fn cast_contextual_value(
                 .to_sql_error();
         }
         let warn = |reported: MysqlError| {
-            ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                reported.code,
-                reported.message.clone(),
-                reported.identity,
-            ));
+            ctx.append_sql_warn(tidb_context::SqlWarn::of_error(tidb_context::WarningLevel::Warning, &reported));
         };
         if raw.code == tidb_errno::errcode::ErrTimeStampInDSTTransition {
             // Go `HandleTruncate` returns this one in every mode. Only
@@ -820,12 +805,7 @@ fn apply_zero_date(
                     row_index,
                 )
             };
-            ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                reported.code,
-                reported.message.clone(),
-                reported.identity,
-            ));
+            ctx.append_sql_warn(tidb_context::SqlWarn::of_error(tidb_context::WarningLevel::Warning, &reported));
             Ok(value)
         }
         ZeroDateAction::Refuse => Err(CastError::Column(

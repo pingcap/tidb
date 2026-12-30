@@ -738,7 +738,7 @@ impl<'a> ExecutorBuilder<'a> {
             joiner_chunk_sizes(ctx),
         );
         let table = |child_index, child: &dyn Executor, keys: &[Column], filters: &[Expression]| {
-            let join_keys = keys.iter().cloned().map(Expression::Column).collect::<Vec<_>>();
+            let join_keys = tidb_expr::column::column_2_exprs(&keys);
             Ok::<_, DriverError>(MergeJoinTable::new(
                 child_index,
                 resolve_expressions(&join_keys, child.schema())?,

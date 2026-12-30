@@ -132,7 +132,7 @@ impl FrameBound {
         let Some(first) = order_by.first() else {
             return Ok(());
         };
-        self.compare_cols = order_by.iter().cloned().map(Expression::Column).collect();
+        self.compare_cols = tidb_expr::column::column_2_exprs(&order_by);
         if let (Some(calc_type), Some(column_type)) = (calc.static_type(), first.get_static_type())
         {
             if calc_type.eval_type() != column_type.eval_type() {

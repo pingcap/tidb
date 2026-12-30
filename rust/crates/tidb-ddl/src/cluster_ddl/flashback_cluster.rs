@@ -646,7 +646,7 @@ pub(super) fn on_flashback_cluster(
             *args.write() = saved;
             active.job.fill_args(Some(args.clone()));
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            Ok(action_step(job_only_write(active.job.id, Vec::new())))
+            Ok(super::add_index::waiting_step(&active.job))
         }
         // Stage 2, check flashbackTS, close GC and PD schedule, get flashback key ranges.
         SchemaState::DELETE_ONLY => {
@@ -709,7 +709,7 @@ pub(super) fn on_flashback_cluster(
             }
             active.job.fill_args(Some(args.clone()));
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-            Ok(action_step(job_only_write(active.job.id, Vec::new())))
+            Ok(super::add_index::waiting_step(&active.job))
         }
         // Stage 4, get key ranges and send flashback RPC.
         SchemaState::WRITE_REORGANIZATION => {
@@ -718,7 +718,7 @@ pub(super) fn on_flashback_cluster(
                 async_notify_event(txn, SchemaChangeEvent::new_flashback_cluster_event(), &active.job, NO_SUB_JOB)?;
                 active.job.state = JobState::DONE;
                 active.job.schema_state = SchemaState::PUBLIC;
-                return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+                return Ok(super::add_index::waiting_step(&active.job));
             }
             let (flashback_ts, start_ts, key_ranges) = flashback_rpc_args(&args.read());
             let (commit_ts, locked_regions) = {
@@ -749,7 +749,7 @@ pub(super) fn on_flashback_cluster(
             active.job.schema_state = SchemaState::PUBLIC;
             Ok(action_step(write))
         }
-        _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
+        _ => Ok(super::add_index::waiting_step(&active.job)),
     }
 }
 

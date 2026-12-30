@@ -18,7 +18,7 @@
 //! indexes that go with it to the delete range. A rolling-back ADD COLUMN
 //! runs the same steps from delete-only.
 
-use super::add_index::{action_step, get_partition_ids};
+use super::add_index::{waiting_step, action_step, get_partition_ids};
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -190,12 +190,7 @@ pub(super) fn on_drop_column(
                 tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.generate(error.to_sql_error().message),
             ));
             active.job.state = JobState::DONE;
-            return Ok(PersistedDdlActionStep {
-                write: job_only_write(active.job.id, Vec::new()),
-                update_raw_args: true,
-                run_error: None,
-                reorg: None,
-            });
+            return Ok(waiting_step(&active.job));
         }
         Err((false, error)) => return Err(error),
     };
@@ -307,7 +302,7 @@ pub(super) fn rollingback_drop_column(
             | SchemaState::DELETE_REORGANIZATION
             | SchemaState::NONE => {
                 active.job.state = JobState::RUNNING;
-                return Ok(job_control_step(&active.job));
+                return Ok(super::job_control_step(&active.job));
             }
             SchemaState::PUBLIC => {}
             state => {
@@ -324,5 +319,5 @@ pub(super) fn rollingback_drop_column(
         return Err(cancelled_ddl_job(active));
     }
     active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
+    Ok(super::job_control_step(&active.job))
 }

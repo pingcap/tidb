@@ -1956,12 +1956,8 @@ fn optimize_join_group(
     {
         return Ok(reordered);
     }
-    let expressions = original_schema
-        .columns
-        .iter()
-        .cloned()
-        .map(Expression::Column)
-        .collect();
+    let expressions = tidb_expr::column::column_2_exprs(&original_schema
+        .columns);
     let mut projection = LogicalProjection::new(
         BaseLogicalPlan::new(
             context.allocator,

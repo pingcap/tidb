@@ -1028,6 +1028,11 @@ pub(super) fn action_step(write: DdlWrite) -> PersistedDdlActionStep {
     }
 }
 
+/// A step that writes the job's arguments and state only.
+pub(super) fn waiting_step(job: &Job) -> PersistedDdlActionStep {
+    action_step(super::job_only_write(job.id, Vec::new()))
+}
+
 pub(super) fn reorg_step(job: &Job, reorg: AddIndexReorg) -> PersistedDdlActionStep {
     PersistedDdlActionStep {
         reorg: Some(reorg),
@@ -1257,7 +1262,7 @@ pub(super) fn on_create_index(
             if let Err(error) = pre_split {
                 // Go: the step of a paused job ends as it is.
                 if error.mysql_error_code() == Some(tidb_errno::errcode::ErrPausedDDLJob) {
-                    return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+                    return Ok(waiting_step(&active.job));
                 }
                 if !crate::real_tikv_ddl::is_retryable_job_error(
                     &error,
@@ -1383,14 +1388,14 @@ pub(super) fn on_create_columnar_index(
                 // Go `getValidCurrentVersion`; the step's start timestamp
                 // is a version the store has reached.
                 active.job.snapshot_version = start_ts;
-                return Ok(action_step(super::job_only_write(active.job.id, Vec::new())));
+                return Ok(waiting_step(&active.job));
             }
             // Check the progress of the TiFlash backfill index.
             let index_id = indexes[0].read().id;
             match check_columnar_index_process(txn, &mut active.job, &info, index_id, sessions.check_owner.as_ref()) {
                 Ok(true) => {}
                 // Go `ErrWaitReorgTimeout`: the job runs this state again.
-                Ok(false) => return Ok(action_step(super::job_only_write(active.job.id, Vec::new()))),
+                Ok(false) => return Ok(waiting_step(&active.job)),
                 Err(error) => {
                     if !crate::real_tikv_ddl::is_retryable_job_error(
                         &error,
@@ -1462,12 +1467,7 @@ fn rollback_add_index_step(
     error: DdlPlanError,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let (write, error) = convert_add_index_to_rollback(txn, active, info, indexes, error)?;
-    Ok(PersistedDdlActionStep {
-        write,
-        update_raw_args: true,
-        run_error: Some(error),
-        reorg: None,
-    })
+    Ok(PersistedDdlActionStep { run_error: Some(error), ..action_step(write) })
 }
 
 /// Go `checkColumnarIndexProcess`: polls the replica's build for one
@@ -1709,7 +1709,7 @@ fn plan_write_reorganization(
     }
     if analyze_state == tidb_model::reorg::analyze_state::RUNNING {
         super::analyze::start_analyze_and_wait(txn, &active.job, &info);
-        return Ok(action_step(super::job_only_write(active.job.id, Vec::new())));
+        return Ok(waiting_step(&active.job));
     }
     // Analyze done or skipped: public.
     // Set column index flag.
@@ -2102,12 +2102,7 @@ fn plan_rollback_add_index(
     let Some(first) = indexes.first() else {
         // Nothing left to remove (the index was never added).
         active.job.state = JobState::ROLLBACK_DONE;
-        return Ok(PersistedDdlActionStep {
-            write: job_only_write(active.job.id, Vec::new()),
-            update_raw_args: false,
-            run_error: None,
-            reorg: None,
-        });
+        return Ok(super::job_control_step(&active.job));
     };
     let original_state = first.read().state;
     match original_state {
@@ -2149,13 +2144,8 @@ fn plan_rollback_add_index(
                 Some(GoShared::new(info.clone())),
             );
             active.job.fill_finished_args(Some(finished));
-            Ok(PersistedDdlActionStep {
-                write,
-                // Go `needUpdateRawArgs`: the delete range reads these.
-                update_raw_args: true,
-                run_error: None,
-                reorg: None,
-            })
+            // Go `needUpdateRawArgs`: the delete range reads these.
+            Ok(action_step(write))
         }
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[

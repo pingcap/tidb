@@ -8501,7 +8501,7 @@ impl StmtContext {
     /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of the error
     /// `error`, which keeps its identity.
     pub fn append_mysql_error(&self, level: WarningLevel, error: &tidb_terror::MysqlError) {
-        self.push_warning(sql_warn_of(level, error));
+        self.push_warning(SqlWarn::of_error(level, error));
     }
 
     /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of `err`.
@@ -8788,11 +8788,6 @@ fn redact_masking_warning(warning: SqlWarn, evaluated: bool) -> SqlWarn {
         },
     };
     SqlWarn { level: warning.level, err }
-}
-
-/// The warning Go's `StmtCtx` keeps for `error`.
-pub fn sql_warn_of(level: WarningLevel, error: &tidb_terror::MysqlError) -> SqlWarn {
-    SqlWarn::from_error(level, error.code, error.message.clone(), error.identity)
 }
 
 impl Columns for StmtContext {
@@ -9149,12 +9144,7 @@ impl Columns for StmtContext {
     }
 
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {
-        self.append_eval_warning(SqlWarn::from_error(
-            WarningLevel::Warning,
-            error.code,
-            error.message.clone(),
-            error.identity,
-        ));
+        self.append_eval_warning(SqlWarn::of_sql_error(WarningLevel::Warning, error));
     }
 
     fn append_note(&self, code: u16, message: &str) {
@@ -9166,12 +9156,7 @@ impl Columns for StmtContext {
     }
 
     fn append_error_note(&self, error: &tidb_mysql::errors::SqlError) {
-        self.append_eval_warning(SqlWarn::from_error(
-            WarningLevel::Note,
-            error.code,
-            error.message.clone(),
-            error.identity,
-        ));
+        self.append_eval_warning(SqlWarn::of_sql_error(WarningLevel::Note, error));
     }
 
     fn warning_count(&self) -> usize {

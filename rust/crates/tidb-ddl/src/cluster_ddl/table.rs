@@ -171,7 +171,7 @@ pub(super) fn revertible_point(active: &mut ActiveDdlJob) -> Option<PersistedDdl
         return None;
     }
     active.job.mark_non_revertible();
-    Some(action_step(job_only_write(active.job.id, Vec::new())))
+    Some(super::add_index::waiting_step(&active.job))
 }
 
 /// [`revertible_point`] storing the table as it stands, without a version.

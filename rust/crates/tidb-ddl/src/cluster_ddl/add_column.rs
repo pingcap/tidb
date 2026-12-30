@@ -317,12 +317,7 @@ pub(super) fn on_add_column(
                     .generate(error.to_sql_error().message),
             ));
             active.job.state = JobState::DONE;
-            return Ok(PersistedDdlActionStep {
-                write: job_only_write(active.job.id, Vec::new()),
-                update_raw_args: true,
-                run_error: None,
-                reorg: None,
-            });
+            return Ok(super::add_index::waiting_step(&active.job));
         }
         Err((false, error)) => return Err(error),
     };
@@ -446,15 +441,10 @@ pub(super) fn rollingback_add_column(
     );
     let write = update_version_and_table_info(txn, active, &mut info, original_state != SchemaState::DELETE_ONLY)?;
     active.job.state = JobState::ROLLINGBACK;
-    Ok(PersistedDdlActionStep {
-        write,
-        update_raw_args: true,
-        run_error: Some(DdlPlanError::from(
+    Ok(PersistedDdlActionStep { run_error: Some(DdlPlanError::from(
             tidb_dbterror::ERR_CANCELLED_DDL_JOB
                 .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
-        )),
-        reorg: None,
-    })
+        )), ..action_step(write) })
 }
 
 /// Go `checkAndCreateNewColumn`. `None` when

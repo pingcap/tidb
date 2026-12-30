@@ -2194,12 +2194,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
     /// Files the warnings `handler` collected with the statement.
     fn append_hint_warnings(ctx: &StmtContext, handler: &mut tidb_hint::QBHintHandler) {
         for warning in handler.take_warnings() {
-            Columns::append_sql_warn(ctx, tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                warning.code,
-                warning.message.clone(),
-                warning.identity,
-            ));
+            Columns::append_sql_warn(ctx, tidb_context::SqlWarn::of_error(tidb_context::WarningLevel::Warning, &warning));
         }
     }
 
@@ -2253,12 +2248,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
                 self.sub_query_ctx == SubQueryCtx::NotHandlingSubquery,
             );
         for warning in hint_warnings {
-            Columns::append_sql_warn(self.ctx, tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
+            Columns::append_sql_warn(self.ctx, tidb_context::SqlWarn::of_error(tidb_context::WarningLevel::Warning, &warning));
         }
         if parsed_plan_hints.disable_skip_scan {
             Columns::set_disable_skip_scan(self.ctx);

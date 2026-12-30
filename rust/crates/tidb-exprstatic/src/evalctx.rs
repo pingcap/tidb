@@ -1653,12 +1653,7 @@ impl tidb_exprctx::Columns for EvalContext {
     }
 
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {
-        let warning = SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            error.code,
-            error.message.clone(),
-            error.identity,
-        );
+        let warning = SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, error);
         EvalContext::append_warning(self, warning.err);
     }
 

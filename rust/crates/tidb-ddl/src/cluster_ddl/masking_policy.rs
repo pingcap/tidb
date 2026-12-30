@@ -926,7 +926,7 @@ fn finish_rescheduled_step(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let _ = txn;
-    Ok(action_step(job_only_write(active.job.id, Vec::new())))
+    Ok(super::add_index::waiting_step(&active.job))
 }
 
 /// Go `onAlterMaskingPolicy`.

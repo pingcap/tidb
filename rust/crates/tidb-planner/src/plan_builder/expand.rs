@@ -144,12 +144,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // `:149` the projection below: the child's own columns, then one fresh
         // column per DISTINCT group-by expression.
         let (distinct_gby_exprs, ref_positions) = deduplicate_gby_expression(&gby_items);
-        let mut proj_exprs: Vec<Expression> = schema
-            .columns
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect();
+        let mut proj_exprs: Vec<Expression> = tidb_expr::column::column_2_exprs(&schema
+            .columns);
         let mut proj_columns = schema.columns.clone();
         let mut distinct_gby_cols = Vec::with_capacity(distinct_gby_exprs.len());
         let mut distinct_gby_col_names = Vec::with_capacity(distinct_gby_exprs.len());

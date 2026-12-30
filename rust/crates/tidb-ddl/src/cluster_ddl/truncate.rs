@@ -148,12 +148,7 @@ pub(super) fn on_truncate_table(
             args.new_partition_ids.set(GoSharedSlice::from_vec(ids));
         }
         active.job.fill_args(Some(args));
-        return Ok(PersistedDdlActionStep {
-            write: job_only_write(active.job.id, Vec::new()),
-            update_raw_args: true,
-            run_error: None,
-            reorg: None,
-        });
+        return Ok(super::add_index::waiting_step(&active.job));
     }
     let old_table_id = stored.id;
     let new_table_id = args.read().new_table_id.get();
@@ -327,13 +322,8 @@ pub(super) fn on_truncate_table(
     write.created_id = Some(new_table_id);
     write.placement_bundles = placement_bundles;
     write.label_rules = label_rules.steps;
-    Ok(PersistedDdlActionStep {
-        write,
-        // Go `needUpdateRawArgs`: history and the delete range read these.
-        update_raw_args: true,
-        run_error: None,
-        reorg: None,
-    })
+    // Go `needUpdateRawArgs`: history and the delete range read these.
+    Ok(super::add_index::action_step(write))
 }
 
 /// Go `truncateTableByReassignPartitionIDs`: the partitions take `pids`,

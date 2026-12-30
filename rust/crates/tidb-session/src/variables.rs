@@ -1071,23 +1071,17 @@ pub(crate) fn statement_hints(stmt: &Stmt) -> Cow<'_, tidb_ast::HintList> {
 fn set_var_hint_checker(
     variable_name: &str,
     hint_name: &str,
-) -> (bool, Option<tidb_hint::HintWarning>) {
+) -> (bool, Option<tidb_terror::MysqlError>) {
     let folded = variable_name.to_ascii_lowercase();
     if sysvar::get_sys_var(&folded).is_none() {
         return (
             false,
-            Some(tidb_hint::HintWarning::of(
-                &tidb_plannererrors::ERR_UNRESOLVED_HINT_NAME,
-                format!("Unresolved name '{variable_name}' for {hint_name} hint"),
-            )),
+            Some(tidb_terror::MysqlError::from_owned_terror(tidb_plannererrors::ERR_UNRESOLVED_HINT_NAME.generate(format!("Unresolved name '{variable_name}' for {hint_name} hint")))),
         );
     }
     let warning =
         (!tidb_variable::hint_updatable_vars::is_hint_updatable_verified(&folded)).then(|| {
-            tidb_hint::HintWarning::of(
-                &tidb_plannererrors::ERR_NOT_HINT_UPDATABLE,
-                format!("Variable '{variable_name}' might not be affected by SET_VAR hint."),
-            )
+            tidb_terror::MysqlError::from_owned_terror(tidb_plannererrors::ERR_NOT_HINT_UPDATABLE.generate(format!("Variable '{variable_name}' might not be affected by SET_VAR hint.")))
         });
     (true, warning)
 }

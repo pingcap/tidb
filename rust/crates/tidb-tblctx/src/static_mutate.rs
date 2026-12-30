@@ -381,12 +381,7 @@ impl Columns for StaticMutateContext {
     }
 
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {
-        self.append_sql_warn(tidb_context::SqlWarn::from_error(
-            WarningLevel::Warning,
-            error.code,
-            error.message.clone(),
-            error.identity,
-        ));
+        self.append_sql_warn(tidb_context::SqlWarn::of_sql_error(WarningLevel::Warning, error));
     }
 
     fn date_modes(&self) -> DateModes {

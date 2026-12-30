@@ -1336,12 +1336,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let join_schema = join.schema().ok_or(RewriteError::MissingSchema)?.clone();
         let mut proj_schema = Schema::new(join_schema.columns[..outer_schema_len].to_vec());
         let mut names = join.output_names()[..outer_schema_len].to_vec();
-        let mut exprs: Vec<Expression> = proj_schema
-            .columns
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect();
+        let mut exprs: Vec<Expression> = tidb_expr::column::column_2_exprs(&proj_schema
+            .columns);
         let cond_type = cond.static_type().cloned().unwrap_or_else(tiny);
         exprs.push(cond);
         proj_schema.append([self.env.new_plan_column(cond_type)]);
@@ -1988,12 +1984,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         if schema.len() == 1 {
             return Ok(Expression::Column(schema.columns[0].clone()));
         }
-        let args: Vec<Expression> = schema
-            .columns
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect();
+        let args: Vec<Expression> = tidb_expr::column::column_2_exprs(&schema
+            .columns);
         let ret_type = args
             .first()
             .and_then(|arg| arg.static_type().cloned())

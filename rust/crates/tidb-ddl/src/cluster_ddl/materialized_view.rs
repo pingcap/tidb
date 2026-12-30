@@ -3000,11 +3000,7 @@ pub(super) fn on_create_materialized_view(
                         .unwrap_or_default(),
                     error_count: active.job.error_count,
                 };
-                return Ok(PersistedDdlActionStep {
-                    write: job_only_write(active.job.id, Vec::new()),
-                    update_raw_args: false,
-                    run_error: None,
-                    reorg: Some(super::add_index::AddIndexReorg {
+                return Ok(super::add_index::reorg_step(&active.job, super::add_index::AddIndexReorg {
                         job_id: active.job.id,
                         schema_name: active.job.schema_name.clone(),
                         query: active.job.query.clone(),
@@ -3024,8 +3020,7 @@ pub(super) fn on_create_materialized_view(
                         partition_phase: None,
                         schema_id,
                         metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
-                    }),
-                });
+                    }));
                 }
             };
             let read_ts = match outcome.map(|outcome| &outcome.result) {
@@ -3037,13 +3032,13 @@ pub(super) fn on_create_materialized_view(
                 Some(super::add_index::ReorgResult::Failed { error, .. })
                     if error.equal(&tidb_dbterror::ERR_PAUSED_DDL_JOB) =>
                 {
-                    return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
+                    return Ok(super::add_index::waiting_step(&active.job));
                 }
                 Some(super::add_index::ReorgResult::Failed { error, .. })
                     if error.equal(&tidb_dbterror::ERR_CANCELLED_DDL_JOB) =>
                 {
                     active.job.state = JobState::ROLLINGBACK;
-                    return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
+                    return Ok(super::add_index::waiting_step(&active.job));
                 }
                 Some(super::add_index::ReorgResult::Failed { error, .. }) => {
                     active.job.state = JobState::ROLLINGBACK;
@@ -3148,12 +3143,10 @@ pub(super) fn rollingback_create_materialized_view(
         SchemaState::WRITE_REORGANIZATION => {
             active.job.state = JobState::ROLLINGBACK;
             Ok(PersistedDdlActionStep {
-                write: job_only_write(active.job.id, Vec::new()),
-                update_raw_args: true,
                 run_error: Some(DdlPlanError::from(
                     tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
                 )),
-                reorg: None,
+                ..super::add_index::waiting_step(&active.job)
             })
         }
         _ => Err(DdlPlanError::from(tidb_dbterror::ERR_CANNOT_CANCEL_DDL_JOB.gen_with_stack_by_args(&[active.job.id.into()]))),
@@ -3296,7 +3289,7 @@ fn on_alter_materialized_object(
     }
     if active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
-        return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
+        return Ok(super::add_index::waiting_step(&active.job));
     }
     let write = super::table::update_version_and_table_info(txn, active, &mut table, true)?;
     async_notify_event(txn, event(table.clone_like_go(), old_table), &active.job, NO_SUB_JOB)?;

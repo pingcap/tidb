@@ -568,7 +568,7 @@ fn build_masking_exprs_for_point_get(
     if cols.is_empty() || cols.len() != names.len() {
         return Ok(None);
     }
-    let mut replace_exprs: Vec<Expression> = cols.iter().cloned().map(Expression::Column).collect();
+    let mut replace_exprs: Vec<Expression> = tidb_expr::column::column_2_exprs(&cols);
     let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
     let builder = tidb_expr::expr_util::RealFunctionBuilder::new(ctx);
     let opts = tidb_expr::expr_util::SubstituteOptions::new(&builder);

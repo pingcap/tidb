@@ -1485,7 +1485,7 @@ impl LogicalJoin {
         }
         let mut projection = crate::LogicalProjection::new(
             BaseLogicalPlan::new(context.allocator, crate::LogicalProjection::TYPE, query_block_offset),
-            left_schema.columns.iter().cloned().map(Expression::Column).collect(),
+            tidb_expr::column::column_2_exprs(&left_schema.columns),
         );
         projection.base.set_children(vec![inner_join]);
         projection.base.base.set_schema(Some(left_schema));

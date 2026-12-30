@@ -95,7 +95,7 @@ pub(super) fn on_rename_index(
         // The executor submits no such job. Go leaves one running and would
         // step it for ever.
         active.job.state = JobState::DONE;
-        return Ok(job_control_step(&active.job));
+        return Ok(super::job_control_step(&active.job));
     };
     check_rename_index_cache(&info)?;
     if let Some(step) = revertible_point_with_table(txn, active, &mut info, true)? {
@@ -241,7 +241,7 @@ pub(super) fn on_alter_index_visibility(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let Some((mut info, from, invisible)) = check_alter_index_visibility(txn, catalog, active)? else {
         active.job.state = JobState::DONE;
-        return Ok(job_control_step(&active.job));
+        return Ok(super::job_control_step(&active.job));
     };
     if let Some(step) = revertible_point_with_table(txn, active, &mut info, false)? {
         return Ok(step);

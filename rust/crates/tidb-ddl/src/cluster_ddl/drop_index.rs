@@ -17,7 +17,7 @@
 //! `onDropIndex` -- write-only, delete-only, delete-reorganization, gone --
 //! leaving the entries to the delete range the finished job records.
 
-use super::add_index::{action_step, modify_index_args, drop_index_column_flag, get_partition_ids, remove_dependent_hidden_columns, remove_index_info};
+use super::add_index::{waiting_step, action_step, modify_index_args, drop_index_column_flag, get_partition_ids, remove_dependent_hidden_columns, remove_index_info};
 use super::table::{job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -260,12 +260,7 @@ pub(super) fn on_drop_index(
             // warning.
             active.job.warning = Some(GoShared::new(error.to_job_error()));
             active.job.state = JobState::DONE;
-            return Ok(PersistedDdlActionStep {
-                write: job_only_write(active.job.id, Vec::new()),
-                update_raw_args: true,
-                run_error: None,
-                reorg: None,
-            });
+            return Ok(waiting_step(&active.job));
         }
         Err((_, error)) => return Err(error),
     };
@@ -339,13 +334,8 @@ pub(super) fn on_drop_index(
     }
     active.job.fill_finished_args(Some(drop_args));
     active.job.schema_state = SchemaState::NONE;
-    Ok(PersistedDdlActionStep {
-        write,
-        // Go `needUpdateRawArgs`: history and the delete range read these.
-        update_raw_args: true,
-        run_error: None,
-        reorg: None,
-    })
+    // Go `needUpdateRawArgs`: history and the delete range read these.
+    Ok(action_step(write))
 }
 
 /// Go `onDropIndex`, a columnar index's: TiFlash is told of the new schema,
@@ -372,5 +362,5 @@ pub(super) fn rollingback_drop_index(
         return Err(cancelled_ddl_job(active));
     }
     active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
+    Ok(super::job_control_step(&active.job))
 }

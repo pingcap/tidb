@@ -1211,12 +1211,7 @@ fn convert_reorg_partition_job_2_rollback_job(
     let write = update_version_and_table_info(txn, active, &mut info, true)?;
     active.job.state = JobState::ROLLINGBACK;
     super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
-    Ok(PersistedDdlActionStep {
-        write,
-        update_raw_args: true,
-        run_error: Some(otherwise_err),
-        reorg: None,
-    })
+    Ok(PersistedDdlActionStep { run_error: Some(otherwise_err), ..action_step(write) })
 }
 
 /// Go `onRollbackReorganizePartition`: past public the old indexes are being
@@ -1228,7 +1223,7 @@ pub(super) fn on_rollback_reorganize_partition(
     let args = job_args(active, tidb_model::get_table_partition_args)?;
     if active.job.schema_state == SchemaState::PUBLIC {
         active.job.state = JobState::RUNNING;
-        return Ok(job_control_step(&active.job));
+        return Ok(super::job_control_step(&active.job));
     }
     txn.set_job_args(&args);
     rollback_reorganize_partition_with_err(txn, active, DdlPlanError::from(

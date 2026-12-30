@@ -411,7 +411,7 @@ pub(super) fn on_modify_schema_charset_and_collate(
             0,
             Some(GoShared::new(database.read().clone())),
         );
-        return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+        return Ok(super::add_index::waiting_step(&active.job));
     }
     // Go: `UpdateDatabase`, then `updateSchemaVersion`.
     let meta = txn.meta();
@@ -613,7 +613,7 @@ pub(super) fn on_modify_schema_read_only(
 
     if active.job.schema_state == SchemaState::NONE && info.read_only == read_only {
         active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, 0, Some(GoShared::new(info)));
-        return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+        return Ok(super::add_index::waiting_step(&active.job));
     }
     // A failed step discards its metadata writes but persists job progress.
     // Retry publication if that happened before the flag became effective.
@@ -720,7 +720,7 @@ pub(super) fn on_modify_schema_read_only(
             active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, write.schema_version, Some(GoShared::new(info)));
             Ok(action_step(write))
         }
-        _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
+        _ => Ok(super::add_index::waiting_step(&active.job)),
     }
 }
 

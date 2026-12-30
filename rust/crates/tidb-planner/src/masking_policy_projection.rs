@@ -552,7 +552,7 @@ impl<S: TableSource> MaskingResultBuilder<'_, '_, '_, S> {
                 let child = children.remove(child_idx);
                 let child_schema = schema_of(&child);
                 let mut exprs: Vec<Expression> =
-                    child_schema.columns.iter().cloned().map(Expression::Column).collect();
+                    tidb_expr::column::column_2_exprs(&child_schema.columns);
                 exprs.push(Expression::Constant(one));
                 let mut proj = LogicalProjection::new(base, exprs);
                 let mut schema = child_schema;

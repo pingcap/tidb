@@ -472,12 +472,8 @@ fn push_agg_cross_union(
     union_child: LogicalPlan,
 ) -> Result<LogicalPlan, PlanError> {
     let child_schema = union_child.schema_or_empty();
-    let child_exprs: Vec<Expression> = child_schema
-        .columns
-        .iter()
-        .cloned()
-        .map(Expression::Column)
-        .collect();
+    let child_exprs: Vec<Expression> = tidb_expr::column::column_2_exprs(&child_schema
+        .columns);
     let base = BaseLogicalPlan::new(
         ctx.allocator,
         LogicalAggregation::TYPE,

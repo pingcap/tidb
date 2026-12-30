@@ -24,7 +24,7 @@
 //! An ADD on a HASH or KEY table is a reorganization in Go
 //! (`hashPartitionManagement`): `reorganize_partition.rs`.
 
-use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{waiting_step, action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
 use super::table::{finish_table_job, job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::*;
@@ -542,7 +542,7 @@ fn clean_global_index_entries_from_dropped_partitions(
         }
         Some(ReorgResult::Initialized(version)) => {
             active.job.snapshot_version = *version;
-            Ok(Some(action_step(job_only_write(active.job.id, Vec::new()))))
+            Ok(Some(waiting_step(&active.job)))
         }
         None | Some(ReorgResult::Interrupted) => {
             let handle = get_ddl_reorg_handle(snapshot, active)?;
@@ -559,7 +559,7 @@ fn clean_global_index_entries_from_dropped_partitions(
         // `ErrWaitReorgTimeout`: the job keeps its state.
         Some(ReorgResult::Progress(rows)) => {
             active.job.row_count = *rows;
-            Ok(Some(action_step(job_only_write(active.job.id, Vec::new()))))
+            Ok(Some(waiting_step(&active.job)))
         }
         Some(ReorgResult::Skipped) => Ok(None),
         // Go `runReorgJob` records the entries cleaned.
@@ -1531,7 +1531,7 @@ fn convert_truncate_table_partition_job2_rollback_job(
     // would lose: roll on.
     if !active.job.is_rollbackable() {
         active.job.state = JobState::RUNNING;
-        return Ok(job_control_step(&active.job));
+        return Ok(super::job_control_step(&active.job));
     }
     let partition = info.partition.clone().expect("a partitioned table");
     let args = tidb_model::get_truncate_table_args(&mut active.job);
@@ -1732,12 +1732,7 @@ fn convert_add_table_partition_job2_rollback_job(
     let write = update_version_and_table_info(txn, active, tbl_info, true)?;
     active.job.state = JobState::ROLLINGBACK;
     super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
-    Ok(PersistedDdlActionStep {
-        write,
-        update_raw_args: true,
-        run_error: Some(otherwise_err),
-        reorg: None,
-    })
+    Ok(PersistedDdlActionStep { run_error: Some(otherwise_err), ..action_step(write) })
 }
 
 /// Go `rollingbackAddTablePartition`.

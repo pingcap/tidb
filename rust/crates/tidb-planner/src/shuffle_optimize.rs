@@ -74,16 +74,8 @@ pub(crate) fn optimize_by_shuffle(
         PhysicalPlan::MergeJoin(join) => (
             options.merge_join_concurrency,
             vec![
-                join.left_join_keys
-                    .iter()
-                    .cloned()
-                    .map(Expression::Column)
-                    .collect(),
-                join.right_join_keys
-                    .iter()
-                    .cloned()
-                    .map(Expression::Column)
-                    .collect(),
+                tidb_expr::column::column_2_exprs(&join.left_join_keys),
+                tidb_expr::column::column_2_exprs(&join.right_join_keys),
             ],
             false,
         ),

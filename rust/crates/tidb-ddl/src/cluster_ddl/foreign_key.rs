@@ -20,7 +20,7 @@
 //! and publishes it; rows that break it roll the job back through
 //! `dropForeignKey`.
 
-use super::add_index::{action_step, ReorgOutcome, ReorgStageRequest};
+use super::add_index::{waiting_step, action_step, ReorgOutcome, ReorgStageRequest};
 use super::table::{finish_table_job, job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::multi_schema_change_planner::{MultiSchemaBuildCtx, MultiSchemaPlanner};
@@ -222,7 +222,7 @@ pub(super) fn on_create_foreign_key(
         SchemaState::WRITE_REORGANIZATION => {
             if active.job.is_revertible_sub_job() {
                 active.job.mark_non_revertible();
-                return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+                return Ok(waiting_step(&active.job));
             }
             // Other foreign keys may have been staged since this one was
             // added.
@@ -348,7 +348,7 @@ fn drop_foreign_key(
     }
     if !active.job.is_rollingback() && active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
-        return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+        return Ok(waiting_step(&active.job));
     }
     let kept = info
         .foreign_keys

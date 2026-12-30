@@ -17,7 +17,10 @@ use hashbrown::{HashMap, HashSet};
 
 use tidb_ast::{Hint, HintKind, HintTable, Stmt, Visitable, Visitor};
 
-use crate::{restore_table_optimizer_hint, HintWarning};
+use tidb_terror::MysqlError;
+
+use crate::restore_table_optimizer_hint;
+use crate::statement::optimizer;
 
 const DEFAULT_UPDATE_BLOCK_NAME: &str = "upd_1";
 const DEFAULT_DELETE_BLOCK_NAME: &str = "del_1";
@@ -63,7 +66,7 @@ pub struct QBHintHandler {
     /// out, keyed by its offset. Go rewrites `node.TableHints` in place; a
     /// planner reading an unrewritten AST takes the block's hints from here.
     left_hints: HashMap<i32, tidb_ast::HintList>,
-    warnings: Vec<HintWarning>,
+    warnings: Vec<MysqlError>,
     select_stmt_offset: i32,
     /// The tables of the query blocks in visit order, see
     /// [`Self::resolve_hint_db_name`].
@@ -178,12 +181,12 @@ impl QBHintHandler {
     }
 
     /// Returns and clears warnings accumulated by the handler.
-    pub fn take_warnings(&mut self) -> Vec<HintWarning> {
+    pub fn take_warnings(&mut self) -> Vec<MysqlError> {
         std::mem::take(&mut self.warnings)
     }
 
     fn warn(&mut self, message: impl Into<String>) {
-        self.warnings.push(HintWarning::optimizer(message));
+        self.warnings.push(optimizer(message));
     }
 
     fn check_query_block_hints(&mut self, hints: &[Hint], offset: i32) {
