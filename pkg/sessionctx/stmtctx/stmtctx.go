@@ -473,9 +473,8 @@ type StatementContext struct {
 	// AlternativeLogicalPlanSameOrderIndexJoin indicates whether the current first
 	// round already produced a same-order index join candidate for a decorrelated Apply.
 	AlternativeLogicalPlanSameOrderIndexJoin bool
-	// AlternativeLogicalPlanPreferCorrelate indicates whether the current logical
-	// build round encountered a non-correlated IN subquery eligible for the
-	// correlate-to-Apply alternative.
+	// AlternativeLogicalPlanPreferCorrelate indicates whether an IN or NOT IN
+	// subquery can benefit from the correlate round.
 	AlternativeLogicalPlanPreferCorrelate bool
 
 	// IsExplainAnalyzeDML is true if the statement is "explain analyze DML executors", before responding the explain
@@ -661,9 +660,7 @@ func (sc *StatementContext) MarkAlternativeLogicalPlanSameOrderIndexJoin() {
 	sc.AlternativeLogicalPlanSameOrderIndexJoin = true
 }
 
-// MarkAlternativeLogicalPlanPreferCorrelate records that the current logical
-// build round encountered a non-correlated IN subquery that is eligible for
-// the correlate-to-Apply alternative.
+// MarkAlternativeLogicalPlanPreferCorrelate requests the correlate round for this statement.
 func (sc *StatementContext) MarkAlternativeLogicalPlanPreferCorrelate() {
 	sc.AlternativeLogicalPlanPreferCorrelate = true
 }

@@ -17,6 +17,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/rule"
+	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/coreusage"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
@@ -1168,6 +1170,113 @@ out:
 	return p
 }
 
+func allInOperands[T any](items []T, check func(T) bool) bool {
+	for _, item := range items {
+		if !check(item) {
+			return false
+		}
+	}
+	return true
+}
+
+// canCorrelateInInner checks expressions that an Apply would reevaluate for
+// each outer key. A LIMIT can hide a volatile projection or predicate below it.
+func canCorrelateInInner(p base.LogicalPlan) bool {
+	if !allInOperands(p.Children(), canCorrelateInInner) {
+		return false
+	}
+	immutableOrder := func(item *util.ByItems) bool { return expression.IsImmutableFunc(item.Expr) }
+	switch x := p.(type) {
+	case *logicalop.DataSource, *logicalop.LogicalLimit:
+		return true
+	case *logicalop.LogicalProjection:
+		return allInOperands(x.Exprs, expression.IsImmutableFunc)
+	case *logicalop.LogicalSelection:
+		return allInOperands(x.Conditions, expression.IsImmutableFunc)
+	case *logicalop.LogicalJoin, *logicalop.LogicalApply:
+		join, ok := p.(*logicalop.LogicalJoin)
+		if !ok {
+			join = &p.(*logicalop.LogicalApply).LogicalJoin
+		}
+		return allInOperands(join.LeftConditions, expression.IsImmutableFunc) && allInOperands(join.RightConditions, expression.IsImmutableFunc) && allInOperands(join.OtherConditions, expression.IsImmutableFunc)
+	case *logicalop.LogicalSort:
+		return allInOperands(x.ByItems, immutableOrder)
+	case *logicalop.LogicalTopN:
+		return allInOperands(x.ByItems, immutableOrder)
+	case *logicalop.LogicalAggregation:
+		for _, agg := range x.AggFuncs {
+			if !allInOperands(agg.Args, expression.IsImmutableFunc) || !allInOperands(agg.OrderByItems, immutableOrder) {
+				return false
+			}
+		}
+		return allInOperands(x.GroupByItems, expression.IsImmutableFunc)
+	default:
+		return false
+	}
+}
+
+// A global aggregate returns one row even on empty input. NestedLoopApplyExec
+// treats that row as unmatched without probing, so NOT IN could wrongly keep it.
+func hasOuterScalarAggregation(p base.LogicalPlan) bool {
+	if agg, ok := p.(*logicalop.LogicalAggregation); ok && len(agg.GroupByItems) == 0 {
+		return true
+	}
+	// Keep looking below joins: IndexJoin exposes only its outer child to
+	// aggExecutorTreeInputEmpty, so it can still see the empty aggregate input.
+	return slices.ContainsFunc(p.Children(), hasOuterScalarAggregation)
+}
+
+// The IN rewriter marks nullable comparisons with InOperand.
+// Only correlate a single ordinary column equality without type coercion.
+func canCorrelateNotIn(conds []expression.Expression, outer, inner base.LogicalPlan) bool {
+	if len(conds) != 1 {
+		return false
+	}
+	eq, ok := conds[0].(*expression.ScalarFunction)
+	if !ok || eq.FuncName.L != ast.EQ {
+		return false
+	}
+	left, right, ok := isColEqCol(eq)
+	if !ok || left.InOperand || right.InOperand || !left.RetType.Equal(right.RetType) {
+		return false
+	}
+	return !hasOuterScalarAggregation(outer) && canProbeNotInInner(inner)
+}
+
+// Probing per outer key can change how often expressions run. Accept only
+// simple joins and filters, without barriers such as LIMIT or aggregation.
+func canProbeNotInInner(p base.LogicalPlan) bool {
+	stable := func(e expression.Expression) bool {
+		return !e.IsCorrelated() && expression.IsImmutableFunc(e)
+	}
+	switch x := p.(type) {
+	case *logicalop.DataSource:
+		// Reopening the inner executor for each outer key does not reset the sampler.
+		return x.SampleInfo == nil
+	case *logicalop.LogicalProjection:
+		for _, expr := range x.Exprs {
+			if _, ok := expr.(*expression.Column); !ok {
+				return false
+			}
+		}
+	case *logicalop.LogicalSelection:
+		if !allInOperands(x.Conditions, stable) {
+			return false
+		}
+	case *logicalop.LogicalJoin:
+		// EqualConditions are already column equalities.
+		if x.JoinType != logicalop.InnerJoin ||
+			!allInOperands(x.LeftConditions, stable) ||
+			!allInOperands(x.RightConditions, stable) ||
+			!allInOperands(x.OtherConditions, stable) {
+			return false
+		}
+	default:
+		return false
+	}
+	return allInOperands(p.Children(), canProbeNotInInner)
+}
+
 func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, v *ast.PatternInExpr) (ast.Node, bool) {
 	intest.AssertNotNil(planCtx)
 	ci := planCtx.builder.prepareCTECheckForSubQuery()
@@ -1305,20 +1414,31 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		}
 		planCtx.plan = join
 	} else {
+		sessVars := planCtx.builder.ctx.GetSessionVars()
+		outer := planCtx.plan
+		onConds := expression.SplitCNFItems(checkCondition)
+		// A different subquery may have requested the correlate round for the
+		// whole statement. Check eligibility separately for each SemiApply.
+		preferCorrelate := false
+		if len(corCols) == 0 && !v.Not {
+			preferCorrelate = sessVars.EnableCorrelateSubquery && canCorrelateInInner(np)
+		} else if len(corCols) == 0 && v.Not && !asScalar && lLen == 1 {
+			evalCtx := er.sctx.GetEvalCtx()
+			lhs, rhs := lexpr.GetType(evalCtx), np.Schema().Columns[0].GetType(evalCtx)
+			if collate.CompatibleCollate(lhs.GetCollate(), rhs.GetCollate()) && canCorrelateNotIn(onConds, outer, np) {
+				if sessVars.EnableAlternativeLogicalPlans {
+					sessVars.StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
+				}
+				preferCorrelate = sessVars.EnableCorrelateSubquery
+			}
+		}
 		semiRewrite := hintFlags&hint.HintFlagSemiJoinRewrite > 0
-		planCtx.plan, er.err = planCtx.builder.buildSemiApply(planCtx.plan, np, expression.SplitCNFItems(checkCondition), asScalar, v.Not, semiRewrite, noDecorrelate)
+		planCtx.plan, er.err = planCtx.builder.buildSemiApply(planCtx.plan, np, onConds, asScalar, v.Not, semiRewrite, noDecorrelate)
 		if er.err != nil {
 			return v, true
 		}
-		// When EnableCorrelateSubquery is ON (set by the correlate alternative round)
-		// and the subquery is non-correlated, mark the join so that CorrelateSolver
-		// converts it to a correlated Apply.
-		if len(corCols) == 0 && !v.Not {
-			if planCtx.builder.ctx.GetSessionVars().EnableCorrelateSubquery {
-				if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
-					ap.PreferCorrelate = true
-				}
-			}
+		if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
+			ap.PreferCorrelate = preferCorrelate
 		}
 	}
 
