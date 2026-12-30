@@ -18,13 +18,10 @@
 //! module's catalogs use `tidb_terror::catalog_support` instead, Go
 //! `terror.ErrClass.NewStd` over `parser/mysql`'s messages.
 
-use tidb_mysql::errors::ErrMessage;
-use tidb_terror::TerrorError;
+pub use tidb_terror::catalog_support::{plain_err, Class};
+use tidb_terror::{catalog_support::std_err_with_suffix, TerrorError};
 
 use crate::ErrClass;
-
-/// `ErrClass`, as the generated prototype catalogs spell it.
-pub type Class = tidb_terror::TerrorClass;
 
 /// Go `dbterror.ErrClass.NewStd(code)`: the errno catalog message under the
 /// same code.
@@ -32,32 +29,8 @@ pub fn std_err(class: Class, code: u16) -> TerrorError {
     ErrClass(class).new_std(code)
 }
 
-/// Go `ErrClass.NewStdErr(code, mysql.Message(raw, nil))`.
-pub fn plain_err(class: Class, code: u16, raw: &'static str) -> TerrorError {
-    ErrClass(class).new_std_err(
-        code,
-        ErrMessage {
-            raw,
-            redact_arg_pos: &[],
-        },
-    )
-}
-
 /// Go `ErrClass.NewStdErr(code, Message(errno.MySQLErrName[message_code].Raw
 /// + suffix, ...RedactArgPos))`.
 pub fn std_err_msg(class: Class, code: u16, message_code: u16, suffix: &'static str) -> TerrorError {
-    let catalog = crate::catalog_message(message_code);
-    let raw: &'static str = if suffix.is_empty() {
-        catalog.raw
-    } else {
-        // One allocation per prototype, made once behind its `LazyLock`.
-        Box::leak(format!("{}{suffix}", catalog.raw).into_boxed_str())
-    };
-    ErrClass(class).new_std_err(
-        code,
-        ErrMessage {
-            raw,
-            redact_arg_pos: catalog.redact_arg_pos,
-        },
-    )
+    std_err_with_suffix(class, code, crate::catalog_message(message_code), suffix)
 }

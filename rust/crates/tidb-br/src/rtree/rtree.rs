@@ -780,22 +780,6 @@ impl ProgressRangeTree {
     }
 }
 
-/// Go `utils.SummaryFiles`: the XOR'd CRC and the summed KV and byte counts.
-///
-/// Go additionally feeds `br/pkg/summary`'s global collectors here; that is
-/// process-wide CLI reporting, not part of this package's contract.
-fn summary_files(files: &[Arc<File>]) -> (u64, u64, u64) {
-    let mut crc = 0u64;
-    let mut kvs = 0u64;
-    let mut bytes = 0u64;
-    for f in files {
-        crc ^= f.crc64xor;
-        kvs += f.total_kvs;
-        bytes += f.total_bytes;
-    }
-    (crc, kvs, bytes)
-}
-
 /// Go `(*ProgressRangeTree).collectRangeFiles`.
 fn collect_range_files(
     meta_writer: Option<&mut (dyn MetaWriter + 'static)>,
@@ -816,7 +800,7 @@ fn collect_range_files(
             .collect()
     };
     for files in files {
-        let (crc, kvs, bytes) = summary_files(&files);
+        let (crc, kvs, bytes) = crate::utils::misc::summary_files(&files);
         writer.send(&files)?;
         checksum.crc64_xor ^= crc;
         checksum.total_kvs += kvs;

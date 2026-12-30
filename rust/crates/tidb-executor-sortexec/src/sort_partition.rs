@@ -49,6 +49,7 @@ use tidb_spill_storage::SpillStorage;
 
 use tidb_driver_error::ExecError;
 use tidb_variable::mem_quota::StatementMemory;
+use crate::sort_util::{spill_error, DataCursor};
 use crate::{compare_rows, eval_sort_key};
 use tidb_expression_aggregation::ByItems;
 use tidb_chunk::compare::{ColumnCompareFunc, KeyPrefix};
@@ -194,9 +195,7 @@ pub struct SortPartition {
 
     // --- read cursor (Go `sliceIter` in memory, `dataCursor` on disk) ---
     cursor: usize,
-    disk_chunk_idx: usize,
-    disk_chunk: Option<Chunk>,
-    disk_row: usize,
+    disk_cursor: DataCursor,
 }
 
 impl SortPartition {
@@ -226,9 +225,7 @@ impl SortPartition {
             spill_storage,
             spill_chunk_size: SPILL_CHUNK_SIZE,
             cursor: 0,
-            disk_chunk_idx: 0,
-            disk_chunk: None,
-            disk_row: 0,
+            disk_cursor: DataCursor::default(),
         }
     }
 
@@ -680,9 +677,8 @@ impl SortPartition {
     /// Appends the cursor's row to `req` and advances past it.
     pub fn take_head_into(&mut self, req: &mut Chunk) {
         if self.in_disk.is_some() {
-            let chunk = self.disk_chunk.as_ref().expect("positioned chunk");
-            req.append_row(chunk.get_row(self.disk_row));
-            self.disk_row += 1;
+            req.append_row(self.disk_cursor.current());
+            self.disk_cursor.next();
         } else {
             req.append_row(self.rows[self.cursor].of(&self.chunks));
             self.cursor += 1;
@@ -699,13 +695,12 @@ impl SortPartition {
         limit: usize,
     ) -> Result<(), ExecError> {
         while req.num_rows() < limit {
-            if self.in_disk.is_some() {
-                if !self.position_disk_cursor()? {
+            if let Some(in_disk) = &mut self.in_disk {
+                if !self.disk_cursor.reload_cursor(in_disk)? {
                     break;
                 }
-                let chunk = self.disk_chunk.as_ref().expect("positioned chunk");
-                req.append_row(chunk.get_row(self.disk_row));
-                self.disk_row += 1;
+                req.append_row(self.disk_cursor.current());
+                self.disk_cursor.next();
             } else {
                 // The rows of one output chunk go in column by column.
                 let unread = &self.rows[self.cursor..];
@@ -723,28 +718,6 @@ impl SortPartition {
         Ok(())
     }
 
-    /// Go `reloadCursor`: makes sure `disk_chunk`/`disk_row` name a real row.
-    fn position_disk_cursor(&mut self) -> Result<bool, ExecError> {
-        loop {
-            if let Some(chunk) = &self.disk_chunk {
-                if self.disk_row < chunk.num_rows() {
-                    return Ok(true);
-                }
-            }
-            let in_disk = self.in_disk.as_mut().expect("spilled partition");
-            if self.disk_chunk_idx >= in_disk.num_chunks() {
-                self.disk_chunk = None;
-                return Ok(false);
-            }
-            let chunk = in_disk
-                .get_chunk(self.disk_chunk_idx)
-                .map_err(spill_error)?;
-            self.disk_chunk_idx += 1;
-            self.disk_row = 0;
-            self.disk_chunk = Some(chunk);
-        }
-    }
-
     /// Go `sortPartition.close`: drops the rows and the spill file and returns
     /// the bytes to the statement's budget.
     pub fn close(&mut self) {
@@ -754,7 +727,7 @@ impl SortPartition {
         self.in_disk = None;
         self.chunks = Vec::new();
         self.rows = Vec::new();
-        self.disk_chunk = None;
+        self.disk_cursor = DataCursor::default();
         let _ = self.release_memory();
     }
 
@@ -779,19 +752,14 @@ pub fn spill_action(
     (action, need_spill)
 }
 
-fn spill_error(error: tidb_chunk::chunk_in_disk::DiskError) -> ExecError {
-    ExecError::SpillFailed(error.to_string())
-}
-
 impl crate::multi_way_merge::MultiWayMergeSource for SortPartition {
     /// Go `getNextSortedRow`.
     fn next_key<C: Columns>(&mut self, by_items: &[ByItems], ctx: &C) -> Result<Option<Vec<Datum>>, ExecError> {
-        if self.in_disk.is_some() {
-            if !self.position_disk_cursor()? {
+        if let Some(in_disk) = &mut self.in_disk {
+            if !self.disk_cursor.reload_cursor(in_disk)? {
                 return Ok(None);
             }
-            let chunk = self.disk_chunk.as_ref().expect("positioned chunk");
-            return eval_sort_key(by_items, ctx, chunk.get_row(self.disk_row)).map(Some);
+            return eval_sort_key(by_items, ctx, self.disk_cursor.current()).map(Some);
         }
         let Some(row) = self.rows.get(self.cursor) else {
             return Ok(None);

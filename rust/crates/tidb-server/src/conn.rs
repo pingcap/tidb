@@ -52,7 +52,7 @@ use crate::mysql_tls::{ClientStream, MysqlServerTls};
 use crate::native_password::new_auth_salt;
 use crate::packet_io::PacketIo;
 use crate::query_metrics::QuerySqlType;
-use crate::resultset::append_ok_like;
+use crate::resultset::{append_eof, append_ok_like};
 use crate::resultset_writer::{with_payload_buffer, write_result_set, ResultSetWriteError};
 use crate::secure_transport::TransportKind;
 use crate::sql_node::{ConnectionCancellation, ConnectionClose, ConnectionTracker, SessionContext};
@@ -1336,13 +1336,12 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         if self.capability & ClientDeprecateEOF != 0 {
             return self.write_ok_with(tidb_mysql::consts::EOFHeader, status);
         }
-        let mut payload = vec![tidb_mysql::consts::EOFHeader];
-        if self.capability & ClientProtocol41 != 0 {
-            let warnings = self.ctx().warning_count();
-            payload.extend_from_slice(&warnings.to_le_bytes());
-            payload.extend_from_slice(&status.bits().to_le_bytes());
-        }
-        Ok(self.pkt.write_packet(&payload)?)
+        let protocol_41 = self.capability & ClientProtocol41 != 0;
+        let warnings_and_status = protocol_41.then(|| [self.ctx().warning_count(), status.bits()]);
+        with_payload_buffer(|payload| {
+            append_eof(payload, warnings_and_status);
+            Ok(self.pkt.write_packet(payload)?)
+        })
     }
 
     /// A packet of the login, sent at once.

@@ -37,6 +37,7 @@ pub mod topn_chunk_heap;
 pub mod sort_partition;
 pub mod topn_spill;
 mod multi_way_merge;
+mod sort_util;
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};

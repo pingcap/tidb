@@ -35,18 +35,15 @@ use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 use tidb_kv::kv_storage::Storage;
 use tidb_kv::{run_in_new_txn, INTERNAL_TXN_OTHERS};
 
+use super::runaway_owner::RunawaySessions;
 use super::{Domain, DomainWorker, UsageWorkerStop};
-
-/// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)`, the context
-/// `ExecRCRestrictedSQL` executes under (`runaway/record.go:401`).
-struct InternalTxnOthers;
 
 /// The production dependencies of Go's RU statistics writer.
 pub(super) struct ClusterRuStatsDeps<S: StoreClient> {
     /// The store, whose PD client reads the resource manager within the
     /// store's keyspace (Go `store.GetPDClient()`).
     opener: Arc<TikvStorage<S>>,
-    pool: Arc<crate::sys_session::DomainSysSessionPool>,
+    pool: RunawaySessions,
 }
 
 impl<S> ClusterRuStatsDeps<S>
@@ -57,36 +54,13 @@ where
         opener: Arc<TikvStorage<S>>,
         pool: Arc<crate::sys_session::DomainSysSessionPool>,
     ) -> Self {
-        Self { opener, pool }
+        Self { opener, pool: RunawaySessions(pool) }
     }
 
-    /// Go `runaway.ExecRCRestrictedSQL`: one pooled internal session, the
-    /// current-session option, the rows back.
-    fn exec_rc_restricted_sql(
-        &self,
-        sql: &str,
-        params: &[&str],
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, RuStatsError> {
-        use tidb_sqlexec::RestrictedSqlExecutor;
-        let arguments: Vec<tidb_sqlescape::SqlArg<'_>> = params
-            .iter()
-            .map(|param| tidb_sqlescape::SqlArg::string(param.as_bytes()))
-            .collect();
-        let use_current_session: tidb_sqlexec::OptionFuncAlias =
-            Arc::new(tidb_sqlexec::exec_option_use_cur_session);
-        self.pool
-            .with_session(|session| {
-                session
-                    .exec_restricted_sql(
-                        &InternalTxnOthers,
-                        &[use_current_session],
-                        sql,
-                        &arguments,
-                    )
-                    .map(|(rows, _)| rows)
-                    .map_err(|error| tidb_syssession::SysSessionError::new(error.to_string()))
-            })
-            .map_err(|error| RuStatsError::Other(format!("get session failed: {error}")))
+    /// Go `runaway.ExecRCRestrictedSQL(r.sessPool, sql, params)`.
+    fn restricted_sql(&self, sql: &str, params: &[&str]) -> Result<Vec<Vec<tidb_datatype::Datum>>, RuStatsError> {
+        let params: Vec<_> = params.iter().map(|param| tidb_sqlescape::SqlArg::string(param.as_bytes())).collect();
+        tidb_resourcegroup_runaway::record::exec_rc_restricted_sql(&self.pool, sql, &params).map_err(RuStatsError::Other)
     }
 
     /// Go `meta.NewReader(store.GetSnapshot(kv.MaxVersion))`.
@@ -167,19 +141,19 @@ where
     }
 
     fn query_row_exists(&self, sql: &str, params: &[&str]) -> Result<bool, RuStatsError> {
-        Ok(!self.exec_rc_restricted_sql(sql, params)?.is_empty())
+        Ok(!self.restricted_sql(sql, params)?.is_empty())
     }
 
     fn query_single_count(&self, sql: &str) -> Result<Option<i64>, RuStatsError> {
         Ok(self
-            .exec_rc_restricted_sql(sql, &[])?
+            .restricted_sql(sql, &[])?
             .first()
             .and_then(|row| row.first())
             .map(tidb_datatype::Datum::get_int64))
     }
 
     fn exec_statement(&self, sql: &str) -> Result<(), RuStatsError> {
-        self.exec_rc_restricted_sql(sql, &[]).map(|_| ())
+        self.restricted_sql(sql, &[]).map(|_| ())
     }
 }
 

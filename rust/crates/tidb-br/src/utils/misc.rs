@@ -209,10 +209,10 @@ pub fn check_store_liveness(s: &metapb::Store) -> Result<()> {
 /// Go `SummaryFiles`: the files' checksum, and their KV and size totals
 /// recorded in the summary.
 #[must_use]
-pub fn summary_files(files: &[File]) -> (u64, u64, u64) {
+pub fn summary_files<F: std::borrow::Borrow<File>>(files: &[F]) -> (u64, u64, u64) {
     let (mut crc, mut kvs, mut bytes) = (0_u64, 0_u64, 0_u64);
     let mut cf_count: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-    for f in files {
+    for f in files.iter().map(std::borrow::Borrow::borrow) {
         *cf_count.entry(f.cf.clone()).or_default() += 1;
         crate::summary::collect_success_unit(
             crate::summary::TOTAL_KV,
