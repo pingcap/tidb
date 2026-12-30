@@ -754,11 +754,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         let Some(stored_name) = self
             .lock_catalog()?
             .table_in(database, table_name)
-            .map(|entry| match entry {
-                crate::TableEntry::Kv(table) if !table.name().is_empty() => table.name().to_owned(),
-                crate::TableEntry::View(view) => view.read().name.original().to_owned(),
-                _ => table_name.to_owned(),
-            })
+            .map(crate::TableEntry::stored_name)
         else {
             return Ok(());
         };

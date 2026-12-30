@@ -14,8 +14,8 @@
 
 //! Go `pkg/executor/internal/util/mview_cast.go`.
 
-use tidb_datatype::{Datum, FieldType};
-use tidb_executor_mviewdeltamergeagg::TargetColumn;
+use tidb_datatype::Datum;
+use tidb_model::{ColumnInfo, GoShared};
 
 use super::DriverError;
 
@@ -24,17 +24,18 @@ use super::DriverError;
 /// view definition's SQL mode, whose strictness decides an overflow.
 pub(crate) struct MViewRowCaster<'a> {
     ctx: &'a crate::StmtContext,
-    pub(crate) cols: Vec<TargetColumn>,
+    pub(crate) cols: Vec<GoShared<ColumnInfo>>,
 }
 
 impl<'a> MViewRowCaster<'a> {
     /// Go `NewMViewRowCaster` over the table's writable columns.
-    pub(crate) fn new(ctx: &'a crate::StmtContext, cols: Vec<TargetColumn>) -> Self {
+    pub(crate) fn new(ctx: &'a crate::StmtContext, cols: Vec<GoShared<ColumnInfo>>) -> Self {
         Self { ctx, cols }
     }
 
-    fn cast(&self, value: Datum, col: &TargetColumn) -> Result<Datum, DriverError> {
-        tidb_table::column::cast_value(value, &col.field_type, &col.name, self.ctx, false)
+    fn cast(&self, value: Datum, col: &GoShared<ColumnInfo>) -> Result<Datum, DriverError> {
+        let col = col.read();
+        tidb_table::column::cast_value(value, &col.field_type, col.name.original(), self.ctx, false)
             .map_err(|error| DriverError::Exec(crate::ExecError::Mysql(error.to_mysql_error())))
     }
 
@@ -70,16 +71,6 @@ impl<'a> MViewRowCaster<'a> {
 }
 
 /// Go `WritableCols()` as the refresh writers read it.
-pub(crate) fn target_columns(table: &tidb_table::tables::TableCommon) -> Vec<TargetColumn> {
-    table
-        .writable_columns()
-        .map(|(_, column)| {
-            let info = column.info.read();
-            TargetColumn {
-                name: info.name.original().to_owned(),
-                offset: info.offset as usize,
-                field_type: FieldType::clone(&info.field_type),
-            }
-        })
-        .collect()
+pub(crate) fn target_columns(table: &tidb_table::tables::TableCommon) -> Vec<GoShared<ColumnInfo>> {
+    table.writable_columns().map(|(_, column)| column.info.clone()).collect()
 }

@@ -24,7 +24,7 @@ use tidb_datatype::{Datum, FieldType, FieldTypeFlags, SessionTimeZone};
 use tidb_driver_error::ExecError;
 use tidb_executor_mviewdeltamergeagg::{
     Mapping, MinMaxBatchBuildRequest, MinMaxBatchExecBuilder, MinMaxRecomputeExec, MinMaxRecomputeSpec,
-    MinMaxRecomputeStrategy, TargetColumn, TargetTable,
+    MinMaxRecomputeStrategy, TargetTable,
 };
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
@@ -364,7 +364,7 @@ fn table_handle(handle: &tidb_kv::Handle) -> Result<tidb_table::tables::TableHan
 }
 
 impl TargetTable for SessionTargetTable<'_> {
-    fn writable_cols(&self) -> Vec<TargetColumn> {
+    fn writable_cols(&self) -> Vec<tidb_model::GoShared<tidb_model::ColumnInfo>> {
         self.caster.cols.clone()
     }
 

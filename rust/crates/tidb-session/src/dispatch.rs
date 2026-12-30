@@ -562,10 +562,7 @@ impl MdlTableLocks<'_> {
 /// Go `plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, name.O)`.
 fn view_invalid(catalog: &tidb_infoschema::SessionExtendedInfoSchema, (db, view): &(String, String)) -> DriverError {
     let db_name = catalog.schema_by_name(db).map_or_else(|| db.clone(), |db| db.read().name.original().to_owned());
-    let view_name = match catalog.shared_table_in(db, view) {
-        Some(tidb_infoschema::TableEntry::View(view)) => view.read().name.original().to_owned(),
-        _ => view.clone(),
-    };
+    let view_name = catalog.shared_table_in(db, view).map_or_else(|| view.clone(), |entry| entry.stored_name());
     DriverError::from(tidb_plannererrors::ERR_VIEW_INVALID.gen_with_stack_by_args(&[db_name.into(), view_name.into()]))
 }
 

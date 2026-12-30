@@ -9040,6 +9040,7 @@ dependencies = [
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
+ "tidb-model",
  "tidb-mysql",
  "tidb-plancodec",
  "tidb-planner-util",

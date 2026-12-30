@@ -16,6 +16,7 @@ tidb-charset = { path = "../tidb-charset" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-driver-error = { path = "../tidb-driver-error" }
+tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec" }

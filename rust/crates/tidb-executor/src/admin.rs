@@ -105,11 +105,13 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let catalog = &*catalog;
             // Go splits whatever `TableInfo` the name has: a view or a
             // sequence has no index and an implicit row handle.
-            let without_rows = |id: i64, name: &str| {
+            let without_rows = |entry: &crate::TableEntry| {
+                let meta = entry.meta();
+                let meta = meta.read();
                 tidb_table::tables::TableCommon::loaded(
                     tidb_model::TableInfo {
-                        id,
-                        name: tidb_ast::CiString::new(name),
+                        id: meta.id,
+                        name: meta.name.clone(),
                         ..Default::default()
                     },
                     Vec::new(),
@@ -118,12 +120,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let built;
             let table = match catalog.table_in(&database, &name) {
                 Some(crate::TableEntry::Kv(table)) => &**table,
-                Some(crate::TableEntry::View(view)) => {
-                    built = without_rows(view.read().id, view.read().name.original());
-                    &built
-                }
-                Some(crate::TableEntry::Sequence(sequence)) => {
-                    built = without_rows(sequence.meta.read().id, sequence.meta.read().name.original());
+                Some(entry) => {
+                    built = without_rows(entry);
                     &built
                 }
                 None => {
@@ -173,15 +171,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                             database, table,
                         ));
                     }
-                    Some(crate::TableEntry::View(view)) => {
-                        contexts.push(crate::checksum::ChecksumContext::without_rows(
-                            database, view.read().name.original(), view.read().id,
-                        ));
-                    }
-                    Some(crate::TableEntry::Sequence(sequence)) => {
-                        contexts.push(crate::checksum::ChecksumContext::without_rows(
-                            database, sequence.meta.read().name.original(), sequence.meta.read().id,
-                        ));
+                    Some(entry) => {
+                        contexts.push(crate::checksum::ChecksumContext::without_rows(database, &entry.meta().read()));
                     }
                     None => {
                         return Err(DriverError::from(
@@ -1544,10 +1535,7 @@ pub(crate) fn admin_index_table_mut<'a>(
     match catalog.table_mut_in(database, name) {
         Some(crate::TableEntry::Kv(table)) => Ok(std::sync::Arc::make_mut(table)),
         // A view and a sequence have no index.
-        Some(crate::TableEntry::View(view)) => Err(secondary_index_not_found(index, view.read().name.original())),
-        Some(crate::TableEntry::Sequence(sequence)) => {
-            Err(secondary_index_not_found(index, sequence.meta.read().name.original()))
-        }
+        Some(entry) => Err(secondary_index_not_found(index, &entry.stored_name())),
         None => Err(DriverError::from(
             tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&database), &name),
         )),

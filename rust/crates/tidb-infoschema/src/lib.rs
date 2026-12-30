@@ -1141,14 +1141,29 @@ pub fn err_table_not_exists(schema: &str, table: &str) -> tidb_terror::TerrorErr
 }
 
 impl TableEntry {
-    /// The object's name as created (Go `TableInfo.Name.O`).
+    /// Go `table.Table.Meta()`.
+    #[must_use]
+    pub fn meta(&self) -> tidb_model::GoShared<tidb_model::TableInfo> {
+        match self {
+            TableEntry::Kv(table) => table.meta(),
+            TableEntry::View(view) => view.clone(),
+            TableEntry::Sequence(sequence) => sequence.meta.clone(),
+        }
+    }
+
+    /// The base table, which a view and a sequence are not.
+    #[must_use]
+    pub fn base_table(&self) -> Option<&TableCommon> {
+        match self {
+            TableEntry::Kv(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    /// The object's name as created (Go `Meta().Name.O`).
     #[must_use]
     pub fn stored_name(&self) -> String {
-        match self {
-            TableEntry::Kv(table) => table.name(),
-            TableEntry::View(view) => view.read().name.original().to_owned(),
-            TableEntry::Sequence(sequence) => sequence.meta.read().name.original().to_owned(),
-        }
+        self.meta().read().name.original().to_owned()
     }
 
     /// The table's columns as `(name, type)` in schema order.
@@ -1325,11 +1340,7 @@ impl SessionExtendedInfoSchema {
         let mut names: Vec<String> = database
             .tables
             .values()
-            .filter_map(|entry| match entry.as_ref() {
-                TableEntry::Kv(table) => Some(table.name()),
-                TableEntry::View(view) => Some(view.read().name.original().to_owned()),
-                TableEntry::Sequence(sequence) => Some(sequence.meta.read().name.original().to_owned()),
-            })
+            .map(|entry| entry.stored_name())
             .collect();
         names.sort();
         Some(names)
