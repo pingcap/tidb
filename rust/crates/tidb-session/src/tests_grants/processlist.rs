@@ -529,7 +529,7 @@ fn kill_answers_ok_and_reaches_only_live_connections() {
     // KILL answers with an affected-row count, which the wire front turns
     // into the OK packet Go sends.
     assert_eq!(
-        session.statement_kind("kill 999999").unwrap(),
+        session.statement_kind(&session.parse("kill 999999").unwrap()),
         StmtKind::Write
     );
     assert_eq!(session.run("kill 999999").unwrap(), StmtResult::Affected(0));

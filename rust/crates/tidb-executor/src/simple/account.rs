@@ -949,11 +949,11 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // the ordinary target-existence check for `@`.
         let mut accounts: Vec<tidb_privilege::Account> =
             set_default.users.iter().map(|spec| (spec.user.clone(), spec.host.clone())).collect();
-        let mut named_roles: Vec<tidb_privilege::Account> = match &set_default.selection {
-            tidb_ast::DefaultRoleSelection::Roles(roles) => roles.iter().map(role_identity).collect(),
+        let mut named_roles: Vec<tidb_privilege::Account> = match &set_default.set_role_opt {
+            tidb_ast::SetRoleStmtType::Regular(roles) => roles.iter().map(role_identity).collect(),
             _ => Vec::new(),
         };
-        if matches!(&set_default.selection, tidb_ast::DefaultRoleSelection::None) {
+        if matches!(&set_default.set_role_opt, tidb_ast::SetRoleStmtType::None) {
             // Go `setDefaultRoleNone` only looks for the stored spelling.
             if tidb_config_deploymode::is_starter() {
                 for (user, host) in &mut accounts {
@@ -972,10 +972,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // an earlier account's default roles before the statement fails.
         let mut replacements = Vec::with_capacity(accounts.len());
         for account in &accounts {
-            let roles = match &set_default.selection {
-                tidb_ast::DefaultRoleSelection::None => Vec::new(),
-                tidb_ast::DefaultRoleSelection::All => registry.granted_roles(account),
-                tidb_ast::DefaultRoleSelection::Roles(_) => {
+            let roles = match &set_default.set_role_opt {
+                tidb_ast::SetRoleStmtType::None => Vec::new(),
+                tidb_ast::SetRoleStmtType::All => registry.granted_roles(account),
+                _ => {
                     // Go's skip-grant manager makes `FindEdge` return false:
                     // an explicit role therefore reports 3530 even when the
                     // storage row exists. `ALL` and `NONE` remain storage
@@ -1000,8 +1000,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // Go `setDefaultRoleNone` / `setDefaultRoleRegular` /
         // `setDefaultRoleAll`.
         for (account, roles) in accounts.iter().zip(&replacements) {
-            let roles = match &set_default.selection {
-                tidb_ast::DefaultRoleSelection::All => None,
+            let roles = match &set_default.set_role_opt {
+                tidb_ast::SetRoleStmtType::All => None,
                 _ => Some(roles.as_slice()),
             };
             self.mirror_default_roles(&account.0, &account.1, roles)?;

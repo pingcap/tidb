@@ -85,7 +85,7 @@ impl<'s> ClusterServerSession<'s> {
         if classify_transaction_control_stmt(prepared_ast.statement()).is_some() {
             return Ok(PreparedGeneral::with_routed_ast(prepared_ast, &self.session.vars().current_db));
         }
-        let kind = self.session.statement_kind_parsed(prepared_ast.statement());
+        let kind = self.session.statement_kind(prepared_ast.statement());
         if kind == StmtKind::Write {
             // A prepared DDL is admitted here and executed at EXECUTE, so a
             // refusal -- an unsupported shape, an unsupported column type --
@@ -152,7 +152,7 @@ impl<'s> ClusterServerSession<'s> {
         // statement count and its context.
         let resource_group = self.session.statement_resource_group(&execution.statement).into_owned();
         let mut count = self.session.stmt_node_count_in_group(&execution.statement, Some(&resource_group));
-        let is_write = self.session.statement_kind_parsed(&execution.statement) == StmtKind::Write;
+        let is_write = self.session.statement_kind(&execution.statement) == StmtKind::Write;
         // Go `executePlanCacheStmt`'s `ContextWithInitializedExecDetails`
         // with `PlanCacheStmt`'s PREPARE-time NormalizedSQL & SQLDigest.
         self.session.context_with_initialized_exec_details_with_source(statement.source());

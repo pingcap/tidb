@@ -1603,7 +1603,7 @@ fn session_migration_batch_grant_executors_have_no_result_set() {
         "GRANT PROXY ON 'u'@'%' TO 'v'@'%'",
     ] {
         assert_eq!(
-            session.statement_kind_parsed(&session.parse(sql).unwrap()),
+            session.statement_kind(&session.parse(sql).unwrap()),
             StmtKind::Write,
             "{sql}"
         );

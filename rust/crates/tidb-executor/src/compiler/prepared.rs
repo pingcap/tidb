@@ -196,7 +196,7 @@ pub trait PrepareExec: super::CompilerSession {
     ///
     /// `EXECUTE` is the one statement whose answer SHAPE is not in its own
     /// parse -- it is whatever the prepared statement answers -- so
-    /// [`Session::statement_kind_parsed`] resolves the name through here
+    /// [`Session::statement_kind`] resolves the name through here
     /// rather than guessing from the `EXECUTE` keyword.
     fn prepared_statement_sql(&self, name: &str) -> Option<&str> {
         self.prepared_statements_ref()

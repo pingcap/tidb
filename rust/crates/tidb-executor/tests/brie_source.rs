@@ -236,7 +236,7 @@ fn test_security_enhanced_local_backup_restore() {
 fn test_brie_result_schema() {
     let session = Session::new();
     assert_eq!(
-        session.statement_kind("CANCEL BR JOB 1").unwrap(),
+        session.statement_kind(&tidb_parser::parse("CANCEL BR JOB 1").unwrap()),
         tidb_session::StmtKind::Write
     );
     for sql in [
@@ -246,7 +246,7 @@ fn test_brie_result_schema() {
         "RESTORE DATABASE * FROM 'local:///tmp/a'",
     ] {
         assert_eq!(
-            session.statement_kind(sql).unwrap(),
+            session.statement_kind(&tidb_parser::parse(sql).unwrap()),
             tidb_session::StmtKind::Query
         );
     }

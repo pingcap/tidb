@@ -80,14 +80,40 @@ impl CteScope {
 /// Go `preprocessor.stmtTp`: the kind of the statement node entered last
 /// (a nested statement sets it and nothing restores it).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum StmtType {
+pub enum StmtType {
+    /// Go `TypeInvalid`.
     #[default]
     Invalid,
+    /// Go `TypeSelect`.
     Select,
+    /// Only [`bindable_stmt_type`] tells a set operation apart.
+    SetOpr,
+    /// Go `TypeDelete`.
     Delete,
+    /// Go `TypeUpdate`.
     Update,
+    /// Go `TypeInsert`.
     Insert,
+    /// Go `TypeShow`.
     Show,
+}
+
+/// Go `bindableStmtType`.
+#[must_use]
+pub fn bindable_stmt_type(stmt: &tidb_ast::Stmt) -> Option<StmtType> {
+    match stmt {
+        tidb_ast::Stmt::Query(query) => Some(match query.as_ref() {
+            tidb_ast::QueryStmt::Select(_) => StmtType::Select,
+            tidb_ast::QueryStmt::SetOpr(_) => StmtType::SetOpr,
+        }),
+        tidb_ast::Stmt::Dml(dml) => match dml.as_ref() {
+            tidb_ast::DmlStmt::Delete(_) => Some(StmtType::Delete),
+            tidb_ast::DmlStmt::Update(_) => Some(StmtType::Update),
+            tidb_ast::DmlStmt::Insert(_) => Some(StmtType::Insert),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The session facts Go's `preprocessor` reads through its `sctx`.

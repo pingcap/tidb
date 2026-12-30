@@ -309,7 +309,7 @@ pub use admin::{
     ObjectTypeType, GrantPrivilege, GrantProxyStmt, GrantRoleStmt, GrantStmt, LoadStatsStmt,
     PlanReplayerStmt, PlanReplayerTarget, RevokeRoleStmt, RevokeStmt, };
 pub use analyze::{
-    AnalyzeOption, AnalyzeOptionKind, AnalyzeTableStmt, AnalyzeTarget,
+    AnalyzeOption, AnalyzeOptionType, AnalyzeTableStmt, AnalyzeTarget,
     HistogramOperation,
 };
 pub use base::{IntoSourceBytes, NodeBox, NodeText};
@@ -381,8 +381,8 @@ pub use sequence::{
     JobSequenceOption, SequenceOption,
 };
 pub use session::{
-    DefaultRoleSelection, RoleIdentity, SessionStmt, SetDefaultRoleStmt, SetPasswordStmt,
-    SetRoleSelection, SetRoleStmt,
+    RoleIdentity, SessionStmt, SetDefaultRoleStmt, SetPasswordStmt,
+    SetRoleStmt, SetRoleStmtType,
 };
 pub use set::{
     SetResourceGroupStmt, SetSessionStatesStmt, SetStmt, VariableAssignment, SET_CHARSET,

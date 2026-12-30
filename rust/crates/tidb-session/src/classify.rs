@@ -255,12 +255,6 @@ impl Session {
     /// unsupported here is what made every `SHOW` fail over the wire while
     /// `run` answered it in process -- the two callers of one session have to
     /// agree.
-    pub fn statement_kind(&self, sql: &str) -> Result<StmtKind, DriverError> {
-        let stmt = self.parse(sql)?;
-        Ok(self.statement_kind_parsed(&stmt))
-    }
-
-    /// [`Self::statement_kind`] over a statement a front end already parsed.
     ///
     /// This answers only what SHAPE the answer takes.
     /// [`Self::stored_state_change_parsed`] asks a different question of the
@@ -269,7 +263,7 @@ impl Session {
     /// `INSERT` is `Write`-shaped and changes nothing stored outside this
     /// process, and `SELECT` is `Query`-shaped and changes nothing.
     #[must_use]
-    pub fn statement_kind_parsed(&self, stmt: &Stmt) -> StmtKind {
+    pub fn statement_kind(&self, stmt: &Stmt) -> StmtKind {
         match stmt {
             // `EXECUTE p` answers with whatever `p` answers, so its shape is
             // not in its own parse -- it is in the statement this session
@@ -287,7 +281,7 @@ impl Session {
                 tidb_ast::SessionStmt::Execute { name, .. } => self
                     .prepared_statement_sql(name)
                     .and_then(|sql| self.parse(sql).ok())
-                    .map_or(StmtKind::Query, |inner| self.statement_kind_parsed(&inner)),
+                    .map_or(StmtKind::Query, |inner| self.statement_kind(&inner)),
                 _ => StmtKind::Write,
             },
             // An `Admin` statement answers with an OK packet exactly when the

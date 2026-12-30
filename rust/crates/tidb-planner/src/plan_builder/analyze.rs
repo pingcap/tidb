@@ -27,40 +27,7 @@ use tidb_stats::analyze::{AnalyzeOptions, HistogramOptions};
 use super::PlanBuilder;
 use tidb_exprctx::Columns;
 
-/// Go `ast.AnalyzeOptionType`, in Go's order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AnalyzeOptionType {
-    /// Go `AnalyzeOptNumBuckets`.
-    NumBuckets,
-    /// Go `AnalyzeOptNumTopN`.
-    NumTopN,
-    /// Go `AnalyzeOptCMSketchDepth`.
-    CmSketchDepth,
-    /// Go `AnalyzeOptCMSketchWidth`.
-    CmSketchWidth,
-    /// Go `AnalyzeOptNumSamples`.
-    NumSamples,
-    /// Go `AnalyzeOptSampleRate`: the bits of an `f64`.
-    SampleRate,
-    /// Go `AnalyzeOptNDVRate` (f40ad1d845c): the bits of an `f64`.
-    NdvRate,
-}
-
-impl AnalyzeOptionType {
-    /// Go `ast.AnalyzeOptionString`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NumBuckets => "BUCKETS",
-            Self::NumTopN => "TOPN",
-            Self::CmSketchDepth => "CMSKETCH DEPTH",
-            Self::CmSketchWidth => "CMSKETCH WIDTH",
-            Self::NumSamples => "SAMPLES",
-            Self::SampleRate => "SAMPLERATE",
-            Self::NdvRate => "NDVRATE",
-        }
-    }
-}
+pub use tidb_ast::AnalyzeOptionType;
 
 /// Go `map[ast.AnalyzeOptionType]uint64`.
 pub type AnalyzeOpts = BTreeMap<AnalyzeOptionType, u64>;
@@ -357,15 +324,7 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<(AnalyzeOp
     // its integer part's bits, which the limits then refuse.
     let uint64 = |value: &str| value.parse::<u64>().unwrap_or(0);
     for opt in opts {
-        let opt_type = match opt.kind {
-            tidb_ast::AnalyzeOptionKind::TopN => AnalyzeOptionType::NumTopN,
-            tidb_ast::AnalyzeOptionKind::Buckets => AnalyzeOptionType::NumBuckets,
-            tidb_ast::AnalyzeOptionKind::CmSketchDepth => AnalyzeOptionType::CmSketchDepth,
-            tidb_ast::AnalyzeOptionKind::CmSketchWidth => AnalyzeOptionType::CmSketchWidth,
-            tidb_ast::AnalyzeOptionKind::Samples => AnalyzeOptionType::NumSamples,
-            tidb_ast::AnalyzeOptionKind::SampleRate => AnalyzeOptionType::SampleRate,
-            tidb_ast::AnalyzeOptionKind::NdvRate => AnalyzeOptionType::NdvRate,
-        };
+        let opt_type = opt.r#type;
         let Some(value) = &opt.value else {
             opt_map.remove(&opt_type);
             reset_opts.insert(opt_type);
@@ -1436,8 +1395,8 @@ mod tests {
         AnalyzeOptionType, AnalyzeOpts, AnalyzeResets, CMSKETCH_SIZE_LIMIT,
     };
 
-    fn option(value: &str, kind: tidb_ast::AnalyzeOptionKind) -> tidb_ast::AnalyzeOption {
-        tidb_ast::AnalyzeOption { value: (value != "DEFAULT").then(|| value.to_owned()), kind }
+    fn option(value: &str, r#type: tidb_ast::AnalyzeOptionType) -> tidb_ast::AnalyzeOption {
+        tidb_ast::AnalyzeOption { value: (value != "DEFAULT").then(|| value.to_owned()), r#type }
     }
 
     /// Go `mergeAnalyzeOptions` then `analyzeSettings.resolve`: a statement
@@ -1496,13 +1455,13 @@ mod tests {
     /// Go `TestHandleAnalyzeOptionsWithDefault`.
     #[test]
     fn default_options_are_resets() {
-        use tidb_ast::AnalyzeOptionKind::{Buckets, SampleRate, Samples, TopN};
+        use tidb_ast::AnalyzeOptionType::{NumBuckets as Buckets, NumSamples as Samples, NumTopN as TopN, SampleRate};
         type Options = (AnalyzeOpts, AnalyzeResets);
-        let handle = |options: &[(&str, tidb_ast::AnalyzeOptionKind)]| {
+        let handle = |options: &[(&str, tidb_ast::AnalyzeOptionType)]| {
             handle_analyze_options(&options.iter().map(|(value, kind)| option(value, *kind)).collect::<Vec<_>>())
         };
         let rate = 0.1f64.to_bits();
-        let cases: [(&[(&str, tidb_ast::AnalyzeOptionKind)], Options); 6] = [
+        let cases: [(&[(&str, tidb_ast::AnalyzeOptionType)], Options); 6] = [
             (
                 &[("DEFAULT", Buckets), ("DEFAULT", Samples), ("0.1", SampleRate)],
                 (
@@ -1554,7 +1513,7 @@ mod tests {
     #[test]
     fn legacy_cms_options_keep_go_size_limit() {
         assert_eq!(CMSKETCH_SIZE_LIMIT, 6 * 1024 * 1024 / 5);
-        for kind in [tidb_ast::AnalyzeOptionKind::CmSketchWidth, tidb_ast::AnalyzeOptionKind::CmSketchDepth] {
+        for kind in [tidb_ast::AnalyzeOptionType::CmSketchWidth, tidb_ast::AnalyzeOptionType::CmSketchDepth] {
             handle_analyze_options(&[option(&CMSKETCH_SIZE_LIMIT.to_string(), kind)]).expect("the boundary is accepted");
             let error = handle_analyze_options(&[option(&(CMSKETCH_SIZE_LIMIT + 1).to_string(), kind)])
                 .expect_err("one above the boundary is refused");
@@ -1562,8 +1521,8 @@ mod tests {
         }
         assert_eq!(
             handle_analyze_options(&[
-                option("10", tidb_ast::AnalyzeOptionKind::Samples),
-                option("0.5", tidb_ast::AnalyzeOptionKind::SampleRate),
+                option("10", tidb_ast::AnalyzeOptionType::NumSamples),
+                option("0.5", tidb_ast::AnalyzeOptionType::SampleRate),
             ])
             .unwrap_err()
             .message(),

@@ -16,7 +16,7 @@
 //! `pkg/parser/ddl_drop_parser.go:252-410`.
 
 use tidb_ast::{
-    AnalyzeOption, AnalyzeOptionKind, AnalyzeTableStmt, AnalyzeTarget, HistogramOperation,
+    AnalyzeOption, AnalyzeOptionType, AnalyzeTableStmt, AnalyzeTarget, HistogramOperation,
 };
 use tidb_lexer::TokenKind;
 use tidb_lexer::kw;
@@ -140,18 +140,18 @@ impl<'sql> Parser<'sql> {
         } else {
             Some(self.parse_num_text()?)
         };
-        let kind = match self.peek().keyword {
-            kw::BUCKETS if value.is_none() || integer => AnalyzeOptionKind::Buckets,
-            kw::TOPN if value.is_none() || integer => AnalyzeOptionKind::TopN,
-            kw::SAMPLES if value.is_none() || integer => AnalyzeOptionKind::Samples,
-            kw::SAMPLERATE => AnalyzeOptionKind::SampleRate,
-            kw::NDVRATE => AnalyzeOptionKind::NdvRate,
+        let r#type = match self.peek().keyword {
+            kw::BUCKETS if value.is_none() || integer => AnalyzeOptionType::NumBuckets,
+            kw::TOPN if value.is_none() || integer => AnalyzeOptionType::NumTopN,
+            kw::SAMPLES if value.is_none() || integer => AnalyzeOptionType::NumSamples,
+            kw::SAMPLERATE => AnalyzeOptionType::SampleRate,
+            kw::NDVRATE => AnalyzeOptionType::NdvRate,
             kw::CMSKETCH if integer => {
                 self.advance();
                 if self.is_kw(kw::DEPTH) {
-                    AnalyzeOptionKind::CmSketchDepth
+                    AnalyzeOptionType::CmSketchDepth
                 } else if self.is_kw(kw::WIDTH) {
-                    AnalyzeOptionKind::CmSketchWidth
+                    AnalyzeOptionType::CmSketchWidth
                 } else {
                     return Err(self.err_here("expected WIDTH or DEPTH after CMSKETCH"));
                 }
@@ -159,6 +159,6 @@ impl<'sql> Parser<'sql> {
             _ => return Err(self.err_here("expected an ANALYZE option name")),
         };
         self.advance();
-        Ok(AnalyzeOption { value, kind })
+        Ok(AnalyzeOption { value, r#type })
     }
 }

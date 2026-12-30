@@ -497,11 +497,11 @@ fn update_and_delete_through_the_session() {
     );
     // Both are classified as writes, so the wire answers with an OK packet.
     assert_eq!(
-        session.statement_kind("UPDATE t SET a = 1").unwrap(),
+        session.statement_kind(&session.parse("UPDATE t SET a = 1").unwrap()),
         StmtKind::Write
     );
     assert_eq!(
-        session.statement_kind("DELETE FROM t").unwrap(),
+        session.statement_kind(&session.parse("DELETE FROM t").unwrap()),
         StmtKind::Write
     );
     // Go `NonTransactionalDMLExec` answers a BATCH with a result set (the
@@ -509,23 +509,19 @@ fn update_and_delete_through_the_session() {
     // routed it as a write refused it ("a write statement unexpectedly
     // produced rows").
     assert_eq!(
-        session
-            .statement_kind("BATCH ON a LIMIT 10 DELETE FROM t")
-            .unwrap(),
+        session.statement_kind(&session.parse("BATCH ON a LIMIT 10 DELETE FROM t").unwrap()),
         StmtKind::Query
     );
     assert_eq!(
-        session
-            .statement_kind("BATCH ON a LIMIT 10 DRY RUN UPDATE t SET a = 1")
-            .unwrap(),
+        session.statement_kind(&session.parse("BATCH ON a LIMIT 10 DRY RUN UPDATE t SET a = 1").unwrap()),
         StmtKind::Query
     );
     // Go `buildImportInto`: an import from files answers the job row, FROM
     // SELECT answers an OK packet.
     for sql in ["IMPORT INTO t FROM '/a.csv'", "IMPORT INTO t FROM 's3://b/a.csv' WITH DETACHED"] {
-        assert_eq!(session.statement_kind(sql).unwrap(), StmtKind::Query, "{sql}");
+        assert_eq!(session.statement_kind(&session.parse(sql).unwrap()), StmtKind::Query, "{sql}");
     }
-    assert_eq!(session.statement_kind("IMPORT INTO t FROM SELECT * FROM s").unwrap(), StmtKind::Write);
+    assert_eq!(session.statement_kind(&session.parse("IMPORT INTO t FROM SELECT * FROM s").unwrap()), StmtKind::Write);
 }
 
 /// The wire answers an `Admin`-bucket statement with an OK packet exactly when
@@ -552,7 +548,7 @@ fn an_admin_statement_answers_rows_only_when_go_plans_a_schema() {
         ("ADMIN CANCEL DDL JOBS 1", StmtKind::Query),
         ("HELP 'select'", StmtKind::Query),
     ] {
-        assert_eq!(session.statement_kind(sql).unwrap(), kind, "{sql}");
+        assert_eq!(session.statement_kind(&session.parse(sql).unwrap()), kind, "{sql}");
     }
 }
 

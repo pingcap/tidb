@@ -43,32 +43,6 @@ pub(crate) fn parse_one_stmt(sql: &str, plan_digest: &str) -> Result<Stmt, Drive
     })
 }
 
-/// Go `bindableStmtType`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BindableStmtType {
-    Select,
-    SetOpr,
-    Delete,
-    Update,
-    Insert,
-}
-
-fn bindable_stmt_type(stmt: &Stmt) -> Option<BindableStmtType> {
-    match stmt {
-        Stmt::Query(query) => Some(match query.as_ref() {
-            tidb_ast::QueryStmt::Select(_) => BindableStmtType::Select,
-            tidb_ast::QueryStmt::SetOpr(_) => BindableStmtType::SetOpr,
-        }),
-        Stmt::Dml(dml) => match dml.as_ref() {
-            tidb_ast::DmlStmt::Delete(_) => Some(BindableStmtType::Delete),
-            tidb_ast::DmlStmt::Update(_) => Some(BindableStmtType::Update),
-            tidb_ast::DmlStmt::Insert(_) => Some(BindableStmtType::Insert),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// Go's `\(len:\d+\)$` over a summary sample the length limit cut.
 pub(crate) fn truncated_sample_text(query: &str) -> bool {
     let Some(open) = query.rfind("(len:") else {
@@ -169,7 +143,7 @@ pub trait SqlBindExec:
     /// kind, no temporary table, and identical once their hints are erased.
     /// Answers the normalized origin and its digest.
     fn check_bind_grammar(&mut self, origin: &Stmt, hinted: &Stmt) -> Result<(String, String), DriverError> {
-        let (Some(origin_type), Some(hinted_type)) = (bindable_stmt_type(origin), bindable_stmt_type(hinted)) else {
+        let (Some(origin_type), Some(hinted_type)) = (tidb_planner::preprocess::bindable_stmt_type(origin), tidb_planner::preprocess::bindable_stmt_type(hinted)) else {
             return Err(plain_error("create binding doesn't support this type of query"));
         };
         if origin_type != hinted_type {

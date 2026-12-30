@@ -17,8 +17,8 @@
 //! SET enters [`Parser::parse_set_stmt`], Go's `parseSetStmt`.
 
 use tidb_ast::{
-    DefaultRoleSelection, Expr, SessionStmt, SetDefaultRoleStmt, SetPasswordStmt,
-    SetResourceGroupStmt, SetRoleSelection, SetRoleStmt, SetSessionStatesStmt, SetStmt,
+    Expr, SessionStmt, SetDefaultRoleStmt, SetPasswordStmt,
+    SetResourceGroupStmt, SetRoleStmt, SetRoleStmtType, SetSessionStatesStmt, SetStmt,
     VariableAssignment, SET_CHARSET, SET_NAMES,
 };
 use tidb_lexer::TokenKind;
@@ -135,41 +135,41 @@ impl<'sql> Parser<'sql> {
     fn parse_set_role_command(&mut self) -> PResult<SessionStmt> {
         if self.is_kw(kw::ROLE) {
             self.advance();
-            let selection = if self.is_kw(kw::DEFAULT) {
+            let set_role_opt = if self.is_kw(kw::DEFAULT) {
                 self.advance();
-                SetRoleSelection::Default
+                SetRoleStmtType::Default
             } else if self.is_kw(kw::NONE) && !self.is_account_host_at(1) {
                 self.advance();
-                SetRoleSelection::None
+                SetRoleStmtType::None
             } else if self.is_kw(kw::ALL) {
                 self.advance();
                 if self.is_kw(kw::EXCEPT) {
                     self.advance();
-                    SetRoleSelection::AllExcept(self.parse_rolename_list()?)
+                    SetRoleStmtType::AllExcept(self.parse_rolename_list()?)
                 } else {
-                    SetRoleSelection::All
+                    SetRoleStmtType::All
                 }
             } else {
-                SetRoleSelection::Roles(self.parse_rolename_list()?)
+                SetRoleStmtType::Regular(self.parse_rolename_list()?)
             };
-            return Ok(SessionStmt::SetRole(Box::new(SetRoleStmt { selection })));
+            return Ok(SessionStmt::SetRole(Box::new(SetRoleStmt { set_role_opt })));
         }
 
         self.expect_kw(kw::DEFAULT)?;
         self.expect_kw(kw::ROLE)?;
-        let selection = if self.is_kw(kw::NONE) && !self.is_account_host_at(1) {
+        let set_role_opt = if self.is_kw(kw::NONE) && !self.is_account_host_at(1) {
             self.advance();
-            DefaultRoleSelection::None
+            SetRoleStmtType::None
         } else if self.is_kw(kw::ALL) {
             self.advance();
-            DefaultRoleSelection::All
+            SetRoleStmtType::All
         } else {
-            DefaultRoleSelection::Roles(self.parse_rolename_list()?)
+            SetRoleStmtType::Regular(self.parse_rolename_list()?)
         };
         self.expect_kw(kw::TO)?;
         let users = self.parse_comma_list(Self::parse_user_spec)?;
         Ok(SessionStmt::SetDefaultRole(Box::new(SetDefaultRoleStmt {
-            selection,
+            set_role_opt,
             users,
         })))
     }

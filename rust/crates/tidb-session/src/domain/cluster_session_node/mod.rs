@@ -2575,7 +2575,7 @@ impl<'s> ClusterServerSession<'s> {
         {
             return Ok(CompiledStatement::Set);
         }
-        if self.session.statement_kind_parsed(stmt) == StmtKind::Write {
+        if self.session.statement_kind(stmt) == StmtKind::Write {
             return Ok(if simple { CompiledStatement::Simple } else { CompiledStatement::Write });
         }
         if matches!(stmt, Stmt::Admin(admin) if matches!(admin.as_ref(), tidb_ast::AdminStmt::Trace(_)))

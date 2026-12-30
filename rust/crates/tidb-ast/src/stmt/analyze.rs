@@ -72,41 +72,49 @@ pub struct AnalyzeOption {
     /// value.
     pub value: Option<String>,
     /// The requested statistics option.
-    pub kind: AnalyzeOptionKind,
+    pub r#type: AnalyzeOptionType,
 }
 
-/// `WITH` option kinds present in the current integration parser inventory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnalyzeOptionKind {
-    /// `TOPN`.
-    TopN,
-    /// `BUCKETS`.
-    Buckets,
-    /// `CMSKETCH DEPTH`.
+/// Go `AnalyzeOptionType`, in Go's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnalyzeOptionType {
+    /// Go `AnalyzeOptNumBuckets`.
+    NumBuckets,
+    /// Go `AnalyzeOptNumTopN`.
+    NumTopN,
+    /// Go `AnalyzeOptCMSketchDepth`.
     CmSketchDepth,
-    /// `CMSKETCH WIDTH`.
+    /// Go `AnalyzeOptCMSketchWidth`.
     CmSketchWidth,
-    /// `SAMPLES`.
-    Samples,
-    /// `SAMPLERATE`.
+    /// Go `AnalyzeOptNumSamples`.
+    NumSamples,
+    /// Go `AnalyzeOptSampleRate`: the bits of an `f64`.
     SampleRate,
-    /// `NDVRATE`.
+    /// Go `AnalyzeOptNDVRate` (f40ad1d845c): the bits of an `f64`.
     NdvRate,
+}
+
+impl AnalyzeOptionType {
+    /// Go `AnalyzeOptionString`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NumBuckets => "BUCKETS",
+            Self::NumTopN => "TOPN",
+            Self::CmSketchDepth => "CMSKETCH DEPTH",
+            Self::CmSketchWidth => "CMSKETCH WIDTH",
+            Self::NumSamples => "SAMPLES",
+            Self::SampleRate => "SAMPLERATE",
+            Self::NdvRate => "NDVRATE",
+        }
+    }
 }
 
 impl AnalyzeOption {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str(self.value.as_deref().unwrap_or("DEFAULT"));
         out.push(' ');
-        out.push_str(match self.kind {
-            AnalyzeOptionKind::TopN => "TOPN",
-            AnalyzeOptionKind::Buckets => "BUCKETS",
-            AnalyzeOptionKind::CmSketchDepth => "CMSKETCH DEPTH",
-            AnalyzeOptionKind::CmSketchWidth => "CMSKETCH WIDTH",
-            AnalyzeOptionKind::Samples => "SAMPLES",
-            AnalyzeOptionKind::SampleRate => "SAMPLERATE",
-            AnalyzeOptionKind::NdvRate => "NDVRATE",
-        });
+        out.push_str(self.r#type.as_str());
     }
 }
 
@@ -169,5 +177,5 @@ crate::visitable!(enum AnalyzeTarget {
 });
 
 crate::visitable!(leaf HistogramOperation);
-crate::visitable!(struct AnalyzeOption { value: _, kind });
-crate::visitable!(leaf AnalyzeOptionKind);
+crate::visitable!(struct AnalyzeOption { value: _, r#type });
+crate::visitable!(leaf AnalyzeOptionType);

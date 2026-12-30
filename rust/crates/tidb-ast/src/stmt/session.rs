@@ -161,13 +161,14 @@ impl RoleIdentity {
     }
 }
 
-/// The mutually exclusive selection modes accepted by `SET ROLE`.
+/// Go `SetRoleStmtType` with its role list: what `SET ROLE` activates and
+/// what `SET DEFAULT ROLE` (never `Default` or `AllExcept`) makes default.
 ///
 /// Keeping the role lists inside their applicable variants makes invalid AST
 /// states (for example `SET ROLE ALL` with an arbitrary role list) impossible
 /// to construct.
 #[derive(Debug, Clone, PartialEq)]
-pub enum SetRoleSelection {
+pub enum SetRoleStmtType {
     /// Activate the account's default roles.
     Default,
     /// Activate no roles.
@@ -176,49 +177,44 @@ pub enum SetRoleSelection {
     All,
     /// Activate every granted role except these roles.
     AllExcept(Vec<RoleIdentity>),
-    /// Activate exactly these roles.
-    Roles(Vec<RoleIdentity>),
+    /// Go `SetRoleRegular`: exactly these roles.
+    Regular(Vec<RoleIdentity>),
 }
 
 /// The complete parser-visible payload of `SET ROLE`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetRoleStmt {
     /// The role-selection request.
-    pub selection: SetRoleSelection,
+    pub set_role_opt: SetRoleStmtType,
+}
+
+impl SetRoleStmtType {
+    fn restore_into(&self, out: &mut String) {
+        match self {
+            Self::Default => out.push_str(" DEFAULT"),
+            Self::None => out.push_str(" NONE"),
+            Self::All => out.push_str(" ALL"),
+            Self::AllExcept(roles) => {
+                out.push_str(" ALL EXCEPT");
+                restore_roles(out, roles);
+            }
+            Self::Regular(roles) => restore_roles(out, roles),
+        }
+    }
 }
 
 impl SetRoleStmt {
     fn restore_into(&self, out: &mut String) {
         out.push_str("SET ROLE");
-        match &self.selection {
-            SetRoleSelection::Default => out.push_str(" DEFAULT"),
-            SetRoleSelection::None => out.push_str(" NONE"),
-            SetRoleSelection::All => out.push_str(" ALL"),
-            SetRoleSelection::AllExcept(roles) => {
-                out.push_str(" ALL EXCEPT");
-                restore_roles(out, roles);
-            }
-            SetRoleSelection::Roles(roles) => restore_roles(out, roles),
-        }
+        self.set_role_opt.restore_into(out);
     }
-}
-
-/// The mutually exclusive assignment modes accepted by `SET DEFAULT ROLE`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DefaultRoleSelection {
-    /// Clear every default role.
-    None,
-    /// Make every granted role a default role.
-    All,
-    /// Make exactly these roles default roles.
-    Roles(Vec<RoleIdentity>),
 }
 
 /// The complete parser-visible payload of `SET DEFAULT ROLE`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetDefaultRoleStmt {
     /// The requested default-role selection.
-    pub selection: DefaultRoleSelection,
+    pub set_role_opt: SetRoleStmtType,
     /// The accounts whose defaults change.
     pub users: Vec<UserSpec>,
 }
@@ -226,11 +222,7 @@ pub struct SetDefaultRoleStmt {
 impl SetDefaultRoleStmt {
     fn restore_into(&self, out: &mut String) {
         out.push_str("SET DEFAULT ROLE");
-        match &self.selection {
-            DefaultRoleSelection::None => out.push_str(" NONE"),
-            DefaultRoleSelection::All => out.push_str(" ALL"),
-            DefaultRoleSelection::Roles(roles) => restore_roles(out, roles),
-        }
+        self.set_role_opt.restore_into(out);
         out.push_str(" TO");
         for (index, user) in self.users.iter().enumerate() {
             out.push(' ');
@@ -325,21 +317,15 @@ crate::visitable!(enum SessionStmt {
 
 crate::visitable!(struct RoleIdentity { role: _, host: _ });
 
-crate::visitable!(enum SetRoleSelection {
+crate::visitable!(enum SetRoleStmtType {
     Default,
     None,
     All,
     AllExcept(child),
-    Roles(child),
+    Regular(child),
 });
 
-crate::visitable!(struct SetRoleStmt { selection });
+crate::visitable!(struct SetRoleStmt { set_role_opt });
 
-crate::visitable!(enum DefaultRoleSelection {
-    None,
-    All,
-    Roles(child),
-});
-
-crate::visitable!(struct SetDefaultRoleStmt { selection, users });
+crate::visitable!(struct SetDefaultRoleStmt { set_role_opt, users });
 crate::visitable!(struct SetPasswordStmt { user, password: _, retain_current_password: _ });

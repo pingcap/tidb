@@ -136,11 +136,11 @@ pub fn execute_set_role(
             })
             .collect()
     };
-    let active = match &stmt.selection {
-        tidb_ast::SetRoleSelection::None => Vec::new(),
-        tidb_ast::SetRoleSelection::All => checker.get_all_roles(&account.0, &account.1),
-        tidb_ast::SetRoleSelection::Default => checker.get_default_roles(&account.0, &account.1),
-        tidb_ast::SetRoleSelection::AllExcept(excluded) => {
+    let active = match &stmt.set_role_opt {
+        tidb_ast::SetRoleStmtType::None => Vec::new(),
+        tidb_ast::SetRoleStmtType::All => checker.get_all_roles(&account.0, &account.1),
+        tidb_ast::SetRoleStmtType::Default => checker.get_default_roles(&account.0, &account.1),
+        tidb_ast::SetRoleStmtType::AllExcept(excluded) => {
             let excluded = granted(excluded)?;
             checker
                 .get_all_roles(&account.0, &account.1)
@@ -148,7 +148,7 @@ pub fn execute_set_role(
                 .filter(|role| !excluded.contains(role))
                 .collect()
         }
-        tidb_ast::SetRoleSelection::Roles(roles) => granted(roles)?,
+        tidb_ast::SetRoleStmtType::Regular(roles) => granted(roles)?,
     };
     ctx.session_vars_mut().active_roles = std::sync::Arc::new(active);
     Ok(())
