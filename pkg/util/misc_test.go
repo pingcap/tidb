@@ -194,3 +194,21 @@ func TestComposeURL(t *testing.T) {
 	assert.Equal(t, ComposeURL("http://server.example.com", ""), "http://server.example.com")
 	assert.Equal(t, ComposeURL("https://server.example.com", ""), "https://server.example.com")
 }
+
+func TestGetTypeFlagsForInsertZeroDate(t *testing.T) {
+	for _, tc := range []struct {
+		mode      string
+		ignoreErr bool
+		expect    bool
+	}{
+		{mode: "NO_ZERO_DATE", expect: true},
+		{mode: "NO_ZERO_DATE,STRICT_TRANS_TABLES", expect: false},
+		{mode: "NO_ZERO_DATE,STRICT_TRANS_TABLES", ignoreErr: true, expect: true},
+		{mode: "", expect: true},
+	} {
+		mode, err := mysql.GetSQLMode(tc.mode)
+		assert.NoError(t, err)
+		flags := GetTypeFlagsForInsert(0, mode, tc.ignoreErr)
+		assert.Equal(t, tc.expect, flags.IgnoreZeroDateErr(), tc.mode)
+	}
+}
