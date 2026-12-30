@@ -13,7 +13,7 @@
 //! with a unique index, explicit AUTO_INCREMENT values, an encoding error
 //! and the non-strict truncation.
 
-use super::chunk_process::{Chunk, ChunkProcessor, DeliverTo, QueryChunk};
+use super::chunk_process::{Chunk, ChunkProcessor, DataDeliver, QueryChunk};
 use super::kv_encode::TableKVEncoder;
 use super::{ASTArgs, LoadDataController};
 use serde_json::Value;
@@ -57,13 +57,9 @@ fn file_chunk_process_matches_go_capture() {
         let chunk = Chunk { path: "x.csv".to_owned(), end_offset: data.len() as i64, ..Chunk::default() };
         let (mut dw, mut iw) = (Recorder::default(), Recorder::default());
         let mut checksum = KvGroupChecksum::with_keyspace(&[]);
-        let to = DeliverTo {
-            logger: &tidb_log::l(),
-            disk_quota_lock: &tidb_goruntime::sync::RwLock::new(()),
-            data_writer: &mut dw,
-            index_writer: &mut iw,
-        };
-        let result = ChunkProcessor::new_file(&mut parser, &mut encoder, &[], &chunk, to, None)
+        let lock = tidb_goruntime::sync::RwLock::new(());
+        let deliver = DataDeliver::new(&tidb_log::l(), &lock, &mut dw, &mut iw);
+        let result = ChunkProcessor::new_file(&mut parser, &mut encoder, &[], &chunk, deliver, None)
             .process(&Context::background(), &mut checksum);
         match rec["err"].as_str() {
             None => assert!(result.is_ok(), "{name}: {result:?}"),
@@ -155,13 +151,9 @@ fn delivery_panic_cancels_open_query_source() {
         let (_, mut encoder) = go_capture_encoder(&rec);
         let mut data_writer = PanickingWriter;
         let mut index_writer = Recorder::default();
-        let to = DeliverTo {
-            logger: &tidb_log::l(),
-            disk_quota_lock: &tidb_goruntime::sync::RwLock::new(()),
-            data_writer: &mut data_writer,
-            index_writer: &mut index_writer,
-        };
-        let mut processor = ChunkProcessor::new_query(rows, &mut encoder, &[], to, None);
+        let lock = tidb_goruntime::sync::RwLock::new(());
+        let deliver = DataDeliver::new(&tidb_log::l(), &lock, &mut data_writer, &mut index_writer);
+        let mut processor = ChunkProcessor::new_query(rows, &mut encoder, &[], deliver, None);
         processor.enc.min_deliver_row_cnt = 1;
         let mut checksum = KvGroupChecksum::with_keyspace(&[]);
         let error = processor.process(&ctx, &mut checksum).unwrap_err();

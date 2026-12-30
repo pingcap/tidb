@@ -1385,28 +1385,6 @@ pub struct PlanningWarnings {
     pub extra_warnings: Vec<tidb_context::SqlWarn>,
 }
 
-/// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
-/// entry it rebuilt or the plan `generateNewPlan` made.
-#[derive(Debug)]
-pub struct PlanFromCache {
-    /// This execution's parameter values.
-    pub parameters: std::sync::Arc<[Datum]>,
-    /// The plan, shared with the cache when it was admitted.
-    pub cached_plan: std::sync::Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
-    /// The rebuild generation the execution may run.
-    pub generation: u64,
-    /// Go `SessionVars.FoundInPlanCache`.
-    pub cache_hit: bool,
-    /// The schema version the entry is keyed by.
-    pub schema_version: u64,
-    /// The warnings a cache miss's planning raised.
-    pub planning_warnings: PlanningWarnings,
-    /// Go `StmtCtx.ReadsMaskedColumn` as the lookup's planning or
-    /// `checkCachedMaskingPolicyAccess` left it, for the statement context
-    /// the execution resets (Go plans and runs under one `StmtCtx`).
-    pub reads_masked_column: bool,
-}
-
 impl PlanCacheStmt {
     /// The `PlanCacheStmt` of Go `GeneratePlanCacheStmtWithAST` over a query,
     /// INSERT, UPDATE or DELETE whose names `handleTableName` pinned to
@@ -1545,8 +1523,8 @@ impl PlanCacheStmt {
     ///
     /// `generate_new_plan`'s (Go `generateNewPlan`'s optimizer error).
     #[allow(clippy::too_many_arguments)]
-    pub fn get_plan_from_plan_cache(
-        &self,
+    fn get_plan_from_plan_cache(
+        self: &Arc<Self>,
         cache: &SessionPlanCache,
         values: &[Datum],
         catalog: &SessionExtendedInfoSchema,
@@ -1558,7 +1536,7 @@ impl PlanCacheStmt {
             Stmt,
             &StmtContext,
         ) -> Result<Option<(CachedPlan, bool)>, DriverError>,
-    ) -> Result<Option<PlanFromCache>, DriverError> {
+    ) -> Result<Option<PlanCacheExecution>, DriverError> {
         let tables = self.resolve_tables(catalog);
         if tables.has_temporary {
             return Ok(None);
@@ -1644,17 +1622,18 @@ impl PlanCacheStmt {
             None => None,
         };
         if let Some((cached_plan, generation)) = rebound {
-            return Ok(Some(PlanFromCache {
+            return Ok(Some(PlanCacheExecution {
+                plan: Arc::clone(self),
                 parameters,
                 cached_plan,
                 generation,
                 cache_hit: true,
                 schema_version,
                 // The rebuild converted the parameters to the key types again.
-                planning_warnings: PlanningWarnings {
+                planning_warnings: tidb_goruntime::sync::Mutex::new(PlanningWarnings {
                     warnings: ctx.map(StmtContext::take_local_warnings).unwrap_or_default(),
                     extra_warnings: Vec::new(),
-                },
+                }),
                 reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
             }));
         }
@@ -1672,16 +1651,17 @@ impl PlanCacheStmt {
         else {
             return Ok(None);
         };
-        Ok(Some(PlanFromCache {
+        Ok(Some(PlanCacheExecution {
+            plan: Arc::clone(self),
             parameters,
             cached_plan,
             generation,
             cache_hit: false,
             schema_version,
-            planning_warnings: PlanningWarnings {
+            planning_warnings: tidb_goruntime::sync::Mutex::new(PlanningWarnings {
                 warnings: ctx.take_warnings(),
                 extra_warnings: ctx.take_extra_warnings(),
-            },
+            }),
             reads_masked_column: ctx.reads_masked_column(),
         }))
     }
@@ -1824,14 +1804,19 @@ pub fn cached_dml_physical_plan(
 /// values between admission and executor construction.
 #[derive(Debug)]
 pub struct PlanCacheExecution {
+    /// This execution's parameter values.
     parameters: Arc<[Datum]>,
     plan: Arc<PlanCacheStmt>,
+    /// The schema version the entry is keyed by.
     schema_version: u64,
+    /// Go `SessionVars.FoundInPlanCache`.
     cache_hit: bool,
+    /// The plan, shared with the cache when it was admitted.
     cached_plan: Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
+    /// The rebuild generation the execution may run.
     generation: u64,
+    /// The warnings a cache miss's planning raised.
     planning_warnings: tidb_goruntime::sync::Mutex<PlanningWarnings>,
-    /// See [`PlanFromCache::reads_masked_column`].
     reads_masked_column: bool,
 }
 
@@ -2001,7 +1986,7 @@ impl PlanCacheStmt {
         let with_hints = |planned: Option<(CachedPlan, bool)>| {
             planned.map(|(plan, cacheable)| (plan.with_binding_hints(binding_hints), cacheable))
         };
-        let Some(found) = self.get_plan_from_plan_cache(
+        self.get_plan_from_plan_cache(
             cache,
             values,
             catalog,
@@ -2041,20 +2026,7 @@ impl PlanCacheStmt {
                 // Go keeps PreparedAst and PlanCacheValue.Plan.
                 Ok(with_hints(planned.map(|(physical, cacheable)| (CachedPlan::new(bound, physical), cacheable))))
             },
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(PlanCacheExecution {
-            parameters: found.parameters,
-            plan: Arc::clone(self),
-            schema_version: found.schema_version,
-            cache_hit: found.cache_hit,
-            cached_plan: found.cached_plan,
-            generation: found.generation,
-            planning_warnings: tidb_goruntime::sync::Mutex::new(found.planning_warnings),
-            reads_masked_column: found.reads_masked_column,
-        }))
+        )
     }
 }
 
@@ -2065,7 +2037,9 @@ impl PlanCacheExecution {
         Arc::clone(&self.parameters)
     }
 
-    /// See [`PlanFromCache::reads_masked_column`].
+    /// Go `StmtCtx.ReadsMaskedColumn` as the lookup's planning or
+    /// `checkCachedMaskingPolicyAccess` left it, for the statement context
+    /// the execution resets (Go plans and runs under one `StmtCtx`).
     #[must_use]
     pub fn reads_masked_column(&self) -> bool {
         self.reads_masked_column

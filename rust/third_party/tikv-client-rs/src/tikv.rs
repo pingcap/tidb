@@ -63,7 +63,7 @@ pub use crate::region_cache::{
 };
 #[doc(hidden)]
 pub use crate::region_cache::{
-    MixedReplicaSelection, ReplicaCandidate, ReplicaLiveness, StoreLoadStats,
+    MixedReplicaSelection, ReplicaCandidate, StoreLoadStats,
 };
 pub use crate::request::{
     api_v1_excluded_prefixes as codec_v1_exclude_prefixes, api_v2_prefixes as codec_v2_prefixes,

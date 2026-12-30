@@ -6,7 +6,7 @@ use tidb_lightning_backend::{EngineWriter, LocalWriterConfig, OpenedEngine};
 use tidb_lightning_verification::KvGroupChecksum;
 use tidb_log::Logger;
 
-use super::chunk_process::{Chunk, ChunkError, ChunkProcessor, DeliverTo};
+use super::chunk_process::{Chunk, ChunkError, ChunkProcessor, DataDeliver};
 use super::table_import::TableImporter;
 
 /// Go `ProcessChunk`: opens the engines' writers and processes the chunk.
@@ -67,11 +67,11 @@ pub fn process_chunk_with_writer(
     collector: Option<&dyn tidb_dxf_execute::Collector>,
 ) -> Result<(), ChunkError> {
     let mut encoder = ti.get_kv_encoder(chunk)?;
-    let to = DeliverTo { logger, disk_quota_lock: &ti.disk_quota_lock, data_writer, index_writer };
+    let deliver = DataDeliver::new(logger, &ti.disk_quota_lock, data_writer, index_writer);
     if ti.controller.plan.data_source_type == "query" {
         let chunk_ch = ti.selected_chunk_ch().ok_or_else(|| "the import has no query source".to_owned())?;
-        return ChunkProcessor::new_query(chunk_ch, &mut encoder, ti.get_key_space(), to, collector).process(ctx, group_checksum);
+        return ChunkProcessor::new_query(chunk_ch, &mut encoder, ti.get_key_space(), deliver, collector).process(ctx, group_checksum);
     }
     let mut parser = ti.controller.get_parser(ctx, chunk)?;
-    ChunkProcessor::new_file(parser.as_mut(), &mut encoder, ti.get_key_space(), chunk, to, collector).process(ctx, group_checksum)
+    ChunkProcessor::new_file(parser.as_mut(), &mut encoder, ti.get_key_space(), chunk, deliver, collector).process(ctx, group_checksum)
 }

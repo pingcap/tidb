@@ -32,7 +32,7 @@ use crate::locate::{
 };
 // Embedding clients supply store snapshots to the same native selector.
 #[doc(hidden)]
-pub use crate::locate::{MixedReplicaSelection, ReplicaCandidate, ReplicaLiveness};
+pub use crate::locate::{MixedReplicaSelection, ReplicaCandidate};
 use crate::pd::Cluster;
 use crate::pd::LeaderUpdate;
 use crate::pd::{GetRegionOp, GetStoreOp};
@@ -1052,6 +1052,10 @@ fn access_index_in(
 }
 
 impl CachedStore {
+    fn liveness(&self) -> StoreLiveness {
+        StoreLiveness::from_encoded(self.liveness.load(Ordering::Acquire))
+    }
+
     fn new(meta: Store) -> Self {
         let resolve_state = if is_tombstone_store(&meta) {
             StoreResolveState::Tombstone
@@ -1385,7 +1389,7 @@ impl<C: Send + Sync> RegionCache<C> {
                     *id,
                     (
                         store.epoch.load(Ordering::Acquire),
-                        StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire)),
+                        store.liveness(),
                     ),
                 )
             })
@@ -3636,7 +3640,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .read()
             .unwrap()
             .get(&store_id)
-            .map(|store| StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire)))
+            .map(|store| store.liveness())
     }
 
     /// Number of replicas captured by client-go's `buildTiKVReplicas` for
@@ -3752,7 +3756,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         self.store_cache.read().unwrap().get(&store_id).and_then(|store| {
             match store.resolve_state() {
                 StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok((
-                    Some(StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire))),
+                    Some(store.liveness()),
                     expected.is_some_and(|expected| expected != store.epoch.load(Ordering::Acquire)),
                 ))),
                 StoreResolveState::Tombstone => Some(Err(store_tombstone_error(store_id))),
@@ -4026,7 +4030,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 (
                     store.meta.id,
                     store.meta.address.clone(),
-                    StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire)),
+                    store.liveness(),
                     store.health_status,
                 )
             })
@@ -4113,7 +4117,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     return false;
                 }
                 let is_leader = leader_peer_id == Some(peer.id);
-                let reachable = StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire))
+                let reachable = store.liveness()
                     == StoreLiveness::Reachable;
                 is_leader || (reachable && store.resolve_state() == StoreResolveState::Resolved)
             });
@@ -4159,13 +4163,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                             .is_ok_and(|role| role == metapb::PeerRole::Learner),
                         label_matches,
                         is_slow: store.health_status.is_slow(),
-                        liveness: match StoreLiveness::from_encoded(
-                            store.liveness.load(Ordering::Acquire),
-                        ) {
-                            StoreLiveness::Reachable => ReplicaLiveness::Reachable,
-                            StoreLiveness::Unreachable => ReplicaLiveness::Unreachable,
-                            StoreLiveness::Unknown => ReplicaLiveness::Unknown,
-                        },
+                        liveness: store.liveness(),
                         attempts: selector_state.attempts(peer.id),
                         data_is_not_ready: selector_state.data_is_not_ready(peer.id),
                         reported_busy: selector_state.is_server_busy(peer.id),
@@ -4696,7 +4694,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             peer.id != leader.id
                 && candidates.iter().any(|candidate| {
                     candidate.peer_id == peer.id
-                        && candidate.liveness == ReplicaLiveness::Reachable
+                        && candidate.liveness == StoreLiveness::Reachable
                         && candidate.attempts == 0
                 })
         };
@@ -4807,7 +4805,7 @@ pub(crate) mod test {
         ranges_after_key, regions_have_gap_in_ranges, set_region_cache_ttl_secs,
         set_region_cache_ttl_with_jitter, BatchLocateRegionMerger, CachedStore,
         MixedReplicaSelection, PdRegionMetaCircuitBreakerSettings, RegionCache, ReplicaCandidate,
-        ReplicaLiveness, ReplicaSelectorState, StoreLiveness, StoreResolveState,
+        ReplicaSelectorState, StoreLiveness, StoreResolveState,
         TiFlashLabelFilter, CLEAN_STORE_METRICS_INTERVAL, NEED_DELAYED_RELOAD_PENDING,
         NEED_DELAYED_RELOAD_READY, NEED_EXPIRE_AFTER_TTL, NEED_RELOAD_ON_ACCESS,
         REGION_CACHE_TTL_JITTER_SECS, REGION_CACHE_TTL_SECS,
@@ -7792,7 +7790,7 @@ pub(crate) mod test {
                     is_learner: false,
                     label_matches: true,
                     is_slow: false,
-                    liveness: ReplicaLiveness::Reachable,
+                    liveness: StoreLiveness::Reachable,
                     attempts: 0,
                     data_is_not_ready: false,
                     reported_busy: false,
@@ -7804,7 +7802,7 @@ pub(crate) mod test {
                     is_learner: true,
                     label_matches: false,
                     is_slow: false,
-                    liveness: ReplicaLiveness::Unreachable,
+                    liveness: StoreLiveness::Unreachable,
                     attempts: 1,
                     data_is_not_ready: false,
                     reported_busy: false,
