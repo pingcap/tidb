@@ -30,7 +30,7 @@ use tidb_datatype::{
 
 use tidb_codec::{
     cut_column_id, cut_one, decode_compact_bytes, decode_one, decode_varint,
-    encode_value_in_timezone, encode_value_refs_in_timezone, peek_json_len, CodecError, COMPACT_BYTES_FLAG,
+    encode_value_in_timezone, encode_value_refs_in_timezone, peek_bytes_as_json, CodecError, COMPACT_BYTES_FLAG,
     JSON_FLAG, NIL_FLAG, VARINT_FLAG, VECTOR_FLOAT32_FLAG,
 };
 use tidb_rowcodec::{
@@ -347,7 +347,7 @@ fn decode_column_value_with_backing(
     if let Some(owner) = backing.filter(|_| data.len() >= MIN_SHARED_ROW_VALUE_BYTES) {
         match data[0] {
             JSON_FLAG => {
-                let length = peek_json_len(&data[1..])?;
+                let length = peek_bytes_as_json(&data[1..])?;
                 let json = BinaryJSON::from_shared_subslice(data[1], owner, &data[2..=length])
                     .validate_layout()
                     .map_err(|_| CodecError::InvalidEncoding("invalid binary JSON"))?;

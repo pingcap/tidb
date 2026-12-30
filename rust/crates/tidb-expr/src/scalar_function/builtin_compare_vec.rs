@@ -230,7 +230,7 @@ fn string_as_time(
                 continue;
             }
             let text = result.get_bytes(i).to_vec();
-            let text = crate::builtin_ext::time_conversion_for_gl(as_date, text, ctx)?;
+            let text = crate::builtin_ext::do_time_conversion_for_gl(as_date, text, ctx)?;
             if j == 0 || (greatest && text > values[i]) || (!greatest && text < values[i]) {
                 values[i] = text;
             }

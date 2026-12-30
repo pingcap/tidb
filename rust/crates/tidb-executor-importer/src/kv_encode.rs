@@ -109,7 +109,7 @@ impl TableKVEncoder {
 
     fn encode_inner(&mut self, row: &[Datum], row_id: i64) -> Result<Pairs, EncodeError> {
         let (record, record_id) = self.parser_data_2_table_data(row, row_id)?;
-        let pairs = self.base.record_to_kv(&record, record_id, row_id)?;
+        let pairs = self.base.record_2_kv(&record, record_id, row_id)?;
         Ok(Pairs::from_kv_pairs(pairs))
     }
 

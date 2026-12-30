@@ -73,7 +73,7 @@ where
         ReorgStageRequest::Run(handle) => {
             // Go `jobCtx.initStepCtx`: a step a reorg timeout ended leaves
             // its context to the next.
-            let step_cancelled = reorg_slot.step_ctx();
+            let step_cancelled = reorg_slot.init_step_ctx();
             tidb_goruntime::thread::scope(|scope| {
                 let (stop_checking_job_cancelled, stopped) = tidb_goruntime::chan::unbounded::<()>();
                 let step_cancelled = &step_cancelled;
@@ -201,7 +201,7 @@ fn reorg_element(reorg: &AddIndexReorg) -> Option<(i64, &'static [u8])> {
 }
 
 /// Go `cleanupDDLReorgHandles`: best effort, once a job finished.
-pub(super) fn clean_ddl_reorg_handles(
+pub(super) fn cleanup_ddl_reorg_handles(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     job_id: i64,
 ) -> Result<(), ClusterDdlError> {
@@ -645,7 +645,7 @@ impl ReorgSlot {
 
     /// Go `jobContext.initStepCtx`: the running reorganization's step
     /// context, or a new one.
-    fn step_ctx(&self) -> Arc<AtomicBool> {
+    fn init_step_ctx(&self) -> Arc<AtomicBool> {
         self.lock().as_ref().map_or_else(|| Arc::new(AtomicBool::new(false)), |ctx| Arc::clone(&ctx.step_cancelled))
     }
 
@@ -1101,7 +1101,7 @@ pub static TEST_REORG_GOROUTINE_RUNNING: std::sync::LazyLock<(
 
 /// Go `reorgInfo.UpdateConfigFromSysTbl`: the concurrency and batch size a
 /// running job has now.
-fn latest_reorg_config(
+fn update_config_from_sys_tbl(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &AddIndexReorg,
 ) -> Option<(usize, usize)> {
@@ -1164,7 +1164,7 @@ impl<S: StoreClient> LocalReorg<'_, S> {
                 }
             };
             log_start_of_physical_table(reorg, &handle, resuming);
-            match self.write_physical_table(&handle)? {
+            match self.add_physical_table_index(&handle)? {
                 ReorgResult::Done(_) => {}
                 other => return Ok(other),
             }
@@ -1246,7 +1246,7 @@ impl<S: StoreClient> LocalReorg<'_, S> {
 
     /// Go `addPhysicalTableIndex`: the whole row range for a backfill, each
     /// index's temporary range for a merge.
-    fn write_physical_table(&self, handle: &ReorgHandle) -> Result<ReorgResult, ClusterDdlError> {
+    fn add_physical_table_index(&self, handle: &ReorgHandle) -> Result<ReorgResult, ClusterDdlError> {
         if !self.reorg.merging {
             return self.write_physical_range(None, handle);
         }
@@ -1352,7 +1352,7 @@ impl<S: StoreClient> LocalReorg<'_, S> {
                 self.step_cancelled,
             ),
         };
-        let reload_config = || latest_reorg_config(self.sess_pool, self.reorg);
+        let reload_config = || update_config_from_sys_tbl(self.sess_pool, self.reorg);
         let range_end_key = |start: &[u8], end: &[u8]| {
             let snap = reorg_snapshot(self.opener, u64::MAX, self.reorg);
             table_backfill::get_range_end_key(&snapshot_tables(snap), start, end)
@@ -1775,7 +1775,7 @@ mod tests {
         let _interval =
             tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs", "return(1000)");
         let slot = ReorgSlot::default();
-        let step_cancelled = slot.step_ctx();
+        let step_cancelled = slot.init_step_ctx();
         let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (finish, finished) = tidb_goruntime::chan::bounded::<()>(0);
         let reorg_fn = {

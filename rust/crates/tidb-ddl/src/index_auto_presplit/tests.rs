@@ -319,7 +319,7 @@ fn test_plan_auto_pre_split_index_regions_top_n() {
 
     // All cached TopN entries are used.
     let many = ints(&(1..=1000).map(|value| (value, value as u64)).collect::<Vec<_>>());
-    let values = session.planner(None, &info, &cfg).build_top_n_values(&many, &col.read()).unwrap();
+    let values = session.planner(None, &info, &cfg).build_auto_pre_split_top_n_values(&many, &col.read()).unwrap();
     assert_eq!(values.iter().map(|value| value.value.clone()).collect::<Vec<_>>(), (1..=1000).map(Datum::Int).collect::<Vec<_>>());
 
     // Evicted statistics are read once, within the load timeout.
@@ -397,8 +397,8 @@ fn timestamp_values_merge_in_the_session_time_zone() {
     let loaded = column(&col, None, 0, vec![(time("2026-01-01 10:00:00"), 20)]);
 
     let planner = session.planner(None, &info, &cfg);
-    let mut values = planner.build_top_n_values(&top_n, &col.read()).unwrap();
-    let from_histogram = planner.build_histogram_values(&loaded.histogram, &col.read()).unwrap();
+    let mut values = planner.build_auto_pre_split_top_n_values(&top_n, &col.read()).unwrap();
+    let from_histogram = planner.build_auto_pre_split_histogram_values(&loaded.histogram, &col.read()).unwrap();
     assert_eq!(from_histogram[0].encoded, encoded);
     values.extend(from_histogram);
     let (merged, total) = merge_auto_pre_split_values(values);
@@ -438,7 +438,7 @@ fn string_statistics_keep_their_comparison_bytes() {
 
         let cfg = AutoPreSplitConfig { boundary_ratio_step: 0.4, ..test_config() };
         let values = top_n([(key_bytes("A"), 50), (key_bytes("B"), 40)]);
-        let weighted = session.planner(None, &info, &cfg).build_top_n_values(&values, &col.read()).unwrap();
+        let weighted = session.planner(None, &info, &cfg).build_auto_pre_split_top_n_values(&values, &col.read()).unwrap();
         assert!(matches!(weighted[0].value, Datum::Bytes(_)));
         let provider = FakeStats::of(stats(90, 0, column(&col, Some(values), 0, Vec::new())));
         assert_eq!(planned(session.plan(Some(&provider), &info, &cfg)), expected(&["A", "B"]), "{collation}");

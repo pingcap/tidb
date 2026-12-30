@@ -55,7 +55,7 @@ pub use hash_chunk_row::{
     encode_hash_chunk_row_idx, equal_chunk_row, hash_chunk_columns, hash_chunk_row, hash_chunk_selected, Fnv64,
 };
 pub use join_keys::{FNV64_OFFSET_BASIS, FNV64_PRIME, JoinKeyColumns, SerializedJoinKeys};
-pub use json::peek_json_len;
+pub use json::peek_bytes_as_json;
 pub use number::{
     decode_cmp_uint_to_int, decode_comparable_uvarint, decode_comparable_varint, decode_int,
     decode_int_desc, decode_uint, decode_uint_desc, decode_uvarint, decode_varint,

@@ -388,7 +388,7 @@ impl Session {
         self.check_non_transactional_constraint(stmt)?;
 
         let (table_name, select_sql, shard_column_info, table_sources) =
-            self.build_non_transactional_select_sql(stmt)?;
+            self.build_select_sql(stmt)?;
         self.check_constraint_with_shard_column(
             stmt,
             &table_name,
@@ -399,7 +399,7 @@ impl Session {
 
         let max_chunk_size = self.max_chunk_size_for_non_transactional_dml();
         if stmt.dry_run == BatchDmlDryRun::Query {
-            return Ok(NonTransactionalStep::Done(dry_run_results(
+            return Ok(NonTransactionalStep::Done(build_dry_run_results(
                 stmt.dry_run,
                 vec![select_sql],
             )));
@@ -694,7 +694,7 @@ impl Session {
 
     /// Go `buildSelectSQL`: the leftmost table, the SELECT reading its shard
     /// column (NULL values first), and the shard column itself.
-    fn build_non_transactional_select_sql(
+    fn build_select_sql(
         &mut self,
         stmt: &mut BatchDmlStmt,
     ) -> Result<
@@ -964,7 +964,7 @@ impl Session {
             }
         }
         if dml.stmt.dry_run == BatchDmlDryRun::SplitDml {
-            return Ok(NonTransactionalStep::Done(dry_run_results(
+            return Ok(NonTransactionalStep::Done(build_dry_run_results(
                 dml.stmt.dry_run,
                 std::mem::take(&mut run.split_statements),
             )));
@@ -1378,7 +1378,7 @@ fn value_literal(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
 
 
 /// Go `buildDryRunResults`.
-fn dry_run_results(dry_run: BatchDmlDryRun, results: Vec<String>) -> StmtOutput {
+fn build_dry_run_results(dry_run: BatchDmlDryRun, results: Vec<String>) -> StmtOutput {
     let field_name = if dry_run == BatchDmlDryRun::SplitDml {
         "split statement examples"
     } else {

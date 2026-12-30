@@ -669,7 +669,7 @@ fn test_adaptive_limit_controller_direct_lookup_grows_on_no_output() {
         if first_rows > 0 {
             controller.complete_lookup(reserved, reserved, first_rows);
             // Productive feedback can grow the window before the next miss.
-            let window = controller.lock().lookup_physical_window() as usize;
+            let window = controller.lock().lookup_physical_window_locked() as usize;
             pending.clear();
             let mut remaining = window;
             while remaining > 0 {

@@ -259,7 +259,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let pseudo_hist_coll = std::sync::Arc::new(tidb_stats::table::pseudo_hist_coll(physical_id, false));
         let tbl_col_hists: std::sync::Arc<tidb_stats::table::TableColHists> =
             std::sync::Arc::new(tidb_stats::table::pseudo_hist_coll(physical_id, false).into());
-        let offset = self.select_offset();
+        let offset = self.get_select_offset();
         let mut is = PhysicalIndexScan {
             base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "IndexScan", offset),
             table: Some(GoShared::new(tbl_info.clone())),
@@ -383,7 +383,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
     /// Go `ColumnInfos2ColumnsNoExpr`: a column and its name per public
     /// table column.
-    fn table_columns_and_names(&self, db_name: &str, tbl_info: &TableInfo) -> (Schema, Vec<FieldName>) {
+    fn column_infos_2_columns_no_expr(&self, db_name: &str, tbl_info: &TableInfo) -> (Schema, Vec<FieldName>) {
         let table_name = tbl_info.name.original().to_owned();
         let mut schema_columns = Vec::new();
         let mut names = Vec::new();
@@ -404,7 +404,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildSplitRegion`'s `mockTablePlan`: a table dual with the
     /// table's columns.
     pub(crate) fn mock_table_plan_of(&self, db_name: &str, tbl_info: &TableInfo) -> LogicalPlan {
-        let (schema, names) = self.table_columns_and_names(db_name, tbl_info);
+        let (schema, names) = self.column_infos_2_columns_no_expr(db_name, tbl_info);
         let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
         dual.base.base.set_schema(Some(schema));
         dual.base.base.set_output_names(names);
@@ -420,7 +420,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         table: &SourceTable,
         tbl_info: &TableInfo,
     ) -> Result<Schema, PlanError> {
-        let (mut schema, names) = self.table_columns_and_names(db_name, tbl_info);
+        let (mut schema, names) = self.column_infos_2_columns_no_expr(db_name, tbl_info);
         let no_markers = BTreeMap::new();
         for (offset, source_column) in table.columns.iter().enumerate() {
             if !source_column.read().is_virtual_generated() {

@@ -14,7 +14,7 @@
 
 //! Go `pkg/sessiontxn/isolation/repeatable_read.go`.
 
-use super::txn_start_ts;
+use super::get_txn_start_ts;
 use crate::{error_action, no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
 use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_errno::errcode::ErrWriteConflict;
@@ -245,7 +245,7 @@ pub(crate) fn update_for_update_ts(
     cx: &dyn TxnContext,
     latest: &mut Option<u64>,
 ) -> Result<(), MysqlError> {
-    txn_start_ts(txn)?;
+    get_txn_start_ts(txn)?;
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/RequestTsoFromPD").is_some() {
         cx.tso_counters().tso_request_count_inc();
     }

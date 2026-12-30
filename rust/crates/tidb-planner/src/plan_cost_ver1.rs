@@ -91,7 +91,7 @@ impl Ver1Factors {
 
     /// Go `GetDescScanFactor(tbl)`.
     #[must_use]
-    pub fn desc_scan(&self, is_temporary: bool) -> f64 {
+    pub fn get_desc_scan_factor(&self, is_temporary: bool) -> f64 {
         if is_temporary { 0.0 } else { self.desc_scan }
     }
 
@@ -105,7 +105,7 @@ impl Ver1Factors {
     /// unless it reads only a few rows.
     fn scan_in_order(&self, desc: bool, prop: Option<&PhysicalProperty>, is_temporary: bool) -> f64 {
         if desc && prop.is_some_and(|prop| prop.expected_cnt >= SMALL_SCAN_THRESHOLD) {
-            return self.desc_scan(is_temporary);
+            return self.get_desc_scan_factor(is_temporary);
         }
         self.scan(is_temporary)
     }
@@ -603,7 +603,7 @@ impl Ver2Coster {
     ) -> f64 {
         let child = &plan.children()[0];
         let input_rows = self.get_cardinality(child);
-        let agg_func_factor = agg_func_cost_factor(&agg.agg_funcs, false);
+        let agg_func_factor = get_agg_func_cost_factor(&agg.agg_funcs, false);
         let cpu_cost = if task_type == TaskType::Root {
             input_rows * f.cpu * agg_func_factor
         } else {
@@ -633,7 +633,7 @@ impl Ver2Coster {
         };
         let cardinality = self.get_cardinality(plan);
         let num_distinct = agg.agg_funcs.iter().filter(|func| func.has_distinct).count();
-        let agg_func_factor = agg_func_cost_factor(&agg.agg_funcs, is_mpp);
+        let agg_func_factor = get_agg_func_cost_factor(&agg.agg_funcs, is_mpp);
         let mut cpu_cost;
         if is_root {
             cpu_cost = input_rows * f.cpu * agg_func_factor;
@@ -787,7 +787,7 @@ impl Ver2Coster {
 }
 
 /// Go `BasePhysicalAgg.GetAggFuncCostFactor`.
-fn agg_func_cost_factor(funcs: &[tidb_expression_aggregation::AggFuncDesc], is_mpp: bool) -> f64 {
+fn get_agg_func_cost_factor(funcs: &[tidb_expression_aggregation::AggFuncDesc], is_mpp: bool) -> f64 {
     let mut factor: f64 = funcs
         .iter()
         .map(|agg| tidb_planner_core_cost::aggregation_factor(&agg.base.name).unwrap_or_else(|| {

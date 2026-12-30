@@ -164,7 +164,7 @@ impl MemEngine {
 
     /// Go `dbreader.GetKeyByStartTs` (`db_reader.go:297`): the first key in
     /// `[start, end)` carrying ANY version written by `start_ts`.
-    fn key_by_start_ts(&self, start_key: &[u8], end_key: &[u8], start_ts: u64) -> Option<Vec<u8>> {
+    fn get_key_by_start_ts(&self, start_key: &[u8], end_key: &[u8], start_ts: u64) -> Option<Vec<u8>> {
         self.entries
             .range((start_key.to_vec(), 0)..)
             .take_while(|((entry_key, _), _)| end_key.is_empty() || entry_key.as_slice() < end_key)
@@ -1076,24 +1076,24 @@ impl MvccStore {
                 )? {
                     // A lock-shortcut pair carries no commit ts (`GetPair`
                     // returns the lock's value with CommitTs unset).
-                    return Ok((value_from_lock(&lock).map(<[u8]>::to_vec), 0));
+                    return Ok((get_value_from_lock(&lock).map(<[u8]>::to_vec), 0));
                 }
             }
-        } else if ctx.is_rc_check_ts() {
+        } else if ctx.is_rc_check_ts_isolation_level() {
             let buf = self.lock_bytes(key);
             if !buf.is_empty() {
-                check_lock_rc_check_ts(&decode_lock(&buf), key, version, &ctx.resolved_locks)?;
+                check_lock_for_rc_check_ts(&decode_lock(&buf), key, version, &ctx.resolved_locks)?;
             }
         }
         // Go `dbreader.Get`: under `RcCheckTS` the read ts becomes
         // `math.MaxUint64` — the LATEST version is read, then
         // `CheckWriteItemForRcCheckTSRead` refuses one committed past the
         // caller's ts.
-        if ctx.is_rc_check_ts() {
+        if ctx.is_rc_check_ts_isolation_level() {
             return match self.engine_get(key, u64::MAX) {
                 None => Ok((None, 0)),
                 Some((value, meta)) => {
-                    check_write_meta_rc_check_ts(version, &meta)?;
+                    check_write_item_for_rc_check_ts_read(version, &meta)?;
                     let value = Some(value).filter(|value| !value.is_empty());
                     let commit_ts = if need_commit_ts { meta.commit_ts() } else { 0 };
                     Ok((value, commit_ts))
@@ -1145,7 +1145,7 @@ impl MvccStore {
                 short_value: value.to_vec(),
             });
         }
-        self.append_extra_mvcc_info(key, &mut info);
+        self.get_extra_mvcc_info(key, &mut info);
         // Go `slices.SortFunc(... cmp.Compare(j.CommitTs, i.CommitTs))`.
         info.writes
             .sort_by_key(|write| std::cmp::Reverse(write.commit_ts));
@@ -1155,7 +1155,7 @@ impl MvccStore {
     /// Go `getExtraMvccInfo` (`mvcc.go:1764`): every rollback record in the
     /// key's extra keyspace becomes an `Op_Rollback` write whose start and
     /// commit timestamps are both the rollback ts.
-    fn append_extra_mvcc_info(&self, key: &[u8], info: &mut MvccInfo) {
+    fn get_extra_mvcc_info(&self, key: &[u8], info: &mut MvccInfo) {
         let start = encode_extra_txn_status_key(key, u64::MAX);
         let end = encode_extra_txn_status_key(key, 0);
         for ((entry_key, _), _) in self.engine().entries.range((start, 0)..) {
@@ -1186,7 +1186,7 @@ impl MvccStore {
         end_key: &[u8],
         start_ts: u64,
     ) -> Option<(MvccInfo, Vec<u8>)> {
-        let key = self.engine().key_by_start_ts(start_key, end_key, start_ts)?;
+        let key = self.engine().get_key_by_start_ts(start_key, end_key, start_ts)?;
         let info = self.mvcc_get_by_key(&key);
         Some((info, key))
     }
@@ -1307,7 +1307,7 @@ impl MvccStore {
                 continue;
             }
             let value = if lock.hdr.op == KvrpcOp::Put as u8 {
-                value_from_lock(&lock)
+                get_value_from_lock(&lock)
                     .expect("Op_Put has a nil value")
                     .to_vec()
             } else if lock.hdr.op == KvrpcOp::Del as u8 {
@@ -1514,14 +1514,14 @@ impl ReadContext {
     }
 
     /// Go `reqCtx.isRcCheckTSIsolationLevel()`.
-    fn is_rc_check_ts(&self) -> bool {
+    fn is_rc_check_ts_isolation_level(&self) -> bool {
         self.isolation_level == tidb_proto::KvrpcIsolationLevel::RcCheckTs as i32
     }
 }
 
 /// Go `getValueFromLock` (`mvcc.go:1428`): only a Put lock owns a value; a
 /// delete lock answers nil.
-fn value_from_lock(lock: &Lock) -> Option<&[u8]> {
+fn get_value_from_lock(lock: &Lock) -> Option<&[u8]> {
     (lock.hdr.op == KvrpcOp::Put as i32 as u8).then_some(lock.value.as_slice())
 }
 
@@ -1558,7 +1558,7 @@ fn check_lock(
 /// reader serves the LATEST version under `RcCheckTS`, and one committed
 /// past the caller's read ts is an `RcCheckTs` conflict — carrying NO key,
 /// exactly Go's error shape.
-fn check_write_meta_rc_check_ts(read_ts: u64, meta: &DbUserMeta) -> Result<(), KvError> {
+fn check_write_item_for_rc_check_ts_read(read_ts: u64, meta: &DbUserMeta) -> Result<(), KvError> {
     if meta.commit_ts() > read_ts {
         return Err(KvError::Conflict {
             reason: tidb_proto::kvrpcpb::write_conflict::Reason::RcCheckTs,
@@ -1573,7 +1573,7 @@ fn check_write_meta_rc_check_ts(read_ts: u64, meta: &DbUserMeta) -> Result<(), K
 
 /// Go `checkLockForRcCheckTS` (`mvcc.go:1453`): any unresolved write lock —
 /// visible or not — is an `RcCheckTs` write conflict.
-fn check_lock_rc_check_ts(
+fn check_lock_for_rc_check_ts(
     lock: &Lock,
     key: &[u8],
     start_ts: u64,
@@ -1656,7 +1656,7 @@ impl MvccStore {
                     }),
                     Ok(Some(lock)) => {
                         // Go appends only when `getValueFromLock` is non-nil.
-                        if let Some(value) = value_from_lock(&lock) {
+                        if let Some(value) = get_value_from_lock(&lock) {
                             pairs.push(KvPair {
                                 commit_ts: 0,
                                 key: key.clone(),
@@ -1667,12 +1667,12 @@ impl MvccStore {
                     }
                     Ok(None) => remain.push(key),
                 }
-            } else if ctx.is_rc_check_ts() {
+            } else if ctx.is_rc_check_ts_isolation_level() {
                 let buf = self.lock_bytes(key);
                 let checked = if buf.is_empty() {
                     Ok(())
                 } else {
-                    check_lock_rc_check_ts(&decode_lock(&buf), key, version, &ctx.resolved_locks)
+                    check_lock_for_rc_check_ts(&decode_lock(&buf), key, version, &ctx.resolved_locks)
                 };
                 match checked {
                     Err(err) => pairs.push(KvPair {
@@ -1690,7 +1690,7 @@ impl MvccStore {
         // Go `dbreader.BatchGet`: under `RcCheckTS` the latest version is
         // read and a too-new commit rides the pair as its error; either way
         // only non-empty values append (`len(value) != 0`).
-        let read_ts = if ctx.is_rc_check_ts() {
+        let read_ts = if ctx.is_rc_check_ts_isolation_level() {
             u64::MAX
         } else {
             version
@@ -1698,8 +1698,8 @@ impl MvccStore {
         for key in remain {
             if let Some((value, meta)) = self.engine_get(key, read_ts) {
                 if !value.is_empty() {
-                    let error = if ctx.is_rc_check_ts() {
-                        check_write_meta_rc_check_ts(version, &meta)
+                    let error = if ctx.is_rc_check_ts_isolation_level() {
+                        check_write_item_for_rc_check_ts_read(version, &meta)
                             .err()
                             .map(Box::new)
                     } else {
@@ -1786,7 +1786,7 @@ impl MvccStore {
         // errors on one committed past the read ts; the Scan caller then
         // answers a SINGLE keyless error pair, discarding the lock pairs
         // and everything scanned so far.
-        let read_ts = if ctx.is_rc_check_ts() {
+        let read_ts = if ctx.is_rc_check_ts_isolation_level() {
             u64::MAX
         } else {
             req.version
@@ -1797,8 +1797,8 @@ impl MvccStore {
         }
         for key in keys {
             if let Some((value, meta)) = self.engine_get(&key, read_ts) {
-                if ctx.is_rc_check_ts() {
-                    if let Err(err) = check_write_meta_rc_check_ts(req.version, &meta) {
+                if ctx.is_rc_check_ts_isolation_level() {
+                    if let Err(err) = check_write_item_for_rc_check_ts_read(req.version, &meta) {
                         return Err(KvPair {
                             commit_ts: 0,
                             key: Vec::new(),
@@ -1829,7 +1829,7 @@ impl MvccStore {
     pub fn scan_with(&self, ctx: &ReadContext, req: &ScanReq) -> Vec<KvPair> {
         let (start_key, end_key) = scan_bounds(ctx, req);
         let mut lock_pairs = Vec::new();
-        if req.sample_step == 0 && (ctx.is_snapshot_isolation() || ctx.is_rc_check_ts()) {
+        if req.sample_step == 0 && (ctx.is_snapshot_isolation() || ctx.is_rc_check_ts_isolation_level()) {
             let (lo, hi) = if start_key <= end_key {
                 (&start_key, &end_key)
             } else {
@@ -1901,7 +1901,7 @@ impl MvccStore {
                         commit_ts: 0,
                         key: it.key().to_vec(),
                         // A deleted key's value is nil (Go's comment, kept).
-                        value: value_from_lock(&lock)
+                        value: get_value_from_lock(&lock)
                             .map(<[u8]>::to_vec)
                             .unwrap_or_default(),
                         error: None,
@@ -1914,9 +1914,9 @@ impl MvccStore {
                         error: Some(Box::new(err)),
                     }),
                 }
-            } else if ctx.is_rc_check_ts() {
+            } else if ctx.is_rc_check_ts_isolation_level() {
                 if let Err(err) =
-                    check_lock_rc_check_ts(&lock, it.key(), start_ts, &ctx.resolved_locks)
+                    check_lock_for_rc_check_ts(&lock, it.key(), start_ts, &ctx.resolved_locks)
                 {
                     pairs.push(KvPair {
                         commit_ts: 0,
@@ -2320,7 +2320,7 @@ impl MvccStore {
         if !dup {
             let mut batch = WriteBatch::new(start_ts, 0);
             for (mutation, item) in mutations.iter().zip(&items) {
-                let latest_extra = self.latest_extra_meta_for_key(&mutation.key);
+                let latest_extra = self.get_latest_extra_meta_for_key(&mutation.key);
                 if let Some(lock) =
                     build_pessimistic_lock(mutation, item.as_ref(), latest_extra.as_ref(), req)?
                 {
@@ -2525,7 +2525,7 @@ impl MvccStore {
     /// transaction touched it — Go's own comment concedes rollback records
     /// are indistinguishable here and a bigger commit ts only causes an
     /// extra retry, which is safe.
-    fn latest_extra_meta_for_key(&self, key: &[u8]) -> Option<DbUserMeta> {
+    fn get_latest_extra_meta_for_key(&self, key: &[u8]) -> Option<DbUserMeta> {
         let start = encode_extra_txn_status_key(key, u64::MAX);
         let end = encode_extra_txn_status_key(key, 0);
         for ((entry_key, _), (_, meta)) in self.engine().entries.range((start, 0)..) {

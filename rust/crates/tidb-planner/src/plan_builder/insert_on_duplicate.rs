@@ -253,7 +253,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 value => value.clone(),
             };
             let (expr, lazy_error) =
-                match self.rewrite_on_duplicate_value(&value, &schema, &names, target_len, existing_row.as_ref()) {
+                match self.rewrite_insert_on_duplicate_update(&value, &schema, &names, target_len, existing_row.as_ref()) {
                     Ok(expr) => (expr, None),
                     // Go: only ErrSubqueryMoreThan1Row is kept for the row
                     // that meets a duplicate (issue 29260).
@@ -336,7 +336,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
     /// Go `rewriteInsertOnDuplicateUpdate`: the value over
     /// `Schema4OnDuplicate`, `VALUES(col)` reading the target's columns only.
-    fn rewrite_on_duplicate_value(
+    fn rewrite_insert_on_duplicate_update(
         &mut self,
         value: &Expr,
         schema: &Schema,
@@ -424,7 +424,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             let rewritten = self.rewrite_scalar(&scratch, &plan_schema, &plan_names, &markers);
             self.values_scope = None;
             let rewritten = rewritten?;
-            self.check_masking_state_writes(&plan, existing_row)?;
+            self.check_masking_policy_state_write(&plan, existing_row)?;
             super::check_not_multi_column_row(&rewritten)?;
             Ok(rewritten)
         })();

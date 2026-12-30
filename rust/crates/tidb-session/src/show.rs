@@ -162,7 +162,7 @@ impl tidb_executor::show::exec::ShowExec for Session {
 
     /// Go fetchClusterConfig checks CONFIG before discovery and reports per-node
     /// failures as warnings while retaining successful nodes.
-    fn fetch_cluster_config(
+    fn fetch_show_cluster_configs(
         &mut self,
         filters: &[tidb_planner::memtable_predicate_extractor::ClusterTableFilter],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
@@ -415,8 +415,8 @@ impl tidb_executor::admin::AdminExec for Session {
         Session::add_query_watch(self, stmt)
     }
 
-    fn execute_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
-        Session::execute_drop_query_watch(self, stmt)
+    fn exec_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
+        Session::exec_drop_query_watch(self, stmt)
     }
 
     fn execute_alter_range(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<(), DriverError> {

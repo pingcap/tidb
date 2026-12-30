@@ -606,7 +606,7 @@ impl LogicalJoin {
                 if let Some(relaxed) = derive_relaxed_filters_from_dnf(expr, left_schema) {
                     left_cond.push(relaxed);
                 }
-                if let Some(not_null) = derive_not_null_for_schema(expr, left_schema, opts) {
+                if let Some(not_null) = derive_not_null_expr(expr, left_schema, opts) {
                     left_cond.push(not_null);
                 }
             }
@@ -615,7 +615,7 @@ impl LogicalJoin {
                     right_cond.push(relaxed);
                 }
                 if !is_outer_semi {
-                    if let Some(not_null) = derive_not_null_for_schema(expr, right_schema, opts) {
+                    if let Some(not_null) = derive_not_null_expr(expr, right_schema, opts) {
                         right_cond.push(not_null);
                     }
                 }
@@ -894,7 +894,7 @@ impl LogicalJoin {
             )
         };
         let reject_dual = |conds: &[Expression]| {
-            super::plan_context::conds_to_table_dual(ctx, conds, Some(own_schema), query_block_offset)
+            super::plan_context::conds_2_table_dual(ctx, conds, Some(own_schema), query_block_offset)
                 .map_or(Ok(()), Err)
         };
         // Go `isVaildConstantPropagationExpression`: whether to derive, then
@@ -1613,7 +1613,7 @@ fn derive_not_null(
 /// Go `deriveNotNullExpr` (`logical_join.go:2206`): `not(isnull(col))` from a
 /// col-op-col condition whose null-rejection `schema` implies, where `col` is
 /// whichever operand the schema names. `DeriveOtherConditions`' per-side arm.
-fn derive_not_null_for_schema(
+fn derive_not_null_expr(
     expr: &Expression,
     schema: &Schema,
     opts: &SubstituteOptions<'_>,

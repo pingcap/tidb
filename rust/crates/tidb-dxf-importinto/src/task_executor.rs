@@ -539,7 +539,7 @@ impl<'a> SharedVars<'a> {
         } else {
             None
         };
-        let checksum = Mutex::new(KvGroupChecksum::with_keyspace(table_importer.key_space()));
+        let checksum = Mutex::new(KvGroupChecksum::with_keyspace(table_importer.get_key_space()));
         Ok(Self { table_importer, engines, checksum, sorted, global_sort_store })
     }
 }
@@ -641,7 +641,7 @@ impl<'a> ChunkWorker<'a> {
         let EncodeAndSortOperator { ctx, exec, shared, logger, .. } = self.op;
         let ti = shared.table_importer;
         let collector = SummaryCollector(Arc::clone(&exec.summary));
-        let mut checksum = KvGroupChecksum::with_keyspace(ti.key_space());
+        let mut checksum = KvGroupChecksum::with_keyspace(ti.get_key_space());
         if let Some((data_engine, index_engine)) = &shared.engines {
             tidb_executor_importer::engine_process::process_chunk(
                 ctx,
@@ -826,7 +826,7 @@ impl StepExecutor for ImportStepExecutor {
         let resource = self.get_resource();
         let cpu = resource.cpu.capacity().max(1) as usize;
         let table_importer =
-            Arc::new(new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?);
+            Arc::new(get_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?);
         // The importer is made with the plan's thread count, not the
         // resource's CPU.
         table_importer.ingestor().cfg.worker_concurrency.set(cpu);
@@ -1158,7 +1158,7 @@ fn ingest_error(e: tidb_ingestor_ingestctrl::Error) -> Error {
 impl StepExecutor for WriteAndIngestStepExecutor {
     /// Go `Init`.
     fn init(&self, ctx: &Context) -> StepResult<()> {
-        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?;
+        let ti = get_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?;
         ti.ingestor().cfg.worker_concurrency.set(self.get_resource().cpu.capacity().max(1) as usize);
         self.table_importer.set(ti);
         Ok(())
@@ -1218,7 +1218,7 @@ impl StepImporter {
 }
 
 /// Go `getTableImporter`.
-pub(crate) fn new_table_importer(
+pub(crate) fn get_table_importer(
     ctx: &Context,
     task_id: i64,
     meta: &TaskMeta,

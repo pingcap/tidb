@@ -299,7 +299,7 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         Session::collect_table_privileges(self, stmt, preparing)
     }
 
-    fn check_table_privilege_requests(&self, requests: &[tidb_executor::table_privilege::TablePrivilegeRequest]) -> Result<(), DriverError> {
+    fn check_prepared_priv(&self, requests: &[tidb_executor::table_privilege::TablePrivilegeRequest]) -> Result<(), DriverError> {
         Session::check_table_privilege_requests(self, requests)
     }
 

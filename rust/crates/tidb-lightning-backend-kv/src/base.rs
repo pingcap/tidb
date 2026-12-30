@@ -162,7 +162,7 @@ impl BaseKVEncoder {
 
     /// Go `Record2KV`: `AddRecord` with `DupKeyCheckSkip`, then every pair
     /// tagged with the row id.
-    pub fn record_to_kv(&mut self, record: &[Datum], record_id: Option<i64>, row_id: i64) -> Result<Vec<KvPair>, EncodeError> {
+    pub fn record_2_kv(&mut self, record: &[Datum], record_id: Option<i64>, row_id: i64) -> Result<Vec<KvPair>, EncodeError> {
         let columns = self.columns.len();
         self.table
             .add_record(

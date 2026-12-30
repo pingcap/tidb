@@ -261,7 +261,7 @@ pub fn selectivity(
         let Some(field_type) = column.ret_type.as_deref() else {
             continue;
         };
-        let (mask, ranges) = column_mask_and_ranges(ctx, &remained, column, field_type)?;
+        let (mask, ranges) = get_mask_and_ranges(ctx, &remained, column, field_type)?;
         ctx.record_used_item(column.id, false);
         let is_handle = column_is_handle(coll, column);
         let column_stats = coll.histogram_for_estimation(column.unique_id);
@@ -301,7 +301,7 @@ pub fn selectivity(
         });
         if let Some((_, column_lengths)) = info.as_ref().filter(|(mv_index, _)| *mv_index) {
             if let Some((selectivity, mask)) =
-                mask_and_selectivity_for_mv_index(ctx, coll, index_id, column_lengths, &remained)
+                get_mask_and_selectivity_for_mv_index(ctx, coll, index_id, column_lengths, &remained)
             {
                 nodes.push(StatsNode {
                     selectivity,
@@ -646,7 +646,7 @@ pub(crate) fn column_is_handle(coll: &HistColl, column: &Column) -> bool {
 }
 
 /// Go `getMaskAndRanges(..., ranger.ColumnRangeType, ...)`.
-fn column_mask_and_ranges(
+fn get_mask_and_ranges(
     ctx: &SelectivityContext<'_>,
     exprs: &[Expression],
     column: &Column,
@@ -713,7 +713,7 @@ fn detach_index_range(
 /// partial paths the MV index would serve for `exprs`, and the mask of the
 /// conditions they cover. `None` where Go returns `ok == false`, including
 /// every error on the way.
-fn mask_and_selectivity_for_mv_index(
+fn get_mask_and_selectivity_for_mv_index(
     ctx: &SelectivityContext<'_>,
     coll: &HistColl,
     index_id: i64,

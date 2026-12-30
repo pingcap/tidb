@@ -384,17 +384,17 @@ fn source_generate_query_maps_keeps_partial_prefix_and_sorts_index_ids() {
 #[test]
 fn source_get_stats_info_preserves_alias_or_deep_copy_contract() {
     let table = table();
-    assert!(table.stats_info(999, false, false).is_none());
-    assert!(table.stats_info(999, true, true).is_none());
+    assert!(table.get_stats_info(999, false, false).is_none());
+    assert!(table.get_stats_info(999, true, true).is_none());
 
     // Go `needCopy == false`: the cache item itself.
-    let shared = table.stats_info(2, false, false).unwrap();
+    let shared = table.get_stats_info(2, false, false).unwrap();
     let tidb_stats::StatsInfo::SharedColumn(alias) = &shared else {
         panic!("an uncopied stats info aliases the cache item");
     };
     assert!(std::sync::Arc::ptr_eq(alias, &table.hist_coll.get_column(2).unwrap()));
 
-    let copied = table.stats_info(3, true, true).unwrap();
+    let copied = table.get_stats_info(3, true, true).unwrap();
     copied.with_components_mut(|histogram, _, _, _| histogram.ndv = 77);
     copied.with_components(|histogram, _, _, _| assert_eq!(histogram.ndv, 77));
     assert_ne!(

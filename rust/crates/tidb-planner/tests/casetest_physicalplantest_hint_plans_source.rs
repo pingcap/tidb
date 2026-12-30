@@ -31,15 +31,15 @@ use tidb_planner_core_operator_physicalop::{PhysicalApply, PhysicalHashJoin, Phy
 fn physical_apply_is_not_physical_join() {
     let apply = PhysicalPlan::Apply(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalApply::default()));
     // Go: new(physicalop.PhysicalApply) does not implement base.PhysicalJoin.
-    assert_eq!(apply.join_type(), None);
-    assert_eq!(apply.inner_child_idx(), None);
+    assert_eq!(apply.get_join_type(), None);
+    assert_eq!(apply.get_inner_child_idx(), None);
 
     // And a genuine hash join still DOES answer GetJoinType, showing the
     // boundary separates Apply from the join interface rather than being
     // absent entirely.
     let join = PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashJoin::default()));
     assert_eq!(
-        join.join_type(),
+        join.get_join_type(),
         Some(tidb_planner_core_base::LogicalJoinType::Inner)
     );
 }

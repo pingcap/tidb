@@ -191,7 +191,7 @@ fn collect(
 }
 
 /// Go `getPhysicalTableRegions`: the record range, then every index range.
-fn table_regions(
+fn get_physical_table_regions(
     store: &dyn RegionStore,
     target: &Target<'_>,
     physical_id: i64,
@@ -229,7 +229,7 @@ fn table_regions(
 }
 
 /// Go `getPhysicalIndexRegions`.
-fn index_regions(
+fn get_physical_index_regions(
     store: &dyn RegionStore,
     index_id: i64,
     physical_id: i64,
@@ -344,7 +344,7 @@ pub fn fetch_show_table_regions(
                 physical_ids = vec![target.id];
             }
             for physical_id in physical_ids {
-                index_regions(store, found.read().id, physical_id, &mut seen, &mut rows)?;
+                get_physical_index_regions(store, found.read().id, physical_id, &mut seen, &mut rows)?;
             }
         }
         None => {
@@ -352,7 +352,7 @@ pub fn fetch_show_table_regions(
                 physical_ids.insert(0, target.id);
             }
             for physical_id in physical_ids {
-                table_regions(store, &target, physical_id, &mut seen, &mut rows)?;
+                get_physical_table_regions(store, &target, physical_id, &mut seen, &mut rows)?;
             }
         }
     }

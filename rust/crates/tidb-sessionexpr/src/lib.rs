@@ -1320,7 +1320,7 @@ mod tests {
 
         fn set_last_insert_id(&self, _: u64) {}
 
-        fn hint_resource_group_name(&self) -> String {
+        fn get_hint_resource_group_name(&self) -> String {
             String::new()
         }
     }
@@ -1634,9 +1634,9 @@ mod tests {
         );
         vars.set_err_levels(
             LevelMap::strict()
-                .with_level(ErrGroup::DupKey, Level::Warn)
-                .with_level(ErrGroup::BadNull, Level::Ignore)
-                .with_level(ErrGroup::NoDefault, Level::Ignore),
+                .with_err_group_level(ErrGroup::DupKey, Level::Warn)
+                .with_err_group_level(ErrGroup::BadNull, Level::Ignore)
+                .with_err_group_level(ErrGroup::NoDefault, Level::Ignore),
         );
         *vars.current_db.lock().unwrap() = "db1".to_owned();
         // A multiple of 1024: `max_allowed_packet`'s validation rounds down

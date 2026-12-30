@@ -106,7 +106,7 @@ fn check_drop_column_with_mlog_base_constraint(
 
 /// Go `checkDropColumn`. `Ok(Err((if_exists, error)))` when the column is
 /// not there (the job is cancelled).
-fn check_drop_column_in_owner(
+fn check_drop_column(
     catalog: &SessionExtendedInfoSchema,
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
@@ -182,7 +182,7 @@ pub(super) fn on_drop_column(
         column,
         indexes,
         args,
-    } = match check_drop_column_in_owner(catalog, txn, active)? {
+    } = match check_drop_column(catalog, txn, active)? {
         Ok(target) => target,
         Err((true, error)) => {
             // Go: IF EXISTS turns the error into the job's warning.
@@ -299,7 +299,7 @@ pub(super) fn rollingback_drop_column(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let target = check_drop_column_in_owner(catalog, txn, active)?.map_err(|(_, error)| error)?;
+    let target = check_drop_column(catalog, txn, active)?.map_err(|(_, error)| error)?;
     for index in &target.indexes {
         match index.read().state {
             SchemaState::WRITE_ONLY

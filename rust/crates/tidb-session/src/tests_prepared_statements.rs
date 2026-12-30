@@ -1148,10 +1148,10 @@ fn a_cached_range_over_a_function_of_parameters_counts_one_hit() {
     run(&mut tk, 3, &["1", "2"]);
     for (below, rows) in [(4, ["2", "3"]), (5, ["3", "4"]), (3, ["1", "2"])] {
         let hits = tidb_planner_core_metrics::get_plan_cache_hit_counter(false).get();
-        let misses = tidb_planner_core_metrics::plan_cache_miss_counter(false).get();
+        let misses = tidb_planner_core_metrics::get_plan_cache_miss_counter(false).get();
         run(&mut tk, below, &rows);
         assert_eq!(tidb_planner_core_metrics::get_plan_cache_hit_counter(false).get() - hits, 1.0);
-        assert_eq!(tidb_planner_core_metrics::plan_cache_miss_counter(false).get() - misses, 0.0);
+        assert_eq!(tidb_planner_core_metrics::get_plan_cache_miss_counter(false).get() - misses, 0.0);
         tk.must_query("select @@last_plan_from_cache").check(["1"]);
     }
 }
@@ -1167,11 +1167,11 @@ fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
     let (_, err) = tk.execute_prepared_stmt(id, &[Text(b"x".to_vec()), SignedLongLong(1)]);
     assert!(err.is_none());
     let hits = tidb_planner_core_metrics::get_plan_cache_hit_counter(false).get();
-    let misses = tidb_planner_core_metrics::plan_cache_miss_counter(false).get();
+    let misses = tidb_planner_core_metrics::get_plan_cache_miss_counter(false).get();
     let (_, err) = tk.execute_prepared_stmt(id, &[Text(b"y".to_vec()), SignedLongLong(2)]);
     assert!(err.is_none());
     assert_eq!(tidb_planner_core_metrics::get_plan_cache_hit_counter(false).get() - hits, 1.0);
-    assert_eq!(tidb_planner_core_metrics::plan_cache_miss_counter(false).get() - misses, 0.0);
+    assert_eq!(tidb_planner_core_metrics::get_plan_cache_miss_counter(false).get() - misses, 0.0);
     tk.must_query("select @@last_plan_from_cache").check(["1"]);
     tk.must_query("select id, c from t order by id").check(["1 x", "2 y"]);
 }

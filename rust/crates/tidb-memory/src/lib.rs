@@ -68,7 +68,7 @@ pub use process::{
     get_mem_total_ignore_err, handle_global_mem_arbitrator_runtime, install_process_arbitrator, mem_total, mem_used,
     override_mem_total, parse_server_memory_limit, read_mem_stats, using_global_mem_arbitration,
     validate_process_memory_setting, ProcessArbitratorRegistration, SERVER_MEMORY_LIMIT,
-    global_mem_arbitrator_soft_limit_text, global_mem_arbitrator_work_mode_text,
+    get_global_mem_arbitrator_soft_limit_text, get_global_mem_arbitrator_work_mode_text,
     server_memory_limit_origin_text,
     SERVER_MEMORY_LIMIT_SESS_MIN_SIZE,
 };

@@ -609,7 +609,7 @@ fn unquoted(value: &str) -> CheckParam {
 /// Go `TableCommon.WritableConstraint` over `table.LoadCheckConstraint`: the
 /// constraints whose columns are all public, enforced, and not being
 /// dropped.
-fn writable_constraint_exprs(table: &TableInfo) -> Vec<String> {
+fn writable_constraint(table: &TableInfo) -> Vec<String> {
     table
         .constraints
         .iter_deref()
@@ -757,7 +757,7 @@ pub fn check_exchange_partition_record_validation(
     }
 
     if plan.check_constraints {
-        let p_cons = writable_constraint_exprs(pt);
+        let p_cons = writable_constraint(pt);
         if !p_cons.is_empty() {
             if !check_nt {
                 check_nt = true;
@@ -775,7 +775,7 @@ pub fn check_exchange_partition_record_validation(
 
     // Check partition table records.
     if plan.check_constraints {
-        let n_cons = writable_constraint_exprs(&plan.standalone);
+        let n_cons = writable_constraint(&plan.standalone);
         if !n_cons.is_empty() {
             let sql = format!(
                 "select 1 from %n.%n partition(%n) where {} limit 1",

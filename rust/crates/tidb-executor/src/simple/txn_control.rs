@@ -48,7 +48,7 @@ pub trait TxnControlSession<TxnOps: ?Sized> {
     ) -> Result<(), DriverError>;
     /// Go `executeCommit`: `SetInTxn(false)`; the store commits when the
     /// statement finishes.
-    fn leave_txn_ctx_for_commit(&mut self);
+    fn execute_commit(&mut self);
     /// Go `RollbackTxn`.
     ///
     /// # Errors
@@ -109,7 +109,7 @@ pub trait TxnControlExec<TxnOps: ?Sized>: TxnControlSession<TxnOps> {
                 Ok(Some(true))
             }
             SessionStmt::Commit(_) => {
-                self.leave_txn_ctx_for_commit();
+                self.execute_commit();
                 Ok(Some(false))
             }
             SessionStmt::Rollback { savepoint, .. } => {

@@ -511,7 +511,7 @@ pub trait DdlExec {
             if (succeeded + failed) % CHECK_PENDING_TABLES_LIMIT == 0 || force_check {
                 let (finished, killed);
                 (finished, origin_version, pending_count, force_check, killed) = self
-                    .wait_pending_tiflash_table_threshold(
+                    .wait_pending_table_threshold(
                         &killer,
                         (database_id, table.id),
                         origin_version,
@@ -567,7 +567,7 @@ pub trait DdlExec {
     /// version). Answers whether the session is done, the version and count
     /// seen, whether the wait timed out (a forced check next time), and the
     /// kill flag.
-    fn wait_pending_tiflash_table_threshold(
+    fn wait_pending_table_threshold(
         &self,
         killer: &tidb_sqlkiller::SqlKiller,
         (schema_id, table_id): (i64, i64),

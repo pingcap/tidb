@@ -2161,7 +2161,7 @@ fn zero_my_decimal_with_frac(frac: i8) -> MyDecimal {
 
 /// Go `add2`: `a + b + carry` in base `wordBase`, where `b + carry` may exceed
 /// one word. Only [`decimal_mul`] needs it.
-fn add_word_2(a: i32, b: i32, carry: i32) -> (i32, i32) {
+fn add_2(a: i32, b: i32, carry: i32) -> (i32, i32) {
     let mut sum = i64::from(a) + i64::from(b) + i64::from(carry);
     let mut new_carry = 0;
     while sum >= WORD_BASE as i64 && new_carry < 2 {
@@ -2182,7 +2182,7 @@ fn sub_word(a: i32, b: i32, carry: i32) -> (i32, i32) {
 }
 
 /// Go `sub2`: [`sub_word`] whose new carry may be 2.
-fn sub_word_2(a: i32, b: i32, carry: i32) -> (i32, i32) {
+fn sub_2(a: i32, b: i32, carry: i32) -> (i32, i32) {
     let (diff, carry) = sub_word(a, b, carry);
     if diff < 0 {
         (diff + WORD_BASE as i32, carry + 1)
@@ -2477,7 +2477,7 @@ pub fn decimal_mul(from1: &MyDecimal, from2: &MyDecimal, to: &mut MyDecimal) -> 
             let p = i64::from(from1.word_buf[idx1 as usize]) * i64::from(from2.word_buf[idx2 as usize]);
             let hi = (p / WORD_BASE as i64) as i32;
             let lo = (p - i64::from(hi) * WORD_BASE as i64) as i32;
-            (to.word_buf[idx_to as usize], carry) = add_word_2(to.word_buf[idx_to as usize], lo, carry);
+            (to.word_buf[idx_to as usize], carry) = add_2(to.word_buf[idx_to as usize], lo, carry);
             carry += hi;
             idx2 -= 1;
             idx_to -= 1;
@@ -2486,7 +2486,7 @@ pub fn decimal_mul(from1: &MyDecimal, from2: &MyDecimal, to: &mut MyDecimal) -> 
             if idx_to < 0 {
                 return Some(DecimalError::Overflow);
             }
-            (to.word_buf[idx_to as usize], carry) = add_word_2(to.word_buf[idx_to as usize], 0, carry);
+            (to.word_buf[idx_to as usize], carry) = add_2(to.word_buf[idx_to as usize], 0, carry);
         }
         idx_to -= 1;
         while carry > 0 {
@@ -2672,7 +2672,7 @@ fn do_div_mod(
                 let x = guess * i64::from(by);
                 let hi = (x / BASE) as i32;
                 let lo = (x - i64::from(hi) * BASE) as i32;
-                (*word, carry) = sub_word_2(*word, lo, carry);
+                (*word, carry) = sub_2(*word, lo, carry);
                 carry += hi;
             }
 

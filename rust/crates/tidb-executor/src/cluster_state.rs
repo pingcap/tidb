@@ -584,7 +584,7 @@ use tidb_charset::Collation;
         // transactions for database read-only draining; preserve
         // client-visible TIDB_TRX rows."
         if login_username.is_none() {
-            transactions.extend(registry.internal_transaction_snapshot());
+            transactions.extend(registry.show_internal_txn_list());
         }
         let transactions: Vec<_> = transactions
             .into_iter()

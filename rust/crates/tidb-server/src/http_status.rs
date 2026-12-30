@@ -208,7 +208,7 @@ pub fn start_status_listener(
     // A refused TLS policy opens no port.
     crate::status_transport::tls_acceptor(&routes.security)?;
     let listener = crate::net_listen::listen_tcp(host, port, false)?;
-    serve_status_listener(listener, tracker, version, git_hash, routes)
+    start_status_server_and_rpc_server(listener, tracker, version, git_hash, routes)
 }
 
 /// Go `startStatusServerAndRPCServer`: serves the status port's routes on a
@@ -217,7 +217,7 @@ pub fn start_status_listener(
 /// # Errors
 ///
 /// The cluster TLS policy's refusal or the listener's failure.
-pub(crate) fn serve_status_listener(
+pub(crate) fn start_status_server_and_rpc_server(
     listener: std::net::TcpListener,
     tracker: Arc<ConnectionTracker>,
     version: String,
@@ -2796,7 +2796,7 @@ mod schema_route_tests {
             job.id = 7;
             Ok(vec![job])
         }
-        fn get_ddl_info(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
+        fn get_ddl_info_with_new_txn(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
             Ok(tidb_ddl::ddl_history::DdlInfo::default())
         }
     }

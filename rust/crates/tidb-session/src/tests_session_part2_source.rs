@@ -33,7 +33,7 @@ fn test_new_cursor() {
 fn test_get_cursor() {
     let tracker = CursorTracker::new();
     let cursor = tracker.new_cursor(State { start_ts: 42 });
-    let found = tracker.cursor(cursor.id()).expect("cursor was registered");
+    let found = tracker.get_cursor(cursor.id()).expect("cursor was registered");
     assert_eq!(found.id(), cursor.id());
     assert_eq!(found.state(), State { start_ts: 42 });
 }
@@ -59,7 +59,7 @@ fn test_cursor_handle_close() {
     let cursor = tracker.new_cursor(State::default());
     let id = cursor.id();
     cursor.close();
-    assert!(tracker.cursor(id).is_none());
+    assert!(tracker.get_cursor(id).is_none());
 }
 
 /// `pkg/session/cursor/tracker_test.go:69::TestCursorTrackerConcurrentCreateDelete`.

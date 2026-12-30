@@ -91,7 +91,7 @@ pub trait PlanExploreSession: InternalSqlRunner {
     /// # Errors
     ///
     /// The statement does not plan.
-    fn gen_brief_plan(&mut self, stmt: &Stmt) -> Result<(String, String, Vec<Vec<String>>), DriverError>;
+    fn gen_brief_plan_with_sctx(&mut self, stmt: &Stmt) -> Result<(String, String, Vec<Vec<String>>), DriverError>;
     /// Go `CalculatePlanDigest`.
     ///
     /// # Errors

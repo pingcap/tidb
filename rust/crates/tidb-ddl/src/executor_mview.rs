@@ -383,14 +383,14 @@ pub(crate) const MVIEW_REFRESH_INFO_UPDATE_SPEC: ScheduleInfoUpdateSpec = Schedu
 const SCHEDULE_INFO_UPDATE_LOCK_WAIT_TIMEOUT_SEC: i64 = 10;
 
 /// Go `isAlterMaterializedScheduleInfoUpdateLockContentionErr`.
-fn is_schedule_info_update_lock_contention_err(error: &MysqlError) -> bool {
+fn is_alter_materialized_schedule_info_update_lock_contention_err(error: &MysqlError) -> bool {
     error.equal(&tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT)
         || error.equal(&tidb_exeerrors::ERR_DEADLOCK)
         || error.equal(&tidb_kv::kv_errors::ERR_WRITE_CONFLICT)
 }
 
 /// Go `appendAlterMaterializedScheduleInfoUpdateWarning`.
-fn schedule_info_update_warning(spec: &ScheduleInfoUpdateSpec) -> tidb_context::SqlWarn {
+fn append_alter_materialized_schedule_info_update_warning(spec: &ScheduleInfoUpdateSpec) -> tidb_context::SqlWarn {
     tidb_context::SqlWarn::new(
         tidb_context::WarningLevel::Warning,
         tidb_context::WarnErr::Message(format!(
@@ -452,8 +452,8 @@ fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
             Ok(rows) => rows.unwrap_or_default(),
             Err(error) => {
                 let error = tidb_terror::MysqlError::of_cause(error.as_ref());
-                if is_schedule_info_update_lock_contention_err(&error) {
-                    warnings.push(schedule_info_update_warning(spec));
+                if is_alter_materialized_schedule_info_update_lock_contention_err(&error) {
+                    warnings.push(append_alter_materialized_schedule_info_update_warning(spec));
                     return Ok(false);
                 }
                 return Err(table_not_exists(error));
@@ -472,16 +472,16 @@ fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
             &[next_arg, tidb_sqlescape::SqlArg::Signed(object_id)],
         ) {
             let error = tidb_terror::MysqlError::of_cause(error.as_ref());
-            if is_schedule_info_update_lock_contention_err(&error) {
-                warnings.push(schedule_info_update_warning(spec));
+            if is_alter_materialized_schedule_info_update_lock_contention_err(&error) {
+                warnings.push(append_alter_materialized_schedule_info_update_warning(spec));
                 return Ok(false);
             }
             return Err(table_not_exists(error));
         }
         if let Err(error) = session.commit(&context) {
             let error = tidb_terror::MysqlError::of_cause(&error);
-            if is_schedule_info_update_lock_contention_err(&error) {
-                warnings.push(schedule_info_update_warning(spec));
+            if is_alter_materialized_schedule_info_update_lock_contention_err(&error) {
+                warnings.push(append_alter_materialized_schedule_info_update_warning(spec));
                 return Ok(false);
             }
             return Err(error);

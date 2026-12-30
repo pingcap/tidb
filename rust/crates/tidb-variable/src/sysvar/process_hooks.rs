@@ -577,8 +577,8 @@ get_global! {
     get_tidb_server_memory_limit => tidb_memory::server_memory_limit_origin_text();
     // Go `memory.ServerMemoryLimitSessMinSize.String()`.
     get_tidb_server_memory_limit_sess_min_size => tidb_memory::SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.load(SeqCst).to_string();
-    get_tidb_mem_arbitrator_mode => tidb_memory::global_mem_arbitrator_work_mode_text();
-    get_tidb_mem_arbitrator_soft_limit => tidb_memory::global_mem_arbitrator_soft_limit_text();
+    get_tidb_mem_arbitrator_mode => tidb_memory::get_global_mem_arbitrator_work_mode_text();
+    get_tidb_mem_arbitrator_soft_limit => tidb_memory::get_global_mem_arbitrator_soft_limit_text();
     get_tidb_mem_quota_analyze => tidb_memory::get_mem_quota_analyze().to_string();
     get_tidb_enable_binding_usage => on_off(tidb_vardef::ENABLE_BINDING_USAGE.load(SeqCst));
     get_tidb_mlog_log_slow_purge => on_off(tidb_vardef::M_LOG_LOG_SLOW_PURGE.load(SeqCst));

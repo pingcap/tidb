@@ -112,7 +112,7 @@ impl Typ {
     }
 
     /// Go `decodeFieldTypeFromLattice`.
-    pub(crate) fn decode_field_type(&self) -> FieldType {
+    pub(crate) fn decode_field_type_from_lattice(&self) -> FieldType {
         let mut flags = self.flags | decode_anti_keys(self.anti_keys);
         if !self.nullable {
             flags |= NotNullFlag as u64;
@@ -235,7 +235,7 @@ impl Typ {
 
 impl Lattice for Typ {
     fn unwrap(&self) -> Value {
-        Value::FieldType(Box::new(self.decode_field_type()))
+        Value::FieldType(Box::new(self.decode_field_type_from_lattice()))
     }
 
     fn compare(&self, other: &dyn Lattice) -> Result<i32, IncompatibleError> {

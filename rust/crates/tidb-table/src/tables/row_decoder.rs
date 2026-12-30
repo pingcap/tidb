@@ -917,7 +917,7 @@ pub fn fill_row_checksum(
     for column in columns {
         let datum = match datums.remove(&column.read().id) {
             Some(datum) => datum,
-            None => column_origin_default_for_checksum(column, context)?,
+            None => get_col_origin_default_value(column, context)?,
         };
         row.columns.push(tidb_rowcodec::DatumColumn {
             id: column.read().id,
@@ -934,7 +934,7 @@ pub fn fill_row_checksum(
 
 /// Go `table.GetColOriginDefaultValue` with its `getColDefaultValueFromNil`
 /// arms, under the statement's own strictness.
-fn column_origin_default_for_checksum(
+fn get_col_origin_default_value(
     column: &crate::column::Column,
     context: &RowDecodeContext,
 ) -> Result<Datum, KvTableError> {
@@ -1038,7 +1038,7 @@ mod tests {
         let types: Vec<_> = table.columns().iter().map(|column| column.read().field_type.clone()).collect();
         let outputs = (0..types.len()).map(Some).collect();
         let mut chunk = Chunk::new_chunk_with_capacity(&types, 1);
-        table.chunk_decoder(outputs).unwrap().decode_to_chunk(table, row, handle, &context, &mut chunk).unwrap();
+        table.new_row_decoder(outputs).unwrap().decode_to_chunk(table, row, handle, &context, &mut chunk).unwrap();
         let mut by_datums = Chunk::new_chunk_with_capacity(&types, 1);
         let datums = PointRowDecoder::new(table, 0..table.columns().len()).decode(table, handle, row, &context).unwrap();
         for (index, datum) in datums.iter().enumerate() {
@@ -1115,7 +1115,7 @@ mod tests {
         let types = [signed.clone(), signed.clone(), signed];
         let mut chunk = Chunk::new_chunk_with_capacity(&types, 1);
         let row = encode(&zone, &[1], &[Datum::Int(5)]);
-        let decoder = table.chunk_decoder([None, Some(0), None].into()).unwrap();
+        let decoder = table.new_row_decoder([None, Some(0), None].into()).unwrap();
         decoder.decode_to_chunk(&table, &row, &TableHandle::Int(3), &context(&zone), &mut chunk).unwrap();
         assert_eq!(chunk.get_row(0).get_datum_row(&types), [Datum::Int(3), Datum::Int(5), Datum::Int(3)]);
     }
@@ -1129,7 +1129,7 @@ mod tests {
         let damaged = [tidb_rowcodec::ROW_CODEC_VERSION, tidb_rowcodec::ROW_FLAG_CHECKSUM, 0, 0, 0, 0, 7];
         let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 1);
         let error =
-            table.chunk_decoder([Some(0)].into()).unwrap().decode_to_chunk(&table, &damaged, &handle, &context, &mut chunk).unwrap_err();
+            table.new_row_decoder([Some(0)].into()).unwrap().decode_to_chunk(&table, &damaged, &handle, &context, &mut chunk).unwrap_err();
         let expected = PointRowDecoder::new(&table, 0..table.columns().len()).decode(&table, &handle, &damaged, &context).unwrap_err();
         assert_eq!(format!("{error:?}"), format!("{expected:?}"));
         assert_eq!(chunk.num_rows(), 0);

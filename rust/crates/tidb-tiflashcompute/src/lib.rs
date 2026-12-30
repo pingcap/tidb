@@ -39,11 +39,11 @@ pub enum DispatchPolicy {
 }
 impl DispatchPolicy {
     /// Go `GetValidDispatchPolicy`.
-    pub const fn valid_names() -> [&'static str; 2] {
+    pub const fn get_valid_dispatch_policy() -> [&'static str; 2] {
         ["consistent_hash", "round_robin"]
     }
     /// Go `GetDispatchPolicyByStr`.
-    pub fn parse(value: &str) -> Result<Self, String> {
+    pub fn get_dispatch_policy_by_str(value: &str) -> Result<Self, String> {
         match value {
             "consistent_hash" => Ok(Self::ConsistentHash),
             "round_robin" => Ok(Self::RoundRobin),
@@ -145,7 +145,7 @@ fn global() -> &'static RwLock<Option<Arc<dyn TopoFetcher>>> {
     GLOBAL.get_or_init(Default::default)
 }
 /// Go `GetGlobalTopoFetcher`.
-pub fn global_topo_fetcher() -> Option<Arc<dyn TopoFetcher>> {
+pub fn get_global_topo_fetcher() -> Option<Arc<dyn TopoFetcher>> {
     global()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -611,16 +611,16 @@ mod tests {
             .is_err());
         assert_eq!(thread.join().unwrap(), vec!["GET /fetch_topo HTTP/1.1"; 3]);
         init_global_topo_fetcher("test", "unused", "cluster", false).unwrap();
-        let previous = global_topo_fetcher().unwrap();
+        let previous = get_global_topo_fetcher().unwrap();
         assert!(previous.fetch_and_get_topo().unwrap().is_empty());
         assert!(previous
             .recovery_and_get_topo(RecoveryType::MEM_LIMIT, 1)
             .is_err());
         assert!(init_global_topo_fetcher("aws", "", "cluster", false).is_err());
         assert!(init_global_topo_fetcher("gcp", "unused", "cluster", false).is_err());
-        assert!(Arc::ptr_eq(&previous, &global_topo_fetcher().unwrap()));
+        assert!(Arc::ptr_eq(&previous, &get_global_topo_fetcher().unwrap()));
         assert!(init_global_topo_fetcher("bogus", "unused", "cluster", false).is_err());
-        assert!(global_topo_fetcher().is_none());
+        assert!(get_global_topo_fetcher().is_none());
     }
 
     #[test]
@@ -667,10 +667,10 @@ mod tests {
 
     #[test]
     fn compute_topology_batch_dispatch_policy() {
-        for name in DispatchPolicy::valid_names() {
-            assert_eq!(DispatchPolicy::parse(name).unwrap().as_str(), name);
+        for name in DispatchPolicy::get_valid_dispatch_policy() {
+            assert_eq!(DispatchPolicy::get_dispatch_policy_by_str(name).unwrap().as_str(), name);
         }
-        assert!(DispatchPolicy::parse("ROUND_ROBIN").is_err());
+        assert!(DispatchPolicy::get_dispatch_policy_by_str("ROUND_ROBIN").is_err());
         assert_eq!(DispatchPolicy::Invalid.as_str(), "invalid");
     }
 }

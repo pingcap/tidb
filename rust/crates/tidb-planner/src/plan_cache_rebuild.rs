@@ -66,8 +66,8 @@ fn physical_plan_cacheable(
     context: PlanCacheabilityContext,
     under_index_merge: bool,
 ) -> Result<(), String> {
-    if !plan.base().base.noncacheable_reason().is_empty() {
-        return Err(plan.base().base.noncacheable_reason().to_owned());
+    if !plan.base().base.get_noncacheable_reason().is_empty() {
+        return Err(plan.base().base.get_noncacheable_reason().to_owned());
     }
 
     let mut index_merge = under_index_merge;
@@ -643,7 +643,7 @@ fn range_is_safe(
 }
 
 /// Go `buildRangeForTableScan`.
-fn rebuild_table_scan(
+fn build_range_for_table_scan(
     scan: &mut PhysicalTableScan,
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
@@ -786,7 +786,7 @@ fn rebuild_table_scan(
 }
 
 /// Go `buildRangeForIndexScan`.
-fn rebuild_index_scan(
+fn build_range_for_index_scan(
     scan: &mut tidb_planner_core_operator_physicalop::PhysicalIndexScan,
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
@@ -1066,8 +1066,8 @@ pub fn rebuild_ranges_for_cached_plan(
                 rebuild_ranges_for_cached_plan(recursive, context)?;
             }
         }
-        PhysicalPlan::TableScan(scan) => rebuild_table_scan(scan, context)?,
-        PhysicalPlan::IndexScan(scan) => rebuild_index_scan(scan, context)?,
+        PhysicalPlan::TableScan(scan) => build_range_for_table_scan(scan, context)?,
+        PhysicalPlan::IndexScan(scan) => build_range_for_index_scan(scan, context)?,
         PhysicalPlan::TableReader(reader) => {
             if let Some(table_plan) = reader.table_plan.as_mut() {
                 rebuild_ranges_for_cached_plan(table_plan, context)?;

@@ -20,7 +20,7 @@ pub fn load_info_schema<S: MetaSnapshot>(
     };
     // Go `fetchAllSchemasWithTables`: a legacy NextGen keyspace keeps the
     // Classic `mysql` id.
-    let id = with_meta_reader(snapshot, |meta| meta.system_database_id())?;
+    let id = with_meta_reader(snapshot, |meta| meta.get_system_db_id())?;
     if id == 0 {
         return Err(not_found());
     }
@@ -33,7 +33,7 @@ pub fn load_info_schema<S: MetaSnapshot>(
             .collect(),
     );
     let (policies, groups, affinity_table_groups) = with_meta_reader(snapshot, |meta| {
-        Ok((meta.policies()?, meta.resource_groups()?, meta.affinity_table_groups()?))
+        Ok((meta.policies()?, meta.resource_groups()?, meta.list_affinity_table_groups()?))
     })?;
     Ok(SessionExtendedInfoSchema::init_with_db_infos_for_cross_ks(
         vec![GoShared::new(database)],

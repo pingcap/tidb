@@ -410,7 +410,7 @@ mod tests {
         let mut base = BaseLogicalPlan::new(&allocator, DataSource::TYPE, 0);
         base.base
             .set_schema(Some(Schema::new(vec![handle.clone(), other.clone()])));
-        let table = AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
+        let table = AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
         let mut source = DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { indices: tidb_model::GoSharedPointerSlice::from_handles((vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
                 id: 11,

@@ -478,7 +478,7 @@ fn allow_comparison_refinement(ctx: &dyn Columns, args: &[Expression], op: &str)
 /// MySQL's `NULL <=> non-NULL` result by replacing the comparison with
 /// `0 <=> 1`. The cast is deliberately performed once while the expression
 /// is built, so its truncation warning is not repeated for every input row.
-fn rewrite_invalid_duration_null_eq(
+fn handle_duration_type_comparison_for_null_eq(
     left: &mut Expression,
     right: &mut Expression,
     ctx: &dyn Columns,
@@ -2112,7 +2112,7 @@ impl CompareFunctionClass {
         let [left, right] = args.as_mut_slice() else {
             unreachable!("verifyArgs admits two arguments")
         };
-        if name == "nulleq" && rewrite_invalid_duration_null_eq(left, right, columns)? {
+        if name == "nulleq" && handle_duration_type_comparison_for_null_eq(left, right, columns)? {
             return Ok(());
         }
         let mirrored = symmetric_op(name).expect("a comparison operator");
@@ -2272,7 +2272,7 @@ pub(crate) fn extremum(
             EvalType::String => {
                 let mut text = eval_string(value)?.unwrap_or_default();
                 if cmp_as_time {
-                    text = crate::builtin_ext::time_conversion_for_gl(cmp_as_date, text, ctx)?;
+                    text = crate::builtin_ext::do_time_conversion_for_gl(cmp_as_date, text, ctx)?;
                 }
                 Ok(Datum::new_string_datum(text))
             }

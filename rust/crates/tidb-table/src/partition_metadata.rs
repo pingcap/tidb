@@ -50,7 +50,7 @@ pub const PARTITION_MAX_VALUE: &str = "MAXVALUE";
 /// dates are accepted. A stored bound was already validated when it was
 /// written, so a load that re-imposed CREATE-time strictness could refuse a
 /// table the cluster is serving.
-fn partition_metadata_context() -> tidb_metabuild::Context {
+fn new_partition_expr_build_ctx() -> tidb_metabuild::Context {
     // Go `tables.NewPartitionExprBuildCtx()` is an `exprstatic.ExprContext`
     // over that evaluation context; every other metabuild option keeps its
     // `NewContext` default.
@@ -197,7 +197,7 @@ pub fn new_partition_expr(
         return Err(MysqlError::from_terror(&crate::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[])));
     }
     // Go builds its own context; the caller's is deliberately not used here.
-    let ctx = partition_metadata_context();
+    let ctx = new_partition_expr_build_ctx();
     let stored = StoredPartitioning { table_name, expr_text, columns, definitions, names, types, ctx: &ctx };
     match kind {
         PartitionType::RANGE => generate_range_partition_expr(&stored),

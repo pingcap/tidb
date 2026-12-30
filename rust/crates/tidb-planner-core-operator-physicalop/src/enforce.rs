@@ -48,8 +48,8 @@ impl MppTask {
         fd: Option<&tidb_planner_property::FdSet>,
     ) -> Result<Box<MppTask>, PlanError> {
         if !tidb_planner_property::need_enforce_exchanger(
-            self.partition_type(),
-            self.hash_cols(),
+            self.get_partition_type(),
+            self.get_hash_cols(),
             required,
             fd,
         ) {
@@ -350,8 +350,8 @@ mod tests {
             enforced.stats_context.tbl_col_hists.as_ref().unwrap(), &source_stats,
         ));
         assert_eq!(enforced.stats_context.scale_ndv_skew_ratio, 0.25);
-        assert_eq!(enforced.partition_type(), MppPartitionType::Hash);
-        assert_eq!(enforced.hash_cols(), required.mpp_partition_cols.as_slice());
+        assert_eq!(enforced.get_partition_type(), MppPartitionType::Hash);
+        assert_eq!(enforced.get_hash_cols(), required.mpp_partition_cols.as_slice());
         let Some(PhysicalPlan::ExchangeReceiver(receiver)) = enforced.plan() else {
             panic!("the enforced MPP plan is an ExchangeReceiver");
         };

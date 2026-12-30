@@ -137,7 +137,7 @@ impl PlannerStmtCtx for StmtContext {
 
     fn get_mpp_store_count(&self) -> Result<usize, String> {
         self.txn_store()
-            .and_then(|store| store.mpp_client())
+            .and_then(|store| store.get_mpp_client())
             .ok_or_else(|| "the store has no MPP client".to_owned())?
             .get_mpp_store_count()
     }

@@ -742,7 +742,7 @@ mod tests {
             _arguments: &[SqlArg<'_>],
         ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
             // Go `execRows`' `ExecOptionUseCurSession`.
-            assert!(tidb_sqlexec::exec_option(options).use_cur_session);
+            assert!(tidb_sqlexec::get_exec_option(options).use_cur_session);
             self.statements.lock().unwrap().push(sql.to_owned());
             Ok((self.rows.clone(), Vec::new()))
         }

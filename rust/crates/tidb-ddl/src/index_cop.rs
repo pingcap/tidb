@@ -68,7 +68,7 @@ pub fn new_reorg_cop_context(
         .with_expr_pushdown_blacklist(blacklist);
     let push_down_flags = tidb_stmtctx::statement_pushdown::push_down_flags_with_type_flags_and_err_levels(
         eval.type_flags(),
-        LevelMap::strict().with_level(ErrGroup::DividedByZero, eval.division_by_zero_level()),
+        LevelMap::strict().with_err_group_level(ErrGroup::DividedByZero, eval.division_by_zero_level()),
     );
     new_cop_context(Arc::new(ExprContext::new(Arc::new(eval))), push_down_flags, table_info, all_index_info, request_source)
         .map_err(|error| cop_context_error(&error))

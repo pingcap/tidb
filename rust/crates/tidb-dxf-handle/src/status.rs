@@ -61,7 +61,7 @@ pub fn get_busy_nodes(
 ) -> Result<Vec<tidb_dxf::schstatus::Node>> {
     let mut owner_id = String::new();
     manager.with_new_session(&mut |se| {
-        let owner = se.sql_server().get_ddl_owner_mgr()
+        let owner = se.get_sql_server().get_ddl_owner_mgr()
             .ok_or_else(|| tidb_dxf_storage::StorageError::Other("DDL owner manager is not initialized".into()))?;
         owner_id = owner.get_owner_id(ctx).map_err(tidb_dxf_storage::StorageError::Other)?;
         Ok(())

@@ -756,7 +756,7 @@ impl TraceContext {
     }
 
     /// Go `TraceInfoFromContext`.
-    pub fn trace_info(&self) -> Option<&TraceInfo> {
+    pub fn trace_info_from_context(&self) -> Option<&TraceInfo> {
         self.trace_info.as_deref()
     }
 
@@ -1320,16 +1320,16 @@ mod tests {
     #[test]
     fn trace_info_round_trips_through_the_context() {
         let context = TraceContext::background();
-        assert!(context.trace_info().is_none());
+        assert!(context.trace_info_from_context().is_none());
         // A nil info leaves the context untouched.
-        assert!(context.context_with_trace_info(None).trace_info().is_none());
+        assert!(context.context_with_trace_info(None).trace_info_from_context().is_none());
 
         let context = context.context_with_trace_info(Some(Arc::new(TraceInfo {
             connection_id: 12345,
             session_alias: "alias1".to_owned(),
             trace_id: Vec::new(),
         })));
-        let info = context.trace_info().unwrap();
+        let info = context.trace_info_from_context().unwrap();
         assert_eq!(info.connection_id, 12345);
         assert_eq!(info.session_alias, "alias1");
     }

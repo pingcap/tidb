@@ -70,8 +70,8 @@ pub fn process_chunk_with_writer(
     let to = DeliverTo { logger, disk_quota_lock: &ti.disk_quota_lock, data_writer, index_writer };
     if ti.controller.plan.data_source_type == "query" {
         let chunk_ch = ti.selected_chunk_ch().ok_or_else(|| "the import has no query source".to_owned())?;
-        return ChunkProcessor::new_query(chunk_ch, &mut encoder, ti.key_space(), to, collector).process(ctx, group_checksum);
+        return ChunkProcessor::new_query(chunk_ch, &mut encoder, ti.get_key_space(), to, collector).process(ctx, group_checksum);
     }
     let mut parser = ti.controller.get_parser(ctx, chunk)?;
-    ChunkProcessor::new_file(parser.as_mut(), &mut encoder, ti.key_space(), chunk, to, collector).process(ctx, group_checksum)
+    ChunkProcessor::new_file(parser.as_mut(), &mut encoder, ti.get_key_space(), chunk, to, collector).process(ctx, group_checksum)
 }

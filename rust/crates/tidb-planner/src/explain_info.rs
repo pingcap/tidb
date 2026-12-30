@@ -82,9 +82,9 @@ impl OperatorExplainer<'_> {
             // `PhysicalApply` embeds `PhysicalHashJoin`.
             PhysicalPlan::Apply(apply) => self.hash_join_explain_info(&apply.hash_join, false, &mut out),
             PhysicalPlan::MergeJoin(join) => self.merge_join_explain_info(join, false, &mut out),
-            PhysicalPlan::IndexJoin(join) => self.index_join_explain_info_internal(join, false, &mut out),
+            PhysicalPlan::IndexJoin(join) => self.explain_info_internal(join, false, &mut out),
             PhysicalPlan::IndexHashJoin(join) => {
-                self.index_join_explain_info_internal(&join.physical_index_join, false, &mut out);
+                self.explain_info_internal(&join.physical_index_join, false, &mut out);
             }
             PhysicalPlan::HashAgg(agg) => {
                 self.agg_explain_info(&agg.base, &agg.agg_funcs, &agg.group_by_items, false, &mut out);
@@ -199,9 +199,9 @@ impl OperatorExplainer<'_> {
             PhysicalPlan::HashJoin(join) => self.hash_join_explain_info(join, true, out),
             PhysicalPlan::Apply(apply) => self.hash_join_explain_info(&apply.hash_join, true, out),
             PhysicalPlan::MergeJoin(join) => self.merge_join_explain_info(join, true, out),
-            PhysicalPlan::IndexJoin(join) => self.index_join_explain_info_internal(join, true, out),
+            PhysicalPlan::IndexJoin(join) => self.explain_info_internal(join, true, out),
             PhysicalPlan::IndexHashJoin(join) => {
-                self.index_join_explain_info_internal(&join.physical_index_join, true, out);
+                self.explain_info_internal(&join.physical_index_join, true, out);
             }
             PhysicalPlan::IndexReader(reader) => {
                 out.push_str("index:");
@@ -460,7 +460,7 @@ impl OperatorExplainer<'_> {
     }
 
     /// Go `PhysicalIndexJoin.ExplainInfoInternal`.
-    fn index_join_explain_info_internal(&self, join: &PhysicalIndexJoin, normalized: bool, out: &mut String) {
+    fn explain_info_internal(&self, join: &PhysicalIndexJoin, normalized: bool, out: &mut String) {
         out.push_str(join.join_type.string());
         if let Some(inner) = join.base.children().get(join.inner_child_idx) {
             out.push_str(", inner:");

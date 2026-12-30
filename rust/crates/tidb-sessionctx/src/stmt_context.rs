@@ -480,13 +480,13 @@ pub struct TiFlashServer {
 /// The TiFlash cluster as Go's fine-grained shuffle pass asks it.
 pub trait TiFlashClusterInfo: Send + Sync {
     /// Go `infoschema.GetTiFlashServerInfo`.
-    fn tiflash_server_info(&self) -> Result<Vec<TiFlashServer>, String>;
+    fn get_tiflash_server_info(&self) -> Result<Vec<TiFlashServer>, String>;
 
     /// Go `getTiFlashServerMinLogicalCores`: the fewest logical cores among
     /// `servers` (from `GlobalMPPServerInfoManager`, refreshing servers it
     /// does not know through their hardware info), or `None` when no
     /// server's count is known.
-    fn min_logical_cores(&self, servers: &[TiFlashServer]) -> Option<u64>;
+    fn get_tiflash_server_min_logical_cores(&self, servers: &[TiFlashServer]) -> Option<u64>;
 }
 
 /// Go `stmtctx.StatementContext`, in the part evaluation actually reads: the
@@ -2049,7 +2049,7 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
         *self.last_insert_id.write() = Some(id);
     }
 
-    fn hint_resource_group_name(&self) -> String {
+    fn get_hint_resource_group_name(&self) -> String {
         self.resource_group_name.to_string()
     }
 
@@ -2089,11 +2089,11 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
         self.sequence_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sequence_id, value);
     }
 
-    fn sequence_last_value(&self, sequence_id: i64) -> Option<i64> {
+    fn get_last_value(&self, sequence_id: i64) -> Option<i64> {
         self.sequence_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&sequence_id).copied()
     }
 
-    fn get_or_store_stmt_safe_ts(&self, min_safe_ts: u64) -> u64 {
+    fn get_or_store_stmt_cache(&self, min_safe_ts: u64) -> u64 {
         *self.stmt_safe_ts.get_or_init(|| min_safe_ts)
     }
 
@@ -2624,7 +2624,7 @@ pub struct StmtVars {
     pub slow_query_file: Arc<str>,
     /// Go `SessionVars.EnableStableResultMode`
     /// (`tidb_enable_ordered_result_mode`); see
-    /// [`StmtContext::stable_result_mode`].
+    /// [`StmtContext::check_stable_result_mode`].
     pub enable_stable_result_mode: bool,
     /// Go master `EnableTiKVShortCircuitExpression` (bb80c86a127): the
     /// session's `tidb_enable_tikv_short_circuit_expression` at
@@ -4778,7 +4778,7 @@ impl StmtContext {
     /// `ResultReorder`, and `TryFastPlan` declines because that rule has not
     /// shaped a fast plan.
     #[must_use]
-    pub fn stable_result_mode(&self) -> bool {
+    pub fn check_stable_result_mode(&self) -> bool {
         self.vars.enable_stable_result_mode
             && !matches!(
                 self.statement_class,
@@ -4896,7 +4896,7 @@ impl StmtContext {
     /// allocator, handed to the session's writer. Nothing happens without an
     /// installed allocator and slot.
     pub fn new_result_write_chunk(&self, fields: &[tidb_datatype::FieldType]) {
-        let (Some(allocator), Some(slot)) = (self.chunk_allocator(), &self.result_write_chunk) else {
+        let (Some(allocator), Some(slot)) = (self.get_chunk_allocator(), &self.result_write_chunk) else {
             return;
         };
         let (init_cap, max_chunk_size) = self.executor_chunk_sizes();
@@ -4908,7 +4908,7 @@ impl StmtContext {
     /// is built: the installed allocator while valid, else none (Go's
     /// `NewEmptyAllocator`, plain `chunk.New`).
     #[must_use]
-    pub fn chunk_allocator(&self) -> Option<Arc<dyn tidb_chunk::alloc::Allocator>> {
+    pub fn get_chunk_allocator(&self) -> Option<Arc<dyn tidb_chunk::alloc::Allocator>> {
         self.chunk_allocator
             .clone()
             .filter(|_| self.is_alloc_valid())
@@ -5360,7 +5360,7 @@ impl StmtContext {
 
     /// Go `SessionVars.GetEnablePseudoForOutdatedStats`.
     #[must_use]
-    pub fn enable_pseudo_for_outdated_stats(&self) -> bool {
+    pub fn get_enable_pseudo_for_outdated_stats(&self) -> bool {
         self.vars.enable_pseudo_for_outdated_stats
     }
 
@@ -5391,7 +5391,7 @@ impl StmtContext {
 
     /// Go `SessionVars.GetAllowPreferRangeScan()`.
     #[must_use]
-    pub fn allow_prefer_range_scan(&self) -> bool {
+    pub fn get_allow_prefer_range_scan(&self) -> bool {
         self.vars.prefer_range_scan
     }
 
@@ -5547,7 +5547,7 @@ impl StmtContext {
     /// Go `execdetails.RUV2MetricsFromContext`: the statement's RU v2
     /// metrics, when the statement records them.
     #[must_use]
-    pub fn ruv2_metrics(&self) -> Option<&Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
+    pub fn ruv2_metrics_from_context(&self) -> Option<&Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
         self.ruv2_metrics.as_ref()
     }
 
@@ -6793,7 +6793,7 @@ impl StmtContext {
         mut plan: ProcessPlanInfo,
         execution_started: Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)>,
     ) {
-        plan.max_execution_time = self.statement_max_execution_time_ms();
+        plan.max_execution_time = self.get_max_execution_time();
         plan.execution_started = execution_started;
         // Go's slow log reads `StmtCtx.GetUsedStatsInfo(false)` and
         // `StmtCtx.IsSyncStatsFailed` after execution; planning is what
@@ -7596,7 +7596,7 @@ impl StmtContext {
     }
 
     /// Sets the statement's transactional DML budget (see
-    /// [`Self::statement_max_execution_time_ms`]).
+    /// [`Self::get_max_execution_time`]).
     #[must_use]
     pub fn with_dml_max_execution_time(mut self, ms: u64, exempt: DmlTimeoutExempt) -> Self {
         self.dml_max_execution_time_ms = ms;
@@ -7610,7 +7610,7 @@ impl StmtContext {
     /// transactional DML; EXPLAIN ANALYZE DML commits before its result set
     /// is consumed and keeps none.
     #[must_use]
-    pub fn statement_max_execution_time_ms(&self) -> u64 {
+    pub fn get_max_execution_time(&self) -> u64 {
         if self.dml_max_execution_time_ms > 0
             && matches!(
                 self.statement_class,
@@ -8607,11 +8607,11 @@ impl tidb_tblctx::MutateContext for StmtContext {
         StmtContext::write_conversion_flags(self)
     }
 
-    fn update_delta_for_table(&self, physical_table_id: i64, delta: i64, count: i64) {
+    fn update_physical_table_delta(&self, physical_table_id: i64, delta: i64, count: i64) {
         StmtContext::update_delta_for_table(self, physical_table_id, delta, count);
     }
 
-    fn staged_writes(&self) -> &tidb_kv::staged_writes::StagedWrites {
+    fn get_mutate_buffers(&self) -> &tidb_kv::staged_writes::StagedWrites {
         StmtContext::staged_writes(self)
     }
 
@@ -8639,7 +8639,7 @@ impl tidb_tblctx::MutateContext for StmtContext {
         StmtContext::writes_untouched_indices(self)
     }
 
-    fn next_row_id_shard(&self, count: u64) -> u64 {
+    fn get_row_id_shard_generator(&self, count: u64) -> u64 {
         StmtContext::next_row_id_shard(self, count)
     }
 
@@ -8647,11 +8647,11 @@ impl tidb_tblctx::MutateContext for StmtContext {
         Some(&self.cells.reserved_row_id_alloc)
     }
 
-    fn tmp_table_max_size(&self) -> i64 {
+    fn get_temporary_table_size_limit(&self) -> i64 {
         StmtContext::tmp_table_max_size(self)
     }
 
-    fn row_encoding_config(&self) -> tidb_tblctx::RowEncodingConfig {
+    fn get_row_encoding_config(&self) -> tidb_tblctx::RowEncodingConfig {
         self.row_encoding_config
     }
 

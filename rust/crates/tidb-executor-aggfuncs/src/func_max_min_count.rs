@@ -294,7 +294,7 @@ impl MaxMinCountSliding {
     }
 
     /// Go `refreshCount4MaxMinCountSliding`.
-    fn refresh_count(pr: &mut PartialResult) {
+    fn refresh_count_4_max_min_count_sliding(pr: &mut PartialResult) {
         let p = partial::<PartialResult4MaxMinCount>(pr);
         let front = p.deque.as_ref().and_then(|deque| deque.items.front()).map(|front| (front.item.clone(), front.idxs.len()));
         (p.val, p.count) = match front {
@@ -334,7 +334,7 @@ impl AggFunc for MaxMinCountSliding {
         for (i, row) in rows_in_group.iter().enumerate() {
             self.enqueue(sctx, i as u64 + start, *row, pr)?;
         }
-        Self::refresh_count(pr);
+        Self::refresh_count_4_max_min_count_sliding(pr);
         Ok(0)
     }
 
@@ -371,7 +371,7 @@ impl SlidingWindowAggFunc for MaxMinCountSliding {
         if last_start.wrapping_add(shift_start) >= 1 {
             Self::deque(pr).dequeue(last_start.wrapping_add(shift_start) - 1);
         }
-        Self::refresh_count(pr);
+        Self::refresh_count_4_max_min_count_sliding(pr);
         Ok(())
     }
 }

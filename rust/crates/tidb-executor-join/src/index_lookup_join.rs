@@ -857,7 +857,7 @@ impl<C: Columns> IndexTaskShared<C> {
             for row_idx in 0..num_rows {
                 let row = chk.get_row(row_idx);
                 let selected = outer.outer_matched(RowPtr::new(chk_idx as u32, row_idx as u32));
-                let hash_key = if selected { self.construct_datum_hash_key(row)? } else { None };
+                let hash_key = if selected { self.construct_datum_lookup_key(row)? } else { None };
                 let Some(hash_key) = hash_key else {
                     encoded.append_null(0);
                     continue;
@@ -928,7 +928,7 @@ impl<C: Columns> IndexTaskShared<C> {
     /// one that changes the value looks nothing up (`None`), and neither does
     /// an invalid datetime. Truncation into an ENUM or SET keeps the converted
     /// value, as Go's `ErrTruncated` exception does.
-    fn construct_datum_hash_key(&self, row: Row<'_>) -> Result<Option<Vec<Datum>>, ExecError> {
+    fn construct_datum_lookup_key(&self, row: Row<'_>) -> Result<Option<Vec<Datum>>, ExecError> {
         let (outer_ctx, inner_ctx) = (&self.outer_ctx, &self.inner_ctx);
         let mut hash_key = Vec::with_capacity(outer_ctx.hash.cols.len());
         for (i, &hash_col) in outer_ctx.hash.cols.iter().enumerate() {

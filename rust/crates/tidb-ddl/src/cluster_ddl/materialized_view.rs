@@ -1229,7 +1229,7 @@ pub(crate) fn check_drop_materialized_view_log_has_no_dependent_mvs(
 }
 
 /// Go `buildCreateMaterializedViewLogPurgeInfoUpsertSQL`.
-fn create_materialized_view_log_purge_info_upsert_sql(mlog_id: i64, next: Option<i64>, should_update: bool) -> String {
+fn build_create_materialized_view_log_purge_info_upsert_sql(mlog_id: i64, next: Option<i64>, should_update: bool) -> String {
     let next = next.map_or_else(|| "NULL".to_owned(), |next| next.to_string());
     if should_update {
         format!(
@@ -1241,7 +1241,7 @@ fn create_materialized_view_log_purge_info_upsert_sql(mlog_id: i64, next: Option
 }
 
 /// Go `convertCreateMaterializedViewLogPurgeInfoTableNotExistsErr`.
-fn convert_purge_info_table_not_exists(error: tidb_terror::MysqlError) -> DdlPlanError {
+fn convert_create_materialized_view_log_purge_info_table_not_exists_err(error: tidb_terror::MysqlError) -> DdlPlanError {
     if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) {
         return DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
             "create materialized view log: required system table mysql.tidb_mlog_purge_info does not exist".into(),
@@ -1313,16 +1313,16 @@ fn upsert_create_materialized_view_log_purge_info(
         },
     )
     .map_err(DdlPlanError::from_mysql_error)?;
-    let sql = create_materialized_view_log_purge_info_upsert_sql(mlog.id, next, should_update);
+    let sql = build_create_materialized_view_log_purge_info_upsert_sql(mlog.id, next, should_update);
     let mut result = execute_job_sql(txn, &sql, "mlog-purge-info-upsert");
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockInsertMLogPurgeTableNotExists").is_some_and(|value| value.bool()) {
         result = Err(system_table_not_exists("tidb_mlog_purge_info"));
     }
-    result.map_err(convert_purge_info_table_not_exists)
+    result.map_err(convert_create_materialized_view_log_purge_info_table_not_exists_err)
 }
 
 /// Go `deleteMaterializedViewLogPurgeInfos`: a missing table deletes nothing.
-pub(crate) fn delete_materialized_view_log_purge_info(txn: &JobTxn<'_>, mlog_id: i64) -> Result<(), DdlPlanError> {
+pub(crate) fn delete_materialized_view_log_purge_infos(txn: &JobTxn<'_>, mlog_id: i64) -> Result<(), DdlPlanError> {
     let sql = format!("DELETE FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID IN ({mlog_id})");
     let mut result = execute_job_sql(txn, &sql, "mlog-purge-info-delete");
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewLogPurgeInfoTableNotExists")
@@ -1566,7 +1566,7 @@ fn rollback_create_materialized_view_log(
         meta.drop_table_or_view(schema_id, table_id).map_err(|error| job_meta_error(&meta, error))?;
         meta.auto_ids(schema_id, table_id).delete().map_err(|error| job_meta_error(&meta, error))?;
     }
-    delete_materialized_view_log_purge_info(txn, table_id)?;
+    delete_materialized_view_log_purge_infos(txn, table_id)?;
     // Go: the rollback diff needs RollbackDone (`SetSchemaDiffForCreateTable`
     // answers `OldTableID`); a failed update leaves the job retryable.
     let (prev_state, prev_schema_state) = (active.job.state, active.job.schema_state);
@@ -3704,7 +3704,7 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
             "github.com/pingcap/tidb/pkg/ddl/mViewOutOfPlaceBeforeRetireMLog",
             &mut args.old_mlog_id.clone(),
         );
-        delete_materialized_view_log_purge_info(txn, args.old_mlog_id)?;
+        delete_materialized_view_log_purge_infos(txn, args.old_mlog_id)?;
         upsert_create_materialized_view_log_purge_info(txn, &active.job.schema_name.to_string(), replacement)?;
         {
             let meta = txn.meta();

@@ -430,7 +430,7 @@ impl BasePlan {
 
     /// Go `Plan.GetNoncacheableReason()`.
     #[must_use]
-    pub fn noncacheable_reason(&self) -> &str {
+    pub fn get_noncacheable_reason(&self) -> &str {
         &self.noncacheable_reason
     }
 
@@ -738,10 +738,10 @@ mod tests {
     #[test]
     fn noncacheable_reason_keeps_the_first_writer() {
         let mut base = BasePlan::with_id(7, "Projection", 0);
-        assert_eq!(base.noncacheable_reason(), "");
+        assert_eq!(base.get_noncacheable_reason(), "");
         base.set_noncacheable_reason("uses now()");
         base.set_noncacheable_reason("second reason");
-        assert_eq!(base.noncacheable_reason(), "uses now()");
+        assert_eq!(base.get_noncacheable_reason(), "uses now()");
     }
 
     #[test]

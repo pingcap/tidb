@@ -676,7 +676,7 @@ impl KvTableBackfill for TableCommon {
         cast_context: &dyn tidb_tblctx::MutateContext,
     ) -> Result<ReorgBatch, KvTableError> {
         let target = self
-            .deletable_columns()
+            .deletable_cols()
             .get(changing)
             .filter(|column| column.read().state != tidb_model::SchemaState::PUBLIC)
             .ok_or_else(|| {
@@ -696,7 +696,7 @@ impl KvTableBackfill for TableCommon {
         let zone = decode_context.zone().clone();
         let decoder = self.row_decoder_writable(decode_context)?;
         let types: std::collections::BTreeMap<i64, tidb_datatype::FieldType> = self
-            .deletable_columns()
+            .deletable_cols()
             .iter()
             .filter(|column| column.read().state != tidb_model::SchemaState::PUBLIC)
             .map(|column| (column.read().id, column.read().field_type.clone()))
@@ -796,9 +796,9 @@ impl KvTableBackfill for TableCommon {
             // `rowMap` holds only the existing columns), so it keeps reading
             // its origin default.
             let mut write_row = public_row;
-            write_row.resize(self.deletable_columns().len(), tidb_datatype::Datum::Null);
+            write_row.resize(self.deletable_cols().len(), tidb_datatype::Datum::Null);
             let mut absent = Vec::new();
-            for (offset, column) in self.deletable_columns().iter().enumerate() {
+            for (offset, column) in self.deletable_cols().iter().enumerate() {
                 if column.read().state == tidb_model::SchemaState::PUBLIC {
                     continue;
                 }
@@ -815,7 +815,7 @@ impl KvTableBackfill for TableCommon {
             // the worker started.
             let row_encoding = tidb_tblctx::RowEncodingConfig {
                 is_row_level_checksum_enabled: checksum_needed,
-                row_format_v2: cast_context.row_encoding_config().row_format_v2,
+                row_format_v2: cast_context.get_row_encoding_config().row_format_v2,
             };
             let encoded = self.encode_row_value_omitting(&write_row, &absent, &zone, row_encoding, &handle)?;
             store.set(Key::from_bytes(key), encoded)?;

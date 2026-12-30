@@ -24,7 +24,7 @@ use tidb_planner_core_operator_logicalop::{
 };
 use tidb_planner_core_base::PlanError;
 
-use tidb_planner_core_operator_logicalop::plan_context::{conds_to_table_dual, LogicalOptRule, RuleContext};
+use tidb_planner_core_operator_logicalop::plan_context::{conds_2_table_dual, LogicalOptRule, RuleContext};
 use crate::rule_predicate_simplification::apply_predicate_simplification;
 
 // Go `resolveOptimizeHint` keeps a hint for a partition when one of its
@@ -265,7 +265,7 @@ fn make_children(
     }
     // Report once per table reference after each child has resolved its own paths.
     if skip_scan_hint_unavailable {
-        let warning = source.unavailable_skip_scan_hint();
+        let warning = source.warn_unavailable_skip_scan_hint();
         if let Some(sink) = ctx.hint_warning_sink {
             sink.set_hint_warning(&warning);
         }
@@ -312,7 +312,7 @@ fn prune_data_source(
     source.pushed_down_conds =
         apply_predicate_simplification(ctx, source.pushed_down_conds.into(), false, None).into();
     source.all_conds = apply_predicate_simplification(ctx, source.all_conds.into(), false, None).into();
-    if let Some(dual) = conds_to_table_dual(
+    if let Some(dual) = conds_2_table_dual(
         ctx,
         &source.all_conds,
         source.base.base.schema(),

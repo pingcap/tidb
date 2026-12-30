@@ -1399,7 +1399,7 @@ fn arm_greedy_output_rows_round(context: &RuleContext<'_>, nodes: &[Node]) -> Re
             );
             if context.eval_context.enable_alternative_logical_plans() {
                 if let Some(signals) = context.eval_context.alternative_logical_plan_signals() {
-                    signals.mark_greedy_output_rows();
+                    signals.mark_alternative_logical_plan_greedy_output_rows();
                 }
             }
             return Ok(());

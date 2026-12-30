@@ -426,7 +426,7 @@ fn restore_hint_tables(out: &mut String, tables: &[HintTable], style: HintStyle)
 
 /// Go `LeadingList.RestoreWithQB`: the hint's query block goes to the first
 /// table, however deep.
-fn restore_leading_elements(
+fn restore_with_qb(
     out: &mut String,
     elements: &[LeadingElement],
     mut qb_name: Option<&str>,
@@ -443,7 +443,7 @@ fn restore_leading_elements(
             }
             LeadingElement::Group(group) => {
                 out.push('(');
-                restore_leading_elements(out, group, qb_name.take(), style);
+                restore_with_qb(out, group, qb_name.take(), style);
                 out.push(')');
             }
         }
@@ -571,7 +571,7 @@ impl Hint {
             HintKind::Leading { elements, .. } => {
                 let on_table = first_leading_table(elements).is_some_and(|table| table.qb_name.is_some());
                 let qb_name = qb_name.filter(|_| !on_table);
-                return restore_leading_elements(out, elements, qb_name, style);
+                return restore_with_qb(out, elements, qb_name, style);
             }
             // These hints end right after the query block.
             HintKind::Nullary { .. } | HintKind::Tables { .. }

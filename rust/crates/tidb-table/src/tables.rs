@@ -1060,7 +1060,7 @@ impl TableCommon {
     /// Go `DeletableCols()`: every column, Go `TableCommon.Columns`, in
     /// `TableInfo.Columns` order. A column's position is its offset.
     #[must_use]
-    pub fn deletable_columns(&self) -> &[crate::column::Column] {
+    pub fn deletable_cols(&self) -> &[crate::column::Column] {
         &self.columns
     }
 
@@ -1629,7 +1629,7 @@ impl TableCommon {
     /// routed the read to, or the unpartitioned table; `None` when a
     /// partitioned table's read is not routed to one partition.
     #[must_use]
-    pub fn routed_physical_id(&self) -> Option<i64> {
+    pub fn get_phys_id(&self) -> Option<i64> {
         match (self.read_partitions.as_deref(), &self.partition) {
             (Some(&[routed]), _) => Some(routed),
             (None, None) => Some(self.table_id),
@@ -1658,7 +1658,7 @@ impl TableCommon {
             ),
             Some(_) => None,
             None => {
-                let physical_id = self.routed_physical_id()?;
+                let physical_id = self.get_phys_id()?;
                 Some(
                     handles
                         .iter()
@@ -2325,7 +2325,7 @@ impl TableCommon {
                 &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[]),
             )));
         }
-        let shard = ctx.map_or(0, |ctx| ctx.next_row_id_shard(n) as i64);
+        let shard = ctx.map_or(0, |ctx| ctx.get_row_id_shard_generator(n) as i64);
         let format = ShardIdFormat::of_row_id(shard_bits);
         Ok((format.compose(shard, base), format.compose(shard, max)))
     }
@@ -2750,11 +2750,11 @@ impl TableCommon {
     /// Go `VisibleCols()`: the columns a user can name or see (Go `Cols()`
     /// without the `Hidden` ones), with their offsets in [`Self::columns`].
     #[must_use]
-    pub fn visible_columns(&self) -> Vec<(usize, &crate::column::Column)> {
+    pub fn visible_cols(&self) -> Vec<(usize, &crate::column::Column)> {
         self.visible_offsets.iter().map(|offset| (*offset, &self.public_columns[*offset])).collect()
     }
 
-    /// [`Self::visible_columns`] as shared `(name, type)` pairs.
+    /// [`Self::visible_cols`] as shared `(name, type)` pairs.
     pub fn visible_column_list(&self) -> Arc<[(String, tidb_datatype::FieldType)]> {
         Arc::clone(self.derived.visible_column_list.get_or_init(|| {
             self.visible_offsets
@@ -2784,7 +2784,7 @@ impl TableCommon {
         self.derived.source_columns.get_or_init(|| Arc::new(build()))
     }
 
-    /// The offsets of [`Self::visible_columns`].
+    /// The offsets of [`Self::visible_cols`].
     #[must_use]
     pub fn visible_offsets(&self) -> &[usize] {
         &self.visible_offsets
@@ -3573,7 +3573,7 @@ impl TableCommon {
             None
         };
         if let Some(handler) = &temporary {
-            if handler.get_committed_size() + handler.get_dirty_size() > ctx.tmp_table_max_size() {
+            if handler.get_committed_size() + handler.get_dirty_size() > ctx.get_temporary_table_size_limit() {
                 return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
                     &crate::table_errors::ERR_TEMP_TABLE_FULL
                         .gen_with_stack_by_args(&[self.name().into()]),
@@ -3673,7 +3673,7 @@ impl TableCommon {
             };
             let row_encoding = stats_ctx.map_or_else(
                 tidb_tblctx::RowEncodingConfig::default,
-                tidb_tblctx::MutateContext::row_encoding_config,
+                tidb_tblctx::MutateContext::get_row_encoding_config,
             );
             let value = self.encode_row_value(row, &zone, row_encoding, &handle)?;
             // The presumption goes with the encoded write: a failed encode
@@ -3684,7 +3684,7 @@ impl TableCommon {
             }
             let pessimistic = stats_ctx.is_some_and(|ctx| ctx.pessimistic_transaction());
             if let Some(stats_ctx) = stats_ctx {
-                stats_ctx.staged_writes().note_table(self.table_id);
+                stats_ctx.get_mutate_buffers().note_table(self.table_id);
             }
             let create_idx_opt = opt.get_create_idx_opt();
             store
@@ -3722,7 +3722,7 @@ impl TableCommon {
             Ok(())
         })?;
         if let Some(stats_ctx) = stats_ctx {
-            stats_ctx.update_delta_for_table(physical_id, 1, 1);
+            stats_ctx.update_physical_table_delta(physical_id, 1, 1);
         }
         Ok(handle)
     }
@@ -3780,7 +3780,7 @@ impl TableCommon {
     /// Go `NewRowDecoder`: the decoder that writes a stored row's `outputs`
     /// (column offsets, or `None` for `_tidb_rowid`) into a chunk; `None`
     /// when one is a virtual column, whose value needs the row.
-    pub fn chunk_decoder(&self, outputs: Box<[Option<usize>]>) -> Option<ChunkDecoder> {
+    pub fn new_row_decoder(&self, outputs: Box<[Option<usize>]>) -> Option<ChunkDecoder> {
         #[cfg(any(test, feature = "test-util"))]
         CHUNK_DECODERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let virtual_column = |offset: &usize| {
@@ -3932,8 +3932,8 @@ impl TableCommon {
             self.check_row_constraint_with_datum(new_data, ctx)?;
             self.rebuild_update_record_indices(store, old_data, new_data, handle, physical_id, &zone, opt, ctx)?;
             let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()));
-            let value = self.encode_row_value(new_data, &zone, ctx.row_encoding_config(), handle)?;
-            ctx.staged_writes().note_table(self.table_id);
+            let value = self.encode_row_value(new_data, &zone, ctx.get_row_encoding_config(), handle)?;
+            ctx.get_mutate_buffers().note_table(self.table_id);
             // Go `updateRecordForceAssertNotExist`: "Assert the key doesn't
             // exist while it actually exists", on a client connection.
             let assertion = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/updateRecordForceAssertNotExist").is_some()
@@ -3950,7 +3950,7 @@ impl TableCommon {
             }
             Ok(())
         })?;
-        ctx.update_delta_for_table(physical_id, 0, 1);
+        ctx.update_physical_table_delta(physical_id, 0, 1);
         Ok(())
     }
 
@@ -4052,7 +4052,7 @@ impl TableCommon {
         let row = write_row.as_deref().unwrap_or(row);
         Self::with_staging(store, |sh| {
             let zone = ctx.session_zone();
-            ctx.staged_writes().note_table(self.table_id);
+            ctx.get_mutate_buffers().note_table(self.table_id);
             self.remove_row_data(store, physical_id, handle, ctx)?;
             self.remove_row_indices(store, row, handle, physical_id, &zone, ctx.connection_id())?;
             mutation_checker::inject_mutation_error(physical_id, store, sh)?;
@@ -4062,7 +4062,7 @@ impl TableCommon {
             }
             Ok(())
         })?;
-        ctx.update_delta_for_table(physical_id, -1, 1);
+        ctx.update_physical_table_delta(physical_id, -1, 1);
         Ok(())
     }
 
@@ -4256,7 +4256,7 @@ pub fn hypo_kv_indexes(
     let hypo_table = info.and_then(|info| {
         crate::table_from_meta::table_from_meta(&info, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
     });
-    let columns = hypo_table.as_ref().unwrap_or(table).deletable_columns();
+    let columns = hypo_table.as_ref().unwrap_or(table).deletable_cols();
     indexes
         .into_iter()
         .filter_map(|index| crate::table_from_meta::kv_index(&tidb_model::GoShared::new(index), columns).ok())

@@ -145,7 +145,7 @@ impl Session {
 
     /// Go `StatementContext.GetResultRowsCount`: the rows the statement's
     /// plan produced. An EXPLAIN's plan is its `Explain`, which has none.
-    fn result_rows_count(&self) -> i64 {
+    fn get_result_rows_count(&self) -> i64 {
         let cell = self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if cell.in_explain {
             return 0;
@@ -945,7 +945,7 @@ impl Session {
             (Ok(StatementCompletion::Rows(Some(rows))), Some(observation)) if observation.label == "Select" => {
                 i64::try_from(*rows).unwrap_or(i64::MAX)
             }
-            _ => self.result_rows_count(),
+            _ => self.get_result_rows_count(),
         };
         let failure = result
             .as_ref()
@@ -1011,7 +1011,7 @@ impl Session {
                 row.warning_level() == tidb_context::WarningLevel::Error
                     && failure.as_ref().is_some_and(|failure| failure.text.ends_with(row.message()))
             });
-            self.publish_statement_observation(succeeded, affected_rows, self.result_rows_count(), failure);
+            self.publish_statement_observation(succeeded, affected_rows, self.get_result_rows_count(), failure);
             self.warnings.extend(error_row);
             self.mark_planless_statement(succeeded);
             self.refresh_process_status();
@@ -1972,7 +1972,7 @@ impl SessionStatementTagger {
 }
 
 impl tidb_kv::StatementTagger for SessionStatementTagger {
-    fn tag_builder(&self) -> tidb_kv::ResourceGroupTagBuilder {
+    fn get_resource_group_tagger(&self) -> tidb_kv::ResourceGroupTagBuilder {
         let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace_name);
         let mut digest = [0u8; 64];
         let len = self.plan_digest(&mut digest);

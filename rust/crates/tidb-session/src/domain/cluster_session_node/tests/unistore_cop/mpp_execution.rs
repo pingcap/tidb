@@ -2440,7 +2440,7 @@ fn test_tiflash_compute_dispatch_policy() {
     let which = "github.com/pingcap/tidb/pkg/store/copr/testWhichDispatchPolicy";
     for (connection_id, use_as) in [(2239, true), (2240, false)] {
         let _config = DisaggregatedTiFlash::update_global(use_as);
-        for p in tidb_tiflashcompute::DispatchPolicy::valid_names() {
+        for p in tidb_tiflashcompute::DispatchPolicy::get_valid_dispatch_policy() {
             rows(&mut session, &format!("set global tiflash_compute_dispatch_policy = '{p}';"));
             let mut tk1 = stack.factory.open_session(session_context(connection_id)).unwrap();
             rows(&mut tk1, "use test");

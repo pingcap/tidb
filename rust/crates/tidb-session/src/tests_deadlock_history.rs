@@ -48,7 +48,7 @@ impl Drop for ResetHistory {
 struct LazyInfo;
 
 impl StmtExecLazyInfo for LazyInfo {
-    fn original_sql(&self) -> String {
+    fn get_original_sql(&self) -> String {
         "select * from t where id = 1".to_owned()
     }
 
@@ -56,15 +56,15 @@ impl StmtExecLazyInfo for LazyInfo {
         Ok((String::new(), String::new()))
     }
 
-    fn binary_plan(&self) -> String {
+    fn get_binary_plan(&self) -> String {
         String::new()
     }
 
-    fn plan_digest(&self) -> String {
+    fn get_plan_digest(&self) -> String {
         String::new()
     }
 
-    fn binding_sql_and_digest(&self) -> (String, String) {
+    fn get_binding_sql_and_digest(&self) -> (String, String) {
         (String::new(), String::new())
     }
 }

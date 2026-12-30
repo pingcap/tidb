@@ -51,7 +51,7 @@ use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 
 /// Go `getPartitionInfoTypeNone`: the single partition a table that is not
 /// partitioned yet is seen as during ALTER TABLE ... PARTITION BY.
-fn partition_info_type_none() -> PartitionInfo {
+fn get_partition_info_type_none() -> PartitionInfo {
     PartitionInfo {
         partition_type: tidb_ast::PartitionType::NONE,
         enable: true,
@@ -104,7 +104,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             )))
             .into());
         }
-        let old = meta.get_partition_info().map_or_else(partition_info_type_none, |partition| partition.read().clone());
+        let old = meta.get_partition_info().map_or_else(get_partition_info_type_none, |partition| partition.read().clone());
         let mut new_meta = meta.clone_like_go();
         tidb_ddl_build::partition::build_table_partition_info(
             &self.context.metabuild_context(),
@@ -365,7 +365,7 @@ fn get_partition_index_role(part_info: &PartitionInfo, index_id: i64) -> Partiti
 /// on the table's own; a table without one gets `getPartitionInfoTypeNone`'s.
 fn update_reorg_partition_table_info(info: &mut TableInfo, part_info: &PartitionInfo) {
     if info.partition.is_none() {
-        let none = partition_info_type_none();
+        let none = get_partition_info_type_none();
         none.definitions.update(0, |definition| definition.id = info.id);
         info.partition = Some(GoShared::new(none));
     }

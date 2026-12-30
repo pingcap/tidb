@@ -100,7 +100,7 @@ impl DmlExec {
         Self {
             mem_tracker,
             max_chunk_size: ctx.executor_chunk_sizes().1,
-            alloc_pool: ctx.chunk_allocator(),
+            alloc_pool: ctx.get_chunk_allocator(),
             calls,
             runtime_stats,
             runtime_stats_source: ctx.executor_runtime_stats_source().cloned(),

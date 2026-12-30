@@ -427,8 +427,8 @@ impl ColumnResolver for SchemaNameResolver<'_> {
     fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
         self.base.comparison_context()
     }
-    fn default_collation_for_utf8mb4(&self) -> String {
-        self.base.default_collation_for_utf8mb4()
+    fn get_default_collation_for_utf8mb4(&self) -> String {
+        self.base.get_default_collation_for_utf8mb4()
     }
     fn masking_sources(&self) -> Option<&crate::substitute_source::SubstituteSources> {
         self.base.masking_sources()

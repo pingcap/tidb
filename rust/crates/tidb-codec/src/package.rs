@@ -34,7 +34,7 @@ use crate::bytes::with_decoded_bytes;
 use crate::decimal::decode_packed_decimal;
 use crate::{
     decode_compact_bytes, decode_float, decode_int, decode_one, decode_uint, decode_uvarint, decode_varint,
-    encode_decimal_fixed, encode_float, encode_int, encode_uint, encode_varint, peek_json_len, CodecError,
+    encode_decimal_fixed, encode_float, encode_int, encode_uint, encode_varint, peek_bytes_as_json, CodecError,
     BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG, INT_FLAG, JSON_FLAG,
     NIL_FLAG, UINT_FLAG, UVARINT_FLAG, VARINT_FLAG, VECTOR_FLOAT32_FLAG,
 };
@@ -775,7 +775,7 @@ fn decode_chunk_value<'a, TZ: TimeZone>(
             with_decoded_bytes(payload, |bytes| output.append_bytes(column, bytes))
         }
         [JSON_FLAG, payload @ ..] => {
-            let length = peek_json_len(payload)?;
+            let length = peek_bytes_as_json(payload)?;
             let (encoded, remain) = payload.split_at_checked(length).ok_or(CodecError::InsufficientBytes)?;
             let layout = match (encoded.first(), decoder) {
                 (Some(&JSON_TYPE_CODE_OBJECT), Some(decoder)) => {

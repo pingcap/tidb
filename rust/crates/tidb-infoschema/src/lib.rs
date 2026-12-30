@@ -1173,7 +1173,7 @@ impl TableEntry {
     pub fn column_list(&self) -> Vec<(String, FieldType)> {
         match self {
             TableEntry::Kv(kv) => kv
-                .visible_columns()
+                .visible_cols()
                 .into_iter()
                 .map(|(_, column)| {
                     let column = column.read();

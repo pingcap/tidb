@@ -386,7 +386,7 @@ impl ImportScheduler {
     /// Go `checkImportTableEmpty` (`ddl.CheckImportIntoTableIsEmpty`).
     fn check_import_table_empty(&self, _ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
         let table = meta.plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?;
-        let empty = self.store()?.table_is_empty(table).map_err(plain)?;
+        let empty = self.store()?.check_import_into_table_is_empty(table).map_err(plain)?;
         if empty {
             return Ok(());
         }
@@ -445,7 +445,7 @@ impl ImportScheduler {
     }
 
     /// Go `switchTableMode2NormalMode`: a failure is only logged.
-    fn switch_table_mode_to_normal(&self, ctx: &Context, meta: &TaskMeta, logger: &Logger) {
+    fn switch_table_mode_2_normal_mode(&self, ctx: &Context, meta: &TaskMeta, logger: &Logger) {
         if tidb_config_kerneltype::is_next_gen() {
             return;
         }
@@ -460,7 +460,7 @@ impl ImportScheduler {
             ..Default::default()
         };
         let result = self.base.with_new_txn(ctx, &mut |se| {
-            se.sql_server()
+            se.get_sql_server()
                 .get_runtime()
                 .alter_table_mode(ctx, &target)
                 .map_err(tidb_dxf_storage::StorageError::Other)
@@ -714,7 +714,7 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
         done.extend(task.error.as_ref().map(zap_error));
         logger.info("task done", &done);
         let meta = TaskMeta::from_json(&task.meta)?;
-        self.switch_table_mode_to_normal(ctx, &meta, &logger);
+        self.switch_table_mode_2_normal_mode(ctx, &meta, &logger);
         if task.base.state == TASK_STATE_REVERTING {
             if let Some(error) = &task.error {
                 if tidb_dxf_storage::is_cancelled_err(Some(error.as_ref())) {

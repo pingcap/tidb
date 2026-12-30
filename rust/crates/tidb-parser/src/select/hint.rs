@@ -575,29 +575,29 @@ impl<'sql> HintParser<'sql> {
             }
             HintShape::UnsupportedNullary => {
                 self.query_block_opt();
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::UnsupportedJoinOrder => {
                 self.query_block_opt();
                 self.parse_table_list()?;
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::UnsupportedTables => {
                 self.parse_table_list_opt()?;
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::UnsupportedIndex => {
                 self.parse_index_list()?;
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::UnsupportedSubquery => {
                 self.query_block_opt();
                 self.skip_subquery_strategies()?;
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::Unknown => {
                 self.skip_unknown_arguments()?;
-                return Ok(self.unsupported(written));
+                return Ok(self.warn_unsupported_hint(written));
             }
             HintShape::Bare | HintShape::Storage | HintShape::Reserved => {
                 unreachable!("handled by the caller")
@@ -610,7 +610,7 @@ impl<'sql> HintParser<'sql> {
     }
 
     /// Go `warnUnsupportedHint`.
-    fn unsupported(&mut self, written: &str) -> Option<HintKind> {
+    fn warn_unsupported_hint(&mut self, written: &str) -> Option<HintKind> {
         self.warnings.push(HintDiagnostic::classed(
             &parser_errors::ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT,
             format!("Optimizer hint {written} is not supported by TiDB and is ignored"),

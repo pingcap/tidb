@@ -253,7 +253,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
                 .import_session_vars()
                 .get_global(tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS)
                 .unwrap_or_default(),
-            max_node_count_by_stores: tidb_dxf_importinto::import_store().map_or(0, |s| s.max_node_count_by_stores()),
+            max_node_count_by_stores: tidb_dxf_importinto::import_store().map_or(0, |s| s.calc_max_node_count_by_stores_num()),
         }
     }
 

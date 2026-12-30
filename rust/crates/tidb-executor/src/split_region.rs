@@ -79,13 +79,13 @@ pub fn split_region(
     let keys = match stmt.index.as_deref() {
         Some(index_name) if !index_name.is_empty() => {
             let (index, values) =
-                plan_index_split(stmt, index_name, table, table_name, &converter)?;
+                build_split_index_region(stmt, index_name, table, table_name, &converter)?;
             physical_ids(&meta, &stmt.partitions)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
                 index_split_keys(&meta, index, physical_id, &values, &zone, keys)
             })?
         }
         _ => {
-            let values = plan_table_split(stmt, table, &converter)?;
+            let values = build_split_table_region(stmt, table, &converter)?;
             let handle_cols = build_handle_cols_for_split(&meta)?;
             physical_ids(&meta, &stmt.partitions)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
                 table_split_keys(&meta, &handle_cols, physical_id, &values, &zone, keys)
@@ -165,7 +165,7 @@ enum SplitValues {
 }
 
 /// Go `buildSplitIndexRegion`.
-fn plan_index_split<'a>(
+fn build_split_index_region<'a>(
     stmt: &tidb_ast::SplitRegionStmt,
     index_name: &str,
     table: &'a TableCommon,
@@ -246,7 +246,7 @@ fn plan_index_split<'a>(
 }
 
 /// Go `buildSplitTableRegion` over `regionsplit.GetHandleColumnInfos`.
-fn plan_table_split(
+fn build_split_table_region(
     stmt: &tidb_ast::SplitRegionStmt,
     table: &TableCommon,
     converter: &ValueConverter<'_>,

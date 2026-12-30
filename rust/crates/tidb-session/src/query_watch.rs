@@ -170,7 +170,7 @@ impl Session {
     }
 
     /// Go `ExecDropQueryWatch`.
-    pub(crate) fn execute_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
+    pub(crate) fn exec_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
         let manager = self.runaway_manager()?;
         match &stmt.target {
             tidb_ast::QueryWatchRemoveTarget::ResourceGroup(name) => {

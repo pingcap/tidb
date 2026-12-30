@@ -428,7 +428,7 @@ impl Syncer {
 
     /// Go `InfoSyncer.getEtcdClientForMinStartTS`: unified GC uses the
     /// unprefixed handle; keyspace-level GC uses the domain's namespaced handle.
-    pub fn with_min_start_ts_etcd(mut self, client: Option<Arc<dyn EtcdOps>>) -> Self {
+    pub fn get_etcd_client_for_min_start_ts(mut self, client: Option<Arc<dyn EtcdOps>>) -> Self {
         self.min_start_ts_etcd = client;
         self
     }
@@ -1891,7 +1891,7 @@ mod tests {
             info.static_info.id = "minimum".into();
             let client: Arc<dyn EtcdOps> = if keyspace_level { scoped.clone() } else { unprefixed.clone() };
             let syncer = Syncer::new_with_status_endpoint_claim(info, Some(scoped.clone()), false)
-                .with_min_start_ts_etcd(Some(client));
+                .get_etcd_client_for_min_start_ts(Some(client));
             syncer.new_session_and_store_server_info().unwrap();
             syncer.store_min_start_ts(123).unwrap();
             let key = "/tidb/server/minstartts/minimum";

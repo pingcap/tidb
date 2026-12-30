@@ -398,7 +398,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
             _ => &statement,
         };
         let privilege_requests = self.collect_prepared_privileges(built, !need_reset)?;
-        self.check_table_privilege_requests(&privilege_requests)?;
+        self.check_prepared_priv(&privilege_requests)?;
         // The version PREPARE planned against, a stale read's included.
         let schema_version = if reads_stale {
             catalog.schema_version()

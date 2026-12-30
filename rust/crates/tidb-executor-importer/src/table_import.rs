@@ -959,7 +959,7 @@ impl TableImporter {
 
     /// Go `GetKeySpace`.
     #[must_use]
-    pub fn key_space(&self) -> &[u8] {
+    pub fn get_key_space(&self) -> &[u8] {
         &self.keyspace
     }
 

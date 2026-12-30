@@ -1512,7 +1512,7 @@ impl<'s> ClusterServerSession<'s> {
                 })
             }
             StatementRoute::FlushStatsDelta { objects, cluster, sql: restored } => {
-                self.observe_routed_write(sql, stmt, |node| node.run_flush_stats_delta(&objects, cluster, &restored))
+                self.observe_routed_write(sql, stmt, |node| node.execute_flush_stats_delta(&objects, cluster, &restored))
             }
             StatementRoute::StatsLock(statement) => {
                 self.observe_routed_write(sql, stmt, |node| node.run_stats_lock(&statement))
@@ -1876,7 +1876,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
             );
         }
         Ok(
-            tidb_ddl::cluster_ddl::flashback_cluster::flashback_cluster_job(
+            tidb_ddl::cluster_ddl::flashback_cluster::flashback_cluster(
                 flashback_ts,
                 &self.session.ddl_statement_context().with_ddl_query(sql),
             ),
@@ -2843,7 +2843,7 @@ impl tidb_sqlexec::RestrictedSqlExecutor for NodeRestrictedSql {
         tidb_sqlexec::SqlExecError,
     > {
         let sql = String::from_utf8(statement.original_text().to_vec())?;
-        self.run(context, &tidb_sqlexec::exec_option(options), &sql)
+        self.run(context, &tidb_sqlexec::get_exec_option(options), &sql)
     }
 
     fn exec_restricted_sql(
@@ -2859,7 +2859,7 @@ impl tidb_sqlexec::RestrictedSqlExecutor for NodeRestrictedSql {
         ),
         tidb_sqlexec::SqlExecError,
     > {
-        self.run(context, &tidb_sqlexec::exec_option(options), &sql_with_params(sql, arguments)?)
+        self.run(context, &tidb_sqlexec::get_exec_option(options), &sql_with_params(sql, arguments)?)
     }
 }
 

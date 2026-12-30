@@ -380,7 +380,7 @@ where
 
     /// Go `switchToNewSortPartition`: start a fresh run and point the spill
     /// action at it.
-    fn new_partition(&mut self, fields: &[FieldType]) -> SortPartition {
+    fn switch_to_new_sort_partition(&mut self, fields: &[FieldType]) -> SortPartition {
         let mut partition =
             SortPartition::new(fields.to_vec(), &self.tracker, self.memory.spill_storage());
         partition.set_small_spill_chunk_size_for_test(self.spill_chunk_size);
@@ -403,7 +403,7 @@ where
         build_key_columns(&self.keys.by_items)?;
 
         let fields: Vec<FieldType> = self.meta.ret_field_types().to_vec();
-        let mut current = self.new_partition(&fields);
+        let mut current = self.switch_to_new_sort_partition(&fields);
 
         loop {
             let mut chunk = self.child.new_chunk();
@@ -424,7 +424,7 @@ where
                     &self.memory,
                 )?;
                 self.partitions.push(current);
-                current = self.new_partition(&fields);
+                current = self.switch_to_new_sort_partition(&fields);
             }
             // With tmp storage off (or with a partition too small to be worth
             // a file), the action fell through to the cancellation, and this

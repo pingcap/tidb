@@ -53,7 +53,7 @@ fn session_vars(ctx: &dyn Columns) -> Result<std::sync::Arc<dyn tidb_expropt::Se
 
 /// Go `builtinCurrentResourceGroupSig.evalString`.
 pub(crate) fn current_resource_group(_: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    Ok(Datum::new_string_datum(session_vars(ctx)?.hint_resource_group_name().into_bytes()))
+    Ok(Datum::new_string_datum(session_vars(ctx)?.get_hint_resource_group_name().into_bytes()))
 }
 
 /// Go `builtinConnectionIDSig.evalInt`: `SessionVars.ConnectionID`.
@@ -171,7 +171,7 @@ unary_values! {
         let Some((sequence, vars)) = sequence_operator(path, ctx, tidb_mysql::SelectPriv, "SELECT")? else {
             return Ok(Datum::Null);
         };
-        Ok(vars.sequence_last_value(sequence.get_sequence_id()).map_or(Datum::Null, Datum::Int))
+        Ok(vars.get_last_value(sequence.get_sequence_id()).map_or(Datum::Null, Datum::Int))
     };
     /// Go `builtinGetParamStringSig.evalString`: the plan-cache parameter the
     /// integer selects, as a string; one `ToString` cannot render is NULL.
@@ -208,7 +208,7 @@ fn sequence_operator(
     if path.is_null() {
         return Ok(None);
     }
-    let path = crate::func::sequence_path(path)?;
+    let path = crate::func::get_schema_and_sequence(path)?;
     let (db, seq) = match path.as_slice() {
         [seq] => (ctx.current_database().unwrap_or_default(), seq.clone()),
         [leading @ .., seq] => (leading.join("."), seq.clone()),

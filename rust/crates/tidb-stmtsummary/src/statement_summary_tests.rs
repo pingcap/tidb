@@ -43,7 +43,7 @@ struct MockLazyInfo {
 }
 
 impl StmtExecLazyInfo for MockLazyInfo {
-    fn original_sql(&self) -> String {
+    fn get_original_sql(&self) -> String {
         self.original_sql.clone()
     }
 
@@ -54,15 +54,15 @@ impl StmtExecLazyInfo for MockLazyInfo {
         Ok((self.plan.clone(), self.hint_str.clone()))
     }
 
-    fn binary_plan(&self) -> String {
+    fn get_binary_plan(&self) -> String {
         self.bin_plan.clone()
     }
 
-    fn plan_digest(&self) -> String {
+    fn get_plan_digest(&self) -> String {
         self.plan_digest.clone()
     }
 
-    fn binding_sql_and_digest(&self) -> (String, String) {
+    fn get_binding_sql_and_digest(&self) -> (String, String) {
         (self.binding_sql.clone(), self.binding_digest.clone())
     }
 }
@@ -389,7 +389,7 @@ fn test_add_statement() {
         begin_time: now + 60,
         end_time: now + 1860,
         stats: StmtSummaryStats {
-            sample_sql: info1.lazy_info.original_sql(),
+            sample_sql: info1.lazy_info.get_original_sql(),
             sample_plan,
             index_names: info1.stmt_ctx.index_names.to_vec(),
             exec_count: 1,
@@ -872,7 +872,7 @@ fn test_add_statement() {
     // Test for plan too large
     info1.plan_digest = "plan_digest7".to_owned().into();
     let buf = "a".repeat(MAX_ENCODED_PLAN_SIZE_IN_BYTES.load(Ordering::SeqCst) + 1);
-    let original_sql = info1.lazy_info.original_sql();
+    let original_sql = info1.lazy_info.get_original_sql();
     info1.lazy_info = Box::leak(Box::new(MockLazyInfo {
         original_sql: original_sql.clone(),
         plan: buf,

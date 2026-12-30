@@ -124,7 +124,7 @@ pub fn with_retry_return_last_err(
 /// Go `FallBack2CreateTable`: a batch create that failed with
 /// `ErrInvalidDDLJob` falls back to creating tables one by one.
 #[must_use]
-pub fn fall_back_to_create_table(err: &(dyn std::error::Error + 'static)) -> bool {
+pub fn fall_back_2_create_table(err: &(dyn std::error::Error + 'static)) -> bool {
     errors::cause(err)
         .downcast_ref::<tidb_terror::TerrorError>()
         .is_some_and(|e| e.code().value() == tidb_errno::errcode::ErrInvalidDDLJob as isize)

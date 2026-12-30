@@ -79,7 +79,7 @@ pub struct Element {
 
 impl Element {
     /// Go `Element.EncodeElement`: the 5-byte type key then the id big-endian.
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode_element(&self) -> Vec<u8> {
         let mut bytes = vec![0; ELEMENT_LEN];
         let copied = self.type_key.len().min(ELEMENT_KEY_LEN);
         bytes[..copied].copy_from_slice(&self.type_key[..copied]);
@@ -102,7 +102,7 @@ impl Element {
     /// Go `meta.DecodeElement`.
     ///
     /// Go reads the id as a `uint64` and casts, so a negative id round-trips.
-    pub fn decode(bytes: &[u8]) -> Result<Self, ElementError> {
+    pub fn decode_element(bytes: &[u8]) -> Result<Self, ElementError> {
         if bytes.len() < ELEMENT_LEN {
             return Err(ElementError::Length(bytes.to_vec()));
         }

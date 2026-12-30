@@ -2015,12 +2015,12 @@ impl Session {
         self.commit_wait_group.lifecycle_hooks.clone()
     }
 
-    /// [`Self::set_last_txn_info_started`] for the store transaction a server
+    /// [`Self::set_last_txn_info_before_txn_end`] for the store transaction a server
     /// owns: Go `setLastTxnInfoBeforeTxnEnd` runs at the start of both
     /// `CommitTxn` and `RollbackTxn`, and only for a transaction that was
     /// activated.
     pub fn record_started_txn_info(&mut self, start_ts: u64) {
-        self.set_last_txn_info_started(start_ts);
+        self.set_last_txn_info_before_txn_end(start_ts);
     }
 
     /// Go `setLastTxnInfoBeforeTxnEnd` (`pkg/session/session.go:1056-1069`):
@@ -2031,7 +2031,7 @@ impl Session {
     /// Kept as its start timestamp and rendered when read: Go marshals the
     /// JSON at every statement that ends a transaction, though only a read of
     /// `@@tidb_last_txn_info` sees it.
-    pub(crate) fn set_last_txn_info_started(&mut self, start_ts: u64) {
+    pub(crate) fn set_last_txn_info_before_txn_end(&mut self, start_ts: u64) {
         self.vars.last_txn_info.set_started(start_ts);
     }
 
@@ -2805,7 +2805,7 @@ impl Session {
 
     /// Go `GetTxnWriteThroughputSLI`: returns the session's transaction-wide
     /// SLI accumulator.
-    pub fn txn_write_throughput_sli(&mut self) -> &mut tidb_sli::TxnWriteThroughputSli {
+    pub fn get_txn_write_throughput_sli(&mut self) -> &mut tidb_sli::TxnWriteThroughputSli {
         &mut self.write_sli
     }
 

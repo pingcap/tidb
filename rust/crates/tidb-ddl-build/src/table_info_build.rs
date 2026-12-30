@@ -1419,7 +1419,7 @@ pub fn create_new_column(
     // Go ignores every constraint returned here: the executor's
     // `checkUnsupportedColumnConstraint` refused the key options, and an
     // inline CHECK or REFERENCES is not persisted by ADD COLUMN.
-    stamp_origin_default(&mut info, context, true)?;
+    generate_origin_default_value(&mut info, context, true)?;
     Ok(info)
 }
 
@@ -1605,7 +1605,7 @@ pub fn stamp_modified_origin_default(
     info: &mut ColumnInfo,
     context: &tidb_metabuild::Context,
 ) -> Refusal<()> {
-    stamp_origin_default(info, context, false)
+    generate_origin_default_value(info, context, false)
 }
 
 /// Go `checkDropColumnForStatePublic`: a NOT NULL column without an origin
@@ -1637,12 +1637,12 @@ pub fn stamp_origin_default_without_session(info: &mut ColumnInfo) -> Refusal<()
             .set_default_value(tidb_model::GoAny::nil())
             .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
         probe.default_is_expr = false;
-        stamp_origin_default(&mut probe, &tidb_metabuild::Context::new_non_strict_context(), true)?;
+        generate_origin_default_value(&mut probe, &tidb_metabuild::Context::new_non_strict_context(), true)?;
         info.origin_default_value = probe.origin_default_value.clone();
         info.origin_default_value_bit = probe.origin_default_value_bit.clone();
         return Ok(());
     }
-    stamp_origin_default(info, &tidb_metabuild::Context::new_non_strict_context(), true)
+    generate_origin_default_value(info, &tidb_metabuild::Context::new_non_strict_context(), true)
 }
 
 /// Go `generateOriginDefaultValue`'s `DefaultIsExpr` arm: with
@@ -1729,7 +1729,7 @@ fn statement_instant_text(
 /// Go `generateOriginDefaultValue` over a column just built, under the
 /// statement's context; `check_unsafe_func` is ADD COLUMN's, which refuses an
 /// expression default whose value would differ on a replica.
-fn stamp_origin_default(
+fn generate_origin_default_value(
     info: &mut ColumnInfo,
     context: &tidb_metabuild::Context,
     check_unsafe_func: bool,
@@ -2064,7 +2064,7 @@ fn column_def_to_col<'a>(
             ColumnOption::NotNull => field_type.add_flags(FieldTypeFlags::NOT_NULL),
             ColumnOption::Null => {
                 field_type.del_flag(FieldTypeFlags::NOT_NULL);
-                remove_on_update_now(&mut field_type);
+                remove_on_update_now_flag(&mut field_type);
                 has_null_flag = true;
             }
             ColumnOption::InlineKey(inline) => match inline.kind {
@@ -2097,7 +2097,7 @@ fn column_def_to_col<'a>(
             },
             ColumnOption::Default(expr) => {
                 staged_default = Some(stage_column_default(name, &field_type, expr, context)?);
-                remove_on_update_now(&mut field_type);
+                remove_on_update_now_flag(&mut field_type);
             }
             ColumnOption::OnUpdate(expr) => {
                 if !matches!(
@@ -2440,7 +2440,7 @@ pub fn check_default_value_in_reorg_context(column: &ColumnInfo) -> Refusal<()> 
 }
 
 /// Go `removeOnUpdateNowFlag`.
-fn remove_on_update_now(field_type: &mut FieldType) {
+fn remove_on_update_now_flag(field_type: &mut FieldType) {
     if field_type.has_flag(FieldTypeFlags::TIMESTAMP) {
         field_type.del_flag(FieldTypeFlags::ON_UPDATE_NOW);
     }

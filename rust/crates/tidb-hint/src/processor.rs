@@ -33,7 +33,7 @@ pub struct HintsSet {
 
 impl HintsSet {
     /// Go `HintsSet.GetStmtHints`.
-    pub fn stmt_hints(&self) -> Vec<&Hint> {
+    pub fn get_stmt_hints(&self) -> Vec<&Hint> {
         let mut result = Vec::new();
         if let Some(first) = self.table_hints.first() {
             result.extend(first);

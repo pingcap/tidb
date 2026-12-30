@@ -103,7 +103,7 @@ fn rename_multiple_tables_keeps_their_columns() {
         let TableEntry::Kv(table) = tk.get_table_by_name("test1", table) else {
             panic!("renamed table is not a KV table");
         };
-        assert_eq!(table.visible_columns().len(), 2);
+        assert_eq!(table.visible_cols().len(), 2);
     }
 }
 

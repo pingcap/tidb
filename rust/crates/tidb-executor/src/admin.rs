@@ -99,7 +99,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             .session_vars()
             .system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_FINISH)
             .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
-        let timeout = self.session_vars().split_region_timeout();
+        let timeout = self.session_vars().get_split_region_timeout();
         let mut resolved = false;
         let row = self.with_catalog_mut(|catalog| {
             let catalog = &*catalog;
@@ -554,7 +554,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
         // Go `newBaseExecutor`: the session's `AllocPool`.
         let meta = tidb_executor_internal_exec::ExecutorMeta::new(schema.clone(), 0, init_cap, max_chunk_size)
-            .with_alloc_pool(ctx.chunk_allocator());
+            .with_alloc_pool(ctx.get_chunk_allocator());
         let field_types = meta.ret_field_types().to_vec();
         let mut exec = crate::check_index_range::CheckIndexRangeExec::new(
             meta,
@@ -886,7 +886,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let owner_id = owner
             .get_owner_id(&tidb_owner::Context::background())
             .map_err(DriverError::unsupported)?;
-        let info = store.get_ddl_info().map_err(DriverError::unsupported)?;
+        let info = store.get_ddl_info_with_new_txn().map_err(DriverError::unsupported)?;
         let server = syncer
             .get_server_info_by_id(&owner_id)
             .map_err(DriverError::unsupported)?;
@@ -921,7 +921,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// domain's runaway manager.
     fn add_query_watch(&mut self, stmt: &tidb_ast::AddQueryWatchStmt) -> Result<StmtOutput, DriverError>;
     /// Go `SimpleExec.executeDropQueryWatch`.
-    fn execute_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError>;
+    fn exec_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError>;
 
     /// Go `SimpleExec.executeAlterRange` against the statement's infoschema.
     fn execute_alter_range(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<(), DriverError>;
@@ -1189,7 +1189,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             Ok((id, false)) => {
                 if id.server_id == self.server_id() {
                     kill_by_sql_stmt(&registry, target, kill.query, false);
-                } else if let Err(error) = self.kill_remote_connection(id, kill.query) {
+                } else if let Err(error) = self.kill_remote_conn(id, kill.query) {
                     self.append_sql_warning(tidb_context::SqlWarn::with_code(
                         tidb_context::WarningLevel::Warning,
                         1105,
@@ -1203,7 +1203,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
 
     /// Go `killRemoteConn`: asks the TiDB server that owns `id` to kill the
     /// connection, or only its query when `query` is set.
-    fn kill_remote_connection(
+    fn kill_remote_conn(
         &self,
         id: tidb_globalconn::Gcid,
         query: bool,

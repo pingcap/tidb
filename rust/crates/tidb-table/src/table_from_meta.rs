@@ -588,7 +588,7 @@ fn init_table_indices(kv_table: &mut TableCommon, table: &TableInfo) -> Result<(
         if clustered_primary && !public {
             continue;
         }
-        let new_index = kv_index(&shared, kv_table.deletable_columns())?;
+        let new_index = kv_index(&shared, kv_table.deletable_cols())?;
         if public {
             kv_table.add_index(new_index, clustered_primary);
         } else {
@@ -901,7 +901,7 @@ pub fn partition_spec_for(
 
 /// Go `NewIndex`: one stored `IndexInfo` as the executor's `Index`, over
 /// `columns`, the table's Go `TableCommon.Columns`
-/// ([`TableCommon::deletable_columns`]).
+/// ([`TableCommon::deletable_cols`]).
 ///
 /// Each key part's offset is its Go `IndexColumn.Offset`, a position in
 /// `TableInfo.Columns`, which `columns` lists in order. Like Go, the offset
@@ -1355,6 +1355,6 @@ mod tests {
         assert_eq!(table.read_meta().name.lowercase(), "été");
         assert_eq!(table.columns().len(), 1);
         assert_eq!(table.writable_columns().count(), 2);
-        assert!(table.deletable_columns()[1].info.ptr_eq(&stored_column));
+        assert!(table.deletable_cols()[1].info.ptr_eq(&stored_column));
     }
 }

@@ -141,7 +141,7 @@ impl DomainSessions for Domain {
         if !identity.is_internal() {
             session.set_user(tidb_parser::auth::UserIdentity::authenticated(
                 identity.username(),
-                &context.peer_addr.host(),
+                &context.peer_addr.peer_host(),
                 identity.username(),
                 identity.host(),
             ));
@@ -182,7 +182,7 @@ impl DomainSessions for Domain {
         self.processes
             .set_client_capability(context.connection_id, context.client_capability);
         // Go `Server.GetConAttrs` matches `clientConn.peerHost`.
-        self.processes.set_peer_host(context.connection_id, context.peer_addr.host());
+        self.processes.set_peer_host(context.connection_id, context.peer_addr.peer_host());
         // Go `Server.GetStatusVars` reads `clientConn.getTLSState()`.
         if let Some(state) = &context.tls_state {
             self.processes.set_tls_status(
@@ -637,7 +637,7 @@ impl ClusterStatsSessionState {
         ),
         tidb_sqlexec::SqlExecError,
     > {
-        let option = tidb_sqlexec::exec_option(options);
+        let option = tidb_sqlexec::get_exec_option(options);
         if !option.use_cur_session {
             let internal = self.with_session(|session| {
                 Ok(super::NodeRestrictedSql::of_issuer(

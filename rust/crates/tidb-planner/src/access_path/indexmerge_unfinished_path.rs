@@ -463,7 +463,7 @@ fn access_paths_for_conds(
         if !is_in_index_merge_hints(ds, "primary") {
             return None;
         }
-        let mut new_path = AccessPath::table_path(
+        let mut new_path = AccessPath::fill_content_for_table_path(
             tidb_kv::store_type::StoreType::TiKv,
             ds.is_common_handle(),
             path.index.clone(),

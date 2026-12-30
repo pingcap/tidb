@@ -63,7 +63,7 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
             .expect("a pooled system session is open")
     }
 
-    fn sql_server(&self) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> {
+    fn get_sql_server(&self) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> {
         let domain = self
             .with_session(|session| Ok(std::sync::Arc::clone(session.node.domain())))
             .expect("a pooled system session is open");

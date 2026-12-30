@@ -215,7 +215,7 @@ impl crate::RepositorySession for WorkloadRepositorySession {
             .map_err(|error| MysqlError::from_terror(&error).error_string())?;
         let columns = match entry {
             tidb_infoschema::TableEntry::Kv(table) => table
-                .visible_columns()
+                .visible_cols()
                 .into_iter()
                 .map(|(_, column)| crate::Column {
                     name: column.read().name.original().to_owned(),

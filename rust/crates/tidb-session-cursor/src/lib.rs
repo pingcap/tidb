@@ -74,7 +74,7 @@ impl CursorTracker {
 
     /// Go `GetCursor`: `None` for an unknown or already-closed ID.
     #[must_use]
-    pub fn cursor(&self, id: i64) -> Option<CursorHandle> {
+    pub fn get_cursor(&self, id: i64) -> Option<CursorHandle> {
         let state = *self.lock().get(&id)?;
         Some(CursorHandle {
             id,
@@ -182,14 +182,14 @@ mod tests {
         let tracker = CursorTracker::new();
         let cursor = tracker.new_cursor(State { start_ts: 42 });
 
-        let found = tracker.cursor(cursor.id()).expect("just stored");
+        let found = tracker.get_cursor(cursor.id()).expect("just stored");
         assert_eq!(found.id(), cursor.id());
         assert_eq!(found.state().start_ts, 42);
 
-        assert!(tracker.cursor(cursor.id() + 1).is_none());
+        assert!(tracker.get_cursor(cursor.id() + 1).is_none());
 
         cursor.close();
-        assert!(tracker.cursor(cursor.id()).is_none());
+        assert!(tracker.get_cursor(cursor.id()).is_none());
     }
 
     // Go `TestRangeCursor`: every open cursor is visited.
@@ -240,7 +240,7 @@ mod tests {
 
         // Closing through a second handle for the same cursor also works.
         let cursor = tracker.new_cursor(State { start_ts: 2 });
-        let same = tracker.cursor(cursor.id()).expect("just stored");
+        let same = tracker.get_cursor(cursor.id()).expect("just stored");
         same.close();
         assert!(tracker.is_empty());
     }
@@ -257,7 +257,7 @@ mod tests {
                     for start_ts in 0..200 {
                         let cursor = tracker.new_cursor(State { start_ts });
                         assert_eq!(
-                            tracker.cursor(cursor.id()).map(|c| c.id()),
+                            tracker.get_cursor(cursor.id()).map(|c| c.id()),
                             Some(cursor.id())
                         );
                         cursor.close();

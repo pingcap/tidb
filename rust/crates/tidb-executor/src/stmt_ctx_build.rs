@@ -1048,7 +1048,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             scatter_region: self
                 .session_vars()
                 .scatter_region().to_owned(),
-            split_region_timeout: self.session_vars().split_region_timeout(),
+            split_region_timeout: self.session_vars().get_split_region_timeout(),
             time_zone_name,
             time_zone_offset,
             div_precision_increment: int_var(
@@ -1290,7 +1290,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 leader_read: vars.replica_read() == crate::ReplicaReadType::Leader,
                 staleness: vars.read_staleness() != 0,
                 historical_read: vars.snapshot_ts() != 0,
-                max_keys_read: vars.max_keys_read(true),
+                max_keys_read: vars.get_max_keys_read(true),
                 policy: match vars.index_lookup_push_down_policy() {
                     "force" => tidb_sessionctx::IndexLookUpPushDownPolicy::Force,
                     "affinity-force" => tidb_sessionctx::IndexLookUpPushDownPolicy::AffinityForce,
@@ -1721,7 +1721,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
                     .with_keys_read(crate::KeysReadBudget::new(
                         Arc::clone(self.statement_keys_read_ref()),
-                        vars.max_keys_read(*self.statement_in_select_ref()),
+                        vars.get_max_keys_read(*self.statement_in_select_ref()),
                     ))
                     .with_brief_binary_plan(!self.binary_prepared_execution_ref())
                     .with_in_execute(*self.in_execute_ref())

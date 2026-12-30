@@ -315,7 +315,7 @@ impl IndexReaderExecutor {
     /// Go `buildKVRangesForIndexReader`, with Go `e.ranges` as `Open` left
     /// them (rebuilt over the outer row under `corColInAccess`); `None` for
     /// the key ranges an index join's caller built.
-    fn build_kv_ranges(
+    fn build_kv_ranges_for_index_reader(
         &self,
     ) -> Result<(Vec<tidb_kv::KeyRange>, Option<Vec<tidb_ranger::types::Range>>), ExecError> {
         if let Some(fixed) = &self.fixed_kv_ranges {
@@ -442,7 +442,7 @@ impl Executor for IndexReaderExecutor {
     /// Go `IndexReaderExecutor.Open` / `open`.
     fn open(&mut self) -> Result<(), ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
-        let (mut kv_ranges, open_ranges) = self.build_kv_ranges()?;
+        let (mut kv_ranges, open_ranges) = self.build_kv_ranges_for_index_reader()?;
         // Go `ConstructDAGReq(b.sctx, v.IndexPlans, kv.TiKV)`, rebuilt here,
         // so a correlated filter reads the outer row as `corColInFilter` does.
         let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);

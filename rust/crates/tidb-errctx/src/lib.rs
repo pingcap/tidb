@@ -148,7 +148,7 @@ impl LevelMap {
     }
 
     /// Go `Context.WithErrGroupLevel`: a copy with one group's level replaced.
-    pub const fn with_level(self, group: ErrGroup, level: Level) -> Self {
+    pub const fn with_err_group_level(self, group: ErrGroup, level: Level) -> Self {
         let mut levels = self.0;
         levels[group.index()] = level;
         Self(levels)

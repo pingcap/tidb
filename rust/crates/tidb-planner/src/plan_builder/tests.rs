@@ -1036,7 +1036,7 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
         source
             .expect("the SELECT contains a DataSource")
             .all_possible_access_paths,
-        vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
+        vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
     );
 
     let error = build("SELECT a FROM t USE INDEX (idx_b)")
@@ -1058,7 +1058,7 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
         source
             .expect("the SELECT contains a DataSource")
             .all_possible_access_paths,
-        vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
+        vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
     );
     assert_eq!(
         take_warnings(&warnings),
@@ -1489,12 +1489,12 @@ fn test_opt_flag_accumulates_and_is_returned_beside_the_plan() {
 fn test_select_offset_follows_the_query_block_stack() {
     let harness = Harness::new();
     let mut builder = harness.builder();
-    assert_eq!(builder.select_offset(), -1);
+    assert_eq!(builder.get_select_offset(), -1);
     builder.qb_offset.push(1);
     builder.qb_offset.push(2);
-    assert_eq!(builder.select_offset(), 2);
+    assert_eq!(builder.get_select_offset(), 2);
     builder.qb_offset.pop();
-    assert_eq!(builder.select_offset(), 1);
+    assert_eq!(builder.get_select_offset(), 1);
 }
 
 #[test]
@@ -1641,7 +1641,7 @@ fn a_built_data_source_enumerates_its_access_paths() {
     assert_eq!(
         data_source.all_possible_access_paths,
         vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
             tidb_planner_util::path::AccessPath::index_path(data_source.table_indices()[0].clone()).into(),
         ]
     );

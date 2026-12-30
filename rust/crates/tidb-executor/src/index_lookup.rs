@@ -978,17 +978,17 @@ impl IndexLookUpExecutor {
     /// `PushedLimit` already applies its own index-side offset/count
     /// boundary, pushed-down lookup does not preserve order, and concurrency
     /// 1 cannot run the index and table workers at the same time.
-    pub(crate) fn adaptive_limit_eligible(&self) -> bool {
+    pub(crate) fn adaptive_limit_index_lookup_eligible(&self) -> bool {
         self.adaptive_limit_controller.is_none()
             && self.pushed_limit.is_none()
             && self.shared.keep_order
             && self.index_lookup_concurrency > 1
-            && !self.adaptive_limit_may_need_merge_sort()
+            && !self.adaptive_limit_index_lookup_may_need_merge_sort()
             && !self.index_look_up_push_down
     }
 
     /// Go `adaptiveLimitIndexLookupMayNeedMergeSort`.
-    fn adaptive_limit_may_need_merge_sort(&self) -> bool {
+    fn adaptive_limit_index_lookup_may_need_merge_sort(&self) -> bool {
         if self.shared.partition_table_mode || !self.grouped_ranges.is_empty() {
             return true;
         }
@@ -1054,7 +1054,7 @@ impl RollingRanges {
                 break;
             };
             let result = worker.select_result(idx, kv_range, self.total, None, None)?;
-            let cost = result.cop_info().map_or(1, |info| info.concurrency + info.extra_concurrency).max(1);
+            let cost = result.get_select_result_concurrency().map_or(1, |info| info.concurrency + info.extra_concurrency).max(1);
             self.in_flight += cost;
             results.push((open(result), cost));
         }
@@ -1064,7 +1064,7 @@ impl RollingRanges {
 
 /// Go `getMergeSortSharedCoprRequestLimiter`: what bounds the cop requests in
 /// flight of every partition a merge sort reads.
-fn merge_sort_shared_copr_request_limiter(
+fn get_merge_sort_shared_copr_request_limiter(
     need_merge: bool,
     distsql_concurrency: u64,
 ) -> Option<Arc<tidb_kv::CoprRequestLimiter>> {
@@ -1076,7 +1076,7 @@ fn merge_sort_shared_copr_request_limiter(
 
 /// Go `getMergeSortIndexScanConcurrency`: a merge sort's scan of one range
 /// keeps its share of the shared limit, so many ranges start few workers.
-fn merge_sort_index_scan_concurrency(need_merge: bool, kv_ranges: usize, distsql_concurrency: u64) -> Option<u64> {
+fn get_merge_sort_index_scan_concurrency(need_merge: bool, kv_ranges: usize, distsql_concurrency: u64) -> Option<u64> {
     if !need_merge || kv_ranges == 0 {
         return None;
     }
@@ -1198,7 +1198,7 @@ impl IndexWorker {
     fn prepare_handle_fetch(&self) -> (Chunk, Vec<usize>) {
         let max_chunk_size = self.meta.max_chunk_size();
         let chk = self.meta.new_chunk_with_capacity(&self.index_types, max_chunk_size, max_chunk_size);
-        (chk, self.handle_offsets())
+        (chk, self.get_handle_offsets())
     }
 
     /// Go `fetchHandlesRolling`: the ranges in turn, each read to its end,
@@ -1239,8 +1239,8 @@ impl IndexWorker {
     ) -> Result<(), ExecError> {
         let total = ranges.len();
         let distsql_concurrency = self.statement.request.dist_sql_concurrency;
-        let concurrency = merge_sort_index_scan_concurrency(true, total, distsql_concurrency);
-        let limiter = merge_sort_shared_copr_request_limiter(true, distsql_concurrency);
+        let concurrency = get_merge_sort_index_scan_concurrency(true, total, distsql_concurrency);
+        let limiter = get_merge_sort_shared_copr_request_limiter(true, distsql_concurrency);
         let mut results: Vec<Box<dyn Executor>> = Vec::with_capacity(total);
         for (idx, kv_range) in ranges.into_iter().enumerate() {
             // Go: `e.finished` closed the executor.
@@ -1427,7 +1427,7 @@ impl IndexWorker {
     ) -> Result<(), ExecError> {
         let mut results: Vec<(tidb_distsql::select_response::SelectResponseIter, usize)> = Vec::with_capacity(ranges.len());
         let mut rolling = RollingRanges::new(ranges, self.statement.request.dist_sql_concurrency);
-        let handle_offsets = self.handle_offsets();
+        let handle_offsets = self.get_handle_offsets();
         let mut outcome = rolling.fill(self, &mut results, |result| result);
         let mut idx = 0;
         'results: while outcome.is_ok() && idx < results.len() {
@@ -1558,7 +1558,7 @@ impl IndexWorker {
     }
 
     /// Go `getHandleOffsets`.
-    fn handle_offsets(&self) -> Vec<usize> {
+    fn get_handle_offsets(&self) -> Vec<usize> {
         let mut num_cols_without_pid = self.index_types.len();
         if self.shared.need_partition_handle(GetHandleType::FromIndex) {
             num_cols_without_pid -= 1;

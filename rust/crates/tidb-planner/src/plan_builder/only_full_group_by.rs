@@ -494,7 +494,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         extract_table_list_node(&join.left, &mut left_tables);
         let mut depend = HashMap::new();
         for cond in split_where(on) {
-            let Some((mut left, mut right)) = func_depend_col(cond, names)? else {
+            let Some((mut left, mut right)) = build_func_depend_col(cond, names)? else {
                 continue;
             };
             if self.tbl_info_from_col(&left_tables, &names[left]).is_none() {
@@ -605,7 +605,7 @@ pub fn build_where_func_depend(
 ) -> Result<HashMap<usize, usize>, PlanError> {
     let mut depend = HashMap::new();
     for cond in split_where(where_clause) {
-        if let Some((left, right)) = func_depend_col(cond, names)? {
+        if let Some((left, right)) = build_func_depend_col(cond, names)? {
             depend.insert(left, right);
             depend.insert(right, left);
         }
@@ -681,7 +681,7 @@ fn extract_table_list_node<'a>(node: &'a JoinNode, out: &mut Vec<ListedTable<'a>
 /// parenthesized column is no dependency, and it then looks both up before
 /// reporting either as unknown (an ambiguous right operand wins over an
 /// unknown left one).
-fn func_depend_col(
+fn build_func_depend_col(
     cond: &Expr,
     names: &[FieldName],
 ) -> Result<Option<(usize, usize)>, PlanError> {

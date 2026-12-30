@@ -155,7 +155,7 @@ pub trait ExplainCompile: super::CompilerSession {
         let hinted;
         let target = match &explain.target {
             tidb_ast::ExplainTarget::PlanDigest(digest) => {
-                hinted = self.hinted_stmt_through_plan_digest(digest)?;
+                hinted = self.get_hinted_stmt_through_plan_digest(digest)?;
                 &hinted
             }
             _ => explain

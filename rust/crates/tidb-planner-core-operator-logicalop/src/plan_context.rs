@@ -431,7 +431,7 @@ fn is_const_false(ctx: &RuleContext<'_>, expr: &Expression) -> bool {
 /// Returns `None` when Go returns `nil`, i.e. the caller keeps the plan it
 /// has.
 #[must_use]
-pub fn conds_to_table_dual(
+pub fn conds_2_table_dual(
     ctx: &RuleContext<'_>,
     conds: &[Expression],
     schema: Option<&Schema>,
@@ -489,7 +489,7 @@ pub fn add_selection(
             return child;
         }
     }
-    if let Some(dual) = conds_to_table_dual(ctx, &conditions, child.schema(), query_block_offset) {
+    if let Some(dual) = conds_2_table_dual(ctx, &conditions, child.schema(), query_block_offset) {
         child.dismantle();
         return dual;
     }

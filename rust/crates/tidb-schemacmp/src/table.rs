@@ -511,7 +511,7 @@ pub fn decode_column_field_types(t: &Table) -> BTreeMap<String, FieldType> {
                 .as_any()
                 .downcast_ref::<Typ>()
                 .expect("a column tuple's last entry is its field type");
-            (name.clone(), typ.decode_field_type())
+            (name.clone(), typ.decode_field_type_from_lattice())
         })
         .collect()
 }

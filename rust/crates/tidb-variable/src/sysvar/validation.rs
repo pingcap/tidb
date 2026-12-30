@@ -89,7 +89,7 @@ pub(super) fn tiflash_compute_dispatch_policy(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
-    tidb_tiflashcompute::DispatchPolicy::parse(&validated)
+    tidb_tiflashcompute::DispatchPolicy::get_dispatch_policy_by_str(&validated)
         .map_err(ValidationError::Refused)?;
     Ok(validated)
 }

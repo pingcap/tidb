@@ -313,7 +313,7 @@ impl std::fmt::Debug for SnapshotRuntimeStatsHandle {
 pub trait StatementTagger: Send + Sync {
     /// Go `StatementContext.GetResourceGroupTagger`: the tag builder from the
     /// statement's keyspace, plan digest and SQL digest.
-    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder;
+    fn get_resource_group_tagger(&self) -> crate::ResourceGroupTagBuilder;
     /// Go `newLockCtx`'s `lockCtx.ResourceGroupTagger`
     /// (`pkg/executor/select.go`), given the key of the request's first
     /// mutation: the encoded tag, or empty (Go `nil`) when the statement has
@@ -334,7 +334,7 @@ pub struct SqlDigestTagger {
 }
 
 impl StatementTagger for SqlDigestTagger {
-    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder {
+    fn get_resource_group_tagger(&self) -> crate::ResourceGroupTagBuilder {
         let mut tagger = crate::ResourceGroupTagBuilder::new(self.keyspace_name);
         tagger.set_sql_digest(&self.sql_digest);
         tagger
@@ -359,7 +359,7 @@ impl StatementTaggers {
         let request = {
             let tagger = std::sync::Arc::clone(&tagger);
             std::sync::Arc::new(move |request: &mut dyn tikv_client::tikv::Request| {
-                tagger.tag_builder().build(Some(&mut crate::ClientRequest(request)));
+                tagger.get_resource_group_tagger().build(Some(&mut crate::ClientRequest(request)));
             })
         };
         let lock = {
@@ -377,7 +377,7 @@ impl StatementTaggers {
     /// Go `StatementContext.GetResourceGroupTagger`'s builder.
     #[must_use]
     pub fn tag_builder(&self) -> crate::ResourceGroupTagBuilder {
-        self.tagger.tag_builder()
+        self.tagger.get_resource_group_tagger()
     }
 
     /// The tagger as a transaction's or snapshot's requests take it.

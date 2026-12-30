@@ -1750,7 +1750,7 @@ fn test_gc_old_version_truncate_and_resident() {
     bt.set(("testdb".into(), 999), 2, None);
     let collect = |bt: &Versions<(String, i64), GoShared<TableInfo>>| {
         let mut dels = Vec::new();
-        bt.gc_visit_old_keys(10, 1, |batch| {
+        bt.gc_visit_old_items(10, 1, |batch| {
             dels = batch;
             false
         });
@@ -1876,7 +1876,7 @@ fn test_gc_old_version_truncate_and_resident() {
         }
     }
     let mut batch_sizes = Vec::new();
-    drain.indexes.read().unwrap().pid2tid.gc_visit_old_keys(3, GC_BATCH_SIZE, |batch| {
+    drain.indexes.read().unwrap().pid2tid.gc_visit_old_items(3, GC_BATCH_SIZE, |batch| {
         batch_sizes.push(batch.len());
         true
     });

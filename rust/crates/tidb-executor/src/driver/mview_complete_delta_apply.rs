@@ -323,7 +323,7 @@ fn build_mview_complete_delta_apply<'a>(
         &diff.recomputed_row_offsets,
     );
     Ok(MViewCompleteDeltaApplyExec {
-        source: super::DmlSourceCursor::open(source, ctx.statement_memory(), None, ctx.chunk_allocator())?,
+        source: super::DmlSourceCursor::open(source, ctx.statement_memory(), None, ctx.get_chunk_allocator())?,
         target_table,
         target_handle_cols: &diff.current_handle_cols,
         op_col_id: diff.op_col_offset,

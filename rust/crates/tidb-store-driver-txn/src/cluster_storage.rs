@@ -2048,7 +2048,7 @@ impl TableStorage for ClusterTableStorage {
         self.shared.client.clone().filter(|_| !self.is_truncated())
     }
 
-    fn mpp_client(&self) -> Option<Arc<dyn tidb_kv::MppClient>> {
+    fn get_mpp_client(&self) -> Option<Arc<dyn tidb_kv::MppClient>> {
         self.shared.mpp_client.clone()
     }
 

@@ -108,7 +108,7 @@ impl StoreManager {
 
     /// Go `getGrpcConnLocked`: dials the store's peer address (its address
     /// without one).
-    fn get_grpc_conn(&self, ctx: &Context, store_id: u64) -> Result<Channel> {
+    fn get_grpc_conn_locked(&self, ctx: &Context, store_id: u64) -> Result<Channel> {
         tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/utils/hint-get-backup-client", |v| {
             tidb_log::info(
                 "failpoint hint-get-backup-client injected, process will notify the shell.",
@@ -170,7 +170,7 @@ impl StoreManager {
         if let Some(conn) = clis.get(&store_id) {
             return f(conn.clone());
         }
-        let conn = self.get_grpc_conn(ctx, store_id)?;
+        let conn = self.get_grpc_conn_locked(ctx, store_id)?;
         clis.insert(store_id, conn.clone());
         drop(clis);
         f(conn)
@@ -198,7 +198,7 @@ impl StoreManager {
         let mut clis = self.clis.lock().unwrap();
         let mut last = None;
         for retry in 0..RESET_RETRY_TIMES {
-            match self.get_grpc_conn(ctx, store_id) {
+            match self.get_grpc_conn_locked(ctx, store_id) {
                 Ok(conn) => {
                     clis.insert(store_id, conn.clone());
                     return Ok(new_backup_client(conn));

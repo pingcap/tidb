@@ -412,7 +412,7 @@ pub struct SessionVars {
     /// Go's typed `SessionVars.MaxKeysRead`, maintained by the
     /// `tidb_max_keys_read` `SetSession` hook. The Go accessor returns this
     /// value only while a SELECT statement is active; callers pass that
-    /// statement-shape bit to [`Self::max_keys_read`].
+    /// statement-shape bit to [`Self::get_max_keys_read`].
     max_keys_read: u64,
     /// Go's typed `SessionVars.MaxExecutionTime`, maintained by the
     /// `max_execution_time` `SetSession` hook and read by statement contexts
@@ -1681,7 +1681,7 @@ impl SessionVars {
     /// Go `SessionVars.GetSplitRegionTimeout`: `tidb_wait_split_region_timeout`
     /// seconds.
     #[must_use]
-    pub fn split_region_timeout(&self) -> std::time::Duration {
+    pub fn get_split_region_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(
             self.system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_TIMEOUT)
                 .ok()
@@ -1761,7 +1761,7 @@ impl SessionVars {
     /// contexts observe the zero (unlimited) sentinel even when the session
     /// has configured a positive value.
     #[must_use]
-    pub const fn max_keys_read(&self, in_select_stmt: bool) -> u64 {
+    pub const fn get_max_keys_read(&self, in_select_stmt: bool) -> u64 {
         if in_select_stmt {
             self.max_keys_read
         } else {

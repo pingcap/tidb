@@ -45,7 +45,7 @@ use super::data_source::{DataSource};
 use super::expand::LogicalExpand;
 use tidb_expr::GroupingMode;
 use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
-use super::index_scan::{matches_indices_prop, LogicalIndexScan};
+use super::index_scan::{match_indices_prop, LogicalIndexScan};
 use super::join::{is_eq_cond_from_in, LogicalJoin, OnConditionSplit};
 use super::limit::LogicalLimit;
 use super::lock::{
@@ -60,7 +60,7 @@ use super::mem_table::{
 use tidb_variable::slow_log::SLOW_LOG_TIME_STR;
 use super::projection::LogicalProjection;
 use super::schema_producer;
-use super::selection::{is_valid_compare_constant_predicate, LogicalSelection, SELECTION_FACTOR};
+use super::selection::{valid_compare_constant_predicate, LogicalSelection, SELECTION_FACTOR};
 use super::sequence::LogicalSequence;
 use super::show::{
     extract_stats_meta_filter_values, extract_stats_meta_filters, find_show_column_ids,
@@ -341,12 +341,12 @@ fn selection_derive_stats_scales_by_the_selection_factor() {
 /// `LogicalSelection.PullUpConstantPredicates` (`logical_selection.go:212`).
 #[test]
 fn selection_pulls_up_only_compare_constant_predicates() {
-    assert!(is_valid_compare_constant_predicate(&eq(col_expr(1), one())));
-    assert!(!is_valid_compare_constant_predicate(&eq(
+    assert!(valid_compare_constant_predicate(&eq(col_expr(1), one())));
+    assert!(!valid_compare_constant_predicate(&eq(
         col_expr(1),
         col_expr(2)
     )));
-    assert!(!is_valid_compare_constant_predicate(
+    assert!(!valid_compare_constant_predicate(
         &Expression::ScalarFunction(call(
             "and",
             vec![eq(col_expr(1), one()), eq(col_expr(2), one())]
@@ -382,11 +382,11 @@ fn projection_reports_the_columns_it_reads() {
 #[test]
 fn projection_elimination_needs_pure_column_refs_and_no_expand() {
     let mut plain = LogicalProjection::new(BaseLogicalPlan::default(), vec![col_expr(1)]);
-    assert!(plain.can_be_eliminated_loose());
+    assert!(plain.can_projection_be_eliminated_loose());
     plain.proj4_expand = true;
-    assert!(!plain.can_be_eliminated_loose());
+    assert!(!plain.can_projection_be_eliminated_loose());
     let computed = LogicalProjection::new(BaseLogicalPlan::default(), vec![eq(col_expr(1), one())]);
-    assert!(!computed.can_be_eliminated_loose());
+    assert!(!computed.can_projection_be_eliminated_loose());
 }
 
 /// Go `LogicalProjection.PruneColumns` (`logical_projection.go:105`).
@@ -3408,11 +3408,11 @@ fn index_prop_matching_rejects_prefix_indexes_and_short_indexes() {
         tidb_planner_property::SortItem::from_unique_id(1, false),
         tidb_planner_property::SortItem::from_unique_id(2, false),
     ];
-    assert!(matches_indices_prop(&idx, &full, &prop));
+    assert!(match_indices_prop(&idx, &full, &prop));
     // A prefix length on the first column breaks it.
-    assert!(!matches_indices_prop(&idx, &[10, -1], &prop));
+    assert!(!match_indices_prop(&idx, &[10, -1], &prop));
     // A different column order breaks it.
-    assert!(!matches_indices_prop(
+    assert!(!match_indices_prop(
         &idx,
         &full,
         &[
@@ -3421,9 +3421,9 @@ fn index_prop_matching_rejects_prefix_indexes_and_short_indexes() {
         ]
     ));
     // Fewer index columns than required attributes.
-    assert!(!matches_indices_prop(&idx[..1], &full[..1], &prop));
+    assert!(!match_indices_prop(&idx[..1], &full[..1], &prop));
     // An empty requirement is always satisfied.
-    assert!(matches_indices_prop(&idx, &full, &[]));
+    assert!(match_indices_prop(&idx, &full, &[]));
 }
 
 /// Go `LogicalIndexScan.ExplainInfo()` (`logical_index_scan.go:58`): the index

@@ -217,7 +217,7 @@ fn arg_charset_collation(expr: &Expression) -> (tidb_charset::CharsetName, tidb_
 /// Go `GetDisplayName`: the spelling a user sees in an error. This crate's
 /// rewriter names comparisons `eq`/`ne`/`lt`/..., which MySQL prints as the
 /// operator itself.
-fn display_name(func_name: &str) -> &str {
+fn get_display_name(func_name: &str) -> &str {
     match func_name {
         "eq" => "=",
         "ne" => "!=",
@@ -240,7 +240,7 @@ fn display_name(func_name: &str) -> &str {
 /// `[expression:1271]Illegal mix of collations for operation 'concat_ws'`.
 #[must_use]
 pub fn illegal_mix_collation_err(func_name: &str, args: &[Expression]) -> EvalError {
-    let display = display_name(func_name);
+    let display = get_display_name(func_name);
     let part = |e: &Expression| {
         format!(
             "({},{})",
@@ -843,7 +843,7 @@ pub fn collation_matches_charset(collation: Collation, charset: &str) -> bool {
 
 #[cfg(test)]
 mod display_name_source_tests {
-    use super::display_name;
+    use super::get_display_name;
 
     /// Go `TestDisplayName`: operator-backed function classes expose their
     /// SQL spelling in user-visible errors; ordinary and unknown names pass
@@ -857,7 +857,7 @@ mod display_name_source_tests {
             ("abs", "abs"),
             ("other_unknown_func", "other_unknown_func"),
         ] {
-            assert_eq!(display_name(name), expected, "{name}");
+            assert_eq!(get_display_name(name), expected, "{name}");
         }
     }
 }

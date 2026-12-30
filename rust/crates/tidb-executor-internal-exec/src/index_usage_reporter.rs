@@ -69,7 +69,7 @@ impl<'a> IndexUsageReporter<'a> {
         let Some(collector) = self.collector else {
             return;
         };
-        let Some(table_rows) = real_table_row_count(stats) else {
+        let Some(table_rows) = get_table_row_count(stats) else {
             return;
         };
         let (kv_requests, accessed_rows) = self
@@ -125,7 +125,7 @@ impl<'a> IndexUsageReporter<'a> {
         let Some(collector) = self.collector else {
             return;
         };
-        let table_rows = real_table_row_count(stats).unwrap_or(i32::MAX as u64);
+        let table_rows = get_table_row_count(stats).unwrap_or(i32::MAX as u64);
         collector.update(
             logical_table_id,
             index_id,
@@ -136,7 +136,7 @@ impl<'a> IndexUsageReporter<'a> {
 
 /// Go `getTableRowCount`: the statement's `UsedStatsInfo` entry, unless its
 /// statistics were pseudo (`Version == PseudoVersion`).
-fn real_table_row_count(stats: Option<&SharedUsedStatsInfo>) -> Option<u64> {
+fn get_table_row_count(stats: Option<&SharedUsedStatsInfo>) -> Option<u64> {
     let stats = stats?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if stats.version == 0 {
         return None;

@@ -434,7 +434,7 @@ pub fn pack_tikv_region_peers_rows(
 
 /// Go `memtableRetriever.getRegionsInfoForTable` for a table the infoschema
 /// has: its own prefix's regions merged with each partition's.
-fn regions_info_for_table(
+fn get_regions_info_for_table(
     store: &dyn RegionStore,
     table: &store_helper::HelperTable,
 ) -> Result<pd_http::RegionsInfo, String> {
@@ -481,7 +481,7 @@ pub fn set_data_for_tikv_region_status(
                 continue;
             };
             let regions_info =
-                regions_info_for_table(store, table).map_err(|error| plain_error(&error))?;
+                get_regions_info_for_table(store, table).map_err(|error| plain_error(&error))?;
             all_regions_info = Some(
                 all_regions_info
                     .unwrap_or_default()

@@ -362,7 +362,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let mut markers = BTreeMap::new();
         markers.insert(MarkerKind::Column, plan.schema().map_or_else(Vec::new, |schema| schema.columns.clone()));
         let rewritten = self.rewrite_scalar_with_plan(&scratch, &plan, &markers)?;
-        self.check_masking_state_writes(&plan, None)?;
+        self.check_masking_policy_state_write(&plan, None)?;
         if !own_scope {
             *mock_table_plan = Some(plan);
         }

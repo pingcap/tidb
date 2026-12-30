@@ -340,13 +340,13 @@ impl MppTask {
 
     /// Go `GetPartitionType`.
     #[must_use]
-    pub fn partition_type(&self) -> MppPartitionType {
+    pub fn get_partition_type(&self) -> MppPartitionType {
         self.part_tp
     }
 
     /// Go `GetHashCols`.
     #[must_use]
-    pub fn hash_cols(&self) -> &[tidb_planner_property::MppPartitionColumn] {
+    pub fn get_hash_cols(&self) -> &[tidb_planner_property::MppPartitionColumn] {
         &self.hash_cols
     }
 

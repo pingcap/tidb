@@ -2469,7 +2469,7 @@ fn test_store_keyspace_identity_survives_config_change() {
     tm.with_new_session(&mut |session| {
         let expected = if tidb_config_kerneltype::is_next_gen() { "SYSTEM" } else { "" };
         assert_eq!(session.store_keyspace(), expected);
-        assert_eq!(session.sql_server().get_runtime().store_keyspace(), expected);
+        assert_eq!(session.get_sql_server().get_runtime().store_keyspace(), expected);
         Ok(())
     }).unwrap();
 }

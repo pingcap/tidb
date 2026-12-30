@@ -473,7 +473,7 @@ fn has_global_index(info: &TableInfo) -> bool {
 
 /// Go `getTableInfoWithDroppingPartitions`: the table with the partitions
 /// being dropped among its definitions again.
-fn table_info_with_dropping_partitions(info: &TableInfo) -> TableInfo {
+fn get_table_info_with_dropping_partitions(info: &TableInfo) -> TableInfo {
     let mut table = info.clone_like_go();
     if let Some(partition) = &table.partition {
         let mut partition = partition.read().clone_like_go();
@@ -1098,7 +1098,7 @@ pub(super) fn on_drop_table_partition(
                 .map(|definition| definition.id)
                 .collect::<Vec<_>>();
             if has_global_index(&info) {
-                let old_info = table_info_with_dropping_partitions(&info);
+                let old_info = get_table_info_with_dropping_partitions(&info);
                 if let Some(step) = clean_global_index_entries_from_dropped_partitions(
                     txn,
                     active,
@@ -1349,7 +1349,7 @@ pub(super) fn on_truncate_table_partition(
                 if let Some(step) = clean_global_index_entries_from_dropped_partitions(
                     txn,
                     active,
-                    &table_info_with_dropping_partitions(&info),
+                    &get_table_info_with_dropping_partitions(&info),
                     &dropped_ids,
                     reorg_outcome,
                 )? {

@@ -592,7 +592,7 @@ pub(crate) fn batch_point_get_executor(
     let capacity = batch.ranges.len();
     let executor_meta =
         ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), capacity, capacity)
-            .with_alloc_pool(ctx.chunk_allocator());
+            .with_alloc_pool(ctx.get_chunk_allocator());
     if let Some(index_id) = batch.index_id {
         let index_values = unique_index_point_values(
             &table,

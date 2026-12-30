@@ -14,7 +14,7 @@
 
 //! Source-derived checks for `types.PeekBytesAsJSON`.
 
-use tidb_codec::{peek_json_len, CodecError};
+use tidb_codec::{peek_bytes_as_json, CodecError};
 use tidb_datatype::{
     JSON_TYPE_CODE_ARRAY, JSON_TYPE_CODE_DATE, JSON_TYPE_CODE_DURATION, JSON_TYPE_CODE_OBJECT,
     JSON_TYPE_CODE_OPAQUE,
@@ -32,9 +32,9 @@ fn json_container_and_opaque_boundaries_follow_source_sizes() {
     let date = [&[JSON_TYPE_CODE_DATE][..], &[0; 8]].concat();
     for document in [&object[..], &opaque, &duration, &date] {
         let followed = [document, &[1, 2]].concat();
-        assert_eq!(peek_json_len(&followed), Ok(document.len()));
+        assert_eq!(peek_bytes_as_json(&followed), Ok(document.len()));
         assert_eq!(
-            peek_json_len(&document[..document.len() - 1]),
+            peek_bytes_as_json(&document[..document.len() - 1]),
             Err(CodecError::InsufficientBytes)
         );
     }
@@ -43,17 +43,17 @@ fn json_container_and_opaque_boundaries_follow_source_sizes() {
 #[test]
 fn json_boundaries_reject_unknown_or_short_physical_payloads() {
     assert_eq!(
-        peek_json_len(&[JSON_TYPE_CODE_ARRAY, 0, 0, 0]),
+        peek_bytes_as_json(&[JSON_TYPE_CODE_ARRAY, 0, 0, 0]),
         Err(CodecError::InsufficientBytes)
     );
     assert_eq!(
-        peek_json_len(&[JSON_TYPE_CODE_OBJECT, 0, 0, 0, 0, 7, 0, 0, 0]),
+        peek_bytes_as_json(&[JSON_TYPE_CODE_OBJECT, 0, 0, 0, 0, 7, 0, 0, 0]),
         Err(CodecError::InvalidEncoding(
             "JSON container size is smaller than its header"
         ))
     );
     assert_eq!(
-        peek_json_len(&[0xff]),
+        peek_bytes_as_json(&[0xff]),
         Err(CodecError::InvalidEncoding("unknown JSON type code"))
     );
 }
@@ -65,10 +65,10 @@ fn a_document_ends_where_its_length_says() {
     for document in ["null", "true", "1", "1.5", r#""hello""#, "[1,2]", r#"{"a":1}"#] {
         let mut encoded = tidb_datatype::BinaryJSON::parse(document).unwrap().encoded();
         let length = encoded.len();
-        assert_eq!(peek_json_len(&encoded), Ok(length), "{document}");
+        assert_eq!(peek_bytes_as_json(&encoded), Ok(length), "{document}");
         encoded.extend_from_slice(b"suffix");
-        assert_eq!(peek_json_len(&encoded), Ok(length), "{document}");
+        assert_eq!(peek_bytes_as_json(&encoded), Ok(length), "{document}");
     }
-    assert!(peek_json_len(b"\\bfnrtuz0").is_err());
-    assert!(peek_json_len(b"").is_err());
+    assert!(peek_bytes_as_json(b"\\bfnrtuz0").is_err());
+    assert!(peek_bytes_as_json(b"").is_err());
 }

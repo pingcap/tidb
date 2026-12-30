@@ -94,7 +94,7 @@ where
         Ok((running, history?))
     }
 
-    fn get_ddl_info(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
+    fn get_ddl_info_with_new_txn(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
         let jobs = tidb_ddl::ddl_history::with_pool_session(self.sess_pool.as_ref(), |se| {
             tidb_ddl::ddl_history::get_2_jobs_from_table(se).map_err(|error| error.to_string())
         })?;

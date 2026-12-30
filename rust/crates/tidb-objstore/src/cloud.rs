@@ -163,7 +163,7 @@ impl CloudStorage {
 
     /// Go `GetBucketPrefix`.
     #[must_use]
-    pub fn bucket_prefix(&self) -> &BucketPrefix {
+    pub fn get_bucket_prefix(&self) -> &BucketPrefix {
         &self.bucket_prefix
     }
 }
@@ -378,7 +378,7 @@ impl Storage for CloudStorage {
         }
         if let CloudClient::Oss(client) = &self.client {
             check_ctx(ctx)?;
-            return client.presign(&self.key(file_name), expire);
+            return client.presign_object(&self.key(file_name), expire);
         }
         run(ctx, self.op.presign_read(&self.op_key(file_name), expire)).map(|req| req.uri().to_string())
     }

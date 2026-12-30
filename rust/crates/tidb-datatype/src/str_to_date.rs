@@ -310,7 +310,7 @@ fn parse_compound_time<'a>(
     } else {
         hour as u8
     };
-    remaining = parse_separator(remaining)?;
+    remaining = parse_sep(remaining)?;
     if remaining.is_empty() {
         return Ok(remaining);
     }
@@ -320,7 +320,7 @@ fn parse_compound_time<'a>(
     }
     parsed.minute = minute as u8;
     remaining = next;
-    remaining = parse_separator(remaining)?;
+    remaining = parse_sep(remaining)?;
     if remaining.is_empty() {
         return Ok(remaining);
     }
@@ -344,7 +344,7 @@ fn parse_compound_time<'a>(
 }
 
 /// Go `parseSep`: an empty rest, blanks aside, ends the clock.
-fn parse_separator(input: &[u8]) -> Result<&[u8], TimeError> {
+fn parse_sep(input: &[u8]) -> Result<&[u8], TimeError> {
     let input = skip_whitespace(input);
     if input.is_empty() {
         return Ok(input);

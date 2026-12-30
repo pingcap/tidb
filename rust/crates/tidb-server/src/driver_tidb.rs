@@ -336,7 +336,7 @@ impl QuerySession for Session {
         Session::result_charset(self)
     }
 
-    fn input_charset(&self) -> Cow<'_, str> {
+    fn init_input_encoder(&self) -> Cow<'_, str> {
         Session::input_charset(self)
     }
 

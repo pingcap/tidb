@@ -123,7 +123,7 @@ pub(crate) fn on_stmt_retry(cx: &dyn crate::TxnContext) {
 }
 
 /// Go `baseTxnContextProvider.getTxnStartTS`: activates the transaction.
-pub(crate) fn txn_start_ts(txn: &dyn OpenClusterTransaction) -> Result<u64, MysqlError> {
+pub(crate) fn get_txn_start_ts(txn: &dyn OpenClusterTransaction) -> Result<u64, MysqlError> {
     txn.activate().map_err(MysqlError::from)?;
     Ok(txn.start_ts())
 }

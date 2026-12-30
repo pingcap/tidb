@@ -166,7 +166,7 @@ pub fn exec_option_with_sys_proc_track(
 }
 
 /// Go `GetExecOption`.
-pub fn exec_option(options: &[OptionFuncAlias]) -> ExecOption {
+pub fn get_exec_option(options: &[OptionFuncAlias]) -> ExecOption {
     let mut result = ExecOption::default();
     for option in options {
         option(&mut result);
@@ -285,7 +285,7 @@ pub trait Statement: Send + Sync {
     /// Go `RebuildPlan`.
     fn rebuild_plan(&self, context: &dyn ExecutionContext) -> Result<i64>;
     /// Go `GetStmtNode`.
-    fn statement_node(&self) -> &Stmt;
+    fn get_stmt_node(&self) -> &Stmt;
 }
 
 /// Abstract result set produced by statement execution.

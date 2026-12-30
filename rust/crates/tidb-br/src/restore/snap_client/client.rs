@@ -1251,7 +1251,7 @@ impl SnapClient {
         if self.batch_ddl_size > MIN_BATCH_DDL_SIZE && !self.db_pool.is_empty() {
             match self.create_tables_batch(ctx, plans, new_ts) {
                 Ok(tables) => return Ok(tables),
-                Err(err) if !crate::utils::retry::fall_back_to_create_table(err.as_ref()) => {
+                Err(err) if !crate::utils::retry::fall_back_2_create_table(err.as_ref()) => {
                     return Err(err)
                 }
                 Err(_) => tidb_log::info("fall back to the sequential create table", &[]),

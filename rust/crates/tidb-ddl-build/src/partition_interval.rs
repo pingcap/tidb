@@ -219,7 +219,7 @@ pub fn generate_part_defs_from_interval(
 }
 
 /// Go `getLowerBoundInt` for one column.
-fn lower_bound_int(column: &FieldType) -> i64 {
+fn get_lower_bound_int(column: &FieldType) -> i64 {
     if column.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED) {
         return 0;
     }
@@ -280,7 +280,7 @@ pub fn generate_partition_definitions_from_interval<'a>(
             parse("'0000-01-01'")?
         } else {
             let lowest = match &column {
-                Some(column) => lower_bound_int(column),
+                Some(column) => get_lower_bound_int(column),
                 None if unsigned => 0,
                 None => i64::MIN,
             };
@@ -421,7 +421,7 @@ pub fn get_partition_interval_from_table(
     let column = interval_column_type(tb_info, "").ok()?;
     let (is_int, min_value) = match &column {
         Some(column) if column.eval_type() == EvalType::Int => {
-            (true, lower_bound_int(column).to_string())
+            (true, get_lower_bound_int(column).to_string())
         }
         Some(column) if column.eval_type() == EvalType::Datetime => {
             (false, "0000-01-01".to_owned())

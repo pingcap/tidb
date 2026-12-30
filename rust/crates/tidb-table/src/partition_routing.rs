@@ -1099,7 +1099,7 @@ pub fn partition_expr_build_ctx() -> tidb_exprstatic::EvalContext {
                 .with_ignore_zero_in_date_err(true)
                 .with_ignore_invalid_date_err(true),
         ),
-        with_err_level_map(tidb_errctx::LevelMap::strict().with_level(
+        with_err_level_map(tidb_errctx::LevelMap::strict().with_err_group_level(
             tidb_errctx::ErrGroup::Truncate,
             tidb_errctx::Level::Ignore,
         )),

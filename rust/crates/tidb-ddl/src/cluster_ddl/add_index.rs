@@ -563,7 +563,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
 
             let pre_split_regions = statement.options.pre_split_regions.as_ref();
             let split_opt = build_index_presplit_opt(pre_split_regions)?;
-            let mut job = self.build_add_index_job(ActionType::ACTION_ADD_INDEX, &schema, &stored);
+            let mut job = self.build_add_index_job_without_type_and_args(ActionType::ACTION_ADD_INDEX, &schema, &stored);
             add_ddl_analyze_vars(&mut job, self.context);
             self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
 
@@ -597,7 +597,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
     }
 
     /// Go `buildAddIndexJobWithoutTypeAndArgs`.
-    fn build_add_index_job(&self, action: ActionType, schema: &GoShared<DBInfo>, table: &TableInfo) -> Job {
+    fn build_add_index_job_without_type_and_args(&self, action: ActionType, schema: &GoShared<DBInfo>, table: &TableInfo) -> Job {
         let mut job = self.table_job(action, schema, table);
         job.priority = self.context.ddl_reorg_priority();
         let (charset, collate) = self.context.connection_charset_info();
@@ -662,7 +662,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 columnar_index_type,
                 ..tidb_model::IndexArg::default()
             };
-            (self.build_add_index_job(ActionType::ACTION_ADD_COLUMNAR_INDEX, &schema, &stored), arg)
+            (self.build_add_index_job_without_type_and_args(ActionType::ACTION_ADD_COLUMNAR_INDEX, &schema, &stored), arg)
         };
         let result = self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX));
         self.ignore_job_error(result, statement.if_not_exists, &tidb_dbterror::ERR_DUP_KEY_NAME)

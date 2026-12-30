@@ -430,8 +430,14 @@ impl tidb_kv::kv_storage::Storage for MockTransactions {
         panic!("unexpected mock Store call")
     }
 
-    fn get_snapshot(&self, _: u64) -> std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
-        panic!("unexpected mock Store call")
+    /// The cluster keeps one image, so a read at `start_ts` sees it.
+    fn get_snapshot(&self, start_ts: u64) -> std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+        Arc::new(MockSnapshot {
+            data: self.0.snapshot(),
+            _open: Open::new(&self.0),
+            cluster: Arc::clone(&self.0),
+            start_ts,
+        })
     }
 }
 

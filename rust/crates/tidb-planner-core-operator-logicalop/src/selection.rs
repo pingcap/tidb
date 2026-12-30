@@ -91,7 +91,7 @@ impl LogicalSelection {
     /// Go's test is `expression.ValidCompareConstantPredicate(evalCtx, pred)`:
     /// a binary comparison with exactly one column and one strict constant.
     /// That predicate is dependency-closed and reproduced by
-    /// [`is_valid_compare_constant_predicate`].
+    /// [`valid_compare_constant_predicate`].
     #[must_use]
     pub fn pull_up_constant_predicates(&self) -> Vec<Expression> {
         self.conditions
@@ -99,7 +99,7 @@ impl LogicalSelection {
             // Pull-up copies the predicate, and a Constant may wrap a mutable
             // deferred expression (86e528b330b).
             .filter(|candidate| {
-                is_valid_compare_constant_predicate(candidate)
+                valid_compare_constant_predicate(candidate)
                     && !tidb_expr::expr_util::predicates::is_mutable_effects_expr(candidate)
             })
             .cloned()
@@ -239,7 +239,7 @@ impl LogicalSelection {
 /// (86e528b330b) `[column IN (constant, ...)]` whose every constant has it
 /// (`validInConstantPredicate`).
 #[must_use]
-pub fn is_valid_compare_constant_predicate(candidate: &Expression) -> bool {
+pub fn valid_compare_constant_predicate(candidate: &Expression) -> bool {
     let Expression::ScalarFunction(function) = candidate else {
         return false;
     };

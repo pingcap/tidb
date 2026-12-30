@@ -472,7 +472,7 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
                 mutator.create_sys_database_by_id_if_not_exists(SystemDB, id)?;
                 id
             }
-            BootstrapLayout::Classic => match mutator.system_database_id()? {
+            BootstrapLayout::Classic => match mutator.get_system_db_id()? {
                 0 => {
                     let id = mutator.gen_global_id()?;
                     mutator.create_sys_database_by_id(SystemDB, id)?;

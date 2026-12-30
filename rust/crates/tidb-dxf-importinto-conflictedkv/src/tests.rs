@@ -594,7 +594,7 @@ fn collector_records_rows() {
     let ctx = Context::background();
     c.run(&ctx, &receiver(pairs)).unwrap();
     c.close(&ctx).unwrap();
-    let r = c.collect_result();
+    let r = c.get_collect_result();
     assert_eq!(r.row_count, 3);
     assert_eq!(r.filenames, ["conflicted-rows/1/2-x/data-0001.txt"]);
     assert!(r.checksum == want);

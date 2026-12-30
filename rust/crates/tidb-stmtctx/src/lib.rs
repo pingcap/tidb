@@ -26,7 +26,7 @@ pub mod used_stats;
 
 /// Go `DefaultStmtErrLevels`: the default error levels for statement.
 pub const DEFAULT_STMT_ERR_LEVELS: tidb_errctx::LevelMap =
-    tidb_errctx::LevelMap::strict().with_level(tidb_errctx::ErrGroup::DividedByZero, tidb_errctx::Level::Warn);
+    tidb_errctx::LevelMap::strict().with_err_group_level(tidb_errctx::ErrGroup::DividedByZero, tidb_errctx::Level::Warn);
 
 pub use process_plan::{BriefPlanSource, PlanRenderer, PlanSource, ProcessPlanInfo, RunawayRuleKillAction, StoredPlan};
 

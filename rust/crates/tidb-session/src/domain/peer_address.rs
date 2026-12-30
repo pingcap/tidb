@@ -31,7 +31,7 @@ impl PeerAddress {
     /// Go `clientConn.PeerHost`: the peer's IP, and `localhost`
     /// (`vardef.DefHostname`) for a Unix-domain socket.
     #[must_use]
-    pub fn host(&self) -> String {
+    pub fn peer_host(&self) -> String {
         match self {
             Self::Tcp(address) => address.ip().to_string(),
             Self::Unix => tidb_vardef::defaults::DEF_HOSTNAME.to_owned(),

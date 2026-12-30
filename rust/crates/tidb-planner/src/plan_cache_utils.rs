@@ -1208,7 +1208,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             .with_foreign_key_checks(session.fk_checks_enabled())
             .with_enable_alternative_logical_plans(session.get_session_vars().enable_alternative_logical_plans())
             .with_access_path_switches(
-                session.get_session_vars().max_keys_read(true) > 0,
+                session.get_session_vars().get_max_keys_read(true) > 0,
                 session.get_session_vars().enable_skip_scan_unrecorded(),
             )
             .with_session_state(

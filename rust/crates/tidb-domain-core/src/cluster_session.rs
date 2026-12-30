@@ -523,7 +523,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
                 ..TableInfo::default()
             };
             let loaded = cluster_table(&table, &AutoIdSource::Unavailable).unwrap();
-            let [nonpublic] = &loaded.deletable_columns()[loaded.columns().len()..] else {
+            let [nonpublic] = &loaded.deletable_cols()[loaded.columns().len()..] else {
                 panic!("the {state:?} column is carried as non-public");
             };
             assert_eq!(nonpublic.read().state, state);

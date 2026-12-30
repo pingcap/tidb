@@ -458,9 +458,9 @@ impl MutateContext for StaticMutateContext {
     }
 
     /// Go's static contexts carry no statistics support.
-    fn update_delta_for_table(&self, _physical_table_id: i64, _delta: i64, _count: i64) {}
+    fn update_physical_table_delta(&self, _physical_table_id: i64, _delta: i64, _count: i64) {}
 
-    fn staged_writes(&self) -> &StagedWrites {
+    fn get_mutate_buffers(&self) -> &StagedWrites {
         &self.shared.staged_writes
     }
 
@@ -491,7 +491,7 @@ impl MutateContext for StaticMutateContext {
 
     /// Go `NewRowIDShardGenerator` under `tidb_shard_allocate_step`'s
     /// unbounded default: one shard for the whole context.
-    fn next_row_id_shard(&self, _count: u64) -> u64 {
+    fn get_row_id_shard_generator(&self, _count: u64) -> u64 {
         *self
             .shared
             .row_id_shard
@@ -503,11 +503,11 @@ impl MutateContext for StaticMutateContext {
     }
 
     /// Go `DefTiDBTmpTableMaxSize`.
-    fn tmp_table_max_size(&self) -> i64 {
+    fn get_temporary_table_size_limit(&self) -> i64 {
         64 << 20
     }
 
-    fn row_encoding_config(&self) -> crate::RowEncodingConfig {
+    fn get_row_encoding_config(&self) -> crate::RowEncodingConfig {
         self.import
             .as_ref()
             .map_or_else(crate::RowEncodingConfig::default, |import| import.row_encoding)

@@ -193,7 +193,7 @@ pub(crate) fn estimate_index_ranges(
         // Go's table always carries a collection; a profile without one
         // keeps the pseudo rate.
         return Ok(tidb_stats::default_row_est(
-            tidb_planner_cardinality::pseudo::pseudo_row_count_by_index_ranges(
+            tidb_planner_cardinality::pseudo::get_pseudo_row_count_by_index_ranges(
                 ranges,
                 ds.table_stats
                     .as_deref()

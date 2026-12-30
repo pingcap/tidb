@@ -38,7 +38,7 @@
 //! plus `buildSelectLock` (`planbuilder.go:1610`) as
 //! [`PlanBuilder::build_select_lock`], and `checkNonUniqTableAlias`
 //! (`preprocess.go:1139`) / `isTableAliasDuplicate` (`preprocess.go:1158`) as
-//! [`check_non_uniq_table_alias_in_join`] / [`is_table_alias_duplicate`], which a
+//! [`check_non_uniq_table_alias`] / [`is_table_alias_duplicate`], which a
 //! survey confirmed were not ported anywhere in the workspace.
 //!
 //! Join method selection belongs to physical planning. This builder owns
@@ -457,7 +457,7 @@ pub fn is_table_alias_duplicate(
 /// # Errors
 ///
 /// `ErrNonUniqTable` for the first duplicate alias found.
-pub fn check_non_uniq_table_alias_in_join(join: &Join, oracle_mode: bool) -> Result<(), PlanError> {
+pub fn check_non_uniq_table_alias(join: &Join, oracle_mode: bool) -> Result<(), PlanError> {
     if oracle_mode {
         return Ok(());
     }
@@ -516,7 +516,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         };
         // Go's preprocessor runs `checkNonUniqTableAlias` over each query
         // block's join tree before the block is built.
-        check_non_uniq_table_alias_in_join(join, self.ctx.ddl_sql_mode() & tidb_mysql::consts::ModeOracle.0 != 0)?;
+        check_non_uniq_table_alias(join, self.ctx.ddl_sql_mode() & tidb_mysql::consts::ModeOracle.0 != 0)?;
         // Go `buildTableRefs` enters `buildResultSetNode(ctx, from, false)`.
         self.is_cte = false;
         let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);

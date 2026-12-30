@@ -130,7 +130,7 @@ impl OssClient {
     }
 
     /// Go `client.PresignObject`.
-    pub(crate) fn presign(&self, key: &str, expire: Duration) -> Result<String> {
+    pub(crate) fn presign_object(&self, key: &str, expire: Duration) -> Result<String> {
         let mut target = self.object_url(&self.endpoint, key)?;
         RUNTIME.go_block_on(async {
             let cred = self.signer.credential().await.map_err(Error::other)?;

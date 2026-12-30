@@ -120,7 +120,7 @@ impl<'a> PointGetTable<'a> {
         ctx: &tidb_sessionctx::StmtContext,
         locks: bool,
     ) -> Result<Option<Self>, DriverError> {
-        let Some(table_ref) = sole_table_ref(&select.from) else {
+        let Some(table_ref) = get_single_table_name_and_alias(&select.from) else {
             return Ok(None);
         };
         // Go looks at no TABLESAMPLE clause here: a point read answers it whole.
@@ -388,7 +388,7 @@ pub fn try_fast_plan(
     };
     // Go `maybeApplyPointGetMasking`, only for a real SELECT. Fail-closed:
     // when masking cannot be applied, the normal planner builds the statement.
-    if apply_point_get_masking(&mut plan, &target, catalog, ctx).is_err()
+    if maybe_apply_point_get_masking(&mut plan, &target, catalog, ctx).is_err()
         || !target.passes(catalog, ctx, &[tidb_mysql::SelectPriv])
     {
         return Ok(None);
@@ -457,7 +457,7 @@ fn fast_plan_is_allowed(select: &tidb_ast::SelectStmt, ctx: &tidb_sessionctx::St
             return false;
         }
     }
-    !ctx.stable_result_mode()
+    !ctx.check_stable_result_mode()
         && !ctx
             .optimizer_fix_control()
             .get_bool_with_default(tidb_fixcontrol::FIX_52592, false)
@@ -476,7 +476,7 @@ fn fast_point_lock_of_warnings(
     let Some(lock) = select.lock.as_ref().filter(|lock| !lock.of.is_empty()) else {
         return Some(Vec::new());
     };
-    let table_ref = sole_table_ref(&select.from)?;
+    let table_ref = get_single_table_name_and_alias(&select.from)?;
     let (database, name) = split_table_path(&table_ref.name, current_db).ok()?;
     let mut warned = std::collections::BTreeSet::new();
     let mut warnings = Vec::new();
@@ -519,7 +519,7 @@ pub(crate) fn get_lock_wait_time(
 
 /// Go `maybeApplyPointGetMasking` (and `tryWhereIn2BatchPointGet`'s twin):
 /// builds and assigns the masking expressions of a point plan's output columns.
-fn apply_point_get_masking(
+fn maybe_apply_point_get_masking(
     plan: &mut PhysicalPlan,
     target: &PointGetTable<'_>,
     catalog: &SessionExtendedInfoSchema,
@@ -643,7 +643,7 @@ fn build_masking_exprs_for_point_get(
 
 /// Go `getSingleTableNameAndAlias`: the one table a `FROM` names, whether or not
 /// the statement narrowed it with `PARTITION (...)`.
-pub fn sole_table_ref(from: &Option<tidb_ast::Join>) -> Option<&tidb_ast::TableRef> {
+pub fn get_single_table_name_and_alias(from: &Option<tidb_ast::Join>) -> Option<&tidb_ast::TableRef> {
     let join = from.as_ref()?;
     if join.right.is_some() {
         return None;

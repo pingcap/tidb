@@ -671,7 +671,7 @@ impl MemTableDecoder {
     /// Go `decodeRecordKeyValue` (:475) and `decodeRowData` (:484).
     fn decode_record(&self, ctx: &crate::StmtContext, key: &[u8], value: &[u8]) -> Result<(TableHandle, Vec<Datum>), MemReaderError> {
         let handle = Self::record_handle(key)?;
-        let row = self.decode_row_data(ctx, &handle, value)?;
+        let row = self.get_row_data(ctx, &handle, value)?;
         Ok((handle, row))
     }
 
@@ -696,7 +696,7 @@ impl MemTableDecoder {
     /// Go `getRowData` (:501): a new-format row through the bytes decoder,
     /// an old one through `CutRowNew` with its handle and NULL columns
     /// filled.
-    fn decode_row_data(&self, ctx: &crate::StmtContext, handle: &TableHandle, value: &[u8]) -> Result<Vec<Datum>, MemReaderError> {
+    fn get_row_data(&self, ctx: &crate::StmtContext, handle: &TableHandle, value: &[u8]) -> Result<Vec<Datum>, MemReaderError> {
         let decode = |error: String| MemReaderError::Decode(error);
         let common = match handle {
             TableHandle::Common(encoded) => Some(

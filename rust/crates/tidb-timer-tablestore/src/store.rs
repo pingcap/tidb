@@ -31,7 +31,7 @@ use tidb_timeutil::{parse_time_zone, system_location, TimeZone};
 use tidb_timer::error::{Result, TimerError};
 use tidb_timer::go_time::GoTime;
 use tidb_timer::mem_store::new_mem_timer_watch_event_notifier;
-use crate::notifier::new_etcd_timer_watch_event_notifier;
+use crate::notifier::new_etcd_notifier;
 use tidb_timer::store::{
     Cond, Context, TimerStore, TimerStoreCore, TimerUpdate, TimerWatchEventNotifier,
     WatchTimerChan, WatchTimerEventType,
@@ -684,7 +684,7 @@ pub fn new_table_timer_store<C: SessionContext + ?Sized + 'static>(
     etcd: Option<Arc<EtcdClient>>,
 ) -> TimerStore {
     let notifier: Arc<dyn TimerWatchEventNotifier> = match etcd {
-        Some(etcd) => new_etcd_timer_watch_event_notifier(cluster_id, etcd),
+        Some(etcd) => new_etcd_notifier(cluster_id, etcd),
         None => new_mem_timer_watch_event_notifier(),
     };
     TimerStore::new(Arc::new(TableTimerStoreCore::with_notifier(

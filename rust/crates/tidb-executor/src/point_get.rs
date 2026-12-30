@@ -465,7 +465,7 @@ impl PointGetExecutor {
             return Ok(());
         }
         if let Some(lock) = &self.lock {
-            lock.update_delta_for_table_id(self.table.routed_physical_id().unwrap_or_else(|| self.table.table_id()));
+            lock.update_delta_for_table_id(self.table.get_phys_id().unwrap_or_else(|| self.table.table_id()));
         }
         let (handle, idx_key, partition) = match self.idx.clone() {
             None => {
@@ -639,7 +639,7 @@ impl PointOutput {
                 HandleOutputColumn::PhysicalTableId | HandleOutputColumn::RowChecksum => None,
             })
             .collect::<Option<Box<[_]>>>()
-            .and_then(|outputs| table.chunk_decoder(outputs));
+            .and_then(|outputs| table.new_row_decoder(outputs));
         Self { columns: columns.into(), decoder }
     }
 
@@ -1082,7 +1082,7 @@ pub(crate) fn point_lock(
         wait: select_lock.map_or(selected.default_wait(), |(lock_type, wait_sec)| {
             crate::builder::lock_wait_time(lock_type, wait_sec, selected.default_wait())
         }),
-        read_committed: selected.read_committed(),
+        read_committed: selected.is_pessimistic_read_consistency(),
         lock_state: selected.lock_state(),
         ctx: ctx.clone(),
     })
@@ -1246,7 +1246,7 @@ pub(crate) fn point_get_executor(
         }
     }
     let executor_meta = ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), 1, 1)
-        .with_alloc_pool(ctx.chunk_allocator());
+        .with_alloc_pool(ctx.get_chunk_allocator());
     if let Some(index_id) = point.index_id {
         let index_values =
             unique_index_point_values(&table, index_id, &point.ranges, ctx, false, false, false)?;
@@ -1523,7 +1523,7 @@ fn recreate_point_get(
         }),
         registration: point_snapshot_registration(ctx, snapshot_stats.as_ref()),
         point: Some(crate::point_get::PointGetInit {
-            alloc_pool: ctx.chunk_allocator(),
+            alloc_pool: ctx.get_chunk_allocator(),
             store: point_store(table, ctx, point.lock),
             consistency_report: (point.index_id.is_some() && !ctx.weak_consistency())
                 .then(|| crate::admin_check::ReportContext::of(ctx)),

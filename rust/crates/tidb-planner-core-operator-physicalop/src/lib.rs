@@ -2449,7 +2449,7 @@ pub enum ExchangeType {
     PassThrough,
     /// Go `ExchangeType_Broadcast`: every row goes to every target task.
     Broadcast,
-    /// Go `ExchangeType_Hash`: rows are partitioned by [`Self::hash_cols`].
+    /// Go `ExchangeType_Hash`: rows are partitioned by [`Self::get_hash_cols`].
     Hash,
 }
 
@@ -4610,7 +4610,7 @@ impl PhysicalPlan {
     /// the operators that implement `PhysicalJoin`. Go deliberately excludes
     /// `PhysicalApply` from that interface, and so does this.
     #[must_use]
-    pub fn join_type(&self) -> Option<LogicalJoinType> {
+    pub fn get_join_type(&self) -> Option<LogicalJoinType> {
         match self {
             Self::HashJoin(join) => Some(join.join_type),
             Self::MergeJoin(join) => Some(join.join_type),
@@ -4633,7 +4633,7 @@ impl PhysicalPlan {
 
     /// Go `PhysicalJoin.GetInnerChildIdx()` (`plan_base.go:378`).
     #[must_use]
-    pub fn inner_child_idx(&self) -> Option<usize> {
+    pub fn get_inner_child_idx(&self) -> Option<usize> {
         match self {
             Self::HashJoin(join) => Some(join.inner_child_idx),
             Self::IndexJoin(join) => Some(join.inner_child_idx),

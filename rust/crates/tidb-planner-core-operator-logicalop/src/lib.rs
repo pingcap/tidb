@@ -973,7 +973,7 @@ impl LogicalPlan {
         match self {
             Self::Selection(op) => op.pull_up_constant_predicates(),
             Self::Projection(projection) => {
-                if !projection.can_be_eliminated_loose() {
+                if !projection.can_projection_be_eliminated_loose() {
                     return Vec::new();
                 }
                 let Some(child) = projection.base.children().first() else {

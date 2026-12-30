@@ -74,7 +74,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
     /// Go `clientConn.HandleStmtPrepare`.
     pub(crate) fn handle_stmt_prepare(&mut self, data: &[u8]) -> Result<(), MysqlConnectionError> {
         self.commands.stmt_prepare_commands += 1;
-        let sql = decode_client_sql(data, self.ctx().input_charset().as_ref());
+        let sql = decode_client_sql(data, self.ctx().init_input_encoder().as_ref());
         let (encoder, framing) = (self.init_result_encoder(), self.framing());
         let ctx = self.ctx.as_mut().expect("an open session");
         let statement = ctx.prepare_general(&sql)?;
@@ -148,7 +148,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
         if let Some(error) = long_data_error {
             return Err(self.annotate(statement_id, error));
         }
-        let input_charset = ctx.input_charset();
+        let input_charset = ctx.init_input_encoder();
         let execute = match packet.decode_with_owned_bound_params(bound_params, input_charset.as_ref()) {
             Ok(execute) => execute,
             Err(error) => {

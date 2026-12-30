@@ -5046,7 +5046,7 @@ fn update_column_batch(
             exchange_validation_internal("the modified column is absent".to_owned())
         })?;
     let changing = table
-        .deletable_columns()
+        .deletable_cols()
         .iter()
         .position(|column| column.read().id == spec.changing_column_id)
         .ok_or_else(|| {
@@ -5377,7 +5377,7 @@ mod reorg_context_tests {
             format!("{:?}", ctx.pessimistic_check_in_prewrite()),
             format!("{:?}", ctx.optimistic_transaction()),
             format!("{:?}", ctx.writes_untouched_indices()),
-            format!("{:?}", ctx.tmp_table_max_size()),
+            format!("{:?}", ctx.get_temporary_table_size_limit()),
             format!("{:?}", ctx.reorg_type_flags_with_sql_mode()),
             format!("{:?}", ctx.query_default_conversion_flags()),
             format!("{:?}", ctx.show_default_conversion_flags()),

@@ -733,7 +733,7 @@ pub(crate) fn multiply_int(
 fn int_divide_int(function: &ScalarFunction, ctx: &dyn Columns, a: i64, b: i64) -> Result<Datum, EvalError> {
     use tidb_datatype::{div_int64, div_int_with_uint, div_uint_with_int};
     if b == 0 {
-        crate::expression_errors::handle_division_by_zero(ctx)?;
+        crate::expression_errors::handle_division_by_zero_error(ctx)?;
         return Ok(Datum::Null);
     }
     let unsigned = unsigned_args(function);
@@ -757,7 +757,7 @@ fn int_divide_int(function: &ScalarFunction, ctx: &dyn Columns, a: i64, b: i64) 
 /// The remainder has the dividend's sign.
 pub(crate) fn mod_int(ctx: &dyn Columns, unsigned: [bool; 2], a: i64, b: i64) -> Result<Datum, EvalError> {
     if b == 0 {
-        crate::expression_errors::handle_division_by_zero(ctx)?;
+        crate::expression_errors::handle_division_by_zero_error(ctx)?;
         return Ok(Datum::Null);
     }
     Ok(match unsigned {
@@ -801,7 +801,7 @@ fn multiply_real(function: &ScalarFunction, ctx: &dyn Columns, a: f64, b: f64) -
 /// Go `builtinArithmeticDivideRealSig`.
 fn divide_real(function: &ScalarFunction, ctx: &dyn Columns, a: f64, b: f64) -> Result<Datum, EvalError> {
     if b == 0.0 {
-        crate::expression_errors::handle_division_by_zero(ctx)?;
+        crate::expression_errors::handle_division_by_zero_error(ctx)?;
         return Ok(Datum::Null);
     }
     let quotient = a / b;
@@ -814,7 +814,7 @@ fn divide_real(function: &ScalarFunction, ctx: &dyn Columns, a: f64, b: f64) -> 
 /// Go `builtinArithmeticModRealSig`.
 fn mod_real(ctx: &dyn Columns, a: f64, b: f64) -> Result<Datum, EvalError> {
     if b == 0.0 {
-        crate::expression_errors::handle_division_by_zero(ctx)?;
+        crate::expression_errors::handle_division_by_zero_error(ctx)?;
         return Ok(Datum::Null);
     }
     Ok(Datum::Real(a % b))
@@ -857,7 +857,7 @@ fn multiply_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b
 fn divide_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
     let increment = effective_div_precision_increment(ctx.div_precision_increment());
     let Some((quotient, error)) = a.decimal_div(b, increment) else {
-        crate::expression_errors::handle_division_by_zero(ctx)?;
+        crate::expression_errors::handle_division_by_zero_error(ctx)?;
         return Ok(Datum::Null);
     };
     match error {
@@ -887,7 +887,7 @@ fn handle_decimal_truncate(ctx: &dyn Columns, quotient: &Decimal) -> Result<(), 
 /// unsigned, else `ToInt`.
 fn int_divide_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
     if b.is_zero() {
-        crate::expression_errors::handle_division_by_zero(ctx)?;
+        crate::expression_errors::handle_division_by_zero_error(ctx)?;
         return Ok(Datum::Null);
     }
     let unsigned = unsigned_args(function) != [false, false];
@@ -941,7 +941,7 @@ fn mod_decimal(ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, Eva
         Some((remainder, None)) => Ok(Datum::Decimal(remainder)),
         Some((_, Some(error))) => Err(EvalError::Conversion(error.to_error())),
         None => {
-            crate::expression_errors::handle_division_by_zero(ctx)?;
+            crate::expression_errors::handle_division_by_zero_error(ctx)?;
             Ok(Datum::Null)
         }
     }

@@ -46,7 +46,7 @@ impl PdClusterDiscovery {
     }
 
     /// Go `getEtcdMembers`: the PD members' addresses.
-    fn members(&self) -> Result<Vec<String>, String> {
+    fn get_etcd_members(&self) -> Result<Vec<String>, String> {
         self.store.get_pd_addrs()
     }
 
@@ -64,7 +64,7 @@ impl ClusterDiscovery for PdClusterDiscovery {
     fn pd_servers(&self, warnings: &mut Vec<String>) -> Result<Vec<ClusterServer>, String> {
         let mut servers = Vec::new();
         let first_warning = warnings.len();
-        let members = self.members()?;
+        let members = self.get_etcd_members()?;
         for address in &members {
             let status = self.get(address, "/pd/api/v1/status").and_then(|response| {
                 response
@@ -100,7 +100,7 @@ impl ClusterDiscovery for PdClusterDiscovery {
         service: &str,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<ClusterServer>, String> {
-        for member in self.members()? {
+        for member in self.get_etcd_members()? {
             let response = match self.get(&member, &format!("/pd/api/v2/ms/members/{service}")) {
                 Ok(response) => response,
                 Err(error) => {

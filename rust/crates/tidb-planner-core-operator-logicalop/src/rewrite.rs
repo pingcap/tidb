@@ -48,7 +48,7 @@ use tidb_planner_core_base::PlanError;
 use tidb_planner_property::stats_info::StatsInfo;
 
 use super::fold::{Descend, OwnedRewrite, RewriteFailure, fold_owned};
-use super::plan_context::{RuleContext, add_selection, apply_predicate_simplification, conds_to_table_dual};
+use super::plan_context::{RuleContext, add_selection, apply_predicate_simplification, conds_2_table_dual};
 use super::schema_producer;
 use super::{
     BaseLogicalPlan, LogicalLimit, LogicalMaxOneRow, LogicalPlan, LogicalProjection,
@@ -146,7 +146,7 @@ fn used_column_schema(node: &LogicalPlan) -> Option<&Schema> {
 
 /// Go `getAllJoinLeaf`: DataSource, Aggregation, and Projection each start a
 /// new leaf schema; every other operator contributes the leaves of its children.
-fn all_join_leaf_schemas(node: &LogicalPlan) -> Vec<std::sync::Arc<Schema>> {
+fn get_all_join_leaf(node: &LogicalPlan) -> Vec<std::sync::Arc<Schema>> {
     match node {
         LogicalPlan::DataSource(_) | LogicalPlan::Aggregation(_) | LogicalPlan::Projection(_) => {
             vec![effective_schema(node)]
@@ -154,7 +154,7 @@ fn all_join_leaf_schemas(node: &LogicalPlan) -> Vec<std::sync::Arc<Schema>> {
         _ => node
             .children()
             .iter()
-            .flat_map(all_join_leaf_schemas)
+            .flat_map(get_all_join_leaf)
             .collect(),
     }
 }
@@ -658,7 +658,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
             }
             // `LogicalApply` embeds `LogicalJoin`, whose method it inherits.
             LogicalPlan::Join(_) | LogicalPlan::Apply(_) => {
-                let all_join_leaf: Vec<_> = node.children().iter().flat_map(all_join_leaf_schemas).collect();
+                let all_join_leaf: Vec<_> = node.children().iter().flat_map(get_all_join_leaf).collect();
                 let join = match node {
                     LogicalPlan::Join(op) => &mut **op,
                     LogicalPlan::Apply(op) => &mut op.join,
@@ -870,7 +870,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     return (child, Vec::new());
                 }
                 let simplified = apply_predicate_simplification(self.ctx, ret, true, None);
-                if let Some(dual) = conds_to_table_dual(
+                if let Some(dual) = conds_2_table_dual(
                     self.ctx,
                     &simplified,
                     Some(&own_schema),

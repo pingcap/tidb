@@ -293,7 +293,7 @@ fn build_index_merge_table_scan(
     ctx: &DispatchContext<'_>,
 ) -> IndexMergeTableSide {
     let mut ts = new_physical_table_scan(ds, Default::default(), ctx);
-    ts.handle_cols = index_merge_table_scan_handle_cols(ds, ctx);
+    ts.handle_cols = set_index_merge_table_scan_handle_cols(ds, ctx);
     ts.base
         .base
         .set_stats_shared(ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(total_row_count, ctx.session.scale_ndv_skew_ratio)));
@@ -347,7 +347,7 @@ fn can_build_single_mv_index_only_index_merge(ds: &DataSource, path: &AccessPath
 /// or, once column pruning dropped them, the primary key's (Go
 /// `UnMutableHandleCols`), else a fresh `_tidb_rowid`
 /// (`NewExtraHandleSchemaCol`); a cluster table without a handle has none.
-pub(super) fn index_merge_table_scan_handle_cols(
+pub(super) fn set_index_merge_table_scan_handle_cols(
     ds: &DataSource,
     ctx: &DispatchContext<'_>,
 ) -> Option<tidb_planner_util::handle_cols::HandleCols> {
@@ -1065,7 +1065,7 @@ mod tests {
         table_source.set_table_indices(indexes);
         table_source.table_indices()[0].write().primary = true;
         table_source.table_indices()[0].write().unique = true;
-        table_source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, true, Some(table_source.table_indices()[0].clone())).into()];
+        table_source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, true, Some(table_source.table_indices()[0].clone())).into()];
         let mut table = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(table_source));
         table
             .recursive_derive_stats_with_context(&[], &rule_context)
@@ -1185,7 +1185,7 @@ mod tests {
         let mut scan = PhysicalTableScan {
             base: scan_base,
             table: pruned_pk_ds.table_info.clone(),
-            handle_cols: index_merge_table_scan_handle_cols(&pruned_pk_ds, &ctx),
+            handle_cols: set_index_merge_table_scan_handle_cols(&pruned_pk_ds, &ctx),
             ..Default::default()
         };
         assert!(

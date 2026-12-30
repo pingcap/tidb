@@ -199,7 +199,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// Go `fetchShowSessionStates` over `EncodeStates`.
     fn fetch_show_session_states(&self) -> Result<Vec<Vec<Datum>>, DriverError>;
     /// Go `fetchShowClusterConfigs`.
-    fn fetch_cluster_config(
+    fn fetch_show_cluster_configs(
         &mut self,
         filters: &[tidb_planner::memtable_predicate_extractor::ClusterTableFilter],
     ) -> Result<Vec<Vec<Datum>>, DriverError>;
@@ -583,7 +583,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             T::Charset => Ok(crate::show::fetch_show_charset(self)),
             T::Collation => Ok(crate::show::fetch_show_collation(self, extractor)),
             T::Columns => self.fetch_show_columns(contents, extractor),
-            T::Config => self.fetch_cluster_config(&[Default::default()]),
+            T::Config => self.fetch_show_cluster_configs(&[Default::default()]),
             T::CreateTable => self.fetch_show_create_table(contents),
             T::CreateSequence => self.fetch_show_create_sequence(contents),
             T::CreateUser => {

@@ -195,7 +195,7 @@ pub fn ctx_with_handle_truncate_err_level(ctx: &ExprContext, level: Level) -> Ex
 
     let overridden = eval_ctx.apply([
         with_type_flags(flags),
-        with_err_level_map(original_levels.with_level(ErrGroup::Truncate, level)),
+        with_err_level_map(original_levels.with_err_group_level(ErrGroup::Truncate, level)),
     ]);
     ctx.apply([with_eval_ctx(Arc::new(overridden))])
 }

@@ -335,7 +335,7 @@ impl PlanHints {
     }
 
     /// Go `IfPreferMergeJoin`.
-    pub fn prefer_merge_join(&mut self, tables: &[Option<&HintedTable>]) -> bool {
+    pub fn if_prefer_merge_join(&mut self, tables: &[Option<&HintedTable>]) -> bool {
         Self::match_table_name(tables, &mut self.sort_merge_join)
     }
 
@@ -350,7 +350,7 @@ impl PlanHints {
     }
 
     /// Go `IfPreferHashJoin`.
-    pub fn prefer_hash_join(&mut self, tables: &[Option<&HintedTable>]) -> bool {
+    pub fn if_prefer_hash_join(&mut self, tables: &[Option<&HintedTable>]) -> bool {
         Self::match_table_name(tables, &mut self.hash_join)
     }
 
@@ -1045,8 +1045,8 @@ pub fn remove_duplicated_hints(hints: &[Hint]) -> Vec<Hint> {
 /// Go `CollectUnmatchedHintWarnings`.
 pub fn collect_unmatched_hint_warnings(plan: &PlanHints) -> Vec<String> {
     let mut warnings = Vec::new();
-    collect_unmatched_indexes(&mut warnings, &plan.index_hint_list, None);
-    collect_unmatched_indexes(&mut warnings, &plan.index_merge_hint_list, Some("use_index_merge"));
+    collect_unmatched_index_hint_warning(&mut warnings, &plan.index_hint_list, None);
+    collect_unmatched_index_hint_warning(&mut warnings, &plan.index_merge_hint_list, Some("use_index_merge"));
     warnings.extend(plan.tiflash_lm_filters.iter().filter(|hint| !hint.matched).map(|hint| {
         inapplicable_table("tiflash_lm_filter", &hint.column_string(), &hint.database_name, &hint.table_name)
     }));
@@ -1073,14 +1073,14 @@ pub fn collect_unmatched_hint_warnings(plan: &PlanHints) -> Vec<String> {
             restore_2_storage_hint(&plan.tiflash_tables, &plan.tikv_tables)
         ));
     }
-    collect_unmatched_indexes(&mut warnings, &plan.skip_scan, Some("skip_scan"));
-    collect_unmatched_indexes(&mut warnings, &plan.no_skip_scan, Some("no_skip_scan"));
+    collect_unmatched_index_hint_warning(&mut warnings, &plan.skip_scan, Some("skip_scan"));
+    collect_unmatched_index_hint_warning(&mut warnings, &plan.no_skip_scan, Some("no_skip_scan"));
     warnings
 }
 
 /// Go `collectUnmatchedIndexHintWarning`: `kind` names the hint when the
 /// index hint's own type does not.
-fn collect_unmatched_indexes(warnings: &mut Vec<String>, hints: &[HintedIndex], kind: Option<&str>) {
+fn collect_unmatched_index_hint_warning(warnings: &mut Vec<String>, hints: &[HintedIndex], kind: Option<&str>) {
     for hint in hints.iter().filter(|hint| !hint.matched) {
         let kind = kind.unwrap_or_else(|| hint.hint_type_string());
         warnings.push(inapplicable_table(kind, &hint.index_string(), &hint.database_name, &hint.table_name));

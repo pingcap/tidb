@@ -95,7 +95,7 @@ impl Context {
     }
 
     /// Go `GetTableNames`.
-    pub fn table_names(&self) -> &HashMap<TableIdentity, TableNameW> {
+    pub fn get_table_names(&self) -> &HashMap<TableIdentity, TableNameW> {
         &self.table_names
     }
 }

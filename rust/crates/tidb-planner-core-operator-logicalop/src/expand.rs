@@ -227,10 +227,10 @@ impl LogicalExpand {
                     .unwrap_or_default(),
                 _ => self.generate_grouping_id_mode_bit_and(cur_set),
             };
-            level_proj.push(Expression::Constant(uint64_const(gid, gid_col)));
+            level_proj.push(Expression::Constant(new_uint64_const_with_field_type(gid, gid_col)));
             if has_duplicate_grouping_set {
                 let gpos_col = &schema.columns[schema.columns.len() - 1];
-                level_proj.push(Expression::Constant(uint64_const(offset as u64, gpos_col)));
+                level_proj.push(Expression::Constant(new_uint64_const_with_field_type(offset as u64, gpos_col)));
             }
             levels.push(level_proj);
         }
@@ -476,7 +476,7 @@ impl LogicalExpand {
 }
 
 /// Go `expression.NewUInt64ConstWithFieldType(v, ft.Clone())`.
-fn uint64_const(value: u64, like: &Column) -> Constant {
+fn new_uint64_const_with_field_type(value: u64, like: &Column) -> Constant {
     let mut constant = Constant::new_null();
     constant.value = Datum::UInt(value);
     // Go clones the generated column's own `RetType`; a column with none (a nil

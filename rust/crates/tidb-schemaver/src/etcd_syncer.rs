@@ -828,7 +828,7 @@ fn calculate_updated_map(server_infos: &[ServerInfo]) -> (HashMap<String, String
                     if existing_assumed {
                         assumed_server_count -= 1;
                     }
-                    updated_map.insert(info.static_info.id.clone(), get_server_info_for_log(info));
+                    updated_map.insert(info.static_info.id.clone(), get_svr_info_for_log(info));
                     instance_to_server.insert(
                         instance,
                         (
@@ -843,7 +843,7 @@ fn calculate_updated_map(server_infos: &[ServerInfo]) -> (HashMap<String, String
                 }
             }
             None => {
-                updated_map.insert(info.static_info.id.clone(), get_server_info_for_log(info));
+                updated_map.insert(info.static_info.id.clone(), get_svr_info_for_log(info));
                 instance_to_server.insert(
                     instance,
                     (
@@ -869,7 +869,7 @@ fn calculate_updated_map(server_infos: &[ServerInfo]) -> (HashMap<String, String
 }
 
 /// Go `getSvrInfoForLog`.
-fn get_server_info_for_log(info: &ServerInfo) -> String {
+fn get_svr_info_for_log(info: &ServerInfo) -> String {
     if info.static_info.is_assumed() {
         format!(
             "instance ip {}, port {}, id {}, origin keyspace {}",

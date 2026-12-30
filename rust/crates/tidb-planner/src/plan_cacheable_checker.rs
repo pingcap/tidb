@@ -504,7 +504,7 @@ impl Walk<'_> {
                 let QueryStmt::Select(select) = &**query else {
                     return Err(unsupported());
                 };
-                self.fast_check(select)?;
+                self.is_select_stmt_non_prep_cacheable_fast_check(select)?;
                 self.check_select(select)?;
                 return Ok(Vec::new());
             }
@@ -560,7 +560,7 @@ impl Walk<'_> {
                     let QueryStmt::Select(select) = source else {
                         return Err(Refusal::fast("not a select statement"));
                     };
-                    self.fast_check(select)?;
+                    self.is_select_stmt_non_prep_cacheable_fast_check(select)?;
                     self.push_table(&insert.table);
                     // Go `extractTableNames` counts the target with the
                     // tables the SELECT reads.
@@ -731,7 +731,7 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// Go `isSelectStmtNonPrepCacheableFastCheck`: the clause-level refusals
     /// taken before any node is visited.
-    fn fast_check(&mut self, select: &SelectStmt) -> Result<(), Refusal> {
+    fn is_select_stmt_non_prep_cacheable_fast_check(&mut self, select: &SelectStmt) -> Result<(), Refusal> {
         if select.kind != tidb_ast::SelectStatementKind::Select {
             return Err(Refusal::fast("not a select statement"));
         }
@@ -783,7 +783,7 @@ impl Walk<'_> {
         }
     }
 
-    /// Go's checker over the `SELECT` shape [`Self::fast_check`] let through,
+    /// Go's checker over the `SELECT` shape [`Self::is_select_stmt_non_prep_cacheable_fast_check`] let through,
     /// in `SelectStmt.Accept`'s order.
     fn check_select(&mut self, select: &SelectStmt) -> Result<(), Refusal> {
         self.check_dml_with(select.with.is_some())?;

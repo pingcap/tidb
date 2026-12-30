@@ -120,7 +120,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             ResourceGroupOption::QueryLimit(self.parse_resource_group_list(
                 Self::parse_runaway_option,
-                duplicate_runaway_option,
+                check_runaway_append,
                 "Dupliated runaway options specified",
             )?)
         } else if self.is_kw(kw::BACKGROUND) {
@@ -259,7 +259,7 @@ impl<'sql> Parser<'sql> {
 }
 
 /// Go `CheckRunawayAppend`: every rule may stand, one action and one watch.
-fn duplicate_runaway_option(
+fn check_runaway_append(
     existing: &ResourceGroupRunawayOption,
     candidate: &ResourceGroupRunawayOption,
 ) -> bool {

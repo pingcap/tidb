@@ -173,7 +173,7 @@ impl InfoCache {
         }
     }
     /// Go `InfoCache.GetEmptySchemaVersions`.
-    pub fn empty_schema_versions(&self) -> &BTreeSet<i64> {
+    pub fn get_empty_schema_versions(&self) -> &BTreeSet<i64> {
         &self.empty_schema_versions
     }
     /// Rebuild retained images when the domain installs its table factory.
@@ -354,6 +354,6 @@ mod tests {
         for v in 0..20 {
             ic.insert_empty_schema_version(v);
         }
-        assert_eq!(ic.empty_schema_versions(), &(4..20).collect());
+        assert_eq!(ic.get_empty_schema_versions(), &(4..20).collect());
     }
 }

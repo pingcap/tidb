@@ -238,7 +238,7 @@ impl Env {
     }
 
     fn require_no_group(&self) {
-        assert!(self.meta(|meta| meta.affinity_table_groups()).is_empty());
+        assert!(self.meta(|meta| meta.list_affinity_table_groups()).is_empty());
         assert!(self.info_schema().all_affinity_table_groups().next().is_none());
     }
 
@@ -452,7 +452,7 @@ fn test_create_affinity_table_group_failures() {
         assert_eq!(job.type_, ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP);
         assert_eq!(job.state, JobState::ROLLBACK_DONE);
         assert!(e.info_schema().affinity_table_group_by_name(&CiString::new("g")).is_none());
-        assert_eq!(e.meta(|meta| meta.affinity_table_groups()), [keep.clone()]);
+        assert_eq!(e.meta(|meta| meta.list_affinity_table_groups()), [keep.clone()]);
         let mut expected = e.pd_groups(&keep);
         expected.extend(extra);
         assert_eq!(e.pd.snapshot(), expected);

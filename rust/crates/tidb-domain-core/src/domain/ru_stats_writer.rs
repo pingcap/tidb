@@ -153,7 +153,7 @@ where
     }
 
     fn load_ru_stats(&self) -> Result<Option<RuStats>, RuStatsError> {
-        self.read_meta(|meta| meta.ru_stats())
+        self.read_meta(|meta| meta.get_ru_stats())
     }
 
     /// Go `kv.RunInNewTxn(..., true, meta.NewMutator(txn).SetRUStats)`

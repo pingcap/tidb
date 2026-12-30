@@ -240,7 +240,7 @@ fn global_info_syncer_init<S: StoreClient>(
     };
     let server_info = Arc::new(
         Syncer::new_with_status_endpoint_claim(info, options.etcd.as_ref().map(etcd_ops), config.report_status)
-            .with_min_start_ts_etcd(min_start_ts_etcd.map(etcd_ops)),
+            .get_etcd_client_for_min_start_ts(min_start_ts_etcd.map(etcd_ops)),
     );
     set_global_syncer(Some(Arc::clone(&server_info)));
     server_info

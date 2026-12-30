@@ -181,7 +181,7 @@ impl PdClient {
     fn gc_state(&self, keyspace_id: u32) -> GcState {
         self.mock_pd
             .gc_states()
-            .gc_states_client(keyspace_id)
+            .get_gc_states_client(keyspace_id)
             .get_gc_state(false)
     }
 }
@@ -386,7 +386,7 @@ impl RetryClientTrait for PdClient {
         let info = self
             .mock_pd
             .gc_states()
-            .gc_states_client(keyspace_id)
+            .get_gc_states_client(keyspace_id)
             .set_gc_barrier(&barrier_id, barrier_ts, ttl)
             .map_err(gc_error)?;
         Ok(pdpb::SetGcBarrierResponse {
@@ -410,7 +410,7 @@ impl RetryClientTrait for PdClient {
         let deleted = self
             .mock_pd
             .gc_states()
-            .gc_states_client(keyspace_id)
+            .get_gc_states_client(keyspace_id)
             .delete_gc_barrier(&barrier_id);
         Ok(pdpb::DeleteGcBarrierResponse {
             header: None,
@@ -463,7 +463,7 @@ impl RetryClientTrait for PdClient {
         let res = self
             .mock_pd
             .gc_states()
-            .gc_internal_controller(keyspace_id)
+            .get_gc_internal_controller(keyspace_id)
             .advance_txn_safe_point(target)
             .map_err(gc_error)?;
         Ok(pdpb::AdvanceTxnSafePointResponse {
@@ -483,7 +483,7 @@ impl RetryClientTrait for PdClient {
         let res = self
             .mock_pd
             .gc_states()
-            .gc_internal_controller(keyspace_id)
+            .get_gc_internal_controller(keyspace_id)
             .advance_gc_safe_point(target)
             .map_err(gc_error)?;
         Ok(pdpb::AdvanceGcSafePointResponse {

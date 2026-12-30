@@ -1479,7 +1479,7 @@ pub(crate) fn recover_schema<S: MetaSnapshot>(
                 .gen_with_stack_by_args(&[db_name.as_str().into()]),
         ));
     }
-    let mut recover_schema_info = recover_schema_by_name(snapshot, name, gc_safe_point, store)?;
+    let mut recover_schema_info = get_recover_db_by_name(snapshot, name, gc_safe_point, store)?;
     let db_info = recover_schema_info
         .db_info
         .clone()
@@ -1528,7 +1528,7 @@ pub(crate) fn recover_schema<S: MetaSnapshot>(
 
 /// Go `getRecoverDBByName`: the newest `DROP DATABASE` of `schema_name` in
 /// the DDL history, inside the GC safe point, read at its snapshot.
-fn recover_schema_by_name<S: MetaSnapshot>(
+fn get_recover_db_by_name<S: MetaSnapshot>(
     snapshot: &mut S,
     schema_name: &str,
     gc_safe_point: u64,

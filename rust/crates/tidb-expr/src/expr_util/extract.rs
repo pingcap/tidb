@@ -100,7 +100,7 @@ fn extract_columns_into_map(
 }
 
 /// Go `extractColumnsSlices` (`util.go:276`), the append-collecting walk.
-fn extract_columns_into_slice(
+fn extract_columns_slices(
     result: &mut Vec<Column>,
     expr: &Expression,
     filter: Option<&dyn Fn(&Column) -> bool>,
@@ -113,7 +113,7 @@ fn extract_columns_into_slice(
         }
         Expression::ScalarFunction(function) => {
             for arg in function.get_args() {
-                extract_columns_into_slice(result, arg, filter);
+                extract_columns_slices(result, arg, filter);
             }
         }
         _ => {}
@@ -121,7 +121,7 @@ fn extract_columns_into_slice(
 }
 
 /// Go `extractColumnsSet` (`util.go:290`), the id-set-collecting walk.
-fn extract_columns_into_set(
+fn extract_columns_set(
     result: &mut BTreeSet<i64>,
     expr: &Expression,
     filter: Option<&dyn Fn(&Column) -> bool>,
@@ -134,7 +134,7 @@ fn extract_columns_into_set(
         }
         Expression::ScalarFunction(function) => {
             for arg in function.get_args() {
-                extract_columns_into_set(result, arg, filter);
+                extract_columns_set(result, arg, filter);
             }
         }
         _ => {}
@@ -200,7 +200,7 @@ pub fn extract_all_columns_from_expressions_in_used_slices(
         return Vec::new();
     }
     for expr in exprs {
-        extract_columns_into_slice(&mut reuse, expr, filter);
+        extract_columns_slices(&mut reuse, expr, filter);
     }
     reuse.sort_unstable_by_key(|column| column.unique_id);
     reuse.dedup_by_key(|column| column.unique_id);
@@ -220,7 +220,7 @@ pub fn extract_all_columns_from_expressions(
     }
     let mut result = Vec::new();
     for expr in exprs {
-        extract_columns_into_slice(&mut result, expr, filter);
+        extract_columns_slices(&mut result, expr, filter);
     }
     result
 }
@@ -238,7 +238,7 @@ pub fn extract_columns_set_from_expressions(
         return;
     }
     for expr in exprs {
-        extract_columns_into_set(result, expr, filter);
+        extract_columns_set(result, expr, filter);
     }
 }
 
@@ -273,13 +273,13 @@ pub fn extract_column_set(exprs: &[Expression]) -> BTreeSet<i64> {
 
 /// Go `extractColumnsAndCorColumns` (`util.go:391`): appends columns AND the
 /// `Column` embedded inside each correlated column.
-fn extract_columns_and_cor_columns_into<'a>(result: &mut crate::simple_expr::ColumnRefs<'a>, expr: &'a Expression) {
+fn extract_columns_and_cor_columns<'a>(result: &mut crate::simple_expr::ColumnRefs<'a>, expr: &'a Expression) {
     match expr {
         Expression::Column(column) => result.push(column),
         Expression::CorrelatedColumn(cor) => result.push(&cor.column),
         Expression::ScalarFunction(function) => {
             for arg in function.get_args() {
-                extract_columns_and_cor_columns_into(result, arg);
+                extract_columns_and_cor_columns(result, arg);
             }
         }
         _ => {}
@@ -294,7 +294,7 @@ pub fn extract_columns_and_cor_columns_from_expressions(
 ) -> crate::simple_expr::ColumnRefs<'_> {
     let mut result = crate::simple_expr::ColumnRefs::new();
     for expr in list {
-        extract_columns_and_cor_columns_into(&mut result, expr);
+        extract_columns_and_cor_columns(&mut result, expr);
     }
     result
 }

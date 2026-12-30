@@ -389,7 +389,7 @@ impl CteStorageMap {
     }
 
     /// Go `loadOrStoreCTEStorages`.
-    fn load_or_store(&self, id: i32) -> Arc<CteStorages> {
+    fn load_or_store_cte_storages(&self, id: i32) -> Arc<CteStorages> {
         Arc::clone(self.0.get_or_init(Arc::default).lock().unwrap().entry(id).or_default())
     }
 
@@ -636,7 +636,7 @@ impl<'a> ExecutorBuilder<'a> {
                 init_cap,
                 max_chunk_size,
             )
-            .with_alloc_pool(ctx.chunk_allocator()),
+            .with_alloc_pool(ctx.get_chunk_allocator()),
             limit.offset,
             limit.count,
             child,
@@ -931,7 +931,7 @@ impl<'a> ExecutorBuilder<'a> {
                 dual.row_count,
                 ctx.executor_chunk_sizes().1,
             )
-            .with_alloc_pool(ctx.chunk_allocator()),
+            .with_alloc_pool(ctx.get_chunk_allocator()),
             dual.row_count,
         )) as Box<dyn Executor>)
     }
@@ -1366,7 +1366,7 @@ impl<'a> ExecutorBuilder<'a> {
         // Go `buildMaxOneRow`: `SetInitCap(2)`, `SetMaxChunkSize(2)` over
         // `newBaseExecutor`, whose `AllocPool` is the session's.
         let executor_meta = ExecutorMeta::new(plan_schema_owned(plan)?, i64::from(plan.base().base.id()), 2, 2)
-            .with_alloc_pool(ctx.chunk_allocator());
+            .with_alloc_pool(ctx.get_chunk_allocator());
         Ok(Box::new(crate::max_one_row::MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
     }
 
@@ -2335,7 +2335,7 @@ impl<'a> ExecutorBuilder<'a> {
                 ti.use_recursive = true;
             }
         }
-        let storages = self.cte_storages.load_or_store(id_for_storage);
+        let storages = self.cte_storages.load_or_store_cte_storages(id_for_storage);
         let mut producer_slot = storages.producer.lock().unwrap();
         if let Some(producer) = producer_slot.as_ref() {
             return cte_reader(plan, cte, Arc::clone(producer), ctx);
@@ -2520,7 +2520,7 @@ pub(crate) fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: impl I
         Some(types) => ExecutorMeta::new_with_types(schema, Arc::clone(types), id, init_cap, max_chunk_size),
         None => ExecutorMeta::new_shared(schema, id, init_cap, max_chunk_size),
     }
-    .with_alloc_pool(ctx.chunk_allocator())
+    .with_alloc_pool(ctx.get_chunk_allocator())
 }
 
 fn only_child(plan: &PhysicalPlan) -> Result<&PhysicalPlan, DriverError> {
@@ -2734,7 +2734,7 @@ pub(crate) fn table_with_plan_index<'a>(
     let Some(hypo) = ctx.hypo_indexes().and_then(|hypo| hypo.index_by_id(index_id)) else {
         return Ok(table);
     };
-    let index = tidb_table::table_from_meta::kv_index(&tidb_model::GoShared::new(hypo.clone()), table.deletable_columns())?;
+    let index = tidb_table::table_from_meta::kv_index(&tidb_model::GoShared::new(hypo.clone()), table.deletable_cols())?;
     Arc::make_mut(table.to_mut()).add_index(index, false);
     Ok(table)
 }
@@ -3028,7 +3028,7 @@ fn attach_adaptive_limit_controller(
         let outer = index_join.outer_child_mut()?.adaptive_limit_node()?;
         let controller = if outer.is::<crate::index_lookup::IndexLookUpExecutor>() {
             let index_lookup = outer.downcast_mut::<crate::index_lookup::IndexLookUpExecutor>()?;
-            if !index_lookup.adaptive_limit_eligible() {
+            if !index_lookup.adaptive_limit_index_lookup_eligible() {
                 return None;
             }
             let mut config = lookup_config(index_lookup.index_paging());
@@ -3077,7 +3077,7 @@ fn attach_adaptive_limit_controller(
         return Some(controller);
     }
     let index_lookup = root.downcast_mut::<crate::index_lookup::IndexLookUpExecutor>()?;
-    if !index_lookup.adaptive_limit_eligible() {
+    if !index_lookup.adaptive_limit_index_lookup_eligible() {
         return None;
     }
     let mut config = lookup_config(index_lookup.index_paging());

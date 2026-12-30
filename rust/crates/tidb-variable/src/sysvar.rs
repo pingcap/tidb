@@ -1412,13 +1412,13 @@ impl SysVarDef {
             return Ok(String::new());
         }
         match self.var_type {
-            TypeFlag::Unsigned => self.check_uint64(value, lookup),
-            TypeFlag::Int => self.check_int64(value, lookup),
-            TypeFlag::Bool => self.check_bool(value),
-            TypeFlag::Float => self.check_float(value, lookup),
-            TypeFlag::Enum => self.check_enum(value),
+            TypeFlag::Unsigned => self.check_uint64_system_var(value, lookup),
+            TypeFlag::Int => self.check_int64_system_var(value, lookup),
+            TypeFlag::Bool => self.check_bool_system_var(value),
+            TypeFlag::Float => self.check_float_system_var(value, lookup),
+            TypeFlag::Enum => self.check_enum_system_var(value),
             TypeFlag::Time => Ok(check_time_system_var(value, tidb_datatype::SessionTimeZone::utc_ref())?),
-            TypeFlag::Duration => self.check_duration(value, lookup),
+            TypeFlag::Duration => self.check_duration_system_var(value, lookup),
             TypeFlag::Str => Ok(value.to_owned()),
         }
     }
@@ -1454,7 +1454,7 @@ impl SysVarDef {
     }
 
     /// Go `checkUInt64SystemVar`.
-    fn check_uint64(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
+    fn check_uint64_system_var(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
         if self.allow_auto_value && value == "-1" {
             return Ok(value.to_owned());
         }
@@ -1487,7 +1487,7 @@ impl SysVarDef {
     }
 
     /// Go `checkInt64SystemVar`.
-    fn check_int64(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
+    fn check_int64_system_var(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
         if self.allow_auto_value && value == "-1" {
             return Ok(value.to_owned());
         }
@@ -1504,7 +1504,7 @@ impl SysVarDef {
     }
 
     /// Go `checkBoolSystemVar`.
-    fn check_bool(&self, value: &str) -> Result<String, ValidationError> {
+    fn check_bool_system_var(&self, value: &str) -> Result<String, ValidationError> {
         if value.eq_ignore_ascii_case("ON") {
             return Ok("ON".to_owned());
         }
@@ -1535,7 +1535,7 @@ impl SysVarDef {
 
     /// Go `checkEnumSystemVar`: the value may be a name or its ordinal
     /// position, so `0` selects the first possible value.
-    fn check_enum(&self, value: &str) -> Result<String, ValidationError> {
+    fn check_enum_system_var(&self, value: &str) -> Result<String, ValidationError> {
         for (index, candidate) in self.possible_values.iter().enumerate() {
             if value.eq_ignore_ascii_case(candidate) || value == index.to_string() {
                 return Ok((*candidate).to_owned());
@@ -1545,7 +1545,7 @@ impl SysVarDef {
     }
 
     /// Go `checkFloatSystemVar`.
-    fn check_float(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
+    fn check_float_system_var(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
         if value.is_empty() {
             return Err(ValidationError::WrongType);
         }
@@ -1566,7 +1566,7 @@ impl SysVarDef {
 
     /// Go `checkDurationSystemVar`: parse `time.Duration`, clamp to the
     /// configured nanosecond range, and render through `Duration.String()`.
-    fn check_duration(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
+    fn check_duration_system_var(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
         let parsed = tidb_config_configtypes::parse_duration(value)
             .map_err(|_| ValidationError::WrongType)?;
         if parsed < self.min_value {

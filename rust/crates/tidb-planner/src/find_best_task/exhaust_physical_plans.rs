@@ -1115,7 +1115,7 @@ fn construct_ds_2_index_scan_task(
                 .filter(|(_, length)| *length == tidb_datatype::UNSPECIFIED_LENGTH)
                 .map(|(column, _)| column.unique_id)
                 .collect::<Vec<_>>();
-            let join_key_ndv = stats.hist_coll()?.ndv_lower_bound(&used_col_ids)?;
+            let join_key_ndv = stats.hist_coll()?.get_cols_ndv_lower_bound_from_hist_coll(&used_col_ids)?;
             (join_key_ndv > 0).then(|| stats.row_count() / join_key_ndv as f64)
         })
         .filter(|bound| *bound > 0.0);

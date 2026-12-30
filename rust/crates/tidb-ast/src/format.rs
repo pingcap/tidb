@@ -88,7 +88,7 @@ impl RestoreParentOp {
     }
 
     /// Go `isAssociativeRestoreOp`.
-    fn associative_with(self, child: Self) -> bool {
+    fn is_associative_restore_op(self, child: Self) -> bool {
         use crate::BinaryOp as B;
         self == child
             && matches!(
@@ -98,7 +98,7 @@ impl RestoreParentOp {
     }
 
     /// Go `canRestoreBinaryChildWithoutParentheses`.
-    fn child_can_drop_parentheses(self, child: Self, side: RestoreParentSide) -> bool {
+    fn can_restore_binary_child_without_parentheses(self, child: Self, side: RestoreParentSide) -> bool {
         let (parent_precedence, child_precedence) = (self.precedence(), child.precedence());
         if parent_precedence == 0 || child_precedence == 0 {
             return false;
@@ -109,7 +109,7 @@ impl RestoreParentOp {
         if child_precedence < parent_precedence {
             return false;
         }
-        side == RestoreParentSide::Left || self.associative_with(child)
+        side == RestoreParentSide::Left || self.is_associative_restore_op(child)
     }
 }
 
@@ -214,7 +214,7 @@ impl RestoreContext {
         let Some((parent, side)) = self.parent else {
             return true;
         };
-        parent.child_can_drop_parentheses(child, side)
+        parent.can_restore_binary_child_without_parentheses(child, side)
     }
 
     /// Returns a context that qualifies unqualified table names with `database`.

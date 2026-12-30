@@ -925,7 +925,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetPolicyID`.
-    pub fn policy_id(&self) -> Result<i64> {
+    pub fn get_policy_id(&self) -> Result<i64> {
         let mut transaction = self.lock()?;
         meta_structure(&mut *transaction).get_int64(key::POLICY_GLOBAL_ID)
     }
@@ -1045,7 +1045,7 @@ impl<T: MetaTransaction> Mutator<T> {
     pub fn create_mysql_database_if_not_exists(&self) -> Result<i64> {
         // A keyspace bootstrapped by Classic retains its mysql database ID
         // after switching to a NextGen binary (8ee91eaa0f6).
-        let existing = self.system_database_id()?;
+        let existing = self.get_system_db_id()?;
         if existing != 0 {
             return Ok(existing);
         }
@@ -1081,7 +1081,7 @@ impl<T: MetaTransaction> Mutator<T> {
 
     /// Go `Mutator.GetSystemDBID`: on NextGen the reserved-ID `mysql`, else
     /// the legacy one a Classic bootstrap left.
-    pub fn system_database_id(&self) -> Result<i64> {
+    pub fn get_system_db_id(&self) -> Result<i64> {
         if tidb_config_kerneltype::is_next_gen() {
             if let Some(database) = self.database(tidb_metadef::system::SYSTEM_DATABASE_ID)? {
                 if database.name.lowercase() == "mysql" {
@@ -1318,7 +1318,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.ListAffinityTableGroups`.
-    pub fn affinity_table_groups(&self) -> Result<Vec<AffinityTableGroupInfo>> {
+    pub fn list_affinity_table_groups(&self) -> Result<Vec<AffinityTableGroupInfo>> {
         self.hash_entries(key::AFFINITY_TABLE_GROUPS, value::decode_object)
     }
 
@@ -1442,7 +1442,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.CheckTableExists`.
-    pub fn table_exists(&self, database_id: i64, table_id: i64) -> Result<bool> {
+    pub fn check_table_exists(&self, database_id: i64, table_id: i64) -> Result<bool> {
         self.table(database_id, table_id)
             .map(|table| table.is_some())
     }
@@ -1811,7 +1811,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetRUStats`.
-    pub fn ru_stats(&self) -> Result<Option<RuStats>> {
+    pub fn get_ru_stats(&self) -> Result<Option<RuStats>> {
         let mut transaction = self.lock()?;
         let Some(encoded) = meta_structure(&mut *transaction).get(key::REQUEST_UNIT_STATS)?
         else {

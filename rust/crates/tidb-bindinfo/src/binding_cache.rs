@@ -62,11 +62,11 @@ pub trait DigestBiMap {
     fn all(&self) -> Vec<String>;
 
     /// Go `NoDBDigest2SQLDigest`.
-    fn no_db_digest_to_sql_digest(&self, no_db_digest: &str) -> &[String];
+    fn no_db_digest_2_sql_digest(&self, no_db_digest: &str) -> &[String];
 
     /// Go `SQLDigest2NoDBDigest`. Go returns `""` for an absent key; `None`
     /// is that same answer without conflating it with a stored empty digest.
-    fn sql_digest_to_no_db_digest(&self, sql_digest: &str) -> Option<&str>;
+    fn sql_digest_2_no_db_digest(&self, sql_digest: &str) -> Option<&str>;
 }
 
 /// Go `digestBiMapImpl` (lines 187-198), minus its `sync.RWMutex`.
@@ -141,13 +141,13 @@ impl DigestBiMap for DigestBiMapImpl {
         digests
     }
 
-    fn no_db_digest_to_sql_digest(&self, no_db_digest: &str) -> &[String] {
+    fn no_db_digest_2_sql_digest(&self, no_db_digest: &str) -> &[String] {
         self.no_db_digest_to_sql_digest
             .get(no_db_digest)
             .map_or(&[][..], Vec::as_slice)
     }
 
-    fn sql_digest_to_no_db_digest(&self, sql_digest: &str) -> Option<&str> {
+    fn sql_digest_2_no_db_digest(&self, sql_digest: &str) -> Option<&str> {
         self.sql_digest_to_no_db_digest
             .get(sql_digest)
             .map(String::as_str)
@@ -322,7 +322,7 @@ impl BindingCache {
             .digest_bi_map
             .read()
             .unwrap()
-            .no_db_digest_to_sql_digest(no_db_digest)
+            .no_db_digest_2_sql_digest(no_db_digest)
             .to_vec();
         let candidates: Vec<_> = digests
             .iter()
@@ -538,7 +538,7 @@ mod tests {
                 }
                 cache.apply_bindings(vec![Arc::new(first), Arc::new(b), Arc::new(latest)]);
                 assert_eq!(
-                    cache.digest_bi_map().no_db_digest_to_sql_digest(&a.no_db_digest),
+                    cache.digest_bi_map().no_db_digest_2_sql_digest(&a.no_db_digest),
                     expected,
                     "cached={cached} deletion={deletion}"
                 );
@@ -723,14 +723,14 @@ mod tests {
         assert_eq!(
             cache
                 .digest_bi_map()
-                .no_db_digest_to_sql_digest(&digest1)
+                .no_db_digest_2_sql_digest(&digest1)
                 .len(),
             2
         );
         assert_eq!(
             cache
                 .digest_bi_map()
-                .no_db_digest_to_sql_digest(&digest3)
+                .no_db_digest_2_sql_digest(&digest3)
                 .len(),
             1
         );
@@ -738,7 +738,7 @@ mod tests {
         for digest in ["b1", "b2", "b3"] {
             assert!(cache
                 .digest_bi_map()
-                .sql_digest_to_no_db_digest(digest)
+                .sql_digest_2_no_db_digest(digest)
                 .is_some());
         }
 
@@ -748,30 +748,30 @@ mod tests {
         assert_eq!(
             cache
                 .digest_bi_map()
-                .no_db_digest_to_sql_digest(&digest1)
+                .no_db_digest_2_sql_digest(&digest1)
                 .len(),
             1
         );
         assert_eq!(
             cache
                 .digest_bi_map()
-                .no_db_digest_to_sql_digest(&digest3)
+                .no_db_digest_2_sql_digest(&digest3)
                 .len(),
             1
         );
         assert_eq!(cache.digest_bi_map().sql_digest_count(), 2);
         assert!(cache
             .digest_bi_map()
-            .sql_digest_to_no_db_digest("b1")
+            .sql_digest_2_no_db_digest("b1")
             .is_some());
         // can't find b2 now
         assert!(cache
             .digest_bi_map()
-            .sql_digest_to_no_db_digest("b2")
+            .sql_digest_2_no_db_digest("b2")
             .is_none());
         assert!(cache
             .digest_bi_map()
-            .sql_digest_to_no_db_digest("b3")
+            .sql_digest_2_no_db_digest("b3")
             .is_some());
     }
 
@@ -794,7 +794,7 @@ mod tests {
         assert_eq!(
             cache
                 .digest_bi_map()
-                .no_db_digest_to_sql_digest(&no_db_digest)
+                .no_db_digest_2_sql_digest(&no_db_digest)
                 .len(),
             3
         );
@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(
             cache
                 .digest_bi_map()
-                .no_db_digest_to_sql_digest(&no_db_digest)
+                .no_db_digest_2_sql_digest(&no_db_digest)
                 .len(),
             3
         );
@@ -899,10 +899,10 @@ mod tests {
         map.add("no-db", "sql-b");
         assert_eq!(map.no_db_digest_count(), 1);
         map.del("sql-a");
-        assert_eq!(map.no_db_digest_to_sql_digest("no-db"), ["sql-b"]);
+        assert_eq!(map.no_db_digest_2_sql_digest("no-db"), ["sql-b"]);
         map.del("sql-b");
         assert_eq!(map.no_db_digest_count(), 0);
-        assert!(map.no_db_digest_to_sql_digest("no-db").is_empty());
+        assert!(map.no_db_digest_2_sql_digest("no-db").is_empty());
         // Deleting an unknown digest is a no-op, as in Go.
         map.del("sql-a");
         assert_eq!(map.sql_digest_count(), 0);

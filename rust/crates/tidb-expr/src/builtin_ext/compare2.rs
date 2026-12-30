@@ -51,7 +51,7 @@ pub enum GlCmpStringMode {
 /// that time's text; one that does not stays itself after Go's
 /// `handleInvalidTimeError` (a read's warning). `parseDatetime`'s own
 /// truncation warning (`ErrTruncatedWrongVal`) is appended either way.
-pub(crate) fn time_conversion_for_gl(
+pub(crate) fn do_time_conversion_for_gl(
     cmp_as_date: bool,
     original: Vec<u8>,
     ctx: &dyn crate::Columns,

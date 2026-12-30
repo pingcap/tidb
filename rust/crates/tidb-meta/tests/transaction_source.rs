@@ -204,7 +204,7 @@ fn global_id_zero_limit_error_and_signed_wrap_match_go_mutation_order() {
     );
 
     assert_eq!(meta.gen_placement_policy_id().unwrap(), 1);
-    assert_eq!(meta.policy_id().unwrap(), 1);
+    assert_eq!(meta.get_policy_id().unwrap(), 1);
     assert_eq!(meta.gen_masking_policy_id().unwrap(), 1);
     assert_eq!(meta.get_masking_policy_id().unwrap(), 1);
 }
@@ -262,14 +262,14 @@ fn database_and_table_lifecycle_preserves_go_order_and_partial_mutation() {
     let stored = meta.table(1, 1).unwrap().unwrap();
     assert_eq!(stored.name.original(), "tt");
     assert_eq!(stored.db_id, 1, "DBID is restored after JSON decode");
-    assert!(meta.table_exists(1, 1).unwrap());
-    assert!(!meta.table_exists(1, 2).unwrap());
+    assert!(meta.check_table_exists(1, 1).unwrap());
+    assert!(!meta.check_table_exists(1, 2).unwrap());
     assert!(meta.table(1, 999).unwrap().is_none());
     assert!(matches!(
         meta.table(999, 1),
         Err(MetaError::DatabaseNotExists)
     ));
-    assert_eq!(meta.table_exists(999, 1), Err(MetaError::DatabaseNotExists));
+    assert_eq!(meta.check_table_exists(999, 1), Err(MetaError::DatabaseNotExists));
     let mut missing_table = TableInfo {
         id: 999,
         revision: 10,
@@ -609,7 +609,7 @@ fn system_database_creation_and_iteration_cover_classic_and_nextgen_rules() {
     // Go master `GetSystemDBID` (8ee91eaa0f6): NextGen looks only at the
     // reserved ID and the first ten legacy IDs.
     let want = if tidb_config_kerneltype::is_next_gen() { 0 } else { 42 };
-    assert_eq!(meta.system_database_id().unwrap(), want);
+    assert_eq!(meta.get_system_db_id().unwrap(), want);
     assert_eq!(meta.database(42).unwrap().unwrap().name.original(), "mysql");
 
     let mut names = Vec::new();
@@ -639,7 +639,7 @@ fn system_database_creation_and_iteration_cover_classic_and_nextgen_rules() {
         assert_eq!(fresh.global_id().unwrap(), 1);
     }
     assert_eq!(fresh.create_mysql_database_if_not_exists().unwrap(), id);
-    assert_eq!(fresh.system_database_id().unwrap(), id);
+    assert_eq!(fresh.get_system_db_id().unwrap(), id);
 }
 
 /// Go `TestCreateMySQLDatabase` and the `GetLegacySystemDBID` cases
@@ -944,10 +944,10 @@ fn test_affinity_table_group() {
     group.state = SchemaState::DELETE_ONLY;
     meta.update_affinity_table_group(&group).unwrap();
     assert_eq!(meta.affinity_table_group(group.id), Ok(Some(group.clone())));
-    assert_eq!(meta.affinity_table_groups(), Ok(vec![group.clone()]));
+    assert_eq!(meta.list_affinity_table_groups(), Ok(vec![group.clone()]));
 
     meta.drop_affinity_table_group(group.id).unwrap();
-    assert_eq!(meta.affinity_table_groups(), Ok(Vec::new()));
+    assert_eq!(meta.list_affinity_table_groups(), Ok(Vec::new()));
 }
 
 #[test]
@@ -1364,7 +1364,7 @@ fn malformed_scalar_storage_returns_the_source_parse_error_class() {
             Mutator::<MemoryTransaction>::global_id
                 as fn(&Mutator<MemoryTransaction>) -> Result<i64>,
         ),
-        (key::POLICY_GLOBAL_ID, Mutator::policy_id),
+        (key::POLICY_GLOBAL_ID, Mutator::get_policy_id),
         (key::MASKING_POLICY_GLOBAL_ID, Mutator::get_masking_policy_id),
         (key::SCHEMA_VERSION, Mutator::schema_version),
         (key::BOOTSTRAP, Mutator::get_bootstrap_version),
@@ -2179,7 +2179,7 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
     );
 
     meta.set_ru_stats(None).unwrap();
-    assert_eq!(meta.ru_stats().unwrap(), None);
+    assert_eq!(meta.get_ru_stats().unwrap(), None);
     let ru_key = tidb_structure::encode_string_data_key(META_PREFIX, key::REQUEST_UNIT_STATS);
     assert_eq!(
         meta.inspect(|transaction| transaction.entries()[&ru_key].clone())
@@ -2207,7 +2207,7 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
         previous: None,
     };
     meta.set_ru_stats(Some(&stats)).unwrap();
-    assert_eq!(meta.ru_stats().unwrap(), Some(stats));
+    assert_eq!(meta.get_ru_stats().unwrap(), Some(stats));
     let stored = meta
         .inspect(|transaction| transaction.entries()[&ru_key].clone())
         .unwrap();
@@ -2241,7 +2241,7 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
         )
         .unwrap();
     assert!(matches!(
-        Mutator::new(corrupt_ru).ru_stats(),
+        Mutator::new(corrupt_ru).get_ru_stats(),
         Err(MetaError::InvalidJson(_))
     ));
 }

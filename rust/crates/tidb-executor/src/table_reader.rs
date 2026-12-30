@@ -507,7 +507,7 @@ impl TableReaderExecutor {
 
     /// The scan's table metadata (shared, not copied).
     fn scanned_table_info(&self) -> Result<tidb_model::GoShared<tidb_model::TableInfo>, ExecError> {
-        crate::mpp_gather::only_table_scan(&self.table_plan)?
+        crate::mpp_gather::get_table_scan(&self.table_plan)?
             .table
             .clone()
             .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))
@@ -562,7 +562,7 @@ impl TableReaderExecutor {
         client: Option<Arc<dyn tidb_kv::Client>>,
         plan_memo: Arc<ReaderPlanMemo>,
     ) -> Result<Self, ExecError> {
-        let ts = crate::mpp_gather::only_table_scan(table_plan)?;
+        let ts = crate::mpp_gather::get_table_scan(table_plan)?;
         // Two facts of the table, read in place (not a copy of its metadata).
         let (is_common_handle, temporary) = {
             let table = ts
@@ -587,11 +587,11 @@ impl TableReaderExecutor {
             meta,
             ctx: ctx.clone(),
             store_type,
-            net_data_size: plan_memo.net_data_size(table_plan, crate::builder_utils::enable_chunk_rpc(ctx)),
+            net_data_size: plan_memo.get_net_data_size(table_plan, crate::builder_utils::enable_chunk_rpc(ctx)),
             client,
             tidb_store: None,
             table_plan: table_plan.clone(),
-            plan_ids: plan_memo.plan_ids(table_plan, store_type),
+            plan_ids: plan_memo.get_physical_plan_ids(table_plan, store_type),
             physical_table_id: ts.physical_table_id,
             is_common_handle,
             ranges: ts.ranges.clone(),
@@ -647,7 +647,7 @@ impl TableReaderExecutor {
     /// `groupedRanges` and `groupByColIdxs`: the scan's.
     #[must_use]
     pub(crate) fn with_scan_grouped_ranges(mut self) -> Self {
-        if let Ok(ts) = crate::mpp_gather::only_table_scan(&self.table_plan) {
+        if let Ok(ts) = crate::mpp_gather::get_table_scan(&self.table_plan) {
             self.group_by_col_idxs = ts.group_by_col_idxs.clone();
             self.grouped_ranges = ts.grouped_ranges.clone();
         }
@@ -1196,7 +1196,7 @@ impl ReaderPlanMemo {
 
     /// Go `getPhysicalPlanIDs(e.plans)`: a list request's summaries come in
     /// `v.TablePlans` order, the scan first.
-    fn plan_ids(&self, table_plan: &PhysicalPlan, store_type: tidb_kv::store_type::StoreType) -> Arc<[isize]> {
+    fn get_physical_plan_ids(&self, table_plan: &PhysicalPlan, store_type: tidb_kv::store_type::StoreType) -> Arc<[isize]> {
         let ids = self.plan_ids.get_or_init(|| {
             if store_type == tidb_kv::store_type::StoreType::TiFlash {
                 let mut ids = Vec::new();
@@ -1220,7 +1220,7 @@ impl ReaderPlanMemo {
 
     /// Go `GetNetDataSize` (the scan's row count times its average row size
     /// from the plan's statistics), per `tidb_enable_chunk_rpc` value.
-    fn net_data_size(&self, table_plan: &PhysicalPlan, enable_chunk_rpc: bool) -> f64 {
+    fn get_net_data_size(&self, table_plan: &PhysicalPlan, enable_chunk_rpc: bool) -> f64 {
         *self.net_data_size[usize::from(enable_chunk_rpc)]
             .get_or_init(|| table_plan.cop_net_data_size(false, enable_chunk_rpc))
     }
@@ -1240,7 +1240,7 @@ mod reader_plan_memo_tests {
         let memo = ReaderPlanMemo::of(&reader);
         assert!(std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&reader.clone())));
         for chunk_rpc in [false, true] {
-            assert_eq!(memo.net_data_size(&scan, chunk_rpc), scan.cop_net_data_size(false, chunk_rpc));
+            assert_eq!(memo.get_net_data_size(&scan, chunk_rpc), scan.cop_net_data_size(false, chunk_rpc));
         }
         let fresh = PhysicalTableReader { table_plan: Some(scan), ..Default::default() };
         assert!(!std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&fresh)));
@@ -1257,9 +1257,9 @@ mod reader_plan_memo_tests {
         let columns = scan.columns.clone();
         let plan = PhysicalPlan::TableScan(PlanBox::new(scan));
         let memo = ReaderPlanMemo::default();
-        let ids = memo.plan_ids(&plan, StoreType::TiKv);
+        let ids = memo.get_physical_plan_ids(&plan, StoreType::TiKv);
         assert_eq!(*ids, [plan.id() as isize]);
-        assert!(Arc::ptr_eq(&ids, &memo.plan_ids(&plan, StoreType::TiKv)));
+        assert!(Arc::ptr_eq(&ids, &memo.get_physical_plan_ids(&plan, StoreType::TiKv)));
         let listed = memo.columns(&columns);
         assert!(listed.len() == 1 && listed[0].ptr_eq(&columns[0]));
         assert!(Arc::ptr_eq(&listed, &memo.columns(&columns)));

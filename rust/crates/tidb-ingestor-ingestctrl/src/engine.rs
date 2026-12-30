@@ -402,7 +402,7 @@ impl Engine {
         let mem_size = self.total_memory_size() as i64;
         crate::disk_quota::EngineFileSize {
             uuid,
-            disk_size: directory_size(&self.path) as i64,
+            disk_size: get_engine_file_size(&self.path) as i64,
             mem_size,
             is_importing: self.is_locked(),
         }
@@ -462,13 +462,13 @@ fn options(writer_buffer_size: usize) -> DiskSorterOptions {
     }
 }
 /// Go `Engine.getEngineFileSize`.
-fn directory_size(path: &Path) -> u64 {
+fn get_engine_file_size(path: &Path) -> u64 {
     std::fs::read_dir(path)
         .map(|entries| {
             entries
                 .filter_map(std::result::Result::ok)
                 .map(|e| match e.file_type() {
-                    Ok(t) if t.is_dir() => directory_size(&e.path()),
+                    Ok(t) if t.is_dir() => get_engine_file_size(&e.path()),
                     _ => e.metadata().map(|m| m.len()).unwrap_or(0),
                 })
                 .sum()

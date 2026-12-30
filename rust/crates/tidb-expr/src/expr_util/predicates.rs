@@ -329,7 +329,7 @@ pub fn contain_correlated_column(exprs: &[Expression]) -> bool {
 ///
 /// Only the `->>` spelling -- which the parser produces as
 /// `JSON_UNQUOTE(CAST(JSON_EXTRACT(...) AS string))` -- can be pushed to TiKV.
-fn json_unquote_benefits_from_pushed_down(
+fn json_unquote_function_benefits_from_pushed_down(
     function: &crate::scalar_function::ScalarFunction,
 ) -> bool {
     let Some(Expression::ScalarFunction(child)) = function.get_args().first() else {
@@ -370,7 +370,7 @@ pub fn projection_benefits_from_pushed_down(exprs: &[Expression], input_schema_l
                     | "json_contains_path" | "json_extract" | "json_keys" | "json_search"
                     | "json_memberof" | "json_overlaps" => {}
                     "json_unquote" => {
-                        if !json_unquote_benefits_from_pushed_down(function) {
+                        if !json_unquote_function_benefits_from_pushed_down(function) {
                             return false;
                         }
                     }

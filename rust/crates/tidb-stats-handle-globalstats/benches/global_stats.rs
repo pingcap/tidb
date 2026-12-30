@@ -43,7 +43,7 @@ fn count(partition: usize, value: i64) -> u64 {
 
 /// Go `prepareOverlappingTopNsAndHists`: every partition draws from the same
 /// 500-key domain.
-fn prepare_overlapping(partitions: usize) -> (Vec<TopN>, Vec<Histogram>, FieldType) {
+fn prepare_overlapping_topns_and_hists(partitions: usize) -> (Vec<TopN>, Vec<Histogram>, FieldType) {
     let topns = (0..partitions)
         .map(|i| {
             let mut topn = TopN::new(PER_PART as usize);
@@ -71,7 +71,7 @@ fn prepare_overlapping(partitions: usize) -> (Vec<TopN>, Vec<Histogram>, FieldTy
 
 /// Go `prepareSkewedTopNsAndHists`: each partition owns a disjoint 500-key
 /// range.
-fn prepare_skewed(partitions: usize) -> (Vec<TopN>, Vec<Histogram>, FieldType) {
+fn prepare_skewed_topns_and_hists(partitions: usize) -> (Vec<TopN>, Vec<Histogram>, FieldType) {
     let topns = (0..partitions)
         .map(|i| {
             let base = i as i64 * PER_PART;
@@ -99,8 +99,8 @@ fn prepare_skewed(partitions: usize) -> (Vec<TopN>, Vec<Histogram>, FieldType) {
 fn main() {
     let killer = SqlKiller::default();
     for (name, prepare) in [
-        ("BenchmarkGlobalStatsMerge", prepare_overlapping as fn(usize) -> _),
-        ("BenchmarkGlobalStatsMergeSkewed", prepare_skewed),
+        ("BenchmarkGlobalStatsMerge", prepare_overlapping_topns_and_hists as fn(usize) -> _),
+        ("BenchmarkGlobalStatsMergeSkewed", prepare_skewed_topns_and_hists),
     ] {
         for partitions in BENCHMARK_SIZES {
             let (topns, hists, field_type) = prepare(partitions);

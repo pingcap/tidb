@@ -35,7 +35,7 @@ use tidb_model::TableInfo;
 /// Go `GlobalScatterGroupID`.
 const GLOBAL_SCATTER_GROUP_ID: i64 = -1;
 /// Go `getScatterConfig`: whether to scatter, and the scatter group.
-fn scatter_config(scope: &str, table_id: i64) -> (bool, i64) {
+fn get_scatter_config(scope: &str, table_id: i64) -> (bool, i64) {
     match scope {
         "table" => (true, table_id),
         "global" => (true, GLOBAL_SCATTER_GROUP_ID),
@@ -213,7 +213,7 @@ pub(crate) fn split_partition_table_region(
             region_ids.extend(apply_split_policies_for_table(&ctx, store, table, partition, scope, &policies));
         }
     } else if has_explicit_region_split_config(table) {
-        let (scatter, scatter_group_id) = scatter_config(scope, table.id);
+        let (scatter, scatter_group_id) = get_scatter_config(scope, table.id);
         // Try to split global index region here.
         region_ids.extend(split_index_region(store, table, scatter, table.id, scatter_group_id));
         for &partition in partitions {
@@ -338,7 +338,7 @@ fn apply_split_policies_for_table(
     policies: &PreparedSplitPolicies,
 ) -> Vec<u64> {
     let mut region_ids = Vec::new();
-    let (scatter, scatter_group_id) = scatter_config(scope, table.id);
+    let (scatter, scatter_group_id) = get_scatter_config(scope, table.id);
     let partitioned = table.get_partition_info().is_some();
     let split_range_error = &*tidb_dbterror::ERR_INVALID_SPLIT_REGION_RANGES;
     if let Some(policy) = policies.table.as_ref().filter(|_| !partitioned || physical_id != table.id) {
@@ -440,7 +440,7 @@ fn pre_split_physical_table_by_shard_row_id(
         ));
         shard += step;
     }
-    let (scatter, scatter_group_id) = scatter_config(scope, table.id);
+    let (scatter, scatter_group_id) = get_scatter_config(scope, table.id);
     let (mut region_ids, error) = store.split_regions(ctx, keys, scatter, Some(scatter_group_id));
     if let Some(error) = error {
         log_pre_split_failure(
@@ -463,7 +463,7 @@ fn split_record_region(
     physical_id: i64,
     scope: &str,
 ) -> u64 {
-    let (scatter, table_id) = scatter_config(scope, table.id);
+    let (scatter, table_id) = get_scatter_config(scope, table.id);
     let (region_ids, error) =
         store.split_regions(ctx, vec![gen_table_prefix(physical_id)], scatter, Some(table_id));
     if let Some(error) = error {

@@ -459,7 +459,7 @@ impl Expr {
             // Go `CompareSubqueryExpr.Restore`.
             Expr::CompareSubquery { op, left, all, subquery } => {
                 restore_operand(left, RestoreParentOp::Binary(*op), RestoreParentSide::Left, out, context);
-                restore_binary_op(out, *op, context);
+                restore_binary_op_with_spaces_around(out, *op, context);
                 restore_keyword(out, if *all { "ALL " } else { "ANY " }, context);
                 restore_subquery_expr(subquery, out, context);
             }
@@ -539,7 +539,7 @@ fn restore_binary_operation_expr(
     }
     let parent = RestoreParentOp::Binary(op);
     restore_binary_operand(out, left, context, bracket, parent, RestoreParentSide::Left);
-    restore_binary_op(out, op, context);
+    restore_binary_op_with_spaces_around(out, op, context);
     restore_binary_operand(out, right, context, bracket, parent, RestoreParentSide::Right);
     if bracket {
         out.push(')');
@@ -549,7 +549,7 @@ fn restore_binary_operation_expr(
 /// Go `ParenthesesExpr.Restore`.
 fn restore_parentheses_expr(expr: &Expr, out: &mut String, context: &RestoreContext) {
     if context.flags().has_skip_redundant_parentheses()
-        && context.can_restore_without_parentheses(restore_parent_op_of(expr), matches!(expr, Expr::Unary(..)))
+        && context.can_restore_without_parentheses(restore_parenthesized_expr_op(expr), matches!(expr, Expr::Unary(..)))
     {
         expr.restore_into_with_context(out, context);
         return;
@@ -959,7 +959,7 @@ pub(crate) fn write_key_word(context: &RestoreContext, text: &str) -> String {
 }
 
 /// Go `restoreBinaryOpWithSpacesAround`.
-fn restore_binary_op(out: &mut String, op: crate::BinaryOp, context: &RestoreContext) {
+fn restore_binary_op_with_spaces_around(out: &mut String, op: crate::BinaryOp, context: &RestoreContext) {
     if context.flags().has_spaces_around_binary_operation() {
         out.push(' ');
         restore_keyword(out, op.restore().trim(), context);
@@ -994,7 +994,7 @@ fn restore_binary_operand(
 
 /// Go `restoreParenthesizedExprOp`: the operator a parenthesized expression
 /// restores as, when it has one.
-fn restore_parent_op_of(expr: &Expr) -> Option<RestoreParentOp> {
+fn restore_parenthesized_expr_op(expr: &Expr) -> Option<RestoreParentOp> {
     match expr {
         Expr::Binary(op, ..) => Some(RestoreParentOp::Binary(*op)),
         Expr::Between { .. } => Some(RestoreParentOp::Between),

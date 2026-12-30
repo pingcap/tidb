@@ -709,7 +709,7 @@ impl Ingestor {
 
     /// Go `getRegionJobWorkerPool`: the pool whose workers take jobs from
     /// `source` and give them to `results`.
-    fn region_job_worker_pool(
+    fn get_region_job_worker_pool(
         self: &Arc<Self>,
         worker_ctx: &Context,
         balancer: Option<&Arc<StoreBalancer>>,
@@ -781,7 +781,7 @@ impl Ingestor {
         // in-flight work before the release waits for them to exit.
         let wctx = tidb_resourcemanager_pool_workerpool::Context::with_parent_receiver(worker_ctx.done());
         let (job_ctx, cancel_jobs) = Context::with_cancel(&worker_ctx);
-        let pool = self.region_job_worker_pool(&job_ctx, balancer.as_ref(), source.clone(), job_from_worker);
+        let pool = self.get_region_job_worker_pool(&job_ctx, balancer.as_ref(), source.clone(), job_from_worker);
         if let Some(external) = (engine as &dyn std::any::Any).downcast_ref::<tidb_ingestor_globalsort::Engine>() {
             external.resource().set_worker_pool(Arc::clone(&pool) as _);
         }

@@ -568,7 +568,7 @@ pub fn decode_one(input: &[u8]) -> Result<(&[u8], Datum), CodecError> {
                 .map_err(|_| CodecError::InvalidEncoding("invalid duration"))
         }),
         JSON_FLAG => {
-            let length = crate::peek_json_len(payload)?;
+            let length = crate::peek_bytes_as_json(payload)?;
             let encoded = payload.get(..length).ok_or(CodecError::InsufficientBytes)?;
             let (&type_code, value) = encoded.split_first().ok_or(CodecError::InsufficientBytes)?;
             let json = BinaryJSON::from_raw(type_code, value.to_vec())
@@ -697,7 +697,7 @@ fn peek_one_len(input: &[u8]) -> Result<usize, CodecError> {
         }
         DECIMAL_FLAG => peek_decimal_len(payload)?,
         VARINT_FLAG | UVARINT_FLAG => peek_varint_len(payload)?,
-        JSON_FLAG => crate::peek_json_len(payload)?,
+        JSON_FLAG => crate::peek_bytes_as_json(payload)?,
         VECTOR_FLOAT32_FLAG => peek_vector_float32(payload)
             .map_err(|_| CodecError::InvalidEncoding("invalid vector float32"))?,
         _ => return Err(CodecError::InvalidKeyFlag(flag)),

@@ -1069,7 +1069,7 @@ impl ProcessRegistry {
     /// Go `Server.ShowInternalTxnList`: the internal sessions' transactions,
     /// which have neither connection nor user.
     #[must_use]
-    pub fn internal_transaction_snapshot(&self) -> Vec<TransactionRow> {
+    pub fn show_internal_txn_list(&self) -> Vec<TransactionRow> {
         let entries: Vec<_> = self
             .internal
             .lock()

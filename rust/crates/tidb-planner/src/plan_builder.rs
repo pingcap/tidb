@@ -576,7 +576,7 @@ pub struct PlanBuilder<'a, S: TableSource> {
     /// Whether the rewrite under way resolves against a `LogicalUnionAll`
     /// (Go `toColumn` reads `planCtx.plan`; see `rewrite_scalar_with_plan`).
     rewriting_over_union_all: std::cell::Cell<bool>,
-    /// Go `qbOffset`; [`Self::select_offset`] reads its tail.
+    /// Go `qbOffset`; [`Self::get_select_offset`] reads its tail.
     pub qb_offset: Vec<i32>,
     /// The next query-block offset assigned by the statement's preorder walk.
     pub(crate) next_qb_offset: i32,
@@ -679,7 +679,7 @@ pub struct PlanBuilder<'a, S: TableSource> {
     /// The values the rewrites of the query block being built keep in
     /// observable state (Go `checkMaskingStateWrite`), checked against the
     /// block's plan when it is complete
-    /// ([`PlanBuilder::check_masking_state_writes`]).
+    /// ([`PlanBuilder::check_masking_policy_state_write`]).
     pub(crate) pending_state_writes: std::cell::RefCell<Vec<crate::masking_policy_restrict::PendingStateWrite>>,
     /// Go `maskingOuterPlans`: the outer plans of the subqueries and the left
     /// sides of the LATERAL joins being built, the sources of their
@@ -1433,7 +1433,7 @@ fn field_name_lookup_hook_for_test(path: &[tidb_ast::Name], indexed: bool) {
 
 /// Go `getDataSourceHintTable`: the data source as a hint names it, by its
 /// alias when it has one.
-fn data_source_hint_table(data_source: &DataSource) -> tidb_hint::HintedTable {
+fn get_data_source_hint_table(data_source: &DataSource) -> tidb_hint::HintedTable {
     let table_name = data_source
         .table_as_name
         .clone()
@@ -1913,7 +1913,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
     /// Go `getSelectOffset()` (`planbuilder.go:465`): the tail of `qbOffset`,
     /// or `-1`.
     #[must_use]
-    pub fn select_offset(&self) -> i32 {
+    pub fn get_select_offset(&self) -> i32 {
         self.qb_offset.last().copied().unwrap_or(-1)
     }
 
@@ -2144,7 +2144,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
     }
 
     fn push_query_block_hints(&mut self, select: &SelectStmt) -> QueryBlockHintFrame {
-        let select_offset = self.select_offset();
+        let select_offset = self.get_select_offset();
         let current_table_hints = {
             let handler = self
                 .qb_hint_handler
@@ -2261,7 +2261,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
     }
 
     fn base(&self, tp: &str) -> BaseLogicalPlan {
-        BaseLogicalPlan::new(self.plan_ids, tp, self.select_offset())
+        BaseLogicalPlan::new(self.plan_ids, tp, self.get_select_offset())
     }
 
     /// The rewriter environment this builder hands
@@ -2273,7 +2273,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             ctx: self.ctx,
             plan_ids: self.plan_ids,
             column_ids: self.column_ids,
-            select_offset: self.select_offset(),
+            select_offset: self.get_select_offset(),
             flags: self.flags,
             hints: self.hints,
             join_hints: std::sync::Arc::clone(&self.join_hints),
@@ -2917,7 +2917,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         (
             self.source.hypo_indexes(db_name, &table.table_name()),
             self.source
-                .uses_hypo_tiflash_replicas(db_name, &table.table_name()),
+                .used_hypo_tiflash_replicas(db_name, &table.table_name()),
         )
     }
 
@@ -3187,7 +3187,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 ));
             }
             let visible_name = table_ref.alias.as_deref().unwrap_or(&view.view_name);
-            let current_offset = self.select_offset();
+            let current_offset = self.get_select_offset();
             let inherited = match (self.qb_hint_handler.as_ref(), self.qb_hint_state.as_mut()) {
                 (Some(handler), Some(state)) => {
                     handler.matching_view_hints(visible_name, current_offset, state)
@@ -3772,7 +3772,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         }
         let mut hints = plan_hints.write().unwrap();
         let hints = &mut *hints;
-        let table = data_source_hint_table(data_source);
+        let table = get_data_source_hint_table(data_source);
         let warn = |message: String| self.ctx.append_warning(1815, &message);
         for hint in &mut hints.no_skip_scan {
             if !hint.matches(&table.database_name, &table.table_name) {
@@ -3821,7 +3821,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             index.is_public() && (!index.invisible || self.ctx.optimizer_use_invisible_indexes())
         });
         if !rebuilds_partition_paths || !usable {
-            warn(data_source.unavailable_skip_scan_hint());
+            warn(data_source.warn_unavailable_skip_scan_hint());
         }
     }
 
@@ -3833,7 +3833,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if plan_hints.read().unwrap().tiflash_lm_filters.is_empty() {
             return;
         }
-        let table = data_source_hint_table(data_source);
+        let table = get_data_source_hint_table(data_source);
         let mut column_ids = std::collections::BTreeSet::new();
         for hint in &mut plan_hints.write().unwrap().tiflash_lm_filters {
             if !hint.matches(&table) {
@@ -3882,7 +3882,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 return;
             }
         }
-        let table = data_source_hint_table(data_source);
+        let table = get_data_source_hint_table(data_source);
         let isolation_engines = self.isolation_read_engines_display();
         let mut plan_hints = plan_hints.write().unwrap();
 
@@ -4244,7 +4244,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildProjectionField(ctx, p, field, expr)`
     /// (`logical_plan_builder.go:1689`): the output NAME one select field
     /// produces, `built` being its expression over `plan`.
-    fn projection_field_name(field: &ProjectionField, plan: &LogicalPlan, built: &Expression) -> FieldName {
+    fn build_projection_field(field: &ProjectionField, plan: &LogicalPlan, built: &Expression) -> FieldName {
         // Go tests the field's AST node (`innerNode.(*ast.ColumnNameExpr)`):
         // an aggregate field's expression is an `Expr::Column` marker here,
         // which Go names from the field's text.
@@ -4521,7 +4521,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 rewritten?
             };
             let built = self.replace_grouping_func(built);
-            let name = Self::projection_field_name(field, &plan, &built);
+            let name = Self::build_projection_field(field, &plan, &built);
             // Go `buildProjectionField`: a rewritten Column is the projection
             // output column itself. Only a computed expression allocates a
             // fresh UniqueID. Preserving this identity is also what lets an
@@ -4943,7 +4943,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             plan = self.build_limit(plan, limit)?;
         }
         // Go's `checkMaskingStateWrite` of the WHERE and ORDER BY rewrites.
-        self.check_masking_state_writes(&plan, None)?;
+        self.check_masking_policy_state_write(&plan, None)?;
         Ok((plan, schema, names))
     }
 
@@ -5454,7 +5454,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         }
         self.all_names.pop();
         // Go's `checkMaskingStateWrite` of every rewrite of this block.
-        self.check_masking_state_writes(&plan, None)?;
+        self.check_masking_policy_state_write(&plan, None)?;
         // Go: "Apply masking at the final result stage (AT RESULT semantics).
         // This ensures HAVING, ORDER BY, set operators, etc. all used original
         // values. For CTEs, we skip masking here."

@@ -150,7 +150,7 @@ fn set_time_as_duration(val: i64, unit: TimeUnit, loc: &SessionTimeZone, adjuste
 }
 
 /// Go `setParquetDecimalFromInt64`.
-fn decimal_from_int64(unscaled: i64, scale: i32) -> Result<Datum, String> {
+fn set_parquet_decimal_from_int64(unscaled: i64, scale: i32) -> Result<Datum, String> {
     let (shifted, error) = Decimal::from_int(unscaled).shift(-scale);
     if let Some(error) = error {
         return Err(error.to_error().to_string());
@@ -160,7 +160,7 @@ fn decimal_from_int64(unscaled: i64, scale: i32) -> Result<Datum, String> {
 }
 
 /// Go `setDatumFromDecimalByte`.
-fn decimal_from_bytes(val: &[u8], scale: i32) -> Result<Datum, String> {
+fn set_datum_from_decimal_byte(val: &[u8], scale: i32) -> Result<Datum, String> {
     if val.is_empty() {
         return Err("invalid parquet decimal byte array".to_owned());
     }
@@ -256,7 +256,7 @@ pub(crate) fn bool_datum(val: bool) -> Datum {
 /// Go `getInt32Setter`.
 pub(crate) fn int32_datum(col: &ParquetColumnType, loc: &SessionTimeZone, val: i32) -> Result<Datum, String> {
     match &col.logical_type {
-        LogicalType::Decimal { scale, .. } => decimal_from_int64(i64::from(val), *scale),
+        LogicalType::Decimal { scale, .. } => set_parquet_decimal_from_int64(i64::from(val), *scale),
         LogicalType::Date => {
             let mut days = i64::from(val);
             if !col.spark_rebase_micros.time_zone_id.is_empty() {
@@ -301,7 +301,7 @@ pub(crate) fn int64_datum(col: &ParquetColumnType, loc: &SessionTimeZone, val: i
             };
             set_timestamp_datum(t, loc, *adjusted_to_utc)
         }
-        LogicalType::Decimal { scale, .. } => decimal_from_int64(val, *scale),
+        LogicalType::Decimal { scale, .. } => set_parquet_decimal_from_int64(val, *scale),
         other => Err(unsupported(other)),
     }
 }
@@ -337,7 +337,7 @@ pub(crate) fn byte_array_datum(col: &ParquetColumnType, val: &[u8]) -> Result<Da
         LogicalType::None | LogicalType::Unknown(_) | LogicalType::Bson | LogicalType::Json | LogicalType::String | LogicalType::Enum => {
             Ok(Datum::new_string_datum(val.to_vec()))
         }
-        LogicalType::Decimal { scale, .. } => decimal_from_bytes(val, *scale),
+        LogicalType::Decimal { scale, .. } => set_datum_from_decimal_byte(val, *scale),
         other => Err(unsupported(other)),
     }
 }
@@ -352,7 +352,7 @@ pub(crate) fn fixed_len_byte_array_datum(col: &ParquetColumnType, val: &[u8]) ->
         | LogicalType::String
         | LogicalType::Enum
         | LogicalType::Uuid => Ok(Datum::new_string_datum(val.to_vec())),
-        LogicalType::Decimal { scale, .. } => decimal_from_bytes(val, *scale),
+        LogicalType::Decimal { scale, .. } => set_datum_from_decimal_byte(val, *scale),
         other => Err(unsupported(other)),
     }
 }

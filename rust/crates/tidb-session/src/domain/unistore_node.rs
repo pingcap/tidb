@@ -649,7 +649,7 @@ mod kv_transaction_tests {
         .unwrap();
 
         let mut read = Storage::begin(opener).unwrap();
-        let loaded = Mutator::new(KvTransaction::new(&mut *read)).ru_stats().unwrap();
+        let loaded = Mutator::new(KvTransaction::new(&mut *read)).get_ru_stats().unwrap();
         assert_eq!(loaded, Some(stats));
         read.rollback().unwrap();
     }

@@ -1360,7 +1360,7 @@ fn partition_processor_puts_union_scan_inside_each_partition_branch() {
     // `PARTITION (p0, p2)`: the pruner keeps the named definitions.
     source_ref.partition_names = vec!["p0".to_owned(), "p2".to_owned()];
     // Go always enumerates the table path the per-partition hint rerun keeps.
-    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()];
+    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()];
 
     let conditions = vec![eq_const(2, 7)];
     let handles = vec![column(1)];
@@ -1429,7 +1429,7 @@ fn partition_processor_normalizes_both_condition_lists_and_folds_false() {
     hash_partitioned_source(source_ref, &["p0", "p1"]);
     source_ref.partition_names = vec!["p1".to_owned()];
     // Go always enumerates the table path the per-partition hint rerun keeps.
-    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()];
+    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()];
     source_ref.all_conds = vec![not_ne_const(2, 7)].into();
     source_ref.pushed_down_conds = vec![not_ne_const(2, 7)].into();
 
@@ -2099,7 +2099,7 @@ mod partition_index_hints {
             ..DataSource::default()
         }; fixture.set_table_name("t".to_owned()); fixture };
         source.public_enumerated_paths = vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[2].clone()).into(),
@@ -2143,7 +2143,7 @@ mod partition_index_hints {
             ..DataSource::default()
         }; fixture.set_table_name("t".to_owned()); fixture };
         source.public_enumerated_paths = vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
         ];
 

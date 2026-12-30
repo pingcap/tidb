@@ -692,7 +692,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             set_opr_plan = self.build_trim_projection(set_opr_plan, old_len);
         }
         // Go's `checkMaskingStateWrite` of the set operation's own clauses.
-        self.check_masking_state_writes(&set_opr_plan, None)?;
+        self.check_masking_policy_state_write(&set_opr_plan, None)?;
         if self.building_set_opr_operands == 1
             && !self.is_cte
             && !self.building_cte

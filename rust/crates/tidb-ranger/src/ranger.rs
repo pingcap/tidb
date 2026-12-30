@@ -164,7 +164,7 @@ fn ranges_total_datum_size(ranges: &super::types::Ranges) -> i64 {
 }
 
 /// Go `estimateMemUsageForPoints2Ranges` over this port's sizes.
-fn estimate_mem_usage_for_points_to_ranges(range_points: &[Point]) -> i64 {
+fn estimate_mem_usage_for_points_2_ranges(range_points: &[Point]) -> i64 {
     (super::types::EMPTY_RANGE_SIZE + 16) * range_points.len() as i64 / 2
         + points_total_datum_size(range_points)
 }
@@ -245,7 +245,7 @@ pub fn points_2_ranges(
         }
         converted => converted?,
     };
-    if range_max_size > 0 && estimate_mem_usage_for_points_to_ranges(&range_points) > range_max_size
+    if range_max_size > 0 && estimate_mem_usage_for_points_2_ranges(&range_points) > range_max_size
     {
         let full = if has_not_null {
             super::points::full_not_null_range()
@@ -286,7 +286,7 @@ pub fn points_2_table_ranges(
         evaluator,
         skip_plan_cache_reason,
     )?;
-    if range_max_size > 0 && estimate_mem_usage_for_points_to_ranges(&range_points) > range_max_size
+    if range_max_size > 0 && estimate_mem_usage_for_points_2_ranges(&range_points) > range_max_size
     {
         return Ok((super::points::full_int_range(new_tp.is_unsigned()), RangeFallback::Memory));
     }
@@ -522,7 +522,7 @@ pub fn union_ranges(
 
 /// Go `appendPoints2IndexRange`: widen one POINT range by one more
 /// column's points.
-fn append_points_to_index_range(origin: &Range, range_points: &[Point], ft: &FieldType) -> Ranges {
+fn append_points_2_index_range(origin: &Range, range_points: &[Point], ft: &FieldType) -> Ranges {
     let mut new_ranges = Ranges::with_capacity(range_points.len() / 2);
     let extra_collator = ft.collation();
     let mut i = 0;
@@ -589,7 +589,7 @@ pub fn append_points_2_ranges(
         if !o_range.is_point(regard_null_as_point) {
             new_index_ranges.push(o_range);
         } else {
-            new_index_ranges.extend(append_points_to_index_range(
+            new_index_ranges.extend(append_points_2_index_range(
                 &o_range,
                 &range_points,
                 new_tp,

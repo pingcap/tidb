@@ -150,7 +150,7 @@ fn txn_write_throughput_sli_matches_source() {
 
     fn finish(session: &mut Session, affected_rows: u64) {
         let in_txn = session.in_transaction();
-        session.txn_write_throughput_sli().finish_execute_stmt(
+        session.get_txn_write_throughput_sli().finish_execute_stmt(
             1_000_000_000,
             affected_rows,
             in_txn,
@@ -176,11 +176,11 @@ fn txn_write_throughput_sli_matches_source() {
     }
 
     fn reset(session: &mut Session) {
-        session.txn_write_throughput_sli().reset();
+        session.get_txn_write_throughput_sli().reset();
     }
 
     fn state(session: &mut Session) -> String {
-        session.txn_write_throughput_sli().to_string()
+        session.get_txn_write_throughput_sli().to_string()
     }
 
     tidb_failpoint::enable(FAILPOINT, "return").expect("enable failpoint");
@@ -188,8 +188,8 @@ fn txn_write_throughput_sli_matches_source() {
     let (mut session, _) = open_session();
 
     write(&mut session, "INSERT INTO t (id, v) VALUES (1, 3), (2, 4)");
-    assert!(!session.txn_write_throughput_sli().is_invalid());
-    assert!(session.txn_write_throughput_sli().is_small_txn());
+    assert!(!session.get_txn_write_throughput_sli().is_invalid());
+    assert!(session.get_txn_write_throughput_sli().is_small_txn());
     assert_eq!(
         state(&mut session),
         "invalid: false, affectRow: 2, writeSize: 58, readKeys: 0, writeKeys: 2, writeTime: 1s"
@@ -197,8 +197,8 @@ fn txn_write_throughput_sli_matches_source() {
     reset(&mut session);
 
     write(&mut session, "INSERT INTO t SELECT v, id FROM t");
-    assert!(session.txn_write_throughput_sli().is_invalid());
-    assert!(session.txn_write_throughput_sli().is_small_txn());
+    assert!(session.get_txn_write_throughput_sli().is_invalid());
+    assert!(session.get_txn_write_throughput_sli().is_small_txn());
     assert_eq!(
         state(&mut session),
         "invalid: true, affectRow: 2, writeSize: 58, readKeys: 2, writeKeys: 2, writeTime: 1s"
@@ -218,16 +218,16 @@ fn txn_write_throughput_sli_matches_source() {
             &mut session,
             &format!("INSERT INTO t (id, v) VALUES ({value}, {value})"),
         );
-        assert!(session.txn_write_throughput_sli().is_small_txn());
+        assert!(session.get_txn_write_throughput_sli().is_small_txn());
     }
     let _ = rows(&mut session, "SELECT COUNT(*) FROM t");
     finish(&mut session, 0);
     let _ = rows(&mut session, "SELECT * FROM t");
     finish(&mut session, 0);
     write(&mut session, "INSERT INTO t (id, v) VALUES (20, 20)");
-    assert!(!session.txn_write_throughput_sli().is_small_txn());
+    assert!(!session.get_txn_write_throughput_sli().is_small_txn());
     control(&mut session, "COMMIT");
-    assert!(!session.txn_write_throughput_sli().is_invalid());
+    assert!(!session.get_txn_write_throughput_sli().is_invalid());
     assert_eq!(
         state(&mut session),
         "invalid: false, affectRow: 21, writeSize: 609, readKeys: 0, writeKeys: 21, writeTime: 22s"
@@ -240,7 +240,7 @@ fn txn_write_throughput_sli_matches_source() {
     write(&mut session, "INSERT INTO t (id, v) VALUES (1, 3), (2, 4)");
     write(&mut session, "REPLACE INTO t SELECT v, id FROM t");
     control(&mut session, "COMMIT");
-    assert!(session.txn_write_throughput_sli().is_invalid());
+    assert!(session.get_txn_write_throughput_sli().is_invalid());
     assert_eq!(
         state(&mut session),
         "invalid: true, affectRow: 4, writeSize: 116, readKeys: 0, writeKeys: 4, writeTime: 3s"

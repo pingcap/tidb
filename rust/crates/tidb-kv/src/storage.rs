@@ -524,7 +524,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
 
     /// Go `kv.Storage.GetMPPClient()`: the client a TiFlash read's MPP
     /// tasks are dispatched through. `None` for a backend with no TiFlash.
-    fn mpp_client(&self) -> Option<std::sync::Arc<dyn crate::MppClient>> {
+    fn get_mpp_client(&self) -> Option<std::sync::Arc<dyn crate::MppClient>> {
         None
     }
 

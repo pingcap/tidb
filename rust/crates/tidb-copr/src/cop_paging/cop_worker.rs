@@ -32,7 +32,7 @@ use tikv_client::kv::{ReplicaReadConfig, ReplicaReadType};
 use tikv_client::StoreAddr;
 
 use super::log_fields::{
-    build_exceeds_bound_diag_fields, format_ranges, int, key_field, lock_info_text, log_out_of_bound_location,
+    build_exceeds_bound_diag_fields, format_ranges, int, key_field, lock_info, log_out_of_bound_location,
     range_issues_field, region_error_text, region_of, stack, task_text, time_cop_task_text, uint,
     MAX_EXCEEDS_BOUND_RETRIES,
 };
@@ -1164,7 +1164,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 },
             ))));
         } else if tidb_logutil::bg_logger().enabled(tidb_log::Level::Debug) {
-            tidb_logutil::bg_logger().debug("coprocessor encounters lock", &[tidb_log::Field::string("lock", lock_info_text(lock))]);
+            tidb_logutil::bg_logger().debug("coprocessor encounters lock", &[tidb_log::Field::string("lock", lock_info(lock))]);
         }
         let locks = if lock.shared_lock_infos.is_empty() {
             vec![lock.clone()]
@@ -1207,7 +1207,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             let max_sleep_ms = u64::try_from(recovered.ttl.as_millis()).unwrap_or(u64::MAX);
             shared
                 .store
-                .backoff_lock_fast(backoffer, max_sleep_ms, tikv_client::error::protobuf_text(lock))?;
+                .backoff_with_max_sleep_txn_lock_fast(backoffer, max_sleep_ms, tikv_client::error::protobuf_text(lock))?;
         }
         Ok(())
     }

@@ -703,7 +703,7 @@ impl Session {
         let ctx = self.statement_context(false);
         let value = self.eval_ast_expr_with_plan_ctx(expr, &ctx);
         let converted = value.map(|value| {
-            let datetime = as_datetime_ts(&value, &ctx);
+            let datetime = parse_ts_expr_as_datetime(&value, &ctx);
             (value, datetime)
         });
         self.drain_eval_warnings(&ctx);
@@ -925,7 +925,7 @@ impl Session {
     pub(crate) fn discard_stale_statement_transaction(&mut self) {
         self.cleanup_txn_read_ts();
         if let Some((ts, _)) = self.take_txn_ctx().and_then(|txn| txn.stale) {
-            self.set_last_txn_info_started(ts);
+            self.set_last_txn_info_before_txn_end(ts);
         }
         if let Some(process) = &self.process {
             process.transaction_finished();
@@ -1030,7 +1030,7 @@ impl Session {
             // Go's stale transaction is read-only by construction; its
             // COMMIT publishes nothing, and `setLastTxnInfoBeforeTxnEnd`
             // leaves the start-only record (`pkg/session/session.go:1056`).
-            self.set_last_txn_info_started(ts);
+            self.set_last_txn_info_before_txn_end(ts);
             self.current_tso().clear();
             if let Some(process) = &self.process {
                 process.transaction_finished();
@@ -1052,7 +1052,7 @@ impl Session {
             // ends without a commit leaves the start-only record. The store
             // transaction records its own; a stale one is recorded here.
             if let Some((ts, _)) = &ctx.stale {
-                self.set_last_txn_info_started(*ts);
+                self.set_last_txn_info_before_txn_end(*ts);
             }
             self.current_tso().clear();
             // The staged writes go with the store transaction, temporary
@@ -1386,7 +1386,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         Ok(())
     }
 
-    fn leave_txn_ctx_for_commit(&mut self) {
+    fn execute_commit(&mut self) {
         self.publish_commit_max_execution_time();
         Session::leave_txn_ctx_for_commit(self);
     }
@@ -1495,7 +1495,7 @@ fn empty_unshared<T: Default>(
 
 /// Go `parseTsExprAsDatetime`: `value` as a TIMESTAMP(3) in the session
 /// zone, as a timestamp; `None` when it is no such datetime.
-fn as_datetime_ts(value: &Datum, ctx: &tidb_sessionctx::StmtContext) -> Option<u64> {
+fn parse_ts_expr_as_datetime(value: &Datum, ctx: &tidb_sessionctx::StmtContext) -> Option<u64> {
     use tidb_exprctx::Columns as _;
     let mut target = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Timestamp);
     // At least the millisecond.

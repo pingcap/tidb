@@ -1477,7 +1477,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
     /// # Errors
     ///
     /// The first refused request.
-    fn check_table_privilege_requests(
+    fn check_prepared_priv(
         &self,
         requests: &[crate::privilege_check::TablePrivilegeRequest],
     ) -> Result<(), DriverError>;
@@ -1630,7 +1630,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         lookup_start: tidb_goruntime::time::Instant,
     ) {
         if !execution.is_some_and(crate::plan_cache::PlanCacheExecution::cache_hit) {
-            tidb_planner_core_metrics::plan_cache_miss_counter(non_prepared).inc();
+            tidb_planner_core_metrics::get_plan_cache_miss_counter(non_prepared).inc();
             return;
         }
         tidb_planner_core_metrics::inc_plan_cache_hit(non_prepared);
@@ -1860,7 +1860,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
                 entry
             }
         };
-        self.check_table_privilege_requests(&requests)?;
+        self.check_prepared_priv(&requests)?;
         self.configure_session_plan_cache();
         let cached = {
             let Ok(catalog) = self.plan_cache_catalog() else {

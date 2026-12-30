@@ -222,7 +222,7 @@ impl NativeCopStore for MockCopStore {
         Ok(())
     }
 
-    fn backoff_lock_fast(
+    fn backoff_with_max_sleep_txn_lock_fast(
         &self,
         _backoffer: &CopBackoffer,
         _max_sleep_ms: u64,

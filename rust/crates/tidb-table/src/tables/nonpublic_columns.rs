@@ -18,7 +18,7 @@
 //! `checkDataForModifyColumn`.
 //!
 //! A write row holds each column at its Go `Offset` in `TableCommon.Columns`
-//! ([`TableCommon::deletable_columns`]); Go's DDL keeps the non-public columns
+//! ([`TableCommon::deletable_cols`]); Go's DDL keeps the non-public columns
 //! after the public ones, so a public row is its prefix. Go's planner scans
 //! `WritableCols` for an UPDATE
 //! and `DeletableCols` for a DELETE; this tier's readers produce public rows,
@@ -39,7 +39,7 @@ impl TableCommon {
     /// Appends a column a DDL is adding, dropping or changing to a table
     /// built from columns: its `ColumnInfo` carries the state (and, for a
     /// MODIFY COLUMN's changing column, `ChangeStateInfo`), and both
-    /// `TableInfo.Columns` and [`Self::deletable_columns`] list it last, as
+    /// `TableInfo.Columns` and [`Self::deletable_cols`] list it last, as
     /// Go's DDL places it.
     pub fn add_nonpublic_column(&mut self, column: crate::column::Column) {
         debug_assert_ne!(column.read().state, tidb_model::SchemaState::PUBLIC);
@@ -225,7 +225,7 @@ impl TableCommon {
         Ok(Some(write_row))
     }
 
-    /// A write row over [`Self::deletable_columns`] holding `row`'s public
+    /// A write row over [`Self::deletable_cols`] holding `row`'s public
     /// values; the non-public slots start NULL.
     fn public_write_row(&self, row: &[Datum]) -> Vec<Datum> {
         let public = self.public_columns.len();

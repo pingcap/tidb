@@ -438,7 +438,7 @@ impl LazyStatement<'_> {
     }
 }
 impl StmtExecLazyInfo for LazyStatement<'_> {
-    fn original_sql(&self) -> String {
+    fn get_original_sql(&self) -> String {
         tidb_variable::vars::StatementText::text(self.sql).to_owned()
     }
     fn encoded_plan(&self) -> Result<(String, String), EncodedPlanError> {
@@ -452,16 +452,16 @@ impl StmtExecLazyInfo for LazyStatement<'_> {
         });
         Ok((self.rendered().0.clone(), plan_hint.clone()))
     }
-    fn binary_plan(&self) -> String {
+    fn get_binary_plan(&self) -> String {
         if !self.binary_plan_enabled {
             return String::new();
         }
         self.rendered().1.clone()
     }
-    fn plan_digest(&self) -> String {
+    fn get_plan_digest(&self) -> String {
         self.plan_digest.to_string()
     }
-    fn binding_sql_and_digest(&self) -> (String, String) {
+    fn get_binding_sql_and_digest(&self) -> (String, String) {
         self.binding.sql_and_digest(self.current_db)
     }
 }

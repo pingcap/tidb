@@ -172,7 +172,7 @@ pub fn init_from_pb_flags(flags: u64, err_levels: LevelMap) -> PbInitializedStat
     let in_insert_stmt = (flags & FLAG_IN_INSERT_STMT) > 0;
     let in_select_stmt = (flags & FLAG_IN_SELECT_STMT) > 0;
     let in_delete_stmt = (flags & FLAG_IN_UPDATE_OR_DELETE_STMT) > 0;
-    let err_levels = err_levels.with_level(
+    let err_levels = err_levels.with_err_group_level(
         ErrGroup::DividedByZero,
         resolve_err_level(false, (flags & FLAG_DIVIDED_BY_ZERO_AS_WARNING) > 0),
     );

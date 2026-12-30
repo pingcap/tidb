@@ -84,7 +84,7 @@ pub trait NativeCopStore: Send + Sync + 'static {
     ) -> Result<(), tikv_client::Error>;
 
     /// Go `bo.BackoffWithMaxSleepTxnLockFast(msBeforeExpired, err)`.
-    fn backoff_lock_fast(
+    fn backoff_with_max_sleep_txn_lock_fast(
         &self,
         backoffer: &CopBackoffer,
         max_sleep_ms: u64,
@@ -360,7 +360,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         Ok(region)
     }
 
-    fn backoff_lock_fast(
+    fn backoff_with_max_sleep_txn_lock_fast(
         &self,
         backoffer: &CopBackoffer,
         max_sleep_ms: u64,

@@ -608,26 +608,26 @@ mod session_vars {
         assert_eq!(definition.validate("1000").unwrap(), "1000");
 
         let mut vars = session_vars();
-        assert_eq!(vars.max_keys_read(false), 0);
-        assert_eq!(vars.max_keys_read(true), 0);
+        assert_eq!(vars.get_max_keys_read(false), 0);
+        assert_eq!(vars.get_max_keys_read(true), 0);
 
         vars.set_system("tidb_max_keys_read", "500".to_owned())
             .unwrap();
-        assert_eq!(vars.max_keys_read(false), 0);
-        assert_eq!(vars.max_keys_read(true), 500);
+        assert_eq!(vars.get_max_keys_read(false), 0);
+        assert_eq!(vars.get_max_keys_read(true), 500);
 
         let restore = vars.snapshot_system("tidb_max_keys_read");
         vars.set_system("tidb_max_keys_read", "100".to_owned())
             .unwrap();
         vars.restore_system(restore);
-        assert_eq!(vars.max_keys_read(true), 500);
+        assert_eq!(vars.get_max_keys_read(true), 500);
 
         let globals = GlobalSysvars::new();
         globals.set("tidb_max_keys_read", "100".to_owned()).unwrap();
         let mut inherited = session_vars();
         inherited.seed_from_globals(Arc::new(globals)).unwrap();
-        assert_eq!(inherited.max_keys_read(true), 100);
-        assert_eq!(inherited.max_keys_read(false), 0);
+        assert_eq!(inherited.get_max_keys_read(true), 100);
+        assert_eq!(inherited.get_max_keys_read(false), 0);
     }
 
     /// Go `TestMaxExecutionTime`: the unsigned value clamps a negative input,

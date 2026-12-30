@@ -91,7 +91,7 @@ pub(crate) fn get_table_scans<'p>(plan: &'p PhysicalPlan, scans: &mut Vec<&'p ti
 ///
 /// # Errors
 /// The plan has none, or more than one.
-pub(crate) fn only_table_scan(
+pub(crate) fn get_table_scan(
     plan: &PhysicalPlan,
 ) -> Result<&tidb_planner_core_operator_physicalop::PhysicalTableScan, ExecError> {
     fn visit<'p>(
@@ -153,7 +153,7 @@ impl MppGather {
     ) -> Result<Self, ExecError> {
         let client = ctx
             .txn_store()
-            .and_then(|store| store.mpp_client())
+            .and_then(|store| store.get_mpp_client())
             .ok_or_else(|| {
                 ExecError::Internal(
                     "tiflash mpp: this node has no TiFlash dispatch seam; \
@@ -274,7 +274,7 @@ fn setup_mpp_coordinator(
         executed
     };
     let kv_ranges = executed?;
-    let node_cnt = coord.node_count();
+    let node_cnt = coord.get_node_cnt();
     if node_cnt == 0 {
         return Err(ExecError::Internal(
             format!("tiflash node count should be greater than zero: {node_cnt}").into(),
@@ -345,7 +345,7 @@ impl Executor for MppGather {
                     })
             }),
             Box::new(|node_count| {
-                tidb_tiflashcompute::global_topo_fetcher()
+                tidb_tiflashcompute::get_global_topo_fetcher()
                     .ok_or_else(|| "TiFlash compute topology fetcher is not initialized".to_owned())?
                     .recovery_and_get_topo(
                         tidb_tiflashcompute::RecoveryType::MEM_LIMIT,

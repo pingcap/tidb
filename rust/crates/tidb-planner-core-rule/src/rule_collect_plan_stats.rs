@@ -406,11 +406,11 @@ impl InterestingColumnPruner<'_> {
         if self.threshold >= 0 {
             source.interesting_columns = Self::collect_for_source(source, down);
         }
-        self.prune_source_indexes(source);
+        self.prune_indexes_for_data_source(source);
     }
 
     /// Go `pruneIndexesForDataSource`.
-    fn prune_source_indexes(&mut self, source: &mut DataSource) {
+    fn prune_indexes_for_data_source(&mut self, source: &mut DataSource) {
         if source.all_possible_access_paths.len() > 1 {
             tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_INDEX_PRUNE_THRESHOLD);
         }
@@ -470,7 +470,7 @@ impl OwnedRewrite for InterestingColumnPruner<'_> {
                     Self::record_asked_groups(source, &down.asked_col_groups, self.scale_ndv_skew_ratio);
                     // Go does not populate InterestingColumns for scan-source
                     // wrappers in `CollectColumnStatsUsage`.
-                    self.prune_source_indexes(source);
+                    self.prune_indexes_for_data_source(source);
                 }
                 down.asked_col_groups = child_groups;
                 Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
@@ -478,7 +478,7 @@ impl OwnedRewrite for InterestingColumnPruner<'_> {
             LogicalPlan::TableScan(scan) => {
                 if let Some(source) = scan.source.as_deref_mut() {
                     Self::record_asked_groups(source, &down.asked_col_groups, self.scale_ndv_skew_ratio);
-                    self.prune_source_indexes(source);
+                    self.prune_indexes_for_data_source(source);
                 }
                 down.asked_col_groups = child_groups;
                 Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
@@ -1187,7 +1187,7 @@ mod tests {
             }),
         ]);
         source.all_possible_access_paths = vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
         ];

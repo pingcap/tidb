@@ -297,7 +297,7 @@ pub trait ColumnResolver {
     /// Go `GetDefaultCollationForUTF8MB4`: the collation a `_utf8mb4'...'`
     /// literal takes (`adjustUTF8MB4Collation`). A resolver bound to a live
     /// statement reads the session variable through it.
-    fn default_collation_for_utf8mb4(&self) -> String {
+    fn get_default_collation_for_utf8mb4(&self) -> String {
         self.comparison_context()
             .and_then(|ctx| ctx.sysvar(None, "default_collation_for_utf8mb4"))
             .and_then(|value| {
@@ -404,8 +404,8 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
         (**self).comparison_context()
     }
-    fn default_collation_for_utf8mb4(&self) -> String {
-        (**self).default_collation_for_utf8mb4()
+    fn get_default_collation_for_utf8mb4(&self) -> String {
+        (**self).get_default_collation_for_utf8mb4()
     }
     fn unknown_column_error(&self, path: &[tidb_ast::Name]) -> EvalError {
         (**self).unknown_column_error(path)

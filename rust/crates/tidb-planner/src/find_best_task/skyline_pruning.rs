@@ -518,7 +518,7 @@ pub(super) fn skyline_pruning<'a>(
     // Go `rule.ShouldPreferIndexMerge`: a forced index merge is kept.
     let prefer_merge = !ds.index_merge_hints.is_empty() || ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_52869, false);
     let prefer_range =
-        ctx.sctx.allow_prefer_range_scan() && (prefer_merge || idx_missing_stats || table_pseudo || table_rows < 1.0);
+        ctx.sctx.get_allow_prefer_range_scan() && (prefer_merge || idx_missing_stats || table_pseudo || table_rows < 1.0);
     if prefer_range && candidates.len() > 1 {
         if candidates.iter().any(|candidate| candidate.path.ranges.len() > 1) {
             tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_52869, "OFF");

@@ -1024,7 +1024,7 @@ fn set_var_hint_restores_variables_read_through_get_session() {
 #[test]
 fn last_txn_info_started_reads_as_the_marshaled_txn_info() {
     let mut session = crate::tests_support::authenticated_session(&tidb_privilege::PrivilegeRegistry::default(), "root", "%");
-    session.set_last_txn_info_started(457_123);
+    session.set_last_txn_info_before_txn_end(457_123);
     assert_eq!(
         session.last_txn_info_value(),
         tikv_client::transaction::TxnInfo { txn_scope: "global".to_owned(), start_ts: 457_123, ..Default::default() }.marshal()

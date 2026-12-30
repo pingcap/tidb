@@ -50,7 +50,7 @@ pub trait DdlJobHistoryStore: Send + Sync {
     /// Go `GetDDLInfoWithNewTxn`: in a new transaction, the first general
     /// and the first reorganization job of `mysql.tidb_ddl_job`
     /// (`get2JobsFromTable`) and the schema version with a non-empty diff.
-    fn get_ddl_info(&self) -> Result<DdlInfo, String>;
+    fn get_ddl_info_with_new_txn(&self) -> Result<DdlInfo, String>;
 }
 
 /// Go `DDLJobRetriever.initial`'s use of `InfoSchemaDDLExtractor`: which

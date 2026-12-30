@@ -1289,7 +1289,7 @@ fn rewrite_leaf_literal(
             )))
         }
         Expr::CharsetBinary { charset, value } => rewrite_charset_binary(charset, value, resolver),
-        Expr::UserVar(name) => rewrite_get_user_variable(name, resolver),
+        Expr::UserVar(name) => rewrite_user_variable(name, resolver),
         Expr::Assign { name, value } => rewrite_set_user_variable(name, value, resolver),
         Expr::Collate { expr: collated, collation } => rewrite_set_collation(expr, collated, collation, resolver),
         Expr::CharsetString { charset, value } => rewrite_charset_string(charset, value, resolver),
@@ -1406,7 +1406,7 @@ fn rewrite_charset_binary(charset: &str, value: &Expr, resolver: &impl ColumnRes
 }
 
 /// Go `rewriteUserVariable`, for a read.
-fn rewrite_get_user_variable(name: &str, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+fn rewrite_user_variable(name: &str, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
     // A rebuild would read the value an assignment left behind.
     skip_alternative_logical_plans(resolver);
     use tidb_variable::user_vars::UserVarsReader;
@@ -1533,7 +1533,7 @@ fn rewrite_charset_string(charset: &str, value: &str, resolver: &impl ColumnReso
     // Go `adjustUTF8MB4Collation`: a `_utf8mb4` introducer takes the
     // session's `default_collation_for_utf8mb4`.
     if charset == "utf8mb4" {
-        collation_name = resolver.default_collation_for_utf8mb4();
+        collation_name = resolver.get_default_collation_for_utf8mb4();
     }
     let collation = tidb_charset::Collation::from_name(&collation_name)
         .ok_or(EvalError::Unsupported("unknown character introducer"))?;
@@ -1754,7 +1754,7 @@ fn unary_op_to_expression(
 
 /// Go `setExprRetType`: overwrites the result type of a node (the caller
 /// owns a clone, so a shared column definition is not touched).
-fn set_expression_ret_type(expression: &mut Expression, ret_type: FieldType) {
+fn set_expr_ret_type(expression: &mut Expression, ret_type: FieldType) {
     match expression {
         Expression::Column(column) => column.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
         Expression::CorrelatedColumn(column) => column.column.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
@@ -1838,7 +1838,7 @@ fn finish_function_call(
                 value_type.set_charset_name("binary");
                 value_type.set_collation_name("binary");
             }
-            set_expression_ret_type(&mut value, value_type);
+            set_expr_ret_type(&mut value, value_type);
         }
         let null = Expression::Constant(Constant::new(
             Datum::Null,

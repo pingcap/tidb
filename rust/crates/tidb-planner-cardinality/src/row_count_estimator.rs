@@ -49,8 +49,8 @@ use tidb_stats::cmsketch::TopN;
 use tidb_stats::histogram::{Histogram, OutOfRangeContext};
 
 use super::pseudo::{
-    pseudo_row_count_by_column_ranges, pseudo_row_count_by_index_ranges, pseudo_row_count_by_signed_int_ranges,
-    pseudo_row_count_by_unsigned_int_ranges,
+    get_pseudo_row_count_by_column_ranges, get_pseudo_row_count_by_index_ranges, get_pseudo_row_count_by_signed_int_ranges,
+    get_pseudo_row_count_by_unsigned_int_ranges,
 };
 use tidb_stats::RowEstimate;
 use super::uniform::{estimate_uniform_equality, UniformEqualityStats};
@@ -934,13 +934,13 @@ fn pseudo_row_count(
         let signed_low = matches!(ranges[0].low, Datum::Int(_));
         let bounds = ranges.iter().map(|range| (&range.low, &range.high));
         return Ok(if signed_low {
-            pseudo_row_count_by_signed_int_ranges(bounds, table_row_count)
+            get_pseudo_row_count_by_signed_int_ranges(bounds, table_row_count)
         } else {
-            pseudo_row_count_by_unsigned_int_ranges(bounds, table_row_count)
+            get_pseudo_row_count_by_unsigned_int_ranges(bounds, table_row_count)
         });
     }
     let bounds = ranges.iter().map(|range| (&range.low, &range.high, collation));
-    Ok(pseudo_row_count_by_column_ranges(bounds, table_row_count)?)
+    Ok(get_pseudo_row_count_by_column_ranges(bounds, table_row_count)?)
 }
 
 /// Estimates the rows where an index key equals `encoded`, Go
@@ -1215,7 +1215,7 @@ pub fn get_index_row_count(
                 return Ok(estimate);
             }
         }
-        return Ok(tidb_stats::default_row_est(pseudo_row_count_by_index_ranges(
+        return Ok(tidb_stats::default_row_est(get_pseudo_row_count_by_index_ranges(
             ranges,
             stats.row_counts.table_realtime as f64,
             stats.unique_columns,

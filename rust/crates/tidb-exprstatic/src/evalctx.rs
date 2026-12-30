@@ -563,7 +563,7 @@ impl EvalContext {
             match go_to_lower(name).as_str() {
                 TIME_ZONE => opts.push(with_location(session_vars.location())),
                 SQL_MODE_VAR => opts.push(with_sql_mode(session_vars.sql_mode())),
-                TIMESTAMP => opts.push(with_current_time(current_time_fn_from_string_val(val))),
+                TIMESTAMP => opts.push(with_current_time(current_time_func_from_string_val(val))),
                 MAX_ALLOWED_PACKET => {
                     opts.push(with_max_allowed_packet(session_vars.max_allowed_packet()));
                 }
@@ -599,7 +599,7 @@ impl EvalPropContext for EvalContext {
 }
 
 /// Go `EvalContext.currentTimeFuncFromStringVal`: reads `@@timestamp`.
-fn current_time_fn_from_string_val(val: &str) -> CurrentTimeFn {
+fn current_time_func_from_string_val(val: &str) -> CurrentTimeFn {
     let val = val.to_owned();
     Arc::new(move || {
         if val == DEF_TIMESTAMP {
@@ -986,9 +986,9 @@ mod tests {
             ),
             with_err_level_map(
                 LevelMap::strict()
-                    .with_level(ErrGroup::BadNull, Level::Error)
-                    .with_level(ErrGroup::NoDefault, Level::Error)
-                    .with_level(ErrGroup::DividedByZero, Level::Warn),
+                    .with_err_group_level(ErrGroup::BadNull, Level::Error)
+                    .with_err_group_level(ErrGroup::NoDefault, Level::Error)
+                    .with_err_group_level(ErrGroup::DividedByZero, Level::Warn),
             ),
             with_location(state.loc.clone()),
             with_current_db("db1"),
@@ -1018,9 +1018,9 @@ mod tests {
         assert_eq!(
             ctx.err_level_map(),
             LevelMap::strict()
-                .with_level(ErrGroup::BadNull, Level::Error)
-                .with_level(ErrGroup::NoDefault, Level::Error)
-                .with_level(ErrGroup::DividedByZero, Level::Warn)
+                .with_err_group_level(ErrGroup::BadNull, Level::Error)
+                .with_err_group_level(ErrGroup::NoDefault, Level::Error)
+                .with_err_group_level(ErrGroup::DividedByZero, Level::Warn)
         );
         assert_eq!(*ctx.location(), state.loc);
         assert_eq!(ctx.current_db(), "db1");

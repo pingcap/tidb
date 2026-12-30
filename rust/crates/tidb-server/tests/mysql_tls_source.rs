@@ -26,7 +26,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tidb_server::{resolve_server_tls, ClientStream, MysqlServerTls};
+use tidb_server::{load_tls_certificates, ClientStream, MysqlServerTls};
 
 fn tls_config(cert: Option<&Path>, key: Option<&Path>, auto_tls: bool) -> tidb_server::NodeConfig {
     let mut config =
@@ -45,7 +45,7 @@ fn tls_config(cert: Option<&Path>, key: Option<&Path>, auto_tls: bool) -> tidb_s
 #[test]
 fn no_material_and_no_auto_tls_leaves_the_port_plaintext() {
     let resolved =
-        resolve_server_tls(&tls_config(None, None, false)).expect("plaintext is a valid outcome");
+        load_tls_certificates(&tls_config(None, None, false)).expect("plaintext is a valid outcome");
     assert!(
         resolved.is_none(),
         "without material and without auto-tls the port must not offer TLS"
@@ -55,7 +55,7 @@ fn no_material_and_no_auto_tls_leaves_the_port_plaintext() {
 #[test]
 fn auto_tls_generates_material_when_none_is_configured() {
     let config = tls_config(None, None, true);
-    let resolved = resolve_server_tls(&config).expect("self-signed generation");
+    let resolved = load_tls_certificates(&config).expect("self-signed generation");
     assert!(resolved.is_some(), "auto-tls must produce material");
     assert!(config.spill_storage.path.join("cert.pem").exists());
 }
@@ -64,10 +64,10 @@ fn auto_tls_generates_material_when_none_is_configured() {
 fn a_half_configured_pair_follows_go_auto_tls_fallback() {
     let cert = PathBuf::from("/nonexistent/cert.pem");
     let key = PathBuf::from("/nonexistent/key.pem");
-    assert!(resolve_server_tls(&tls_config(Some(&cert), None, true))
+    assert!(load_tls_certificates(&tls_config(Some(&cert), None, true))
         .unwrap()
         .is_some());
-    assert!(resolve_server_tls(&tls_config(None, Some(&key), false))
+    assert!(load_tls_certificates(&tls_config(None, Some(&key), false))
         .unwrap()
         .is_none());
 }
@@ -77,7 +77,7 @@ fn configured_pem_material_is_loaded_and_wins_over_auto_tls() {
     let directory = temporary_directory("tls-material");
     let (cert_path, key_path) = write_self_signed_pem(&directory);
     let config = tls_config(Some(&cert_path), Some(&key_path), true);
-    let resolved = resolve_server_tls(&config).expect("configured PEM material loads");
+    let resolved = load_tls_certificates(&config).expect("configured PEM material loads");
     assert!(resolved.is_some(), "configured material is always TLS");
     assert!(!config.spill_storage.path.join("cert.pem").exists(), "nothing is generated");
     std::fs::remove_dir_all(&directory).expect("remove temporary directory");
@@ -88,7 +88,7 @@ fn a_missing_certificate_file_is_reported_rather_than_ignored() {
     let directory = temporary_directory("tls-missing");
     let (_cert_path, key_path) = write_self_signed_pem(&directory);
     let missing = directory.join("absent.pem");
-    let error = resolve_server_tls(&tls_config(Some(&missing), Some(&key_path), true))
+    let error = load_tls_certificates(&tls_config(Some(&missing), Some(&key_path), true))
         .expect_err("a configured certificate that does not exist is a startup failure");
     assert!(
         error.to_string().contains("absent.pem"),

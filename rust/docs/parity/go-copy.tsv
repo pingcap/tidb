@@ -5,7 +5,7 @@ code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44	the service and it
 code	tidb-copr::build_exceeds_bound_diag_fields tidb-copr::handle_cop_other_error	125	two Go functions that log the same fields
 code	tidb-ddl-build::build_table_info_with_like tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	46	different Go functions; the shared part is Rust's lock and error spelling
 code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	567	two Go job steps that share the reorganization states
-code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43	unrelated; the shared part is a walk over the index columns
+code	tidb-ddl::index_contains_other_reorg tidb-planner::build_range_for_table_scan	43	unrelated; the shared part is a walk over the index columns
 code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	199	two Go job handlers that share the job's states
 code	tidb-ddl::validate_masking_policy_expression_of_job tidb-ddl::validate_masking_policy_target	113	two Go checks over the same table lookup
 code	tidb-dxf-scheduler::collect_loop tidb-dxf-taskexecutor::handle_tasks_loop	41	two loops
@@ -27,12 +27,12 @@ code	tidb-infoschema::STATEMENTS_SUMMARY_COLUMNS tidb-infoschema::WORKLOAD_TIDB_
 code	tidb-logutil-consistency::decode_row_mvcc_data tidb-store-driver-txn::extract_key_exists_err_from_handle	42	different uses of a decoded row
 code	tidb-model::decode_add_primary_key_v1 tidb-model::decode_single_add_index_v1	121	two Go functions; the argument lists differ from the fifth on
 code	tidb-mvservice::handle_purge_task_result_inner tidb-mvservice::handle_refresh_task_result_inner	163	Go has two such functions as well
-code	tidb-planner-cardinality::column_mask_and_ranges tidb-planner::estimate_int_table_path	41	different outputs
+code	tidb-planner-cardinality::get_mask_and_ranges tidb-planner::estimate_int_table_path	41	different outputs
 code	tidb-planner-core-joinorder::make_inner_join tidb-planner::correlate	41	different rules
 code	tidb-planner-core-operator-physicalop::partition_table_scan_to_pb_for_flash tidb-planner-core-operator-physicalop::to_pb	127	different messages
 code	tidb-planner::build_compare_materialized_view tidb-planner::build_ddl	123	different statements
 code	tidb-planner::get_full_analyze_columns_info tidb-stats-handle-autoanalyze-priorityqueue::current_index_names	50	different lists
-code	tidb-planner::rebuild_index_scan tidb-planner::rebuild_table_scan	101	different scans
+code	tidb-planner::build_range_for_index_scan tidb-planner::build_range_for_table_scan	101	different scans
 code	tidb-server::extract_task_serve_response tidb-server::handle_download_file	103	two Go handlers that share the reply's headers
 code	tidb-server::handle_delete_key tidb-server::handle_mvcc_get_by_idx	116	two Go handlers that share the parameters' decoding
 code	tidb-session::from_bytes tidb-unistore-tikv::load_data_image	47	different sources
@@ -703,8 +703,8 @@ idle	tidb-expr::columns_by_indices	6	the live code has it inside its caller
 idle	tidb-expr::contain_outer_not_inner	20	not judged
 idle	tidb-expr::extract_all_columns_from_expressions	13	the live code has it inside its caller
 idle	tidb-expr::extract_all_columns_from_expressions_in_used_slices	15	the live code has it inside its caller
-idle	tidb-expr::extract_columns_into_set	19	not judged
-idle	tidb-expr::extract_columns_into_slice	19	not judged
+idle	tidb-expr::extract_columns_set	19	not judged
+idle	tidb-expr::extract_columns_slices	19	not judged
 idle	tidb-expr::extract_columns_map_from_expressions_with_reused_map	12	the live code has it inside its caller
 idle	tidb-expr::extract_columns_set_from_expressions	12	the live code has it inside its caller
 idle	tidb-expr::extract_cor_columns_from_expressions	6	not judged
@@ -723,7 +723,7 @@ idle	tidb-expr::sort_by_item_to_pb	7	not judged
 idle	tidb-expression-aggregation::pb_agg_func_mode_to_agg_func_mode	9	the live code has it inside its caller
 idle	tidb-expropt::get_session_context	10	the live code has it inside its caller
 idle	tidb-exprstatic::ctx_with_handle_truncate_err_level	16	the live code has it inside its caller
-idle	tidb-exprstatic::current_time_fn_from_string_val	23	not judged
+idle	tidb-exprstatic::current_time_func_from_string_val	23	not judged
 idle	tidb-exprstatic::load_session_vars_internal	41	not judged
 idle	tidb-exprstatic::load_system_vars	7	only the BR and Lightning commands call it
 idle	tidb-exprstatic::make_eval_context_static	20	not judged
@@ -924,7 +924,7 @@ idle	tidb-planner-core-operator-logicalop::equal_order_by	8	only tests call it, 
 idle	tidb-planner-core-operator-logicalop::equal_partition_by	14	only tests call it, in Go too
 idle	tidb-planner-core-operator-logicalop::get_child_stats_and_schema	4	only tests call it, in Go too
 idle	tidb-planner-core-operator-logicalop::get_join_child_stats_and_schema	13	only tests call it, in Go too
-idle	tidb-planner-core-operator-logicalop::matches_indices_prop	15	not judged
+idle	tidb-planner-core-operator-logicalop::match_indices_prop	15	not judged
 idle	tidb-planner-core-operator-logicalop::materialized_schema	7	the live code has it inside its caller
 idle	tidb-planner-core-operator-logicalop::push_down_topn_decision	7	not judged
 idle	tidb-planner-core-operator-logicalop::push_down_topn_with	8	not judged
@@ -1995,7 +1995,7 @@ words	tidb-planner::rewrite_gby_exprs_with_plan tidb-planner::rewrite_on_conditi
 words	tidb-planner::view_invalid tidb-session::view_invalid	4	different name sources
 words	tidb-privilege::export_attributes tidb-privilege::patch	14	Go has both
 words	tidb-server::poll_readable tidb-server::thread_io	17	one wait and a retried call
-words	tidb-session::as_datetime_ts tidb-variable::parse_read_timestamp	14	Go parseTsExprAsDatetime (staleread) and parseTSFromTime (sysvar)
+words	tidb-session::parse_ts_expr_as_datetime tidb-variable::parse_read_timestamp	14	Go parseTsExprAsDatetime (staleread) and parseTSFromTime (sysvar)
 words	tidb-session::enter_if_autocommit_off tidb-session::enter_implicit_provider	8	different statements
 words	tidb-session::log_commit_failed tidb-session::log_retried_commit	8	two messages
 words	tidb-sessionctx::ddl_default_conversion_flags tidb-util::query_type_flags	5	different statements' flags

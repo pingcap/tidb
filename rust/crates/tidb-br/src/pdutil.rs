@@ -198,12 +198,12 @@ impl PdController {
         ));
         let http = pd_http.clone();
         let version_str = runtime.go_block_on(async move { http.get_pd_version().await }).map_err(pd_err)?;
-        Ok(Self::with_pd_client(pd_client, pd_http, parse_version(&version_str), runtime))
+        Ok(Self::new_pd_controller_with_pd_client(pd_client, pd_http, parse_version(&version_str), runtime))
     }
 
     /// Go `NewPdControllerWithPDClient`.
     #[must_use]
-    pub fn with_pd_client(
+    pub fn new_pd_controller_with_pd_client(
         pd_client: Arc<dyn PdClient>,
         pd_http: pd_http::Client,
         version: Version,

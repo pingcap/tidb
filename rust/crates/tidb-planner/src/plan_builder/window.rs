@@ -28,13 +28,13 @@
 //! | `handleDefaultFrame` | `:7239` | [`PlanBuilder::handle_default_frame`] |
 //! | `groupWindowFuncs` | `:7315` | [`PlanBuilder::group_window_funcs`] |
 //! | `extractWindowFuncs` | `:7230` | [`extract_window_funcs`] |
-//! | `getAllByItems` | `:7006` | [`all_by_items`] |
-//! | `restoreByItemText` | `:7017` | [`by_item_text`] |
+//! | `getAllByItems` | `:7006` | [`get_all_by_items`] |
+//! | `restoreByItemText` | `:7017` | [`restore_by_item_text`] |
 //! | `compareItems` | `:7027` | [`compare_items`] |
 //! | `sortWindowSpecs` | `:7049` | [`sort_window_specs`] |
 //! | `buildWindowFunctions` | `:7064` | [`PlanBuilder::build_window_functions`] |
 //! | `buildProjectionForWindow` | `:6728` | [`PlanBuilder::build_projection_for_window`] |
-//! | `buildArgs4WindowFunc` | `:6798` | [`PlanBuilder::build_args_for_window_func`] |
+//! | `buildArgs4WindowFunc` | `:6798` | [`PlanBuilder::build_args_4_window_func`] |
 //! | `buildByItemsForWindow` | `:6826` | [`PlanBuilder::build_by_items_for_window`] |
 //! | `checkWindowFuncArgs` | `:6981` | [`PlanBuilder::check_window_func_args`] |
 //! | `checkOriginWindowFuncs` | `:7141` | [`PlanBuilder::check_origin_window_funcs`] |
@@ -42,7 +42,7 @@
 //! | `checkOriginWindowFrameBound` | `:7196` | [`PlanBuilder::check_origin_window_frame_bound`] |
 //! | `buildWindowFunctionFrame` | `:6966` | [`PlanBuilder::build_window_function_frame`] |
 //! | `buildWindowFunctionFrameBound` | `:6873` | [`PlanBuilder::build_window_function_frame_bound`] |
-//! | `getWindowName` | `:6716` | [`window_name`] |
+//! | `getWindowName` | `:6716` | [`get_window_name`] |
 //! | `detectSelectWindow` | `planbuilder.go` | [`detect_select_window`] |
 //!
 //! # 1. Pointer identity, without pointers
@@ -272,7 +272,7 @@ pub fn merge_window_spec(
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_NO_REDEFINE_ORDER_BY
                     .gen_with_stack_by_args(&[
-                        (window_name(spec_name)).into(),
+                        (get_window_name(spec_name)).into(),
                         (&reference.name).into(),
                     ]),
             ));
@@ -340,7 +340,7 @@ fn resolve_window_spec(
 
 /// Go `getWindowName(name)` (`:6716`).
 #[must_use]
-pub fn window_name(name: &str) -> &str {
+pub fn get_window_name(name: &str) -> &str {
     if name.is_empty() {
         "<unnamed window>"
     } else {
@@ -428,7 +428,7 @@ pub fn extract_window_funcs(fields: &mut [ProjectionField]) -> Vec<WindowFuncCal
 /// Go `getAllByItems(itemsBuf, spec)` (`:7006`): the spec's `PARTITION BY`
 /// items followed by its `ORDER BY` items.
 #[must_use]
-pub fn all_by_items(spec: &WindowSpec) -> Vec<OrderItem> {
+pub fn get_all_by_items(spec: &WindowSpec) -> Vec<OrderItem> {
     spec.partition_by.iter().chain(&spec.order_by).cloned().collect()
 }
 
@@ -443,7 +443,7 @@ pub fn all_by_items(spec: &WindowSpec) -> Vec<OrderItem> {
 /// plan" — it is an optimisation over an arbitrary starting order, not a
 /// semantic. Recorded rather than hidden.
 #[must_use]
-pub fn by_item_text(item: &OrderItem) -> String {
+pub fn restore_by_item_text(item: &OrderItem) -> String {
     format!("{:?}", item.expr)
 }
 
@@ -451,7 +451,7 @@ pub fn by_item_text(item: &OrderItem) -> String {
 #[must_use]
 pub fn compare_items(left: &[OrderItem], right: &[OrderItem]) -> bool {
     for (left_item, right_item) in left.iter().zip(right) {
-        match by_item_text(left_item).cmp(&by_item_text(right_item)) {
+        match restore_by_item_text(left_item).cmp(&restore_by_item_text(right_item)) {
             std::cmp::Ordering::Equal => {}
             other => return other.is_lt(),
         }
@@ -473,8 +473,8 @@ pub fn compare_items(left: &[OrderItem], right: &[OrderItem]) -> bool {
 pub fn sort_window_specs(arena: &SpecArena, ordered: &[SpecId]) -> Vec<SpecId> {
     let mut windows = ordered.to_vec();
     windows.sort_by(|left, right| {
-        let left_items = all_by_items(&arena.get(*left).def.spec);
-        let right_items = all_by_items(&arena.get(*right).def.spec);
+        let left_items = get_all_by_items(&arena.get(*left).def.spec);
+        let right_items = get_all_by_items(&arena.get(*right).def.spec);
         if !compare_items(&left_items, &right_items) {
             std::cmp::Ordering::Less
         } else {
@@ -599,7 +599,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 &format!(
                     "Window function '{}' ignores the frame clause of window '{}' and aggregates over the whole partition",
                     func_name.to_ascii_lowercase(),
-                    window_name(spec_name),
+                    get_window_name(spec_name),
                 ),
             );
             new_spec.spec.frame = None;
@@ -676,7 +676,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     let Some(reference_spec) = self.window_specs.get(&lower) else {
                         return Err(PlanError::from(
                             tidb_plannererrors::ERR_WINDOW_NO_SUCH_WINDOW
-                                .gen_with_stack_by_args(&[(window_name(&reference)).into()]),
+                                .gen_with_stack_by_args(&[(get_window_name(&reference)).into()]),
                         ));
                     };
                     merge_window_spec(&mut def, "", reference_spec)?;
@@ -826,7 +826,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         }
         inner.dismantle();
         out.extend(correlated.iter().filter_map(|column| {
-            find_field_name_by_unique_id(plan, column.column.unique_id).cloned()
+            find_column_name_by_unique_id(plan, column.column.unique_id).cloned()
         }));
         Ok(())
     }
@@ -856,7 +856,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             if unit.is_some() {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_WINDOW_ROWS_INTERVAL_USE
-                        .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                        .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
                 ));
             }
             match self.frame_offset_uint(offset) {
@@ -864,7 +864,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 _ => {
                     return Err(PlanError::from(
                         tidb_plannererrors::ERR_WINDOW_FRAME_ILLEGAL
-                            .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                            .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
                     ))
                 }
             }
@@ -873,7 +873,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if order_by.len() != 1 {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_RANGE_FRAME_ORDER_TYPE
-                    .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                    .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
             ));
         }
         let order_type = order_by[0]
@@ -885,19 +885,19 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if !is_numeric && !is_temporal {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_RANGE_FRAME_ORDER_TYPE
-                    .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                    .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
             ));
         }
         if unit.is_some() && !is_temporal {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_RANGE_FRAME_NUMERIC_TYPE
-                    .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                    .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
             ));
         }
         if unit.is_none() && !is_numeric {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_RANGE_FRAME_TEMPORAL_TYPE
-                    .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                    .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
             ));
         }
         Ok(())
@@ -933,13 +933,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if matches!(start, AstFrameBound::UnboundedFollowing) {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_FRAME_START_ILLEGAL
-                    .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                    .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
             ));
         }
         if matches!(end, AstFrameBound::UnboundedPreceding) {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_FRAME_END_ILLEGAL
-                    .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                    .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
             ));
         }
         let start_following = matches!(
@@ -953,13 +953,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if start_following && (end_preceding || matches!(end, AstFrameBound::CurrentRow)) {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_FRAME_ILLEGAL
-                    .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                    .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
             ));
         }
         if (start_following || matches!(start, AstFrameBound::CurrentRow)) && end_preceding {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_FRAME_ILLEGAL
-                    .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                    .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
             ));
         }
         self.check_origin_window_frame_bound(start, spec, order_by)?;
@@ -1117,7 +1117,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let Some(item) = order_by.first() else {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_RANGE_FRAME_ORDER_TYPE
-                    .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                    .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
             ));
         };
         let col = item.col.clone();
@@ -1134,7 +1134,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let not_constant = || {
             PlanError::from(
                 tidb_plannererrors::ERR_WINDOW_RANGE_BOUND_NOT_CONSTANT
-                    .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                    .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
             )
         };
         let rewritten = self
@@ -1194,7 +1194,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             _ => {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_WINDOW_FRAME_ILLEGAL
-                        .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                        .gen_with_stack_by_args(&[(get_window_name(&spec.name)).into()]),
                 ))
             }
         }
@@ -1278,7 +1278,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// # Errors
     ///
     /// Any argument's build error.
-    pub fn build_args_for_window_func(
+    pub fn build_args_4_window_func(
         &mut self,
         plan: &LogicalPlan,
         args: &[Expr],
@@ -1341,7 +1341,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         .gen_with_stack_by_args(&["group_concat as window function".into()]),
                 ));
             }
-            let args = self.build_args_for_window_func(plan, &func.args, schema, names, markers)?;
+            let args = self.build_args_4_window_func(plan, &func.args, schema, names, markers)?;
             let desc = WindowFuncDesc::new(self.ctx, &func.name, args, param_marker_in_prepare(&func.args))
                 .map_err(|error| PlanError::internal(error.to_string()))?;
             if desc.is_none() {
@@ -1909,7 +1909,7 @@ pub(super) fn collect_subqueries(expr: &Expr, out: &mut Vec<HeldSubquery>) -> Re
 
 /// Go `findColumnNameByUniqueID`: the name `plan` gives the column, or the
 /// one a USING/NATURAL join below it keeps for a merged column.
-fn find_field_name_by_unique_id(plan: &LogicalPlan, unique_id: i64) -> Option<&FieldName> {
+fn find_column_name_by_unique_id(plan: &LogicalPlan, unique_id: i64) -> Option<&FieldName> {
     let position =
         |schema: &Schema| schema.columns.iter().position(|column| column.unique_id == unique_id);
     if let Some(index) = plan.schema().and_then(position) {
@@ -1921,7 +1921,7 @@ fn find_field_name_by_unique_id(plan: &LogicalPlan, unique_id: i64) -> Option<&F
         }
     }
     match plan.children() {
-        [child] => find_field_name_by_unique_id(child, unique_id),
+        [child] => find_column_name_by_unique_id(child, unique_id),
         _ => None,
     }
 }

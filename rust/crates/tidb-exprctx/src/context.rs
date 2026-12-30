@@ -79,7 +79,7 @@ impl AlternativeLogicalPlanSignals {
     /// Go `StatementContext.MarkAlternativeLogicalPlanGreedyOutputRows`:
     /// records that the current build found a greedy join group for the
     /// greedy-output-rows round. An active round stays active.
-    pub fn mark_greedy_output_rows(&self) {
+    pub fn mark_alternative_logical_plan_greedy_output_rows(&self) {
         let _ = self.greedy_output_rows.compare_exchange(
             AlternativeRoundState::NONE,
             AlternativeRoundState::ELIGIBLE,

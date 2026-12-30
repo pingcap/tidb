@@ -96,7 +96,7 @@ pub struct EtcdNotifier {
 }
 
 /// Go `NewEtcdNotifier`: creates a notifier based on etcd.
-pub fn new_etcd_timer_watch_event_notifier(cluster_id: u64, etcd: Arc<EtcdClient>) -> Arc<EtcdNotifier> {
+pub fn new_etcd_notifier(cluster_id: u64, etcd: Arc<EtcdClient>) -> Arc<EtcdNotifier> {
     let key_prefix = format!("/tidb/timer/cluster/{cluster_id}/notify/");
     let key = format!("{key_prefix}{}", new_uuid_hex());
     let inner = Notifier::start(key, Arc::clone(&etcd) as Arc<dyn NotifyEtcd>);

@@ -30,15 +30,15 @@ fn apply_keeps_apply_plan_identity_and_is_not_a_physical_join() {
     let plan = apply(3);
     assert_eq!(plan.base().base.tp(), "Apply");
     assert_eq!(plan.base().base.query_block_offset(), 3);
-    assert_eq!(plan.join_type(), None);
-    assert_eq!(plan.inner_child_idx(), None);
+    assert_eq!(plan.get_join_type(), None);
+    assert_eq!(plan.get_inner_child_idx(), None);
 }
 
 #[test]
 fn join_dispatch_boundary_does_not_depend_on_offset() {
     for offset in [i32::MIN, i32::MAX] {
         let plan = apply(offset);
-        assert_eq!(plan.join_type(), None);
-        assert_eq!(plan.inner_child_idx(), None);
+        assert_eq!(plan.get_join_type(), None);
+        assert_eq!(plan.get_inner_child_idx(), None);
     }
 }

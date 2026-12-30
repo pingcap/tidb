@@ -402,7 +402,7 @@ fn rebuild_storage_class_for_partition_definitions(
 /// range already, so copying would freeze a snapshot and break the cascade
 /// when the policy is altered. Only a policy written on this definition is
 /// recorded.
-pub fn partition_definition_placement(
+pub fn set_partition_placement_from_options(
     definition: &PartitionDefinition,
 ) -> Option<tidb_model::PolicyRefInfo> {
     // The ID is left at zero here and stamped where the catalog is in reach
@@ -459,7 +459,7 @@ fn build_hash_partition_definitions(
                 Some(definition) => StoredDefinition {
                     name: tidb_ast::CiString::from(definition.name.as_str()),
                     comment: partition_definition_comment(definition).to_owned(),
-                    placement_policy_ref: partition_definition_placement(definition).map(GoShared::new),
+                    placement_policy_ref: set_partition_placement_from_options(definition).map(GoShared::new),
                     ..StoredDefinition::default()
                 },
                 None => StoredDefinition {
@@ -572,7 +572,7 @@ fn build_list_partition_definitions(
                 name: tidb_ast::CiString::from(definition.name.as_str()),
                 // Only RANGE checks the comment's length.
                 comment: partition_definition_comment(definition).to_owned(),
-                placement_policy_ref: partition_definition_placement(definition).map(GoShared::new),
+                placement_policy_ref: set_partition_placement_from_options(definition).map(GoShared::new),
                 in_values: in_values.into(),
                 ..StoredDefinition::default()
             })
@@ -645,7 +645,7 @@ fn build_range_partition_definitions(
             Ok(StoredDefinition {
                 name: tidb_ast::CiString::from(definition.name.as_str()),
                 comment,
-                placement_policy_ref: partition_definition_placement(definition).map(GoShared::new),
+                placement_policy_ref: set_partition_placement_from_options(definition).map(GoShared::new),
                 less_than: less_than.into(),
                 ..StoredDefinition::default()
             })

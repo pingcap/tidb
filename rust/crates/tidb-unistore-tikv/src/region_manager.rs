@@ -201,13 +201,13 @@ impl RegionCtx {
     }
 
     /// Go `regionCtx.getRegionEpoch`.
-    fn region_epoch(&self) -> metapb::RegionEpoch {
+    fn get_region_epoch(&self) -> metapb::RegionEpoch {
         self.meta.region_epoch.clone().unwrap_or_default()
     }
 
     /// Go `regionCtx.incConfVer`.
     fn inc_conf_ver(&mut self) {
-        let epoch = self.region_epoch();
+        let epoch = self.get_region_epoch();
         self.meta.region_epoch = Some(metapb::RegionEpoch {
             conf_ver: epoch.conf_ver + 1,
             version: epoch.version,
@@ -296,7 +296,7 @@ fn stale_epoch(region: &RegionCtx) -> errorpb::Error {
                 id: region.meta.id,
                 start_key: region.meta.start_key.clone(),
                 end_key: region.meta.end_key.clone(),
-                region_epoch: Some(region.region_epoch()),
+                region_epoch: Some(region.get_region_epoch()),
                 peers: region.meta.peers.clone(),
                 ..metapb::Region::default()
             }],
@@ -370,7 +370,7 @@ impl State {
         let Some(region) = self.regions.get(&ctx.region_id) else {
             return Err(region_not_found(ctx.region_id));
         };
-        if is_epoch_stale(&region.region_epoch(), ctx.region_epoch.as_ref()) {
+        if is_epoch_stale(&region.get_region_epoch(), ctx.region_epoch.as_ref()) {
             return Err(stale_epoch(region));
         }
         Ok(region)

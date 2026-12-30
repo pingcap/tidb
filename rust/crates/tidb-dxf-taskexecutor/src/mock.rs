@@ -377,7 +377,7 @@ impl SessionContext for MockSession {
         panic!("unexpected GetStore")
     }
 
-    fn sql_server(&self) -> Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>> {
+    fn get_sql_server(&self) -> Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>> {
         Arc::clone(self.server.as_ref().expect("the session has a server"))
     }
 }

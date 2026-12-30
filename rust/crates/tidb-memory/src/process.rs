@@ -42,13 +42,13 @@ pub fn server_memory_limit_origin_text() -> String {
 
 /// Go `memory.GetGlobalMemArbitratorWorkModeText`.
 #[must_use]
-pub fn global_mem_arbitrator_work_mode_text() -> String {
+pub fn get_global_mem_arbitrator_work_mode_text() -> String {
     read_text(&MEM_ARBITRATOR_WORK_MODE_TEXT, "disable")
 }
 
 /// Go `memory.GetGlobalMemArbitratorSoftLimitText`.
 #[must_use]
-pub fn global_mem_arbitrator_soft_limit_text() -> String {
+pub fn get_global_mem_arbitrator_soft_limit_text() -> String {
     read_text(&MEM_ARBITRATOR_SOFT_LIMIT_TEXT, "0")
 }
 

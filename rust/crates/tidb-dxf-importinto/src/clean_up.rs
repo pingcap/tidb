@@ -218,7 +218,7 @@ fn clean_table_mode(ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
         ..Default::default()
     };
     let result = manager.with_new_txn(ctx, &mut |se| {
-        se.sql_server().get_runtime().alter_table_mode(ctx, &target).map_err(tidb_dxf_storage::StorageError::Other)
+        se.get_sql_server().get_runtime().alter_table_mode(ctx, &target).map_err(tidb_dxf_storage::StorageError::Other)
     });
     match result {
         Ok(()) => Ok(()),

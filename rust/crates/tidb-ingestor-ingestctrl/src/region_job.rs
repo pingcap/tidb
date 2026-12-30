@@ -20,7 +20,7 @@ use tikv_client::request::{EncodeKeyspace, KeyMode, Keyspace};
 /// before it is closed gives up the write.
 pub trait WriteStream {
     /// Go `SendMsg`.
-    fn send(&mut self, ctx: &Context, request: sst::WriteRequest) -> Result<()>;
+    fn send_msg(&mut self, ctx: &Context, request: sst::WriteRequest) -> Result<()>;
     /// Go `CloseAndRecv`.
     fn close_and_recv(self: Box<Self>, ctx: &Context) -> Result<sst::WriteResponse>;
 }
@@ -31,7 +31,7 @@ struct BufferedWriteStream<'a> {
     write: Box<dyn FnOnce(Vec<sst::WriteRequest>) -> Result<sst::WriteResponse> + 'a>,
 }
 impl WriteStream for BufferedWriteStream<'_> {
-    fn send(&mut self, _: &Context, request: sst::WriteRequest) -> Result<()> {
+    fn send_msg(&mut self, _: &Context, request: sst::WriteRequest) -> Result<()> {
         self.requests.push(request);
         Ok(())
     }
@@ -51,7 +51,7 @@ struct RemoteWriteStream<'a, S: tikv_client::PdClient> {
 }
 impl<S: tikv_client::PdClient> RemoteWriteStream<'_, S> {
     /// Go `RecvMsg`.
-    fn recv(&mut self, ctx: &Context) -> Result<sst::WriteResponse> {
+    fn recv_msg(&mut self, ctx: &Context) -> Result<sst::WriteResponse> {
         let call = &mut self.call;
         self.store.block_on(under_ctx(ctx, async move {
             match call.await {
@@ -62,7 +62,7 @@ impl<S: tikv_client::PdClient> RemoteWriteStream<'_, S> {
     }
 }
 impl<S: tikv_client::PdClient> WriteStream for RemoteWriteStream<'_, S> {
-    fn send(&mut self, ctx: &Context, request: sst::WriteRequest) -> Result<()> {
+    fn send_msg(&mut self, ctx: &Context, request: sst::WriteRequest) -> Result<()> {
         if self.response.is_some() {
             return Ok(());
         }
@@ -70,7 +70,7 @@ impl<S: tikv_client::PdClient> WriteStream for RemoteWriteStream<'_, S> {
         let sent = self.store.block_on(under_ctx(ctx, async move { Ok(requests.send(request).await.is_ok()) }))?;
         if !sent {
             // Go: if it's EOF, need RecvMsg to get the error.
-            self.response = Some(self.recv(ctx)?);
+            self.response = Some(self.recv_msg(ctx)?);
         }
         Ok(())
     }
@@ -78,7 +78,7 @@ impl<S: tikv_client::PdClient> WriteStream for RemoteWriteStream<'_, S> {
         self.requests = None;
         match self.response.take() {
             Some(response) => Ok(response),
-            None => self.recv(ctx),
+            None => self.recv_msg(ctx),
         }
     }
 }
@@ -593,7 +593,7 @@ impl<'a> PeerStreams<'a> {
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockWritePeerErr").is_some() {
                 return Err(annotate_err(Error::Other("mock write peer error".into()), "when open write stream"));
             }
-            stream.send(ctx, request.clone()).map_err(|error| annotate_err(error, "when send meta"))?;
+            stream.send_msg(ctx, request.clone()).map_err(|error| annotate_err(error, "when send meta"))?;
             streams.push(stream);
         }
         Ok(Self { ingestor, region, commit_ts: 0, context: request.context, streams })
@@ -613,7 +613,7 @@ impl<'a> PeerStreams<'a> {
         });
         for (stream, peer) in self.streams.iter_mut().zip(&self.region.peers) {
             self.ingestor.write_limiter.wait_n(ctx, peer.store_id, size)?;
-            stream.send(ctx, batch.clone()).map_err(|error| annotate_err(error, self.region, peer, "when send data"))?;
+            stream.send_msg(ctx, batch.clone()).map_err(|error| annotate_err(error, self.region, peer, "when send data"))?;
         }
         let collector = self.ingestor.collector.lock().unwrap().clone();
         if let Some(collector) = collector {
@@ -1237,7 +1237,7 @@ mod tests {
     /// A stream that logs each message as it is sent.
     struct LoggedStream<'a>(u64, &'a Mutex<Vec<(u64, &'static str)>>, Vec<sst::SstMeta>);
     impl WriteStream for LoggedStream<'_> {
-        fn send(&mut self, _: &Context, request: sst::WriteRequest) -> Result<()> {
+        fn send_msg(&mut self, _: &Context, request: sst::WriteRequest) -> Result<()> {
             let message = match request.chunk {
                 Some(sst::write_request::Chunk::Meta(meta)) => {
                     self.2.push(meta);

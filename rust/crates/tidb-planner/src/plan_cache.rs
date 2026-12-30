@@ -787,7 +787,7 @@ impl CacheState {
                 .add(self.plans.size() as f64 - previous_size as f64);
         }
         if self.monitor_memory && self.plans.memory_usage() != previous_memory {
-            tidb_planner_core_metrics::plan_cache_instance_memory_usage(false)
+            tidb_planner_core_metrics::get_plan_cache_instance_memory_usage(false)
                 .add((self.plans.memory_usage() - previous_memory) as f64);
         }
     }
@@ -893,7 +893,7 @@ impl PlanCacheInvalidation {
                         cache.set_limits(soft, hard);
                         tidb_planner_core_metrics::get_plan_cache_instance_num_counter(true)
                             .set(cache.size() as f64);
-                        tidb_planner_core_metrics::plan_cache_instance_memory_usage(true)
+                        tidb_planner_core_metrics::get_plan_cache_instance_memory_usage(true)
                             .set(cache.memory_usage() as f64);
                         eviction_tick = !eviction_tick;
                         if !eviction_tick {
@@ -1047,7 +1047,7 @@ impl SessionPlanCache {
         // Go captures capacity when GetSessionPlanCache first constructs the LRU.
         state.account(size, memory);
         if state.monitor_memory != monitor_memory {
-            tidb_planner_core_metrics::plan_cache_instance_memory_usage(false)
+            tidb_planner_core_metrics::get_plan_cache_instance_memory_usage(false)
                 .add(state.plans.memory_usage() as f64 * if monitor_memory { 1.0 } else { -1.0 });
             state.monitor_memory = monitor_memory;
         }

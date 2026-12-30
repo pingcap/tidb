@@ -469,7 +469,7 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(snapshot) = self.ts_snapshot.as_ref().filter(|snapshot| snapshot.read_ts() == read_ts) {
             return Arc::clone(snapshot);
         }
-        let snapshot = Arc::new(self.snapshot_with_ts(read_ts, true));
+        let snapshot = Arc::new(self.get_snapshot_with_ts(read_ts, true));
         self.ts_snapshot = Some(Arc::clone(&snapshot));
         snapshot
     }
@@ -510,13 +510,13 @@ impl<S: PdClient> TikvTxn<S> {
     /// Go `KVTxn.GetSnapshot()` at `read_ts`: the committed rows alone, with
     /// this transaction's options and ctx.
     pub(crate) fn committed_snapshot(&self, read_ts: u64) -> TikvSnapshot<S> {
-        self.snapshot_with_ts(read_ts, false)
+        self.get_snapshot_with_ts(read_ts, false)
     }
 
     /// Go `GetSnapshotWithTS`: the session's `RequestSourceInternal`,
     /// `RequestSourceType` and `ExplicitRequestSourceType`, which the
     /// transaction carries since its activation.
-    fn snapshot_with_ts(&self, read_ts: u64, union: bool) -> TikvSnapshot<S> {
+    fn get_snapshot_with_ts(&self, read_ts: u64, union: bool) -> TikvSnapshot<S> {
         self.snapshot.at(&self.store, read_ts, self.kv_txn.inner().request_source(), union)
     }
 

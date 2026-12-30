@@ -217,18 +217,18 @@ impl SessionSizeReads<'_> {
 }
 
 /// Go `buildInTableIDsString`.
-fn in_table_ids(ids: &[i64]) -> String {
+fn build_in_table_ids_string(ids: &[i64]) -> String {
     let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
     format!("table_id in ({})", ids.join(","))
 }
 
 impl SessionSizeReads<'_> {
     /// Go `getRowCountTables`.
-    fn read_row_counts(&self, ids: &[i64]) -> Result<Vec<(i64, u64)>, String> {
+    fn get_row_count_tables(&self, ids: &[i64]) -> Result<Vec<(i64, u64)>, String> {
         let sql = if ids.is_empty() {
             "select table_id, count from mysql.stats_meta".to_owned()
         } else {
-            format!("select table_id, count from mysql.stats_meta where {}", in_table_ids(ids))
+            format!("select table_id, count from mysql.stats_meta where {}", build_in_table_ids_string(ids))
         };
         Ok(self
             .rows(&sql)?
@@ -238,7 +238,7 @@ impl SessionSizeReads<'_> {
     }
 
     /// Go `getColLengthTables`.
-    fn read_column_lengths(&self, ids: &[i64]) -> Result<Vec<(TableHistId, u64)>, String> {
+    fn get_col_length_tables(&self, ids: &[i64]) -> Result<Vec<(TableHistId, u64)>, String> {
         // Signals that mysql.stats_histograms is about to be read, letting tests
         // assert that TABLE_ROWS-only queries skip this read. See issue #69818.
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/statistics/handle/storage/getColLengthTables", &mut ());
@@ -248,7 +248,7 @@ impl SessionSizeReads<'_> {
         } else {
             format!(
                 "select table_id, hist_id, tot_col_size from mysql.stats_histograms where is_index = 0 and {}",
-                in_table_ids(ids)
+                build_in_table_ids_string(ids)
             )
         };
         Ok(self
@@ -274,9 +274,9 @@ impl TableStorageStatsProvider for ClusterTableStorageStatsProvider {
                 session_pool: pool.as_ref(),
             },
         };
-        let table_rows = source.read_row_counts(physical_ids)?;
+        let table_rows = source.get_row_count_tables(physical_ids)?;
         let column_lengths = if need_col_length {
-            source.read_column_lengths(physical_ids)?
+            source.get_col_length_tables(physical_ids)?
         } else {
             Vec::new()
         };

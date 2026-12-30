@@ -474,7 +474,7 @@ pub fn cross_db_match_bindings<'a>(
             continue;
         }
         let Some(wildcards) =
-            cross_db_match_table_names(current_db, table_names, &binding.table_names)
+            cross_db_match_binding_table_name(current_db, table_names, &binding.table_names)
         else {
             continue;
         };
@@ -490,7 +490,7 @@ pub fn cross_db_match_bindings<'a>(
 }
 
 /// Go `crossDBMatchBindingTableName`. `None` is Go's `matched == false`.
-fn cross_db_match_table_names(
+fn cross_db_match_binding_table_name(
     current_db: &str,
     stmt_tables: &[(String, String)],
     binding_tables: &[(String, String)],

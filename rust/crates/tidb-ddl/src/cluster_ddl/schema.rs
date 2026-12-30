@@ -946,7 +946,7 @@ fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBIn
         );
     }
     for table in tables.iter().filter(|table| table.materialized_view_log.is_some()) {
-        materialized_view::delete_materialized_view_log_purge_info(txn, table.id)?;
+        materialized_view::delete_materialized_view_log_purge_infos(txn, table.id)?;
     }
 
     // Split tables into multiple jobs to avoid too big records in the

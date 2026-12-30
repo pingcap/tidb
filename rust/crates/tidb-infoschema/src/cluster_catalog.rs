@@ -314,12 +314,12 @@ pub fn load_info_schema_keeping<S: MetaSnapshot + ?Sized>(
     snapshot: &mut S,
     keep: &mut dyn FnMut(&GoShared<DBInfo>, &GoShared<TableInfo>) -> bool,
 ) -> Result<crate::SessionExtendedInfoSchema, ClusterCatalogError> {
-    load_info_schema_for_mode(snapshot, &|_| false, keep, false)
+    fetch_schemas_with_tables(snapshot, &|_| false, keep, false)
 }
 
 /// Go `Loader.fetchSchemasWithTables`: V2 decodes only must-loaded metadata.
 /// `skip_load_schema` is the loader's `Filter.SkipLoadSchema`.
-pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(
+pub fn fetch_schemas_with_tables<S: MetaSnapshot + ?Sized>(
     snapshot: &mut S,
     skip_load_schema: &dyn Fn(&DBInfo) -> bool,
     keep: &mut dyn FnMut(&GoShared<DBInfo>, &GoShared<TableInfo>) -> bool,
@@ -340,7 +340,7 @@ pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(
         .iter()
         .map(|group| (**group).clone())
         .collect();
-    let affinity_table_groups = reader.affinity_table_groups().map_err(read)?;
+    let affinity_table_groups = reader.list_affinity_table_groups().map_err(read)?;
     let databases = fetch_all_schemas_with_tables(&reader, skip_load_schema, keep, use_v2).map_err(read)?;
     let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(
         databases,

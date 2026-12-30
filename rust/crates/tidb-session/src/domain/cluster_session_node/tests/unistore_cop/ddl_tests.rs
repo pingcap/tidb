@@ -7033,7 +7033,7 @@ fn admin_show_ddl_reports_the_owner_and_running_jobs_like_go() {
         fn scan_history_ddl_jobs(&self, _: i64, _: i32) -> Result<Vec<tidb_model::Job>, String> {
             Ok(Vec::new())
         }
-        fn get_ddl_info(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
+        fn get_ddl_info_with_new_txn(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
             let job = |id, query: &str| {
                 let mut job = tidb_model::Job::default();
                 job.id = id;
@@ -7049,7 +7049,7 @@ fn admin_show_ddl_reports_the_owner_and_running_jobs_like_go() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1192)).unwrap();
     session.set_ddl_job_history_store(Arc::new(TwoJobs));
-    let info = tidb_ddl::ddl_history::DdlJobHistoryStore::get_ddl_info(&TwoJobs).unwrap();
+    let info = tidb_ddl::ddl_history::DdlJobHistoryStore::get_ddl_info_with_new_txn(&TwoJobs).unwrap();
     let server = stack.factory.server_info().unwrap().get_local_server_info();
     let row = displayed(rows(&mut session, "ADMIN SHOW DDL")).remove(0);
     assert_eq!(

@@ -70,7 +70,7 @@ pub trait TiFlashReplicaManager: Send + Sync {
             table_id,
             replica_count,
             tiflash_stores,
-            |addr| collect_tiflash_status(&security, addr, keyspace_id, table_id),
+            |addr| collect_tiflash_status_with_ctx(&security, addr, keyspace_id, table_id),
         )
     }
     /// Go `SetMockTiFlash`'s type assertion: only the mock manager takes a
@@ -1050,7 +1050,7 @@ pub fn compute_tiflash_status(body: &str) -> Result<Vec<i64>, String> {
 ///
 /// # Errors
 /// The request or parse error.
-pub fn collect_tiflash_status(
+pub fn collect_tiflash_status_with_ctx(
     security: &tidb_pd_client::ClusterSecurity,
     status_address: &str,
     keyspace_id: u32,
@@ -1392,17 +1392,17 @@ mod tests {
         let addr = tiflash.status_addr();
         assert!(!addr.is_empty());
         let security = tidb_pd_client::ClusterSecurity::default();
-        assert_eq!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), Vec::<i64>::new());
+        assert_eq!(super::collect_tiflash_status_with_ctx(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), Vec::<i64>::new());
         tiflash.handle_set_placement_rule(&super::make_new_rule(61, 1, &[])).unwrap();
-        assert_eq!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), vec![1]);
+        assert_eq!(super::collect_tiflash_status_with_ctx(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), vec![1]);
         assert_eq!(tiflash.placement_rules_len(), 1);
         assert!(tiflash.check_placement_rule(&super::make_new_rule(61, 1, &[])));
         assert!(!tiflash.check_placement_rule(&super::make_new_rule(61, 2, &[])));
         tiflash.set_not_available(true);
-        assert_eq!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), Vec::<i64>::new());
+        assert_eq!(super::collect_tiflash_status_with_ctx(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), Vec::<i64>::new());
         tiflash.set_not_available(false);
         tiflash.set_network_error(true);
-        assert!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).is_err());
+        assert!(super::collect_tiflash_status_with_ctx(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).is_err());
         tiflash.close_status_server();
     }
 

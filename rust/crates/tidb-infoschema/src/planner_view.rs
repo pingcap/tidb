@@ -719,7 +719,7 @@ impl crate::table_source::TableSource for PlannerCatalog {
         Some(kv_source_table(&std::sync::Arc::new(common), db_name, table.db_info.clone()?))
     }
 
-    fn uses_hypo_tiflash_replicas(&self, db_name: &str, table_name: &str) -> bool {
+    fn used_hypo_tiflash_replicas(&self, db_name: &str, table_name: &str) -> bool {
         self.hypo_tiflash_replicas
             .as_deref()
             .is_some_and(|replicas| replicas.contains(db_name, table_name))

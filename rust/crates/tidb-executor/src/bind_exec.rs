@@ -331,7 +331,7 @@ pub trait SqlBindExec:
     /// Go `fetchRecordFromClusterStmtSummary`: the first recorded statement of
     /// a user (an empty sample user marks an internal query) of a bindable
     /// kind, as `(schema, query, plan hint, charset, collation)`.
-    fn fetch_record_from_statement_summary(
+    fn fetch_record_from_cluster_stmt_summary(
         &mut self,
         plan_digest: &str,
     ) -> Result<Option<(String, String, String, String, String)>, DriverError> {
@@ -380,8 +380,8 @@ pub trait SqlBindExec:
     /// Go `getHintedStmtThroughPlanDigest`: the statement summary's sample of
     /// `plan_digest` with its plan's hints (`GenerateBindingSQL`), which
     /// `EXPLAIN '<plan digest>'` explains.
-    fn hinted_stmt_through_plan_digest(&mut self, plan_digest: &str) -> Result<Stmt, DriverError> {
-        let (schema, query, plan_hint) = match self.fetch_record_from_statement_summary(plan_digest)? {
+    fn get_hinted_stmt_through_plan_digest(&mut self, plan_digest: &str) -> Result<Stmt, DriverError> {
+        let (schema, query, plan_hint) = match self.fetch_record_from_cluster_stmt_summary(plan_digest)? {
             Some((schema, query, plan_hint, _, _)) if !query.is_empty() => (schema, query, plan_hint),
             _ => return Err(plain_error(&format!("can't find any plans for '{plan_digest}'"))),
         };
@@ -400,7 +400,7 @@ pub trait SqlBindExec:
         plan_digest: &str,
         handled_sql_digests: &mut std::collections::HashSet<String>,
     ) -> Result<Option<Binding>, DriverError> {
-        let record = self.fetch_record_from_statement_summary(plan_digest)?;
+        let record = self.fetch_record_from_cluster_stmt_summary(plan_digest)?;
         let (schema, query, plan_hint, charset, collation) = match record {
             Some(record) if !record.1.is_empty() => record,
             _ => {

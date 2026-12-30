@@ -859,7 +859,7 @@ impl DataSource {
         );
         let query_block_offset = self.base.base.query_block_offset();
         if let Some(dual) =
-            crate::plan_context::conds_to_table_dual(ctx, &predicates, Some(own_schema), query_block_offset)
+            crate::plan_context::conds_2_table_dual(ctx, &predicates, Some(own_schema), query_block_offset)
         {
             return Err(dual);
         }
@@ -1678,7 +1678,7 @@ impl crate::DataSource {
     /// Go `WarnUnavailableSkipScanHint`: clears an unavailable `SKIP_SCAN`
     /// target and returns the warning that reports it.
     #[must_use]
-    pub fn unavailable_skip_scan_hint(&mut self) -> String {
+    pub fn warn_unavailable_skip_scan_hint(&mut self) -> String {
         let warning = self.skip_scan_hint_inapplicable("the named index is unavailable");
         self.skip_scan_hint.clear();
         warning

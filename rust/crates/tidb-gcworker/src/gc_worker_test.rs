@@ -419,7 +419,7 @@ impl Suite {
             .map_or(NULL_KEYSPACE_ID, keyspace_id);
         self.mock_pd()
             .gc_states()
-            .gc_states_client(keyspace)
+            .get_gc_states_client(keyspace)
             .get_gc_state(false)
     }
 
@@ -432,7 +432,7 @@ impl Suite {
             .map_or(NULL_KEYSPACE_ID, keyspace_id);
         self.mock_pd()
             .gc_states()
-            .gc_internal_controller(keyspace)
+            .get_gc_internal_controller(keyspace)
             .advance_txn_safe_point(target)
             .unwrap()
     }
@@ -856,7 +856,7 @@ fn test_prepare_gc() {
     assert_ne!(0, last_txn_safe_point);
     s.mock_pd()
         .gc_states()
-        .gc_states_client(NULL_KEYSPACE_ID)
+        .get_gc_states_client(NULL_KEYSPACE_ID)
         .set_gc_barrier("a", last_txn_safe_point, Duration::MAX)
         .unwrap();
     s.add_offset(40 * MINUTE);

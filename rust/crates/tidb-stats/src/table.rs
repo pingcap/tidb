@@ -892,7 +892,7 @@ impl Table {
     /// Go `GetStatsInfo`. `need_copy == false` returns an alias to the cache
     /// item; `true` deep-copies every returned component.
     #[must_use]
-    pub fn stats_info(&self, id: i64, is_index: bool, need_copy: bool) -> Option<StatsInfo> {
+    pub fn get_stats_info(&self, id: i64, is_index: bool, need_copy: bool) -> Option<StatsInfo> {
         if is_index {
             let index = self.hist_coll.get_index(id)?;
             if !need_copy {

@@ -77,7 +77,7 @@ impl TableKVEncoder {
     }
 
     /// Go `GetEncoderIncrementalID`.
-    pub fn incremental_id(&mut self, id: i64) -> i64 {
+    pub fn get_encoder_incremental_id(&mut self, id: i64) -> i64 {
         self.base.auto_id_fn.apply(id)
     }
 
@@ -116,7 +116,7 @@ impl TableKVEncoder {
             base.eval_generated_columns(&mut record)
                 .map_err(|(column, error)| base.log_eval_gen_expr_failed(&column, error))?;
         }
-        let pairs = base.record_to_kv(&record, record_id, row_id)?;
+        let pairs = base.record_2_kv(&record, record_id, row_id)?;
         Ok(Pairs { pairs })
     }
 }

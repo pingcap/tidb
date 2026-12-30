@@ -459,7 +459,7 @@ impl Datum {
             FieldTypeCode::Set => self.convert_to_set(target, flags, diagnostics),
             FieldTypeCode::Bit => self.convert_to_bit(target, flags, diagnostics),
             FieldTypeCode::Json => diagnostics.unreported(self.convert_to_json_target()),
-            FieldTypeCode::VectorFloat32 => self.convert_to_vector(target, diagnostics),
+            FieldTypeCode::VectorFloat32 => self.convert_to_vector_float32(target, diagnostics),
             other => Err(DatumValueError::Unsupported(
                 self.kind(),
                 field_target_name(other),
@@ -1297,7 +1297,7 @@ impl Datum {
     }
 
     /// Go `Datum.convertToVectorFloat32`.
-    fn convert_to_vector(
+    fn convert_to_vector_float32(
         &self,
         target: &FieldType,
         diagnostics: &mut Diagnostics<'_, '_>,

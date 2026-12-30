@@ -273,7 +273,7 @@ impl LogicalProjection {
     /// every expression is a bare column reference and this is not an
     /// `Expand` projection.
     #[must_use]
-    pub fn can_be_eliminated_loose(&self) -> bool {
+    pub fn can_projection_be_eliminated_loose(&self) -> bool {
         !self.proj4_expand
             && self
                 .exprs

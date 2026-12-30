@@ -193,15 +193,15 @@ pub struct EncodedPlanError(pub String);
 /// `StmtExecInfo`.
 pub trait StmtExecLazyInfo: Send + Sync {
     /// Go `GetOriginalSQL`.
-    fn original_sql(&self) -> String;
+    fn get_original_sql(&self) -> String;
     /// Go `GetEncodedPlan`, returning `(plan, hint)` or Go's error result.
     fn encoded_plan(&self) -> Result<(String, String), EncodedPlanError>;
     /// Go `GetBinaryPlan`.
-    fn binary_plan(&self) -> String;
+    fn get_binary_plan(&self) -> String;
     /// Go `GetPlanDigest`.
-    fn plan_digest(&self) -> String;
+    fn get_plan_digest(&self) -> String;
     /// Go `GetBindingSQLAndDigest`.
-    fn binding_sql_and_digest(&self) -> (String, String);
+    fn get_binding_sql_and_digest(&self) -> (String, String);
 }
 
 /// Go `StmtExecInfo`: records execution information of each statement.
@@ -855,12 +855,12 @@ pub fn new_stmt_summary_stats(sei: &StmtExecInfo) -> Option<StmtSummaryStats> {
     if sample_plan.len() > limit {
         sample_plan = PLAN_DISCARDED_ENCODED.to_owned();
     }
-    let mut bin_plan = sei.lazy_info.binary_plan();
+    let mut bin_plan = sei.lazy_info.get_binary_plan();
     if bin_plan.len() > limit {
         bin_plan = BINARY_PLAN_DISCARDED_ENCODED.clone();
     }
     Some(StmtSummaryStats {
-        sample_sql: format_sql(&sei.lazy_info.original_sql()),
+        sample_sql: format_sql(&sei.lazy_info.get_original_sql()),
         charset: sei.charset.to_string(),
         collation: sei.collation.to_string(),
         // PrevSQL is already truncated to cfg.Log.QueryLogMaxLen.
@@ -1324,7 +1324,7 @@ impl StmtSummaryByDigest {
         let mut plan_digest = sei.plan_digest.to_string();
         if plan_digest.is_empty() {
             // It comes here only when the plan is 'Point_Get'.
-            plan_digest = sei.lazy_info.plan_digest();
+            plan_digest = sei.lazy_info.get_plan_digest();
         }
         self.schema_name.clear();
         self.schema_name.push_str(&sei.schema_name);
@@ -1336,7 +1336,7 @@ impl StmtSummaryByDigest {
         self.table_names = table_names;
         self.history = VecDeque::new();
         self.initialized = true;
-        let (binding_sql, binding_digest) = sei.lazy_info.binding_sql_and_digest();
+        let (binding_sql, binding_digest) = sei.lazy_info.get_binding_sql_and_digest();
         self.binding_sql = binding_sql;
         self.binding_digest = binding_digest;
     }

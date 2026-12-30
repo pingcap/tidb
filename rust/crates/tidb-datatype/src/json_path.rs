@@ -288,9 +288,9 @@ impl Parser {
         let mut expression = PathBuilder::default();
         while !self.exhausted() {
             let ok = match self.peek() {
-                Some('.') => self.parse_member(&mut expression),
-                Some('[') => self.parse_array(&mut expression),
-                Some('*') => self.parse_wildcard(&mut expression),
+                Some('.') => self.parse_json_path_member(&mut expression),
+                Some('[') => self.parse_json_path_array(&mut expression),
+                Some('*') => self.parse_json_path_wildcard(&mut expression),
                 _ => false,
             };
             if !ok {
@@ -308,7 +308,7 @@ impl Parser {
     }
 
     /// Go `parseJSONPathWildcard`.
-    fn parse_wildcard(&mut self, expression: &mut PathBuilder) -> bool {
+    fn parse_json_path_wildcard(&mut self, expression: &mut PathBuilder) -> bool {
         self.position += 1;
         if self.exhausted() || self.read() != '*' {
             return false;
@@ -322,7 +322,7 @@ impl Parser {
     }
 
     /// Go `parseJSONPathArray`.
-    fn parse_array(&mut self, expression: &mut PathBuilder) -> bool {
+    fn parse_json_path_array(&mut self, expression: &mut PathBuilder) -> bool {
         self.position += 1;
         self.skip_whitespace();
         if self.exhausted() {
@@ -369,7 +369,7 @@ impl Parser {
     }
 
     /// Go `parseJSONPathMember`.
-    fn parse_member(&mut self, expression: &mut PathBuilder) -> bool {
+    fn parse_json_path_member(&mut self, expression: &mut PathBuilder) -> bool {
         self.position += 1;
         self.skip_whitespace();
         if self.exhausted() {

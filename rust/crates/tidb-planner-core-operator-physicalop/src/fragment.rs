@@ -103,7 +103,7 @@ impl Fragment {
 impl PhysicalPlan {
     /// Go `MPPSink.GetSelfTasks`: an exchange sender's or CTE sink's tasks.
     #[must_use]
-    pub fn mpp_sink_self_tasks(&self) -> &[MppTask] {
+    pub fn get_self_tasks(&self) -> &[MppTask] {
         match self {
             Self::ExchangeSender(sink) => &sink.tasks,
             Self::CTESink(sink) => &sink.tasks,
@@ -112,7 +112,7 @@ impl PhysicalPlan {
     }
 
     /// Go `MPPSink.SetSelfTasks`.
-    fn set_mpp_sink_self_tasks(&mut self, tasks: Vec<MppTask>) {
+    fn set_self_tasks(&mut self, tasks: Vec<MppTask>) {
         match self {
             Self::ExchangeSender(sink) => sink.tasks = tasks,
             Self::CTESink(sink) => sink.tasks = tasks,
@@ -121,7 +121,7 @@ impl PhysicalPlan {
     }
 
     /// Go `MPPSink.SetTargetTasks`.
-    fn set_mpp_sink_target_tasks(&mut self, tasks: Vec<MppTask>) {
+    fn set_target_tasks(&mut self, tasks: Vec<MppTask>) {
         match self {
             Self::ExchangeSender(sink) => sink.target_tasks = tasks,
             Self::CTESink(sink) => sink.target_tasks = tasks,
@@ -130,7 +130,7 @@ impl PhysicalPlan {
     }
 
     /// Go `MPPSink.AppendTargetTasks`.
-    fn append_mpp_sink_target_tasks(&mut self, tasks: &[MppTask]) {
+    fn append_target_tasks(&mut self, tasks: &[MppTask]) {
         match self {
             Self::ExchangeSender(sink) => sink.target_tasks.extend(tasks.iter().cloned()),
             Self::CTESink(sink) => sink.target_tasks.extend(tasks.iter().cloned()),
@@ -180,7 +180,7 @@ fn untwist_plan_and_remove_union_all<'a>(
                 if matches!(node, PhysicalPlan::UnionAll(_) | PhysicalPlan::Sequence(_)) {
                     continue;
                 }
-                p = if let Some(inner_child_idx) = node.inner_child_idx().filter(|_| matches!(node, PhysicalPlan::HashJoin(_))) {
+                p = if let Some(inner_child_idx) = node.get_inner_child_idx().filter(|_| matches!(node, PhysicalPlan::HashJoin(_))) {
                     let mut join = (*node).clone();
                     let mut children = join.base_mut().take_children();
                     children[1 - inner_child_idx] = p;
@@ -301,7 +301,7 @@ pub struct CteCountsByAddress(pub HashMap<String, HashMap<u32, CteLocalCount>>);
 pub fn collect_cte_counts(frags: &[Fragment]) -> CteCountsByAddress {
     let mut counts = CteCountsByAddress::default();
     for sink in frags.iter().filter_map(|f| f.sink.as_ref()) {
-        counts.collect(sink, sink.mpp_sink_self_tasks());
+        counts.collect(sink, sink.get_self_tasks());
     }
     counts
 }
@@ -487,7 +487,7 @@ impl MppTaskGenerator<'_> {
         for idx in frags {
             let frag = &mut self.frags[idx];
             if let Some(sink) = frag.sink.as_mut() {
-                sink.set_mpp_sink_target_tasks(vec![Arc::clone(&tidb_task)]);
+                sink.set_target_tasks(vec![Arc::clone(&tidb_task)]);
             }
             frag.is_root = true;
         }
@@ -579,11 +579,11 @@ impl MppTaskGenerator<'_> {
         };
         for idx in lower_frags.into_iter().flatten() {
             if let Some(lower_sink) = self.frags[idx].sink.as_mut() {
-                lower_sink.append_mpp_sink_target_tasks(&tasks);
+                lower_sink.append_target_tasks(&tasks);
             }
         }
         let sink = f.sink.as_mut().expect("a fragment owns its sink");
-        sink.set_mpp_sink_self_tasks(tasks.clone());
+        sink.set_self_tasks(tasks.clone());
         Fragment::flip_cte_reader(sink);
         Ok(tasks)
     }

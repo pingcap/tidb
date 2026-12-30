@@ -523,7 +523,7 @@ impl SessionContext for MockSession {
         panic!("unexpected GetStore")
     }
 
-    fn sql_server(&self) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>> {
+    fn get_sql_server(&self) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>> {
         std::sync::Arc::clone(self.server.as_ref().expect("the session has a server"))
     }
 }

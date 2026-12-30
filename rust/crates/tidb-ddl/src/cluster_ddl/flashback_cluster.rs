@@ -403,8 +403,8 @@ fn check_and_set_flashback_cluster_info(
         )?;
     }
     check_flashback_affinity_table_groups(
-        &snap_meta.read(|meta| meta.affinity_table_groups())?,
-        &meta.affinity_table_groups().map_err(meta_error)?,
+        &snap_meta.read(|meta| meta.list_affinity_table_groups())?,
+        &meta.list_affinity_table_groups().map_err(meta_error)?,
         &flashback_ts_string,
     )
 }
@@ -826,7 +826,7 @@ pub(super) fn finish_flashback_cluster(job: &mut Job, sessions: &DdlStepWorker) 
 }
 
 /// Go `executor.FlashbackCluster`: the job after the clock check.
-pub fn flashback_cluster_job(
+pub fn flashback_cluster(
     flashback_ts: u64,
     job_context: &dyn DdlSessionContext,
 ) -> tidb_ddl_jobsubmit::JobSpec {

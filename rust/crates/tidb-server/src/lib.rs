@@ -19,7 +19,7 @@
 //! [`SqlNode`] owns the listener and connection lifecycle. Authentication
 //! passes through [`ConfiguredUserStore`] and the shared privilege registry.
 //!
-//! [`resolve_server_tls`] uses canonical node configuration for configured
+//! [`load_tls_certificates`] uses canonical node configuration for configured
 //! certificates or generated auto-TLS material. The connection advertises
 //! `CLIENT_SSL` only when material is available, upgrades an `SSLRequest`,
 //! then reads the handshake response from the encrypted stream.
@@ -136,7 +136,7 @@ pub use conn::{
     serve_mysql_connection, serve_mysql_connection_with_tls, ConnectionCommandCounts,
     ConnectionExit, ConnectionReport, MysqlConnectionError,
 };
-pub use mysql_tls::{resolve_server_tls, ClientStream, MysqlServerTls, MysqlTlsError};
+pub use mysql_tls::{load_tls_certificates, ClientStream, MysqlServerTls, MysqlTlsError};
 pub use native_password::{
     new_auth_salt, NativePasswordHash, NativePasswordHashError,
     HANDSHAKE_SALT_LEN, NATIVE_PASSWORD_HASH_LEN,

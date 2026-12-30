@@ -537,7 +537,7 @@ impl SelectResponseIter {
     /// Go `GetSelectResultConcurrency`: the workers the response's iterator
     /// reads with, `None` for one that is not a coprocessor's.
     #[must_use]
-    pub fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
+    pub fn get_select_result_concurrency(&self) -> Option<tidb_kv::CopInfo> {
         self.source.cop_info()
     }
 
@@ -885,7 +885,7 @@ impl SelectResponseIter {
         };
         let limiter_wait = source.limiter_wait_stats();
         if !limiter_wait.is_zero() {
-            SelectResultRuntimeStats::get_or_create(&mut self.stats, metadata, &|| source.cop_info())
+            SelectResultRuntimeStats::get_or_create_runtime_stats(&mut self.stats, metadata, &|| source.cop_info())
                 .limiter_wait
                 .merge(limiter_wait);
         }

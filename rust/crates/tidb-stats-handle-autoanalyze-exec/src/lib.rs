@@ -406,7 +406,7 @@ mod tests {
     use tidb_datatype::StringDatum;
 use tidb_charset::Collation;
     use tidb_sqlexec::{
-        exec_option, ExecutionContext, RecordSet, RestrictedSqlExecutor, SqlExecutor,
+        get_exec_option, ExecutionContext, RecordSet, RestrictedSqlExecutor, SqlExecutor,
     };
     use tidb_sqlexec_mock::MockRestrictedSqlExecutor;
     use tidb_stats_handle_util::Generator;
@@ -536,7 +536,7 @@ use tidb_charset::Collation;
             .exec_restricted_sql(|_, options, sql, arguments| {
                 assert_eq!(sql, "analyze table %n");
                 assert_eq!(arguments.len(), 1);
-                let option = exec_option(options);
+                let option = get_exec_option(options);
                 assert_eq!(option.analyze_ver, 2);
                 assert_eq!(option.analyze_snapshot, Some(true));
                 assert_eq!(option.partition_prune_mode, "dynamic");
@@ -576,7 +576,7 @@ use tidb_charset::Collation;
     fn source_legacy_rewrite_still_executes_as_version_two() {
         let restricted = Arc::new(MockRestrictedSqlExecutor::new());
         restricted.expect().exec_restricted_sql(|_, options, _, _| {
-            assert_eq!(exec_option(options).analyze_ver, 2);
+            assert_eq!(get_exec_option(options).analyze_ver, 2);
             Ok((Vec::new(), Vec::new()))
         });
         let context = SessionForTest::new(restricted);

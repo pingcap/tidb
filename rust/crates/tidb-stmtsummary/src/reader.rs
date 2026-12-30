@@ -1576,7 +1576,7 @@ pub(crate) mod tests {
         let f = timestamp_datum(stmt_exec_info1.start_time);
         let is_tikv = i64::from(stmt_exec_info1.stmt_ctx.is_tikv.load(Ordering::SeqCst));
         let is_tiflash = i64::from(stmt_exec_info1.stmt_ctx.is_tiflash.load(Ordering::SeqCst));
-        let (binding_sql, binding_digest) = stmt_exec_info1.lazy_info.binding_sql_and_digest();
+        let (binding_sql, binding_digest) = stmt_exec_info1.lazy_info.get_binding_sql_and_digest();
 
         let cop_tasks = stmt_exec_info1.cop_tasks.as_ref().unwrap();
         let commit_detail = stmt_exec_info1.exec_detail.commit_detail.as_ref().unwrap();
@@ -1681,7 +1681,7 @@ pub(crate) mod tests {
             Datum::new_int(0),
             Datum::new_int(0),
             Datum::new_int(0),
-            Datum::new_string_datum(stmt_exec_info1.lazy_info.original_sql().as_bytes()),
+            Datum::new_string_datum(stmt_exec_info1.lazy_info.get_original_sql().as_bytes()),
             Datum::new_string_datum(stmt_exec_info1.prev_sql.as_bytes()),
             Datum::new_string_datum("plan_digest"),
             Datum::new_string_datum(""),

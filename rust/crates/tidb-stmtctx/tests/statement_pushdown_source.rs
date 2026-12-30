@@ -79,7 +79,7 @@ fn statement_context_pushdown_cases_match_source_table() {
         ),
         (
             PushDownFlagsInput {
-                err_levels: LevelMap::strict().with_level(ErrGroup::DividedByZero, Level::Warn),
+                err_levels: LevelMap::strict().with_err_group_level(ErrGroup::DividedByZero, Level::Warn),
                 ..PushDownFlagsInput::default()
             },
             FLAG_DIVIDED_BY_ZERO_AS_WARNING,
@@ -102,7 +102,7 @@ fn statement_context_pushdown_cases_match_source_table() {
         (
             PushDownFlagsInput {
                 type_flags: STRICT_FLAGS.with_ignore_truncate_err(true),
-                err_levels: LevelMap::strict().with_level(ErrGroup::DividedByZero, Level::Warn),
+                err_levels: LevelMap::strict().with_err_group_level(ErrGroup::DividedByZero, Level::Warn),
                 ..PushDownFlagsInput::default()
             },
             FLAG_IGNORE_TRUNCATE | FLAG_DIVIDED_BY_ZERO_AS_WARNING,
@@ -155,7 +155,7 @@ fn pushdown_preserves_source_precedence_and_execution_mode_bits() {
     // The Go helper checks `!= LevelError`, so both warning and ignore levels
     // publish the divided-by-zero warning bit.
     for level in [Level::Warn, Level::Ignore] {
-        let levels = LevelMap::strict().with_level(ErrGroup::DividedByZero, level);
+        let levels = LevelMap::strict().with_err_group_level(ErrGroup::DividedByZero, level);
         assert_eq!(
             push_down_flags_with_type_flags_and_err_levels(ConversionFlags::default(), levels),
             FLAG_DIVIDED_BY_ZERO_AS_WARNING
@@ -247,7 +247,7 @@ fn init_from_pb_decodes_statement_state_like_the_source() {
     // -> LevelError, and other groups pass through the caller's levels.
     let with_warning = init_from_pb_flags(FLAG_DIVIDED_BY_ZERO_AS_WARNING, LevelMap::strict());
     assert_eq!(with_warning.err_levels[ErrGroup::DividedByZero], Level::Warn);
-    let carried = LevelMap::strict().with_level(ErrGroup::Truncate, Level::Ignore);
+    let carried = LevelMap::strict().with_err_group_level(ErrGroup::Truncate, Level::Ignore);
     let without_warning = init_from_pb_flags(0, carried);
     assert_eq!(
         without_warning.err_levels[ErrGroup::DividedByZero],

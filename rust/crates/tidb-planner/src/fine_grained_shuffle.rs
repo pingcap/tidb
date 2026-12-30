@@ -172,7 +172,7 @@ impl Walk<'_> {
             if let Some(table_plan @ PhysicalPlan::ExchangeSender(_)) = reader.table_plan.as_ref() {
                 let mut helper = Helper::new(ShuffleTarget::Unknown);
                 path.push(TABLE_PLAN);
-                self.setup_internal(table_plan, &mut helper, path);
+                self.setup_fine_grained_shuffle_internal(table_plan, &mut helper, path);
                 path.pop();
             }
             return;
@@ -186,12 +186,12 @@ impl Walk<'_> {
 
     fn setup_child(&mut self, plan: &PhysicalPlan, index: usize, helper: &mut Helper, path: &mut Vec<usize>) {
         path.push(index);
-        self.setup_internal(&plan.children()[index], helper, path);
+        self.setup_fine_grained_shuffle_internal(&plan.children()[index], helper, path);
         path.pop();
     }
 
     /// Go `setupFineGrainedShuffleInternal`.
-    fn setup_internal(&mut self, plan: &PhysicalPlan, helper: &mut Helper, path: &mut Vec<usize>) {
+    fn setup_fine_grained_shuffle_internal(&mut self, plan: &PhysicalPlan, helper: &mut Helper, path: &mut Vec<usize>) {
         match plan {
             PhysicalPlan::Window(_) => {
                 // The window executor keeps the data partition.
@@ -239,8 +239,8 @@ impl Walk<'_> {
                 if sender.exchange_type == ExchangeType::Hash {
                     let exchange_col_count = plan.schema().map_or(0, |schema| schema.columns.len());
                     let count = match helper.target {
-                        ShuffleTarget::Window => Some(self.infer_stream_count_for_window()),
-                        ShuffleTarget::HashAgg => self.check_for_join_agg(exchange_col_count, 1200),
+                        ShuffleTarget::Window => Some(self.infer_fine_grained_shuffle_stream_count_for_window()),
+                        ShuffleTarget::HashAgg => self.check_fine_grained_shuffle_for_join_agg(exchange_col_count, 1200),
                         ShuffleTarget::JoinBuild => {
                             // Only when the shuffle keys are the join keys, so
                             // the shuffle hash matches the join hash.
@@ -249,7 +249,7 @@ impl Walk<'_> {
                                     column.col.equal_column(&tidb_expr::expression::Expression::Column(key.clone()))
                                 });
                             if keys_match {
-                                self.check_for_join_agg(exchange_col_count, 600)
+                                self.check_fine_grained_shuffle_for_join_agg(exchange_col_count, 600)
                             } else {
                                 None
                             }
@@ -278,13 +278,13 @@ impl Walk<'_> {
 
     fn tiflash_server_info(&self) -> Result<Vec<tidb_sessionctx::TiFlashServer>, String> {
         match self.cluster {
-            Some(cluster) => cluster.tiflash_server_info(),
+            Some(cluster) => cluster.get_tiflash_server_info(),
             None => Err("no TiFlash cluster information".to_owned()),
         }
     }
 
     /// Go `calculateTiFlashStreamCountUsingMinLogicalCores`.
-    fn stream_count_using_min_logical_cores(&self, servers: &[tidb_sessionctx::TiFlashServer]) -> Option<u64> {
+    fn calculate_tiflash_stream_count_using_min_logical_cores(&self, servers: &[tidb_sessionctx::TiFlashServer]) -> Option<u64> {
         // Go `getTiFlashServerMinLogicalCores`.
         let mut injected = None;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/mockTiFlashStreamCountUsingMinLogicalCores", |value| {
@@ -293,7 +293,7 @@ impl Walk<'_> {
         if let Some(cores) = injected {
             return cores;
         }
-        self.cluster.and_then(|cluster| cluster.min_logical_cores(servers))
+        self.cluster.and_then(|cluster| cluster.get_tiflash_server_min_logical_cores(servers))
     }
 
     /// Go `setDefaultStreamCount`.
@@ -306,7 +306,7 @@ impl Walk<'_> {
 
     /// Go `checkFineGrainedShuffleForJoinAgg`: the stream count to apply, if
     /// the exchange stays within `split_limit`.
-    fn check_for_join_agg(&mut self, exchange_col_count: usize, split_limit: u64) -> Option<u64> {
+    fn check_fine_grained_shuffle_for_join_agg(&mut self, exchange_col_count: usize, split_limit: u64) -> Option<u64> {
         let stream_count = match self.stream_count_info.status {
             // Assume an 8-core node as the minimum: 8 / 2.
             InfoStatus::UnInitialized => 4,
@@ -354,7 +354,7 @@ impl Walk<'_> {
                 return None;
             }
         };
-        let Some(stream_count) = self.stream_count_using_min_logical_cores(&servers) else {
+        let Some(stream_count) = self.calculate_tiflash_stream_count_using_min_logical_cores(&servers) else {
             self.set_default_stream_count();
             self.server_count_info.status = InfoStatus::Failed;
             return None;
@@ -367,7 +367,7 @@ impl Walk<'_> {
     }
 
     /// Go `inferFineGrainedShuffleStreamCountForWindow`.
-    fn infer_stream_count_for_window(&mut self) -> u64 {
+    fn infer_fine_grained_shuffle_stream_count_for_window(&mut self) -> u64 {
         match self.stream_count_info.status {
             InfoStatus::UnInitialized => {
                 if self.server_count_info.status == InfoStatus::Failed {
@@ -388,7 +388,7 @@ impl Walk<'_> {
                         value: servers.len() as u64,
                     };
                 }
-                let Some(stream_count) = self.stream_count_using_min_logical_cores(&servers) else {
+                let Some(stream_count) = self.calculate_tiflash_stream_count_using_min_logical_cores(&servers) else {
                     self.set_default_stream_count();
                     self.server_count_info.status = InfoStatus::Failed;
                     return self.stream_count_info.value;

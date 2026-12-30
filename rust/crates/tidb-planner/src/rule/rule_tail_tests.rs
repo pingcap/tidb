@@ -826,7 +826,7 @@ fn only_an_enumerated_tiflash_path_refuses_the_derivation() {
             row_number_window(&allocator, "row_number", source),
         )
     };
-    let table = tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
+    let table = tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
 
     let replica_only = derive_top_n(&ctx, plan(vec![table.clone().into()]));
     assert_eq!(kind(&replica_only.children()[0].children()[0]), "TopN");
@@ -834,7 +834,7 @@ fn only_an_enumerated_tiflash_path_refuses_the_derivation() {
 
     let tiflash_path = derive_top_n(
         &ctx,
-        plan(vec![table.into(), tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]),
+        plan(vec![table.into(), tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]),
     );
     assert_eq!(kind(&tiflash_path.children()[0].children()[0]), "DataSource");
     tiflash_path.dismantle();

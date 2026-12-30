@@ -78,7 +78,7 @@ pub struct OptimizeServices<'a> {
 /// follows.
 #[must_use]
 pub fn adjust_optimization_flags(mut flags: u64, ctx: &StmtContext) -> u64 {
-    if ctx.stable_result_mode() {
+    if ctx.check_stable_result_mode() {
         flags |= flags::STABILIZE_RESULTS;
     }
     if ctx.straight_join_order() {
@@ -463,7 +463,7 @@ fn physical_optimize(
     used_stats_recorder: &dyn UsedStatsRecorder,
 ) -> Result<(PhysicalPlan, f64), PlanError> {
     let coster = Ver2Coster::from_env(ctx.optimizer_cost_env())
-        .with_scan_penalty_vars(ctx.allow_prefer_range_scan(), ctx.get_index_force())
+        .with_scan_penalty_vars(ctx.get_allow_prefer_range_scan(), ctx.get_index_force())
         .with_cost_trace(ctx.traces_plan_cost());
     let evaluate = tidb_ranger::points::StatementRangerEvaluator(ctx);
     let mut dispatch = DispatchContext::new(ctx, plan_ids, &coster)

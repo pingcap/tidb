@@ -211,7 +211,7 @@ pub fn construct_result_of_show_create_table(
     // Only the VISIBLE columns get a definition line: the hidden column an
     // expression index was rewritten into is printed as the index's
     // expression instead, below.
-    for (offset, column) in table.visible_columns() {
+    for (offset, column) in table.visible_cols() {
         let mut clause = format!(
             "  {} {}",
             escape_name(column.read().name.original(), ansi_quotes),
@@ -746,7 +746,7 @@ fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
         let values = |values: &[String]| {
             values
                 .iter()
-                .map(|value| split_value_text(value))
+                .map(|value| format_split_value(value))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -784,7 +784,7 @@ fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
 /// prints the field through the server parser driver's `ExprNode.Format`,
 /// whose string literal is single-quoted (`WrapInSingleQuotes`) with no
 /// charset introducer -- the restored `_UTF8MB4'a'` prints `'a'`.
-fn split_value_text(value: &str) -> String {
+fn format_split_value(value: &str) -> String {
     fn format(expr: &tidb_ast::Expr) -> String {
         match expr {
             tidb_ast::Expr::String(value) | tidb_ast::Expr::CharsetString { value, .. } => {

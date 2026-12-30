@@ -93,7 +93,7 @@ pub trait StatsExec: AnalyzeExec {
     /// Go `executeRefreshStatsOnCurrentInstance`: `Handle.InitStats(Lite)`
     /// reloads the named tables; `*.*` reloads every table. When every named
     /// object is missing nothing is reloaded.
-    fn run_refresh_stats(
+    fn execute_refresh_stats_on_current_instance(
         &mut self,
         stmt: &tidb_ast::RefreshStatsStmt,
         service: &dyn StatsStatementService,

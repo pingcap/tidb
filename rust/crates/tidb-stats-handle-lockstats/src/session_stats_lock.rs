@@ -71,7 +71,7 @@ impl<C: StatsSessionContext + ?Sized> StatsLockTransaction for SessionStatsLockT
     }
 
     /// Go `insertIntoStatsTableLockedAndUpdateStatsVersion`.
-    fn insert_lock_and_update_meta_version(&mut self, table_id: i64) -> Result<(), Self::Error> {
+    fn insert_into_stats_table_locked_and_update_stats_version(&mut self, table_id: i64) -> Result<(), Self::Error> {
         exec_rows(
             self.sctx,
             INSERT_SQL,
@@ -87,7 +87,7 @@ impl<C: StatsSessionContext + ?Sized> StatsLockTransaction for SessionStatsLockT
     }
 
     /// Go `getStatsDeltaFromTableLocked`.
-    fn lock_delta(&mut self, table_id: i64) -> Result<(i64, i64), Self::Error> {
+    fn get_stats_delta_from_table_locked(&mut self, table_id: i64) -> Result<(i64, i64), Self::Error> {
         let (rows, _) = exec_rows(self.sctx, SELECT_DELTA_SQL, &[SqlArg::Signed(table_id)])?;
         Ok(rows.first().map_or((0, 0), |row| {
             (row.get_int64(0), row.get_int64(1))
@@ -95,7 +95,7 @@ impl<C: StatsSessionContext + ?Sized> StatsLockTransaction for SessionStatsLockT
     }
 
     /// Go `updateDelta`.
-    fn update_meta_delta(
+    fn update_delta(
         &mut self,
         table_id: i64,
         count_delta: i64,

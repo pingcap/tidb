@@ -84,7 +84,7 @@ impl LabelRuleTable {
     }
 
     /// Go `getPartitionRuleIDs`.
-    fn partition_rule_ids(&self, codec: &dyn LabelCodec, schema_name: &str) -> Vec<String> {
+    fn get_partition_rule_ids(&self, codec: &dyn LabelCodec, schema_name: &str) -> Vec<String> {
         self.partitions
             .iter()
             .map(|(name, _)| ddl_label::new_rule_id(codec, schema_name, &self.name, name))
@@ -288,7 +288,7 @@ pub fn update_truncate_partition_label_rules(
 pub fn label_rule_ids_of_tables(codec: &dyn LabelCodec, schema_name: &str, tables: &[LabelRuleTable]) -> Vec<String> {
     let mut rule_ids = Vec::new();
     for table in tables {
-        rule_ids.extend(table.partition_rule_ids(codec, schema_name));
+        rule_ids.extend(table.get_partition_rule_ids(codec, schema_name));
         rule_ids.push(ddl_label::new_rule_id(codec, schema_name, &table.name, ""));
     }
     rule_ids

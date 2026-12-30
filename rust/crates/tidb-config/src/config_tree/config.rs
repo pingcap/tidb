@@ -391,7 +391,7 @@ impl Default for Config {
             tikv_client: tikvcfg::TiKVClient::default(),
             ru_v2: RuV2Config::default(),
             compatible_kill_query: false,
-            pessimistic_txn: PessimisticTxn::default_config(),
+            pessimistic_txn: PessimisticTxn::default_pessimistic_txn(),
             max_index_length: 3072,
             index_limit: 64,
             table_column_count_limit: 1017,

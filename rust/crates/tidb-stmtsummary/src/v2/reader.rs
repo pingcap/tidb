@@ -679,11 +679,11 @@ struct StmtParseWorker {
 }
 
 impl ColumnInfoSource for StmtParseWorker {
-    fn instance_addr(&self) -> String {
+    fn get_instance_addr(&self) -> String {
         self.instance_addr.clone()
     }
 
-    fn time_location(&self) -> SessionTimeZone {
+    fn get_time_location(&self) -> SessionTimeZone {
         self.time_location.clone()
     }
 }
@@ -798,11 +798,11 @@ pub fn new_mem_reader(
 }
 
 impl ColumnInfoSource for MemReader {
-    fn instance_addr(&self) -> String {
+    fn get_instance_addr(&self) -> String {
         self.instance_addr.clone()
     }
 
-    fn time_location(&self) -> SessionTimeZone {
+    fn get_time_location(&self) -> SessionTimeZone {
         self.time_location.clone()
     }
 }

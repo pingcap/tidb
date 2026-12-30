@@ -153,7 +153,7 @@ function_class!(
 );
 
 /// Go `timeDiffFunctionClass.getArgEvalTp`.
-fn time_diff_arg_eval_tp(field_tp: &FieldType) -> EvalType {
+fn get_arg_eval_tp(field_tp: &FieldType) -> EvalType {
     match field_tp.eval_type() {
         tp @ (EvalType::Duration | EvalType::Datetime | EvalType::Timestamp) => tp,
         _ => EvalType::String,
@@ -163,8 +163,8 @@ fn time_diff_arg_eval_tp(field_tp: &FieldType) -> EvalType {
 string_class!(
     /// Go `timeDiffFunctionClass`.
     TimeDiffFunctionClass, |func_name, ctx, args| {
-        let arg0_tp = time_diff_arg_eval_tp(&type_of(&args[0]));
-        let arg1_tp = time_diff_arg_eval_tp(&type_of(&args[1]));
+        let arg0_tp = get_arg_eval_tp(&type_of(&args[0]));
+        let arg1_tp = get_arg_eval_tp(&type_of(&args[1]));
         let arg0_dec = get_expression_fsp(ctx, &args[0])?;
         let arg1_dec = get_expression_fsp(ctx, &args[1])?;
         let fsp = arg0_dec.max(arg1_dec);

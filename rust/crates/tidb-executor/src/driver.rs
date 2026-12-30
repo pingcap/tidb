@@ -901,7 +901,7 @@ impl ImportSelectSource {
         ctx: &crate::StmtContext,
     ) -> Result<Self, DriverError> {
         let exec = crate::adapter::exec_stmt::build_dml_source(physical, catalog, ctx)?;
-        let cursor = DmlSourceCursor::open(exec, ctx.statement_memory(), None, ctx.chunk_allocator())?;
+        let cursor = DmlSourceCursor::open(exec, ctx.statement_memory(), None, ctx.get_chunk_allocator())?;
         Ok(Self { cursor })
     }
 

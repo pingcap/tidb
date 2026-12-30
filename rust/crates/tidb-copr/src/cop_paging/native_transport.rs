@@ -521,7 +521,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::ReadState for NativeCopSha
             .map_err(|error| DeliverError::Visibility(NativeCopError::Client(error).into()))
     }
 
-    fn store_batch_info(&self) -> (u64, u64) {
+    fn get_store_batch_info(&self) -> (u64, u64) {
         (
             self.store_batched_num.load(Ordering::Relaxed),
             self.store_batched_fallback_num.load(Ordering::Relaxed),

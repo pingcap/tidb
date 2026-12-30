@@ -51,7 +51,7 @@ fn has_non_public_column(table: &SourceTable) -> bool {
     table
         .table
         .as_ref()
-        .is_some_and(|stored| stored.deletable_columns().len() != table.columns.len())
+        .is_some_and(|stored| stored.deletable_cols().len() != table.columns.len())
 }
 
 /// Go `buildDataSource` reads a DELETE's `DeletableCols()` -- every column

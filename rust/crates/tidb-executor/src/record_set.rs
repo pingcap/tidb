@@ -191,7 +191,7 @@ impl StatementRecordSet {
     pub fn new_write_chunk(&self) -> Chunk {
         self.query
             .record_set
-            .new_chunk_with_alloc(self.query.context.chunk_allocator().as_ref())
+            .new_chunk_with_alloc(self.query.context.get_chunk_allocator().as_ref())
     }
 
     /// Go `recordSet.TryDetach` on the statement's record set: the executor

@@ -1147,7 +1147,7 @@ pub fn load_info_schema_with_filter<S: MetaSnapshot + ?Sized>(
 ) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
     use tidb_domainutil::REPAIR_INFO;
     let start = std::time::Instant::now();
-    let loaded = tidb_infoschema::cluster_catalog::load_info_schema_for_mode(snapshot, skip_load_schema, &mut |di, tbl| {
+    let loaded = tidb_infoschema::cluster_catalog::fetch_schemas_with_tables(snapshot, skip_load_schema, &mut |di, tbl| {
         !(REPAIR_INFO.in_repair_mode()
             && REPAIR_INFO.check_and_fetch_repaired_table(di, tbl)
             && tbl.read().state != tidb_model::schema_state::SchemaState::PUBLIC)

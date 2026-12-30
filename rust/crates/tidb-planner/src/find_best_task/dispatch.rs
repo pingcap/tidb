@@ -1531,7 +1531,7 @@ mod cross_estimate_dispatch_tests {
             handle_cols: vec![Column::new(1, FieldType::new(FieldTypeCode::LongLong))],
             handle_is_int: true,
             pushed_down_conds: vec![filter].into(),
-            all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+            all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
             table_stats: Some(stats.into()),
             ..DataSource::default()
         };
@@ -2633,7 +2633,7 @@ mod tests {
             derived_source(DataSource {
                 base,
                 physical_table_id: 42,
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -2871,7 +2871,7 @@ mod tests {
                 handle_is_int: true,
                 columns: vec![handle_column_info()].into(),
                 handle_cols: vec![handle],
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -2909,12 +2909,12 @@ mod tests {
             base,
             physical_table_id: 7,
             all_possible_access_paths: vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                 // Go `deriveTablePathStats` without conditions: the full
                 // integer range.
                 AccessPath {
                     ranges: tidb_ranger::points::full_int_range(false).into(),
-                    ..AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)
+                    ..AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)
                 }.into(),
             ],
             prefer_store_type: PREFER_TIFLASH,
@@ -3048,7 +3048,7 @@ mod tests {
         // Table path with pk > 5.
         let source = build(
             vec![cmp("gt", &pk, 5)],
-            vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+            vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
         );
         let task = find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
@@ -3077,7 +3077,7 @@ mod tests {
         // because it was pushed into the DataSource.
         let source = build(
             vec![cmp("eq", &b, 7)],
-            vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+            vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
         );
         let task = find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
@@ -3131,7 +3131,7 @@ mod tests {
                 DispatchContext::new(&sctx, &allocator, &coster).with_expression_evaluator(&evaluate);
             let source = build(
                 vec![parameter_predicate.clone()],
-                vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
             );
             let LogicalPlan::DataSource(source) = source else { unreachable!() };
             let source = LogicalPlan::DataSource(Box::new(derive_paths_in(*source, &parameters)));
@@ -3617,7 +3617,7 @@ mod tests {
                         }),
                 ].into(),
                 all_possible_access_paths: vec![
-                    AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                    AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                     AccessPath { idx_cols, ..AccessPath::index_path(index_0.clone()) }.into(),
                 ],
                 ..DataSource::default()
@@ -4041,7 +4041,7 @@ mod tests {
         };
         // Go `path.ConstCols` of the common-handle table path: `warehouse =
         // 1` pins its first column.
-        let mut path = tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, true, None);
+        let mut path = tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, true, None);
         path.const_cols = vec![true, false];
         path.idx_cols = source.common_handle_cols.iter().cloned().map(|column| (column, UNSPECIFIED_LENGTH)).collect();
         source.all_possible_access_paths = vec![path.into()];
@@ -4075,7 +4075,7 @@ mod tests {
             derived_source(DataSource {
                 base,
                 physical_table_id: 5,
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -4143,7 +4143,7 @@ mod tests {
                 handle_is_int: true,
                 columns: vec![handle_column_info()].into(),
                 handle_cols: vec![handle],
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -4207,7 +4207,7 @@ mod tests {
             derived_source(DataSource {
                 base,
                 physical_table_id: 5,
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -4266,7 +4266,7 @@ mod tests {
             derived_source(DataSource {
                 base,
                 physical_table_id: 5,
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };
@@ -4343,7 +4343,7 @@ mod tests {
             derived_source(DataSource {
                 base,
                 physical_table_id: 5,
-                all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
+                all_possible_access_paths: vec![AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             })
         };

@@ -187,7 +187,7 @@ pub(crate) fn admin_dag(
 }
 
 /// Go `constructLimitPB`.
-fn limit_pb(count: u64) -> tipb::Executor {
+fn construct_limit_pb(count: u64) -> tipb::Executor {
     tipb::Executor {
         limit: Some(Box::new(tipb::Limit { limit: Some(count), ..tipb::Limit::default() })),
         ..crate::dag_request::go_executor(tipb::ExecType::TypeLimit)
@@ -347,7 +347,7 @@ impl RecoverIndexExec {
             tbl_scan: Some(tbl_scan),
             ..crate::dag_request::go_executor(tipb::ExecType::TypeTableScan)
         };
-        Ok(admin_dag(&self.admin.ctx, &statement, self.columns.len(), vec![scan, limit_pb(limit_cnt)]))
+        Ok(admin_dag(&self.admin.ctx, &statement, self.columns.len(), vec![scan, construct_limit_pb(limit_cnt)]))
     }
 
     /// Go `buildRecoverIndexKeyRanges`: `(startHandle, unlimited)`.
@@ -700,7 +700,7 @@ impl CleanupIndexExec {
             idx_scan: Some(idx_scan),
             ..crate::dag_request::go_executor(tipb::ExecType::TypeIndexScan)
         };
-        Ok(admin_dag(&self.admin.ctx, &statement, self.columns.len(), vec![scan, limit_pb(self.batch_size)]))
+        Ok(admin_dag(&self.admin.ctx, &statement, self.columns.len(), vec![scan, construct_limit_pb(self.batch_size)]))
     }
 
     /// Go `fetchIndex`.

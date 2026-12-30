@@ -416,7 +416,7 @@ impl Shared {
     }
 
     /// Go `LazyTxn.LockKeysFunc`.
-    fn lock_keys(&self, lock_ctx: &mut tidb_kv::LockCtx, keys: &[Key]) -> Result<(), StorageError> {
+    fn lock_keys_func(&self, lock_ctx: &mut tidb_kv::LockCtx, keys: &[Key]) -> Result<(), StorageError> {
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/beforeLockKeys");
         self.with_txn(|transaction| transaction.lock_keys(lock_ctx, keys).map_err(lock_error))
     }
@@ -717,7 +717,7 @@ impl OpenClusterTransaction for LazyTxn {
     }
 
     fn lock_keys(&self, lock_ctx: &mut tidb_kv::LockCtx, keys: &[Key]) -> Result<(), StorageError> {
-        self.shared.lock_keys(lock_ctx, keys)
+        self.shared.lock_keys_func(lock_ctx, keys)
     }
 
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {
@@ -863,7 +863,7 @@ impl ClusterSnapshot for StatementSnapshot {
         if keys.is_empty() {
             return Ok(());
         }
-        self.shared.lock_keys(lock_ctx, keys)
+        self.shared.lock_keys_func(lock_ctx, keys)
     }
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {

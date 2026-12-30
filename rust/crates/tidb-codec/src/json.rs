@@ -24,7 +24,7 @@ use tidb_datatype::{
 /// Go `types.PeekBytesAsJSON`: the length of the BinaryJSON document at the
 /// start of `input`, its type byte included.
 #[inline]
-pub fn peek_json_len(input: &[u8]) -> Result<usize, CodecError> {
+pub fn peek_bytes_as_json(input: &[u8]) -> Result<usize, CodecError> {
     let &type_code = input.first().ok_or(CodecError::InsufficientBytes)?;
     let length = match type_code {
         JSON_TYPE_CODE_OBJECT | JSON_TYPE_CODE_ARRAY => {

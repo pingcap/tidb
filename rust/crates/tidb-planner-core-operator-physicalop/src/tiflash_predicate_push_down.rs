@@ -163,7 +163,7 @@ fn with_heavy_cost_function_for_tiflash_prefetch(cond: &Expression) -> bool {
 
 /// Go `splitForcedLateMaterializationConds`: the conditions whose columns are
 /// all forced, but for those the scan's inverted indexes serve.
-fn forced_late_materialization_conds(
+fn split_forced_late_materialization_conds(
     conds: &[Expression],
     ts: &PhysicalTableScan,
     forced_column_ids: &[i64],
@@ -202,7 +202,7 @@ fn predicate_push_down_to_table_scan(
     }
     // A forced column list is exclusive from cost-based filter selection.
     if !forced_column_ids.is_empty() {
-        let forced = forced_late_materialization_conds(conds, ts, forced_column_ids);
+        let forced = split_forced_late_materialization_conds(conds, ts, forced_column_ids);
         if !forced.is_empty() {
             // Go `calcLateMaterializationSelectivity`.
             ts.late_materialization_selectivity =

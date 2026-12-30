@@ -68,7 +68,7 @@ pub fn check_sequence_name(ctx: &dyn Columns, schema: &str, name: &str) -> Resul
 /// Go `getSchemaAndSequence` over a sequence builtin's first argument, the
 /// text its `EvalString` answers: the name split at the dots into the
 /// database and the sequence (`SETVAL(CONCAT('db.', name), n)`).
-pub(crate) fn sequence_path(value: &Datum) -> Result<Vec<String>, EvalError> {
+pub(crate) fn get_schema_and_sequence(value: &Datum) -> Result<Vec<String>, EvalError> {
     let name = match value {
         Datum::Bytes(bytes) => String::from_utf8(bytes.clone())
             .map_err(|_| EvalError::Unsupported("a sequence name must be text"))?,

@@ -87,7 +87,7 @@ impl Drop for MppTaskResponses {
 /// response and `GetNodeCnt`.
 pub trait MppGatherResponse: tidb_kv::Response + Send {
     /// Go `GetNodeCnt`: the nodes the gather's tasks run on.
-    fn node_count(&self) -> usize;
+    fn get_node_cnt(&self) -> usize;
 
     /// Go `localMppCoordinator.closeWithoutReport`, which a recovery closes
     /// the failed coordinator with: only report runtime stats when there is
@@ -104,7 +104,7 @@ pub trait MppGatherResponse: tidb_kv::Response + Send {
 }
 
 impl MppGatherResponse for MppTaskResponses {
-    fn node_count(&self) -> usize {
+    fn get_node_cnt(&self) -> usize {
         self.node_count
     }
 }
@@ -157,7 +157,7 @@ impl ExecutorWithRetry {
             enable_mpp_recovery = true;
         }
 
-        let node_cnt = coord.node_count();
+        let node_cnt = coord.get_node_cnt();
         Self {
             coord,
             mpp_err_recovery: RecoveryHandler::new(
@@ -180,7 +180,7 @@ impl ExecutorWithRetry {
         // Only report runtime stats when there is no error.
         self.coord.close_without_report();
         self.coord = (self.open.as_mut().expect("open recovery response"))()?;
-        self.node_cnt = self.coord.node_count();
+        self.node_cnt = self.coord.get_node_cnt();
         Ok(())
     }
 
@@ -530,7 +530,7 @@ mod recovery_tests {
         }
     }
     impl MppGatherResponse for FailingClose {
-        fn node_count(&self) -> usize {
+        fn get_node_cnt(&self) -> usize {
             1
         }
     }

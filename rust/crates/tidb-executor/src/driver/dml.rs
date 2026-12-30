@@ -414,7 +414,7 @@ fn run_insert_exec(
         InsertValues::new(insert, layout, Some(planned), None, catalog, ctx, &fk, &mlogs, Some(dml))?;
     let mut source = select_exec
         .map(|exec| {
-            super::DmlSourceCursor::open(exec, ctx.statement_memory(), Some(dml), ctx.chunk_allocator())
+            super::DmlSourceCursor::open(exec, ctx.statement_memory(), Some(dml), ctx.get_chunk_allocator())
         })
         .transpose()?;
     if source.is_none() {

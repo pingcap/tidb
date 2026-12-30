@@ -659,7 +659,7 @@ fn merge_object_pair(
 }
 
 /// Go `mergeBinaryObject`: the values of a key both objects have are merged.
-fn merge_preserve_objects(objects: &[BinaryJSONRef<'_>]) -> Result<BinaryJSON, BinaryJSONError> {
+fn merge_binary_object(objects: &[BinaryJSONRef<'_>]) -> Result<BinaryJSON, BinaryJSONError> {
     match objects {
         [object] => return encode_sorted_object_views(object_entries(Some(*object))?),
         [left, right] => return merge_object_pair(Some(*left), *right, ObjectMerge::Preserve),
@@ -702,7 +702,7 @@ fn merge_preserve_refs(values: &[BinaryJSONRef<'_>]) -> Result<BinaryJSON, Binar
                 .iter()
                 .take_while(|value| value.type_code == JSON_TYPE_CODE_OBJECT)
                 .count();
-            groups.push(MergeValue::Owned(merge_preserve_objects(&remain[..count])?));
+            groups.push(MergeValue::Owned(merge_binary_object(&remain[..count])?));
             remain = &remain[count..];
         } else {
             groups.push(MergeValue::Borrowed(first));

@@ -146,7 +146,7 @@ fn test_concurrent_alloc_sequence() {
                 thread::sleep(Duration::from_micros(worker));
                 for _ in 0..3 {
                     let (base, end, _) = peer
-                        .alloc_seq_cache()
+                        .alloc_4_sequence()
                         .map_err(|error| format!("sequence allocation failed: {error:?}"))?;
                     let mut seen = seen.lock().expect("seen sequence ranges");
                     // The source test checks the whole descending reservation,

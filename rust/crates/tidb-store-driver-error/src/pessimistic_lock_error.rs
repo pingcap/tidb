@@ -101,7 +101,7 @@ pub fn go_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> Mysql
     if let Some(failed) =
         tikv_client::error::chain(error).find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
     {
-        return assertion_failed_sql_error(&failed.assertion_failed);
+        return handle_assertion_failure(&failed.assertion_failed);
     }
     tidb_terror::MysqlError::unknown(error.to_string())
 }
@@ -109,7 +109,7 @@ pub fn go_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> Mysql
 /// Go `session.handleAssertionFailure`: `ErrAssertionFailed` with every wire
 /// field, whatever the assertion's direction.
 #[must_use]
-pub fn assertion_failed_sql_error(failed: &tikv_client::proto::kvrpcpb::AssertionFailed) -> MysqlError {
+pub fn handle_assertion_failure(failed: &tikv_client::proto::kvrpcpb::AssertionFailed) -> MysqlError {
     let direction = tidb_proto::KvrpcAssertion::try_from(failed.assertion)
         .map_or_else(|_| failed.assertion.to_string(), |value| value.as_str_name().to_owned());
     let error = tidb_kv::ERR_ASSERTION_FAILED.gen_with_stack_by_args(&[
@@ -141,7 +141,7 @@ fn write_conflict_error(detail: &str) -> MysqlError {
 #[cfg(test)]
 mod tests {
     use super::{
-        assertion_failed_sql_error, go_error_to_sql_error,
+        handle_assertion_failure, go_error_to_sql_error,
         lock_error_to_sql_error, write_conflict_sql_error,
     };
     use tidb_errno::errcode::ErrLockAcquireFailAndNoWaitSet;
@@ -250,7 +250,7 @@ mod tests {
                 "assertion failed: key: abcd, assertion: {direction}, \
                  start_ts: 42, existing start ts: 7, existing commit ts: 11"
             );
-            let error = assertion_failed_sql_error(&failed);
+            let error = handle_assertion_failure(&failed);
             assert_eq!(error.code, 8141);
             assert_eq!(error.state, *b"HY000");
             assert_eq!(error.message, expected);

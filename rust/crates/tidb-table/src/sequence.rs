@@ -196,8 +196,8 @@ impl SequenceAllocator {
     /// Go `Allocator.AllocSeqCache`: atomically reserve one batch from the
     /// shared meta counter. The returned bounds belong exclusively to the
     /// caller; consuming values inside them needs no store lock.
-    pub fn alloc_seq_cache(&self) -> Result<(i64, i64, i64), SequenceError> {
-        self.store.alloc_seq_cache(&self.info)
+    pub fn alloc_4_sequence(&self) -> Result<(i64, i64, i64), SequenceError> {
+        self.store.alloc_4_sequence(&self.info)
     }
 
     /// Go `Allocator.NextGlobalAutoID`, which `ADMIN SHOW s NEXT_ROW_ID`
@@ -209,9 +209,9 @@ impl SequenceAllocator {
         self.store.next_global_auto_id()
     }
 
-    /// Refill one table instance's local cache from [`Self::alloc_seq_cache`].
+    /// Refill one table instance's local cache from [`Self::alloc_4_sequence`].
     fn refill(&self, state: &mut SequenceState) -> Result<(), SequenceError> {
-        let (base, end, round) = self.alloc_seq_cache()?;
+        let (base, end, round) = self.alloc_4_sequence()?;
         state.base = base;
         state.end = end;
         state.round = round;
@@ -248,7 +248,7 @@ impl SequenceAllocator {
         // Go `rebase4Sequence`: a store already at or past `new_val` is left
         // untouched and reported as `alreadySatisfied`. The cache window is
         // collapsed onto `new_val` EITHER WAY.
-        let (_, already_satisfied) = self.store.rebase_seq(&self.info, new_val)?;
+        let (_, already_satisfied) = self.store.rebase_4_sequence(&self.info, new_val)?;
         state.base = new_val;
         state.end = new_val;
         if already_satisfied {

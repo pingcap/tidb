@@ -81,7 +81,7 @@ pub trait HistCollExt {
     fn index_ndvs(&self) -> BTreeMap<i64, (Vec<i64>, f64)>;
     /// Go `getColsNDVLowerBoundFromHistColl`: initialized column, exact index
     /// column set, then the maximum initialized individual-column NDV.
-    fn ndv_lower_bound(&self, columns: &[i64]) -> Option<i64>;
+    fn get_cols_ndv_lower_bound_from_hist_coll(&self, columns: &[i64]) -> Option<i64>;
 }
 
 /// Test fixture: Go `NewHistCollWithColsAndIdxs` over fully loaded column
@@ -269,7 +269,7 @@ impl HistCollExt for HistColl {
         ndvs
     }
 
-    fn ndv_lower_bound(&self, columns: &[i64]) -> Option<i64> {
+    fn get_cols_ndv_lower_bound_from_hist_coll(&self, columns: &[i64]) -> Option<i64> {
         let initialized_column_ndv = |unique_id: i64| {
             let column = self.get_column(unique_id)?;
             let column = &*column;
@@ -720,17 +720,17 @@ mod tests {
             ],
         );
         // A single initialized column is authoritative, including NDV zero.
-        assert_eq!(hist.ndv_lower_bound(&[1]), Some(10));
-        assert_eq!(hist.ndv_lower_bound(&[3]), Some(0));
+        assert_eq!(hist.get_cols_ndv_lower_bound_from_hist_coll(&[1]), Some(10));
+        assert_eq!(hist.get_cols_ndv_lower_bound_from_hist_coll(&[3]), Some(0));
         // Index key order does not change the NDV of the same column set.
-        assert_eq!(hist.ndv_lower_bound(&[1, 2]), Some(50));
-        assert_eq!(hist.ndv_lower_bound(&[2, 1]), Some(50));
+        assert_eq!(hist.get_cols_ndv_lower_bound_from_hist_coll(&[1, 2]), Some(50));
+        assert_eq!(hist.get_cols_ndv_lower_bound_from_hist_coll(&[2, 1]), Some(50));
         // Missing dimensions retain a safe lower bound from known columns.
-        assert_eq!(hist.ndv_lower_bound(&[1, 2, 99]), Some(20));
-        assert_eq!(hist.ndv_lower_bound(&[99]), None);
-        assert_eq!(hist.ndv_lower_bound(&[]), None);
+        assert_eq!(hist.get_cols_ndv_lower_bound_from_hist_coll(&[1, 2, 99]), Some(20));
+        assert_eq!(hist.get_cols_ndv_lower_bound_from_hist_coll(&[99]), None);
+        assert_eq!(hist.get_cols_ndv_lower_bound_from_hist_coll(&[]), None);
         assert_eq!(
-            loaded_hist_coll_for_test(false, 1000, 0, [], []).ndv_lower_bound(&[1]),
+            loaded_hist_coll_for_test(false, 1000, 0, [], []).get_cols_ndv_lower_bound_from_hist_coll(&[1]),
             None
         );
     }

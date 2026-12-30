@@ -39,7 +39,7 @@ const NEGATIVE_MIN: i64 = -9_223_372_036_854_775_807;
 /// `base` is the starting point -- Go's fresh `SequenceInfo` for `CREATE`, and
 /// the EXISTING options for `ALTER`, which is why an `ALTER` that names only
 /// `INCREMENT BY` keeps every other bound.
-fn apply_sequence_options(
+fn handle_sequence_options(
     base: SequenceInfo,
     options: &[SequenceOption],
     is_create: bool,
@@ -113,7 +113,7 @@ fn apply_sequence_options(
 /// that look redundant: `MaxValue != i64::MAX` and `MinValue != i64::MIN` are
 /// what make the DEFAULT maximum `i64::MAX - 1`, and the cache bound is what
 /// keeps `cache * increment` from overflowing.
-fn sequence_options_are_valid(info: &SequenceInfo) -> bool {
+fn validate_sequence_options(info: &SequenceInfo) -> bool {
     if info.increment == 0 {
         return false;
     }
@@ -138,7 +138,7 @@ fn build_sequence_info(
     name: &str,
 ) -> Result<SequenceInfo, MysqlError> {
     // Go starts from a struct whose bounds are ZERO, so an unwritten bound is
-    // filled by `apply_sequence_options` rather than inherited.
+    // filled by `handle_sequence_options` rather than inherited.
     let base = SequenceInfo {
         start: 0,
         increment: 1,
@@ -149,8 +149,8 @@ fn build_sequence_info(
         cycle: false,
         comment: String::new(),
     };
-    let info = apply_sequence_options(base, options, true);
-    if !sequence_options_are_valid(&info) {
+    let info = handle_sequence_options(base, options, true);
+    if !validate_sequence_options(&info) {
         return Err(tidb_terror::MysqlError::from_terror(
             &tidb_dbterror::ERR_SEQUENCE_INVALID_DATA.gen_with_stack_by_args(&[
                 tidb_hack::go_to_lower(database).into(),
@@ -280,8 +280,8 @@ pub fn alter_sequence_options(
     database: &str,
     name: &str,
 ) -> Result<(SequenceInfo, Option<i64>), MysqlError> {
-    let info = apply_sequence_options(existing, options, false);
-    if !sequence_options_are_valid(&info) {
+    let info = handle_sequence_options(existing, options, false);
+    if !validate_sequence_options(&info) {
         return Err(tidb_terror::MysqlError::from_terror(
             &tidb_dbterror::ERR_SEQUENCE_INVALID_DATA.gen_with_stack_by_args(&[
                 tidb_hack::go_to_lower(database).into(),

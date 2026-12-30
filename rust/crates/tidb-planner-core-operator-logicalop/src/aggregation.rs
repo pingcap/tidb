@@ -924,8 +924,8 @@ impl AggPredicatePusher<'_> {
         match cond {
             Expression::Constant(_) => (vec![cond.clone()], vec![cond.clone()]),
             Expression::ScalarFunction(_) if self.grouped => match kind {
-                AggPushKind::GroupBy => self.push_down_by_group_by(cond, columns),
-                AggPushKind::FirstRow => self.push_down_by_first_row(cond, columns),
+                AggPushKind::GroupBy => self.push_down_predicates_by_groupby(cond, columns),
+                AggPushKind::FirstRow => self.push_down_predicates_by_agg_funcs(cond, columns),
             },
             _ => (Vec::new(), vec![cond.clone()]),
         }
@@ -941,7 +941,7 @@ impl AggPredicatePusher<'_> {
     }
 
     /// Go `pushDownPredicatesByGroupby`.
-    fn push_down_by_group_by(
+    fn push_down_predicates_by_groupby(
         &self,
         cond: &Expression,
         group_by_columns: &Schema,
@@ -957,7 +957,7 @@ impl AggPredicatePusher<'_> {
     }
 
     /// Go `pushDownPredicatesByAggFuncs`: only for `first_row`.
-    fn push_down_by_first_row(
+    fn push_down_predicates_by_agg_funcs(
         &self,
         cond: &Expression,
         agg_first_row_columns: &Schema,
@@ -980,7 +980,7 @@ impl AggPredicatePusher<'_> {
 
     /// Go `pushDownCNFPredicatesForAggregation`: `(a > 1 or avg(b) > 1) and
     /// (a < 3)` pushes `a < 3` and keeps the disjunction.
-    fn push_down_cnf_predicates(
+    fn push_down_cnf_predicates_for_aggregation(
         &self,
         cond: &Expression,
         columns: &Schema,
@@ -1025,7 +1025,7 @@ impl AggPredicatePusher<'_> {
         let mut conds_to_push = Vec::with_capacity(items.len());
         let mut any_kept = false;
         for item in &items {
-            let (pushed, kept) = self.push_down_cnf_predicates(item, columns, kind);
+            let (pushed, kept) = self.push_down_cnf_predicates_for_aggregation(item, columns, kind);
             let Some(composed) = compose_cnf_condition(pushed) else {
                 return (Vec::new(), vec![cond.clone()]);
             };

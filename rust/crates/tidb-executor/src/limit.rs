@@ -143,7 +143,7 @@ impl LimitExec {
 
     /// Go `adjustRequiredRows`: include the rows still to skip, then cap the
     /// request by the remaining LIMIT window and this executor's chunk size.
-    fn set_child_required_rows(&mut self, parent_required_rows: usize) {
+    fn adjust_required_rows(&mut self, parent_required_rows: usize) {
         let max_chunk_size = self.max_chunk_size();
         let parent_required_rows = if (1..=max_chunk_size).contains(&parent_required_rows) {
             parent_required_rows
@@ -225,7 +225,7 @@ impl LimitExec {
         // in-window suffix (possibly truncated at end), as Go's
         // `Append(childResult, begin, end)` does.
         while !self.meet_first_batch {
-            self.set_child_required_rows(parent_required_rows);
+            self.adjust_required_rows(parent_required_rows);
             self.child.next(&mut self.child_result)?;
             let batch_size = u64::try_from(self.child_result.num_rows()).unwrap_or(u64::MAX);
             if batch_size == 0 {
@@ -253,7 +253,7 @@ impl LimitExec {
         // Past the offset: forward the next child chunk, truncated to `end`
         // (Go `TruncateTo` + `SwapColumns`/`ColumnSwapHelper`).
         self.child_result.reset();
-        self.set_child_required_rows(parent_required_rows);
+        self.adjust_required_rows(parent_required_rows);
         self.child.next(&mut self.child_result)?;
         let mut batch_size = u64::try_from(self.child_result.num_rows()).unwrap_or(u64::MAX);
         if batch_size == 0 {

@@ -605,7 +605,7 @@ fn extract_value_info(expr: &Expression) -> Option<ValueInfo> {
 
 /// Go `points2EqOrInCond` (`ranger.go:802`): points BACK into an EQ/IN
 /// (plus IS NULL arms for null points) over the column.
-fn points_to_eq_or_in_cond(
+fn points_2_eq_or_in_cond(
     points: &[Point],
     col: &tidb_expr::column::Column,
 ) -> Option<Expression> {
@@ -842,7 +842,7 @@ fn extract_eq_and_in<'a>(
             }
             Some(single) => {
                 // All intervals are single points: rebuild the EQ/IN.
-                let rebuilt = points_to_eq_or_in_cond(&single, &cols[i]);
+                let rebuilt = points_2_eq_or_in_cond(&single, &cols[i]);
                 let Some(rebuilt) = rebuilt else {
                     accesses[i] = None;
                     continue;
@@ -1128,7 +1128,7 @@ impl RangeDetacher<'_> {
 
     /// Go `detachCNFCondAndBuildRangeForIndex` (`detacher.go:397`), both
     /// branches of `considerDNF`.
-    fn detach_cnf<'c>(
+    fn detach_cnf_cond_and_build_range_for_index<'c>(
         &mut self,
         conditions: &[Condition<'c>],
         consider_dnf: bool,
@@ -1272,7 +1272,7 @@ pub fn detach_simple_cond_and_build_range_for_index(
         fix_54337: options.fix_54337,
     };
     let conditions: Vec<_> = conditions.iter().map(Condition::Borrowed).collect();
-    let res = detacher.detach_cnf(&conditions, false)?.into_owned();
+    let res = detacher.detach_cnf_cond_and_build_range_for_index(&conditions, false)?.into_owned();
     Ok((res.ranges, res.access_conds, res.remained_conds))
 }
 
@@ -1765,7 +1765,7 @@ impl RangeDetacher<'_> {
     }
 
     /// Go `detachDNFCondAndBuildRangeForIndex` (`detacher.go:849`).
-    fn detach_dnf<'c>(
+    fn detach_dnf_cond_and_build_range_for_index<'c>(
         &mut self,
         condition: &Condition<'c>,
     ) -> Result<
@@ -1799,7 +1799,7 @@ impl RangeDetacher<'_> {
             .then(|| super::ranger::convert_string_ft_to_binary_collate(&self.new_tp_slice[0]));
         for (i, item) in dnf_items.iter().enumerate() {
             if item.is_call("and") {
-                let res = self.detach_cnf(&item.parts(flatten_cnf_conditions_ref), true)?;
+                let res = self.detach_cnf_cond_and_build_range_for_index(&item.parts(flatten_cnf_conditions_ref), true)?;
                 // An always-false DNF item is skipped.
                 if res.ranges.is_empty() {
                     continue;
@@ -1930,11 +1930,11 @@ impl RangeDetacher<'_> {
         &mut self,
         all_conds: &[Condition<'c>],
     ) -> Result<DetachRangeResult<Condition<'c>>, super::points::PointBuilderError> {
-        let [condition] = all_conds else { return self.detach_cnf(all_conds, true) };
+        let [condition] = all_conds else { return self.detach_cnf_cond_and_build_range_for_index(all_conds, true) };
         if !condition.is_call("or") {
-            return self.detach_cnf(all_conds, true);
+            return self.detach_cnf_cond_and_build_range_for_index(all_conds, true);
         }
-        let (ranges, access_conds, column_values, has_residual, min_access_conds) = self.detach_dnf(condition)?;
+        let (ranges, access_conds, column_values, has_residual, min_access_conds) = self.detach_dnf_cond_and_build_range_for_index(condition)?;
         Ok(DetachRangeResult {
             ranges,
             access_conds,

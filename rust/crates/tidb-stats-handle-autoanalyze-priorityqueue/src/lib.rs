@@ -391,7 +391,7 @@ impl AnalysisJob {
     }
 
     /// Go `GetWeight`.
-    pub const fn weight(&self) -> f64 {
+    pub const fn get_weight(&self) -> f64 {
         match self {
             Self::NonPartitioned(job) => job.weight,
             Self::StaticPartitioned(job) => job.weight,
@@ -409,7 +409,7 @@ impl AnalysisJob {
     }
 
     /// Go `GetIndicators`.
-    pub const fn indicators(&self) -> Indicators {
+    pub const fn get_indicators(&self) -> Indicators {
         match self {
             Self::NonPartitioned(job) => job.indicators,
             Self::StaticPartitioned(job) => job.indicators,
@@ -442,7 +442,7 @@ impl AnalysisJob {
 
     /// Go `AsJSON`.
     pub fn as_json(&self) -> AnalysisJobJson {
-        let indicators = self.indicators();
+        let indicators = self.get_indicators();
         let common =
             |kind: &str,
              table_id: i64,
@@ -451,7 +451,7 @@ impl AnalysisJob {
              partition_index_ids: Option<HashMap<i64, Vec<i64>>>| AnalysisJobJson {
                 kind: kind.to_owned(),
                 table_id,
-                weight: self.weight(),
+                weight: self.get_weight(),
                 partition_ids,
                 index_ids,
                 partition_index_ids,
@@ -581,7 +581,7 @@ pub struct PriorityCalculator;
 impl PriorityCalculator {
     /// Go `CalculateWeight`.
     pub fn calculate_weight(self, job: &AnalysisJob) -> f64 {
-        let indicators = job.indicators();
+        let indicators = job.get_indicators();
         let change_ratio = 100.0 * indicators.change_percentage;
         CHANGE_RATIO_WEIGHT * (1.0 + change_ratio).log10()
             + SIZE_WEIGHT * (1.0 - (1.0 + indicators.table_size).log10())
@@ -683,7 +683,7 @@ impl PqHeapImpl {
     pub fn add_or_update(&mut self, job: AnalysisJob) {
         use hashbrown::hash_map::Entry;
 
-        let weight = job.weight();
+        let weight = job.get_weight();
         match self.index.entry(job.table_id()) {
             Entry::Occupied(entry) => {
                 let item = self.jobs[*entry.get()]
@@ -1198,8 +1198,8 @@ impl AnalysisPriorityQueue {
             let partition_stats = get_partition_stats(self.source.as_ref(), &definitions);
             return factory.create_dynamic_partitioned_table_analysis_job(&table, stats, &partition_stats);
         }
-        let mut indicators = old_job.indicators();
-        indicators.change_percentage = factory.change_percentage(stats);
+        let mut indicators = old_job.get_indicators();
+        indicators.change_percentage = factory.calculate_change_percentage(stats);
         indicators.table_size = factory.table_size(stats);
         old_job.set_indicators(indicators);
         Some(old_job)
@@ -1259,8 +1259,8 @@ impl AnalysisPriorityQueue {
                 let _ = state.heap.delete(table_id);
                 continue;
             };
-            let mut indicators = job.indicators();
-            indicators.last_analysis_duration = factory.last_analysis_duration(&stats);
+            let mut indicators = job.get_indicators();
+            indicators.last_analysis_duration = factory.get_table_last_analyze_duration(&stats);
             job.set_indicators(indicators);
             job.set_weight(self.calculator.calculate_weight(&job));
             state.heap.add_or_update(job);
@@ -1709,7 +1709,7 @@ impl AnalysisJobFactory {
         if !stats.is_eligible_for_analysis() {
             return None;
         }
-        let change_percentage = self.change_percentage(stats);
+        let change_percentage = self.calculate_change_percentage(stats);
         let index_ids = indexes_needing_analyze(table, stats);
         if change_percentage == 0.0 && index_ids.is_empty() {
             return None;
@@ -1721,7 +1721,7 @@ impl AnalysisJobFactory {
                 indicators: Indicators {
                     change_percentage,
                     table_size: table_size(stats),
-                    last_analysis_duration: self.last_analysis_duration(stats),
+                    last_analysis_duration: self.get_table_last_analyze_duration(stats),
                 },
                 table_stats_version: self.requested_version,
                 need_version_rewrite_warning: !analyze_version_matches(
@@ -1793,7 +1793,7 @@ impl AnalysisJobFactory {
     }
 
     /// Go `CalculateChangePercentage`.
-    pub fn change_percentage(self, stats: &Table) -> f64 {
+    pub fn calculate_change_percentage(self, stats: &Table) -> f64 {
         if !stats.is_analyzed() {
             return 1.0;
         }
@@ -1815,7 +1815,7 @@ impl AnalysisJobFactory {
     }
 
     /// Go `GetTableLastAnalyzeDuration`.
-    pub fn last_analysis_duration(self, stats: &Table) -> i64 {
+    pub fn get_table_last_analyze_duration(self, stats: &Table) -> i64 {
         if !stats.is_analyzed() {
             return UNANALYZED_LAST_ANALYSIS_DURATION;
         }
@@ -1860,13 +1860,13 @@ impl AnalysisJobFactory {
         let mut total_duration = 0_i64;
         let mut partition_ids = HashSet::with_capacity(partition_stats.len());
         for (partition, stats) in partition_stats {
-            let change = self.change_percentage(stats);
+            let change = self.calculate_change_percentage(stats);
             if change == 0.0 {
                 continue;
             }
             total_change += change;
             total_size += stats.hist_coll.realtime_count as f64 * columns as f64;
-            total_duration = total_duration.wrapping_add(self.last_analysis_duration(stats));
+            total_duration = total_duration.wrapping_add(self.get_table_last_analyze_duration(stats));
             partition_ids.insert(partition.id);
         }
         if partition_ids.is_empty() {
@@ -3516,7 +3516,7 @@ mod tests {
         let job = disabled
             .create_non_partitioned_table_analysis_job(&table, &table_stats)
             .unwrap();
-        assert_eq!(job.indicators().change_percentage, 0.0);
+        assert_eq!(job.get_indicators().change_percentage, 0.0);
         assert_eq!(job.as_json().index_ids, Some(vec![7]));
         assert!(matches!(
             job,
@@ -3535,9 +3535,9 @@ mod tests {
         let unanalyzed = disabled
             .create_non_partitioned_table_analysis_job(&table, &table_stats)
             .unwrap();
-        assert_eq!(unanalyzed.indicators().change_percentage, 1.0);
+        assert_eq!(unanalyzed.get_indicators().change_percentage, 1.0);
         assert_eq!(
-            unanalyzed.indicators().last_analysis_duration,
+            unanalyzed.get_indicators().last_analysis_duration,
             UNANALYZED_LAST_ANALYSIS_DURATION
         );
 
@@ -3551,7 +3551,7 @@ mod tests {
             threshold
                 .create_non_partitioned_table_analysis_job(&table, &table_stats)
                 .unwrap()
-                .indicators()
+                .get_indicators()
                 .change_percentage,
             0.41
         );

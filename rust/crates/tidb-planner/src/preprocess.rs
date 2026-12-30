@@ -1894,7 +1894,7 @@ pub fn check_ddl_grammar(stmt: &Stmt, strict: bool) -> Result<(), MysqlError> {
             }
             check_index_info(&create.name, &create.parts)
         }
-        DdlStmt::AlterTable(alter) => check_alter_table(alter),
+        DdlStmt::AlterTable(alter) => check_alter_table_grammar(alter),
         _ => Ok(()),
     }
 }
@@ -2215,7 +2215,7 @@ pub fn check_unsupported_table_options(options: &[TableOption]) -> Result<(), My
 }
 
 /// Go `checkAlterTableGrammar`.
-fn check_alter_table(alter: &tidb_ast::AlterTableStmt) -> Result<(), MysqlError> {
+fn check_alter_table_grammar(alter: &tidb_ast::AlterTableStmt) -> Result<(), MysqlError> {
     check_table_name(tidb_ast::path_name(&alter.name))?;
     for action in &alter.actions {
         if let AlterTableAction::RenameTable { new_name } = action {

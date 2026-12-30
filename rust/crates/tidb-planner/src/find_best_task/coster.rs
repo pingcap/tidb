@@ -88,7 +88,7 @@ fn collect_actual_rows(
     let per_probe = if probes == 0 { 0.0 } else { (total / probes as f64).max(0.0) };
     rows.insert(std::ptr::from_ref(plan) as usize, ActualRows { total, per_probe });
     let inner_child_idx = match plan {
-        PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => plan.inner_child_idx(),
+        PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => plan.get_inner_child_idx(),
         PhysicalPlan::Apply(apply) => Some(apply.hash_join.inner_child_idx),
         _ => None,
     };
@@ -223,7 +223,7 @@ impl Ver2Coster {
     #[must_use]
     pub fn of_statement(ctx: &tidb_sessionctx::StmtContext) -> Self {
         Self::from_env(crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx))
-            .with_scan_penalty_vars(ctx.allow_prefer_range_scan(), ctx.get_index_force())
+            .with_scan_penalty_vars(ctx.get_allow_prefer_range_scan(), ctx.get_index_force())
     }
 
     /// The statement's `tidb_opt_prefer_range_scan` and `StmtCtx.IndexForce`,

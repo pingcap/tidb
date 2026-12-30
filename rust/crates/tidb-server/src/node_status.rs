@@ -55,7 +55,7 @@ pub(crate) fn serve_status_for_test(
     listener: std::net::TcpListener,
     factory: &Arc<Domain>,
 ) -> crate::http_status::StatusServer {
-    crate::http_status::serve_status_listener(
+    crate::http_status::start_status_server_and_rpc_server(
         listener,
         Arc::new(crate::sql_node::ConnectionTracker::default()),
         "test".into(),

@@ -495,7 +495,7 @@ mod tests {
             ..DataSource::default()
         };
         source.all_possible_access_paths = vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
         ];
@@ -510,7 +510,7 @@ mod tests {
         assert_eq!(
             source.all_possible_access_paths,
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             ]
         );
@@ -544,7 +544,7 @@ mod tests {
         assert_eq!(
             prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 1, false),
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             ]
@@ -564,7 +564,7 @@ mod tests {
         assert_eq!(
             prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 0, false),
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
             ]
         );
@@ -584,7 +584,7 @@ mod tests {
                 ..tidb_model::IndexInfo::default()
             }))
             .collect());
-        source.all_possible_access_paths = std::iter::once(AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None))
+        source.all_possible_access_paths = std::iter::once(AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None))
         .chain(source.table_indices().iter().map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone())))
         .map(Into::into)
         .collect();

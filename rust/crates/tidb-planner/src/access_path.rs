@@ -488,10 +488,10 @@ pub fn get_possible_access_paths(
     } else {
         tidb_kv::store_type::StoreType::TiKv
     };
-    paths.push(AccessPath::table_path(store_type, is_common_handle, primary_index.clone()).into());
+    paths.push(AccessPath::fill_content_for_table_path(store_type, is_common_handle, primary_index.clone()).into());
     if table.has_tiflash_replica() || hypo_tiflash_replica {
         // Go `genTiFlashPath`.
-        paths.push(AccessPath::table_path(
+        paths.push(AccessPath::fill_content_for_table_path(
             tidb_kv::store_type::StoreType::TiFlash,
             is_common_handle,
             primary_index.clone(),
@@ -537,7 +537,7 @@ pub fn get_possible_access_paths(
             if !table.has_tiflash_replica() {
                 continue;
             }
-            let mut path = AccessPath::table_path(
+            let mut path = AccessPath::fill_content_for_table_path(
                 tidb_kv::store_type::StoreType::TiFlash,
                 is_common_handle,
                 primary_index.clone(),
@@ -1028,7 +1028,7 @@ mod enumeration_tests {
         let paths = get_possible_access_paths(&table(vec![index("i1")]), false);
         assert_eq!(
             paths[0],
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()
+            AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()
         );
         assert_eq!(paths.len(), 2);
     }
@@ -1102,7 +1102,7 @@ mod enumeration_tests {
         assert_eq!(
             paths,
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
             ]
         );
@@ -1139,8 +1139,8 @@ mod enumeration_tests {
         assert_eq!(
             paths,
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into(),
                 tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
                 tidb_planner_util::path::AccessPath::index_path(hypo).into(),
             ]
@@ -1219,7 +1219,7 @@ mod index_range_collation_tests {
         use super::{AccessPath, IsolationRead, filter_path_by_isolation_read};
         let tiflash_only = IsolationRead::new("tiflash", false);
         for db in ["mysql", "MYSQL", "sys", "workload_schema"] {
-            let mut paths = vec![AccessPath::table_path(
+            let mut paths = vec![AccessPath::fill_content_for_table_path(
                 tidb_kv::store_type::StoreType::TiKv,
                 true,
                 None,
@@ -1229,7 +1229,7 @@ mod index_range_collation_tests {
             assert_eq!(paths.len(), 1);
         }
 
-        let tidb_path = AccessPath::table_path(
+        let tidb_path = AccessPath::fill_content_for_table_path(
             tidb_kv::store_type::StoreType::TiDb,
             true,
             None,
@@ -1239,7 +1239,7 @@ mod index_range_collation_tests {
             .expect("StoreType::TiDb path must never be removed by isolation read");
         assert_eq!(paths.len(), 1);
 
-        let mut user_paths = vec![AccessPath::table_path(
+        let mut user_paths = vec![AccessPath::fill_content_for_table_path(
             tidb_kv::store_type::StoreType::TiKv,
             true,
             None,

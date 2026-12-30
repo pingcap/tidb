@@ -188,7 +188,7 @@ pub fn brie_create_tables(
 }
 
 /// Go `mergeQuerys`.
-fn merge_queries(queries: &[String]) -> String {
+fn merge_querys(queries: &[String]) -> String {
     queries.iter().map(|q| format!("{q};")).collect()
 }
 
@@ -206,7 +206,7 @@ fn split_batch_create_table(
         on_exist: OnExist::Ignore,
         id_allocated,
     };
-    let batch_vars = vars.clone().with_ddl_query(merge_queries(queries));
+    let batch_vars = vars.clone().with_ddl_query(merge_querys(queries));
     let res = ddl.batch_create_table_with_info(
         schema,
         infos.iter().map(TableInfo::clone_like_go).collect(),

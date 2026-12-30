@@ -1190,7 +1190,7 @@ fn get_modify_column_info(
 }
 
 /// Go `buildRelatedIndexInfos`: the indexes over the column, by id.
-fn related_indexes(info: &TableInfo, column_id: i64) -> Vec<GoShared<IndexInfo>> {
+fn build_related_index_infos(info: &TableInfo, column_id: i64) -> Vec<GoShared<IndexInfo>> {
     let mut indexes: Vec<_> = info
         .indices
         .iter_deref()
@@ -1597,7 +1597,7 @@ fn plan_modify_column_step_with_args(
     // The reorganizing kinds.
     is_generated_related_column(&target.info, &new, &old)
         .map_err(|error| cancel_ddl_job(active, error))?;
-    if related_indexes(&target.info, old.id)
+    if build_related_index_infos(&target.info, old.id)
         .iter()
         .any(|index| index.read().is_columnar_index())
     {
@@ -1643,7 +1643,7 @@ fn check_indexes_in_modifiable_columns(
 ) -> Result<(), DdlPlanError> {
     let columns = get_replaced_columns(info, old, new);
     let type_changed = !old.field_type.equal(&new.field_type);
-    for index in related_indexes(info, old.id) {
+    for index in build_related_index_infos(info, old.id) {
         check_index_in_modifiable_columns(&columns, &index.read(), type_changed)?;
     }
     Ok(())
@@ -1652,7 +1652,7 @@ fn check_indexes_in_modifiable_columns(
 /// Go `clearModifyColumnTempFlags`: removes in-progress modify-column
 /// markers from the old column (the rollbacks' first move). Its own NOT NULL
 /// stays: a failed MODIFY COLUMN must not drop an original constraint.
-fn clear_modify_flag(column: &GoShared<tidb_model::ColumnInfo>) {
+fn clear_modify_column_temp_flags(column: &GoShared<tidb_model::ColumnInfo>) {
     let mut column = column.write();
     if has_modify_flag(&column) {
         column.del_flag(u64::from(FieldTypeFlags::PREVENT_NULL_INSERT));
@@ -1670,7 +1670,7 @@ fn rollback_modify_column_job(
     let mut version = 0;
     let mut write = job_only_write(active.job.id, Vec::new());
     if target.old.read().id == new.id {
-        clear_modify_flag(&target.old);
+        clear_modify_column_temp_flags(&target.old);
         write = update_version_and_table_info(txn, active, &mut target.info, true)?;
         version = write.schema_version;
     }
@@ -1694,7 +1694,7 @@ fn rollback_modify_column_job_with_reorg(
     target: &mut ModifyTarget,
     args: &mut tidb_model::ModifyColumnArgs,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    clear_modify_flag(&target.old);
+    clear_modify_column_temp_flags(&target.old);
     let mut changing_index_ids = Vec::new();
     if let Some(changing) = &args.changing_column {
         let changing_id = changing.read().id;
@@ -1735,9 +1735,9 @@ fn rollback_modify_column_job_with_index_reorg(
     target: &mut ModifyTarget,
     args: &mut tidb_model::ModifyColumnArgs,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    clear_modify_flag(&target.old);
+    clear_modify_column_temp_flags(&target.old);
     let old_name = target.old.read().name.lowercase().to_owned();
-    let changing: Vec<GoShared<IndexInfo>> = related_indexes(&target.info, target.old.read().id)
+    let changing: Vec<GoShared<IndexInfo>> = build_related_index_infos(&target.info, target.old.read().id)
         .into_iter()
         .filter(|index| {
             index.read().columns.iter_deref().any(|part| {
@@ -1750,7 +1750,7 @@ fn rollback_modify_column_job_with_index_reorg(
         args.index_ids.push(index.read().id);
     }
     args.index_ids
-        .extend(ingest_temp_index_ids(&active.job, &changing));
+        .extend(get_ingest_temp_index_ids(&active.job, &changing));
     remove_old_indexes(&mut target.info, &changing);
     let write = update_version_and_table_info_with_check(txn, active, &mut target.info, &mut [], true)?;
     active.job.finish_table_job(
@@ -1768,7 +1768,7 @@ fn rollback_modify_column_job_with_index_reorg(
 
 /// Go `getIngestTempIndexIDs`: the temporary indexes a merge
 /// reorganization wrote.
-fn ingest_temp_index_ids(job: &Job, indexes: &[GoShared<IndexInfo>]) -> Vec<i64> {
+fn get_ingest_temp_index_ids(job: &Job, indexes: &[GoShared<IndexInfo>]) -> Vec<i64> {
     if !add_index::job_reorg_type(job).need_merge_process() {
         return Vec::new();
     }
@@ -1914,7 +1914,7 @@ fn update_index_col(part: &mut tidb_model::index::IndexColumn, column: &tidb_mod
 /// Go `adjustForeignKeyChildTableInfoAfterModifyColumn`: a renamed parent
 /// column renames the children's referenced column. Returns the children's
 /// writes.
-fn adjust_foreign_key_children(
+fn adjust_foreign_key_child_table_info_after_modify_column(
     catalog: &SessionExtendedInfoSchema,
     active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     info: &mut TableInfo,
@@ -2096,7 +2096,7 @@ fn finish_modify_column_without_reorg(
         active.job.state = JobState::ROLLINGBACK;
         return Err(error);
     }
-    let mut children = adjust_foreign_key_children(catalog, active, &mut target.info, new, &old)?;
+    let mut children = adjust_foreign_key_child_table_info_after_modify_column(catalog, active, &mut target.info, new, &old)?;
     let mv_related = {
         let mut load = load_related_table_from_meta(txn, catalog);
         super::materialized_view::build_materialized_view_related_table_info_for_modify_column(
@@ -2817,7 +2817,7 @@ fn do_modify_column_index_reorg(
         .read()
         .clone_like_go();
     let old_id = target.old.read().id;
-    let all = related_indexes(&target.info, old_id);
+    let all = build_related_index_infos(&target.info, old_id);
     let (old_indexes, mut changing_indexes): (Vec<_>, Vec<_>) =
         if active.job.schema_state == SchemaState::PUBLIC {
             (
@@ -2838,7 +2838,7 @@ fn do_modify_column_index_reorg(
                   changing_indexes: &[GoShared<IndexInfo>]|
      -> Result<PersistedDdlActionStep, DdlPlanError> {
         let mut removed: Vec<i64> = old_indexes.iter().map(|index| index.read().id).collect();
-        removed.extend(ingest_temp_index_ids(&active.job, changing_indexes));
+        removed.extend(get_ingest_temp_index_ids(&active.job, changing_indexes));
         remove_old_indexes(&mut target.info, &old_indexes);
         {
             let mut old = target.old.write();
@@ -3078,7 +3078,7 @@ fn do_modify_column_type_with_data(
         .map(|position| position.read().to_statement())
         .unwrap_or(tidb_ast::ColumnPosition::Default);
     let changing_id = changing.read().id;
-    let changing_indexes = related_indexes(&target.info, changing_id);
+    let changing_indexes = build_related_index_infos(&target.info, changing_id);
     let original_state = changing.read().state;
     match original_state {
         SchemaState::NONE => {
@@ -3273,14 +3273,14 @@ fn do_modify_column_type_with_data(
             }
             // Analyze done or skipped: swap the changing objects in.
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", &mut ());
-            let old_indexes = related_indexes(&target.info, target.old.read().id);
+            let old_indexes = build_related_index_infos(&target.info, target.old.read().id);
             if let Some(ttl) = &target.info.ttl_info {
                 let mut ttl = ttl.write();
                 if ttl.column_name.lowercase() == target.old.read().name.lowercase() {
                     ttl.column_name = column_name.clone();
                 }
             }
-            let mut changing_indexes = related_indexes(&target.info, changing_id);
+            let mut changing_indexes = build_related_index_infos(&target.info, changing_id);
             reorder_changing_idx(&old_indexes, &mut changing_indexes);
             // Go `syncMaskingPolicyForModifiedColumn(tblInfo, oldCol, targetCol)`:
             // in the step that makes the new column public, so that no session
@@ -3316,7 +3316,7 @@ fn do_modify_column_type_with_data(
             Ok(with_args(active, args, action_step(write)))
         }
         SchemaState::PUBLIC => {
-            let old_indexes = related_indexes(&target.info, target.old.read().id);
+            let old_indexes = build_related_index_infos(&target.info, target.old.read().id);
             let old_state = target.old.read().state;
             match old_state {
                 SchemaState::WRITE_ONLY => {
@@ -3334,7 +3334,7 @@ fn do_modify_column_type_with_data(
                 }
             }
             let mut removed = remove_old_objects(&mut target.info, &target.old, &old_indexes);
-            removed.extend(ingest_temp_index_ids(&active.job, &changing_indexes));
+            removed.extend(get_ingest_temp_index_ids(&active.job, &changing_indexes));
             let write = update_version_and_table_info(txn, active, &mut target.info, true)?;
             // Go `asyncNotifyEvent(NewModifyColumnEvent(...))`.
             let analyzed = analyze_state(&active.job) == tidb_model::reorg::analyze_state::DONE;

@@ -84,7 +84,7 @@ pub fn gen_index_key(
         // Go `castIndexValuesToChangingTypes`.
         let changing = column.changing_field_type.as_ref().filter(|_| part.use_changing_type).map(|tp| tp.read().clone());
         if let Some(changing) = &changing {
-            *value = cast_to_changing_type(value, changing)?;
+            *value = cast_column_value_with_strict_mode(value, changing)?;
         }
         // Go `tablecodec.TruncateIndexValues`.
         if part.length != UNSPECIFIED_LENGTH {
@@ -119,7 +119,7 @@ pub fn gen_index_key(
 }
 
 /// Go `table.CastColumnValueWithStrictMode`.
-fn cast_to_changing_type(value: &Datum, changing: &tidb_datatype::FieldType) -> Result<Datum, KvTableError> {
+fn cast_column_value_with_strict_mode(value: &Datum, changing: &tidb_datatype::FieldType) -> Result<Datum, KvTableError> {
     let converted = value
         .convert_to_in_context(changing, &tidb_datatype::ConversionContext::strict(), SessionTimeZone::utc_ref())
         .map_err(|error| KvTableError::Encode(format!("{error:?}")))?;
@@ -921,7 +921,7 @@ impl TableCommon {
     /// Each value is cut to the primary key's prefix, or to `index`'s longer
     /// prefix of the same column (Go `TryTruncateRestoredData`). The caller
     /// answers for Go's `CommonHandleVersion == 0`, which restores nothing.
-    fn handle_restored_data(&self, index: &Index, row: &[Datum]) -> Vec<Datum> {
+    fn try_get_handle_restored_data_wrapper(&self, index: &Index, row: &[Datum]) -> Vec<Datum> {
         if !self.use_new_collation {
             return Vec::new();
         }
@@ -1037,7 +1037,7 @@ impl TableCommon {
         let handle_restored_data = if common_handle_version == 0 {
             Vec::new()
         } else {
-            self.handle_restored_data(index, row)
+            self.try_get_handle_restored_data_wrapper(index, row)
         };
         let index_columns = if need_restored_data || !handle_restored_data.is_empty() {
             self.codec_index_info(index).columns

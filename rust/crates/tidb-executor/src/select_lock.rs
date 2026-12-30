@@ -443,7 +443,7 @@ mod tests {
 /// Go `getMaxExecutionDeadline` of the process info `ExecStmt.Exec` has just
 /// set: the statement's start plus its `getMaxExecutionTime`.
 pub(crate) fn set_max_execution_deadline(ctx: &crate::StmtContext) {
-    let max_execution_time = ctx.statement_max_execution_time_ms();
+    let max_execution_time = ctx.get_max_execution_time();
     let Some(cell) = ctx.statement_kv_context().filter(|_| max_execution_time > 0) else {
         return;
     };

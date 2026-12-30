@@ -112,7 +112,7 @@ pub(crate) fn get_stmt_min_safe_ts(vars: &dyn tidb_expropt::SessionVars, store: 
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/injectSafeTS") {
         min_safe_ts = value.int() as u64;
     }
-    vars.get_or_store_stmt_safe_ts(min_safe_ts)
+    vars.get_or_store_stmt_cache(min_safe_ts)
 }
 
 /// Go `calAppropriateTime`: the SafeTS when it lies in `[min_time,

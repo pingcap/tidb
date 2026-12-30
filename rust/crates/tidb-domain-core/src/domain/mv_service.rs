@@ -143,7 +143,7 @@ impl Domain {
     }
 
     /// Go `GetMVService`.
-    pub fn mv_service(self: &Arc<Self>) -> Arc<MVService> {
+    pub fn get_mv_service(self: &Arc<Self>) -> Arc<MVService> {
         Arc::clone(&self.mv_service_state().service)
     }
 

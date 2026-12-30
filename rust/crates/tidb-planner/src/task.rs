@@ -582,9 +582,9 @@ fn convert_partition_keys_if_need_4_physical_hash_join(
     left: Box<MppTask>,
     right: Box<MppTask>,
 ) -> Result<(Box<MppTask>, Box<MppTask>), PlanError> {
-    let mut left_types = Vec::with_capacity(left.hash_cols().len());
-    let mut right_types = Vec::with_capacity(right.hash_cols().len());
-    for (l, r) in left.hash_cols().iter().zip(right.hash_cols()) {
+    let mut left_types = Vec::with_capacity(left.get_hash_cols().len());
+    let mut right_types = Vec::with_capacity(right.get_hash_cols().len());
+    for (l, r) in left.get_hash_cols().iter().zip(right.get_hash_cols()) {
         let (Some(l_type), Some(r_type)) = (l.col.get_static_type(), r.col.get_static_type()) else {
             left_types.push(None);
             right_types.push(None);
@@ -617,7 +617,7 @@ fn convert_partition_keys(
         }
     }
     let mut proj = get_proj(ctx, plan);
-    let mut partition_cols = task.hash_cols().to_vec();
+    let mut partition_cols = task.get_hash_cols().to_vec();
     for (key, target) in partition_cols.iter_mut().zip(types) {
         let Some(mut target) = target else {
             continue;
@@ -662,7 +662,7 @@ fn attach2_task_for_mpp_4_physical_hash_join(
         return Ok(Task::invalid_task());
     };
     if p.mpp_shuffle_join {
-        let (left_cols, right_cols) = (left.hash_cols().len(), right.hash_cols().len());
+        let (left_cols, right_cols) = (left.get_hash_cols().len(), right.get_hash_cols().len());
         if left_cols == 0 || right_cols == 0 {
             return Ok(Task::invalid_task());
         }
@@ -684,9 +684,9 @@ fn attach2_task_for_mpp_4_physical_hash_join(
     let (join_type, inner_child_idx) = (p.join_type, p.inner_child_idx);
     let (partition_type, hash_cols) = match join_type {
         LogicalJoinType::FullOuter => (MppPartitionType::Any, Vec::new()),
-        LogicalJoinType::Inner if inner_child_idx == 0 => (right.partition_type(), right.hash_cols().to_vec()),
-        LogicalJoinType::RightOuter => (right.partition_type(), right.hash_cols().to_vec()),
-        _ => (left.partition_type(), left.hash_cols().to_vec()),
+        LogicalJoinType::Inner if inner_child_idx == 0 => (right.get_partition_type(), right.get_hash_cols().to_vec()),
+        LogicalJoinType::RightOuter => (right.get_partition_type(), right.get_hash_cols().to_vec()),
+        _ => (left.get_partition_type(), left.get_hash_cols().to_vec()),
     };
     let (Some(left_plan), Some(right_plan)) = (left.plan.take(), right.plan.take()) else {
         return Err(PlanError::internal("MPP join: a child task has no plan"));
@@ -1506,7 +1506,7 @@ fn attach2_task_4_physical_expand(
 /// Go `PhysicalExpand.Attach2MPPTask` (90606ad7e57): hash partitioning
 /// survives only when every level passes every hash key through.
 fn expand_attach_2_mpp_task(p: PlanBox<PhysicalExpand>, mut mpp: Box<MppTask>) -> Task {
-    if mpp.part_tp == MppPartitionType::Hash && !mpp.hash_cols.iter().all(|key| expand_preserves_hash_key(&p, &key.col)) {
+    if mpp.part_tp == MppPartitionType::Hash && !mpp.hash_cols.iter().all(|key| preserves_hash_key(&p, &key.col)) {
         mpp.part_tp = MppPartitionType::Any;
         mpp.hash_cols.clear();
     }
@@ -1515,7 +1515,7 @@ fn expand_attach_2_mpp_task(p: PlanBox<PhysicalExpand>, mut mpp: Box<MppTask>) -
 
 /// Go `preservesHashKey`: the legacy grouping-sets Expand has no explicit
 /// per-level projections and keeps no key.
-fn expand_preserves_hash_key(
+fn preserves_hash_key(
     expand: &tidb_planner_core_operator_physicalop::expand::PhysicalExpand,
     key: &tidb_expr::column::Column,
 ) -> bool {
@@ -2127,7 +2127,7 @@ fn attach2_task_for_mpp(
         AggMppRunMode::MppScalar => {
             let prop = mpp_property(MppPartitionType::SinglePartition, Vec::new());
             let need_enforce_exchanger =
-                tidb_planner_property::need_enforce_exchanger(mpp.partition_type(), mpp.hash_cols(), &prop, None);
+                tidb_planner_property::need_enforce_exchanger(mpp.get_partition_type(), mpp.get_hash_cols(), &prop, None);
             if contains_max_min_count_agg(&p.agg_funcs) && need_enforce_exchanger {
                 // They have no partial form: one phase over one partition.
                 return match ctx.enforce_exchanger(&mpp, &prop)? {
@@ -2282,7 +2282,7 @@ fn attach2_task_4_physical_sequence(
     let Some(Task::Mpp(last)) = tasks.last() else {
         return Err(missing());
     };
-    let (partition_type, hash_cols) = (last.partition_type(), last.hash_cols.clone());
+    let (partition_type, hash_cols) = (last.get_partition_type(), last.hash_cols.clone());
     let stats_context = last.stats_context.clone();
     let mut children = Vec::with_capacity(tasks.len());
     let mut warnings = Vec::with_capacity(tasks.len());

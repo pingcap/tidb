@@ -75,7 +75,7 @@ fn datum_bits(bound: &Datum) -> u64 {
 /// Go `getPseudoRowCountBySignedIntRanges` over each range's low and high
 /// bound.
 #[must_use]
-pub fn pseudo_row_count_by_signed_int_ranges<'a>(
+pub fn get_pseudo_row_count_by_signed_int_ranges<'a>(
     ranges: impl Iterator<Item = (&'a Datum, &'a Datum)>,
     table_row_count: f64,
 ) -> f64 {
@@ -112,7 +112,7 @@ pub fn pseudo_row_count_by_signed_int_ranges<'a>(
 /// high one: Go reads a signed column's ranges here too when the first one
 /// has no low bound, and such a range is not limited by its width.
 #[must_use]
-pub fn pseudo_row_count_by_unsigned_int_ranges<'a>(
+pub fn get_pseudo_row_count_by_unsigned_int_ranges<'a>(
     ranges: impl Iterator<Item = (&'a Datum, &'a Datum)>,
     table_row_count: f64,
 ) -> f64 {
@@ -145,7 +145,7 @@ pub fn pseudo_row_count_by_unsigned_int_ranges<'a>(
 
 /// Go `getPseudoRowCountByColumnRanges` over each range's low and high bound
 /// at one column, compared under that column's collator.
-pub fn pseudo_row_count_by_column_ranges<'a>(
+pub fn get_pseudo_row_count_by_column_ranges<'a>(
     ranges: impl Iterator<Item = (&'a Datum, &'a Datum, Collation)>,
     table_row_count: f64,
 ) -> Result<f64, DatumValueError> {
@@ -174,7 +174,7 @@ pub fn pseudo_row_count_by_column_ranges<'a>(
 
 /// Go `getPseudoRowCountByIndexRanges`. `unique_columns` is Go's `colsLen`;
 /// `None` means the index is not unique.
-pub fn pseudo_row_count_by_index_ranges(
+pub fn get_pseudo_row_count_by_index_ranges(
     ranges: &[tidb_ranger::Range],
     table_row_count: f64,
     unique_columns: Option<usize>,
@@ -194,7 +194,7 @@ pub fn pseudo_row_count_by_index_ranges(
         };
         let column = equal_len.min(last);
         let bounds = (&range.low_val[column], &range.high_val[column], range.collators[column]);
-        let mut count = pseudo_row_count_by_column_ranges(std::iter::once(bounds), table_row_count)?;
+        let mut count = get_pseudo_row_count_by_column_ranges(std::iter::once(bounds), table_row_count)?;
         // Each equal column before it keeps 1/100 of the rows, "so as to
         // avoid collapsing too fast".
         for _ in 0..column {

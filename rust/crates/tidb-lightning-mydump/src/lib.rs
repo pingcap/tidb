@@ -185,7 +185,7 @@ impl ByteSet {
     }
 
     /// Go `IndexAnyByte`.
-    fn index_any(&self, s: &[u8]) -> Option<usize> {
+    fn index_any_byte(&self, s: &[u8]) -> Option<usize> {
         s.iter().position(|&c| self.contains(c))
     }
 }
@@ -809,7 +809,7 @@ impl CsvParser {
     fn read_until(&mut self, chars: ByteSet, output: &mut Vec<u8>) -> (u8, Option<CsvError>) {
         let begin = output.len();
         loop {
-            if let Some(index) = chars.index_any(self.rest()) {
+            if let Some(index) = chars.index_any_byte(self.rest()) {
                 output.extend_from_slice(&self.rest()[..index]);
                 self.start += index;
                 self.pos += (output.len() - begin) as i64;

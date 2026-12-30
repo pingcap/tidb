@@ -267,7 +267,7 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
         })
     }
 
-    fn gen_brief_plan(
+    fn gen_brief_plan_with_sctx(
         &mut self,
         stmt: &tidb_ast::Stmt,
     ) -> Result<(String, String, Vec<Vec<String>>), tidb_driver_error::DriverError> {

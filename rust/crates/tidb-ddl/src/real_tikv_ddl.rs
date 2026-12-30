@@ -1199,7 +1199,7 @@ fn handle_job_done(
     job_done: Option<&JobDoneCh>,
     started: std::time::Instant,
 ) {
-    if let Err(error) = add_index_reorg::clean_ddl_reorg_handles(schema_state.worker.sess_pool.as_ref(), job.id) {
+    if let Err(error) = add_index_reorg::cleanup_ddl_reorg_handles(schema_state.worker.sess_pool.as_ref(), job.id) {
         tidb_ddl_logutil::ddl_logger().warn(
             "Failed removing the DDL reorg entry in tidb_ddl_reorg",
             &[tidb_log::Field::string("job", job.to_string()), zap_error(error)],

@@ -131,7 +131,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         Some(self.store().cluster_id())
     }
 
-    fn table_is_empty(&self, table: &tidb_model::TableInfo) -> Result<bool, String> {
+    fn check_import_into_table_is_empty(&self, table: &tidb_model::TableInfo) -> Result<bool, String> {
         let mut mocked = None;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/checkImportIntoTableIsEmpty", |val| {
             mocked = match val.as_string().as_deref() {
@@ -188,7 +188,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         ))
     }
 
-    fn max_node_count_by_stores(&self) -> usize {
+    fn calc_max_node_count_by_stores_num(&self) -> usize {
         match self.store().get_all_stores(false) {
             Ok(stores) => (stores.len() / 3).max(3),
             Err(error) => {

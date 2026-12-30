@@ -2286,7 +2286,7 @@ fn materialized_view_service_automatic_refresh_and_purge() {
         "create materialized view mv_service (a, s, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t_mvs group by a",
         "insert into t_mvs values (2, 20)",
     ]);
-    let svc = stack.factory.mv_service();
+    let svc = stack.factory.get_mv_service();
     svc.set_task_backpressure_config(tidb_mvservice::TaskBackpressureConfig::default()).unwrap();
     mv_setup(&mut root, &["set global tidb_mview_task_max=4", "set global tidb_mview_task_refresh_ratio=0.75"]);
     assert_eq!(svc.get_refresh_task_concurrency_ratio(), 0.75);
@@ -2318,7 +2318,7 @@ fn materialized_view_service_automatic_refresh_and_purge() {
 fn materialized_view_service_history_gc() {
     let (stack, _users, mut root) = go_master_mview_stack();
     mv_setup(&mut root, &["use test", "set tidb_mview_enable = ON"]);
-    let svc = stack.factory.mv_service();
+    let svc = stack.factory.get_mv_service();
     // Schedule GC soon, then verify the SQL callbacks replace both retention
     // settings without delaying that already scheduled run.
     svc.set_mview_refresh_hist_retention(1_000_000).unwrap();
@@ -2454,7 +2454,7 @@ fn materialized_view_service_mlog_analyze() {
     mv_setup(&mut root, &["insert into t_mvs_analyze values (1), (2)"]);
     stack.factory.dump_stats_delta_to_kv(true, &[]).expect("the delta flush succeeds");
     root.update_stats_cache().expect("statsHandle.Update");
-    stack.factory.mv_service().set_task_backpressure_config(tidb_mvservice::TaskBackpressureConfig::default()).unwrap();
+    stack.factory.get_mv_service().set_task_backpressure_config(tidb_mvservice::TaskBackpressureConfig::default()).unwrap();
     let _service = stack.factory.start_mv_service().unwrap();
     eventually_answers(
         &mut root,

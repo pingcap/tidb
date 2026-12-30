@@ -97,7 +97,7 @@ impl SelectedLockKeys {
     }
 
     /// Go `IsPessimisticReadConsistency` for this attempt's transaction.
-    pub fn read_committed(&self) -> bool {
+    pub fn is_pessimistic_read_consistency(&self) -> bool {
         self.read_committed
     }
 

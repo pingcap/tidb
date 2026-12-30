@@ -360,7 +360,7 @@ pub(crate) fn replacement_parts(bytes: &[u8]) -> Vec<ReplacementPart> {
 
 /// Go `copyReplacement`: `capture` answers the bytes of a group, or `None`
 /// for a group the pattern does not have.
-fn render_replacement<'a>(
+fn copy_replacement<'a>(
     output: &mut Vec<u8>,
     matched: &'a [u8],
     capture: impl Fn(usize) -> Option<&'a [u8]>,
@@ -423,7 +423,7 @@ fn replace_iter(
     for matched in matches.skip(skip).take(count) {
         output.extend_from_slice(subject.source(copied_until..matched.start));
         copied_until = matched.end;
-        render_replacement(&mut output, subject.source(matched), |_| None, parts)?;
+        copy_replacement(&mut output, subject.source(matched), |_| None, parts)?;
     }
     output.extend_from_slice(subject.source(copied_until..subject.text.len()));
     Ok(output)
@@ -464,7 +464,7 @@ fn replace_captures(
         }
         output.extend_from_slice(subject.source(copied_until..matched.start()));
         copied_until = matched.end();
-        render_replacement(
+        copy_replacement(
             &mut output,
             subject.source(matched.range()),
             |group| locations.get(group).map(|(lo, hi)| subject.source(lo..hi)),
