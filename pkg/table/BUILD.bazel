@@ -54,7 +54,7 @@ go_test(
     embed = [":table"],
     flaky = True,
     race = "on",
-    shard_count = 11,
+    shard_count = 12,
     deps = [
         "//pkg/errctx",
         "//pkg/errno",
@@ -68,6 +68,7 @@ go_test(
         "//pkg/sessionctx/stmtctx",
         "//pkg/testkit/testsetup",
         "//pkg/types",
+        "//pkg/util/chunk",
         "//pkg/util/collate",
         "//pkg/util/mock",
         "@com_github_stretchr_testify//require",

@@ -30,7 +30,7 @@ func (e *defaultEvaluator) run(ctx EvalContext, vecEnabled bool, input, output *
 	if e.vectorizable {
 		for i := range e.outputIdxes {
 			if vecEnabled && e.exprs[i].Vectorized() {
-				if err := evalOneVec(ctx, e.exprs[i], input, output, e.outputIdxes[i]); err != nil {
+				if err := EvalOneVec(ctx, e.exprs[i], input, output, e.outputIdxes[i]); err != nil {
 					return err
 				}
 				continue

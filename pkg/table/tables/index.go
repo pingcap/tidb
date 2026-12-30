@@ -16,6 +16,7 @@ package tables
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -56,6 +57,7 @@ type indexPartialCondition struct {
 
 // index is the data structure for index data in the KV store.
 type index struct {
+	mvColIdx int
 	idxInfo  *model.IndexInfo
 	tblInfo  *model.TableInfo
 	phyTblID int64
@@ -90,10 +92,33 @@ func newIndex(physicalID int64, tblInfo *model.TableInfo, indexInfo *model.Index
 		phyTblID: physicalID,
 		encoder:  codec.NewEncoder(useNewCollate),
 	}
+	if indexInfo.MVIndex {
+		mvColIdx, err := findMVColIdx(tblInfo, indexInfo)
+		if err != nil {
+			return nil, err
+		}
+		idx.mvColIdx = mvColIdx
+	}
 	if err := idx.initPartialCondition(); err != nil {
 		return nil, err
 	}
 	return idx, nil
+}
+
+func findMVColIdx(tblInfo *model.TableInfo, indexInfo *model.IndexInfo) (int, error) {
+	mvColIdx := -1
+	for i, col := range indexInfo.Columns {
+		if tblInfo.Columns[col.Offset].FieldType.IsArray() {
+			if mvColIdx >= 0 {
+				return -1, errors.New("more than one multi-valued key part per index")
+			}
+			mvColIdx = i
+		}
+	}
+	if mvColIdx < 0 {
+		return -1, errors.New("multi-valued index missing array column")
+	}
+	return mvColIdx, nil
 }
 
 func (c *index) initPartialCondition() error {
@@ -214,46 +239,62 @@ func (c *index) getIndexedValue(indexedValues []types.Datum) [][]types.Datum {
 		return [][]types.Datum{indexedValues}
 	}
 
-	vals := make([][]types.Datum, 0, 16)
-	jsonIdx := 0
-	jsonIsNull := false
-	existsVals := make(map[string]struct{})
-	var buf []byte
-	for !jsonIsNull {
-		val := make([]types.Datum, 0, len(indexedValues))
-		for i, v := range indexedValues {
-			if !c.tblInfo.Columns[c.idxInfo.Columns[i].Offset].FieldType.IsArray() {
-				val = append(val, v)
-			} else {
-				// if the datum type is not JSON, it must come from cleanup index.
-				if v.IsNull() || v.Kind() != types.KindMysqlJSON {
-					val = append(val, v)
-					jsonIsNull = true
-					continue
-				}
-				elemCount := v.GetMysqlJSON().GetElemCount()
-				for {
-					// JSON cannot be indexed, if the value is JSON type, it must be multi-valued index.
-					if jsonIdx >= elemCount {
-						goto out
-					}
-					binaryJSON := v.GetMysqlJSON().ArrayGetElem(jsonIdx)
-					jsonIdx++
-					buf = buf[:0]
-					key := string(binaryJSON.HashValue(buf))
-					if _, exists := existsVals[key]; exists {
-						continue
-					}
-					existsVals[key] = struct{}{}
-					val = append(val, types.NewDatum(binaryJSON.GetValue()))
-					break
-				}
-			}
-		}
-		vals = append(vals, val)
+	v := indexedValues[c.mvColIdx]
+	if v.Kind() != types.KindMysqlJSON {
+		// SQL NULL or a scalar from index cleanup. Keep prefix truncation
+		// from modifying the caller's fixed columns.
+		return [][]types.Datum{slices.Clone(indexedValues)}
 	}
-out:
-	return vals
+	array := v.GetMysqlJSON()
+	n := array.GetElemCount()
+	if n == 0 {
+		return nil
+	}
+	rows := make([][]types.Datum, 0, n)
+	width := len(indexedValues)
+	slab := make([]types.Datum, n*width)
+	var seen map[string]struct{}
+	if n > 1 {
+		seen = make(map[string]struct{}, n)
+	}
+	var buf []byte
+	for i := range n {
+		elem := array.ArrayGetElem(i)
+		if n > 1 {
+			// Different JSON numeric types can have equal hash encodings.
+			buf = elem.HashValue(buf[:0])
+			if _, ok := seen[string(buf)]; ok {
+				continue
+			}
+			seen[string(buf)] = struct{}{}
+		}
+		row := slab[:width:width]
+		slab = slab[width:]
+		copy(row, indexedValues)
+		row[c.mvColIdx] = datumFromBinaryJSON(elem)
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// Match types.NewDatum(bj.GetValue()), including byte slices for JSON strings.
+func datumFromBinaryJSON(bj types.BinaryJSON) types.Datum {
+	switch bj.TypeCode {
+	case types.JSONTypeCodeInt64:
+		return types.NewIntDatum(bj.GetInt64())
+	case types.JSONTypeCodeUint64:
+		return types.NewUintDatum(bj.GetUint64())
+	case types.JSONTypeCodeFloat64:
+		return types.NewFloat64Datum(bj.GetFloat64())
+	case types.JSONTypeCodeString:
+		return types.NewBytesDatum(bj.GetString())
+	case types.JSONTypeCodeDate, types.JSONTypeCodeDatetime:
+		return types.NewTimeDatum(bj.GetTime())
+	case types.JSONTypeCodeDuration:
+		return types.NewDurationDatum(bj.GetDuration())
+	default:
+		return types.NewDatum(bj.GetValue())
+	}
 }
 
 // MeetPartialCondition checks whether the row meets the partial index condition of the index.

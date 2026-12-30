@@ -106,7 +106,8 @@ func VectorizedExecute(ctx EvalContext, exprs []Expression, iterator *chunk.Iter
 	return nil
 }
 
-func evalOneVec(ctx EvalContext, expr Expression, input *chunk.Chunk, output *chunk.Chunk, colIdx int) error {
+// EvalOneVec evaluates expr over input and stores the result in output column colIdx.
+func EvalOneVec(ctx EvalContext, expr Expression, input *chunk.Chunk, output *chunk.Chunk, colIdx int) error {
 	ft := expr.GetType(ctx)
 	result := output.Column(colIdx)
 	switch ft.EvalType() {
