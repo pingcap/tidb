@@ -5734,7 +5734,7 @@ func (e *executor) createPrimaryKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 	}
 
 	indexName = ast.NewCIStr(mysql.PrimaryKeyName)
-	if indexInfo := t.Meta().FindIndexByName(indexName.L); indexInfo != nil ||
+	if indexInfo := t.Meta().FindIndexByName(indexName.L); (indexInfo != nil && !bctx.isReplacingIndex(indexInfo)) ||
 		// If the table's PKIsHandle is true, it also means that this table has a primary key.
 		t.Meta().PKIsHandle {
 		return infoschema.ErrMultiplePriKey
@@ -5828,7 +5828,7 @@ func (e *executor) createPrimaryKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 	return errors.Trace(err)
 }
 
-func checkIndexNameAndColumns(ctx *metabuild.Context, t table.Table, indexName ast.CIStr,
+func checkIndexNameAndColumns(bctx *multiSchemaBuildCtx, ctx *metabuild.Context, t table.Table, indexName ast.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, columnarIndexType model.ColumnarIndexType, ifNotExists bool) (ast.CIStr, []*model.ColumnInfo, error) {
 	// Deal with anonymous index.
 	if len(indexName.L) == 0 {
@@ -5840,7 +5840,7 @@ func checkIndexNameAndColumns(ctx *metabuild.Context, t table.Table, indexName a
 	}
 
 	var err error
-	if indexInfo := t.Meta().FindIndexByName(indexName.L); indexInfo != nil {
+	if indexInfo := t.Meta().FindIndexByName(indexName.L); indexInfo != nil && !bctx.isReplacingIndex(indexInfo) {
 		if indexInfo.State != model.StatePublic {
 			// NOTE: explicit error message. See issue #18363.
 			err = dbterror.ErrDupKeyName.GenWithStack("index already exist %s; "+
@@ -5925,7 +5925,7 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	}
 
 	metaBuildCtx := NewMetaBuildContextWithSctx(ctx)
-	indexName, _, err = checkIndexNameAndColumns(metaBuildCtx, t, indexName, indexPartSpecifications, columnarIndexType, ifNotExists)
+	indexName, _, err = checkIndexNameAndColumns(nil, metaBuildCtx, t, indexName, indexPartSpecifications, columnarIndexType, ifNotExists)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -6083,7 +6083,7 @@ func (e *executor) createIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context
 	}
 
 	metaBuildCtx := NewMetaBuildContextWithSctx(ctx)
-	indexName, hiddenCols, err := checkIndexNameAndColumns(metaBuildCtx, t, indexName, indexPartSpecifications, model.ColumnarIndexTypeNA, ifNotExists)
+	indexName, hiddenCols, err := checkIndexNameAndColumns(bctx, metaBuildCtx, t, indexName, indexPartSpecifications, model.ColumnarIndexTypeNA, ifNotExists)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -6548,7 +6548,7 @@ func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 		return err
 	}
 
-	if !ctx.GetSessionVars().InRestrictedSQL && ctx.GetSessionVars().PrimaryKeyRequired && isPK {
+	if !ctx.GetSessionVars().InRestrictedSQL && ctx.GetSessionVars().PrimaryKeyRequired && isPK && !bctx.isReplacingIndex(indexInfo) {
 		return infoschema.ErrTableWithoutPrimaryKey
 	}
 

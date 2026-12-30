@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -208,6 +209,21 @@ func TestMultiSchemaPlannerExpressionProjection(t *testing.T) {
 	require.Equal(t, 1, tbl.Indices[1].Columns[0].Offset)
 	require.True(t, tbl.Indices[1].Unique)
 	require.NoError(t, checkInvisibleIndexOnPK(tbl))
+}
+
+func TestMultiSchemaReplacementDuplicateError(t *testing.T) {
+	tbl := &model.TableInfo{Name: ast.NewCIStr("t")}
+	indexes := []*model.IndexInfo{{Name: ast.NewCIStr("j")}, {Name: ast.NewCIStr("_msc_1_2")}}
+	args := []*model.IndexArg{{IndexName: ast.NewCIStr("j")}, {IndexName: ast.NewCIStr("ix")}}
+	for _, prefix := range []string{"", "t."} {
+		err := kv.GenKeyExistsErr([]string{"_msc_1_2"}, prefix+"_msc_1_2")
+		data, marshalErr := toTError(err).MarshalJSON()
+		require.NoError(t, marshalErr)
+		restored := *kv.ErrKeyExists
+		require.NoError(t, restored.UnmarshalJSON(data))
+		got := replacementDuplicateError(&restored, tbl, indexes, args)
+		require.EqualError(t, got, kv.GenKeyExistsErr([]string{"_msc_1_2"}, prefix+"ix").Error())
+	}
 }
 
 func TestMultiSchemaPlannerMixedIndexPublication(t *testing.T) {

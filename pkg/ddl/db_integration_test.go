@@ -135,9 +135,11 @@ func testMultiSchemaGlobalIndexRollback(t *testing.T) {
 	ddlutil.EmulatorGCDisable()
 	defer ddlutil.EmulatorGCEnable()
 
-	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t(p int not null, b int) partition by hash(p) partitions 2")
+	defer tk.MustExec("drop table t")
 	tk.MustExec("insert into t values (1,10),(1,20)")
 	tbl := external.GetTableByName(t, tk, "test", "t").Meta()
 	// gi is the first index allocated by the ALTER.

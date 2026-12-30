@@ -1059,6 +1059,13 @@ func (sub *SubJob) ToProxyJob(parentJob *Job, seq int) Job {
 		reorgMeta.Stage = sub.ReorgStage
 		reorgMeta.AnalyzeState = sub.AnalyzeState
 	}
+	msc := &MultiSchemaInfo{
+		Revertible: sub.Revertible,
+		Seq:        int32(seq),
+	}
+	if parentJob.MultiSchemaInfo != nil {
+		msc.ReplacedIndexes = parentJob.MultiSchemaInfo.ReplacedIndexes
+	}
 	return Job{
 		Version:             parentJob.Version,
 		ID:                  parentJob.ID,
@@ -1083,7 +1090,7 @@ func (sub *SubJob) ToProxyJob(parentJob *Job, seq int) Job {
 		Query:               parentJob.Query,
 		BinlogInfo:          parentJob.BinlogInfo,
 		ReorgMeta:           reorgMeta,
-		MultiSchemaInfo:     &MultiSchemaInfo{Revertible: sub.Revertible, Seq: int32(seq)},
+		MultiSchemaInfo:     msc,
 		Priority:            parentJob.Priority,
 		SeqNum:              parentJob.SeqNum,
 		Charset:             parentJob.Charset,
@@ -1137,6 +1144,10 @@ func (sub *SubJob) Clone() *SubJob {
 
 // MultiSchemaInfo keeps some information for multi schema change.
 type MultiSchemaInfo struct {
+	// ReplacedIndexes pins each reused index name to the original physical ID
+	// across owner retries, merged adds, and commit-batch publication.
+	ReplacedIndexes map[string]int64 `json:"replaced_indexes,omitempty"`
+
 	SubJobs    []*SubJob `json:"sub_jobs"`
 	Revertible bool      `json:"revertible"`
 	Seq        int32     `json:"seq"`

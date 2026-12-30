@@ -19,6 +19,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -70,7 +71,6 @@ const (
 	// For RENAME COLUMN b TO x, ADD INDEX ix(x), the owner backfills ix using b before publishing x.
 	mscEdgeUseBeforeRename
 	// DROP INDEX ix must release the name before ADD INDEX ix(a) claims it.
-	// checkCapabilities currently rejects this combination.
 	mscEdgeReleaseBeforeClaim
 	// mscEdgeOrder orders execution and collection without additional capability checks.
 	mscEdgeOrder
@@ -334,10 +334,12 @@ func (p *multiSchemaPlanner) bindReferences() {
 			c := s.Constraint
 			switch c.Tp {
 			case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex:
-				if c.IfNotExists && p.origTable.FindIndexByName(ast.NewCIStr(c.Name).L) != nil {
+				name := ast.NewCIStr(c.Name)
+				key, exists := p.origNames[mscNameSlot{mscObjIndex, name.L}]
+				if c.IfNotExists && exists && !p.objects[key].dropped {
 					continue
 				}
-				p.add(n, mscObjIndex, ast.NewCIStr(c.Name))
+				p.add(n, mscObjIndex, name)
 			case ast.ConstraintPrimaryKey:
 				p.add(n, mscObjIndex, ast.NewCIStr(mysql.PrimaryKeyName))
 			}
@@ -440,12 +442,14 @@ func (p *multiSchemaPlanner) buildGraph() error {
 			if dropPK != nil && (dropPK.spec.Tp == ast.AlterTableDropPrimaryKey || dropPK.spec.Tp == ast.AlterTableDropIndex) {
 				p.edges = append(p.edges, mscEdge{dropPK.id, n.id, mscEdgeOrder})
 			}
-		case ast.AlterTableDropColumn, ast.AlterTableDropIndex, ast.AlterTableDropPrimaryKey:
+		case ast.AlterTableDropColumn:
 			for _, id := range dropForeignKeys {
 				p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeOrder})
 			}
 		case ast.AlterTableOption:
 			prevCharset = p.orderCharsetOption(n, prevCharset, columnDefinitions)
+		case ast.AlterTableDropIndex, ast.AlterTableDropPrimaryKey:
+			p.orderDropIndex(n, dropForeignKeys, releases)
 		}
 		for _, key := range n.reads {
 			w := writers[key]
@@ -511,6 +515,24 @@ func (p *multiSchemaPlanner) orderCharsetOption(n, prevCharset *mscNode, columnD
 		}
 	}
 	return n
+}
+
+func (p *multiSchemaPlanner) orderDropIndex(n *mscNode, dropForeignKeys []int, releases map[mscNameSlot]*mscNode) {
+	// The owner checks remaining foreign keys when the index drop starts.
+	for _, id := range dropForeignKeys {
+		p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeOrder})
+	}
+	// DROP COLUMN also transitions single-column indexes. Let the
+	// explicit DROP own the first transition and finish cleanup first.
+	for _, key := range n.writes {
+		idx := p.origTable.FindIndexByID(key.id)
+		for _, col := range idx.Columns {
+			drop := releases[mscNameSlot{mscObjColumn, col.Name.L}]
+			if drop != nil && drop.spec.Tp == ast.AlterTableDropColumn {
+				p.edges = append(p.edges, mscEdge{n.id, drop.id, mscEdgeOrder})
+			}
+		}
+	}
 }
 
 var unsupportedMultiSchemaSpecActions = map[ast.AlterTableType]model.ActionType{
@@ -629,6 +651,18 @@ func (p *multiSchemaPlanner) checkSpecCapability(s *ast.AlterTableSpec) error {
 	return nil
 }
 
+// Unsupported multi-schema changes include:
+//   - New or renamed VIRTUAL/STORED generated columns as dependency producers or
+//     consumers. Online DML evaluates only StatePublic generated columns.
+//   - MODIFY/CHANGE COLUMN with dependent indexes or constraints, same-name column
+//     DROP + ADD, and CONVERT TO that changes a newly indexed column.
+//   - Clustered primary key replacements or dependencies, same-name replacement
+//     of one expression index with another, and index expressions or partial
+//     index predicates that reference new or renamed columns.
+//   - Dependent FOREIGN KEY or CHECK constraints and inline constraints on a
+//     dependent new column.
+//   - Statement-level exclusions in checkSpecCapability, including partition
+//     operations, TTL, placement, masking and affinity policies, and hypothetical indexes.
 func (p *multiSchemaPlanner) checkCapabilities() error {
 	for _, n := range p.nodes {
 		if err := p.checkSpecCapability(n.spec); err != nil {
@@ -642,11 +676,13 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 			continue
 		case mscEdgeReleaseBeforeClaim:
 			slot := p.nodes[edge.to].nameClaims[0]
-			if slot.kind == mscObjIndex {
-				return dbterror.ErrDupKeyName.GenWithStackByArgs(slot.name)
+			if slot.kind != mscObjIndex {
+				// CHANGE and RENAME validate the target against the original table.
+				return infoschema.ErrColumnExists.GenWithStackByArgs(slot.name)
 			}
-			// CHANGE and RENAME validate the target against the original table.
-			return infoschema.ErrColumnExists.GenWithStackByArgs(slot.name)
+			if err := p.checkIndexReplacement(slot.name, from, to); err != nil {
+				return err
+			}
 		case mscEdgeCreateBeforeUse:
 			if err := checkDependentColumn(from); err != nil {
 				return err
@@ -666,6 +702,27 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func (p *multiSchemaPlanner) checkIndexReplacement(name string, from, to *ast.AlterTableSpec) error {
+	if (from.Tp != ast.AlterTableDropIndex && from.Tp != ast.AlterTableDropPrimaryKey) || to.Tp != ast.AlterTableAddConstraint {
+		return dbterror.ErrDupKeyName.GenWithStackByArgs(name)
+	}
+	old := p.origTable.FindIndexByName(name)
+	// RENAME INDEX identifies hidden columns by their embedded index name.
+	oldIsExpr := slices.ContainsFunc(old.Columns, func(col *model.IndexColumn) bool {
+		return p.origTable.Columns[col.Offset].Hidden
+	})
+	newIsExpr := slices.ContainsFunc(to.Constraint.Keys, func(part *ast.IndexPartSpecification) bool {
+		return part.Expr != nil
+	})
+	if oldIsExpr && newIsExpr {
+		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("same-name expression index replacement")
+	}
+	if old.IsColumnarIndex() || old.Primary != (to.Constraint.Tp == ast.ConstraintPrimaryKey) {
+		return dbterror.ErrDupKeyName.GenWithStackByArgs(name)
 	}
 	return nil
 }
@@ -797,6 +854,7 @@ type multiSchemaBuildCtx struct {
 
 func newMultiSchemaBuildCtx(p *multiSchemaPlanner) *multiSchemaBuildCtx {
 	info := model.NewMultiSchemaInfo()
+	info.ReplacedIndexes = make(map[string]int64)
 	return &multiSchemaBuildCtx{
 		planner: p,
 		info:    info,
@@ -809,6 +867,23 @@ func (p *multiSchemaPlanner) execute(ctx context.Context, e *executor, sctx sess
 		return err
 	}
 	b := newMultiSchemaBuildCtx(p)
+	for _, edge := range p.edges {
+		if edge.kind == mscEdgeReleaseBeforeClaim {
+			slot := p.nodes[edge.to].nameClaims[0]
+			b.info.ReplacedIndexes[slot.name] = p.origNames[slot].id
+		}
+	}
+	if len(b.info.ReplacedIndexes) > 0 && e.serverStateSyncer != nil {
+		// Older DDL owners do not resolve ReplacedIndexes by ID during DROP cleanup.
+		// Read live state because the submitting node's upgrade cache can be stale.
+		stateInfo, err := e.serverStateSyncer.GetGlobalState(e.ctx)
+		if err != nil {
+			return err
+		}
+		if stateInfo.State == serverstate.StateUpgrading {
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("same-name index replacement during upgrade")
+		}
+	}
 	specs := make([]*ast.AlterTableSpec, len(order))
 	for i, n := range order {
 		specs[i] = n.spec
@@ -826,6 +901,14 @@ func (p *multiSchemaPlanner) execute(ctx context.Context, e *executor, sctx sess
 		return err
 	}
 	return e.submitMultiSchemaChange(sctx, ident, b.info, p)
+}
+
+func (b *multiSchemaBuildCtx) isReplacingIndex(idx *model.IndexInfo) bool {
+	if b == nil || idx == nil {
+		return false
+	}
+	id := b.info.ReplacedIndexes[idx.Name.L]
+	return id != 0 && id == idx.ID
 }
 
 type multiSchemaColumnTable struct {
