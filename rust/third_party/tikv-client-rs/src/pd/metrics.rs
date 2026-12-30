@@ -48,12 +48,7 @@ impl WrappedCollector {
             .collect::<prometheus::Result<Vec<_>>>()?;
         let labels = labels
             .iter()
-            .map(|(name, value)| {
-                let mut pair = LabelPair::default();
-                pair.set_name(name.clone());
-                pair.set_value(value.clone());
-                pair
-            })
+            .map(|(name, value)| crate::metrics::label_pair(name, value))
             .collect();
         Ok(Self { inner, labels, descs })
     }

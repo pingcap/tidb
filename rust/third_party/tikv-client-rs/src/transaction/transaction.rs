@@ -1260,17 +1260,7 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
     );
     match result {
         Ok(response) if response.is_clean() => {
-            // client-go `replicaSelector.onSendSuccess`.
-            if !store.forwarded_host.is_empty() {
-                if let Some(proxy_store_id) = store.physical_store_id {
-                    crate::go::block_on(
-                        rpc.record_forwarding_proxy(store.region_with_leader.ver_id(), proxy_store_id),
-                    );
-                }
-            }
-            if let Some(leader) = store.successful_forced_leader_peer() {
-                crate::go::block_on(rpc.switch_leader(store.region_with_leader.ver_id(), leader));
-            }
+            crate::go::block_on(store.on_send_success(&**rpc));
             FirstLock::Clean(response.into_pessimistic_lock(), shard)
         }
         result => {
@@ -10058,8 +10048,7 @@ impl<PdC: PdClient> Committer<PdC> {
         }
         crate::stats::observe_committer_regions("2pc_commit", internal, regions);
         keys.sort_unstable();
-        let limit = if crate::util::eval_failpoint_async("twoPCRequestBatchSizeLimit", crate::util::FailpointValue).await.ok().flatten().is_some() { 1 }
-            else { crate::kv::TXN_COMMIT_BATCH_SIZE.load(atomic::Ordering::Relaxed) };
+        let limit = super::requests::two_pc_batch_size();
         let mut start = 0;
         let mut size = 0_u64;
         let mut holds_primary = false;

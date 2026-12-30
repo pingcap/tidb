@@ -559,10 +559,56 @@ impl SummaryValue {
 }
 
 /// What a metric counts, as a registry exports it.
-trait MetricValue {
+pub trait MetricValue {
+    /// The type of the metric's family.
     const TYPE: MetricType;
 
+    /// Writes the value into `metric`.
     fn write(&self, metric: &mut Metric);
+}
+
+impl<V: MetricValue> MetricValue for &V {
+    const TYPE: MetricType = V::TYPE;
+
+    fn write(&self, metric: &mut Metric) {
+        (**self).write(metric);
+    }
+}
+
+/// Go `prometheus.MustNewConstMetric(.., prometheus.CounterValue, value, ..)`.
+#[derive(Clone, Copy, Debug)]
+pub struct ConstCounter(pub f64);
+
+impl MetricValue for ConstCounter {
+    const TYPE: MetricType = MetricType::COUNTER;
+
+    fn write(&self, metric: &mut Metric) {
+        let mut counter = prometheus::proto::Counter::default();
+        counter.set_value(self.0);
+        metric.set_counter(counter);
+    }
+}
+
+/// Go `prometheus.MustNewConstMetric(.., prometheus.GaugeValue, value, ..)`.
+#[derive(Clone, Copy, Debug)]
+pub struct ConstGauge(pub f64);
+
+impl MetricValue for ConstGauge {
+    const TYPE: MetricType = MetricType::GAUGE;
+
+    fn write(&self, metric: &mut Metric) {
+        let mut gauge = prometheus::proto::Gauge::default();
+        gauge.set_value(self.0);
+        metric.set_gauge(gauge);
+    }
+}
+
+/// One label of a metric.
+pub fn label_pair(name: impl Into<String>, value: impl Into<String>) -> LabelPair {
+    let mut pair = LabelPair::default();
+    pair.set_name(name.into());
+    pair.set_value(value.into());
+    pair
 }
 
 impl MetricValue for SummaryValue {
@@ -578,9 +624,9 @@ impl MetricValue for SummaryValue {
 }
 
 /// The metrics of `desc`: one for the variable-label values of each of `children`.
-fn metric_family<'a, V: MetricValue + 'a>(
+pub fn metric_family<'a, V: MetricValue>(
     desc: &Desc,
-    children: impl IntoIterator<Item = (&'a [String], &'a Arc<V>)>,
+    children: impl IntoIterator<Item = (&'a [String], V)>,
 ) -> MetricFamily {
     let mut family = MetricFamily::default();
     family.set_name(desc.fq_name.clone());
@@ -588,12 +634,7 @@ fn metric_family<'a, V: MetricValue + 'a>(
     family.set_field_type(V::TYPE);
     for (values, value) in children {
         let mut labels = desc.const_label_pairs.clone();
-        labels.extend(desc.variable_labels.iter().zip(values).map(|(name, value)| {
-            let mut pair = LabelPair::default();
-            pair.set_name(name.to_owned());
-            pair.set_value(value.to_owned());
-            pair
-        }));
+        labels.extend(desc.variable_labels.iter().zip(values).map(|(name, value)| label_pair(name, value)));
         labels.sort();
         let mut metric = Metric::default();
         metric.set_label(labels.into());
@@ -664,7 +705,7 @@ impl<V: MetricValue> MetricVec<V> {
         if children.is_empty() {
             return Vec::new();
         }
-        vec![metric_family(&self.desc, children.iter().map(|(values, value)| (values.as_slice(), value)))]
+        vec![metric_family(&self.desc, children.iter().map(|(values, value)| (values.as_slice(), &**value)))]
     }
 }
 
@@ -679,7 +720,8 @@ pub struct SummaryVec {
 }
 
 impl SummaryVec {
-    fn new(opts: Opts, variable_labels: &[&str]) -> prometheus::Result<Self> {
+    /// Creates a new summary vector.
+    pub fn new(opts: Opts, variable_labels: &[&str]) -> prometheus::Result<Self> {
         Ok(Self { inner: MetricVec::new(opts, variable_labels)? })
     }
 
@@ -909,7 +951,7 @@ impl Collector for ShardedHistogram {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        self.desc.as_deref().map(|desc| metric_family(desc, [(&[][..], &self.state)])).into_iter().collect()
+        self.desc.as_deref().map(|desc| metric_family(desc, [(&[][..], &*self.state)])).into_iter().collect()
     }
 }
 
@@ -985,9 +1027,7 @@ impl MetricValue for ShardedCounterValue {
     const TYPE: MetricType = MetricType::COUNTER;
 
     fn write(&self, metric: &mut Metric) {
-        let mut counter = prometheus::proto::Counter::default();
-        counter.set_value(self.get() as f64);
-        metric.set_counter(counter);
+        ConstCounter(self.get() as f64).write(metric);
     }
 }
 
@@ -1031,7 +1071,7 @@ impl Collector for ShardedCounter {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        self.desc.as_deref().map(|desc| metric_family(desc, [(&[][..], &self.state)])).into_iter().collect()
+        self.desc.as_deref().map(|desc| metric_family(desc, [(&[][..], &*self.state)])).into_iter().collect()
     }
 }
 

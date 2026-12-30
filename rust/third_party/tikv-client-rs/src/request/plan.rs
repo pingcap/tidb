@@ -2842,23 +2842,15 @@ where
         if async_send {
             count_async_send_req(&result);
         }
-        let mut response = match result {
+        let response = match result {
             Ok(response) if !response.has_region_error() => response,
             result => {
                 return ShardFirst::Answered(FirstAttempt { region_store, result, hints: None, started_at, attempt_token });
             }
         };
         crate::stats::observe_send_req_ctx(1, stale_read);
-        if !backoff.answers_whole_response() {
-            if let Some(errors) = response.key_errors() {
-                return ShardFirst::Done(Ok(vec![Err(Error::MultipleKeyErrors(errors))]));
-            }
-        }
-        // client-go `replicaSelector.onSendSuccess`.
-        if let Some(leader) = region_store.successful_forced_leader_peer() {
-            crate::go::block_on(pd_client.switch_leader(region_store.region_with_leader.ver_id(), leader));
-        }
-        ShardFirst::Done(Ok(vec![Ok(response)]))
+        crate::go::block_on(region_store.on_send_success(&**pd_client));
+        ShardFirst::Done(Ok(vec![Self::answer(backoff, response)]))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3302,16 +3294,7 @@ where
         // its send error handled; a region error is the next pass's.
         drop(attempt_token);
 
-        let key_errors = if backoff.answers_whole_response() {
-            None
-        } else {
-            resp.key_errors()
-        };
-        if let Some(e) = key_errors {
-            ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Err(
-                Error::MultipleKeyErrors(e),
-            )])))
-        } else if let Some(e) = resp.region_error() {
+        if let Some(e) = resp.region_error() {
             // client-go `RegionRequestSender.onRegionError`: its span becomes
             // the Backoffer's ctx, so its backoff, its cache loads and the
             // retry that follows report under it.
@@ -3631,28 +3614,20 @@ where
                 }
             }
         } else {
-            if !region_store.forwarded_host.is_empty() {
-                if let Some(proxy_store_id) = region_store.physical_store_id {
-                    pd_client
-                        .record_forwarding_proxy(
-                            region_store.region_with_leader.ver_id(),
-                            proxy_store_id,
-                        )
-                        .await;
-                }
-            }
-            if let Some(leader) = region_store.successful_forced_leader_peer() {
-                // Source `onSendSuccess` updates its cached working leader
-                // after a forced follower leader-read succeeds. Cache update
-                // failure is advisory and must not turn a successful user RPC
-                // into an error.
-                // client-go logs nothing here.
-                pd_client
-                    .switch_leader(region_store.region_with_leader.ver_id(), leader)
-                    .await;
-            }
-            ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Ok(resp)])))
+            region_store.on_send_success(&**pd_client).await;
+            ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Self::answer(backoff, resp)])))
         }
+    }
+
+    /// What a response without a region error is to the caller: its key
+    /// errors, unless the caller reads those itself.
+    fn answer(backoff: &R, mut response: P::Result) -> Result<P::Result> {
+        if !backoff.answers_whole_response() {
+            if let Some(errors) = response.key_errors() {
+                return Err(Error::MultipleKeyErrors(errors));
+            }
+        }
+        Ok(response)
     }
 
     /// A region error the sender leaves to its caller. client-go's `SendReqCtx`
@@ -6868,6 +6843,33 @@ mod test {
                 })
             );
             assert!(details.drain_ru_v2().is_none());
+        }
+    }
+
+    /// client-go `sendReqState.next` calls `onSendSuccess` for every response
+    /// without a region error: a peer that answered a leader read with a key
+    /// error is the leader as well.
+    #[tokio::test]
+    async fn a_peer_that_answers_with_a_key_error_becomes_the_leader() {
+        for key_error in [false, true] {
+            let client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |_| {
+                Ok(Box::new(kvrpcpb::GetResponse {
+                    error: key_error.then(|| {
+                        Box::new(kvrpcpb::KeyError { abort: "aborted".to_owned(), ..Default::default() })
+                    }),
+                    ..Default::default()
+                }) as Box<dyn std::any::Any>)
+            })));
+            let peer = crate::proto::metapb::Peer { id: 9, store_id: 42, ..Default::default() };
+            client.set_forced_leader(peer.clone());
+            let result = PlanBuilder::new(client.clone(), Keyspace::Disable, kvrpcpb::GetRequest::default())
+                .retry_multi_region(Backoff::no_jitter_backoff(0, 0, 1))
+                .plan()
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(result[0].is_err(), key_error);
+            assert_eq!(client.switched_leaders(), [(MockPdClient::region1().ver_id(), peer)], "key error: {key_error}");
         }
     }
 

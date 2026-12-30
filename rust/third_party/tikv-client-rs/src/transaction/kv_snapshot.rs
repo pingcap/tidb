@@ -635,17 +635,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             }
         };
         crate::stats::observe_send_req_ctx(1, dispatch.replica_read_config.stale_read);
-        // client-go `replicaSelector.onSendSuccess`.
-        if !region_store.forwarded_host.is_empty() {
-            if let Some(proxy_store_id) = region_store.physical_store_id {
-                crate::go::block_on(
-                    rpc.record_forwarding_proxy(region_store.region_with_leader.ver_id(), proxy_store_id),
-                );
-            }
-        }
-        if let Some(leader) = region_store.successful_forced_leader_peer() {
-            crate::go::block_on(rpc.switch_leader(region_store.region_with_leader.ver_id(), leader));
-        }
+        crate::go::block_on(region_store.on_send_success(&**rpc));
         Ok(FirstPass::Done(response))
     }
 

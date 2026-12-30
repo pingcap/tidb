@@ -209,6 +209,22 @@ has_str_error!(kvrpcpb::CheckLockObserverResponse);
 has_str_error!(kvrpcpb::MvccGetByStartTsResponse);
 has_str_error!(kvrpcpb::GetLockWaitInfoResponse);
 
+macro_rules! has_key_errors {
+    ($type:ty) => {
+        impl HasKeyErrors for $type {
+            fn key_errors(&mut self) -> Option<Vec<Error>> {
+                extract_errors(std::mem::take(&mut self.errors).into_iter().map(Some))
+            }
+        }
+    };
+}
+
+has_key_errors!(kvrpcpb::PrewriteResponse);
+has_key_errors!(kvrpcpb::PessimisticLockResponse);
+has_key_errors!(kvrpcpb::PessimisticRollbackResponse);
+has_key_errors!(kvrpcpb::FlushResponse);
+has_key_errors!(kvrpcpb::SplitRegionResponse);
+
 impl HasKeyErrors for kvrpcpb::ScanResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
         response_or_pair_errors(&mut self.error, &mut self.pairs)
@@ -266,39 +282,9 @@ impl HasKeyErrors for kvrpcpb::RawBatchScanResponse {
     }
 }
 
-impl HasKeyErrors for kvrpcpb::PrewriteResponse {
-    fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(std::mem::take(&mut self.errors).into_iter().map(Some))
-    }
-}
-
-impl HasKeyErrors for kvrpcpb::PessimisticLockResponse {
-    fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(std::mem::take(&mut self.errors).into_iter().map(Some))
-    }
-}
-
-impl HasKeyErrors for kvrpcpb::PessimisticRollbackResponse {
-    fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(std::mem::take(&mut self.errors).into_iter().map(Some))
-    }
-}
-
-impl HasKeyErrors for kvrpcpb::FlushResponse {
-    fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(std::mem::take(&mut self.errors).into_iter().map(Some))
-    }
-}
-
 impl HasKeyErrors for kvrpcpb::BufferBatchGetResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
         response_or_pair_errors(&mut self.error, &mut self.pairs)
-    }
-}
-
-impl HasKeyErrors for kvrpcpb::SplitRegionResponse {
-    fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(std::mem::take(&mut self.errors).into_iter().map(Some))
     }
 }
 

@@ -809,9 +809,15 @@ impl Drop for TtlManagerTimer {
     }
 }
 
+/// The store label of an error counter; client-go names a store it does not
+/// know "nil".
+fn store_label(store_id: Option<u64>) -> String {
+    store_id.map_or_else(|| "nil".to_owned(), |store_id| store_id.to_string())
+}
+
 /// client-go `TiKVRPCErrorCounter`: why a send to a store failed.
 pub(crate) fn increment_rpc_error(kind: &str, store_id: Option<u64>) {
-    let store_id = store_id.map_or_else(|| "nil".to_owned(), |store_id| store_id.to_string());
+    let store_id = store_label(store_id);
     TIKV_RPC_ERROR_COUNTER.with_label_values(&[kind, &store_id]).inc();
 }
 
@@ -1195,7 +1201,7 @@ pub(crate) fn increment_store_limit_error(address: &str, store_id: u64) {
 /// Source `TiKVRegionErrorCounter`, emitted before request-sender retry
 /// classification for every region-error response.
 pub(crate) fn increment_region_error(error_type: &str, store_id: Option<u64>) {
-    let store_id = store_id.map_or_else(|| "nil".to_owned(), |store_id| store_id.to_string());
+    let store_id = store_label(store_id);
     TIKV_REGION_ERROR_COUNTER
         .with_label_values(&[error_type, &store_id])
         .inc();
@@ -1203,7 +1209,7 @@ pub(crate) fn increment_region_error(error_type: &str, store_id: Option<u64>) {
 
 #[cfg(test)]
 pub(crate) fn region_error_count(error_type: &str, store_id: Option<u64>) -> u64 {
-    let store_id = store_id.map_or_else(|| "nil".to_owned(), |store_id| store_id.to_string());
+    let store_id = store_label(store_id);
     TIKV_REGION_ERROR_COUNTER
         .with_label_values(&[error_type, &store_id])
         .get() as u64

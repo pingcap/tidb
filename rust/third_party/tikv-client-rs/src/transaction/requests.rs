@@ -394,7 +394,7 @@ fn region_batches<T, S>(
 }
 
 /// Go `batched.appendBatchMutationsBySize`'s batch size.
-fn two_pc_batch_size() -> u64 {
+pub(super) fn two_pc_batch_size() -> u64 {
     if crate::util::eval_failpoint("twoPCRequestBatchSizeLimit", crate::util::FailpointValue)
         .ok()
         .flatten()

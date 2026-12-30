@@ -7334,6 +7334,7 @@ dependencies = [
  "tidb-metrics",
  "tidb-sqlkiller",
  "tidb-tracing",
+ "tikv-client",
 ]
 
 [[package]]

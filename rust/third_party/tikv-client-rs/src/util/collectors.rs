@@ -7,16 +7,17 @@
 //! RPC client is isolated on a dedicated worker runtime so collection also
 //! works when Prometheus gathers metrics from a Tokio runtime thread.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use prometheus::core::{Collector, Desc};
-use prometheus::proto::{Counter as ProtoCounter, Gauge as ProtoGauge, LabelPair, Metric};
 use prometheus::proto::{MetricFamily, MetricType};
 use tonic::transport::Channel as TonicChannel;
+
+use crate::metrics::{metric_family, ConstCounter, ConstGauge};
 
 /// Channelz protobuf and Tonic client/server types used by this collector.
 pub mod proto {
@@ -77,8 +78,7 @@ pub fn new_channelz_collector(
 /// Synchronous, uncached Prometheus collector for gRPC channelz.
 pub struct ChannelzCollector {
     options: ChannelzCollectorOptions,
-    descriptors: BTreeMap<Family, Desc>,
-    descriptor_order: Vec<Family>,
+    descriptors: Vec<(Family, Desc)>,
     worker: RpcWorker,
     fetch_errors: Arc<FetchErrorCounters>,
 }
@@ -89,9 +89,7 @@ impl ChannelzCollector {
         channel: TonicChannel,
         options: ChannelzCollectorOptions,
     ) -> prometheus::Result<Self> {
-        let include_local = !options.disable_local_label;
-        let include_remote = !options.disable_remote_label;
-        let mut descriptor_order = vec![
+        let mut families = vec![
             Family::ChannelCalls,
             Family::ChannelLastCallStarted,
             Family::SocketStreams,
@@ -103,35 +101,24 @@ impl ChannelzCollector {
             Family::FetchErrors,
         ];
         if options.include_channel_state {
-            descriptor_order.push(Family::ChannelState);
+            families.push(Family::ChannelState);
         }
         if options.include_channel_trace {
-            descriptor_order.extend([
+            families.extend([
                 Family::ChannelTraceEventsLogged,
                 Family::ChannelTraceCreation,
                 Family::ChannelTraceEvents,
             ]);
         }
 
-        let descriptors = descriptor_order
-            .iter()
-            .copied()
-            .map(|family| {
-                let labels = family.label_names(include_local, include_remote);
-                Desc::new(
-                    family.fq_name(&options.namespace),
-                    family.help().to_owned(),
-                    labels.into_iter().map(str::to_owned).collect(),
-                    Default::default(),
-                )
-                .map(|desc| (family, desc))
-            })
-            .collect::<prometheus::Result<BTreeMap<_, _>>>()?;
+        let descriptors = families
+            .into_iter()
+            .map(|family| Ok((family, family.new_desc(&options)?)))
+            .collect::<prometheus::Result<_>>()?;
 
         Ok(Self {
             options,
             descriptors,
-            descriptor_order,
             worker: RpcWorker::new(channel),
             fetch_errors: Arc::new(FetchErrorCounters::default()),
         })
@@ -157,51 +144,43 @@ impl ChannelzCollector {
 
     fn fetch_error_samples(&self) -> [Sample; 4] {
         [
-            Sample::new(
-                Family::FetchErrors,
-                [("rpc", "GetTopChannels")],
-                self.fetch_errors.get_top_channels.load(Ordering::SeqCst) as f64,
-            ),
-            Sample::new(
-                Family::FetchErrors,
-                [("rpc", "GetChannel")],
-                self.fetch_errors.get_channel.load(Ordering::SeqCst) as f64,
-            ),
-            Sample::new(
-                Family::FetchErrors,
-                [("rpc", "GetSubchannel")],
-                self.fetch_errors.get_subchannel.load(Ordering::SeqCst) as f64,
-            ),
-            Sample::new(
-                Family::FetchErrors,
-                [("rpc", "GetSocket")],
-                self.fetch_errors.get_socket.load(Ordering::SeqCst) as f64,
-            ),
+            ("GetTopChannels", &self.fetch_errors.get_top_channels),
+            ("GetChannel", &self.fetch_errors.get_channel),
+            ("GetSubchannel", &self.fetch_errors.get_subchannel),
+            ("GetSocket", &self.fetch_errors.get_socket),
         ]
+        .map(|(rpc, errors)| Sample {
+            family: Family::FetchErrors,
+            labels: vec![rpc.to_owned()],
+            value: errors.load(Ordering::SeqCst) as f64,
+        })
     }
 }
 
 impl Collector for ChannelzCollector {
     fn desc(&self) -> Vec<&Desc> {
-        self.descriptor_order
-            .iter()
-            .map(|family| &self.descriptors[family])
-            .collect()
+        self.descriptors.iter().map(|(_, desc)| desc).collect()
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
         let mut result = self.collect_walk();
         result.samples.extend(self.fetch_error_samples());
-        build_metric_families(
-            result.samples,
-            &self.options.namespace,
-            !self.options.disable_local_label,
-            !self.options.disable_remote_label,
-        )
+        self.descriptors
+            .iter()
+            .filter_map(|(family, desc)| {
+                let mut samples = result.samples.iter().filter(|sample| sample.family == *family).peekable();
+                samples.peek()?;
+                Some(if family.definition().2 == MetricType::COUNTER {
+                    metric_family(desc, samples.map(|sample| (sample.labels.as_slice(), ConstCounter(sample.value))))
+                } else {
+                    metric_family(desc, samples.map(|sample| (sample.labels.as_slice(), ConstGauge(sample.value))))
+                })
+            })
+            .collect()
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Family {
     ChannelCalls,
     ChannelLastCallStarted,
@@ -218,189 +197,142 @@ enum Family {
     ChannelTraceEvents,
 }
 
+/// The labels a family's samples start with.
+enum Node {
+    None,
+    Channel,
+    Socket,
+}
+
 impl Family {
-    fn suffix(self) -> &'static str {
+    /// client-go `newChannelzCollector`'s `prometheus.NewDesc` calls: the
+    /// name, the help text, the value type, and the labels.
+    fn definition(self) -> (&'static str, &'static str, MetricType, Node, Option<&'static str>) {
+        use MetricType::{COUNTER, GAUGE};
         match self {
-            Self::ChannelCalls => "channel_calls_total",
-            Self::ChannelLastCallStarted => "channel_last_call_started_timestamp_seconds",
-            Self::SocketStreams => "socket_streams_total",
-            Self::SocketMessages => "socket_messages_total",
-            Self::SocketKeepAlives => "socket_keepalives_total",
-            Self::SocketLastStreamCreated => "socket_last_stream_created_timestamp_seconds",
-            Self::SocketLastMessage => "socket_last_message_timestamp_seconds",
-            Self::SocketFlowControlWindow => "socket_flow_control_window_bytes",
-            Self::FetchErrors => "fetch_errors_total",
-            Self::ChannelState => "channel_state",
-            Self::ChannelTraceEventsLogged => "channel_trace_events_logged_total",
-            Self::ChannelTraceCreation => "channel_trace_creation_timestamp_seconds",
-            Self::ChannelTraceEvents => "channel_trace_event_count",
+            Self::ChannelCalls => (
+                "channel_calls_total",
+                "Total calls observed by the channelz channel or subchannel.",
+                COUNTER,
+                Node::Channel,
+                Some("type"),
+            ),
+            Self::ChannelLastCallStarted => (
+                "channel_last_call_started_timestamp_seconds",
+                "Unix timestamp of the last call started on the channelz channel or subchannel.",
+                GAUGE,
+                Node::Channel,
+                None,
+            ),
+            Self::SocketStreams => (
+                "socket_streams_total",
+                "Total streams observed by the channelz socket.",
+                COUNTER,
+                Node::Socket,
+                Some("type"),
+            ),
+            Self::SocketMessages => (
+                "socket_messages_total",
+                "Total messages observed by the channelz socket.",
+                COUNTER,
+                Node::Socket,
+                Some("direction"),
+            ),
+            Self::SocketKeepAlives => (
+                "socket_keepalives_total",
+                "Total keepalive pings sent on the channelz socket.",
+                COUNTER,
+                Node::Socket,
+                None,
+            ),
+            Self::SocketLastStreamCreated => (
+                "socket_last_stream_created_timestamp_seconds",
+                "Unix timestamp of the last stream created on the channelz socket.",
+                GAUGE,
+                Node::Socket,
+                Some("side"),
+            ),
+            Self::SocketLastMessage => (
+                "socket_last_message_timestamp_seconds",
+                "Unix timestamp of the last message activity observed on the channelz socket.",
+                GAUGE,
+                Node::Socket,
+                Some("direction"),
+            ),
+            Self::SocketFlowControlWindow => (
+                "socket_flow_control_window_bytes",
+                "HTTP/2 flow control window exposed by the channelz socket.",
+                GAUGE,
+                Node::Socket,
+                Some("side"),
+            ),
+            Self::FetchErrors => (
+                "fetch_errors_total",
+                "Total RPC fetch errors encountered by the channelz collector.",
+                COUNTER,
+                Node::None,
+                Some("rpc"),
+            ),
+            Self::ChannelState => (
+                "channel_state",
+                "Connectivity state of the channelz channel or subchannel, exported as a one-hot gauge.",
+                GAUGE,
+                Node::Channel,
+                Some("state"),
+            ),
+            Self::ChannelTraceEventsLogged => (
+                "channel_trace_events_logged_total",
+                "Total number of events ever logged in the channelz trace object.",
+                COUNTER,
+                Node::Channel,
+                None,
+            ),
+            Self::ChannelTraceCreation => (
+                "channel_trace_creation_timestamp_seconds",
+                "Unix timestamp when the channelz trace object was created.",
+                GAUGE,
+                Node::Channel,
+                None,
+            ),
+            Self::ChannelTraceEvents => (
+                "channel_trace_event_count",
+                "Current number of trace events in the channelz trace buffer, partitioned by severity.",
+                GAUGE,
+                Node::Channel,
+                Some("severity"),
+            ),
         }
     }
 
-    fn help(self) -> &'static str {
-        match self {
-            Self::ChannelCalls => "Total calls observed by the channelz channel or subchannel.",
-            Self::ChannelLastCallStarted => {
-                "Unix timestamp of the last call started on the channelz channel or subchannel."
+    fn new_desc(self, options: &ChannelzCollectorOptions) -> prometheus::Result<Desc> {
+        let (name, help, _, node, label) = self.definition();
+        let mut labels = match node {
+            Node::None => vec![],
+            Node::Channel => vec!["kind", "id", "target"],
+            // client-go `socketLabelNames`.
+            Node::Socket => {
+                let mut labels = vec!["id"];
+                labels.extend((!options.disable_local_label).then_some("local"));
+                labels.extend((!options.disable_remote_label).then_some("remote"));
+                labels
             }
-            Self::SocketStreams => "Total streams observed by the channelz socket.",
-            Self::SocketMessages => "Total messages observed by the channelz socket.",
-            Self::SocketKeepAlives => "Total keepalive pings sent on the channelz socket.",
-            Self::SocketLastStreamCreated => {
-                "Unix timestamp of the last stream created on the channelz socket."
-            }
-            Self::SocketLastMessage => {
-                "Unix timestamp of the last message activity observed by the channelz socket."
-            }
-            Self::SocketFlowControlWindow => {
-                "HTTP/2 flow control window exposed by the channelz socket."
-            }
-            Self::FetchErrors => "Total RPC fetch errors encountered by the channelz collector.",
-            Self::ChannelState => {
-                "Connectivity state of the channelz channel or subchannel, exported as a one-hot gauge."
-            }
-            Self::ChannelTraceEventsLogged => {
-                "Total number of events ever logged in the channelz trace object."
-            }
-            Self::ChannelTraceCreation => {
-                "Unix timestamp when the channelz trace object was created."
-            }
-            Self::ChannelTraceEvents => {
-                "Current number of trace events in the channelz trace buffer, partitioned by severity."
-            }
-        }
-    }
-
-    fn metric_type(self) -> MetricType {
-        match self {
-            Self::ChannelCalls
-            | Self::SocketStreams
-            | Self::SocketMessages
-            | Self::SocketKeepAlives
-            | Self::FetchErrors
-            | Self::ChannelTraceEventsLogged => MetricType::COUNTER,
-            _ => MetricType::GAUGE,
-        }
-    }
-
-    fn fq_name(self, namespace: &str) -> String {
-        [namespace, CHANNELZ_SUBSYSTEM, self.suffix()]
+        };
+        labels.extend(label);
+        let name = [options.namespace.as_str(), CHANNELZ_SUBSYSTEM, name]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
-            .join("_")
-    }
-
-    fn label_names(self, include_local: bool, include_remote: bool) -> Vec<&'static str> {
-        let mut socket = vec!["id"];
-        if include_local {
-            socket.push("local");
-        }
-        if include_remote {
-            socket.push("remote");
-        }
-        match self {
-            Self::ChannelCalls => vec!["kind", "id", "target", "type"],
-            Self::ChannelLastCallStarted => vec!["kind", "id", "target"],
-            Self::SocketStreams => append_label(socket, "type"),
-            Self::SocketMessages => append_label(socket, "direction"),
-            Self::SocketKeepAlives => socket,
-            Self::SocketLastStreamCreated => append_label(socket, "side"),
-            Self::SocketLastMessage => append_label(socket, "direction"),
-            Self::SocketFlowControlWindow => append_label(socket, "side"),
-            Self::FetchErrors => vec!["rpc"],
-            Self::ChannelState => vec!["kind", "id", "target", "state"],
-            Self::ChannelTraceEventsLogged | Self::ChannelTraceCreation => {
-                vec!["kind", "id", "target"]
-            }
-            Self::ChannelTraceEvents => vec!["kind", "id", "target", "severity"],
-        }
+            .join("_");
+        Desc::new(name, help.to_owned(), labels.into_iter().map(str::to_owned).collect(), Default::default())
     }
 }
 
-fn append_label(mut labels: Vec<&'static str>, label: &'static str) -> Vec<&'static str> {
-    labels.push(label);
-    labels
-}
-
+/// One value of a family, with the values of its labels in their order.
 #[derive(Debug)]
 struct Sample {
     family: Family,
-    labels: Vec<(String, String)>,
+    labels: Vec<String>,
     value: f64,
-}
-
-impl Sample {
-    fn new<K, V, I>(family: Family, labels: I, value: f64) -> Self
-    where
-        K: Into<String>,
-        V: Into<String>,
-        I: IntoIterator<Item = (K, V)>,
-    {
-        Self {
-            family,
-            labels: labels
-                .into_iter()
-                .map(|(name, value)| (name.into(), value.into()))
-                .collect(),
-            value,
-        }
-    }
-}
-
-fn build_metric_families(
-    samples: Vec<Sample>,
-    namespace: &str,
-    include_local: bool,
-    include_remote: bool,
-) -> Vec<MetricFamily> {
-    let mut families = BTreeMap::<Family, MetricFamily>::new();
-    for sample in samples {
-        let family = families.entry(sample.family).or_insert_with(|| {
-            let mut family = MetricFamily::default();
-            family.set_name(sample.family.fq_name(namespace));
-            family.set_help(sample.family.help().to_owned());
-            family.set_field_type(sample.family.metric_type());
-            family
-        });
-        let expected = sample.family.label_names(include_local, include_remote);
-        debug_assert_eq!(
-            sample
-                .labels
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .collect::<Vec<_>>(),
-            expected
-        );
-        let mut labels = sample
-            .labels
-            .into_iter()
-            .map(|(name, value)| {
-                let mut pair = LabelPair::default();
-                pair.set_name(name);
-                pair.set_value(value);
-                pair
-            })
-            .collect::<Vec<_>>();
-        labels.sort();
-        let mut metric = Metric::default();
-        metric.set_label(labels.into());
-        match sample.family.metric_type() {
-            MetricType::COUNTER => {
-                let mut counter = ProtoCounter::default();
-                counter.set_value(sample.value);
-                metric.set_counter(counter);
-            }
-            MetricType::GAUGE => {
-                let mut gauge = ProtoGauge::default();
-                gauge.set_value(sample.value);
-                metric.set_gauge(gauge);
-            }
-            _ => unreachable!("channelz emits only counters and gauges"),
-        }
-        family.mut_metric().push(metric);
-    }
-    families.into_values().collect()
 }
 
 #[derive(Debug, Default)]
@@ -711,30 +643,24 @@ impl Walker {
             .map_or((true, true), |filter| filter(node))
     }
 
+    /// Go `prometheus.MustNewConstMetric(desc, .., value, labels...)`: the
+    /// node's labels, then the family's own.
+    fn push(&mut self, family: Family, node: &[String], label: Option<&str>, value: f64) {
+        let labels = node.iter().cloned().chain(label.map(str::to_owned)).collect();
+        self.result.samples.push(Sample { family, labels, value });
+    }
+
     fn collect_channel_metrics(&mut self, kind: &str, id: i64, data: &ChannelData) {
-        let id = id.to_string();
-        let base = [
-            ("kind", kind),
-            ("id", id.as_str()),
-            ("target", data.target.as_str()),
-        ];
+        let base = [kind.to_owned(), id.to_string(), data.target.clone()];
         for (result, value) in [
             ("started", data.calls_started),
             ("succeeded", data.calls_succeeded),
             ("failed", data.calls_failed),
         ] {
-            self.result.samples.push(Sample::new(
-                Family::ChannelCalls,
-                base.into_iter().chain([("type", result)]),
-                value as f64,
-            ));
+            self.push(Family::ChannelCalls, &base, Some(result), value as f64);
         }
         if let Some(timestamp) = data.last_call_started_timestamp.as_ref() {
-            self.result.samples.push(Sample::new(
-                Family::ChannelLastCallStarted,
-                base,
-                timestamp_seconds(timestamp),
-            ));
+            self.push(Family::ChannelLastCallStarted, &base, None, timestamp_seconds(timestamp));
         }
         if self.options_channel_state() {
             let current = normalize_connectivity_state(data.state.as_ref());
@@ -746,11 +672,7 @@ impl Walker {
                 "transient_failure",
                 "shutdown",
             ] {
-                self.result.samples.push(Sample::new(
-                    Family::ChannelState,
-                    base.into_iter().chain([("state", state)]),
-                    f64::from(state == current),
-                ));
+                self.push(Family::ChannelState, &base, Some(state), f64::from(state == current));
             }
         }
         if !self.options_channel_trace() {
@@ -759,17 +681,9 @@ impl Walker {
         let Some(trace) = data.trace.as_ref() else {
             return;
         };
-        self.result.samples.push(Sample::new(
-            Family::ChannelTraceEventsLogged,
-            base,
-            trace.num_events_logged as f64,
-        ));
+        self.push(Family::ChannelTraceEventsLogged, &base, None, trace.num_events_logged as f64);
         if let Some(timestamp) = trace.creation_timestamp.as_ref() {
-            self.result.samples.push(Sample::new(
-                Family::ChannelTraceCreation,
-                base,
-                timestamp_seconds(timestamp),
-            ));
+            self.push(Family::ChannelTraceCreation, &base, None, timestamp_seconds(timestamp));
         }
         let mut counts = [0.0; 4];
         for event in &trace.events {
@@ -779,11 +693,7 @@ impl Walker {
             .into_iter()
             .zip(counts)
         {
-            self.result.samples.push(Sample::new(
-                Family::ChannelTraceEvents,
-                base.into_iter().chain([("severity", severity)]),
-                value,
-            ));
+            self.push(Family::ChannelTraceEvents, &base, Some(severity), value);
         }
     }
 
@@ -797,41 +707,22 @@ impl Walker {
             ("succeeded", data.streams_succeeded),
             ("failed", data.streams_failed),
         ] {
-            self.result.samples.push(Sample::new(
-                Family::SocketStreams,
-                labels.iter().map(pair_refs).chain([("type", kind)]),
-                value as f64,
-            ));
+            self.push(Family::SocketStreams, &labels, Some(kind), value as f64);
         }
         for (direction, value) in [
             ("sent", data.messages_sent),
             ("received", data.messages_received),
         ] {
-            self.result.samples.push(Sample::new(
-                Family::SocketMessages,
-                labels
-                    .iter()
-                    .map(pair_refs)
-                    .chain([("direction", direction)]),
-                value as f64,
-            ));
+            self.push(Family::SocketMessages, &labels, Some(direction), value as f64);
         }
-        self.result.samples.push(Sample::new(
-            Family::SocketKeepAlives,
-            labels.iter().map(pair_refs),
-            data.keep_alives_sent as f64,
-        ));
+        self.push(Family::SocketKeepAlives, &labels, None, data.keep_alives_sent as f64);
 
         for (side, timestamp) in [
             ("local", data.last_local_stream_created_timestamp.as_ref()),
             ("remote", data.last_remote_stream_created_timestamp.as_ref()),
         ] {
             if timestamp.is_some_and(has_usable_timestamp) {
-                self.result.samples.push(Sample::new(
-                    Family::SocketLastStreamCreated,
-                    labels.iter().map(pair_refs).chain([("side", side)]),
-                    timestamp_seconds(timestamp.unwrap()),
-                ));
+                self.push(Family::SocketLastStreamCreated, &labels, Some(side), timestamp_seconds(timestamp.unwrap()));
             }
         }
         for (direction, timestamp) in [
@@ -839,14 +730,7 @@ impl Walker {
             ("received", data.last_message_received_timestamp.as_ref()),
         ] {
             if let Some(timestamp) = timestamp {
-                self.result.samples.push(Sample::new(
-                    Family::SocketLastMessage,
-                    labels
-                        .iter()
-                        .map(pair_refs)
-                        .chain([("direction", direction)]),
-                    timestamp_seconds(timestamp),
-                ));
+                self.push(Family::SocketLastMessage, &labels, Some(direction), timestamp_seconds(timestamp));
             }
         }
         for (side, window) in [
@@ -854,22 +738,18 @@ impl Walker {
             ("remote", data.remote_flow_control_window),
         ] {
             if let Some(window) = window {
-                self.result.samples.push(Sample::new(
-                    Family::SocketFlowControlWindow,
-                    labels.iter().map(pair_refs).chain([("side", side)]),
-                    window as f64,
-                ));
+                self.push(Family::SocketFlowControlWindow, &labels, Some(side), window as f64);
             }
         }
     }
 
-    fn socket_labels(&self, id: i64, socket: &Socket) -> Vec<(String, String)> {
-        let mut labels = vec![("id".to_owned(), id.to_string())];
+    fn socket_labels(&self, id: i64, socket: &Socket) -> Vec<String> {
+        let mut labels = vec![id.to_string()];
         if self.include_local_label() {
-            labels.push(("local".to_owned(), format_address(socket.local.as_ref())));
+            labels.push(format_address(socket.local.as_ref()));
         }
         if self.include_remote_label() {
-            labels.push(("remote".to_owned(), format_address(socket.remote.as_ref())));
+            labels.push(format_address(socket.remote.as_ref()));
         }
         labels
     }
@@ -897,10 +777,6 @@ struct WalkSettings {
     include_remote_label: bool,
     include_channel_trace: bool,
     include_channel_state: bool,
-}
-
-fn pair_refs(pair: &(String, String)) -> (&str, &str) {
-    (&pair.0, &pair.1)
 }
 
 fn channel_id(channel: &Channel) -> i64 {
@@ -1003,6 +879,7 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, HashMap, HashSet};
 
+    use prometheus::proto::Metric;
     use prometheus::Registry;
     use proto::channelz_server::{Channelz, ChannelzServer};
     use proto::{ChannelConnectivityState, ChannelRef, ChannelTrace, ChannelTraceEvent};

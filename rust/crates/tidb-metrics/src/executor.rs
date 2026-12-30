@@ -26,7 +26,7 @@
 use prometheus::{Counter, CounterVec, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
-use tikv_client::metrics::{ShardedCounter, ShardedCounterVec};
+use tikv_client::metrics::{ShardedCounter, ShardedCounterVec, SummaryObserver, SummaryVec};
 
 /// Go `AffectedRowsCounter` (`pkg/metrics`).
 pub static AFFECTED_ROWS: LazyLock<CounterVec> = LazyLock::new(|| {
@@ -323,21 +323,20 @@ const EXEC_PHASES: [&str; 16] = [
 /// Go `ExecPhaseDuration` (`pkg/metrics`), with every series Go's
 /// `InitMetricsVars` binds: the phases of user statements, then those of
 /// internal ones.
-pub static EXEC_PHASE_DURATION: LazyLock<crate::summary::SummaryVec<{ 2 * EXEC_PHASES.len() }>> = LazyLock::new(|| {
-    crate::register(crate::summary::SummaryVec::new(
-        "tidb_executor_phase_duration_seconds",
-        "Summary of each execution phase duration.",
+pub static EXEC_PHASE_DURATION: LazyLock<[SummaryObserver; 2 * EXEC_PHASES.len()]> = LazyLock::new(|| {
+    let summaries = crate::register(SummaryVec::new(
+        prometheus::Opts::new("tidb_executor_phase_duration_seconds", "Summary of each execution phase duration."),
         &["phase", "internal"],
-        std::array::from_fn(|index| {
-            let internal = if index < EXEC_PHASES.len() { "0" } else { "1" };
-            vec![EXEC_PHASES[index % EXEC_PHASES.len()].to_owned(), internal.to_owned()]
-        }),
-    ))
+    ));
+    std::array::from_fn(|index| {
+        let internal = if index < EXEC_PHASES.len() { "0" } else { "1" };
+        summaries.with_label_values(&[EXEC_PHASES[index % EXEC_PHASES.len()], internal]).expect("two labels")
+    })
 });
 
 /// Go `getPhaseDurationObserver(phase, internal)`.
-pub fn get_phase_duration_observer(phase: ExecPhase, internal: bool) -> &'static tikv_client::metrics::ShardedHistogram {
-    EXEC_PHASE_DURATION.at(phase as usize + if internal { EXEC_PHASES.len() } else { 0 })
+pub fn get_phase_duration_observer(phase: ExecPhase, internal: bool) -> &'static SummaryObserver {
+    &EXEC_PHASE_DURATION[phase as usize + if internal { EXEC_PHASES.len() } else { 0 }]
 }
 
 /// Go `OngoingTxnDurationHistogram` (`pkg/metrics`).

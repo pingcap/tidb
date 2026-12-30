@@ -313,6 +313,19 @@ impl RegionStore {
         }
     }
 
+    /// client-go `replicaSelector.onSendSuccess`: the region keeps the proxy
+    /// that forwarded the request, and the peer that answered as its leader.
+    pub(crate) async fn on_send_success(&self, pd_client: &impl crate::pd::PdClient) {
+        if !self.forwarded_host.is_empty() {
+            if let Some(proxy_store_id) = self.physical_store_id {
+                pd_client.record_forwarding_proxy(self.region_with_leader.ver_id(), proxy_store_id).await;
+            }
+        }
+        if let Some(leader) = self.successful_forced_leader_peer() {
+            pd_client.switch_leader(self.region_with_leader.ver_id(), leader).await;
+        }
+    }
+
     /// Source `replicaSelector.onSendSuccess` learns a replacement leader
     /// from a successful forced leader-read probe sent to a non-leader peer.
     /// Ordinary replica and stale reads must not promote their target.
