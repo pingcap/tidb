@@ -1269,3 +1269,90 @@ func TestBuildMViewCompleteDeltaWritableInputColIDsColumnOffsets(t *testing.T) {
 		})
 	}
 }
+
+// countingVirtualExpr counts how many times the wrapped expression is
+// evaluated.
+type countingVirtualExpr struct {
+	expression.Expression
+	count atomic.Int64
+}
+
+func (e *countingVirtualExpr) Eval(
+	ctx expression.EvalContext, row chunk.Row,
+) (types.Datum, error) {
+	e.count.Add(1)
+	return e.Expression.Eval(ctx, row)
+}
+
+const (
+	addedBaseA = 5
+	addedBaseB = 10
+)
+
+// countingSchema holds the schema and the column infos of a table whose only
+// virtual generated column counts its evaluations.
+type countingSchema struct {
+	schema   *expression.Schema
+	colInfos []*model.ColumnInfo
+	counter  *countingVirtualExpr
+}
+
+// newCountingSchema builds the schema of a table whose only virtual generated
+// column counts its evaluations.
+func newCountingSchema() *countingSchema {
+	longlong := types.NewFieldType(mysql.TypeLonglong)
+	baseCol := &expression.Column{Index: 1, RetType: longlong}
+	counter := &countingVirtualExpr{Expression: baseCol}
+	virtualCol := &expression.Column{
+		Index: 2, RetType: longlong, VirtualExpr: counter,
+	}
+	return &countingSchema{
+		schema: expression.NewSchema(
+			&expression.Column{Index: 0, RetType: longlong},
+			baseCol, virtualCol),
+		colInfos: []*model.ColumnInfo{
+			{Offset: 0, State: model.StatePublic, FieldType: *longlong},
+			{Offset: 1, State: model.StatePublic, FieldType: *longlong},
+			{Offset: 2, State: model.StatePublic, FieldType: *longlong},
+		},
+		counter: counter,
+	}
+}
+
+// newCountingUnionScan builds a UnionScanExec that has no snapshot rows, so
+// Next only reads the two uncommitted rows.
+func newCountingUnionScan(t *testing.T) (*UnionScanExec, *countingVirtualExpr) {
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, txn.Rollback()) })
+
+	cs := newCountingSchema()
+	us := &UnionScanExec{
+		BaseExecutor: exec.NewBaseExecutor(
+			mock.NewContext(), cs.schema, 0),
+		memBuf:             txn.GetMemBuffer(),
+		cacheTable:         txn.GetMemBuffer(),
+		columns:            cs.colInfos,
+		virtualColumnIndex: []int{2},
+		addedRowsIter: &defaultRowsIter{data: [][]types.Datum{
+			types.MakeDatums(1, addedBaseA, nil),
+			types.MakeDatums(2, addedBaseB, nil),
+		}},
+	}
+	return us, cs.counter
+}
+
+func TestUnionScanAddedRowEvaluatedOnce(t *testing.T) {
+	us, counter := newCountingUnionScan(t)
+	req := us.NewChunk()
+	require.NoError(t, us.Next(context.Background(), req))
+	require.Equal(t, 2, req.NumRows())
+	// Every uncommitted row is evaluated when it is fetched, and Next must not
+	// evaluate it again.
+	require.EqualValues(t, 2, counter.count.Load())
+	require.EqualValues(t, addedBaseA, req.GetRow(0).GetInt64(2))
+	require.EqualValues(t, addedBaseB, req.GetRow(1).GetInt64(2))
+}

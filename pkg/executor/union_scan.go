@@ -172,14 +172,20 @@ func (us *UnionScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		if row == nil {
 			return nil
 		}
+		mutableRow.SetDatums(row...)
+
 		// The virtual generated columns of the rows read from the membuffer are
-		// already evaluated when they are fetched.
-		if !us.rowFromAddedRows && len(us.virtualColumnIndex) > 0 {
-			if err := us.fillVirtualColumns(row); err != nil {
-				return err
+		// already evaluated when they are fetched, so only the snapshot rows
+		// are evaluated here, in the batch-local mutable row.
+		if !us.rowFromAddedRows {
+			for _, idx := range us.virtualColumnIndex {
+				datum, err := us.evalVirtualColumn(idx, mutableRow.ToRow())
+				if err != nil {
+					return err
+				}
+				mutableRow.SetDatum(idx, datum)
 			}
 		}
-		mutableRow.SetDatums(row...)
 
 		matched, _, err := expression.EvalBool(us.Ctx().GetExprCtx().GetEvalCtx(), us.conditionsWithVirCol, mutableRow.ToRow())
 		if err != nil {
@@ -192,8 +198,10 @@ func (us *UnionScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	return nil
 }
 
-// fillVirtualColumns evaluates the virtual generated columns of the
-// given row in place.
+// fillVirtualColumns evaluates the virtual generated columns of the given
+// uncommitted row in place. The row has to survive several comparisons, so it
+// is evaluated in its own storage instead of the batch-local mutable row that
+// Next uses for the snapshot rows.
 func (us *UnionScanExec) fillVirtualColumns(row []types.Datum) error {
 	if len(us.virtualColumnIndex) == 0 {
 		return nil
