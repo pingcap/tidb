@@ -159,12 +159,14 @@ func TestHashAggCloseUnblocksFullFinalOutputCh(t *testing.T) {
 
 func TestHashAggSpillIfNeedRechecksAfterInflightWait(t *testing.T) {
 	t.Run("finishCh_closed_during_wait", func(t *testing.T) {
+		ctx := mock.NewContext()
 		synctest.Test(t, func(t *testing.T) {
 			spillHelper, err := newSpillHelper(memory.NewTracker(-1, -1), nil, nil, nil, nil)
 			require.NoError(t, err)
 			spillHelper.lock.status = needSpill
 
 			e := &HashAggExec{
+				BaseExecutor:      exec.NewBaseExecutor(ctx, nil, 0),
 				finishCh:          make(chan struct{}, 1),
 				inflightChunkSync: &sync.WaitGroup{},
 				spillHelper:       spillHelper,
@@ -232,6 +234,7 @@ func TestHashAggSpillIfNeedRechecksAfterInflightWait(t *testing.T) {
 			}
 
 			e := &HashAggExec{
+				BaseExecutor:      exec.NewBaseExecutor(ctx, nil, 0),
 				finishCh:          finishCh,
 				inflightChunkSync: inflightSync,
 				spillHelper:       spillHelper,
