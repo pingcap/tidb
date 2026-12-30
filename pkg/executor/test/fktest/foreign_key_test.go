@@ -2997,6 +2997,85 @@ func TestForeignKeyCascadeWithSchemaChangeInTxn(t *testing.T) {
 	}
 }
 
+func TestForeignKeyParentChangedInTxn(t *testing.T) {
+	for _, withTempTable := range []bool{false, true} {
+		for _, ca := range []struct {
+			name string
+			// parent is the name of the parent table after the DDL statements.
+			parent string
+			// before is executed before the child table is used in the transaction.
+			before []string
+			// after is executed after the child table is used in the transaction.
+			after []string
+		}{
+			{name: "rename", parent: "parent2", before: []string{"rename table parent to parent2"}},
+			{name: "rename to another database", parent: "test2.parent2", before: []string{"rename table parent to test2.parent2"}},
+			{name: "swap", parent: "other", before: []string{"rename table parent to tmp, other to parent, tmp to other"}},
+			{name: "replace", parent: "other", before: []string{"drop table other", "rename table parent to other"}},
+			{name: "rename after using child", parent: "parent2", after: []string{"rename table parent to parent2"}},
+			{name: "swap after using child", parent: "other", after: []string{"rename table parent to tmp, other to parent, tmp to other"}},
+			{name: "rename twice", parent: "parent3", before: []string{"rename table parent to parent2"}, after: []string{"rename table parent2 to parent3"}},
+			{name: "truncate", parent: "parent", before: []string{"set foreign_key_checks = 0", "truncate table parent", "insert into parent values (1), (2)"}},
+		} {
+			t.Run(fmt.Sprintf("%s, temporary table: %v", ca.name, withTempTable), func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create database test2")
+				tk.MustExec("create table unrelated (id int)")
+				tk.MustExec("create table other (id int primary key)")
+				tk.MustExec("create table parent (id int primary key)")
+				tk.MustExec("create table child (pid int, foreign key (pid) references parent(id))")
+				tk.MustExec("insert into parent values (1), (2)")
+				tk.MustExec("insert into other values (42), (43)")
+				if withTempTable {
+					tk.MustExec(fmt.Sprintf("create temporary table %s (a int)", ca.parent))
+				}
+
+				tk.MustExec("begin pessimistic")
+				tk.MustQuery("select * from unrelated").Check(testkit.Rows())
+				tk2 := testkit.NewTestKit(t, store)
+				tk2.MustExec("use test")
+				for _, sql := range ca.before {
+					tk2.MustExec(sql)
+				}
+				tk.MustQuery("select * from child").Check(testkit.Rows())
+				for _, sql := range ca.after {
+					tk2.MustExec(sql)
+				}
+
+				// The rows must be checked against the same parent table, whatever its name is.
+				for range 2 {
+					tk.MustGetErrCode("insert into child values (42)", mysql.ErrNoReferencedRow2)
+					tk.MustExec("insert into child values (1)")
+					tk.MustGetErrCode("update child set pid = 43 where pid = 1", mysql.ErrNoReferencedRow2)
+				}
+				tk.MustExec("commit")
+				tk2.MustQuery("select * from child").Check(testkit.Rows("1", "1"))
+				tk2.MustQuery("select * from " + ca.parent + " order by id").Check(testkit.Rows("1", "2"))
+			})
+		}
+	}
+
+	// The transaction can't use the parent table if it's created after the transaction starts.
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table unrelated (id int)")
+	tk.MustExec("set foreign_key_checks = 0")
+	tk.MustExec("create table child (pid int, foreign key (pid) references parent(id))")
+	tk.MustExec("set foreign_key_checks = 1")
+	tk.MustExec("begin pessimistic")
+	tk.MustQuery("select * from unrelated").Check(testkit.Rows())
+	tk2 := testkit.NewTestKit(t, store)
+	tk2.MustExec("use test")
+	tk2.MustExec("create table parent (id int primary key)")
+	require.ErrorContains(t, tk.ExecToErr("insert into child values (42)"), "was created after the transaction started")
+	tk.MustExec("rollback")
+	tk.MustGetErrCode("insert into child values (42)", mysql.ErrNoReferencedRow2)
+	tk.MustQuery("select * from child").Check(testkit.Rows())
+}
+
 func TestForeignKeyFailToLoadTable(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
