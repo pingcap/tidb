@@ -19,9 +19,6 @@
 //! `GetRegionsTableInfo`); and the hot-region scrape (`FetchHotRegion`,
 //! `FetchRegionTableIndex`) with its region frames (`RegionFrameRange`,
 //! `NewFrameItemFromRegionKey`, `GetRecordFrame`, `GetIndexFrame`).
-//!
-//! Go walks an `infoschema.SchemaAndTable`; here that is the caller's `all_schemas`,
-//! built from the session's catalog in Go's infoschema v2 order.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -29,13 +26,15 @@ use tidb_jemalloc as _;
 use tidb_kv::driver::tikv_store::block_on_pd;
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use tidb_tablecodec::table_key::{
     decode_key_head, decode_record_key, encode_table_prefix,
     get_table_handle_key_range, KeyHead, RecordHandle, TABLE_PREFIX, TABLE_SPLIT_KEY_LEN,
 };
 use tidb_kv::region_map::RegionStore;
-use tidb_hack::GoToLower;
+use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_model::{DBInfo, GoShared, IndexInfo, PartitionDefinition};
 use tikv_client::pd_http;
 use tikv_client::request::Keyspace;
 
@@ -100,86 +99,23 @@ pub async fn get_pd_region_stats(
     client.get_region_status_by_key_range(&key_range, false).await
 }
 
-/// One partition of a [`HelperTable`]: Go `model.PartitionDefinition`'s ID
-/// and `Name.O`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HelperPartition {
-    /// Go `ID`.
-    pub id: i64,
-    /// Go `Name`.
-    pub name: String,
-}
-
-/// One index of a [`HelperTable`]: Go `model.IndexInfo`'s ID, `Name.O` and
-/// `Global`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HelperIndex {
-    /// Go `ID`.
-    pub id: i64,
-    /// Go `Name`: index name.
-    pub name: String,
-    /// Go `Global`: whether the index is global.
-    pub global: bool,
-}
-
-/// The facts of a Go `model.TableInfo` the helper reads.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HelperTable {
-    /// Go `ID`.
-    pub id: i64,
-    /// Go `TableInfo.Name.O`.
-    pub name: String,
-    /// Go `TableInfo.Partition.Definitions`; empty for a table without
-    /// partitioning.
-    pub partitions: Vec<HelperPartition>,
-    /// Go `TableInfo.Indices`.
-    pub indices: Vec<HelperIndex>,
-    /// Go `TableInfo.IsCommonHandle`.
-    pub is_common_handle: bool,
-}
-
-/// One Go `model.DBInfo` with its `SchemaTableInfos`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HelperSchema {
-    /// Go `DBInfo.Name.O`.
-    pub name: String,
-    /// Go `Tables`.
-    pub tables: Vec<HelperTable>,
-}
-
-impl HelperSchema {
-    /// Go `metadef.IsMemDB(db.Name.L)`.
-    pub fn is_mem_db(&self) -> bool {
-        tidb_metadef::db::is_mem_db(&self.name.go_to_lower())
-    }
-}
-
 /// Go `helper.TableInfo`: the table, partition or index a key range belongs
 /// to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct TableInfo {
-    /// Go `DB.Name.O`.
-    pub db_name: String,
-    /// Go `Table.ID`, the logical table's.
-    pub table_id: i64,
-    /// Go `Table.Name.O`.
-    pub table_name: String,
+    /// Go `DB`.
+    pub db: GoShared<DBInfo>,
+    /// Go `Table`.
+    pub table: GoShared<tidb_model::TableInfo>,
     /// Go `Partition` when `IsPartition`.
-    pub partition: Option<HelperPartition>,
+    pub partition: Option<Arc<PartitionDefinition>>,
     /// Go `Index` when `IsIndex`.
-    pub index: Option<HelperIndex>,
-}
-
-impl TableInfo {
-    /// Go `metadef.IsMemDB(DB.Name.L)`.
-    pub fn is_mem_db(&self) -> bool {
-        tidb_metadef::db::is_mem_db(&self.db_name.go_to_lower())
-    }
+    pub index: Option<GoShared<IndexInfo>>,
 }
 
 /// Go `helper.TableInfoWithKeyRange`: a table, partition or index with its
 /// region key range as upper-case hex.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct TableInfoWithKeyRange {
     /// Go `TableInfo`.
     pub table_info: TableInfo,
@@ -195,72 +131,68 @@ fn bytes_key_to_hex(key: &[u8]) -> String {
 }
 
 /// Go `newTableInfoWithKeyRange`.
-fn new_table_info_with_key_range(
-    keyspace: Keyspace,
-    db: &HelperSchema,
-    table: &HelperTable,
-    partition: Option<&HelperPartition>,
-    index: Option<&HelperIndex>,
-) -> TableInfoWithKeyRange {
-    let physical_id = partition.map_or(table.id, |partition| partition.id);
-    let (start, end) = match index {
+fn new_table_info_with_key_range(keyspace: Keyspace, table_info: TableInfo) -> TableInfoWithKeyRange {
+    let physical_id = match &table_info.partition {
+        None => table_info.table.read().id,
+        Some(partition) => partition.id,
+    };
+    let (start, end) = match &table_info.index {
         None => get_table_handle_key_range(physical_id),
-        Some(index) => tidb_tablecodec::get_table_index_key_range(physical_id, index.id),
+        Some(index) => tidb_tablecodec::get_table_index_key_range(physical_id, index.read().id),
     };
     let (start, end) = keyspace.encode_region_range(&start, &end);
     TableInfoWithKeyRange {
-        table_info: TableInfo {
-            db_name: db.name.clone(),
-            table_id: table.id,
-            table_name: table.name.clone(),
-            partition: partition.cloned(),
-            index: index.cloned(),
-        },
+        table_info,
         start_key: bytes_key_to_hex(&start),
         end_key: bytes_key_to_hex(&end),
     }
 }
 
+/// Go `Helper.FilterMemDBs`.
+pub fn filter_mem_dbs(mut schemas: Vec<GoShared<DBInfo>>) -> Vec<GoShared<DBInfo>> {
+    schemas.retain(|db| !tidb_metadef::db::is_mem_db(db.read().name.lowercase()));
+    schemas
+}
+
+/// The `filter` of the functions that walk the schemas, Go's `func` argument.
+pub type Filter = fn(Vec<GoShared<DBInfo>>) -> Vec<GoShared<DBInfo>>;
+
 /// Go `Helper.GetTablesInfoWithKeyRange`: every table (or partition) record
-/// range and index range of `schemas`, the memory schemas left out when
-/// `filter_mem_dbs` (Go's `FilterMemDBs` filter), sorted by start key.
+/// range and index range of the schemas `filter` keeps, sorted by start key.
 pub fn get_tables_info_with_key_range(
     keyspace: Keyspace,
-    schemas: &[HelperSchema],
-    filter_mem_dbs: bool,
+    is: &SessionExtendedInfoSchema,
+    filter: Option<Filter>,
 ) -> Vec<TableInfoWithKeyRange> {
     let mut tables = Vec::new();
-    for db in schemas {
-        if filter_mem_dbs && db.is_mem_db() {
-            continue;
-        }
-        for table in &db.tables {
-            if table.partitions.is_empty() {
-                tables.push(new_table_info_with_key_range(keyspace, db, table, None, None));
-            } else {
-                for partition in &table.partitions {
-                    tables.push(new_table_info_with_key_range(
-                        keyspace,
-                        db,
-                        table,
-                        Some(partition),
-                        None,
-                    ));
-                }
-            }
-            for index in &table.indices {
-                if table.partitions.is_empty() || index.global {
-                    tables.push(new_table_info_with_key_range(keyspace, db, table, None, Some(index)));
-                    continue;
-                }
-                for partition in &table.partitions {
-                    tables.push(new_table_info_with_key_range(
-                        keyspace,
-                        db,
-                        table,
-                        Some(partition),
-                        Some(index),
-                    ));
+    let mut db_infos = is.all_schemas();
+    if let Some(filter) = filter {
+        db_infos = filter(db_infos);
+    }
+    for db in db_infos {
+        let table_infos = is.schema_table_infos(db.read().name.original()).unwrap_or_default();
+        for table in table_infos {
+            let info = table.read();
+            let definitions = info
+                .partition
+                .as_ref()
+                .map(|partition| partition.read().definitions.map_visible(|definition| Arc::new(definition.clone())));
+            let mut push = |partition: Option<&Arc<PartitionDefinition>>, index: Option<&GoShared<IndexInfo>>| {
+                tables.push(new_table_info_with_key_range(keyspace, TableInfo {
+                    db: db.clone(),
+                    table: table.clone(),
+                    partition: partition.cloned(),
+                    index: index.cloned(),
+                }));
+            };
+            // The records, then each index, of every physical table; a global
+            // index is the logical table's.
+            for index in std::iter::once(None).chain(info.indices.iter_deref().map(Some)) {
+                match &definitions {
+                    Some(definitions) if !index.as_ref().is_some_and(|index| index.read().global) => {
+                        definitions.iter().for_each(|definition| push(Some(definition), index.as_ref()));
+                    }
+                    _ => push(None, index.as_ref()),
                 }
             }
         }
@@ -329,10 +261,10 @@ pub fn parse_regions_table_infos(
 pub fn get_regions_table_info(
     keyspace: Keyspace,
     regions_info: &pd_http::RegionsInfo,
-    schemas: &[HelperSchema],
-    filter_mem_dbs: bool,
+    is: &SessionExtendedInfoSchema,
+    filter: Option<Filter>,
 ) -> HashMap<i64, Vec<TableInfo>> {
-    let tables = get_tables_info_with_key_range(keyspace, schemas, filter_mem_dbs);
+    let tables = get_tables_info_with_key_range(keyspace, is, filter);
     let regions = regions_info.regions.iter().collect::<Vec<_>>();
     parse_regions_table_infos(&regions, &tables)
 }
@@ -611,7 +543,7 @@ fn find_range_in_physical_table(
     physical_id: i64,
     db_name: &str,
     table_name: &str,
-    indices: &[HelperIndex],
+    indices: &tidb_model::GoSharedPointerSlice<IndexInfo>,
     is_common_handle: bool,
 ) -> Option<FrameItem> {
     if let Some(frame) =
@@ -619,54 +551,44 @@ fn find_range_in_physical_table(
     {
         return Some(frame);
     }
-    indices.iter().find_map(|index| {
-        hot_range.get_index_frame(physical_id, index.id, db_name, table_name, &index.name)
+    indices.iter_deref().find_map(|index| {
+        let index = index.read();
+        hot_range.get_index_frame(physical_id, index.id, db_name, table_name, index.name.original())
     })
 }
 
 /// Go `findRangeInTable`: a partition is named `table(partition)`.
 fn find_range_in_table(
     hot_range: &mut RegionFrameRange,
-    db: &HelperSchema,
-    table: &HelperTable,
+    db: &DBInfo,
+    table: &tidb_model::TableInfo,
 ) -> Option<FrameItem> {
-    if table.partitions.is_empty() {
-        return find_range_in_physical_table(
-            hot_range,
-            table.id,
-            &db.name,
-            &table.name,
-            &table.indices,
-            table.is_common_handle,
-        );
-    }
-    table.partitions.iter().find_map(|partition| {
-        let table_partition = format!("{}({})", table.name, partition.name);
-        find_range_in_physical_table(
-            hot_range,
-            partition.id,
-            &db.name,
-            &table_partition,
-            &table.indices,
-            table.is_common_handle,
-        )
+    let (db_name, table_name) = (db.name.original(), table.name.original());
+    let mut find = |physical_id, table_name: &str| {
+        find_range_in_physical_table(hot_range, physical_id, db_name, table_name, &table.indices, table.is_common_handle)
+    };
+    let Some(pi) = table.get_partition_info() else {
+        return find(table.id, table_name);
+    };
+    let pi = pi.read();
+    pi.definitions.with_visible(|definitions| {
+        definitions
+            .iter()
+            .find_map(|definition| find(definition.id, &format!("{table_name}({})", definition.name.original())))
     })
 }
 
 /// Go `Helper.FindTableIndexOfRegion`: the first table, in schema order,
 /// whose record or index range the region covers.
 pub fn find_table_index_of_region(
-    schemas: &[HelperSchema],
+    is: &SessionExtendedInfoSchema,
     hot_range: &mut RegionFrameRange,
 ) -> Option<FrameItem> {
-    for db in schemas {
-        for table in &db.tables {
-            if let Some(frame) = find_range_in_table(hot_range, db, table) {
-                return Some(frame);
-            }
-        }
-    }
-    None
+    is.all_schemas().iter().find_map(|db| {
+        let db = db.read();
+        let table_infos = is.schema_table_infos(db.name.original()).unwrap_or_default();
+        table_infos.iter().find_map(|table| find_range_in_table(hot_range, &db, &table.read()))
+    })
 }
 
 /// Go `helper.HotTableIndex`.
@@ -690,10 +612,10 @@ pub struct HotTableIndex {
 
 /// Go `Helper.ScrapeHotInfo`: PD's hot regions of one kind, each with the
 /// table or index its range covers.
-pub fn scrape_hot_info(store: &dyn RegionStore, hot_type: HotType, schemas: &[HelperSchema]) -> Result<Vec<HotTableIndex>, String> {
+pub fn scrape_hot_info(store: &dyn RegionStore, hot_type: HotType, is: &SessionExtendedInfoSchema) -> Result<Vec<HotTableIndex>, String> {
     let client = try_get_pdhttp_client(store).ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
     let region_metrics = fetch_hot_region(&client, hot_type)?;
-    fetch_region_table_index(store, &region_metrics, schemas)
+    fetch_region_table_index(store, &region_metrics, is)
 }
 
 /// Go `Helper.FetchRegionTableIndex`: each hot region with the table or
@@ -703,7 +625,7 @@ pub fn scrape_hot_info(store: &dyn RegionStore, hot_type: HotType, schemas: &[He
 pub fn fetch_region_table_index(
     store: &dyn RegionStore,
     metrics: &BTreeMap<u64, RegionMetric>,
-    schemas: &[HelperSchema],
+    is: &SessionExtendedInfoSchema,
 ) -> Result<Vec<HotTableIndex>, String> {
     let mut hot_tables = Vec::with_capacity(metrics.len());
     for (region_id, region_metric) in metrics {
@@ -723,7 +645,7 @@ pub fn fetch_region_table_index(
             }
         };
         let mut hot_range = new_region_frame_range(&start_key, &end_key)?;
-        if let Some(frame) = find_table_index_of_region(schemas, &mut hot_range) {
+        if let Some(frame) = find_table_index_of_region(is, &mut hot_range) {
             hot_table.db_name = frame.db_name;
             hot_table.table_name = frame.table_name;
             hot_table.table_id = frame.table_id;
@@ -776,27 +698,34 @@ mod tests {
         }
     }
 
-    fn schema(name: &str, tables: Vec<HelperTable>) -> HelperSchema {
-        HelperSchema {
-            name: name.to_owned(),
-            tables,
-        }
+    /// Go `infoschema.MockInfoSchema`: `tables` in the schema `test`.
+    fn schema(tables: Vec<tidb_model::TableInfo>) -> SessionExtendedInfoSchema {
+        let test = DBInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("test"),
+            state: tidb_model::SchemaState::PUBLIC,
+            deprecated_tables: tables.into(),
+            ..DBInfo::default()
+        };
+        SessionExtendedInfoSchema::init_with_db_infos(vec![GoShared::new(test)], Vec::new(), Vec::new(), 1)
     }
 
-    fn table(id: i64, name: &str, indices: &[(i64, &str)]) -> HelperTable {
-        HelperTable {
+    fn table(id: i64, name: &str, indices: &[(i64, &str)]) -> tidb_model::TableInfo {
+        tidb_model::TableInfo {
             id,
-            name: name.to_owned(),
-            partitions: Vec::new(),
+            name: tidb_ast::CiString::new(name),
+            state: tidb_model::SchemaState::PUBLIC,
             indices: indices
                 .iter()
-                .map(|(id, name)| HelperIndex {
+                .map(|(id, name)| IndexInfo {
                     id: *id,
-                    name: (*name).to_owned(),
-                    global: false,
+                    name: tidb_ast::CiString::new(*name),
+                    global: name.starts_with("global"),
+                    ..IndexInfo::default()
                 })
-                .collect(),
-            is_common_handle: false,
+                .collect::<Vec<_>>()
+                .into(),
+            ..tidb_model::TableInfo::default()
         }
     }
 
@@ -810,16 +739,13 @@ mod tests {
     /// first region (empty start key) sees the first table.
     #[test]
     fn parse_regions_table_infos_attributes_ranges() {
-        let schemas = vec![schema(
-            "test",
-            vec![table(100, "t1", &[(1, "idx")]), table(102, "t2", &[])],
-        )];
-        let tables = get_tables_info_with_key_range(Keyspace::Disable, &schemas, true);
+        let schemas = schema(vec![table(100, "t1", &[(1, "idx")]), table(102, "t2", &[])]);
+        let tables = get_tables_info_with_key_range(Keyspace::Disable, &schemas, Some(filter_mem_dbs));
         // t100 index range sorts before its record range ('_i' < '_r').
         assert_eq!(tables.len(), 3);
-        assert_eq!(tables[0].table_info.index.as_ref().unwrap().name, "idx");
+        assert_eq!(tables[0].table_info.index.as_ref().unwrap().read().name.original(), "idx");
         assert!(tables[1].table_info.index.is_none());
-        assert_eq!(tables[2].table_info.table_id, 102);
+        assert_eq!(tables[2].table_info.table.read().id, 102);
 
         let split_101 = hex_region_key(&encode_table_prefix(101));
         let split_200 = hex_region_key(&encode_table_prefix(200));
@@ -837,8 +763,8 @@ mod tests {
                 list.iter()
                     .map(|info| {
                         (
-                            info.table_name.clone(),
-                            info.index.as_ref().map(|index| index.name.clone()),
+                            info.table.read().name.original().to_owned(),
+                            info.index.as_ref().map(|index| index.read().name.original().to_owned()),
                         )
                     })
                     .collect::<Vec<_>>()
@@ -862,24 +788,27 @@ mod tests {
     #[test]
     fn partitioned_table_ranges() {
         let mut partitioned = table(110, "p", &[(1, "local_idx"), (2, "global_idx")]);
-        partitioned.indices[1].global = true;
-        partitioned.partitions = vec![
-            HelperPartition {
-                id: 111,
-                name: "p0".to_owned(),
-            },
-            HelperPartition {
-                id: 112,
-                name: "p1".to_owned(),
-            },
-        ];
-        let tables = get_tables_info_with_key_range(Keyspace::Disable, &[schema("test", vec![partitioned])], false);
+        partitioned.partition = Some(GoShared::new(tidb_model::PartitionInfo {
+            enable: true,
+            definitions: [(111, "p0"), (112, "p1")]
+                .into_iter()
+                .map(|(id, name)| PartitionDefinition {
+                    id,
+                    name: tidb_ast::CiString::new(name),
+                    ..PartitionDefinition::default()
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            ..tidb_model::PartitionInfo::default()
+        }));
+        let tables =
+            get_tables_info_with_key_range(Keyspace::Disable, &schema(vec![partitioned]), Some(filter_mem_dbs));
         let described = tables
             .iter()
             .map(|range| {
                 (
                     range.table_info.partition.as_ref().map(|p| p.id),
-                    range.table_info.index.as_ref().map(|i| i.id),
+                    range.table_info.index.as_ref().map(|i| i.read().id),
                 )
             })
             .collect::<Vec<_>>();
@@ -900,8 +829,8 @@ mod tests {
     /// the same ID is not this table's.
     #[test]
     fn table_ranges_are_in_the_stores_keyspace() {
-        let schemas = [schema("test", vec![table(100, "t", &[])])];
-        let of = |keyspace| get_tables_info_with_key_range(keyspace, &schemas, true);
+        let schemas = schema(vec![table(100, "t", &[])]);
+        let of = |keyspace| get_tables_info_with_key_range(keyspace, &schemas, Some(filter_mem_dbs));
         let tables = of(Keyspace::Enable { keyspace_id: 42 });
         let codec = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 42).unwrap();
         let (start, end) = get_table_handle_key_range(100);
@@ -912,7 +841,7 @@ mod tests {
         let regions = [region(1, &tables[0].start_key, &tables[0].end_key), region(2, &other.start_key, &other.end_key)];
         let found = parse_regions_table_infos(&regions.iter().collect::<Vec<_>>(), &tables);
         assert_eq!(found[&1].len(), 1);
-        assert_eq!(found[&2], []);
+        assert!(found[&2].is_empty());
     }
 
     /// Go `NewFrameItemFromRegionKey` and `FindTableIndexOfRegion`: a region
@@ -927,10 +856,7 @@ mod tests {
         assert_eq!(hot_range.first.index_id, 1);
         assert!(!hot_range.first.is_record);
         assert_eq!(hot_range.last.table_id, 102);
-        let schemas = vec![schema(
-            "test",
-            vec![table(100, "t1", &[(1, "idx")]), table(102, "t2", &[])],
-        )];
+        let schemas = schema(vec![table(100, "t1", &[(1, "idx")]), table(102, "t2", &[])]);
         let frame = find_table_index_of_region(&schemas, &mut hot_range).unwrap();
         // t1's record range follows its index range inside the region.
         assert_eq!(frame.table_name, "t1");

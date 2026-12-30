@@ -439,9 +439,8 @@ pub(crate) fn table_response(r: &crate::http_status::Request<'_>, op: TableOp) -
 /// reads, each hot region with the table or index its range covers.
 fn regions_hot(store: &dyn RegionStore, schema: &Schema) -> Result<String, String> {
     let catalog = schema();
-    let schemas = tidb_executor::memtable_retrievers::all_schemas(&catalog);
-    let hot_read = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Read, &schemas)?;
-    let hot_write = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Write, &schemas)?;
+    let hot_read = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Read, &catalog)?;
+    let hot_write = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Write, &catalog)?;
     to_json(&std::collections::BTreeMap::from([("read", hot_read), ("write", hot_write)]))
 }
 
@@ -807,5 +806,70 @@ pub(crate) mod hot_scatter_tests {
                 ("DELETE", "/pd/api/v1/schedulers/scatter-range-scheduler-t-41-idx"),
             ]
         );
+    }
+
+    /// Go `TestTikvRegionStatus`'s `TABLE_ID` cases: PD answers one region of
+    /// each prefix asked for, and no key range covers the logical prefix of a
+    /// partitioned table. Such a region has a NULL `TABLE_ID`, so a scan that
+    /// names table IDs does not list it, and one that names none does.
+    #[test]
+    fn a_table_id_filter_leaves_out_regions_without_a_table() {
+        fn hex(raw: &[u8]) -> String {
+            tidb_goruntime::go_hex::encode_to_string(raw).to_uppercase()
+        }
+        let (address, _) = pd_fixture(|_, path| {
+            let bounds = path
+                .split_once('?')
+                .map_or("", |(_, query)| query)
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(name, value)| {
+                    let raw = percent_encoding::percent_decode_str(&value.replace('+', " ")).collect::<Vec<u8>>();
+                    (name.to_owned(), hex(&raw))
+                })
+                .collect::<std::collections::HashMap<_, _>>();
+            let bound = |name: &str| bounds.get(name).cloned().unwrap_or_default();
+            let (start, end) = (bound("key"), bound("end_key"));
+            // A region of its own for each table prefix.
+            let id = (100..104)
+                .find(|id| start == hex(&encode_bytes(&tidb_tablecodec::table_key::encode_table_prefix(*id))))
+                .unwrap_or(1);
+            format!(r#"{{"count":1,"regions":[{{"id":{id},"start_key":"{start}","end_key":"{end}"}}]}}"#)
+        });
+        let store = Store {
+            pd_http: Some(
+                tidb_kv::driver::tikv_store::block_on_pd(tikv_client::pd_http::new_client("test", &[address], Vec::new())).unwrap(),
+            ),
+            pd_addrs: Vec::new(),
+            regions: Vec::new(),
+        };
+        let mut partitioned = table(100, "t", &[]);
+        partitioned.partition = Some(tidb_model::GoShared::new(tidb_model::PartitionInfo {
+            enable: true,
+            definitions: [(101, "p0"), (102, "p1")]
+                .into_iter()
+                .map(|(id, name)| tidb_model::PartitionDefinition {
+                    id,
+                    name: tidb_ast::CiString::new(name),
+                    ..tidb_model::PartitionDefinition::default()
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            ..tidb_model::PartitionInfo::default()
+        }));
+        let catalog = schema_with(partitioned)();
+        let visibility = tidb_executor::infoschema_reader::SchemaVisibility::unrestricted();
+        let rows = |tables: &[i64]| {
+            let mut extractor = tidb_planner::memtable_predicate_extractor::TiKVRegionStatusExtractor::default();
+            extractor.tables_id = tables.to_vec();
+            tidb_executor::memtable_retrievers::set_data_for_tikv_region_status(Some(&extractor), &catalog, &store, &visibility)
+                .unwrap()
+                .iter()
+                .map(|row| (row[0].int_bits().unwrap(), row[3].int_bits(), row[11].text()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&[100]), [(101, Some(100), Some("p0".to_owned())), (102, Some(100), Some("p1".to_owned()))]);
+        // An ID that names no table is skipped.
+        assert_eq!(rows(&[7]), []);
     }
 }
