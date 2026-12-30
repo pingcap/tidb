@@ -185,6 +185,14 @@ fn pushed_limit_counting_down(
     (false, handles)
 }
 
+/// The index of an index merge's partial scan.
+pub(crate) fn partial_index(table: &tidb_model::TableInfo, index_id: i64) -> Result<tidb_model::IndexInfo, DriverError> {
+    table
+        .find_index_by_id(index_id)
+        .map(|index| index.read().clone())
+        .ok_or_else(|| DriverError::unsupported("an index-merge partial's index is absent from its table"))
+}
+
 /// `HandleRef::partition_index` of `pid`: 0 for a table read without
 /// partitions.
 fn partition_index(physical_ids: &[i64], pid: i64) -> Result<usize, ExecError> {
@@ -1485,7 +1493,7 @@ pub(crate) fn build_partial_index_worker(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<crate::index_merge_reader::PartialIndexWorker, DriverError> {
-    let index = table_info        .find_index_by_id(scan.index_id)        .map(|index| index.read().clone())        .ok_or_else(|| DriverError::unsupported("an index-merge partial's index is absent from its table"))?;
+    let index = partial_index(table_info, scan.index_id)?;
     let partitioned = table_info.get_partition_info().is_some();
     // Go `e.partitionTableMode`: a dynamically pruned partitioned table.
     let partition_table_mode = partitioned && !ctx.static_partition_prune() && scan.physical_table_id == table_info.id;

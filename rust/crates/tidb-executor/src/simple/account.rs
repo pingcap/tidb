@@ -74,6 +74,16 @@ const MATERIALIZED_VIEW_TABLE_PRIVS: [tidb_mysql::PrivilegeType; 5] = [
     tidb_mysql::OperateViewPriv,
 ];
 
+/// The session's own account identity. A session with no authenticated
+/// identity is an in-process one with no front end, which has no account
+/// to name.
+pub(super) fn own_account(identity: Option<(&str, &str)>) -> Result<(String, String), DriverError> {
+    let (user, host) = identity.ok_or_else(|| {
+        DriverError::unsupported("CURRENT_USER requires a session with an authenticated identity")
+    })?;
+    Ok((user.to_owned(), host.to_owned()))
+}
+
 /// Go master `tablePrivsForGrantTarget`: the table and column privileges
 /// `GRANT ALL` stores for the target.
 fn table_privs_for_grant_target(
@@ -1166,19 +1176,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         spec: &tidb_ast::UserSpec,
     ) -> Result<(String, String), DriverError> {
         if spec.current_user {
-            return self.own_account();
+            return own_account(self.current_identity());
         }
         Ok((spec.user.clone(), spec.host.clone()))
-    }
-
-    /// The session's own account identity. A session with no authenticated
-    /// identity is an in-process one with no front end, which has no account
-    /// to name.
-    fn own_account(&self) -> Result<(String, String), DriverError> {
-        let (user, host) = self.current_identity().ok_or(DriverError::unsupported(
-            "CURRENT_USER requires a session with an authenticated identity",
-        ))?;
-        Ok((user.to_owned(), host.to_owned()))
     }
 
     /// `DROP USER` / `DROP ROLE` at the GLOBAL scope this tier models. Go's
@@ -1414,7 +1414,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     ) -> Result<Vec<tidb_ast::CreateUserSpec>, DriverError> {
         let mut users = users.to_vec();
         for spec in users.iter_mut().filter(|spec| spec.user.current_user) {
-            let (user, host) = self.own_account()?;
+            let (user, host) = own_account(self.current_identity())?;
             spec.user = tidb_ast::UserSpec { current_user: false, user, host };
         }
         Ok(users)
@@ -1936,7 +1936,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 tidb_mysql::SelectPriv,
             )
         {
-            let (caller, caller_host) = self.own_account()?;
+            let (caller, caller_host) = own_account(self.current_identity())?;
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
                     caller.into(),

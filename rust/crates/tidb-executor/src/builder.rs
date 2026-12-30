@@ -1043,16 +1043,7 @@ impl<'a> ExecutorBuilder<'a> {
                         .is_none_or(|extractor| extractor.keeps_row(&names, row))
                 })
                 .map(|row| {
-                    offsets
-                        .iter()
-                        .map(|offset| {
-                            row.get(*offset).cloned().ok_or_else(|| {
-                                DriverError::unsupported(
-                                    "a memory-table row is shorter than its declared schema",
-                                )
-                            })
-                        })
-                        .collect_results()
+                    row_columns(row, &offsets)
                 })
                 .collect_results()
         };
@@ -1704,16 +1695,7 @@ impl<'a> ExecutorBuilder<'a> {
             let mut rows = rows
                 .iter()
                 .map(|row| {
-                    offsets
-                        .iter()
-                        .map(|offset| {
-                            row.get(*offset).cloned().ok_or_else(|| {
-                                DriverError::unsupported(
-                                    "a memory-table row is shorter than its declared schema",
-                                )
-                            })
-                        })
-                        .collect_results()
+                    row_columns(row, &offsets)
                 })
                 .collect_results()?;
             if let Some(position) = handle_position {
@@ -1798,10 +1780,7 @@ impl<'a> ExecutorBuilder<'a> {
         physical_table_id: i64,
         index_id: Option<i64>,
     ) -> Result<Box<dyn Executor>, DriverError> {
-        let table = self
-            .is
-            .physical_kv_table_by_id(physical_table_id)
-            .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
+        let table = physical_table(&self.is, physical_table_id)?;
         Ok(Box::new(CopIndexUsageExec::new(
             executor,
             table.table_id(),
@@ -1867,9 +1846,7 @@ impl<'a> ExecutorBuilder<'a> {
         // then let the index-partial sources overtake the table ones while
         // keeping their relative order inside each wave.
         let mut built: Vec<(bool, i64, Box<dyn PartialHandleSource>)> = Vec::new();
-        let client = crate::statement_store(ctx)
-            .get_client()
-            .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
+        let client = crate::cop_client(crate::statement_store_ref(ctx))?;
         let table_info = table.read_meta();
         // Go `v.HandleCols`.
         let handle_cols = reader
@@ -3390,9 +3367,7 @@ impl DataReaderBuilder {
             }
             _ => return Ok(None),
         };
-        let table = catalog
-            .physical_kv_table_by_id(table_id)
-            .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
+        let table = physical_table(catalog, table_id)?;
         let usage_index_id = usage_index_id
             .or_else(|| tidb_executor_internal_exec::index_usage_reporter::get_cluster_index_id(&table));
         let table_info = table.read_meta();
@@ -4513,6 +4488,24 @@ pub(crate) fn table_output_columns(
                 return Ok(HandleOutputColumn::RowChecksum);
             }
             stored_column_offset(table, column.id).map(HandleOutputColumn::Stored)
+        })
+        .collect_results()
+}
+
+fn physical_table(catalog: &SessionExtendedInfoSchema, id: i64) -> Result<Arc<crate::TableCommon>, DriverError> {
+    catalog
+        .physical_kv_table_by_id(id)
+        .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))
+}
+
+/// A memory table's row as its scan reads it.
+fn row_columns(row: &[tidb_datatype::Datum], offsets: &[usize]) -> Result<Vec<tidb_datatype::Datum>, DriverError> {
+    offsets
+        .iter()
+        .map(|offset| {
+            row.get(*offset)
+                .cloned()
+                .ok_or_else(|| DriverError::unsupported("a memory-table row is shorter than its declared schema"))
         })
         .collect_results()
 }

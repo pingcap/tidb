@@ -80,10 +80,10 @@ pub(crate) fn difference(left: Operand, right: Operand, cols: &dyn Columns) -> R
         }
         (Operand::Time(left), Operand::Time(right)) => {
             let difference = if left.kind() == TimeType::Timestamp && right.kind() == TimeType::Timestamp {
-                left.sub(right, &cols.time_zone())
+                subtract_timestamp(left, right, cols)?
             } else {
-                left.sub(right, &chrono::Utc)
-            }.map_err(|_| EvalError::Unsupported("TIMEDIFF over an unconvertible TIMESTAMP"))?;
+                left.sub(right, &chrono::Utc).map_err(|_| unconvertible())?
+            };
             truncate_overflow(difference, cols)?
         }
         // A string side that parsed to the other kind: `lhsIsDuration !=
@@ -92,6 +92,15 @@ pub(crate) fn difference(left: Operand, right: Operand, cols: &dyn Columns) -> R
         _ => return Ok(None),
     };
     Ok(Some(difference))
+}
+
+fn unconvertible() -> EvalError {
+    EvalError::Unsupported("TIMEDIFF over an unconvertible TIMESTAMP")
+}
+
+/// Go `Time.Sub` of two TIMESTAMPs, which the session's zone reads.
+pub(crate) fn subtract_timestamp(left: Time, right: Time, cols: &dyn Columns) -> Result<MySqlDuration, EvalError> {
+    left.sub(right, &cols.time_zone()).map_err(|_| unconvertible())
 }
 
 /// Reads one side as its signature does: `EvalDuration` / `EvalTime` for a

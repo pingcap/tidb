@@ -120,17 +120,24 @@ pub(crate) fn full_index_key_ranges(
     .collect())
 }
 
+/// Go `cols[idxCol.Offset]`.
+pub(crate) fn index_table_column(
+    cols: &tidb_model::GoSharedPointerSlice<ColumnInfo>,
+    column: &tidb_model::IndexColumn,
+) -> Result<GoShared<ColumnInfo>, ExecError> {
+    usize::try_from(column.offset)
+        .ok()
+        .and_then(|offset| cols.get(offset))
+        .ok_or_else(|| ExecError::Internal("an index column is not a public table column".into()))
+}
+
 impl Executor for CheckIndexRangeExec {
     /// Go `Open`.
     fn open(&mut self) -> Result<(), ExecError> {
         let t_cols = self.table.cols();
         self.cols.clear();
         for ic in self.index.columns.iter_deref() {
-            let offset = usize::try_from(ic.read().offset).unwrap_or(usize::MAX);
-            let col = t_cols
-                .get(offset)
-                .ok_or_else(|| ExecError::Internal("an index column is not a public table column".into()))?;
-            self.cols.push(col);
+            self.cols.push(index_table_column(&t_cols, &ic.read())?);
         }
         let col_type_for_handle = self
             .meta

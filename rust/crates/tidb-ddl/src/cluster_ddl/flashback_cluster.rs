@@ -33,6 +33,13 @@ const PD_SCHEDULE_KEY: [&str; 1] = ["merge-schedule-limit"];
 /// Go `flashbackMaxBackoff`'s companion `flashbackGetMinSafeTimeTimeout`.
 const FLASHBACK_GET_MIN_SAFE_TIME_TIMEOUT: Duration = Duration::from_secs(60);
 
+fn snapshot_store(sessions: &DdlStepWorker) -> Result<&dyn tidb_kv::kv_storage::Storage, DdlPlanError> {
+    sessions
+        .store
+        .as_deref()
+        .ok_or_else(|| unknown("the DDL worker has no store to read snapshots from".to_owned()))
+}
+
 fn unknown(message: String) -> DdlPlanError {
     DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(message))
 }
@@ -301,10 +308,7 @@ fn check_and_set_flashback_cluster_info(
     let meta_error = |error| job_meta_error(&meta, error);
     let now_schema_version = meta.get_schema_version().map_err(meta_error)?;
 
-    let store = sessions
-        .store
-        .as_deref()
-        .ok_or_else(|| unknown("the DDL worker has no store to read snapshots from".to_owned()))?;
+    let store = snapshot_store(sessions)?;
     let snap_meta = get_snapshot_meta(store, flashback_ts);
     let flashback_schema_version = snap_meta.read(|meta| meta.get_schema_version())?;
 
@@ -652,10 +656,7 @@ pub(super) fn on_flashback_cluster(
             let start_ts = pool
                 .current_version()
                 .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
-            let store = sessions
-                .store
-                .as_deref()
-                .ok_or_else(|| unknown("the DDL worker has no store to read snapshots from".to_owned()))?;
+            let store = snapshot_store(sessions)?;
             let key_ranges = get_flashback_key_ranges(catalog, &get_snapshot_meta(store, flashback_ts))?;
             {
                 let mut args = args.write();

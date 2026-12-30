@@ -145,7 +145,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         let synthetic_specs;
         let specs: &[tidb_ast::CreateUserSpec] =
             if alter.user_function_auth.is_some() || alter.user_function_dual_password.is_some() {
-                let (user, host) = self.own_account()?;
+                let (user, host) = super::account::own_account(self.current_identity())?;
                 synthetic_specs = [tidb_ast::CreateUserSpec {
                     user: tidb_ast::UserSpec { current_user: false, user, host },
                     auth: alter.user_function_auth.clone().map(tidb_ast::CreateUserAuth::By),
@@ -531,7 +531,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 tidb_mysql::SelectPriv,
             )
         {
-            let (caller, caller_host) = self.own_account()?;
+            let (caller, caller_host) = super::account::own_account(self.current_identity())?;
             return Err(DriverError::from(tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&["SELECT".into(), caller.into(), caller_host.into(), (tidb_mysql::consts::UserTable.to_owned()).into()])));
         }
         let row = self.show_create_user_row(&user, &host)?;
@@ -695,7 +695,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 }
                 (spec.user.clone(), spec.host.clone())
             }
-            _ => self.own_account()?,
+            _ => super::account::own_account(self.current_identity())?,
         };
         // Self-service SET PASSWORD ... RETAIN CURRENT PASSWORD requires
         // APPLICATION_PASSWORD_ADMIN (CREATE USER or the UPDATE privilege on

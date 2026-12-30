@@ -354,10 +354,7 @@ impl PointGetExecutor {
             if index_values.iter().any(Datum::is_null) {
                 return Ok(None);
             }
-            let handle = self
-                .table
-                .common_handle_from_values(index_values, &zone)
-                .map_err(|error| ExecError::unsupported(format!("common primary key encoding failed: {error:?}")))?;
+            let handle = common_handle_of(&self.table, index_values, &zone)?;
             return Ok(Some((handle, None, None)));
         }
         // Go `EncodeUniqueIndexKey`.
@@ -909,9 +906,7 @@ fn point_partition_id(
     let Some(idx) = partition_idx.and_then(|idx| usize::try_from(idx).ok()) else {
         return Ok(Some(point.table_id));
     };
-    let table = catalog
-        .physical_kv_table_by_id(point.table_id)
-        .ok_or_else(|| DriverError::unsupported("point partition logical table is absent"))?;
+    let table = point_partition_table(point, catalog)?;
     let pi = table
         .meta()
         .read()
@@ -919,6 +914,26 @@ fn point_partition_id(
         .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
     let id = pi.read().definitions.snapshot().get(idx).map(|definition| definition.id);
     id.map(Some).ok_or_else(|| DriverError::unsupported("point partition ordinal is out of range"))
+}
+
+/// Go `EncodeUniqueIndexValuesForKey` into a clustered primary key's handle.
+pub(crate) fn common_handle_of(
+    table: &TableCommon,
+    values: &[Datum],
+    zone: &tidb_datatype::SessionTimeZone,
+) -> Result<TableHandle, ExecError> {
+    table
+        .common_handle_from_values(values, zone)
+        .map_err(|error| ExecError::unsupported(format!("common primary key encoding failed: {error:?}")))
+}
+
+fn point_partition_table(
+    point: &PointGetPlan,
+    catalog: &SessionExtendedInfoSchema,
+) -> Result<std::sync::Arc<TableCommon>, DriverError> {
+    catalog
+        .physical_kv_table_by_id(point.table_id)
+        .ok_or_else(|| DriverError::unsupported("point partition logical table is absent"))
 }
 
 /// Go `PointGetPlan.PrunePartitions`: `(isTableDual, PartitionIdx)`.
@@ -930,9 +945,7 @@ pub(crate) fn prune_partitions(
     let Some(routing) = &point.partition else {
         return Ok((false, None));
     };
-    let table = catalog
-        .physical_kv_table_by_id(point.table_id)
-        .ok_or_else(|| DriverError::unsupported("point partition logical table is absent"))?;
+    let table = point_partition_table(point, catalog)?;
     table
         .partition()
         .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
@@ -1148,9 +1161,7 @@ pub(super) fn point_plan_prefetch_keys(
             }
         }
         PhysicalPlan::BatchPointGet(batch) => {
-            let table = catalog
-                .physical_kv_table_ref_by_id(batch.table_id)
-                .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
+            let table = crate::batch_point_get::batch_table(batch, catalog)?;
             let table = table_with_plan_index(table, batch.index_id, ctx)?;
             if let Some(index_id) = batch.index_id {
                 let values = unique_index_point_values(&table, index_id, &batch.ranges, ctx, true, false, false)?;

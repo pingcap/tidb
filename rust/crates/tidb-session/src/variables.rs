@@ -598,10 +598,7 @@ impl Session {
         if one_shot {
             return Ok(());
         }
-        let restricted = self
-            .restricted_sql_executor()
-            .ok_or_else(|| DriverError::unsupported("the session has no restricted SQL executor to read the GC safe point"))?;
-        crate::gcutil::validate_snapshot(restricted.as_ref(), ts)
+        crate::mview_session::validate_snapshot_gc(self, ts)
     }
 
     /// Evaluates a `SET` right-hand side to its TYPED value, which is what a

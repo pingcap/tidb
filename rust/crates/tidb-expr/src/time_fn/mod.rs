@@ -311,7 +311,7 @@ pub(crate) fn time_text(value: &[u8], cols: &dyn Columns) -> Result<tidb_datatyp
     Ok(duration)
 }
 
-fn no_clock_err() -> EvalError {
+pub(crate) fn no_clock_err() -> EvalError {
     EvalError::Unsupported("no session clock (SET timestamp)")
 }
 

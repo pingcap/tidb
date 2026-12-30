@@ -1341,6 +1341,10 @@ enum JoinView<'a> {
     Join(&'a Join),
 }
 
+fn table_name_not_found() -> DriverError {
+    plain_error("Non-transactional DML, table name not found in join")
+}
+
 /// Go `collectTableSourcesInJoin`.
 fn collect_table_sources_in_join(
     node: JoinView<'_>,
@@ -1349,9 +1353,7 @@ fn collect_table_sources_in_join(
     match node {
         JoinView::Table(table) => {
             let Some(source) = TableSource::from_ref(table) else {
-                return Err(plain_error(
-                    "Non-transactional DML, table name not found in join",
-                ));
+                return Err(table_name_not_found());
             };
             table_sources.push(source);
         }
@@ -1374,9 +1376,7 @@ fn collect_join_node(
             collect_table_sources_in_join(JoinView::Table(table), table_sources)
         }
         JoinNode::Join(join) => collect_table_sources_in_join(JoinView::Join(join), table_sources),
-        _ => Err(plain_error(
-            "Non-transactional DML, table name not found in join",
-        )),
+        _ => Err(table_name_not_found()),
     }
 }
 

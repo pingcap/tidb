@@ -179,11 +179,7 @@ impl BatchPointGetExec {
             let handles = index_values
                 .iter()
                 .filter(|values| !values.iter().any(Datum::is_null))
-                .map(|values| {
-                    self.table
-                        .common_handle_from_values(values, &zone)
-                        .map_err(|error| ExecError::unsupported(format!("common primary key encoding failed: {error:?}")))
-                })
+                .map(|values| crate::point_get::common_handle_of(&self.table, values, &zone))
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok((handles, Vec::new(), Vec::new()));
         }
@@ -528,9 +524,7 @@ pub(crate) fn prune_batch_partitions(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
-    let table = catalog
-        .physical_kv_table_ref_by_id(batch.table_id)
-        .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
+    let table = batch_table(batch, catalog)?;
     if table.partition().is_none() {
         return Ok(());
     }
@@ -678,4 +672,13 @@ pub(crate) fn batch_point_get_executor(
         PointCommand::BatchGet,
         snapshot_stats,
     ))
+}
+
+pub(crate) fn batch_table<'a>(
+    batch: &BatchPointGetPlan,
+    catalog: &'a SessionExtendedInfoSchema,
+) -> Result<std::borrow::Cow<'a, std::sync::Arc<TableCommon>>, DriverError> {
+    catalog
+        .physical_kv_table_ref_by_id(batch.table_id)
+        .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))
 }

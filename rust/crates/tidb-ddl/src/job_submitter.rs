@@ -138,11 +138,15 @@ impl JobSubmitter {
                 spec,
                 result_ch: vec![result_ch],
             })
-            .map_err(|_| ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned()))?;
+            .map_err(|_| stopped())?;
         result
             .recv()
-            .map_err(|_| ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned()))?
+            .map_err(|_| stopped())?
     }
+}
+
+fn stopped() -> ClusterDdlError {
+    ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned())
 }
 
 /// Go `executor.submitJobWithoutWaiting` (74567244061): writes a job to the
@@ -158,7 +162,6 @@ pub(crate) fn submit_job_without_waiting(
     ddl_job_done_ch_map: &Arc<DdlJobDoneChMap>,
     spec: JobSpec,
 ) -> Result<(i64, Arc<crate::real_tikv_ddl::JobDoneCh>), ClusterDdlError> {
-    let stopped = || ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned());
     let ctx_err = |ctx: &tidb_gocontext::Context| {
         ClusterDdlError::NotCommitted(ctx.err().map_or_else(|| "context canceled".to_owned(), |error| error.to_string()))
     };

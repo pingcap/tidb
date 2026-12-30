@@ -206,10 +206,7 @@ fn build_handle(ctx: &dyn Columns, tbl: &TableCommon, pk_args: &[Datum]) -> Resu
     let tbl_info = tbl.meta();
     let tbl_info = tbl_info.read();
     if !tbl_info.is_common_handle {
-        let Some(arg) = pk_args.first() else {
-            return Err(raw("pk column count mismatch, expected 1, got 0"));
-        };
-        return Ok(TableHandle::Int(eval_int(ctx, Some(arg))?));
+        return Ok(TableHandle::Int(eval_int(ctx, pk_args.first())?));
     }
     let offsets = tbl.common_handle_offsets();
     if offsets.len() != pk_args.len() {

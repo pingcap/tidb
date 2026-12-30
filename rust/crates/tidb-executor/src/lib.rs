@@ -262,6 +262,13 @@ pub fn statement_store(ctx: &StmtContext) -> std::sync::Arc<dyn tidb_kv::storage
         .expect("a statement runs over its session's transaction store")
 }
 
+/// Go `store.GetClient()` for a reader, which needs a coprocessor.
+pub(crate) fn cop_client(
+    store: &dyn tidb_kv::storage::TableStorage,
+) -> Result<std::sync::Arc<dyn tidb_kv::Client>, ExecError> {
+    store.get_client().ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))
+}
+
 /// [`statement_store`] borrowed, for a caller that only calls its `&self`
 /// methods: the store is the session's (Go's `txn` pointer), not a copy of
 /// its handle boxed for every call.

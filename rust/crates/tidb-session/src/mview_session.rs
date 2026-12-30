@@ -230,20 +230,15 @@ impl tidb_executor::mview::MvSession for Session {
     }
 
     fn validate_snapshot_gc(&self, ts: u64) -> Result<(), DriverError> {
-        let restricted = self
-            .restricted_sql_executor()
-            .ok_or_else(|| DriverError::unsupported("the session has no restricted SQL executor to read the GC safe point"))?;
-        crate::gcutil::validate_snapshot(restricted.as_ref(), ts)
+        validate_snapshot_gc(self, ts)
     }
 
     fn fresh_timestamp(&self) -> Result<u64, String> {
-        let domain = self.domain_handle().ok_or("the session has no domain")?;
-        domain.transactions.store().get_oracle().get_timestamp()
+        running_domain(self)?.transactions.store().get_oracle().get_timestamp()
     }
 
     fn get_snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String> {
-        let domain = self.domain_handle().ok_or("the session has no domain")?;
-        Ok(domain.get_snapshot_meta(ts))
+        Ok(running_domain(self)?.get_snapshot_meta(ts))
     }
 
     fn ddl_service(&self) -> Option<Arc<dyn tidb_executor::ddl_exec::DdlService + Send + Sync>> {
@@ -267,4 +262,16 @@ impl tidb_executor::mview::MvSession for Session {
             Ok(ctx.clone().with_txn_store(store))
         })
     }
+}
+
+/// Go `gcutil.ValidateSnapshot`.
+pub(crate) fn validate_snapshot_gc(session: &crate::Session, ts: u64) -> Result<(), DriverError> {
+    let restricted = session
+        .restricted_sql_executor()
+        .ok_or_else(|| DriverError::unsupported("the session has no restricted SQL executor to read the GC safe point"))?;
+    crate::gcutil::validate_snapshot(restricted.as_ref(), ts)
+}
+
+fn running_domain(session: &crate::Session) -> Result<std::sync::Arc<tidb_domain_core::domain::Domain>, String> {
+    session.domain_handle().ok_or_else(|| "the session has no domain".to_owned())
 }

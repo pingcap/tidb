@@ -290,7 +290,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
         }
         let enable_dist_task = self.enable_dist_task();
         let import_plan = self.new_import_plan(&ctx, plan, stmt)?;
-        let table_info = import_plan.table_info.clone().ok_or_else(|| other("import preparation requires target table metadata"))?;
+        let table_info = import_plan.target_table().map_err(other)?.clone();
         let new_collate = import_plan.get_use_new_collate_or_default(tidb_datatype::new_collation_enabled());
         let table = tidb_table::table_from_meta::table_from_meta(
             &table_info,

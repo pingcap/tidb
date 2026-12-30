@@ -60,8 +60,7 @@ where
     S: StoreClient,
 {
     // Go `w.sessPool`: every reorg-handle statement runs on its sessions.
-    let sess_pool = backfiller.session_pool().ok_or_else(||
-        ClusterDdlError::backfill_message("the DDL worker has no session pool".to_owned()))?;
+    let sess_pool = super::sess_pool_of_worker(backfiller)?;
     let mut warnings = Vec::new();
     let result = match &reorg.stage {
         ReorgStageRequest::Init => match init_reorg(opener, sess_pool.as_ref(), reorg) {

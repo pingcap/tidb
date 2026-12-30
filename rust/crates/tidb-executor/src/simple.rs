@@ -113,14 +113,9 @@ pub fn execute_set_role(
             "SET ROLE requires a server front end with a privilege registry",
         ));
     }
-    let account = ctx
-        .session_vars()
-        .user
-        .as_deref()
-        .map(|user| (user.auth_username.clone(), user.auth_hostname.clone()))
-        .ok_or_else(|| {
-            DriverError::unsupported("CURRENT_USER requires a session with an authenticated identity")
-        })?;
+    let account = account::own_account(
+        ctx.session_vars().user.as_deref().map(|user| (user.auth_username.as_str(), user.auth_hostname.as_str())),
+    )?;
     let checker = ctx.privilege_manager();
     let granted = |roles: &[tidb_ast::RoleIdentity]| -> Result<Vec<(String, String)>, DriverError> {
         roles

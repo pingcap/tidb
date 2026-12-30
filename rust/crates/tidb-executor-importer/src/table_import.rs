@@ -832,7 +832,7 @@ impl LoadDataController {
             data_files: self.to_mydump_files(),
             ..Default::default()
         };
-        let store = self.data_store.clone().ok_or_else(|| "the import has no data store".to_owned())?;
+        let store = self.opened_data_store()?;
         let adjusted_max_engine_size = self.get_adjusted_max_engine_size();
         self.logger.info(
             "adjust max engine size",
@@ -887,10 +887,14 @@ impl LoadDataController {
         tidb_lightning_common::unique_table(&self.plan.db_name, self.table.read_meta().name.original())
     }
 
+    fn opened_data_store(&self) -> Result<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>, String> {
+        self.data_store.clone().ok_or_else(|| "the import has no data store".to_owned())
+    }
+
     /// Go `getParser`: the chunk's parser, past the ignored lines of a
     /// chunk at the start of its file, else at the chunk's offset.
     pub fn get_parser(&self, ctx: &Context, chunk: &Chunk) -> Result<Box<dyn Parser + Send>, String> {
-        let store = self.data_store.clone().ok_or_else(|| "the import has no data store".to_owned())?;
+        let store = self.opened_data_store()?;
         let file_meta = chunk.to_source_file_meta();
         let info = super::LoadDataReaderInfo {
             opener: Box::new(|ctx| {

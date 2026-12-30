@@ -87,6 +87,15 @@ fn deliver_placement_bundles(
         .collect())
 }
 
+/// Go `w.sessPool`, which a step's statements run on.
+fn sess_pool_of_worker(
+    backfiller: &dyn IndexBackfiller,
+) -> Result<Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>, ClusterDdlError> {
+    backfiller
+        .session_pool()
+        .ok_or_else(|| ClusterDdlError::NotCommitted("the DDL worker has no session pool".to_owned()))
+}
+
 /// Go's job step makes its label-rule calls before the version is
 /// published and fails the job when one fails. The step's calls go to the
 /// node's label manager here, before the catalog transaction commits; the
@@ -911,8 +920,7 @@ fn run_delivered_job<S: StoreClient>(
             job.write().table_id = val.int();
         });
     }
-    let sess_pool = backfiller.session_pool().ok_or_else(||
-        ClusterDdlError::NotCommitted("the DDL worker has no session pool".to_owned()))?;
+    let sess_pool = sess_pool_of_worker(backfiller)?;
     let worker = crate::cluster_ddl::DdlStepWorker {
         keyspace: opener.store().store().keyspace(),
         sess_pool,
@@ -1615,9 +1623,7 @@ pub(crate) fn prepare_executor_job<S: StoreClient>(
     // mysql.table_cache_meta values (%?, 'NONE', 0, 0)`, each before the job.
     if spec.job.type_ == tidb_model::action_type::ActionType::ACTION_ALTER_CACHE_TABLE {
         let table_id = spec.job.table_id;
-        let sess_pool = backfiller.session_pool().ok_or_else(|| {
-            ClusterDdlError::NotCommitted("the DDL worker has no session pool".to_owned())
-        })?;
+        let sess_pool = sess_pool_of_worker(backfiller)?;
         if !check_cache_table_size(opener, table_id)? {
             return Err(ClusterDdlError::IndexBackfill(MysqlError::from_terror(
                 &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE.gen_with_stack_by_args(&["table too large".into()]),

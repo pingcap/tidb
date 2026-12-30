@@ -131,9 +131,7 @@ impl FastCheckTableExec {
             is,
             vars: FAST_CHECK_COPIED_VARS.iter().map(|name| (*name, var(name))).collect(),
             time_zone: var("time_zone"),
-            client: crate::statement_store(ctx)
-                .get_client()
-                .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?,
+            client: crate::cop_client(crate::statement_store_ref(ctx))?,
             mem_tracker: Arc::clone(ctx.statement_memory().stmt_tracker()),
             report: ReportContext::of(ctx),
             zone: ctx.session_zone(),

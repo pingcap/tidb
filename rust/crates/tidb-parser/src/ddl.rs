@@ -209,7 +209,7 @@ impl<'sql> Parser<'sql> {
     /// same `CreateDatabaseStmt` and restores as `CREATE DATABASE`.
     pub(crate) fn parse_create_database_stmt(&mut self) -> PResult<(bool, String, Vec<DatabaseOption>)> {
         self.expect_kw(kw::CREATE)?;
-        self.expect_one_of(&[kw::DATABASE, kw::SCHEMA], "expected DATABASE or SCHEMA")?;
+        self.expect_either(kw::DATABASE, kw::SCHEMA)?;
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_identifier()?;
         let options = self.parse_database_options()?;
@@ -222,7 +222,7 @@ impl<'sql> Parser<'sql> {
         &mut self,
     ) -> PResult<(Option<String>, Vec<DatabaseOption>)> {
         self.expect_kw(kw::ALTER)?;
-        self.expect_one_of(&[kw::DATABASE, kw::SCHEMA], "expected DATABASE or SCHEMA")?;
+        self.expect_either(kw::DATABASE, kw::SCHEMA)?;
         let named =
             self.is_kw(kw::CHARSET) || self.is_kw(kw::ENCRYPTION) || !self.starts_alter_database_option();
         let name = if named { Some(self.parse_identifier()?) } else { None };

@@ -56,11 +56,7 @@ pub(super) fn eval(
                     let nanos = if a.kind() == TimeType::Timestamp
                         && b.kind() == TimeType::Timestamp
                     {
-                        a.sub(b, &ctx.time_zone())
-                            .map_err(|_| {
-                                EvalError::Unsupported("TIMEDIFF over an unconvertible TIMESTAMP")
-                            })?
-                            .nanoseconds()
+                        time_diff::subtract_timestamp(a, b, ctx)?.nanoseconds()
                     } else {
                         (a.core_time().calendar_micros() - b.core_time().calendar_micros())
                             .wrapping_mul(1_000)

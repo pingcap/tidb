@@ -297,7 +297,7 @@ fn rand_const_row(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -> R
 /// Go `builtinRandSig.evalReal` / `vecEvalReal`: the signature's generator.
 pub(super) fn rand_next(function: &ScalarFunction, ctx: &dyn Columns) -> Result<Datum, EvalError> {
     if let Some(generator) = function.extra.get().and_then(|e| e.rand_rng.as_ref()) { return Ok(Datum::Real(generator.0.gen())); }
-    ctx.rand_next().map(Datum::Real).ok_or(EvalError::Unsupported("RAND requires a session"))
+    crate::math_fn::session_rand(ctx)
 }
 
 /// Go `builtinTruncate{Int,Uint,Real,Decimal}Sig`: the decimal signature caps

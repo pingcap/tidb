@@ -192,9 +192,7 @@ impl tidb_executor::compiler::CompilerSession for Session {
         sql_or_digest: &str,
         analyze: bool,
     ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, DriverError> {
-        let writer = self.global_binding_writer.clone().ok_or_else(|| {
-            DriverError::unsupported("the session's node has no binding handle")
-        })?;
+        let writer = self.binding_writer()?;
         let current_db = self.vars.current_db.clone();
         let (charset, collation) = (self.binding_charset(), self.binding_collation());
         let redact_log = self.vars.enable_redact_log().to_owned();

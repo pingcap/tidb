@@ -1428,9 +1428,7 @@ pub fn run_restore(
     // Go dials PD's etcd from the task's PD addresses; BRIE's are this
     // node's own, so its etcd client is used.
     let dom = g.get_domain()?;
-    let etcd = dom
-        .etcd_client()
-        .ok_or_else(|| errors::errorf("the restore needs PD's etcd, and this node has none"))?;
+    let etcd = etcd_of(dom.etcd_client())?;
     check_conflicting_log_backup(cfg, etcd.as_ref())
         .map_err(|e| errors::annotate(e, "failed to check task exists"))?;
     let mut register = register_task_to_pd(Arc::clone(&etcd))
@@ -2058,9 +2056,7 @@ pub fn run_snapshot_restore(
     }
     cleanup.post_work = Some((switcher, restore_schedulers, cfg.online));
 
-    let etcd = dom
-        .etcd_client()
-        .ok_or_else(|| errors::errorf("the restore needs PD's etcd, and this node has none"))?;
+    let etcd = etcd_of(dom.etcd_client())?;
     let client = cleanup.client.as_mut().expect("set above");
     client.install_pitr_support(
         ctx,
@@ -2282,6 +2278,10 @@ fn create_dbs_and_tables(
     }
     client.create_databases_with_plan(ctx, dbs)?;
     client.create_tables_with_plan(ctx, tables, new_ts)
+}
+
+fn etcd_of<C>(client: Option<C>) -> Result<C> {
+    client.ok_or_else(|| errors::errorf("the restore needs PD's etcd, and this node has none"))
 }
 
 #[cfg(test)]

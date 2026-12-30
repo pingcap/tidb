@@ -522,10 +522,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             }
             for idx_col in idx_info.columns.iter_deref() {
                 let idx_col = idx_col.read();
-                let col = usize::try_from(idx_col.offset)
-                    .ok()
-                    .and_then(|offset| cols.get(offset))
-                    .ok_or_else(|| DriverError::unsupported("an index column is not a public table column"))?;
+                let col = crate::check_index_range::index_table_column(&cols, &idx_col)?;
                 append(idx_col.name.original(), col.read().field_type.clone());
             }
             append("extra_handle", tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
@@ -538,9 +535,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let store = ctx
             .txn_store()
             .ok_or_else(|| DriverError::unsupported("ADMIN CHECK INDEX reads through the statement's store"))?;
-        let client = store
-            .get_client()
-            .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
+        let client = crate::cop_client(store.as_ref())?;
         let start_ts = store.start_ts();
         let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
         // Go `newBaseExecutor`: the session's `AllocPool`.
@@ -581,9 +576,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     fn admin_index_context(&mut self, database: String) -> Result<crate::admin_index_exec::AdminIndexContext, DriverError> {
         let ctx = self.statement_context(true);
         let store = crate::statement_store(&ctx);
-        let client = store
-            .get_client()
-            .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
+        let client = crate::cop_client(store.as_ref())?;
         let kv_storage = store
             .kv_storage()
             .ok_or_else(|| DriverError::unsupported("the store begins no new transaction"))?;

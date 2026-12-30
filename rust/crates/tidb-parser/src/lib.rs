@@ -1556,9 +1556,9 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    fn expect_one_of(&mut self, words: &[impl KwArg + Copy], message: &str) -> PResult<()> {
-        if !words.iter().any(|word| self.is_kw(*word)) {
-            return Err(self.err_here(message));
+    fn expect_either(&mut self, one: impl KwArg + Copy, other: impl KwArg + Copy) -> PResult<()> {
+        if !self.is_kw(one) && !self.is_kw(other) {
+            return Err(self.err_here(&format!("expected {} or {}", one.spelling(), other.spelling())));
         }
         self.advance();
         Ok(())

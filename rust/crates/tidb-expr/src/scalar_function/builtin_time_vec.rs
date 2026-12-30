@@ -376,7 +376,7 @@ fn clock_duration(
     let precision = vec_eval::argument(&function.args[0], EvalType::Int, ctx, input)?;
     let (seconds, nanos, offset) = ctx
         .now()
-        .ok_or(EvalError::Unsupported("no session clock (SET timestamp)"))?;
+        .ok_or_else(crate::time_fn::no_clock_err)?;
     let utc = function.pb_code() == ScalarFuncSig::UtcTimeWithArg;
     let text = crate::time_fn::format_time_only(
         seconds + if utc { 0 } else { i64::from(offset) },

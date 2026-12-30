@@ -1108,13 +1108,15 @@ fn process_job_during_upgrade(
     Ok(!job.is_paused())
 }
 
+const WORKER_STOPPED: &str = "DDL worker stopped or ownership lost";
+
 /// [`wait_ddl_retry`] for a job worker: the scheduler's stop flag ends the
 /// wait.
 fn wait_ddl_retry_until_stopped(stop: &AtomicBool, delay: Duration) -> Result<(), String> {
     let deadline = std::time::Instant::now() + delay;
     loop {
         if stop.load(Ordering::Acquire) {
-            return Err("DDL worker stopped or ownership lost".to_owned());
+            return Err(WORKER_STOPPED.to_owned());
         }
         let now = std::time::Instant::now();
         if now >= deadline {
@@ -1129,7 +1131,7 @@ fn wait_ddl_retry(stopped: &Receiver<()>, delay: Duration) -> Result<(), String>
     match stopped.recv_timeout(delay) {
         Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => Ok(()),
         Ok(()) | Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => {
-            Err("DDL worker stopped or ownership lost".to_owned())
+            Err(WORKER_STOPPED.to_owned())
         }
     }
 }
@@ -1495,7 +1497,7 @@ where
                                 let start = std::time::Instant::now();
                                 let check_owner = || {
                                     if stop.load(Ordering::Acquire) || !is_owner(owner.as_ref()) {
-                                        Err("DDL worker stopped or ownership lost".to_owned())
+                                        Err(WORKER_STOPPED.to_owned())
                                     } else {
                                         Ok(())
                                     }

@@ -559,6 +559,11 @@ pub(crate) fn atan2(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalErro
     Ok(Datum::Real(go_trig::go_atan2(y, x)))
 }
 
+/// The next value of the session's generator (Go `RAND()`).
+pub(crate) fn session_rand(cols: &dyn Columns) -> Result<Datum, EvalError> {
+    cols.rand_next().map(Datum::Real).ok_or(EvalError::Unsupported("RAND requires a session"))
+}
+
 /// The value-level half of [`eval_rand`], shared with the chunk-row bridge
 /// (`ScalarFunction::eval`), which has no `tidb_ast::Expr` to classify --
 /// its caller passes the constant-vs-row identity it already knows instead.
@@ -569,10 +574,7 @@ pub(crate) fn eval_rand_values(
     arg_is_constant: bool,
 ) -> Result<Datum, EvalError> {
     match vals {
-        [] => cols
-            .rand_next()
-            .map(Datum::Real)
-            .ok_or(EvalError::Unsupported("RAND requires a session")),
+        [] => session_rand(cols),
         [value] => {
             let seed = rand_seed(value, cols)?;
             if arg_is_constant {

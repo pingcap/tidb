@@ -577,9 +577,7 @@ impl TableReaderExecutor {
             .ok_or_else(|| ExecError::Internal("the table reader has no store".into()))?;
         let client = match client {
             Some(client) => client,
-            None => store
-                .get_client()
-                .ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))?,
+            None => crate::cop_client(store)?,
         };
         let (virtual_column_index, virtual_column_ret_field_types) =
             crate::mpp_gather::build_virtual_column_info(meta.schema(), &ts.columns);

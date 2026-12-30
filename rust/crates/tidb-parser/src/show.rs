@@ -646,7 +646,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("expected INDEX, INDEXES, or KEYS"));
         }
         self.advance();
-        self.expect_one_of(&[kw::FROM, kw::IN], "expected FROM or IN")?;
+        self.expect_either(kw::FROM, kw::IN)?;
         let mut table = self.parse_table_name()?;
         if table.len() == 1 && (self.is_kw(kw::FROM) || self.is_kw(kw::IN)) {
             self.advance();
@@ -739,7 +739,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("expected COLUMNS or FIELDS"));
         }
         self.advance();
-        self.expect_one_of(&[kw::FROM, kw::IN], "expected FROM or IN")?;
+        self.expect_either(kw::FROM, kw::IN)?;
         let mut show = show_stmt(ShowStmtType::Columns);
         show.full = full;
         show.extended = extended;

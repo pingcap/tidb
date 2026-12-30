@@ -80,6 +80,12 @@ impl Session {
         self.global_binding_writer = Some(writer);
     }
 
+    pub(crate) fn binding_writer(&self) -> Result<std::sync::Arc<dyn GlobalBindingWriter>, DriverError> {
+        self.global_binding_writer
+            .clone()
+            .ok_or_else(|| DriverError::unsupported("the session's node has no binding handle"))
+    }
+
     /// Go `SQLBindExec.reloadBindings`; a session with no global binding
     /// storage has no cache to refresh.
     pub(crate) fn reload_global_bindings(&mut self) -> Result<(), DriverError> {

@@ -384,7 +384,7 @@ pub(crate) fn info_metadata(function: &ScalarFunction, _: &dyn Columns, _: Row<'
         return Err(EvalError::Unsupported("bad function arity"));
     };
     crate::collation_derive::info_metadata_value(function.func_name.lowercase(), arg)
-        .ok_or(EvalError::Unsupported("this scalar function is not yet ported"))
+        .ok_or_else(unported)
 }
 
 /// Go `builtinBenchmarkSig.evalInt`.
@@ -452,13 +452,13 @@ pub(crate) fn sleep(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalEr
         return Ok(Datum::Int(0));
     }
     if seconds > f64::MAX / 1_000_000_000.0 {
-        return Err(EvalError::IncorrectArguments("Incorrect arguments to sleep".to_owned()));
+        return Err(crate::expression_errors::incorrect_sleep_argument());
     }
     if seconds <= 0.0 {
         return Ok(Datum::Int(0));
     }
     let duration = std::time::Duration::try_from_secs_f64(seconds)
-        .map_err(|_| EvalError::IncorrectArguments("Incorrect arguments to sleep".to_owned()))?;
+        .map_err(|_| crate::expression_errors::incorrect_sleep_argument())?;
     Ok(Datum::Int(i64::from(do_sleep(duration, vars.as_ref()))))
 }
 
@@ -711,7 +711,11 @@ fn cast_ret_type(function: &ScalarFunction) -> Result<&FieldType, EvalError> {
 
 /// A signature whose Go implementation is not ported.
 pub(crate) fn not_yet_ported(_: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
-    Err(EvalError::Unsupported("this scalar function is not yet ported"))
+    Err(unported())
+}
+
+fn unported() -> EvalError {
+    EvalError::Unsupported("this scalar function is not yet ported")
 }
 
 /// Go `builtinTanSig`.

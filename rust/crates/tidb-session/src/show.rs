@@ -175,9 +175,7 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
             &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
         ) -> Result<u64, DriverError>,
     ) -> Result<u64, DriverError> {
-        let writer = self.global_binding_writer.clone().ok_or_else(|| {
-            DriverError::unsupported("the session's node has no binding handle")
-        })?;
+        let writer = self.binding_writer()?;
         writer.execute(operation)
     }
 
