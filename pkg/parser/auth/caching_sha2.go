@@ -197,7 +197,7 @@ func hashCrypt(plaintext string, salt []byte, iterations int, hash func([]byte) 
 
 // parseHashingPasswordHash parses and strictly validates a serialized
 // caching_sha2_password or tidb_sm3_password authentication string.
-func parseHashingPasswordHash(pwhash []byte) (int, []byte, []byte, error) {
+func parseHashingPasswordHash(pwhash []byte) (iterations int, salt, digest []byte, err error) {
 	// Both caching_sha2_password (SHAPWDHashLen) and tidb_sm3_password (SM3PWDHashLen)
 	// use the exact 70-byte serialized layout: $A$<3-hex>$<20-salt><43-digest>.
 	if len(pwhash) != mysql.SHAPWDHashLen {
@@ -216,8 +216,8 @@ func parseHashingPasswordHash(pwhash []byte) (int, []byte, []byte, error) {
 	if len(pwhashParts[2]) != hashingPasswordRoundsLen {
 		return 0, nil, nil, errors.New("failed to decode iterations")
 	}
-	iterations, err := strconv.ParseUint(string(pwhashParts[2]), 16, 64)
-	if err != nil || iterations == 0 {
+	rounds, parseErr := strconv.ParseUint(string(pwhashParts[2]), 16, 64)
+	if parseErr != nil || rounds == 0 {
 		return 0, nil, nil, errors.New("failed to decode iterations")
 	}
 
@@ -225,7 +225,7 @@ func parseHashingPasswordHash(pwhash []byte) (int, []byte, []byte, error) {
 		return 0, nil, nil, errors.New("failed to decode hash parts")
 	}
 
-	return int(iterations) * ITERATION_MULTIPLIER, pwhashParts[3][:SALT_LENGTH], pwhashParts[3][SALT_LENGTH:], nil
+	return int(rounds) * ITERATION_MULTIPLIER, pwhashParts[3][:SALT_LENGTH], pwhashParts[3][SALT_LENGTH:], nil
 }
 
 // IsValidHashingPasswordHash reports whether pwhash matches the serialized
