@@ -220,8 +220,6 @@ fn sequence_table_option_string_value(option: &tidb_ast::TableOption) -> String 
         tidb_ast::TableOption::StatsPersistent
         | tidb_ast::TableOption::PackKeys
         | tidb_ast::TableOption::SecondaryEngineNull
-        | tidb_ast::TableOption::StatsColChoiceDefault
-        | tidb_ast::TableOption::StatsColListDefault
         | tidb_ast::TableOption::Union(_)
         | tidb_ast::TableOption::Ttl { .. }
         | tidb_ast::TableOption::TtlEnable(_) => String::new(),

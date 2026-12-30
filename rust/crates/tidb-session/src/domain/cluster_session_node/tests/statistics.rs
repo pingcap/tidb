@@ -31,9 +31,7 @@ impl ClusterAnalyze for UndeterminedAnalyze {
     ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
         Err(tidb_executor::real_tikv_analyze::cluster_analyze_error(
-            tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Undetermined(
-                "commit response lost".to_owned(),
-            ),
+            tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Sql(tidb_terror::MysqlError::result_undetermined()),
         ))
     }
 }
@@ -223,7 +221,7 @@ fn analyze_commit_keeps_a_backoff_driver_error_coded_on_the_wire() {
         tikv_client::error::StaticError::TiKvStaleCommand,
     ));
     let query_error = tidb_executor::real_tikv_analyze::cluster_analyze_error(
-        tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Commit(lock_error),
+        tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Sql(lock_error),
     );
     assert_eq!(
         query_error.code,

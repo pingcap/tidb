@@ -795,7 +795,7 @@ fn partition_update_error_precedes_aggregate_finalization_error() {
             None
         }
         fn get_param_value(&self, _: usize) -> Result<Datum, EvalError> {
-            Err(EvalError::UnknownColumn("later window update".into()))
+            Err(EvalError::FunctionNotExists("later window update".into()))
         }
     }
     let mut ty = FieldType::new(FieldTypeCode::NewDecimal);
@@ -837,7 +837,7 @@ fn partition_update_error_precedes_aggregate_finalization_error() {
             );
         } else {
             assert!(
-                matches!(error, ExecError::Eval(EvalError::UnknownColumn(ref name)) if name == "later window update"),
+                matches!(error, ExecError::Eval(EvalError::FunctionNotExists(ref name)) if name == "later window update"),
                 "{error:?}"
             );
         }

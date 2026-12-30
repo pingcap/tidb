@@ -130,7 +130,7 @@ def product_sources(crates):
     sources, tests = [], []
     for path in files(crates, ".rs", {"target", "tests", "benches", "generated", "examples"}):
         base = os.path.basename(path)
-        if "test" in base or "generated" in base:
+        if "test" in base or base.endswith("_generated.rs"):
             continue
         text = read(path)
         if re.search(r'^#!\[cfg\((?:all\()?test\b', text, re.M):

@@ -1550,29 +1550,13 @@ pub(crate) fn secondary_index_not_found(index: &str, table: &str) -> DriverError
 pub(crate) fn admin_check_error(error: crate::admin_check::AdminCheckError) -> DriverError {
     use crate::admin_check::AdminCheckError;
     match error {
-        AdminCheckError::CountMismatch {
-            table_count,
-            index,
-            index_count,
-        } => DriverError::from(
-            crate::admin_errors::ERR_ADMIN_CHECK_TABLE.gen_with_stack(format!(
-                "table count {table_count} != index({index}) count {index_count}"
-            )),
-        ),
         AdminCheckError::Report(error) => DriverError::from(error),
-        AdminCheckError::UnknownIndex { index, .. } => DriverError::from(
-            crate::ExecError::internal(format!("secondary index {index} does not exist")),
-        ),
-        AdminCheckError::NotStored(detail) | AdminCheckError::Decode(detail) => {
+        AdminCheckError::Decode(detail) => {
             DriverError::unsupported(detail)
         }
         AdminCheckError::NotNullWithoutValue { column, handle } => DriverError::from(crate::ExecError::internal(
             format!("Column {column} define as not null, but can't find the value where handle is {handle}"),
         )),
-        AdminCheckError::PartialIndexWithoutFastCheck => DriverError::from(
-            crate::executor_errors::ERR_CHECK_PARTIAL_INDEX_WITHOUT_FAST_CHECK
-                .gen_with_stack_by_args(&[]),
-        ),
     }
 }
 

@@ -262,7 +262,7 @@ pub fn check_table_info_valid_with_stmt(
     create: &CreateTableStmt,
     referred_by_foreign_key: bool,
 ) -> Result<(), MysqlError> {
-    check_generated_columns(&create.columns, schema, tb_info, ctx)?;
+    check_generated_column(&create.columns, schema, tb_info, ctx)?;
     // Check if table has a primary key if required.
     if ctx.primary_key_required() && tb_info.get_pk_name().original().is_empty() {
         return Err(MysqlError::from_terror(
@@ -613,8 +613,8 @@ pub fn check_ttl_info_valid(
     }
 }
 
-/// Go `checkGeneratedColumn` and `verifyColumnGeneration`.
-fn check_generated_columns(
+/// Go `checkGeneratedColumn`.
+fn check_generated_column(
     definitions: &[ColumnDef],
     schema: &str,
     tb_info: &TableInfo,
@@ -648,42 +648,25 @@ fn check_generated_columns(
                 _ => {}
             }
         }
-        let (generated, dependencies) =
+        let (generated, dependences) =
             crate::generated_column::find_depended_column_names(schema, table, def)?;
-        columns.insert(name, (position, generated, dependencies));
+        let position = position as i64;
+        columns.insert(name.into_owned(), crate::generated_column::ColumnGenerationInDdl { position, generated, dependences });
     }
     // Go checks auto-increment dependencies before checking declaration order.
     if let Some(auto) = auto_increment.filter(|_| !context.enable_auto_increment_in_generated()) {
-        for (name, (_, _, dependencies)) in &columns {
-            if dependencies
-                .iter()
-                .any(|dependency| dependency == auto.as_ref())
-            {
+        for (name, column) in &columns {
+            if column.dependences.iter().any(|dependency| dependency == auto.as_ref()) {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_GENERATED_COLUMN_REF_AUTO_INC
-                        .gen_with_stack_by_args(&[name.as_ref().into()]),
+                        .gen_with_stack_by_args(&[name.as_str().into()]),
                 ));
             }
         }
     }
     for def in definitions {
         // Duplicate names resolve to their last definition, as in Go's map.
-        let name = tidb_mysql::to_lowercase_cow(&def.name);
-        let (position, _, dependencies) = &columns[name.as_ref()];
-        for dependency in dependencies {
-            let Some((source, generated, _)) = columns.get(dependency.as_str()) else {
-                return Err(generated_column_admission_error(
-                    tidb_table::generated_column::GeneratedDdlError::UnknownDependency(
-                        dependency.clone(),
-                    ),
-                ));
-            };
-            if *generated && source >= position {
-                return Err(generated_column_admission_error(
-                    tidb_table::generated_column::GeneratedDdlError::NonPrior,
-                ));
-            }
-        }
+        crate::generated_column::verify_column_generation(&columns, &tidb_mysql::to_lowercase_cow(&def.name))?;
     }
     let generated_exprs: Vec<&Expr> = definitions
         .iter()
@@ -2170,31 +2153,12 @@ pub fn generated_column_admission_error(
 ) -> MysqlError {
     use tidb_table::generated_column::GeneratedDdlError;
     match error {
-        // Go `checkDependedColExist` reports a key of `findDependedColumnNames`'s
-        // map, which is the name's lowercase form.
-        GeneratedDdlError::UnknownDependency(name) => MysqlError::from_terror(
-            &tidb_dbterror::ERR_BAD_FIELD.gen_with_stack(format!(
-                "Unknown column '{}' in 'generated column function'",
-                tidb_hack::go_to_lower(&name)
-            )),
-        ),
-        GeneratedDdlError::NonPrior => MysqlError::from_terror(
-            &tidb_dbterror::ERR_GENERATED_COLUMN_NON_PRIOR.gen_with_stack_by_args(&[]),
-        ),
-        GeneratedDdlError::IllegalFunction(error) => error,
-        GeneratedDdlError::RefAutoInc(column) => MysqlError::from_terror(
-            &tidb_dbterror::ERR_GENERATED_COLUMN_REF_AUTO_INC
-                .gen_with_stack_by_args(&[column.into()]),
-        ),
-        GeneratedDdlError::Unsupported(reason) => MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN
-                .gen_with_stack_by_args(&[reason.into()]),
-        ),
-        GeneratedDdlError::Unbuildable(reason) => crate::ddl_executor::general_unsupported_ddl(reason),
-        GeneratedDdlError::Eval(error) => {
-            let error = error.to_mysql_error();
-            error
+        // Go reports a key of `findDependedColumnNames`'s map: the lowercase name.
+        GeneratedDdlError::UnknownDependency(name) => {
+            crate::generated_column::bad_generated_column_field(&tidb_hack::go_to_lower(&name))
         }
+        GeneratedDdlError::Unbuildable(reason) => crate::ddl_executor::general_unsupported_ddl(reason),
+        GeneratedDdlError::Eval(error) => error.to_mysql_error(),
     }
 }
 

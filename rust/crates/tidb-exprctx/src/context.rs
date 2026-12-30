@@ -96,11 +96,6 @@ pub use tidb_variable::vars::CurrentTso;
 pub enum EvalError {
     /// The expression uses a construct outside the currently ported domain.
     Unsupported(&'static str),
-    /// Go `plannererrors.ErrBadField` (1054): a column path no visible
-    /// schema resolves, carried AS WRITTEN (dot-joined). The clause name Go
-    /// appends (`clauseMsg`, `planbuilder.go:132`) belongs to the resolving
-    /// caller; renderers without one use Go's `expressionClause` spelling.
-    UnknownColumn(String),
     /// Go `plannererrors.ErrBadField` (1054) with the clause the name was
     /// written in (`clauseMsg`), so the renderer prints
     /// `Unknown column 'x' in 'order clause'` rather than Go's

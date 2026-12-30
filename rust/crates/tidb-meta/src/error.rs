@@ -80,24 +80,16 @@ pub enum MetaError {
     TableExists,
     /// Go `meta.ErrTableNotExists`.
     TableNotExists,
-    /// Go `meta.ErrDDLReorgElementNotExist` marker.
-    DdlReorgElementNotExist,
     /// Go `meta.ErrPolicyExists`.
     PolicyExists,
     /// Go `meta.ErrPolicyNotExists`.
     PolicyNotExists,
     /// Go `GetPolicy`'s ID-specific wrapping of `ErrPolicyNotExists`.
     PolicyIdNotExists(i64),
-    /// Go `meta.ErrMaskingPolicyExists`.
-    MaskingPolicyExists,
-    /// Go `meta.ErrMaskingPolicyNotExists`.
-    MaskingPolicyNotExists,
     /// Go's ID-specific masking-policy existence context.
     MaskingPolicyIdExists(i64),
     /// Go's ID-specific masking-policy missing context.
     MaskingPolicyIdNotExists(i64),
-    /// Go `meta.ErrMaskingPolicyExprInvalidColumn` marker.
-    MaskingPolicyExpressionInvalidColumn,
     /// Go `meta.ErrResourceGroupExists`.
     ResourceGroupExists,
     /// Go `meta.ErrResourceGroupNotExists`.
@@ -192,18 +184,14 @@ impl MetaError {
             Self::DatabaseNotExists => "database doesn't exist".to_owned(),
             Self::TableExists => "table already exists".to_owned(),
             Self::TableNotExists => "table doesn't exist".to_owned(),
-            Self::DdlReorgElementNotExist => "DDL reorg element does not exist".to_owned(),
             Self::PolicyExists => "policy already exists".to_owned(),
             Self::PolicyNotExists => "policy doesn't exist".to_owned(),
             Self::PolicyIdNotExists(id) => format!("policy id : {id} doesn't exist"),
-            Self::MaskingPolicyExists | Self::MaskingPolicyIdExists(_) => {
+            Self::MaskingPolicyIdExists(_) => {
                 "masking policy already exists".to_owned()
             }
-            Self::MaskingPolicyNotExists | Self::MaskingPolicyIdNotExists(_) => {
+            Self::MaskingPolicyIdNotExists(_) => {
                 "masking policy doesn't exist".to_owned()
-            }
-            Self::MaskingPolicyExpressionInvalidColumn => {
-                "masking policy expression can only reference the target column '%-.64s'".to_owned()
             }
             Self::ResourceGroupExists => "group already exists".to_owned(),
             Self::ResourceGroupNotExists => "group doesn't exist".to_owned(),
@@ -238,21 +226,17 @@ impl MetaError {
             Self::DatabaseNotExists => &meta::ERR_DB_NOT_EXISTS,
             Self::TableExists => &meta::ERR_TABLE_EXISTS,
             Self::TableNotExists => &meta::ERR_TABLE_NOT_EXISTS,
-            Self::DdlReorgElementNotExist => &meta::ERR_DDL_REORG_ELEMENT_NOT_EXIST,
             Self::PolicyExists => &meta::ERR_POLICY_EXISTS,
             Self::PolicyNotExists | Self::PolicyIdNotExists(_) => &meta::ERR_POLICY_NOT_EXISTS,
             Self::ResourceGroupExists => &meta::ERR_RESOURCE_GROUP_EXISTS,
             Self::ResourceGroupNotExists | Self::ResourceGroupIdNotExists(_) => {
                 &meta::ERR_RESOURCE_GROUP_NOT_EXISTS
             }
-            Self::MaskingPolicyExists | Self::MaskingPolicyIdExists(_) => {
+            Self::MaskingPolicyIdExists(_) => {
                 &meta::ERR_MASKING_POLICY_EXISTS
             }
-            Self::MaskingPolicyNotExists | Self::MaskingPolicyIdNotExists(_) => {
+            Self::MaskingPolicyIdNotExists(_) => {
                 &meta::ERR_MASKING_POLICY_NOT_EXISTS
-            }
-            Self::MaskingPolicyExpressionInvalidColumn => {
-                &meta::ERR_MASKING_POLICY_EXPR_INVALID_COLUMN
             }
             _ => return None,
         })

@@ -1017,13 +1017,14 @@ pub fn remove_invalid_check_constraints_info(table: &mut TableInfo) {
 fn generated_column_error(table_name: &str, name: &str, error: crate::generated_column::GeneratedDdlError) -> MysqlError {
     use crate::generated_column::GeneratedDdlError;
     match error {
-        GeneratedDdlError::IllegalFunction(error) => error,
         GeneratedDdlError::Eval(error) => error.to_mysql_error(),
         // Go `generatedexpr.SimpleResolveName`.
         GeneratedDdlError::UnknownDependency(missing) => MysqlError::unknown(format!(
             "can't find column {missing} in {table_name}"
         )),
-        error => MysqlError::unknown(format!("its generated column {name} cannot be built: {error:?}")),
+        GeneratedDdlError::Unbuildable(reason) => {
+            MysqlError::unknown(format!("its generated column {name} cannot be built: {reason}"))
+        }
     }
 }
 

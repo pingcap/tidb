@@ -550,21 +550,6 @@ pub enum GeneratedDdlError {
     /// not define. Reported as `Unknown column '<name>' in 'generated column
     /// function'`.
     UnknownDependency(String),
-    /// Go `ErrGeneratedColumnNonPrior` (3107): the expression names a
-    /// generated column defined at or after this one.
-    NonPrior,
-    /// Go `ErrGeneratedColumnRefAutoInc` (3109): the generated column reads
-    /// the table's AUTO_INCREMENT column, which
-    /// `tidb_enable_auto_increment_in_generated` did not allow.
-    RefAutoInc(String),
-    /// Go `checkIllegalFn4Generated` for `typeColumn`: a disallowed or
-    /// unknown function (3102), an aggregate (1111), a row value (3764), a
-    /// window function (3593), a wrong argument count (1582), or
-    /// `CAST(... AS ... ARRAY)`, which belongs to functional indexes (1235).
-    IllegalFunction(tidb_terror::MysqlError),
-    /// Go `ErrUnsupportedOnGeneratedColumn` (3106) with the reason as its
-    /// argument, e.g. `Defining a virtual generated column as primary key`.
-    Unsupported(&'static str),
     /// An expression form this tier cannot build (Go accepts some of these
     /// and refuses others as 3102). Refused rather than mis-evaluated.
     Unbuildable(&'static str),

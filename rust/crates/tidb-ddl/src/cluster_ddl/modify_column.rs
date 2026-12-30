@@ -382,7 +382,6 @@ fn get_modifiable_column_job(
     check_modify_generated_column(
         stored,
         schema,
-        offset,
         &col,
         &new_col,
         column,

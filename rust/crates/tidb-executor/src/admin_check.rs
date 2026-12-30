@@ -33,40 +33,14 @@ use tidb_table::tables::Index;
 /// inconsistent.
 #[derive(Debug, Clone)]
 pub enum AdminCheckError {
-    /// Go `admin.ErrAdminCheckTable` (8003): the number of rows is not the
-    /// number of entries in one index. Go's message is
-    /// `table count %d != index(%s) count %d`.
-    CountMismatch {
-        /// Rows in the table's record range.
-        table_count: i64,
-        /// The index whose entry count differs.
-        index: String,
-        /// Entries in that index's key range.
-        index_count: i64,
-    },
     /// Go `consistency.Reporter`'s error: `ErrAdminCheckInconsistent`
     /// (8223), a row and an index entry that do not agree, or
     /// `ErrAdminCheckInconsistentWithColInfo` (8134), an index entry whose
     /// indexed column differs from its row. The reporter has logged it.
     Report(tidb_terror::TerrorError),
-    /// The named table is not stored as index-bearing bytes, so there is
-    /// nothing to check it against. Refused rather than answered OK.
-    NotStored(String),
-    /// `ADMIN CHECK INDEX` named an index the table does not have. Go's
-    /// planner returns a plain `errors.Errorf`, which reaches the client as
-    /// the generic 1105 error.
-    UnknownIndex {
-        /// The index name as written.
-        index: String,
-        /// The table it was looked for in.
-        table: String,
-    },
     /// A stored key or value could not be decoded at all, which is a
     /// corruption this check reports rather than interprets.
     Decode(String),
-    /// Go `errCheckPartialIndexWithoutFastCheck` (8273): the non-fast
-    /// `CheckTableExec` cannot validate a partial index.
-    PartialIndexWithoutFastCheck,
     /// Go `CheckRecordAndIndex`'s `errors.Errorf("Column %v define as not
     /// null, but can't find the value where handle is %v")`.
     NotNullWithoutValue {

@@ -1542,8 +1542,6 @@ pub enum SqlNodeError {
     Listener(std::io::Error),
     /// A fixed connection worker could not be created.
     WorkerSpawn(std::io::Error),
-    /// Every fixed worker exited before the accepted socket was handed off.
-    WorkerQueueClosed,
     /// A worker exited while the accept loop still expected it to serve.
     WorkerTerminated {
         /// Fixed worker index.
@@ -1571,7 +1569,6 @@ impl fmt::Display for SqlNodeError {
             Self::Bind(error) => write!(formatter, "failed to bind SQL listener: {error}"),
             Self::Listener(error) => write!(formatter, "SQL listener failed: {error}"),
             Self::WorkerSpawn(error) => write!(formatter, "failed to spawn SQL worker: {error}"),
-            Self::WorkerQueueClosed => formatter.write_str("SQL worker queue closed"),
             Self::WorkerTerminated { index, panicked } => write!(
                 formatter,
                 "SQL worker {index} terminated while admission was active (panicked={panicked})"
@@ -1597,8 +1594,7 @@ impl std::error::Error for SqlNodeError {
         match self {
             Self::Bind(error) | Self::Listener(error) | Self::WorkerSpawn(error) => Some(error),
             Self::Connection(error) => Some(error),
-            Self::WorkerQueueClosed
-            | Self::WorkerTerminated { .. }
+            Self::WorkerTerminated { .. }
             | Self::WorkersPanicked { .. }
             | Self::Tls(_)
             | Self::Multiple(_) => None,

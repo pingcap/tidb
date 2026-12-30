@@ -273,38 +273,6 @@ pub struct Histogram {
     pub allocation: HistogramAllocation,
 }
 
-/// Failure from source-shaped histogram merging.
-#[derive(Debug, Clone, PartialEq)]
-pub enum HistogramMergeError {
-    /// Go: `expBucketNumber can not be zero`.
-    ZeroExpectedBuckets,
-    /// Go: `not enough buckets to merge`.
-    NotEnoughBuckets,
-    /// Go: `illegal bucket order`.
-    IllegalBucketOrder,
-    /// A datum comparison failed.
-    Datum(DatumValueError),
-}
-
-impl fmt::Display for HistogramMergeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ZeroExpectedBuckets => formatter.write_str("expBucketNumber can not be zero"),
-            Self::NotEnoughBuckets => formatter.write_str("not enough buckets to merge"),
-            Self::IllegalBucketOrder => formatter.write_str("illegal bucket order"),
-            Self::Datum(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for HistogramMergeError {}
-
-impl From<DatumValueError> for HistogramMergeError {
-    fn from(error: DatumValueError) -> Self {
-        Self::Datum(error)
-    }
-}
-
 /// Go `ValueToString`: a possible encoded index value as Go's diagnostic
 /// string, whose bytes (a collation sort key, say) are kept as they are.
 ///

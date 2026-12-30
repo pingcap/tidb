@@ -115,13 +115,6 @@ pub enum PreparedStatementError {
         /// Bytes available from that packet position.
         available: usize,
     },
-    /// A field had an invalid bounded value.
-    InvalidField {
-        /// Name of the invalid field.
-        field: &'static str,
-        /// Invalid value.
-        value: u8,
-    },
     /// Go `mysql.ErrMalformPacket`: an execute payload too short for its
     /// header, NULL bitmap or type vector, or a temporal parameter
     /// `expression.ExecBinaryParam` cannot read. It is a plain uncoded error,
@@ -133,11 +126,6 @@ pub enum PreparedStatementError {
     UnsupportedCursorFlag(u8),
     /// The package-level raw parameter splitter rejected the value section.
     BinaryParameter(crate::binary_params::BinaryParamError),
-    /// The packet contained bytes after every declared value was decoded.
-    TrailingBytes {
-        /// Number of unexpected bytes.
-        bytes: usize,
-    },
     /// A prepare response cannot represent this many metadata columns.
     MetadataCountOverflow {
         /// Which metadata group overflowed the protocol u16 field.
@@ -158,9 +146,6 @@ impl std::fmt::Display for PreparedStatementError {
                 formatter,
                 "truncated prepared-statement {field}: need {required} bytes, have {available}"
             ),
-            Self::InvalidField { field, value } => {
-                write!(formatter, "invalid prepared-statement {field}: {value}")
-            }
             Self::MalformPacket => formatter.write_str("malform packet error"),
             Self::ZeroStatementId => formatter.write_str("prepared statement ID must be nonzero"),
             Self::UnsupportedCursorFlag(flag) => write!(
@@ -169,12 +154,6 @@ impl std::fmt::Display for PreparedStatementError {
                 if flag & CursorTypeForUpdate != 0 { "CursorTypeForUpdate" } else { "CursorTypeScrollable" }
             ),
             Self::BinaryParameter(error) => error.fmt(formatter),
-            Self::TrailingBytes { bytes } => {
-                write!(
-                    formatter,
-                    "prepared-statement packet has {bytes} trailing bytes"
-                )
-            }
             Self::MetadataCountOverflow { field, count } => write!(
                 formatter,
                 "prepared-statement {field} metadata count {count} exceeds u16"

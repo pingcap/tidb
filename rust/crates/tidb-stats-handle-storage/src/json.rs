@@ -89,10 +89,6 @@ pub enum LoadStatsError {
     /// A column bound would not convert back to the column's type -- Go's
     /// `hist.ConvertTo` error path in `TableStatsFromJSON`.
     Convert(String),
-    /// Gzip compression or decompression failed.
-    Gzip(String),
-    /// Go `BlocksToJSONTable` rejects an empty block sequence.
-    EmptyBlocks,
 }
 
 impl std::fmt::Display for LoadStatsError {
@@ -105,8 +101,6 @@ impl std::fmt::Display for LoadStatsError {
             Self::Convert(detail) => {
                 write!(formatter, "Load Stats: convert histogram bound: {detail}")
             }
-            Self::Gzip(detail) => write!(formatter, "Load Stats: gzip stats json: {detail}"),
-            Self::EmptyBlocks => formatter.write_str("Block empty error"),
         }
     }
 }

@@ -954,7 +954,6 @@ fn ddl_schemas(ddl: &tidb_ast::DdlStmt, current_db: &str) -> Vec<String> {
     match ddl {
         DdlStmt::CreateTable(create) => vec![schema(&create.name)],
         DdlStmt::CreateView(view) => vec![schema(&view.name)],
-        DdlStmt::AlterView(view) => vec![schema(&view.name)],
         DdlStmt::CreateMaterializedView(view) => vec![schema(&view.view_name)],
         DdlStmt::CreateMaterializedViewLog(log) => vec![schema(&log.table)],
         DdlStmt::DropMaterializedView(view) => vec![schema(&view.view_name)],
@@ -1551,7 +1550,6 @@ fn statement_table_names(node: &mut dyn Any, visit: &mut dyn FnMut(&mut tidb_ast
         visit(&mut create.name);
     } else if let Some(ddl) = node.downcast_mut::<DdlStmt>() {
         match ddl {
-            DdlStmt::AlterView(alter) => visit(&mut alter.name),
             DdlStmt::DropTable(drop) => drop.names.iter_mut().for_each(visit),
             DdlStmt::DropView { names, .. } => names.iter_mut().for_each(visit),
             DdlStmt::RenameTable(rename) => {
@@ -1647,7 +1645,6 @@ fn in_create_or_drop_table(stmt: &Stmt) -> bool {
         Stmt::Ddl(ddl) => match &**ddl {
             DdlStmt::CreateTable(_)
             | DdlStmt::CreateView(_)
-            | DdlStmt::AlterView(_)
             | DdlStmt::DropTable(_)
             | DdlStmt::DropView { .. }
             | DdlStmt::RenameTable(_)

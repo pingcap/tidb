@@ -1221,32 +1221,18 @@ fn check_privilege_requests(
             // Go answers a virtual schema from fixed rules before it reads a
             // single grant, so `SELECT ... FROM information_schema.*` needs
             // nothing and a write there is refused whatever is granted.
-            use tidb_executor::table_privilege::TemporaryPrivilege;
             let granted = if !request.dynamic_privileges.is_empty() {
                 request
                     .dynamic_privileges
                     .iter()
                     .any(|name| has_dynamic(name, request.dynamic_with_grant))
             } else {
-                match request.temporary_privilege {
-                    TemporaryPrivilege::Skip => true,
-                    TemporaryPrivilege::SkipLocal
-                        if is_local_temporary(&request.database, &request.table) =>
-                    {
-                        true
-                    }
-                    TemporaryPrivilege::CreateLocal => has_scoped(
-                        &request.database,
-                        "",
-                        tidb_mysql::CreateTMPTablePriv,
-                    ),
-                    _ => {
-                        has_scoped(&request.database, &request.table, request.privilege)
-                            || request.also_granted_by.iter().any(|privilege| {
-                                has_scoped(&request.database, &request.table, *privilege)
-                            })
-                    }
-                }
+                (request.skip_local_temporary && is_local_temporary(&request.database, &request.table))
+                    || has_scoped(&request.database, &request.table, request.privilege)
+                    || request
+                        .also_granted_by
+                        .iter()
+                        .any(|privilege| has_scoped(&request.database, &request.table, *privilege))
             };
             if granted {
                 continue;

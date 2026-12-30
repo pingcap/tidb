@@ -16,6 +16,12 @@
 //! columns.
 
 use super::*;
+use tidb_ddl_build::expression_index::{check_illegal_fn_4_generated, GenType};
+use tidb_ddl_build::generated_column::{
+    check_auto_increment_ref, check_generated_column_exprs, find_depended_column_names, find_position_relative_column,
+    verify_column_generation, ColumnGenerationInDdl,
+};
+use tidb_ddl_build::table_info_build::generated_column_admission_error;
 
 /// Go `hasDependentByGeneratedColumn`: whether a generated column, or an
 /// expression index's hidden one, reads the column named `name` (folded), and
@@ -65,181 +71,107 @@ pub(super) fn is_generated_related_column(
     Ok(())
 }
 
-/// Go `checkModifyGeneratedColumn` (`pkg/ddl/generated_column.go`): the five
-/// rules a MODIFY / CHANGE of (or to) a generated column must pass.
+/// Go `checkModifyGeneratedColumn`: the five rules a MODIFY / CHANGE of (or
+/// to) a generated column must pass.
 pub(super) fn check_modify_generated_column(
     stored: &TableInfo,
     schema: &str,
-    position: usize,
     old: &tidb_model::ColumnInfo,
     new: &tidb_model::ColumnInfo,
     new_def: &tidb_ast::ColumnDef,
-    requested_position: &tidb_ast::ColumnPosition,
+    pos: &tidb_ast::ColumnPosition,
     context: &dyn DdlSessionContext,
 ) -> Result<(), DdlPlanError> {
-    let unsupported_on_generated = |what: &str| {
-        coded_refusal(
-            &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN,
-            format!("'{what}' is not supported for generated columns."),
-        )
-    };
-    let bad_field = |column: &str| {
-        coded_refusal(
-            &tidb_dbterror::ERR_BAD_FIELD,
-            format!("Unknown column '{column}' in 'generated column function'"),
-        )
-    };
-    // Rule 1: the STORED status stays.
+    // rule 1.
     if old.is_virtual_generated() != new.is_virtual_generated() {
-        return Err(unsupported_on_generated("Changing the STORED status"));
+        return Err(unsupported_on_generated_column("Changing the STORED status"));
     }
 
-    // Rule 2: every generated column reads only columns that exist and
-    // generated columns before it, with this column at its new place.
-    let columns = stored
-        .columns
-        .iter_deref()
-        .map(|column| column.read().clone_like_go())
-        .collect::<Vec<_>>();
-    let mut generation: BTreeMap<String, (usize, bool, Vec<String>)> = BTreeMap::new();
-    for (offset, column) in columns.iter().enumerate() {
-        if offset == position {
-            // Go `findPositionRelativeColumn` over the table's columns.
-            let at = match requested_position {
-                tidb_ast::ColumnPosition::Default => offset,
-                tidb_ast::ColumnPosition::First => 0,
-                tidb_ast::ColumnPosition::After(anchor) => {
-                    let anchor = anchor.last().map(|name| name.go_to_lower()).unwrap_or_default();
-                    let Some(relative) = columns
-                        .iter()
-                        .find(|candidate| candidate.name.lowercase() == anchor)
-                    else {
-                        return Err(bad_field(&anchor));
-                    };
-                    usize::try_from(relative.offset).unwrap_or(0) + 1
-                }
-            };
-            generation.insert(
-                new.name.lowercase().to_owned(),
-                (
-                    at,
-                    new.is_generated(),
-                    new.dependences
-                        .snapshot()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                ),
-            );
+    // rule 2.
+    let origin_cols = stored.cols();
+    let mut col_name_2_generation = std::collections::HashMap::new();
+    for (i, column) in origin_cols.iter_deref().enumerate() {
+        let column = column.read();
+        let mut position = i as i64;
+        let column = if column.id != old.id {
+            &column
         } else {
-            generation.insert(
-                column.name.lowercase().to_owned(),
-                (
-                    offset,
-                    column.is_generated(),
-                    column
-                        .dependences
-                        .snapshot()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                ),
-            );
-        }
-    }
-    // Go `verifyColumnGeneration`, for every column, changed or not.
-    for (offset, column) in columns.iter().enumerate() {
-        let name = if offset == position {
-            new.name.lowercase()
-        } else {
-            column.name.lowercase()
-        };
-        let (at, generated, dependences) = &generation[name];
-        if !generated {
-            continue;
-        }
-        for dependency in dependences {
-            let Some((dependency_at, dependency_generated, _)) = generation.get(dependency) else {
-                return Err(bad_field(dependency));
-            };
-            if *dependency_generated && at <= dependency_at {
-                return Err(coded_refusal(
-                    &tidb_dbterror::ERR_GENERATED_COLUMN_NON_PRIOR,
-                    "Generated column can refer only to generated columns defined prior to it."
-                        .to_owned(),
-                ));
+            if !matches!(pos, tidb_ast::ColumnPosition::Default) {
+                position = find_position_relative_column(stored, pos).map_err(DdlPlanError::Admission)?;
             }
-        }
+            new
+        };
+        let (generated, dependences) = (column.is_generated(), column.dependences.snapshot());
+        let dependences = dependences.iter().map(ToString::to_string).collect();
+        let generation = ColumnGenerationInDdl { position, generated, dependences };
+        col_name_2_generation.insert(column.name.lowercase().to_owned(), generation);
+    }
+    // We always need test all columns, even if it's not changed
+    // because other can depend on it so its name can't be changed.
+    for column in origin_cols.iter_deref() {
+        let column = column.read();
+        let name = if column.id == old.id { &new.name } else { &column.name };
+        verify_column_generation(&col_name_2_generation, name.lowercase()).map_err(DdlPlanError::Admission)?;
     }
 
-    if new.is_generated() {
-        fn admission(error: impl Into<tidb_terror::MysqlError>) -> DdlPlanError {
-            DdlPlanError::Admission(error.into())
-        }
-        // Rule 3: Go `checkIllegalFn4Generated(newCol.Name.L, typeColumn, ...)`.
-        if let Some(tidb_ast::ColumnOption::Generated { expression, .. }) = new_def
-            .options
-            .iter()
-            .find(|option| matches!(option, tidb_ast::ColumnOption::Generated { .. }))
-        {
-            tidb_ddl_build::expression_index::check_illegal_fn_4_generated(
-                &context.metabuild_context(),
-                stored,
-                new.name.lowercase(),
-                tidb_ddl_build::expression_index::GenType::Column,
-                expression,
-            )
-            .map_err(admission)?;
-        }
-        // Rule 4: Go `findDependedColumnNames` with the qualifier check, and
-        // `checkAutoIncrementRef` unless the session allows it.
-        let (_, dependences) = tidb_ddl_build::generated_column::find_depended_column_names(
-            schema,
-            stored.name.lowercase(),
-            new_def,
+    let expression = new_def.options.iter().find_map(|option| match option {
+        tidb_ast::ColumnOption::Generated { expression, .. } => Some(expression),
+        _ => None,
+    });
+    if let Some(expression) = expression.filter(|_| new.is_generated()) {
+        // rule 3.
+        check_illegal_fn_4_generated(
+            &context.metabuild_context(),
+            stored,
+            new.name.lowercase(),
+            GenType::Column,
+            expression,
         )
-        .map_err(admission)?;
+        .map_err(DdlPlanError::Admission)?;
+
+        // rule 4.
+        let (_, dependences) =
+            find_depended_column_names(schema, stored.name.lowercase(), new_def).map_err(DdlPlanError::Admission)?;
         if !context.auto_increment_in_generated() {
-            tidb_ddl_build::generated_column::check_auto_increment_ref(new.name.lowercase(), &dependences, stored)
-                .map_err(admission)?;
+            check_auto_increment_ref(new.name.lowercase(), &dependences, stored).map_err(DdlPlanError::Admission)?;
         }
-        // Rule 5: Go `checkIndexOrStored`.
-        let indexed = stored.indices.iter_deref().any(|index| {
-            index.read().columns.iter_deref().any(|part| {
-                let part = part.read();
-                part.name.lowercase() == old.name.lowercase()
-                    || part.name.lowercase() == new.name.lowercase()
-            })
-        });
-        let covered_by_index = || {
-            coded_refusal(
-                &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN,
-                "Unsupported modification for generated columns covered by an index".to_owned(),
-            )
-        };
-        if old.generated_expr_string == new.generated_expr_string {
-            if !old.field_type.equal(&new.field_type) && indexed {
-                return Err(covered_by_index());
-            }
-        } else if new.generated_stored {
-            return Err(unsupported_on_generated("modifying a stored column"));
-        } else if indexed {
-            return Err(covered_by_index());
-        }
-        // Go `checkGeneratedColumnExprs` (2cceb0728ea), after rule 5.
-        if let Some(tidb_ast::ColumnOption::Generated { expression, .. }) = new_def
-            .options
-            .iter()
-            .find(|option| matches!(option, tidb_ast::ColumnOption::Generated { .. }))
-        {
-            tidb_ddl_build::generated_column::check_generated_column_exprs(
-                stored,
-                &[expression],
-                &context.session_zone(),
-                context.like_default_escape(),
-            )
-            .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::generated_column_admission_error(error)))?;
-        }
+
+        // rule 5.
+        check_index_or_stored(stored, old, new)?;
+        check_generated_column_exprs(stored, &[expression], &context.session_zone(), context.like_default_escape())
+            .map_err(|error| DdlPlanError::Admission(generated_column_admission_error(error)))?;
+    }
+    Ok(())
+}
+
+fn unsupported_on_generated_column(what: &str) -> DdlPlanError {
+    tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN.gen_with_stack_by_args(&[what.into()]).into()
+}
+
+/// Go `checkIndexOrStored`.
+fn check_index_or_stored(
+    stored: &TableInfo,
+    old: &tidb_model::ColumnInfo,
+    new: &tidb_model::ColumnInfo,
+) -> Result<(), DdlPlanError> {
+    let is_indexed = stored.indices.iter_deref().any(|index| {
+        index.read().columns.iter_deref().any(|col| {
+            let col = col.read();
+            col.name.lowercase() == old.name.lowercase() || col.name.lowercase() == new.name.lowercase()
+        })
+    });
+    let same = old.generated_expr_string == new.generated_expr_string;
+    if same && old.field_type.equal(&new.field_type) {
+        return Ok(());
+    }
+    if !same && new.generated_stored {
+        return Err(unsupported_on_generated_column("modifying a stored column"));
+    }
+    if is_indexed {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN,
+            "Unsupported modification for generated columns covered by an index".to_owned(),
+        ));
     }
     Ok(())
 }

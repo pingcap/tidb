@@ -127,8 +127,6 @@ pub enum EtcdError {
         /// The failure detail.
         message: String,
     },
-    /// etcd answered, but not with the shape this key's contract requires.
-    UnexpectedResponse(String),
 }
 
 impl std::fmt::Display for EtcdError {
@@ -146,9 +144,6 @@ impl std::fmt::Display for EtcdError {
                 code,
                 message,
             } => write!(formatter, "etcd {endpoint} unreachable ({code}): {message}"),
-            Self::UnexpectedResponse(message) => {
-                write!(formatter, "unexpected etcd response: {message}")
-            }
         }
     }
 }

@@ -547,8 +547,6 @@ pub enum ExplainError {
     },
     /// The format is valid but its renderer has not been translated.
     RendererUnavailable(ExplainFormat),
-    /// Runtime-statistics rendering has not been translated.
-    RuntimeStatsUnavailable,
 }
 
 impl fmt::Display for ExplainError {
@@ -574,9 +572,6 @@ impl fmt::Display for ExplainError {
                 "explain format '{}' renderer is not translated",
                 format.as_str()
             ),
-            Self::RuntimeStatsUnavailable => {
-                f.write_str("explain analyze runtime statistics are not translated")
-            }
         }
     }
 }

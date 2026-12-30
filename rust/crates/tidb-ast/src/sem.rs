@@ -70,7 +70,6 @@ impl DdlStmt {
             Self::AlterMaterializedViewLog(_) => "ALTER MATERIALIZED VIEW LOG",
             Self::DropMaterializedView(_) => "DROP MATERIALIZED VIEW",
             Self::DropMaterializedViewLog(_) => "DROP MATERIALIZED VIEW LOG",
-            Self::AlterView(_) => "ALTER VIEW",
             Self::CreateIndex(_) => "CREATE INDEX",
             Self::DropIndex(_) => "DROP INDEX",
             Self::CreateDatabase { .. } => "CREATE DATABASE",

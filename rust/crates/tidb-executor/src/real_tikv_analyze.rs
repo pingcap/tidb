@@ -566,10 +566,6 @@ fn reset_analyze_options_for_partitions(
 pub enum ClusterAnalyzeError {
     /// A sampling/computation failure retaining its execution error owner.
     Analyze(AnalyzeError),
-    /// The commit may have landed, so the server must not report failure.
-    Undetermined(String),
-    /// A determinate commit failure with its driver error code and SQLSTATE.
-    Commit(MysqlError),
     /// A statement kill retaining its MySQL error identity.
     Killed(SqlError),
     /// A determinate failure with its existing diagnostic.
@@ -590,10 +586,6 @@ impl fmt::Display for ClusterAnalyzeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Analyze(error) => write!(formatter, "{error}"),
-            Self::Undetermined(detail) => {
-                write!(formatter, "execution result undetermined: {detail}")
-            }
-            Self::Commit(error) => formatter.write_str(&error.message),
             Self::Killed(error) => formatter.write_str(&error.message),
             Self::Other(detail) => formatter.write_str(detail),
             Self::Mysql(error) => formatter.write_str(&error.message),
@@ -1329,8 +1321,6 @@ pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_terror::MysqlEr
             let error = crate::DriverError::from(error).to_mysql_error();
             error
         }
-        ClusterAnalyzeError::Undetermined(_) => tidb_terror::MysqlError::result_undetermined(),
-        ClusterAnalyzeError::Commit(error) => error,
         ClusterAnalyzeError::Killed(error) => {
             tidb_terror::MysqlError::from_sql_error(error)
         }
