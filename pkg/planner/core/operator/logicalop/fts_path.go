@@ -44,6 +44,9 @@ import (
 // searches against transaction-local changes.
 const FTSMatchWordDirtyTxnErrMsg = "FTS_MATCH_WORD() cannot be used in a transaction with uncommitted changes"
 
+// FTSWhereSingleIndexErrMsg describes the coverage required for one table scan.
+const FTSWhereSingleIndexErrMsg = "All FTS_MATCH_WORD() predicates in WHERE must be fully executable by a single full-text index."
+
 var ftsScoreFieldType = func() types.FieldType {
 	tp := *types.NewFieldType(mysql.TypeFloat)
 	tp.SetFlag(mysql.NotNullFlag)
@@ -413,8 +416,12 @@ func selectFTSIndex(
 	// Evaluate every current FTS path. A greater covered-condition count wins;
 	// retaining the existing winner on ties makes metadata order deterministic.
 	var bindingErr error
+	var matchedAcrossIndexes intset.FastIntSet
 	var best *ftsIndexCandidate
 	for _, index := range ds.TableInfo.Indices {
+		if index == nil || !index.IsPublic() || index.FullTextInfo == nil {
+			continue
+		}
 		path := findCurrentFTSPath(ds.PossibleAccessPaths, index.ID)
 		if path == nil {
 			continue
@@ -439,6 +446,7 @@ func selectFTSIndex(
 			rebuiltExprs[i] = rebuiltExpr
 		})
 		if !fullyCovered {
+			matchedAcrossIndexes.UnionWith(matchedCondIndexes)
 			continue
 		}
 		removableCondIndexes, coveredCondIndexes, rebuiltConds := bindings.collectFTSIndexCoveredConditions(
@@ -483,6 +491,11 @@ func selectFTSIndex(
 		if fullyCovered {
 			return nil, errors.NewNoStackError("full text search can only be used with a matching current TiFlash full-text index path")
 		}
+	}
+	// Each predicate can bind on its own, but no single index covers them all.
+	// Naming the first index's missing column would hide that distinction.
+	if matchedAcrossIndexes.Equals(ftsCondIndexes) {
+		return nil, errors.NewNoStackError(FTSWhereSingleIndexErrMsg)
 	}
 	if bindingErr != nil {
 		return nil, bindingErr

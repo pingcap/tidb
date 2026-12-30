@@ -5000,8 +5000,10 @@ func TestFTSUnsupportedCases(t *testing.T) {
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title)", "matching current TiFlash full-text index path")
 	tk.MustExec("drop table t")
 
+	// An ordinary index listed first must not supply a full-text binding error.
 	tk.MustExec(`create table t(
 		id INT, title TEXT, body TEXT,
+		KEY idx_id (id),
 		FULLTEXT KEY (title)
 	)`)
 	tbl, _ := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
@@ -5018,6 +5020,8 @@ func TestFTSUnsupportedCases(t *testing.T) {
 
 	tk.MustQuery("explain select * from t where fts_match_word('hello', title)")
 	tk.MustQuery("explain select * from t where fts_match_word('hello', title) AND id > 10")
+	tk.MustContainErrMsg("explain select id from t where fts_match_word('hello', title) and fts_match_word('world', body)",
+		"full-text search index title does not cover column test.t.body")
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', body)", "full-text search index title does not cover column test.t.body")
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', body) OR id > 10", "full-text search index title does not cover column test.t.body")
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) OR id > 10", "matching current TiFlash full-text index path")
@@ -5025,7 +5029,9 @@ func TestFTSUnsupportedCases(t *testing.T) {
 	tk.MustQuery("explain select * from t where fts_match_word('hello', title) AND fts_match_word('hello body', title) AND id > 10").
 		MultiCheckContain([]string{"ftsIndex:(hello IN test.t.title AND hello body IN test.t.title)", "gt(test.t.id, 10)"})
 
-	tk.MustContainErrMsg("explain select * from t order by fts_match_word('hello', title) limit 10", "It must be used with a WHERE clause and must be used alone")
+	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) order by fts_match_word('hello', title)*2 limit 10",
+		"'FTS_MATCH_WORD()' in ORDER BY must not be wrapped in expressions")
+	tk.MustContainErrMsg("explain select * from t order by fts_match_word('hello', title) limit 10", "'FTS_MATCH_WORD()' in ORDER BY requires a matching 'FTS_MATCH_WORD()' in WHERE")
 	tk.MustContainErrMsg("explain select * from t order by fts_match_word('hello', title)", "Currently 'FTS_MATCH_WORD()' in ORDER BY without a LIMIT clause is not supported")
 	tk.MustContainErrMsg("explain select * from t order by 1, fts_match_word('hello', title) limit 5", "FTS_MATCH_WORD() must be used as the first item in ORDER BY")
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) order by fts_match_word('hello', title)", "Currently 'FTS_MATCH_WORD()' in ORDER BY without a LIMIT clause is not supported")

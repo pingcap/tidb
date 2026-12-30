@@ -154,6 +154,31 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		)
 	)`)
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
+	t.Run("WHERE errors take precedence over score diagnostics", func(t *testing.T) {
+		const title = "fts_match_word('hello', title)"
+		const apple = "fts_match_word('apple', a with parser standard)"
+		const berry = "fts_match_word('berry', b with parser ngram)"
+		for _, tc := range []struct{ name, score, from, want string }{
+			// RAND() leaves the entire OR, including the second match, in a selection.
+			{"residual OR", apple, " from t_multi where " + apple + " and (" + berry + " or rand() < 0.5)", unresolvedFTSWhereErr},
+			// The two separate full-text indexes cannot cover both matches together.
+			{"separate indexes", title, " from t1 where " + title + " and fts_match_word('world', body)", unresolvedFTSWhereErr},
+			{"missing parser", apple, " from t_multi where " + apple + " and fts_match_word('berry', b with parser standard)",
+				"[planner:1221]full-text index ft_multi does not provide parser STANDARD_V1 for column test.t_multi.b"},
+		} {
+			for _, query := range []struct{ name, sql string }{
+				{"filter", "select id" + tc.from},
+				{"projection", "select " + tc.score + tc.from},
+				{"ordering", "select id" + tc.from + " order by " + tc.score + " desc limit 1"},
+				{"alias", "select " + tc.score + " as score" + tc.from + " order by score desc limit 1"},
+			} {
+				t.Run(tc.name+"/"+query.name, func(t *testing.T) {
+					tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+					tk.MustGetErrMsg("explain "+query.sql, tc.want)
+				})
+			}
+		}
+	})
 	t.Run("score equivalent full-text conjuncts retained by the optimizer", func(t *testing.T) {
 		const a = "fts_match_word('apple', a)"
 		const match = "apple IN test.t_multi.a"
@@ -212,8 +237,6 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		}
 		tk.MustQuery(query + both + " and false").CheckContain("TableDual")
 		tk.MustContainErrMsg(query+"not ("+a+" or "+b+")", "pure-negative")
-		// RAND() leaves the entire OR, including the second match, in a selection.
-		tk.MustGetErrMsg(query+a+" and ("+b+" or rand() < 0.5)", unresolvedFTSWhereErr)
 		// A lossy LIKE cannot be rechecked independently of the other OR branch.
 		tk.MustContainErrMsg(query+a+" and ("+b+" or b like 'abcd%wxyz')", "matching current TiFlash full-text index path")
 
@@ -350,7 +373,6 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		{"select * from t1 where not fts_match_word('hello', title)", "scored pure-negative FTS match expression is not supported"},
 		{"select * from t1 where not fts_match_word('hello', title) and not fts_match_word('world', title)", "scored pure-negative FTS match expression is not supported"},
 		{"select * from t1 where fts_match_word('hello', title)=1", "matching current TiFlash full-text index path"},
-		{"select * from t1 where fts_match_word('hello', title) and fts_match_word('world', body)", "does not cover column"},
 		{"select count(*) from t1 group by fts_match_word('hello', title)", "GROUP BY"},
 		{"select sum(fts_match_word('hello', title)) from t1", "aggregate function arguments"},
 		{"select sum(fts_match_word('hello', title)) over () from t1", "requires a matching 'FTS_MATCH_WORD()' in WHERE"},
