@@ -287,6 +287,7 @@ func (t *TableInfo) Clone() *TableInfo {
 	nt := *t
 	nt.Columns = make([]*ColumnInfo, len(t.Columns))
 	nt.Indices = make([]*IndexInfo, len(t.Indices))
+	nt.Constraints = nil
 	nt.ForeignKeys = nil
 
 	for i := range t.Columns {
@@ -295,6 +296,13 @@ func (t *TableInfo) Clone() *TableInfo {
 
 	for i := range t.Indices {
 		nt.Indices[i] = t.Indices[i].Clone()
+	}
+
+	if len(t.Constraints) > 0 {
+		nt.Constraints = make([]*ConstraintInfo, len(t.Constraints))
+		for i := range t.Constraints {
+			nt.Constraints[i] = t.Constraints[i].Clone()
+		}
 	}
 
 	if len(t.ForeignKeys) > 0 {
@@ -1462,6 +1470,9 @@ type ConstraintInfo struct {
 
 // Clone clones ConstraintInfo.
 func (ci *ConstraintInfo) Clone() *ConstraintInfo {
+	if ci == nil {
+		return nil
+	}
 	nci := *ci
 
 	nci.ConstraintCols = slices.Clone(ci.ConstraintCols)

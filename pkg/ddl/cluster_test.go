@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -618,6 +619,61 @@ func TestFlashbackClusterWithMaskingPolicyID(t *testing.T) {
 	tk.MustExec("rename table t to mysql.flashback_policy_t")
 	err = flashback(func() { tk.MustExec("alter table mysql.flashback_policy_t drop masking policy p") })
 	require.ErrorContains(t, err, "Detected modified system table")
+}
+
+func TestFlashbackClusterWithAffinityTableGroups(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
+	t.Cleanup(serverinfo.SetAffinityTableGroupCapabilityForTest())
+	store := testkit.CreateMockStore(t)
+	affinity.InitManager(nil)
+	t.Cleanup(func() { vardef.EnableAffinityTableGroup.Store(false) })
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set global tidb_enable_affinity_table_group = on")
+	tk.MustExec("create affinity table group g partitions 2 member_slots = 2")
+
+	timeBeforeDrop, _, safePointSQL, resetGC := MockGC(tk)
+	defer resetGC()
+	tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockFlashbackTest", `return(true)`)
+	schemaVersion := func() int64 {
+		ver, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetSchemaVersion()
+		require.NoError(t, err)
+		return ver
+	}
+	flashbackAfter := func(dropDiffs bool, sqls ...string) error {
+		time.Sleep(10 * time.Millisecond)
+		ts, err := store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
+		require.NoError(t, err)
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/injectSafeTS",
+			fmt.Sprintf("return(%v)", oracle.GoTimeToTS(oracle.GetTimeFromTS(ts).Add(10*time.Second))))
+		before := schemaVersion()
+		for _, sql := range sqls {
+			tk.MustExec(sql)
+		}
+		if dropDiffs {
+			require.NoError(t, kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true,
+				func(_ context.Context, txn kv.Transaction) error {
+					for ver := before + 1; ver <= schemaVersion(); ver++ {
+						if err := txn.Delete(meta.NewMutator(txn).EncodeSchemaDiffKey(ver)); err != nil {
+							return err
+						}
+					}
+					return nil
+				}))
+		}
+		return tk.ExecToErr(fmt.Sprintf("flashback cluster to timestamp '%s'", oracle.GetTimeFromTS(ts).Format(types.TimeFSPFormat)))
+	}
+
+	// Existing groups do not block flashback if they are unchanged.
+	require.NoError(t, flashbackAfter(false, "create table t (a int)"))
+
+	const createSQL, dropSQL = "create affinity table group g2 partitions 1 member_slots = 1", "drop affinity table group g2"
+	// Without schema diffs, comparing the groups at both endpoints finds the changes.
+	require.ErrorContains(t, flashbackAfter(true, createSQL), "Detected affinity table group changes")
+	require.ErrorContains(t, flashbackAfter(true, dropSQL), "Detected affinity table group changes")
 }
 
 func TestFlashbackClusterWithAffinityChanges(t *testing.T) {

@@ -833,6 +833,7 @@ func OrderByDependency(names map[string]string) []string {
 
 func init() {
 	sysVars = make(map[string]*SysVar)
+	defaultSysVars = append(defaultSysVars, classicTaskConcurrencyVars()...)
 	setHintUpdatable(defaultSysVars)
 	// Destroy the map after init.
 	maps.Clear(isHintUpdatableVerified)
