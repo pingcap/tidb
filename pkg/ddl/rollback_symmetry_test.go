@@ -586,6 +586,9 @@ func extractCancelAffinityCases(fn *ast.FuncDecl) map[string]cancelAffinityCase 
 				if !ok {
 					return true
 				}
+				if isFailpointCall(call) {
+					return false
+				}
 				switch fun := call.Fun.(type) {
 				case *ast.Ident:
 					caseInfo.callees["func:"+fun.Name] = true
