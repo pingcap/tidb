@@ -68,6 +68,9 @@ type unfinishedAccessPath struct {
 	index *model.IndexInfo
 
 	usableFilters []expression.Expression
+	// filtersFromANDList is the part of usableFilters that was collected from the top level AND list, not from the
+	// OR branch itself. Every OR branch gets the same ones for the same candidate access path.
+	filtersFromANDList []expression.Expression
 
 	// To avoid regression and keep the same behavior as the previous implementation, we collect access filters in two
 	// methods:
@@ -336,6 +339,7 @@ func mergeANDItemIntoUnfinishedIndexMergePath(
 			if pathListFromANDItem[i].initedWithValidRange ||
 				slices.Contains(pathListFromANDItem[i].idxColHasUsableFilter, true) {
 				path.usableFilters = append(path.usableFilters, pathListFromANDItem[i].usableFilters...)
+				path.filtersFromANDList = append(path.filtersFromANDList, pathListFromANDItem[i].usableFilters...)
 			}
 		}
 	}
@@ -354,6 +358,9 @@ func buildIntoAccessPath(
 	}
 	// 1. Use the collected usable filters to build partial paths for each alternative of each OR branch.
 	allAlternativePaths := make([][][]*util.AccessPath, 0, len(indexMergePath.orBranches))
+	// Partial paths built only from the filters of the top level AND list, one for each candidate access path.
+	// See orBranchAddsNothing().
+	pathsFromANDList := make(map[*util.AccessPath]*util.AccessPath)
 
 	// for each OR branch
 	for _, orBranch := range indexMergePath.orBranches {
@@ -412,6 +419,9 @@ func buildIntoAccessPath(
 					originalPaths[i],
 				)
 				if path == nil {
+					continue
+				}
+				if orBranchAddsNothing(ds, unfinishedPath, originalPaths[i], path, pathsFromANDList) {
 					continue
 				}
 				oneAlternative = []*util.AccessPath{path}
@@ -495,6 +505,52 @@ func buildIntoAccessPath(
 	possiblePath.CountAfterAccess = estimateCountAfterAccessForIndexMergeOR(ds, pathsForEstimate)
 
 	return possiblePath
+}
+
+// orBranchAddsNothing returns true if the partial path of an OR branch reads what the filters of the top level AND
+// list alone make this index read: the same ranges, and no fewer rows left after the index filters. The OR branch
+// itself then contributes no condition this index can use.
+/*
+Example:
+
+	idx1: (tenant, a)  idx2: (tenant, b)
+	tenant = 1 AND (a = 10 OR c LIKE '%x%')
+
+For the second OR branch, idx1 and idx2 can only use tenant = 1, so its partial path would read every row of the tenant.
+The union then fetches at least the rows that a single scan of that index with tenant = 1 fetches, and reads the other
+partial paths on top of it. It cannot be better than that single scan, so such a partial path is not built. If an OR
+branch has no other partial path, there is no IndexMerge path for this OR list.
+*/
+// A path named by an IndexMerge hint is kept, as are table paths and paths of multi-valued indexes.
+func orBranchAddsNothing(
+	ds *logicalop.DataSource,
+	unfinishedPath *unfinishedAccessPath,
+	candidatePath *util.AccessPath,
+	partialPath *util.AccessPath,
+	pathsFromANDList map[*util.AccessPath]*util.AccessPath,
+) bool {
+	if len(unfinishedPath.filtersFromANDList) == 0 || len(ds.IndexMergeHints) > 0 || partialPath.IsTablePath() {
+		return false
+	}
+	pathFromANDList, ok := pathsFromANDList[candidatePath]
+	if !ok {
+		pathFromANDList, _ = generateNormalIndexPartialPath(
+			ds,
+			expression.ComposeCNFCondition(ds.SCtx().GetExprCtx(), unfinishedPath.filtersFromANDList...),
+			candidatePath,
+		)
+		pathsFromANDList[candidatePath] = pathFromANDList
+	}
+	if pathFromANDList == nil || len(partialPath.Ranges) != len(pathFromANDList.Ranges) {
+		return false
+	}
+	for i, ran := range partialPath.Ranges {
+		if ran.String() != pathFromANDList.Ranges[i].String() {
+			return false
+		}
+	}
+	// The index filters of the OR branch may still leave fewer rows to fetch from the table.
+	return partialPath.CountAfterIndex >= pathFromANDList.CountAfterIndex*(1-cost.ToleranceFactor)
 }
 
 func cmpAlternatives(sessionVars *variable.SessionVars) func(lhs, rhs []*util.AccessPath) int {
