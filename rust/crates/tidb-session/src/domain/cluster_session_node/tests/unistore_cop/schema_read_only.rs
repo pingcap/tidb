@@ -837,7 +837,7 @@ fn test_schema_read_only_internal_ttl_transaction() {
             factory.advanced_sys_session_pool().with_session(|pooled| {
                 pooled.with_session_context(|context| {
                     let se = tidb_ttl::session::TtlSession::new(
-                        tidb_ttl_ttlworker::SctxRef(tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context)),
+                        tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context),
                         Box::new(|| {}),
                     );
                     let ctx = tidb_gocontext::Context::background();

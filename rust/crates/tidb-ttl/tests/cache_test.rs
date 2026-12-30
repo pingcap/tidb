@@ -1807,7 +1807,7 @@ fn ttl_interval_table(id: i64, interval: &str, unit: TimeUnitType) -> PhysicalTa
 fn test_table_eval_ttl_expire_time() {
     // the global timezone set to +02:00
     let tz1 = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
-    let se = TtlSession::new(GlobalTimeZoneContext::new("+02:00"), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(GlobalTimeZoneContext::new("+02:00")), Box::new(|| {}));
 
     // `create table test.t(a int, t datetime) ttl = `t` + interval 1 month`
     let ttl_tbl = ttl_interval_table(101, "1", TimeUnitType::Month);

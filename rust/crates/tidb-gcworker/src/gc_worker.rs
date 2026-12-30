@@ -30,7 +30,7 @@ use tikv_client::proto::keyspacepb::{KeyspaceMeta, KeyspaceState};
 use tikv_client::proto::metapb;
 use tikv_client::request::Keyspace;
 
-use crate::seams::{GcError, GcKvClient, GcPdClient, GcResult, GcRuleClient, GcSession, GcSessionFactory, GcStore, GcV2Manager};
+use crate::seams::{GcError, GcKvClient, GcPdClient, GcResult, GcRuleClient, GcSession, GcSessionFactory, GcStore};
 use tidb_ddl::ddl_delete_range::DelRangeTask;
 use tikv_client::request::{MAX_KEYSPACE_ID, NULL_KEYSPACE_ID};
 
@@ -242,7 +242,7 @@ pub struct GcWorkerDeps {
     /// Go `infosync`'s rule calls.
     pub rules: Arc<dyn GcRuleClient>,
     /// Go `extworkload.GetManagerFromStore(store)`; `None` when disabled.
-    pub gcv2: Option<Arc<dyn GcV2Manager>>,
+    pub gcv2: Option<Arc<dyn tidb_extworkload::Manager>>,
 }
 
 /// The part of Go's `GCWorker` a running GC job reads: identity and
@@ -1088,7 +1088,7 @@ impl GcJobContext {
         let Some(manager) = &self.deps.gcv2 else {
             return;
         };
-        if !is_keyspace_using_keyspace_level_gc(manager.meta().as_ref()) {
+        if !is_keyspace_using_keyspace_level_gc(Some(manager.meta())) {
             return;
         }
         let role = manager.role();

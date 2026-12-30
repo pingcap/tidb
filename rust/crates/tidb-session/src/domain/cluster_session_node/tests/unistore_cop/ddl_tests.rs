@@ -6675,7 +6675,7 @@ fn a_ttl_session_reports_its_last_statements_affected_rows() {
         .with_session(|pooled| {
             pooled.with_session_context(|context| {
                 let se = tidb_ttl::session::TtlSession::new(
-                    tidb_ttl_ttlworker::SctxRef(tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context)),
+                    tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context),
                     Box::new(|| {}),
                 );
                 let run = |sql: &str| {
@@ -6725,7 +6725,7 @@ fn test_ttl_delete_rejects_reused_key_name() {
             .with_session(|pooled| {
                 pooled.with_session_context(|context| {
                     let se = tidb_ttl::session::TtlSession::new(
-                        tidb_ttl_ttlworker::SctxRef(tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context)),
+                        tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context),
                         Box::new(|| {}),
                     );
                     let tbl_se = tidb_ttl_ttlworker::session::new_table_session(&se, tbl, &expire);

@@ -59,6 +59,7 @@
 //! `tests/session_test.rs`. Heavy `testkit`-only coverage does not make this a
 //! seed: every production symbol of `session.go` is present.
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tidb_datatype::Datum;
@@ -235,18 +236,18 @@ fn ttl_job_id(ctx: &tidb_gocontext::Context) -> &str {
 /// Go caches `sctx.GetSQLExecutor()` in a field so `GetSQLExecutor` can hand it
 /// back. The executor remains an opaque boundary handle here and is forwarded
 /// by reference from the context.
-pub struct TtlSession<C: SessionContext> {
-    sctx: C,
+pub struct TtlSession<C: SessionContext + ?Sized> {
+    sctx: Arc<C>,
     avoid_reuse: Box<dyn Fn() + Send + Sync>,
 }
 
-impl<C: SessionContext> TtlSession<C> {
+impl<C: SessionContext + ?Sized> TtlSession<C> {
     /// Go `NewSession`.
     ///
     /// Go's `intest.AssertNotNil` on both arguments is a debug assertion; a
     /// non-optional `sctx` and an explicit `avoid_reuse` carry the same
     /// requirement in the type system.
-    pub fn new(sctx: C, avoid_reuse: Box<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(sctx: Arc<C>, avoid_reuse: Box<dyn Fn() + Send + Sync>) -> Self {
         Self { sctx, avoid_reuse }
     }
 
@@ -256,7 +257,7 @@ impl<C: SessionContext> TtlSession<C> {
     }
 }
 
-impl<C: SessionContext> Session for TtlSession<C> {
+impl<C: SessionContext + ?Sized> Session for TtlSession<C> {
     type Store = C::Store;
     type InfoSchema = C::InfoSchema;
     type SessionVars = C::SessionVars;
@@ -351,7 +352,7 @@ impl<C: SessionContext> Session for TtlSession<C> {
     }
 }
 
-impl<C: SessionContext> TtlSession<C> {
+impl<C: SessionContext + ?Sized> TtlSession<C> {
     /// Go `ExecuteSQL` with `SessionVars.TTLJobID` set.
     fn execute_sql_in_job(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>> {
         // Go `kv.WithInternalSourceType(ctx, kv.InternalTxnTTL)`.

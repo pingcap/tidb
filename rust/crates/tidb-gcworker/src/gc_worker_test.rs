@@ -319,7 +319,7 @@ fn create_gc_worker_suite_with(
 fn create_gc_worker_suite_full(
     current_keyspace: Option<KeyspaceMeta>,
     keyspaces: Vec<KeyspaceMeta>,
-    gcv2: Option<Arc<dyn GcV2Manager>>,
+    gcv2: Option<Arc<dyn tidb_extworkload::Manager>>,
 ) -> Suite {
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -1779,32 +1779,65 @@ fn make_keyspace(id: u32, name: &str, keyspace_level_gc: bool) -> KeyspaceMeta {
 
 struct StubGcV2Manager {
     role: &'static str,
-    meta: Option<KeyspaceMeta>,
+    meta: KeyspaceMeta,
     fail_recycle: bool,
     register_count: Mutex<usize>,
     recycle: Mutex<Vec<u64>>,
 }
 
-impl GcV2Manager for StubGcV2Manager {
+/// Go's `stubGCV2Manager` embeds a nil `extworkload.Manager`: a call the GC
+/// worker does not make panics.
+impl tidb_extworkload::Manager for StubGcV2Manager {
     fn role(&self) -> tidb_config::external_workload::ExternalWorkloadRole {
         tidb_config::external_workload::ExternalWorkloadRole(self.role.to_owned())
     }
 
-    fn meta(&self) -> Option<KeyspaceMeta> {
-        self.meta.clone()
+    fn meta(&self) -> &KeyspaceMeta {
+        &self.meta
     }
 
-    fn register_gcv2(&self, _safe_point: u64, _life_time: Duration) -> GcResult<()> {
+    fn register_gcv2(&self, _safe_point: u64, _life_time: Duration) -> Result<(), tidb_extworkload::client::ClientError> {
         *self.register_count.lock().unwrap() += 1;
         Ok(())
     }
 
-    fn recycle_gcv2(&self, safe_point: u64) -> GcResult<()> {
+    fn recycle_gcv2(&self, safe_point: u64) -> Result<(), tidb_extworkload::client::ClientError> {
         self.recycle.lock().unwrap().push(safe_point);
         if self.fail_recycle {
-            return Err(GcError::new("mock recycle GCV2 failure"));
+            return Err(tidb_extworkload::client::ClientError::Other("mock recycle GCV2 failure".to_owned()));
         }
         Ok(())
+    }
+
+    fn close(&self) -> Result<(), tidb_extworkload::client::ClientError> {
+        unreachable!()
+    }
+    fn initialize_gcv2(&self, _: Duration) -> Result<(), tidb_extworkload::client::ClientError> {
+        unreachable!()
+    }
+    fn abort_gcv2(&self) -> Result<(), tidb_extworkload::client::ClientError> {
+        unreachable!()
+    }
+    fn update_gc_life_time(&self, _: Duration) -> Result<(), tidb_extworkload::client::ClientError> {
+        unreachable!()
+    }
+    fn register_ttl_table_info(&self, _: i64, _: bool) -> Result<(), tidb_extworkload::client::ClientError> {
+        unreachable!()
+    }
+    fn delete_ttl_table_info(&self, _: i64) -> Result<(), tidb_extworkload::client::ClientError> {
+        unreachable!()
+    }
+    fn recycle_ttl_task(&self, _: u64) -> Result<(), tidb_extworkload::client::ClientError> {
+        unreachable!()
+    }
+    fn update_ttl_job_enable(&self, _: bool) -> Result<(), tidb_extworkload::client::ClientError> {
+        unreachable!()
+    }
+    fn register_auto_analyze(&self, _: u64) -> Result<(), tidb_extworkload::client::ClientError> {
+        unreachable!()
+    }
+    fn recycle_auto_analyze(&self, _: u64) -> Result<(), tidb_extworkload::client::ClientError> {
+        unreachable!()
     }
 }
 
@@ -1818,7 +1851,7 @@ fn test_notify_gcv2_after_gc_for_dedicated_worker() {
     ] {
         let manager = Arc::new(StubGcV2Manager {
             role: tidb_config::external_workload::ROLE_GCV2_WORKER,
-            meta: Some(make_keyspace(1, "ks", keyspace_level)),
+            meta: make_keyspace(1, "ks", keyspace_level),
             fail_recycle,
             register_count: Mutex::new(0),
             recycle: Mutex::new(Vec::new()),

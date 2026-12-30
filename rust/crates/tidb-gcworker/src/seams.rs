@@ -188,14 +188,3 @@ pub trait GcRuleClient: Send + Sync {
     fn delete_label_rules(&self, rule_ids: Vec<String>) -> GcResult<()>;
 }
 
-/// Go `extworkload.Manager`, the GC v2 hand-off of `notifyGCV2AfterGC`.
-pub trait GcV2Manager: Send + Sync {
-    /// Go `Role()`.
-    fn role(&self) -> tidb_config::external_workload::ExternalWorkloadRole;
-    /// Go `Meta()`.
-    fn meta(&self) -> Option<KeyspaceMeta>;
-    /// Go `RegisterGCV2`.
-    fn register_gcv2(&self, safe_point: u64, gc_life_time: Duration) -> GcResult<()>;
-    /// Go `RecycleGCV2`.
-    fn recycle_gcv2(&self, safe_point: u64) -> GcResult<()>;
-}

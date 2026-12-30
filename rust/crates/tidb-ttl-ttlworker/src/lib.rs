@@ -154,60 +154,6 @@ impl<T> TtlSessionContext for T where
 {
 }
 
-/// A shared [`TtlSessionContext`], which [`tidb_ttl::session::TtlSession`]
-/// wraps as Go's `session.NewSession(sctx, ...)` does.
-pub struct SctxRef(pub Arc<dyn TtlSessionContext>);
-
-impl tidb_ttl::session::SessionContext for SctxRef {
-    type Store = Store;
-    type InfoSchema = InfoSchemaRef;
-    type SessionVars = dyn SessionVars;
-
-    fn get_store(&self) -> Store {
-        self.0.get_store()
-    }
-
-    fn get_latest_info_schema(&self) -> InfoSchemaRef {
-        self.0.get_latest_info_schema()
-    }
-
-    fn get_txn_info_schema(&self) -> InfoSchemaRef {
-        self.0.get_txn_info_schema()
-    }
-
-    fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {
-        self.0.get_sql_executor()
-    }
-
-    fn get_session_vars(&self) -> &(dyn SessionVars + 'static) {
-        self.0.get_session_vars()
-    }
-
-    fn swap_ttl_job_id(&self, job_id: String) -> String {
-        self.0.swap_ttl_job_id(job_id)
-    }
-
-    fn get_global_system_var(&self, name: &str) -> tidb_ttl::session::Result<String> {
-        self.0.get_global_system_var(name)
-    }
-
-    fn get_session_or_global_system_var(&self, name: &str) -> tidb_ttl::session::Result<String> {
-        self.0.get_session_or_global_system_var(name)
-    }
-
-    fn time_zone(&self) -> Option<SessionTimeZone> {
-        self.0.time_zone()
-    }
-
-    fn location(&self) -> SessionTimeZone {
-        self.0.location()
-    }
-
-    fn sql_killer(&self) -> &tidb_sqlkiller::SqlKiller {
-        self.0.sql_killer()
-    }
-}
-
 /// Go `pkg/ttl/session.Session` with this package's associated types.
 pub type Session = dyn tidb_ttl::session::Session<
         Store = Store,

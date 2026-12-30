@@ -223,7 +223,7 @@ impl RecordingTracer {
 /// the assertions here.
 #[test]
 fn test_session_run_in_txn() {
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     let tracer = RecordingTracer::default();
 
     assert!(se
@@ -234,7 +234,7 @@ fn test_session_run_in_txn() {
         vec!["BEGIN OPTIMISTIC".to_owned(), "COMMIT".to_owned()]
     );
 
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     let err = se
         .run_in_txn(&tidb_gocontext::Context::background(), 
             &mut || Err(SessionError("mockErr".to_owned())),
@@ -249,7 +249,7 @@ fn test_session_run_in_txn() {
     );
 
     // A third transaction on a fresh session commits as the first one did.
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     assert!(se
         .run_in_txn(&tidb_gocontext::Context::background(), &mut || Ok(()), TxnMode::OPTIMISTIC, tracer.get())
         .is_ok());
@@ -263,7 +263,7 @@ fn test_session_run_in_txn() {
 /// never reach but `session.go` spells out.
 #[test]
 fn test_run_in_txn_modes() {
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     let tracer = RecordingTracer::default();
     assert!(se
         .run_in_txn(&tidb_gocontext::Context::background(), &mut || Ok(()), TxnMode::PESSIMISTIC, tracer.get())
@@ -273,7 +273,7 @@ fn test_run_in_txn_modes() {
         vec!["BEGIN PESSIMISTIC".to_owned(), "COMMIT".to_owned()]
     );
 
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     let err = se
         .run_in_txn(&tidb_gocontext::Context::background(), &mut || Ok(()), TxnMode(7), tracer.get())
         .unwrap_err();
@@ -288,7 +288,7 @@ fn test_run_in_txn_modes() {
 fn test_run_in_txn_rolls_back_a_failed_begin() {
     let mut sctx = MockContext::new();
     sctx.fail_on = Some(("BEGIN OPTIMISTIC".to_owned(), "killed".to_owned()));
-    let se = TtlSession::new(sctx, Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(sctx), Box::new(|| {}));
     let tracer = RecordingTracer::default();
 
     let mut body_ran = false;
@@ -315,7 +315,7 @@ fn test_run_in_txn_rolls_back_a_failed_begin() {
 /// in, here `query`.
 #[test]
 fn test_run_in_txn_phases() {
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     let tracer = RecordingTracer::default();
     tracer.get().enter_phase(tidb_ttl_metrics::PHASE_QUERY);
 
@@ -334,12 +334,12 @@ fn test_run_in_txn_phases() {
 fn test_session_global_time_zone() {
     let mut sctx = MockContext::new();
     sctx.global_time_zone_var = "Asia/Shanghai".to_owned();
-    let se = TtlSession::new(sctx, Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(sctx), Box::new(|| {}));
     assert_eq!(se.global_time_zone(&tidb_gocontext::Context::background()).unwrap(), shanghai());
 
     let mut sctx = MockContext::new();
     sctx.global_time_zone_var = "+02:00".to_owned();
-    let se = TtlSession::new(sctx, Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(sctx), Box::new(|| {}));
     assert_eq!(
         se.global_time_zone(&tidb_gocontext::Context::background()).unwrap(),
         SessionTimeZone::Fixed {
@@ -350,7 +350,7 @@ fn test_session_global_time_zone() {
 
     let mut sctx = MockContext::new();
     sctx.global_time_zone_var = "Not/AZone".to_owned();
-    let se = TtlSession::new(sctx, Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(sctx), Box::new(|| {}));
     assert!(se.global_time_zone(&tidb_gocontext::Context::background()).is_err());
 }
 
@@ -360,7 +360,7 @@ fn test_session_global_time_zone() {
 /// `KillStmt` itself does is raise `QueryInterrupted` on the session's killer.
 #[test]
 fn test_session_kill() {
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     assert_eq!(
         se.context().sql_killer().get_kill_signal(),
         KillSignal::UnspecifiedKillSignal
@@ -378,7 +378,7 @@ fn test_session_avoid_reuse() {
     let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = std::sync::Arc::clone(&called);
     let se = TtlSession::new(
-        MockContext::new(),
+        std::sync::Arc::new(MockContext::new()),
         Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
     );
     se.avoid_reuse();
@@ -389,7 +389,7 @@ fn test_session_avoid_reuse() {
 /// handles, matching the identity-preserving Go accessors.
 #[test]
 fn test_session_forwards_session_handles() {
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     assert!(std::ptr::eq(
         se.get_session_vars(),
         se.context().get_session_vars()
@@ -403,7 +403,7 @@ fn test_session_forwards_session_handles() {
 /// `ExecuteSQL` turns Go's `nil` record set into no rows.
 #[test]
 fn test_session_execute_sql_without_result_set() {
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     let rows = se.execute_sql(&tidb_gocontext::Context::background(), "SET @@x=1", &[]).unwrap();
     assert!(rows.is_empty());
     assert_eq!(se.context().executed(), vec!["SET @@x=1".to_owned()]);
@@ -413,7 +413,7 @@ fn test_session_execute_sql_without_result_set() {
 /// cancelled caller does not run.
 #[test]
 fn test_session_execute_sql_honors_the_callers_context() {
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
     cancel.cancel();
     let err = se.execute_sql(&ctx, "SET @@x=1", &[]).unwrap_err();
@@ -428,7 +428,7 @@ fn test_session_execute_sql_honors_the_callers_context() {
 fn test_session_statements_run_under_their_contexts_job() {
     let mut context = MockContext::new();
     context.fail_on = Some(("bad".to_owned(), "injected".to_owned()));
-    let se = TtlSession::new(context, Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(context), Box::new(|| {}));
     let background = tidb_gocontext::Context::background();
     let job = tidb_ttl::session::with_job_context(&background, "job-1");
     se.execute_sql(&background, "meta", &[]).unwrap();
@@ -450,7 +450,7 @@ fn test_session_statements_run_under_their_contexts_job() {
 /// `Now` reports the session location.
 #[test]
 fn test_session_now_uses_session_location() {
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
+    let se = TtlSession::new(std::sync::Arc::new(MockContext::new()), Box::new(|| {}));
     let now = se.now();
     assert_eq!(now.location, shanghai());
     assert!(now.unix_nanos > 0);

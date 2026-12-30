@@ -29,7 +29,7 @@ use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 
 use crate::backpressure::TaskBackpressureController;
 use crate::executor::TaskExecutor;
-use crate::server_maintainer::{int64_key_to_binary_bytes, ServerConsistentHash, ServerDiscovery, ServerInfo};
+use crate::server_maintainer::{int64_key_to_binary_bytes, ServerConsistentHash, ServerDiscovery};
 use crate::task_handler::{is_mv_task_canceled_manually, MVTaskHandler, MvsError};
 use crate::service_helper::SessionPool;
 use crate::time_proxy::{mvs_now, mvs_since, mvs_unix_milli, mvs_until, unix_milli, MvsTimer};
@@ -49,23 +49,6 @@ pub trait MVMetricsReporter: Send + Sync {
 pub trait Helper: ServerDiscovery + MVTaskHandler + MVMetricsReporter {}
 
 impl<T: ServerDiscovery + MVTaskHandler + MVMetricsReporter> Helper for T {}
-
-/// The helper as the hash ring's [`ServerDiscovery`].
-struct HelperDiscovery(Arc<dyn Helper>);
-
-impl ServerDiscovery for HelperDiscovery {
-    fn server_filter(&self, server: &ServerInfo) -> bool {
-        self.0.server_filter(server)
-    }
-
-    fn get_server_info(&self) -> Result<ServerInfo, String> {
-        self.0.get_server_info()
-    }
-
-    fn get_all_server_info(&self, ctx: &Context) -> Result<HashMap<String, ServerInfo>, String> {
-        self.0.get_all_server_info(ctx)
-    }
-}
 
 /// Go `DefaultMVRefreshTaskTimeout`.
 pub const DEFAULT_MV_REFRESH_TASK_TIMEOUT: i64 = 5 * MINUTE;
@@ -457,7 +440,7 @@ impl MVService {
         Self {
             sys_session_pool: se,
             last_meta_fetch_millis: AtomicI64::new(0),
-            sch: ServerConsistentHash::new(ctx.clone(), replicas, Arc::new(HelperDiscovery(Arc::clone(&helper)))),
+            sch: ServerConsistentHash::new(ctx.clone(), replicas, Arc::<dyn Helper>::clone(&helper)),
             ctx,
             next_refresh_alert_scan_millis: AtomicI64::new(0),
             next_mv_log_accumulation_scan_millis: AtomicI64::new(0),

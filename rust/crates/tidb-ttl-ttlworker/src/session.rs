@@ -31,7 +31,7 @@ use tidb_ttl::cache::table::{new_physical_table, PhysicalTable};
 use tidb_ttl::session::{SessionError, TtlSession, TxnMode};
 use tidb_ttl_metrics::{PhaseTracer, PhaseTracerExt, PHASE_CHECK_TTL, PHASE_OTHER, PHASE_QUERY};
 
-use crate::{session_now, Result, SctxRef, Session, SysSessionContext};
+use crate::{session_now, Result, Session, SysSessionContext};
 
 /// Go `syssession.Pool` as this package uses it, its session type erased.
 pub trait SessionPool: Send + Sync {
@@ -49,7 +49,7 @@ impl<C: SysSessionContext + ?Sized + 'static> SessionPool for SysSessionPool<C> 
         let pooled = self.0.with_session(&mut |s: &tidb_syssession::Session<C>| {
             let proxy = s.clone();
             let result = s.with_session_context(|sctx: &C| -> std::result::Result<Result<()>, tidb_syssession::SysSessionError> {
-                let se = TtlSession::new(SctxRef(sctx.ttl_session_context()), Box::new(move || proxy.avoid_reuse()));
+                let se = TtlSession::new(sctx.ttl_session_context(), Box::new(move || proxy.avoid_reuse()));
                 let se: &Session = &se;
                 let restore = match prepare_session(se) {
                     Ok(restore) => restore,
