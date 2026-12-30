@@ -113,6 +113,7 @@ import (
 	"github.com/pingcap/tidb/pkg/statistics/handle/usage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/usage/indexusage"
 	kvstore "github.com/pingcap/tidb/pkg/store"
+	"github.com/pingcap/tidb/pkg/store/copr"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/table"
@@ -2040,10 +2041,13 @@ func (s *session) ExecuteInternal(ctx context.Context, sql string, args ...any) 
 }
 
 func (s *session) executeInternalImpl(ctx context.Context, sql string, args ...any) (rs sqlexec.RecordSet, err error) {
-	origin := s.sessionVars.InRestrictedSQL
+	origin, originInTraceStmt := s.sessionVars.InRestrictedSQL, s.sessionVars.InTraceStmt
 	s.sessionVars.InRestrictedSQL = true
+	// Internal SQL that a traced statement runs is not a statement of the user.
+	s.sessionVars.InTraceStmt = false
 	defer func() {
 		s.sessionVars.InRestrictedSQL = origin
+		s.sessionVars.InTraceStmt = originInTraceStmt
 		// Restore the goroutine label by using the original ctx after execution is finished.
 		pprof.SetGoroutineLabels(ctx)
 	}()
@@ -2574,10 +2578,13 @@ func (s *session) ExecRestrictedSQL(ctx context.Context, opts []sqlexec.OptionFu
 
 // ExecuteInternalStmt execute internal stmt
 func (s *session) ExecuteInternalStmt(ctx context.Context, stmtNode ast.StmtNode) (sqlexec.RecordSet, error) {
-	origin := s.sessionVars.InRestrictedSQL
+	origin, originInTraceStmt := s.sessionVars.InRestrictedSQL, s.sessionVars.InTraceStmt
 	s.sessionVars.InRestrictedSQL = true
+	// Internal SQL that a traced statement runs is not a statement of the user.
+	s.sessionVars.InTraceStmt = false
 	defer func() {
 		s.sessionVars.InRestrictedSQL = origin
+		s.sessionVars.InTraceStmt = originInTraceStmt
 		// Restore the goroutine label by using the original ctx after execution is finished.
 		pprof.SetGoroutineLabels(ctx)
 	}()
@@ -3802,6 +3809,30 @@ func (s *session) GetTableCtx() tblctx.MutateContext {
 	return s.tblctx
 }
 
+// GetRUV2ConsumptionReporter reuses the reporting destination captured by
+// DistSQL, even if the statement's resource group has since changed. Point
+// lookups and other statements without DistSQL only need these two fields.
+func (s *session) GetRUV2ConsumptionReporter() (resourcegroup.ConsumptionReporter, string) {
+	sc := s.GetSessionVars().StmtCtx
+	// DistSQL setup also validates replica read hints. It can be the only
+	// source of the ignored-hint warning in an active local transaction.
+	if sc.HasCachedDistSQLCtx() || sc.HasReplicaReadHint {
+		dctx := s.GetDistSQLCtx()
+		return dctx.RUConsumptionReporter, dctx.ResourceGroupName
+	}
+	return ruConsumptionReporter(s.GetDomain().(*domain.Domain)), sc.ResourceGroupName
+}
+
+func ruConsumptionReporter(dom *domain.Domain) resourcegroup.ConsumptionReporter {
+	// Cross-keyspace sessions have no domain. Avoid returning a typed nil.
+	if dom != nil {
+		if controller := dom.ResourceGroupsController(); controller != nil {
+			return controller
+		}
+	}
+	return nil
+}
+
 // GetDistSQLCtx returns the context used in DistSQL
 func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 	vars := s.GetSessionVars()
@@ -3812,14 +3843,8 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 		if vars.QueryCopStoreLimit > 0 {
 			queryCopStoreLimiter = kv.NewQueryCopStoreLimiter(vars.QueryCopStoreLimit)
 		}
-		// cross ks session does not have domain.
 		dom := s.GetDomain().(*domain.Domain)
-		var ruConsumptionReporter resourcegroup.ConsumptionReporter
-		if dom != nil {
-			if rgCtl := dom.ResourceGroupsController(); rgCtl != nil {
-				ruConsumptionReporter = rgCtl
-			}
-		}
+		reporter := ruConsumptionReporter(dom)
 		// Capture the latest global budget for this context; existing requests keep their budget.
 		pagingSizeBytes := int(vardef.PagingSizeBytes.Load())
 		if pagingSizeBytes > 0 && (!vardef.EnableResourceControl.Load() || !resourceGroupAllowsPagingSizeBytes(dom, sc.ResourceGroupName)) {
@@ -3871,7 +3896,7 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 			ResourceGroupName:             sc.ResourceGroupName,
 			LoadBasedReplicaReadThreshold: vars.LoadBasedReplicaReadThreshold,
 			RunawayChecker:                sc.RunawayChecker,
-			RUConsumptionReporter:         ruConsumptionReporter,
+			RUConsumptionReporter:         reporter,
 			TiKVClientReadTimeout:         vars.GetTiKVClientReadTimeout(),
 			MaxExecutionTime:              vars.GetMaxExecutionTime(),
 			MaxKeysRead:                   vars.GetMaxKeysRead(),
@@ -5286,6 +5311,10 @@ func createCrossKSSession(currKSStore kv.Storage, targetKS string, validator val
 	if err != nil {
 		return nil, err
 	}
+	svrInfoSyncer, err := dom.GetKSServerInfoSyncer(targetKS)
+	if err != nil {
+		return nil, err
+	}
 	// TODO: use the schema validator of the target keyspace when we implement
 	// the info schema syncer for cross keyspace access.
 	s, err := createSessionWithOpt(store, nil, validator, infoCache, nil)
@@ -5293,6 +5322,13 @@ func createCrossKSSession(currKSStore kv.Storage, targetKS string, validator val
 		return nil, err
 	}
 	s.sessionVars.GlobalVarsAccessor = globalVars
+	client, ok := s.client.(*copr.CopClient)
+	if !ok {
+		return nil, errors.Errorf("unexpected client type %T of a cross keyspace session", s.client)
+	}
+	// Before ANALYZE reads a table, it asks the TiDB servers to flush their stats deltas of the table.
+	// Only the servers of the target keyspace have them, but the default is the servers of this process's keyspace.
+	client.SetTiDBServersGetter(svrInfoSyncer.GetAllServerInfo)
 	return s, nil
 }
 

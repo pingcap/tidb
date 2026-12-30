@@ -1403,6 +1403,30 @@ func (cc *clientConn) handleDispatchError(ctx context.Context, cmdType byte, sta
 	}
 	err1 := cc.writeError(ctx, err)
 	terror.Log(err1)
+	if cmdType == mysql.ComResetConnection {
+		cc.addQueryMetrics(cmdType, startTime, err)
+		server_metrics.DisconnectByClientWithError.Inc()
+		// Connection pools send COM_RESET_CONNECTION to clear session state
+		// before reuse—on return (mysql-connector-python, node-mysql2 with
+		// resetOnRelease, Rust mysql_async, MariaDB Connector/J with
+		// useResetConnection) or on checkout (.NET MySqlConnector). Unlike
+		// MySQL's in-place reset, TiDB creates a replacement session that
+		// re-verifies the account and re-runs USE <db> after resetting roles to
+		// defaults, so reset can fail with account errors or error 1044/1049.
+		//
+		// Close the connection after sending the ERR packet so defer cc.Close()
+		// runs the canonical oldCtx.Close() cleanup (releasing active
+		// transactions, row/table/advisory locks, prepared statements, temp
+		// tables, and other state) instead of leaving them on a reused socket
+		// or maintaining a parallel in-place copy of session.Close().
+		//
+		// This is safe for pools while keeping the real error visible to
+		// clients: node-mysql2, mysql_async, MariaDB Connector/J, and .NET
+		// MySqlConnector discard the connection on reset error anyway, and
+		// mysql-connector-python detects the closed socket via is_connected()
+		// ping on the next get_connection() and reconnects.
+		return true
+	}
 	return false
 }
 
@@ -2947,7 +2971,9 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Keep the old session until both account and database restoration succeed.
+	// Keep the old session until the new one is fully initialized so handleDispatchError
+	// can still log, record metrics, and send the error before closing the connection
+	// (and defer cc.Close() cleans up the old session).
 	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
 		tidbCtx.CloseForReset()
 		return err

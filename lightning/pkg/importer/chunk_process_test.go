@@ -586,6 +586,20 @@ func (s *chunkRestoreSuite) TestEncodeLoopIgnoreColumnsCSV() {
 	}
 }
 
+func (s *chunkRestoreSuite) TestEncodeLoopHeaderlessCSVWithGeneratedColumn() {
+	core := mockTiflashTableInfo(s.T(), "CREATE TABLE \"table\" (a INT, b INT, c INT AS (a + 1) VIRTUAL)", 0)
+	tableInfo := &importdef.TableInfo{Name: "table", DB: "db", Core: core}
+	var err error
+	s.tr, err = NewTableImporter("`db`.`table`", s.tableMeta, s.dbInfo, tableInfo, &checkpoints.TableCheckpoint{}, nil, nil, nil, log.L())
+	require.NoError(s.T(), err)
+
+	s.testEncodeLoopIgnoreColumnsCSV("1,2\r\n4,5\r\n", nil, deliveredKVs{
+		rowID:   1,
+		offset:  4,
+		columns: []string{"a", "b"},
+	}, false)
+}
+
 func (s *chunkRestoreSuite) testEncodeLoopIgnoreColumnsCSV(
 	f string,
 	ignoreColumns []*config.IgnoreColumns,

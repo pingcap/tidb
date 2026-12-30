@@ -112,14 +112,10 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				p = nil
 			}
 		}()
-		privs := []mysql.PrivilegeType{mysql.SelectPriv}
-		if x.LockInfo.IsForShare() && isForSharePromoted(ctx.GetSessionVars()) {
-			privs = append(privs, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv)
-		}
 		// Try to convert the `SELECT a, b, c FROM t WHERE (a, b, c) in ((1, 2, 4), (1, 3, 5))` to
 		// `PhysicalUnionAll` which children are `PointGet` if exists an unique key (a, b, c) in table `t`
 		if fp := tryWhereIn2BatchPointGet(ctx, x, node.GetResolveContext()); fp != nil {
-			if checkFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, privs...) != nil {
+			if checkSelectFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, x.LockInfo) != nil {
 				return
 			}
 			if metadef.IsMemDB(fp.DBName) {
@@ -130,7 +126,7 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 			return
 		}
 		if fp := tryPointGetPlan(ctx, x, node.GetResolveContext(), isForUpdateReadSelectLock(ctx, x.LockInfo)); fp != nil {
-			if checkFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, privs...) != nil {
+			if checkSelectFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, x.LockInfo) != nil {
 				return nil
 			}
 			if metadef.IsMemDB(fp.DBName) {
@@ -800,6 +796,14 @@ func newPointGetPlan(ctx base.PlanContext, dbName string, schema *expression.Sch
 	// Build masking expressions for columns with masking policies.
 	// Only apply masking for top-level result-producing SELECT statements.
 	return p
+}
+
+func checkSelectFastPlanPrivilege(ctx base.PlanContext, dbName, tableName string, lockInfo *ast.SelectLockInfo) error {
+	if lockInfo != nil && lockInfo.LockType != ast.SelectLockNone &&
+		(!lockInfo.IsForShare() || isForSharePromoted(ctx.GetSessionVars())) {
+		return checkFastPlanPrivilege(ctx, dbName, tableName, mysql.SelectPriv, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv)
+	}
+	return checkFastPlanPrivilege(ctx, dbName, tableName, mysql.SelectPriv)
 }
 
 func checkFastPlanPrivilege(ctx base.PlanContext, dbName, tableName string, checkTypes ...mysql.PrivilegeType) error {
@@ -1546,7 +1550,7 @@ func buildMaskingExprsForPointGet(
 		return nil, nil
 	}
 	sv := sctx.GetSessionVars()
-	if sv != nil && sv.InRestrictedSQL {
+	if sv != nil && sv.SkipMaskingPolicy() {
 		return nil, nil
 	}
 	if !infoschema.MaskingPoliciesLoaded(is) {

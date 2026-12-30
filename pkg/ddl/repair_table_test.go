@@ -70,6 +70,9 @@ func TestRepairTable(t *testing.T) {
 	// Test create statement use the same name with what is in repaired.
 	tk.MustGetErrMsg("CREATE TABLE other_table (a int);", "[ddl:1103]Incorrect table name 'other_table'%!(EXTRA string=this table is in repair)")
 
+	// The option would create a member of an affinity table group without a slot.
+	tk.MustGetErrCode("admin repair table other_table CREATE TABLE other_table (a int, b varchar(1)) affinity table group = g partition by hash (a) partitions 1", mysql.ErrNotSupportedYet)
+
 	// Test column lost in repair table.
 	tk.MustGetErrMsg("admin repair table other_table CREATE TABLE other_table (a int, c char(1));", "[ddl:8215]Failed to repair table: Column c has lost")
 

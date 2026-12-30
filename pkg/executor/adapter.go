@@ -1258,8 +1258,20 @@ func (a *ExecStmt) runPessimisticSelectForUpdate(ctx context.Context, e exec.Exe
 	return nil, err
 }
 
+// checkWriteAllowed rejects writes in historical read mode (tidb_snapshot)
+// or when the session uses low-resolution timestamps (tidb_low_resolution_tso).
+// Check the caller's session before delegating writes to a system session with its own settings.
+func checkWriteAllowed(vars *variable.SessionVars) error {
+	if vars.SnapshotTS != 0 {
+		return errors.New("can not execute write statement when 'tidb_snapshot' is set")
+	}
+	if vars.UseLowResolutionTSO() {
+		return errors.New("can not execute write statement when 'tidb_low_resolution_tso' is set")
+	}
+	return nil
+}
+
 func (a *ExecStmt) handleNoDelayExecutor(ctx context.Context, e exec.Executor) (sqlexec.RecordSet, error) {
-	sctx := a.Ctx
 	r, ctx := tracing.StartRegionEx(ctx, "executor.handleNoDelayExecutor")
 	defer r.End()
 
@@ -1269,18 +1281,12 @@ func (a *ExecStmt) handleNoDelayExecutor(ctx context.Context, e exec.Executor) (
 		a.logAudit()
 	}()
 
-	// Check if "tidb_snapshot" is set for the write executors.
-	// In history read mode, we can not do write operations.
 	// TODO: it's better to use a.ReadOnly to check if the statement is a write statement
 	// instead of listing executor types here.
 	switch e.(type) {
 	case *DeleteExec, *InsertExec, *UpdateExec, *ReplaceExec, *LoadDataExec, *DDLExec, *ImportIntoExec:
-		snapshotTS := sctx.GetSessionVars().SnapshotTS
-		if snapshotTS != 0 {
-			return nil, errors.New("can not execute write statement when 'tidb_snapshot' is set")
-		}
-		if sctx.GetSessionVars().UseLowResolutionTSO() {
-			return nil, errors.New("can not execute write statement when 'tidb_low_resolution_tso' is set")
+		if err := checkWriteAllowed(a.Ctx.GetSessionVars()); err != nil {
+			return nil, err
 		}
 	}
 
@@ -2044,9 +2050,26 @@ func (a *ExecStmt) recordLastQueryInfo(err error, statementRUTotal float64) {
 			RUV2Consumption: statementRUTotal,
 		}
 		if err != nil {
-			sessVars.LastQueryInfo.ErrMsg = err.Error()
+			sessVars.LastQueryInfo.ErrMsg = lastQueryErrorMessage(sessVars.StmtCtx, err)
 		}
 	}
+}
+
+func lastQueryErrorMessage(sc *stmtctx.StatementContext, err error) string {
+	if !sc.RedactDiagnostics {
+		return err.Error()
+	}
+	err = errors.Cause(err)
+	// A record set joins its errors, so redact each cause to retain its SQL code.
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := joined.Unwrap()
+		messages := make([]string, 0, len(errs))
+		for _, cause := range errs {
+			messages = append(messages, lastQueryErrorMessage(sc, cause))
+		}
+		return strings.Join(messages, "\n")
+	}
+	return sc.RedactExecError(err).Error()
 }
 
 func (a *ExecStmt) checkPlanReplayerCapture(txnTS uint64) {

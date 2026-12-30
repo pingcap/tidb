@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2757,4 +2758,116 @@ func TestRemovedFeatureVarsWarn(t *testing.T) {
 	val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBEnableAsyncMergeGlobalStats)
 	require.NoError(t, err)
 	require.Equal(t, "ON", val)
+}
+
+type failingGlobalVarAccessor struct {
+	*MockGlobalAccessor
+	failName string
+	failErr  error
+}
+
+func (f *failingGlobalVarAccessor) GetGlobalSysVar(name string) (string, error) {
+	if name == f.failName {
+		return "", f.failErr
+	}
+	return f.MockGlobalAccessor.GetGlobalSysVar(name)
+}
+
+func TestGetSessionOrGlobalSystemVarReadOnlyConcurrent(t *testing.T) {
+	const (
+		globalSessionVar = vardef.TiDBOptSeekFactor
+		sessionOnlyVar   = vardef.TiDBDDLReorgPriority
+	)
+	expectedVars := NewSessionVars(nil)
+	expectedVars.GlobalVarsAccessor = NewMockGlobalAccessor()
+	expected := make(map[string]string)
+	var names []string
+	for _, sv := range GetSysVars() {
+		if sv.HasSessionScope() && sv.GetSession == nil {
+			names = append(names, sv.Name)
+			val, err := expectedVars.GetSessionOrGlobalSystemVar(context.Background(), sv.Name)
+			require.NoError(t, err)
+			expected[sv.Name] = val
+		}
+	}
+	require.NotEmpty(t, names)
+	require.Contains(t, expected, globalSessionVar)
+	require.Contains(t, expected, sessionOnlyVar)
+
+	const branches = 8
+	for range 10 {
+		vars := NewSessionVars(nil)
+		vars.GlobalVarsAccessor = NewMockGlobalAccessor()
+
+		errCh := make(chan error, branches)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for b := range branches {
+			wg.Add(1)
+			go func(reverse bool) {
+				defer wg.Done()
+				<-start
+				for i := range names {
+					idx := i
+					if reverse {
+						idx = len(names) - 1 - i
+					}
+					name := names[idx]
+					val, err := vars.GetSessionOrGlobalSystemVarReadOnly(context.Background(), name)
+					if err != nil {
+						errCh <- fmt.Errorf("var %s: %w", name, err)
+						return
+					}
+					if val != expected[name] {
+						errCh <- fmt.Errorf("var %s: got %q, want %q", name, val, expected[name])
+						return
+					}
+					_, _ = vars.GetSystemVar(name)
+					_, _ = vars.GetCharsetInfo()
+				}
+			}(b%2 == 1)
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			require.NoError(t, err)
+		}
+
+		_, ok := vars.GetSystemVar(globalSessionVar)
+		require.False(t, ok)
+		_, ok = vars.GetSystemVar(sessionOnlyVar)
+		require.False(t, ok)
+	}
+
+	t.Run("GetSessionOrGlobalSystemVarStillPopulates", func(t *testing.T) {
+		vars := NewSessionVars(nil)
+		vars.GlobalVarsAccessor = NewMockGlobalAccessor()
+		val, err := vars.GetSessionOrGlobalSystemVar(context.Background(), globalSessionVar)
+		require.NoError(t, err)
+		require.Equal(t, expected[globalSessionVar], val)
+		got, ok := vars.GetSystemVar(globalSessionVar)
+		require.True(t, ok)
+		require.Equal(t, val, got)
+
+		val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), sessionOnlyVar)
+		require.NoError(t, err)
+		require.Equal(t, expected[sessionOnlyVar], val)
+		got, ok = vars.GetSystemVar(sessionOnlyVar)
+		require.True(t, ok)
+		require.Equal(t, val, got)
+	})
+
+	t.Run("GlobalSysVarErrorFallback", func(t *testing.T) {
+		vars := NewSessionVars(nil)
+		vars.GlobalVarsAccessor = &failingGlobalVarAccessor{
+			MockGlobalAccessor: NewMockGlobalAccessor(),
+			failName:           globalSessionVar,
+			failErr:            fmt.Errorf("mock global error"),
+		}
+		_, err := vars.GetSessionOrGlobalSystemVar(context.Background(), globalSessionVar)
+		require.EqualError(t, err, "sysvar has not yet loaded")
+		_, err = vars.GetSessionOrGlobalSystemVarReadOnly(context.Background(), globalSessionVar)
+		require.EqualError(t, err, "sysvar has not yet loaded")
+	})
 }

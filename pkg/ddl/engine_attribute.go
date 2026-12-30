@@ -39,26 +39,36 @@ func checkStorageClassAdmission(engineAttribute string, tbInfo *model.TableInfo)
 	if config.GetGlobalConfig().EnableStorageClass {
 		return nil
 	}
-	hasStorageClass := false
-	if engineAttribute != "" {
-		attr, err := model.ParseEngineAttributeFromString(engineAttribute)
-		if err != nil {
-			return dbterror.ErrEngineAttributeInvalidFormat.GenWithStackByArgs(fmt.Sprintf("'%v'", err))
-		}
-		hasStorageClass = attr.StorageClass != nil
+	has, err := hasStorageClass(engineAttribute, tbInfo)
+	if err != nil {
+		return err
 	}
-	if tbInfo != nil {
-		hasStorageClass = hasStorageClass || tbInfo.StorageClassTier != "" || len(tbInfo.StorageClassTransitions) > 0
-		if tbInfo.Partition != nil {
-			for _, part := range tbInfo.Partition.Definitions {
-				hasStorageClass = hasStorageClass || part.StorageClassTier != "" || len(part.StorageClassTransitions) > 0
-			}
-		}
-	}
-	if hasStorageClass {
+	if has {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("Storage class is disabled; set enable-storage-class = true in the TiDB configuration")
 	}
 	return nil
+}
+
+// hasStorageClass returns whether engineAttribute or tbInfo, which can be nil,
+// has storage class settings.
+func hasStorageClass(engineAttribute string, tbInfo *model.TableInfo) (bool, error) {
+	has := false
+	if engineAttribute != "" {
+		attr, err := model.ParseEngineAttributeFromString(engineAttribute)
+		if err != nil {
+			return false, dbterror.ErrEngineAttributeInvalidFormat.GenWithStackByArgs(fmt.Sprintf("'%v'", err))
+		}
+		has = attr.StorageClass != nil
+	}
+	if tbInfo != nil {
+		has = has || tbInfo.StorageClassTier != "" || len(tbInfo.StorageClassTransitions) > 0
+		if tbInfo.Partition != nil {
+			for _, part := range tbInfo.Partition.Definitions {
+				has = has || part.StorageClassTier != "" || len(part.StorageClassTransitions) > 0
+			}
+		}
+	}
+	return has, nil
 }
 
 func handleEngineAttributeForCreateTable(input string, tbInfo *model.TableInfo) error {

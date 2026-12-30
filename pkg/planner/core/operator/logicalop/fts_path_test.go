@@ -592,6 +592,33 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Empty(t, ds.FTSQueryInfo().ColumnNames)
 	})
 
+	t.Run("match word binds Japanese independently of the default analyzer", func(t *testing.T) {
+		ds, path, columnInfo := newDataSource()
+		path.Index.FullTextInfo = &ast.FullTextIndexInfo{IndexFields: []ast.FullTextIndexFieldInfo{
+			{ColumnID: columnInfo.ID, IndexFieldOption: ast.FullTextIndexFieldOption{
+				AnalyzerType: ast.FullTextParserTypeMultilingualV1, EnableBM25: true,
+			}},
+			{ColumnID: columnInfo.ID, IndexFieldOption: ast.FullTextIndexFieldOption{
+				AnalyzerType: ast.FullTextParserTypeJapaneseV1, EnableBM25: true,
+			}},
+		}}
+		column := ds.Schema().Columns[0]
+		match := expression.NewFunctionInternal(ds.SCtx().GetExprCtx(), ast.FTSMatchWord,
+			types.NewFieldType(mysql.TypeDouble), expression.NewStrConst("東京"),
+			column, column, mustFTSParserArg(t, "", "JAPANESE"))
+		ds.AllConds = []expression.Expression{match}
+		ds.PushedDownConds = ds.AllConds
+
+		require.NoError(t, resolveFTS(ds))
+		require.NotNil(t, ds.FTSQueryInfo())
+		clause := decodeQueryClause(t, ds.FTSQueryInfo())
+		require.Equal(t, "東京", clause.Query)
+		require.Equal(t, []expression.QueryField{
+			{ColID: columnInfo.ID, IndexField: "MULTILINGUAL_V1"},
+			{ColID: columnInfo.ID, IndexField: "JAPANESE_V1"},
+		}, clause.Fields)
+	})
+
 	t.Run("match word rejects an explicit exact analyzer", func(t *testing.T) {
 		ds, _, _, _ := newMultiColumnFTSDataSource("STANDARD", "EXACT")
 

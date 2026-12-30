@@ -97,9 +97,12 @@ func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
 		return
 	}
 	// A job creating an affinity table group fails if it would use up the global
-	// ID budget. Submit it alone so that it does not fail other jobs.
+	// ID budget, and so does a job creating a member table if the group has no
+	// slot left. Submit it alone so that it does not fail other jobs. This also
+	// keeps a member out of the fast create table merge.
 	if i := slices.IndexFunc(jobWs, func(jobW *JobWrapper) bool {
-		return jobW.Type == model.ActionCreateAffinityTableGroup
+		return jobW.Type == model.ActionCreateAffinityTableGroup || (jobW.Type == model.ActionCreateTable &&
+			jobW.JobArgs.(*model.CreateTableArgs).TableInfo.IsAffinityTableGroupMember())
 	}); i >= 0 && len(jobWs) > 1 {
 		for _, part := range [][]*JobWrapper{jobWs[:i], jobWs[i : i+1], jobWs[i+1:]} {
 			if len(part) > 0 {
