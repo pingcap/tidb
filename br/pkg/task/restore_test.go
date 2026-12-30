@@ -1120,6 +1120,13 @@ func TestHash(t *testing.T) {
 			expectEqual: false,
 		},
 		{
+			name: "skip_tiflash_replica",
+			modifyFunc: func(cfg *task.RestoreConfig) {
+				cfg.SkipTiFlashReplica = true
+			},
+			expectEqual: false,
+		},
+		{
 			name: "toggle_system_tables",
 			modifyFunc: func(cfg *task.RestoreConfig) {
 				cfg.WithSysTable = !cfg.WithSysTable

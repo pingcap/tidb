@@ -81,3 +81,10 @@ if [ "$AFTER_BR_COUNT" -ne "$RECORD_COUNT" ]; then
 fi
 
 run_sql "DROP DATABASE $DB"
+run_br restore db --db "$DB" -s "local://$TEST_DIR/$DB" --pd "$PD_ADDR" --skip-tiflash-replica
+run_sql "SELECT COUNT(*) FROM $DB.kv"
+check_contains "COUNT(*): $RECORD_COUNT"
+run_sql "SELECT COUNT(*) FROM information_schema.tiflash_replica WHERE table_schema = '$DB'"
+check_contains "COUNT(*): 0"
+
+run_sql "DROP DATABASE $DB"
