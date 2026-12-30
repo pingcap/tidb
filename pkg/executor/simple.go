@@ -26,6 +26,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
@@ -1187,7 +1188,7 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 		if err := keyspace.GetUsernamePolicy().ValidateUsername(spec.User.Username); err != nil {
 			return err
 		}
-		if len(spec.User.Username) > auth.UserNameMaxLength {
+		if utf8.RuneCountInString(spec.User.Username) > auth.UserNameMaxLength {
 			return exeerrors.ErrWrongStringLength.GenWithStackByArgs(spec.User.Username, "user name", auth.UserNameMaxLength)
 		}
 		if len(spec.User.Username) == 0 && plOptions.passwordExpired == "Y" {
@@ -2397,7 +2398,7 @@ func (e *SimpleExec) executeRenameUser(s *ast.RenameUserStmt) error {
 		if err := keyspace.GetUsernamePolicy().ValidateUsername(newUser.Username); err != nil {
 			return err
 		}
-		if len(newUser.Username) > auth.UserNameMaxLength {
+		if utf8.RuneCountInString(newUser.Username) > auth.UserNameMaxLength {
 			return exeerrors.ErrWrongStringLength.GenWithStackByArgs(newUser.Username, "user name", auth.UserNameMaxLength)
 		}
 		if len(newUser.Hostname) > auth.HostNameMaxLength {

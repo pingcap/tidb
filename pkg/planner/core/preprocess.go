@@ -20,6 +20,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -1501,7 +1502,7 @@ func (p *preprocessor) checkCreateViewGrammar(stmt *ast.CreateViewStmt) {
 			return
 		}
 	}
-	if len(stmt.Definer.Username) > auth.UserNameMaxLength {
+	if utf8.RuneCountInString(stmt.Definer.Username) > auth.UserNameMaxLength {
 		p.err = dbterror.ErrWrongStringLength.GenWithStackByArgs(stmt.Definer.Username, "user name", auth.UserNameMaxLength)
 		return
 	}

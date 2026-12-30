@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/errors"
@@ -499,6 +500,17 @@ func TestUser(t *testing.T) {
 	tk.MustExec(renameUserSQL)
 	querySQL = `select user,host from mysql.user where user = 'userD';`
 	tk.MustQuery(querySQL).Check(testkit.Rows("userD demo.com"))
+
+	// Eleven three-byte characters already exceed 32 bytes.
+	shortName := strings.Repeat("界", 11)
+	maxName := strings.Repeat("界", auth.UserNameMaxLength)
+	tk.MustExec(fmt.Sprintf("RENAME USER 'userD'@'demo.com' TO '%s'", shortName))
+	tk.MustExec(fmt.Sprintf("RENAME USER '%s' TO '%s'", shortName, maxName))
+	tk.MustGetErrCode(fmt.Sprintf("RENAME USER '%s' TO '%s界'", maxName, maxName), mysql.ErrWrongStringLength)
+	tk.MustQuery(fmt.Sprintf("SELECT User FROM mysql.user WHERE User = '%s'", maxName)).Check(testkit.Rows(maxName))
+	tk.MustExec(fmt.Sprintf("DROP USER '%s'", maxName))
+	tk.MustExec(fmt.Sprintf("CREATE USER '%s'", maxName))
+	tk.MustGetErrCode(fmt.Sprintf("CREATE USER '%s界'", maxName), mysql.ErrWrongStringLength)
 
 	createUserSQL = `create user foo@localhost identified with 'foobar';`
 	err = tk.ExecToErr(createUserSQL)
