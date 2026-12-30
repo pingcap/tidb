@@ -184,11 +184,16 @@ use infoschema__tables;
 
 # TestTableConstraintsContainForeignKeys
 # https://github.com/pingcap/tidb/issues/28918
-drop table if exists t1, t2;
+drop table if exists t1, t2, t3;
 CREATE TABLE `t1` (`id` int(11) NOT NULL AUTO_INCREMENT, `name` varchar(25) DEFAULT NULL, PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 CREATE TABLE `t2` (`id` int(11) NOT NULL AUTO_INCREMENT, `t1_id` int(11) DEFAULT NULL,	PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,	CONSTRAINT `fk_t2_t1` FOREIGN KEY (`t1_id`) REFERENCES `t1` (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 SELECT *  FROM INFORMATION_SCHEMA.table_constraints WHERE constraint_schema = 'infoschema__tables' AND table_name = 't2';
 SELECT *  FROM INFORMATION_SCHEMA.table_constraints WHERE constraint_schema = 'infoschema__tables' AND table_name = 't1';
+SET GLOBAL tidb_enable_foreign_key = OFF;
+CREATE TABLE t3 (id INT PRIMARY KEY, t1_id INT, CONSTRAINT fk_t3_t1 FOREIGN KEY (t1_id) REFERENCES t1 (id));
+SET GLOBAL tidb_enable_foreign_key = default;
+SELECT CONSTRAINT_NAME, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'infoschema__tables' AND TABLE_NAME = 't3' AND CONSTRAINT_TYPE = 'FOREIGN KEY';
+DROP TABLE t3;
 
 # TestCheckConstraints
 drop table if exists t1, t2;
@@ -241,6 +246,18 @@ SELECT CONSTRAINT_NAME, TABLE_NAME FROM information_schema.TIDB_CHECK_CONSTRAINT
 connection default;
 disconnect conn1;
 DROP USER 'chk_priv'@'localhost';
+--sorted_result
+SELECT CONSTRAINT_NAME, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'infoschema__tables' AND TABLE_NAME = 't3';
+ALTER TABLE t3 ALTER CONSTRAINT c1 ENFORCED;
+ALTER TABLE t3 ALTER CONSTRAINT t3_chk_1 NOT ENFORCED;
+--sorted_result
+SELECT CONSTRAINT_NAME, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'infoschema__tables' AND TABLE_NAME = 't3';
+# A failed ALTER must leave the constraint as NOT ENFORCED
+INSERT INTO t3 VALUES (1, 2, 1);
+--error 3819
+ALTER TABLE t3 ALTER CONSTRAINT t3_chk_1 ENFORCED;
+--sorted_result
+SELECT CONSTRAINT_NAME, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'infoschema__tables' AND TABLE_NAME = 't3';
 DROP TABLE t3, t4;
 SET GLOBAL tidb_enable_check_constraint = default;
 
