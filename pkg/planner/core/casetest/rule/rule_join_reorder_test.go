@@ -276,3 +276,22 @@ func TestIssue69986(t *testing.T) {
 	tk.MustExec("SET tidb_opt_join_reorder_threshold = 4")
 	tk.MustQuery("SELECT count(*) FROM (t3,t4) LEFT JOIN (t1,t2) ON t3.b=t2.b").Check(testkit.Rows("12"))
 }
+
+func TestIssue74734(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (id bigint primary key, a bigint, b bigint, key(a), key(b))")
+	tk.MustExec("insert into t1 values (1,1,1),(2,2,0),(3,0,1),(4,1,0),(5,2,1),(6,0,0)")
+	for _, table := range []string{"t2", "t3", "t4"} {
+		tk.MustExec("create table " + table + " like t1")
+		tk.MustExec("insert into " + table + " select * from t1")
+	}
+	tk.MustExec("analyze table t1, t2, t3, t4")
+	tk.MustExec("set tidb_opt_enable_advanced_join_reorder = 1")
+	for _, threshold := range []string{"0", "10"} {
+		tk.MustExec("set tidb_opt_join_reorder_threshold = " + threshold)
+		tk.MustQuery("select count(*) from t1 left join t2 on t2.a = t1.b join t3 on t3.b = t1.a " +
+			"left join t4 on t4.id = t1.a where t4.id = 1").Check(testkit.Rows("12"))
+		tk.MustQuery("select count(*) from t1 join t2 left join t3 on t3.id = t1.a join t4 where t4.id = 1").Check(testkit.Rows("36"))
+	}
+}
