@@ -26,7 +26,9 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -2483,4 +2485,243 @@ func TestGlobalIndexWithSelectLock(t *testing.T) {
 		require.Equal(t, tk1.MustQuery("select * from t where b = 6").Rows(), testkit.Rows("2 6 2"))
 		tk1.MustExec("update t set b = 2 where b = 6")
 	}
+}
+
+func TestGlobalIndexUnionScanPartitionFilter(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_partition_prune_mode = 'dynamic'")
+
+	requireOrderedGlobalIndexUnionScan := func(sql string) {
+		t.Helper()
+		rows := tk.MustQuery("explain " + sql).Rows()
+		var plan strings.Builder
+		for _, row := range rows {
+			for _, col := range row {
+				fmt.Fprintf(&plan, "%v ", col)
+			}
+			plan.WriteByte('\n')
+		}
+		planStr := plan.String()
+		require.Contains(t, planStr, "UnionScan", planStr)
+		require.Contains(t, planStr, "IndexReader", planStr)
+		require.Contains(t, planStr, "keep order:true", planStr)
+	}
+
+	t.Run("OrderedUniqueGlobalIndexPartitionLeakAndDelete", func(t *testing.T) {
+		tk.MustExec("drop table if exists t_gi")
+		tk.MustExec(`create table t_gi (
+			a int not null,
+			b int not null,
+			p int not null,
+			unique key uk (a, b, p) global
+		) partition by range (p) (
+			partition p0 values less than (10),
+			partition p1 values less than (20)
+		)`)
+
+		tk.MustExec("begin pessimistic")
+		// Row belongs to p1; p0 is completely empty.
+		tk.MustExec("insert into t_gi values (1, 30, 15)")
+
+		requireOrderedGlobalIndexUnionScan("select * from t_gi partition(p0) where a in (1, 2) order by b")
+		requireOrderedGlobalIndexUnionScan("select * from t_gi partition(p0) where a in (1, 2) order by b desc")
+
+		tk.MustQuery("select * from t_gi partition(p0) where a in (1, 2) order by b").Check(testkit.Rows())
+		tk.MustQuery("select * from t_gi partition(p0) where a in (1, 2) order by b desc").Check(testkit.Rows())
+
+		tk.MustExec("delete from t_gi partition(p0) where a in (1, 2) order by b limit 1")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+
+		tk.MustExec("delete from t_gi partition(p0) where a in (1, 2) order by b")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+
+		tk.MustExec("update t_gi partition(p0) set b = 99 where a in (1, 2) order by b")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+
+		tk.MustExec("commit")
+		tk.MustQuery("select * from t_gi").Check(testkit.Rows("1 30 15"))
+		tk.MustExec("admin check table t_gi")
+	})
+
+	t.Run("FullTableGlobalIndexOrderedScanNoRegression", func(t *testing.T) {
+		tk.MustExec("drop table if exists t_gi_full")
+		tk.MustExec(`create table t_gi_full (
+			a int not null,
+			b int not null,
+			p int not null,
+			unique key uk (a, b, p) global
+		) partition by range (p) (
+			partition p0 values less than (10),
+			partition p1 values less than (20)
+		)`)
+
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t_gi_full values (1, 40, 5), (2, 20, 15), (1, 30, 15)")
+
+		requireOrderedGlobalIndexUnionScan("select * from t_gi_full where a in (1, 2) order by b")
+		requireOrderedGlobalIndexUnionScan("select * from t_gi_full where a in (1, 2) order by b desc")
+
+		tk.MustQuery("select * from t_gi_full where a in (1, 2) order by b").Check(testkit.Rows(
+			"2 20 15",
+			"1 30 15",
+			"1 40 5",
+		))
+		tk.MustQuery("select * from t_gi_full where a in (1, 2) order by b desc").Check(testkit.Rows(
+			"1 40 5",
+			"1 30 15",
+			"2 20 15",
+		))
+		tk.MustExec("rollback")
+	})
+
+	t.Run("NonUniqueAndNullableGlobalIndex", func(t *testing.T) {
+		tk.MustExec("drop table if exists t_gi_nu")
+		tk.MustExec(`create table t_gi_nu (
+			a int,
+			b int,
+			p int not null,
+			index idx (a, b) global
+		) partition by range (p) (
+			partition p0 values less than (10),
+			partition p1 values less than (20)
+		)`)
+
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t_gi_nu values (1, 10, 5), (1, 30, 15), (2, 20, 15)")
+		requireOrderedGlobalIndexUnionScan("select a, b from t_gi_nu partition(p0) use index(idx) where a in (1, 2) order by b")
+		tk.MustQuery("select a, b from t_gi_nu partition(p0) use index(idx) where a in (1, 2) order by b").Check(testkit.Rows("1 10"))
+		tk.MustQuery("select a, b from t_gi_nu partition(p0) use index(idx) where a in (1, 2) order by b desc").Check(testkit.Rows("1 10"))
+		tk.MustExec("commit")
+		tk.MustExec("admin check table t_gi_nu")
+
+		tk.MustExec("drop table if exists t_gi_null_uk")
+		tk.MustExec(`create table t_gi_null_uk (
+			a int,
+			b int,
+			p int not null,
+			unique key uk (a, b, p) global
+		) partition by range (p) (
+			partition p0 values less than (10),
+			partition p1 values less than (20)
+		)`)
+
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t_gi_null_uk values (1, null, 5), (1, null, 15), (2, 20, 15)")
+		requireOrderedGlobalIndexUnionScan("select * from t_gi_null_uk partition(p0) where a in (1, 2) order by b")
+		tk.MustQuery("select * from t_gi_null_uk partition(p0) where a in (1, 2) order by b").Check(testkit.Rows("1 <nil> 5"))
+		tk.MustQuery("select * from t_gi_null_uk partition(p0) where a in (1, 2) order by b desc").Check(testkit.Rows("1 <nil> 5"))
+		tk.MustExec("delete from t_gi_null_uk partition(p0) where a in (1, 2) order by b limit 1")
+		require.Equal(t, uint64(1), tk.Session().AffectedRows())
+		tk.MustExec("commit")
+		tk.MustQuery("select * from t_gi_null_uk order by a, b, p").Check(testkit.Rows(
+			"1 <nil> 15",
+			"2 20 15",
+		))
+		tk.MustExec("admin check table t_gi_null_uk")
+	})
+
+	t.Run("CoveringGlobalIndexPhysTblIDDecoding", func(t *testing.T) {
+		tk.MustExec("drop table if exists t_gi_lock")
+		tk.MustExec(`create table t_gi_lock (
+			a int not null,
+			b int not null,
+			p int not null,
+			unique key uk (a, b, p) global
+		) partition by range (p) (
+			partition p0 values less than (10),
+			partition p1 values less than (20)
+		)`)
+
+		tbl := external.GetTableByName(t, tk, "test", "t_gi_lock")
+		logicalID := tbl.Meta().ID
+		p1ID := tbl.Meta().Partition.Definitions[1].ID
+
+		assertLogicalRowKeyNotTouched := func(handle kv.Handle) {
+			t.Helper()
+			txn, err := tk.Session().Txn(false)
+			require.NoError(t, err)
+			logicalRowKey := tablecodec.EncodeRowKeyWithHandle(logicalID, handle)
+			_, err = txn.GetMemBuffer().GetFlags(logicalRowKey)
+			require.True(t, kv.IsErrNotFound(err), "logical row key must not be locked/touched in membuffer, err=%v", err)
+		}
+
+		assertP1NeedPrewriteCheck := func(handle kv.Handle, expectNeedPrewriteCheck bool) {
+			t.Helper()
+			txn, err := tk.Session().Txn(false)
+			require.NoError(t, err)
+			p1RowKey := tablecodec.EncodeRowKeyWithHandle(p1ID, handle)
+			flags, err := txn.GetMemBuffer().GetFlags(p1RowKey)
+			require.NoError(t, err)
+			require.Equal(t, expectNeedPrewriteCheck, flags.HasNeedConstraintCheckInPrewrite())
+		}
+
+		// Case A: default pessimistic, ordered covering Global Index SELECT ... FOR UPDATE.
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t_gi_lock values (1, 30, 15)")
+		rowidStr := tk.MustQuery("select _tidb_rowid from t_gi_lock where a = 1").Rows()[0][0].(string)
+		rowid, err := strconv.ParseInt(rowidStr, 10, 64)
+		require.NoError(t, err)
+		handle1 := kv.IntHandle(rowid)
+
+		sqlOrdered := "select a, b from t_gi_lock partition(p1) use index(uk) where a in (1, 2) order by b for update"
+		planRows := tk.MustQuery("explain " + sqlOrdered).Rows()
+		var planStr strings.Builder
+		for _, r := range planRows {
+			fmt.Fprintf(&planStr, "%v\n", r)
+		}
+		require.Contains(t, planStr.String(), "SelectLock", planStr.String())
+		require.Contains(t, planStr.String(), "UnionScan", planStr.String())
+		require.Contains(t, planStr.String(), "IndexReader", planStr.String())
+		require.Contains(t, planStr.String(), "keep order:true", planStr.String())
+
+		tk.MustQuery(sqlOrdered).Check(testkit.Rows("1 30"))
+		assertLogicalRowKeyNotTouched(handle1)
+		tk.MustExec("rollback")
+
+		// Case B: lazy uniqueness checking enabled under RR, so INSERT leaves NeedConstraintCheckInPrewrite
+		// set on p1RowKey until SelectLock actually acquires the pessimistic lock on p1RowKey.
+		tk.MustExec("set session tidb_constraint_check_in_place_pessimistic = off")
+		defer tk.MustExec("set session tidb_constraint_check_in_place_pessimistic = on")
+		require.Greater(t, tk.Session().GetSessionVars().ConnectionID, uint64(0))
+
+		// B1: ordered path (getMemRows).
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t_gi_lock values (2, 40, 15)")
+		rowidStr = tk.MustQuery("select _tidb_rowid from t_gi_lock where a = 2").Rows()[0][0].(string)
+		rowid, err = strconv.ParseInt(rowidStr, 10, 64)
+		require.NoError(t, err)
+		handle2 := kv.IntHandle(rowid)
+		assertP1NeedPrewriteCheck(handle2, true)
+
+		sqlOrderedB := "select a, b from t_gi_lock partition(p1) use index(uk) where a in (2, 3) order by b for update"
+		tk.MustQuery(sqlOrderedB).Check(testkit.Rows("2 40"))
+		assertLogicalRowKeyNotTouched(handle2)
+		assertP1NeedPrewriteCheck(handle2, false)
+		tk.MustExec("rollback")
+
+		// B2: streaming path (memRowsIterForIndex.Next).
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t_gi_lock values (3, 50, 15)")
+		rowidStr = tk.MustQuery("select _tidb_rowid from t_gi_lock where a = 3").Rows()[0][0].(string)
+		rowid, err = strconv.ParseInt(rowidStr, 10, 64)
+		require.NoError(t, err)
+		handle3 := kv.IntHandle(rowid)
+		assertP1NeedPrewriteCheck(handle3, true)
+
+		sqlStream := "select a, b from t_gi_lock partition(p1) use index(uk) where a = 3 for update"
+		planRows = tk.MustQuery("explain " + sqlStream).Rows()
+		planStr.Reset()
+		for _, r := range planRows {
+			fmt.Fprintf(&planStr, "%v\n", r)
+		}
+		require.Contains(t, planStr.String(), "SelectLock", planStr.String())
+		require.Contains(t, planStr.String(), "UnionScan", planStr.String())
+		require.Contains(t, planStr.String(), "IndexReader", planStr.String())
+		tk.MustQuery(sqlStream).Check(testkit.Rows("3 50"))
+		assertLogicalRowKeyNotTouched(handle3)
+		assertP1NeedPrewriteCheck(handle3, false)
+		tk.MustExec("rollback")
+	})
 }
