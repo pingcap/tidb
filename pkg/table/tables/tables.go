@@ -297,8 +297,8 @@ func checkDataForModifyColumn(row []types.Datum, col *table.Column) error {
 		return err
 	}
 
-	// For the case from VARCHAR -> CHAR
-	if col.ChangingFieldType.GetType() == mysql.TypeString && value.GetString() != data.GetString() {
+	// Even strict casts can trim trailing spaces without an error, but the row encoder stores the original value.
+	if types.IsTypeChar(col.ChangingFieldType.GetType()) && value.GetString() != data.GetString() {
 		return errors.New("data truncation error during modify column")
 	}
 	return nil

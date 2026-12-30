@@ -26,7 +26,9 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/integration"
 )
 
@@ -119,4 +121,43 @@ func TestStateSyncerSimple(t *testing.T) {
 	require.NoError(t, serverStateSyncer.UpdateGlobalState(ctx, &serverstate.StateInfo{State: serverstate.StateNormalRunning}))
 	wg.Wait()
 	require.Equal(t, "", checkErr)
+}
+
+type stateKV struct {
+	clientv3.KV
+	resp *clientv3.GetResponse
+}
+
+func (kv *stateKV) Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	return kv.resp, nil
+}
+
+func TestGetGlobalStateOutOfOrder(t *testing.T) {
+	kv := &stateKV{}
+	syncer := serverstate.NewEtcdSyncer(&clientv3.Client{KV: kv}, util2.ServerGlobalState)
+	upgrading, err := serverstate.NewStateInfo(serverstate.StateUpgrading).Marshal()
+	require.NoError(t, err)
+
+	upgradeResp := &clientv3.GetResponse{
+		Header: &etcdserverpb.ResponseHeader{Revision: 11},
+		Kvs:    []*mvccpb.KeyValue{{Value: upgrading}},
+	}
+	kv.resp = upgradeResp
+	_, err = syncer.GetGlobalState(t.Context())
+	require.NoError(t, err)
+	require.True(t, syncer.IsUpgradingState())
+
+	// A missing key represents normal running, even when the read completes late.
+	for _, rev := range []int64{10, 12} {
+		kv.resp = &clientv3.GetResponse{Header: &etcdserverpb.ResponseHeader{Revision: rev}}
+		state, err := syncer.GetGlobalState(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, serverstate.StateNormalRunning, state.State)
+		require.Equal(t, rev == 10, syncer.IsUpgradingState())
+	}
+
+	kv.resp = upgradeResp
+	_, err = syncer.GetGlobalState(t.Context())
+	require.NoError(t, err)
+	require.False(t, syncer.IsUpgradingState())
 }

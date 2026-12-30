@@ -189,16 +189,27 @@ func ruFormulaVariable(name string, total bool) (int, bool) {
 		return 9, true
 	case "write_bytes", "writebyte":
 		return 10, true
+	case "expr_like", "exprlike":
+		return 11, true
+	case "expr_json", "exprjson":
+		return 12, true
+	case "expr_regexp", "exprregexp":
+		return 13, true
+	case "expr_hash", "exprhash":
+		return 14, true
 	default:
 		return 0, false
 	}
 }
 
-func ruFormulaValues(units StmtUnits) [11]float64 {
-	return [11]float64{
+const ruFormulaUnitCount = 15
+
+func ruFormulaValues(units StmtUnits) [ruFormulaUnitCount]float64 {
+	return [ruFormulaUnitCount]float64{
 		units.CPUWork, units.ScanBytes, units.NetBytes, units.CrossAZNetBytes,
 		units.FrontendCompileBytes, units.HashStateRows, units.JoinOutputRows,
 		units.WriteStatement, units.OperatorNum, units.WriteKeys, units.WriteBytes,
+		units.ExprLike, units.ExprJSON, units.ExprRegexp, units.ExprHash,
 	}
 }
 
@@ -244,38 +255,38 @@ func (expr *ruFormulaExpr) eval(values []float64) (float64, error) {
 
 // Calculate evaluates each engine formula and then the total formula.
 func (calculator *CompiledFormula) Calculate(units StatementUnits) (tidbRU, tikvRU, tiflashRU, totalRU float64, err error) {
-	for _, item := range []struct {
+	var totalValues [3 + ruFormulaUnitCount]float64
+	for engineIndex, item := range []struct {
 		name    string
 		units   StmtUnits
 		formula *ruFormulaExpr
-		result  *float64
 	}{
-		{"tidbRU", units.TiDB, calculator.tidb, &tidbRU},
-		{"tikvRU", units.TiKV, calculator.tikv, &tikvRU},
-		{"tiflashRU", units.TiFlash, calculator.tiflash, &tiflashRU},
+		{"tidbRU", units.TiDB, calculator.tidb},
+		{"tikvRU", units.TiKV, calculator.tikv},
+		{"tiflashRU", units.TiFlash, calculator.tiflash},
 	} {
 		if !item.units.Valid() {
 			return 0, 0, 0, 0, fmt.Errorf("invalid %s units", item.name)
 		}
 		values := ruFormulaValues(item.units)
-		*item.result, err = item.formula.eval(values[:])
+		engineRU, err := item.formula.eval(values[:])
 		if err != nil {
 			return 0, 0, 0, 0, fmt.Errorf("calculate %s: %w", item.name, err)
 		}
-		if *item.result < 0 {
+		if engineRU < 0 {
 			return 0, 0, 0, 0, fmt.Errorf("invalid %s result", item.name)
 		}
+		totalValues[engineIndex] = engineRU
 	}
 	totalUnits := units.TiDB.Add(units.TiKV).Add(units.TiFlash)
 	rawValues := ruFormulaValues(totalUnits)
-	values := [14]float64{tidbRU, tikvRU, tiflashRU}
-	copy(values[3:], rawValues[:])
-	totalRU, err = calculator.total.eval(values[:])
+	copy(totalValues[3:], rawValues[:])
+	totalRU, err = calculator.total.eval(totalValues[:])
 	if err != nil {
 		return 0, 0, 0, 0, fmt.Errorf("calculate totalRU: %w", err)
 	}
 	if totalRU < 0 {
 		return 0, 0, 0, 0, fmt.Errorf("invalid totalRU result")
 	}
-	return tidbRU, tikvRU, tiflashRU, totalRU, nil
+	return totalValues[0], totalValues[1], totalValues[2], totalRU, nil
 }

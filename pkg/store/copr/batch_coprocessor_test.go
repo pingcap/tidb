@@ -26,11 +26,11 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/store/driver/backoff"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/tiflash"
-	"github.com/stathat/consistent"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikv"
@@ -184,35 +184,12 @@ func generateDifferentAddrs(num int) (res []string) {
 	return
 }
 
-func TestConsistentHash(t *testing.T) {
-	allAddrs := generateDifferentAddrs(100)
-
-	computeNodes := allAddrs[:30]
-	storageNodes := allAddrs[30:]
-	firstRoundMap := make(map[string]string)
-	for round := range 100 {
-		hasher := consistent.New()
-		rand.Shuffle(len(computeNodes), func(i, j int) {
-			computeNodes[i], computeNodes[j] = computeNodes[j], computeNodes[i]
-		})
-		for _, computeNode := range computeNodes {
-			hasher.Add(computeNode)
-		}
-		for _, storageNode := range storageNodes {
-			computeNode, err := hasher.Get(storageNode)
-			require.NoError(t, err)
-			if round == 0 {
-				firstRoundMap[storageNode] = computeNode
-			} else {
-				firstRoundAddr, ok := firstRoundMap[storageNode]
-				require.True(t, ok)
-				require.Equal(t, firstRoundAddr, computeNode)
-			}
-		}
-	}
+func TestTiFlashDispatch(t *testing.T) {
+	t.Run("RoundRobin", testDispatchPolicyRR)
+	t.Run("UseColumnarFTSConfig", testUseColumnarFTSConfig)
 }
 
-func TestDispatchPolicyRR(t *testing.T) {
+func testDispatchPolicyRR(t *testing.T) {
 	allAddrs := generateDifferentAddrs(100)
 	for range 100 {
 		regCnt := rand.Intn(10000)
@@ -583,5 +560,19 @@ func TestCheckAliveStore(t *testing.T) {
 			nil, tiflash.ClosestReplicas, 2, tasks, minReplicaNum, maxAllowedRemote)
 		require.True(t, needRetry)
 		require.Equal(t, 3, len(invalidRegions))
+	}
+}
+
+func testUseColumnarFTSConfig(t *testing.T) {
+	for _, autoScaler := range []bool{false, true} {
+		for _, columnar := range []bool{false, true} {
+			for _, columnarFTS := range []bool{false, true} {
+				for _, fts := range []bool{false, true} {
+					cfg := &config.Config{UseAutoScaler: autoScaler, UseColumnar: columnar, UseColumnarFTS: columnarFTS}
+					want := autoScaler && (!columnar || (fts && !columnarFTS))
+					require.Equal(t, want, shouldDispatchToAutoScalerForDisaggregatedTiFlash(cfg, fts), "%+v fts=%v", cfg, fts)
+				}
+			}
+		}
 	}
 }

@@ -1390,13 +1390,16 @@ func TestUpgradeMaterializedViewBootstrap(t *testing.T) {
 		t.Skip("Skip this case because there is no upgrade in the first release of next-gen kernel")
 	}
 
-	for _, previousVersion := range []int{315, 320} {
+	for _, previousVersion := range []int{315, 320, 323, 324} {
 		t.Run(fmt.Sprintf("from_%d", previousVersion), func(t *testing.T) {
 			store, dom := session.CreateStoreAndBootstrap(t)
 			defer func() { require.NoError(t, store.Close()) }()
 
 			tk := testkit.NewTestKit(t, store)
-			tables := []string{"tidb_mview_fast_refresh_source_info"}
+			tables := []string{"tidb_mvservice_schedule_sync_state"}
+			if previousVersion < 321 {
+				tables = append(tables, "tidb_mview_fast_refresh_source_info")
+			}
 			if previousVersion < 316 {
 				tables = append(tables,
 					"tidb_mview_refresh_info",

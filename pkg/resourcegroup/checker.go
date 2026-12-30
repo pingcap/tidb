@@ -40,6 +40,13 @@ type RunawayChecker interface {
 	CheckRuleKillAction() (string, bool)
 }
 
+// WriteRunawayChecker tracks actual Cop scans across write readers, including
+// planning subqueries, even when execution statistics are disabled.
+type WriteRunawayChecker interface {
+	RunawayChecker
+	ProcessedKeys() int64
+}
+
 // ConsumptionReporter is used to report raw resource consumptions.
 type ConsumptionReporter interface {
 	// ReportConsumption report the consumption directly, it's used at

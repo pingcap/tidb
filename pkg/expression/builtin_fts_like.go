@@ -92,6 +92,13 @@ func (b *builtinFTSLikePatternSig) Clone() builtinFunc {
 	return newSig
 }
 
+// CloneWithArgs implements builtinFunc. The clone keeps the pattern cache, as Clone does.
+func (b *builtinFTSLikePatternSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinFTSLikePatternSig{patternCache: b.patternCache}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
 func (b *builtinFTSLikePatternSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	searchText, isNull, err := b.args[0].EvalString(ctx, row)
 	if isNull || err != nil {

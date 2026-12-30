@@ -629,3 +629,39 @@ explain format='plan_tree' select /*+ use_index_merge(t, idx_a_j_c) */ * from t 
 explain format='plan_tree' select /*+ use_index_merge(t, idx_a_j_c) */ * from t where a in (2,3) and a > 1 and (1 member of (j));
 explain format='plan_tree' select /*+ use_index_merge(t, idx_a_j_c) */ * from t where a > 1 and a in (2,3) and (1 member of (j)) and (2 member of (j));
 explain format='plan_tree' select /*+ use_index_merge(t, idx_a_j_c) */ * from t where a in (2,3) and a > 1 and (1 member of (j)) and (2 member of (j));
+
+# TestMVIndexSinglePointRange
+# Two comparisons that leave a single value on the non-array column are merged into one EQ condition by the ranger
+# (`dt >= x and dt <= x` becomes `dt = x`), which must not make the MV index path inapplicable.
+drop table if exists t;
+create table t(id bigint primary key, c int, dt date, j json,
+index idx_j_c((cast(j as signed array)), c),
+index idx_j_dt((cast(j as signed array)), dt));
+insert into t values (1, 1, '2026-03-01', '[1, 2]'), (2, 2, '2026-03-02', '[1]'), (3, 3, '2026-03-01', '[2]'), (4, 1, '2026-03-02', '[1, 2]');
+analyze table t;
+explain format='brief' select /*+ use_index_merge(t, idx_j_dt) */ * from t where (1 member of (j)) and dt >= '2026-03-01' and dt <= '2026-03-01';
+select /*+ use_index_merge(t, idx_j_dt) */ * from t where (1 member of (j)) and dt >= '2026-03-01' and dt <= '2026-03-01';
+explain format='brief' select /*+ use_index_merge(t, idx_j_c) */ * from t where (1 member of (j)) and c >= 2 and c < 3;
+select /*+ use_index_merge(t, idx_j_c) */ * from t where (1 member of (j)) and c >= 2 and c < 3;
+# An empty range keeps the path as well. It reads nothing, and is shown as IndexFullScan because its range is empty.
+explain format='brief' select /*+ use_index_merge(t, idx_j_dt) */ * from t where (1 member of (j)) and dt >= '2026-03-02' and dt <= '2026-03-01';
+select /*+ use_index_merge(t, idx_j_dt) */ * from t where (1 member of (j)) and dt >= '2026-03-02' and dt <= '2026-03-01';
+# The bounds are only known at execution time: a point, then a range.
+prepare ps from 'select /*+ use_index_merge(t, idx_j_dt) */ * from t where (1 member of (j)) and dt >= ? and dt <= ?';
+set @d1 = '2026-03-01', @d2 = '2026-03-01';
+execute ps using @d1, @d2;
+set @d2 = '2026-03-02';
+execute ps using @d1, @d2;
+deallocate prepare ps;
+
+# TestIssue75007
+# An ordered union IndexMerge must keep the handle column in its table scan when a filter stays above the reader.
+drop table if exists t75007, t75007c;
+create table t75007 (a int, b int, c int, e varchar(20), key ia(a, c), key ib(b, c));
+insert into t75007 values (1,5,3,'1'),(7,2,1,'2'),(1,2,2,'0'),(4,4,4,'3');
+explain format='plan_tree' select /*+ use_index_merge(t75007, ia, ib) */ * from t75007 where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+select /*+ use_index_merge(t75007, ia, ib) */ * from t75007 where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+create table t75007c (id varchar(10) primary key clustered, a int, b int, c int, e varchar(20), key ia(a, c), key ib(b, c));
+insert into t75007c values ('p',1,5,3,'1'),('q',7,2,1,'2'),('r',1,2,2,'0'),('s',4,4,4,'3');
+explain format='plan_tree' select /*+ use_index_merge(t75007c, ia, ib) */ a, b, c, e from t75007c where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+select /*+ use_index_merge(t75007c, ia, ib) */ a, b, c, e from t75007c where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
