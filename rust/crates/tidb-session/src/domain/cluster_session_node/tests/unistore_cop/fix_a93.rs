@@ -95,7 +95,8 @@ fn a_materialized_view_refresh_names_its_request_source() {
     ] {
         rows(&mut session, sql);
     }
-    let refreshed = sources_of(&stack, tidb_metadef::system::TI_DBMVIEW_REFRESH_INFO_TABLE_ID, || {
+    let table = system_table_id(&mut session, "tidb_mview_refresh_info");
+    let refreshed = sources_of(&stack, table, || {
         rows(&mut session, "refresh materialized view mv fast");
     });
     assert_eq!(refreshed, ["internal_mview_maintain"]);
