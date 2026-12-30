@@ -259,6 +259,9 @@ func (d *sqlDigester) normalize(sql string, redact string, keepHint bool, forBin
 		d.tokens.pushBack(currTok)
 	}
 	d.lexer.reset("")
+	if redact == errors.RedactLogEnable {
+		d.tokens.normalizeSavepoint()
+	}
 	for i, token := range d.tokens {
 		if i > 0 {
 			d.buffer.WriteRune(' ')
@@ -277,6 +280,28 @@ func (d *sqlDigester) normalize(sql string, redact string, keepHint bool, forBin
 		}
 	}
 	d.tokens.reset()
+}
+
+// Savepoint names are often generated per transaction. Match the entire
+// statement because SAVEPOINT can also be an ordinary identifier.
+func (tokens tokenDeque) normalizeSavepoint() {
+	// The scanner can retain a semicolon followed by whitespace or a comment.
+	if len(tokens) > 0 && tokens[len(tokens)-1].tok == ';' {
+		tokens = tokens[:len(tokens)-1]
+	}
+	var match bool
+	switch len(tokens) {
+	case 2:
+		match = tokens[0].tok == savepoint
+	case 3:
+		match = (tokens[0].tok == release && tokens[1].tok == savepoint) ||
+			(tokens[0].tok == rollback && tokens[1].tok == to)
+	case 4:
+		match = tokens[0].tok == rollback && tokens[1].tok == to && tokens[2].tok == savepoint
+	}
+	if match {
+		tokens[len(tokens)-1] = token{genericSymbol, "?"}
+	}
 }
 
 func (d *sqlDigester) reduceOptimizerHint(tok *token) (reduced bool) {
