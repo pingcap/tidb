@@ -85,7 +85,7 @@ mod overflow_tests;
 
 
 pub use binary_json::{
-    compare_binary_json, decode_escaped_unicode, json_marshal_string_bytes_to, json_marshal_string_to,
+    compare_binary_json, json_marshal_string_bytes_to, json_marshal_string_to,
     quote_json_string, unquote_json_string, unquote_json_string_bytes_to, unquote_string,
     BinaryJSON, BinaryJSONError,
     BinaryJSONValue, CheckedJSONKeys, EncodedJSONLayout, JSONKeyArray, Opaque, ValidatedBinaryJSONRef,

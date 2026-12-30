@@ -93,7 +93,7 @@ pub use cmsketch::{
 pub use column::{column_is_all_evicted, copy_column, empty_column, Column, ColumnInfo};
 pub use constants::{DEFAULT_HISTOGRAM_BUCKETS, DEFAULT_TOP_N_VALUE};
 pub use correlation::calc_correlation;
-pub use estimate::{estimate_global_singleton_by_sketches, estimate_ndv_by_gee};
+pub use estimate::estimate_ndv_by_gee;
 pub use existence_map::ColAndIdxExistenceMap;
 pub use fmsketch::{copy_fm_sketch, fm_sketch_ndv, merge_fm_sketch, FmSketch, NdvCounts, MAX_SKETCH_SIZE};
 pub use partition_ndv::PartitionNdvMerger;

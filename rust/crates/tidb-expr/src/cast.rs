@@ -605,7 +605,7 @@ pub fn convert_json_2_tp(
             if code != expected {
                 return Err(err_invalid_json_for_func_index());
             }
-            let mut time = item.as_time(target.decimal()).map_err(json_eval_error)?;
+            let mut time = item.get_time_with_fsp(target.decimal()).map_err(json_eval_error)?;
             if target.code() == FieldTypeCode::Date {
                 time.set_kind(tidb_datatype::TimeType::Date);
                 // Go: "Truncate hh:mm:ss part if the type is Date."
@@ -904,7 +904,7 @@ fn cast_json_as_duration<'a>(
         }
         JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
             let time = value
-                .as_time(fsp)
+                .get_time_with_fsp(fsp)
                 .map_err(|_| EvalError::Unsupported("JSON time payload"))?;
             let duration = time
                 .to_duration()
@@ -1917,7 +1917,7 @@ fn cast_json_as_time(
             // Go's native JSON calendar signature only changes type/FSP.
             // It neither rounds the packed clock nor runs Time.Convert.
             let mut time = value
-                .as_time(fsp.unwrap_or(6))
+                .get_time_with_fsp(fsp.unwrap_or(6))
                 .map_err(|_| EvalError::Unsupported("JSON calendar payload"))?;
             time.set_kind(kind);
             Ok(Some(time.truncated_for(kind)))

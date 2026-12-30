@@ -70,7 +70,6 @@
 //! parsing on the WHOLE first term once it was already known there was
 //! no following set operator, too late to matter for this shape.
 
-use std::borrow::Cow;
 use tidb_lexer::kw;
 
 use tidb_ast::{
@@ -210,8 +209,7 @@ impl<'sql> Parser<'sql> {
         let mut query = tidb_ast::NodeBox::new(self.parse_sub_select_body()?);
         let end = self.peek().offset;
         if end > start {
-            let (encoding, text) = self.source_text(&self.source[start..end]);
-            query.set_text(encoding, text);
+            self.set_node_text(query.node_text_mut(), &self.source[start..end]);
         }
         self.expect_op(")")?;
         Ok(query)
@@ -903,18 +901,17 @@ impl<'sql> Parser<'sql> {
 
     pub(crate) fn parse_select_list(&mut self) -> PResult<tidb_ast::SelectFieldList> {
         let mut fields = tidb_ast::SelectFieldList::default();
-        let encoding = Some(self.text_encoding());
         let (field, text, projection_offset) = self.parse_select_field()?;
-        fields.push_with_text_and_projection_offset(field, encoding, text, projection_offset);
+        fields.push_with_text_and_projection_offset(field, text, projection_offset);
         while self.is_op(",") {
             self.advance();
             let (field, text, projection_offset) = self.parse_select_field()?;
-            fields.push_with_text_and_projection_offset(field, encoding, text, projection_offset);
+            fields.push_with_text_and_projection_offset(field, text, projection_offset);
         }
         Ok(fields)
     }
 
-    fn parse_select_field(&mut self) -> PResult<(SelectField, Cow<'sql, [u8]>, Option<usize>)> {
+    fn parse_select_field(&mut self) -> PResult<(SelectField, tidb_ast::NodeText, Option<usize>)> {
         let start = self.peek().offset;
         let mut projection_offset = None;
         let field = if self.is_op("*") {
@@ -938,13 +935,8 @@ impl<'sql> Parser<'sql> {
             SelectField::Expr { expr, alias }
         };
         let end = self.peek().offset;
-        // Go `sf.SetText(p.connectionEncoding, strings.TrimSpace(..))`: the
-        // client's exact bytes, which `Text()` decodes.
-        let text = if end > start {
-            crate::raw_bytes::str_to_bytes(self.source[start..end].trim())
-        } else {
-            Cow::Borrowed(&[][..])
-        };
+        let mut text = tidb_ast::NodeText::default();
+        self.set_node_text(&mut text, self.source[start..end.max(start)].trim());
         Ok((field, text, projection_offset))
     }
 

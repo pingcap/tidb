@@ -29,7 +29,6 @@ use crate::util::{back_quote, double_quotes};
 use crate::{
     Expr, LoadDataFields, LoadDataLines, NodeText, QueryStmt, RestoreContext, StatementPriority,
 };
-use tidb_charset::Encoding;
 
 /// The source spelling of a [`SelectStmt`].
 ///
@@ -760,18 +759,14 @@ impl SelectFieldList {
         self.fields.push(field);
     }
 
-    /// Appends a parsed field with its source bytes in `encoding` (Go
-    /// `SelectField.SetText(enc, text)`) and the decoded byte length of the
+    /// Appends a parsed field with its text and the decoded byte length of the
     /// first adjacent string literal, when concatenation occurred.
     pub fn push_with_text_and_projection_offset(
         &mut self,
         field: SelectField,
-        encoding: Option<Encoding>,
-        source: impl crate::IntoSourceBytes,
+        text: NodeText,
         projection_offset: Option<usize>,
     ) {
-        let mut text = NodeText::default();
-        text.set_text(encoding, source);
         self.sources.push(FieldSource {
             text,
             written_literal: was_written_as_literal(&field),

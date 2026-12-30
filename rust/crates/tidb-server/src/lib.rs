@@ -119,7 +119,7 @@ mod user_connections;
 pub use auth_exchange::{
     AuthExchangeError, AuthSwitchRequest, 
 };
-use cluster_boot::run_cluster_session_node_with_spill;
+use cluster_boot::run_cluster_session_node;
 pub use cluster_session_node::ClusterServerSession;
 pub use configured_user_store::{
     AuthenticatedIdentity, AuthenticationFailure, ConfiguredUserStore, ConfiguredUserStoreError,
@@ -292,7 +292,7 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
             memory_arbitrator.arbitrator(),
         );
     }
-    run_cluster_session_node_with_spill(config, spill_storage, memory_arbitrator.arbitrator())
+    run_cluster_session_node(config, spill_storage, memory_arbitrator.arbitrator())
 }
 
 struct MppCoordinatorManagerCleanup;

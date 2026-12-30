@@ -43,9 +43,7 @@ pub fn binary_json_error(error: BinaryJSONError) -> EvalError {
     match error {
         BinaryJSONError::TooDeep => EvalError::Json(JsonError::DocumentTooDeep),
         BinaryJSONError::EmptyDocument => EvalError::Json(JsonError::EmptyText),
-        BinaryJSONError::InvalidText
-        | BinaryJSONError::TrailingValues
-        | BinaryJSONError::LoneSurrogate => EvalError::Json(JsonError::InvalidText),
+        BinaryJSONError::InvalidText | BinaryJSONError::TrailingValues => EvalError::Json(JsonError::InvalidText),
         error @ BinaryJSONError::NumberOutOfRange(_) => {
             EvalError::Json(JsonError::InvalidTextDetail(error.to_string()))
         }

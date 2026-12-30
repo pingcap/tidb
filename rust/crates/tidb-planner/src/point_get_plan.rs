@@ -971,7 +971,7 @@ fn get_name_value_pairs(
                     // Go reads the constant's integer field whatever its type,
                     // so `_tidb_rowid = '1'` looks for handle 0.
                     let handle = FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
-                    (PairColumn::RowId, crate::point_get_value::point_get_value(&handle, &value)?)
+                    (PairColumn::RowId, crate::point_get_value::convert_constant_without_statement(&handle, &value)?.ok()?)
                 } else {
                     (PairColumn::Unknown, value)
                 };

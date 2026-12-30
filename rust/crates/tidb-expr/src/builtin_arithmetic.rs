@@ -99,17 +99,6 @@ pub(crate) fn numeric_context_result_type(expr: &Expression) -> EvalType {
     eval_tp
 }
 
-/// Go `newReturnFieldTypeForBaseBuiltinFunc` for a numeric signature, which
-/// reads neither the function name (no arithmetic class is a boolean
-/// function) nor the collation.
-pub(crate) fn numeric_return_field_type(ret: EvalType) -> FieldType {
-    crate::builtin::new_return_field_type_for_base_builtin_func(
-        "",
-        ret,
-        &crate::expr_collation::ExprCollation::default(),
-    )
-}
-
 /// Go `setFlenDecimal4RealOrDecimal`.
 fn set_flen_decimal4_real_or_decimal(
     ret: &mut FieldType,

@@ -167,18 +167,6 @@ impl BinaryJSON {
         sql_key_array(encoded_view(cell)?, path)
     }
 
-    /// Reads object keys from one packed cell. A supplied layout must
-    /// describe these exact bytes, including the type code.
-    #[doc(hidden)]
-    pub fn encoded_keys(
-        cell: &[u8],
-        layout: Option<EncodedJSONLayout>,
-    ) -> Result<BinaryJSON, BinaryJSONError> {
-        let (&type_code, value) = cell.split_first().ok_or(BinaryJSONError::InvalidBinary)?;
-        let layout = layout.unwrap_or_else(|| Self::check_encoded_layout(cell));
-        keys_from_view(BinaryJSONRef { type_code, value }, layout.is_canonical())
-    }
-
     /// Returns an array/object element count, or one for a scalar.
     pub fn element_count(&self) -> Result<usize, BinaryJSONError> {
         count_elements(self.canonicalized()?.view())
@@ -376,17 +364,8 @@ impl BinaryJSON {
         self.visited(paths, true)
     }
 
-    /// Extracts path matches without scalar-to-array autowrapping.
-    ///
-    /// This is the source package's `extractToCallback` behavior, represented
-    /// as values so Rust callers do not need a callback-only internal API.
-    pub fn extract_matches(
-        &self,
-        path: &JSONPathExpression,
-    ) -> Result<Vec<(JSONPathExpression, BinaryJSON)>, BinaryJSONError> {
-        self.visited(std::slice::from_ref(path), false)
-    }
-
+    /// Go `extractToCallback`: the values the paths select, each with its full
+    /// path, without scalar-to-array autowrapping.
     fn visited(
         &self,
         paths: &[JSONPathExpression],
@@ -2414,7 +2393,7 @@ mod tests {
             (&callback_document, "$**[1]", vec![("$.a[1]", r#""2""#)]),
         ] {
             let actual = document
-                .extract_matches(&parse_json_path_expr(path).unwrap())
+                .visited(&[parse_json_path_expr(path).unwrap()], false)
                 .unwrap();
             assert_eq!(actual.len(), expected.len(), "{path}");
             for ((actual_path, actual_value), (expected_path, expected_value)) in
@@ -2443,7 +2422,7 @@ mod tests {
             ),
             Ok(Some(json(r#""$[last-0]""#))),
         );
-        let extracted = document.extract_matches(&last).unwrap();
+        let extracted = document.visited(std::slice::from_ref(&last), false).unwrap();
         assert_eq!(extracted[0].0.to_string(), "$[last-0]");
 
         let document = json(r#"["needle","needle"]"#);

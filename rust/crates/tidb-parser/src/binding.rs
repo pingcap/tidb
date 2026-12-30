@@ -106,9 +106,7 @@ impl<'sql> Parser<'sql> {
             self.peek().offset
         };
         if end > start {
-            let (encoding, text) =
-                self.source_text(self.source[start..end].trim_end_matches([';', ' ', '\t', '\n']));
-            statement.set_text(encoding, text);
+            self.set_node_text(statement.node_text_mut(), self.source[start..end].trim_end_matches([';', ' ', '\t', '\n']));
         }
         Ok(Box::new(statement))
     }

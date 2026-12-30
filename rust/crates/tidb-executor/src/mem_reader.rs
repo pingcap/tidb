@@ -703,12 +703,14 @@ impl MemIndexReader {
             let mut handle = tidb_tablecodec::decode_index_handle(key.as_bytes(), value, self.meta.index_columns)
                 .map_err(decode_error)?
                 .ok_or_else(|| decode_error("index key/value contains no handle"))?;
-            if self.meta.common_handle {
-                if let Handle::Int(value) = handle {
-                    let encoded = tidb_codec::encode_key_in_timezone(&self.zone, &[Datum::Int(value.value())])
-                        .map_err(decode_error)?;
-                    handle = CommonHandle::new(encoded).map_err(decode_error)?.into();
-                }
+            if let (true, Some(year)) = (self.meta.common_handle, handle.int_value()) {
+                let encoded = tidb_codec::encode_key_in_timezone(&self.zone, &[Datum::Int(year)])
+                    .map_err(decode_error)?;
+                let new_handle = CommonHandle::new(encoded).map_err(decode_error)?.into();
+                handle = match handle.partition_id() {
+                    Some(partition_id) => PartitionHandle::new(partition_id, Some(new_handle)).into(),
+                    None => new_handle,
+                };
             }
             if handle.partition_id().is_none_or(|partition_id| self.partition_id_map.contains(&partition_id)) {
                 handles.push(handle);

@@ -219,9 +219,7 @@ fn parse_partition_method(parser: &mut Parser, subpartition: bool) -> PResult<Pa
                     maxvalue_partition,
                 });
                 if interval_end > interval_start {
-                    let (encoding, text) =
-                        parser.source_text(&parser.source[interval_start..interval_end]);
-                    interval.set_text(encoding, text);
+                    parser.set_node_text(interval.node_text_mut(), &parser.source[interval_start..interval_end]);
                 }
                 interval.set_origin_text_position(interval_start);
                 method.interval = Some(interval);
@@ -306,7 +304,7 @@ fn parse_bound_with_source(
     let end = parser.peek().offset;
     let mut bound = NodeBox::new(expr);
     if end > start && end <= parser.source.len() {
-        bound.set_text(None, &parser.source.as_bytes()[start..end]);
+        parser.set_node_text(bound.node_text_mut(), &parser.source[start..end]);
     }
     bound.set_origin_text_position(start);
     Ok(bound)

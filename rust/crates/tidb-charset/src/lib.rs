@@ -32,7 +32,7 @@ pub use charset::{
     collation_name, get_charset_info_by_id, get_collation_by_id, get_collation_by_name,
     known_charset_name,
     get_default_charset_and_collate, get_default_collation, get_default_collation_legacy,
-    get_supported_charsets, get_supported_collations, is_new_collation_supported, remove_charset,
+    get_supported_charsets, get_supported_collations, remove_charset,
     valid_charset_and_collation, Charset, CharsetError, CharsetInfo, CharsetName, Collation,
     CollationInfo, PAD_NONE, PAD_SPACE, TIFLASH_SUPPORTED_CHARSETS,
 };

@@ -23,6 +23,7 @@ tidb-murmur3 = { path = "../tidb-murmur3" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-fastrand = { path = "../tidb-fastrand" }
 tidb-generic = { path = "../tidb-generic" }
+tidb-intest = { path = "../tidb-intest" }
 tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }

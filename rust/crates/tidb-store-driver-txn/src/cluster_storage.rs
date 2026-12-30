@@ -777,6 +777,7 @@ impl MutationBuffer {
             return;
         }
         let state = self.state();
+        // Go `FindKeysInStage`.
         let mut keys = Vec::new();
         state.memdb.inspect_stage(checkpoint.native, |key, flags, _| {
             if flags.has_presume_key_not_exists() {

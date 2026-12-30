@@ -42,3 +42,15 @@ select @@warning_count
 rollback
 select count(*) from t
 => ROWS 0
+## a_global_index_lookup_finds_the_buffered_row_of_a_year_key
+create table y (a year primary key clustered, b int, key idx (a) global, key idx1 (b) global) partition by hash (a) partitions 5
+insert into y values (2001, 2), (2002, 3), (2003, 4), (2004, 5)
+begin
+insert into y values (2005, 1)
+select * from y use index(idx) where a > 2002 order by a
+=> ROWS 2003|4;2004|5;2005|1
+select * from y use index(idx1) where b < 3 order by b
+=> ROWS 2005|1;2001|2
+select * from y partition(p0) use index(idx) where a > 2002
+=> ROWS 2005|1
+rollback

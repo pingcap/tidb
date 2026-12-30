@@ -1651,26 +1651,6 @@ impl PrivilegeRegistry {
             })
     }
 
-    /// [`Self::has_table_priv`] over the account and every role it reaches,
-    /// which is the identity list Go's `RequestVerification` walks.
-    #[must_use]
-    pub fn has_table_priv_with_roles(
-        &self,
-        user: &str,
-        host: &str,
-        active_roles: &[Account],
-        database: &str,
-        table: &str,
-        global_priv: PrivilegeType,
-    ) -> bool {
-        let _view = self.read_view();
-        self.identities_for_check(user, host, active_roles)
-            .into_iter()
-            .any(|(role_user, role_host)| {
-                self.has_table_priv(&role_user, &role_host, database, table, global_priv)
-            })
-    }
-
     /// Sets every bit in `mask` on the account's `(database, table, column)`
     /// row, appending the row if this is that column's first grant (Go's
     /// `checkAndInitColumnPriv` followed by `grantColumnLevel`).
@@ -2125,13 +2105,13 @@ mod tests {
             })
         };
         for _ in 0..20_000 {
-            assert!(live.has_table_priv_with_roles(
+            assert!(live.has_priv_mask_with_roles(
                 "u",
                 "%",
                 &roles,
                 "app",
                 "t",
-                tidb_mysql::SelectPriv
+                tidb_mysql::SelectPriv.bit()
             ));
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);

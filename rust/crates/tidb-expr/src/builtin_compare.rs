@@ -18,7 +18,6 @@
 //! [`CompareFunctionClass`] is Go `compareFunctionClass`: `refineArgs`, then
 //! `GetAccurateCmpType` over the refined arguments, then `generateCmpSigs`.
 
-use crate::builtin_arithmetic::numeric_return_field_type;
 use crate::builtin_ext::GlCmpStringMode;
 use crate::constant::Constant;
 use tidb_exprctx::context::{Columns, EvalError};
@@ -27,24 +26,6 @@ use crate::scalar_function::ScalarFunction;
 use std::cmp::Ordering;
 use tidb_ast::BinaryOp;
 use tidb_datatype::{CollationCollator as _, Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
-
-/// The result `FieldType` Go's `compareFunctionClass.getFunction` derives, for
-/// the comparison scalar-function `name` (`eq`/`nulleq`/`ne`/`lt`/`le`/`gt`/
-/// `ge`). Returns `None` for any other function name.
-#[must_use]
-pub fn infer_compare_type(name: &str) -> Option<FieldType> {
-    match name {
-        "eq" | "nulleq" | "ne" | "lt" | "le" | "gt" | "ge" => {
-            let mut ret = numeric_return_field_type(EvalType::Int);
-            // generateCmpSigs: bf.tp.SetFlen(1).
-            ret.set_flen(1);
-            // All comparison names are in Go's booleanFunctions map.
-            ret.add_flags(FieldTypeFlags::IS_BOOLEAN);
-            Some(ret)
-        }
-        _ => None,
-    }
-}
 
 /// The comparison operators `refineArgs` runs for, and the operator each
 /// becomes when the constant is on the LEFT (Go `symmetricOp`,
@@ -785,24 +766,6 @@ fn adjust_year_in_place(side: &mut Expression) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn comparisons_are_boolean_longlong_flen1() {
-        for name in ["eq", "nulleq", "ne", "lt", "le", "gt", "ge"] {
-            let ret = infer_compare_type(name).unwrap();
-            assert_eq!(ret.code(), FieldTypeCode::LongLong, "{name}");
-            assert_eq!(ret.flen(), 1, "{name}");
-            assert!(!ret.is_unsigned(), "{name}");
-            assert_ne!(ret.flags() & FieldTypeFlags::IS_BOOLEAN, 0, "{name}");
-            assert_ne!(ret.flags() & FieldTypeFlags::BINARY, 0, "{name}");
-        }
-    }
-
-    #[test]
-    fn non_comparison_name_is_none() {
-        assert!(infer_compare_type("plus").is_none());
-        assert!(infer_compare_type("and").is_none());
-    }
-
     /// A warning sink, because the count and the text of what the refinement
     /// raises IS half of what is being ported: the values below all round
     /// trip, so a version that silently skipped the two `StrToFloat` calls
@@ -1293,7 +1256,7 @@ mod tests {
         let expr = crate::new_function::new_function_base(
             &sink,
             op,
-            infer_compare_type(op).unwrap(),
+            FieldType::new(FieldTypeCode::LongLong),
             vec![left, right],
         )
         .unwrap();
@@ -1387,7 +1350,7 @@ mod tests {
             crate::new_function::new_function_base(
                 &StrictSink,
                 "nulleq",
-                infer_compare_type("nulleq").unwrap(),
+                FieldType::new(FieldTypeCode::LongLong),
                 vec![duration_column(), string_constant("not-a-time")],
             ),
             Err(EvalError::TruncatedWrongValue(_))
@@ -1734,8 +1697,8 @@ fn base_cmp_type(left: &FieldType, right: &FieldType) -> EvalType {
 /// comparison of these two operands is EVALUATED in, which is also the domain
 /// each side is cast into before the comparison runs.
 ///
-/// This is not the comparison's RESULT type -- that is always the ETInt of
-/// [`infer_compare_type`]. It is the domain, and any caller that has to
+/// This is not the comparison's RESULT type, which is always ETInt. It is the
+/// domain, and any caller that has to
 /// reproduce the comparison's own equality relation (rather than just run it)
 /// needs it: two values distinct in their own type can be EQUAL here, since
 /// `blob <cmp> int` compares as REAL and `'gO'` and `'W'` are both `0`.

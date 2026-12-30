@@ -1321,7 +1321,8 @@ fn upsert_create_materialized_view_log_purge_info(
     result.map_err(convert_create_materialized_view_log_purge_info_table_not_exists_err)
 }
 
-/// Go `deleteMaterializedViewLogPurgeInfos`: a missing table deletes nothing.
+/// Go `deleteMaterializedViewLogPurgeInfo`, and the `deleteMaterializedViewLogPurgeInfos`
+/// it calls with one log: a missing table deletes nothing.
 pub(crate) fn delete_materialized_view_log_purge_infos(txn: &JobTxn<'_>, mlog_id: i64) -> Result<(), DdlPlanError> {
     let sql = format!("DELETE FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID IN ({mlog_id})");
     let mut result = execute_job_sql(txn, &sql, "mlog-purge-info-delete");

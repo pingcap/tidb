@@ -1,0 +1,265 @@
+## test_union_scan_for_mem_buffer_reader
+set @@tidb_partition_prune_mode = dynamic
+drop table if exists t
+create table t (a int,b int, index idx(b))
+analyze table t
+insert t values (1,1),(2,2)
+begin
+delete from t
+select * from t
+=> RS 
+insert t values (1,1)
+select a,b from t
+=> RS 1|1
+select a,b from t use index(idx)
+=> RS 1|1
+commit
+admin check table t
+delete from t
+insert t values (1,1),(2,2)
+begin
+update t set a=a+1
+select * from t
+=> RS 2|1;3|2
+select * from t use index (idx)
+=> RS 2|1;3|2
+select * from t use index (idx) order by b desc
+=> ROWS 3|2;2|1
+commit
+admin check table t
+select * from t
+=> RS 2|1;3|2
+begin
+update t set b=b+1 where a=2
+select * from t
+=> RS 2|2;3|2
+select * from t use index(idx)
+=> RS 2|2;3|2
+commit
+admin check table t
+select * from t
+=> RS 2|2;3|2
+begin
+insert t values (3,3),(1,1),(4,4),(-1,-1)
+select * from t use index (idx)
+=> RS -1|-1;1|1;2|2;3|2;3|3;4|4
+select b from t use index (idx) order by b desc
+=> ROWS 4;3;2;2;1;-1
+commit
+admin check table t
+drop table if exists t
+create table t (a int,b int, unique index idx(b))
+insert t values (1,1),(2,2)
+begin
+update t set b=b+1
+=> ERR 1062 Duplicate entry '2' for key 't.idx'
+update t set a=a+1
+select * from t use index (idx)
+=> RS 2|1;3|2
+select b from t use index (idx)
+=> RS 1;2
+update t set b=b+2 where a=2
+select * from t
+=> RS 2|3;3|2
+select * from t use index (idx) order by b desc
+=> ROWS 2|3;3|2
+select * from t use index (idx)
+=> RS 2|3;3|2
+commit
+admin check table t
+drop table if exists t
+create table t (a int,b int, index idx(a))
+analyze table t
+insert into t values (1,1),(2,2),(3,3)
+begin
+update t set b=0 where a=2
+select * from t ignore index (idx) where a>0 and b>0
+=> RS 1|1;3|3
+select * from t use index (idx) where a>0 and b>0
+=> RS 1|1;3|3
+commit
+admin check table t
+drop table if exists tt
+create table tt (a bigint, b int,c int,primary key (a,b))
+analyze table tt
+insert into tt set a=1,b=1
+begin
+update tt set c=1
+select * from tt use index (PRIMARY) where c is not null
+=> RS 1|1|1
+commit
+admin check table tt
+drop table if exists t1
+create table t1 (a int,b int,primary key(a,b))
+analyze table t1
+begin
+insert into t1 values(1, 1)
+select * from t1 use index(primary) where a=1
+=> RS 1|1
+commit
+admin check table t1
+drop table if exists t1
+create table t1 (a int unsigned key,b int,c varchar(10), index idx(b,a,c))
+analyze table t1
+begin
+insert into t1 (a,b) values (0, 0), (1, 1)
+select a,b from t1 use index(idx) where b>0
+=> RS 1|1
+select a,b,c from t1 ignore index(idx) where a>=1 order by a desc
+=> ROWS 1|1|NULL
+insert into t1 values (2, 2, null), (3, 3, 'a')
+select a,b from t1 use index(idx) where b>1 and c is not null
+=> RS 3|3
+commit
+admin check table t1
+drop table if exists t1
+create table t1 (a int,b int,c int,index idx(b))
+analyze table t1
+begin
+insert into t1 values (1, 1, 1), (2, 2, 2)
+update t1 set c=c+1 where a=1
+select * from t1 use index(idx)
+=> RS 1|1|2;2|2|2
+commit
+admin check table t1
+drop table if exists t1
+create table t1 (a int,b int,c int,unique index idx(b))
+begin
+insert into t1 values (1, 1, 1), (2, 2, 2)
+update t1 set c=c+1 where a=1
+select * from t1 use index(idx)
+=> RS 1|1|2;2|2|2
+commit
+admin check table t1
+drop table if exists t1
+create table t1 (a int,b int,c int,unique index idx1(a), index idx2(b))
+analyze table t1
+insert into t1 values (1, 1, 1)
+update t1 set b=b+1 where a=1
+select * from t1 use index(idx2)
+=> RS 1|2|1
+admin check table t1
+## test_union_scan_for_mem_buffer_reader_partitioned
+set @@tidb_partition_prune_mode = dynamic
+drop table if exists t
+create table t (a int,b int, index idx(b)) PARTITION BY HASH(a) partitions 4
+analyze table t
+insert t values (1,1),(2,2)
+begin
+delete from t
+select * from t
+=> RS 
+insert t values (1,1)
+select a,b from t
+=> RS 1|1
+select a,b from t use index(idx)
+=> RS 1|1
+commit
+admin check table t
+delete from t
+insert t values (1,1),(2,2)
+begin
+update t set a=a+1
+select * from t
+=> RS 2|1;3|2
+select * from t use index (idx)
+=> RS 2|1;3|2
+select * from t use index (idx) order by b desc
+=> ROWS 3|2;2|1
+commit
+admin check table t
+select * from t
+=> RS 2|1;3|2
+begin
+update t set b=b+1 where a=2
+select * from t
+=> RS 2|2;3|2
+select * from t use index(idx)
+=> RS 2|2;3|2
+commit
+admin check table t
+select * from t
+=> RS 2|2;3|2
+begin
+insert t values (3,3),(1,1),(4,4),(-1,-1)
+select * from t use index (idx)
+=> RS -1|-1;1|1;2|2;3|2;3|3;4|4
+select b from t use index (idx) order by b desc
+=> ROWS 4;3;2;2;1;-1
+commit
+admin check table t
+drop table if exists t
+create table t (a int,b int, index idx(a)) PARTITION BY HASH(a) partitions 4
+analyze table t
+insert into t values (1,1),(2,2),(3,3)
+begin
+update t set b=0 where a=2
+select * from t ignore index (idx) where a>0 and b>0
+=> RS 1|1;3|3
+select * from t use index (idx) where a>0 and b>0
+=> RS 1|1;3|3
+commit
+admin check table t
+drop table if exists tt
+create table tt (a bigint, b int,c int,primary key (a,b)) PARTITION BY HASH(a) partitions 4
+analyze table tt
+insert into tt set a=1,b=1
+begin
+update tt set c=1
+select * from tt use index (PRIMARY) where c is not null
+=> RS 1|1|1
+commit
+admin check table tt
+drop table if exists t1
+create table t1 (a int,b int,primary key(a,b)) PARTITION BY HASH(a) partitions 4
+analyze table t1
+begin
+insert into t1 values(1, 1)
+select * from t1 use index(primary) where a=1
+=> RS 1|1
+commit
+admin check table t1
+drop table if exists t1
+create table t1 (a int unsigned key,b int,c varchar(10), index idx(b,a,c)) PARTITION BY HASH(a) partitions 4
+analyze table t1
+begin
+insert into t1 (a,b) values (0, 0), (1, 1)
+select a,b from t1 use index(idx) where b>0
+=> RS 1|1
+select a,b,c from t1 ignore index(idx) where a>=1 order by a desc
+=> ROWS 1|1|NULL
+insert into t1 values (2, 2, null), (3, 3, 'a')
+select a,b from t1 use index(idx) where b>1 and c is not null
+=> RS 3|3
+commit
+admin check table t1
+drop table if exists t1
+create table t1 (a int,b int,c int,index idx(b)) PARTITION BY HASH(a) partitions 4
+analyze table t1
+begin
+insert into t1 values (1, 1, 1), (2, 2, 2)
+update t1 set c=c+1 where a=1
+select * from t1 use index(idx)
+=> RS 1|1|2;2|2|2
+commit
+admin check table t1
+drop table if exists t1
+create table t1 (a int,b int,c int,unique index idx1(a), index idx2(b)) PARTITION BY HASH(a) partitions 4
+analyze table t1
+insert into t1 values (1, 1, 1)
+update t1 set b=b+1 where a=1
+select * from t1 use index(idx2)
+=> RS 1|2|1
+admin check table t1
+## test_issue53951
+CREATE TABLE gholla_dummy1 ( id varchar(10) NOT NULL, mark int, deleted_at datetime(3) NOT NULL DEFAULT '1970-01-01 01:00:01.000', account_id varchar(10) NOT NULL, metastore_id varchar(10) NOT NULL, is_deleted tinyint(1) GENERATED ALWAYS AS ((deleted_at > _utf8mb4'1970-01-01 01:00:01.000')) VIRTUAL NOT NULL, PRIMARY KEY (account_id,metastore_id,id), KEY isDeleted_accountId_metastoreId (is_deleted,account_id,metastore_id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+CREATE TABLE gholla_dummy2 ( id varchar(10) NOT NULL, mark int, deleted_at datetime(3) NOT NULL DEFAULT '1970-01-01 01:00:01.000', account_id varchar(10) NOT NULL, metastore_id varchar(10) NOT NULL, is_deleted tinyint(1) GENERATED ALWAYS AS ((deleted_at > _utf8mb4'1970-01-01 01:00:01.000')) VIRTUAL NOT NULL, PRIMARY KEY (account_id,metastore_id,id), KEY isDeleted_accountId_metastoreId (is_deleted,account_id,metastore_id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+INSERT INTO gholla_dummy1 (id,mark,deleted_at,account_id,metastore_id) VALUES ('ABC', 1, '1970-01-01 01:00:01.000', 'ABC', 'ABC')
+INSERT INTO gholla_dummy2 (id,mark,deleted_at,account_id,metastore_id) VALUES ('ABC', 1, '1970-01-01 01:00:01.000', 'ABC', 'ABC')
+start transaction
+update gholla_dummy2 set deleted_at = NOW(), mark=2 where account_id = 'ABC' and metastore_id = 'ABC' and id = 'ABC'
+select /*+ INL_JOIN(g1) */ g1.account_id, g2.mark from gholla_dummy1 g1 FORCE INDEX(isDeleted_accountId_metastoreId) STRAIGHT_JOIN gholla_dummy2 g2 FORCE INDEX (PRIMARY) ON g1.account_id = g2.account_id AND g1.metastore_id = g2.metastore_id AND g1.id = g2.id WHERE g1.account_id = 'ABC' AND g1.metastore_id = 'ABC' AND g1.is_deleted = FALSE AND g2.is_deleted = FALSE
+=> RS 
+select /*+ INL_JOIN(g2) */ g1.account_id, g2.mark from gholla_dummy1 g1 FORCE INDEX(isDeleted_accountId_metastoreId) STRAIGHT_JOIN gholla_dummy2 g2 FORCE INDEX (PRIMARY) ON g1.account_id = g2.account_id AND g1.metastore_id = g2.metastore_id AND g1.id = g2.id WHERE g1.account_id = 'ABC' AND g1.metastore_id = 'ABC' AND g1.is_deleted = FALSE AND g2.is_deleted = FALSE
+=> RS 
+rollback

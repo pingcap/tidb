@@ -1442,8 +1442,6 @@ pub enum BinaryJSONError {
     TooDeep,
     /// An object key cannot fit the source uint16 key length.
     KeyTooLong,
-    /// One UTF-16 high or low surrogate appeared without its pair.
-    LoneSurrogate,
     /// A modifying operation received a wildcard, range, recursive, or root path.
     InvalidPath,
     /// Go `unquoteJSONString`'s plain error (a trailing backslash or a
@@ -1471,7 +1469,6 @@ impl fmt::Display for BinaryJSONError {
             Self::KeyTooLong => formatter.write_str(
                 "[types:8129]TiDB does not yet support JSON objects with the key length >= 65536",
             ),
-            Self::LoneSurrogate => formatter.write_str("invalid lone UTF-16 surrogate"),
             Self::InvalidPath => formatter.write_str("invalid JSON path for modification"),
             Self::Unquote(message) => formatter.write_str(message),
         }
@@ -1556,8 +1553,9 @@ impl BinaryJSON {
         }
     }
 
-    /// Decodes an embedded MySQL date, datetime, or timestamp.
-    pub fn as_time(&self, fsp: i64) -> Result<Time, BinaryJSONError> {
+    /// Go `BinaryJSON.GetTimeWithFsp`: an embedded MySQL date, datetime, or
+    /// timestamp.
+    pub fn get_time_with_fsp(&self, fsp: i64) -> Result<Time, BinaryJSONError> {
         let kind = match self.type_code {
             JSON_TYPE_CODE_DATE => TimeType::Date,
             JSON_TYPE_CODE_DATETIME => TimeType::DateTime,
@@ -3630,7 +3628,7 @@ impl BinaryJSON {
                 tidb_goruntime::go_base64::encode_to_string(&opaque.bytes)
             ));
         }
-        if let Ok(mut time) = self.as_time(6) {
+        if let Ok(mut time) = self.get_time_with_fsp(6) {
             let _ = time.set_fsp(6);
             return Ok(quote_json_string(&time.to_string()));
         }
@@ -4094,19 +4092,23 @@ pub fn unquote_json_string_bytes_to(s: &[u8], ret: &mut Vec<u8>) -> Result<(), B
 /// Go `decodeOneEscapedUnicode` over four (or, for a surrogate pair, eight)
 /// hex digits; the flag reports a lone surrogate, which the caller may pair.
 fn decode_one_escaped_unicode(hex: &[u8]) -> Result<char, (BinaryJSONError, bool)> {
+    let invalid = |message: String| (BinaryJSONError::Unquote(message), false);
+    if hex.len() > 8 {
+        return Err(invalid(format!("Invalid `s` for decodeEscapedUnicode: {}", String::from_utf8_lossy(hex))));
+    }
     let mut units = [0_u16; 2];
     for (index, digits) in hex.chunks(4).enumerate() {
         let mut unit = 0_u16;
         for &byte in digits {
             let Some(nibble) = (byte as char).to_digit(16) else {
-                return Err((
-                    BinaryJSONError::Unquote(tidb_goruntime::go_hex::invalid_byte_message(byte)),
-                    false,
-                ));
+                return Err(invalid(tidb_goruntime::go_hex::invalid_byte_message(byte)));
             };
             unit = (unit << 4) | nibble as u16;
         }
         units[index] = unit;
+    }
+    if hex.len() != 4 && hex.len() != 8 {
+        return Err(invalid(format!("Invalid unicode length: {}", hex.len() / 2)));
     }
     let scalar = if hex.len() == 8 {
         // Go `utf16.DecodeRune`.
@@ -4251,44 +4253,6 @@ fn replace_lone_surrogate_escapes(text: &str) -> String {
         }
     }
     String::from_utf8(output).unwrap_or_else(|_| text.to_owned())
-}
-
-/// Decodes one four- or eight-hex-digit escaped Unicode value.
-pub fn decode_escaped_unicode(hex: &[u8]) -> Result<([u8; 4], usize, bool), BinaryJSONError> {
-    if hex.len() != 4 && hex.len() != 8 {
-        return Err(BinaryJSONError::InvalidText);
-    }
-    let first = decode_hex_u16(hex.get(..4).ok_or(BinaryJSONError::InvalidText)?)?;
-    // Go `utf16.DecodeRune` (`json_binary_functions.go:166`) substitutes
-    // U+FFFD for a lone surrogate or an invalid pair instead of failing.
-    let scalar = if hex.len() == 8 {
-        let second = decode_hex_u16(hex.get(4..).ok_or(BinaryJSONError::InvalidText)?)?;
-        if (0xd800..=0xdbff).contains(&first) && (0xdc00..=0xdfff).contains(&second) {
-            0x10000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00)
-        } else {
-            0xFFFD
-        }
-    } else if (0xd800..=0xdfff).contains(&first) {
-        0xFFFD
-    } else {
-        u32::from(first)
-    };
-    let ch = char::from_u32(scalar).ok_or(BinaryJSONError::InvalidText)?;
-    let mut output = [0_u8; 4];
-    let size = ch.encode_utf8(&mut output).len();
-    Ok((output, size, false))
-}
-
-fn decode_hex_u16(hex: &[u8]) -> Result<u16, BinaryJSONError> {
-    if hex.len() != 4 {
-        return Err(BinaryJSONError::InvalidText);
-    }
-    hex.iter().try_fold(0_u16, |value, byte| {
-        let digit = (*byte as char)
-            .to_digit(16)
-            .ok_or(BinaryJSONError::InvalidText)?;
-        Ok((value << 4) | digit as u16)
-    })
 }
 
 /// Compares two binary JSON values using TiDB's JSON precedence and scalar rules.
@@ -4450,7 +4414,7 @@ fn compare_binary_json_fallback(left: &BinaryJSON, right: &BinaryJSON) -> Orderi
         right.type_code,
         JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP
     ) {
-        return match (left.as_time(0), right.as_time(0)) {
+        return match (left.get_time_with_fsp(0), right.get_time_with_fsp(0)) {
             (Ok(left), Ok(right)) => left.compare(right),
             _ => Ordering::Equal,
         };
@@ -6175,28 +6139,21 @@ mod tests {
 
     #[test]
     fn test_decode_escaped_unicode() {
-        for (input, expected, size, surrogate, valid) in [
-            ("597d", "好\0", 3, false, true),
-            ("fffd", "�\0", 3, false, true),
-            ("D83DDE0A", "😊", 4, false, true),
-            // Go utf16.DecodeRune substitutes U+FFFD for a lone surrogate or an
-            // invalid pair instead of failing.
-            ("D83D", "\u{fffd}\0", 3, false, true),
-            ("D83DD83D", "\u{fffd}\0", 3, false, true),
-            ("D83D11", "", 0, false, false),
-            ("ZZZZ", "", 0, false, false),
-            ("D83DDE0A597d", "", 0, false, false),
+        for (input, expected, in_surrogate_range) in [
+            ("597d", Some('好'), false),
+            ("fffd", Some('\u{fffd}'), false),
+            ("D83DDE0A", Some('😊'), false),
+            ("D83D", None, true),
+            ("D83D11", None, false),
+            ("ZZZZ", None, false),
+            ("D83DDE0A597d", None, false),
         ] {
-            let result = decode_escaped_unicode(input.as_bytes());
-            assert_eq!(result.is_ok(), valid, "{input}");
-            assert_eq!(
-                matches!(&result, Err(BinaryJSONError::LoneSurrogate)),
-                surrogate,
-                "{input}"
-            );
-            if let Ok((bytes, actual_size, _)) = result {
-                assert_eq!(std::str::from_utf8(&bytes).unwrap(), expected, "{input}");
-                assert_eq!(actual_size, size, "{input}");
+            match decode_one_escaped_unicode(input.as_bytes()) {
+                Ok(ch) => assert_eq!(Some(ch), expected, "{input}"),
+                Err((_, surrogate)) => {
+                    assert_eq!(expected, None, "{input}");
+                    assert_eq!(surrogate, in_surrogate_range, "{input}");
+                }
             }
         }
     }
@@ -6477,7 +6434,7 @@ mod tests {
         let time =
             Time::from_date_checked(2020, 2, 3, 4, 5, 6, 123_456, TimeType::DateTime, 3).unwrap();
         let encoded_time = BinaryJSON::from_time(time);
-        assert_eq!(encoded_time.as_time(3).unwrap(), time);
+        assert_eq!(encoded_time.get_time_with_fsp(3).unwrap(), time);
         assert_eq!(encoded_time.to_string(), r#""2020-02-03 04:05:06.123456""#);
 
         let duration = MySqlDuration::new(12, 34, 56, 123_456, 3).unwrap();

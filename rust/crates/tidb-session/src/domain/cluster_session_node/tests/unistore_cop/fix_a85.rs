@@ -20,4 +20,5 @@ use super::sql_kit::go_answers;
 
 go_answers! { "fix_a85_go.txt":
     a_limit_reads_only_the_buffered_rows_it_needs,
+    a_global_index_lookup_finds_the_buffered_row_of_a_year_key,
 }

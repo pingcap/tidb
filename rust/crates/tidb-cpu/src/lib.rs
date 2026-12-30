@@ -19,7 +19,7 @@
 use tidb_jemalloc as _;
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::proc::JoinHandle;
@@ -33,7 +33,6 @@ const OBSERVE_INTERVAL: Duration = Duration::from_millis(100);
 
 static CPU_USAGE: AtomicU64 = AtomicU64::new(0);
 static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
-static CPU_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn ema_cpu_usage_gauge() -> &'static Gauge {
     static GAUGE: OnceLock<Gauge> = OnceLock::new();
@@ -85,7 +84,6 @@ pub fn install_cpu_count(configured: usize, affinity_count: usize) {
         count = affinity_count;
     }
     tidb_goruntime::proc::set_gomaxprocs(count);
-    CPU_COUNT.store(count, Ordering::Relaxed);
 }
 
 /// `go.uber.org/automaxprocs` v1.6.0 `CPUQuotaToGOMAXPROCS(1,
@@ -101,18 +99,13 @@ fn cpu_quota_to_gomaxprocs(period: i64, quota: i64) -> Option<usize> {
     Some(usize::try_from(quota / period).unwrap_or(usize::MAX).max(1))
 }
 
-/// Returns the scheduler parallelism visible to the current process.
+/// Go `GetCPUCount`: `runtime.GOMAXPROCS(0)`.
 pub fn get_cpu_count() -> usize {
     #[cfg(feature = "failpoints")]
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu") {
         return usize::try_from(value.int()).expect("mockNumCpu return value must be a non-negative int");
     }
-    let count = CPU_COUNT.load(Ordering::Relaxed);
-    if count > 0 {
-        count
-    } else {
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-    }
+    tidb_goruntime::proc::gomaxprocs()
 }
 
 /// Observes process CPU usage every 100 milliseconds.

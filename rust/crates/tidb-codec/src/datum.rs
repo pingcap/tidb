@@ -351,6 +351,8 @@ fn encode_value_refs_with_error<TZ: TimeZone + 'static>(
     (output, err)
 }
 
+/// Go `encode` with `comparable` false, whose integers `encodeSignedInt` and
+/// `encodeUnsignedInt` write as varints.
 fn append_value_iter<'a, TZ: TimeZone + 'static>(
     timezone: &TZ,
     output: &mut Vec<u8>,

@@ -165,11 +165,11 @@ pub use resource_group::{
     resource_group_name_cow, set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
 };
 pub use retry::{
-    back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms, should_retry_after_failure,
+    back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms, 
     RETRY_BACKOFF_BASE_MS, RETRY_BACKOFF_CAP_MS,
 };
 pub use rpc::CancelHandle;
-pub use txn_scope::{TxnScopeVar, GLOBAL_TXN_SCOPE, LOCAL_TXN_SCOPE};
+pub use txn_scope::{GLOBAL_TXN_SCOPE, LOCAL_TXN_SCOPE};
 pub use txn_source::{
     get_cdc_write_source, get_lossy_ddl_reorg_source, is_cdc_write_source_set,
     is_lossy_ddl_reorg_source_set, set_cdc_write_source, set_lossy_ddl_reorg_source,

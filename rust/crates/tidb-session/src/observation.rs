@@ -36,8 +36,13 @@ pub(crate) struct PendingStatementExecDetails {
 }
 
 
-/// [`Session::statement_text`] of `sql` in the client encoding `client`.
-fn statement_text_in(sql: &str, client: tidb_charset::Encoding) -> std::borrow::Cow<'_, str> {
+/// [`Session::statement_text`] of `sql` in the client encoding `client`,
+/// its literals read as `NO_BACKSLASH_ESCAPES` has them.
+fn statement_text_in(
+    sql: &str,
+    client: tidb_charset::Encoding,
+    no_backslash_escapes: bool,
+) -> std::borrow::Cow<'_, str> {
     // Valid UTF-8 without control characters decodes to itself under a utf8,
     // latin1 or binary client and holds no non-printable literal.
     let printable =
@@ -58,6 +63,7 @@ fn statement_text_in(sql: &str, client: tidb_charset::Encoding) -> std::borrow::
         Some(client),
         tidb_hack::raw_bytes::str_to_bytes(sql).into_owned(),
     );
+    text.set_no_backslash_escapes(no_backslash_escapes);
     std::borrow::Cow::Owned(tidb_hack::raw_bytes::bytes_to_str(text.text()).into_owned())
 }
 
@@ -89,7 +95,11 @@ impl Session {
         if is_printable_ascii(sql.as_bytes()) {
             return std::borrow::Cow::Borrowed(sql);
         }
-        statement_text_in(sql, self.vars.build_parser_config().charset_client)
+        statement_text_in(
+            sql,
+            self.vars.build_parser_config().charset_client,
+            self.vars.sql_mode().has_no_backslash_escapes_mode(),
+        )
     }
 
     pub(crate) fn record_observation_parse(&mut self, sql: &str, duration: Duration) {
@@ -807,8 +817,12 @@ impl Session {
         }
         // The SQL `PREPARE` parsed this text with the scanner's default client
         // (Go `PrepareExec`, `needReset` false), whose `Text()` it is.
-        let text = statement_text_in(sql, tidb_parser::ParserConfig::default().charset_client)
-            .into_owned();
+        let text = statement_text_in(
+            sql,
+            tidb_parser::ParserConfig::default().charset_client,
+            self.vars.sql_mode().has_no_backslash_escapes_mode(),
+        )
+        .into_owned();
         if let Some(observation) = &mut self.statement_observation {
             let (normalized, digest) = if text == sql {
                 (prepared_normalized.to_owned(), prepared_digest.clone())

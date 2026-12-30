@@ -15,7 +15,6 @@
 //! How TiDB's callers wait for a storage call.
 
 use std::future::Future;
-use std::task::Poll;
 
 use tokio::runtime::Handle;
 
@@ -35,18 +34,7 @@ pub fn wait_with_call<F: Future>(
     future: F,
     ctx: &tidb_gocontext::Context,
 ) -> Result<F::Output, tidb_gocontext::CtxError> {
-    let mut future = std::pin::pin!(future);
-    let mut done = std::pin::pin!(ctx.done_async());
-    let wait = std::future::poll_fn(|cx| {
-        if done.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled)));
-        }
-        future.as_mut().poll(cx).map(|result| match ctx.err() {
-            Some(error) => Err(error),
-            None => Ok(result),
-        })
-    });
-    blocking(|| tidb_goruntime::proc::block_on(wait))
+    blocking(|| tidb_goruntime::proc::block_on(ctx.under(future)))
 }
 
 /// A wait on other threads: a tokio worker is handed back meanwhile.

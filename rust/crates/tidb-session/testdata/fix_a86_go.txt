@@ -1,0 +1,11 @@
+## the_statement_text_reads_literals_under_no_backslash_escapes
+select info from information_schema.processlist where id = connection_id() and 'a\\' <> ''
+=> ROWS select info from information_schema.processlist where id = connection_id() and 'a\\' <> 0x01
+set sql_mode = 'NO_BACKSLASH_ESCAPES'
+select info from information_schema.processlist where id = connection_id() and 'a\' <> ''
+=> ROWS select info from information_schema.processlist where id = connection_id() and 'a\' <> 0x01
+select info from information_schema.processlist where id = connection_id() and '\' <> 'a'
+=> ROWS select info from information_schema.processlist where id = connection_id() and 0x5c01 <> 'a'
+set sql_mode = ''
+select info from information_schema.processlist where id = connection_id() and '\' <> 'a'
+=> ROWS select info from information_schema.processlist where id = connection_id() and 0x01 <> 'a'

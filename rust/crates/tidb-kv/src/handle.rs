@@ -303,7 +303,7 @@ impl fmt::Display for CommonHandle {
 }
 
 impl PartitionHandle {
-    /// Creates a partition handle without changing the underlying handle.
+    /// Go `NewPartitionHandle`: a partition handle, without changing the underlying handle.
     pub fn new(partition_id: i64, handle: Option<Handle>) -> Self {
         Self {
             partition_id,
@@ -760,7 +760,7 @@ impl<V> Default for HandleMap<V> {
 }
 
 impl<V> HandleMap<V> {
-    /// Creates an empty map.
+    /// Go `NewHandleMap`.
     pub fn new() -> Self {
         Self::default()
     }

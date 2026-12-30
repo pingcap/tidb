@@ -114,7 +114,7 @@ fn with_regexp_flags<T>(
         .map_err(|error| err_regexp(&tidb_go_regexp::error_text(pattern, &error)))
 }
 
-/// Compiles one of TiDB's RE2-compatible regular expressions for the scalar
+/// Go `buildRegexp`: compiles one of TiDB's RE2-compatible regular expressions for the scalar
 /// functions in `builtin_ext::regexp`. Keeping compilation here makes the
 /// `[NOT] REGEXP` predicate and the positional regexp family share exactly
 /// the same empty-pattern, flag, and syntax validation rules.

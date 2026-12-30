@@ -57,7 +57,7 @@ func	pkg/infoschema	59
 func	pkg/infoschema/issyncer	6
 func	pkg/ingestor/globalsort	3
 func	pkg/ingestor/ingestcli	2
-func	pkg/ingestor/ingestctrl	52
+func	pkg/ingestor/ingestctrl	51
 func	pkg/ingestor/ingestmetric	1
 func	pkg/ingestor/simplesst	3
 func	pkg/kv	7
@@ -80,11 +80,11 @@ func	pkg/objstore/ossstore	10
 func	pkg/objstore/s3like	5
 func	pkg/objstore/s3store	15
 func	pkg/objstore/tosstore	25
-func	pkg/planner	2
+func	pkg/planner	1
 func	pkg/planner/cardinality	6
 func	pkg/planner/cascades/memo	1
 func	pkg/planner/cascades/old	114
-func	pkg/planner/core	179
+func	pkg/planner/core	177
 func	pkg/planner/core/constraint	1
 func	pkg/planner/core/generator/hash64_equals	5
 func	pkg/planner/core/generator/plan_cache	3

@@ -26,7 +26,6 @@ twice	buildandoptimizelogicalplanround	2
 twice	buildapply	2
 twice	buildbatchcoptasks	2
 twice	buildmemindexreader	2
-twice	buildmemtablereader	2
 twice	checktableinfovalidextra	2
 twice	constructbinaryopfunction	2
 twice	constructmpptasks	2

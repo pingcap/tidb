@@ -127,7 +127,7 @@ fn setup_auto_id_service(
 
 use tidb_go_net::join_host_port;
 
-pub(crate) fn run_cluster_session_node_with_spill(
+pub(crate) fn run_cluster_session_node(
     config: NodeConfig,
     spill_storage: Arc<tidb_spill_storage::SpillStorage>,
     memory_arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,

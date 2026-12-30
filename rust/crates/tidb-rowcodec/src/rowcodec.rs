@@ -308,8 +308,8 @@ impl From<CodecError> for RowPackageError {
     }
 }
 
-/// Go `(*Encoder).Encode`: appends a new-format row, with the checksum that
-/// `checksum` asks for.
+/// Go `(*Encoder).Encode` with its `appendColVal` and `encodeRowCols`:
+/// appends a new-format row, with the checksum that `checksum` asks for.
 pub fn encode_row(
     timezone: Option<&SessionTimeZone>,
     column_ids: &[i64],

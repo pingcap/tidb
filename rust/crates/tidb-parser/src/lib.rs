@@ -466,8 +466,7 @@ fn parse_one_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Stmt> {
         p.peek().offset
     };
     if end > start {
-        let (encoding, text) = p.source_text(&sql[start..end]);
-        stmt.set_text(encoding, text);
+        p.set_node_text(stmt.node_text_mut(), &sql[start..end]);
     }
     let stmt = within_ast_depth(stmt, p.toks.len()).ok_or_else(|| ast_depth_error(p))?;
     p.skip_semicolons();
@@ -648,8 +647,7 @@ fn parse_multi_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Vec<Stm
             p.peek().offset
         };
         if end > source_start {
-            let (encoding, text) = p.source_text(&sql[source_start..end]);
-            statement.set_text(encoding, text);
+            p.set_node_text(statement.node_text_mut(), &sql[source_start..end]);
         }
         // Use this statement's tokens, including an EOF-equivalent token, just
         // as the single-statement entry point does. A large batch of shallow
@@ -1164,12 +1162,13 @@ impl<'sql> Parser<'sql> {
         self.charset_client
     }
 
-    /// The arguments of Go's `node.SetText(p.connectionEncoding, text)` for a
-    /// slice of this parser's source: the client's exact bytes, which the
-    /// node's `Text()` decodes with the client encoding (spelling a
-    /// non-printable string literal in hex) and `OriginalText()` returns.
-    fn source_text<'t>(&self, text: &'t str) -> (Option<Encoding>, Cow<'t, [u8]>) {
-        (Some(self.text_encoding()), raw_bytes::str_to_bytes(text))
+    /// Go `Parser.setNodeText`: `text`, a slice of this parser's source, is
+    /// the node's text. `OriginalText()` returns the client's exact bytes and
+    /// `Text()` decodes them with the client encoding, spelling a non-printable
+    /// string literal in hex; `NO_BACKSLASH_ESCAPES` says how it reads one.
+    fn set_node_text(&self, node: &mut tidb_ast::NodeText, text: &str) {
+        node.set_text(Some(self.text_encoding()), raw_bytes::str_to_bytes(text));
+        node.set_no_backslash_escapes(self.no_backslash_escapes);
     }
 
     /// Consumes the next token and decodes it as a string literal. The
@@ -1684,8 +1683,7 @@ impl<'sql> Parser<'sql> {
         let start = self.peek().offset;
         let mut statement = Stmt::Query(tidb_ast::NodeBox::new(self.parse_query_term()?.1));
         let end = if self.at_eof() { self.source.len() } else { self.peek().offset };
-        let (encoding, text) = self.source_text(self.source[start..end].trim());
-        statement.set_text(encoding, text);
+        self.set_node_text(statement.node_text_mut(), self.source[start..end].trim());
         Ok(explain_stmt(
             analyze,
             String::new(),
@@ -1845,8 +1843,7 @@ impl<'sql> Parser<'sql> {
                 self.peek().offset
             };
             if end > start {
-                let (encoding, text) = self.source_text(&self.source[start..end]);
-                statement.set_text(encoding, text);
+                self.set_node_text(statement.node_text_mut(), &self.source[start..end]);
             }
             PlanReplayerTarget::Statement(Box::new(statement))
         };

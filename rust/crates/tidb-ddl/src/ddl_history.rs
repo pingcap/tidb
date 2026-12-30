@@ -47,7 +47,7 @@ pub trait DdlJobHistoryStore: Send + Sync {
     /// `limit` jobs.
     fn scan_history_ddl_jobs(&self, start_job_id: i64, limit: i32) -> Result<Vec<tidb_model::Job>, String>;
 
-    /// Go `GetDDLInfoWithNewTxn`: in a new transaction, the first general
+    /// Go `GetDDLInfoWithNewTxn` and its `GetDDLInfo`: in a new transaction, the first general
     /// and the first reorganization job of `mysql.tidb_ddl_job`
     /// (`get2JobsFromTable`) and the schema version with a non-empty diff.
     fn get_ddl_info_with_new_txn(&self) -> Result<DdlInfo, String>;

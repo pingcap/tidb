@@ -71,8 +71,7 @@ impl<'sql> Parser<'sql> {
         };
         let mut body = tidb_ast::NodeBox::new(body);
         if body_end > body_start {
-            let (encoding, text) = self.source_text(self.source[body_start..body_end].trim());
-            body.set_text(encoding, text);
+            self.set_node_text(body.node_text_mut(), self.source[body_start..body_end].trim());
         }
         Ok(CreateProcedureStmt {
             if_not_exists,

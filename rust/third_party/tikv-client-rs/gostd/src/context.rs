@@ -69,8 +69,9 @@ struct Sharded<T> {
 /// [`Sharded::first`], as an index beside the shards'.
 const FIRST: usize = SHARDS;
 
-/// This thread's token: picks its shard.
-fn thread_token() -> usize {
+/// This thread's token: picks its shard of what threads update apart.
+#[doc(hidden)]
+pub fn thread_token() -> usize {
     thread_local! {
         static TOKEN: usize = {
             static NEXT: AtomicUsize = AtomicUsize::new(1);

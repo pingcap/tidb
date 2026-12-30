@@ -524,8 +524,7 @@ impl<'sql> Parser<'sql> {
         let query_end = self.peek().offset;
         let mut query = tidb_ast::NodeBox::new(query);
         if query_end > query_start {
-            let (encoding, text) = self.source_text(self.source[query_start..query_end].trim());
-            query.set_text(encoding, text);
+            self.set_node_text(query.node_text_mut(), self.source[query_start..query_end].trim());
         }
         Ok(query)
     }

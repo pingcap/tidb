@@ -55,44 +55,6 @@ pub fn check_can_convert_in_point_get(column: &FieldType, value: &Datum) -> bool
     true
 }
 
-/// Go `getPointGetValue`'s rule detached from any statement: the constant in
-/// the column's domain, or `None` when this statement may not use a point
-/// plan at all.
-///
-/// Conversion runs under strict flags with no warning sink, so a truncated
-/// string keeps its best-effort value silently. The fast-plan builders use
-/// [`name_value_pair_value`] and [`get_point_get_value`], which apply
-/// the statement's type context as Go does; this one serves callers that
-/// reuse the rule outside planning (join probe keys).
-#[must_use]
-pub fn point_get_value(column: &FieldType, value: &Datum) -> Option<Datum> {
-    if value.is_null() {
-        return None;
-    }
-    if !check_can_convert_in_point_get(column, value) {
-        return None;
-    }
-    let value = &*in_column_collation(column, value);
-    let converted = value
-        .convert_to_in_context(
-            column,
-            &tidb_datatype::ConversionContext::strict(),
-            tidb_datatype::SessionTimeZone::utc_ref(),
-        )
-        // The best-effort value even beside an error: the equality check
-        // below decides.
-        .ok()?
-        .value;
-    // "The converted result must be same as original datum." A comparison in
-    // the ORIGINAL datum's domain, exactly as Go's `dVal.Compare(&d)`: this
-    // is what separates `1.0` (equal to `1`, so a point get on handle 1) from
-    // `1.5` (not equal to `2`, so no point plan).
-    match converted.compare(value, column.collation()) {
-        Ok(std::cmp::Ordering::Equal) => Some(converted),
-        _ => None,
-    }
-}
-
 /// "As in buildFromBinOp in util/ranger ... we should set the collation of
 /// the string datum to collation of the column": a string or binary-literal
 /// constant against a string column is read as a string of the column's
@@ -158,16 +120,11 @@ pub fn name_value_pair_value(
     if !check_can_convert_in_point_get(column, &value) {
         return NameValuePairValue::Decline;
     }
-    // "This type we needn't to pad `\0` in here": Go keeps the constant as
-    // written and converts nothing, so nothing can be reported. The detached
-    // rule answers the same key without a diagnostic.
+    // "This type we needn't to pad `\0` in here."
     if column.code() == FieldTypeCode::String
         && column.collation() == tidb_charset::Collation::Binary
     {
-        return match point_get_value(column, &value) {
-            Some(key) => NameValuePairValue::Key(key),
-            None => NameValuePairValue::Decline,
-        };
+        return NameValuePairValue::Key(value.into_owned());
     }
     let warnings = tidb_expr::constant::ConversionWarnings(ctx);
     let zone = ctx.time_zone();
@@ -332,14 +289,19 @@ mod tests {
         Datum::Decimal(Decimal::from_literal(text))
     }
 
+    /// The key `value` gives `column`, when it gives one.
+    fn key(column: &FieldType, value: &Datum) -> Option<Datum> {
+        convert_constant_without_statement(column, value)?.ok()
+    }
+
     #[test]
     fn a_decimal_constant_with_a_zero_fraction_names_the_integer_handle() {
         assert_eq!(
-            point_get_value(&int_column(), &decimal("1.0")),
+            key(&int_column(), &decimal("1.0")),
             Some(Datum::Int(1))
         );
         assert_eq!(
-            point_get_value(&int_column(), &decimal("1.00")),
+            key(&int_column(), &decimal("1.00")),
             Some(Datum::Int(1))
         );
     }
@@ -348,23 +310,23 @@ mod tests {
     fn a_non_representable_constant_abandons_the_point_plan() {
         // NOT "handle 2" and NOT "no rows": `None` means "use a scan", whose
         // own comparison returns the empty result Go returns.
-        assert_eq!(point_get_value(&int_column(), &decimal("1.5")), None);
-        assert_eq!(point_get_value(&int_column(), &decimal("0.5")), None);
-        assert_eq!(point_get_value(&int_column(), &Datum::Real(1.5)), None);
+        assert_eq!(key(&int_column(), &decimal("1.5")), None);
+        assert_eq!(key(&int_column(), &decimal("0.5")), None);
+        assert_eq!(key(&int_column(), &Datum::Real(1.5)), None);
     }
 
     #[test]
     fn float_and_string_constants_name_the_integer_handle() {
         assert_eq!(
-            point_get_value(&int_column(), &Datum::Real(1.0)),
+            key(&int_column(), &Datum::Real(1.0)),
             Some(Datum::Int(1))
         );
         assert_eq!(
-            point_get_value(&int_column(), &Datum::new_string_datum("1")),
+            key(&int_column(), &Datum::new_string_datum("1")),
             Some(Datum::Int(1))
         );
         assert_eq!(
-            point_get_value(&int_column(), &Datum::new_string_datum("1.5")),
+            key(&int_column(), &Datum::new_string_datum("1.5")),
             None
         );
     }
@@ -372,7 +334,7 @@ mod tests {
     #[test]
     fn an_integer_constant_passes_through_unchanged() {
         assert_eq!(
-            point_get_value(&int_column(), &Datum::Int(7)),
+            key(&int_column(), &Datum::Int(7)),
             Some(Datum::Int(7))
         );
     }
@@ -383,19 +345,14 @@ mod tests {
         unsigned.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
         // Saturation to 0 is not equal to -1, so the point plan is abandoned
         // and the scan decides -- Go's same `cmp != 0` rejection.
-        assert_eq!(point_get_value(&unsigned, &Datum::Int(-1)), None);
-        assert_eq!(point_get_value(&unsigned, &decimal("-1.5")), None);
+        assert_eq!(key(&unsigned, &Datum::Int(-1)), None);
+        assert_eq!(key(&unsigned, &decimal("-1.5")), None);
     }
 
     #[test]
     fn a_numeric_constant_never_keys_a_string_column() {
         let column = FieldType::new(FieldTypeCode::Varchar);
-        assert_eq!(point_get_value(&column, &Datum::Int(1)), None);
-        assert_eq!(point_get_value(&column, &decimal("1.0")), None);
-    }
-
-    #[test]
-    fn a_null_constant_is_never_a_point_key() {
-        assert_eq!(point_get_value(&int_column(), &Datum::Null), None);
+        assert_eq!(key(&column, &Datum::Int(1)), None);
+        assert_eq!(key(&column, &decimal("1.0")), None);
     }
 }

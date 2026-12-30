@@ -1945,7 +1945,7 @@ fn json_element_datum(element: &tidb_datatype::BinaryJSON) -> Result<Datum, KvTa
         JSON_TYPE_CODE_DURATION => Datum::Duration(element.as_duration().map_err(json_error)?),
         // Go `GetTime` reads the default fsp (0).
         JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME => {
-            Datum::Time(element.as_time(0).map_err(json_error)?)
+            Datum::Time(element.get_time_with_fsp(0).map_err(json_error)?)
         }
         // Go logs "unreachable JSON type" and files `NewDatum(nil)`.
         _ => Datum::Null,

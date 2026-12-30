@@ -279,21 +279,29 @@ impl TableCommon {
             .map(|(offset, column)| {
                 let value = match stored.get(&column.read().id) {
                     Some(value) => Ok(value.clone()),
-                    None => match dependency_column_offset(column) {
-                        Some(dependency) => Self::cast_into_column(
-                            old.get(dependency).cloned().unwrap_or(Datum::Null),
-                            column,
-                            Some(ctx),
-                            flags,
-                            zone,
-                        ),
-                        None => column
-                            .origin_default_value(flags, zone, ctx),
-                    },
+                    None => Self::get_changing_col_val(old, column, ctx, flags, zone),
                 };
                 value.map(|value| (offset, value))
             })
             .collect()
+    }
+
+    /// Go `GetChangingColVal`, or `GetColDefaultValue` for a column that
+    /// replaces no other.
+    fn get_changing_col_val(
+        row: &[Datum],
+        column: &crate::column::Column,
+        ctx: &dyn tidb_tblctx::MutateContext,
+        flags: ConversionFlags,
+        zone: &SessionTimeZone,
+    ) -> Result<Datum, KvTableError> {
+        match dependency_column_offset(column) {
+            Some(dependency) => {
+                let value = row.get(dependency).cloned().unwrap_or(Datum::Null);
+                Self::cast_into_column(value, column, Some(ctx), flags, zone)
+            }
+            None => column.origin_default_value(flags, zone, ctx),
+        }
     }
 
     /// Go `updateRecord`'s rows: the old and new write rows of an UPDATE,
