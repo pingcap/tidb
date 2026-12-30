@@ -126,7 +126,7 @@ pkg/domain	plan_replayer_dump.go	Warn	Closing zip file failed
 pkg/domain	plan_replayer_dump.go	Warn	Closing zip writer failed
 pkg/domain	plan_replayer_dump.go	Warn	failed to find table info
 pkg/domain	plan_replayer_dump.go	Warn	failed to get plan replayer presigned URL
-pkg/domain	get_ru_stats.go	Info	[get_ru_stats] ru data is already inserted, skip
+pkg/domain	ru_stats.go	Info	[ru_stats] ru data is already inserted, skip
 pkg/domain	runaway.go	Warn	cannot setup up resource controller, not using tikv storage
 pkg/domain	sysvar_cache.go	Warn	could not find key in global cache
 pkg/domain	sysvar_cache.go	Warn	sysvar cache is empty, triggering rebuild
@@ -543,8 +543,8 @@ pkg/server	conn.go	Warn	get character_set_results system variable failed
 pkg/server	conn.go	Warn	get sysval wait_timeout failed, use default value
 pkg/server	conn.go	Warn	unexpected statement type for Delete plan
 pkg/server	conn.go	Warn	unexpected statement type for Update plan
-pkg/server	conn_stmt.go	Error	Fail to close get_cursor after execution error
-pkg/server	conn_stmt.go	Error	Fail to close get_cursor before executing statement
+pkg/server	conn_stmt.go	Error	Fail to close cursor after execution error
+pkg/server	conn_stmt.go	Error	Fail to close cursor before executing statement
 pkg/server	conn_stmt.go	Error	Fail to close statement in error handler of RESET command. May cause resource leak
 pkg/server	conn_stmt.go	Error	Fail to reset statement in error handler. May cause resource leak.
 pkg/server	conn_stmt.go	Error	Fail to reset statement when FETCH command reaches the end. May cause resource leak

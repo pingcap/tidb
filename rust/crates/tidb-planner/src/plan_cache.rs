@@ -524,6 +524,9 @@ pub struct CachedPlan {
     /// execution rebuilds it in place, copying it only if that execution's
     /// tree is still read ([`PhysicalPlan::make_unique`]).
     physical: std::sync::Arc<PhysicalPlan>,
+    /// Go `PlanCacheValue.StmtHints` of a statement planned with a binding;
+    /// `None` when they are the statement's own.
+    binding_hints: Option<crate::optimize::BindingHints>,
     generation: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
@@ -554,6 +557,13 @@ impl CachedPlan {
         self
     }
 
+    /// The entry of a statement planned with a binding's hints.
+    #[must_use]
+    fn with_binding_hints(mut self, hints: Option<&crate::optimize::BindingHints>) -> Self {
+        self.binding_hints = hints.cloned();
+        self
+    }
+
     /// An entry `generateNewPlan` just planned, not yet rebuilt.
     #[must_use]
     pub fn new(statement: tidb_ast::Stmt, physical: PhysicalPlan) -> Self {
@@ -561,6 +571,7 @@ impl CachedPlan {
             statement,
             params: None,
             physical: std::sync::Arc::new(physical),
+            binding_hints: None,
             generation: 0,
             digest: std::sync::Arc::default(),
             column_infos: std::sync::Arc::default(),
@@ -575,6 +586,7 @@ impl CachedPlan {
             statement: self.statement.clone(),
             params: None,
             physical: std::sync::Arc::new(self.physical.deep_clone()),
+            binding_hints: self.binding_hints.clone(),
             generation: self.generation,
             digest: std::sync::Arc::clone(&self.digest),
             column_infos: std::sync::Arc::clone(&self.column_infos),
@@ -633,6 +645,7 @@ impl CachedPlan {
     pub fn execution_mut(&mut self, generation: u64) -> Option<CachedPlanParts<'_>> {
         (self.generation == generation).then_some(CachedPlanParts {
             statement: &self.statement,
+            binding_hints: self.binding_hints.as_ref(),
             physical: &mut self.physical,
             digest: &self.digest,
             preprocessed: &self.preprocessed,
@@ -646,6 +659,8 @@ impl CachedPlan {
 pub struct CachedPlanParts<'a> {
     /// The cached statement.
     pub statement: &'a tidb_ast::Stmt,
+    /// The hints it was planned with when a binding rewrote it.
+    pub binding_hints: Option<&'a crate::optimize::BindingHints>,
     /// The plan rebuilt for this execution.
     pub physical: &'a mut std::sync::Arc<PhysicalPlan>,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, once computed.
@@ -673,16 +688,7 @@ pub fn cached_query_plan(
         return Ok(None);
     };
     Ok(Some((
-        CachedPlan {
-            statement: tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(query.clone())),
-            params: None,
-            physical: std::sync::Arc::new(physical),
-            generation: 0,
-            digest: std::sync::Arc::default(),
-            column_infos: std::sync::Arc::default(),
-            preprocessed: std::sync::Arc::default(),
-            masking_policy_checks: std::sync::Arc::from([]),
-        },
+        CachedPlan::new(tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(query.clone())), physical),
         cacheable,
     )))
 }
@@ -1918,6 +1924,7 @@ impl PlanCacheStmt {
         dirty_ids: &[i64],
         environment: &Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
+        binding_hints: Option<&crate::optimize::BindingHints>,
     ) -> Result<Option<PlanCacheExecution>, DriverError> {
         self.bind_inner(
             hooks,
@@ -1929,6 +1936,7 @@ impl PlanCacheStmt {
             dirty_ids,
             environment,
             statement,
+            binding_hints,
         )
     }
 
@@ -1961,6 +1969,7 @@ impl PlanCacheStmt {
             dirty_ids,
             environment,
             statement,
+            None,
         )
         .ok()
         .flatten()
@@ -1978,6 +1987,7 @@ impl PlanCacheStmt {
         dirty_ids: &[i64],
         environment: &Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
+        binding_hints: Option<&crate::optimize::BindingHints>,
     ) -> Result<Option<PlanCacheExecution>, DriverError> {
         let query = matches!(self.statement, Stmt::Query(_));
         // A query's entry is keyed by `PlanCacheStmt.StmtDB`, the
@@ -1988,6 +1998,9 @@ impl PlanCacheStmt {
             return Ok(None);
         }
         let parameter_count = self.parameter_count;
+        let with_hints = |planned: Option<(CachedPlan, bool)>| {
+            planned.map(|(plan, cacheable)| (plan.with_binding_hints(binding_hints), cacheable))
+        };
         let Some(found) = self.get_plan_from_plan_cache(
             cache,
             values,
@@ -2013,7 +2026,8 @@ impl PlanCacheStmt {
                         current_database,
                         ctx,
                         environment.plan_cacheability(parameter_count),
-                    );
+                    )
+                    .map(with_hints);
                 }
                 let planned = cached_dml_physical_plan(
                     hooks,
@@ -2025,8 +2039,7 @@ impl PlanCacheStmt {
                 )?;
                 // Keep the marker-bearing statement beside the root just as
                 // Go keeps PreparedAst and PlanCacheValue.Plan.
-                Ok(planned
-                    .map(|(physical, cacheable)| (CachedPlan::new(bound, physical), cacheable)))
+                Ok(with_hints(planned.map(|(physical, cacheable)| (CachedPlan::new(bound, physical), cacheable))))
             },
         )?
         else {

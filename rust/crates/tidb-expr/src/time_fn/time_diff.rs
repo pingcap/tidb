@@ -125,7 +125,7 @@ fn operand(
         ),
         (TimeDiffArg::String, _) => {
             let Some(text) =
-                crate::coerce::coerce_str_bytes(&crate::cast::wrap_with_cast_as_string(value, None, cols)?)?
+                crate::coerce::coerce_str_bytes(&crate::cast::cast_arg_as_string(value, None, cols)?)?
             else {
                 return Ok(None);
             };

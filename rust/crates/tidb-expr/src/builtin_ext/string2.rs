@@ -1091,7 +1091,7 @@ use tidb_charset::Collation;
             // is already rendered by its argument cast when the signature
             // body runs.
             let cast =
-                vec![crate::cast::wrap_with_cast_as_string(&Datum::Int(123), None, &crate::NoColumns)
+                vec![crate::cast::cast_arg_as_string(&Datum::Int(123), None, &crate::NoColumns)
                     .unwrap()];
             assert_eq!(call(name, &cast), string("123"));
             assert!(eval_builtin_func(name, &[], &crate::NoColumns).is_none());

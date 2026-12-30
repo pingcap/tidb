@@ -1175,10 +1175,11 @@ impl Session {
             check_compile = true;
         });
 
-        let opened = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, digest, column_infos, .. }| {
+        let opened = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, binding_hints, physical, digest, column_infos, .. }| {
             self.hints_from_cached_plan = cache_hit;
+            self.statement_handles.binding_hints = binding_hints.cloned();
             self.apply_set_var_hints(statement)?;
-            self.activate_statement_resource_group(statement);
+            self.activate_statement_resource_group();
             self.check_table_privilege_requests(prepared.privilege_requests())?;
             self.vars.statement_insert_id = 0;
             self.statement_kind = StatementKind::Select;
@@ -1232,10 +1233,11 @@ impl Session {
     ) -> Result<PendingExecution, DriverError> {
         let mut used = false;
         let output = execution
-            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, .. }| {
+            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, binding_hints, physical, .. }| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
                 self.append_planning_warnings(execution.take_planning_warnings());
                 self.hints_from_cached_plan = execution.cache_hit();
+                self.statement_handles.binding_hints = binding_hints.cloned();
                 self.prepare_parsed_statement_with_optional_physical_plan(
                     sql,
                     statement.clone(),
@@ -1285,7 +1287,7 @@ impl Session {
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
     ) -> Result<StmtOutput, DriverError> {
         let output = execution
-            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, digest, preprocessed, .. }| {
+            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, binding_hints, physical, digest, preprocessed, .. }| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
                 // Go `GetPlanFromPlanCache`: `stmtCtx.SetPlanDigest` with the
                 // cache entry's digest, once the statement's context is reset.
@@ -1295,6 +1297,7 @@ impl Session {
                 }
                 self.append_planning_warnings(execution.take_planning_warnings());
                 self.hints_from_cached_plan = execution.cache_hit();
+                self.statement_handles.binding_hints = binding_hints.cloned();
                 self.statement_handles.staged_preprocess = self.cached_dml_preprocess(preprocessed, statement);
                 let output = self.execute_parsed_statement(
                     sql,
@@ -2623,7 +2626,8 @@ impl Session {
         // variable, which is where Go applies it too: the optimizer installs
         // it, and expression rewriting -- the `@@x` reads below -- happens
         // after.
-        self.apply_set_var_hints(&stmt)?;
+        let handed_over = self.statement_handles.prepared_binding.take();
+        self.apply_set_var_hints(handed_over.as_deref().map_or(&stmt, |(_, origin)| origin))?;
         // Go first applies the statement's own StmtHints, then tries the
         // matched binding and applies that binding's StmtHints before
         // optimizing the replacement tree. Prepared execution has already
@@ -2647,7 +2651,7 @@ impl Session {
             privileges_checked,
             warnings_start,
         };
-        let (binding, origin, bound) = match (matched, self.statement_handles.prepared_binding.take()) {
+        let (binding, origin, bound) = match (matched, handed_over) {
             (Some(mut binding), _) => match binding.statement.take() {
                 Some(bound) => (binding, stmt, bound),
                 None => return self.compile_and_execute(run, stmt, Some(&binding), select_plan, dml_plan),
@@ -2660,14 +2664,8 @@ impl Session {
         };
         // Go `optimizeNoCache` plans the statement with the binding's hints,
         // and when they give no plan, as it was written.
-        let own_hints = match prepared {
-            None => {
-                let own_hints = self.stmt_hints.clone();
-                self.apply_set_var_hints(&bound)?;
-                Some(own_hints)
-            }
-            Some(_) => None,
-        };
+        let own_hints = self.stmt_hints.clone();
+        self.apply_binding_hints(&bound, &binding.stmt_hints().hints)?;
         let error = match self.compile_and_execute(run, bound, Some(&binding), select_plan, dml_plan) {
             Err(error) if binding.pending() => error,
             result => return result,
@@ -2675,13 +2673,7 @@ impl Session {
         for warning in binding.fail(&error) {
             self.append_sql_warning(warning);
         }
-        match own_hints {
-            Some(own_hints) => self.stmt_hints = own_hints,
-            None => {
-                self.stmt_hints = tidb_hint::StmtHints::default();
-                self.apply_set_var_hints(&origin)?;
-            }
-        }
+        self.stmt_hints = own_hints;
         self.compile_and_execute(CompileInputs { non_prepared: None, ..run }, origin, None, None, None)
     }
 
@@ -2825,7 +2817,7 @@ impl Session {
         // Go applies the effective statement's RESOURCE_GROUP hint only
         // after binding selection.  Activating the original tree first can
         // leak its group (and warning) when a binding supplies another hint.
-        self.activate_statement_resource_group(&stmt);
+        self.activate_statement_resource_group();
         self.bind_variables(&mut stmt)?;
         self.try_add_extra_limit(&mut stmt);
         // Only an allocating INSERT sets it; every other statement reports 0.

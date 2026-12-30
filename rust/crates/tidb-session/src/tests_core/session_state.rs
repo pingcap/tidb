@@ -36,7 +36,9 @@ fn resource_group_is_session_scoped_and_statement_hint_overrides_once() {
     // Go `optimize.go` lowercases the hinted name (`lowerRgName`).
     assert_eq!(session.statement_resource_group(&hinted), "burst");
     assert_eq!(session.current_resource_group(), "analytics");
-    session.activate_statement_resource_group(&hinted);
+    session.stmt_hints = Default::default();
+    session.apply_set_var_hints(&hinted).unwrap();
+    session.activate_statement_resource_group();
     assert_eq!(session.active_resource_group(), "burst");
     assert_eq!(
         session.statement_context(false).resource_group_name(),
@@ -48,14 +50,18 @@ fn resource_group_is_session_scoped_and_statement_hint_overrides_once() {
     let unknown = session
         .parse_statement("SELECT /*+ RESOURCE_GROUP(nosuch) */ 1")
         .unwrap();
-    session.activate_statement_resource_group(&unknown);
+    session.stmt_hints = Default::default();
+    session.apply_set_var_hints(&unknown).unwrap();
+    session.activate_statement_resource_group();
     assert_eq!(session.active_resource_group(), "analytics");
 
     let ordinary = session.parse_statement("SELECT 1").unwrap();
     assert_eq!(session.statement_resource_group(&ordinary), "analytics");
     let other_hint = session.parse_statement("SELECT /*+ MAX_EXECUTION_TIME(10) */ 1").unwrap();
     assert_eq!(session.statement_resource_group(&other_hint), "analytics");
-    session.activate_statement_resource_group(&ordinary);
+    session.stmt_hints = Default::default();
+    session.apply_set_var_hints(&ordinary).unwrap();
+    session.activate_statement_resource_group();
     assert_eq!(session.active_resource_group(), "analytics");
     assert_eq!(
         session.statement_context(false).resource_group_name(),

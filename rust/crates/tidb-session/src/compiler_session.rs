@@ -203,12 +203,12 @@ impl tidb_executor::compiler::CompilerSession for Session {
         })
     }
 
-    fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
-        Session::apply_set_var_hints(self, stmt)
+    fn apply_binding_hints(&mut self, stmt: &Stmt, hints: &tidb_ast::HintList) -> Result<(), DriverError> {
+        Session::apply_binding_hints(self, stmt, hints)
     }
 
-    fn activate_statement_resource_group(&mut self, stmt: &Stmt) {
-        Session::activate_statement_resource_group(self, stmt)
+    fn activate_statement_resource_group(&mut self) {
+        Session::activate_statement_resource_group(self)
     }
     fn set_statement_result(&mut self, message: String, affected_rows: u64) {
         self.statement_message = message;
@@ -275,12 +275,8 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         &self.plan_cache_rebuild
     }
 
-    fn parse_statement_hints_without_catalog(
-        &self,
-        stmt: &tidb_ast::Stmt,
-        current_database: &str,
-    ) -> tidb_hint::StmtHints {
-        crate::variables::parse_statement_hints_without_catalog(stmt, current_database)
+    fn parse_hints_without_catalog(&self, hints: &tidb_ast::HintList) -> tidb_hint::StmtHints {
+        crate::variables::parse_hints_without_catalog(hints, &self.vars.current_db)
     }
 
     fn configure_session_plan_cache(&self) {
@@ -312,9 +308,14 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         })
     }
 
-    fn apply_hints_of_new_plan(&mut self, statement: &tidb_ast::Stmt) -> Result<Vec<tidb_context::SqlWarn>, DriverError> {
+    fn apply_hints_of_new_plan(
+        &mut self,
+        statement: &tidb_ast::Stmt,
+        binding_hints: Option<&tidb_planner::optimize::BindingHints>,
+    ) -> Result<Vec<tidb_context::SqlWarn>, DriverError> {
         let kept = self.warnings.len();
         self.stmt_hints = tidb_hint::StmtHints::default();
+        self.statement_handles.binding_hints = binding_hints.cloned();
         Session::apply_set_var_hints(self, statement)?;
         Ok(self.warnings.split_off(kept))
     }

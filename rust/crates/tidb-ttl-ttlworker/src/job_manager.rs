@@ -50,7 +50,7 @@ use crate::job::{create_job_history_sql, TtlJob};
 use crate::scan::Task;
 use crate::session::{eval_expire_time, with_session, SessionPool, SysSessionPool};
 use crate::task_manager::{cache_args, get_max_running_tasks_limit, new_task_manager, TaskManager};
-use crate::timer::{new_ttl_timer_runtime, within_day_time_period, TtlJobAdapter, TtlJobTrace, TtlTimerRuntime};
+use crate::timer::{new_ttl_timer_runtime, within_ttl_job_schedule_window, TtlJobAdapter, TtlJobTrace, TtlTimerRuntime};
 use crate::timer_sync::{new_ttl_timer_syncer, TtlTimersSyncer};
 use crate::worker::{BaseWorker, WorkerStatus};
 use crate::{
@@ -740,7 +740,7 @@ impl JobManagerState {
             return;
         }
 
-        if !within_day_time_period(&session_now(se)) {
+        if !within_ttl_job_schedule_window(&session_now(se)) {
             response_err("not in TTL job window".to_owned());
             return;
         }
@@ -1048,7 +1048,7 @@ impl JobManagerState {
 
         let cancel_reason = if !tidb_vardef::ENABLE_TTL_JOB.load(Ordering::SeqCst) {
             Some("tidb_ttl_job_enable turned off")
-        } else if !within_day_time_period(now) {
+        } else if !within_ttl_job_schedule_window(now) {
             Some("out of TTL job schedule window")
         } else {
             None

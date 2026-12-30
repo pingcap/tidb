@@ -184,7 +184,7 @@ fn write_prepared_chunk_map(
     plan: &tidb_executor_importer::Plan,
     chunk_map: std::collections::BTreeMap<i32, Vec<tidb_executor_importer::chunk_process::Chunk>>,
 ) -> Result<String, Error> {
-    let store = crate::planner::get_sort_store(ctx, plan)?;
+    let store = crate::planner::sort_store(ctx, plan)?;
     let meta = crate::proto::PreparedMeta {
         external_path: tidb_ingestor_globalsort::prepared_meta_path(task_id),
         chunk_map: Some(chunk_map),

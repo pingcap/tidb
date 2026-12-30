@@ -151,7 +151,7 @@ impl Session {
         else {
             return Ok(());
         };
-        execution.skip_reason = self.prepared_plan_cache_refusal(prepared.statement(), &execution.statement);
+        execution.skip_reason = self.prepared_plan_cache_refusal(&execution.statement, execution.binding.as_ref());
         if execution.skip_reason.is_some() || !current {
             return Ok(());
         }

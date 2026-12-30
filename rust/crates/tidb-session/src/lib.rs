@@ -2374,7 +2374,7 @@ impl Session {
     /// refreshes it: a peer's `SHOW PROCESSLIST` reports the schema now
     /// selected.
     pub fn use_db(&mut self, name: &str) -> Result<(), DriverError> {
-        self.use_database(name)?;
+        self.execute_use(name)?;
         if let Some(guard) = &self.process {
             guard
                 .registry()
@@ -2477,7 +2477,7 @@ impl Session {
     }
 
     /// Go `SimpleExec.executeUse` over this session and its schema.
-    fn use_database(&mut self, name: &str) -> Result<(), DriverError> {
+    fn execute_use(&mut self, name: &str) -> Result<(), DriverError> {
         let catalog = self.shared_catalog();
         let catalog = catalog.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         tidb_executor::simple::execute_use(self, &catalog, name)
@@ -3328,6 +3328,7 @@ impl Session {
         }
         self.stmt_hints = tidb_hint::StmtHints::default();
         self.hints_from_cached_plan = false;
+        self.statement_handles.binding_hints = None;
         self.statement_kind = StatementKind::Other;
         self.vars.in_set_session_states_stmt = false;
         *self
@@ -4458,6 +4459,9 @@ pub(crate) struct StatementHandles {
     /// carries, and the statement with its own
     /// ([`Session::hand_over_prepared_binding`]); taken there.
     pub(crate) prepared_binding: Option<Box<(tidb_planner::optimize::SqlBinding, Stmt)>>,
+    /// The hints of the binding that rewrote the statement about to run, taken
+    /// when its hints apply.
+    pub(crate) binding_hints: Option<tidb_planner::optimize::BindingHints>,
     /// The last statement's per-statement state, which the next statement
     /// resets in place where nothing else holds it.
     pub(crate) spent_observation: Option<SpentObservation>,
@@ -4664,6 +4668,7 @@ impl Default for StatementHandles {
             mdl_recorder: std::cell::RefCell::new(None),
             staged_preprocess: None,
             prepared_binding: None,
+            binding_hints: None,
             spent_observation: None,
             duration_compile: std::time::Duration::ZERO,
             extra_warnings: Vec::new(),

@@ -66,7 +66,7 @@ pub(crate) fn extract_datetime_from_string(
     source: Option<&FieldType>,
     ctx: &dyn Columns,
 ) -> Result<Datum, EvalError> {
-    let text = crate::cast::wrap_with_cast_as_string(value, source, ctx)?;
+    let text = crate::cast::cast_arg_as_string(value, source, ctx)?;
     let Some(text) = crate::coerce::coerce_str(&text)? else {
         return Ok(Datum::Null);
     };

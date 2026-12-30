@@ -201,12 +201,12 @@ struct SequenceStoreState {
 pub trait SequenceCounter: std::fmt::Debug + Send + Sync {
     /// Go `Allocator.AllocSeqCache`: atomically reserve one batch from the
     /// shared counter, returning `(base, end, round)` of the reserved window.
-    fn alloc_4_sequence(&self, info: &SequenceInfo) -> Result<(i64, i64, i64), SequenceError>;
+    fn alloc_seq_cache(&self, info: &SequenceInfo) -> Result<(i64, i64, i64), SequenceError>;
 
     /// Go `Allocator.RebaseSeq`: move the shared counter forward to
     /// `required`. `(0, true)` is Go's `alreadySatisfied`, meaning the counter
     /// was already at or past it and nothing was written.
-    fn rebase_4_sequence(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError>;
+    fn rebase_seq(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError>;
 
     /// Go `allocator.NextGlobalAutoID` of a sequence allocator: one past the
     /// stored counter.
@@ -231,7 +231,7 @@ impl SequenceCounter for LocalSequenceCounter {
         Ok(self.0.lock().expect("sequence store state").stored.wrapping_add(1))
     }
 
-    fn alloc_4_sequence(&self, info: &SequenceInfo) -> Result<(i64, i64, i64), SequenceError> {
+    fn alloc_seq_cache(&self, info: &SequenceInfo) -> Result<(i64, i64, i64), SequenceError> {
         let size = if info.cache { info.cache_value } else { 1 };
         let mut store = self.0.lock().expect("sequence store state");
         let mut base = store.stored;
@@ -280,7 +280,7 @@ impl SequenceCounter for LocalSequenceCounter {
         Ok((base, store.stored, store.round))
     }
 
-    fn rebase_4_sequence(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError> {
+    fn rebase_seq(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError> {
         let mut store = self.0.lock().expect("sequence store state");
         let already_satisfied = if info.increment > 0 {
             store.stored >= required

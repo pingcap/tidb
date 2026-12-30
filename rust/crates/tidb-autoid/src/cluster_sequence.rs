@@ -113,7 +113,7 @@ impl SequenceCounter for ClusterSequenceCounter {
     }
 
     /// Go `alloc4Sequence`.
-    fn alloc_4_sequence(&self, info: &SequenceInfo) -> Result<(i64, i64, i64), SequenceError> {
+    fn alloc_seq_cache(&self, info: &SequenceInfo) -> Result<(i64, i64, i64), SequenceError> {
         let cache_size = if info.cache { info.cache_value } else { 1 };
         let start_time = Instant::now();
         let result = run_counter_txn(&*self.opener, None, |txn| {
@@ -169,7 +169,7 @@ impl SequenceCounter for ClusterSequenceCounter {
     }
 
     /// Go `rebase4Sequence`.
-    fn rebase_4_sequence(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError> {
+    fn rebase_seq(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError> {
         let start_time = Instant::now();
         let already_satisfied = run_counter_txn(&*self.opener, None, |txn| {
             let current_end = txn.get_counter(&self.value_key)?;

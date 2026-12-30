@@ -32,14 +32,16 @@ pub struct HintsSet {
 }
 
 impl HintsSet {
-    /// Go `HintsSet.GetStmtHints`.
-    pub fn get_stmt_hints(&self) -> Vec<&Hint> {
-        let mut result = Vec::new();
-        if let Some(first) = self.table_hints.first() {
-            result.extend(first);
-        }
-        for block in self.table_hints.iter().skip(1) {
-            result.extend(block.iter().filter(|hint| is_stmt_hint(hint)));
+    /// Go `HintsSet.GetStmtHints`: every hint of the first block, and the
+    /// statement-level ones of the blocks after it.
+    #[must_use]
+    pub fn get_stmt_hints(&self) -> HintList {
+        let Some((first, rest)) = self.table_hints.split_first() else {
+            return HintList::default();
+        };
+        let mut result = first.clone();
+        for hint in rest.iter().flatten().filter(|hint| is_stmt_hint(hint)) {
+            result.push(hint.clone());
         }
         result
     }

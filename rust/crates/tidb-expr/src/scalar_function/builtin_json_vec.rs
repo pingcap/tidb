@@ -3,7 +3,7 @@
 //! Go `builtin_json_vec.go`: typed document, path, and value columns.
 
 use super::{vec_eval, ScalarFunction};
-use crate::builtin_ext::json::{binary_json_error, contains_path_mode, json_unquote_quoted_content, literal_root_path, literal_string, parse_json_path_expr};
+use crate::builtin_ext::json::{binary_json_error, contains_path_mode, json_unquote_quoted_content, literal_root_path, literal_string, parse_json_path};
 use crate::{Columns, EvalError, JsonError};
 use std::collections::{hash_map::Entry, HashMap};
 use tidb_chunk::{
@@ -295,7 +295,7 @@ fn cached_path<'cache, 'input>(
     }
     Ok(match parsed.entry(bytes) {
         Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => entry.insert(parse_json_path_expr(&String::from_utf8_lossy(bytes))?),
+        Entry::Vacant(entry) => entry.insert(parse_json_path(&String::from_utf8_lossy(bytes))?),
     })
 }
 
@@ -515,7 +515,7 @@ fn contains_path(
                 let path = match arg {
                     PredicateStringCells::Literal(_) => {
                         if constant_path.is_none() {
-                            *constant_path = Some(parse_json_path_expr(&String::from_utf8_lossy(bytes))?);
+                            *constant_path = Some(parse_json_path(&String::from_utf8_lossy(bytes))?);
                         }
                         constant_path.as_ref().expect("parsed literal path")
                     }

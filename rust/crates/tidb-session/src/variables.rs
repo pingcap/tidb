@@ -258,12 +258,12 @@ impl Session {
     /// snapshot, transaction, planner, or executor is opened, and publishes
     /// it as the process list's `RESOURCE_GROUP` (Go `SetProcessInfo` reads
     /// the statement's group, hint included).
-    pub(crate) fn activate_statement_resource_group(&mut self, stmt: &Stmt) {
+    pub(crate) fn activate_statement_resource_group(&mut self) {
         self.statement_retargets_txn_resource_group = false;
         // Go `executeStmtImpl` rebinds a dropped group after
         // `ResetContextOfStmt`, before the statement compiles.
         self.rebind_dropped_resource_group();
-        self.resolve_statement_resource_group(stmt);
+        self.resolve_statement_resource_group();
         // The statement published the session's group when it began; with no
         // hint or rebinding since, that publication stands (unless something
         // run on this goroutine meanwhile changed its priority).
@@ -348,13 +348,9 @@ impl Session {
         priority
     }
 
-    fn resolve_statement_resource_group(&mut self, stmt: &Stmt) {
+    fn resolve_statement_resource_group(&mut self) {
         self.active_resource_group.clone_from(&self.vars.resource_group);
-        if statement_hints(stmt).is_empty() {
-            return;
-        }
-        let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
-        if !stmt_hints.has_resource_group {
+        if !self.stmt_hints.has_resource_group {
             return;
         }
 
@@ -381,7 +377,7 @@ impl Session {
         // Go `optimize.go` moves an open transaction to the hinted group, and
         // `ExecuteStmt` back to the session's when the group is unknown.
         self.statement_retargets_txn_resource_group = true;
-        let hinted = stmt_hints.resource_group.go_to_lower();
+        let hinted = self.stmt_hints.resource_group.go_to_lower();
         // Go `ExecuteStmt`: a hinted group that does not exist falls back
         // to the session's own group.
         if self.resource_group_exists(&hinted) {
@@ -827,22 +823,44 @@ impl Session {
     /// statement boundary restores it, as Go's `ResetContextOfStmt` does,
     /// including after an execution error.
     ///
+    /// A statement that a binding rewrote first applies the hints it wrote,
+    /// as Go `optimizeNoCache` does.
     pub(crate) fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
         let from_cached_plan = std::mem::take(&mut self.hints_from_cached_plan);
-        let hints = statement_hints(stmt);
+        let own = if from_cached_plan { HintSource::CachedPlan } else { HintSource::Statement };
+        let Some(binding) = self.statement_handles.binding_hints.take() else {
+            return self.apply_hints(stmt, &statement_hints(stmt), own);
+        };
+        if from_cached_plan {
+            return self.apply_hints(stmt, &binding.hints, own);
+        }
+        self.apply_hints(stmt, &binding.replaced, own)?;
+        self.apply_binding_hints(stmt, &binding.hints)
+    }
+
+    /// Go `optimizeNoCache` with a binding: its statement hints apply in
+    /// place of those `stmt`, which it rewrote, wrote; the `SET_VAR`s of both
+    /// hold.
+    pub(crate) fn apply_binding_hints(&mut self, stmt: &Stmt, hints: &tidb_ast::HintList) -> Result<(), DriverError> {
+        self.stmt_hints = tidb_hint::StmtHints::default();
+        self.apply_hints(stmt, hints, HintSource::Binding)
+    }
+
+    /// Applies `hints` as the statement hints of `stmt`.
+    #[inline]
+    fn apply_hints(&mut self, stmt: &Stmt, hints: &tidb_ast::HintList, source: HintSource) -> Result<(), DriverError> {
         if hints.is_empty() {
             return Ok(());
         }
-        self.apply_hints(stmt, &hints, from_cached_plan)
+        self.parse_and_apply_hints(stmt, hints, source)
     }
 
-    /// [`Self::apply_set_var_hints`] of a statement that carries hints.
     #[inline(never)] // seldom run: kept out of its hot caller
-    fn apply_hints(
+    fn parse_and_apply_hints(
         &mut self,
         stmt: &Stmt,
         hints: &tidb_ast::HintList,
-        from_cached_plan: bool,
+        source: HintSource,
     ) -> Result<(), DriverError> {
         let current_database = self.vars.current_db.clone();
         let (mut stmt_hints, _, warnings) = {
@@ -871,10 +889,11 @@ impl Session {
         };
         // Go takes a cached plan's hints from the entry (`StmtHints`), whose
         // parse warned when the plan was built.
-        if !from_cached_plan {
+        if source != HintSource::CachedPlan {
             // Go extracts the hints before it parses them, and an EXPLAIN's
             // target once more for the EXPLAIN itself.
             let extracted = match stmt {
+                _ if source == HintSource::Binding => Vec::new(),
                 Stmt::Admin(admin) => match &**admin {
                     tidb_ast::AdminStmt::Explain(explain) => explain
                         .statement()
@@ -915,7 +934,7 @@ impl Session {
             // deferred tail, which alone runs for a cached plan; each pass
             // warns about a value the variable clamps or refuses.
             let mut applied = false;
-            for _ in 0..if from_cached_plan { 1 } else { 2 } {
+            for _ in 0..if source == HintSource::CachedPlan { 1 } else { 2 } {
                 let result = self.vars.set_system_var_with_old_state_as_ret(&name, value.clone());
                 self.take_var_warnings();
                 match result {
@@ -1004,6 +1023,18 @@ fn add_extra_limit(stmt: &mut Stmt, cap: u64) {
     }
 }
 
+/// Where the statement hints that apply come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HintSource {
+    /// The statement wrote them.
+    Statement,
+    /// Go `Binding.Hint`.
+    Binding,
+    /// Go `PlanCacheValue.StmtHints`, whose parse warned when the plan was
+    /// built.
+    CachedPlan,
+}
+
 /// The AST-owned statement hints Go applies before planning.
 ///
 /// SQL bindings may replace a statement's hints later in optimization; that
@@ -1067,7 +1098,7 @@ pub(crate) fn parse_statement_hints_without_catalog(
 }
 
 #[inline(never)] // seldom run: kept out of its hot caller
-fn parse_hints_without_catalog(hints: &tidb_ast::HintList, current_database: &str) -> tidb_hint::StmtHints {
+pub(crate) fn parse_hints_without_catalog(hints: &tidb_ast::HintList, current_database: &str) -> tidb_hint::StmtHints {
     let mut set_var_checker = set_var_hint_checker;
     let mut hypo_index_checker = |_database: &str, _table: &str, _column: &str| {
         Err("hypothetical-index metadata is unavailable in this hint consumer".to_owned())

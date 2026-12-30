@@ -32,7 +32,7 @@ use tikv_client::kv::{ReplicaReadConfig, ReplicaReadType};
 use tikv_client::StoreAddr;
 
 use super::log_fields::{
-    build_exceeds_bound_diag_fields, format_ranges, int, key_field, lock_info, log_out_of_bound_location,
+    build_exceeds_bound_diag_fields, format_ranges, int, key_field, lock_info_text, log_out_of_bound_location,
     range_issues_field, region_error_text, region_of, stack, task_text, time_cop_task_text, uint,
     MAX_EXCEEDS_BOUND_RETRIES,
 };
@@ -1164,7 +1164,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 },
             ))));
         } else if tidb_logutil::bg_logger().enabled(tidb_log::Level::Debug) {
-            tidb_logutil::bg_logger().debug("coprocessor encounters lock", &[tidb_log::Field::string("lock", lock_info(lock))]);
+            tidb_logutil::bg_logger().debug("coprocessor encounters lock", &[tidb_log::Field::string("lock", lock_info_text(lock))]);
         }
         let locks = if lock.shared_lock_infos.is_empty() {
             vec![lock.clone()]

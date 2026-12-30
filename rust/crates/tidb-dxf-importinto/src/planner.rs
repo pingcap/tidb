@@ -157,7 +157,7 @@ impl LogicalPlan {
         if !ctx.global_sort {
             return Ok(());
         }
-        let store = get_sort_store(&ctx.ctx, &self.plan)?;
+        let store = sort_store(&ctx.ctx, &self.plan)?;
         let step = tidb_dxf::step_2_str(&tidb_dxf::IMPORT_INTO, ctx.next_task_step);
         for (i, spec) in specs.iter_mut().enumerate() {
             let path = tidb_ingestor_globalsort::plan_meta_path(ctx.task_id, &step, i + 1);
@@ -190,7 +190,7 @@ impl LogicalPlan {
 }
 
 /// Go `importer.GetSortStore`.
-pub(crate) fn get_sort_store(ctx: &tidb_gocontext::Context, plan: &Plan) -> Result<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>, Error> {
+pub(crate) fn sort_store(ctx: &tidb_gocontext::Context, plan: &Plan) -> Result<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>, Error> {
     tidb_executor_importer::get_sort_store(ctx, &plan.cloud_storage_uri).map_err(crate::driver)
 }
 
@@ -364,7 +364,7 @@ fn read_prepared_chunk_map(
     plan: &tidb_executor_importer::Plan,
     external_path: &str,
 ) -> Result<BTreeMap<i32, Vec<Chunk>>, Error> {
-    let store = get_sort_store(ctx, plan)?;
+    let store = sort_store(ctx, plan)?;
     let mut meta = crate::proto::PreparedMeta { external_path: external_path.to_owned(), ..Default::default() };
     let result = meta.read_external(ctx, store.as_ref());
     store.close();
@@ -442,7 +442,7 @@ fn previous<'a>(ctx: &'a PlanCtx<'_>, step: Step) -> &'a [Vec<u8>] {
 /// Go `generateMergeSortSpecs`: the groups that overlap too much, their
 /// data files divided by `DivideMergeSortDataFiles`.
 fn generate_merge_sort_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<StepSpec>, Error> {
-    let store = get_sort_store(&ctx.ctx, &p.plan)?;
+    let store = sort_store(&ctx.ctx, &p.plan)?;
     let kv_metas = get_sorted_kv_metas_of_encode_step(&ctx.ctx, previous(ctx, get_step_of_encode(&p.plan)), store.as_ref())?;
     let mut summary = StepSummary::default();
     let mut result = Vec::new();
@@ -514,7 +514,7 @@ fn get_sorted_kv_metas_for_ingest(
 
 /// Go `generateWriteIngestSpecs`.
 fn generate_write_ingest_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<StepSpec>, Error> {
-    let store = get_sort_store(&ctx.ctx, &p.plan)?;
+    let store = sort_store(&ctx.ctx, &p.plan)?;
     let kv_metas = get_sorted_kv_metas_for_ingest(ctx, p, store.as_ref())?;
     // Go `planCtx.Store.CurrentVersion`.
     let import_store = crate::import_store_of(ctx.store.as_deref())?;
@@ -668,7 +668,7 @@ fn get_range_splitter(
 
 /// Go `generateCollectConflictsSpecs`: no subtask when nothing conflicted.
 fn generate_collect_conflicts_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<StepSpec>, Error> {
-    let store = get_sort_store(&ctx.ctx, &p.plan)?;
+    let store = sort_store(&ctx.ctx, &p.plan)?;
     let infos = collect_conflict_infos(ctx, store.as_ref(), get_step_of_encode(&p.plan))?;
     p.summary.set(StepSummary { row_cnt: total_conflicts(&infos), ..StepSummary::default() });
     if infos.infos().is_empty() {
@@ -685,7 +685,7 @@ fn generate_collect_conflicts_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Resul
 
 /// Go `generateConflictResolutionSpecs`.
 fn generate_conflict_resolution_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<StepSpec>, Error> {
-    let store = get_sort_store(&ctx.ctx, &p.plan)?;
+    let store = sort_store(&ctx.ctx, &p.plan)?;
     let infos = collect_conflict_infos(ctx, store.as_ref(), get_step_of_encode(&p.plan))?;
     p.summary.set(StepSummary { row_cnt: total_conflicts(&infos), ..StepSummary::default() });
     if infos.infos().is_empty() {
@@ -830,7 +830,7 @@ mod tests {
             },
             ..LogicalPlan::default()
         };
-        let store = get_sort_store(&plan_ctx.ctx, &p.plan).unwrap();
+        let store = sort_store(&plan_ctx.ctx, &p.plan).unwrap();
 
         let specs = generate_merge_sort_specs(&plan_ctx, &p).unwrap();
         assert!(specs.is_empty());

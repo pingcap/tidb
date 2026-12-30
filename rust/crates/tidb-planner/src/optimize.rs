@@ -1176,6 +1176,17 @@ pub trait PlannerBindingContext: BindingMatchContext {
     fn append_binding_warning(&mut self, message: String);
 }
 
+/// The statement hints of a statement that a binding rewrote. Go
+/// `optimizeNoCache` applies both, one after the other.
+#[derive(Clone, Debug)]
+pub struct BindingHints {
+    /// Go `originStmtHints`' source: the hints the statement wrote, which the
+    /// binding's replace.
+    pub replaced: tidb_ast::HintList,
+    /// Go `binding.Hint.GetStmtHints()`.
+    pub hints: tidb_ast::HintList,
+}
+
 /// How far the statement of a [`SqlBinding`] got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindingPlan {
@@ -1196,14 +1207,28 @@ pub struct SqlBinding {
     /// the plan cache.
     pub statement: Option<Stmt>,
     plan: std::cell::Cell<BindingPlan>,
+    /// Go `Binding.Hint`.
+    hints: tidb_hint::HintsSet,
     /// Go `Binding.BindSQL`.
     pub bind_sql: String,
-    /// Go `originStmtHints.QueryHasHints`: the statement wrote hints of its
-    /// own, which the binding's replace.
-    replaces_hints: bool,
+    /// [`BindingHints::replaced`].
+    replaced_hints: tidb_ast::HintList,
+    /// Go `containUsePlanCacheHintInSQLOrBinding`.
+    uses_plan_cache_hint: bool,
 }
 
 impl SqlBinding {
+    /// The statement hints of the statement this binding rewrote.
+    #[must_use]
+    pub fn stmt_hints(&self) -> BindingHints {
+        BindingHints { replaced: self.replaced_hints.clone(), hints: self.hints.get_stmt_hints() }
+    }
+
+    /// This binding, unless the statement keeps its own hints.
+    fn rewrites(&self) -> Option<&Self> {
+        (self.plan.get() != BindingPlan::KeyOnly).then_some(self)
+    }
+
     /// Whether the statement is still to be planned with the binding's hints.
     #[must_use]
     pub fn pending(&self) -> bool {
@@ -1236,8 +1261,10 @@ impl SqlBinding {
             Self {
                 statement: None,
                 plan: std::cell::Cell::new(BindingPlan::Pending),
+                hints: self.hints.clone(),
                 bind_sql: self.bind_sql.clone(),
-                replaces_hints: self.replaces_hints,
+                replaced_hints: self.replaced_hints.clone(),
+                uses_plan_cache_hint: self.uses_plan_cache_hint,
             }
         })
     }
@@ -1276,7 +1303,7 @@ impl SqlBinding {
     /// it replaced.
     #[must_use]
     pub fn replaced_hints_warning(&self) -> Option<String> {
-        (self.pending() && self.replaces_hints).then(|| {
+        (self.pending() && !self.replaced_hints.is_empty()).then(|| {
             format!(
                 "The system ignores the hints in the current query and uses the hints \
                  specified in the bindSQL: {}",
@@ -1306,16 +1333,27 @@ pub fn bind_sql_binding<C: PlannerBindingContext + ?Sized>(
     let matched = binding::match_sql_binding_core(ctx, stmt);
     ctx.set_binding_match_duration(begin_binding_match.elapsed());
     let (hints, bind_sql) = matched?;
+    let mut binding = SqlBinding {
+        statement: None,
+        plan: std::cell::Cell::new(BindingPlan::KeyOnly),
+        uses_plan_cache_hint: tidb_hint::contain_table_hint_in_stmt_node(stmt, "use_plan_cache")
+            || hints.contain_table_hint("use_plan_cache"),
+        hints,
+        bind_sql,
+        replaced_hints: Default::default(),
+    };
     if takes_point_plan(ctx) {
-        return Some(SqlBinding { statement: None, plan: std::cell::Cell::new(BindingPlan::KeyOnly), bind_sql, replaces_hints: false });
+        return Some(binding);
     }
     let mut bound = stmt.clone();
-    binding::bind_hints(&mut bound, &hints);
+    binding::bind_hints(&mut bound, &binding.hints);
     for warning in filter_sem_restricted_hints(&mut bound) {
         ctx.append_binding_warning(warning);
     }
-    let replaces_hints = !tidb_hint::extract_table_hints_from_stmt_node(stmt).0.is_empty();
-    Some(SqlBinding { statement: Some(bound), plan: std::cell::Cell::new(BindingPlan::Pending), bind_sql, replaces_hints })
+    binding.statement = Some(bound);
+    binding.plan.set(BindingPlan::Pending);
+    binding.replaced_hints = tidb_hint::stmt_node_table_hints(stmt).into_owned();
+    Some(binding)
 }
 
 /// Go `hint.RegisterRestrictedHintChecker(semv2.IsRestrictedHint)`
@@ -1443,12 +1481,8 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
     fn point_plan_key_value(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>;
     /// The session's physical plan cache (Go `GetSessionPlanCache`).
     fn plan_cache_rebuild(&self) -> &crate::plan_cache::SessionPlanCache;
-    /// The statement's hints, parsed without catalog metadata.
-    fn parse_statement_hints_without_catalog(
-        &self,
-        stmt: &Stmt,
-        current_database: &str,
-    ) -> tidb_hint::StmtHints;
+    /// Go `ParseStmtHints` of `hints`, without catalog metadata.
+    fn parse_hints_without_catalog(&self, hints: &tidb_ast::HintList) -> tidb_hint::StmtHints;
     /// [`crate::preprocess::schema_read_only_checker`] under this session.
     ///
     /// # Errors
@@ -1495,13 +1529,13 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
     /// under.
     fn prepared_miss_statement_context(&self, statement: &Stmt) -> StmtContext;
     /// Go `optimizeNoCache`'s start for the prepared `statement` it plans:
-    /// the statement's hints apply, its `SET_VAR`s included. Answers their
-    /// warnings.
+    /// the statement's hints apply, then those of the binding that rewrote it,
+    /// their `SET_VAR`s included. Answers their warnings.
     ///
     /// # Errors
     ///
     /// When the catalog is unavailable.
-    fn apply_hints_of_new_plan(&mut self, statement: &Stmt) -> Result<Vec<tidb_context::SqlWarn>, DriverError>;
+    fn apply_hints_of_new_plan(&mut self, statement: &Stmt, binding_hints: Option<&BindingHints>) -> Result<Vec<tidb_context::SqlWarn>, DriverError>;
     /// Go `TryAddExtraLimit`: `statement` with the `LIMIT` that
     /// `sql_select_limit` adds.
     fn with_extra_limit<'a>(&self, statement: &'a Stmt) -> std::borrow::Cow<'a, Stmt>;
@@ -1511,39 +1545,39 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         catalog: &'a tidb_infoschema::SessionExtendedInfoSchema,
     ) -> Box<dyn PlanningHooks + 'a>;
 
-    /// Why Go's prepared plan cache refuses this EXECUTE, as its warning
-    /// names it: the `hint_only` strategy without `use_plan_cache()`
-    /// (`GetPlanFromPlanCache`), or an `ignore_plan_cache()` hint from the
-    /// statement or from its matched binding (`Optimize`).
-    #[must_use]
-    fn prepared_plan_cache_refusal(
-        &self,
-        original: &Stmt,
-        effective: &Stmt,
-    ) -> Option<&'static str> {
-        if !self.get_session_vars().enable_prepared_plan_cache() {
-            return None;
+    /// Go's `hint_only` strategy: whether neither `statement` nor the binding
+    /// it matched holds `use_plan_cache()`.
+    fn hint_only_refuses_plan_cache(&self, statement: &Stmt, binding: Option<&SqlBinding>) -> bool {
+        self.get_session_vars().plan_cache_strategy_is_hint_only()
+            && !match binding {
+                Some(binding) => binding.uses_plan_cache_hint,
+                None => tidb_hint::contain_table_hint_in_stmt_node(statement, "use_plan_cache"),
+            }
+    }
+
+    /// Go `optimizeNoCache`'s `SetSkipPlanCache` for an `ignore_plan_cache()`
+    /// of the statement as it was written, or of the binding that rewrote it
+    /// to `statement`.
+    fn ignore_plan_cache_hint(&self, statement: &Stmt, binding: Option<&SqlBinding>) -> Option<&'static str> {
+        let ignores = |hints: &tidb_ast::HintList| {
+            !hints.is_empty() && self.parse_hints_without_catalog(hints).ignore_plan_cache
+        };
+        let in_query = "ignore_plan_cache hint used in SQL query";
+        match binding.and_then(SqlBinding::rewrites) {
+            Some(binding) if ignores(&binding.replaced_hints) => Some(in_query),
+            Some(binding) => ignores(&binding.stmt_hints().hints).then_some("ignore_plan_cache hint used in SQL binding"),
+            None => ignores(&tidb_hint::stmt_node_table_hints(statement)).then_some(in_query),
         }
-        let hints = self.parse_statement_hints_without_catalog(
-            effective,
-            self.get_session_vars().current_db.as_str(),
-        );
-        let hint_only = self.get_session_vars().plan_cache_strategy_is_hint_only();
-        if hint_only && !hints.use_plan_cache {
+    }
+
+    /// Why Go's prepared plan cache refuses this EXECUTE, as its warning
+    /// names it.
+    #[must_use]
+    fn prepared_plan_cache_refusal(&self, statement: &Stmt, binding: Option<&SqlBinding>) -> Option<&'static str> {
+        if self.hint_only_refuses_plan_cache(statement, binding) {
             return Some("plan cache strategy is hint_only and use_plan_cache hint is absent");
         }
-        if !hints.ignore_plan_cache {
-            return None;
-        }
-        let own = self.parse_statement_hints_without_catalog(
-            original,
-            self.get_session_vars().current_db.as_str(),
-        );
-        Some(if own.ignore_plan_cache {
-            "ignore_plan_cache hint used in SQL query"
-        } else {
-            "ignore_plan_cache hint used in SQL binding"
-        })
+        self.ignore_plan_cache_hint(statement, binding)
     }
 
     /// Go `GetPlanFromPlanCache` for an EXECUTE of `plan` with `values` over
@@ -1654,14 +1688,15 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         binding: Option<&SqlBinding>,
         non_prepared: Option<bool>,
     ) -> Result<Option<crate::plan_cache::PlanCacheExecution>, crate::plan_cache::GenerateNewPlanError> {
-        let generated = self.optimize_for_plan_cache(plan, values, environment, statement, non_prepared);
+        let binding_hints = binding.and_then(SqlBinding::rewrites).map(SqlBinding::stmt_hints);
+        let generated = self.optimize_for_plan_cache(plan, values, environment, statement, binding_hints.as_ref(), non_prepared);
         let (failure, binding) = match (generated, binding.filter(|binding| binding.pending())) {
             (Err(failure), Some(binding)) => (failure, binding),
             (generated, _) => return generated,
         };
         let mut warnings = failure.warnings;
         warnings.extend(binding.fail(&failure.error));
-        match self.optimize_for_plan_cache(plan, values, environment, plan.statement(), non_prepared) {
+        match self.optimize_for_plan_cache(plan, values, environment, plan.statement(), None, non_prepared) {
             Ok(Some(execution)) => {
                 execution.prepend_planning_warnings(warnings);
                 Ok(Some(execution))
@@ -1681,7 +1716,8 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         }
     }
 
-    /// [`Self::generate_new_plan`] over `statement` alone.
+    /// [`Self::generate_new_plan`] over `statement` alone, under
+    /// `binding_hints` when a binding rewrote it.
     ///
     /// # Errors
     /// The optimizer's.
@@ -1691,6 +1727,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         values: &[tidb_datatype::Datum],
         environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
         statement: &Stmt,
+        binding_hints: Option<&BindingHints>,
         non_prepared: Option<bool>,
     ) -> Result<Option<crate::plan_cache::PlanCacheExecution>, crate::plan_cache::GenerateNewPlanError> {
         // The cache key holds the session's own variables; the new plan is
@@ -1699,7 +1736,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         let mut hint_warnings = match non_prepared {
             Some(_) => Vec::new(),
             None => self
-                .apply_hints_of_new_plan(statement)
+                .apply_hints_of_new_plan(statement, binding_hints)
                 .map_err(|error| crate::plan_cache::GenerateNewPlanError { error, warnings: Vec::new() })?,
         };
         let limited = match non_prepared {
@@ -1730,6 +1767,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
             &crate::plan_cache_utils::plan_cache_dirty_tables(self),
             environment,
             &limited,
+            binding_hints,
         )
         .map_err(|error| {
             planner_context.drain_fold_warnings();
@@ -1820,7 +1858,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         always_warn: bool,
     ) -> Result<Option<(crate::plan_cache::PlanCacheExecution, NonPreparedPrivileges)>, DriverError>
     {
-        if !self.non_prepared_plan_cache_allowed(effective_statement) {
+        if !self.non_prepared_plan_cache_allowed(effective_statement, binding) {
             return Ok(None);
         }
         let lookup_start = tidb_goruntime::time::Instant::now();
@@ -1910,15 +1948,8 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
             .system_bool("tidb_enable_non_prepared_plan_cache", false)
     }
 
-    /// Go `getPlanFromNonPreparedPlanCache`'s strategy gate: `hint_only`
-    /// admits only a statement carrying `use_plan_cache()`.
-    fn non_prepared_hint_only_refuses(&self, statement: &Stmt) -> bool {
-        let hint_only = self.get_session_vars().plan_cache_strategy_is_hint_only();
-        hint_only && !tidb_hint::contain_table_hint_in_stmt_node(statement, "use_plan_cache")
-    }
-
     /// Whether the statement may use the non-prepared cache now.
-    fn non_prepared_plan_cache_allowed(&self, statement: &Stmt) -> bool {
+    fn non_prepared_plan_cache_allowed(&self, statement: &Stmt, binding: Option<&SqlBinding>) -> bool {
         // Go `getPlanFromNonPreparedPlanCache`: inside a multi-statement
         // query, prebuilt plans contain literal values and must not be
         // cached under a parameterized SQL key. A nil plan leaves normal
@@ -1932,15 +1963,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         {
             return false;
         }
-        let hints = self.parse_statement_hints_without_catalog(
-            statement,
-            self.get_session_vars().current_db.as_str(),
-        );
-        if hints.ignore_plan_cache {
-            return false;
-        }
-        let hint_only = self.get_session_vars().plan_cache_strategy_is_hint_only();
-        !hint_only || hints.use_plan_cache
+        !self.hint_only_refuses_plan_cache(statement, binding) && self.ignore_plan_cache_hint(statement, binding).is_none()
     }
 }
 

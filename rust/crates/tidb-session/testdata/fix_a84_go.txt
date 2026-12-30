@@ -1,0 +1,127 @@
+## test_statement_hints_of_a_binding
+create table t (a int, b int, key(a));
+insert into t values (1,1),(2,2);
+create table d (a int, b varchar(20));
+create session binding for select a, 1/3 from t where a in (select b from t) using select a, 1/3 from t where a in (select /*+ set_var(div_precision_increment=9) */ b from t);
+select a, 1/3 from t where a in (select b from t);
+=> RS 1|0.3333;2|0.3333
+select @@last_plan_from_binding;
+=> RS 1
+create session binding for select a, 1/3 from t where b > 0 union all select b, 1/3 from t where b > 0 using select a, 1/3 from t where b > 0 union all select /*+ set_var(div_precision_increment=9) */ b, 1/3 from t where b > 0;
+select a, 1/3 from t where b > 0 union all select b, 1/3 from t where b > 0;
+=> RS 1|0.3333;1|0.3333;2|0.3333;2|0.3333
+show warnings;
+=> RS 
+select @@last_plan_from_binding;
+=> RS 0
+create session binding for insert into d select a, 1/3 from t where b > 0 using insert into d select /*+ set_var(div_precision_increment=9) */ a, 1/3 from t where b > 0;
+insert into d select a, 1/3 from t where b > 0;
+show warnings;
+=> RS Warning|3637|Variable 'div_precision_increment' might not be affected by SET_VAR hint.
+select * from d;
+=> RS 1|0.333333333;2|0.333333333
+delete from d;
+select 1/3;
+=> RS 0.3333
+## test_statement_hints_of_a_prepared_binding
+create table t (a int, b int, key(a));
+insert into t values (1,1),(2,2);
+create table d (a int, b varchar(20));
+create session binding for select a, 1/3 from t where b > 0 union all select b, 1/3 from t where b > 0 using select a, 1/3 from t where b > 0 union all select /*+ set_var(div_precision_increment=9) */ b, 1/3 from t where b > 0;
+create session binding for insert into d select a, 1/3 from t where b > 0 using insert into d select /*+ set_var(div_precision_increment=9) */ a, 1/3 from t where b > 0;
+create session binding for select a, 1/3 from t where a > 0 using select /*+ use_index(t, a) */ a, 1/3 from t where a > 0;
+set @x=0;
+prepare s from 'select a, 1/3 from t where b > ? union all select b, 1/3 from t where b > ?';
+execute s using @x, @x;
+=> RS 1|0.3333;1|0.3333;2|0.3333;2|0.3333
+execute s using @x, @x;
+=> RS 1|0.3333;1|0.3333;2|0.3333;2|0.3333
+select @@last_plan_from_cache, @@last_plan_from_binding;
+=> RS 1|1
+prepare i from 'insert into d select a, 1/3 from t where b > ?';
+execute i using @x;
+show warnings;
+=> RS Warning|3637|Variable 'div_precision_increment' might not be affected by SET_VAR hint.
+execute i using @x;
+show warnings;
+=> RS 
+select @@last_plan_from_cache, @@last_plan_from_binding;
+=> RS 0|0
+select * from d order by a;
+=> RS 1|0.333333333;1|0.333333333;2|0.333333333;2|0.333333333
+prepare o from 'select /*+ set_var(div_precision_increment=9) */ a, 1/3 from t where a > ?';
+execute o using @x;
+=> RS 1|0.333333333;2|0.333333333
+execute o using @x;
+=> RS 1|0.333333333;2|0.333333333
+select @@last_plan_from_cache, @@last_plan_from_binding;
+=> RS 1|1
+select /*+ set_var(div_precision_increment=9) */ a, 1/3 from t where a > 0;
+=> RS 1|0.333333333;2|0.333333333
+set tidb_enable_prepared_plan_cache=0;
+prepare s2 from 'select a, 1/3 from t where b > ? union all select b, 1/3 from t where b > ?';
+execute s2 using @x, @x;
+=> RS 1|0.3333;1|0.3333;2|0.3333;2|0.3333
+execute o using @x;
+=> RS 1|0.333333333;2|0.333333333
+execute i using @x;
+select * from d order by a;
+=> RS 1|0.333333333;1|0.333333333;1|0.333333333;2|0.333333333;2|0.333333333;2|0.333333333
+## test_plan_cache_hints_of_a_statement_and_its_binding
+create table t (a int, b int, key(a));
+insert into t values (1,1),(2,2);
+create session binding for select a from t where a > 0 using select /*+ use_index(t, a) */ a from t where a > 0;
+prepare s from 'select /*+ ignore_plan_cache() */ a from t where a > ?';
+set @x=0;
+execute s using @x;
+=> RS 1;2
+show warnings;
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ use_index(`t` `a`)*/ `a` FROM `test`.`t` WHERE `a` > 0;Warning|1105|skip prepared plan-cache: ignore_plan_cache hint used in SQL query
+execute s using @x;
+=> RS 1;2
+show warnings;
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ use_index(`t` `a`)*/ `a` FROM `test`.`t` WHERE `a` > 0;Warning|1105|skip prepared plan-cache: ignore_plan_cache hint used in SQL query
+select @@last_plan_from_cache, @@last_plan_from_binding;
+=> RS 0|0
+create session binding for select b from t where b in (select a from t where a > 0) using select b from t where b in (select /*+ use_plan_cache() */ a from t where a > 0);
+prepare p from 'select b from t where b in (select a from t where a > ?)';
+prepare q from 'select /*+ use_plan_cache() */ a from t where a > ?';
+set tidb_plan_cache_strategy='hint_only';
+execute p using @x;
+=> RS 1;2
+show warnings;
+=> RS 
+execute p using @x;
+=> RS 1;2
+select @@last_plan_from_cache, @@last_plan_from_binding;
+=> RS 1|1
+execute q using @x;
+=> RS 1;2
+show warnings;
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ use_index(`t` `a`)*/ `a` FROM `test`.`t` WHERE `a` > 0
+execute q using @x;
+=> RS 1;2
+select @@last_plan_from_cache, @@last_plan_from_binding;
+=> RS 1|1
+set tidb_enable_non_prepared_plan_cache=1;
+select b from t where b in (select a from t where a > 0);
+=> RS 1;2
+select b from t where b in (select a from t where a > 0);
+=> RS 1;2
+select @@last_plan_from_cache, @@last_plan_from_binding;
+=> RS 0|1
+select /*+ use_plan_cache() */ a from t where a > 0;
+=> RS 1;2
+select /*+ use_plan_cache() */ a from t where a > 0;
+=> RS 1;2
+select @@last_plan_from_cache, @@last_plan_from_binding;
+=> RS 1|1
+set tidb_plan_cache_strategy=default;
+select /*+ ignore_plan_cache() */ a from t where a > 0;
+=> RS 1;2
+show warnings;
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ use_index(`t` `a`)*/ `a` FROM `test`.`t` WHERE `a` > 0
+select /*+ ignore_plan_cache() */ a from t where a > 0;
+=> RS 1;2
+select @@last_plan_from_cache, @@last_plan_from_binding;
+=> RS 0|1

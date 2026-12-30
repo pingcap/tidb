@@ -168,7 +168,7 @@ pub(crate) fn region_error_text(error: &errorpb::Error) -> String {
 }
 
 /// Go `redact.LockInfo`.
-pub(super) fn lock_info(lock: &tidb_proto::KvrpcLockInfo) -> String {
+pub(super) fn lock_info_text(lock: &tidb_proto::KvrpcLockInfo) -> String {
     fn mask(lock: &mut tidb_proto::KvrpcLockInfo) {
         lock.primary_lock = b"?".to_vec();
         lock.key = b"?".to_vec();

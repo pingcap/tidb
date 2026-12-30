@@ -21,7 +21,7 @@
 
 use std::borrow::Cow;
 
-use super::modify::{binary_json_error, json_document, parse_json_path_expr};
+use super::modify::{binary_json_error, json_document, parse_json_path};
 use crate::coerce::coerce_str;
 use crate::{Datum, EvalError, JsonError};
 use tidb_datatype::{BinaryJSON, BinaryJSONError, EncodedJSONSelection, EvalType, FieldType, JSONPathExpression};
@@ -53,9 +53,9 @@ fn document_path(value: &Datum) -> Result<Option<JSONPathExpression>, EvalError>
         _ => None,
     };
     if let Some(bytes) = bytes {
-        return parse_json_path_expr(&String::from_utf8_lossy(bytes)).map(Some);
+        return parse_json_path(&String::from_utf8_lossy(bytes)).map(Some);
     }
-    coerce_str(value)?.map(|path| parse_json_path_expr(&path)).transpose()
+    coerce_str(value)?.map(|path| parse_json_path(&path)).transpose()
 }
 
 fn exact_document_path(value: &Datum) -> Result<Option<JSONPathExpression>, EvalError> {
@@ -306,7 +306,7 @@ pub(crate) fn json_contains_path_row(
                 }
                 continue;
             }
-            Some(Some(path)) => Some(parse_json_path_expr(&String::from_utf8_lossy(path))?),
+            Some(Some(path)) => Some(parse_json_path(&String::from_utf8_lossy(path))?),
             Some(None) => None,
             None => document_path(&path.eval_arg(ctx, row)?)?,
         };

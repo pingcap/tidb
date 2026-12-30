@@ -3357,18 +3357,18 @@ impl PhysicalTableScan {
             // _tidb_commit_ts is not a real extra column stored in the disk, and it should not bring extra
             // cost, so we exclude it from the cost here.
             let cols = self.tbl_cols.iter().filter(|col| col.id != tidb_model::column::EXTRA_COMMIT_TS_ID);
-            return get_table_avg_row_size(hist, cols, RowSizeStore::TiKv, true, enable_chunk_rpc);
+            return table_avg_row_size(hist, cols, RowSizeStore::TiKv, true, enable_chunk_rpc);
         }
         // If `p.handleCol` is nil, then the schema of tableScan doesn't have handle column.
         // This logic can be ensured in column pruning.
         let store = if self.store_type == tidb_kv::store_type::StoreType::TiFlash { RowSizeStore::TiFlash } else { RowSizeStore::TiDb };
         let cols = self.base.base.schema().into_iter().flat_map(|schema| &schema.columns);
-        get_table_avg_row_size(hist, cols, store, self.handle_cols.is_some(), enable_chunk_rpc)
+        table_avg_row_size(hist, cols, store, self.handle_cols.is_some(), enable_chunk_rpc)
     }
 }
 
 /// Go `cardinality.GetTableAvgRowSize(ctx, coll, cols, storeType, handleInCols)`.
-fn get_table_avg_row_size<'a>(
+fn table_avg_row_size<'a>(
     hist: Option<&tidb_planner_property::stats_info::HistColl>,
     cols: impl Iterator<Item = &'a Column>,
     store: tidb_planner_cardinality::row_size::RowSizeStore,
@@ -3382,7 +3382,7 @@ fn get_table_avg_row_size<'a>(
 }
 
 /// Go `cardinality.GetIndexAvgRowSize(ctx, coll, cols, isUnique)`.
-fn get_index_avg_row_size<'a>(
+fn index_avg_row_size<'a>(
     hist: Option<&tidb_planner_property::stats_info::HistColl>,
     cols: impl Iterator<Item = &'a Column>,
     is_unique: bool,
@@ -3440,7 +3440,7 @@ impl PhysicalIndexScan {
         // If `initSchema` has already appended the handle column in schema, just use schema columns,
         // otherwise, add extra handle column.
         let handle_col = self.pk_is_handle_col.iter().filter(|_| index_columns == schema_cols.len());
-        get_index_avg_row_size(hist, schema_cols.iter().chain(handle_col), unique, enable_chunk_rpc)
+        index_avg_row_size(hist, schema_cols.iter().chain(handle_col), unique, enable_chunk_rpc)
     }
 }
 
@@ -4356,9 +4356,9 @@ impl PhysicalPlan {
         match access_cols {
             None => 0.0,
             Some(PointAccessCols::Row(cols)) => {
-                get_table_avg_row_size(hist, cols.iter(), RowSizeStore::TiKv, true, enable_chunk_rpc)
+                table_avg_row_size(hist, cols.iter(), RowSizeStore::TiKv, true, enable_chunk_rpc)
             }
-            Some(PointAccessCols::Index(cols)) => get_index_avg_row_size(hist, cols.iter(), true, enable_chunk_rpc),
+            Some(PointAccessCols::Index(cols)) => index_avg_row_size(hist, cols.iter(), true, enable_chunk_rpc),
         }
     }
 
