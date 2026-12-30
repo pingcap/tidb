@@ -1765,6 +1765,7 @@ func (b *executorBuilder) buildTrace(v *plannercore.Trace) exec.Executor {
 		builder:      b,
 		format:       v.Format,
 
+		internal:             b.sctx.GetSessionVars().SkipMaskingPolicy(),
 		optimizerTrace:       v.OptimizerTrace,
 		optimizerTraceTarget: v.OptimizerTraceTarget,
 	}
