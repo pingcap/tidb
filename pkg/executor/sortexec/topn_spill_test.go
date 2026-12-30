@@ -16,6 +16,7 @@ package sortexec_test
 
 import (
 	"context"
+	"math"
 	"math/rand"
 	"sync"
 	"testing"
@@ -448,6 +449,33 @@ func TestTopNSpillDisk(t *testing.T) {
 	}
 
 	failpoint.Disable("github.com/pingcap/tidb/pkg/executor/sortexec/SlowSomeWorkers")
+	util.CheckNoLeakFiles(t, testFuncName)
+}
+
+func TestTopNSpillDiskWithHugeLimit(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TempStoragePath = t.TempDir()
+	})
+	testFuncName := util.GetFunctionName()
+
+	sortexec.SetSmallSpillChunkSizeForTest()
+	ctx := mock.NewContext()
+	topNCase := &testutil.SortCase{Rows: totalRowNum, OrderByIdx: []int{0, 1}, Ndvs: []int{0, 0}, Ctx: ctx, FileNamePrefixForTest: testFuncName}
+
+	ctx.GetSessionVars().InitChunkSize = 32
+	ctx.GetSessionVars().MaxChunkSize = 32
+	ctx.GetSessionVars().StmtCtx.MemTracker = memory.NewTracker(memory.LabelForSQLText, -1)
+
+	var count, offset uint64
+	schema := expression.NewSchema(topNCase.Columns()...)
+	dataSource := buildDataSource(topNCase, schema)
+	// The planner clamps the count so that offset+count == math.MaxUint64 for a huge LIMIT.
+	initTopNSpillCase1Params(ctx, dataSource, topNCase, totalRowNum, &count, &offset, nil)
+	count = math.MaxUint64 - offset
+	for range 5 {
+		topNSpillCase1(t, nil, topNCase, schema, dataSource, offset, count)
+	}
 	util.CheckNoLeakFiles(t, testFuncName)
 }
 
