@@ -973,7 +973,7 @@ struct ProcessCoordinator(ProcessRegistry);
 
 impl tidb_infoschema_issyncer::catalog_watch::InfoSchemaCoordinator for ProcessCoordinator {
     fn kill_non_flashback_cluster_conn(&self) {
-        tidb_sessmgr::processinfo::SessionManager::kill_non_flashback_cluster_conn(&self.0);
+        tidb_sessmgr::processinfo::Manager::kill_non_flashback_cluster_conn(&self.0);
     }
 
     fn connection_transaction(
@@ -3053,7 +3053,7 @@ impl Domain {
     }
 
     /// Go `Domain.InfoSyncer().GetSessionManager()`: the node's process registry.
-    pub fn session_manager(&self) -> Arc<dyn tidb_sessmgr::processinfo::SessionManager> {
+    pub fn session_manager(&self) -> Arc<dyn tidb_sessmgr::processinfo::Manager> {
         Arc::new(self.processes.clone())
     }
 }

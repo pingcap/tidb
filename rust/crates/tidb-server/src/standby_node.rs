@@ -161,7 +161,7 @@ pub(crate) fn set_server_standby_controller(controller: Option<Arc<dyn StandbyCo
 pub(crate) struct NodeStandbyServer {
     /// Go `Server.clients`, as a count.
     pub(crate) tracker: Arc<crate::sql_node::ConnectionTracker>,
-    pub(crate) session_manager: Option<Arc<dyn tidb_sessmgr::processinfo::SessionManager>>,
+    pub(crate) session_manager: Option<Arc<dyn tidb_sessmgr::processinfo::Manager>>,
     /// Go `Server.autoIDService`.
     pub(crate) auto_id: Option<Arc<tidb_autoid_service::Service>>,
 }

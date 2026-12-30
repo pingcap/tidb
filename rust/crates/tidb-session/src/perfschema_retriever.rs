@@ -70,11 +70,11 @@ impl PerfSchemaContext for StatementPerfSchema<'_> {
         self.user().map(|(_, host)| host)
     }
 
-    fn session_manager(&self) -> Option<Arc<dyn tidb_sessmgr::processinfo::SessionManager>> {
+    fn session_manager(&self) -> Option<Arc<dyn tidb_sessmgr::processinfo::Manager>> {
         self.retriever
             .registry
             .clone()
-            .map(|registry| Arc::new(registry) as Arc<dyn tidb_sessmgr::processinfo::SessionManager>)
+            .map(|registry| Arc::new(registry) as Arc<dyn tidb_sessmgr::processinfo::Manager>)
     }
 
     fn get_data_from_session_variables(&self) -> Result<Vec<Vec<Datum>>, String> {

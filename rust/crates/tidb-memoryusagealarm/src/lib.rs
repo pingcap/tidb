@@ -38,7 +38,7 @@ use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_memory::format_bytes;
 use tidb_plancodec::decode_binary_plan_for_connection;
-use tidb_sessmgr::processinfo::{zero_time, ProcessInfo, SessionManager};
+use tidb_sessmgr::processinfo::{zero_time, ProcessInfo, Manager};
 
 /// Go `ConfigProvider`: memory usage alarm configuration values.
 pub trait ConfigProvider: Send + Sync {
@@ -114,7 +114,7 @@ pub struct Handle {
     exit: tidb_goruntime::chan::Receiver<()>,
     // The outer option is Go's nil atomic pointer (SetSessionManager was
     // never called); the inner option is a stored nil sessmgr.Manager.
-    sm: tidb_goruntime::sync::Mutex<Option<Option<Arc<dyn SessionManager>>>>,
+    sm: tidb_goruntime::sync::Mutex<Option<Option<Arc<dyn Manager>>>>,
     config_provider: Arc<dyn ConfigProvider>,
 }
 
@@ -132,7 +132,7 @@ impl Handle {
     }
 
     /// Go `Handle.SetSessionManager`.
-    pub fn set_session_manager(&self, sm: Option<Arc<dyn SessionManager>>) -> &Handle {
+    pub fn set_session_manager(&self, sm: Option<Arc<dyn Manager>>) -> &Handle {
         *self
             .sm
             .lock()
@@ -290,7 +290,7 @@ impl MemoryUsageAlarm {
     }
 
     /// Go `memoryUsageAlarm.alarm4ExcessiveMemUsage`.
-    fn alarm4_excessive_mem_usage(&mut self, sm: Option<&dyn SessionManager>) {
+    fn alarm4_excessive_mem_usage(&mut self, sm: Option<&dyn Manager>) {
         if tidb_memory::using_global_mem_arbitration() {
             return;
         }
@@ -377,7 +377,7 @@ impl MemoryUsageAlarm {
         &mut self,
         mem_usage: u64,
         instance_memory_usage: u64,
-        sm: Option<&dyn SessionManager>,
+        sm: Option<&dyn Manager>,
         alarm_reason: AlarmReason,
     ) {
         let component_name = self.config_provider.get_component_name();
@@ -609,7 +609,7 @@ impl MemoryUsageAlarm {
     }
 
     /// Go `memoryUsageAlarm.recordSQL`.
-    fn record_sql(&self, sm: &dyn SessionManager, record_dir: &Path) -> Result<(), String> {
+    fn record_sql(&self, sm: &dyn Manager, record_dir: &Path) -> Result<(), String> {
         let process_info = sm.show_process_list();
         let mut pinfo: Vec<Arc<ProcessInfo>> = process_info
             .into_iter()

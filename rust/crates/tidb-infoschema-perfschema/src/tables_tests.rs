@@ -28,7 +28,7 @@ struct MockSessionManager {
     con_attrs: HashMap<u64, BTreeMap<String, String>>,
 }
 
-impl SessionManager for MockSessionManager {
+impl Manager for MockSessionManager {
     fn show_process_list(&self) -> Vec<Arc<tidb_sessmgr::processinfo::ProcessInfo>> {
         Vec::new()
     }
@@ -43,7 +43,7 @@ impl SessionManager for MockSessionManager {
 
 #[derive(Default)]
 struct MockContext {
-    session_manager: Option<Arc<dyn SessionManager>>,
+    session_manager: Option<Arc<dyn Manager>>,
     warnings: Mutex<Vec<String>>,
 }
 
@@ -60,7 +60,7 @@ impl PerfSchemaContext for MockContext {
     fn client_ip(&self) -> Option<String> {
         Some("127.0.0.1".to_owned())
     }
-    fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {
+    fn session_manager(&self) -> Option<Arc<dyn Manager>> {
         self.session_manager.clone()
     }
     fn get_data_from_session_variables(&self) -> Result<Vec<Vec<Datum>>, String> {

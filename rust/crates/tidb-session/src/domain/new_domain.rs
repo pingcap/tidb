@@ -271,7 +271,7 @@ fn report_min_start_ts<S: StoreClient + 'static>(
     let info_cache = InfoCacheMinTs(Arc::clone(&factory.catalog));
     move || {
         let active = tidb_kv::ACTIVE_START_TS.snapshot();
-        let pl = tidb_sessmgr::processinfo::SessionManager::show_process_list(&processes);
+        let pl = tidb_sessmgr::processinfo::Manager::show_process_list(&processes);
         let internal = processes
             .internal_session_start_ts(|id| tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
         // Go `store.CurrentVersion(kv.GlobalTxnScope)`.

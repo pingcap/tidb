@@ -37,12 +37,12 @@ use std::time::{Duration, Instant};
 
 use tidb_log::{Field, Value};
 use tidb_memoryusagealarm::gen_log_fields;
-use tidb_sessmgr::processinfo::{ProcessInfo, SessionManager};
+use tidb_sessmgr::processinfo::{ProcessInfo, Manager};
 
 /// Go `Handle`: the handler for expensive queries.
 pub struct Handle {
     exit: Mutex<Receiver<()>>,
-    sm: Mutex<Option<Arc<dyn SessionManager>>>,
+    sm: Mutex<Option<Arc<dyn Manager>>>,
 }
 
 /// The log times Go stores on `ProcessInfo`, per connection.
@@ -66,7 +66,7 @@ impl Handle {
     }
 
     /// Go `Handle.SetSessionManager`.
-    pub fn set_session_manager(&self, sm: Arc<dyn SessionManager>) -> &Self {
+    pub fn set_session_manager(&self, sm: Arc<dyn Manager>) -> &Self {
         *self
             .sm
             .lock()
@@ -165,7 +165,7 @@ fn since(info: &ProcessInfo) -> Duration {
 
 /// One tick of Go `Handle.Run` over the process list.
 fn check_processes(
-    sm: &dyn SessionManager,
+    sm: &dyn Manager,
     threshold: u64,
     txn_threshold: u64,
     need_metrics: bool,

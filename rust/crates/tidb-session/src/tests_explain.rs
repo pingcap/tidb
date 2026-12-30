@@ -435,7 +435,7 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
     session.run("INSERT INTO src VALUES (1)").unwrap();
 
     session.run("SELECT * FROM src USE INDEX ()").unwrap();
-    let select_info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
+    let select_info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 41)
         .expect("registered process");
     let select_plan = select_info.brief_binary_plan.get().to_string();
     let select_rows =
@@ -453,12 +453,12 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
     session
         .run("SELECT a FROM src USE INDEX (ia) WHERE a > 0")
         .unwrap();
-    let index_info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
+    let index_info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 41)
         .expect("registered process");
     assert_eq!(index_info.index_names, ["src:ia"]);
 
     session.run("INSERT INTO dst SELECT a FROM src").unwrap();
-    let insert_plan = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
+    let insert_plan = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 41)
         .expect("registered process")
         .brief_binary_plan
         .get()
@@ -6054,7 +6054,7 @@ fn binary_prepared_execution_keeps_plan_detail_out_of_the_process_list() {
     session
         .run("SELECT a FROM src USE INDEX (ia) WHERE a > 0")
         .unwrap();
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 42)
+    let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 42)
         .expect("registered process");
     let kept = tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), "row", false)
         .unwrap();
@@ -6064,7 +6064,7 @@ fn binary_prepared_execution_keeps_plan_detail_out_of_the_process_list() {
     // The span ends with the EXECUTE; an ordinary statement publishes again.
     session.set_binary_prepared_execution(false);
     session.run("SELECT * FROM src USE INDEX ()").unwrap();
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 42)
+    let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 42)
         .expect("registered process");
     assert!(!info.brief_binary_plan.is_empty());
 }
@@ -6080,7 +6080,7 @@ fn the_plan_of_a_connection_keeps_costs_and_cte_numbers() {
     session
         .run("with recursive c as (select 1 n union all select n+1 from c where n<5) select * from c")
         .unwrap();
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 45).unwrap();
+    let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 45).unwrap();
     let rows = |format| {
         tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), format, false)
             .unwrap()
@@ -6115,7 +6115,7 @@ fn the_brief_plan_carries_the_commit_stats_of_an_autocommit_write() {
     session.run("CREATE TABLE brief_commit (a INT PRIMARY KEY, b INT)").unwrap();
     session.run("INSERT INTO brief_commit VALUES (1, 0)").unwrap();
     session.run("UPDATE brief_commit SET b = 1 WHERE a = 1").unwrap();
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 44).unwrap();
+    let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 44).unwrap();
     let rows =
         tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), "row", false)
             .unwrap();
@@ -6162,7 +6162,7 @@ fn prepared_explain_constants_follow_current_parameters() {
                 _ => vec![vec![number_text.as_str(), word]],
             };
             assert_eq!(actual, expected, "{query}");
-            let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 43)
+            let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 43)
                 .unwrap();
             let rows = tidb_plancodec::decode_binary_plan_for_connection(
                 info.brief_binary_plan.get().to_string(),
@@ -6243,7 +6243,7 @@ fn prepared_explain_index_probe_strings_match_go() {
                 row_text(session.run("EXECUTE s USING @x")),
                 vec![vec![word]]
             );
-            let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 44)
+            let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 44)
                 .unwrap();
             let rows = tidb_plancodec::decode_binary_plan_for_connection(
                 info.brief_binary_plan.get().to_string(),

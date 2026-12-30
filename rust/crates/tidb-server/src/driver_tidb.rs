@@ -56,7 +56,7 @@ impl QuerySessionFactory for Domain {
         Some(self.next_conn_id())
     }
 
-    fn session_manager(&self) -> Option<Arc<dyn tidb_sessmgr::processinfo::SessionManager>> {
+    fn session_manager(&self) -> Option<Arc<dyn tidb_sessmgr::processinfo::Manager>> {
         Some(Domain::session_manager(self))
     }
 

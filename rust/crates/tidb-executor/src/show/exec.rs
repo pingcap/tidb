@@ -194,7 +194,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// What the instance-wide `information_schema` readers read of this
     /// session.
     fn viewer_state(&self) -> crate::memtable_reader::ViewerState;
-    /// Go `SessionManager`: this server's process registry.
+    /// Go `sessmgr.Manager`: this server's process registry.
     fn process_registry(&self) -> Option<tidb_sessmgr::ProcessRegistry>;
     /// Go `fetchShowSessionStates` over `EncodeStates`.
     fn fetch_show_session_states(&self) -> Result<Vec<Vec<Datum>>, DriverError>;

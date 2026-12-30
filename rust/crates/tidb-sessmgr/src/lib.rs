@@ -43,7 +43,7 @@ use tidb_memory::Tracker;
 use tidb_txninfo::txn_info::{txn_duration_histogram, txn_status_entering_counter, TxnRunningState};
 pub mod processinfo;
 
-use processinfo::{OOMAlarmVariablesInfo, ProcessInfo, SessionManager};
+use processinfo::{OOMAlarmVariablesInfo, ProcessInfo, Manager};
 
 const MAX_TRANSACTION_STMT_HISTORY: usize = 50;
 
@@ -608,7 +608,7 @@ impl ProcessEntry {
     }
 }
 
-/// Go SessionManager's TLS configuration operation. The server retains the
+/// Go `sessmgr.Manager`'s TLS configuration operation. The server retains the
 /// material/transport owner; SQL supplies only the reload policy.
 pub trait TlsManager: Send + Sync {
     /// Reload certificates and publish the new configuration on success.
@@ -1145,7 +1145,7 @@ impl ProcessRegistry {
         )
     }
 
-    /// Go `Server.KillWithNormalCloseMsg`: [`SessionManager::kill`] that
+    /// Go `Server.KillWithNormalCloseMsg`: [`Manager::kill`] that
     /// also hands a killed connection the reason it counts as normally
     /// closed.
     pub fn kill_with_normal_close_msg(
@@ -1359,7 +1359,7 @@ impl ProcessRegistry {
     }
 }
 
-impl SessionManager for ProcessRegistry {
+impl Manager for ProcessRegistry {
     fn show_process_list(&self) -> Vec<Arc<ProcessInfo>> {
         let ids = self
             .entry_snapshot()
@@ -1396,7 +1396,7 @@ impl SessionManager for ProcessRegistry {
                     .is_flashback_cluster
             });
             if !flashback_cluster {
-                SessionManager::kill(self, id, false, false, false);
+                Manager::kill(self, id, false, false, false);
             }
         }
     }
@@ -2118,7 +2118,7 @@ mod tests {
         let plan = Arc::new(Mutex::new(tidb_stmtctx::ProcessPlanInfo::default()));
         guard.set_process_plan_info(Arc::clone(&plan));
         let queued = || {
-            SessionManager::show_process_list(&registry)
+            Manager::show_process_list(&registry)
                 .iter()
                 .find(|info| info.id == 7)
                 .expect("registered")

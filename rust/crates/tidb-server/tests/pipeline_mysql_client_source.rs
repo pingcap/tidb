@@ -3117,7 +3117,7 @@ fn client_charset_bytes_reach_storage_and_results_like_go() {
 /// them through `ProcessInfo.CursorTracker`.
 fn tracked_cursor_start_ts(processes: &tidb_sessmgr::ProcessRegistry) -> Vec<u64> {
     let mut start_ts = Vec::new();
-    for process in tidb_sessmgr::processinfo::SessionManager::show_process_list(processes) {
+    for process in tidb_sessmgr::processinfo::Manager::show_process_list(processes) {
         if let Some(tracker) = &process.cursor_tracker {
             tracker.range_cursor(|cursor| {
                 start_ts.push(cursor.state().start_ts);
@@ -3283,7 +3283,7 @@ fn lazy_cursor_fetch_detaches_and_tracks_the_cursor_like_go() {
     assert_eq!(cursors.len(), 1, "{cursors:?}");
     assert_ne!(cursors[0], 0);
     // The cursor holds back the reported minimum start TS.
-    let pl = tidb_sessmgr::processinfo::SessionManager::show_process_list(&processes);
+    let pl = tidb_sessmgr::processinfo::Manager::show_process_list(&processes);
     assert!(tidb_domain_infosync::min_start_ts::process_list_min_start_ts_candidates(&pl)
         .contains(&cursors[0]));
     let (rows, status) = fetch_rows(&mut client, &mut reader, statement, 2, &types);

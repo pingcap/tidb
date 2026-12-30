@@ -780,7 +780,7 @@ fn a_running_statements_execution_details_are_on_its_process_row() {
     let watcher = std::thread::spawn({
         let (processes, seen) = (processes.clone(), Arc::clone(&seen));
         move || {
-            use tidb_sessmgr::processinfo::SessionManager as _;
+            use tidb_sessmgr::processinfo::Manager as _;
             for _ in 0..500 {
                 if let Some(details) = processes.get_process_info(2171).and_then(|info| info.stmt_exec_details.clone()) {
                     let fields = details.exec_details().to_zap_fields();
@@ -796,6 +796,6 @@ fn a_running_statements_execution_details_are_on_its_process_row() {
     assert_eq!(sql_kit::q(&mut session, "select sleep(0.5) from running"), [["0"]]);
     watcher.join().unwrap();
     assert!(seen.lock().unwrap().iter().any(|key| key == "request_count"), "{:?}", seen.lock().unwrap());
-    use tidb_sessmgr::processinfo::SessionManager as _;
+    use tidb_sessmgr::processinfo::Manager as _;
     assert!(processes.get_process_info(2171).unwrap().stmt_exec_details.is_none());
 }
