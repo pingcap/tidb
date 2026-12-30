@@ -136,10 +136,7 @@ impl<S: StoreClient> DdlClient<S> {
             |_| None::<fn()>,
         )
         .map_err(|error| error.to_string())?;
-        if let Some(etcd) = &self.etcd {
-            // Go NotifyDDLOwnerByEtcd is best effort; history remains authoritative.
-            let _ = etcd.put(tidb_ddl_util::ADDING_DDL_JOB_NOTIFY_KEY.as_bytes(), b"0");
-        }
+        tidb_ddl_jobsubmit::notify_ddl_owner_by_etcd(ctx, self.etcd.as_deref());
         self.wait_ddl_finished(ctx, specs[0].job.id)
     }
 

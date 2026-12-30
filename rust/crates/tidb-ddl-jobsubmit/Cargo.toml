@@ -20,7 +20,9 @@ tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-filter = { path = "../tidb-filter" }
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-meta = { path = "../tidb-meta" }

@@ -107,11 +107,7 @@ impl<S: tikv_client::PdClient> TikvRegionStore<S> {
         if self.pd_endpoints.is_empty() {
             return Ok(tikv_client::pd_http::RegionInfo::default());
         }
-        let pd_cli = self
-            .store
-            .pd_http_client()
-            .ok_or_else(|| "pd http client unavailable".to_owned())?
-            .with_caller_id("tidb-store-helper");
+        let pd_cli = crate::region_map::try_get_pdhttp_client(self.store.pd_http_client())?;
         self.block_on(pd_cli.get_region_by_id(region_id))
             .map_err(|error| error.to_string())
     }

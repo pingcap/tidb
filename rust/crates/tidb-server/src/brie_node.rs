@@ -500,18 +500,8 @@ impl tidb_br::glue::Session for BrSession {
 
     /// Go `ddl.GetAllDDLJobs`: `mysql.tidb_ddl_job` by job ID.
     fn get_all_ddl_jobs(&self, _: &tidb_gocontext::Context) -> Result<Vec<tidb_model::Job>> {
-        self.exec(
-            "select job_meta from mysql.tidb_ddl_job where 1 order by job_id",
-            &[],
-        )?
-        .iter()
-        .map(|row| {
-            let mut job = tidb_model::Job::default();
-            job.decode(row[0].go_bytes())
-                .map_err(|e| errorf(e.to_string()))?;
-            Ok(job)
-        })
-        .collect()
+        let rows = self.exec(tidb_ddl::ddl_job_scheduler::GET_ALL_DDL_JOBS_SQL, &[])?;
+        tidb_ddl::ddl_job_scheduler::jobs_of_rows(&rows).map_err(sql_error)
     }
 
     fn alter_table_mode(

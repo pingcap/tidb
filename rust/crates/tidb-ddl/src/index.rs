@@ -275,9 +275,7 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
     store: &tidb_kv::driver::tikv_store::TikvStore<S>,
     table_id: i64,
 ) -> Result<i64, String> {
-    let pd_cli = store
-        .pd_http_client()
-        .ok_or_else(|| "pd http client is not available".to_owned())?;
+    let pd_cli = tidb_store_helper::try_get_pdhttp_client(store.pd_http_client())?;
     let (sk, ek) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
     let (start, end) = store.store().keyspace().encode_region_range(&sk, &ek);
     // We use the second region to prevent the influence of the front and back tables.

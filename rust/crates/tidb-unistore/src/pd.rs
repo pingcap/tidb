@@ -31,7 +31,6 @@
 //!   resource groups other than their list, which nothing asks of it (the
 //!   controller's provider is `embedded_resource_groups`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -145,7 +144,6 @@ impl MockKeyspaceManager {
 pub struct PdClient {
     mock_pd: Arc<MockPd>,
     keyspaces: MockKeyspaceManager,
-    external_timestamp: AtomicU64,
 }
 
 /// A GC-state error as client-rust carries PD's: the message, Go's text.
@@ -168,7 +166,6 @@ impl PdClient {
         Ok(Self {
             mock_pd,
             keyspaces,
-            external_timestamp: AtomicU64::new(0),
         })
     }
 
@@ -308,34 +305,12 @@ impl RetryClientTrait for PdClient {
     /// Go `pdClient.SetExternalTimestamp`: never past the current TSO, never
     /// backward; setting the same value again succeeds.
     async fn set_external_timestamp(self: Arc<Self>, new_timestamp: u64) -> Result<()> {
-        let current_tso = self.mock_pd.oracle().get_composed_ts();
-        if new_timestamp > current_tso {
-            return Err(Error::StringError(
-                "external timestamp is greater than global tso".to_owned(),
-            ));
-        }
-        loop {
-            let external = self.external_timestamp.load(Ordering::Acquire);
-            if external > new_timestamp {
-                return Err(Error::StringError(
-                    "cannot decrease the external timestamp".to_owned(),
-                ));
-            } else if external == new_timestamp {
-                return Ok(());
-            }
-            if self
-                .external_timestamp
-                .compare_exchange(external, new_timestamp, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
+        self.mock_pd.set_external_timestamp(new_timestamp).map_err(Error::StringError)
     }
 
     /// Go `pdClient.GetExternalTimestamp`.
     async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
-        Ok(self.external_timestamp.load(Ordering::Acquire))
+        Ok(self.mock_pd.get_external_timestamp())
     }
 
     /// Go `UpdateGCSafePoint`: whether the safe point became `safe_point`.

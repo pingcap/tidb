@@ -207,6 +207,11 @@ pub struct RemoteImportClient<S: tikv_client::PdClient> {
     clients: Mutex<HashMap<u64, ImportSstClient>>,
 }
 impl<S: tikv_client::PdClient> RemoteImportClient<S> {
+    /// Go `local.pdHTTPCli`.
+    fn pd_http_cli(&self) -> Result<tikv_client::pd_http::Client> {
+        self.store.pd_http_client().ok_or_else(|| Error::Other("pd http client is not available".into()))
+    }
+
     /// Go `newImportClientFactory`.
     pub fn new(
         store: tidb_kv::driver::tikv_store::TikvStore<S>,
@@ -300,10 +305,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     }
     /// Go `pdHTTPCli.GetStores`.
     fn stores_info(&self) -> Result<Vec<tikv_client::pd_http::StoreInfo>> {
-        let pd = self
-            .store
-            .pd_http_client()
-            .ok_or_else(|| Error::Other("pd http client is not available".into()))?;
+        let pd = self.pd_http_cli()?;
         let stores = self
             .store
             .block_on(async move { pd.get_stores().await })
@@ -312,10 +314,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     }
     /// Go `pdHTTPCli.GetStore`.
     fn store_info(&self, ctx: &Context, store_id: u64) -> Result<tikv_client::pd_http::StoreInfo> {
-        let pd = self
-            .store
-            .pd_http_client()
-            .ok_or_else(|| Error::Other("pd http client is not available".into()))?;
+        let pd = self.pd_http_cli()?;
         self.store.block_on(under_ctx(ctx, async move {
             pd.get_store(store_id).await.map_err(|e| Error::Source(Arc::new(e)))
         }))

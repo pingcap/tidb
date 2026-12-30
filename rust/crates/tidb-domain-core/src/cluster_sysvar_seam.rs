@@ -44,7 +44,7 @@ use std::sync::Arc;
 use tidb_infoschema_issyncer::reload_signal::{ReloadCounters, ReloadError, ReloadLoop, ReloadWake};
 use std::time::Duration;
 
-use tidb_pd_client::EtcdClient;
+use tidb_pd_client::{EtcdClient, KEY_OP_DEFAULT_RETRY_CNT, SYSVAR_UPDATE_KEY};
 use tidb_domain::global_sysvars::GlobalSysvars;
 
 
@@ -80,7 +80,11 @@ pub trait PendingSysvarChange {
 /// rebuilds its own cache. Both failures are only logged: the rows are already
 /// durable, and every reader's own reload tick still finds them.
 pub fn notify_update_sys_var_cache(notifier: Option<&EtcdClient>, live: &GlobalSysvars) {
-    if let Some(Err(error)) = notifier.map(EtcdClient::notify_sysvar_update) {
+    let notified = notifier.map(|etcd| {
+        let ctx = tidb_gocontext::Context::background();
+        tidb_ddl_util::put_kv_to_etcd(&ctx, etcd, KEY_OP_DEFAULT_RETRY_CNT, SYSVAR_UPDATE_KEY, b"", None)
+    });
+    if let Some(Err(error)) = notified {
         tidb_logutil::bg_logger()
             .warn("notify update sysvar cache failed", &[tidb_logutil::zap_error(error)]);
     }
@@ -187,6 +191,35 @@ mod reloader_tests {
                 Ok(true)
             }),
         )
+    }
+
+    /// The failed etcd puts to `endpoint` that were counted as retryable.
+    fn failed_puts(endpoint: &str) -> f64 {
+        use prometheus::core::Collector as _;
+        let families = tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.collect();
+        let metrics = families.iter().flat_map(|family| family.get_metric());
+        metrics
+            .filter(|metric| metric.get_label().iter().any(|label| label.value().contains(endpoint)))
+            .map(|metric| metric.get_counter().get_value())
+            .sum()
+    }
+
+    /// Go `NotifyUpdateSysVarCache` and `notifyUpdatePrivilege` put their key
+    /// with `PutKVToEtcd`, which tries `KeyOpDefaultRetryCnt` times: one lost
+    /// request leaves no peer waiting for its own tick.
+    #[test]
+    fn announcements_are_retried_as_go_does() {
+        // Two ports without a listener.
+        let ports = [0, 1].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let endpoints = ports.map(|port| port.local_addr().unwrap().to_string());
+        let [sysvars, privileges] =
+            endpoints.each_ref().map(|endpoint| EtcdClient::connect([endpoint], StdDuration::from_millis(200)).unwrap());
+        notify_update_sys_var_cache(Some(&sysvars), &GlobalSysvars::new());
+        crate::cluster_account_seam::notify_privilege_update(
+            Some(&privileges),
+            &crate::cluster_privileges::PrivilegeEvent::default(),
+        );
+        assert_eq!(endpoints.map(|endpoint| failed_puts(&endpoint)), [5.0, 5.0]);
     }
 
     #[test]

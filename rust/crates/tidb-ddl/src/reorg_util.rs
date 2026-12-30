@@ -185,15 +185,15 @@ pub fn get_table_size_by_id<S: tikv_client::PdClient>(
     store: &tidb_kv::driver::tikv_store::TikvStore<S>,
     table: &tidb_model::TableInfo,
 ) -> i64 {
-    let Some(pd_cli) = store.pd_http_client() else {
-        tidb_ddl_logutil::ddl_logger().warn(
-            "failed to get PD HTTP client for calculating table size",
-            &[
-                Field::new("tableID", Value::I64(table.id)),
-                Field::new("error", Value::Str("pd http client unavailable".to_owned())),
-            ],
-        );
-        return 0;
+    let pd_cli = match tidb_store_helper::try_get_pdhttp_client(store.pd_http_client()) {
+        Ok(pd_cli) => pd_cli,
+        Err(error) => {
+            tidb_ddl_logutil::ddl_logger().warn(
+                "failed to get PD HTTP client for calculating table size",
+                &[Field::new("tableID", Value::I64(table.id)), Field::new("error", Value::Str(error))],
+            );
+            return 0;
+        }
     };
     let pids: Vec<i64> = match table.get_partition_info() {
         Some(partition) => partition.read().definitions.snapshot().iter().map(|def| def.id).collect(),

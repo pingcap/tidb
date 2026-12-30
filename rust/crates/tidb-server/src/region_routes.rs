@@ -422,8 +422,7 @@ pub(crate) fn table_response(r: &crate::http_status::Request<'_>, op: TableOp) -
         },
         _ => {
             // Go `handleDiskUsageRequest`: `GetPDRegionStats(ctx, id, false).StorageSize`.
-            let client = tidb_store_helper::try_get_pdhttp_client(store)
-                .ok_or_else(|| tidb_store_helper::PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
+            let client = tidb_store_helper::try_get_pdhttp_client(store.pd_http_client())?;
             let stats = tidb_kv::driver::tikv_store::block_on_pd(tidb_store_helper::get_pd_region_stats(
                 &client,
                 store.keyspace(),

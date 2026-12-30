@@ -38,7 +38,7 @@ use tidb_planner::memtable_predicate_extractor::{
 use tikv_client::pd_http;
 
 use crate::infoschema_reader::{PrivMask, SchemaVisibility};
-use tidb_store_helper::{self as store_helper, PD_HTTP_CLIENT_UNAVAILABLE};
+use tidb_store_helper as store_helper;
 
 fn text(value: &str) -> Datum {
     Datum::Bytes(value.as_bytes().to_vec())
@@ -186,11 +186,7 @@ pub fn data_for_tikv_store_status(
     store: &dyn RegionStore,
     sem_redacts: bool,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    let Some(client) = store_helper::try_get_pdhttp_client(store) else {
-        return Err(DriverError::Exec(crate::ExecError::Eval(
-            crate::EvalError::Unsupported(PD_HTTP_CLIENT_UNAVAILABLE),
-        )));
-    };
+    let client = store_helper::try_get_pdhttp_client(store.pd_http_client()).map_err(|error| plain_error(&error))?;
     let stores_stat =
         tidb_kv::driver::tikv_store::block_on_pd(client.get_stores()).map_err(|error| plain_error(&error))?;
     tikv_store_status_rows_from(&stores_stat, sem_redacts).map_err(|error| plain_error(&error))
@@ -304,8 +300,7 @@ impl ShowPlacementLabelsResultBuilder {
 pub fn fetch_show_placement_labels(
     store: &dyn RegionStore,
 ) -> Result<Vec<Vec<Datum>>, String> {
-    let client = store_helper::try_get_pdhttp_client(store)
-        .ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
+    let client = store_helper::try_get_pdhttp_client(store.pd_http_client())?;
     let stores_stat = tidb_kv::driver::tikv_store::block_on_pd(client.get_stores())?;
     let mut builder = ShowPlacementLabelsResultBuilder::default();
     for row in tikv_store_status_rows_from(&stores_stat, false)? {
@@ -326,8 +321,7 @@ pub fn tikv_region_peers_rows(
     if extractor.skip_request {
         return Ok(Vec::new());
     }
-    let client = store_helper::try_get_pdhttp_client(store)
-        .ok_or_else(|| plain_error(PD_HTTP_CLIENT_UNAVAILABLE))?;
+    let client = store_helper::try_get_pdhttp_client(store.pd_http_client()).map_err(|error| plain_error(&error))?;
     let mut store_map = HashSet::new();
     if extractor.store_ids.is_empty() && extractor.region_ids.is_empty() {
         let regions_info =
@@ -436,8 +430,7 @@ fn get_regions_info_for_table(
 ) -> Result<pd_http::RegionsInfo, String> {
     // Go `getRegionsInfoForSingleTable`.
     let single_table = |table_id: i64| {
-        let client = store_helper::try_get_pdhttp_client(store)
-            .ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
+        let client = store_helper::try_get_pdhttp_client(store.pd_http_client())?;
         store_helper::get_regions_by_table_prefix(&client, store.keyspace(), table_id)
     };
     let mut all_regions_info = single_table(table.id)?;
@@ -463,8 +456,7 @@ pub fn set_data_for_tikv_region_status(
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
     let extractor_table_ids = extractor.map_or(&[][..], |extractor| extractor.tables_id.as_slice());
     let all_regions_info = if extractor_table_ids.is_empty() {
-        let client = store_helper::try_get_pdhttp_client(store)
-            .ok_or_else(|| plain_error(PD_HTTP_CLIENT_UNAVAILABLE))?;
+        let client = store_helper::try_get_pdhttp_client(store.pd_http_client()).map_err(|error| plain_error(&error))?;
         Some(store_helper::get_regions(&client, store.keyspace()).map_err(|error| plain_error(&error))?)
     } else {
         let mut all_regions_info: Option<pd_http::RegionsInfo> = None;
@@ -646,7 +638,7 @@ pub fn tidb_hot_regions_history_rows(
         is_leaders: extractor.is_leaders.clone(),
         hot_region_types: Vec::new(),
     };
-    let client = store.pd_http_client();
+    let client = store_helper::try_get_pdhttp_client(store.pd_http_client());
     let scheme = tidb_store_driver_txn::cluster_http::internal_http_schema(&tidb_store_driver_txn::cluster_http::global_cluster_security());
     let mut results = Vec::new();
     for address in pd_servers {
@@ -654,12 +646,12 @@ pub fn tidb_hot_regions_history_rows(
             let mut request = request.clone();
             request.hot_region_types = vec![typ.clone()];
             let result = match &client {
-                Some(client) => tidb_kv::driver::tikv_store::block_on_pd(
+                Ok(client) => tidb_kv::driver::tikv_store::block_on_pd(
                     client
                         .with_target_url(format!("{scheme}://{address}"))
                         .get_history_hot_regions(&request),
                 ),
-                None => Err(PD_HTTP_CLIENT_UNAVAILABLE.to_owned()),
+                Err(error) => Err(error.clone()),
             };
             match result {
                 Err(error) => append_warning(&error),
@@ -794,7 +786,7 @@ pub fn table_storage_stats_rows(
         }
     }
     // Go `helper.GetPDAddr`: a store without PD addresses fails.
-    let Some(client) = store_helper::try_get_pdhttp_client(store) else {
+    let Ok(client) = store_helper::try_get_pdhttp_client(store.pd_http_client()) else {
         return Err(plain_error("pd unavailable"));
     };
     let mut rows = Vec::new();

@@ -2111,13 +2111,7 @@ where
             self.scheduler.notify();
             return;
         }
-        let Some(etcd) = self.notifier.as_ref() else {
-            return;
-        };
-        if let Err(error) = etcd.put(ADDING_DDL_JOB_NOTIFY_KEY, b"0") {
-            tidb_ddl_logutil::ddl_logger()
-                .info("notify new DDL job failed", &[zap_error(error)]);
-        }
+        tidb_ddl_jobsubmit::notify_ddl_owner_by_etcd(&self.ctx, self.notifier.as_deref());
     }
 
     /// Go `DoDDLJobWrapper`'s wait: the done signal the scheduler closes

@@ -38,16 +38,7 @@ use tidb_model::{DBInfo, GoShared, IndexInfo, PartitionDefinition};
 use tikv_client::pd_http;
 use tikv_client::request::Keyspace;
 
-/// Go `helper.TryGetPDHTTPClient`'s failure for a store without PD.
-pub const PD_HTTP_CLIENT_UNAVAILABLE: &str = "pd http client unavailable";
-
-/// Go `helper.TryGetPDHTTPClient`: the store's PD HTTP client tagged with
-/// the helper's caller ID, `None` for a store without PD.
-pub fn try_get_pdhttp_client(store: &dyn RegionStore) -> Option<pd_http::Client> {
-    store
-        .pd_http_client()
-        .map(|client| client.with_caller_id("tidb-store-helper"))
-}
+pub use tidb_kv::region_map::{try_get_pdhttp_client, PD_HTTP_CLIENT_UNAVAILABLE};
 
 /// Go `kv.Key.PrefixNext`.
 fn prefix_next(key: &[u8]) -> Vec<u8> {
@@ -613,7 +604,7 @@ pub struct HotTableIndex {
 /// Go `Helper.ScrapeHotInfo`: PD's hot regions of one kind, each with the
 /// table or index its range covers.
 pub fn scrape_hot_info(store: &dyn RegionStore, hot_type: HotType, is: &SessionExtendedInfoSchema) -> Result<Vec<HotTableIndex>, String> {
-    let client = try_get_pdhttp_client(store).ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
+    let client = try_get_pdhttp_client(store.pd_http_client())?;
     let region_metrics = fetch_hot_region(&client, hot_type)?;
     fetch_region_table_index(store, &region_metrics, is)
 }

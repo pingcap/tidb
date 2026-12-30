@@ -1232,14 +1232,10 @@ text	binary literal exceeds uint64	2	read: the same text for different jobs
 text	can not set nil value	3	read: the same text for different jobs
 text	can't drop reserved resource group	2	read: the same text for different jobs
 text	can't use directory as log file name	2	read: the same text for different jobs
-text	cannot decrease the external timestamp	3	read: the same text for different jobs
-text	cannot set RU mode and Raw mode options at the same time	2	read: the same text for different jobs
 text	cluster session factory is stopped	4	read: the same text for different jobs
 text	column index is outside the input row	2	read: the same text for different jobs
 text	cross keyspace runtime holderID must not be empty	2	read: the same text for different jobs
 text	encoding/hex: odd length hex string	2	read: the same text for different jobs
-text	etcd-cli put kv failed	3	read: the same text for different jobs
-text	external timestamp is greater than global tso	3	read: the same text for different jobs
 text	failed to create file	3	read: the same text for different jobs
 text	failed to open file	3	read: the same text for different jobs
 text	failed to parse duration	2	read: the same text for different jobs
@@ -1279,20 +1275,14 @@ text	panic in the recoverable goroutine	3	read: the same text for different jobs
 text	partition handle in a row key	2	read: the same text for different jobs
 text	partition processor received an unpartitioned table	2	read: the same text for different jobs
 text	partitioned logical table is absent from the catalog	2	read: the same text for different jobs
-text	pd http client is not available	2	read: the same text for different jobs
-text	pd http client unavailable	3	read: the same text for different jobs
 text	pd-server-timeout can not be 0	2	read: the same text for different jobs
 text	pessimistic lock not found	3	read: the same text for different jobs
-text	please set at least one field(exec_elapsed_time_ms, processed_keys, ru)	2	read: the same text for different jobs
 text	request pd http api failed with status	2	read: the same text for different jobs
-text	resource group name too long	2	read: the same text for different jobs
 text	restricted SQL runs on the session's node	2	read: the same text for different jobs
 text	runtime error: index out of range [0] with length 0	2	read: the same text for different jobs
 text	runtime error: invalid memory address or nil pointer dereference	2	read: the same text for different jobs
 text	scanner iterator is invalid	2	read: the same text for different jobs
-text	select job_meta from mysql.tidb_ddl_job where 1 order by job_id	2	read: the same text for different jobs
 text	select job_meta from mysql.tidb_ddl_job where job_id =	3	read: the same text for different jobs
-text	select min(job_id) from mysql.tidb_ddl_job where job_id >=	2	read: the same text for different jobs
 text	server is running MySQL protocol	2	read: the same text for different jobs
 text	some parameters may be overwritten	2	read: the same text for different jobs
 text	storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints	2	Go writes it in planbuilder.go and in import.go
@@ -1314,9 +1304,6 @@ text	tls: private key does not match public key	2	read: the same text for differ
 text	trying to update GC safe point to a too large value that exceeds the txn safe point, current value	2	read: the same text for different jobs
 text	trying to update gc safe point to a smaller value, current value	2	read: the same text for different jobs
 text	txn-local-latches.capacity can not be 0	2	read: the same text for different jobs
-text	unknown resource group mode	2	read: the same text for different jobs
-text	unknown resource group runaway action	2	read: the same text for different jobs
-text	unknown resource group runaway switch group name	2	read: the same text for different jobs
 text	unsupported [security]spilled-file-encryption-method	2	read: the same text for different jobs
 text	unsupported keyspace identity: codec V2 only supports the numeric keyspace ID	2	read: the same text for different jobs
 text	validate_password globals require a session	2	read: the same text for different jobs

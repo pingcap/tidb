@@ -332,17 +332,13 @@ pub(crate) fn adaptive_anlayze_dist_sql_concurrency(
     if configured > 0 {
         return configured as u64;
     }
-    let Some(pd_cli) = pd_http_client else {
-        tidb_logutil::bg_logger().warn(
-            "fail to TryGetPDHTTPClient",
-            &[tidb_log::Field::new(
-                "error",
-                tidb_log::Value::Str("pd http client unavailable".to_owned()),
-            )],
-        );
-        return concurrency_for_stores(0);
+    let pd_cli = match tidb_store_helper::try_get_pdhttp_client(pd_http_client) {
+        Ok(pd_cli) => pd_cli,
+        Err(error) => {
+            tidb_logutil::bg_logger().warn("fail to TryGetPDHTTPClient", &[tidb_logutil::zap_error(error)]);
+            return concurrency_for_stores(0);
+        }
     };
-    let pd_cli = pd_cli.with_caller_id("tidb-store-helper");
     let count = (|| -> Result<u64, String> {
         let stores_stat = tidb_kv::driver::tikv_store::block_on_pd(async {
             tokio::time::timeout(timeout, pd_cli.get_stores())

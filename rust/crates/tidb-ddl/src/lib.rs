@@ -89,7 +89,10 @@ pub use worker::{executor, ExecutorStore};
 pub use tidb_ddl_jobsubmit::JobSpec as JobWrapper;
 
 /// Go `sysTblMgr`: the system tables read on sessions of the DDL's pool.
-pub(crate) fn sys_tbl_mgr(
+///
+/// # Errors
+/// No node has bound the pool.
+pub fn sys_tbl_mgr(
     source: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
 ) -> Result<tidb_ddl_systable::SystemTableManager, tidb_ddl_systable::SystemTableManagerError> {
     tidb_ddl_build::session_pool::sess_pool_of(source)

@@ -16,7 +16,8 @@ mod security;
 pub use etcd::{
     EtcdClient, EtcdCreateOrGet, EtcdError, EtcdKeyValue, EtcdWatchEvent,
     WatchChan, WatchOptions, WatchResponse, EtcdWatchStats, EtcdWatcher, ETCD_PUT_PATH,
-    ETCD_RANGE_PATH, ETCD_WATCH_PATH, KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL,
+    ETCD_RANGE_PATH, ETCD_WATCH_PATH, KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT,
+    KEY_OP_RETRY_INTERVAL,
     PRIVILEGE_UPDATE_KEY, SYSVAR_UPDATE_KEY,
 };
 pub use model::{PdNodeState, PdStore, PdStoreState};

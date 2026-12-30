@@ -23,7 +23,10 @@ use tidb_jemalloc as _;
 use tidb_model::{AdminCommandOperator, Job, JobState};
 use tidb_terror::TerrorError;
 
+mod etcd;
 pub mod watcher;
+
+pub use etcd::{log_put_kv_failed, put_kv_to_etcd, EtcdPut};
 
 /// Go `DDLOwnerKey`: the ddl owner path that is saved to etcd.
 pub const DDL_OWNER_KEY: &str = "/tidb/ddl/fg/owner";

@@ -371,15 +371,9 @@ fn check_and_set_flashback_cluster_info(
 
     // Go `GetAllDDLJobs`.
     let rows = pool
-        .exec_restricted_sql("select job_meta from mysql.tidb_ddl_job where 1 order by job_id")
+        .exec_restricted_sql(crate::ddl_job_scheduler::GET_ALL_DDL_JOBS_SQL)
         .map_err(DdlPlanError::from_mysql_error)?;
-    let mut jobs = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let mut job = Job::default();
-        job.decode(row[0].go_bytes())
-            .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
-        jobs.push(job);
-    }
+    let jobs = crate::ddl_job_scheduler::jobs_of_rows(&rows).map_err(DdlPlanError::from_mysql_error)?;
     // Other ddl jobs in queue, return error.
     if jobs.len() != 1 {
         let other_job = jobs.iter().find(|job| job.id != job_id).map_or(0, |job| job.id);

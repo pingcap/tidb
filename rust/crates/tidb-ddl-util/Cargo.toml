@@ -17,6 +17,8 @@ workspace = true
 [dependencies]
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-ddl-logutil = { path = "../tidb-ddl-logutil" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-model = { path = "../tidb-model" }
 tidb-terror = { path = "../tidb-terror" }

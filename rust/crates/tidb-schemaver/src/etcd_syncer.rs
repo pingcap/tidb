@@ -56,10 +56,11 @@ use tidb_ddl_logutil::ddl_logger;
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use prometheus::HistogramVec;
 use tidb_domain_serverinfo::serverinfo_syncer::{
-    delete_key_from_etcd, join_host_port, log_put_kv_failed, put_kv_to_etcd, EtcdOps,
+    delete_key_from_etcd, join_host_port, EtcdOps,
 };
 use tidb_log::{Field, Value};
 use tidb_ddl_util::watcher::{EtcdWatch, Watcher};
+use tidb_ddl_util::{log_put_kv_failed, put_kv_to_etcd};
 use tidb_pd_client::{WatchOptions, KEY_OP_RETRY_INTERVAL};
 use tidb_logutil::zap_error;
 use tidb_metrics::ddl::{
@@ -301,6 +302,10 @@ pub fn new_etcd_syncer(etcd: Arc<dyn EtcdWatchOps>, id: &str) -> EtcdSyncer {
 }
 
 impl EtcdSyncer {
+    fn etcd_ops(&self) -> &dyn EtcdOps {
+        self.etcd.as_ref()
+    }
+
     fn load_session(&self) -> Option<Arc<Session>> {
         self.session
             .lock()
@@ -500,7 +505,7 @@ impl Syncer for EtcdSyncer {
             self.global_ver_watcher.watch(ctx, self.etcd.as_ref(), DDL_GLOBAL_SCHEMA_VERSION);
             put_kv_to_etcd(
                 ctx,
-                self.etcd.as_ref(),
+                self.etcd_ops(),
                 KEY_OP_DEFAULT_RETRY_CNT,
                 &self.self_schema_ver_path,
                 INITIAL_VERSION.as_bytes(),
@@ -532,7 +537,7 @@ impl Syncer for EtcdSyncer {
             let (child_ctx, _cancel) = Context::with_timeout(ctx, KEY_OP_DEFAULT_TIMEOUT);
             put_kv_to_etcd(
                 &child_ctx,
-                self.etcd.as_ref(),
+                self.etcd_ops(),
                 PUT_KEY_RETRY_UNLIMITED,
                 &self.self_schema_ver_path,
                 INITIAL_VERSION.as_bytes(),
@@ -566,7 +571,7 @@ impl Syncer for EtcdSyncer {
             } else {
                 let lease = self.load_session().map(|session| session.lease());
                 let path = &self.self_schema_ver_path;
-                put_kv_to_etcd(ctx, self.etcd.as_ref(), PUT_KEY_RETRY_UNLIMITED, path, ver.as_bytes(), lease)
+                put_kv_to_etcd(ctx, self.etcd_ops(), PUT_KEY_RETRY_UNLIMITED, path, ver.as_bytes(), lease)
             }
         })
     }
@@ -576,7 +581,7 @@ impl Syncer for EtcdSyncer {
         observed(&DDL_OWNER_HANDLE_SYNCER_DURATION, &[OWNER_UPDATE_GLOBAL_VERSION], || {
             put_kv_to_etcd(
                 ctx,
-                self.etcd.as_ref(),
+                self.etcd_ops(),
                 PUT_KEY_RETRY_UNLIMITED,
                 DDL_GLOBAL_SCHEMA_VERSION,
                 version.to_string().as_bytes(),
@@ -1774,7 +1779,7 @@ mod tests {
             let etcd = etcd.clone();
             let ctx = ctx.clone();
             handles.push(std::thread::spawn(move || {
-                put_kv_to_etcd(&ctx, &etcd, 1, "testKey", b"5", None)
+                put_kv_to_etcd(&ctx, &etcd as &dyn EtcdOps, 1, "testKey", b"5", None)
             }));
         }
         for handle in handles {

@@ -26,7 +26,6 @@ use tidb_ast::{
     ResourceGroupRunawayOption, ResourceGroupRunawayRule,
 };
 use tidb_config_configtypes::parse_duration;
-use tidb_ddl_resourcegroup::MAX_GROUP_NAME_LENGTH;
 use tidb_driver_error::DriverError;
 use tidb_terror::MysqlError;
 use tidb_hack::GoToLower;
@@ -206,46 +205,11 @@ fn set_direct_resource_group_background_option(
     Ok(())
 }
 
-/// Go `checkResourceGroupValidation`: `resourcegroup.NewGroupFromOptions`'
-/// refusals for the options this tier builds.
+/// Go `checkResourceGroupValidation`.
 fn check_resource_group_validation(group: &ResourceGroupInfo) -> Result<(), DriverError> {
-    let Some(settings) = &group.settings else {
-        return Err(plain_error("invalid group settings"));
-    };
-    if group.name.lowercase().len() > MAX_GROUP_NAME_LENGTH {
-        return Err(plain_error("resource group name too long"));
-    }
-    if let Some(runaway) = &settings.runaway {
-        let runaway = runaway.read();
-        if runaway.exec_elapsed_time_ms == 0
-            && runaway.processed_keys == 0
-            && runaway.request_unit == 0
-        {
-            return Err(plain_error(
-                "please set at least one field(exec_elapsed_time_ms, processed_keys, ru)",
-            ));
-        }
-        if runaway.action == RunawayAction::NONE {
-            return Err(plain_error("unknown resource group runaway action"));
-        }
-        if runaway.action == RunawayAction::SWITCH_GROUP && runaway.switch_group_name.is_empty() {
-            return Err(plain_error(
-                "unknown resource group runaway switch group name",
-            ));
-        }
-    }
-    if settings.ru_rate > 0 {
-        if !settings.cpu_limiter.is_empty()
-            || !settings.io_read_bandwidth.is_empty()
-            || !settings.io_write_bandwidth.is_empty()
-        {
-            return Err(plain_error(
-                "cannot set RU mode and Raw mode options at the same time",
-            ));
-        }
-        return Ok(());
-    }
-    Err(plain_error("unknown resource group mode"))
+    tidb_ddl_resourcegroup::new_group_from_options(group.name.lowercase(), group.settings.as_deref())
+        .map(drop)
+        .map_err(|error| plain_error(&error.to_string()))
 }
 
 impl Session {

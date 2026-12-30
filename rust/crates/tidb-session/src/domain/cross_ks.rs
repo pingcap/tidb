@@ -275,7 +275,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             server_state,
             min_job_id: min_job_id.clone(),
             etcd,
-            ddl_pool,
+            ddl_pool: Arc::clone(&ddl_pool),
         };
         let mut run_min_job_id = true;
         tidb_failpoint::inject_call(
@@ -285,18 +285,9 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         if run_min_job_id {
             let (stop, stopped) = tidb_goruntime::chan::unbounded();
             workers.min_job_stop = Some(stop);
-            let min_job_pool = pool.clone();
+            let sys_tbl_mgr = tidb_ddl::sys_tbl_mgr(&*ddl_pool).map_err(|error| error.to_string())?;
             workers.min_job_thread=Some(tidb_goruntime::proc::spawn_thread(std::thread::Builder::new().name("cross-ks-min-job-id".into()), move || {
-            min_job_id.start(&stopped,|previous| {
-                let session=min_job_pool.get().map_err(|error|error.to_string())?;
-                let result=session.with_session_context(|context| -> tidb_syssession::Result<i64> {
-                    let sql=format!("select min(job_id) from mysql.tidb_ddl_job where job_id >= {previous}");
-                    let rows=tidb_domain_core::sys_session::exec_sql(context,"ddl",&sql,&[]).map_err(tidb_syssession::SysSessionError::new)?;
-                    Ok(rows.first().and_then(|row|row.first()).map_or(0,tidb_datatype::Datum::get_int64))
-                });
-                min_job_pool.put(&session);
-                result.map_err(|error|error.to_string())
-            });
+                min_job_id.start(&stopped, |previous| tidb_ddl_systable::Manager::get_min_job_id(&sys_tbl_mgr, previous));
         }).map_err(|error|error.to_string())?);
         }
         let global_vars = resources.global_vars.clone();

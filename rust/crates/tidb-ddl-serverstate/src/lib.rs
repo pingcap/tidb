@@ -27,7 +27,7 @@ use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tidb_metrics::ddl::{
-    DDL_DEPLOY_SYNCER_DURATION, DDL_OWNER_HANDLE_SYNCER_DURATION, RETRYABLE_ERROR_COUNT, STATE_SYNCER_INIT,
+    DDL_DEPLOY_SYNCER_DURATION, DDL_OWNER_HANDLE_SYNCER_DURATION, STATE_SYNCER_INIT,
     UPDATE_GLOBAL_STATE,
 };
 use tidb_metrics::ret_label;
@@ -51,9 +51,7 @@ pub const STATE_NORMAL_RUNNING: &str = "";
 
 const KEY_OP_DEFAULT_RETRY_COUNT: usize = 3;
 const GET_KEY_TIMEOUT: Duration = Duration::from_secs(1);
-const PUT_KEY_TIMEOUT: Duration = Duration::from_secs(2);
 const GET_KEY_RETRY_INTERVAL: Duration = Duration::from_millis(200);
-const PUT_KEY_RETRY_INTERVAL: Duration = Duration::from_millis(30);
 const SESSION_TTL_SECONDS: i64 = tidb_ddl_util::SESSION_TTL;
 const STATE_PROMPT: &str = "global-state-syncer";
 
@@ -105,6 +103,8 @@ impl_go_json_merge_object!(StateInfo, destination, map, key, {
 pub enum Error {
     /// Etcd get/put/watch failure.
     Etcd(EtcdError),
+    /// The state could not be put.
+    Put(String),
     /// No etcd session could be made.
     Session(String),
     /// Stored state is not valid Go `StateInfo` JSON.
@@ -117,7 +117,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Etcd(error) => write!(formatter, "{error}"),
-            Self::Session(error) => write!(formatter, "{error}"),
+            Self::Put(error) | Self::Session(error) => write!(formatter, "{error}"),
             Self::Json(error) => write!(formatter, "{error}"),
             Self::Context(error) => write!(formatter, "{error}"),
         }
@@ -213,47 +213,6 @@ impl EtcdSyncer {
             .expect("the retry loop performs at least one get")
             .into())
     }
-
-    fn put_with_retry(&self, context: &Context, value: &[u8]) -> Result<(), Error> {
-        let mut last = None;
-        for retry_count in 0..KEY_OP_DEFAULT_RETRY_COUNT {
-            let timeout = child_timeout(context, PUT_KEY_TIMEOUT)?;
-            match self.client.put_with_timeout(self.path.as_bytes(), value, timeout) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    RETRYABLE_ERROR_COUNT
-                        .with_label_values(&[&error.to_string()])
-                        .inc();
-                    tidb_ddl_logutil::ddl_logger().warn(
-                        "etcd-cli put kv failed",
-                        &[
-                            Field::new(
-                                "key",
-                                Value::Str(self.path.clone()),
-                            ),
-                            Field::new(
-                                "value",
-                                Value::Str(String::from_utf8_lossy(value).into_owned()),
-                            ),
-                            Field::new(
-                                "error",
-                                Value::Error {
-                                    basic: error.to_string(),
-                                    verbose: None,
-                                },
-                            ),
-                            Field::new("retryCnt", Value::I64(retry_count as i64)),
-                        ],
-                    );
-                    last = Some(error);
-                    tidb_goruntime::proc::sleep(PUT_KEY_RETRY_INTERVAL);
-                }
-            }
-        }
-        Err(last
-            .expect("the retry loop performs at least one put")
-            .into())
-    }
 }
 
 impl Syncer for EtcdSyncer {
@@ -282,7 +241,8 @@ impl Syncer for EtcdSyncer {
     fn update_global_state(&self, context: &Context, state: &StateInfo) -> Result<(), Error> {
         let started = Instant::now();
         let value = state.marshal()?;
-        let result = self.put_with_retry(context, &value);
+        let (etcd, retry_cnt) = (self.client.as_ref(), KEY_OP_DEFAULT_RETRY_COUNT);
+        let result = tidb_ddl_util::put_kv_to_etcd(context, etcd, retry_cnt, &self.path, &value, None).map_err(Error::Put);
         DDL_OWNER_HANDLE_SYNCER_DURATION
             .with_label_values(&[UPDATE_GLOBAL_STATE, ret_label(&result)])
             .observe(started.elapsed().as_secs_f64());
@@ -445,6 +405,7 @@ mod tests {
     use super::*;
     use tidb_goruntime::chan::{RecvTimeoutError, TryRecvError};
     use prometheus::core::Collector;
+    use tidb_metrics::ddl::RETRYABLE_ERROR_COUNT;
 
     fn memory_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
         static GUARD: Mutex<()> = Mutex::new(());
@@ -545,13 +506,13 @@ mod tests {
 
         let put_started = std::time::Instant::now();
         let retries_before_put = counter_total(&RETRYABLE_ERROR_COUNT);
-        assert!(syncer.put_with_retry(&context, b"{}").is_err());
+        assert!(syncer.update_global_state(&context, &StateInfo::default()).is_err());
         assert_eq!(
             counter_total(&RETRYABLE_ERROR_COUNT),
             retries_before_put + 3.0
         );
         assert!(
-            put_started.elapsed() >= PUT_KEY_RETRY_INTERVAL * 3,
+            put_started.elapsed() >= tidb_pd_client::KEY_OP_RETRY_INTERVAL * 3,
             "PutKVToEtcd sleeps 30ms after every failed put, including the last"
         );
     }

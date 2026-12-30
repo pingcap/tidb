@@ -56,6 +56,20 @@ pub struct RegionMeta {
     pub approximate_keys: i64,
 }
 
+/// Go `helper.TryGetPDHTTPClient`'s failure for a store without PD.
+pub const PD_HTTP_CLIENT_UNAVAILABLE: &str = "pd http client unavailable";
+
+/// Go `helper.TryGetPDHTTPClient`: `client`, the store's PD HTTP client,
+/// tagged with the helper's caller ID.
+///
+/// # Errors
+/// The store has no PD.
+pub fn try_get_pdhttp_client(client: Option<tikv_client::pd_http::Client>) -> Result<tikv_client::pd_http::Client, String> {
+    client
+        .map(|client| client.with_caller_id("tidb-store-helper"))
+        .ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())
+}
+
 /// Go `kv.SplittableStore` with the reads `SHOW TABLE ... REGIONS` and
 /// `TABLESAMPLE REGIONS()` make of the store's region cache and PD.
 pub trait RegionStore: Send + Sync + std::fmt::Debug {

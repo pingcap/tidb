@@ -55,6 +55,16 @@ pub struct JobSpec {
     pub id_allocated: bool,
 }
 
+/// Go `NotifyDDLOwnerByEtcd`: notifies the DDL owner to pick up new DDL jobs
+/// by etcd.
+pub fn notify_ddl_owner_by_etcd(ctx: &tidb_gocontext::Context, etcd_cli: Option<&tidb_pd_client::EtcdClient>) {
+    let Some(etcd_cli) = etcd_cli else { return };
+    let key = tidb_ddl_util::ADDING_DDL_JOB_NOTIFY_KEY;
+    if let Err(error) = tidb_ddl_util::put_kv_to_etcd(ctx, etcd_cli, 1, key, b"0", None) {
+        tidb_ddl_logutil::ddl_logger().info("notify new DDL job failed", &[tidb_logutil::zap_error(error)]);
+    }
+}
+
 /// Go `GenGlobalIDs`: transaction-local allocation over the locked global-ID
 /// key. The caller commits [`Self::mutation`] together with every inserted job
 /// row, preserving Go's allocation/insertion atomicity.

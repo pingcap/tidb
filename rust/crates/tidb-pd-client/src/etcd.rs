@@ -68,6 +68,8 @@ pub const ETCD_WATCH_PATH: &str = "/etcdserverpb.Watch/Watch";
 
 /// Go `pkg/util/etcd.KeyOpDefaultTimeout`.
 pub const KEY_OP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Go `KeyOpDefaultRetryCnt`.
+pub const KEY_OP_DEFAULT_RETRY_CNT: usize = 5;
 /// Go `KeyOpRetryInterval`.
 pub const KEY_OP_RETRY_INTERVAL: Duration = Duration::from_millis(30);
 
@@ -894,22 +896,6 @@ impl EtcdClient {
             timeout,
             reply,
         })
-    }
-
-    /// Go `notifyUpdatePrivilege`'s `PutKVToEtcd(privilegeKey, data)`:
-    /// announces a change of the cluster's accounts, `event` being Go's
-    /// JSON-encoded `PrivilegeEvent`, so every peer's privilege watch reloads
-    /// instead of waiting out its own tick.
-    pub fn notify_privilege_update(&self, event: &str) -> Result<(), EtcdError> {
-        self.put(PRIVILEGE_UPDATE_KEY.as_bytes(), event.as_bytes())
-    }
-
-    /// Announces that this node changed a `SET GLOBAL` value, so every
-    /// peer's sysvar watch reloads instead of waiting out its own tick. The
-    /// PUT carries no payload, matching Go's own empty-value write to this
-    /// key (see [`SYSVAR_UPDATE_KEY`]).
-    pub fn notify_sysvar_update(&self) -> Result<(), EtcdError> {
-        self.put(SYSVAR_UPDATE_KEY.as_bytes(), b"")
     }
 }
 
