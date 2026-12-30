@@ -469,19 +469,10 @@ impl SessionMemory {
     /// outside the current connection's accounting tree.
     pub fn configure(&self, quota: i64, oom_action: OomAction, tmp_storage_on_oom: bool) {
         self.roots.session.set_bytes_limit(quota);
-        let mut config = self.config.lock().unwrap();
-        config.oom_action = oom_action;
-        let refresh_disk = config.tmp_storage_on_oom != tmp_storage_on_oom;
-        config.tmp_storage_on_oom = tmp_storage_on_oom;
-        let storage = config.spill_storage.as_deref().filter(|_| refresh_disk).map(Arc::clone);
-        drop(config);
-        if refresh_disk {
-            refresh_global_disk_attachment(
-                &self.roots.disk_session,
-                tmp_storage_on_oom,
-                storage.as_ref(),
-            );
-        }
+        self.reconfigure_spill(|config| {
+            config.oom_action = oom_action;
+            std::mem::replace(&mut config.tmp_storage_on_oom, tmp_storage_on_oom) != tmp_storage_on_oom
+        });
     }
 
     /// Gives the persistent roots the connection identity the front end just
@@ -495,13 +486,19 @@ impl SessionMemory {
     /// Installs the server's immutable spill authority without replacing the
     /// session roots that already own open cursor accounting.
     pub fn set_spill_storage(&self, storage: Arc<SpillStorage>) {
-        self.reconfigure_spill(|config| config.spill_storage = Some(Arc::new(storage)));
+        self.reconfigure_spill(|config| {
+            config.spill_storage = Some(Arc::new(storage));
+            true
+        });
     }
 
-    /// Changes the spill settings, then attaches the disk root by them.
-    fn reconfigure_spill(&self, change: impl FnOnce(&mut SessionMemoryConfig)) {
+    /// Changes the settings, then attaches the disk root by them if `change`
+    /// says that they call for it.
+    fn reconfigure_spill(&self, change: impl FnOnce(&mut SessionMemoryConfig) -> bool) {
         let mut config = self.config.lock().unwrap();
-        change(&mut config);
+        if !change(&mut config) {
+            return;
+        }
         let enabled = config.tmp_storage_on_oom;
         let storage = config.spill_storage.as_deref().map(Arc::clone);
         drop(config);
@@ -525,7 +522,10 @@ impl SessionMemory {
 
     /// Updates only the future-statement spill decision.
     pub fn set_tmp_storage_on_oom(&self, enabled: bool) {
-        self.reconfigure_spill(|config| config.tmp_storage_on_oom = enabled);
+        self.reconfigure_spill(|config| {
+            config.tmp_storage_on_oom = enabled;
+            true
+        });
     }
 
     /// Starts one statement with fresh OOM action and kill state while

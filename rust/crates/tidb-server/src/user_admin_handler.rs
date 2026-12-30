@@ -118,6 +118,18 @@ fn require_mtls(config: &tidb_config::config_tree::config::Config) -> Result<(),
     Err("client certificate invalid or missing (mTLS failure)".to_owned())
 }
 
+/// What every handler checks first: its method, then mutual TLS.
+fn admit(
+    request: &UserAdminRequest<'_>,
+    method: &str,
+    config: &tidb_config::config_tree::config::Config,
+) -> Result<(), (StatusCode, String)> {
+    if request.method != method {
+        return Err((StatusCode::METHOD_NOT_ALLOWED, format!("only {method} is supported")));
+    }
+    require_mtls(config).map_err(|error| (StatusCode::FORBIDDEN, error))
+}
+
 /// Go `session.CreateSession(h.store)` and its `ExecuteInternal`.
 struct AdminSession(tidb_session::Session);
 
@@ -196,11 +208,8 @@ pub(crate) fn reset_password(
         audit_user_admin_stmt(request, &audit_stmt, Some(&error));
         write_error_with_code(code, &error)
     };
-    if request.method != "POST" {
-        return fail(StatusCode::METHOD_NOT_ALLOWED, "only POST is supported".to_owned());
-    }
-    if let Err(error) = require_mtls(config) {
-        return fail(StatusCode::FORBIDDEN, error);
+    if let Err((code, error)) = admit(request, "POST", config) {
+        return fail(code, error);
     }
     if username.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "missing username".to_owned());
@@ -250,11 +259,8 @@ pub(crate) fn delete_user(
         audit_user_admin_stmt(request, &audit_stmt, Some(&error));
         write_error_with_code(code, &error)
     };
-    if request.method != "DELETE" {
-        return fail(StatusCode::METHOD_NOT_ALLOWED, "only DELETE is supported".to_owned());
-    }
-    if let Err(error) = require_mtls(config) {
-        return fail(StatusCode::FORBIDDEN, error);
+    if let Err((code, error)) = admit(request, "DELETE", config) {
+        return fail(code, error);
     }
     if username.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "missing username".to_owned());
@@ -319,11 +325,8 @@ pub(crate) fn create_user(
         audit_user_admin_stmt(request, audit_stmt, Some(&error));
         write_error_with_code(code, &error)
     };
-    if request.method != "POST" {
-        return fail(&audit_stmt, StatusCode::METHOD_NOT_ALLOWED, "only POST is supported".to_owned());
-    }
-    if let Err(error) = require_mtls(config) {
-        return fail(&audit_stmt, StatusCode::FORBIDDEN, error);
+    if let Err((code, error)) = admit(request, "POST", config) {
+        return fail(&audit_stmt, code, error);
     }
     let payload: CreateUserRequest = match decode_payload(request.body) {
         Ok(payload) => payload,
@@ -398,11 +401,8 @@ pub(crate) fn grant_roles(
         audit_user_admin_stmt(request, audit_stmt, Some(&error));
         write_error_with_code(code, &error)
     };
-    if request.method != "POST" {
-        return fail(&audit_stmt, StatusCode::METHOD_NOT_ALLOWED, "only POST is supported".to_owned());
-    }
-    if let Err(error) = require_mtls(config) {
-        return fail(&audit_stmt, StatusCode::FORBIDDEN, error);
+    if let Err((code, error)) = admit(request, "POST", config) {
+        return fail(&audit_stmt, code, error);
     }
     if username.is_empty() {
         return fail(&audit_stmt, StatusCode::BAD_REQUEST, "missing username".to_owned());
