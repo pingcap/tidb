@@ -6616,21 +6616,85 @@ func checkCrossDBBindingPrivileges(vars *variable.SessionVars, pm privilege.Mana
 	case *ast.DeleteStmt:
 		privs = append(privs, mysql.DeletePriv)
 	}
-	var visitInfos []visitInfo
-	for _, tbl := range bindinfo.CollectTableNames(stmt) {
+	addTable := func(visitInfos []visitInfo, priv mysql.PrivilegeType, privName string, tbl *ast.TableName) []visitInfo {
 		db := tbl.Schema.L
 		if db == "*" {
 			db = ""
 		}
+		var err error
+		if vars.User != nil {
+			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs(privName, vars.User.AuthUsername, vars.User.AuthHostname, tbl.Name.L)
+		}
+		return appendVisitInfo(visitInfos, priv, db, tbl.Name.L, "", err)
+	}
+	var visitInfos, forShareLockVisitInfo []visitInfo
+	for _, tbl := range bindinfo.CollectTableNames(stmt) {
 		for _, priv := range privs {
-			var err error
-			if vars.User != nil {
-				err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs(strings.ToUpper(priv.String()), vars.User.AuthUsername, vars.User.AuthHostname, tbl.Name.L)
-			}
-			visitInfos = appendVisitInfo(visitInfos, priv, db, tbl.Name.L, "", err)
+			visitInfos = addTable(visitInfos, priv, strings.ToUpper(priv.String()), tbl)
 		}
 	}
-	return CheckPrivilege(vars.ActiveRoles, pm, visitInfos)
+	collector := &selectStmtCollector{}
+	ast.Walk(stmt, collector)
+	for _, sel := range collector.stmts {
+		if sel.SelectIntoOpt != nil {
+			visitInfos = appendVisitInfo(visitInfos, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
+		}
+		for _, tbl := range lockedTables(sel) {
+			const lockPrivs = mysql.DeletePriv | mysql.UpdatePriv | mysql.LockTablesPriv
+			if sel.LockInfo.IsForShare() {
+				forShareLockVisitInfo = addTable(forShareLockVisitInfo, lockPrivs, "SELECT with locking clause", tbl)
+			} else {
+				visitInfos = addTable(visitInfos, lockPrivs, "SELECT with locking clause", tbl)
+			}
+		}
+	}
+	return CheckPrivilege(vars.ActiveRoles, pm, effectiveVisitInfos(vars, visitInfos, forShareLockVisitInfo))
+}
+
+// selectStmtCollector collects all SELECT statements, including the nested ones.
+type selectStmtCollector struct {
+	stmts []*ast.SelectStmt
+}
+
+// Enter implements InPlaceVisitor interface.
+func (c *selectStmtCollector) Enter(in ast.Node) (skipChildren bool) {
+	if sel, ok := in.(*ast.SelectStmt); ok {
+		c.stmts = append(c.stmts, sel)
+	}
+	return false
+}
+
+// Leave implements InPlaceVisitor interface.
+func (*selectStmtCollector) Leave(ast.Node) bool {
+	return true
+}
+
+// lockedTables returns the tables locked by a locking read. It only uses the names in the statement,
+// because the tables of a cross-db binding can't be resolved.
+func lockedTables(sel *ast.SelectStmt) []*ast.TableName {
+	if sel.LockInfo == nil || sel.LockInfo.LockType == ast.SelectLockNone || sel.From == nil {
+		return nil
+	}
+	allTables := ExtractTableList(resolve.NewNodeW(sel.From), false)
+	if len(sel.LockInfo.Tables) == 0 {
+		return allTables
+	}
+	updatable, tableByName := make(map[string]bool), make(map[string]*ast.TableName)
+	collectTableName(sel.From.TableRefs, &updatable, &tableByName)
+	targets := make([]*ast.TableName, 0, len(sel.LockInfo.Tables))
+	for _, target := range sel.LockInfo.Tables {
+		tbl, ok := tableByName[target.Schema.L+"."+target.Name.L]
+		if !ok {
+			// The stored statement can have a database name before an alias.
+			tbl, ok = tableByName[target.Name.L]
+		}
+		if !ok {
+			// Don't skip the check if the target is unknown.
+			return allTables
+		}
+		targets = append(targets, tbl)
+	}
+	return targets
 }
 
 // checkExplorePrivileges builds only the logical plan in the caller's session.

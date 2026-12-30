@@ -210,6 +210,59 @@ func TestExplainExplorePrivileges(t *testing.T) {
 		}
 		require.Len(t, tk.MustQuery(prefix+"'"+selectDigest+"'").Rows(), 1)
 	}
+
+	// INTO OUTFILE and locking reads require more than SELECT, like for the other bindings.
+	createBinding := func(stmt string) string {
+		root.MustExec("create global binding using " + stmt)
+		node, err := parser.New().ParseOneStmt(stmt, "", "")
+		require.NoError(t, err)
+		_, digest := bindinfo.NormalizeStmtForBinding(node, "test", false)
+		return "'" + digest + "'"
+	}
+	allowed := func(target string) {
+		t.Helper()
+		for _, prefix := range []string{"explain explore ", "explain explore analyze "} {
+			require.Len(t, tk.MustQuery(prefix+target).Rows(), 1)
+		}
+	}
+	intoDigest := createBinding("select /*+ use_index(t, a) */ a from *.t where b=1" + into)
+	for _, prefix := range []string{"explain explore ", "explain explore analyze "} {
+		err := tk.QueryToErr(prefix + intoDigest)
+		require.Truef(t, plannererrors.ErrSpecificAccessDenied.Equal(err), "%s: %v", prefix, err)
+	}
+	root.MustExec("grant file on *.* to reader")
+	allowed(intoDigest)
+	require.NoFileExists(t, outfile)
+	root.MustExec("revoke file on *.* from reader")
+
+	root.MustExec("use test")
+	lockDigests := []string{
+		createBinding("select /*+ use_index(t, a) */ a from *.t where b=1 for update"),
+		createBinding("select /*+ use_index(x, a) */ x.a from *.t x, test.t2 where x.b=1 for update of x"),
+		createBinding("select /*+ use_index(t, a) */ a from *.t where b in (select a from *.t2 for update)"),
+	}
+	lockT2Digest := createBinding("select /*+ use_index(t, a) */ t.a from *.t, test.t2 where t.b=1 for update of t2")
+	shareDigest := createBinding("select /*+ use_index(t, a) */ a from *.t where b=1 for share")
+	// The privilege on one database is not enough for the wildcard.
+	root.MustExec("grant update on test.* to reader")
+	for _, digest := range lockDigests {
+		denied(digest)
+	}
+	allowed(lockT2Digest)
+	root.MustExec("revoke update on test.* from reader")
+	denied(lockT2Digest)
+	// FOR SHARE only requires the privilege if it is promoted to FOR UPDATE.
+	allowed(shareDigest)
+	tk.MustExec("set tidb_enable_shared_lock_promotion = on")
+	denied(shareDigest)
+	for _, priv := range []string{"update", "delete", "lock tables"} {
+		root.MustExec("grant " + priv + " on *.* to reader")
+		for _, digest := range append(lockDigests, lockT2Digest, shareDigest) {
+			allowed(digest)
+		}
+		root.MustExec("revoke " + priv + " on *.* from reader")
+	}
+	tk.MustExec("set tidb_enable_shared_lock_promotion = off")
 	root.MustExec("revoke select on *.* from reader")
 	tk.MustExec("set role none")
 
