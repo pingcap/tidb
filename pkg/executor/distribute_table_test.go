@@ -199,6 +199,16 @@ func TestDistributeTable(t *testing.T) {
 		partition p1 values less than (2048),
 		partition p2 values less than (3072)
 	   );`)
+	// A local temporary table shadows the persistent table in this session.
+	tk.MustExec("create temporary table t1 (id int primary key)")
+	tk.MustGetErrMsg("distribute table t1 rule='leader-scatter' engine='tikv'",
+		"[planner:8006]`distribute table` is unsupported on temporary tables.")
+	tk.MustExec("drop temporary table t1")
+	tk.MustExec("create global temporary table gt (id int primary key) on commit delete rows")
+	tk.MustGetErrMsg("distribute table gt rule='leader-scatter' engine='tikv'",
+		"[planner:8006]`distribute table` is unsupported on temporary tables.")
+	require.Empty(t, cli.jobs)
+
 	mockGetSchedulerConfig("balance-range-scheduler")
 	mockCreateSchedulerWithInput(table, config, nil)
 	tk.MustQuery(fmt.Sprintf("distribute table %s rule='leader-scatter' engine='tikv'", table)).Check(testkit.Rows("1"))
