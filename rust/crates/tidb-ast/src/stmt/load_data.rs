@@ -14,7 +14,7 @@
 
 //! `LOAD DATA` payloads translated from `pkg/parser/ast/dml.go`.
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
 use crate::{Assignment, Expr};
 
 /// TiDB's duplicate-key action in `LOAD DATA`.
@@ -233,33 +233,22 @@ impl LoadDataStmt {
         }
         if !self.columns_and_user_vars.is_empty() {
             out.push_str(" (");
-            for (index, column) in self.columns_and_user_vars.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                column.restore_into(out);
-            }
+            restore_list(out, self.columns_and_user_vars.iter(), ",", |out, column| column.restore_into(out));
             out.push(')');
         }
         if !self.column_assignments.is_empty() {
             out.push_str(" SET");
-            for (index, assignment) in self.column_assignments.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.column_assignments.iter(), ",", |out, assignment| {
                 out.push(' ');
                 assignment.restore_into(out);
-            }
+            });
         }
         if !self.options.is_empty() {
             out.push_str(" WITH");
-            for (index, option) in self.options.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.options.iter(), ",", |out, option| {
                 out.push(' ');
                 option.restore_into(out);
-            }
+            });
         }
     }
 }

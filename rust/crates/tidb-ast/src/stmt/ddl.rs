@@ -13,7 +13,7 @@
 
 //! Data-definition statements and their shared restore boundary.
 
-use crate::util::back_quote;
+use crate::util::{back_quote, restore_list};
 use crate::CleanupTableLockStmt;
 use crate::{
     AlterSequenceStmt, AlterTableStmt, CreateIndexStmt, CreateSequenceStmt,
@@ -172,14 +172,11 @@ impl DatabaseOption {
                 out.push_str(&count.to_string());
                 if !labels.is_empty() {
                     out.push_str(" LOCATION LABELS ");
-                    for (index, label) in labels.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
+                    restore_list(out, labels.iter(), ", ", |out, label| {
                         out.push('\'');
                         out.push_str(&crate::util::double_quotes(label));
                         out.push('\'');
-                    }
+                    });
                 }
             }
         }
@@ -503,14 +500,11 @@ impl DdlStmt {
             Self::RenameTable(table) => table.restore_into(out, context),
             Self::LockTables(locks) => {
                 out.push_str("LOCK TABLES ");
-                for (index, lock) in locks.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
+                restore_list(out, locks.iter(), ", ", |out, lock| {
                     crate::select::restore_table_name(&lock.table, out, context);
                     out.push(' ');
                     out.push_str(lock.lock_type.sql());
-                }
+                });
             }
             Self::UnlockTables => out.push_str("UNLOCK TABLES"),
             Self::DropTable(table) => table.restore_into(out, context),

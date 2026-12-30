@@ -14,6 +14,7 @@
 
 //! Go `pkg/parser/ddl_fieldtype_parser.go` AST payload and restore boundary.
 
+use crate::util::restore_list;
 use crate::util::double_quotes;
 use tidb_parser_types::{
     enum_set_display_length_from_lengths, field_type_has_charset, FieldTypeCode, FieldTypeFlags,
@@ -221,21 +222,13 @@ impl ColumnType {
         if !self.args.is_empty() || matches!(self.name.as_str(), "ENUM" | "SET") {
             out.push('(');
             if self.name == "ENUM" || self.name == "SET" {
-                for (index, value) in self.args.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
+                restore_list(out, self.args.iter(), ",", |out, value| {
                     out.push('\'');
                     out.push_str(&double_quotes(&value.as_text_lossy()));
                     out.push('\'');
-                }
+                });
             } else {
-                for (index, value) in self.args.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&value.as_text_lossy());
-                }
+                restore_list(out, self.args.iter(), ",", |out, value| out.push_str(&value.as_text_lossy()));
             }
             out.push(')');
         }

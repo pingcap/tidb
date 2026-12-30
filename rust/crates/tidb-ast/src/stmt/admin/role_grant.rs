@@ -14,6 +14,7 @@
 
 //! Role-membership AST payloads from Go's `GrantRoleStmt` and `RevokeRoleStmt`.
 
+use crate::util::restore_list;
 use crate::{RoleIdentity, UserSpec};
 
 /// Go `ast.GrantRoleStmt`: add roles to accounts in source order.
@@ -53,21 +54,11 @@ impl RevokeRoleStmt {
 }
 
 fn restore_roles(out: &mut String, roles: &[RoleIdentity]) {
-    for (index, role) in roles.iter().enumerate() {
-        if index != 0 {
-            out.push_str(", ");
-        }
-        role.restore_into(out);
-    }
+    restore_list(out, roles.iter(), ", ", |out, role| role.restore_into(out));
 }
 
 fn restore_users(out: &mut String, users: &[UserSpec]) {
-    for (index, user) in users.iter().enumerate() {
-        if index != 0 {
-            out.push_str(", ");
-        }
-        user.restore_into(out);
-    }
+    restore_list(out, users.iter(), ", ", |out, user| user.restore_into(out));
 }
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS

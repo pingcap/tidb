@@ -14,6 +14,7 @@
 
 //! Partition payloads shared by `CREATE TABLE` and `ALTER TABLE`.
 
+use crate::util::restore_list;
 use crate::{NodeBox, PartitionType};
 
 use super::{back_quote, push_name_path, Expr, TableOption};
@@ -204,12 +205,7 @@ pub(super) fn restore_alter_action(
                 AddPartitionSpec::Count(_) => {}
                 AddPartitionSpec::Definitions(definitions) => {
                     out.push_str(" (");
-                    for (index, definition) in definitions.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
-                        definition.restore_into_with_context(out, context);
-                    }
+                    restore_list(out, definitions.iter(), ", ", |out, definition| definition.restore_into_with_context(out, context));
                     out.push(')');
                 }
             }
@@ -249,12 +245,7 @@ pub(super) fn restore_alter_action(
                 out.push(' ');
                 push_partition_names(out, names);
                 out.push_str(" INTO (");
-                for (index, definition) in definitions.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    definition.restore_into_with_context(out, context);
-                }
+                restore_list(out, definitions.iter(), ", ", |out, definition| definition.restore_into_with_context(out, context));
                 out.push(')');
             }
         }
@@ -371,12 +362,7 @@ impl PartitionMaintenanceOp {
 }
 
 pub(super) fn push_partition_names(out: &mut String, names: &[String]) {
-    for (index, name) in names.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push_str(&back_quote(name));
-    }
+    restore_list(out, names.iter(), ",", |out, name| out.push_str(&back_quote(name)));
 }
 
 /// The two payload forms carried by Go's `AlterTableAddPartitions` AST.
@@ -491,12 +477,7 @@ impl PartitionDefinition {
         }
         if !self.sub_partitions.is_empty() {
             out.push_str(" (");
-            for (index, definition) in self.sub_partitions.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                definition.restore_into_with_context(out, context);
-            }
+            restore_list(out, self.sub_partitions.iter(), ",", |out, definition| definition.restore_into_with_context(out, context));
             out.push(')');
         }
     }
@@ -544,23 +525,15 @@ impl TablePartitioning {
         }
         if !self.definitions.is_empty() {
             out.push_str(" (");
-            for (index, definition) in self.definitions.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                definition.restore_into_with_context(out, context);
-            }
+            restore_list(out, self.definitions.iter(), ",", |out, definition| definition.restore_into_with_context(out, context));
             out.push(')');
         }
         if !self.update_indexes.is_empty() {
             out.push_str(" UPDATE INDEXES (");
-            for (index, update) in self.update_indexes.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.update_indexes.iter(), ",", |out, update| {
                 out.push_str(&back_quote(&update.name));
                 out.push_str(if update.global { " GLOBAL" } else { " LOCAL" });
-            }
+            });
             out.push(')');
         }
     }
@@ -598,12 +571,7 @@ impl PartitionMethod {
                 out.push_str(" COLUMNS");
             }
             out.push_str(" (");
-            for (index, column) in self.columns.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                push_name_path(out, column);
-            }
+            restore_list(out, self.columns.iter(), ",", |out, column| push_name_path(out, column));
             out.push(')');
         }
         if let Some(interval) = &self.interval {
@@ -825,26 +793,16 @@ pub enum PartitionValue {
 }
 
 fn restore_partition_values(out: &mut String, values: &[PartitionValue]) {
-    for (index, value) in values.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
+    restore_list(out, values.iter(), ", ", |out, value| match value {
+        PartitionValue::Expr(expr) => expr.restore_into(out),
+        PartitionValue::Tuple(exprs) => {
+            out.push('(');
+            restore_list(out, exprs.iter(), ", ", |out, expr| expr.restore_into(out));
+            out.push(')');
         }
-        match value {
-            PartitionValue::Expr(expr) => expr.restore_into(out),
-            PartitionValue::Tuple(exprs) => {
-                out.push('(');
-                for (index, expr) in exprs.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    expr.restore_into(out);
-                }
-                out.push(')');
-            }
-            PartitionValue::Default => out.push_str("DEFAULT"),
-            PartitionValue::MaxValue => out.push_str("MAXVALUE"),
-        }
-    }
+        PartitionValue::Default => out.push_str("DEFAULT"),
+        PartitionValue::MaxValue => out.push_str("MAXVALUE"),
+    });
 }
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS

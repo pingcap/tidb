@@ -14,6 +14,7 @@
 //! The `FROM` clause: table references, `TABLESAMPLE`, and the join tree,
 //! mirroring Go's `TableSource`/`TableName`/`Join` in `pkg/parser/ast/dml.go`.
 
+use crate::util::restore_list;
 use super::*;
 
 /// Stable identity of one parsed Go `*ast.TableName` node.
@@ -148,12 +149,7 @@ impl PartialEq for TableRef {
 
 /// The names of a statement's `Tables`, one after the other.
 pub(crate) fn restore_table_names(names: &[crate::NamePath], out: &mut String, context: &RestoreContext) {
-    for (index, name) in names.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        restore_table_name(name, out, context);
-    }
+    restore_list(out, names.iter(), ", ", |out, name| restore_table_name(name, out, context));
 }
 
 /// Go `TableName.restoreName`: the name with its database, the context's
@@ -192,12 +188,7 @@ impl crate::IndexHint {
             IndexHintScope::GroupBy => " FOR GROUP BY",
         });
         out.push_str(" (");
-        for (i, name) in self.indexes.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&back_quote(name));
-        }
+        restore_list(out, self.indexes.iter(), ", ", |out, name| out.push_str(&back_quote(name)));
         out.push(')');
     }
 }
@@ -417,12 +408,7 @@ impl Join {
         }
         if !self.using.is_empty() {
             out.push_str(" USING (");
-            for (i, name) in self.using.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                crate::expr::restore_path_with_context(name, out, context);
-            }
+            restore_list(out, self.using.iter(), ",", |out, name| crate::expr::restore_path_with_context(name, out, context));
             out.push(')');
         }
     }
@@ -506,12 +492,7 @@ impl JoinNode {
                         out.push_str(&back_quote(alias));
                         if !column_names.is_empty() {
                             out.push('(');
-                            for (i, c) in column_names.iter().enumerate() {
-                                if i > 0 {
-                                    out.push_str(", ");
-                                }
-                                out.push_str(&back_quote(c));
-                            }
+                            restore_list(out, column_names.iter(), ", ", |out, c| out.push_str(&back_quote(c)));
                             out.push(')');
                         }
                     }

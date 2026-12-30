@@ -14,6 +14,7 @@
 //! Window specifications and frames (`OVER` clause), mirroring Go's window
 //! clause AST in `pkg/parser/ast/dml.go`.
 
+use crate::util::restore_list;
 use super::*;
 
 /// A window function's `(PARTITION BY expr [ASC|DESC], ... ORDER BY expr [ASC|DESC],
@@ -133,23 +134,13 @@ pub(crate) fn restore_window_def(def: &WindowDef, out: &mut String, context: &Re
     if !def.spec.partition_by.is_empty() {
         out.push_str(sep);
         out.push_str("PARTITION BY ");
-        for (i, item) in def.spec.partition_by.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            item.restore_into_with_context(out, context);
-        }
+        restore_list(out, def.spec.partition_by.iter(), ", ", |out, item| item.restore_into_with_context(out, context));
         sep = " ";
     }
     if !def.spec.order_by.is_empty() {
         out.push_str(sep);
         out.push_str("ORDER BY ");
-        for (i, item) in def.spec.order_by.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            item.restore_into_with_context(out, context);
-        }
+        restore_list(out, def.spec.order_by.iter(), ",", |out, item| item.restore_into_with_context(out, context));
         sep = " ";
     }
     if let Some(frame) = &def.spec.frame {

@@ -51,6 +51,20 @@ impl BoundCall {
         self.deadline
             .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(std::time::Instant::now()))
     }
+
+    /// [`Self::remaining`], or the error of a call that has ended.
+    fn live_remaining(&self) -> Result<Duration, tikv_client::Error> {
+        if let Some(err) = self.context.err() {
+            return Err(match err {
+                tidb_gocontext::CtxError::DeadlineExceeded => deadline_exceeded(),
+                tidb_gocontext::CtxError::Canceled => tikv_client::Error::ContextCanceled,
+            });
+        }
+        match self.remaining() {
+            Duration::ZERO => Err(deadline_exceeded()),
+            remaining => Ok(remaining),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -120,18 +134,7 @@ impl RpcInterceptor for CallSlotState {
             match call {
                 None => next().await,
                 Some(call) => {
-                    if let Some(err) = call.context.err() {
-                        return Err(match err {
-                            tidb_gocontext::CtxError::DeadlineExceeded => deadline_exceeded(),
-                            tidb_gocontext::CtxError::Canceled => {
-                                tikv_client::Error::ContextCanceled
-                            }
-                        });
-                    }
-                    let remaining = call.remaining();
-                    if remaining.is_zero() {
-                        return Err(deadline_exceeded());
-                    }
+                    let remaining = call.live_remaining()?;
                     // Go `txn.SetOption(kv.RPCInterceptor, ...)`: the
                     // statement's interceptor (TopSQL's KV execution
                     // counter) runs around the send.
@@ -188,16 +191,7 @@ impl RpcInterceptor for CallSlotState {
         match call {
             None => next(),
             Some(call) => {
-                if let Some(err) = call.context.err() {
-                    return Err(match err {
-                        tidb_gocontext::CtxError::DeadlineExceeded => deadline_exceeded(),
-                        tidb_gocontext::CtxError::Canceled => tikv_client::Error::ContextCanceled,
-                    });
-                }
-                let remaining = call.remaining();
-                if remaining.is_zero() {
-                    return Err(deadline_exceeded());
-                }
+                let remaining = call.live_remaining()?;
                 let bounded = || match std::time::Instant::now().checked_add(remaining) {
                     Some(deadline) if remaining != Duration::MAX => {
                         tikv_client::go::with_rpc_deadline_blocking(deadline, next).map_err(|error| {

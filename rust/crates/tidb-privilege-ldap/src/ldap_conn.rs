@@ -451,6 +451,21 @@ impl Conn {
         }
     }
 
+    /// Sends `request` as the next message and reads its one response.
+    fn call(&mut self, request: Vec<u8>) -> Result<ber::Packet, Error> {
+        let id = self.next_message_id();
+        self.send(id, request)?;
+        self.receive(id)
+    }
+
+    /// The response to the extended operation named `oid`.
+    fn extended(&mut self, oid: &str) -> Result<ber::Packet, Error> {
+        self.call(ber::constructed(
+            ber::CLASS_APPLICATION | ber::CONSTRUCTED | APPLICATION_EXTENDED_REQUEST,
+            &[ber::string(ber::CLASS_CONTEXT, oid.as_bytes())],
+        ))
+    }
+
     /// Go `GetLDAPError`: an `LDAPResult`'s code and diagnostic message as
     /// an error, `None` on success; and the rest of the result's elements.
     fn ldap_result(op: &ber::Packet) -> Result<(u16, String, Vec<ber::Packet>), Error> {
@@ -478,13 +493,7 @@ impl Conn {
         let Stream::Plain(_) = this.stream else {
             return Err(Error::new(ERROR_NETWORK, "ldap: already encrypted"));
         };
-        let id = this.next_message_id();
-        let request = ber::constructed(
-            ber::CLASS_APPLICATION | ber::CONSTRUCTED | APPLICATION_EXTENDED_REQUEST,
-            &[ber::string(ber::CLASS_CONTEXT, b"1.3.6.1.4.1.1466.20037")],
-        );
-        this.send(id, request)?;
-        let op = this.receive(id)?;
+        let op = this.extended("1.3.6.1.4.1.1466.20037")?;
         if op.tag != ber::CLASS_APPLICATION | ber::CONSTRUCTED | APPLICATION_EXTENDED_RESPONSE {
             return Err(Error::new(
                 ERROR_UNEXPECTED_RESPONSE,
@@ -511,13 +520,7 @@ impl Conn {
     /// Go `WhoAmIResult.AuthzID`, the identity the server knows this
     /// connection by, empty when the response has none.
     pub fn who_am_i(&mut self) -> Result<Vec<u8>, Error> {
-        let id = self.next_message_id();
-        let request = ber::constructed(
-            ber::CLASS_APPLICATION | ber::CONSTRUCTED | APPLICATION_EXTENDED_REQUEST,
-            &[ber::string(ber::CLASS_CONTEXT, b"1.3.6.1.4.1.4203.1.11.3")],
-        );
-        self.send(id, request)?;
-        let op = self.receive(id)?;
+        let op = self.extended("1.3.6.1.4.1.4203.1.11.3")?;
         if op.tag != ber::CLASS_APPLICATION | ber::CONSTRUCTED | APPLICATION_EXTENDED_RESPONSE {
             return Err(Error::new(
                 ERROR_UNEXPECTED_RESPONSE,
@@ -546,7 +549,6 @@ impl Conn {
                 "ldap: empty password not allowed by the client",
             ));
         }
-        let id = self.next_message_id();
         let request = ber::constructed(
             ber::CLASS_APPLICATION | ber::CONSTRUCTED | APPLICATION_BIND_REQUEST,
             &[
@@ -555,8 +557,7 @@ impl Conn {
                 ber::string(ber::CLASS_CONTEXT, password.as_bytes()),
             ],
         );
-        self.send(id, request)?;
-        let op = self.receive(id)?;
+        let op = self.call(request)?;
         let (code, message, _) = Self::ldap_result(&op)?;
         if code != LDAP_RESULT_SUCCESS {
             return Err(Error::new(code, message));
@@ -634,7 +635,6 @@ impl Conn {
         dn: &str,
         method_name: &str,
     ) -> Result<(u16, Vec<u8>), Error> {
-        let id = self.next_message_id();
         let request = ber::constructed(
             ber::CLASS_APPLICATION | ber::CONSTRUCTED | APPLICATION_BIND_REQUEST,
             &[
@@ -649,8 +649,7 @@ impl Conn {
                 ),
             ],
         );
-        self.send(id, request)?;
-        let op = self.receive(id)?;
+        let op = self.call(request)?;
         if op.tag != ber::CLASS_APPLICATION | ber::CONSTRUCTED | APPLICATION_BIND_RESPONSE {
             return Err(Error::new(
                 ERROR_UNEXPECTED_RESPONSE,

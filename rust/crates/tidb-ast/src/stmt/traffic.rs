@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use tidb_mysql::to_lowercase as identifier_to_lower;
 
-use crate::util::{back_quote, double_quotes, redact_url};
+use crate::util::{back_quote, double_quotes, redact_url, restore_list};
 
 /// A traffic-capture, traffic-replay, or traffic-job command.
 ///
@@ -202,12 +202,7 @@ pub enum StatsObject {
 impl RefreshStatsStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("REFRESH STATS ");
-        for (index, object) in self.objects.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            object.restore_into(out);
-        }
+        restore_list(out, self.objects.iter(), ", ", |out, object| object.restore_into(out));
         if let Some(mode) = self.mode {
             out.push(' ');
             out.push_str(match mode {

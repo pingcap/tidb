@@ -15,6 +15,7 @@
 //! `pkg/parser/ast/dml.go` and the `TableOptimizerHint` grammar in
 //! `pkg/parser/hintparser.y`.
 
+use crate::util::restore_list;
 use super::*;
 use std::sync::Arc;
 
@@ -416,12 +417,7 @@ impl HintStyle {
 }
 
 fn restore_hint_tables(out: &mut String, tables: &[HintTable], style: HintStyle) {
-    for (index, table) in tables.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        table.restore_into(out, style);
-    }
+    restore_list(out, tables.iter(), ", ", |out, table| table.restore_into(out, style));
 }
 
 /// Go `LeadingList.RestoreWithQB`: the hint's query block goes to the first
@@ -432,10 +428,7 @@ fn restore_with_qb(
     mut qb_name: Option<&str>,
     style: HintStyle,
 ) {
-    for (index, element) in elements.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
+    restore_list(out, elements.iter(), ", ", |out, element| {
         match element {
             LeadingElement::Table(table) => {
                 style.write_query_block(out, qb_name.take());
@@ -447,7 +440,7 @@ fn restore_with_qb(
                 out.push(')');
             }
         }
-    }
+    });
 }
 
 /// The first table of a `LEADING` hint, however deep.
@@ -699,12 +692,7 @@ impl HintTable {
                 KeywordCase::Lower => " partition(",
                 _ => " PARTITION(",
             });
-            for (index, partition) in self.partitions.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                style.write_name(out, partition);
-            }
+            restore_list(out, self.partitions.iter(), ", ", |out, partition| style.write_name(out, partition));
             out.push(')');
         }
     }

@@ -15,6 +15,7 @@
 //! Complete standalone `FLUSH` payload translated from `pkg/parser/ast/misc.go`.
 
 
+use crate::util::restore_list;
 use crate::StatsObject;
 
 /// A standalone `FLUSH` statement.
@@ -112,12 +113,7 @@ impl FlushStmt {
             FlushStmtType::ClientErrorsSummary => out.push_str("CLIENT_ERRORS_SUMMARY"),
             FlushStmtType::StatsDelta { objects, cluster } => {
                 out.push_str("STATS_DELTA ");
-                for (index, object) in objects.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    object.restore_into(out);
-                }
+                restore_list(out, objects.iter(), ", ", |out, object| object.restore_into(out));
                 if *cluster {
                     out.push_str(" CLUSTER");
                 }

@@ -14,7 +14,7 @@
 
 //! Backup/restore AST transcreated from `pkg/parser/ast/misc.go`'s BRIE nodes.
 
-use crate::util::{back_quote, double_quotes, redact_url};
+use crate::util::{back_quote, double_quotes, redact_url, restore_list};
 
 /// Backup/restore operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,12 +163,7 @@ impl BrieStmt {
                     crate::select::restore_table_names(&self.tables, out, context);
                 } else if !self.schemas.is_empty() {
                     out.push_str(" DATABASE ");
-                    for (index, schema) in self.schemas.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
-                        out.push_str(&back_quote(schema));
-                    }
+                    restore_list(out, self.schemas.iter(), ", ", |out, schema| out.push_str(&back_quote(schema)));
                 } else {
                     out.push_str(" DATABASE *");
                 }

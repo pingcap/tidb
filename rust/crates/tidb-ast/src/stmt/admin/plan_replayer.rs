@@ -15,6 +15,7 @@
 //! `PLAN REPLAYER`, mirroring Go's `PlanReplayerStmt` in
 //! `pkg/parser/ast/misc.go`.
 
+use crate::util::restore_list;
 use super::*;
 
 /// Complete parser-visible `PLAN REPLAYER` operation.
@@ -118,14 +119,11 @@ impl PlanReplayerTarget {
             }
             Self::Statements(statements) => {
                 out.push('(');
-                for (index, statement) in statements.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
+                restore_list(out, statements.iter(), ", ", |out, statement| {
                     out.push('\'');
                     out.push_str(&double_quotes(statement));
                     out.push('\'');
-                }
+                });
                 out.push(')');
             }
             Self::SlowQuery {
@@ -140,12 +138,7 @@ impl PlanReplayerTarget {
                 }
                 if !order_by.is_empty() {
                     out.push_str(" ORDER BY ");
-                    for (index, item) in order_by.iter().enumerate() {
-                        if index > 0 {
-                            out.push(',');
-                        }
-                        item.restore_into_with_context(out, &crate::RestoreContext::default());
-                    }
+                    restore_list(out, order_by.iter(), ",", |out, item| item.restore_into_with_context(out, &crate::RestoreContext::default()));
                 }
                 if let Some(limit) = limit {
                     out.push_str(" LIMIT ");

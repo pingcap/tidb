@@ -16,7 +16,7 @@
 //! `CreateMaterializedViewStmt` .. `DropMaterializedViewLogStmt`, and
 //! `ast/misc.go`'s purge, cancel, refresh and compare statements).
 
-use crate::util::{back_quote, double_quotes};
+use crate::util::{back_quote, double_quotes, restore_list};
 use crate::{Expr, NodeBox, QueryStmt, TableOption};
 
 /// Writes Go's `ctx.WriteString`: a single-quoted, escaped string.
@@ -29,12 +29,7 @@ fn push_string(out: &mut String, value: &str) {
 /// Writes `(a, b)`, each name back-quoted.
 fn push_column_list(out: &mut String, cols: &[String]) {
     out.push('(');
-    for (i, col) in cols.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&back_quote(col));
-    }
+    restore_list(out, cols.iter(), ", ", |out, col| out.push_str(&back_quote(col)));
     out.push(')');
 }
 
@@ -261,12 +256,7 @@ impl AlterMaterializedViewStmt {
         out.push_str("ALTER MATERIALIZED VIEW ");
         crate::select::restore_table_name(&self.view_name, out, context);
         out.push(' ');
-        for (i, action) in self.actions.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            action.restore_into(out);
-        }
+        restore_list(out, self.actions.iter(), ", ", |out, action| action.restore_into(out));
     }
 }
 
@@ -308,12 +298,7 @@ impl AlterMaterializedViewLogStmt {
         out.push_str("ALTER MATERIALIZED VIEW LOG ON ");
         crate::select::restore_table_name(&self.table, out, context);
         out.push(' ');
-        for (i, action) in self.actions.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            action.restore_into(out);
-        }
+        restore_list(out, self.actions.iter(), ", ", |out, action| action.restore_into(out));
     }
 }
 

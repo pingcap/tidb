@@ -15,7 +15,7 @@
 //! RESOURCE GROUP`, owned by Go's `ddl_resource_group_parser.go` source
 //! domain.
 
-use crate::util::{back_quote, double_quotes};
+use crate::util::{back_quote, double_quotes, restore_list};
 use crate::Expr;
 
 /// A `CREATE RESOURCE GROUP` statement.
@@ -283,12 +283,7 @@ impl ResourceGroupOption {
                     out.push_str("NULL");
                 } else {
                     out.push('(');
-                    for (index, option) in options.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
-                        option.restore_into(out);
-                    }
+                    restore_list(out, options.iter(), ", ", |out, option| option.restore_into(out));
                     out.push(')');
                 }
             }

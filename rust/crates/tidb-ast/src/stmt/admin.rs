@@ -2,7 +2,7 @@
 //! [`crate::Stmt::Admin`]. The `AdminStmt` dispatch enum and its restore live
 //! here; each payload family lives in a sibling module below.
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
 use crate::{
     AlterInstanceStmt, AlterRangeStmt, CompactTableStmt, CreateUserCommentOrAttribute, CreateUserPasswordOption,
     CreateProcedureStmt, CreateUserSpec, DropProcedureStmt, RenameUserPair, RoleIdentity,
@@ -309,12 +309,7 @@ impl AdminStmt {
             Self::FlushPlanCache(scope) => scope.restore_into(out),
             Self::Do(exprs) => {
                 out.push_str("DO ");
-                for (index, expr) in exprs.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    expr.restore_into_with_context(out, context);
-                }
+                restore_list(out, exprs.iter(), ", ", |out, expr| expr.restore_into_with_context(out, context));
             }
             Self::Reload(kind) => {
                 out.push_str("ADMIN RELOAD ");
@@ -403,14 +398,11 @@ impl AdminStmt {
             Self::SplitRegion(split) => split.restore_into(out, context),
             Self::RenameUser { pairs } => {
                 out.push_str("RENAME USER ");
-                for (index, pair) in pairs.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
+                restore_list(out, pairs.iter(), ", ", |out, pair| {
                     pair.old_user.restore_into(out);
                     out.push_str(" TO ");
                     pair.new_user.restore_into(out);
-                }
+                });
             }
             Self::CreateUser {
                 if_not_exists,
@@ -425,12 +417,7 @@ impl AdminStmt {
                 if *if_not_exists {
                     out.push_str("IF NOT EXISTS ");
                 }
-                for (index, user) in users.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    user.restore_into(out);
-                }
+                restore_list(out, users.iter(), ", ", |out, user| user.restore_into(out));
                 if !tls_options.is_empty() {
                     out.push_str(" REQUIRE ");
                     for (index, option) in tls_options.iter().enumerate() {
@@ -470,15 +457,12 @@ impl AdminStmt {
                 if *if_not_exists {
                     out.push_str("IF NOT EXISTS ");
                 }
-                for (index, role) in roles.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
+                restore_list(out, roles.iter(), ", ", |out, role| {
                     // Go keeps these as users, whose empty host it writes.
                     push_name_path(out, &[&role.role]);
                     out.push('@');
                     push_name_path(out, &[&role.host]);
-                }
+                });
             }
             Self::AlterUser(statement) => statement.restore_into(out),
             Self::DropUser {
@@ -490,12 +474,7 @@ impl AdminStmt {
                 if *if_exists {
                     out.push_str("IF EXISTS ");
                 }
-                for (index, user) in users.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    user.restore_into(out);
-                }
+                restore_list(out, users.iter(), ", ", |out, user| user.restore_into(out));
             }
             Self::CreateProcedure(procedure) => procedure.restore_into(out, context),
             Self::DropProcedure(procedure) => procedure.restore_into(out),

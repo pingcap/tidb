@@ -118,6 +118,15 @@ pub fn dedup_index_columns(
 #[derive(Default)]
 struct AstColumnPaths(Vec<tidb_ast::NamePath>);
 
+/// The error evaluating the condition `name` over a row ended with.
+fn check_constraint_error(name: &str, error: tidb_exprctx::EvalError) -> KvTableError {
+    KvTableError::CheckConstraint {
+        name: name.to_owned(),
+        detail: format!("{error:?}"),
+        eval: Some(error),
+    }
+}
+
 impl tidb_ast::Visitor for AstColumnPaths {
     fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
         if let Some(tidb_ast::Expr::Column(path)) = node.downcast_mut::<tidb_ast::Expr>() {
@@ -2194,11 +2203,7 @@ impl TableCommon {
         .with_qualifier(qualifier);
         let expr =
             tidb_expr::column_resolver::rewrite_expr_resolved(expression, &resolver).map_err(|error| {
-                KvTableError::CheckConstraint {
-                    name: name.to_owned(),
-                    detail: format!("{error:?}"),
-                    eval: Some(error),
-                }
+                check_constraint_error(name, error)
             })?;
         if let Some(missing) = resolver.missing_name() {
             return Err(KvTableError::CheckConstraint {
@@ -2261,16 +2266,8 @@ impl TableCommon {
                 }
                 (value, _) => value,
             }
-            .map_err(|error| KvTableError::CheckConstraint {
-                name: constraint.name.clone(),
-                detail: format!("{error:?}"),
-                eval: Some(error),
-            })?;
-            match tidb_expr::truthy_of(&value).map_err(|error| KvTableError::CheckConstraint {
-                name: constraint.name.clone(),
-                detail: format!("{error:?}"),
-                eval: Some(error),
-            })? {
+            .map_err(|error| check_constraint_error(&constraint.name, error))?;
+            match tidb_expr::truthy_of(&value).map_err(|error| check_constraint_error(&constraint.name, error))? {
                 Some(false) => {
                     return Err(KvTableError::Mysql(
                         tidb_terror::MysqlError::from_terror(
@@ -3339,18 +3336,10 @@ impl TableCommon {
             row,
             &context,
         )
-        .map_err(|error| KvTableError::CheckConstraint {
-            name: condition.name.clone(),
-            detail: format!("{error:?}"),
-            eval: Some(error),
-        })?;
+        .map_err(|error| check_constraint_error(&condition.name, error))?;
         tidb_expr::truthy_of(&value)
             .map(|truthy| truthy.unwrap_or(false))
-            .map_err(|error| KvTableError::CheckConstraint {
-                name: condition.name.clone(),
-                detail: format!("{error:?}"),
-                eval: Some(error),
-            })
+            .map_err(|error| check_constraint_error(&condition.name, error))
     }
 
     /// Whether a partial index is safe to use as a foreign-key covering key.

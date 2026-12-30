@@ -16,7 +16,7 @@
 
 #![allow(missing_docs)]
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
 use crate::{Expr, Stmt};
 
 /// `TRACE [FORMAT = ... | PLAN [TARGET = ...]] statement`.
@@ -261,12 +261,7 @@ fn restore_recommend_options(out: &mut String, prefix: &str, options: &[Recommen
         return;
     }
     out.push_str(prefix);
-    for (index, option) in options.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        option.restore_into(out);
-    }
+    restore_list(out, options.iter(), ", ", |out, option| option.restore_into(out));
 }
 
 impl CreateStatisticsStmt {
@@ -283,12 +278,7 @@ impl CreateStatisticsStmt {
         });
         crate::select::restore_table_name(&self.table, out, context);
         out.push('(');
-        for (index, column) in self.columns.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            push_name_path(out, column);
-        }
+        restore_list(out, self.columns.iter(), ", ", |out, column| push_name_path(out, column));
         out.push(')');
     }
 }

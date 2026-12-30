@@ -14,7 +14,7 @@
 
 //! Describe, statistics-lock, and explain statement payloads.
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
 use crate::Stmt;
 
 /// One table target of `LOCK STATS` or `UNLOCK STATS`. Go attaches an
@@ -43,22 +43,14 @@ impl StatsLockStmt {
         } else {
             "UNLOCK STATS "
         });
-        for (index, table) in self.tables.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
+        restore_list(out, self.tables.iter(), ", ", |out, table| {
             crate::select::restore_table_name(&table.name, out, context);
             if !table.partitions.is_empty() {
                 out.push_str(" PARTITION(");
-                for (partition_index, partition) in table.partitions.iter().enumerate() {
-                    if partition_index > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&back_quote(partition));
-                }
+                restore_list(out, table.partitions.iter(), ", ", |out, partition| out.push_str(&back_quote(partition)));
                 out.push(')');
             }
-        }
+        });
     }
 }
 

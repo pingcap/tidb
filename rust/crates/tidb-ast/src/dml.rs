@@ -14,7 +14,7 @@
 //! `INSERT`/`UPDATE`/`DELETE` statements and their restore.
 
 use crate::select::restore_partition_clause;
-use crate::util::{back_quote, double_quotes, push_name_path, redact_url};
+use crate::util::{back_quote, double_quotes, push_name_path, redact_url, restore_list};
 use crate::{
     ColumnOrUserVar, Expr, Hint, Join, Limit, LoadDataOption, OrderItem, QueryStmt, RestoreContext,
     SelectField, TableRef, WithClause,
@@ -184,12 +184,7 @@ impl InsertStmt {
         }
         if self.columns_specified {
             out.push_str(" (");
-            for (i, c) in self.columns.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                push_name_path(out, c);
-            }
+            restore_list(out, self.columns.iter(), ",", |out, c| push_name_path(out, c));
             out.push(')');
         }
         if let Some(source) = &self.source {
@@ -200,19 +195,11 @@ impl InsertStmt {
             source.restore_into_with_context(out, context);
         } else {
             out.push_str(" VALUES ");
-            for (i, row) in self.rows.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.rows.iter(), ",", |out, row| {
                 out.push('(');
-                for (j, e) in row.iter().enumerate() {
-                    if j > 0 {
-                        out.push(',');
-                    }
-                    e.restore_into_with_context(out, context);
-                }
+                restore_list(out, row.iter(), ",", |out, e| e.restore_into_with_context(out, context));
                 out.push(')');
-            }
+            });
         }
         restore_insert_tail(self, out, context);
     }
@@ -259,22 +246,12 @@ impl ImportIntoStmt {
         crate::select::restore_table_name(&self.table, out, context);
         if !self.columns_and_user_vars.is_empty() {
             out.push_str(" (");
-            for (index, column) in self.columns_and_user_vars.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                column.restore_into(out);
-            }
+            restore_list(out, self.columns_and_user_vars.iter(), ",", |out, column| column.restore_into(out));
             out.push(')');
         }
         if !self.column_assignments.is_empty() {
             out.push_str(" SET ");
-            for (index, assignment) in self.column_assignments.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                assignment.restore_into(out);
-            }
+            restore_list(out, self.column_assignments.iter(), ", ", |out, assignment| assignment.restore_into(out));
         }
         out.push_str(" FROM ");
         match &self.source {
@@ -296,12 +273,7 @@ impl ImportIntoStmt {
         }
         if !self.options.is_empty() {
             out.push_str(" WITH ");
-            for (index, option) in self.options.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                option.restore_into(out);
-            }
+            restore_list(out, self.options.iter(), ", ", |out, option| option.restore_into(out));
         }
     }
 
@@ -407,12 +379,7 @@ impl UpdateStmt {
             UpdateKind::Multi { from, .. } => from.restore_into_with_context(out, context),
         }
         out.push_str(" SET ");
-        for (i, a) in self.assignments.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            a.restore_into_with_context(out, context);
-        }
+        restore_list(out, self.assignments.iter(), ", ", |out, a| a.restore_into_with_context(out, context));
         if let Some(w) = &self.where_clause {
             out.push_str(" WHERE ");
             w.restore_into_with_context(out, context);
@@ -556,12 +523,7 @@ fn restore_dml_order_limit(out: &mut String, order_by: &[OrderItem], limit: &Opt
 /// Restores a multi-table `DELETE` target list: comma-joined (no space),
 /// each a back-quoted name path — `` `t1`,`t2` ``.
 fn restore_target_list(out: &mut String, targets: &[crate::NamePath], context: &RestoreContext) {
-    for (i, t) in targets.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        crate::select::restore_table_name(t, out, context);
-    }
+    restore_list(out, targets.iter(), ",", |out, t| crate::select::restore_table_name(t, out, context));
 }
 
 fn restore_insert_tail(statement: &InsertStmt, out: &mut String, context: &RestoreContext) {
@@ -570,23 +532,13 @@ fn restore_insert_tail(statement: &InsertStmt, out: &mut String, context: &Resto
         out.push_str(&back_quote(alias));
         if !statement.column_aliases.is_empty() {
             out.push('(');
-            for (index, column) in statement.column_aliases.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&back_quote(column));
-            }
+            restore_list(out, statement.column_aliases.iter(), ", ", |out, column| out.push_str(&back_quote(column)));
             out.push(')');
         }
     }
     if !statement.on_duplicate.is_empty() {
         out.push_str(" ON DUPLICATE KEY UPDATE ");
-        for (index, assignment) in statement.on_duplicate.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            assignment.restore_into_with_context(out, context);
-        }
+        restore_list(out, statement.on_duplicate.iter(), ",", |out, assignment| assignment.restore_into_with_context(out, context));
     }
     restore_returning(out, &statement.returning, context);
 }
@@ -596,12 +548,7 @@ fn restore_returning(out: &mut String, fields: &[SelectField], context: &Restore
         return;
     }
     out.push_str(" RETURNING ");
-    for (index, field) in fields.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        field.restore_into_with_context(out, context);
-    }
+    restore_list(out, fields.iter(), ", ", |out, field| field.restore_into_with_context(out, context));
 }
 
 /// A single `col = value` assignment in `UPDATE ... SET`.

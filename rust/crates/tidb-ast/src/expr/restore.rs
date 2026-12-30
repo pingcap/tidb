@@ -15,6 +15,7 @@
 //! to, mirroring the `Restore`/`Format` methods Go hangs off its expression
 //! nodes in `pkg/parser/ast/expressions.go`.
 
+use crate::util::restore_list;
 use super::cast::restore_typed_literal;
 use super::*;
 use crate::format::{RestoreParentOp, RestoreParentSide};
@@ -346,7 +347,7 @@ impl Expr {
             Expr::Row(values) => {
                 restore_keyword(out, "ROW", context);
                 out.push('(');
-                restore_list(values, ",", out, context);
+                restore_expr_list(values, ",", out, context);
                 out.push(')');
             }
             Expr::Func { name, args, .. } => restore_func_call_expr(name, args, out, context),
@@ -424,7 +425,7 @@ impl Expr {
             Expr::In { expr, list, not } => {
                 restore_expr_with_binary_op_parent(expr, RestoreParentOp::In, RestoreParentSide::Left, out, context);
                 restore_keyword(out, if *not { " NOT IN (" } else { " IN (" }, context);
-                restore_list(list, ",", out, context);
+                restore_expr_list(list, ",", out, context);
                 out.push(')');
             }
             Expr::InSubquery { expr, subquery, not } => {
@@ -487,13 +488,8 @@ fn restore_string(text: &str, out: &mut String) {
     out.push('\'');
 }
 
-fn restore_list(exprs: &[Expr], separator: &str, out: &mut String, context: &RestoreContext) {
-    for (i, expr) in exprs.iter().enumerate() {
-        if i > 0 {
-            out.push_str(separator);
-        }
-        expr.restore_into_with_context(out, context);
-    }
+fn restore_expr_list(exprs: &[Expr], separator: &str, out: &mut String, context: &RestoreContext) {
+    restore_list(out, exprs, separator, |out, expr| expr.restore_into_with_context(out, context));
 }
 
 /// Go `restoreExprWithBinaryOpParent`.
@@ -586,7 +582,7 @@ fn restore_func_call_expr(name: &str, args: &[Expr], out: &mut String, context: 
         out.push_str(&write_key_word(context, name));
     }
     out.push('(');
-    restore_list(args, ", ", out, context);
+    restore_expr_list(args, ", ", out, context);
     out.push(')');
 }
 
@@ -603,7 +599,7 @@ fn restore_generic_func_call(schema: &str, name: &str, args: &[Expr], out: &mut 
         out.push_str(&back_quote(name));
     }
     out.push('(');
-    restore_list(args, ", ", out, context);
+    restore_expr_list(args, ", ", out, context);
     out.push(')');
 }
 
@@ -668,7 +664,7 @@ fn restore_aggregate_args(distinct: bool, args: &[Expr], out: &mut String, conte
     if distinct {
         restore_keyword(out, "DISTINCT ", context);
     }
-    restore_list(args, ", ", out, context);
+    restore_expr_list(args, ", ", out, context);
 }
 
 /// Go `CaseExpr.Restore`.
@@ -732,12 +728,7 @@ fn restore_match_against(
     context: &RestoreContext,
 ) {
     restore_keyword(out, "MATCH (", context);
-    for (i, path) in columns.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        restore_path_with_context(path, out, context);
-    }
+    restore_list(out, columns.iter(), ",", |out, path| restore_path_with_context(path, out, context));
     restore_keyword(out, ") AGAINST (", context);
     against.restore_into_with_context(out, context);
     out.push_str(match modifier {
@@ -900,17 +891,14 @@ fn format_case_expr(
 /// Go `MatchAgainst.Format`.
 fn format_match_against(columns: &[crate::NamePath], against: &Expr, modifier: MatchModifier, out: &mut String) {
     out.push_str("MATCH(");
-    for (index, column) in columns.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
+    restore_list(out, columns.iter(), ",", |out, column| {
         for (part_index, part) in column.iter().enumerate() {
             if part_index > 0 {
                 out.push('.');
             }
             out.push_str(&identifier_to_lower(part));
         }
-    }
+    });
     out.push_str(") AGAINST(");
     against.format_into(out);
     match modifier {

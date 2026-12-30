@@ -14,7 +14,7 @@
 //! `CREATE`/`ALTER`/`RENAME`/`DROP TABLE` statements and their restore.
 
 use crate::expr::restore_keyword;
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
 use crate::{CiString, Expr, RestoreContext};
 use serde::{Deserialize, Serialize};
 
@@ -364,14 +364,11 @@ pub struct RenameTableStmt {
 impl RenameTableStmt {
     pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("RENAME TABLE ");
-        for (i, (old, new)) in self.pairs.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
+        restore_list(out, self.pairs.iter(), ", ", |out, (old, new)| {
             crate::select::restore_table_name(old, out, context);
             out.push_str(" TO ");
             crate::select::restore_table_name(new, out, context);
-        }
+        });
     }
 }
 
@@ -494,12 +491,7 @@ impl IndexPart {
                 }
                 if !parsers.is_empty() {
                     out.push_str(" WITH (");
-                    for (index, parser) in parsers.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
-                        parser.restore_into(out);
-                    }
+                    restore_list(out, parsers.iter(), ", ", |out, parser| parser.restore_into(out));
                     out.push(')');
                 }
             }
@@ -569,12 +561,7 @@ impl CreateIndexStmt {
 
 fn push_index_parts(out: &mut String, parts: &[IndexPart]) {
     out.push('(');
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        part.restore_into(out);
-    }
+    restore_list(out, parts.iter(), ", ", |out, part| part.restore_into(out));
     out.push(')');
 }
 
@@ -616,12 +603,7 @@ impl SplitOption {
         match self {
             Self::By(points) => {
                 out.push_str("BY ");
-                for (point_index, point) in points.iter().enumerate() {
-                    if point_index != 0 {
-                        out.push(',');
-                    }
-                    push_split_tuple(out, point);
-                }
+                restore_list(out, points.iter(), ",", |out, point| push_split_tuple(out, point));
             }
             Self::Between {
                 lower,
@@ -699,12 +681,7 @@ impl SplitRegionStmt {
         crate::select::restore_table_name(&self.table, out, context);
         if !self.partitions.is_empty() {
             out.push_str(" PARTITION(");
-            for (index, partition) in self.partitions.iter().enumerate() {
-                if index != 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&back_quote(partition));
-            }
+            restore_list(out, self.partitions.iter(), ", ", |out, partition| out.push_str(&back_quote(partition)));
             out.push(')');
         }
         if let Some(index) = &self.index {
@@ -721,12 +698,7 @@ impl SplitRegionStmt {
 /// `ROW(...)`, even when a tuple contains multiple values.
 fn push_split_tuple(out: &mut String, values: &[Expr]) {
     out.push('(');
-    for (index, value) in values.iter().enumerate() {
-        if index != 0 {
-            out.push(',');
-        }
-        value.restore_into(out);
-    }
+    restore_list(out, values.iter(), ",", |out, value| value.restore_into(out));
     out.push(')');
 }
 
@@ -1133,12 +1105,7 @@ impl AlterTableAction {
             }
             AlterTableAction::OrderByColumns { items } => {
                 out.push_str("ORDER BY ");
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    item.restore_into(out);
-                }
+                restore_list(out, items.iter(), ",", |out, item| item.restore_into(out));
             }
             AlterTableAction::RenameTable { new_name } => {
                 out.push_str("RENAME AS ");
@@ -1258,12 +1225,7 @@ impl AlterTableAction {
                     crate::ExtendedStatsType::Dependency => "DEPENDENCY(",
                     crate::ExtendedStatsType::Correlation => "CORRELATION(",
                 });
-                for (index, column) in columns.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    crate::util::push_name_path(out, column);
-                }
+                restore_list(out, columns.iter(), ", ", |out, column| crate::util::push_name_path(out, column));
                 out.push(')');
             }
             AlterTableAction::DropStatistics { if_exists, name } => {
@@ -1296,14 +1258,11 @@ impl AlterTableAction {
                 out.push_str(&count.to_string());
                 if !labels.is_empty() {
                     out.push_str(" LOCATION LABELS ");
-                    for (index, label) in labels.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
+                    restore_list(out, labels.iter(), ", ", |out, label| {
                         out.push('\'');
                         out.push_str(&double_quotes(label));
                         out.push('\'');
-                    }
+                    });
                 }
             }
             AlterTableAction::SplitRegion { target, option } => {
@@ -1600,12 +1559,7 @@ impl CompactTableStmt {
         out.push_str(" COMPACT");
         if !self.partition_names.is_empty() {
             out.push_str(" PARTITION ");
-            for (index, partition) in self.partition_names.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&back_quote(partition));
-            }
+            restore_list(out, self.partition_names.iter(), ",", |out, partition| out.push_str(&back_quote(partition)));
         }
         match self.replica_kind {
             CompactReplicaKind::All => {}

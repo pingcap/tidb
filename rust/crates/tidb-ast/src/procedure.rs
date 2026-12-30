@@ -14,7 +14,7 @@
 
 //! Stored-procedure AST transcreated from `pkg/parser/ast/procedure.go`.
 
-use crate::util::{back_quote, double_quotes, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
 use crate::{ColumnType, Expr, Stmt};
 
 /// A stored-procedure parameter direction.
@@ -127,12 +127,7 @@ impl ProcedureDeclaration {
         out.push_str("DECLARE ");
         match self {
             Self::Variable { names, ty, default } => {
-                for (index, name) in names.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&back_quote(name));
-                }
+                restore_list(out, names.iter(), ",", |out, name| out.push_str(&back_quote(name)));
                 out.push(' ');
                 ty.restore_compact_into(out);
                 if let Some(default) = default {
@@ -155,12 +150,7 @@ impl ProcedureDeclaration {
                     ProcedureHandlerAction::Exit => "EXIT ",
                 });
                 out.push_str("HANDLER FOR ");
-                for (index, condition) in conditions.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    condition.restore_into(out);
-                }
+                restore_list(out, conditions.iter(), ", ", |out, condition| condition.restore_into(out));
                 out.push(' ');
                 body.restore_into(out, context);
             }
@@ -340,12 +330,7 @@ impl ProcedureStatement {
                 out.push_str("FETCH ");
                 out.push_str(&cursor.to_ascii_uppercase());
                 out.push_str(" INTO ");
-                for (index, variable) in variables.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&variable.to_ascii_uppercase());
-                }
+                restore_list(out, variables.iter(), ", ", |out, variable| out.push_str(&variable.to_ascii_uppercase()));
             }
             Self::Label { name, statement } => {
                 out.push_str(&back_quote(name));
@@ -409,12 +394,7 @@ impl CreateProcedureStmt {
         }
         push_name_path(out, &self.name);
         out.push('(');
-        for (index, parameter) in self.parameters.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            parameter.restore_into(out);
-        }
+        restore_list(out, self.parameters.iter(), ",", |out, parameter| parameter.restore_into(out));
         out.push_str(") ");
         self.body.restore_into(out, context);
     }

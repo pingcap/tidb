@@ -14,6 +14,8 @@
 
 //! Typed payload for Go's shared `ADMIN {CANCEL|PAUSE|RESUME} DDL JOBS` path.
 
+use crate::util::restore_list;
+
 /// The three DDL-job queue controls which share Go's `parseAdminDDLJobs`
 /// helper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,12 +57,7 @@ impl AdminDdlJobControlStmt {
         out.push_str("ADMIN ");
         out.push_str(self.kind.restore_name());
         out.push_str(" DDL JOBS ");
-        for (index, job_id) in self.job_ids.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&job_id.to_string());
-        }
+        restore_list(out, self.job_ids.iter(), ", ", |out, job_id| out.push_str(&job_id.to_string()));
     }
 }
 

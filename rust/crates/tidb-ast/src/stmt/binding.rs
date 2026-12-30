@@ -15,7 +15,7 @@
 //! SQL-binding AST payloads and restore translated from
 //! `pkg/parser/ast/misc.go`.
 
-use crate::util::{back_quote, double_quotes};
+use crate::util::{back_quote, double_quotes, restore_list};
 use crate::Stmt;
 
 /// Binding scope. Go's parser treats an omitted scope as `SESSION`, and its
@@ -126,12 +126,7 @@ impl CreateBindingStmt {
             }
             CreateBindingSource::History { plan_digests } => {
                 out.push_str("BINDING FROM HISTORY USING PLAN DIGEST ");
-                for (index, digest) in plan_digests.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    digest.restore_into(out);
-                }
+                restore_list(out, plan_digests.iter(), ", ", |out, digest| digest.restore_into(out));
             }
         }
     }
@@ -165,12 +160,7 @@ impl DropBindingStmt {
             DropBindingTarget::Statement(target) => target.restore_into(out, context),
             DropBindingTarget::SqlDigests(digests) => {
                 out.push_str("SQL DIGEST ");
-                for (index, digest) in digests.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    digest.restore_into(out);
-                }
+                restore_list(out, digests.iter(), ", ", |out, digest| digest.restore_into(out));
             }
         }
     }

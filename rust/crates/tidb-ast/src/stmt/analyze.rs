@@ -15,7 +15,7 @@
 //! `ANALYZE TABLE` payloads and restore translated from
 //! `pkg/parser/ast/stats.go`.
 
-use crate::util::back_quote;
+use crate::util::{back_quote, restore_list};
 
 #[path = "analyze/incremental.rs"]
 mod incremental;
@@ -139,20 +139,10 @@ pub(crate) fn restore_analyze_body(
     target: &AnalyzeTarget,
     options: &[AnalyzeOption],
 ) {
-    for (i, table) in tables.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        crate::select::restore_table_name(table, out, context);
-    }
+    restore_list(out, tables.iter(), ",", |out, table| crate::select::restore_table_name(table, out, context));
     if !partitions.is_empty() {
         out.push_str(" PARTITION ");
-        for (i, partition) in partitions.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&back_quote(partition));
-        }
+        restore_list(out, partitions.iter(), ",", |out, partition| out.push_str(&back_quote(partition)));
     }
     match target {
         AnalyzeTarget::Default => {}
@@ -160,46 +150,26 @@ pub(crate) fn restore_analyze_body(
             out.push_str(" INDEX");
             if !indexes.is_empty() {
                 out.push(' ');
-                for (i, index) in indexes.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&back_quote(index));
-                }
+                restore_list(out, indexes.iter(), ",", |out, index| out.push_str(&back_quote(index)));
             }
         }
         AnalyzeTarget::AllColumns => out.push_str(" ALL COLUMNS"),
         AnalyzeTarget::PredicateColumns => out.push_str(" PREDICATE COLUMNS"),
         AnalyzeTarget::Columns(columns) => {
             out.push_str(" COLUMNS ");
-            for (i, column) in columns.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&back_quote(column));
-            }
+            restore_list(out, columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
         }
         AnalyzeTarget::Histogram { operation, columns } => {
             out.push_str(match operation {
                 HistogramOperation::Update => " UPDATE HISTOGRAM ON ",
                 HistogramOperation::Drop => " DROP HISTOGRAM ON ",
             });
-            for (i, column) in columns.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&back_quote(column));
-            }
+            restore_list(out, columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
         }
     }
     if !options.is_empty() {
         out.push_str(" WITH ");
-        for (i, option) in options.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            option.restore_into(out);
-        }
+        restore_list(out, options.iter(), ", ", |out, option| option.restore_into(out));
     }
 }
 

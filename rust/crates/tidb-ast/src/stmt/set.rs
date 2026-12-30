@@ -15,7 +15,7 @@
 //! SET payloads translated from
 //! `pkg/parser/set_explain_parser.go` and `pkg/parser/ast/misc.go`.
 
-use crate::util::{back_quote, double_quotes, redact_url};
+use crate::util::{back_quote, double_quotes, redact_url, restore_list};
 use crate::Expr;
 
 /// Go `ast.SetNames`: the [`VariableAssignment::name`] of a `SET NAMES`
@@ -41,12 +41,7 @@ pub struct SetStmt {
 impl SetStmt {
     pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("SET ");
-        for (index, variable) in self.variables.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            variable.restore_into(out, context);
-        }
+        restore_list(out, self.variables.iter(), ", ", |out, variable| variable.restore_into(out, context));
     }
 
     /// Go `SetStmt.SecureText`: the restore, which redacts the credentials

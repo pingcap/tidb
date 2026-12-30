@@ -16,7 +16,7 @@
 //! a type tag, as Go's planner (`buildShow`, `buildShowSchema`) and executor
 //! (`ShowExec`) consume it.
 
-use crate::util::{back_quote, push_name_path};
+use crate::util::{back_quote, push_name_path, restore_list};
 use crate::{Expr, Limit, RestoreContext, UserSpec};
 
 
@@ -234,12 +234,7 @@ impl ShowStmt {
         }
         if !self.table_partitions.is_empty() {
             out.push_str(" PARTITION(");
-            for (index, partition) in self.table_partitions.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&back_quote(partition));
-            }
+            restore_list(out, self.table_partitions.iter(), ", ", |out, partition| out.push_str(&back_quote(partition)));
             out.push(')');
         }
     }
@@ -357,12 +352,7 @@ impl ShowStmt {
                 }
                 if !self.roles.is_empty() {
                     out.push_str(" USING ");
-                    for (index, role) in self.roles.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
-                        role.restore_into(out);
-                    }
+                    restore_list(out, self.roles.iter(), ", ", |out, role| role.restore_into(out));
                 }
             }
             T::MasterStatus => out.push_str("MASTER STATUS"),
@@ -395,13 +385,10 @@ impl ShowStmt {
             T::Profiles => out.push_str("PROFILES"),
             T::Profile => {
                 out.push_str("PROFILE");
-                for (index, kind) in self.show_profile_types.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
+                restore_list(out, self.show_profile_types.iter(), ",", |out, kind| {
                     out.push(' ');
                     out.push_str(kind.restore_name());
-                }
+                });
                 if let Some(query_id) = self.show_profile_args {
                     out.push_str(" FOR QUERY ");
                     out.push_str(&query_id.to_string());

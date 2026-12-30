@@ -16,6 +16,7 @@
 //! and binding-cache scopes, mirroring Go's `AdminStmt` show variants in
 //! `pkg/parser/ast/misc.go`.
 
+use crate::util::restore_list;
 use super::*;
 
 /// Go's `ADMIN SHOW table NEXT_ROW_ID` payload.
@@ -78,12 +79,7 @@ impl AdminShowDdlJobQueriesStmt {
         out.push_str("ADMIN SHOW DDL JOB QUERIES ");
         match self {
             Self::JobIds(job_ids) => {
-                for (index, job_id) in job_ids.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&job_id.to_string());
-                }
+                restore_list(out, job_ids.iter(), ", ", |out, job_id| out.push_str(&job_id.to_string()));
             }
             Self::Limit { offset, count } => {
                 out.push_str("LIMIT ");

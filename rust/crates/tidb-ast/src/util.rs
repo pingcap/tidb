@@ -89,6 +89,21 @@ impl AdminStmt {
     }
 }
 
+/// Restores `items` with `separator` between them.
+pub(crate) fn restore_list<T>(
+    out: &mut String,
+    items: impl IntoIterator<Item = T>,
+    separator: &str,
+    mut restore: impl FnMut(&mut String, T),
+) {
+    for (index, item) in items.into_iter().enumerate() {
+        if index > 0 {
+            out.push_str(separator);
+        }
+        restore(out, item);
+    }
+}
+
 /// Back-quotes an identifier, doubling any embedded back-quote
 /// (`RestoreNameBackQuotes`).
 pub fn back_quote(name: &str) -> String {

@@ -14,6 +14,7 @@
 
 //! The source-owned `CREATE VIEW` AST and canonical restore boundary.
 
+use crate::util::restore_list;
 use crate::util::back_quote;
 use crate::{QueryStmt, ViewAlgorithm, ViewCheckOption, ViewSecurity};
 
@@ -76,12 +77,7 @@ impl CreateViewStmt {
         crate::select::restore_table_name(&self.name, out, context);
         if !self.columns.is_empty() {
             out.push_str(" (");
-            for (index, column) in self.columns.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&back_quote(column));
-            }
+            restore_list(out, self.columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
             out.push(')');
         }
         out.push_str(" AS ");
@@ -121,12 +117,7 @@ impl AlterViewStmt {
         crate::select::restore_table_name(&self.name, out, context);
         if !self.columns.is_empty() {
             out.push_str(" (");
-            for (index, column) in self.columns.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&back_quote(column));
-            }
+            restore_list(out, self.columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
             out.push(')');
         }
         out.push_str(" AS ");

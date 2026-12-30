@@ -402,12 +402,9 @@ fn pad_hex_float_width(value: String, spec: FormatSpec) -> String {
     format!("{sign}{}{magnitude}", "0".repeat(padding))
 }
 
-fn decimal_integer(argument: &FormatArg, spec: FormatSpec) -> String {
-    let value = argument.display.as_str();
-    let (negative, digits) = value
-        .strip_prefix('-')
-        .map_or((false, value), |digits| (true, digits));
-    let sign = if negative {
+/// The sign `fmt` writes: `-`, or what the `+` and space flags ask for.
+fn sign_of(negative: bool, spec: FormatSpec) -> &'static str {
+    if negative {
         "-"
     } else if spec.plus {
         "+"
@@ -415,7 +412,15 @@ fn decimal_integer(argument: &FormatArg, spec: FormatSpec) -> String {
         " "
     } else {
         ""
-    };
+    }
+}
+
+fn decimal_integer(argument: &FormatArg, spec: FormatSpec) -> String {
+    let value = argument.display.as_str();
+    let (negative, digits) = value
+        .strip_prefix('-')
+        .map_or((false, value), |digits| (true, digits));
+    let sign = sign_of(negative, spec);
     let digits = if spec.precision == Some(0) && digits == "0" {
         ""
     } else {
@@ -491,15 +496,7 @@ fn binary_float_hex(argument: &FormatArg, upper: bool, spec: FormatSpec) -> Stri
                 }
             },
         );
-        let sign = if negative {
-            "-"
-        } else if spec.plus {
-            "+"
-        } else if spec.space {
-            " "
-        } else {
-            ""
-        };
+        let sign = sign_of(negative, spec);
         let point = if spec.alternate && fraction.is_empty() {
             "."
         } else {
@@ -590,15 +587,7 @@ fn binary_float_hex(argument: &FormatArg, upper: bool, spec: FormatSpec) -> Stri
     };
     let prefix = if upper { "0X1" } else { "0x1" };
     let exponent_marker = if upper { 'P' } else { 'p' };
-    let sign = if negative {
-        "-"
-    } else if spec.plus {
-        "+"
-    } else if spec.space {
-        " "
-    } else {
-        ""
-    };
+    let sign = sign_of(negative, spec);
     pad_hex_float_width(
         format!("{sign}{prefix}{point}{exponent_marker}{exponent:+03}"),
         spec,
@@ -793,15 +782,7 @@ fn binary_float_decimal(argument: &FormatArg, spec: FormatSpec) -> String {
             )
         }
     };
-    let sign = if negative {
-        "-"
-    } else if spec.plus {
-        "+"
-    } else if spec.space {
-        " "
-    } else {
-        ""
-    };
+    let sign = sign_of(negative, spec);
     pad_width(format!("{sign}{mantissa}p{exponent:+}"), spec, true)
 }
 
@@ -851,17 +832,7 @@ fn radix_integer(argument: &FormatArg, verb: u8, spec: FormatSpec) -> String {
         b'X' if spec.alternate && !digits.is_empty() => "0X",
         _ => "",
     };
-    let sign = if digits.is_empty() {
-        ""
-    } else if negative {
-        "-"
-    } else if spec.plus {
-        "+"
-    } else if spec.space {
-        " "
-    } else {
-        ""
-    };
+    let sign = if digits.is_empty() { "" } else { sign_of(negative, spec) };
     let width_spec = FormatSpec {
         width: spec
             .width

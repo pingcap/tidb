@@ -1,3 +1,4 @@
+use crate::util::restore_list;
 use crate::{
     util::{back_quote, double_quotes},
     BeginStmt, CompletionType, Expr, PrepareSource, SetResourceGroupStmt, SetSessionStatesStmt,
@@ -101,12 +102,7 @@ impl SessionStmt {
                 out.push_str(&back_quote(name));
                 if !using.is_empty() {
                     out.push_str(" USING ");
-                    for (i, expression) in using.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        expression.restore_into_with_context(out, context);
-                    }
+                    restore_list(out, using.iter(), ",", |out, expression| expression.restore_into_with_context(out, context));
                 }
             }
             Self::Deallocate(name) => {

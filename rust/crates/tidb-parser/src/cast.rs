@@ -30,17 +30,25 @@ use crate::{prec, PResult, Parser};
 impl<'sql> Parser<'sql> {
     /// `CAST(expr AS type)`.
     pub(crate) fn parse_cast(&mut self) -> PResult<Expr> {
-        self.advance(); // CAST
+        self.parse_cast_as(CastStyle::Cast)
+    }
+
+    /// `name(expr AS type [ARRAY])`.
+    fn parse_cast_as(&mut self, style: CastStyle) -> PResult<Expr> {
+        self.advance();
         self.expect_op("(")?;
         let expr = self.parse_expression(prec::NONE)?;
         self.expect_kw(kw::AS)?;
         let cast_type = self.parse_cast_type()?;
         let array = self.parse_array_suffix();
+        if !array && matches!(style, CastStyle::JsonSumCrc32) {
+            return Err(self.err_here("JSON_SUM_CRC32 requires ARRAY type"));
+        }
         self.expect_op(")")?;
         Ok(Expr::Cast(CastExpr {
             expr: Box::new(expr),
             cast_type,
-            style: CastStyle::Cast,
+            style,
             array,
         }))
     }
@@ -100,21 +108,7 @@ impl<'sql> Parser<'sql> {
     /// non-array target type explicitly, `"JSON_SUM_CRC32 requires ARRAY
     /// type"`), unlike `CAST`'s own OPTIONAL suffix.
     pub(crate) fn parse_json_sum_crc32(&mut self) -> PResult<Expr> {
-        self.advance(); // JSON_SUM_CRC32
-        self.expect_op("(")?;
-        let expr = self.parse_expression(prec::NONE)?;
-        self.expect_kw(kw::AS)?;
-        let cast_type = self.parse_cast_type()?;
-        if !self.parse_array_suffix() {
-            return Err(self.err_here("JSON_SUM_CRC32 requires ARRAY type"));
-        }
-        self.expect_op(")")?;
-        Ok(Expr::Cast(CastExpr {
-            expr: Box::new(expr),
-            cast_type,
-            style: CastStyle::JsonSumCrc32,
-            array: true,
-        }))
+        self.parse_cast_as(CastStyle::JsonSumCrc32)
     }
 
     /// Parses an optional trailing `ARRAY` suffix after a `CAST`/

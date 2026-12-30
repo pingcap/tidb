@@ -14,6 +14,7 @@
 
 //! `CREATE`/`ALTER TABLE` table-option AST payload and restore boundary.
 
+use crate::util::restore_list;
 use crate::util::{back_quote, double_quotes};
 use crate::{Expr, RestoreContext};
 
@@ -278,12 +279,7 @@ impl TableOption {
             Self::Sequence(v) => push_table_option_bare(out, "SEQUENCE", v),
             Self::Union(tables) => {
                 out.push_str("UNION = (");
-                for (index, table) in tables.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    crate::select::restore_table_name(table, out, context);
-                }
+                restore_list(out, tables.iter(), ",", |out, table| crate::select::restore_table_name(table, out, context));
                 out.push(')');
             }
             Self::InsertMethod(v) => push_table_option_bare(out, "INSERT_METHOD", &tidb_hack::go_to_upper(v)),

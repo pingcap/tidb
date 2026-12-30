@@ -15,6 +15,7 @@
 //! `LOAD STATS` and `DROP STATS`, mirroring Go's `LoadStatsStmt` and
 //! `DropStatsStmt` in `pkg/parser/ast/misc.go`.
 
+use crate::util::restore_list;
 use super::*;
 
 /// TiDB's `LOAD STATS 'path'` parser/restore envelope.
@@ -48,12 +49,7 @@ impl DropStatsStmt {
         }
         if !self.partitions.is_empty() {
             out.push_str(" PARTITION ");
-            for (index, partition) in self.partitions.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&crate::util::back_quote(partition));
-            }
+            restore_list(out, self.partitions.iter(), ",", |out, partition| out.push_str(&crate::util::back_quote(partition)));
         }
     }
 }

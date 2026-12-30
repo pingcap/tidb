@@ -14,7 +14,7 @@
 
 //! User/security DDL payloads with source-fixed option ordering.
 
-use crate::util::{back_quote, double_quotes};
+use crate::util::{back_quote, double_quotes, restore_list};
 
 /// A user/role account identity or the `CURRENT_USER` pseudo-user.
 #[derive(Debug, Clone, PartialEq)]
@@ -429,12 +429,7 @@ impl AlterUserStmt {
             out.push_str("USER() ");
             option.restore_into(out);
         } else {
-            for (index, user) in self.users.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                user.restore_into(out);
-            }
+            restore_list(out, self.users.iter(), ", ", |out, user| user.restore_into(out));
         }
         if !self.tls_options.is_empty() {
             out.push_str(" REQUIRE ");

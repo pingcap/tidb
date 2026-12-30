@@ -1182,6 +1182,71 @@ impl RuntimeStatsCollInner {
         }
     }
 
+    /// Go `RuntimeStatsColl.RecordCopStats` under the lock: one cop task's
+    /// execution detail, and its executor's summary, which may name another
+    /// plan id; the id the summary went to.
+    fn record_cop_stats(
+        &mut self,
+        plan_id: i64,
+        store_type: StoreType,
+        scan: Option<&CopScanDetail>,
+        time: &CopTimeDetail,
+        read_pool_task_details: Option<&tikv_client::util::PoolTaskDetails>,
+        summary: Option<&ExecutorExecutionSummary>,
+    ) -> i64 {
+        let summary_id = summary.map(|summary| get_plan_id_from_execution_summary(summary).unwrap_or(plan_id));
+        let own_summary = summary.filter(|_| summary_id == Some(plan_id));
+        let record = |cop: &mut CopRuntimeStats| {
+            crate::exec_details::merge_read_pool_task_details(&mut cop.read_pool_task_details, read_pool_task_details);
+            if let Some(summary) = own_summary {
+                cop.record_summary_evidence(summary);
+                cop.stats.merge_exec_summary(summary);
+            }
+        };
+        if let Some(existing) = self.cop_stats.get_mut(&plan_id) {
+            let mut locked;
+            let cop: &mut CopRuntimeStats = match Arc::get_mut(existing) {
+                Some(mutex) => mutex.get_mut().expect("CopRuntimeStats mutex poisoned"),
+                None => {
+                    locked = existing.lock().expect("CopRuntimeStats mutex poisoned");
+                    &mut locked
+                }
+            };
+            if let Some(scan) = scan {
+                cop.scan_detail.merge(scan);
+            }
+            cop.time_detail.merge(time);
+            record(cop);
+        } else {
+            let mut cop = CopRuntimeStats {
+                time_detail: time.clone(),
+                scan_detail: scan.cloned().unwrap_or_default(),
+                store_type,
+                ..CopRuntimeStats::default()
+            };
+            record(&mut cop);
+            let cop = Self::new_cop(&mut self.spare_cops, cop);
+            self.cop_stats.insert(plan_id, cop);
+        }
+        match summary {
+            Some(summary) if own_summary.is_none() => self.record_one_cop_task(plan_id, store_type, summary),
+            _ => plan_id,
+        }
+    }
+
+    /// Go `RuntimeStatsColl.RecordOneCopTask` under the lock.
+    fn record_one_cop_task(&mut self, plan_id: i64, store_type: StoreType, summary: &ExecutorExecutionSummary) -> i64 {
+        let plan_id = get_plan_id_from_execution_summary(summary).unwrap_or(plan_id);
+        let spare = &mut self.spare_cops;
+        let entry = self.cop_stats.entry(plan_id).or_insert_with(|| {
+            Self::new_cop(spare, CopRuntimeStats { store_type, ..CopRuntimeStats::default() })
+        });
+        let mut cop = entry.lock().expect("CopRuntimeStats mutex poisoned");
+        cop.record_summary_evidence(summary);
+        cop.stats.merge_exec_summary(summary);
+        plan_id
+    }
+
     /// Empties the cop records, keeping the ones nothing else holds.
     fn reset_cops(&mut self) {
         for (_, mut stats) in self.cop_stats.drain() {
@@ -1684,82 +1749,12 @@ impl RuntimeStatsColl {
                 .or_default();
             expectation.count = expectation.count.wrapping_add(1);
         }
-        let merge_root = |inner: &mut RuntimeStatsCollInner,
-                          summary: Option<&ExecutorExecutionSummary>| {
-            let Some(&root_plan_id) = plan_ids.last().filter(|plan_id| **plan_id > 0) else {
-                return;
-            };
-            let mut plan_id = root_plan_id as i64;
-            if let Some(existing) = inner.cop_stats.get_mut(&plan_id) {
-                let mut locked_guard = None;
-                let cop: &mut CopRuntimeStats = if let Some(mutex) = Arc::get_mut(existing) {
-                    mutex.get_mut().expect("CopRuntimeStats mutex poisoned")
-                } else {
-                    locked_guard = Some(existing.lock().expect("CopRuntimeStats mutex poisoned"));
-                    locked_guard.as_mut().expect("just inserted")
-                };
-                if let Some(scan) = scan {
-                    cop.scan_detail.merge(scan);
-                }
-                cop.time_detail.merge(time);
-                crate::exec_details::merge_read_pool_task_details(
-                    &mut cop.read_pool_task_details,
-                    read_pool_task_details,
-                );
+        let merge_root = |inner: &mut RuntimeStatsCollInner, summary: Option<&ExecutorExecutionSummary>| {
+            if let Some(&plan_id) = plan_ids.last().filter(|plan_id| **plan_id > 0) {
+                inner.record_cop_stats(plan_id as i64, store_type, scan, time, read_pool_task_details, summary);
                 if let Some(summary) = summary {
-                    let override_id = get_plan_id_from_execution_summary(summary);
-                    if override_id.is_none_or(|id| id == plan_id) {
-                        cop.record_summary_evidence(summary);
-                        cop.stats.merge_exec_summary(summary);
-                        drop(locked_guard);
-                        self.stmt_cop_stats.merge_exec_summary(summary);
-                        return;
-                    }
-                    drop(locked_guard);
-                    plan_id = override_id.unwrap();
-                } else {
-                    return;
+                    self.stmt_cop_stats.merge_exec_summary(summary);
                 }
-            } else {
-                let mut cop_val = CopRuntimeStats {
-                    time_detail: time.clone(),
-                    scan_detail: scan.cloned().unwrap_or_default(),
-                    store_type,
-                    ..CopRuntimeStats::default()
-                };
-                crate::exec_details::merge_read_pool_task_details(
-                    &mut cop_val.read_pool_task_details,
-                    read_pool_task_details,
-                );
-                if let Some(summary) = summary {
-                    let override_id = get_plan_id_from_execution_summary(summary);
-                    if override_id.is_none_or(|id| id == plan_id) {
-                        cop_val.record_summary_evidence(summary);
-                        cop_val.stats.merge_exec_summary(summary);
-                        let cop = RuntimeStatsCollInner::new_cop(&mut inner.spare_cops, cop_val);
-                        inner.cop_stats.insert(plan_id, cop);
-                        self.stmt_cop_stats.merge_exec_summary(summary);
-                        return;
-                    }
-                    let cop = RuntimeStatsCollInner::new_cop(&mut inner.spare_cops, cop_val);
-                    inner.cop_stats.insert(plan_id, cop);
-                    plan_id = override_id.unwrap();
-                } else {
-                    let cop = RuntimeStatsCollInner::new_cop(&mut inner.spare_cops, cop_val);
-                    inner.cop_stats.insert(plan_id, cop);
-                    return;
-                }
-            }
-            if let Some(summary) = summary {
-                let spare = &mut inner.spare_cops;
-                let entry = inner.cop_stats.entry(plan_id).or_insert_with(|| {
-                    RuntimeStatsCollInner::new_cop(spare, CopRuntimeStats { store_type, ..CopRuntimeStats::default() })
-                });
-                let mut cop = entry.lock().expect("CopRuntimeStats mutex poisoned");
-                cop.record_summary_evidence(summary);
-                cop.stats.merge_exec_summary(summary);
-                drop(cop);
-                self.stmt_cop_stats.merge_exec_summary(summary);
             }
         };
         if execution_summaries.is_empty() {
@@ -1788,17 +1783,7 @@ impl RuntimeStatsColl {
             if index + 1 == plan_ids.len() {
                 merge_root(&mut inner, Some(summary));
             } else if plan_id > 0 {
-                let resolved_id = get_plan_id_from_execution_summary(summary)
-                    .unwrap_or_else(|| plan_id as i64);
-                let state = &mut *inner;
-                let spare = &mut state.spare_cops;
-                let entry = state.cop_stats.entry(resolved_id).or_insert_with(|| {
-                    RuntimeStatsCollInner::new_cop(spare, CopRuntimeStats { store_type, ..CopRuntimeStats::default() })
-                });
-                let mut cop = entry.lock().expect("CopRuntimeStats mutex poisoned");
-                cop.record_summary_evidence(summary);
-                cop.stats.merge_exec_summary(summary);
-                drop(cop);
+                inner.record_one_cop_task(plan_id as i64, store_type, summary);
                 self.stmt_cop_stats.merge_exec_summary(summary);
             }
         }
@@ -1810,60 +1795,22 @@ impl RuntimeStatsColl {
     /// plan id.
     pub fn record_cop_stats(
         &self,
-        mut plan_id: i64,
+        plan_id: i64,
         store_type: StoreType,
         scan: Option<&CopScanDetail>,
         time: CopTimeDetail,
         read_pool_task_details: Option<&tikv_client::util::PoolTaskDetails>,
         summary: Option<&ExecutorExecutionSummary>,
     ) -> i64 {
-        let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-        let mut cop_stats = if let Some(existing) = inner.cop_stats.get(&plan_id).cloned() {
-            {
-                let mut cop = existing.lock().expect("CopRuntimeStats mutex poisoned");
-                if let Some(scan) = scan {
-                    cop.scan_detail.merge(scan);
-                }
-                cop.time_detail.merge(&time);
-            }
-            existing
-        } else {
-            let created = Arc::new(Mutex::new(CopRuntimeStats {
-                time_detail: time.clone(),
-                scan_detail: scan.cloned().unwrap_or_default(),
-                store_type,
-                ..CopRuntimeStats::default()
-            }));
-            inner.cop_stats.insert(plan_id, created.clone());
-            created
-        };
-        crate::exec_details::merge_read_pool_task_details(
-            &mut cop_stats.lock().expect("CopRuntimeStats mutex poisoned").read_pool_task_details,
+        let plan_id = self.inner.lock().expect("RuntimeStatsColl mutex poisoned").record_cop_stats(
+            plan_id,
+            store_type,
+            scan,
+            &time,
             read_pool_task_details,
+            summary,
         );
         if let Some(summary) = summary {
-            // For a TiFlash cop response the summary carries an executor
-            // id; a valid one overwrites the plan id.
-            if let Some(id) = get_plan_id_from_execution_summary(summary) {
-                if id != plan_id {
-                    plan_id = id;
-                    cop_stats = inner
-                        .cop_stats
-                        .entry(plan_id)
-                        .or_insert_with(|| {
-                            Arc::new(Mutex::new(CopRuntimeStats {
-                                store_type,
-                                ..CopRuntimeStats::default()
-                            }))
-                        })
-                        .clone();
-                }
-            }
-            {
-                let mut cop = cop_stats.lock().expect("CopRuntimeStats mutex poisoned");
-                cop.record_summary_evidence(summary);
-                cop.stats.merge_exec_summary(summary);
-            }
             self.stmt_cop_stats.merge_exec_summary(summary);
         }
         plan_id
@@ -1874,29 +1821,15 @@ impl RuntimeStatsColl {
     /// plan id.
     pub fn record_one_cop_task(
         &self,
-        mut plan_id: i64,
+        plan_id: i64,
         store_type: StoreType,
         summary: &ExecutorExecutionSummary,
     ) -> i64 {
-        if let Some(id) = get_plan_id_from_execution_summary(summary) {
-            plan_id = id;
-        }
-        let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-        let cop_stats = inner
-            .cop_stats
-            .entry(plan_id)
-            .or_insert_with(|| {
-                Arc::new(Mutex::new(CopRuntimeStats {
-                    store_type,
-                    ..CopRuntimeStats::default()
-                }))
-            })
-            .clone();
-        {
-            let mut cop = cop_stats.lock().expect("CopRuntimeStats mutex poisoned");
-            cop.record_summary_evidence(summary);
-            cop.stats.merge_exec_summary(summary);
-        }
+        let plan_id = self
+            .inner
+            .lock()
+            .expect("RuntimeStatsColl mutex poisoned")
+            .record_one_cop_task(plan_id, store_type, summary);
         self.stmt_cop_stats.merge_exec_summary(summary);
         plan_id
     }

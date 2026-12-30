@@ -25,7 +25,7 @@ pub use set_opr::*;
 pub use table_ref::*;
 pub use window::*;
 
-use crate::util::{back_quote, double_quotes};
+use crate::util::{back_quote, double_quotes, restore_list};
 use crate::{
     Expr, LoadDataFields, LoadDataLines, NodeText, QueryStmt, RestoreContext, StatementPriority,
 };
@@ -246,12 +246,7 @@ impl SelectStmt {
     /// that own the FieldList node need this distinct boundary.
     pub fn restore_field_list(&self) -> String {
         let mut out = String::new();
-        for (index, field) in self.fields.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            field.restore_into(&mut out);
-        }
+        restore_list(&mut out, self.fields.iter(), ", ", |out, field| field.restore_into(out));
         out
     }
 
@@ -282,19 +277,11 @@ impl SelectStmt {
             }
             SelectStatementKind::Values => {
                 out.push_str("VALUES ");
-                for (row_index, row) in self.values.iter().enumerate() {
-                    if row_index > 0 {
-                        out.push_str(", ");
-                    }
+                restore_list(out, self.values.iter(), ", ", |out, row| {
                     out.push_str("ROW(");
-                    for (value_index, value) in row.iter().enumerate() {
-                        if value_index > 0 {
-                            out.push(',');
-                        }
-                        value.restore_into_with_context(out, context);
-                    }
+                    restore_list(out, row.iter(), ",", |out, value| value.restore_into_with_context(out, context));
                     out.push(')');
-                }
+                });
             }
         }
         restore_order_by(out, &self.order_by, context);
@@ -346,12 +333,7 @@ impl SelectStmt {
         if self.straight_join {
             out.push_str("STRAIGHT_JOIN ");
         }
-        for (i, f) in self.fields.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            f.restore_into_with_context(out, context);
-        }
+        restore_list(out, self.fields.iter(), ",", |out, f| f.restore_into_with_context(out, context));
         if let Some(from) = &self.from {
             out.push_str(" FROM ");
             from.restore_into_with_context(out, context);
@@ -367,10 +349,7 @@ impl SelectStmt {
         }
         if !self.group_by.is_empty() {
             out.push_str(" GROUP BY ");
-            for (i, item) in self.group_by.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.group_by.iter(), ",", |out, item| {
                 restore_by_item_expr_with_context(&item.expr, out, context);
                 // An explicit `ASC` restores identically to no direction
                 // at all (confirmed via `godump restore`) — only `DESC`
@@ -380,7 +359,7 @@ impl SelectStmt {
                 if item.desc == Some(true) {
                     out.push_str(" DESC");
                 }
-            }
+            });
             if self.rollup {
                 out.push_str(" WITH ROLLUP");
             }
@@ -391,10 +370,7 @@ impl SelectStmt {
         }
         if !self.windows.is_empty() {
             out.push_str(" WINDOW ");
-            for (i, (name, def)) in self.windows.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.windows.iter(), ",", |out, (name, def)| {
                 if !name.is_empty() {
                     out.push_str(&back_quote(name));
                     out.push_str(" AS ");
@@ -402,7 +378,7 @@ impl SelectStmt {
                 out.push('(');
                 restore_window_def(def, out, context);
                 out.push(')');
-            }
+            });
         }
     }
 }
@@ -527,19 +503,11 @@ impl WithClause {
             out.push_str("RECURSIVE ");
         }
         let mut scoped = context.clone();
-        for (i, cte) in self.ctes.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
+        restore_list(out, self.ctes.iter(), ", ", |out, cte| {
             out.push_str(&back_quote(&cte.name));
             if !cte.columns.is_empty() {
                 out.push_str(" (");
-                for (j, col) in cte.columns.iter().enumerate() {
-                    if j > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&back_quote(col));
-                }
+                restore_list(out, cte.columns.iter(), ", ", |out, col| out.push_str(&back_quote(col)));
                 out.push(')');
             }
             out.push_str(" AS (");
@@ -553,7 +521,7 @@ impl WithClause {
                 scoped = scoped.with_cte(&cte.name);
             }
             out.push(')');
-        }
+        });
         scoped
     }
 }
@@ -631,12 +599,7 @@ pub(crate) fn restore_order_by(out: &mut String, items: &[OrderItem], context: &
         return;
     }
     out.push_str(" ORDER BY ");
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        item.restore_into_with_context(out, context);
-    }
+    restore_list(out, items.iter(), ",", |out, item| item.restore_into_with_context(out, context));
 }
 
 /// One `GROUP BY` item. Unlike [`OrderItem`]'s own plain `bool` (`ORDER
@@ -929,12 +892,7 @@ pub(crate) fn restore_partition_clause(out: &mut String, names: &[String]) {
         return;
     }
     out.push_str(" PARTITION(");
-    for (i, name) in names.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&back_quote(name));
-    }
+    restore_list(out, names.iter(), ", ", |out, name| out.push_str(&back_quote(name)));
     out.push(')');
 }
 

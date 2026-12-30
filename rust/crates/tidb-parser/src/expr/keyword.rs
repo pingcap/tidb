@@ -179,19 +179,25 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_datetime_precision_func(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
         let name = tidb_ast::Name::new(&*self.bump().text);
-        let mut args = Vec::new();
-        if self.is_op("(") {
-            self.advance();
-            if self.peek().kind == TokenKind::IntLit {
-                args.push(Expr::Int(tidb_ast::Name::new(&*self.bump().text)));
-            }
-            self.expect_op(")")?;
-        }
+        let args = self.parse_precision_args(true)?;
         Ok(Expr::Func {
             name,
             args,
             origin_position,
         })
+    }
+
+    /// The optional `([precision])` of a time function.
+    pub(crate) fn parse_precision_args(&mut self, accepts_precision: bool) -> PResult<Vec<Expr>> {
+        let mut args = Vec::new();
+        if self.is_op("(") {
+            self.advance();
+            if accepts_precision && self.peek().kind == TokenKind::IntLit {
+                args.push(Expr::Int(tidb_ast::Name::new(&*self.bump().text)));
+            }
+            self.expect_op(")")?;
+        }
+        Ok(args)
     }
 
     /// `VALUES '(' SimpleIdent ')'`.

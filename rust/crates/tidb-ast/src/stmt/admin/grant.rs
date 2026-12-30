@@ -16,6 +16,7 @@
 //! mirroring Go's `GrantStmt`, `RevokeStmt`, and `GrantLevel` in
 //! `pkg/parser/ast/misc.go`.
 
+use crate::util::restore_list;
 use super::*;
 
 /// TiDB's standard privilege-revoke statement, transliterated from Go's
@@ -36,28 +37,10 @@ pub struct RevokeStmt {
 impl RevokeStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("REVOKE ");
-        for (index, privilege) in self.privileges.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            privilege.restore_into(out);
-        }
-        out.push_str(" ON ");
-        if let Some(object_type) = self.object_type {
-            out.push_str(match object_type {
-                ObjectTypeType::Table => "TABLE ",
-                ObjectTypeType::Function => "FUNCTION ",
-                ObjectTypeType::Procedure => "PROCEDURE ",
-            });
-        }
-        self.level.restore_into(out);
+        restore_list(out, self.privileges.iter(), ", ", |out, privilege| privilege.restore_into(out));
+        restore_grant_level(out, self.object_type, &self.level);
         out.push_str(" FROM ");
-        for (index, user) in self.users.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            user.restore_into(out);
-        }
+        restore_list(out, self.users.iter(), ", ", |out, user| user.restore_into(out));
     }
 }
 
@@ -96,12 +79,7 @@ impl GrantProxyStmt {
         out.push_str("GRANT PROXY ON ");
         self.local_user.restore_into(out);
         out.push_str(" TO ");
-        for (index, user) in self.external_users.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            user.restore_into(out);
-        }
+        restore_list(out, self.external_users.iter(), ", ", |out, user| user.restore_into(out));
         if self.with_grant {
             out.push_str(" WITH GRANT OPTION");
         }
@@ -111,28 +89,10 @@ impl GrantProxyStmt {
 impl GrantStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("GRANT ");
-        for (index, privilege) in self.privileges.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            privilege.restore_into(out);
-        }
-        out.push_str(" ON ");
-        if let Some(object_type) = self.object_type {
-            out.push_str(match object_type {
-                ObjectTypeType::Table => "TABLE ",
-                ObjectTypeType::Function => "FUNCTION ",
-                ObjectTypeType::Procedure => "PROCEDURE ",
-            });
-        }
-        self.level.restore_into(out);
+        restore_list(out, self.privileges.iter(), ", ", |out, privilege| privilege.restore_into(out));
+        restore_grant_level(out, self.object_type, &self.level);
         out.push_str(" TO ");
-        for (index, user) in self.users.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            user.restore_into(out);
-        }
+        restore_list(out, self.users.iter(), ", ", |out, user| user.restore_into(out));
         if !self.tls_options.is_empty() {
             out.push_str(" REQUIRE ");
             for (index, option) in self.tls_options.iter().enumerate() {
@@ -167,12 +127,7 @@ impl GrantPrivilege {
         out.push_str(&self.name);
         if !self.columns.is_empty() {
             out.push_str(" (");
-            for (index, column) in self.columns.iter().enumerate() {
-                if index != 0 {
-                    out.push(',');
-                }
-                crate::util::push_name_path(out, column);
-            }
+            restore_list(out, self.columns.iter(), ",", |out, column| crate::util::push_name_path(out, column));
             out.push(')');
         }
     }
@@ -531,3 +486,16 @@ impl crate::Visitable for GrantLevel {
     }
 }
 // END GENERATED AST VISITOR IMPLEMENTATIONS
+
+/// ` ON [object type] level` of GRANT and REVOKE.
+fn restore_grant_level(out: &mut String, object_type: Option<ObjectTypeType>, level: &GrantLevel) {
+    out.push_str(" ON ");
+    if let Some(object_type) = object_type {
+        out.push_str(match object_type {
+            ObjectTypeType::Table => "TABLE ",
+            ObjectTypeType::Function => "FUNCTION ",
+            ObjectTypeType::Procedure => "PROCEDURE ",
+        });
+    }
+    level.restore_into(out);
+}

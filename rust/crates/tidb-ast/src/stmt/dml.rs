@@ -13,7 +13,7 @@
 
 //! Data-manipulation statements and their shared restore boundary.
 
-use crate::util::push_name_path;
+use crate::util::{push_name_path, restore_list};
 use crate::{
     DeleteStmt, DistributeTableStmt, Expr, ImportIntoStmt, InsertStmt, LoadDataStmt,
     RestoreContext, UpdateStmt,
@@ -69,12 +69,7 @@ impl CallStmt {
         out.push_str("CALL ");
         push_name_path(out, &self.name);
         out.push('(');
-        for (index, arg) in self.args.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            arg.restore_into_with_context(out, context);
-        }
+        restore_list(out, self.args.iter(), ", ", |out, arg| arg.restore_into_with_context(out, context));
         out.push(')');
     }
 }
