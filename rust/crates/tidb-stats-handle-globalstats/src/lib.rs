@@ -23,36 +23,10 @@ pub mod global_stats;
 
 use std::fmt;
 
-use chrono::TimeZone;
-use tidb_datatype::{DatumValueError, FieldType};
+use tidb_datatype::DatumValueError;
 use tidb_mysql::errors::SqlError;
-use tidb_sqlkiller::SqlKiller;
 
-use tidb_stats::cmsketch::TopN;
-use tidb_stats::histogram::{merge_part_top_n_and_hist_to_global, GlobalMergeError, Histogram, HistogramMergeError};
-use tidb_stats::fm_sketch_ndv;
-use tidb_stats::merge_fm_sketch;
-use tidb_stats::FmSketch;
-
-/// One partition's payload for a single column or index.
-#[derive(Clone, Debug)]
-pub struct PartitionStatsItem {
-    /// Partition histogram.
-    pub histogram: Histogram,
-    /// Partition TopN.
-    pub topn: Option<TopN>,
-    /// Partition FM sketch.
-    pub fm_sketch: Option<FmSketch>,
-}
-
-/// The merged payload Go writes for one global column or index.
-#[derive(Clone, Debug)]
-pub struct GlobalStatsItem {
-    /// Global histogram, absent only when no partition item was supplied.
-    pub histogram: Option<Histogram>,
-    /// Global TopN.
-    pub topn: Option<TopN>,
-}
+use tidb_stats::histogram::{GlobalMergeError, Histogram, HistogramMergeError};
 
 /// A failure while partition stats are merged into global stats.
 #[derive(Debug)]
@@ -100,67 +74,6 @@ impl From<HistogramMergeError> for GlobalStatsMergeError {
     fn from(error: HistogramMergeError) -> Self {
         Self::Histogram(error)
     }
-}
-
-/// Pinned Go's per-column/per-index merge after partition payload collection.
-pub fn merge_partition_stats_item<TZ: TimeZone + 'static>(
-    timezone: Option<&TZ>,
-    opts: tidb_stats::analyze::HistogramOptions,
-    total_count: i64,
-    field_type: &FieldType,
-    is_index: bool,
-    partitions: Vec<PartitionStatsItem>,
-    killer: &SqlKiller,
-) -> Result<GlobalStatsItem, GlobalStatsMergeError> {
-    if partitions.is_empty() {
-        return Ok(GlobalStatsItem {
-            histogram: None,
-            topn: None,
-        });
-    }
-
-    let global_ndv = merge_partition_fm_sketches(
-        total_count,
-        partitions
-            .iter()
-            .map(|partition| partition.fm_sketch.as_ref()),
-    );
-    let histograms: Vec<Option<&Histogram>> = partitions.iter().map(|partition| Some(&partition.histogram)).collect();
-    let topns: Vec<Option<&TopN>> = partitions.iter().map(|partition| partition.topn.as_ref()).collect();
-    // Go's combined TopN + histogram merge; it leaves bucket NDV = 0 and the
-    // caller sets the table-level NDV.
-    let (topn, mut histogram) = merge_part_top_n_and_hist_to_global(
-        timezone,
-        killer,
-        &topns,
-        &histograms,
-        field_type,
-        opts,
-        is_index,
-    )?;
-    histogram.ndv = global_ndv;
-    Ok(GlobalStatsItem {
-        histogram: Some(histogram),
-        topn,
-    })
-}
-
-/// Pinned Go FM-worker reduction, including nil receiver NDV zero.
-pub fn merge_partition_fm_sketches<'a>(
-    total_count: i64,
-    sketches: impl IntoIterator<Item = Option<&'a FmSketch>>,
-) -> i64 {
-    let mut fm_sketch = None;
-    for sketch in sketches {
-        match (&mut fm_sketch, sketch) {
-            (None, Some(source)) => fm_sketch = Some(source.clone()),
-            (Some(destination), Some(source)) => {
-                merge_fm_sketch(Some(destination), Some(source));
-            }
-            _ => {}
-        }
-    }
-    fm_sketch_ndv(fm_sketch.as_ref()).min(total_count)
 }
 
 /// Go `uniqueGlobalNDV`: absent/empty partition histograms contribute zero;

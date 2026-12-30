@@ -304,15 +304,6 @@ impl RequestBuilder {
         self
     }
 
-    /// Compatibility setter for callers that attach payload separately.
-    pub fn set_dag_envelope(&mut self, dag: RequestEnvelope) -> &mut Self {
-        if self.error.is_some() {
-            return self;
-        }
-        let data = self.request.data.take().unwrap_or_default();
-        self.attach_dag_request(&dag, data, None)
-    }
-
     /// Applies Analyze's source request defaults to opaque encoded bytes.
     pub fn set_analyze_request(
         &mut self,

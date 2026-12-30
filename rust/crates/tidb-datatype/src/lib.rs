@@ -31,8 +31,7 @@ mod binary_literal;
 pub mod types_errors;
 pub mod collate_errors;
 pub mod current_time;
-pub mod char_length;
-mod collation;
+pub mod collation;
 pub mod sort_key_pattern;
 mod compare;
 pub mod conversion_context;
@@ -110,7 +109,6 @@ pub(crate) use tidb_charset::TransformOp;
 
 pub(crate) use tidb_charset::{find_encoding, find_encoding_take_utf8_as_noop, Encoding, EncodingResult, EncodingType};
 
-pub use char_length::{produce_char_value, DataTooLongError};
 pub use collation::{
     go_rune_count,
     CollationCollator,
@@ -134,10 +132,10 @@ pub use convert::{
     convert_uint_to_int, convert_uint_to_uint, float_string_to_integer_string, float_warning_input,
     integer_signed_lower_bound, integer_signed_upper_bound, integer_unsigned_upper_bound,
     json_to_decimal, json_to_float, json_to_int, json_to_int64, number_to_duration,
-    parse_duration_in_context, parse_duration_with_flags, round_integer_string, scalar_to_string, str_to_datetime,
+    parse_duration_in_context, parse_duration_with_flags, round_integer_string, str_to_datetime,
     str_to_duration, str_to_float, str_to_int, str_to_uint, valid_float_prefix,
     func_cast_int_prefix, get_valid_int_prefix, Converted, IntPrefix, DurationOrTime, NumericPrefix,
-    ScalarConversionError, ScalarConversionEvent, ScalarStringValue,
+    ScalarConversionError, ScalarConversionEvent,
 };
 pub use core_time::{
     calc_daynr, calc_days_in_year, calc_weekday, get_date_from_daynr, get_last_day, is_leap_year,

@@ -656,61 +656,6 @@ pub trait UserTableExec: AccountSession {
         ))
     }
 
-    /// Mirrors one freshly created account into `mysql.user` -- Go
-    /// `executeCreateUser`'s `INSERT INTO mysql.user (Host, User,
-    /// authentication_string, plugin, user_attributes, Account_locked,
-    /// Token_issuer, Password_expired, Password_lifetime,
-    /// Max_user_connections, Password_reuse_time, Password_reuse_history)`,
-    /// with the columns this tier's `CREATE USER` can actually produce.
-    /// Columns Go omits take their `CreateUserTable` defaults, including
-    /// `Password_last_changed`'s `CURRENT_TIMESTAMP()`.
-    ///
-    /// `user_attributes_json` is Go's `userAttributesStr` -- `{}` for a
-    /// statement with no COMMENT/ATTRIBUTE clause, which is why a plain
-    /// account reads back `{}` rather than NULL (captured in
-    /// `privilege/privileges`: `SELECT User_attributes ...` prints `{}`),
-    /// while the BOOTSTRAP root row is NULL (`doDMLWorks` writes `null`).
-    #[allow(clippy::too_many_arguments)]
-    fn mirror_create_user_row(
-        &mut self,
-        user: &str,
-        host: &str,
-        auth_string: &str,
-        plugin: &str,
-        user_attributes_json: &str,
-        account_locked: bool,
-        password_expired: bool,
-        password_lifetime: Option<i64>,
-        max_user_connections: i64,
-    ) -> Result<(), DriverError> {
-        if !self.user_table_present() {
-            return Ok(());
-        }
-        let lifetime = match password_lifetime {
-            // Go's `plOptions.passwordLifetime` starts nil for CREATE USER,
-            // and PASSWORD EXPIRE NEVER / INTERVAL n DAY store 0 / n.
-            None => "null".to_owned(),
-            Some(days) => days.to_string(),
-        };
-        let sql = format!(
-            "INSERT INTO mysql.user (Host, User, authentication_string, plugin, \
-             user_attributes, Account_locked, Token_issuer, Password_expired, \
-             Password_lifetime, Max_user_connections, Password_reuse_time, \
-             Password_reuse_history) VALUES ({host}, {user}, {auth}, {plugin}, {attrs}, \
-             {locked}, '', {expired}, {lifetime}, {max_user_connections}, null, null)",
-            // Go lowercases the stored Host (`hostName :=
-            // strings.ToLower(spec.User.Hostname)`).
-            host = sql_str(&go_to_lower(host)),
-            user = sql_str(user),
-            auth = sql_str(auth_string),
-            plugin = sql_str(plugin),
-            attrs = sql_str(user_attributes_json),
-            locked = if account_locked { "'Y'" } else { "'N'" },
-            expired = if password_expired { "'Y'" } else { "'N'" },
-        );
-        self.run_user_table_write(&sql)
-    }
-
     /// Mirrors the account GRANT creates without `NO_AUTO_CREATE_USER` --
     /// Go `GrantExec.Next`'s `INSERT INTO mysql.user (Host, User,
     /// authentication_string, plugin)`, every other column at its default

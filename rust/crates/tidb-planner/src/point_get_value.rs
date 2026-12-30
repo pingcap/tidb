@@ -318,3 +318,84 @@ fn compares_equal(
     }
     ordering == std::cmp::Ordering::Equal
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_datatype::{Decimal, FieldTypeCode};
+
+    fn int_column() -> FieldType {
+        FieldType::new(FieldTypeCode::LongLong)
+    }
+
+    fn decimal(text: &str) -> Datum {
+        Datum::Decimal(Decimal::from_literal(text))
+    }
+
+    #[test]
+    fn a_decimal_constant_with_a_zero_fraction_names_the_integer_handle() {
+        assert_eq!(
+            point_get_value(&int_column(), &decimal("1.0")),
+            Some(Datum::Int(1))
+        );
+        assert_eq!(
+            point_get_value(&int_column(), &decimal("1.00")),
+            Some(Datum::Int(1))
+        );
+    }
+
+    #[test]
+    fn a_non_representable_constant_abandons_the_point_plan() {
+        // NOT "handle 2" and NOT "no rows": `None` means "use a scan", whose
+        // own comparison returns the empty result Go returns.
+        assert_eq!(point_get_value(&int_column(), &decimal("1.5")), None);
+        assert_eq!(point_get_value(&int_column(), &decimal("0.5")), None);
+        assert_eq!(point_get_value(&int_column(), &Datum::Real(1.5)), None);
+    }
+
+    #[test]
+    fn float_and_string_constants_name_the_integer_handle() {
+        assert_eq!(
+            point_get_value(&int_column(), &Datum::Real(1.0)),
+            Some(Datum::Int(1))
+        );
+        assert_eq!(
+            point_get_value(&int_column(), &Datum::new_string_datum("1")),
+            Some(Datum::Int(1))
+        );
+        assert_eq!(
+            point_get_value(&int_column(), &Datum::new_string_datum("1.5")),
+            None
+        );
+    }
+
+    #[test]
+    fn an_integer_constant_passes_through_unchanged() {
+        assert_eq!(
+            point_get_value(&int_column(), &Datum::Int(7)),
+            Some(Datum::Int(7))
+        );
+    }
+
+    #[test]
+    fn a_negative_constant_never_names_an_unsigned_handle() {
+        let mut unsigned = FieldType::new(FieldTypeCode::LongLong);
+        unsigned.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
+        // Saturation to 0 is not equal to -1, so the point plan is abandoned
+        // and the scan decides -- Go's same `cmp != 0` rejection.
+        assert_eq!(point_get_value(&unsigned, &Datum::Int(-1)), None);
+        assert_eq!(point_get_value(&unsigned, &decimal("-1.5")), None);
+    }
+
+    #[test]
+    fn a_numeric_constant_never_keys_a_string_column() {
+        let column = FieldType::new(FieldTypeCode::Varchar);
+        assert_eq!(point_get_value(&column, &Datum::Int(1)), None);
+        assert_eq!(point_get_value(&column, &decimal("1.0")), None);
+    }
+
+    #[test]
+    fn a_null_constant_is_never_a_point_key() {
+        assert_eq!(point_get_value(&int_column(), &Datum::Null), None);
+    }
+}

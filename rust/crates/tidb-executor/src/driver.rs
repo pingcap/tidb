@@ -639,33 +639,6 @@ pub fn open_show_plan(
     crate::adapter::exec_stmt::open_show(physical, catalog, ctx)
 }
 
-/// Plans one parsed query, also handing back the optimized child of every
-/// uncorrelated subquery the build evaluated: Go's `EvalSubqueryFirstRow`
-/// runs each one, memory-table retrievers included, while the statement is
-/// still being planned.
-pub fn plan_query_meta_stmt_with_subqueries(
-    query: &QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<
-    (
-        tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<tidb_planner_core_operator_physicalop::PhysicalPlan>,
-    ),
-    DriverError,
-> {
-    validate_sequence_names(query, ctx)?;
-    let state = tidb_planner::optimize::PlanState::default();
-    let hooks = planner_bridge::driver_hooks(catalog);
-    let parts = state.parts(&hooks, catalog, current_db, ctx);
-    let (_, physical) = tidb_planner::optimize::optimize_query(&parts, query, planner_bridge::BuildVisits::Discard)
-        .map_err(planner_error_to_driver)?;
-    let subqueries =
-        state.into_scalar_subqueries().into_iter().map(|subquery| subquery.physical.clone()).collect();
-    Ok((physical, subqueries))
-}
-
 /// Go `PrepareExec`: builds a query's plan, which refuses what does not
 /// resolve, and answers its columns (`colNames2ResultFields(p.Schema(),
 /// p.OutputNames(), ..)`).

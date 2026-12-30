@@ -1921,6 +1921,30 @@ mod go_tests;
 
 #[cfg(test)]
 mod tests {
+    /// Go `ProduceStrWithSpecifiedTp` for a CHAR column: its length counts
+    /// characters, and white space past it is cut without an error.
+    #[test]
+    fn a_char_column_admits_its_length_in_characters() {
+        let mut char_type = FieldType::new(FieldTypeCode::String);
+        char_type.set_charset_name("utf8mb4");
+        char_type.set_collation_name("utf8mb4_bin");
+        for (value, flen, expected, too_long) in [
+            ("abc", 5, "abc", false),
+            ("abcde", 5, "abcde", false),
+            ("", 0, "", false),
+            ("€€€", 3, "€€€", false),
+            ("€€€€", 3, "€€€", true),
+            ("abcdef", 5, "abcde", true),
+            ("abc   ", 3, "abc", false),
+            ("abc\t\n\r", 3, "abc", false),
+            ("abc  x", 3, "abc", true),
+        ] {
+            char_type.set_flen(flen);
+            let produced = produce_string_with_type(value.as_bytes().to_vec(), &char_type, false).unwrap();
+            assert_eq!(produced.value, expected.as_bytes(), "{value:?} in CHAR({flen})");
+            assert_eq!(produced.event.is_some(), too_long, "{value:?} in CHAR({flen})");
+        }
+    }
 
     #[test]
     fn calendar_batch_date_conversion_clears_clock_for_supported_sources() {

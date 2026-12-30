@@ -22,8 +22,8 @@ use tidb_goruntime::go_unicode::trim_space;
 use crate::datum_convert::diagnostics::Diagnostics;
 
 use crate::{
-    parse_mysql_duration, parse_time_from_num, round_float, BinaryJSON, BinaryLiteral,
-    ConversionFlags, Decimal, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType,
+    parse_mysql_duration, parse_time_from_num, round_float, BinaryJSON,
+    ConversionFlags, Decimal, FieldTypeCode, MySqlDuration, Time, TimeType,
     JSON_LITERAL_FALSE, JSON_LITERAL_NULL, JSON_TYPE_CODE_ARRAY, JSON_TYPE_CODE_DATE,
     JSON_TYPE_CODE_DATETIME, JSON_TYPE_CODE_DURATION, JSON_TYPE_CODE_FLOAT64, JSON_TYPE_CODE_INT64,
     JSON_TYPE_CODE_LITERAL, JSON_TYPE_CODE_OBJECT, JSON_TYPE_CODE_OPAQUE, JSON_TYPE_CODE_STRING,
@@ -1265,63 +1265,10 @@ pub(crate) fn decimal_conversion_error(
     }
 }
 
-/// Typed replacement for Go `ToString(any)`.
-pub enum ScalarStringValue<'a> {
-    /// Boolean renders as `1` or `0`.
-    Bool(bool),
-    /// Signed integer.
-    Int(i64),
-    /// Unsigned integer.
-    Uint(u64),
-    /// Source float32 formatting.
-    Float32(f32),
-    /// Source float64 formatting.
-    Float64(f64),
-    /// UTF-8 string.
-    String(&'a str),
-    /// Raw byte string.
-    Bytes(&'a [u8]),
-    /// MySQL temporal.
-    Time(Time),
-    /// MySQL duration.
-    Duration(MySqlDuration),
-    /// Exact decimal.
-    Decimal(&'a Decimal),
-    /// Binary literal.
-    BinaryLiteral(&'a BinaryLiteral),
-    /// MySQL enum.
-    Enum(&'a MysqlEnum),
-    /// MySQL set.
-    Set(&'a MysqlSet),
-    /// Binary JSON.
-    Json(&'a BinaryJSON),
-}
-
-/// `ToString`.
-pub fn scalar_to_string(value: ScalarStringValue<'_>) -> Result<String, std::str::Utf8Error> {
-    match value {
-        ScalarStringValue::Bool(value) => Ok(if value { "1" } else { "0" }.to_owned()),
-        ScalarStringValue::Int(value) => Ok(value.to_string()),
-        ScalarStringValue::Uint(value) => Ok(value.to_string()),
-        ScalarStringValue::Float32(value) => Ok(value.to_string()),
-        ScalarStringValue::Float64(value) => Ok(value.to_string()),
-        ScalarStringValue::String(value) => Ok(value.to_owned()),
-        ScalarStringValue::Bytes(value) => std::str::from_utf8(value).map(str::to_owned),
-        ScalarStringValue::Time(value) => Ok(value.to_string()),
-        ScalarStringValue::Duration(value) => Ok(value.to_string()),
-        ScalarStringValue::Decimal(value) => Ok(value.storage_string()),
-        ScalarStringValue::BinaryLiteral(value) => {
-            std::str::from_utf8(value.as_bytes()).map(str::to_owned)
-        }
-        ScalarStringValue::Enum(value) => value.name().as_utf8().map(str::to_owned),
-        ScalarStringValue::Set(value) => value.name().as_utf8().map(str::to_owned),
-        ScalarStringValue::Json(value) => Ok(value.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BinaryLiteral, Datum};
 
     #[test]
     fn source_integer_bounds_and_conversions() {
@@ -1975,29 +1922,9 @@ mod tests {
         }
     }
 
+    /// Go `TestConvertToString`.
     #[test]
     fn source_to_string_rows() {
-        for (value, expected) in [
-            (ScalarStringValue::String("0"), "0"),
-            (ScalarStringValue::Bool(true), "1"),
-            (ScalarStringValue::String("false"), "false"),
-            (ScalarStringValue::Int(0), "0"),
-            (ScalarStringValue::Uint(0), "0"),
-            (ScalarStringValue::Float32(1.6), "1.6"),
-            (ScalarStringValue::Float64(-0.6), "-0.6"),
-        ] {
-            assert_eq!(scalar_to_string(value).unwrap(), expected);
-        }
-        assert_eq!(
-            scalar_to_string(ScalarStringValue::Bytes(&[1])).unwrap(),
-            "\u{1}"
-        );
-
-        let mysql = BinaryLiteral::from_uint(0x004d_7953_514c, None);
-        assert_eq!(
-            scalar_to_string(ScalarStringValue::BinaryLiteral(&mysql)).unwrap(),
-            "MySQL"
-        );
         let time = crate::parse_time(
             "2011-11-10 11:11:11.999999",
             TimeType::Timestamp,
@@ -2009,20 +1936,24 @@ mod tests {
         )
         .unwrap()
         .time;
-        assert_eq!(
-            scalar_to_string(ScalarStringValue::Time(time)).unwrap(),
-            "2011-11-10 11:11:11.999999"
-        );
         let duration = MySqlDuration::new(11, 11, 11, 999_999, 6).unwrap();
-        assert_eq!(
-            scalar_to_string(ScalarStringValue::Duration(duration)).unwrap(),
-            "11:11:11.999999"
-        );
-        let decimal = Decimal::from_literal("3.14159");
-        assert_eq!(
-            scalar_to_string(ScalarStringValue::Decimal(&decimal)).unwrap(),
-            "3.14159"
-        );
+        for (value, expected) in [
+            (Datum::new_string_datum("0"), "0"),
+            (Datum::new_int(1), "1"),
+            (Datum::new_string_datum("false"), "false"),
+            (Datum::new_int(0), "0"),
+            (Datum::UInt(0), "0"),
+            (Datum::Float32(1.6), "1.6"),
+            (Datum::Real(-0.6), "-0.6"),
+            (Datum::new_bytes_datum(vec![1]), "\u{1}"),
+            (Datum::new_binary_literal(BinaryLiteral::from_uint(0x004d_7953_514c, None)), "MySQL"),
+            (Datum::new_binary_literal(BinaryLiteral::from_uint(0x41, None)), "A"),
+            (Datum::Time(time), "2011-11-10 11:11:11.999999"),
+            (Datum::Duration(duration), "11:11:11.999999"),
+            (Datum::Decimal(Decimal::from_literal("3.14159")), "3.14159"),
+        ] {
+            assert_eq!(value.sql_bytes().unwrap(), expected.as_bytes(), "{value:?}");
+        }
     }
 }
 

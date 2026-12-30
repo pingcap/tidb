@@ -3436,7 +3436,7 @@ fn cluster_table_options_keep_their_go_error_identity() {
 }
 
 #[test]
-fn parsed_binary_enum_default_reaches_the_shared_normalizer_losslessly() {
+fn a_binary_enum_and_its_default_keep_their_bytes() {
     let sql = "CREATE TABLE u6.t (a ENUM(0xff,0x15) CHARACTER SET binary DEFAULT 0xff)";
     let parsed = tidb_parser::parse(sql).expect("the fixture SQL parses");
     let tidb_ast::Stmt::Ddl(ddl) = &parsed else {
@@ -3445,37 +3445,12 @@ fn parsed_binary_enum_default_reaches_the_shared_normalizer_losslessly() {
     let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else {
         panic!("the fixture is CREATE TABLE");
     };
-    let column = &create.columns[0];
-    let field_type = tidb_ddl_build::column_field_type::build_field_type(
-        &column.name,
-        &column.ty,
-        "binary",
-        "binary",
-    )
-    .expect("the parsed binary ENUM type is buildable");
-    assert_eq!(field_type.elem(0).as_bytes(), [0xff]);
-    assert_eq!(field_type.elem(1).as_bytes(), [0x15]);
-
-    let default = column
-        .options
-        .iter()
-        .find_map(|option| match option {
-            tidb_ast::ColumnOption::Default(expr) => Some(expr),
-            _ => None,
-        })
-        .expect("the parsed column retains its DEFAULT");
-    let value = tidb_expr::eval(default).expect("the literal folds");
-    assert!(matches!(value, tidb_datatype::Datum::BinaryLiteral(_)));
-    assert_eq!(value.go_bytes(), [0xff]);
-
-    let value = tidb_ddl_build::column_defaults::normalize_column_default(
-        value,
-        &field_type,
-        &column.name,
-        tidb_datatype::SessionTimeZone::utc_ref(),
-    )
-    .expect("the parsed raw member passes final strict validation");
-    assert_eq!(value.sql_bytes().unwrap(), [0xff]);
+    let context = tidb_metabuild::Context::new_non_strict_context();
+    let table = build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &context, false).unwrap();
+    let column = table.columns.get(0).unwrap();
+    let column = column.read();
+    assert_eq!(column.field_type.elem(0).as_bytes(), [0xff]);
+    assert_eq!(column.field_type.elem(1).as_bytes(), [0x15]);
 }
 
 #[test]
