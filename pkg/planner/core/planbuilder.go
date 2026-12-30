@@ -4643,18 +4643,25 @@ func (b *PlanBuilder) parseImportSource(path string) (*url.URL, error) {
 }
 
 func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (base.Plan, error) {
+	var (
+		source *url.URL
+		err    error
+	)
 	// LOCAL paths name client files and must not be interpreted as storage URLs.
 	if ld.FileLocRef == ast.FileLocServerOrRemote {
-		if _, err := b.parseImportSource(ld.Path); err != nil {
+		source, err = b.parseImportSource(ld.Path)
+		if err != nil {
 			return nil, err
 		}
 	}
+	// LOAD DATA ignores cloud_storage_uri. Only the source can open a credential file.
+	needsFilePriv := source != nil && objstore.UsesCredentialsFile(source)
+	if semv1.IsEnabled() && needsFilePriv {
+		return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("LOAD DATA with credentials-file")
+	}
 
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
-	var (
-		err     error
-		options = make([]*LoadDataOpt, 0, len(ld.Options))
-	)
+	options := make([]*LoadDataOpt, 0, len(ld.Options))
 	for _, opt := range ld.Options {
 		loadDataOpt := LoadDataOpt{Name: opt.Name}
 		if opt.Value != nil {
@@ -4712,6 +4719,9 @@ func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (
 	if p.OnDuplicate == ast.OnDuplicateKeyHandlingReplace {
 		deleteErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("DELETE", userName, hostName, p.Table.Name.O)
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv, p.Table.Schema.L, p.Table.Name.L, "", deleteErr)
+	}
+	if needsFilePriv {
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
 	}
 	schema, names, err := expression.TableInfo2SchemaAndNames(b.ctx.GetExprCtx(), ast.NewCIStr(""), tableInfo)
 	if err != nil {
@@ -4889,12 +4899,33 @@ func (v *importIntoCollAssignmentChecker) Leave(node ast.Node) (ast.Node, bool) 
 	return node, v.err == nil
 }
 
+// importIntoUsesCredentialsFile checks the IMPORT INTO source and explicit cloud_storage_uri,
+// excluding the administrator-configured default.
+func importIntoUsesCredentialsFile(source *url.URL, options []*ast.LoadDataOpt) bool {
+	if objstore.UsesCredentialsFile(source) {
+		return true
+	}
+	// Options are literals. Leave malformed values to normal option validation.
+	for _, opt := range options {
+		if opt.Name != ast.CloudStorageURI {
+			continue
+		}
+		if value, ok := opt.Value.(ast.ValueExpr); ok {
+			u, err := objstore.ParseRawURL(value.GetString())
+			if err == nil && objstore.UsesCredentialsFile(u) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStmt) (base.Plan, error) {
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	var (
-		err              error
-		options          = make([]*LoadDataOpt, 0, len(ld.Options))
-		importFromServer bool
+		err           error
+		options       = make([]*LoadDataOpt, 0, len(ld.Options))
+		needsFilePriv bool
 	)
 
 	if ld.Select == nil {
@@ -4902,11 +4933,14 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 		if err != nil {
 			return nil, err
 		}
-		importFromServer = objstore.IsLocal(u)
-		if semv1.IsEnabled() {
-			if importFromServer {
-				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
+		isLocal := objstore.IsLocal(u)
+		needsFilePriv = isLocal || importIntoUsesCredentialsFile(u, ld.Options)
+		if semv1.IsEnabled() && needsFilePriv {
+			feature := "IMPORT INTO with credentials-file"
+			if isLocal {
+				feature = "IMPORT INTO from server disk"
 			}
+			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs(feature)
 		}
 		// a nextgen cluster might be shared by multiple tenants, and they might
 		// share the same AWS role to access import-into source data bucket, this
@@ -4988,7 +5022,7 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.InsertPriv, p.Table.Schema.L, p.Table.Name.L, "", insertErr)
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv, p.Table.Schema.L, p.Table.Name.L, "", deleteErr)
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.AlterPriv, p.Table.Schema.L, p.Table.Name.L, "", alterErr)
-	if importFromServer {
+	if needsFilePriv {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
 	}
 	tableInfo := p.Table.TableInfo

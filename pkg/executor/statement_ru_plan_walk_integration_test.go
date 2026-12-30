@@ -2073,6 +2073,9 @@ func TestStatementRUReportModesSQL(t *testing.T) {
 				}
 			}
 			checkType("select * from ru_report_modes where id > 0", "select")
+			require.True(t, tk.Session().GetSessionVars().StmtCtx.HasCachedDistSQLCtx())
+			checkType("select * from ru_report_modes where id = 1", "select")
+			require.False(t, tk.Session().GetSessionVars().StmtCtx.HasCachedDistSQLCtx(), "point lookup reporting should not initialize DistSQL")
 			checkType("insert into ru_report_modes values (2, 3)", "insert")
 			checkType("replace into ru_report_modes values (2, 4)", "replace")
 			checkType("update ru_report_modes set v = 5 where id = 99", "update")
@@ -2126,6 +2129,25 @@ func TestStatementRUReportModesSQL(t *testing.T) {
 			tk.MustExec("update ru_report_modes set v = 2 where id = 1")
 		})
 	}
+	t.Run("replica read hint in a local transaction", func(t *testing.T) {
+		testfailpoint.Enable(t, "tikvclient/injectTxnScope", `return("bj")`)
+		tk.MustExec("set global tidb_enable_local_txn=1")
+		defer tk.MustExec("set global tidb_enable_local_txn=0")
+		for _, mode := range []string{config.RUReportModeResult, config.RUReportModeFull} {
+			t.Run(mode, func(t *testing.T) {
+				config.UpdateGlobal(func(c *config.Config) { c.RUV2.ReportMode = mode })
+				local := testkit.NewTestKit(t, store)
+				local.MustExec("begin optimistic")
+				defer local.MustExec("rollback")
+				// Once a local transaction is active, only RU reporting may consult
+				// the replica read setting for this INSERT.
+				local.MustExec("insert into test.ru_report_modes values (101, 1)")
+				require.Equal(t, "bj", local.Session().GetSessionVars().TxnCtx.TxnScope)
+				local.MustExec("insert /*+ READ_CONSISTENT_REPLICA() */ into test.ru_report_modes values (102, 2)")
+				local.MustQuery("show warnings").Check(testkit.RowsWithSep("|", "Warning|1105|Ignore replica read hint for non-read-only statement"))
+			})
+		}
+	})
 	t.Run("index join range hash without candidates", func(t *testing.T) {
 		config.UpdateGlobal(func(c *config.Config) { c.RUV2.ReportMode = config.RUReportModeFull })
 		tk.MustExec("create table ru_outer(k int not null, s varchar(32) not null)")
