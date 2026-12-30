@@ -269,9 +269,14 @@ impl OptimizeRegion {
 /// with the text; once it has ended this does nothing, nor on an untraced
 /// thread.
 pub fn begin_run_stmt_region() {
+    follow_compile_region("session.runStmt");
+}
+
+/// Ends the compile region and starts `next` with the same statement text.
+fn follow_compile_region(next: &'static str) {
     end_held_optimize_region();
     if let Some(text) = tidb_tracing::end_thread_region("executor.Compile") {
-        if let Some(span) = tidb_tracing::begin_thread_region("session.runStmt", None) {
+        if let Some(span) = tidb_tracing::begin_thread_region(next, None) {
             span.log_kv("sql", text.as_deref().unwrap_or_default());
         }
     }
@@ -281,12 +286,7 @@ pub fn begin_run_stmt_region() {
 /// autocommit runs `ExecStmt.PointGet` (which logs the statement's text)
 /// where any other statement runs `session.runStmt`.
 pub fn begin_point_get_region() {
-    end_held_optimize_region();
-    if let Some(text) = tidb_tracing::end_thread_region("executor.Compile") {
-        if let Some(span) = tidb_tracing::begin_thread_region("ExecStmt.PointGet", None) {
-            span.log_kv("sql", text.as_deref().unwrap_or_default());
-        }
-    }
+    follow_compile_region("ExecStmt.PointGet");
 }
 
 /// Go `ExecStmt.handleNoDelayExecutor`'s region and, under it, the `exec.Next`

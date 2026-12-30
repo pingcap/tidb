@@ -1048,6 +1048,14 @@ pub(crate) fn build_mem_index_merge_reader(
     }))
 }
 
+fn index_decode_meta(table: &TableInfo, index_id: i64) -> Result<IndexDecodeMeta, DriverError> {
+    let index = table
+        .find_index_by_id(index_id)
+        .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
+    let index = index.read();
+    Ok(IndexDecodeMeta::new(table, &index, tidb_datatype::new_collation_enabled()))
+}
+
 /// Go `buildMemIndexReader(ctx, us, x).getMemRowsIter(ctx)`: the buffered
 /// entries of the index the open `IndexReaderExecutor` below a union scan
 /// reads, over its `kvRanges`, each decoded to its `outputColumns`.
@@ -1061,11 +1069,7 @@ pub(crate) fn build_mem_index_reader(
     keep_order: bool,
 ) -> Result<BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
-    let index = table
-        .find_index_by_id(index_id)
-        .map(|index| index.read().clone())
-        .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
-    let meta = IndexDecodeMeta::new(table, &index, tidb_datatype::new_collation_enabled());
+    let meta = index_decode_meta(table, index_id)?;
     // Go `us.physTblIDIdx`: the last `_tidb_tid` column.
     let phys_tbl_id_idx =
         schema.columns.iter().rposition(|column| column.id == tidb_model::column::EXTRA_PHYS_TBL_ID);
@@ -1108,12 +1112,7 @@ pub(crate) fn build_mem_index_lookup_reader(
     keep_order: bool,
 ) -> Result<BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
-    let index = table
-        .read()
-        .find_index_by_id(index_id)
-        .map(|index| index.read().clone())
-        .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
-    let meta = IndexDecodeMeta::new(&table.read(), &index, tidb_datatype::new_collation_enabled());
+    let meta = index_decode_meta(&table.read(), index_id)?;
     let ctx = ctx.clone();
     Ok(Box::new(move |child: &mut dyn Executor, compare: &Arc<CompareExec>| {
         let reader = child

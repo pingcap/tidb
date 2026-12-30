@@ -64,15 +64,7 @@ impl tidb_telemetry::Session for Session {
     }
 
     fn info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
-        match &self.node {
-            Some(node) => node.latest_info_schema(),
-            None => std::sync::Arc::new(
-                self.shared_catalog()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-            ),
-        }
+        tidb_executor::mview::MvSession::refresh_latest_info_schema(self)
     }
 }
 

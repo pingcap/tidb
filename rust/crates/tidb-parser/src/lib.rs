@@ -1906,8 +1906,12 @@ impl<'sql> Parser<'sql> {
 
     /// Go `Identifier`: an identifier or a keyword that is not reserved.
     fn parse_identifier(&mut self) -> PResult<String> {
+        Ok(normalize_identifier(self.bump_identifier()?.text))
+    }
+
+    fn bump_identifier(&mut self) -> PResult<BorrowedToken<'sql>> {
         if is_identifier(self.peek()) && !self.is_full_outer_join_at(0) {
-            Ok(normalize_identifier(self.bump().text))
+            Ok(self.bump())
         } else {
             Err(self.err_here("expected identifier"))
         }
@@ -1916,11 +1920,7 @@ impl<'sql> Parser<'sql> {
     /// [`Parser::parse_identifier`] as a [`tidb_ast::Name`], without a heap
     /// copy for a short name.
     fn parse_identifier_name(&mut self) -> PResult<tidb_ast::Name> {
-        if is_identifier(self.peek()) && !self.is_full_outer_join_at(0) {
-            Ok(normalize_name(&self.bump().text))
-        } else {
-            Err(self.err_here("expected identifier"))
-        }
+        Ok(normalize_name(&self.bump_identifier()?.text))
     }
 
     /// Go `StringName`: a string literal or an `Identifier`.

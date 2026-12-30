@@ -538,21 +538,31 @@ impl FKCheckExec {
         Ok(())
     }
 
+    /// Runs `check`, reporting its runtime statistics when the statement
+    /// collects them.
+    fn with_runtime_stats(
+        &mut self,
+        ctx: &crate::StmtContext,
+        check: impl FnOnce(&mut Self) -> Result<(), DriverError>,
+    ) -> Result<(), DriverError> {
+        let source = ctx.executor_runtime_stats_source().cloned();
+        if source.is_some() {
+            self.stats = Some(FKCheckRuntimeStats::default());
+        }
+        let result = check(self);
+        if let (Some(source), Some(stats)) = (source, self.stats.take()) {
+            source.register_stats(i64::from(self.plan.id), Box::new(stats));
+        }
+        result
+    }
+
     /// Go `doCheck`, run once the statement wrote all its rows.
     fn do_check(
         &mut self,
         catalog: &SessionExtendedInfoSchema,
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
-        let source = ctx.executor_runtime_stats_source().cloned();
-        if source.is_some() {
-            self.stats = Some(FKCheckRuntimeStats::default());
-        }
-        let result = self.check(catalog, ctx);
-        if let (Some(source), Some(stats)) = (source, self.stats.take()) {
-            source.register_stats(i64::from(self.plan.id), Box::new(stats));
-        }
-        result
+        self.with_runtime_stats(ctx, |fkc| fkc.check(catalog, ctx))
     }
 
     fn check(
@@ -783,15 +793,7 @@ impl FKCheckExec {
         rows: &mut [ToBeCheckedRow<'_>],
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
-        let source = ctx.executor_runtime_stats_source().cloned();
-        if source.is_some() {
-            self.stats = Some(FKCheckRuntimeStats::default());
-        }
-        let result = self.check_rows_inner(catalog, store, rows, ctx);
-        if let (Some(source), Some(stats)) = (source, self.stats.take()) {
-            source.register_stats(i64::from(self.plan.id), Box::new(stats));
-        }
-        result
+        self.with_runtime_stats(ctx, |fkc| fkc.check_rows_inner(catalog, store, rows, ctx))
     }
 
     fn check_rows_inner(

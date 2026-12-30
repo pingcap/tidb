@@ -138,6 +138,14 @@ pub trait Scheduler: Extension {
     fn get_task(&self) -> Arc<Task>;
 }
 
+/// The log fields that say where a task is.
+fn state_and_step(task: &Task) -> [tidb_log::Field; 2] {
+    [
+        tidb_log::Field::string("state", task.base.state.to_string()),
+        tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step)),
+    ]
+}
+
 /// Go `BaseScheduler`: what every task type's scheduler embeds; the task
 /// type implements [`Extension`].
 pub struct BaseScheduler {
@@ -368,12 +376,20 @@ impl BaseScheduler {
         }
     }
 
+    /// The subtasks of the task's step, counted by state.
+    fn subtask_counts(&self, task: &Task) -> std::result::Result<HashMap<SubtaskState, i64>, Error> {
+        self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
+            self.logger.warn("check task failed", &[tidb_log::Field::string("error", err.to_string())]);
+            storage(err)
+        })
+    }
+
     /// Go `onCancelling`: reverts the task.
     fn on_cancelling(&self) -> std::result::Result<(), Error> {
         let task = self.get_task();
         self.logger.info(
             "on cancelling state",
-            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
+            &state_and_step(&task),
         );
         self.revert_task(Some(plain(tidb_dxf_storage::TASK_CANCEL_MESSAGE)))
     }
@@ -383,12 +399,9 @@ impl BaseScheduler {
         let mut task = self.get_task_clone();
         self.sample_logger.info(
             "on pausing state",
-            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
+            &state_and_step(&task),
         );
-        let cnt_by_states = self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
-            self.logger.warn("check task failed", &[tidb_log::Field::string("error", err.to_string())]);
-            storage(err)
-        })?;
+        let cnt_by_states = self.subtask_counts(&task)?;
         let running_pending_cnt = cnt(&cnt_by_states, &SUBTASK_STATE_RUNNING) + cnt(&cnt_by_states, &SUBTASK_STATE_PENDING);
         if running_pending_cnt > 0 {
             self.logger.debug("on pausing state, this task keeps current state", &[tidb_log::Field::string("state", task.base.state.to_string())]);
@@ -438,7 +451,7 @@ impl BaseScheduler {
         let task = self.get_task();
         self.logger.info(
             "on paused state",
-            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
+            &state_and_step(&task),
         );
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockDMLExecutionOnPausedState", &mut ());
         Ok(())
@@ -450,12 +463,9 @@ impl BaseScheduler {
         let mut task = self.get_task_clone();
         self.sample_logger.info(
             "on resuming state",
-            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
+            &state_and_step(&task),
         );
-        let cnt_by_states = self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
-            self.logger.warn("check task failed", &[tidb_log::Field::string("error", err.to_string())]);
-            storage(err)
-        })?;
+        let cnt_by_states = self.subtask_counts(&task)?;
         if cnt(&cnt_by_states, &SUBTASK_STATE_PAUSED) == 0 {
             // Finish the resuming process.
             self.logger.info("all paused tasks converted to pending state, update the task to running state", &[]);
@@ -474,16 +484,13 @@ impl BaseScheduler {
         let mut task = self.get_task_clone();
         self.logger.debug(
             "on reverting state",
-            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
+            &state_and_step(&task),
         );
         // Go master f964de317be: batched step publication can leave paused
         // subtasks beyond task.Step. Drain the whole task before deciding
         // whether reversion is complete.
         self.task_mgr().cancel_paused_subtasks(&self.ctx, task.base.id).map_err(storage)?;
-        let cnt_by_states = self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
-            self.logger.warn("check task failed", &[tidb_log::Field::string("error", err.to_string())]);
-            storage(err)
-        })?;
+        let cnt_by_states = self.subtask_counts(&task)?;
         let runnable_subtask_cnt = cnt(&cnt_by_states, &SUBTASK_STATE_PENDING)
             + cnt(&cnt_by_states, &SUBTASK_STATE_RUNNING)
             + cnt(&cnt_by_states, &SUBTASK_STATE_PAUSED);
@@ -508,7 +515,7 @@ impl BaseScheduler {
         let mut task = self.get_task_clone();
         self.logger.debug(
             "on pending state",
-            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
+            &state_and_step(&task),
         );
         if task.base.step == STEP_INIT && task.base.extra_params.prepare_mode == tidb_dxf::PREPARE_MODE_REQUIRED {
             if let Err(err) = self.ext().on_prepare(&self.ctx, self, &mut task) {
@@ -533,13 +540,10 @@ impl BaseScheduler {
         let task = self.get_task();
         self.logger.debug(
             "on running state",
-            &[tidb_log::Field::string("state", task.base.state.to_string()), tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step))],
+            &state_and_step(&task),
         );
         // check current step finishes.
-        let cnt_by_states = self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
-            self.logger.warn("check task failed", &[tidb_log::Field::string("error", err.to_string())]);
-            storage(err)
-        })?;
+        let cnt_by_states = self.subtask_counts(&task)?;
         if cnt(&cnt_by_states, &SUBTASK_STATE_FAILED) > 0 || cnt(&cnt_by_states, &SUBTASK_STATE_CANCELED) > 0 {
             let sub_task_errs = self.get_subtask_errors_if_any_failed_or_canceled(&task, &cnt_by_states)?;
             if sub_task_errs.is_empty() {
