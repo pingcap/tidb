@@ -2478,6 +2478,7 @@ mod tests {
             _hints: &[tidb_ast::IndexHint],
             _table_hints: Option<&mut tidb_hint::PlanHints>,
             _db_name: &str,
+            _table_name: &str,
             _remove_global_indexes: bool,
             _session: tidb_sessionctx::IndexLookupPushDownSession,
             _tikv_in_isolation_read: bool,

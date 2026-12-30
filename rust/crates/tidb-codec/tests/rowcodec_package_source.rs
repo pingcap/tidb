@@ -747,7 +747,8 @@ fn test_column_encode() {
         (FieldTypeCode::Timestamp, "timestamp", "types.Time"),
         (FieldTypeCode::Datetime, "datetime", "types.Time"),
         (FieldTypeCode::Date, "date", "types.Time"),
-        (FieldTypeCode::NewDate, "newdate", "types.Time"),
+        // Go's `type2Str` has no name for it.
+        (FieldTypeCode::NewDate, "", "types.Time"),
         (FieldTypeCode::NewDecimal, "decimal", "*types.MyDecimal"),
     ] {
         let error =

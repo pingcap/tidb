@@ -23,6 +23,10 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+// Go's tests run `planner/core`'s init: their tables have partition
+// expressions.
+#[cfg(test)]
+tidb_planner_init::link!();
 use tidb_kv::driver::tikv_store::block_on_pd;
 
 use std::collections::{BTreeMap, HashMap};

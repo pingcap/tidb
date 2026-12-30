@@ -1174,6 +1174,7 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
             &[],
             Some(&mut hints.clone()),
             "test",
+            &table.table_name(),
             false,
             session,
             true,
@@ -1264,6 +1265,7 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
         &[],
         None,
         "test",
+        &table.table_name(),
         false,
         IndexLookupPushDownSession {
             policy: IndexLookUpPushDownPolicy::Force,
@@ -1284,6 +1286,7 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
         &[],
         None,
         "test",
+        &table.table_name(),
         false,
         IndexLookupPushDownSession {
             policy: IndexLookUpPushDownPolicy::AffinityForce,

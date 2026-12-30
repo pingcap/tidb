@@ -217,6 +217,7 @@ pub trait AccessPathResolver {
         hints: &[tidb_ast::IndexHint],
         table_hints: Option<&mut tidb_hint::PlanHints>,
         db_name: &str,
+        table_name: &str,
         remove_global_indexes: bool,
         session: tidb_sessionctx::IndexLookupPushDownSession,
         tikv_in_isolation_read: bool,

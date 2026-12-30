@@ -128,8 +128,8 @@ fn lock_target<'t>(refs: &[&'t TableRef], target: &[tidb_ast::Name], current_db:
 }
 
 /// Go `checkLockClauseTables`' binding of the `OF` targets to the tables
-/// `refs` of the FROM clause, with a warning for each aliased table that is
-/// named by its base name.
+/// `refs` of the FROM clause. `warn` takes a warning for each aliased table
+/// that is named by its base name, also those before a target that names none.
 ///
 /// # Errors
 /// A target names no table of the FROM clause.
@@ -137,9 +137,10 @@ pub(crate) fn lock_targets<'t>(
     lock: &tidb_ast::SelectLock,
     refs: &[&'t TableRef],
     current_db: &str,
-) -> Result<(Vec<&'t TableRef>, Vec<String>), PlanError> {
+    warn: &mut dyn FnMut(&str),
+) -> Result<Vec<&'t TableRef>, PlanError> {
     let mut targets = Vec::with_capacity(lock.of.len());
-    let (mut warned, mut warnings) = (BTreeSet::new(), Vec::new());
+    let mut warned = BTreeSet::new();
     for target in &lock.of {
         let Some((table, compatible)) = lock_target(refs, target, current_db) else {
             return Err(PlanError::from(
@@ -149,14 +150,14 @@ pub(crate) fn lock_targets<'t>(
         };
         if let (true, Some(alias)) = (compatible, &table.alias) {
             if warned.insert((tidb_hack::go_to_lower(&target.join(".")), tidb_hack::go_to_lower(alias))) {
-                warnings.push(format!(
+                warn(&format!(
                     "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{alias}' in OF to make the lock target explicit.",
                 ));
             }
         }
         targets.push(table);
     }
-    Ok((targets, warnings))
+    Ok(targets)
 }
 
 #[cfg(test)]
@@ -2926,10 +2927,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         for node in select.from.iter().flat_map(|from| std::iter::once(&from.left).chain(from.right.as_ref())) {
             update::collect_tables(node, &mut refs);
         }
-        let (targets, warnings) = lock_targets(lock, &refs, self.source.current_database())?;
-        for warning in &warnings {
+        let targets = lock_targets(lock, &refs, self.source.current_database(), &mut |warning| {
             self.ctx.append_warning(1105, warning);
-        }
+        })?;
         // Whether `table` is resolved: a CTE reference is not.
         let check_mview_lock_target = |table: &TableRef, name: &tidb_ast::NamePath| {
             let Some(info) = self.resolve_ctx.read().table_name(table).and_then(|named| named.table_info.clone()) else {
@@ -3424,6 +3424,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             &table_ref.hints,
             Some(&mut *plan_hints),
             &data_source.db_name,
+            &visible_table,
             table.is_partitioned() && self.partition_processor_enabled,
             self.ctx.index_lookup_push_down_session(),
             self.isolation_read.tikv,

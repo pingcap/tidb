@@ -119,6 +119,7 @@ fn resolve_access_paths(ctx: &RuleContext<'_>, source: &mut DataSource) -> Resul
         &source.ast_index_hints,
         Some(&mut table_hints),
         &source.db_name,
+        &table.table_name(),
         true,
         ctx.index_lookup_push_down_session,
         ctx.isolation_read_engines

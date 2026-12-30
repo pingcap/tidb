@@ -477,7 +477,9 @@ fn fast_point_lock_of_warnings(
         return Some(Vec::new());
     };
     let table_ref = get_single_table_name_and_alias(&select.from)?;
-    crate::plan_builder::lock_targets(lock, &[table_ref], current_db).ok().map(|(_, warnings)| warnings)
+    let mut warnings = Vec::new();
+    crate::plan_builder::lock_targets(lock, &[table_ref], current_db, &mut |warning| warnings.push(warning.to_owned())).ok()?;
+    Some(warnings)
 }
 
 /// Go `getLockWaitTime`: the lock a point plan takes for a locking clause,
