@@ -722,7 +722,7 @@ pub struct PlanBuilder<'a, S: TableSource> {
     /// expanded so far, nested or not; never decremented.
     pub view_depth: usize,
     /// Go `SessionVars.GetIsolationReadEngines()`.
-    pub isolation_read: crate::access_path::IsolationRead,
+    pub isolation_read: crate::access_path::IsolationReadEngines,
     /// Go `buildInsert`'s one `TableInfo2SchemaAndNames` of the target, which
     /// `mockTablePlan`, `Insert.tableSchema` and `Schema4OnDuplicate` share.
     pub(crate) insert_target_schema: std::cell::OnceCell<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
@@ -1913,7 +1913,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             expanded_selects: BTreeMap::new(),
             replaced_correlated_aggs: BTreeMap::new(),
             view_depth: 0,
-            isolation_read: crate::access_path::IsolationRead::new(
+            isolation_read: crate::access_path::IsolationReadEngines::new(
                 ctx.isolation_read_engines(),
                 ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
             ),

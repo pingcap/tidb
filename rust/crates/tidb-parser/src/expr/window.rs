@@ -201,7 +201,7 @@ impl<'sql> Parser<'sql> {
     /// numeric offset bound needs EXACTLY one `ORDER BY` column, and the
     /// DESC-aware sign flip on that offset, both happen only when
     /// `tidb_exec::window` resolves a window function's `OVER` clause
-    /// (see [`WindowFrame`]'s own doc), not here.
+    /// (see [`FrameClause`]'s own doc), not here.
     pub(crate) fn parse_window_def_body(&mut self) -> PResult<WindowDef> {
         self.expect_op("(")?;
         let base = if crate::is_identifier(self.peek()) {
@@ -250,16 +250,16 @@ impl<'sql> Parser<'sql> {
     /// alone, normalized to `BETWEEN <bound> AND CURRENT ROW` (matching
     /// real TiDB's own restore — confirmed via `godump`, there is only
     /// one shape past this point, for EITHER kind).
-    fn parse_window_frame(&mut self, kind: FrameKind) -> PResult<WindowFrame> {
+    fn parse_window_frame(&mut self, kind: FrameKind) -> PResult<FrameClause> {
         if self.is_kw(kw::BETWEEN) {
             self.advance();
             let start = self.parse_frame_bound(true)?;
             self.expect_kw(kw::AND)?;
             let end = self.parse_frame_bound(true)?;
-            Ok(WindowFrame { kind, start, end })
+            Ok(FrameClause { kind, start, end })
         } else {
             let start = self.parse_frame_bound(false)?;
-            Ok(WindowFrame {
+            Ok(FrameClause {
                 kind,
                 start,
                 end: FrameBound::CurrentRow,

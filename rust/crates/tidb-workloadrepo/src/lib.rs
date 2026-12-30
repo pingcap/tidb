@@ -406,7 +406,7 @@ pub fn validate_dest(value: &str) -> Result<String, MysqlError> {
 /// Domain's owner-manager constructor.
 pub type OwnerFactory = Arc<dyn Fn(&str, &str) -> Arc<dyn Manager> + Send + Sync>;
 
-struct RuntimeState {
+struct WorkerSettings {
     enabled: bool,
     sampling_interval: u64,
     snapshot_interval: u64,
@@ -423,7 +423,7 @@ pub struct Worker {
     owner_factory: Option<OwnerFactory>,
     instance_id: String,
     tables: Mutex<Vec<RepositoryTable>>,
-    state: Mutex<RuntimeState>,
+    state: Mutex<WorkerSettings>,
 }
 
 impl Worker {
@@ -440,7 +440,7 @@ impl Worker {
             owner_factory,
             instance_id: instance_id.into(),
             tables: Mutex::new(workload_tables()),
-            state: Mutex::new(RuntimeState {
+            state: Mutex::new(WorkerSettings {
                 enabled: false,
                 sampling_interval: 5,
                 snapshot_interval: 3_600,

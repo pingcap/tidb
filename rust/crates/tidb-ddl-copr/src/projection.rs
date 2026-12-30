@@ -127,7 +127,7 @@ impl CopContextBase {
     }
 
     /// Go `projectionBuilder.applyTo`.
-    fn apply_projection(&mut self, output: ProjectionOutput) {
+    fn apply_projection(&mut self, output: BuiltProjection) {
         self.projection_pb_exprs = output.pb_exprs;
         self.column_infos = output.column_infos;
         self.field_types = output.field_types;
@@ -139,7 +139,7 @@ impl CopContextBase {
 }
 
 /// What a built projection gives [`CopContextBase`].
-struct ProjectionOutput {
+struct BuiltProjection {
     pb_exprs: Vec<tipb::Expr>,
     scan_to_out: Vec<Option<usize>>,
     column_infos: Vec<Option<GoShared<ColumnInfo>>>,
@@ -218,8 +218,8 @@ impl<'a> ProjectionBuilder<'a> {
         }
     }
 
-    fn finish(self, pb_exprs: Vec<tipb::Expr>) -> ProjectionOutput {
-        ProjectionOutput {
+    fn finish(self, pb_exprs: Vec<tipb::Expr>) -> BuiltProjection {
+        BuiltProjection {
             pb_exprs,
             scan_to_out: self.scan_to_out,
             column_infos: self.column_infos,

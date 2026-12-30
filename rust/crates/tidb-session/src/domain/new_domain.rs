@@ -562,7 +562,7 @@ where
         ddl.new_del_range_manager().map_err(engine_error)?;
     }
     ddl.start(start_mode, options.config.run_ddl).map_err(engine_error)?;
-    let tiflash_replica_poll = tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(
+    let tiflash_replica_poll = tidb_ddl::tiflash_replica_manager::TiFlashPoller::new(
         Arc::clone(&factory.catalog),
         Arc::clone(&ddl) as _,
     )

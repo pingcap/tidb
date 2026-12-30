@@ -99,11 +99,11 @@ enum HistogramScalars {
 pub struct HistogramBuckets {
     entries: Option<Arc<Vec<Bucket>>>,
     scalars: Option<HistogramScalars>,
-    prefix: Option<BucketPrefix>,
+    prefix: Option<HistogramPrefix>,
 }
 
 #[derive(Clone, Copy)]
-struct BucketPrefix {
+struct HistogramPrefix {
     len: std::num::NonZeroUsize,
     capacity: usize,
 }
@@ -778,7 +778,7 @@ impl Histogram {
         if bucket_count != original_len {
             let backing = self.buckets.entries.as_ref().expect("histogram has buckets");
             if bucket_count >= backing.len().div_ceil(2) {
-                histogram.buckets.prefix = Some(BucketPrefix {
+                histogram.buckets.prefix = Some(HistogramPrefix {
                     len: std::num::NonZeroUsize::new(bucket_count).expect("nonempty prefix"),
                     capacity: original_len,
                 });

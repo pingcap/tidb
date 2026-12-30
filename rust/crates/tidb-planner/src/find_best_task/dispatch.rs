@@ -105,7 +105,7 @@ pub struct DispatchContext<'a> {
     /// The session variables the cost model shares with the search.
     pub session: &'a crate::plan_cost_ver2::CostSessionOpts,
     /// Go `SessionVars.GetIsolationReadEngines()`.
-    pub isolation_read: crate::access_path::IsolationRead,
+    pub isolation_read: crate::access_path::IsolationReadEngines,
     /// The plan id allocator for built physical operators.
     pub allocator: &'a PlanIdAllocator,
     /// The pricing seam.
@@ -190,7 +190,7 @@ impl<'a> DispatchContext<'a> {
         Self {
             sctx,
             session: &sctx.optimizer_cost_env().session,
-            isolation_read: crate::access_path::IsolationRead::new(
+            isolation_read: crate::access_path::IsolationReadEngines::new(
                 sctx.isolation_read_engines(),
                 sctx.tiflash_engine_removed_due_to_strict_sql_mode(),
             ),

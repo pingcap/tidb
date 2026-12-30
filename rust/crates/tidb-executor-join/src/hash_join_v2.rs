@@ -63,7 +63,7 @@ use crate::join_row_table::{RowTable, RowTableSegment};
 use crate::join_table_meta::{new_table_meta, JoinTableMeta};
 use tidb_planner_core_base::JoinType;
 use crate::outer_join_probe::OuterJoinProbe;
-use crate::row_table_builder::{BuildContext, BuildFilter, PartitionInfo, RowTableBuildError, RowTableBuilder};
+use crate::row_table_builder::{BuildContext, BuildFilter, BuildPartitions, RowTableBuildError, RowTableBuilder};
 use crate::tagged_ptr::TagPtrHelper;
 
 /// Go `memory.LabelForHashTableInHashJoinV2` (`util/memory/tracker.go:934`).
@@ -777,7 +777,7 @@ fn build_error(error: RowTableBuildError) -> ExecError {
 #[derive(Clone)]
 struct BuildWorkerRun {
     meta: Arc<JoinTableMeta>,
-    partition: PartitionInfo,
+    partition: BuildPartitions,
     key_serializer: Arc<JoinKeyColumns>,
     build_filter: Option<BuildFilter>,
     memory_tracker: Arc<Tracker>,
@@ -1504,7 +1504,7 @@ impl BuildState {
         shared: &HashJoinV2Shared<C>,
         input: BuildInput<'_>,
     ) -> Result<(), ExecError> {
-        let partition = PartitionInfo::new(shared.plan.concurrency);
+        let partition = BuildPartitions::new(shared.plan.concurrency);
         let mut context = BuildContext::new(&shared.meta, partition, &shared.build_keys);
         context.build_filter = shared.build_filter.as_ref();
         self.build.fetch_and_build_hash_table(input, &context, &shared.memory, Some(&mut self.spill))?;

@@ -35,7 +35,7 @@ use tidb_executor_join::base_join_probe::{
 use tidb_executor_join::hash_table_v2::HashTableV2;
 use tidb_executor_join::join_row_table::{RowTable, RowTableSegment, SIZE_OF_NEXT_PTR};
 use tidb_executor_join::join_table_meta::{new_table_meta, JoinTableMeta, KeyMode};
-use tidb_executor_join::row_table_builder::{fnv64, BuildContext, PartitionInfo, RowTableBuilder};
+use tidb_executor_join::row_table_builder::{fnv64, BuildContext, BuildPartitions, RowTableBuilder};
 use tidb_executor_join::tagged_ptr::TagPtrHelper;
 use tidb_planner_core_base::JoinType;
 
@@ -60,7 +60,7 @@ fn one_int_key_layout() -> JoinTableMeta {
 /// Builds a single-partition row table over `keys`, plus the tag width every
 /// segment agrees on.
 fn build_side(keys: &[i64], layout: &JoinTableMeta) -> (RowTable, u8) {
-    let partition = PartitionInfo::new(1);
+    let partition = BuildPartitions::new(1);
     let mut builder = RowTableBuilder::new(
         vec![0],
         partition.partition_number,

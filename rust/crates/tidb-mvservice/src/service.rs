@@ -339,18 +339,18 @@ pub struct ServiceMetrics {
 }
 
 /// Go `mviewRefreshMu` / `mlogPurgeMu`: the pending tasks and their heap.
-pub(crate) struct TaskQueue<T> {
+pub(crate) struct PendingTasks<T> {
     pub(crate) pending: HashMap<i64, Item>,
     pub(crate) prio: PriorityQueue<Arc<T>>,
 }
 
-impl<T> Default for TaskQueue<T> {
+impl<T> Default for PendingTasks<T> {
     fn default() -> Self {
         Self { pending: HashMap::new(), prio: PriorityQueue::default() }
     }
 }
 
-impl<T> TaskQueue<T>
+impl<T> PendingTasks<T>
 where
     Arc<T>: Lessable,
 {
@@ -438,9 +438,9 @@ pub struct MVService {
     /// Go `metrics`.
     pub metrics: ServiceMetrics,
 
-    pub(crate) mview_refresh_mu: Mutex<TaskQueue<MViewTask>>,
+    pub(crate) mview_refresh_mu: Mutex<PendingTasks<MViewTask>>,
     pub(crate) mview_refresh_alert_mu: Mutex<HashMap<i64, Arc<MViewTask>>>,
-    pub(crate) mlog_purge_mu: Mutex<TaskQueue<MlogPurgeTask>>,
+    pub(crate) mlog_purge_mu: Mutex<PendingTasks<MlogPurgeTask>>,
     mlog_analyze_tasks: Mutex<HashSet<i64>>,
 }
 
@@ -483,9 +483,9 @@ impl MVService {
             retry_max_delay_millis: AtomicI64::new(0),
             backpressure_cfg: RwLock::new(TaskBackpressureConfig::default()),
             metrics: ServiceMetrics::default(),
-            mview_refresh_mu: Mutex::new(TaskQueue::default()),
+            mview_refresh_mu: Mutex::new(PendingTasks::default()),
             mview_refresh_alert_mu: Mutex::new(HashMap::new()),
-            mlog_purge_mu: Mutex::new(TaskQueue::default()),
+            mlog_purge_mu: Mutex::new(PendingTasks::default()),
             mlog_analyze_tasks: Mutex::new(HashSet::new()),
         }
     }

@@ -128,7 +128,7 @@ fn is_zero(value: &u8) -> bool {
 
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct FieldName<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+struct JsonFieldName<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
 
 struct SharedSliceSeed<'a, T> {
     destination: &'a mut GoSharedSlice<T>,
@@ -178,7 +178,7 @@ impl<'de> Deserialize<'de> for JsonFieldType {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut value = JsonFieldType::default();
-                while let Some(FieldName(key)) = map.next_key::<FieldName<'_>>()? {
+                while let Some(JsonFieldName(key)) = map.next_key::<JsonFieldName<'_>>()? {
                     // Every tag is ASCII. Only non-ASCII input needs Unicode SimpleFold.
                     let ascii = key.is_ascii();
                     let matches = |tag: &str| {

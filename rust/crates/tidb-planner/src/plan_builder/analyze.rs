@@ -420,9 +420,9 @@ struct CalcOnceMap {
     calculated: bool,
 }
 
-/// Go's `resolve.TableNameW` as ANALYZE reads it: the name as written and
-/// the table it resolves to.
-struct TableNameW {
+/// An ANALYZE target, as Go `resolve.TableNameW` carries it: the name as
+/// written and the table it resolves to.
+struct AnalyzeTable {
     /// Go `tbl.Schema`: the written or current database.
     schema: String,
     /// Go `tbl.Name`: the table name as written.
@@ -523,7 +523,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     }
 
     /// Go `resolveCtx.GetTableName(tbl)` for an `ANALYZE` target.
-    fn analyze_table_name(&self, path: &[tidb_ast::Name]) -> Result<TableNameW, PlanError> {
+    fn analyze_table_name(&self, path: &[tidb_ast::Name]) -> Result<AnalyzeTable, PlanError> {
         let (schema, name) = tidb_infoschema::split_table_path(path, self.source.current_database())?;
         let (schema, name) = (schema.to_owned(), name.to_owned());
         // Go `buildAnalyzeTable`'s refusals: the planner's catalog answers a
@@ -545,14 +545,14 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(schema), &name),
             ));
         };
-        Ok(TableNameW { schema, name, table_info })
+        Ok(AnalyzeTable { schema, name, table_info })
     }
 
     /// Go `buildAnalyzeTable`.
     fn build_analyze_table(
         &mut self,
         analyze: &tidb_ast::AnalyzeTableStmt,
-        tables: &[TableNameW],
+        tables: &[AnalyzeTable],
         opts: &AnalyzeStmtOptions,
         version: i64,
         vars: &AnalyzePlanVars,
@@ -625,8 +625,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         analyze_plan: &mut Analyze,
         mut physical_ids: Vec<i64>,
         mut partition_names: Vec<String>,
-        tbl: &TableNameW,
-        first_table_name: &TableNameW,
+        tbl: &AnalyzeTable,
+        first_table_name: &AnalyzeTable,
         version: i64,
         opts: &AnalyzeStmtOptions,
         vars: &AnalyzePlanVars,
@@ -764,7 +764,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     }
 
     /// Go `checkIsAllSpecialGlobalIndex`.
-    fn check_is_all_special_global_index(&self, analyze: &tidb_ast::AnalyzeTableStmt, tbl: &TableNameW) -> Result<bool, PlanError> {
+    fn check_is_all_special_global_index(&self, analyze: &tidb_ast::AnalyzeTableStmt, tbl: &AnalyzeTable) -> Result<bool, PlanError> {
         let tidb_ast::AnalyzeTarget::Index(index_names) = &analyze.target else {
             // Go's `else` branch over an empty `IndexNames`.
             return Ok(true);
@@ -816,7 +816,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     #[allow(clippy::too_many_arguments)]
     fn get_full_analyze_columns_info(
         &self,
-        tbl: &TableNameW,
+        tbl: &AnalyzeTable,
         column_choice: ColumnChoice,
         default_column_choice: ColumnChoice,
         specified_cols: &[GoShared<ColumnInfo>],
@@ -877,7 +877,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `getColumnsBasedOnPredicateColumns`.
     fn get_columns_based_on_predicate_columns(
         &self,
-        tbl: &TableNameW,
+        tbl: &AnalyzeTable,
         predicate_cols: &mut CalcOnceMap,
         must_analyzed_cols: &mut CalcOnceMap,
         rewrite_all_stats_needed: bool,
@@ -896,7 +896,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// virtual columns read) and the integer primary key.
     fn get_must_analyzed_columns<'m>(
         &self,
-        tbl: &TableNameW,
+        tbl: &AnalyzeTable,
         cols: &'m mut CalcOnceMap,
         vars: &AnalyzePlanVars,
     ) -> &'m BTreeSet<i64> {
@@ -936,7 +936,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     }
 
     /// Go `getPredicateColumns`.
-    fn get_predicate_columns<'m>(&self, tbl: &TableNameW, cols: &'m mut CalcOnceMap) -> Result<&'m BTreeSet<i64>, PlanError> {
+    fn get_predicate_columns<'m>(&self, tbl: &AnalyzeTable, cols: &'m mut CalcOnceMap) -> Result<&'m BTreeSet<i64>, PlanError> {
         if cols.calculated {
             return Ok(&cols.data);
         }
@@ -1027,7 +1027,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     fn filter_skip_column_types(
         &self,
         origin: Vec<GoShared<ColumnInfo>>,
-        tbl: &TableNameW,
+        tbl: &AnalyzeTable,
         must_analyzed_cols: &mut CalcOnceMap,
         vars: &AnalyzePlanVars,
     ) -> (Vec<GoShared<ColumnInfo>>, Vec<GoShared<ColumnInfo>>) {
@@ -1092,7 +1092,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     fn gen_v2_analyze_options(
         &self,
         opts: &AnalyzeStmtOptions,
-        tbl: &TableNameW,
+        tbl: &AnalyzeTable,
         is_analyze_table: bool,
         physical_ids: &[i64],
         ast_col_choice: ColumnChoice,
@@ -1229,7 +1229,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     fn get_saved_analyze_opts(
         &self,
         physical_id: i64,
-        tbl: &TableNameW,
+        tbl: &AnalyzeTable,
     ) -> Result<(AnalyzeOpts, ColumnChoice, Vec<GoShared<ColumnInfo>>), PlanError> {
         let mut analyze_options = AnalyzeOpts::new();
         let Some(session) = self.session_ctx else {
@@ -1292,7 +1292,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 }
 
 /// Go `getAnalyzeColumnList`.
-fn get_analyze_column_list(specified_columns: &[String], tbl: &TableNameW) -> Result<Vec<GoShared<ColumnInfo>>, PlanError> {
+fn get_analyze_column_list(specified_columns: &[String], tbl: &AnalyzeTable) -> Result<Vec<GoShared<ColumnInfo>>, PlanError> {
     let table = tbl.table_info.read();
     specified_columns
         .iter()
@@ -1313,8 +1313,8 @@ fn get_analyze_column_list(specified_columns: &[String], tbl: &TableNameW) -> Re
 /// (`as.TableNames[0]`).
 fn generate_index_tasks(
     idx: &GoShared<IndexInfo>,
-    tbl: &TableNameW,
-    first_table_name: &TableNameW,
+    tbl: &AnalyzeTable,
+    first_table_name: &AnalyzeTable,
     version: i64,
 ) -> Vec<AnalyzeIndexTask> {
     let table_id = tbl.table_info.read().id;

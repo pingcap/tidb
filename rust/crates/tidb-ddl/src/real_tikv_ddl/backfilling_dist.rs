@@ -793,7 +793,7 @@ fn task_indexes(table: &tidb_model::TableInfo, meta: &BackfillTaskMeta) -> Vec<t
 }
 
 /// Go `mergeSortExecutor`.
-struct MergeSortStepExecutor<S: StoreClient> {
+struct MergeSortExecutor<S: StoreClient> {
     info: FrameworkInfoSlot,
     ddl: Arc<BackfillDdl<S>>,
     table: tidb_model::TableInfo,
@@ -804,13 +804,13 @@ struct MergeSortStepExecutor<S: StoreClient> {
     merge_op: Mutex<Option<Arc<tidb_ingestor_globalsort::MergeOperator>>>,
 }
 
-impl<S: StoreClient> StepExecFrameworkInfo for MergeSortStepExecutor<S> {
+impl<S: StoreClient> StepExecFrameworkInfo for MergeSortExecutor<S> {
     fn framework_info_slot(&self) -> &FrameworkInfoSlot {
         &self.info
     }
 }
 
-impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
+impl<S: StoreClient> StepExecutor for MergeSortExecutor<S> {
     fn init(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("merge sort executor init subtask exec env", &[]);
         Ok(())
@@ -1490,7 +1490,7 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
                 summary: Arc::new(SubtaskSummary::default()),
                 total_rows: AtomicI64::new(0),
             })),
-            BACKFILL_STEP_MERGE_SORT => Ok(Arc::new(MergeSortStepExecutor {
+            BACKFILL_STEP_MERGE_SORT => Ok(Arc::new(MergeSortExecutor {
                 info: FrameworkInfoSlot::default(),
                 ddl,
                 indexes: task_indexes(&table, &meta),

@@ -48,7 +48,7 @@ use tidb_executor_join::hash_table_v2::{
 };
 use tidb_executor_join::join_row_table::{get_next_row_address, RowTable, RowTableSegment};
 use tidb_executor_join::join_table_meta::new_table_meta;
-use tidb_executor_join::row_table_builder::{BuildContext, PartitionInfo, RowTableBuilder};
+use tidb_executor_join::row_table_builder::{BuildContext, BuildPartitions, RowTableBuilder};
 use tidb_executor_join::tagged_ptr::TagPtrHelper;
 
 /// Deterministic stand-in for `math/rand`, which the Go fixtures use only to
@@ -112,7 +112,7 @@ fn create_row_table(rows: usize) -> (RowTable, u8) {
         Some(&[]),
         false,
     );
-    let partition = PartitionInfo::new(1);
+    let partition = BuildPartitions::new(1);
     // The key column is not null, so the builder keeps every row.
     let mut builder = RowTableBuilder::new(
         build_key_index,

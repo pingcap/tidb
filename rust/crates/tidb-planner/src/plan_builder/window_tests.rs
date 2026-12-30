@@ -33,7 +33,7 @@
 use tidb_model::TableInfoHolder;
 use tidb_ast::{
     Expr, FrameBound as AstFrameBound, FrameKind, OrderItem, QueryStmt, Stmt, WindowDef,
-    WindowFrame as AstWindowFrame, WindowSpec,
+    FrameClause, WindowSpec,
 };
 use tidb_datatype::{FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
 use tidb_expr::column::Column;
@@ -926,7 +926,7 @@ fn test_all_by_items_is_partition_then_order() {
             expr: Expr::Column(tidb_ast::name_path(["b"])),
             desc: true,
         }],
-        frame: Some(AstWindowFrame {
+        frame: Some(FrameClause {
             kind: FrameKind::Rows,
             start: AstFrameBound::UnboundedPreceding,
             end: AstFrameBound::CurrentRow,

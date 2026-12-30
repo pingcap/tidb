@@ -33,7 +33,7 @@
 
 use tidb_ast::{
     Op, BitLiteralValue, CastExpr, CastStyle, CastType, Expr, FrameBound, FrameKind,
-    GetFormatSelector, IsTarget, MatchModifier, SysVarScope, TrimDirection, WeightStringType, WindowDef, WindowFrame, WindowOver, WindowSpec,
+    GetFormatSelector, IsTarget, MatchModifier, SysVarScope, TrimDirection, WeightStringType, WindowDef, FrameClause, WindowOver, WindowSpec,
 };
 use tidb_lexer::kw;
 use tidb_lexer::{canonical_legacy_charset, TokenKind};

@@ -803,7 +803,7 @@ mod tiflash_cluster_http_tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use tidb_goruntime::chan as mpsc;
-    use tidb_ddl::tiflash_replica_manager::{TiFlashReplicaControl, TiFlashReplicaManager};
+    use tidb_ddl::tiflash_replica_manager::{TiFlashReplicaControl, TiFlashPoller};
 
     struct Owner;
     impl TiFlashReplicaControl for Owner {
@@ -912,7 +912,7 @@ mod tiflash_cluster_http_tests {
         tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(Some(Arc::new(
             tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(&pd_http_client, &security),
         )));
-        let manager = TiFlashReplicaManager::new(catalog, Arc::new(Owner));
+        let manager = TiFlashPoller::new(catalog, Arc::new(Owner));
         let mut poller = manager.spawn();
         let request = received
             .recv_timeout(Duration::from_secs(10))

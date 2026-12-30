@@ -38,7 +38,7 @@ pub struct WindowSpec {
     /// The `ORDER BY` items, empty if unwritten.
     pub order_by: Vec<OrderItem>,
     /// The explicit frame clause, if written.
-    pub frame: Option<WindowFrame>,
+    pub frame: Option<FrameClause>,
 }
 
 /// A window definition: either fresh (`base: None`), or NAMING an earlier
@@ -166,7 +166,7 @@ pub(crate) fn restore_window_def(def: &WindowDef, out: &mut String, context: &Re
 /// (confirmed via `godump`), so there is only ONE shape to model per
 /// kind, not two.
 #[derive(Debug, Clone, PartialEq)]
-pub struct WindowFrame {
+pub struct FrameClause {
     /// `ROWS` or `RANGE`.
     pub kind: FrameKind,
     /// The frame's starting boundary.
@@ -175,7 +175,7 @@ pub struct WindowFrame {
     pub end: FrameBound,
 }
 
-impl WindowFrame {
+impl FrameClause {
     /// Restores this frame (`ROWS|RANGE BETWEEN <start> AND <end>`),
     /// matching Go's public `ast.FrameClause.Restore` payload.
     pub fn restore(&self) -> String {
@@ -196,7 +196,7 @@ impl WindowFrame {
     }
 }
 
-/// Which of the two frame KINDS a [`WindowFrame`] uses — both share the
+/// Which of the two frame KINDS a [`FrameClause`] uses — both share the
 /// exact same [`FrameBound`] grammar syntactically, but the two commit to
 /// a genuinely different notion of a bound's "distance": `Rows` counts
 /// physical row positions; `Range` measures the SORT KEY's own value,
@@ -280,7 +280,7 @@ crate::visitable!(enum WindowOver {
     Def(child),
 });
 
-crate::visitable!(struct WindowFrame { kind, start, end });
+crate::visitable!(struct FrameClause { kind, start, end });
 crate::visitable!(leaf FrameKind);
 
 crate::visitable!(enum FrameBound {

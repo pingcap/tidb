@@ -66,7 +66,7 @@ fn engines(value: &str) -> [bool; 3] {
 /// Go `SessionVars.GetIsolationReadEngines()` with the statement state
 /// `FilterPathByIsolationRead` reports.
 #[derive(Clone, Debug)]
-pub struct IsolationRead {
+pub struct IsolationReadEngines {
     /// TiKV is among the engines.
     pub tikv: bool,
     /// TiFlash is among the engines.
@@ -79,13 +79,13 @@ pub struct IsolationRead {
     pub tiflash_engine_removed_due_to_strict_sql_mode: bool,
 }
 
-impl Default for IsolationRead {
+impl Default for IsolationReadEngines {
     fn default() -> Self {
         Self::new("", false)
     }
 }
 
-impl IsolationRead {
+impl IsolationReadEngines {
     /// The engines of `value`; an empty one is the config default, which
     /// the variable's validation never lets a session blank.
     #[must_use]
@@ -132,7 +132,7 @@ pub fn filter_path_by_isolation_read<P: std::borrow::Borrow<AccessPath>>(
     paths: &mut Vec<P>,
     table_name: &str,
     db_name: &str,
-    isolation_read: &IsolationRead,
+    isolation_read: &IsolationReadEngines,
     mpp_warning_sink: Option<&dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink>,
 ) -> Result<(), tidb_planner_core_base::PlanError> {
     // Go `metadef.IsSystemRelatedDB`.
@@ -600,7 +600,7 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
             paths,
             table_name,
             db_name,
-            &IsolationRead::new(isolation_read_engines_value, tiflash_engine_removed_due_to_strict_sql_mode),
+            &IsolationReadEngines::new(isolation_read_engines_value, tiflash_engine_removed_due_to_strict_sql_mode),
             None,
         )
     }
@@ -1226,8 +1226,8 @@ mod index_range_collation_tests {
 
     #[test]
     fn system_dbs_and_tidb_store_paths_ignore_tiflash_only_isolation_read() {
-        use super::{AccessPath, IsolationRead, filter_path_by_isolation_read};
-        let tiflash_only = IsolationRead::new("tiflash", false);
+        use super::{AccessPath, IsolationReadEngines, filter_path_by_isolation_read};
+        let tiflash_only = IsolationReadEngines::new("tiflash", false);
         for db in ["mysql", "MYSQL", "sys", "workload_schema"] {
             let mut paths = vec![AccessPath::fill_content_for_table_path(
                 tidb_kv::store_type::StoreType::TiKv,

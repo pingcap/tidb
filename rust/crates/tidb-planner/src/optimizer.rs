@@ -308,7 +308,7 @@ pub fn prepare_possible_properties_for(
     ctx: &StmtContext,
     plan: LogicalPlan,
 ) -> LogicalPlan {
-    let tiflash_in_isolation_read = crate::access_path::IsolationRead::reads_tiflash(
+    let tiflash_in_isolation_read = crate::access_path::IsolationReadEngines::reads_tiflash(
         ctx.isolation_read_engines(),
         ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
     );

@@ -405,7 +405,7 @@ fn dml_visitor_cover() {
             spec: crate::WindowSpec {
                 partition_by: Vec::new(),
                 order_by: Vec::new(),
-                frame: Some(crate::WindowFrame {
+                frame: Some(crate::FrameClause {
                     kind: crate::FrameKind::Rows,
                     start: crate::FrameBound::UnboundedPreceding,
                     end: crate::FrameBound::CurrentRow,
