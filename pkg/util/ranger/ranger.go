@@ -769,6 +769,9 @@ func IntersectSortedRanges(sctx *rangerctx.RangerContext, left, right Ranges, ra
 // For two intervals [a, b], [c, d], we have guaranteed that a <= c. If b >= c. Then two intervals are overlapped.
 // And this two can be merged as [a, max(b, d)].
 // Otherwise they aren't overlapped.
+//
+// The function may reuse the caller's backing slice, but never mutates
+// the caller's Range objects in-place (see issue #69779).
 func UnionRanges(sctx *rangerctx.RangerContext, ranges Ranges, mergeConsecutive bool) (Ranges, error) {
 	if len(ranges) == 0 {
 		return nil, nil
@@ -798,25 +801,36 @@ func UnionRanges(sctx *rangerctx.RangerContext, ranges Ranges, mergeConsecutive 
 	})
 	ranges = ranges[:0]
 	lastRange := objects[0]
+	detached := false
 	for i := 1; i < len(objects); i++ {
 		if (mergeConsecutive && bytes.Compare(lastRange.encodedEnd, objects[i].encodedStart) >= 0) ||
 			(!mergeConsecutive && bytes.Compare(lastRange.encodedEnd, objects[i].encodedStart) > 0) {
 			next := objects[i]
-			if next.originalValue.lowUnbounded && bytes.Equal(lastRange.encodedStart, next.encodedStart) {
-				lastRange.originalValue.lowUnbounded = true
-			}
+			mergeLowUnbounded := next.originalValue.lowUnbounded && bytes.Equal(lastRange.encodedStart, next.encodedStart)
 			endCmp := bytes.Compare(lastRange.encodedEnd, next.encodedEnd)
-			if endCmp < 0 {
-				lastRange.encodedEnd = next.encodedEnd
-				lastRange.originalValue.HighVal = next.originalValue.HighVal
-				lastRange.originalValue.HighExclude = next.originalValue.HighExclude
-				lastRange.originalValue.highUnbounded = next.originalValue.highUnbounded
-			} else if endCmp == 0 && next.originalValue.highUnbounded {
-				lastRange.originalValue.highUnbounded = true
+			extend := endCmp < 0
+			mergeHighUnbounded := endCmp == 0 && next.originalValue.highUnbounded
+			if mergeLowUnbounded || extend || mergeHighUnbounded {
+				if !detached {
+					lastRange.originalValue = lastRange.originalValue.Clone()
+					detached = true
+				}
+				if mergeLowUnbounded {
+					lastRange.originalValue.lowUnbounded = true
+				}
+				if extend {
+					lastRange.encodedEnd = next.encodedEnd
+					lastRange.originalValue.HighVal = next.originalValue.HighVal
+					lastRange.originalValue.HighExclude = next.originalValue.HighExclude
+					lastRange.originalValue.highUnbounded = next.originalValue.highUnbounded
+				} else if mergeHighUnbounded {
+					lastRange.originalValue.highUnbounded = true
+				}
 			}
 		} else {
 			ranges = append(ranges, lastRange.originalValue)
 			lastRange = objects[i]
+			detached = false
 		}
 	}
 	ranges = append(ranges, lastRange.originalValue)
