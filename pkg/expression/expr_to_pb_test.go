@@ -1487,6 +1487,11 @@ func TestExprPushDownToFlash(t *testing.T) {
 	pushed, remained = PushDownExprsWithExtraInfo(pushDownCtx, exprs, kv.TiFlash, true)
 	require.Len(t, pushed, len(exprs))
 	require.Len(t, remained, 0)
+
+	unit := &Constant{Value: types.NewStringDatum("DATE"), RetType: types.NewFieldType(mysql.TypeString)}
+	function, err = NewFunction(ctx, ast.GetFormat, types.NewFieldType(mysql.TypeString), unit, stringColumn)
+	require.NoError(t, err)
+	require.False(t, CanExprsPushDown(pushDownCtx, []Expression{function}, kv.TiFlash))
 }
 
 func TestExprOnlyPushDownToFlash(t *testing.T) {
@@ -1509,10 +1514,6 @@ func TestExprOnlyPushDownToFlash(t *testing.T) {
 	exprs = append(exprs, function)
 
 	function, err = NewFunction(mock.NewContext(), ast.Substring, types.NewFieldType(mysql.TypeString), stringColumn, intColumn)
-	require.NoError(t, err)
-	exprs = append(exprs, function)
-
-	function, err = NewFunction(mock.NewContext(), ast.GetFormat, types.NewFieldType(mysql.TypeString), stringColumn, stringColumn)
 	require.NoError(t, err)
 	exprs = append(exprs, function)
 

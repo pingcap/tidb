@@ -445,7 +445,8 @@ func scalarExprSupportedByFlash(ctx EvalContext, function *ScalarFunction) bool 
 	case ast.Hex, ast.Unhex, ast.Bin:
 		return true
 	case ast.GetFormat:
-		return true
+		// TiFlash returns an empty string for unknown locations instead of SQL NULL.
+		return false
 	case ast.IsIPv4, ast.IsIPv6:
 		return true
 	case ast.VecDims, ast.VecL1Distance, ast.VecL2Distance, ast.VecNegativeInnerProduct, ast.VecCosineDistance, ast.VecL2Norm, ast.VecAsText:

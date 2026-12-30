@@ -2824,8 +2824,12 @@ func TestGetFormat(t *testing.T) {
 	tests := []struct {
 		unit     string
 		location string
-		expect   string
+		expect   any
 	}{
+		{"DATE", "FOO", nil},
+		{"TIME", "", nil},
+		{"DATETIME", "unknown", nil},
+		{"DATE", "uSa", "%m.%d.%Y"},
 		{"DATE", "USA", `%m.%d.%Y`},
 		{"DATE", "JIS", `%Y-%m-%d`},
 		{"DATE", "ISO", `%Y-%m-%d`},
@@ -2852,8 +2856,26 @@ func TestGetFormat(t *testing.T) {
 		require.NoError(t, err)
 		d, err := evalBuiltinFunc(f, ctx, chunk.Row{})
 		require.NoError(t, err)
-		result, _ := d.ToString()
-		require.Equal(t, test.expect, result)
+		require.Equal(t, test.expect, d.GetValue())
+	}
+
+	tp := types.NewFieldType(mysql.TypeString)
+	f, err := fc.getFunction(ctx, []Expression{&Column{RetType: tp, Index: 0}, &Column{RetType: tp, Index: 1}})
+	require.NoError(t, err)
+	require.True(t, f.vectorized() && f.isChildrenVectorized())
+	input := chunk.NewChunkWithCapacity([]*types.FieldType{tp, tp}, len(tests))
+	for _, test := range tests {
+		input.AppendString(0, test.unit)
+		input.AppendString(1, test.location)
+	}
+	result := chunk.NewColumn(tp, len(tests))
+	require.NoError(t, vecEvalType(ctx, f, types.ETString, input, result))
+	require.Equal(t, len(tests), result.Rows())
+	for i, test := range tests {
+		require.Equal(t, test.expect == nil, result.IsNull(i))
+		if test.expect != nil {
+			require.Equal(t, test.expect, result.GetString(i))
+		}
 	}
 }
 
