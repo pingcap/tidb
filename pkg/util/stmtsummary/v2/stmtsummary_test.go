@@ -230,6 +230,27 @@ func TestStmtSummaryPersistEvicted(t *testing.T) {
 	}, 100*time.Millisecond, 10*time.Millisecond, "evicted count should remain 2 after disabling")
 }
 
+func TestCloneRecordForLogIsIndependent(t *testing.T) {
+	info := GenerateStmtExecInfo4Test("digest")
+	record := NewStmtRecord(info)
+
+	// A record can be evicted before its first Add, when both maps are still empty.
+	emptyClone := cloneRecordForLog(record)
+	record.Add(info)
+	require.Len(t, record.AuthUsers, 1)
+	require.Len(t, record.BackoffTypes, 1)
+	require.Empty(t, emptyClone.AuthUsers)
+	require.Empty(t, emptyClone.BackoffTypes)
+
+	clone := cloneRecordForLog(record)
+	info.User = "another_user"
+	record.Add(info)
+	require.Len(t, record.AuthUsers, 2)
+	require.Equal(t, map[string]struct{}{"user": {}}, clone.AuthUsers)
+	require.Equal(t, map[string]int{"txnlock": 2}, record.BackoffTypes)
+	require.Equal(t, map[string]int{"txnlock": 1}, clone.BackoffTypes)
+}
+
 func TestStmtSummaryPersistEvictedDoesNotPersistLoggedRecordsAsAggregate(t *testing.T) {
 	var logBuf bytes.Buffer
 	storage := &stmtLogStorage{
