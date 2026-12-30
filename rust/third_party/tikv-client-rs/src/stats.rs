@@ -272,7 +272,7 @@ impl ClientHistogram {
 struct ClientObserverVec(&'static str);
 
 impl ClientObserverVec {
-    fn with_label_values(&self, values: &[&str]) -> crate::metrics::ClientGoObserver {
+    fn with<R>(&self, values: &[&str], f: impl FnOnce(&crate::metrics::ClientGoObserver) -> R) -> R {
         RESOLVED_OBSERVERS.with(|series| {
             series.borrow_mut().with_or_resolve(
                 self.0,
@@ -293,35 +293,17 @@ impl ClientObserverVec {
                     }
                     panic!("missing client-go observer vector {}", self.0);
                 },
-                Clone::clone,
+                f,
             )
         })
     }
 
+    fn with_label_values(&self, values: &[&str]) -> crate::metrics::ClientGoObserver {
+        self.with(values, Clone::clone)
+    }
+
     fn observe_with_label_values(&self, values: &[&str], value: f64) {
-        RESOLVED_OBSERVERS.with(|series| {
-            series.borrow_mut().with_or_resolve(
-                self.0,
-                values,
-                || {
-                    let metrics = crate::metrics::global_metrics();
-                    if let Some(metric) = metrics.histogram_vec(self.0) {
-                        return crate::metrics::ClientGoObserver::Histogram(
-                            metric.with_label_values(values),
-                        );
-                    }
-                    if let Some(metric) = metrics.summary_vec(self.0) {
-                        return crate::metrics::ClientGoObserver::Summary(
-                            metric.with_label_values(values).unwrap_or_else(|error| {
-                                panic!("invalid labels for {}: {error}", self.0)
-                            }),
-                        );
-                    }
-                    panic!("missing client-go observer vector {}", self.0);
-                },
-                |observer| observer.observe(value),
-            )
-        });
+        self.with(values, |observer| observer.observe(value));
     }
 }
 

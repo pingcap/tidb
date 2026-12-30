@@ -929,44 +929,23 @@ impl ScanDetail {
         let Some(detail) = detail else {
             return;
         };
-        self.total_keys = self.total_keys.wrapping_add(detail.total_versions as i64);
-        self.total_keys_size = self
-            .total_keys_size
-            .wrapping_add(detail.total_versions_size as i64);
-        self.processed_keys = self
-            .processed_keys
-            .wrapping_add(detail.processed_versions as i64);
-        self.processed_keys_size = self
-            .processed_keys_size
-            .wrapping_add(detail.processed_versions_size as i64);
-        self.rocksdb_delete_skipped_count = self
-            .rocksdb_delete_skipped_count
-            .wrapping_add(detail.rocksdb_delete_skipped_count);
-        self.rocksdb_key_skipped_count = self
-            .rocksdb_key_skipped_count
-            .wrapping_add(detail.rocksdb_key_skipped_count);
-        self.rocksdb_block_cache_hit_count = self
-            .rocksdb_block_cache_hit_count
-            .wrapping_add(detail.rocksdb_block_cache_hit_count);
-        self.rocksdb_block_read_count = self
-            .rocksdb_block_read_count
-            .wrapping_add(detail.rocksdb_block_read_count);
-        self.rocksdb_block_read_bytes = self
-            .rocksdb_block_read_bytes
-            .wrapping_add(detail.rocksdb_block_read_byte);
-        self.rocksdb_block_read_duration += Duration::from_nanos(detail.rocksdb_block_read_nanos);
-        self.get_snapshot_duration += Duration::from_nanos(detail.get_snapshot_nanos);
-        self.ia_cache_hit_count = self
-            .ia_cache_hit_count
-            .wrapping_add(detail.ia_cache_hit_count);
-        self.ia_remote_read_segment_count = self
-            .ia_remote_read_segment_count
-            .wrapping_add(detail.ia_remote_read_segment_count);
-        self.ia_remote_read_segment_bytes = self
-            .ia_remote_read_segment_bytes
-            .wrapping_add(detail.ia_remote_read_segment_bytes);
-        self.ia_remote_read_segment_duration +=
-            Duration::from_nanos(detail.ia_remote_read_segment_nanos);
+        self.merge(&Self {
+            total_keys: detail.total_versions as i64,
+            total_keys_size: detail.total_versions_size as i64,
+            processed_keys: detail.processed_versions as i64,
+            processed_keys_size: detail.processed_versions_size as i64,
+            rocksdb_delete_skipped_count: detail.rocksdb_delete_skipped_count,
+            rocksdb_key_skipped_count: detail.rocksdb_key_skipped_count,
+            rocksdb_block_cache_hit_count: detail.rocksdb_block_cache_hit_count,
+            rocksdb_block_read_count: detail.rocksdb_block_read_count,
+            rocksdb_block_read_bytes: detail.rocksdb_block_read_byte,
+            rocksdb_block_read_duration: Duration::from_nanos(detail.rocksdb_block_read_nanos),
+            get_snapshot_duration: Duration::from_nanos(detail.get_snapshot_nanos),
+            ia_cache_hit_count: detail.ia_cache_hit_count,
+            ia_remote_read_segment_count: detail.ia_remote_read_segment_count,
+            ia_remote_read_segment_bytes: detail.ia_remote_read_segment_bytes,
+            ia_remote_read_segment_duration: Duration::from_nanos(detail.ia_remote_read_segment_nanos),
+        });
     }
 }
 

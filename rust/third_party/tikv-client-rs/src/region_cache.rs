@@ -1,5 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod bg_runner;
+
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -14,14 +16,11 @@ use std::sync::atomic::{
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures::{
-    future::{BoxFuture, Shared},
-    FutureExt,
-};
 use rand::RngExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::Notify;
 
+use self::bg_runner::BgRunner;
 use crate::async_util::Cancellation;
 use crate::common::Error;
 #[cfg(test)]
@@ -1270,14 +1269,12 @@ pub struct RegionCache<Client = RetryClient<Cluster>> {
     store_cache: ShardedLock<FxHashMap<StoreId, CachedStore>>,
     store_resolve_locks: StdMutex<HashMap<StoreId, Arc<AsyncMutex<()>>>>,
     tiflash_compute_store_cache: TiFlashComputeStoreCache,
-    store_check_notify: Notify,
+    store_check_notify: Arc<Notify>,
     store_metrics_cleanup: StdMutex<StoreMetricsCleanupState>,
     health_feedback_callback: StdRwLock<Option<HealthFeedbackCallback>>,
     bucket_refreshes: Arc<StdMutex<HashSet<RegionId>>>,
     gc_cursor: StdMutex<Option<Key>>,
-    background_cancellation: Cancellation,
-    background_tasks: StdMutex<Vec<crate::go::Task<()>>>,
-    background_close: StdMutex<Option<Shared<BoxFuture<'static, ()>>>>,
+    bg: BgRunner,
     region_background_started: AtomicBool,
     store_background_started: AtomicBool,
     inner_client: Arc<Client>,
@@ -1330,14 +1327,12 @@ impl<Client> RegionCache<Client> {
             store_cache: ShardedLock::new(FxHashMap::default()),
             store_resolve_locks: StdMutex::new(HashMap::new()),
             tiflash_compute_store_cache: TiFlashComputeStoreCache::default(),
-            store_check_notify: Notify::new(),
+            store_check_notify: Arc::default(),
             store_metrics_cleanup: StdMutex::new(StoreMetricsCleanupState::default()),
             health_feedback_callback: StdRwLock::new(None),
             bucket_refreshes: Arc::new(StdMutex::new(HashSet::new())),
             gc_cursor: StdMutex::new(None),
-            background_cancellation: Cancellation::default(),
-            background_tasks: StdMutex::new(Vec::new()),
-            background_close: StdMutex::new(None),
+            bg: BgRunner::default(),
             region_background_started: AtomicBool::new(false),
             store_background_started: AtomicBool::new(false),
             inner_client,
@@ -1363,57 +1358,16 @@ impl<C: Send + Sync> RegionCache<C> {
     where
         C: 'static,
     {
-        if self
-            .region_background_started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if self.region_background_started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mut tasks = self.background_tasks.lock().unwrap();
-        if self.background_cancellation.is_cancelled() {
-            return;
-        }
-        let cache = Arc::downgrade(self);
-        let cancellation = self.background_cancellation.child();
-        let task = crate::go::spawn_background(async move {
-            loop {
-                tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    _ = crate::go::transport::sleep(CLEAN_CACHE_INTERVAL) => {}
-                }
-                let Some(cache) = cache.upgrade() else {
-                    return;
-                };
-                tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    _ = cache.gc_round_at(now_epoch_secs(), CLEAN_REGION_NUM_PER_ROUND) => {}
-                }
-            }
+        self.bg.schedule(self, CLEAN_CACHE_INTERVAL, |cache| async move {
+            cache.gc_round_at(now_epoch_secs(), CLEAN_REGION_NUM_PER_ROUND).await;
         });
-        tasks.push(task);
     }
 
     pub(crate) async fn close_background_task(&self) {
-        let completion = {
-            let mut close = self.background_close.lock().unwrap();
-            close
-                .get_or_insert_with(|| {
-                    self.background_cancellation.cancel();
-                    let tasks = std::mem::take(&mut *self.background_tasks.lock().unwrap());
-                    async move {
-                        for task in tasks {
-                            let _ = task.await;
-                        }
-                    }
-                    .boxed()
-                    .shared()
-                })
-                .clone()
-        };
-        // Retain the join future in the owner if an async caller is cancelled.
-        // Concurrent closers cannot return before this same completion.
-        completion.await;
+        self.bg.shutdown().await;
     }
 
     pub(crate) fn spawn_background_task<F, Fut>(&self, build: F) -> bool
@@ -1421,14 +1375,7 @@ impl<C: Send + Sync> RegionCache<C> {
         F: FnOnce(Cancellation) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let cancellation = self.background_cancellation.child();
-        let mut tasks = self.background_tasks.lock().unwrap();
-        if cancellation.is_cancelled() {
-            return false;
-        }
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(crate::go::spawn(build(cancellation)));
-        true
+        self.bg.run(build)
     }
 
     /// One bounded source `gcRoundFunc` pass. The cursor retains the first
@@ -1581,40 +1528,17 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         if interval.is_zero() {
             return;
         }
-        if self
-            .region_background_started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if self.region_background_started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mut tasks = self.background_tasks.lock().unwrap();
-        if self.background_cancellation.is_cancelled() {
-            return;
-        }
-        let cache = Arc::downgrade(self);
-        let cancellation = self.background_cancellation.child();
-        let task = crate::go::spawn_background(async move {
-            loop {
-                tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    _ = crate::go::transport::sleep(interval) => {}
-                }
-                let Some(cache) = cache.upgrade() else {
-                    return;
-                };
-                let max_sleep_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
-                let mut backoffer = RetryBackoffer::with_variables(cancellation.child(), max_sleep_ms, crate::kv::default_variables());
-                let result = tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    result = cache.refresh_region_index(&mut backoffer) => result,
-                };
-                if let Err(error) = result {
-                    log::error!(error:% = error; "refresh region cache failed");
-                }
+        let max_sleep_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        self.bg.schedule(self, interval, move |cache| async move {
+            let mut backoffer =
+                RetryBackoffer::with_variables(cache.bg.ctx.child(), max_sleep_ms, crate::kv::default_variables());
+            if let Err(error) = cache.refresh_region_index(&mut backoffer).await {
+                log::error!(error:% = error; "refresh region cache failed");
             }
         });
-        tasks.push(task);
     }
 
     /// Starts client-go's independent store-cache maintenance schedules. A
@@ -1627,118 +1551,27 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     ) where
         C: 'static,
     {
-        if self
-            .store_background_started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if self.store_background_started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mut tasks = self.background_tasks.lock().unwrap();
-        if self.background_cancellation.is_cancelled() {
-            return;
-        }
-
-        if !stores_refresh_interval.is_zero() {
-            let check_interval = stores_refresh_interval / 4;
-            if !check_interval.is_zero() {
-                let cache = Arc::downgrade(self);
-                let cancellation = self.background_cancellation.child();
-                tasks.push(crate::go::spawn_background(async move {
-                    let mut tick = crate::go::interval(check_interval);
-                    tick.tick().await;
-                    loop {
-                        let Some(cache) = cache.upgrade() else {
-                            return;
-                        };
-                        tokio::select! {
-                            _ = cancellation.cancelled() => return,
-                            _ = cache.store_check_notify.notified() => {
-                                tokio::select! {
-                                    _ = cancellation.cancelled() => return,
-                                    _ = recover_panic(
-                                        "panic in the checkAndResolve goroutine",
-                                        cache.refresh_store_cache(true),
-                                    ) => {}
-                                }
-                            }
-                            _ = tick.tick() => {
-                                tokio::select! {
-                                    _ = cancellation.cancelled() => return,
-                                    _ = recover_panic(
-                                        "panic in the checkAndResolve goroutine",
-                                        cache.refresh_store_cache(false),
-                                    ) => {}
-                                }
-                            }
-                        }
-                    }
-                }));
-
-                let cache = Arc::downgrade(self);
-                let cancellation = self.background_cancellation.child();
-                tasks.push(crate::go::spawn_background(async move {
-                    let mut tick = crate::go::interval(check_interval);
-                    tick.tick().await;
-                    loop {
-                        tokio::select! {
-                            _ = cancellation.cancelled() => return,
-                            _ = tick.tick() => {}
-                        }
-                        let Some(cache) = cache.upgrade() else {
-                            return;
-                        };
-                        tokio::select! {
-                            _ = cancellation.cancelled() => return,
-                            _ = recover_panic(
-                                "panic in the checkAndUpdateStoreHealthStatus goroutine",
-                                cache.tick_store_health_with_callback(Instant::now()),
-                            ) => {}
-                        }
-                    }
-                }));
-            }
-
-            let flow_interval = stores_refresh_interval / 2;
-            if !flow_interval.is_zero() {
-                let cache = Arc::downgrade(self);
-                let cancellation = self.background_cancellation.child();
-                tasks.push(crate::go::spawn_background(async move {
-                    let mut tick = crate::go::interval(flow_interval);
-                    tick.tick().await;
-                    loop {
-                        tokio::select! {
-                            _ = cancellation.cancelled() => return,
-                            _ = tick.tick() => {}
-                        }
-                        let Some(cache) = cache.upgrade() else {
-                            return;
-                        };
-                        cache.report_store_replica_flows();
-                    }
-                }));
-            }
-        }
-
-        let cache = Arc::downgrade(self);
-        let cancellation = self.background_cancellation.child();
-        tasks.push(crate::go::spawn_background(async move {
-            let mut tick = crate::go::interval(REFRESH_STORE_LIST_INTERVAL);
-            tick.tick().await;
-            loop {
-                tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    _ = tick.tick() => {}
-                }
-                let Some(cache) = cache.upgrade() else {
-                    return;
-                };
-                tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    _ = cache.insert_missing_stores() => {}
-                }
-            }
-        }));
+        let check_interval = stores_refresh_interval / 4;
+        let trigger = Some(Arc::clone(&self.store_check_notify));
+        self.bg.schedule_with_trigger(self, check_interval, trigger, |cache, triggered| async move {
+            recover_panic("panic in the checkAndResolve goroutine", cache.refresh_store_cache(triggered)).await;
+        });
+        self.bg.schedule(self, check_interval, |cache| async move {
+            recover_panic(
+                "panic in the checkAndUpdateStoreHealthStatus goroutine",
+                cache.tick_store_health_with_callback(Instant::now()),
+            )
+            .await;
+        });
+        self.bg.schedule(self, stores_refresh_interval / 2, |cache| async move {
+            cache.report_store_replica_flows();
+        });
+        self.bg.schedule(self, REFRESH_STORE_LIST_INTERVAL, |cache| async move {
+            cache.insert_missing_stores().await;
+        });
     }
 
     async fn refresh_store_cache(&self, need_check_only: bool) {
@@ -1768,7 +1601,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
 
     /// client-go `storeCacheUpdater.tick`: the full store list, retried
     /// once (with PD-leader-only handling in Go) before giving up.
-    async fn insert_missing_stores(&self) -> Result<()> {
+    async fn insert_missing_stores(&self) {
         let stores = match self
             .inner_client
             .clone()
@@ -1785,7 +1618,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                             error:% = error;
                             "refresh full store list with PD leader handle request only failed"
                         );
-                        return Ok(());
+                        return;
                     }
                 }
             }
@@ -1793,7 +1626,6 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         self.insert_missing_stores_from_list(&stores);
         self.clean_up_stale_store_metrics(&stores, Instant::now())
             .await;
-        Ok(())
     }
 
     fn insert_missing_stores_from_list(&self, stores: &[Store]) {
@@ -2092,7 +1924,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             Some(backoffer) => backoffer,
             None => {
                 default_backoffer = RetryBackoffer::with_variables(
-                    self.background_cancellation.child(),
+                    self.bg.ctx.child(),
                     REGION_LOOKUP_BACKOFF_MS,
                     crate::kv::default_variables(),
                 );
@@ -2182,7 +2014,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 false,
                 false,
                 &mut RetryBackoffer::with_variables(
-                    self.background_cancellation.child(),
+                    self.bg.ctx.child(),
                     REGION_LOOKUP_BACKOFF_MS,
                     crate::kv::default_variables(),
                 ),
@@ -2236,7 +2068,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     true,
                     true,
                     &mut RetryBackoffer::with_variables(
-                        self.background_cancellation.child(),
+                        self.bg.ctx.child(),
                         REGION_LOOKUP_BACKOFF_MS,
                         crate::kv::default_variables(),
                     ),
@@ -2381,7 +2213,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
 
     async fn load_region_by_key_with_stale_retry(&self, key: Key) -> Result<RegionWithLeader> {
         let mut backoffer = RetryBackoffer::with_variables(
-            self.background_cancellation.child(),
+            self.bg.ctx.child(),
             REGION_LOOKUP_BACKOFF_MS,
             crate::kv::default_variables(),
         );
@@ -2395,7 +2227,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         reason: &'static str,
     ) -> Result<RegionWithLeader> {
         let mut backoffer = RetryBackoffer::with_variables(
-            self.background_cancellation.child(),
+            self.bg.ctx.child(),
             REGION_LOOKUP_BACKOFF_MS,
             crate::kv::default_variables(),
         );
@@ -3555,8 +3387,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         if (request_version != 0 && request_version < cached_version) || cached_version >= latest_version {
             return;
         }
-        let cancellation = self.background_cancellation.child();
-        if cancellation.is_cancelled() || !self.bucket_refreshes.lock().unwrap().insert(ver_id.id) {
+        if self.bg.ctx.is_cancelled() || !self.bucket_refreshes.lock().unwrap().insert(ver_id.id) {
             return;
         }
         let refresh_guard = BucketRefreshGuard {
@@ -3564,12 +3395,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             region_id: ver_id.id,
         };
         let cache = self.clone();
-        let mut tasks = self.background_tasks.lock().unwrap();
-        if cancellation.is_cancelled() {
-            return;
-        }
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(crate::go::spawn(async move {
+        self.bg.run(|cancellation| async move {
             let _refresh_guard = refresh_guard;
             crate::stats::increment_load_region("ByID", "UpdateBuckets");
             tokio::select! {
@@ -3589,7 +3415,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     }
                 }
             }
-        }));
+        });
     }
 
     /// Source `InvalidateCachedRegion`.
@@ -6416,16 +6242,16 @@ pub(crate) mod test {
         }
         assert_eq!(cache.get_region_by_id(1).await?.buckets_version(), 9);
         assert_eq!(client.get_region_with_buckets_count.load(SeqCst), 1);
-        assert_eq!(cache.background_tasks.lock().unwrap().len(), 1);
+        assert_eq!(cache.bg.tasks.lock().unwrap().len(), 1);
 
         cache.close_background_task().await;
-        assert!(cache.background_tasks.lock().unwrap().is_empty());
+        assert!(cache.bg.tasks.lock().unwrap().is_empty());
         assert!(cache.bucket_refreshes.lock().unwrap().is_empty());
 
         cache.update_buckets_if_needed(ver_id, 9, 10);
         tokio::task::yield_now().await;
         assert_eq!(client.get_region_with_buckets_count.load(SeqCst), 1);
-        assert!(cache.background_tasks.lock().unwrap().is_empty());
+        assert!(cache.bg.tasks.lock().unwrap().is_empty());
         Ok(())
     }
 
@@ -6973,7 +6799,7 @@ pub(crate) mod test {
             let refused = || Err(Error::StringError("PD is away".to_owned()));
             client.get_region_responses.lock().await.push_back(refused());
             // Ends the retries of the lookups that have a budget.
-            cache.background_cancellation.cancel();
+            cache.bg.ctx.cancel();
             let found = match kind {
                 "ByKey" => cache.get_region_by_key(&key).await,
                 "ByEndKey" => cache.get_region_by_end_key(&key).await,
@@ -7114,9 +6940,9 @@ pub(crate) mod test {
             .contains_key(&unhealthy.ver_id()));
 
         cache.start_background_gc();
-        assert_eq!(cache.background_tasks.lock().unwrap().len(), 1);
+        assert_eq!(cache.bg.tasks.lock().unwrap().len(), 1);
         cache.close_background_task().await;
-        assert!(cache.background_tasks.lock().unwrap().is_empty());
+        assert!(cache.bg.tasks.lock().unwrap().is_empty());
     }
 
     async fn source_full_region_refresh_replaces_indexes_and_can_run_periodically() -> Result<()> {
@@ -7167,7 +6993,7 @@ pub(crate) mod test {
         .await
         .expect("periodic region refresh should run");
         periodic.close_background_task().await;
-        assert!(periodic.background_tasks.lock().unwrap().is_empty());
+        assert!(periodic.bg.tasks.lock().unwrap().is_empty());
         Ok(())
     }
 
@@ -7746,7 +7572,7 @@ pub(crate) mod test {
         .expect("periodic store check should refresh resolved stores");
 
         cache.close_background_task().await;
-        assert!(cache.background_tasks.lock().unwrap().is_empty());
+        assert!(cache.bg.tasks.lock().unwrap().is_empty());
         Ok(())
     }
 
@@ -7762,7 +7588,7 @@ pub(crate) mod test {
         let cache = Arc::new(RegionCache::new(client.clone()));
         cache.get_store_by_id(7).await?;
         cache.start_background_store_maintenance(Duration::ZERO);
-        assert_eq!(cache.background_tasks.lock().unwrap().len(), 1);
+        assert_eq!(cache.bg.tasks.lock().unwrap().len(), 1);
 
         client.stores.lock().await[0].address = "must-not-refresh".to_owned();
         assert!(cache.mark_store_need_check(7));
@@ -7814,7 +7640,7 @@ pub(crate) mod test {
             },
         ];
         let cache = RegionCache::new(client.clone());
-        cache.insert_missing_stores().await?;
+        cache.insert_missing_stores().await;
         assert_eq!(
             cache
                 .cached_data_stores()

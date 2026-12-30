@@ -360,6 +360,18 @@ pub(crate) struct DispatchEnv<Req: KvRequest> {
     pub(crate) response_codec: Option<super::keyspace::ApiV2Codec>,
 }
 
+impl<Req: KvRequest> DispatchEnv<Req> {
+    /// Fills in the request of one send: the caller's fields, then the trace
+    /// fields, which client-go `SendReqCtx` writes into the request it sends.
+    fn prepare(&self, request: &mut Req) -> Result<()> {
+        if let Some(prepare) = &self.request_preparer {
+            prepare(request)?;
+        }
+        crate::store::edit_request_context(request, |context| self.trace_context.stamp(context));
+        Ok(())
+    }
+}
+
 impl<Req: KvRequest> Clone for DispatchEnv<Req> {
     fn clone(&self) -> Self {
         Self {
@@ -438,6 +450,23 @@ pub(crate) struct ReadTimestampValidation {
     pub(crate) read_timestamp: u64,
     pub(crate) stale_read: bool,
     pub(crate) option: OracleOption,
+}
+
+impl ReadTimestampValidation {
+    /// The answer of the oracle's cached timestamp; `None` when PD must be
+    /// asked ([`Self::validate`]).
+    fn validate_cached(&self) -> Option<Result<()>> {
+        self.validator
+            .validate_read_timestamp_cached(self.read_timestamp, self.stale_read, &self.option)
+            .map(|result| result.map_err(Error::Oracle))
+    }
+
+    async fn validate(&self) -> Result<()> {
+        self.validator
+            .validate_read_timestamp(self.read_timestamp, self.stale_read, &self.option)
+            .await
+            .map_err(Error::Oracle)
+    }
 }
 
 impl<Req: KvRequest> Dispatch<Req> {
@@ -600,10 +629,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
     async fn execute(&self) -> Result<Self::Result> {
         let _store_token = self.acquire_dispatch_token().await?;
         let mut request = self.request.clone();
-        if let Some(prepare) = &self.env.request_preparer {
-            prepare(&mut request)?;
-        }
-        stamp_dispatch_context(&self.env.trace_context, &mut request);
+        self.env.prepare(&mut request)?;
         self.send_physical(request).await
     }
 
@@ -615,13 +641,8 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             // sends, in place, before each `SendReq`: the attempt owns the
             // plan, so its request is prepared where it is rather than in a
             // copy. The preparer recomputes every field it writes.
-            if let Some(prepare) = &self.env.request_preparer {
-                prepare(&mut self.request)?;
-            }
+            self.env.prepare(&mut self.request)?;
             let mut dispatched_target = None;
-            // client-go `SendReqCtx` writes the trace fields into the request
-            // it sends, where they stay.
-            stamp_dispatch_context(&self.env.trace_context, &mut self.request);
             // client-go's interceptor writes the penalty and the priority
             // into the request it sends; the attempt owns its request, so
             // they are written there and the transport encodes it once, as
@@ -632,10 +653,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             if admission.waits {
                 Box::pin(self.admit_wait(&self.request, &mut admission)).await;
             }
-            if let Some(patch) = admission.patch.take() {
-                self.request.apply_resource_control_patch(&patch);
-                admission.applied = true;
-            }
+            admission.write_patch(&mut self.request);
             let result = self.send_admitted(&self.request, &mut admission, Some(&mut dispatched_target)).await;
             if let Some(target) = dispatched_target {
                 self.last_dispatched_target = Some(target);
@@ -685,6 +703,16 @@ struct Admission {
     stats: crate::stats::RequestStats,
 }
 
+impl Admission {
+    /// Makes the interceptor's writes into the request it admitted.
+    fn write_patch<Req: KvRequest>(&mut self, request: &mut Req) {
+        if let Some(patch) = self.patch.take() {
+            request.apply_resource_control_patch(&patch);
+            self.applied = true;
+        }
+    }
+}
+
 /// A response whose tokens its throttled group waits for
 /// ([`Dispatch::wait_for_response_tokens`]).
 struct UnpaidResponse {
@@ -697,33 +725,13 @@ struct UnpaidResponse {
 /// response's size if that measured it.
 type SettledSend = (crate::interceptor::RpcDispatchResult, Option<u64>);
 
-/// The trace fields of a dispatch's context, in the context of the request it
-/// sends.
-fn stamp_dispatch_context<Req: KvRequest>(trace: &crate::trace::TraceContext, request: &mut Req) {
-    crate::store::edit_request_context(request, |context| trace.stamp(context));
-}
-
 impl<Req: KvRequest> Dispatch<Req> {
     async fn acquire_dispatch_token(&self) -> Result<Option<crate::store::StoreToken>> {
         if let Some(validation) = &self.env.read_timestamp_validation {
-            match validation.validator.validate_read_timestamp_cached(
-                validation.read_timestamp,
-                validation.stale_read,
-                &validation.option,
-            ) {
-                Some(result) => result,
-                None => {
-                    validation
-                        .validator
-                        .validate_read_timestamp(
-                            validation.read_timestamp,
-                            validation.stale_read,
-                            &validation.option,
-                        )
-                        .await
-                }
+            match validation.validate_cached() {
+                Some(result) => result?,
+                None => validation.validate().await?,
             }
-            .map_err(Error::Oracle)?;
         }
         self.acquire_store_token()
     }
@@ -764,34 +772,19 @@ impl<Req: KvRequest> Dispatch<Req> {
         // client-go `SendReqCtx`'s `validateReadTS`: a check against the
         // oracle's cached timestamp, which parks only when it must ask PD.
         if let Some(validation) = &self.env.read_timestamp_validation {
-            match validation.validator.validate_read_timestamp_cached(
-                validation.read_timestamp,
-                validation.stale_read,
-                &validation.option,
-            ) {
-                Some(result) => result,
-                None => crate::go::block_on(validation.validator.validate_read_timestamp(
-                    validation.read_timestamp,
-                    validation.stale_read,
-                    &validation.option,
-                )),
+            match validation.validate_cached() {
+                Some(result) => result?,
+                None => crate::go::block_on(validation.validate())?,
             }
-            .map_err(Error::Oracle)?;
         }
         let _store_token = self.acquire_store_token()?;
-        if let Some(prepare) = &self.env.request_preparer {
-            prepare(&mut self.request)?;
-        }
+        self.env.prepare(&mut self.request)?;
         let mut dispatched_target = None;
-        stamp_dispatch_context(&self.env.trace_context, &mut self.request);
         let mut admission = self.admit(&self.request);
         if admission.waits {
             crate::go::block_on(ctx.scope(self.admit_wait(&self.request, &mut admission)));
         }
-        if let Some(patch) = admission.patch.take() {
-            self.request.apply_resource_control_patch(&patch);
-            admission.applied = true;
-        }
+        admission.write_patch(&mut self.request);
         let result = self.send_admitted_blocking(ctx, &self.request, &mut admission, Some(&mut dispatched_target));
         if let Some(target) = dispatched_target {
             self.last_dispatched_target = Some(target);
@@ -877,10 +870,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         if admission.waits {
             Box::pin(self.admit_wait(&request, &mut admission)).await;
         }
-        if let Some(patch) = admission.patch.take() {
-            request.apply_resource_control_patch(&patch);
-            admission.applied = true;
-        }
+        admission.write_patch(&mut request);
         self.send_admitted(&request, &mut admission, None).await
     }
 
@@ -1959,75 +1949,22 @@ impl SnapshotLockBackoff {
         self.stats = None;
     }
 
-    async fn backoff_with_max_sleep_txn_lock_fast(
-        &mut self,
-        max_sleep_ms: u64,
-        reason: String,
-    ) -> Result<()> {
-        let mut backoff = self.backoff.lock().await;
-        let before_count = backoff
-            .times_by_type()
-            .get("txnLockFast")
-            .copied()
-            .unwrap_or_default();
-        let before_sleep = backoff
-            .sleep_by_type()
-            .get("txnLockFast")
-            .copied()
-            .unwrap_or_default();
-        let result = backoff
-            .backoff_with_max_sleep_txn_lock_fast(max_sleep_ms, reason)
-            .await;
-        let after_count = backoff
-            .times_by_type()
-            .get("txnLockFast")
-            .copied()
-            .unwrap_or_default();
-        let after_sleep = backoff
-            .sleep_by_type()
-            .get("txnLockFast")
-            .copied()
-            .unwrap_or_default();
-        if after_count > before_count {
-            if let Some(stats) = &self.stats {
-                stats.record_backoff(
-                    "txnLockFast",
-                    Duration::from_millis(after_sleep.saturating_sub(before_sleep)),
-                );
-            }
+    /// Sleeps as `txnLockFast`, at most `max_sleep_ms` if given.
+    async fn backoff_txn_lock_fast(&mut self, max_sleep_ms: Option<u64>, reason: String) -> Result<()> {
+        fn times_and_sleep(backoff: &RetryBackoffer) -> (u64, u64) {
+            let of = |by_type: &std::collections::BTreeMap<&'static str, u64>| by_type.get(BO_TXN_LOCK_FAST.name).copied().unwrap_or_default();
+            (of(backoff.times_by_type()), of(backoff.sleep_by_type()))
         }
-        result.map_err(Error::from)
-    }
-
-    async fn backoff_on_reported_lock_hint(&mut self, reason: String) -> Result<()> {
         let mut backoff = self.backoff.lock().await;
-        let before_count = backoff
-            .times_by_type()
-            .get(BO_TXN_LOCK_FAST.name)
-            .copied()
-            .unwrap_or_default();
-        let before_sleep = backoff
-            .sleep_by_type()
-            .get(BO_TXN_LOCK_FAST.name)
-            .copied()
-            .unwrap_or_default();
-        let result = backoff.backoff(BO_TXN_LOCK_FAST, reason).await;
-        let after_count = backoff
-            .times_by_type()
-            .get(BO_TXN_LOCK_FAST.name)
-            .copied()
-            .unwrap_or_default();
-        let after_sleep = backoff
-            .sleep_by_type()
-            .get(BO_TXN_LOCK_FAST.name)
-            .copied()
-            .unwrap_or_default();
-        if after_count > before_count {
+        let (times_before, sleep_before) = times_and_sleep(&backoff);
+        let result = match max_sleep_ms {
+            Some(max_sleep_ms) => backoff.backoff_with_max_sleep_txn_lock_fast(max_sleep_ms, reason).await,
+            None => backoff.backoff(BO_TXN_LOCK_FAST, reason).await,
+        };
+        let (times, sleep) = times_and_sleep(&backoff);
+        if times > times_before {
             if let Some(stats) = &self.stats {
-                stats.record_backoff(
-                    BO_TXN_LOCK_FAST.name,
-                    Duration::from_millis(after_sleep.saturating_sub(before_sleep)),
-                );
+                stats.record_backoff(BO_TXN_LOCK_FAST.name, Duration::from_millis(sleep.saturating_sub(sleep_before)));
             }
         }
         result.map_err(Error::from)
@@ -5075,6 +5012,13 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
     }
 }
 
+/// Names the locks `context`'s snapshot has resolved in the request of `inner`.
+fn set_read_locks<P: Plan>(context: Option<&ReadLockContext>, inner: &mut P) -> Option<ReadLockHintsInRequest> {
+    let (resolved_locks, committed_locks, hints) = context?.snapshot_for_request();
+    inner.set_read_lock_context(resolved_locks, committed_locks);
+    Some(hints)
+}
+
 fn async_batch_get_result(response: &dyn std::any::Any) -> Option<&'static str> {
     let (region_error, key_error, pairs) =
         if let Some(response) = response.downcast_ref::<kvrpcpb::BatchGetResponse>() {
@@ -5139,87 +5083,27 @@ where
     type Result = P::Result;
 
     async fn execute(&self) -> Result<Self::Result> {
-        let (mut result, request_lock_hints) = match self.execute_inner().await {
-            Ok(result) => result,
-            Err(error) => {
-                if self.record_async_batch_get_metric {
-                    crate::stats::increment_async_batch_get("other_error");
-                }
-                return Err(error);
-            }
-        };
-        if self.record_async_batch_get_metric {
-            record_async_batch_get_result(&result);
-        }
-        let locks = self.take_result_locks(&mut result);
-        if locks.is_empty() {
-            return Ok(result);
-        }
-        // client-go sends the request it was given and copies nothing unless
-        // the response reports a lock. Boxed: lock resolution is the cold
-        // path, and inline its future is most of every request's plan future.
-        let this = self;
-        crate::async_util::box_built(move || {
-            this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
-        })
-        .await
+        let (first, request_lock_hints) = self.execute_inner().await;
+        self.resolve_first(first, request_lock_hints).await
     }
 
     fn execute_attempt(&mut self) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
         Box::pin(async move {
-            let (mut result, request_lock_hints) = match self.execute_inner_attempt().await {
-                Ok(result) => result,
-                Err(error) => {
-                    if self.record_async_batch_get_metric {
-                        crate::stats::increment_async_batch_get("other_error");
-                    }
-                    return Err(error);
-                }
-            };
-            if self.record_async_batch_get_metric {
-                record_async_batch_get_result(&result);
-            }
-            let locks = self.take_result_locks(&mut result);
-            if locks.is_empty() {
-                return Ok(result);
-            }
-            let this: &Self = self;
-            crate::async_util::box_built(move || {
-                this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
-            })
-            .await
+            let request_lock_hints = set_read_locks(self.read_lock_context.as_ref(), &mut self.inner);
+            let first = self.inner.execute_attempt().await;
+            self.resolve_first(first, request_lock_hints).await
         })
     }
 
     fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
-        let request_lock_hints = if let Some(read_lock_context) = &self.read_lock_context {
-            let (resolved_locks, committed_locks, hints) = read_lock_context.snapshot_for_request();
-            self.inner.set_read_lock_context(resolved_locks, committed_locks);
-            Some(hints)
-        } else {
-            None
-        };
-        let mut result = match self.inner.execute_attempt_blocking(ctx) {
-            Ok(result) => result,
-            Err(error) => {
-                if self.record_async_batch_get_metric {
-                    crate::stats::increment_async_batch_get("other_error");
-                }
-                return Err(error);
-            }
-        };
-        if self.record_async_batch_get_metric {
-            record_async_batch_get_result(&result);
-        }
-        let locks = self.take_result_locks(&mut result);
+        let request_lock_hints = set_read_locks(self.read_lock_context.as_ref(), &mut self.inner);
+        let first = self.inner.execute_attempt_blocking(ctx);
+        let (result, locks) = self.settle_first(first)?;
         if locks.is_empty() {
             return Ok(result);
         }
         // Lock resolution, the cold path, as the async call under `ctx`.
-        let this: &Self = self;
-        crate::go::block_on(ctx.scope(crate::async_util::box_built(move || {
-            this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
-        })))
+        crate::go::block_on(ctx.scope(self.resolve_locks_and_resend(result, locks, request_lock_hints)))
     }
 
     fn resume_attempt(
@@ -5227,29 +5111,7 @@ where
         first: Result<Self::Result>,
         request_lock_hints: Option<ReadLockHintsInRequest>,
     ) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
-        Box::pin(async move {
-            let mut result = match first {
-                Ok(result) => result,
-                Err(error) => {
-                    if self.record_async_batch_get_metric {
-                        crate::stats::increment_async_batch_get("other_error");
-                    }
-                    return Err(error);
-                }
-            };
-            if self.record_async_batch_get_metric {
-                record_async_batch_get_result(&result);
-            }
-            let locks = self.take_result_locks(&mut result);
-            if locks.is_empty() {
-                return Ok(result);
-            }
-            let this: &Self = self;
-            crate::async_util::box_built(move || {
-                this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
-            })
-            .await
-        })
+        Box::pin(self.resolve_first(first, request_lock_hints))
     }
 
     fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
@@ -5265,6 +5127,54 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC>
 where
     P::Result: HasLocks + 'static,
 {
+    /// The first response, counted, and the locks it reports.
+    fn settle_first(&self, first: Result<P::Result>) -> Result<(P::Result, Vec<kvrpcpb::LockInfo>)> {
+        match first {
+            Ok(mut result) => {
+                if self.record_async_batch_get_metric {
+                    record_async_batch_get_result(&result);
+                }
+                let locks = self.take_result_locks(&mut result);
+                Ok((result, locks))
+            }
+            Err(error) => {
+                if self.record_async_batch_get_metric {
+                    crate::stats::increment_async_batch_get("other_error");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The answer after the first response: that response, unless it reports
+    /// locks to resolve first.
+    async fn resolve_first(
+        &self,
+        first: Result<P::Result>,
+        request_lock_hints: Option<ReadLockHintsInRequest>,
+    ) -> Result<P::Result> {
+        let (result, locks) = self.settle_first(first)?;
+        if locks.is_empty() {
+            return Ok(result);
+        }
+        self.resolve_locks_and_resend(result, locks, request_lock_hints).await
+    }
+
+    /// [`Self::resolve_locks_and_resend_from`] a copy of this plan. client-go
+    /// sends the request it was given and copies nothing unless the response
+    /// reports a lock. Boxed: lock resolution is the cold path, and inline its
+    /// future is most of every request's plan future.
+    fn resolve_locks_and_resend(
+        &self,
+        result: P::Result,
+        locks: Vec<kvrpcpb::LockInfo>,
+        request_lock_hints: Option<ReadLockHintsInRequest>,
+    ) -> futures::future::BoxFuture<'_, Result<P::Result>> {
+        crate::async_util::box_built(move || {
+            self.resolve_locks_and_resend_from(self.clone(), result, locks, request_lock_hints)
+        })
+    }
+
     /// The locks `result` reports, which this plan resolves before it sends
     /// the request again.
     fn take_result_locks(&self, result: &mut P::Result) -> Vec<kvrpcpb::LockInfo> {
@@ -5278,7 +5188,7 @@ where
     /// The caller loop of client-go's `SendReqCtx` once a response reported
     /// `locks`: resolve them and send again on the same Backoffer until a
     /// response reports none. `clone` is the retry owner, a copy of this plan.
-    async fn resolve_locks_and_resend(
+    async fn resolve_locks_and_resend_from(
         &self,
         mut clone: Self,
         mut result: P::Result,
@@ -5402,7 +5312,7 @@ where
             }) {
                 if let Some(backoff) = &mut clone.snapshot_lock_backoff {
                     backoff
-                        .backoff_on_reported_lock_hint(format!(
+                        .backoff_txn_lock_fast(None, format!(
                             "lock {} was reported despite being included in the request's {} locks",
                             lock.lock_version, hint_type
                         ))
@@ -5496,8 +5406,8 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
         } else if let Some(backoff) = self.snapshot_lock_backoff.as_mut() {
             if let Some(ttl) = ttl_ms.filter(|ttl| *ttl > 0) {
                 backoff
-                    .backoff_with_max_sleep_txn_lock_fast(
-                        ttl as u64,
+                    .backoff_txn_lock_fast(
+                        Some(ttl as u64),
                         "key is locked during snapshot read".to_owned(),
                     )
                     .await?;
@@ -5514,38 +5424,6 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
             }
         }
         Ok(())
-    }
-
-    async fn execute_inner(&self) -> Result<(P::Result, Option<ReadLockHintsInRequest>)> {
-        let mut inner = self.inner.clone();
-        let request_lock_hints = if let Some(read_lock_context) = &self.read_lock_context {
-            let (resolved_locks, committed_locks, hints) = read_lock_context.snapshot_for_request();
-            inner.set_read_lock_context(resolved_locks, committed_locks);
-            Some(hints)
-        } else {
-            None
-        };
-        inner
-            .execute()
-            .await
-            .map(|result| (result, request_lock_hints))
-    }
-
-    async fn execute_inner_attempt(
-        &mut self,
-    ) -> Result<(P::Result, Option<ReadLockHintsInRequest>)> {
-        let request_lock_hints = if let Some(read_lock_context) = &self.read_lock_context {
-            let (resolved_locks, committed_locks, hints) = read_lock_context.snapshot_for_request();
-            self.inner
-                .set_read_lock_context(resolved_locks, committed_locks);
-            Some(hints)
-        } else {
-            None
-        };
-        self.inner
-            .execute_attempt()
-            .await
-            .map(|result| (result, request_lock_hints))
     }
 }
 
@@ -5607,7 +5485,15 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
             };
             self.inner.apply_store(&store)?;
         }
-        self.execute_inner().await
+        let (result, request_lock_hints) = self.execute_inner().await;
+        Ok((result?, request_lock_hints))
+    }
+
+    /// Sends a copy of the inner plan.
+    async fn execute_inner(&self) -> (Result<P::Result>, Option<ReadLockHintsInRequest>) {
+        let mut inner = self.inner.clone();
+        let request_lock_hints = set_read_locks(self.read_lock_context.as_ref(), &mut inner);
+        (inner.execute().await, request_lock_hints)
     }
 }
 
@@ -8438,7 +8324,8 @@ mod test {
         let stats = Arc::new(SnapshotRuntimeStats::new());
         let mut lock =
             SnapshotLockBackoff::new(Some(Arc::clone(&stats)), Arc::new(Variables::default()));
-        lock.backoff_on_reported_lock_hint(
+        lock.backoff_txn_lock_fast(
+            None,
             "lock 42 was reported despite being included in the request's resolved locks"
                 .to_owned(),
         )

@@ -672,9 +672,12 @@ pub(crate) struct StoreRuntime<PdC: PdClient = PdRpcClient> {
 }
 
 impl<PdC: PdClient> StoreRuntime<PdC> {
+    /// `safe_point_kv` is client-go `NewKVStore`'s `spkv`: `None` opens the
+    /// compatible safe-point KV against PD's etcd when it is first needed.
     pub(crate) async fn new(
         pd: Arc<PdC>,
         endpoints: Vec<String>,
+        safe_point_kv: Option<Arc<dyn SafePointKv>>,
         config: &Config,
         safe_point_kv_prefix: String,
         keyspace_meta: Option<keyspacepb::KeyspaceMeta>,
@@ -692,7 +695,7 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
             safe_point: Arc::new(TxnSafePointCache::new(0, Instant::now())),
             safe_ts: RwLock::new(SafeTsState::default()),
             provider: RwLock::new(None),
-            compatible_loader: AsyncMutex::new(None),
+            compatible_loader: AsyncMutex::new(safe_point_kv),
             compatible_mode: AtomicBool::new(false),
             cancellation: Cancellation::default(),
             refresh_tasks: Arc::default(),
@@ -701,44 +704,6 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
             endpoints,
             security,
             safe_point_kv_prefix,
-            keyspace_meta,
-        });
-        let safe_point = runtime.load_txn_safe_point().await?;
-        runtime.safe_point.update(safe_point, Instant::now());
-        runtime.start_workers().await;
-        Ok(runtime)
-    }
-
-    /// [`Self::new`] with the compatible safe-point KV supplied rather than
-    /// opened against PD's etcd (client-go `NewKVStore`'s `spkv`).
-    pub(crate) async fn new_with_safe_point_kv(
-        pd: Arc<PdC>,
-        safe_point_kv: Arc<dyn SafePointKv>,
-        config: &Config,
-        keyspace_meta: Option<keyspacepb::KeyspaceMeta>,
-    ) -> Result<Arc<Self>> {
-        let cluster_id = pd.cluster_id().await;
-        let security = Arc::new(
-            config
-                .security_manager()
-                .map_err(|error| Error::StringError(error.to_string()))?,
-        );
-        let runtime = Arc::new(Self {
-            uuid: format!("tikv-{cluster_id}"),
-            cluster_id,
-            pd,
-            safe_point: Arc::new(TxnSafePointCache::new(0, Instant::now())),
-            safe_ts: RwLock::new(SafeTsState::default()),
-            provider: RwLock::new(None),
-            compatible_loader: AsyncMutex::new(Some(safe_point_kv)),
-            compatible_mode: AtomicBool::new(false),
-            cancellation: Cancellation::default(),
-            refresh_tasks: Arc::default(),
-            tasks: AsyncMutex::new(Vec::new()),
-            closed: AtomicBool::new(false),
-            endpoints: Vec::new(),
-            security,
-            safe_point_kv_prefix: String::new(),
             keyspace_meta,
         });
         let safe_point = runtime.load_txn_safe_point().await?;
@@ -1204,6 +1169,7 @@ impl KvStore {
             StoreRuntime::new(
                 pd.clone(),
                 pd_endpoints,
+                None,
                 &config,
                 safe_point_kv_prefix,
                 pd.keyspace_meta().cloned(),
@@ -1224,7 +1190,7 @@ impl KvStore {
         let inner = TransactionClient::new_with_pd_client(pd.clone(), config.clone()).await?;
         let (inner, runtime) = finish_store_construction(
             inner,
-            StoreRuntime::new(pd.clone(), pd_endpoints, &config, String::new(), pd.keyspace_meta().cloned()).await,
+            StoreRuntime::new(pd.clone(), pd_endpoints, None, &config, String::new(), pd.keyspace_meta().cloned()).await,
         ).await?;
         inner.attach_safe_point_cache(runtime.safe_point_cache());
         Ok(Self { inner, runtime })
@@ -1275,7 +1241,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         };
         let (inner, runtime) = finish_store_construction(
             inner,
-            StoreRuntime::new_with_safe_point_kv(pd, safe_point_kv, &config, keyspace_meta).await,
+            StoreRuntime::new(pd, Vec::new(), Some(safe_point_kv), &config, String::new(), keyspace_meta).await,
         )
         .await?;
         inner.attach_safe_point_cache(runtime.safe_point_cache());

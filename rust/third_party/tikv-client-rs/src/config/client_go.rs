@@ -385,12 +385,13 @@ thread_local! {
         const { std::cell::RefCell::new((0, None)) };
 }
 
-pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
+/// Runs `f` on the current global config, which each thread keeps.
+fn with_shared_config<R>(f: impl FnOnce(&Arc<Config>) -> R) -> R {
     let gen = GLOBAL_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire);
     TLS_GLOBAL_CONFIG.with(|cell| {
         if let Ok(borrow) = cell.try_borrow() {
             if borrow.0 == gen {
-                if let Some(cfg) = borrow.1.as_deref() {
+                if let Some(cfg) = borrow.1.as_ref() {
                     return f(cfg);
                 }
             }
@@ -405,32 +406,16 @@ pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
         if let Ok(mut borrow) = cell.try_borrow_mut() {
             *borrow = (fresh_gen, Some(Arc::clone(&cfg)));
         }
-        f(cfg.as_ref())
+        f(&cfg)
     })
 }
 
+pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
+    with_shared_config(|config| f(config))
+}
+
 pub fn get_global_config() -> Arc<Config> {
-    let gen = GLOBAL_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire);
-    TLS_GLOBAL_CONFIG.with(|cell| {
-        if let Ok(borrow) = cell.try_borrow() {
-            if borrow.0 == gen {
-                if let Some(cfg) = borrow.1.as_ref() {
-                    return Arc::clone(cfg);
-                }
-            }
-        }
-        let (fresh_gen, cfg) = {
-            let guard = GLOBAL_CONFIG.read().unwrap();
-            (
-                GLOBAL_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire),
-                Arc::clone(&*guard),
-            )
-        };
-        if let Ok(mut borrow) = cell.try_borrow_mut() {
-            *borrow = (fresh_gen, Some(Arc::clone(&cfg)));
-        }
-        cfg
-    })
+    with_shared_config(Arc::clone)
 }
 
 pub fn store_global_config(config: impl Into<Arc<Config>>) {
