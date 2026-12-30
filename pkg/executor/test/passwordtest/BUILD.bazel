@@ -8,7 +8,11 @@ go_test(
         "password_management_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 9,
+=======
+    shard_count = 38,
+>>>>>>> bdac64e7c04 (parser, executor, privilege: strictly validate caching_sha2_password and tidb_sm3_password hash format (#75907))
     deps = [
         "//pkg/domain",
         "//pkg/errno",

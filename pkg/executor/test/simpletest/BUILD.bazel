@@ -9,7 +9,11 @@ go_test(
     ],
     flaky = True,
     race = "on",
+<<<<<<< HEAD
     shard_count = 12,
+=======
+    shard_count = 15,
+>>>>>>> bdac64e7c04 (parser, executor, privilege: strictly validate caching_sha2_password and tidb_sm3_password hash format (#75907))
     deps = [
         "//pkg/config",
         "//pkg/parser/ast",
