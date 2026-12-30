@@ -498,21 +498,13 @@ pub(crate) fn serialize_err(in_err: Option<&(dyn std::error::Error + 'static)>) 
     };
     // Go `goerrors.As(inErr, &tErr)`: a `*terror.Error` is either a
     // `TerrorError` or a `MysqlError` that remembers its terror identity.
-    let mut cause = Some(in_err);
-    let mut found = None;
-    while let Some(error) = cause {
+    let found = tidb_terror::error_chain(in_err).find_map(|error| {
         if let Some(t_err) = error.downcast_ref::<tidb_terror::TerrorError>() {
-            found = Some((t_err.id().into_owned(), t_err.code()));
-            break;
+            return Some((t_err.id().into_owned(), t_err.code()));
         }
-        if let Some(identity) =
-            error.downcast_ref::<tidb_terror::MysqlError>().and_then(|e| e.identity)
-        {
-            found = Some((identity.rfc_code(), identity.code()));
-            break;
-        }
-        cause = error.source();
-    }
+        let identity = error.downcast_ref::<tidb_terror::MysqlError>()?.identity?;
+        Some((identity.rfc_code(), identity.code()))
+    });
     // We want to keep the original message to have more context info.
     let message = tidb_terror::get_err_stack_msg(Some(in_err));
     let t_err = match found {

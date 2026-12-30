@@ -290,11 +290,7 @@ fn make_new_agg(
     let mut agg = LogicalAggregation::new(
         base,
         Vec::new(),
-        gby_cols
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect::<Vec<Expression>>(),
+        tidb_expr::column::column_2_exprs(gby_cols),
     );
     agg.prefer_agg_type = prefer_agg_type;
     agg.prefer_agg_to_cop = prefer_agg_to_cop;

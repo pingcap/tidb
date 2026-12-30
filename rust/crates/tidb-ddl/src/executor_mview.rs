@@ -636,7 +636,7 @@ fn check_mview_avg_column(field_type: &tidb_datatype::FieldType) -> Result<(), M
 /// its alias.
 pub(crate) fn extract_single_table_name_and_alias_from_select(
     select: &tidb_ast::SelectStmt,
-) -> Result<(Vec<String>, Option<String>), MysqlError> {
+) -> Result<(tidb_ast::NamePath, Option<String>), MysqlError> {
     let single = || tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW only supports a single base table");
     let Some(from) = &select.from else {
         return Err(single());
@@ -647,17 +647,7 @@ pub(crate) fn extract_single_table_name_and_alias_from_select(
     let tidb_ast::JoinNode::Table(table) = &from.left else {
         return Err(single());
     };
-    Ok((table.name.to_strings(), table.alias.as_deref().map(str::to_owned)))
-}
-
-/// The statement's base table as Go's `ast.TableName` holds it: schema and
-/// name, the schema empty when not written.
-fn split_table_path(path: &[String]) -> (String, String) {
-    match path {
-        [schema, table] => (schema.to_string(), table.to_string()),
-        [table] => (String::new(), table.to_string()),
-        _ => (String::new(), String::new()),
-    }
+    Ok((table.name.clone(), table.alias.as_deref().map(str::to_owned)))
 }
 
 /// Go master `resolveMViewColumnName`: the base column a reference names.
@@ -803,12 +793,9 @@ pub(crate) fn validate_create_materialized_view_query(
         return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW only supports SELECT statement"));
     };
     let (from_path, from_alias) = extract_single_table_name_and_alias_from_select(select)?;
-    let (mut from_schema, from_table) = split_table_path(&from_path);
-    if from_schema.is_empty() {
-        from_schema = base_schema.to_owned();
-    }
+    let (from_schema, from_table) = tidb_ast::schema_and_name(&from_path, base_schema);
     let lower = |name: &str| tidb_hack::go_to_lower(name);
-    if lower(&from_schema) != lower(base_schema) || lower(&from_table) != lower(base_table) {
+    if lower(from_schema) != lower(base_schema) || lower(from_table) != lower(base_table) {
         return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW only supports a single base table"));
     }
     tidb_mviewutil::check_materialized_view_select(&tidb_ast::QueryStmt::Select(select.clone()))?;
@@ -1083,18 +1070,12 @@ pub(crate) fn create_materialized_view_plan(
         return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW only supports SELECT statement"));
     };
     let (base_path, _) = extract_single_table_name_and_alias_from_select(select_stmt)?;
-    let (mut base_schema, base_table) = split_table_path(&base_path);
-    if base_schema.is_empty() {
-        // Go's preprocessor gives the TableName the current database, so the
-        // restored definition names it.
-        if current_db.is_empty() {
-            return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
-        base_schema = current_db.to_owned();
-        if let Some(from) = &mut select_stmt.from {
-            if let tidb_ast::JoinNode::Table(table) = &mut from.left {
-                table.name = tidb_ast::name_path([current_db, base_table.as_str()]);
-            }
+    let (base_schema, base_table) = tidb_infoschema::split_table_path(&base_path, current_db)?;
+    // Go's preprocessor gives the TableName the current database, so the
+    // restored definition names it.
+    if let Some(from) = &mut select_stmt.from {
+        if let tidb_ast::JoinNode::Table(table) = &mut from.left {
+            table.name = tidb_ast::name_path([base_schema, base_table]);
         }
     }
     let lower = |name: &str| tidb_hack::go_to_lower(name);

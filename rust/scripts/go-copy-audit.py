@@ -37,7 +37,7 @@ list    a table and a function, or two tables, hold the same texts: 8 or more,
         different work on the same names, such as the time units.)
 type    two structs, enums or traits have 80% of their members in common,
         weighed as in `words`; 50% if they have one name; or two structs have
-        the same five or more fields. Go's own repeated type names are allowed.
+        the same five or more fields, or one name and the same fields. Go's own repeated type names are allowed.
 name    more crates define a free function of this name (two words or more)
         than Go packages do: helpers such as `datum_u64`.
 text    more crates contain this message (four words or more, or 40
@@ -45,8 +45,9 @@ text    more crates contain this message (four words or more, or 40
         again. Texts of `expect` and of assertions do not count.
 part    two functions of one crate share 40 to 99 tokens in runs of 24 or more,
         and the Go functions they port do not: a piece Go wrote once, or called.
-idiom   a run of 24 tokens stands in more than 12 functions: everybody writes by
-        hand what should be one function. The key is the code itself.
+idiom   a run of 14 tokens, whatever its texts, stands in more than 12 functions:
+        everybody writes by hand what should be one function. The key is the
+        code itself.
 hand    a function does by hand what a helper of this repository does (`HAND`):
         a list read or written with its separators, a lookup by name or ID.
 std     a crate writes a function of Go's standard library again: an error text
@@ -130,7 +131,7 @@ IDIOM = 12
 # `part`: the run, its names, the tokens in all, and the run Go's two may not share.
 PART_RUN, PART_NAMES, PART, PART_GO_RUN = 24, 6, 40, 14
 # `idiom`: the run and its names, and the share of functions that makes two runs one idiom.
-IDIOM_RUN, IDIOM_NAMES, IDIOM_ONE = 24, 5, 0.6
+IDIOM_RUN, IDIOM_NAMES, IDIOM_ONE = 14, 6, 0.6
 # `hand`: the helper, where it lives, the crates it is for, and the code it replaces.
 HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code in (
     ("restore_list", "tidb-ast/src/util.rs", "tidb-ast",
@@ -145,6 +146,17 @@ HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code 
      r'\bindices(?:\s*\.(?:iter|iter_deref|iter_handles)\(\))+\s*\.find\(\s*\|\s*&?(\w+)\s*\|\s*\1(?:\.read\(\))?\.name\.lowercase\(\) =='),
     ("find_index_by_id", "tidb-model/src/", "",
      r'\bindices(?:\s*\.(?:iter|iter_deref|iter_handles)\(\))+\s*\.find\(\s*\|\s*&?(\w+)\s*\|\s*\1(?:\.read\(\))?\.id =='),
+    ("root_cause", "tidb-terror/src/", "", r'while let Some\((\w+)\) = (\w+)\.source\(\)\s*\{\s*\2 = \1;\s*\}'),
+    ("error_chain", "tidb-terror/src/", "",
+     r'successors\([^;]{0,120}\.source\(\)|while let Some\((\w+)\) = (\w+)\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\b\2 = \1\.source\(\);'),
+    ("schema_and_name", "tidb-ast/src/lib.rs", "",
+     r'\[(\w+)\] => [^;]{0,80}?(?:current_db|current_database|default_schema)[^;]{0,120}?\[(?:\.\., )?(\w+), (\w+)\] =>'),
+    ("selected_database", "tidb-infoschema/src/lib.rs", "",
+     r'current_(?:db|database)(?:\(\))?\.is_empty\(\)\s*\{\s*return Err\([^;]{0,60}ERR_NO_DB\b'),
+    ("column_2_exprs", "tidb-expr/src/column.rs", "", r'\.cloned\(\)\s*\.map\(Expression::Column\)\s*\.collect'),
+    ("SqlWarn::of_error", "tidb-context/src/warn.rs", "", r'from_error\(\s*[\w:]+,\s*(\w+)\.code,\s*\1\.message(?:\.clone\(\))?,\s*\1\.identity\s*\)'),
+    ("specific_access_denied", "tidb-plannererrors/src/lib.rs", "", r'plannererrors::ERR_SPECIFIC_ACCESS_DENIED\s*\.gen_with_stack_by_args'),
+    ("unsupported_ddl", "tidb-dbterror/src/lib.rs", "", r'from_terror\(\s*&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL\s*\.gen_with_stack\('),
 )]
 # A table's row is mostly punctuation: a run of rows holds fewer names.
 TABLE_NAMES = 4
@@ -169,6 +181,7 @@ STD = (
     ("strconv.ParseBool", re.compile(r'"1"\s*\|\s*"t"'), "tidb-go-strconv"),
     ("net/url errors", re.compile(r'invalid URL escape|invalid semicolon separator'), "tidb-go-url"),
     ("time.ParseDuration", re.compile(r'time: (?:invalid duration|missing unit|unknown unit)'), "tidb-config-configtypes"),
+    ("sync.WaitGroup", re.compile(r'\bstruct \w*WaitGroup\b'), "tidb-goruntime"),
     ("encoding/hex", re.compile(r"encoding/hex: |b'a'\s*\.\.=\s*b'f'\s*=>"), "tidb-goruntime"),
     ("encoding/base64", re.compile(r'illegal base64 data|general_purpose::STANDARD\b'), "tidb-goruntime"),
     ("encoding/json null", re.compile(r'Option(?:::<\w+>)?::deserialize\(deserializer\)\??\.(?:unwrap_or_default|map\(Option::unwrap_or_default)'),
@@ -314,7 +327,8 @@ def go_shares(tree, one, two):
 def idioms(functions):
     """(code, functions) of each run that stands in more than IDIOM of them."""
     places = collections.defaultdict(set)
-    for which, (_, _, body) in enumerate(functions):
+    functions = [['""' if '"' in token else token for token in body] for _, _, body in functions]
+    for which, body in enumerate(functions):
         for i in range(len(body) - IDIOM_RUN + 1):
             places[hash(tuple(body[i:i + IDIOM_RUN]))].add((which, i))
     rows = []
@@ -322,8 +336,8 @@ def idioms(functions):
         holders = frozenset(which for which, _ in at)
         if len(holders) > IDIOM:
             which, start = min(at)
-            run = functions[which][2][start:start + IDIOM_RUN]
-            if len({t for t in run if t not in KEYWORDS and t != VARIABLE and (t[0].isalpha() or '"' in t)}) >= IDIOM_NAMES:
+            run = functions[which][start:start + IDIOM_RUN]
+            if len({t for t in run if t not in KEYWORDS and t != VARIABLE and t[0].isalpha()}) >= IDIOM_NAMES:
                 rows.append((-len(holders), " ".join(run), holders))
     seen = []
     for _, code, holders in sorted(rows, key=lambda row: row[:2]):
@@ -875,6 +889,8 @@ def twin_types(types, declared):
         if members == others and kind == "struct" and len(members) >= 5:
             twice = in_go < 2
         # Go's own pair: two packages declare the name, or each name is a Go type.
+        elif members == others and names[0] == names[1] and here.split(os.sep)[0] != there.split(os.sep)[0]:
+            twice = in_go < 2
         elif here.split(':')[0] == there.split(':')[0] or in_go > (names[0] == names[1]):
             twice = False
         else:

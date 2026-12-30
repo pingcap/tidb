@@ -4561,13 +4561,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// back off the output.
     fn build_trim_projection(&mut self, plan: LogicalPlan, old_len: usize) -> LogicalPlan {
         let (schema, names) = snapshot_schema_and_names(&plan);
-        let exprs: Vec<Expression> = schema
-            .columns
-            .iter()
-            .take(old_len)
-            .cloned()
-            .map(Expression::Column)
-            .collect();
+        let kept = &schema.columns[..old_len.min(schema.columns.len())];
+        let exprs = tidb_expr::column::column_2_exprs(kept);
         // Go: "for _, col := range schema.Columns { col.UniqueID =
         // AllocPlanColumnID() }". The trimmed output columns are FRESH plan
         // columns carrying the kept names, which is what makes EXPLAIN print
@@ -4575,7 +4570,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // re-exports. Like Go's `Schema.Clone`, the column keeps a populated
         // `hashcode` cache under its new id, which the projection eliminator
         // later resolves through (see `replace_grouping_expr`).
-        let mut kept_columns: Vec<Column> = schema.columns.iter().take(old_len).cloned().collect();
+        let mut kept_columns = kept.to_vec();
         for column in &mut kept_columns {
             column.unique_id = self.column_ids.alloc();
         }
