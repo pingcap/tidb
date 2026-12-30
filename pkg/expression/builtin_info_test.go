@@ -338,6 +338,32 @@ func TestLastInsertID(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestLastInsertIDUnfoldableAndNonVectorized(t *testing.T) {
+	ctx := createContext(t)
+	ctx.GetSessionVars().StmtCtx.PrevLastInsertID = 42
+
+	// 0-arg LAST_INSERT_ID() must not be constant-folded, keeps NotNullFlag, and remains vectorized.
+	f0, err := newFunctionForTest(ctx, ast.LastInsertId)
+	require.NoError(t, err)
+	folded0 := FoldConstant(ctx, f0)
+	_, isScalar0 := folded0.(*ScalarFunction)
+	require.True(t, isScalar0, "LAST_INSERT_ID() should not be folded to a constant")
+	require.True(t, mysql.HasNotNullFlag(f0.GetType(ctx).GetFlag()), "0-arg LAST_INSERT_ID() should have NotNullFlag")
+	require.True(t, f0.Vectorized(), "0-arg LAST_INSERT_ID() should remain vectorized")
+
+	// 1-arg LAST_INSERT_ID(expr) must not be constant-folded, must not mutate LastInsertID during folding,
+	// and must not be vectorized so enclosing CASE/IF short-circuits untaken branches.
+	f1, err := newFunctionForTest(ctx, ast.LastInsertId, primitiveValsToConstants(ctx, []any{999})...)
+	require.NoError(t, err)
+	folded1 := FoldConstant(ctx, f1)
+	_, isScalar1 := folded1.(*ScalarFunction)
+	require.True(t, isScalar1, "LAST_INSERT_ID(999) should not be folded to a constant")
+	require.Equal(t, uint64(0), ctx.GetSessionVars().StmtCtx.LastInsertID, "FoldConstant must not mutate LastInsertID")
+	require.False(t, f1.Vectorized(), "1-arg LAST_INSERT_ID(expr) must not be vectorized")
+	_, isMutable := mutableEffectsFunctions[ast.LastInsertId]
+	require.True(t, isMutable, "LAST_INSERT_ID should be in mutableEffectsFunctions")
+}
+
 func TestFormatBytes(t *testing.T) {
 	ctx := createContext(t)
 	tbl := []struct {

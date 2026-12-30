@@ -79,6 +79,9 @@ var unFoldableFunctions = map[string]struct{}{
 	ast.ReleaseAllLocks: {},
 	ast.IsFreeLock:      {},
 	ast.IsUsedLock:      {},
+	// LAST_INSERT_ID([expr]) reads or mutates session state; folding it at plan
+	// time would evaluate or overwrite the session value prematurely.
+	ast.LastInsertId: {},
 }
 
 // DisableFoldFunctions stores functions which prevent child scope functions from being constant folded.
@@ -291,6 +294,7 @@ var mutableEffectsFunctions = map[string]struct{}{
 	ast.ReleaseAllLocks: {},
 	ast.IsFreeLock:      {},
 	ast.IsUsedLock:      {},
+	ast.LastInsertId:    {},
 	ast.AnyValue:        {},
 	ast.EmbedText:       {},
 }

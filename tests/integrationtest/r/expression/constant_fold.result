@@ -30,3 +30,68 @@ insert into t1 values (null);
 select truncate(1,c1), truncate(1,c1) is not NULL from t1;
 truncate(1,c1)	truncate(1,c1) is not NULL
 NULL	0
+drop table if exists t_parent, t_cfg, t_empty;
+create table t_parent (id bigint primary key auto_increment, name varchar(20));
+create table t_cfg (id int primary key, flag int not null, v int not null);
+create table t_empty (id int primary key);
+insert into t_cfg values (1, 0, 10);
+insert into t_parent (name) values ('p1_case');
+select case when flag = 1 then last_insert_id(999) else 0 end as val from t_cfg where id = 1;
+val
+0
+select last_insert_id();
+last_insert_id()
+1
+insert into t_parent (name) values ('p2_if');
+select if(flag = 1, last_insert_id(998), 0) as val from t_cfg where id = 1;
+val
+0
+select last_insert_id();
+last_insert_id()
+2
+insert into t_parent (name) values ('p3_empty');
+select last_insert_id(997) from t_empty;
+last_insert_id(997)
+select last_insert_id();
+last_insert_id()
+3
+insert into t_parent (name) values ('p4_upd0');
+update t_cfg set v = last_insert_id(888) where id = 99999;
+select last_insert_id();
+last_insert_id()
+4
+insert into t_parent (name) values ('p5_explain');
+explain format = 'brief' select last_insert_id(777);
+id	estRows	task	access object	operator info
+Projection	1.00	root		last_insert_id(777)->Column#1
+└─TableDual	1.00	root		rows:1
+select last_insert_id();
+last_insert_id()
+5
+insert into t_parent (name) values ('p6_vec_case');
+select case when flag = 1 then last_insert_id(999 + id - id) else 0 end as val from t_cfg where id = 1;
+val
+0
+select last_insert_id();
+last_insert_id()
+6
+insert into t_parent (name) values ('p7_vec_if');
+select if(flag = 1, last_insert_id(998 + id - id), 0) as val from t_cfg where id = 1;
+val
+0
+select last_insert_id();
+last_insert_id()
+7
+select case when flag = 0 then last_insert_id(123) else 0 end as val from t_cfg where id = 1;
+val
+123
+select last_insert_id();
+last_insert_id()
+123
+select if(flag = 0, last_insert_id(456), 0) as val from t_cfg where id = 1;
+val
+456
+select last_insert_id();
+last_insert_id()
+456
+drop table if exists t_parent, t_cfg, t_empty;

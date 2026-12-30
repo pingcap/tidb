@@ -17,3 +17,51 @@ drop table if exists t1;
 create table t1 (c1 int);
 insert into t1 values (null);
 select truncate(1,c1), truncate(1,c1) is not NULL from t1;
+
+# https://github.com/pingcap/tidb/issues/75595
+drop table if exists t_parent, t_cfg, t_empty;
+create table t_parent (id bigint primary key auto_increment, name varchar(20));
+create table t_cfg (id int primary key, flag int not null, v int not null);
+create table t_empty (id int primary key);
+insert into t_cfg values (1, 0, 10);
+
+# Untaken CASE/IF branches with constant LAST_INSERT_ID(expr)
+insert into t_parent (name) values ('p1_case');
+select case when flag = 1 then last_insert_id(999) else 0 end as val from t_cfg where id = 1;
+select last_insert_id();
+
+insert into t_parent (name) values ('p2_if');
+select if(flag = 1, last_insert_id(998), 0) as val from t_cfg where id = 1;
+select last_insert_id();
+
+# Empty-table SELECT with constant LAST_INSERT_ID(expr)
+insert into t_parent (name) values ('p3_empty');
+select last_insert_id(997) from t_empty;
+select last_insert_id();
+
+# 0-row UPDATE with constant LAST_INSERT_ID(expr)
+insert into t_parent (name) values ('p4_upd0');
+update t_cfg set v = last_insert_id(888) where id = 99999;
+select last_insert_id();
+
+# Read-only EXPLAIN must not fold or mutate session LAST_INSERT_ID()
+insert into t_parent (name) values ('p5_explain');
+explain format = 'brief' select last_insert_id(777);
+select last_insert_id();
+
+# Untaken CASE/IF branches with non-constant arg under vectorized evaluation
+insert into t_parent (name) values ('p6_vec_case');
+select case when flag = 1 then last_insert_id(999 + id - id) else 0 end as val from t_cfg where id = 1;
+select last_insert_id();
+
+insert into t_parent (name) values ('p7_vec_if');
+select if(flag = 1, last_insert_id(998 + id - id), 0) as val from t_cfg where id = 1;
+select last_insert_id();
+
+# Taken CASE/IF branch still updates session LAST_INSERT_ID()
+select case when flag = 0 then last_insert_id(123) else 0 end as val from t_cfg where id = 1;
+select last_insert_id();
+select if(flag = 0, last_insert_id(456), 0) as val from t_cfg where id = 1;
+select last_insert_id();
+
+drop table if exists t_parent, t_cfg, t_empty;
