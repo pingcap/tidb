@@ -1559,6 +1559,28 @@ func TestRuleAggElimination4Join(t *testing.T) {
 		tk.MustQuery("select l.id, count(*) from r join l on r.s = l.s collate utf8mb4_general_ci group by l.id").Check(testkit.Rows("1 2"))
 		tk.MustQuery("select l.id, count(*) from l left join r on l.s collate utf8mb4_general_ci = r.s group by l.id").Check(testkit.Rows("1 2"))
 
+		// Issue 75336: COUNT(DISTINCT a, b) must keep DISTINCT when an argument can be NULL,
+		// because COUNT without DISTINCT does not skip the rows with a NULL in the other arguments.
+		tk.MustExec("create table nullable_uk (a int, b int, unique key (a, b))")
+		tk.MustExec("insert into nullable_uk values (1, null), (1, null), (2, 1)")
+		tk.MustQuery("select count(distinct a, b), count(distinct b, a) from nullable_uk").Check(testkit.Rows("1 1"))
+		tk.MustQuery("explain format = 'plan_tree' select count(distinct a, b) from nullable_uk").CheckContain("count(distinct ")
+		tk.MustExec("create table nullable_col (a int primary key, b int)")
+		tk.MustExec("insert into nullable_col values (1, null), (2, 1)")
+		tk.MustQuery("select count(distinct a, b), count(distinct b, a) from nullable_col").Check(testkit.Rows("1 1"))
+		// The limit keeps COUNT in TiDB, because the coprocessor of the mock store checks all the arguments.
+		tk.MustQuery("select count(distinct a, b), count(distinct b, a) from (select a, b from nullable_col limit 10) t").Check(testkit.Rows("1 1"))
+		tk.MustExec("create table not_null_uk (a int not null, b int not null, unique key (a, b))")
+		tk.MustExec("insert into not_null_uk values (1, 1), (1, 2)")
+		tk.MustQuery("select count(distinct a, b) from not_null_uk").Check(testkit.Rows("2"))
+		tk.MustQuery("explain format = 'plan_tree' select count(distinct a, b) from not_null_uk").CheckNotContain("distinct")
+		tk.MustQuery("select count(distinct n.a, u.b) from nullable_col n left join not_null_uk u on n.a = u.a and n.b = u.b").Check(testkit.Rows("0"))
+		// A single argument is checked by COUNT itself.
+		tk.MustExec("create table single_uk (a int unique)")
+		tk.MustExec("insert into single_uk values (null), (null), (1)")
+		tk.MustQuery("select count(distinct a) from single_uk").Check(testkit.Rows("1"))
+		tk.MustQuery("explain format = 'plan_tree' select count(distinct a) from single_uk").CheckNotContain("distinct")
+
 		var input []string
 		var output []struct {
 			SQL  string
