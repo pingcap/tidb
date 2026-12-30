@@ -42,6 +42,7 @@ go_test(
         "bench_test.go",
         "heap_profile_test.go",
         "main_test.go",
+        "memstats_test.go",
         "pool_test.go",
         "tracker_test.go",
     ],
