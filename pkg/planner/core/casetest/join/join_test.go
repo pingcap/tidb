@@ -540,3 +540,89 @@ func TestIssue70757IndexJoinInnerIndexSelection(t *testing.T) {
 	plan.CheckContain("table:i, index:idx_k(k)")
 	plan.CheckNotContain("table:i, index:idx_c(c)")
 }
+
+func TestMergeJoinCollationMismatchOrder(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table l (k blob)")
+	tk.MustExec("create table r (k text character set utf8mb4 collate utf8mb4_bin)")
+	tk.MustExec("insert into l values ('b'), ('a'), ('b')")
+	tk.MustExec("insert into r values ('a'), ('b')")
+
+	// Issue #75791: MergeJoin clears its join keys on collation mismatch, so it must
+	// not claim to satisfy a required sort order for StreamAgg or ORDER BY.
+	t.Run("left join stream agg and order by", func(t *testing.T) {
+		q1 := `select /*+ MERGE_JOIN(r) STREAM_AGG() */ hex(l.k), count(*) from l left join r on l.k = r.k group by l.k`
+		tk.MustQuery(q1).Sort().Check(testkit.Rows("61 1", "62 2"))
+		tk.MustQuery(`select /*+ MERGE_JOIN(r) STREAM_AGG() */ hex(l.k), count(*) from l left join r on l.k = r.k group by l.k having count(*) = 2`).
+			Check(testkit.Rows("62 2"))
+		plan1 := tk.MustQuery("explain format='plan_tree' " + q1)
+		plan1.CheckContain("StreamAgg")
+		plan1.CheckContain("Sort")
+		plan1.CheckContain("MergeJoin")
+
+		q2 := `select /*+ MERGE_JOIN(r) HASH_AGG() */ hex(l.k), count(*) from l left join r on l.k = r.k group by l.k`
+		tk.MustQuery(q2).Sort().Check(testkit.Rows("61 1", "62 2"))
+
+		q3 := `select /*+ MERGE_JOIN(r) */ hex(l.k), hex(r.k) from l left join r on l.k = r.k order by l.k`
+		tk.MustQuery(q3).Check(testkit.Rows("61 61", "62 62", "62 62"))
+		plan3 := tk.MustQuery("explain format='plan_tree' " + q3)
+		plan3.CheckContain("Sort")
+		plan3.CheckContain("MergeJoin")
+
+		q3Desc := `select /*+ MERGE_JOIN(r) */ hex(l.k), hex(r.k) from l left join r on l.k = r.k order by l.k desc`
+		tk.MustQuery(q3Desc).Check(testkit.Rows("62 62", "62 62", "61 61"))
+	})
+
+	// When no sort order is required, enforced MergeJoin with empty join keys still
+	// succeeds without an unnecessary Sort (preserving issue #15770 / PR #15841).
+	t.Run("no required order keeps empty-key merge join", func(t *testing.T) {
+		q := `select /*+ MERGE_JOIN(r) */ hex(l.k), hex(r.k) from l left join r on l.k = r.k`
+		tk.MustQuery(q).Sort().Check(testkit.Rows("61 61", "62 62", "62 62"))
+		plan := tk.MustQuery("explain format='plan_tree' " + q)
+		plan.CheckContain("MergeJoin")
+		plan.CheckNotContain("Sort")
+	})
+
+	// Composite join keys where only one key has a collation mismatch also clear all
+	// join keys, so ordering on the non-string key still requires a Sort.
+	t.Run("composite join keys with partial collation mismatch", func(t *testing.T) {
+		tk.MustExec("create table lc (id int, k blob)")
+		tk.MustExec("create table rc (id int, k text character set utf8mb4 collate utf8mb4_bin)")
+		tk.MustExec("insert into lc values (2, 'b'), (1, 'a'), (2, 'b')")
+		tk.MustExec("insert into rc values (1, 'a'), (2, 'b')")
+
+		q := `select /*+ MERGE_JOIN(rc) */ lc.id, hex(lc.k) from lc left join rc on lc.id = rc.id and lc.k = rc.k order by lc.id`
+		tk.MustQuery(q).Check(testkit.Rows("1 61", "2 62", "2 62"))
+		plan := tk.MustQuery("explain format='plan_tree' " + q)
+		plan.CheckContain("Sort")
+		plan.CheckContain("MergeJoin")
+	})
+
+	// Also verify when hash join is disabled via session variable (no MERGE_JOIN hint).
+	t.Run("hash join disabled without merge join hint", func(t *testing.T) {
+		tk.MustExec("set @@tidb_opt_enable_hash_join = 0")
+		defer tk.MustExec("set @@tidb_opt_enable_hash_join = 1")
+
+		tk.MustQuery(`select /*+ STREAM_AGG() */ hex(l.k), count(*) from l left join r on l.k = r.k group by l.k`).
+			Sort().Check(testkit.Rows("61 1", "62 2"))
+		tk.MustQuery(`select hex(l.k), hex(r.k) from l left join r on l.k = r.k order by l.k`).
+			Check(testkit.Rows("61 61", "62 62", "62 62"))
+	})
+
+	// Also verify inner join and right join with mismatched string collations.
+	t.Run("inner and right join with mismatched collations", func(t *testing.T) {
+		tk.MustExec("create table s1 (k varchar(10) character set utf8mb4 collate utf8mb4_general_ci)")
+		tk.MustExec("create table s2 (k varchar(10) character set utf8mb4 collate utf8mb4_bin)")
+		tk.MustExec("insert into s1 values ('b'), ('a'), ('b')")
+		tk.MustExec("insert into s2 values ('b'), ('a')")
+
+		tk.MustQuery(`select /*+ MERGE_JOIN(s2) */ s1.k, s2.k from s1 join s2 on s1.k = s2.k order by s1.k`).
+			Check(testkit.Rows("a a", "b b", "b b"))
+		tk.MustQuery(`select /*+ MERGE_JOIN(s1) */ s2.k, count(*) from s1 right join s2 on s1.k = s2.k group by s2.k`).
+			Sort().Check(testkit.Rows("a 1", "b 2"))
+		tk.MustQuery(`select /*+ MERGE_JOIN(s1) */ s2.k, s1.k from s1 right join s2 on s1.k = s2.k order by s2.k`).
+			Check(testkit.Rows("a a", "b b", "b b"))
+	})
+}

@@ -229,9 +229,15 @@ func getEnforcedMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalPrope
 	leftKeys := getNewJoinKeysByOffsets(leftJoinKeys, offsets)
 	rightKeys := getNewJoinKeysByOffsets(rightJoinKeys, offsets)
 	newNullEQ := getNewNullEQByOffsets(isNullEQ, offsets)
+	collationMatched := checkJoinKeyCollation(leftKeys, rightKeys)
+	if !collationMatched && !prop.IsSortItemEmpty() {
+		// Clearing join keys removes the child sort properties, so an empty-key
+		// MergeJoin cannot satisfy a required output order.
+		return nil
+	}
 	otherConditions := make([]expression.Expression, len(p.OtherConditions), len(p.OtherConditions)+len(p.EqualConditions))
 	copy(otherConditions, p.OtherConditions)
-	if !checkJoinKeyCollation(leftKeys, rightKeys) {
+	if !collationMatched {
 		// if the join keys' collation are conflicted, we use the empty join key
 		// and move EqualConditions to OtherConditions.
 		leftKeys = nil
