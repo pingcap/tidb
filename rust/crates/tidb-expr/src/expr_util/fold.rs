@@ -17,7 +17,7 @@
 //! which every `NewFunction` runs too.
 
 use super::builder::FunctionBuilder;
-use super::substitute::eval_once;
+use crate::eval_expression_once;
 use crate::expression::Expression;
 
 /// Go `FoldConstant(ctx, expr)`. The warnings its evaluation raises belong to
@@ -40,7 +40,7 @@ pub fn fold_constant(expr: &Expression, builder: &dyn FunctionBuilder) -> Expres
             let value = if constant.param_marker.is_some() {
                 constant.eval_in(ctx).ok()
             } else {
-                constant.deferred_expr.as_deref().and_then(|deferred| eval_once(deferred, ctx).ok())
+                constant.deferred_expr.as_deref().and_then(|deferred| eval_expression_once(deferred, ctx).ok())
             };
             if let Some(value) = value {
                 constant.value = value;

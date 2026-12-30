@@ -34,7 +34,7 @@ use tidb_expr::schema::Schema;
 use tidb_hack::GoCaseCompare;
 
 use tidb_infoschema::table_source::TableSource;
-use super::aggregation::aggregate_anywhere;
+use super::aggregation::has_agg_flag;
 use super::insert_values::InsertTarget;
 use super::marker::MarkerKind;
 use super::{ClauseCode, PlanBuilder};
@@ -96,10 +96,10 @@ pub(crate) fn detect_select_agg(select: &SelectStmt) -> bool {
         return true;
     }
     select.fields.fields().iter().any(|field| match field {
-        SelectField::Expr { expr, .. } => aggregate_anywhere(expr),
+        SelectField::Expr { expr, .. } => has_agg_flag(expr),
         SelectField::Wildcard(_) => false,
-    }) || select.having.as_ref().is_some_and(aggregate_anywhere)
-        || select.order_by.iter().any(|item| aggregate_anywhere(&item.expr))
+    }) || select.having.as_ref().is_some_and(has_agg_flag)
+        || select.order_by.iter().any(|item| has_agg_flag(&item.expr))
 }
 
 /// Go's loose field match in `buildSelectPlanOfInsert`: a column field with

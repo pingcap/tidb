@@ -315,11 +315,11 @@ impl<'sql> Parser<'sql> {
             } else {
                 self.expect_kw(kw::VALUES)?;
             }
-            rows.push(self.parse_value_row(0)?);
+            rows.push(self.parse_row_value(0)?);
             while self.is_op(",") {
                 self.advance();
                 let width = rows.last().map_or(0, Vec::len);
-                rows.push(self.parse_value_row(width)?);
+                rows.push(self.parse_row_value(width)?);
             }
         }
         let mut aliased = false;
@@ -428,31 +428,22 @@ impl<'sql> Parser<'sql> {
         Ok((cols, vals))
     }
 
-    fn parse_value_row(&mut self, width: usize) -> PResult<Vec<Expr>> {
+    /// Go `RowValue`: a parenthesized list of values, possibly empty. `width` is
+    /// the length to expect: the rows of an INSERT's list have one width.
+    pub(crate) fn parse_row_value(&mut self, width: usize) -> PResult<Vec<Expr>> {
         self.expect_op("(")?;
         let mut row = Vec::new();
         if !self.is_op(")") {
-            // The rows of a list have one width: the first row grows from one
-            // slot, as most are narrow, and the later ones are sized by it.
+            // Without a known width it grows from one slot, as most are narrow.
             row.reserve_exact(width.max(1));
-            row.push(self.parse_insert_value()?);
+            row.push(self.parse_expr_or_default()?);
             while self.is_op(",") {
                 self.advance();
-                row.push(self.parse_insert_value()?);
+                row.push(self.parse_expr_or_default()?);
             }
         }
         self.expect_op(")")?;
         Ok(row)
-    }
-
-    /// Parses one `INSERT` value: either a bare `DEFAULT` keyword (meaning
-    /// "this column's declared default", represented by the dedicated
-    /// default node and restored as the bare keyword) or an arbitrary expression. A
-    /// `DEFAULT(col)` with
-    /// parens is a normal expression handled by `parse_expression`, NOT
-    /// intercepted here.
-    fn parse_insert_value(&mut self) -> PResult<Expr> {
-        self.parse_expr_or_default()
     }
 
     /// Parses Go `parseExprOrDefault` positions that this parser models:

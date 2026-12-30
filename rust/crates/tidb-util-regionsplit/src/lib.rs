@@ -181,7 +181,7 @@ impl SplitHandleCols {
         match self {
             Self::Int => Ok(RecordHandle::Int(row.first().map_or(0, int64_bits) as i64)),
             Self::Common(table) => match table
-                .common_handle_of_values(row, zone)
+                .common_handle_from_values(row, zone)
                 .map_err(encode_error)?
             {
                 tidb_table::tables::TableHandle::Common(bytes) => Ok(RecordHandle::Common(bytes)),

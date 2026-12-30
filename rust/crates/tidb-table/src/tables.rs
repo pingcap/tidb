@@ -2072,26 +2072,6 @@ impl TableCommon {
         &self.common_handle_prefix_lengths
     }
 
-    /// Encodes one complete clustered composite primary-key tuple as its
-    /// record handle.
-    ///
-    /// Index-join probes use this path because part of the tuple may come
-    /// from constants and the remainder from an outer row; routing the tuple
-    /// through the table's collation mode and `CommonHandle` padding keeps it
-    /// byte-identical to the handle created by an INSERT.
-    pub fn common_handle_of_values(
-        &self,
-        values: &[Datum],
-        zone: &SessionTimeZone,
-    ) -> Result<TableHandle, KvTableError> {
-        if self.common_handle_offsets.len() != values.len() {
-            return Err(KvTableError::Encode(
-                "a common handle probe does not cover every key column".to_owned(),
-            ));
-        }
-        self.common_handle_from_values(values, zone)
-    }
-
     /// Go `TableInfo.PKIsHandle` for one column: whether this offset IS the
     /// integer primary key that serves as the row handle, and so is
     /// addressable without an index of its own.

@@ -888,8 +888,8 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
             let [left, right] = edge.get_args() else {
                 return Err(PlanError::internal("join reorder dp: malformed eq edge"));
             };
-            let left_index = find_node_for_columns(&plans, &extract_columns(left))?;
-            let right_index = find_node_for_columns(&plans, &extract_columns(right))?;
+            let left_index = find_node_index_for_columns(&plans, &extract_columns(left))?;
+            let right_index = find_node_index_for_columns(&plans, &extract_columns(right))?;
             if left_index == right_index {
                 return Err(PlanError::internal(
                     "join reorder dp: eq edge doesn't connect two join-group nodes",
@@ -904,7 +904,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         for condition in self.info.other_conditions.clone() {
             let mut mask = 0_u64;
             for column in extract_columns(&condition) {
-                mask |= 1_u64 << find_node_for_column_nodes(&nodes, &column)?;
+                mask |= 1_u64 << find_node_index_in_group(nodes.iter().map(|node| &node.plan), &column)?;
             }
             non_equal.push((mask, condition));
         }
@@ -1507,45 +1507,40 @@ fn classify_conditions(
     }
 }
 
-fn find_node_for_columns(plans: &[LogicalPlan], columns: &[Column]) -> Result<usize, PlanError> {
-    let Some(first) = columns.first() else {
-        return Err(PlanError::internal(
-            "join reorder dp: eq edge has empty column list",
-        ));
-    };
-    let index = plans
-        .iter()
-        .position(|plan| plan.schema().is_some_and(|schema| schema.contains(first)))
-        .ok_or_else(|| PlanError::internal("unknown column in join reorder"))?;
-    if columns.iter().any(|column| {
-        !plans[index]
-            .schema()
-            .is_some_and(|schema| schema.contains(column))
-    }) {
-        return Err(PlanError::internal(
-            "join reorder: columns span multiple nodes",
-        ));
-    }
-    Ok(index)
-}
-
-fn find_node_for_column_nodes(
-    nodes: &[JoinReorderNode],
-    column: &Column,
-) -> Result<usize, PlanError> {
-    nodes
-        .iter()
-        .position(|node| {
-            node.plan
-                .schema()
-                .is_some_and(|schema| schema.contains(column))
-        })
-        .ok_or_else(|| PlanError::internal("unknown column in join reorder"))
-}
-
 /// Go `canReuseInjectedJoinExpr`.
 fn can_reuse_injected_join_expr(expression: &Expression) -> bool {
     !is_mutable_effects_expr(expression) && !check_non_deterministic(expression)
+}
+
+/// Go `findNodeIndexInGroup`.
+fn find_node_index_in_group<'a>(
+    mut group: impl Iterator<Item = &'a LogicalPlan>,
+    column: &Column,
+) -> Result<usize, PlanError> {
+    group
+        .position(|plan| plan.schema().is_some_and(|schema| schema.contains(column)))
+        .ok_or_else(|| err_unknown_join_column(&column.to_string(), "JOIN REORDER RULE"))
+}
+
+/// Go `findNodeIndexForColumns`: the one node that holds all of `columns`.
+fn find_node_index_for_columns(group: &[LogicalPlan], columns: &[Column]) -> Result<usize, PlanError> {
+    let Some(first) = columns.first() else {
+        return Err(err_unknown_join_column("empty column list", "JOIN REORDER RULE"));
+    };
+    let first_index = find_node_index_in_group(group.iter(), first)?;
+    for column in &columns[1..] {
+        if find_node_index_in_group(group.iter(), column)? != first_index {
+            return Err(err_unknown_join_column(
+                &column.to_string(),
+                "JOIN REORDER RULE: columns span multiple nodes",
+            ));
+        }
+    }
+    Ok(first_index)
+}
+
+fn err_unknown_join_column(column: &str, place: &str) -> PlanError {
+    PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[column.into(), place.into()]))
 }
 
 #[cfg(test)]

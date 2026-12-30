@@ -471,10 +471,10 @@ impl<'sql> Parser<'sql> {
             return self.parse_split_between();
         }
         self.advance();
-        let mut points = vec![self.parse_row_value()?];
+        let mut points = vec![self.parse_row_value(0)?];
         while self.is_op(",") {
             self.advance();
-            points.push(self.parse_row_value()?);
+            points.push(self.parse_row_value(0)?);
         }
         Ok(SplitOption::By(points))
     }
@@ -482,9 +482,9 @@ impl<'sql> Parser<'sql> {
     /// Go `SplitOptionBetween`.
     fn parse_split_between(&mut self) -> PResult<SplitOption> {
         self.expect_kw(kw::BETWEEN)?;
-        let lower = self.parse_row_value()?;
+        let lower = self.parse_row_value(0)?;
         self.expect_kw(kw::AND)?;
-        let upper = self.parse_row_value()?;
+        let upper = self.parse_row_value(0)?;
         self.expect_kw(kw::REGIONS)?;
         let regions = self.parse_int64_num()?;
         Ok(SplitOption::Between {
@@ -507,21 +507,6 @@ impl<'sql> Parser<'sql> {
             tidb_ast::SplitTarget::Table
         };
         Ok((target, self.parse_split_between()?))
-    }
-
-    /// Go `RowValue`: a parenthesized list of values, possibly empty.
-    pub(crate) fn parse_row_value(&mut self) -> PResult<Vec<tidb_ast::Expr>> {
-        self.expect_op("(")?;
-        let mut values = Vec::new();
-        if !self.is_op(")") {
-            values.push(self.parse_expr_or_default()?);
-            while self.is_op(",") {
-                self.advance();
-                values.push(self.parse_expr_or_default()?);
-            }
-        }
-        self.expect_op(")")?;
-        Ok(values)
     }
 
     /// Go `CreateViewSelectOpt`: the view query with its source text.

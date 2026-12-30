@@ -1893,7 +1893,7 @@ pub(super) fn collect_subqueries(expr: &Expr, out: &mut Vec<HeldSubquery>) -> Re
                 return true;
             }
             // An aggregate has no column yet where Go rewrites this form.
-            if super::aggregation::aggregate_anywhere(left) {
+            if super::aggregation::has_agg_flag(left) {
                 error = Some(PlanError::from(
                     tidb_plannererrors::ERR_INVALID_GROUP_FUNC_USE.gen_with_stack_by_args(&[]),
                 ));

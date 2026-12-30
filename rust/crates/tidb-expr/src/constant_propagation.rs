@@ -534,12 +534,6 @@ fn clone_join_keys(
         .collect()
 }
 
-fn expression_from_schema(expression: &Expression, schema: &Schema) -> bool {
-    extract_columns(expression)
-        .iter()
-        .all(|column| schema.contains(column))
-}
-
 fn outer_inner_columns<'a>(
     left: &'a Column,
     right: &'a Column,
@@ -837,7 +831,7 @@ fn propagate_outer_columns(
                 continue;
             };
             for (offset, condition) in original_join_conditions.iter().enumerate() {
-                if visited[offset] || !expression_from_schema(condition, &merged) {
+                if visited[offset] || !crate::expr_util::normal_form::expr_from_schema(condition, &merged) {
                     continue;
                 }
                 if let Some(derived) =
@@ -851,7 +845,7 @@ fn propagate_outer_columns(
                 }
             }
             for condition in filter_conditions {
-                if !expression_from_schema(condition, outer) {
+                if !crate::expr_util::normal_form::expr_from_schema(condition, outer) {
                     continue;
                 }
                 if let Some(derived) =

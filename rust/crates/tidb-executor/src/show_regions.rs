@@ -87,7 +87,8 @@ fn physical_ids(
     target: &Target<'_>,
     partitions: &[String],
 ) -> Result<(Vec<i64>, bool), DriverError> {
-    let Some(pi) = target.table.and_then(|table| table.read_meta().get_partition_info()) else {
+    let partitioned = target.table.and_then(|table| Some((table, table.read_meta().get_partition_info()?)));
+    let Some((table, pi)) = partitioned else {
         if !partitions.is_empty() {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
@@ -99,17 +100,7 @@ fn physical_ids(
     let definitions = pi.read().definitions.snapshot();
     let mut ids = Vec::new();
     for name in partitions {
-        let definition = definitions
-            .iter()
-            .find(|definition| definition.name.lowercase().go_equal_fold(&name.go_to_lower()))
-            .ok_or_else(|| {
-                DriverError::from(
-                    tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(
-                        &[name.go_to_lower().into(), target.name.clone().into()],
-                    ),
-                )
-            })?;
-        ids.push(definition.id);
+        ids.push(tidb_table::partition_routing::find_partition_by_name(&table.read_meta(), name)?);
     }
     if ids.is_empty() {
         ids = definitions
@@ -117,9 +108,7 @@ fn physical_ids(
             .map(|definition| definition.id)
             .collect();
     }
-    let has_global_index = target
-        .table
-        .is_some_and(|table| table.indexes().iter().any(|index| index.read().global));
+    let has_global_index = table.indexes().iter().any(|index| index.read().global);
     Ok((ids, has_global_index))
 }
 

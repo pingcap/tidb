@@ -109,7 +109,7 @@ pub fn get_string_from_constant(
     let Expression::Constant(_) = value else {
         return Err(ConstantReadError::NotAConstant);
     };
-    let datum = super::substitute::eval_once(value, ctx)?;
+    let datum = crate::eval_expression_once(value, ctx)?;
     if datum.is_null() {
         return Ok(None);
     }

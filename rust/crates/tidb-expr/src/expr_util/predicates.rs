@@ -285,7 +285,7 @@ pub fn get_uint64_from_constant(expr: &Expression, ctx: &dyn Columns) -> Option<
         let order = usize::try_from(marker.order).ok()?;
         ctx.param_value(order).ok()?
     } else if let Some(deferred) = constant.deferred_expr.as_deref() {
-        super::substitute::eval_once(deferred, ctx).ok()?
+        crate::eval_expression_once(deferred, ctx).ok()?
     } else {
         constant.value.clone()
     };

@@ -722,7 +722,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     // Go: a plain `errors.Errorf`, so 1105.
                     PlanError::internal(format!("Unknown column '{position}' in 'group statement'"))
                 })?;
-                if aggregate_anywhere(&field.expr) || has_window_flag(&field.expr) {
+                if has_agg_flag(&field.expr) || has_window_flag(&field.expr) {
                     let label = field
                         .alias
                         .clone()
@@ -786,7 +786,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     return true;
                 };
                 let field = &fields[index];
-                if aggregate_anywhere(&field.expr) {
+                if has_agg_flag(&field.expr) {
                     error = Some(PlanError::from(
                         tidb_plannererrors::ERR_ILLEGAL_REFERENCE
                             .gen_with_stack_by_args(&[
@@ -958,7 +958,7 @@ pub(super) fn column_paths_match(left: &[tidb_ast::Name], right: &[tidb_ast::Nam
 
 /// Go `ast.HasAggFlag`: an aggregate call in `expr`, outside any subquery.
 #[must_use]
-pub fn aggregate_anywhere(expr: &Expr) -> bool {
+pub fn has_agg_flag(expr: &Expr) -> bool {
     let mut found = false;
     walk_exprs(expr, &mut |node| {
         if is_aggregate_call(node) {

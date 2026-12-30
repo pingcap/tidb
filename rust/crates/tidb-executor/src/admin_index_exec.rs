@@ -128,7 +128,7 @@ impl HandleCols {
             };
         }
         let values: Vec<Datum> = self.common_positions.iter().map(|i| row[*i].clone()).collect();
-        table.common_handle_of_values(&values, zone).map_err(kv_error)
+        table.common_handle_from_values(&values, zone).map_err(kv_error)
     }
 }
 

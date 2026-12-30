@@ -496,7 +496,7 @@ impl<'sql> Parser<'sql> {
         let mut values = Vec::new();
         loop {
             self.expect_kw(kw::ROW)?;
-            values.push(self.parse_row_value()?);
+            values.push(self.parse_row_value(0)?);
             if !self.is_op(",") {
                 break;
             }

@@ -485,7 +485,7 @@ where
 impl GoTime {
     /// Go `time.UnixMilli`'s numeric instant constructor.
     #[must_use]
-    pub const fn from_unix_millis(unix_millis: i64) -> Self {
+    pub const fn from_unix_milli(unix_millis: i64) -> Self {
         Self {
             unix_millis,
             location: GoTimeLocation::Local,
@@ -496,7 +496,7 @@ impl GoTime {
     /// interpret the remaining physical component as Unix milliseconds.
     #[must_use]
     pub const fn from_tso(timestamp: u64) -> Self {
-        Self::from_unix_millis((timestamp >> 18) as i64)
+        Self::from_unix_milli((timestamp >> 18) as i64)
     }
 
     /// The exact Unix millisecond value accepted by Go `time.UnixMilli`.
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(GoTime::from_tso(1_u64 << 18).unix_milli(), 1);
         assert_eq!(GoTime::from_tso(u64::MAX).unix_milli(), (1_i64 << 46) - 1);
         assert!(GoTime::from_tso(u64::MAX).to_chrono_utc().is_some());
-        assert!(GoTime::from_unix_millis(i64::MAX).to_chrono_utc().is_none());
+        assert!(GoTime::from_unix_milli(i64::MAX).to_chrono_utc().is_none());
     }
 
     #[test]

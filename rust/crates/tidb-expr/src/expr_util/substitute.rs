@@ -541,7 +541,7 @@ pub fn substitute_cor_col_2_constant(
             if all_constant {
                 // Go evaluates the ORIGINAL `x`, not the rebuilt one: its
                 // arguments already answer from their bound values.
-                let value = eval_once(expr, ctx)?;
+                let value = crate::eval_expression_once(expr, ctx)?;
                 let mut constant = Constant::new(
                     value,
                     expr.static_type().cloned().unwrap_or_else(tiny_int_type),
@@ -835,17 +835,6 @@ impl std::fmt::Display for SubstituteError {
 }
 
 impl std::error::Error for SubstituteError {}
-
-/// Go `expr.Eval(ctx.GetEvalCtx(), chunk.Row{})`: evaluating against the empty
-/// row, which is what a wholly constant subtree needs.
-pub(super) fn eval_once(
-    expr: &Expression,
-    ctx: &dyn tidb_exprctx::context::Columns,
-) -> Result<Datum, EvalError> {
-    let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
-    chunk.set_num_virtual_rows(1);
-    expr.eval(ctx, chunk.get_row(0))
-}
 
 #[cfg(test)]
 mod native_cast_tests {
