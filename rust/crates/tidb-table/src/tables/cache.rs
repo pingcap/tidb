@@ -118,6 +118,36 @@ impl std::fmt::Debug for CachedTable {
     }
 }
 
+/// A handle that was taken, which goes back when this is dropped: Go's
+/// `defer c.PutStateRemoteHandle(handle)`. What its holder stores is stored
+/// before the next one takes it.
+struct TakenHandle<'a> {
+    table: &'a CachedTable,
+    handle: Option<Box<dyn super::state_remote::StateRemote>>,
+}
+
+impl std::ops::Deref for TakenHandle<'_> {
+    type Target = Box<dyn super::state_remote::StateRemote>;
+
+    fn deref(&self) -> &Self::Target {
+        self.handle.as_ref().expect("held until the drop")
+    }
+}
+
+impl std::ops::DerefMut for TakenHandle<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.handle.as_mut().expect("held until the drop")
+    }
+}
+
+impl Drop for TakenHandle<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.table.put_state_remote_handle(handle);
+        }
+    }
+}
+
 impl CachedTable {
     /// Go `newCachedTable`.
     #[must_use]
@@ -159,6 +189,11 @@ impl CachedTable {
     fn put_state_remote_handle(&self, handle: Box<dyn super::state_remote::StateRemote>) {
         *self.token.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
         self.token_returned.notify_one();
+    }
+
+    /// Go `defer c.PutStateRemoteHandle(handle)`.
+    fn put_when_done(&self, handle: Box<dyn super::state_remote::StateRemote>) -> TakenHandle<'_> {
+        TakenHandle { table: self, handle: Some(handle) }
     }
 
     fn load_cache_data(&self) -> Option<std::sync::Arc<CacheData>> {
@@ -249,15 +284,14 @@ impl CachedTable {
     /// Go `updateLockForRead`.
     fn update_lock_for_read_with(
         self: &std::sync::Arc<Self>,
-        mut handle: Box<dyn super::state_remote::StateRemote>,
+        handle: Box<dyn super::state_remote::StateRemote>,
         store: std::sync::Arc<dyn tidb_kv::kv_storage::Storage>,
         ts: u64,
         lease_duration: std::time::Duration,
     ) {
+        let mut handle = self.put_when_done(handle);
         let lease = super::state_remote::lease_from_ts(ts, lease_duration);
-        let locked = handle.lock_for_read(self.table_id, lease);
-        self.put_state_remote_handle(handle);
-        match locked {
+        match handle.lock_for_read(self.table_id, lease) {
             Err(error) => tracing::warn!(%error, "lock cached table for read"),
             Ok(true) => {
                 self.store_cache_data(CacheData {
@@ -331,28 +365,15 @@ impl CachedTable {
             TEST_MOCK_RENEW_LEASE_ABA2.recv();
             handle = self.take_state_remote_handle();
         }
-        self.renew_lease_with(handle, ts, data, lease_duration);
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2").is_some() {
-            TEST_MOCK_RENEW_LEASE_ABA2.send();
-        }
-    }
-
-    fn renew_lease_with(
-        &self,
-        mut handle: Box<dyn super::state_remote::StateRemote>,
-        ts: u64,
-        data: &CacheData,
-        lease_duration: std::time::Duration,
-    ) {
+        let mut handle = self.put_when_done(handle);
         let lease = super::state_remote::lease_from_ts(ts, lease_duration);
-        let renewed = handle.renew_read_lease(self.table_id, data.lease, lease);
-        self.put_state_remote_handle(handle);
-        match renewed {
+        match handle.renew_read_lease(self.table_id, data.lease, lease) {
             Err(error) => {
                 let error = tidb_terror::MysqlError::of_cause(&*error);
                 if !renew_is_retryable(&error) {
                     tracing::warn!(%error, "Renew read lease error");
                 }
+                return;
             }
             Ok(new_lease) if new_lease > 0 => self.store_cache_data(CacheData {
                 start: data.start,
@@ -360,6 +381,9 @@ impl CachedTable {
                 mem_buffer: data.mem_buffer.clone(),
             }),
             Ok(_) => {}
+        }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2").is_some() {
+            TEST_MOCK_RENEW_LEASE_ABA2.send();
         }
     }
 
@@ -408,10 +432,8 @@ impl CachedTable {
             super::state_remote::get_time_from_ts(old_lease)
                 + super::state_remote::duration_millis(CACHE_TABLE_WRITE_LEASE),
         );
-        let mut handle = self.take_state_remote_handle();
-        let renewed = handle.renew_write_lease(self.table_id, new_lease);
-        self.put_state_remote_handle(handle);
-        if renewed? {
+        let mut handle = self.put_when_done(self.take_state_remote_handle());
+        if handle.renew_write_lease(self.table_id, new_lease)? {
             lease.store(new_lease, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(())
@@ -419,10 +441,8 @@ impl CachedTable {
 
     /// Go `lockForWrite`.
     fn lock_for_write(&self) -> Result<u64, tidb_sqlexec::SqlExecError> {
-        let mut handle = self.take_state_remote_handle();
-        let locked = handle.lock_for_write(self.table_id, CACHE_TABLE_WRITE_LEASE);
-        self.put_state_remote_handle(handle);
-        locked
+        self.put_when_done(self.take_state_remote_handle())
+            .lock_for_write(self.table_id, CACHE_TABLE_WRITE_LEASE)
     }
 }
 
@@ -608,6 +628,37 @@ mod tests {
         wait_until(|| table.load_cache_data().is_some_and(|data| data.lease != lease));
         assert_eq!(remote.calls.lock().unwrap()[..], [format!("renew-read 42 {lease}")]);
         assert_eq!(table.load_cache_data().unwrap().lease, lease_from_ts(late, lease_duration));
+    }
+
+    /// Go returns the handle by `defer`, after it stored the cache data. A
+    /// reader that takes the handle in between finds no data and loads the
+    /// table a second time, which drops the rows of the first load.
+    #[test]
+    fn the_handle_comes_back_after_the_data_is_stored() {
+        let store: Arc<dyn tidb_kv::kv_storage::Storage> =
+            Arc::new(FakeStore(tidb_kv::storage::MemTableStorage::new()));
+        let lease_duration = Duration::from_secs(3);
+        let ts = 1000 << 18;
+        for renews in [false, true] {
+            let table = Arc::new(CachedTable::new(42));
+            let remote = FakeRemote { grant_read: true, ..FakeRemote::default() };
+            table.init(Box::new(remote.clone()));
+            // The data cannot be stored while this holds it.
+            let data = table.cache_data.lock().unwrap();
+            if renews {
+                let handle = table.take_state_remote_handle();
+                let (table, old) = (Arc::clone(&table), CacheData { start: 1, lease: ts, mem_buffer: None });
+                std::thread::spawn(move || table.renew_lease(handle, ts, &old, lease_duration));
+            } else {
+                table.update_lock_for_read(Arc::clone(&store), ts, lease_duration);
+            }
+            wait_until(|| remote.calls.lock().unwrap().len() == 1);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(table.take_state_remote_handle_no_wait().is_none(), "renews: {renews}");
+            drop(data);
+            drop(table.take_state_remote_handle());
+            assert!(table.load_cache_data().is_some(), "renews: {renews}");
+        }
     }
 
     /// Go `WriteLockAndKeepAlive`: the lease is published before `wg` is
