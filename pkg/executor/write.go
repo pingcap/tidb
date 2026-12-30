@@ -222,7 +222,7 @@ func updateRecord(
 		idxInCols := assign.Col.Index - offset
 		rawVal, err := assign.Expr.Eval(evalCtx, evalBuffer.ToRow())
 		if err == nil {
-			newData[idxInCols], err = table.CastValue(sctx, rawVal, assign.Col.ToInfo(), false, false)
+			newData[idxInCols], err = table.CastValue(sctx, rawVal, cols[idxInCols].ToInfo(), false, false)
 		}
 		evalBuffer.SetDatum(assign.Col.Index, newData[idxInCols])
 
