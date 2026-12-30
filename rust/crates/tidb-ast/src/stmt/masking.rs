@@ -15,8 +15,9 @@
 //! Typed payload and canonical restore for the grammar owned by Go's
 //! `ddl_masking_parser.go` source domain.
 
+use crate::util::write_name;
 use crate::util::restore_list;
-use crate::{util::back_quote, Expr};
+use crate::Expr;
 
 /// Whether the optional policy state was absent, `ENABLE`, or `DISABLE`.
 ///
@@ -188,11 +189,11 @@ impl CreateMaskingPolicyStmt {
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         out.push_str(" ON ");
         crate::select::restore_table_name(&self.table, out, context);
         out.push_str(" (");
-        out.push_str(&back_quote(&self.column));
+        write_name(out, &self.column);
         out.push_str(") AS ");
         self.expr.restore_into(out);
         restore_optional_restrict_and_state(out, self.restrict_ops, self.state);
@@ -210,34 +211,34 @@ impl AlterMaskingPolicyAction {
                 state,
             } => {
                 out.push_str("ADD MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(" ON (");
-                out.push_str(&back_quote(column));
+                write_name(out, column);
                 out.push_str(") AS ");
                 expr.restore_into(out);
                 restore_optional_restrict_and_state(out, *restrict_ops, *state);
             }
             Self::Enable(name) => {
                 out.push_str("ENABLE MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::Disable(name) => {
                 out.push_str("DISABLE MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::Drop(name) => {
                 out.push_str("DROP MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::ModifyExpression { name, expr } => {
                 out.push_str("MODIFY MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(" SET EXPRESSION = ");
                 expr.restore_into(out);
             }
             Self::ModifyRestrict { name, restrict_ops } => {
                 out.push_str("MODIFY MASKING POLICY ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(" SET ");
                 restrict_ops.restore_into(out, true);
             }

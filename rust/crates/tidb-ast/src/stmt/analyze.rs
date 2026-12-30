@@ -15,7 +15,7 @@
 //! `ANALYZE TABLE` payloads and restore translated from
 //! `pkg/parser/ast/stats.go`.
 
-use crate::util::{back_quote, restore_list};
+use crate::util::{restore_list, write_name};
 
 /// Go's `ANALYZE TABLE` AST payload.
 #[derive(Debug, Clone, PartialEq)]
@@ -131,7 +131,7 @@ impl AnalyzeTableStmt {
         restore_list(out, self.tables.iter(), ",", |out, table| crate::select::restore_table_name(table, out, context));
         if !self.partitions.is_empty() {
             out.push_str(" PARTITION ");
-            restore_list(out, self.partitions.iter(), ",", |out, partition| out.push_str(&back_quote(partition)));
+            restore_list(out, self.partitions.iter(), ",", |out, partition| write_name(out, partition));
         }
         match &self.target {
             AnalyzeTarget::Default => {}
@@ -139,21 +139,21 @@ impl AnalyzeTableStmt {
                 out.push_str(" INDEX");
                 if !indexes.is_empty() {
                     out.push(' ');
-                    restore_list(out, indexes.iter(), ",", |out, index| out.push_str(&back_quote(index)));
+                    restore_list(out, indexes.iter(), ",", |out, index| write_name(out, index));
                 }
             }
             AnalyzeTarget::AllColumns => out.push_str(" ALL COLUMNS"),
             AnalyzeTarget::PredicateColumns => out.push_str(" PREDICATE COLUMNS"),
             AnalyzeTarget::Columns(columns) => {
                 out.push_str(" COLUMNS ");
-                restore_list(out, columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
+                restore_list(out, columns.iter(), ",", |out, column| write_name(out, column));
             }
             AnalyzeTarget::Histogram { operation, columns } => {
                 out.push_str(match operation {
                     HistogramOperation::Update => " UPDATE HISTOGRAM ON ",
                     HistogramOperation::Drop => " DROP HISTOGRAM ON ",
                 });
-                restore_list(out, columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
+                restore_list(out, columns.iter(), ",", |out, column| write_name(out, column));
             }
         }
         if !self.options.is_empty() {

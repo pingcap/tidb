@@ -16,7 +16,7 @@
 //! a type tag, as Go's planner (`buildShow`, `buildShowSchema`) and executor
 //! (`ShowExec`) consume it.
 
-use crate::util::{back_quote, push_name_path, restore_list};
+use crate::util::{push_name_path, restore_list, write_name, write_string};
 use crate::{Expr, Limit, RestoreContext, UserSpec};
 
 
@@ -234,7 +234,7 @@ impl ShowStmt {
         }
         if !self.table_partitions.is_empty() {
             out.push_str(" PARTITION(");
-            restore_list(out, self.table_partitions.iter(), ", ", |out, partition| out.push_str(&back_quote(partition)));
+            restore_list(out, self.table_partitions.iter(), ", ", |out, partition| write_name(out, partition));
             out.push(')');
         }
     }
@@ -252,7 +252,7 @@ impl ShowStmt {
     fn restore_database_name_opt(&self, out: &mut String) {
         if !self.db_name.is_empty() {
             out.push_str(" IN ");
-            out.push_str(&back_quote(&self.db_name));
+            write_name(out, &self.db_name);
         }
     }
 
@@ -307,7 +307,7 @@ impl ShowStmt {
                 if self.if_not_exists {
                     out.push_str("IF NOT EXISTS ");
                 }
-                out.push_str(&back_quote(&self.db_name));
+                write_name(out, &self.db_name);
             }
             T::CreateSequence => {
                 out.push_str("CREATE SEQUENCE ");
@@ -315,19 +315,19 @@ impl ShowStmt {
             }
             T::CreatePlacementPolicy => {
                 out.push_str("CREATE PLACEMENT POLICY ");
-                out.push_str(&back_quote(&self.db_name));
+                write_name(out, &self.db_name);
             }
             T::CreateResourceGroup => {
                 out.push_str("CREATE RESOURCE GROUP ");
-                out.push_str(&back_quote(&self.resource_group_name));
+                write_name(out, &self.resource_group_name);
             }
             T::CreateAffinityTableGroup => {
                 out.push_str("CREATE AFFINITY TABLE GROUP ");
-                out.push_str(&back_quote(&self.affinity_table_group_name));
+                write_name(out, &self.affinity_table_group_name);
             }
             T::AffinityTableGroupStatus => {
                 out.push_str("AFFINITY TABLE GROUP STATUS ");
-                out.push_str(&back_quote(&self.affinity_table_group_name));
+                write_name(out, &self.affinity_table_group_name);
                 self.restore_like_or_where(out, context);
             }
             T::CreateUser => {
@@ -401,7 +401,7 @@ impl ShowStmt {
             T::Builtins => out.push_str("BUILTINS"),
             T::PlacementForDatabase => {
                 out.push_str("PLACEMENT FOR DATABASE ");
-                out.push_str(&back_quote(&self.db_name));
+                write_name(out, &self.db_name);
             }
             T::PlacementForTable => {
                 out.push_str("PLACEMENT FOR TABLE ");
@@ -411,7 +411,7 @@ impl ShowStmt {
                 out.push_str("PLACEMENT FOR TABLE ");
                 self.restore_table(out, context);
                 out.push_str(" PARTITION ");
-                out.push_str(&back_quote(&self.partition));
+                write_name(out, &self.partition);
             }
             T::ImportJobs => {
                 if self.import_job_raw {
@@ -431,9 +431,8 @@ impl ShowStmt {
                     self.restore_like_or_where(out, context);
                 } else {
                     // Go `ctx.WriteString`: a quoted, escaped literal.
-                    out.push_str("IMPORT GROUP '");
-                    out.push_str(&crate::util::double_quotes(&self.show_group_key));
-                    out.push('\'');
+                    out.push_str("IMPORT GROUP ");
+                    write_string(out, &self.show_group_key);
                 }
             }
             T::DistributionJobs => {
@@ -529,7 +528,7 @@ impl ShowStmt {
                         self.restore_table(out, context);
                         if !self.index_name.is_empty() {
                             out.push_str(" INDEX ");
-                            out.push_str(&back_quote(&self.index_name));
+                            write_name(out, &self.index_name);
                         }
                         out.push_str(" REGIONS");
                         self.restore_like_or_where(out, context);
@@ -548,17 +547,17 @@ impl ShowStmt {
                         out.push_str("PLACEMENT");
                         if !self.db_name.is_empty() {
                             out.push_str(" FOR DATABASE ");
-                            out.push_str(&back_quote(&self.db_name));
+                            write_name(out, &self.db_name);
                         } else if self.table.is_some() {
                             out.push_str(" FOR TABLE ");
                             self.restore_table(out, context);
                             if !self.partition.is_empty() {
                                 out.push_str(" PARTITION ");
-                                out.push_str(&back_quote(&self.partition));
+                                write_name(out, &self.partition);
                             }
                         } else if !self.partition.is_empty() {
                             out.push_str(" FOR PARTITION ");
-                            out.push_str(&back_quote(&self.partition));
+                            write_name(out, &self.partition);
                         }
                     }
                     T::PlacementLabels => out.push_str("PLACEMENT LABELS"),

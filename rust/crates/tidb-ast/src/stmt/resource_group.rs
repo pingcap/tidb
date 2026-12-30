@@ -15,7 +15,7 @@
 //! RESOURCE GROUP`, owned by Go's `ddl_resource_group_parser.go` source
 //! domain.
 
-use crate::util::{back_quote, double_quotes, restore_list};
+use crate::util::{restore_list, write_name, write_string};
 use crate::Expr;
 
 /// A `CREATE RESOURCE GROUP` statement.
@@ -201,7 +201,7 @@ impl CreateResourceGroupStmt {
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         restore_options(out, &self.options);
     }
 }
@@ -212,7 +212,7 @@ impl AlterResourceGroupStmt {
         if self.if_exists {
             out.push_str("IF EXISTS ");
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         restore_options(out, &self.options);
     }
 }
@@ -223,7 +223,7 @@ impl DropResourceGroupStmt {
         if self.if_exists {
             out.push_str("IF EXISTS ");
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
     }
 }
 
@@ -296,9 +296,8 @@ impl ResourceGroupRunawayRule {
     fn restore_into(&self, out: &mut String) {
         match self {
             Self::ExecElapsed(duration) => {
-                out.push_str("EXEC_ELAPSED = '");
-                out.push_str(&double_quotes(duration));
-                out.push('\'');
+                out.push_str("EXEC_ELAPSED = ");
+                write_string(out, duration);
             }
             Self::ProcessedKeys(keys) => {
                 out.push_str("PROCESSED_KEYS = ");
@@ -318,7 +317,7 @@ impl ResourceGroupRunawayActionOption {
         out.push_str(self.r#type.sql());
         if self.r#type == crate::RunawayActionType::SWITCH_GROUP {
             out.push('(');
-            out.push_str(&back_quote(&self.switch_group_name));
+            write_name(out, &self.switch_group_name);
             out.push(')');
         }
     }
@@ -330,9 +329,7 @@ impl ResourceGroupRunawayWatch {
         out.push_str(self.watch_type.sql());
         out.push_str(" DURATION = ");
         if let Some(duration) = &self.duration {
-            out.push('\'');
-            out.push_str(&double_quotes(duration));
-            out.push('\'');
+            write_string(out, duration);
         } else {
             out.push_str("UNLIMITED");
         }
@@ -358,7 +355,7 @@ impl DropQueryWatchStmt {
             QueryWatchRemoveTarget::ResourceGroup(name) if name.is_empty() => out.push('0'),
             QueryWatchRemoveTarget::ResourceGroup(name) => {
                 out.push_str("RESOURCE GROUP ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             QueryWatchRemoveTarget::ResourceGroupExpr(expr) => {
                 out.push_str("RESOURCE GROUP ");
@@ -373,7 +370,7 @@ impl QueryWatchOption {
         match self {
             Self::ResourceGroup(name) => {
                 out.push_str("RESOURCE GROUP ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::ResourceGroupExpr(expr) => {
                 out.push_str("RESOURCE GROUP ");
@@ -406,9 +403,8 @@ impl ResourceGroupBackgroundOption {
     fn restore_into(&self, out: &mut String) {
         match self {
             Self::TaskTypes(tasks) => {
-                out.push_str("TASK_TYPES = '");
-                out.push_str(&double_quotes(tasks));
-                out.push('\'');
+                out.push_str("TASK_TYPES = ");
+                write_string(out, tasks);
             }
             Self::UtilizationLimit(limit) => {
                 out.push_str("UTILIZATION_LIMIT = ");

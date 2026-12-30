@@ -318,7 +318,7 @@ impl Expr {
             // Go `VariableExpr.Restore`.
             Expr::UserVar(name) => {
                 out.push('@');
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Expr::SysVar { scope, name } => {
                 out.push_str("@@");
@@ -328,17 +328,17 @@ impl Expr {
                     Some(SysVarScope::Instance) => restore_keyword(out, "INSTANCE.", context),
                     None => {}
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Expr::Assign { name, value } => {
                 out.push('@');
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(":=");
                 value.restore_into_with_context(out, context);
             }
             // Go `UnaryOperationExpr.Restore`.
             Expr::Unary(op, e) => {
-                restore_op(out, *op, context);
+                op.restore(&mut context.writer(out));
                 e.restore_into_with_context(out, &context.restore_expr_with_unary_op_parent());
             }
             Expr::Binary(op, l, r) => restore_binary_operation_expr(*op, l, r, out, context),
@@ -408,14 +408,14 @@ impl Expr {
                 if context.flags().has_keyword_uppercase() {
                     out.push_str(name);
                 } else {
-                    out.push_str(&write_key_word(context, written.as_deref().unwrap_or(name)));
+                    restore_keyword(out, written.as_deref().unwrap_or(name), context);
                 }
                 out.push('(');
                 restore_aggregate_args(*distinct, args, out, context);
                 out.push(')');
             }
             Expr::GroupConcat { written, distinct, args, order_by, separator } => {
-                out.push_str(&write_key_word(context, written.as_deref().unwrap_or("GROUP_CONCAT")));
+                restore_keyword(out, written.as_deref().unwrap_or("GROUP_CONCAT"), context);
                 restore_group_concat_args(*distinct, args, order_by, separator, out, context);
             }
             Expr::Window { name, args, distinct, ignore_nulls, from_last, over } => {
@@ -516,7 +516,7 @@ fn restore_charset_string(charset: &str, value: &str, out: &mut String, context:
         // `pkg/ddl/add_column.go` restores a generated column's expression
         // with -- which is the spelling `SHOW CREATE TABLE` prints.
         out.push('_');
-        restore_charset_name(out, charset, context);
+        restore_keyword(out, charset, context);
     }
     restore_string(value, out);
 }
@@ -577,9 +577,9 @@ fn restore_func_call_expr(name: &str, args: &[Expr], out: &mut String, context: 
     // literal. Generic calls must stay quoted when restoring view
     // definitions."
     if name.eq_ignore_ascii_case("setval") && !matches!(args.first(), None | Some(Expr::TableName(_))) {
-        out.push_str(&back_quote(name));
+        write_name(out, name);
     } else {
-        out.push_str(&write_key_word(context, name));
+        restore_keyword(out, name, context);
     }
     out.push('(');
     restore_expr_list(args, ", ", out, context);
@@ -589,14 +589,14 @@ fn restore_func_call_expr(name: &str, args: &[Expr], out: &mut String, context: 
 /// Go `FuncCallExpr.Restore` of a `FuncCallExprTypeGeneric` call.
 fn restore_generic_func_call(schema: &str, name: &str, args: &[Expr], out: &mut String, context: &RestoreContext) {
     if !schema.is_empty() {
-        out.push_str(&back_quote(schema));
+        write_name(out, schema);
         out.push('.');
     }
     // Go `isInTokenMap`: a keyword in upper case is no name.
     if !name.contains(|c: char| c.is_ascii_lowercase()) && tidb_lexer::keyword_lookup(name).is_general() {
         restore_keyword(out, name, context);
     } else {
-        out.push_str(&back_quote(name));
+        write_name(out, name);
     }
     out.push('(');
     restore_expr_list(args, ", ", out, context);
@@ -749,7 +749,7 @@ fn restore_window_func_expr(
 ) {
     // Go `WindowFuncExpr.Restore` writes the name with
     // `WriteKeyWord`; the AST keeps it as written.
-    out.push_str(&write_key_word(context, name));
+    restore_keyword(out, name, context);
     out.push('(');
     restore_aggregate_args(distinct && !args.is_empty(), args, out, context);
     out.push(')');
@@ -763,7 +763,7 @@ fn restore_window_func_expr(
     match over {
         // Go restores a bare name without parentheses, so not as
         // `OVER (name)`.
-        WindowOver::Name(name) => out.push_str(&back_quote(name)),
+        WindowOver::Name(name) => write_name(out, name),
         WindowOver::Def(def) => {
             out.push('(');
             restore_window_def(def, out, context);
@@ -929,36 +929,15 @@ fn format_pattern_like_or_ilike_expr(
     }
 }
 
-/// Go `RestoreCtx.WriteKeyWord`: the text in the flagged case, or as it is
-/// when no keyword-case flag is set.
-pub(crate) fn write_key_word(context: &RestoreContext, text: &str) -> String {
-    if context.flags().has_keyword_uppercase() {
-        text.to_ascii_uppercase()
-    } else if context.flags().has_keyword_lowercase() {
-        text.to_ascii_lowercase()
-    } else {
-        text.to_owned()
-    }
-}
-
 /// Go `restoreBinaryOpWithSpacesAround`.
 fn restore_binary_op_with_spaces_around(out: &mut String, op: Op, context: &RestoreContext) {
     let spaces = context.flags().has_spaces_around_binary_operation() || op.is_keyword();
     if spaces {
         out.push(' ');
     }
-    restore_op(out, op, context);
+    op.restore(&mut context.writer(out));
     if spaces {
         out.push(' ');
-    }
-}
-
-/// Go `opcode.Op.Restore`.
-fn restore_op(out: &mut String, op: Op, context: &RestoreContext) {
-    if op.is_keyword() {
-        restore_keyword(out, op.literal(), context);
-    } else {
-        out.push_str(op.literal());
     }
 }
 

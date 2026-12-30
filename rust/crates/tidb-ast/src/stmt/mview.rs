@@ -16,20 +16,13 @@
 //! `CreateMaterializedViewStmt` .. `DropMaterializedViewLogStmt`, and
 //! `ast/misc.go`'s purge, cancel, refresh and compare statements).
 
-use crate::util::{back_quote, double_quotes, restore_list};
+use crate::util::{restore_list, write_name, write_string};
 use crate::{Expr, NodeBox, QueryStmt, TableOption};
-
-/// Writes Go's `ctx.WriteString`: a single-quoted, escaped string.
-fn push_string(out: &mut String, value: &str) {
-    out.push('\'');
-    out.push_str(&double_quotes(value));
-    out.push('\'');
-}
 
 /// Writes `(a, b)`, each name back-quoted.
 fn push_column_list(out: &mut String, cols: &[String]) {
     out.push('(');
-    restore_list(out, cols.iter(), ", ", |out, col| out.push_str(&back_quote(col)));
+    restore_list(out, cols.iter(), ", ", |out, col| write_name(out, col));
     out.push(')');
 }
 
@@ -115,7 +108,7 @@ impl CreateMaterializedViewStmt {
         push_column_list(out, &self.cols);
         if !self.comment.is_empty() {
             out.push_str(" COMMENT = ");
-            push_string(out, &self.comment);
+            write_string(out, &self.comment);
         }
         for option in &self.options {
             out.push(' ');
@@ -127,7 +120,7 @@ impl CreateMaterializedViewStmt {
         }
         if !self.attributes.is_empty() {
             out.push_str(" ATTRIBUTES = ");
-            push_string(out, &self.attributes);
+            write_string(out, &self.attributes);
         }
         out.push_str(" AS ");
         self.select.restore_into_with_context(out, context);
@@ -227,7 +220,7 @@ impl AlterMaterializedViewAction {
         match self {
             Self::Comment(comment) => {
                 out.push_str("COMMENT = ");
-                push_string(out, comment);
+                write_string(out, comment);
             }
             Self::Refresh(refresh) => {
                 out.push_str("REFRESH");
@@ -235,7 +228,7 @@ impl AlterMaterializedViewAction {
             }
             Self::Attributes(attributes) => {
                 out.push_str("ATTRIBUTES = ");
-                push_string(out, attributes);
+                write_string(out, attributes);
             }
         }
     }

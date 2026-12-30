@@ -18,7 +18,7 @@ use std::fs;
 use std::path::Path;
 
 use tidb_ast::RestoreContext;
-use tidb_parser_format::{CteRestorer, RestoreCtx, RestoreFlags, GO_SIMPLE_CASE_UNICODE_VERSION};
+use tidb_parser_format::{RestoreCtx, RestoreFlags, GO_SIMPLE_CASE_UNICODE_VERSION};
 
 #[test]
 fn original_test_restore_ctx_and_source_priority() {
@@ -177,49 +177,27 @@ fn original_test_restore_special_comment_and_error_semantics() {
 }
 
 #[test]
-fn restore_context_fields_and_keyword_helper_match_source_defaults() {
+fn keyword_helper_writes_without_a_comment_by_default() {
     let mut ctx = RestoreCtx::new(RestoreFlags::DEFAULT, String::new());
-    assert_eq!(ctx.default_db, "");
-    assert_eq!(ctx.parent_binary_op, 0);
-    assert_eq!(ctx.parent_binary_side, 0);
-    assert!(!ctx.in_unary_operation);
-    ctx.default_db = "test".to_owned();
-    ctx.parent_binary_op = 7;
-    ctx.parent_binary_side = 2;
-    ctx.in_unary_operation = true;
     ctx.write_keyword_with_special_comments("unused", "select");
     assert_eq!(ctx.into_inner(), "SELECT");
-
     assert_eq!(RestoreContext::default().flags(), RestoreFlags::DEFAULT);
 }
 
+/// Go `CTERestorer`: a name is visible in the scope that records it and in
+/// those nested in it.
 #[test]
 fn cte_scopes_restore_the_exact_visible_prefix() {
-    let mut restorer = CteRestorer::default();
-    assert!(!restorer.is_cte_table_name("outer"));
-    restorer.record_cte_name("outer");
-    {
-        let mut outer_scope = restorer.scope();
-        outer_scope.record_cte_name("inner");
-        outer_scope.record_cte_name("inner");
-        assert!(outer_scope.is_cte_table_name("outer"));
-        assert!(outer_scope.is_cte_table_name("inner"));
-        {
-            let mut nested_scope = outer_scope.scope();
-            nested_scope.record_cte_name("nested");
-            assert!(nested_scope.is_cte_table_name("nested"));
-        }
-        assert!(!outer_scope.is_cte_table_name("nested"));
-        assert_eq!(outer_scope.cte_names, ["outer", "inner", "inner"]);
-    }
-    assert_eq!(restorer.cte_names, ["outer"]);
-
-    let mut empty = CteRestorer::default();
-    {
-        let mut scope = empty.scope();
-        scope.record_cte_name("temporary");
-    }
-    assert!(empty.cte_names.is_empty());
+    let root = RestoreContext::default();
+    assert!(!root.is_cte_table_name("outer"));
+    let outer = root.with_cte("Outer");
+    let inner = outer.with_cte("inner").with_cte("inner");
+    assert!(inner.is_cte_table_name("OUTER") && inner.is_cte_table_name("inner"));
+    let nested = inner.with_cte("nested");
+    assert!(nested.is_cte_table_name("nested") && nested.is_cte_table_name("outer"));
+    assert!(!inner.is_cte_table_name("nested"));
+    assert!(outer.is_cte_table_name("outer") && !outer.is_cte_table_name("inner"));
+    assert!(!root.is_cte_table_name("outer"));
 }
 
 #[test]

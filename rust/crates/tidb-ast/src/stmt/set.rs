@@ -15,7 +15,7 @@
 //! SET payloads translated from
 //! `pkg/parser/set_explain_parser.go` and `pkg/parser/ast/misc.go`.
 
-use crate::util::{back_quote, double_quotes, redact_url, restore_list};
+use crate::util::{redact_url, restore_list, write_name, write_string};
 use crate::Expr;
 
 /// Go `ast.SetNames`: the [`VariableAssignment::name`] of a `SET NAMES`
@@ -108,7 +108,7 @@ impl VariableAssignment {
         } else if self.name == SET_CHARSET {
             out.push_str("CHARSET ");
         } else {
-            out.push_str(&back_quote(&self.name));
+            write_name(out, &self.name);
             out.push('=');
         }
         match &self.value {
@@ -141,7 +141,7 @@ pub struct SetResourceGroupStmt {
 impl SetResourceGroupStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("SET RESOURCE GROUP ");
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
     }
 }
 
@@ -154,9 +154,8 @@ pub struct SetSessionStatesStmt {
 
 impl SetSessionStatesStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str("SET SESSION_STATES '");
-        out.push_str(&double_quotes(&self.session_states));
-        out.push('\'');
+        out.push_str("SET SESSION_STATES ");
+        write_string(out, &self.session_states);
     }
 }
 

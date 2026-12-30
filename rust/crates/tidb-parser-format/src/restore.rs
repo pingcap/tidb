@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt::{self, Write};
-use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Deref, DerefMut, Not};
+use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 
 use tidb_mysql::{to_lowercase_cow, to_uppercase_cow};
 
@@ -244,77 +244,14 @@ pub trait RestoreWriter: Write {}
 
 impl<T: Write + ?Sized> RestoreWriter for T {}
 
-/// CTE-name state shared while restoring nested `WITH` clauses.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CteRestorer {
-    /// Lowercase CTE names visible in the current restore scope.
-    pub cte_names: Vec<String>,
-}
-
-impl CteRestorer {
-    /// Returns whether `name_lowercase` is a visible CTE name.
-    pub fn is_cte_table_name(&self, name_lowercase: &str) -> bool {
-        self.cte_names.iter().any(|name| name == name_lowercase)
-    }
-
-    /// Records one lowercase CTE name in the current scope.
-    pub fn record_cte_name(&mut self, name_lowercase: impl Into<String>) {
-        self.cte_names.push(name_lowercase.into());
-    }
-
-    /// Opens a nested CTE scope. Dropping the returned guard restores exactly
-    /// the name count visible before the scope was opened.
-    pub fn scope(&mut self) -> CteScope<'_> {
-        let retained = self.cte_names.len();
-        CteScope {
-            restorer: self,
-            retained,
-        }
-    }
-}
-
-/// RAII guard implementing the source `RestoreCTEFunc` scope contract.
-pub struct CteScope<'a> {
-    restorer: &'a mut CteRestorer,
-    retained: usize,
-}
-
-impl Deref for CteScope<'_> {
-    type Target = CteRestorer;
-
-    fn deref(&self) -> &Self::Target {
-        self.restorer
-    }
-}
-
-impl DerefMut for CteScope<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.restorer
-    }
-}
-
-impl Drop for CteScope<'_> {
-    fn drop(&mut self) {
-        self.restorer.cte_names.truncate(self.retained);
-    }
-}
-
-/// Writer-bound restore context matching the source `RestoreCtx` fields.
+/// The writing half of Go's `RestoreCtx`. Its other fields (default database,
+/// parent operator, CTE names) scope a syntax tree's restore and live in
+/// `tidb_ast::RestoreContext`.
 pub struct RestoreCtx<W> {
     /// Active source restore flags.
     pub flags: RestoreFlags,
     /// Destination for restored fragments.
     pub writer: W,
-    /// Default database used by restore callers.
-    pub default_db: String,
-    /// Parent binary opcode; zero means no parent.
-    pub parent_binary_op: i32,
-    /// Side of the parent binary operation.
-    pub parent_binary_side: i32,
-    /// Whether the current expression is a unary operand.
-    pub in_unary_operation: bool,
-    /// CTE names visible to the current restore operation.
-    pub cte_restorer: CteRestorer,
 }
 
 impl<W: RestoreWriter> RestoreCtx<W> {
@@ -323,11 +260,6 @@ impl<W: RestoreWriter> RestoreCtx<W> {
         Self {
             flags,
             writer,
-            default_db: String::new(),
-            parent_binary_op: 0,
-            parent_binary_side: 0,
-            in_unary_operation: false,
-            cte_restorer: CteRestorer::default(),
         }
     }
 

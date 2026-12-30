@@ -15,7 +15,7 @@
 //! Shared `CREATE`/`ALTER TABLE` column-definition AST and restore boundary.
 
 use crate::util::restore_list;
-use crate::util::{back_quote, double_quotes, escape_string_literal};
+use crate::util::{escape_string_literal, write_name, write_string};
 use crate::{Expr, PrimaryKeyType, RestoreContext};
 use super::field_type::{ColumnTypeArg, RestoreMember};
 
@@ -75,7 +75,7 @@ impl ColumnDef {
         context: &RestoreContext,
         member: &mut RestoreMember<'_>,
     ) {
-        restore_list(out, self.qualifier.iter() .map(crate::Name::as_str) .chain(std::iter::once(self.name.as_str())), ".", |out, part| out.push_str(&back_quote(part)));
+        restore_list(out, self.qualifier.iter() .map(crate::Name::as_str) .chain(std::iter::once(self.name.as_str())), ".", |out, part| write_name(out, part));
         out.push(' ');
         self.ty.restore_into(out, member);
         for opt in &self.options {
@@ -379,9 +379,8 @@ impl ColumnOption {
             }
             ColumnOption::AutoRandom(option) => restore_auto_random(out, option),
             ColumnOption::SecondaryEngineAttribute(value) => {
-                out.push_str("SECONDARY_ENGINE_ATTRIBUTE = '");
-                out.push_str(&double_quotes(value));
-                out.push('\'');
+                out.push_str("SECONDARY_ENGINE_ATTRIBUTE = ");
+                write_string(out, value);
             }
             ColumnOption::Srid(srid) => {
                 out.push_str("SRID ");

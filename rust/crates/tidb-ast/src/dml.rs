@@ -14,7 +14,7 @@
 //! `INSERT`/`UPDATE`/`DELETE` statements and their restore.
 
 use crate::select::restore_partition_clause;
-use crate::util::{back_quote, double_quotes, push_name_path, redact_url, restore_list};
+use crate::util::{push_name_path, redact_url, restore_list, write_name, write_string};
 use crate::{
     ColumnOrUserVar, Expr, Hint, Join, Limit, LoadDataOption, OrderItem, QueryStmt, RestoreContext,
     SelectField, TableRef, WithClause,
@@ -48,9 +48,8 @@ impl DistributeTableStmt {
             if !value.is_empty() {
                 out.push(' ');
                 out.push_str(name);
-                out.push_str(" = '");
-                out.push_str(&double_quotes(value));
-                out.push('\'');
+                out.push_str(" = ");
+                write_string(out, value);
             }
         }
     }
@@ -238,14 +237,10 @@ impl ImportIntoStmt {
                 // `ImportIntoStmt.Path` is restored with Go's raw
                 // `WriteString` path, unlike a normal expression string
                 // literal (which gains `_UTF8MB4`).
-                out.push('\'');
-                out.push_str(&double_quotes(path));
-                out.push('\'');
+                write_string(out, path);
                 if let Some(format) = format {
                     out.push_str(" FORMAT ");
-                    out.push('\'');
-                    out.push_str(&double_quotes(format));
-                    out.push('\'');
+                    write_string(out, format);
                 }
             }
             ImportSource::Select(query) => query.restore_into(out),
@@ -503,10 +498,10 @@ fn restore_target_list(out: &mut String, targets: &[crate::NamePath], context: &
 fn restore_insert_tail(statement: &InsertStmt, out: &mut String, context: &RestoreContext) {
     if let Some(alias) = &statement.row_alias {
         out.push_str(" AS ");
-        out.push_str(&back_quote(alias));
+        write_name(out, alias);
         if !statement.column_aliases.is_empty() {
             out.push('(');
-            restore_list(out, statement.column_aliases.iter(), ", ", |out, column| out.push_str(&back_quote(column)));
+            restore_list(out, statement.column_aliases.iter(), ", ", |out, column| write_name(out, column));
             out.push(')');
         }
     }

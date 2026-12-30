@@ -15,6 +15,7 @@
 //! `PLAN REPLAYER`, mirroring Go's `PlanReplayerStmt` in
 //! `pkg/parser/ast/misc.go`.
 
+use crate::util::write_string;
 use crate::util::restore_list;
 use super::*;
 
@@ -67,9 +68,8 @@ impl PlanReplayerStmt {
     pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         match self {
             Self::Load(file) => {
-                out.push_str("PLAN REPLAYER LOAD '");
-                out.push_str(&double_quotes(file));
-                out.push('\'');
+                out.push_str("PLAN REPLAYER LOAD ");
+                write_string(out, file);
             }
             Self::Capture {
                 remove,
@@ -80,11 +80,9 @@ impl PlanReplayerStmt {
                 if *remove {
                     out.push_str("REMOVE ");
                 }
-                out.push('\'');
-                out.push_str(&double_quotes(sql_digest));
-                out.push_str("' '");
-                out.push_str(&double_quotes(plan_digest));
-                out.push('\'');
+                write_string(out, sql_digest);
+                out.push(' ');
+                write_string(out, plan_digest);
             }
             Self::Dump {
                 historical_stats,
@@ -113,16 +111,12 @@ impl PlanReplayerTarget {
         match self {
             Self::Statement(statement) => statement.restore_into_with_context(out, context),
             Self::File(file) => {
-                out.push('\'');
-                out.push_str(&double_quotes(file));
-                out.push('\'');
+                write_string(out, file);
             }
             Self::Statements(statements) => {
                 out.push('(');
                 restore_list(out, statements.iter(), ", ", |out, statement| {
-                    out.push('\'');
-                    out.push_str(&double_quotes(statement));
-                    out.push('\'');
+                    write_string(out, statement);
                 });
                 out.push(')');
             }

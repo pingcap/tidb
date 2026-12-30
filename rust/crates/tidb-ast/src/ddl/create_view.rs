@@ -14,8 +14,8 @@
 
 //! The source-owned `CREATE VIEW` AST and canonical restore boundary.
 
+use crate::util::write_name;
 use crate::util::restore_list;
-use crate::util::back_quote;
 use crate::{QueryStmt, ViewAlgorithm, ViewCheckOption, ViewSecurity};
 
 /// A `CREATE [OR REPLACE] [ALGORITHM = ...] VIEW` definition.
@@ -65,10 +65,10 @@ impl CreateViewStmt {
         if self.definer.current_user {
             out.push_str("CURRENT_USER");
         } else {
-            out.push_str(&back_quote(&self.definer.user));
+            write_name(out, &self.definer.user);
             if !self.definer.host.is_empty() {
                 out.push('@');
-                out.push_str(&back_quote(&self.definer.host));
+                write_name(out, &self.definer.host);
             }
         }
         out.push_str(" SQL SECURITY ");
@@ -77,7 +77,7 @@ impl CreateViewStmt {
         crate::select::restore_table_name(&self.name, out, context);
         if !self.columns.is_empty() {
             out.push_str(" (");
-            restore_list(out, self.columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
+            restore_list(out, self.columns.iter(), ",", |out, column| write_name(out, column));
             out.push(')');
         }
         out.push_str(" AS ");
@@ -115,7 +115,7 @@ impl AlterViewStmt {
         crate::select::restore_table_name(&self.name, out, context);
         if !self.columns.is_empty() {
             out.push_str(" (");
-            restore_list(out, self.columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
+            restore_list(out, self.columns.iter(), ",", |out, column| write_name(out, column));
             out.push(')');
         }
         out.push_str(" AS ");

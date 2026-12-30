@@ -16,7 +16,7 @@
 
 #![allow(missing_docs)]
 
-use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
+use crate::util::{push_name_path, restore_list, write_name, write_string};
 use crate::{Expr, Stmt};
 
 /// `TRACE [FORMAT = ... | PLAN [TARGET = ...]] statement`.
@@ -155,14 +155,14 @@ impl TraceStmt {
         if self.trace_plan {
             out.push_str("PLAN ");
             if !self.trace_plan_target.is_empty() {
-                out.push_str("TARGET = '");
-                out.push_str(&double_quotes(&self.trace_plan_target));
-                out.push_str("' ");
+                out.push_str("TARGET = ");
+                write_string(out, &self.trace_plan_target);
+                out.push_str(" ");
             }
         } else if self.format != "row" {
-            out.push_str("FORMAT = '");
-            out.push_str(&double_quotes(&self.format));
-            out.push_str("' ");
+            out.push_str("FORMAT = ");
+            write_string(out, &self.format);
+            out.push_str(" ");
         }
         self.statement.restore_into_with_context(out, context);
     }
@@ -170,18 +170,17 @@ impl TraceStmt {
 
 impl ExplainForStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str("EXPLAIN FORMAT = '");
-        out.push_str(&double_quotes(&self.format));
-        out.push_str("' FOR CONNECTION ");
+        out.push_str("EXPLAIN FORMAT = ");
+        write_string(out, &self.format);
+        out.push_str(" FOR CONNECTION ");
         out.push_str(&self.connection_id.to_string());
     }
 }
 
 impl BinlogStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str("BINLOG '");
-        out.push_str(&double_quotes(&self.value));
-        out.push('\'');
+        out.push_str("BINLOG ");
+        write_string(out, &self.value);
     }
 }
 
@@ -209,9 +208,7 @@ impl SetConfigStmt {
             SetConfigTarget::Component(component) if component.is_empty() => out.push_str("''"),
             SetConfigTarget::Component(component) => out.push_str(&component.to_ascii_uppercase()),
             SetConfigTarget::Instance(instance) => {
-                out.push('\'');
-                out.push_str(&double_quotes(instance));
-                out.push('\'');
+                write_string(out, instance);
             }
         }
         out.push(' ');
@@ -236,16 +233,14 @@ impl RecommendIndexStmt {
             Self::Run { sql, options } => {
                 out.push_str(" RUN");
                 if let Some(sql) = sql {
-                    out.push_str(" FOR '");
-                    out.push_str(&double_quotes(sql));
-                    out.push('\'');
+                    out.push_str(" FOR ");
+                    write_string(out, sql);
                 }
                 restore_recommend_options(out, " WITH ", options);
             }
             Self::ReturnResult { sql, options } => {
-                out.push_str(" RETURN RESULT FOR '");
-                out.push_str(&double_quotes(sql));
-                out.push('\'');
+                out.push_str(" RETURN RESULT FOR ");
+                write_string(out, sql);
                 restore_recommend_options(out, " WITH ", options);
             }
             Self::ShowOption => out.push_str(" SHOW OPTION"),
@@ -270,7 +265,7 @@ impl CreateStatisticsStmt {
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         out.push_str(match self.stats_type {
             ExtendedStatsType::Cardinality => " (CARDINALITY) ON ",
             ExtendedStatsType::Dependency => " (DEPENDENCY) ON ",
@@ -289,9 +284,8 @@ impl ServerControlStmt {
             Self::Shutdown => out.push_str("SHUTDOWN"),
             Self::Restart => out.push_str("RESTART"),
             Self::Help(topic) => {
-                out.push_str("HELP '");
-                out.push_str(&double_quotes(topic));
-                out.push('\'');
+                out.push_str("HELP ");
+                write_string(out, topic);
             }
         }
     }
@@ -322,9 +316,8 @@ impl CalibrateResourceStmt {
                     expr.restore_into(out);
                 }
                 CalibrateResourceOption::DurationString(value) => {
-                    out.push_str("DURATION '");
-                    out.push_str(&double_quotes(value));
-                    out.push('\'');
+                    out.push_str("DURATION ");
+                    write_string(out, value);
                 }
                 CalibrateResourceOption::DurationInterval { value, unit } => {
                     out.push_str("DURATION INTERVAL ");

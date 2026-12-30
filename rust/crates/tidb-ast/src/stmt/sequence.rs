@@ -19,7 +19,7 @@
 //! keeping those leaves here preserves source ownership even though only the
 //! three sequence statements mutate sequence metadata.
 
-use crate::util::back_quote;
+use crate::util::write_name;
 use crate::{PlacementOption, PlacementRestoreMode, TableOption};
 
 /// A `CREATE SEQUENCE [IF NOT EXISTS] name [options...]` statement.
@@ -244,7 +244,7 @@ pub struct AlterRangeStmt {
 impl AlterRangeStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("ALTER RANGE ");
-        out.push_str(&back_quote(&self.range_name));
+        write_name(out, &self.range_name);
         if let Some(placement) = &self.placement {
             out.push(' ');
             placement.restore_into(out, PlacementRestoreMode::Default);

@@ -15,6 +15,7 @@
 //! `LOAD STATS` and `DROP STATS`, mirroring Go's `LoadStatsStmt` and
 //! `DropStatsStmt` in `pkg/parser/ast/misc.go`.
 
+use crate::util::write_string;
 use crate::util::restore_list;
 use super::*;
 
@@ -49,7 +50,7 @@ impl DropStatsStmt {
         }
         if !self.partitions.is_empty() {
             out.push_str(" PARTITION ");
-            restore_list(out, self.partitions.iter(), ",", |out, partition| out.push_str(&crate::util::back_quote(partition)));
+            restore_list(out, self.partitions.iter(), ",", |out, partition| write_name(out, partition));
         }
     }
 }
@@ -59,9 +60,7 @@ impl LoadStatsStmt {
         out.push_str("LOAD STATS ");
         // Go's `LoadStatsStmt.Restore` uses `WriteString`, unlike ordinary
         // scalar string expressions which use `_UTF8MB4` under default flags.
-        out.push('\'');
-        out.push_str(&double_quotes(&self.path));
-        out.push('\'');
+        write_string(out, &self.path);
     }
 }
 

@@ -15,7 +15,7 @@
 //! Typed payload and canonical restore for `CREATE`, `DROP` and `ADMIN REPAIR
 //! AFFINITY TABLE GROUP` (Go `ast/ddl.go` and `ast/misc.go`).
 
-use crate::util::back_quote;
+use crate::util::write_name;
 use crate::RestoreContext;
 
 /// Go `tidb.FeatureIDAffinityTableGroup`.
@@ -66,7 +66,7 @@ impl CreateAffinityTableGroupStmt {
             if self.if_not_exists {
                 out.push_str("IF NOT EXISTS ");
             }
-            out.push_str(&back_quote(&self.group_name));
+            write_name(out, &self.group_name);
             out.push_str(&format!(" PARTITIONS {}", self.partitions));
             if let Some(member_slots) = self.member_slots {
                 out.push_str(&format!(" MEMBER_SLOTS = {member_slots}"));
@@ -92,7 +92,7 @@ impl DropAffinityTableGroupStmt {
             if self.if_exists {
                 out.push_str("IF EXISTS ");
             }
-            out.push_str(&back_quote(&self.group_name));
+            write_name(out, &self.group_name);
         });
     }
 }
@@ -111,7 +111,7 @@ pub struct RepairAffinityTableGroupStmt {
 impl RepairAffinityTableGroupStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("ADMIN REPAIR AFFINITY TABLE GROUP ");
-        out.push_str(&back_quote(&self.group_name));
+        write_name(out, &self.group_name);
         if self.force {
             out.push_str(" FORCE");
         }

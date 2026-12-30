@@ -14,7 +14,7 @@
 
 //! `LOAD DATA` payloads translated from `pkg/parser/ast/dml.go`.
 
-use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
+use crate::util::{push_name_path, restore_list, write_name, write_string};
 use crate::{Assignment, Expr, OnDuplicateKeyHandlingType};
 
 /// A target-column or source user-variable in a file-load mapping.
@@ -36,7 +36,7 @@ impl ColumnOrUserVar {
             Self::Column(name) => push_name_path(out, name),
             Self::UserVar(name) => {
                 out.push('@');
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
         }
     }
@@ -98,22 +98,22 @@ impl LoadDataFields {
         out.push_str(" FIELDS");
         if let Some(value) = &self.terminated {
             out.push_str(" TERMINATED BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
         }
         if let Some(value) = &self.enclosed {
             if self.optionally_enclosed {
                 out.push_str(" OPTIONALLY");
             }
             out.push_str(" ENCLOSED BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
         }
         if let Some(value) = &self.escaped {
             out.push_str(" ESCAPED BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
         }
         if let Some(value) = &self.defined_null_by {
             out.push_str(" DEFINED NULL BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
             if self.null_optionally_enclosed {
                 out.push_str(" OPTIONALLY ENCLOSED");
             }
@@ -138,11 +138,11 @@ impl LoadDataLines {
         out.push_str(" LINES");
         if let Some(value) = &self.starting {
             out.push_str(" STARTING BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
         }
         if let Some(value) = &self.terminated {
             out.push_str(" TERMINATED BY ");
-            restore_load_string(out, value);
+            write_string(out, value);
         }
     }
 }
@@ -193,10 +193,10 @@ impl LoadDataStmt {
             out.push_str("LOCAL ");
         }
         out.push_str("INFILE ");
-        restore_load_string(out, &self.path);
+        write_string(out, &self.path);
         if let Some(format) = &self.format {
             out.push_str(" FORMAT ");
-            restore_load_string(out, format);
+            write_string(out, format);
         }
         match self.on_duplicate {
             OnDuplicateKeyHandlingType::Error => {}
@@ -236,12 +236,6 @@ impl LoadDataStmt {
             });
         }
     }
-}
-
-fn restore_load_string(out: &mut String, value: &str) {
-    out.push('\'');
-    out.push_str(&double_quotes(value));
-    out.push('\'');
 }
 
 crate::visitable!(enum ColumnOrUserVar {

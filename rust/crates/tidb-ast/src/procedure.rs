@@ -14,7 +14,7 @@
 
 //! Stored-procedure AST transcreated from `pkg/parser/ast/procedure.go`.
 
-use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
+use crate::util::{push_name_path, restore_list, write_name, write_string};
 use crate::{ColumnType, Expr, Stmt};
 
 /// A stored-procedure parameter direction.
@@ -46,7 +46,7 @@ impl ProcedureParameter {
             ProcedureParameterMode::Out => " OUT ",
             ProcedureParameterMode::InOut => " INOUT ",
         });
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         out.push(' ');
         self.ty.restore_compact_into(out);
     }
@@ -81,9 +81,8 @@ impl ProcedureHandlerCondition {
         match self {
             Self::ErrorCode(code) => out.push_str(&code.to_string()),
             Self::SqlState(state) => {
-                out.push_str("SQLSTATE '");
-                out.push_str(&double_quotes(state));
-                out.push('\'');
+                out.push_str("SQLSTATE ");
+                write_string(out, state);
             }
             Self::SqlWarning => out.push_str("SQLWARNING"),
             Self::NotFound => out.push_str("NOT FOUND"),
@@ -127,7 +126,7 @@ impl ProcedureDeclaration {
         out.push_str("DECLARE ");
         match self {
             Self::Variable { names, ty, default } => {
-                restore_list(out, names.iter(), ",", |out, name| out.push_str(&back_quote(name)));
+                restore_list(out, names.iter(), ",", |out, name| write_name(out, name));
                 out.push(' ');
                 ty.restore_compact_into(out);
                 if let Some(default) = default {
@@ -330,17 +329,15 @@ impl ProcedureStatement {
                 restore_list(out, variables.iter(), ", ", |out, variable| out.push_str(&variable.to_ascii_uppercase()));
             }
             Self::Label { name, statement } => {
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(": ");
                 statement.restore_into(out, context);
                 out.push(' ');
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::Jump { leave, name } => {
                 out.push_str(if *leave { "LEAVE " } else { "ITERATE " });
-                out.push('\'');
-                out.push_str(&double_quotes(name));
-                out.push('\'');
+                write_string(out, name);
             }
             Self::Sql(statement) => statement.restore_into_with_context(out, context),
         }

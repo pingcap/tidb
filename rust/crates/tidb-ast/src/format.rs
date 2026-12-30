@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use tidb_mysql::to_lowercase as identifier_to_lower;
-use tidb_parser_format::RestoreFlags;
+use tidb_parser_format::{RestoreCtx, RestoreFlags};
 
 /// The operator an expression restore is nested under (Go `RestoreCtx.
 /// ParentBinaryOp`), which decides whether a parenthesized child keeps its
@@ -257,6 +257,11 @@ impl RestoreContext {
         self.flags
     }
 
+    /// Go's `RestoreCtx` writing to `out` under these flags.
+    pub(crate) fn writer<'a>(&self, out: &'a mut String) -> RestoreCtx<&'a mut String> {
+        RestoreCtx::new(self.flags, out)
+    }
+
     /// Writes `write` plainly or inside the source special-comment envelope.
     pub fn write_with_tidb_special_comment(
         &self,
@@ -264,19 +269,10 @@ impl RestoreContext {
         feature_id: &str,
         write: impl FnOnce(&mut String),
     ) {
-        if self.flags.has_tidb_special_comment() {
-            out.push_str("/*T!");
-            if !feature_id.is_empty() {
-                out.push('[');
-                out.push_str(feature_id);
-                out.push(']');
-            }
-            out.push(' ');
-            write(out);
-            out.push_str(" */");
-        } else {
-            write(out);
-        }
+        let _: Result<(), std::convert::Infallible> = self.writer(out).write_with_special_comments(feature_id, |ctx| {
+            write(ctx.writer);
+            Ok(())
+        });
     }
 }
 

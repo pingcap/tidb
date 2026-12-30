@@ -20,16 +20,12 @@ use cast::restore_cast_type;
 use tidb_mysql::to_lowercase as identifier_to_lower;
 mod op;
 mod restore;
-pub(crate) use restore::write_key_word;
 
 pub use cast::*;
 pub use op::*;
 
 use crate::select::restore_window_def;
-use crate::util::{
-    back_quote, escape_string_literal, format_go_float, normalize_decimal, normalize_int,
-    push_back_quoted, push_name_path,
-};
+use crate::util::{escape_string_literal, format_go_float, normalize_decimal, normalize_int, push_name_path, write_name};
 use crate::{Op, OrderItem, QueryStmt, RestoreContext, RestoreFlags, WindowOver};
 
 /// Expression flag bits from `pkg/parser/ast/ast.go`.
@@ -1371,18 +1367,9 @@ impl Expr {
     }
 }
 
-fn restore_charset_name(out: &mut String, charset: &str, context: &RestoreContext) {
-    restore_keyword(out, charset, context);
-}
-
+/// Go `RestoreCtx.WriteKeyWord`.
 pub(crate) fn restore_keyword(out: &mut String, keyword: &str, context: &RestoreContext) {
-    let start = out.len();
-    out.push_str(keyword);
-    if context.flags().has_keyword_uppercase() {
-        out[start..].make_ascii_uppercase();
-    } else if context.flags().has_keyword_lowercase() {
-        out[start..].make_ascii_lowercase();
-    }
+    context.writer(out).write_keyword(keyword);
 }
 
 fn format_expr_list(exprs: &[Expr], out: &mut String, separator: &str) {
@@ -1459,9 +1446,9 @@ pub(crate) fn restore_path_with_context<S: AsRef<str>>(path: &[S], out: &mut Str
         [_, _, _] if without_schema && without_table => &path[2..],
         [_, _, _] if without_schema => &path[1..],
         [schema, _, column] if without_table => {
-            push_back_quoted(out, schema.as_ref());
+            write_name(out, schema.as_ref());
             out.push('.');
-            push_back_quoted(out, column.as_ref());
+            write_name(out, column.as_ref());
             return;
         }
         _ => path,

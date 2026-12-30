@@ -14,7 +14,7 @@
 //! `CREATE`/`ALTER`/`RENAME`/`DROP TABLE` statements and their restore.
 
 use crate::expr::restore_keyword;
-use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
+use crate::util::{push_name_path, restore_list, write_name, write_string};
 use crate::{CiString, Expr, RestoreContext};
 use serde::{Deserialize, Serialize};
 
@@ -340,7 +340,7 @@ impl DropIndexStmt {
                 out.push_str("IF EXISTS ");
             });
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         out.push_str(" ON ");
         crate::select::restore_table_name(&self.table, out, context);
         if self.online != IndexOnlineDdl::default() {
@@ -464,10 +464,10 @@ impl IndexPart {
                 parsers,
             } => {
                 for part in qualifier {
-                    out.push_str(&back_quote(part));
+                    write_name(out, part);
                     out.push('.');
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 if let Some(prefix_len) = prefix_len.filter(|prefix_len| *prefix_len > 0) {
                     out.push('(');
                     out.push_str(&prefix_len.to_string());
@@ -528,7 +528,7 @@ impl CreateIndexStmt {
                 out.push_str("IF NOT EXISTS ");
             });
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         out.push_str(" ON ");
         crate::select::restore_table_name(&self.table, out, context);
         out.push(' ');
@@ -627,7 +627,7 @@ impl SplitTarget {
             Self::PrimaryKey => out.push_str("PRIMARY KEY "),
             Self::Index(name) => {
                 out.push_str("INDEX ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push(' ');
             }
         }
@@ -668,12 +668,12 @@ impl SplitRegionStmt {
         crate::select::restore_table_name(&self.table, out, context);
         if !self.partitions.is_empty() {
             out.push_str(" PARTITION(");
-            restore_list(out, self.partitions.iter(), ", ", |out, partition| out.push_str(&back_quote(partition)));
+            restore_list(out, self.partitions.iter(), ", ", |out, partition| write_name(out, partition));
             out.push(')');
         }
         if let Some(index) = &self.index {
             out.push_str(" INDEX ");
-            out.push_str(&back_quote(index));
+            write_name(out, index);
         }
         out.push(' ');
         self.option.restore_into(out);
@@ -794,9 +794,7 @@ impl AttributesSpec {
         out.push_str("ATTRIBUTES=");
         match &self.attributes {
             Some(attributes) => {
-                out.push('\'');
-                out.push_str(&double_quotes(attributes));
-                out.push('\'');
+                write_string(out, attributes);
             }
             None => out.push_str("DEFAULT"),
         }
@@ -843,9 +841,7 @@ impl StatsOptionsSpec {
         out.push_str("STATS_OPTIONS=");
         match &self.options {
             Some(options) => {
-                out.push('\'');
-                out.push_str(&double_quotes(options));
-                out.push('\'');
+                write_string(out, options);
             }
             None => out.push_str("DEFAULT"),
         }
@@ -1005,15 +1001,15 @@ impl AlterTableAction {
                         out.push_str("IF EXISTS ");
                     });
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             AlterTableAction::DropForeignKey(action) => {
                 out.push_str("DROP FOREIGN KEY ");
-                out.push_str(&back_quote(&action.name));
+                write_name(out, &action.name);
             }
             AlterTableAction::DropCheck(action) => {
                 out.push_str("DROP CHECK ");
-                out.push_str(&back_quote(&action.name));
+                write_name(out, &action.name);
             }
             AlterTableAction::Lock(action) => {
                 out.push_str("LOCK = ");
@@ -1021,13 +1017,13 @@ impl AlterTableAction {
             }
             AlterTableAction::AlterIndexVisibility(action) => {
                 out.push_str("ALTER INDEX ");
-                out.push_str(&back_quote(&action.name));
+                write_name(out, &action.name);
                 out.push(' ');
                 out.push_str(action.visibility.sql());
             }
             AlterTableAction::AlterCheck(action) => {
                 out.push_str("ALTER CHECK ");
-                out.push_str(&back_quote(&action.name));
+                write_name(out, &action.name);
                 out.push_str(if action.enforced {
                     " ENFORCED"
                 } else {
@@ -1051,15 +1047,15 @@ impl AlterTableAction {
             }
             AlterTableAction::RenameIndex(action) => {
                 out.push_str("RENAME INDEX ");
-                out.push_str(&back_quote(&action.from));
+                write_name(out, &action.from);
                 out.push_str(" TO ");
-                out.push_str(&back_quote(&action.to));
+                write_name(out, &action.to);
             }
             AlterTableAction::RenameColumn(action) => {
                 out.push_str("RENAME COLUMN ");
-                out.push_str(&back_quote(&action.from));
+                write_name(out, &action.from);
                 out.push_str(" TO ");
-                out.push_str(&back_quote(&action.to));
+                write_name(out, &action.to);
             }
             AlterTableAction::ModifyColumn {
                 if_exists,
@@ -1207,7 +1203,7 @@ impl AlterTableAction {
                 if *if_not_exists {
                     out.push_str("IF NOT EXISTS ");
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push(' ');
                 out.push_str(match stats_type {
                     crate::ExtendedStatsType::Cardinality => "CARDINALITY(",
@@ -1222,7 +1218,7 @@ impl AlterTableAction {
                 if *if_exists {
                     out.push_str("IF EXISTS ");
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             AlterTableAction::WithValidation => out.push_str("WITH VALIDATION"),
             AlterTableAction::WithoutValidation => out.push_str("WITHOUT VALIDATION"),
@@ -1248,9 +1244,7 @@ impl AlterTableAction {
                 if !labels.is_empty() {
                     out.push_str(" LOCATION LABELS ");
                     restore_list(out, labels.iter(), ", ", |out, label| {
-                        out.push('\'');
-                        out.push_str(&double_quotes(label));
-                        out.push('\'');
+                        write_string(out, label);
                     });
                 }
             }
@@ -1548,7 +1542,7 @@ impl CompactTableStmt {
         out.push_str(" COMPACT");
         if !self.partition_names.is_empty() {
             out.push_str(" PARTITION ");
-            restore_list(out, self.partition_names.iter(), ",", |out, partition| out.push_str(&back_quote(partition)));
+            restore_list(out, self.partition_names.iter(), ",", |out, partition| write_name(out, partition));
         }
         match self.replica_kind {
             CompactReplicaKind::All => {}

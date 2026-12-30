@@ -1,6 +1,6 @@
 use crate::util::restore_list;
 use crate::{
-    util::{back_quote, double_quotes},
+    util::{write_name, write_string},
     BeginStmt, CompletionType, Expr, PrepareSource, SetResourceGroupStmt, SetSessionStatesStmt,
     SetStmt, UserSpec,
 };
@@ -69,7 +69,7 @@ impl SessionStmt {
         match self {
             Self::Use(db) => {
                 out.push_str("USE ");
-                out.push_str(&back_quote(db));
+                write_name(out, db);
             }
             Self::Set(set) => set.restore_into(out, context),
             Self::SetPassword(set_password) => set_password.restore_into(out),
@@ -79,7 +79,7 @@ impl SessionStmt {
             Self::SetSessionStates(set_session_states) => set_session_states.restore_into(out),
             Self::Prepare { name, source } => {
                 out.push_str("PREPARE ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 out.push_str(" FROM ");
                 match source {
                     PrepareSource::Sql(sql) => {
@@ -87,19 +87,17 @@ impl SessionStmt {
                         if sql.is_empty() {
                             crate::format::note_restore_error("An error occurred while restore PrepareStmt");
                         }
-                        out.push('\'');
-                        out.push_str(&double_quotes(sql));
-                        out.push('\'');
+                        write_string(out, sql);
                     }
                     PrepareSource::Var(name) => {
                         out.push('@');
-                        out.push_str(&back_quote(name));
+                        write_name(out, name);
                     }
                 }
             }
             Self::Execute { name, using } => {
                 out.push_str("EXECUTE ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 if !using.is_empty() {
                     out.push_str(" USING ");
                     restore_list(out, using.iter(), ",", |out, expression| expression.restore_into_with_context(out, context));
@@ -107,7 +105,7 @@ impl SessionStmt {
             }
             Self::Deallocate(name) => {
                 out.push_str("DEALLOCATE PREPARE ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::Begin(begin) => begin.restore_into(out),
             Self::Commit(completion) => {
@@ -153,10 +151,10 @@ pub struct RoleIdentity {
 
 impl RoleIdentity {
     pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str(&back_quote(&self.role));
+        write_name(out, &self.role);
         if !self.host.is_empty() {
             out.push('@');
-            out.push_str(&back_quote(&self.host));
+            write_name(out, &self.host);
         }
     }
 }
@@ -268,9 +266,8 @@ impl SetPasswordStmt {
             out.push_str(" FOR ");
             user.restore_into(out);
         }
-        out.push_str("='");
-        out.push_str(&double_quotes(&self.password));
-        out.push('\'');
+        out.push_str("=");
+        write_string(out, &self.password);
         if self.retain_current_password {
             out.push_str(" RETAIN CURRENT PASSWORD");
         }

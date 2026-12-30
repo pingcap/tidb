@@ -14,10 +14,11 @@
 
 //! Partition payloads shared by `CREATE TABLE` and `ALTER TABLE`.
 
+use crate::util::{write_name, write_string};
 use crate::util::restore_list;
 use crate::{NodeBox, PartitionType};
 
-use super::{back_quote, push_name_path, Expr, TableOption};
+use super::{push_name_path, Expr, TableOption};
 
 /// Every `ALTER TABLE` partition action belongs to this envelope. The outer
 /// DDL action therefore has one stable ownership boundary while the exact Go
@@ -146,13 +147,11 @@ pub(super) fn restore_alter_action(
             attributes,
         } => {
             out.push_str("PARTITION ");
-            out.push_str(&back_quote(partition));
+            write_name(out, partition);
             out.push_str(" ATTRIBUTES=");
             match attributes {
                 Some(attributes) => {
-                    out.push('\'');
-                    out.push_str(&super::double_quotes(attributes));
-                    out.push('\'');
+                    write_string(out, attributes);
                 }
                 None => out.push_str("DEFAULT"),
             }
@@ -172,7 +171,7 @@ pub(super) fn restore_alter_action(
             let plain_context = context.without_flags(crate::RestoreFlags::TIDB_SPECIAL_COMMENT);
             context.write_with_tidb_special_comment(out, "placement", |out| {
                 out.push_str("PARTITION ");
-                out.push_str(&back_quote(partition));
+                write_name(out, partition);
                 // Go writes the space even when no option follows.
                 out.push(' ');
                 restore_list(out, options.iter(), " ", |out, option| option.restore_into_with_context(out, &plain_context));
@@ -211,7 +210,7 @@ pub(super) fn restore_alter_action(
             with_validation,
         } => {
             out.push_str("EXCHANGE PARTITION ");
-            out.push_str(&back_quote(partition));
+            write_name(out, partition);
             out.push_str(" WITH TABLE ");
             crate::select::restore_table_name(table, out, context);
             if !with_validation {
@@ -357,7 +356,7 @@ impl PartitionMaintenanceOp {
 }
 
 pub(super) fn push_partition_names(out: &mut String, names: &[String]) {
-    restore_list(out, names.iter(), ",", |out, name| out.push_str(&back_quote(name)));
+    restore_list(out, names.iter(), ",", |out, name| write_name(out, name));
 }
 
 /// The two payload forms carried by Go's `AlterTableAddPartitions` AST.
@@ -464,7 +463,7 @@ pub struct SubPartitionDefinition {
 impl PartitionDefinition {
     fn restore_into_with_context(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("PARTITION ");
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         self.clause.restore_into(out);
         for option in &self.options {
             out.push(' ');
@@ -481,7 +480,7 @@ impl PartitionDefinition {
 impl SubPartitionDefinition {
     fn restore_into_with_context(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("SUBPARTITION ");
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         for option in &self.options {
             out.push(' ');
             option.restore_into_with_context(out, context);
@@ -526,7 +525,7 @@ impl TablePartitioning {
         if !self.update_indexes.is_empty() {
             out.push_str(" UPDATE INDEXES (");
             restore_list(out, self.update_indexes.iter(), ",", |out, update| {
-                out.push_str(&back_quote(&update.name));
+                write_name(out, &update.name);
                 out.push_str(if update.global { " GLOBAL" } else { " LOCAL" });
             });
             out.push(')');

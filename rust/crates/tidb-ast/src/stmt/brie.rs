@@ -14,7 +14,7 @@
 
 //! Backup/restore AST transcreated from `pkg/parser/ast/misc.go`'s BRIE nodes.
 
-use crate::util::{back_quote, double_quotes, redact_url, restore_list};
+use crate::util::{redact_url, restore_list, write_name, write_string};
 
 /// Backup/restore operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,9 +113,7 @@ impl BrieOption {
         out.push_str(" = ");
         match &self.value {
             BrieOptionValue::String(value) => {
-                out.push('\'');
-                out.push_str(&double_quotes(value));
-                out.push('\'');
+                write_string(out, value);
             }
             BrieOptionValue::Unsigned(value) => out.push_str(&value.to_string()),
             BrieOptionValue::Level(level) => out.push_str(match level {
@@ -163,17 +161,16 @@ impl BrieStmt {
                     crate::select::restore_table_names(&self.tables, out, context);
                 } else if !self.schemas.is_empty() {
                     out.push_str(" DATABASE ");
-                    restore_list(out, self.schemas.iter(), ", ", |out, schema| out.push_str(&back_quote(schema)));
+                    restore_list(out, self.schemas.iter(), ", ", |out, schema| write_name(out, schema));
                 } else {
                     out.push_str(" DATABASE *");
                 }
                 out.push_str(if self.kind == BrieKind::Backup {
-                    " TO '"
+                    " TO "
                 } else {
-                    " FROM '"
+                    " FROM "
                 });
-                out.push_str(&double_quotes(&self.storage));
-                out.push('\'');
+                write_string(out, &self.storage);
             }
             BrieKind::CancelJob | BrieKind::ShowJob | BrieKind::ShowQuery => {
                 out.push(' ');
@@ -207,9 +204,7 @@ impl BrieStmt {
 
 fn push_storage(out: &mut String, separator: &str, storage: &str) {
     out.push_str(separator);
-    out.push('\'');
-    out.push_str(&double_quotes(storage));
-    out.push('\'');
+    write_string(out, storage);
 }
 
 crate::visitable!(leaf BrieKind);

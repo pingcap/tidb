@@ -108,20 +108,32 @@ pub(crate) fn restore_list<T>(
 /// (`RestoreNameBackQuotes`).
 pub fn back_quote(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 2);
-    push_back_quoted(&mut out, name);
+    write_name(&mut out, name);
     out
 }
 
-pub(crate) fn push_back_quoted(out: &mut String, name: &str) {
-    out.push('`');
-    let mut rest = name;
-    while let Some(at) = rest.find('`') {
+/// Go `RestoreCtx.WriteName` under `RestoreNameBackQuotes`, which every
+/// restore of a whole statement sets.
+pub(crate) fn write_name(out: &mut String, name: &str) {
+    write_quoted(out, name, '`');
+}
+
+/// Go `RestoreCtx.WriteString` under `RestoreStringSingleQuotes`, which every
+/// restore of a whole statement sets: a backslash stays as it is.
+pub(crate) fn write_string(out: &mut String, value: &str) {
+    write_quoted(out, value, '\'');
+}
+
+fn write_quoted(out: &mut String, text: &str, quote: char) {
+    out.push(quote);
+    let mut rest = text;
+    while let Some(at) = rest.find(quote) {
         out.push_str(&rest[..=at]);
-        out.push('`');
+        out.push(quote);
         rest = &rest[at + 1..];
     }
     out.push_str(rest);
-    out.push('`');
+    out.push(quote);
 }
 
 /// Go `ast.RedactedValue`: replaces a secret in redacted output.
@@ -338,6 +350,6 @@ pub fn push_name_path<S: AsRef<str>>(out: &mut String, path: &[S]) {
         if i > 0 {
             out.push('.');
         }
-        push_back_quoted(out, part.as_ref());
+        write_name(out, part.as_ref());
     }
 }

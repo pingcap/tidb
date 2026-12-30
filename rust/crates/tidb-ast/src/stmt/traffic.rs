@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use tidb_mysql::to_lowercase as identifier_to_lower;
 
-use crate::util::{back_quote, double_quotes, redact_url, restore_list};
+use crate::util::{redact_url, restore_list, write_name, write_string};
 
 /// A traffic-capture, traffic-replay, or traffic-job command.
 ///
@@ -74,7 +74,7 @@ impl TrafficStmt {
         match self {
             Self::Capture { dir, options } => {
                 out.push_str("TRAFFIC CAPTURE TO ");
-                push_plain_string(out, dir);
+                write_string(out, dir);
                 for option in options {
                     out.push(' ');
                     option.restore_into(out);
@@ -82,7 +82,7 @@ impl TrafficStmt {
             }
             Self::Replay { dir, options } => {
                 out.push_str("TRAFFIC REPLAY FROM ");
-                push_plain_string(out, dir);
+                write_string(out, dir);
                 for option in options {
                     out.push(' ');
                     option.restore_into(out);
@@ -126,11 +126,11 @@ impl TrafficCaptureOption {
         match self {
             Self::Duration(value) => {
                 out.push_str("DURATION = ");
-                push_plain_string(out, value);
+                write_string(out, value);
             }
             Self::EncryptionMethod(value) => {
                 out.push_str("ENCRYPTION_METHOD = ");
-                push_plain_string(out, value);
+                write_string(out, value);
             }
             Self::Compress(value) => {
                 out.push_str("COMPRESS = ");
@@ -145,11 +145,11 @@ impl TrafficReplayOption {
         match self {
             Self::User(value) => {
                 out.push_str("USER = ");
-                push_plain_string(out, value);
+                write_string(out, value);
             }
             Self::Password(value) => {
                 out.push_str("PASSWORD = ");
-                push_plain_string(out, value);
+                write_string(out, value);
             }
             Self::Speed(value) => {
                 out.push_str("SPEED = ");
@@ -282,24 +282,18 @@ impl StatsObject {
         match self {
             Self::Table { database, table } => {
                 if let Some(database) = database {
-                    out.push_str(&back_quote(database));
+                    write_name(out, database);
                     out.push('.');
                 }
-                out.push_str(&back_quote(table));
+                write_name(out, table);
             }
             Self::Database(database) => {
-                out.push_str(&back_quote(database));
+                write_name(out, database);
                 out.push_str(".*");
             }
             Self::Global => out.push_str("*.*"),
         }
     }
-}
-
-fn push_plain_string(out: &mut String, value: &str) {
-    out.push('\'');
-    out.push_str(&double_quotes(value));
-    out.push('\'');
 }
 
 crate::visitable!(enum TrafficStmt {

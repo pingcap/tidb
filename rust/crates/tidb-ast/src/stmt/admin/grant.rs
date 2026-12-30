@@ -161,15 +161,15 @@ impl GrantLevel {
             Self::Global => out.push_str("*.*"),
             Self::Database(None) => out.push('*'),
             Self::Database(Some(database)) => {
-                out.push_str(&crate::util::back_quote(database));
+                write_name(out, database);
                 out.push_str(".*");
             }
             Self::Table { database, table } => {
                 if let Some(database) = database {
-                    out.push_str(&crate::util::back_quote(database));
+                    write_name(out, database);
                     out.push('.');
                 }
-                out.push_str(&crate::util::back_quote(table));
+                write_name(out, table);
             }
         }
     }

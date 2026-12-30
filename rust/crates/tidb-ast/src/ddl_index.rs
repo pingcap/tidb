@@ -18,10 +18,7 @@
 
 use crate::{AlgorithmType, IndexType, LockType, PrimaryKeyType, ReferOptionType};
 
-use super::{
-    back_quote, double_quotes, push_index_parts,  Expr, IndexPart,
-    RestoreContext, SplitOption,
-};
+use super::{push_index_parts, Expr, IndexPart, RestoreContext, SplitOption, write_name, write_string};
 
 const FEATURE_CLUSTERED_INDEX: &str = "clustered_index";
 const FEATURE_GLOBAL_INDEX: &str = "global_index";
@@ -278,9 +275,8 @@ impl IndexOptions {
             .filter(|comment| !comment.is_empty())
         {
             push_separator(out);
-            out.push_str("COMMENT '");
-            out.push_str(&double_quotes(comment));
-            out.push('\'');
+            out.push_str("COMMENT ");
+            write_string(out, comment);
         }
         if self.global {
             push_separator(out);
@@ -309,9 +305,8 @@ impl IndexOptions {
             .filter(|attribute| !attribute.is_empty())
         {
             push_separator(out);
-            out.push_str("SECONDARY_ENGINE_ATTRIBUTE = '");
-            out.push_str(&double_quotes(attribute));
-            out.push('\'');
+            out.push_str("SECONDARY_ENGINE_ATTRIBUTE = ");
+            write_string(out, attribute);
         }
         if let Some(condition) = &self.condition {
             push_separator(out);
@@ -447,7 +442,7 @@ impl IndexConstraintDefinition {
         }
         if let Some(name) = &self.name {
             out.push(' ');
-            out.push_str(&back_quote(name));
+            write_name(out, name);
         } else if self.is_empty_index {
             out.push(' ');
         }
@@ -571,7 +566,7 @@ impl ForeignKeyConstraintDefinition {
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         out.push_str("CONSTRAINT ");
         if let Some(name) = self.name.as_ref().filter(|name| !name.is_empty()) {
-            out.push_str(&back_quote(name));
+            write_name(out, name);
             out.push(' ');
         }
         out.push_str("FOREIGN KEY ");

@@ -25,7 +25,8 @@ pub use set_opr::*;
 pub use table_ref::*;
 pub use window::*;
 
-use crate::util::{back_quote, double_quotes, restore_list};
+use crate::expr::restore_keyword;
+use crate::util::{restore_list, write_name, write_string};
 use crate::{
     Expr, LoadDataFields, LoadDataLines, NodeText, QueryStmt, RestoreContext,
 };
@@ -231,9 +232,8 @@ pub struct SelectIntoOption {
 
 impl SelectIntoOption {
     fn restore_into(&self, out: &mut String) {
-        out.push_str("INTO OUTFILE '");
-        out.push_str(&double_quotes(&self.file_name));
-        out.push('\'');
+        out.push_str("INTO OUTFILE ");
+        write_string(out, &self.file_name);
         self.fields.restore_into(out);
         self.lines.restore_into(out);
     }
@@ -367,7 +367,7 @@ impl SelectStmt {
             out.push_str(" WINDOW ");
             restore_list(out, self.windows.iter(), ",", |out, (name, def)| {
                 if !name.is_empty() {
-                    out.push_str(&back_quote(name));
+                    write_name(out, name);
                     out.push_str(" AS ");
                 }
                 out.push('(');
@@ -443,22 +443,22 @@ fn restore_lock(out: &mut String, lock: &Option<SelectLock>, context: &RestoreCo
     let Some(lock) = lock else { return };
     // Go `SelectStmt.Restore`: the clause is `WriteKeyWord` text in Go's own
     // spelling (`for update`, `OF`, `nowait`), cased only by a keyword flag.
-    let keyword = |text: &str| crate::expr::write_key_word(context, text);
     out.push(' ');
-    out.push_str(&keyword(match lock.kind {
+    let kind = match lock.kind {
         LockKind::Update => "for update",
         LockKind::Share => "for share",
-    }));
+    };
+    restore_keyword(out, kind, context);
     if !lock.of.is_empty() {
-        out.push_str(&keyword(" OF "));
+        restore_keyword(out, " OF ", context);
         crate::select::restore_table_names(&lock.of, out, context);
     }
     match lock.wait {
         LockWait::Default => {}
-        LockWait::NoWait => out.push_str(&keyword(" nowait")),
-        LockWait::SkipLocked => out.push_str(&keyword(" skip locked")),
+        LockWait::NoWait => restore_keyword(out, " nowait", context),
+        LockWait::SkipLocked => restore_keyword(out, " skip locked", context),
         LockWait::Wait(seconds) => {
-            out.push_str(&keyword(" wait"));
+            restore_keyword(out, " wait", context);
             out.push(' ');
             out.push_str(&seconds.to_string());
         }
@@ -499,10 +499,10 @@ impl WithClause {
         }
         let mut scoped = context.clone();
         restore_list(out, self.ctes.iter(), ", ", |out, cte| {
-            out.push_str(&back_quote(&cte.name));
+            write_name(out, &cte.name);
             if !cte.columns.is_empty() {
                 out.push_str(" (");
-                restore_list(out, cte.columns.iter(), ", ", |out, col| out.push_str(&back_quote(col)));
+                restore_list(out, cte.columns.iter(), ", ", |out, col| write_name(out, col));
                 out.push(')');
             }
             out.push_str(" AS (");
@@ -853,7 +853,7 @@ impl SelectField {
         match self {
             SelectField::Wildcard(path) => {
                 for q in path {
-                    out.push_str(&back_quote(q));
+                    write_name(out, q);
                     out.push('.');
                 }
                 out.push('*');
@@ -870,7 +870,7 @@ impl SelectField {
                 // but restore collapses both to nothing).
                 if let Some(a) = alias.as_deref().filter(|a| !a.is_empty()) {
                     out.push_str(" AS ");
-                    out.push_str(&back_quote(a));
+                    write_name(out, a);
                 }
             }
         }
@@ -887,7 +887,7 @@ pub(crate) fn restore_partition_clause(out: &mut String, names: &[String]) {
         return;
     }
     out.push_str(" PARTITION(");
-    restore_list(out, names.iter(), ", ", |out, name| out.push_str(&back_quote(name)));
+    restore_list(out, names.iter(), ", ", |out, name| write_name(out, name));
     out.push(')');
 }
 

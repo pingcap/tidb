@@ -14,7 +14,7 @@
 
 //! User/security DDL payloads with source-fixed option ordering.
 
-use crate::util::{back_quote, double_quotes, restore_list};
+use crate::util::{restore_list, write_name, write_string};
 
 /// A user/role account identity or the `CURRENT_USER` pseudo-user.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,9 +32,9 @@ impl UserSpec {
         if self.current_user {
             out.push_str("CURRENT_USER");
         } else {
-            out.push_str(&back_quote(&self.user));
+            write_name(out, &self.user);
             out.push('@');
-            out.push_str(&back_quote(&self.host));
+            write_name(out, &self.host);
         }
     }
 }
@@ -57,16 +57,14 @@ impl CreateUserAuth {
     fn restore_into(&self, out: &mut String) {
         match self {
             Self::By(password) => {
-                out.push_str("IDENTIFIED BY '");
-                out.push_str(&double_quotes(password));
-                out.push('\'');
+                out.push_str("IDENTIFIED BY ");
+                write_string(out, password);
             }
             Self::With { plugin, credential } => {
                 out.push_str("IDENTIFIED");
                 if !plugin.is_empty() {
-                    out.push_str(" WITH '");
-                    out.push_str(&double_quotes(plugin));
-                    out.push('\'');
+                    out.push_str(" WITH ");
+                    write_string(out, plugin);
                 }
                 if let Some(credential) = credential {
                     credential.restore_into(out);
@@ -87,15 +85,12 @@ pub enum CreateUserCredential {
 
 impl CreateUserCredential {
     fn restore_into(&self, out: &mut String) {
-        match self {
-            Self::By(_) => out.push_str(" BY '"),
-            Self::As(_) => out.push_str(" AS '"),
-        }
-        let value = match self {
-            Self::By(value) | Self::As(value) => value,
+        let (keyword, value) = match self {
+            Self::By(value) => (" BY ", value),
+            Self::As(value) => (" AS ", value),
         };
-        out.push_str(&double_quotes(value));
-        out.push('\'');
+        out.push_str(keyword);
+        write_string(out, value);
     }
 }
 
@@ -275,9 +270,7 @@ impl CreateUserCommentOrAttribute {
         let value = match self {
             Self::Comment(value) | Self::Attribute(value) => value,
         };
-        out.push('\'');
-        out.push_str(&double_quotes(value));
-        out.push('\'');
+        write_string(out, value);
     }
 }
 
@@ -321,9 +314,8 @@ impl AlterUserTlsOption {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str(self.name());
         if let Self::Cipher(value) | Self::Issuer(value) | Self::Subject(value) | Self::San(value) | Self::TokenIssuer(value) = self {
-            out.push_str(" '");
-            out.push_str(&double_quotes(value));
-            out.push('\'');
+            out.push_str(" ");
+            write_string(out, value);
         }
     }
 }
@@ -417,9 +409,8 @@ impl AlterUserStmt {
             out.push_str("IF EXISTS ");
         }
         if let Some(password) = &self.user_function_auth {
-            out.push_str("USER() IDENTIFIED BY '");
-            out.push_str(&crate::util::double_quotes(password));
-            out.push('\'');
+            out.push_str("USER() IDENTIFIED BY ");
+            write_string(out, password);
             if let Some(option) = self.user_function_dual_password {
                 out.push(' ');
                 option.restore_into(out);
@@ -453,7 +444,7 @@ impl AlterUserStmt {
         }
         if let Some(resource_group) = &self.resource_group {
             out.push_str(" RESOURCE GROUP ");
-            out.push_str(&crate::util::back_quote(resource_group));
+            write_name(out, resource_group);
         }
     }
 }

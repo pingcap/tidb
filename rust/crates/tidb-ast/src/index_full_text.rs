@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::{back_quote, double_quotes};
+use crate::util::{double_quotes, write_name};
 use crate::CiString;
 
 /// Full-text-parser-type values (Go `ast.FullTextParserType`, a string;
@@ -217,7 +217,7 @@ impl FullTextParserSpec {
     /// Go `FullTextParserSpec.Restore`.
     pub(crate) fn restore_into(&self, out: &mut String) {
         if self.parser_type == full_text_parser_type::INVALID && !self.parser_name.original().is_empty() {
-            out.push_str(&back_quote(self.parser_name.original()));
+            write_name(out, self.parser_name.original());
         } else {
             out.push_str(sql_name(&self.parser_type));
         }

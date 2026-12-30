@@ -17,6 +17,8 @@
 
 use crate::util::restore_list;
 use super::*;
+use crate::expr::restore_keyword;
+use crate::RestoreFlags;
 use std::sync::Arc;
 
 /// A statement's optimizer hints or their table arguments. Clones retain
@@ -368,60 +370,21 @@ pub enum LeadingElement {
     Group(Vec<LeadingElement>),
 }
 
-/// How Go's `RestoreCtx.WriteKeyWord` cases a keyword: `strings.ToUpper` /
-/// `strings.ToLower` under the keyword-case flags, as written otherwise.
-#[derive(Clone, Copy)]
-enum KeywordCase {
-    Upper,
-    Lower,
-    Written,
+fn restore_name(out: &mut String, name: &str, context: &RestoreContext) {
+    context.writer(out).write_name(name);
 }
 
-impl KeywordCase {
-    fn apply(self, keyword: &str) -> String {
-        match self {
-            Self::Upper => tidb_mysql::to_uppercase(keyword),
-            Self::Lower => tidb_mysql::to_lowercase(keyword),
-            Self::Written => keyword.to_owned(),
-        }
+/// `@qb `, when the hint names a query block.
+fn write_query_block(out: &mut String, qb_name: Option<&str>, context: &RestoreContext) {
+    if let Some(qb_name) = qb_name.filter(|name| !name.is_empty()) {
+        out.push('@');
+        restore_name(out, qb_name, context);
+        out.push(' ');
     }
 }
 
-/// How a hint's names and keywords restore.
-#[derive(Clone, Copy)]
-struct HintStyle {
-    keyword_case: KeywordCase,
-    back_quotes: bool,
-    schema_names: bool,
-}
-
-impl HintStyle {
-    const DEFAULT: Self = Self {
-        keyword_case: KeywordCase::Upper,
-        back_quotes: true,
-        schema_names: true,
-    };
-
-    fn write_name(self, out: &mut String, name: &str) {
-        if self.back_quotes {
-            out.push_str(&back_quote(name));
-        } else {
-            out.push_str(name);
-        }
-    }
-
-    /// `@qb `, when the hint names a query block.
-    fn write_query_block(self, out: &mut String, qb_name: Option<&str>) {
-        if let Some(qb_name) = qb_name.filter(|name| !name.is_empty()) {
-            out.push('@');
-            self.write_name(out, qb_name);
-            out.push(' ');
-        }
-    }
-}
-
-fn restore_hint_tables(out: &mut String, tables: &[HintTable], style: HintStyle) {
-    restore_list(out, tables.iter(), ", ", |out, table| table.restore_into(out, style));
+fn restore_hint_tables(out: &mut String, tables: &[HintTable], context: &RestoreContext) {
+    restore_list(out, tables.iter(), ", ", |out, table| table.restore_into(out, context));
 }
 
 /// Go `LeadingList.RestoreWithQB`: the hint's query block goes to the first
@@ -430,17 +393,17 @@ fn restore_with_qb(
     out: &mut String,
     elements: &[LeadingElement],
     mut qb_name: Option<&str>,
-    style: HintStyle,
+    context: &RestoreContext,
 ) {
     restore_list(out, elements.iter(), ", ", |out, element| {
         match element {
             LeadingElement::Table(table) => {
-                style.write_query_block(out, qb_name.take());
-                table.restore_into(out, style);
+                write_query_block(out, qb_name.take(), context);
+                table.restore_into(out, context);
             }
             LeadingElement::Group(group) => {
                 out.push('(');
-                restore_with_qb(out, group, qb_name.take(), style);
+                restore_with_qb(out, group, qb_name.take(), context);
                 out.push(')');
             }
         }
@@ -470,46 +433,12 @@ impl Hint {
     /// name keeps its written case and names are not back-quoted.
     pub fn restore_unflagged(&self) -> String {
         let mut out = String::new();
-        let style = HintStyle {
-            keyword_case: KeywordCase::Written,
-            back_quotes: false,
-            schema_names: true,
-        };
-        self.restore_into_styled(&mut out, self.written_name(), style);
+        self.restore_into_with_context(&mut out, &RestoreContext::new(RestoreFlags::from_bits(0)));
         out
     }
 
     pub(crate) fn restore_into(&self, out: &mut String) {
-        self.restore_into_styled(out, &self.name, HintStyle::DEFAULT);
-    }
-
-    /// Go `ctx.WriteKeyWord(n.HintName.String())`: the written name unless a
-    /// keyword-case flag recases it, as a binding's restore (no case flag)
-    /// keeps `use_index` lowercase.
-    pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
-        let flags = context.flags();
-        let case = if flags.has_keyword_uppercase() {
-            KeywordCase::Upper
-        } else if flags.has_keyword_lowercase() {
-            KeywordCase::Lower
-        } else {
-            KeywordCase::Written
-        };
-        let lowered;
-        let hint_name = match case {
-            KeywordCase::Upper => &self.name,
-            KeywordCase::Lower => {
-                lowered = tidb_mysql::to_lowercase(self.written_name());
-                &lowered
-            }
-            KeywordCase::Written => self.written_name(),
-        };
-        let style = HintStyle {
-            keyword_case: case,
-            back_quotes: flags.contains(crate::RestoreFlags::NAME_BACK_QUOTES),
-            schema_names: !flags.contains(crate::RestoreFlags::WITHOUT_SCHEMA_NAME),
-        };
-        self.restore_into_styled(out, hint_name, style);
+        self.restore_into_with_context(out, &RestoreContext::default());
     }
 
     /// Go `HintName.O` (`HintName.String()`): the name as written.
@@ -543,8 +472,11 @@ impl Hint {
         }
     }
 
-    fn restore_into_styled(&self, out: &mut String, hint_name: &str, style: HintStyle) {
-        out.push_str(hint_name);
+    /// Go `TableOptimizerHint.Restore`: `ctx.WriteKeyWord(n.HintName.String())`
+    /// writes the written name unless a keyword-case flag recases it, as a
+    /// binding's restore (no case flag) keeps `use_index` lowercase.
+    pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
+        restore_keyword(out, self.written_name(), context);
         out.push('(');
         // Go's scanner knows a hint by its uppercase name, but `Restore` by
         // the lowercase one, which for `HA\u{17F}H_JOIN` is no hint's: only
@@ -554,21 +486,21 @@ impl Hint {
         });
         let qb_name = self.target_qb_name();
         if known {
-            self.restore_arguments(out, qb_name, style);
+            self.restore_arguments(out, qb_name, context);
         } else {
-            style.write_query_block(out, qb_name);
+            write_query_block(out, qb_name, context);
         }
         out.push(')');
     }
 
-    fn restore_arguments(&self, out: &mut String, qb_name: Option<&str>, style: HintStyle) {
+    fn restore_arguments(&self, out: &mut String, qb_name: Option<&str>, context: &RestoreContext) {
         match &self.kind {
             // The hint-level query block goes to the first table, unless that
             // names its own.
             HintKind::Leading { elements, .. } => {
                 let on_table = first_leading_table(elements).is_some_and(|table| table.qb_name.is_some());
                 let qb_name = qb_name.filter(|_| !on_table);
-                return restore_with_qb(out, elements, qb_name, style);
+                return restore_with_qb(out, elements, qb_name, context);
             }
             // These hints end right after the query block.
             HintKind::Nullary { .. } | HintKind::Tables { .. }
@@ -577,11 +509,11 @@ impl Hint {
             {
                 if let Some(qb_name) = qb_name {
                     out.push('@');
-                    style.write_name(out, qb_name);
+                    restore_name(out, qb_name, context);
                 }
                 return;
             }
-            _ => style.write_query_block(out, qb_name),
+            _ => write_query_block(out, qb_name, context),
         }
         match &self.kind {
             HintKind::Nullary { .. } | HintKind::Leading { .. } => {}
@@ -607,11 +539,11 @@ impl Hint {
                         | "NO_INDEX_HASH_JOIN"
                         | "NO_INDEX_MERGE_JOIN"
                 ) {
-                    restore_hint_tables(out, tables, style);
+                    restore_hint_tables(out, tables, context);
                 }
             }
             HintKind::Index { table, indexes, .. } => {
-                table.restore_into(out, style);
+                table.restore_into(out, context);
                 // Go writes the space with or without an index, but for
                 // NO_SKIP_SCAN.
                 let first = match self.name.as_str() {
@@ -624,41 +556,38 @@ impl Hint {
                 };
                 for (i, index) in indexes.iter().enumerate() {
                     out.push_str(if i == 0 { first } else { ", " });
-                    style.write_name(out, index);
+                    restore_name(out, index, context);
                 }
             }
             HintKind::SetVar { var_name, value } => {
                 out.push_str(var_name);
-                out.push_str(" = '");
-                out.push_str(&double_quotes(value));
-                out.push('\'');
+                out.push_str(" = ");
+                context.writer(out).write_string(value);
             }
             HintKind::Bool { value, .. } => out.push_str(if *value { "TRUE" } else { "FALSE" }),
-            HintKind::Name { name, .. } => style.write_name(out, name),
-            HintKind::Keyword { value, .. } => out.push_str(&style.keyword_case.apply(value)),
+            HintKind::Name { name, .. } => restore_name(out, name, context),
+            HintKind::Keyword { value, .. } => restore_keyword(out, value, context),
             HintKind::MemoryQuota { bytes, .. } => {
                 out.push_str(&(bytes / 1_048_576).to_string());
                 out.push_str(" MB");
             }
             HintKind::TimeRange { from, to } => {
-                out.push('\'');
-                out.push_str(&double_quotes(from));
-                out.push_str("', '");
-                out.push_str(&double_quotes(to));
-                out.push('\'');
+                context.writer(out).write_string(from);
+                out.push_str(", ");
+                context.writer(out).write_string(to);
             }
             HintKind::Number { .. } => out.push_str(&self.number_text()),
             HintKind::QbName { qb_name, views } => {
-                style.write_name(out, qb_name);
+                restore_name(out, qb_name, context);
                 if !views.is_empty() {
                     out.push_str(" , ");
-                    restore_list(out, views.iter(), ". ", |out, view| view.restore_into(out, style));
+                    restore_list(out, views.iter(), ". ", |out, view| view.restore_into(out, context));
                 }
             }
             HintKind::ReadFromStorage { store, tables, .. } => {
-                out.push_str(&style.keyword_case.apply(store));
+                restore_keyword(out, store, context);
                 out.push('[');
-                restore_hint_tables(out, tables, style);
+                restore_hint_tables(out, tables, context);
                 out.push(']');
             }
         }
@@ -676,22 +605,19 @@ impl Hint {
 }
 
 impl HintTable {
-    fn restore_into(&self, out: &mut String, style: HintStyle) {
-        if let Some(db) = self.db_name.as_deref().filter(|_| style.schema_names) {
-            style.write_name(out, db);
+    fn restore_into(&self, out: &mut String, context: &RestoreContext) {
+        if let Some(db) = self.db_name.as_deref().filter(|_| !context.flags().has_without_schema_name()) {
+            restore_name(out, db, context);
             out.push('.');
         }
-        style.write_name(out, &self.name);
+        restore_name(out, &self.name, context);
         if let Some(qb) = &self.qb_name {
             out.push('@');
-            style.write_name(out, qb);
+            restore_name(out, qb, context);
         }
         if !self.partitions.is_empty() {
-            out.push_str(match style.keyword_case {
-                KeywordCase::Lower => " partition(",
-                _ => " PARTITION(",
-            });
-            restore_list(out, self.partitions.iter(), ", ", |out, partition| style.write_name(out, partition));
+            restore_keyword(out, " PARTITION(", context);
+            restore_list(out, self.partitions.iter(), ", ", |out, partition| restore_name(out, partition, context));
             out.push(')');
         }
     }

@@ -157,7 +157,7 @@ pub(crate) fn restore_table_names(names: &[crate::NamePath], out: &mut String, c
 pub(crate) fn restore_table_name(name: &[crate::Name], out: &mut String, context: &RestoreContext) {
     if let [table] = name {
         if let Some(database) = context.default_db_for_table(table, false) {
-            crate::util::push_back_quoted(out, database);
+            crate::util::write_name(out, database);
             out.push('.');
         }
     }
@@ -190,7 +190,7 @@ impl crate::IndexHint {
             IndexHintScope::GroupBy => " FOR GROUP BY",
         });
         out.push_str(" (");
-        restore_list(out, self.indexes.iter(), ", ", |out, name| out.push_str(&back_quote(name)));
+        restore_list(out, self.indexes.iter(), ", ", |out, name| write_name(out, name));
         out.push(')');
     }
 }
@@ -212,7 +212,7 @@ impl TableRef {
         // `TableSource.Restore`.
         if let Some(a) = self.alias.as_deref().filter(|a| !a.is_empty()) {
             out.push_str(" AS ");
-            out.push_str(&back_quote(a));
+            write_name(out, a);
         }
         if let Some(ts) = &self.as_of {
             out.push_str(" AS OF TIMESTAMP ");
@@ -491,10 +491,10 @@ impl JoinNode {
                 if let Some(alias) = alias {
                     if !alias.is_empty() {
                         out.push_str(" AS ");
-                        out.push_str(&back_quote(alias));
+                        write_name(out, alias);
                         if !column_names.is_empty() {
                             out.push('(');
-                            restore_list(out, column_names.iter(), ", ", |out, c| out.push_str(&back_quote(c)));
+                            restore_list(out, column_names.iter(), ", ", |out, c| write_name(out, c));
                             out.push(')');
                         }
                     }

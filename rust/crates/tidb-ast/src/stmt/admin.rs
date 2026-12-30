@@ -2,7 +2,7 @@
 //! [`crate::Stmt::Admin`]. The `AdminStmt` dispatch enum and its restore live
 //! here; each payload family lives in a sibling module below.
 
-use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
+use crate::util::{push_name_path, restore_list, write_name};
 use crate::{
     AlterInstanceStmt, AlterRangeStmt, CompactTableStmt, CreateUserCommentOrAttribute, CreateUserPasswordOption,
     CreateProcedureStmt, CreateUserSpec, DropProcedureStmt, RenameUserPair, RoleIdentity,
@@ -339,7 +339,7 @@ impl AdminStmt {
             Self::CreateStatistics(statement) => statement.restore_into(out, context),
             Self::DropStatistics(name) => {
                 out.push_str("DROP STATISTICS ");
-                out.push_str(&crate::util::back_quote(name));
+                write_name(out, name);
             }
             Self::ServerControl(statement) => statement.restore_into(out),
             Self::CancelDistributionJob(job_id) => {
@@ -438,7 +438,7 @@ impl AdminStmt {
                 }
                 if let Some(resource_group) = resource_group {
                     out.push_str(" RESOURCE GROUP ");
-                    out.push_str(&back_quote(resource_group));
+                    write_name(out, resource_group);
                 }
             }
             Self::CreateRole {

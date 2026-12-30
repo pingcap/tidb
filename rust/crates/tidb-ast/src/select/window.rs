@@ -14,6 +14,7 @@
 //! Window specifications and frames (`OVER` clause), mirroring Go's window
 //! clause AST in `pkg/parser/ast/dml.go`.
 
+use crate::util::back_quote;
 use crate::util::restore_list;
 use super::*;
 
@@ -123,7 +124,7 @@ impl WindowDef {
 pub(crate) fn restore_window_def(def: &WindowDef, out: &mut String, context: &RestoreContext) {
     let mut sep = "";
     if let Some(base) = &def.base {
-        out.push_str(&back_quote(base));
+        write_name(out, base);
         sep = " ";
     }
     // The Go AST writes a plain " " separator before each present clause

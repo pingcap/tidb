@@ -14,7 +14,7 @@
 
 //! Describe, statistics-lock, and explain statement payloads.
 
-use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
+use crate::util::{push_name_path, restore_list, write_name, write_string};
 use crate::Stmt;
 
 /// One table target of `LOCK STATS` or `UNLOCK STATS`. Go attaches an
@@ -47,7 +47,7 @@ impl StatsLockStmt {
             crate::select::restore_table_name(&table.name, out, context);
             if !table.partitions.is_empty() {
                 out.push_str(" PARTITION(");
-                restore_list(out, table.partitions.iter(), ", ", |out, partition| out.push_str(&back_quote(partition)));
+                restore_list(out, table.partitions.iter(), ", ", |out, partition| write_name(out, partition));
                 out.push(')');
             }
         });
@@ -157,16 +157,14 @@ impl ExplainStmt {
 /// empty digest or file restores as nothing.
 fn restore_string_unless_empty(out: &mut String, value: &str) {
     if !value.is_empty() {
-        out.push('\'');
-        out.push_str(&double_quotes(value));
-        out.push('\'');
+        write_string(out, value);
     }
 }
 
 fn restore_format(out: &mut String, format: &str) {
-    out.push_str("FORMAT = '");
-    out.push_str(&double_quotes(format));
-    out.push_str("' ");
+    out.push_str("FORMAT = ");
+    write_string(out, format);
+    out.push_str(" ");
 }
 
 crate::visitable!(struct StatsLockTable { name: _, partitions: _ });

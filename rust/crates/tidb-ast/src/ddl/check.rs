@@ -14,7 +14,7 @@
 
 //! Shared table-, column-, and `ALTER TABLE ADD` CHECK-constraint payload.
 
-use crate::util::back_quote;
+use crate::util::write_name;
 use crate::{Expr, RestoreContext};
 
 /// Go's one semantic `CHECK`-constraint payload, shared by table-level,
@@ -39,7 +39,7 @@ impl CheckConstraintDefinition {
     pub(super) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         if let Some(name) = &self.name {
             out.push_str("CONSTRAINT ");
-            out.push_str(&back_quote(name));
+            write_name(out, name);
             out.push(' ');
         }
         out.push_str("CHECK(");

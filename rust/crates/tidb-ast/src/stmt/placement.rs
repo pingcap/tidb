@@ -15,7 +15,7 @@
 //! Typed payload and canonical restore for `CREATE`, `ALTER`, and `DROP
 //! PLACEMENT POLICY`, owned by Go's `ddl_placement_parser.go` source domain.
 
-use crate::util::{back_quote, double_quotes};
+use crate::util::{write_name, write_string};
 
 /// Placement-specific restore behavior exposed by Go's restore flags.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -110,7 +110,7 @@ impl PlacementOption {
             Self::SurvivalPreferences(value) => ("SURVIVAL_PREFERENCES", Some(value)),
             Self::Policy(value) => {
                 out.push_str("PLACEMENT POLICY = ");
-                out.push_str(&back_quote(value));
+                write_name(out, value);
                 return;
             }
             Self::Followers(value) => {
@@ -130,11 +130,8 @@ impl PlacementOption {
             }
         };
         out.push_str(name);
-        out.push_str(" = '");
-        out.push_str(&double_quotes(
-            value.expect("string placement option"),
-        ));
-        out.push('\'');
+        out.push_str(" = ");
+        write_string(out, value.expect("string placement option"));
     }
 }
 
@@ -169,7 +166,7 @@ impl CreatePlacementPolicyStmt {
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         for option in &self.options {
             out.push(' ');
             option.restore_into(out, mode);
@@ -203,7 +200,7 @@ impl AlterPlacementPolicyStmt {
         if self.if_exists {
             out.push_str("IF EXISTS ");
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         for option in &self.options {
             out.push(' ');
             option.restore_into(out, mode);
@@ -238,7 +235,7 @@ impl DropPlacementPolicyStmt {
         if self.if_exists {
             out.push_str("IF EXISTS ");
         }
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
     }
 }
 

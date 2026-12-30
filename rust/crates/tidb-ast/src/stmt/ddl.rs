@@ -13,7 +13,7 @@
 
 //! Data-definition statements and their shared restore boundary.
 
-use crate::util::{back_quote, restore_list};
+use crate::util::{restore_list, write_name, write_string};
 use crate::CleanupTableLockStmt;
 use crate::{
     AlterSequenceStmt, AlterTableStmt, CreateIndexStmt, CreateSequenceStmt,
@@ -155,13 +155,12 @@ impl DatabaseOption {
                 out.push_str(name);
             }
             Self::Encryption(value) => {
-                out.push_str("ENCRYPTION = '");
-                out.push_str(&crate::util::double_quotes(value));
-                out.push('\'');
+                out.push_str("ENCRYPTION = ");
+                write_string(out, value);
             }
             Self::PlacementPolicy(name) => {
                 out.push_str("PLACEMENT POLICY = ");
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::ReadOnly(value) => {
                 out.push_str("READ ONLY = ");
@@ -173,9 +172,7 @@ impl DatabaseOption {
                 if !labels.is_empty() {
                     out.push_str(" LOCATION LABELS ");
                     restore_list(out, labels.iter(), ", ", |out, label| {
-                        out.push('\'');
-                        out.push_str(&crate::util::double_quotes(label));
-                        out.push('\'');
+                        write_string(out, label);
                     });
                 }
             }
@@ -303,10 +300,10 @@ impl FlashbackDatabaseStmt {
     /// Go `FlashbackDatabaseStmt.Restore`.
     fn restore_into(&self, out: &mut String) {
         out.push_str("FLASHBACK DATABASE ");
-        out.push_str(&back_quote(&self.name));
+        write_name(out, &self.name);
         if let Some(new_name) = &self.new_name {
             out.push_str(" TO ");
-            out.push_str(&back_quote(new_name));
+            write_name(out, new_name);
         }
     }
 }
@@ -337,7 +334,7 @@ impl FlashbackToTimestampStmt {
             crate::select::restore_table_names(&self.tables, out, context);
         } else if !self.database_name.is_empty() {
             out.push_str("DATABASE ");
-            out.push_str(&back_quote(&self.database_name));
+            write_name(out, &self.database_name);
         } else {
             out.push_str("CLUSTER");
         }
@@ -369,7 +366,7 @@ impl FlashbackTableStmt {
         );
         if !self.new_name.is_empty() {
             out.push_str(" TO ");
-            out.push_str(&back_quote(&self.new_name));
+            write_name(out, &self.new_name);
         }
     }
 }
@@ -416,7 +413,7 @@ fn restore_alter_database(
         out.push_str("ALTER DATABASE");
         if let Some(name) = name {
             out.push(' ');
-            out.push_str(&back_quote(name));
+            write_name(out, name);
         }
         for option in options {
             out.push(' ');
@@ -468,7 +465,7 @@ impl DdlStmt {
                 if *if_not_exists {
                     out.push_str("IF NOT EXISTS ");
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
                 for option in options {
                     out.push(' ');
                     option.restore_into(out);
@@ -520,7 +517,7 @@ impl DdlStmt {
                 if *if_exists {
                     out.push_str("IF EXISTS ");
                 }
-                out.push_str(&back_quote(name));
+                write_name(out, name);
             }
             Self::DropPlacementPolicy(statement) => {
                 if context.flags().has_tidb_special_comment()

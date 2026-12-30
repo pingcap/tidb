@@ -15,7 +15,7 @@
 //! `CREATE`/`ALTER TABLE` table-option AST payload and restore boundary.
 
 use crate::util::restore_list;
-use crate::util::{back_quote, double_quotes};
+use crate::util::{write_name, write_string};
 use crate::{Expr, RestoreContext};
 
 const FEATURE_AFFINITY: &str = "affinity";
@@ -313,7 +313,7 @@ impl TableOption {
             } => {
                 context.write_with_tidb_special_comment(out, FEATURE_TTL, |out| {
                     out.push_str("TTL = ");
-                    out.push_str(&back_quote(column));
+                    write_name(out, column);
                     out.push_str(" + INTERVAL ");
                     value.restore_into(out);
                     out.push(' ');
@@ -350,9 +350,8 @@ impl TableOption {
 
 fn push_table_option_string(out: &mut String, keyword: &str, value: &str) {
     out.push_str(keyword);
-    out.push_str(" = '");
-    out.push_str(&double_quotes(value));
-    out.push('\'');
+    out.push_str(" = ");
+    write_string(out, value);
 }
 
 fn push_table_option_bare(out: &mut String, keyword: &str, value: &str) {
@@ -364,7 +363,7 @@ fn push_table_option_bare(out: &mut String, keyword: &str, value: &str) {
 fn push_table_option_name(out: &mut String, keyword: &str, value: &str) {
     out.push_str(keyword);
     out.push_str(" = ");
-    out.push_str(&back_quote(value));
+    write_name(out, value);
 }
 
 crate::visitable!(enum TableOption {
