@@ -1530,16 +1530,7 @@ fn cast_string_as_decimal(
     // Go `ProduceDecWithSpecifiedTp` then `ec.HandleError(err)`: its
     // overflow (1690) is in `ErrGroupTruncate`, so a read warns and keeps
     // the clamped decimal while a strict write fails.
-    let warnings = crate::constant::ConversionWarnings(ctx);
-    let zone = ctx.time_zone();
-    let context = tidb_datatype::ConversionContext::new(
-        ctx.type_flags(),
-        tidb_datatype::ConversionLocation::from_time_zone(&zone),
-        &warnings,
-    );
-    let converted = value
-        .convert_to_in_context(tp, &context, &zone)
-        .map_err(|_| EvalError::Unsupported("numeric argument conversion failed"))?;
+    let converted = convert_in_statement(&value, tp, ctx)?;
     if let Some(error) = converted.error {
         let sql_error = error.to_sql_error();
         if sql_error.code != tidb_errno::errcode::ErrDataOutOfRange {
@@ -1554,11 +1545,13 @@ fn cast_string_as_decimal(
     Ok(converted.value)
 }
 
-fn convert_numeric_datum(
-    value: Datum,
+/// `value` as `target` under the statement's flags; an error it reports is the
+/// caller's to judge.
+fn convert_in_statement(
+    value: &Datum,
     target: &FieldType,
     ctx: &dyn Columns,
-) -> Result<Datum, EvalError> {
+) -> Result<tidb_datatype::DatumConversion, EvalError> {
     let warnings = crate::constant::ConversionWarnings(ctx);
     let zone = ctx.time_zone();
     let context = tidb_datatype::ConversionContext::new(
@@ -1566,9 +1559,17 @@ fn convert_numeric_datum(
         tidb_datatype::ConversionLocation::from_time_zone(&zone),
         &warnings,
     );
-    let converted = value
+    value
         .convert_to_in_context(target, &context, &zone)
-        .map_err(|_| EvalError::Unsupported("numeric argument conversion failed"))?;
+        .map_err(|_| EvalError::Unsupported("numeric argument conversion failed"))
+}
+
+fn convert_numeric_datum(
+    value: Datum,
+    target: &FieldType,
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let converted = convert_in_statement(&value, target, ctx)?;
     if let Some(error) = converted.error {
         return Err(EvalError::Conversion(error));
     }

@@ -139,7 +139,18 @@ pub fn decode_as_date_time<'a, TZ: TimeZone>(
         UVARINT_FLAG => decode_uvarint(payload)?,
         _ => return Err(CodecError::InvalidKeyFlag(flag)),
     };
-    let mut value = Time::from_packed_uint(packed, kind, 0)
+    Ok((remain, Datum::new_time(from_packed_uint(packed, kind, 0, timezone)?)))
+}
+
+/// Go `Time.FromPackedUint`; a TIMESTAMP, which is stored in UTC, is then
+/// moved to `timezone`.
+fn from_packed_uint<TZ: TimeZone>(
+    packed: u64,
+    kind: TimeType,
+    fsp: i64,
+    timezone: Option<&TZ>,
+) -> Result<Time, CodecError> {
+    let mut value = Time::from_packed_uint(packed, kind, fsp)
         .map_err(|_| CodecError::InvalidEncoding("invalid packed MySQL time"))?;
     if kind == TimeType::Timestamp && !value.is_zero() {
         if let Some(timezone) = timezone {
@@ -148,7 +159,7 @@ pub fn decode_as_date_time<'a, TZ: TimeZone>(
                 .map_err(|_| CodecError::InvalidEncoding("invalid MySQL timestamp"))?;
         }
     }
-    Ok((remain, Datum::new_time(value)))
+    Ok(value)
 }
 
 /// Source `DecodeAsFloat32`.
@@ -906,19 +917,12 @@ pub fn decode_one_typed_in_timezone<'a, TZ: TimeZone>(
         (
             FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp,
             Datum::UInt(value),
-        ) => {
-            let kind = TimeType::from(field_type.code());
-            let mut value = Time::from_packed_uint(value, kind, field_type.decimal())
-                .map_err(|_| CodecError::InvalidEncoding("invalid packed MySQL time"))?;
-            if kind == TimeType::Timestamp && !value.is_zero() {
-                if let Some(timezone) = timezone {
-                    value
-                        .convert_time_zone(&Utc, timezone)
-                        .map_err(|_| CodecError::InvalidEncoding("invalid MySQL timestamp"))?;
-                }
-            }
-            Datum::new_time(value)
-        }
+        ) => Datum::new_time(from_packed_uint(
+            value,
+            TimeType::from(field_type.code()),
+            field_type.decimal(),
+            timezone,
+        )?),
         (FieldTypeCode::Enum, Datum::UInt(value)) => Datum::new_enum(
             field_type
                 .with_elems_visible(|elements| parse_enum_value(elements, value))

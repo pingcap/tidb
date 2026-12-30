@@ -315,7 +315,7 @@ pub fn ast_args_from_stmt(stmt: &str) -> Result<ASTArgs, Error> {
 /// # Errors
 /// The plan's table or statement is not usable.
 pub fn build_controller_for_plan(plan: &Plan, stmt: &str) -> Result<LoadDataController, Error> {
-    let meta = plan.table_info.clone().ok_or_else(|| plain("import plan has no table info"))?;
+    let meta = plan.target_table().map_err(plain)?.clone();
     let new_collate = plan.get_use_new_collate_or_default(tidb_datatype::new_collation_enabled());
     let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
         .map_err(|error| crate::driver(error.into()))?

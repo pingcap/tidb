@@ -1081,7 +1081,7 @@ pub(crate) fn cast_arg_as_duration(
     cast_to_duration(value, source, ctx, fsp)
 }
 
-fn datum_sql_string(value: &Datum) -> Result<String, EvalError> {
+pub(crate) fn datum_sql_string(value: &Datum) -> Result<String, EvalError> {
     value
         .sql_string()
         .map_err(|_| EvalError::Unsupported("invalid UTF-8 string coercion"))

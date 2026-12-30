@@ -2277,17 +2277,7 @@ impl<'a> ExecutorBuilder<'a> {
                 if column.id == tidb_model::column::EXTRA_COMMIT_TS_ID {
                     return Ok(SampleOutputColumn::ExtraCommitTs);
                 }
-                table
-                    .columns()
-                    .iter()
-                    .position(|stored| stored.read().id == column.id)
-                    .map(SampleOutputColumn::Stored)
-                    .ok_or_else(|| {
-                        DriverError::unsupported(format!(
-                            "table-sample output column {} is absent from physical table {}",
-                            column.id, table.table_id()
-                        ))
-                    })
+                stored_column_offset(table, column.id).map(SampleOutputColumn::Stored)
             })
             .collect_results()?;
         let stores = tables
@@ -4522,19 +4512,16 @@ pub(crate) fn table_output_columns(
             if column.id == tidb_model::column::EXTRA_ROW_CHECKSUM_ID {
                 return Ok(HandleOutputColumn::RowChecksum);
             }
-            table
-                .columns()
-                .iter()
-                .position(|stored| stored.read().id == column.id)
-                .map(HandleOutputColumn::Stored)
-                .ok_or_else(|| {
-                    DriverError::unsupported(format!(
-                        "retained table output column {} is absent from physical table {}",
-                        column.id, table.table_id()
-                    ))
-                })
+            stored_column_offset(table, column.id).map(HandleOutputColumn::Stored)
         })
         .collect_results()
+}
+
+/// Where `table` stores the output column `id`.
+fn stored_column_offset(table: &crate::TableCommon, id: i64) -> Result<usize, DriverError> {
+    table.columns().iter().position(|stored| stored.read().id == id).ok_or_else(|| {
+        DriverError::unsupported(format!("output column {id} is absent from physical table {}", table.table_id()))
+    })
 }
 
 /// Go `PhysicalLock`'s executor (`SelectLockExec`) around an already built
@@ -4787,9 +4774,7 @@ pub(crate) fn build_index_scan_output_offsets(
 ) -> Result<Vec<u32>, crate::ExecError> {
     let mut output_offsets = Vec::with_capacity(p.by_items.len() + handle_len + usize::from(need_extra_output_col));
     for item in &p.by_items {
-        let tidb_expr::expression::Expression::Column(column) = &item.expr else {
-            return Err(crate::ExecError::internal("Not support non-column in orderBy pushed down"));
-        };
+        let column = by_item_column(item)?;
         let position = p
             .base
             .base
@@ -4834,21 +4819,22 @@ pub(crate) fn column_type(column: &tidb_expr::column::Column) -> FieldType {
     column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), FieldType::clone)
 }
 
+/// The column a pushed-down order orders by.
+pub(crate) fn by_item_column(
+    item: &tidb_expression_aggregation::ByItems,
+) -> Result<&tidb_expr::column::Column, crate::ExecError> {
+    match &item.expr {
+        tidb_expr::expression::Expression::Column(column) => Ok(column),
+        _ => Err(crate::ExecError::internal("Not support non-column in orderBy pushed down")),
+    }
+}
+
 /// Go `collectColIdxFromByItems`'s input: the plan column identity
-/// (`unique_id`) of each item. A
-/// non-column item is Go's "Not support non-column in orderBy pushed down".
+/// (`unique_id`) of each item.
 fn by_item_column_ids(
     items: &[tidb_expression_aggregation::ByItems],
 ) -> Result<Vec<i64>, DriverError> {
-    items
-        .iter()
-        .map(|item| match &item.expr {
-            tidb_expr::expression::Expression::Column(column) => Ok(column.unique_id),
-            _ => Err(DriverError::unsupported(
-                "Not support non-column in orderBy pushed down",
-            )),
-        })
-        .collect()
+    items.iter().map(|item| Ok(by_item_column(item)?.unique_id)).collect()
 }
 
 fn union_scan_reader(plan: &PhysicalPlan) -> Result<Option<UnionScanReader>, DriverError> {

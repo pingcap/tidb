@@ -247,15 +247,16 @@ struct TemporaryIndexRecord {
 fn indexes_by_id(table: &TableCommon, index_ids: &[i64]) -> Result<Vec<Index>, KvTableError> {
     index_ids
         .iter()
-        .map(|index_id| {
-            table
-                .indexes()
-                .iter()
-                .find(|index| index.read().id == *index_id)
-                .cloned()
-                .ok_or_else(|| KvTableError::Decode(format!("index {index_id} is not on the table")))
-        })
+        .map(|index_id| index_by_id(table, *index_id).cloned())
         .collect()
+}
+
+fn index_by_id(table: &TableCommon, index_id: i64) -> Result<&Index, KvTableError> {
+    table
+        .indexes()
+        .iter()
+        .find(|index| index.read().id == index_id)
+        .ok_or_else(|| KvTableError::Decode(format!("index {index_id} is not on the table")))
 }
 
 /// Go `baseIndexWorker.fetchRowColVals`' scan: the rows whose records of
@@ -882,11 +883,7 @@ pub fn encode_index_kvs(
         TableHandle::Common(bytes) => bytes.clone(),
     };
     for index_id in index_ids {
-        let index = table
-            .indexes()
-            .iter()
-            .find(|index| index.read().id == *index_id)
-            .ok_or_else(|| KvTableError::Decode(format!("index {index_id} is not on the table")))?;
+        let index = index_by_id(table, *index_id)?;
         if !skip_conditions && !table.index_condition_holds(index, row, zone)? {
             continue;
         }

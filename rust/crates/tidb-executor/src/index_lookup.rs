@@ -395,12 +395,7 @@ impl IndexLookUpExecutor {
         // Go `v.IndexPlans`, `v.IndexPlansUnNatureOrders` and `v.TablePlans`.
         let (index_plans, index_plans_un_nature_orders) = v.index_plans();
         let table_plans = v.table_plans();
-        let Some(PhysicalPlan::IndexScan(scan)) = index_plans.first().copied() else {
-            return Err(internal("the lookup's index plans start with no index scan"));
-        };
-        let Some(PhysicalPlan::TableScan(ts)) = table_plans.first().copied() else {
-            return Err(internal("the lookup's table plans start with no table scan"));
-        };
+        let (scan, ts) = lookup_scans(&index_plans, &table_plans)?;
         let store = ctx.txn_store().ok_or_else(|| internal("the index lookup has no store"))?;
         let client = store.get_client().ok_or_else(|| internal("the store has no coprocessor client"))?;
         let table = is
@@ -606,12 +601,7 @@ impl IndexLookUpExecutor {
     /// Go `ErrUnknownColumn` when an index column is not the table's.
     pub(crate) fn build_index_look_up_checker(&mut self, v: &PhysicalIndexLookUpReader) -> Result<(), ExecError> {
         let (index_plans, _) = v.index_plans();
-        let Some(PhysicalPlan::IndexScan(is)) = index_plans.first().copied() else {
-            return Err(ExecError::Internal("the lookup's index plans start with no index scan".into()));
-        };
-        let Some(PhysicalPlan::TableScan(ts)) = v.table_plans().first().copied() else {
-            return Err(ExecError::Internal("the lookup's table plans start with no table scan".into()));
-        };
+        let (is, ts) = lookup_scans(&index_plans, &v.table_plans())?;
         let shared = Arc::get_mut(&mut self.shared).expect("the checker is built before the lookup runs");
         let is_common_handle = shared.is_common_handle();
         let mut full_col_len = shared.index.read().columns.len() + v.common_handle_cols.len();
@@ -2276,3 +2266,17 @@ impl Executor for IndexLookUpExecutor {
 #[cfg(test)]
 #[path = "index_lookup_adaptive_tests.rs"]
 mod adaptive_tests;
+
+/// The scans a lookup's `IndexPlans` and `TablePlans` start with.
+fn lookup_scans<'a>(
+    index_plans: &[&'a PhysicalPlan],
+    table_plans: &[&'a PhysicalPlan],
+) -> Result<(&'a tidb_planner_core_operator_physicalop::PhysicalIndexScan, &'a tidb_planner_core_operator_physicalop::PhysicalTableScan), ExecError> {
+    let Some(PhysicalPlan::IndexScan(index_scan)) = index_plans.first() else {
+        return Err(ExecError::Internal("the lookup's index plans start with no index scan".into()));
+    };
+    let Some(PhysicalPlan::TableScan(table_scan)) = table_plans.first() else {
+        return Err(ExecError::Internal("the lookup's table plans start with no table scan".into()));
+    };
+    Ok((index_scan, table_scan))
+}

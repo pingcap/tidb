@@ -595,14 +595,9 @@ fn check_partition_column_modifiable(
 ) -> Result<(), DdlPlanError> {
     let partition_type = partition.partition_type;
     if col.name.lowercase() != new_col.name.lowercase() {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL,
-            format!(
-                "Column '{}' has a partitioning function dependency and cannot be dropped or \
-                 renamed",
-                col.name.lowercase()
-            ),
-        ));
+        return Err(tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL
+            .gen_with_stack_by_args(&[col.name.lowercase().into()])
+            .into());
     }
     let (old, new) = (&col.field_type, &new_col.field_type);
     if !tidb_ddl_build::partition::is_col_type_allowed_as_partitioning_col(partition_type, new) {

@@ -40,10 +40,7 @@ pub fn coded(
 pub fn part_column(part: &IndexPart) -> Result<String, MysqlError> {
     match part {
         IndexPart::Column { name, .. } => Ok(name.clone()),
-        IndexPart::Expr { .. } => Err(coded(
-            &tidb_infoschema::infoschema_errors::ERR_CANNOT_ADD_FOREIGN,
-            "Cannot add foreign key constraint",
-        )),
+        IndexPart::Expr { .. } => Err(cannot_add()),
     }
 }
 

@@ -410,11 +410,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             let mut scratch = Self::clause_scratch(value);
             let (plan, _) =
                 self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch, &BTreeMap::new())?;
-            if !matches!(plan, LogicalPlan::TableDual(_)) {
-                return Err(PlanError::internal(
-                    "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",
-                ));
-            }
+            super::insert_values::refuse_complex_subquery(&plan)?;
             let (plan_schema, plan_names) = super::snapshot_schema_and_names(&plan);
             let mut markers = BTreeMap::new();
             markers.insert(MarkerKind::Column, plan_schema.columns.clone());

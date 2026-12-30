@@ -118,16 +118,11 @@ fn deliver_label_rules(write: &DdlWrite) -> Result<Option<LabelDeliveryReceipt>,
     };
     for step in &write.label_rules {
         if let Err(error) = step.write.apply(receipt.manager.as_ref()) {
-            let mut cause = ClusterDdlError::NotCommitted(match step.error_context {
+            let cause = ClusterDdlError::NotCommitted(match step.error_context {
                 Some(context) => format!("{context}: {error}"),
                 None => error,
             });
-            if let Err(error) = restore_label_rules(&receipt) {
-                cause = ClusterDdlError::NotCommitted(format!(
-                    "{cause}; and restoring the attempt's label rules failed: {error}"
-                ));
-            }
-            return Err(cause);
+            return Err(compensate_external_delivery(cause, &[], Some(&receipt)));
         }
     }
     Ok(Some(receipt))

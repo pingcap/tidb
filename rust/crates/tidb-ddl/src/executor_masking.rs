@@ -655,10 +655,7 @@ pub(crate) fn check_masking_policy_on_modify_column(
         .masking_policy_by_table_column(&tidb_gocontext::Context::background(), table.id, column_id)?
         .is_some();
     if masked {
-        return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-                .gen_with_stack_by_args(&["masking policy on unsupported column type".into()]),
-        ));
+        return Err(MysqlError::from_terror(&crate::cluster_ddl::masking_policy::unsupported_masking_policy_column_type()));
     }
     Ok(())
 }

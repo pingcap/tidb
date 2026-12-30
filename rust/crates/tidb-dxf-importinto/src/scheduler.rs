@@ -380,7 +380,7 @@ impl ImportScheduler {
 
     /// Go `checkImportTableEmpty` (`ddl.CheckImportIntoTableIsEmpty`).
     fn check_import_table_empty(&self, _ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
-        let table = meta.plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?;
+        let table = meta.plan.target_table().map_err(plain)?;
         let empty = self.store()?.check_import_into_table_is_empty(table).map_err(plain)?;
         if empty {
             return Ok(());
@@ -594,7 +594,7 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
     ) -> Result<Vec<Vec<u8>>, Error> {
         let node_cnt = if tidb_config_kerneltype::is_next_gen() { task.base.max_node_count } else { node_cnt as isize };
         let mut meta = TaskMeta::from_json(&task.meta)?;
-        let table = meta.plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?;
+        let table = meta.plan.target_table().map_err(plain)?;
         let logger = self.base.get_logger().with_fields(&[
             Field::string("curr-step", step_2_str(&task.base.tp, task.base.step)),
             Field::string("next-step", step_2_str(&task.base.tp, next_step)),

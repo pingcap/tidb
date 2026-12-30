@@ -755,10 +755,7 @@ pub fn explain_mview_complete_delta_apply(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<ExplainRows, DriverError> {
-    let mut physical = plan
-        .root
-        .clone()
-        .ok_or_else(|| DriverError::from(tidb_terror::MysqlError::unknown("MViewCompleteDeltaApply: the plan is not optimized")))?;
+    let mut physical = plan.optimized_root()?;
     crate::explain::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_physical_plan(ctx, ctx, &physical, catalog, format, false, false, &[])
 }

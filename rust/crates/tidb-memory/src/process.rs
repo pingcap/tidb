@@ -263,10 +263,7 @@ impl Drop for ProcessArbitratorRegistration {
 pub fn apply_process_memory_setting(name: &str, value: &str) -> Result<(), String> {
     validate_process_memory_setting(name, value)?;
     if name.eq_ignore_ascii_case("tidb_server_memory_limit_sess_min_size") {
-        let value = value
-            .parse::<u64>()
-            .map_err(|_| format!("invalid tidb_server_memory_limit_sess_min_size {value:?}"))?;
-        SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.store(value, SeqCst);
+        SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.store(parse_sess_min_size(value)?, SeqCst);
         return Ok(());
     }
     let server_memory_limit = name
@@ -326,11 +323,13 @@ pub fn validate_process_memory_setting(name: &str, value: &str) -> Result<(), St
         parse_server_memory_limit(value)?;
     }
     if name.eq_ignore_ascii_case("tidb_server_memory_limit_sess_min_size") {
-        value
-            .parse::<u64>()
-            .map_err(|_| format!("invalid tidb_server_memory_limit_sess_min_size {value:?}"))?;
+        parse_sess_min_size(value)?;
     }
     Ok(())
+}
+
+fn parse_sess_min_size(value: &str) -> Result<u64, String> {
+    value.parse().map_err(|_| format!("invalid tidb_server_memory_limit_sess_min_size {value:?}"))
 }
 
 /// Parses the SQL/config text form of `tidb_server_memory_limit`.

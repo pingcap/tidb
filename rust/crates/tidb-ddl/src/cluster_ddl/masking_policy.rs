@@ -170,6 +170,8 @@ fn get_masking_policy_by_id_from_sys_table(
     Ok(policies.into_iter().next())
 }
 
+const POLICIES_OF_TABLE: &str = " WHERE table_id = %? ORDER BY policy_id";
+
 /// Go `getMaskingPoliciesByTableIDFromSysTable`.
 pub(super) fn get_masking_policies_by_table_id_from_sys_table(
     txn: &JobTxn<'_>,
@@ -177,7 +179,7 @@ pub(super) fn get_masking_policies_by_table_id_from_sys_table(
 ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
     query_masking_policies_from_sys_table(
         txn,
-        " WHERE table_id = %? ORDER BY policy_id",
+        POLICIES_OF_TABLE,
         &[SqlArg::Signed(table_id)],
     )
 }
@@ -291,10 +293,14 @@ pub fn check_masking_policy_column(column: &ColumnInfo) -> Result<(), TerrorErro
             .gen_with_stack_by_args(&["masking policy on generated column".into()]));
     }
     if !is_masking_policy_supported_type(column.field_type.code()) {
-        return Err(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-            .gen_with_stack_by_args(&["masking policy on unsupported column type".into()]));
+        return Err(unsupported_masking_policy_column_type());
     }
     Ok(())
+}
+
+pub(crate) fn unsupported_masking_policy_column_type() -> TerrorError {
+    tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+        .gen_with_stack_by_args(&["masking policy on unsupported column type".into()])
 }
 
 /// Go `isMaskingPolicySupportedType`.
@@ -439,7 +445,7 @@ pub(super) fn restore_masking_policies_for_recovered_table(
         .read()
         .clone_like_go();
     let query = format!(
-        "{} WHERE table_id = %? ORDER BY policy_id",
+        "{}{POLICIES_OF_TABLE}",
         tidb_meta_masking::select_sql()
     );
     let rows = match read_at_snapshot(&query, &[SqlArg::Signed(table.id)]) {

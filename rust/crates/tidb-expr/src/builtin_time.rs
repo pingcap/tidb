@@ -1262,8 +1262,7 @@ pub(crate) struct TimestampLiteralFunctionClass;
 fn literal_function(ctx: &dyn BuildContext, args: Vec<Expression>, name: &str, kind: u8) -> Result<BaseBuiltinFunc, EvalError> {
     assert!(matches!(args[0], Expression::Constant(_)), "Unexpected parameter for temporal literal");
     // Go `dt.GetString()`: the parser's literal text is UTF-8.
-    let text = ctx.eval_constant(&args[0])?.sql_string()
-        .map_err(|_| EvalError::Unsupported("invalid UTF-8 string coercion"))?;
+    let text = crate::cast::datum_sql_string(&ctx.eval_constant(&args[0])?)?;
     let mut modes = ctx.date_modes();
     let zone = ctx.time_zone();
     // Go DATE's zero-mode checks belong to evalTime, after parsing at build.

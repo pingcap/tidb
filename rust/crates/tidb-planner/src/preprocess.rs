@@ -1394,10 +1394,7 @@ fn check_func_cast_expr(cast: &tidb_ast::CastExpr) -> Result<(), tidb_exprctx::E
                 cast.expr.restore()
             ),
         )),
-        CastType::DateTime { fsp: Some(fsp) } if fsp > 6 => Err(invalid(
-            1426,
-            format!("Too-big precision {fsp} specified for 'CAST'. Maximum is 6."),
-        )),
+        CastType::DateTime { fsp: Some(fsp) } => crate::expression_rewriter::leave::check_cast_fsp(fsp),
         _ => Ok(()),
     }
 }

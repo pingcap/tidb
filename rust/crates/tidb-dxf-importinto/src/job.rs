@@ -85,7 +85,7 @@ fn do_submit_task(
         logical.prepare_mode = tidb_dxf::PREPARE_MODE_REQUIRED;
         (thread_cnt, max_node_cnt) = (1, 1);
     }
-    let table = plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?;
+    let table = plan.target_table().map_err(plain)?;
     let parameters = plan.parameters.clone().unwrap_or_default();
     let mut job_id = 0;
     let mut task_id = 0;

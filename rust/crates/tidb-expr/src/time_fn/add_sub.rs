@@ -21,7 +21,6 @@
 use std::sync::OnceLock;
 
 use tidb_datatype::Datum;
-use tidb_datatype::MAX_FSP;
 use tidb_goruntime::go_unicode::is_space_byte;
 
 use crate::{Columns, EvalError};
@@ -68,25 +67,7 @@ pub(crate) fn is_number_and_dash(value: &[u8]) -> bool {
 /// was taken earlier. With `tidb_sysdate_is_now=ON`, Go builds `NOW` instead,
 /// including its truncating FSP behavior.
 pub(crate) fn sysdate(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
-    if vals.len() > 1 {
-        return Err(EvalError::Unsupported("bad function arity"));
-    }
-    let fsp = match vals.first() {
-        None | Some(Datum::Null) => 0,
-        Some(Datum::Int(value)) if (0..=i64::from(MAX_FSP)).contains(value) => *value as u32,
-        Some(Datum::UInt(value)) if *value <= MAX_FSP as u64 => *value as u32,
-        Some(value) => {
-            let converted = value
-                .to_i64()
-                .map_err(|_| EvalError::Unsupported("bad fractional-seconds-precision argument"))?;
-            if !(0..=i64::from(MAX_FSP)).contains(&converted.value) {
-                return Err(EvalError::Unsupported(
-                    "bad fractional-seconds-precision argument",
-                ));
-            }
-            converted.value as u32
-        }
-    };
+    let fsp = super::parse_fsp_with_null_as_zero(vals, "sysdate")?.unwrap_or(0);
     // Go `time.Now().In(ctx.Location())`: the instant is the host's, the
     // zone the evaluation context's -- the session's in TiDB, the DAG
     // request's in the coprocessor.
@@ -112,7 +93,7 @@ pub(crate) fn sysdate(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalE
 #[cfg(test)]
 mod sysdate_source_tests {
     use super::sysdate;
-    use crate::{Columns, Datum, EvalError};
+    use crate::{Columns, Datum};
 
     struct StatementClock(i64);
 
@@ -170,9 +151,7 @@ mod sysdate_source_tests {
 
         assert_eq!(
             sysdate(&[Datum::Int(-2)], &StatementClock(0)),
-            Err(EvalError::Unsupported(
-                "bad fractional-seconds-precision argument"
-            ))
+            Err(super::super::fsp_syntax_error())
         );
     }
 }

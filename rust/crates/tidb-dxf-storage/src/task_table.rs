@@ -335,17 +335,30 @@ impl TaskManager {
         first_task_base(&rows)
     }
 
+    /// `columns` of the task that `condition` names, running or done.
+    fn task_with_history(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        columns: &str,
+        condition: &str,
+        arg: SqlArg<'_>,
+    ) -> Result<Vec<Vec<Datum>>> {
+        self.execute_sql_with_new_session(
+            ctx,
+            &format!(
+                "select {columns} from mysql.tidb_global_task t where {condition}union select {columns} from mysql.tidb_global_task_history t where {}",
+                condition.trim_end()
+            ),
+            &[arg.clone(), arg],
+        )
+    }
+
     /// Go `GetTaskByIDWithHistory`.
     ///
     /// # Errors
     /// The task is in neither table, or the session failed.
     pub fn get_task_by_id_with_history(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Task> {
-        let rows = self.execute_sql_with_new_session(ctx, 
-            &format!(
-                "select {TASK_COLUMNS} from mysql.tidb_global_task t where id = %? union select {TASK_COLUMNS} from mysql.tidb_global_task_history t where id = %?"
-            ),
-            &[SqlArg::Signed(task_id), SqlArg::Signed(task_id)],
-        )?;
+        let rows = self.task_with_history(ctx, TASK_COLUMNS, "id = %? ", SqlArg::Signed(task_id))?;
         first_task(&rows)
     }
 
@@ -354,12 +367,7 @@ impl TaskManager {
     /// # Errors
     /// The task is in neither table, or the session failed.
     pub fn get_task_base_by_id_with_history(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<TaskBase> {
-        let rows = self.execute_sql_with_new_session(ctx, 
-            &format!(
-                "select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task t where id = %? union select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task_history t where id = %?"
-            ),
-            &[SqlArg::Signed(task_id), SqlArg::Signed(task_id)],
-        )?;
+        let rows = self.task_with_history(ctx, BASIC_TASK_COLUMNS, "id = %? ", SqlArg::Signed(task_id))?;
         first_task_base(&rows)
     }
 
@@ -415,12 +423,7 @@ impl TaskManager {
     /// # Errors
     /// The task is in neither table, or the session failed.
     pub fn get_task_by_key_with_history(&self, ctx: &tidb_gocontext::Context, key: &str) -> Result<Task> {
-        let rows = self.execute_sql_with_new_session(ctx, 
-            &format!(
-                "select {TASK_COLUMNS} from mysql.tidb_global_task t where task_key = %?union select {TASK_COLUMNS} from mysql.tidb_global_task_history t where task_key = %?"
-            ),
-            &[SqlArg::string(key.as_bytes()), SqlArg::string(key.as_bytes())],
-        )?;
+        let rows = self.task_with_history(ctx, TASK_COLUMNS, "task_key = %?", SqlArg::string(key.as_bytes()))?;
         first_task(&rows)
     }
 
@@ -429,12 +432,7 @@ impl TaskManager {
     /// # Errors
     /// The task is in neither table, or the session failed.
     pub fn get_task_base_by_key_with_history(&self, ctx: &tidb_gocontext::Context, key: &str) -> Result<TaskBase> {
-        let rows = self.execute_sql_with_new_session(ctx, 
-            &format!(
-                "select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task t where task_key = %?union select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task_history t where task_key = %?"
-            ),
-            &[SqlArg::string(key.as_bytes()), SqlArg::string(key.as_bytes())],
-        )?;
+        let rows = self.task_with_history(ctx, BASIC_TASK_COLUMNS, "task_key = %?", SqlArg::string(key.as_bytes()))?;
         first_task_base(&rows)
     }
 }

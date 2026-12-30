@@ -308,6 +308,14 @@ pub(crate) fn sqrt(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError
     })
 }
 
+/// Go `ErrInvalidArgumentForLogarithm` (3020), a warning.
+pub(crate) fn warn_invalid_log(ctx: &dyn Columns) {
+    ctx.append_go_warning(
+        &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
+        "Invalid argument for logarithm",
+    );
+}
+
 pub(crate) fn ln(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
     let [v] = vals else {
         return Err(EvalError::Unsupported("bad function arity"));
@@ -316,10 +324,7 @@ pub(crate) fn ln(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> 
         // go `builtinLog1ArgSig`: a non-positive argument warns
         // `ErrInvalidArgumentForLogarithm` (3020) on its way to NULL.
         Some(x) if x <= 0.0 => {
-            ctx.append_go_warning(
-                &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
-                "Invalid argument for logarithm",
-            );
+            warn_invalid_log(ctx);
             Datum::Null
         }
         Some(x) => checked_ln(x),
@@ -339,10 +344,7 @@ pub(crate) fn log(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError>
             if base <= 0.0 || base == 1.0 || x <= 0.0 {
                 // go `builtinLog2ArgSig`: the invalid base/argument warns
                 // ErrInvalidArgumentForLogarithm (3020) on its way to NULL.
-                ctx.append_go_warning(
-                    &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
-                    "Invalid argument for logarithm",
-                );
+                warn_invalid_log(ctx);
                 return Ok(Datum::Null);
             }
             Ok(Datum::Real(go_exp_log::go_log(x) / go_exp_log::go_log(base)))
@@ -366,10 +368,7 @@ fn log_of_base(vals: &[Datum], ctx: &dyn Columns, log: fn(f64) -> f64) -> Result
         // like the 1-arg ln/log10 signatures (oracle g-err3: log2('x')
         // answers NULL with 1292 + 3020).
         Some(x) if x <= 0.0 => {
-            ctx.append_go_warning(
-                &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
-                "Invalid argument for logarithm",
-            );
+            warn_invalid_log(ctx);
             Datum::Null
         }
         Some(x) => Datum::Real(log(x)),

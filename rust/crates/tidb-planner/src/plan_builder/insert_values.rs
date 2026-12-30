@@ -347,11 +347,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         };
         let mut scratch = Self::clause_scratch(value);
         let (plan, _) = self.lower_scalar_subqueries(plan, &mut scratch, &BTreeMap::new())?;
-        if !matches!(plan, LogicalPlan::TableDual(_)) {
-            return Err(PlanError::internal(
-                "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",
-            ));
-        }
+        refuse_complex_subquery(&plan)?;
         let mut markers = BTreeMap::new();
         markers.insert(MarkerKind::Column, plan.schema().map_or_else(Vec::new, |schema| schema.columns.clone()));
         let rewritten = self.rewrite_scalar_with_plan(&scratch, &plan, &markers)?;
@@ -465,4 +461,13 @@ pub fn resolve_insert_target(
         offsets,
         extra_handle_offset,
     })
+}
+
+/// An INSERT value's subqueries are evaluated while planning: what is left of
+/// the plan is the row they stand in.
+pub(super) fn refuse_complex_subquery(plan: &LogicalPlan) -> Result<(), PlanError> {
+    match plan {
+        LogicalPlan::TableDual(_) => Ok(()),
+        _ => Err(PlanError::internal("Insert's SET operation or VALUES_LIST doesn't support complex subqueries now")),
+    }
 }

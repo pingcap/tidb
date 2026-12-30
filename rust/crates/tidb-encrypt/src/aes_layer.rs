@@ -41,12 +41,6 @@ impl CtrCipher {
         let mut key = [0_u8; AES_BLOCK_SIZE];
         getrandom::fill(&mut key)
             .map_err(|error| io::Error::other(format!("random AES key: {error}")))?;
-        if encrypt_block_size % AES_BLOCK_SIZE as i64 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid encrypt block size",
-            ));
-        }
         let nonce = loop {
             let mut bytes = [0_u8; 8];
             getrandom::fill(&mut bytes)

@@ -254,7 +254,7 @@ pub fn run_mview_complete_delta_apply(
 ) -> Result<DeltaApplyWriterStats, DriverError> {
     // Go `ExecStmt`: the statement's plan is the operator over its diff
     // source, published with the runtime stats its executors collect.
-    let mut root = plan.root.clone().ok_or_else(|| plain("MViewCompleteDeltaApply: the plan is not optimized"))?;
+    let mut root = plan.optimized_root()?;
     crate::explain::publish_physical_process_info(ctx, &root, catalog)?;
     crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
     let dml = crate::adapter::exec_stmt::DmlExec::new(&root, ctx);

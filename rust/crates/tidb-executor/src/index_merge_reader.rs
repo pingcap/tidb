@@ -136,7 +136,6 @@
 #[allow(unused_imports)]
 use tidb_hack::collect::CollectResults;
 use std::sync::Arc;
-use tidb_expr::expression::Expression;
 use tidb_hack::GoCaseCompare;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_planner_core_operator_physicalop::PhysicalTableScan;
@@ -184,6 +183,18 @@ fn pushed_limit_counting_down(
     }
     limit.count -= limit.count.min(len);
     (false, handles)
+}
+
+/// `HandleRef::partition_index` of `pid`: 0 for a table read without
+/// partitions.
+fn partition_index(physical_ids: &[i64], pid: i64) -> Result<usize, ExecError> {
+    if physical_ids.is_empty() {
+        return Ok(0);
+    }
+    physical_ids
+        .iter()
+        .position(|id| *id == pid)
+        .ok_or_else(|| ExecError::internal("index-merge partial read an unknown partition"))
 }
 
 /// A handle together with the physical partition it was read from.
@@ -1581,10 +1592,7 @@ pub(crate) fn build_partial_table_worker(
         .by_items
         .iter()
         .map(|item| {
-            let Expression::Column(column) = &item.expr else {
-                return Err(DriverError::unsupported("Not support non-column in orderBy pushed down"));
-            };
-            usize::try_from(schema.column_index(column))
+            usize::try_from(schema.column_index(crate::builder::by_item_column(item)?))
                 .map_err(|_| DriverError::unsupported("an index-merge table partial's order column is absent from its scan"))
         })
         .collect_results()?;
@@ -2799,14 +2807,6 @@ impl PartialIndexWorker {
         tps
     }
 
-    /// `HandleRef::partition_index` of `pid`.
-    fn partition_index(&self, pid: i64) -> Result<usize, ExecError> {
-        self.physical_ids
-            .iter()
-            .position(|id| *id == pid)
-            .ok_or_else(|| ExecError::internal("index-merge partial read an unknown partition"))
-    }
-
     /// Go `extractTaskHandles` (:1830) over the current result.
     fn extract_task_handles(&mut self, maximum: usize) -> Result<Option<PartialHandleBatch>, ExecError> {
         let zone = tidb_exprctx::Columns::time_zone(&self.ctx);
@@ -2854,7 +2854,7 @@ impl PartialIndexWorker {
                             handle => (pid, handle),
                         };
                         let partition_index = match partition {
-                            Some(pid) if !self.physical_ids.is_empty() => self.partition_index(pid)?,
+                            Some(pid) => partition_index(&self.physical_ids, pid)?,
                             _ => 0,
                         };
                         let handle = TableHandle::from(&handle);
@@ -3084,14 +3084,7 @@ impl PartialTableWorker {
                         tidb_kv::Handle::Partition(partition) => (partition.partition_id(), partition.inner().clone()),
                         handle => (pass_pid, handle),
                     };
-                    let partition_index = if self.physical_ids.is_empty() {
-                        0
-                    } else {
-                        self.physical_ids
-                            .iter()
-                            .position(|id| *id == pid)
-                            .ok_or_else(|| ExecError::internal("index-merge partial read an unknown partition"))?
-                    };
+                    let partition_index = partition_index(&self.physical_ids, pid)?;
                     let handle = TableHandle::from(&handle);
                     handles.push(HandleRef { handle, partition_index });
                     if let MergeSortKeys::Typed { chunk: keys, .. } = sort_keys {

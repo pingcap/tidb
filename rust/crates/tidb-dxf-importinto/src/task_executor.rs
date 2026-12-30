@@ -1403,7 +1403,7 @@ impl PostProcessStepExecutor {
                 )
                 .map_err(plain)?;
             let result = table_import::verify_checksum(&ctx, plan, &final_checksum, logger, || {
-                let table = plan.table_info.as_ref().ok_or_else(|| unknown_driver_error("import plan has no table info"))?;
+                let table = plan.target_table().map_err(unknown_driver_error)?;
                 manager
                     .checksum_table(&ctx, &plan.db_name, table.name.lowercase(), table)
                     .map_err(|error| unknown_driver_error(error))

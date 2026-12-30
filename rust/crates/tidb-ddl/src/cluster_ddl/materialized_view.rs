@@ -2207,13 +2207,7 @@ pub fn init_create_materialized_view_build_session(
     build: &MViewBuild,
     current_db: &str,
 ) -> Result<CreateMViewBuildSessionRestore, tidb_terror::MysqlError> {
-    let info = build
-        .mview
-        .materialized_view
-        .as_ref()
-        .ok_or_else(|| invalid_ddl_job("create materialized view: invalid materialized view metadata"))?
-        .read()
-        .clone();
+    let info = created_mview_info(&build.mview)?;
     let authorized_schema = build
         .job_session_vars
         .iter()
@@ -2810,6 +2804,14 @@ fn refresh_info_upsert_result<T>(result: Result<T, tidb_terror::MysqlError>) -> 
     result.map_err(convert_refresh_info_table_not_exists)
 }
 
+fn created_mview_info(mview: &TableInfo) -> Result<tidb_model::table::MaterializedViewInfo, tidb_terror::MysqlError> {
+    let info = mview
+        .materialized_view
+        .as_ref()
+        .ok_or_else(|| invalid_ddl_job("create materialized view: invalid materialized view metadata"))?;
+    Ok(info.read().clone())
+}
+
 /// Go master `upsertCreateMaterializedViewRefreshInfo`: the refresh row with
 /// the build's read TS, now as the last success, and the next refresh.
 fn upsert_create_materialized_view_refresh_info(
@@ -2818,14 +2820,7 @@ fn upsert_create_materialized_view_refresh_info(
     mview: &TableInfo,
     read_ts: u64,
 ) -> Result<(), DdlPlanError> {
-    let info = mview
-        .materialized_view
-        .as_ref()
-        .ok_or_else(|| {
-            DdlPlanError::from_mysql_error(invalid_ddl_job("create materialized view: invalid materialized view metadata"))
-        })?
-        .read()
-        .clone();
+    let info = created_mview_info(mview)?;
     let (next, should_update) = tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
         &info.refresh_start_with,
         &info.refresh_next,
@@ -3354,6 +3349,10 @@ fn job_sql_rows(
     txn.execute(sql, label, args)
 }
 
+fn invalid_cutover(message: &str) -> DdlPlanError {
+    invalid_ddl_job(&format!("refresh materialized view complete OUT OF PLACE cutover: {message}")).into()
+}
+
 /// Go master `migrateMViewRefreshInfoForOutOfPlaceCutover`: the view's
 /// refresh-info row moves to the shadow table's ID with the build's read
 /// TSO, after Go's staleness check of `LAST_SUCCESS_READ_TSO`.
@@ -3362,12 +3361,7 @@ fn migrate_mview_refresh_info_for_out_of_place_cutover(
     args: &tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
 ) -> Result<(), DdlPlanError> {
     use tidb_sqlescape::SqlArg;
-    let invalid = |message: &str| {
-        DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[format!(
-            "refresh materialized view complete OUT OF PLACE cutover: {message}"
-        )
-        .into()]))
-    };
+    let invalid = invalid_cutover;
     let rows = job_sql_rows(
         txn,
         "SELECT MVIEW_ID, LAST_SUCCESS_READ_TSO, LAST_SUCCESS_REFRESH_END_UNIX_SECONDS, NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %?",
@@ -3430,12 +3424,7 @@ fn migrate_mview_refresh_source_info(
         tidb_mviewutil::refresh_source::read_refresh_source_ids(&mut job_sql_exec(txn), mview_id)
             .map_err(DdlPlanError::from_mysql_error)
     };
-    let invalid = |message: &str| {
-        DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[format!(
-            "refresh materialized view complete OUT OF PLACE cutover: {message}"
-        )
-        .into()]))
-    };
+    let invalid = invalid_cutover;
     let mlog_ids = read(old_mview_id)?;
     if mlog_ids.is_empty() {
         return Err(invalid("input log records are missing"));

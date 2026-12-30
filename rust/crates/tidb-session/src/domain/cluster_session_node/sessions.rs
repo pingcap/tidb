@@ -548,15 +548,26 @@ impl ClusterStatsSessionState {
         &self,
         callback: impl FnOnce(&mut ClusterServerSession<'_>) -> Result<T, tidb_sqlexec::SqlExecError>,
     ) -> Result<T, tidb_sqlexec::SqlExecError> {
+        self.with_open_session(|session| callback(&mut session.node_conn()))
+    }
+
+    fn with_open_session<T>(
+        &self,
+        callback: impl FnOnce(&mut Session) -> Result<T, tidb_sqlexec::SqlExecError>,
+    ) -> Result<T, tidb_sqlexec::SqlExecError> {
         let mut slot = self
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let session = slot
-            .as_mut()
-            .ok_or_else(|| stats_session_error("system session is closed"))?;
-        let mut conn = session.node_conn();
-        callback(&mut conn)
+        callback(slot.as_mut().ok_or_else(|| stats_session_error("system session is closed"))?)
+    }
+
+    /// The session as a tracked system process.
+    pub(super) fn system_process(&self) -> Result<Arc<crate::process::SystemProcess>, tidb_sqlexec::SqlExecError> {
+        self.with_open_session(|session| {
+            let process = session.system_process();
+            process.map(Arc::new).ok_or_else(|| stats_session_error("system session has no process owner"))
+        })
     }
 
     /// Go `ExecuteInternal` on this session: the caller's request source,
@@ -566,14 +577,7 @@ impl ClusterStatsSessionState {
         context: &dyn tidb_sqlexec::ExecutionContext,
         sql: &str,
     ) -> Result<Option<Box<dyn tidb_sqlexec::RecordSet>>, tidb_sqlexec::SqlExecError> {
-        let mut slot = self
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let session = slot
-            .as_mut()
-            .ok_or_else(|| stats_session_error("system session is closed"))?;
-        let (rows, fields) = super::execute_internal_under(session, context, sql)?;
+        let (rows, fields) = self.with_open_session(|session| super::execute_internal_under(session, context, sql))?;
         Ok((!fields.is_empty()).then(|| {
             Box::new(tidb_sqlexec::SimpleRecordSet::new(fields, rows, 1024))
                 as Box<dyn tidb_sqlexec::RecordSet>
@@ -654,13 +658,7 @@ impl ClusterStatsSessionState {
         }
         self.adopt_request_source(context);
         let track_guard = if let Some(track) = option.track_sys_proc.as_ref() {
-            let process = self.with_session(|session| {
-                session
-                    .session
-                    .system_process()
-                    .ok_or_else(|| stats_session_error("system session has no process owner"))
-            })?;
-            track(option.track_sys_proc_id, Arc::new(process))?;
+            track(option.track_sys_proc_id, self.system_process()?)?;
             option
                 .untrack_sys_proc
                 .clone()

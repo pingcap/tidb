@@ -812,13 +812,9 @@ pub(super) fn check_drop_column_with_partition_constraint(
     };
     let names = tidb_ddl_build::partition::get_partition_column_names(&partition.read(), info)?;
     if names.iter().any(|name| name.eq_ignore_ascii_case(col_name)) {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL,
-            format!(
-                "Column '{col_name}' has a partitioning function dependency and cannot be \
-                 dropped or renamed"
-            ),
-        ));
+        return Err(tidb_dbterror::ERR_DEPENDENT_BY_PARTITION_FUNCTIONAL
+            .gen_with_stack_by_args(&[col_name.into()])
+            .into());
     }
     Ok(())
 }

@@ -330,15 +330,13 @@ fn locate_key_partition<S: crate::generated_column::GeneratedColumnSlot>(
     names: &[String],
     num: u64,
 ) -> Result<usize, RoutingError> {
-    debug_assert!(num > 0, "DDL rejects PARTITIONS 0 before routing");
-    let mut hash = crc32fast::Hasher::new();
-    for name in names {
+    let values = names.iter().map(|name| {
         let offset = crate::generated_column::offset_of(columns, name).ok_or_else(|| {
             RoutingError::Conversion(format!("partition column '{name}' no longer exists"))
         })?;
-        update_key_partition_hash(&mut hash, row.get(offset).unwrap_or(&Datum::Null))?;
-    }
-    Ok((hash.finalize() as u64 % num) as usize)
+        Ok(row.get(offset).unwrap_or(&Datum::Null))
+    });
+    key_partition_of(values, num)
 }
 
 /// The pure KEY router is shared by write routing and exact point pruning.
@@ -346,10 +344,17 @@ pub fn locate_key_partition_for_tuple(
     tuple: &[Datum],
     num: u64,
 ) -> Result<usize, RoutingError> {
+    key_partition_of(tuple.iter().map(Ok), num)
+}
+
+fn key_partition_of<'a>(
+    values: impl Iterator<Item = Result<&'a Datum, RoutingError>>,
+    num: u64,
+) -> Result<usize, RoutingError> {
     debug_assert!(num > 0, "DDL rejects PARTITIONS 0 before routing");
     let mut hash = crc32fast::Hasher::new();
-    for value in tuple {
-        update_key_partition_hash(&mut hash, value)?;
+    for value in values {
+        update_key_partition_hash(&mut hash, value?)?;
     }
     Ok((hash.finalize() as u64 % num) as usize)
 }

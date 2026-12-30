@@ -831,7 +831,7 @@ impl CopTask {
     }
 
     /// Projects `plan`'s rows back to the columns the cop task started with.
-    fn project_origin_schema(
+    pub(crate) fn project_origin_schema(
         plan: PhysicalPlan,
         schema: Option<tidb_expr::schema::Schema>,
         allocator: &tidb_planner_core_base::PlanIdAllocator,

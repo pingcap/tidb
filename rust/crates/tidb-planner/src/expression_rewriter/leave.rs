@@ -1029,15 +1029,23 @@ fn resolved_cast_target(
     Ok(ret_type)
 }
 
+/// A DATETIME's or TIME's fsp in a CAST is at most 6.
+pub(crate) fn check_cast_fsp(fsp: i64) -> Result<(), EvalError> {
+    if fsp <= 6 {
+        return Ok(());
+    }
+    Err(EvalError::InvalidTypeDeclaration {
+        code: 1426,
+        message: format!("Too-big precision {fsp} specified for 'CAST'. Maximum is 6."),
+    })
+}
+
 /// Go `expressionRewriter.checkTimePrecision`: a TIME target's fsp is at
 /// most 6. (A DECIMAL or DATETIME target is the preprocessor's
 /// `checkFuncCastExpr`.)
 fn check_time_precision(cast: &tidb_ast::CastExpr) -> Result<(), EvalError> {
     match cast.cast_type {
-        tidb_ast::CastType::Time { fsp: Some(fsp) } if fsp > 6 => Err(EvalError::InvalidTypeDeclaration {
-            code: 1426,
-            message: format!("Too-big precision {fsp} specified for 'CAST'. Maximum is 6."),
-        }),
+        tidb_ast::CastType::Time { fsp: Some(fsp) } => check_cast_fsp(fsp),
         _ => Ok(()),
     }
 }

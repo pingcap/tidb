@@ -133,6 +133,14 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Go `TableInfo` as the steps after planning read it.
+    ///
+    /// # Errors
+    /// The plan has none.
+    pub fn target_table(&self) -> Result<&tidb_model::TableInfo, String> {
+        self.table_info.as_ref().ok_or_else(|| "import plan has no table info".to_owned())
+    }
+
     /// Go `Plan.initDefaultOptions`; `cloud_storage_uri` is the URI returned
     /// by DXF's `handle.GetCloudStorageURI`, including its task prefix.
     pub fn init_default_options(&mut self, target_node_cpu_cnt: usize, cloud_storage_uri: &str) {

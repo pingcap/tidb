@@ -1593,6 +1593,13 @@ impl ClusterTableStorage {
     }
 }
 
+/// Both ends of a scan: a cluster scan has them.
+fn bounded<'a>(start: Option<&'a Key>, end: Option<&'a Key>) -> Result<(&'a Key, &'a Key), StorageError> {
+    start
+        .zip(end)
+        .ok_or_else(|| StorageError::Backend("cluster storage requires a bounded scan range".to_owned()))
+}
+
 impl TableStorage for ClusterTableStorage {
     fn may_flush(&self) -> Result<(), StorageError> {
         self.shared.buffer.may_flush()
@@ -1843,11 +1850,7 @@ impl TableStorage for ClusterTableStorage {
         upper_bound: Option<&Key>,
     ) -> Result<Box<dyn StorageIterator>, StorageError> {
         self.check_usable()?;
-        let (Some(start), Some(end)) = (start, upper_bound) else {
-            return Err(StorageError::Backend(
-                "cluster storage requires a bounded scan range".to_owned(),
-            ));
-        };
+        let (start, end) = bounded(start, upper_bound)?;
         tidb_kv::storage::note_storage_op(|ops| ops.scans += 1);
         let staged = self.shared.buffer.range(start, end);
         Ok(Box::new(MergedIterator::open(
@@ -1864,11 +1867,7 @@ impl TableStorage for ClusterTableStorage {
         upper_bound: Option<&Key>,
     ) -> Result<Option<(Key, Vec<u8>)>, StorageError> {
         self.check_usable()?;
-        let (Some(start), Some(end)) = (start, upper_bound) else {
-            return Err(StorageError::Backend(
-                "cluster storage requires a bounded scan range".to_owned(),
-            ));
-        };
+        let (start, end) = bounded(start, upper_bound)?;
         let staged = self.shared.buffer.range(start, end);
         // A staged row can displace or shadow the snapshot prefix. Keep the
         // ordinary merge in that case; the native one-row request is only a

@@ -477,10 +477,7 @@ fn create_foreign_key(
     let admission = DdlPlanError::Admission;
     // A temporary table takes no foreign key.
     if stored.temp_table_type != tidb_model::TempTableType::NONE {
-        return Err(coded_refusal(
-            &tidb_infoschema::infoschema_errors::ERR_CANNOT_ADD_FOREIGN,
-            "Cannot add foreign key constraint",
-        ));
+        return Err(tidb_ddl_build::foreign_key::cannot_add().into());
     }
     // Go `checkFKDupName`.
     if stored

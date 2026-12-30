@@ -453,7 +453,7 @@ fn parse_one_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Stmt> {
     if end > start {
         p.set_node_text(stmt.node_text_mut(), &sql[start..end]);
     }
-    let stmt = within_ast_depth(stmt, p.toks.len()).ok_or_else(|| ast_depth_error(p))?;
+    let stmt = within_ast_depth(stmt, p.toks.len()).ok_or_else(|| ast_depth_error(p.peek()))?;
     p.skip_semicolons();
     if !p.at_eof() {
         // go's parser parses the WHOLE input as a statement list: the
@@ -638,7 +638,7 @@ fn parse_multi_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Vec<Stm
         // as the single-statement entry point does. A large batch of shallow
         // statements does not need a new large-stack thread for each one.
         let statement_tokens = p.pos - token_start + 1;
-        let statement = within_ast_depth(statement, statement_tokens).ok_or_else(|| ast_depth_error(p))?;
+        let statement = within_ast_depth(statement, statement_tokens).ok_or_else(|| ast_depth_error(p.peek()))?;
         statements.push(statement);
         if !had_delimiter && !p.at_eof() {
             return Err(p.err_here("expected ';' between statements"));
@@ -812,10 +812,7 @@ fn recursive_ast_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
         if is_unary {
             unary_depth += 1;
             if unary_depth > MAX_AST_DEPTH {
-                return Some(depth_limit_error(
-                    format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"),
-                    token,
-                ));
+                return Some(ast_depth_error(token));
             }
         } else {
             unary_depth = 0;
@@ -824,10 +821,7 @@ fn recursive_ast_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
         if token.kind == TokenKind::Keyword && token.text.eq_ignore_ascii_case("CASE") {
             case_depth += 1;
             if case_depth > MAX_AST_DEPTH {
-                return Some(depth_limit_error(
-                    format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"),
-                    token,
-                ));
+                return Some(ast_depth_error(token));
             }
         } else if token.kind == TokenKind::Keyword
             && token.text.eq_ignore_ascii_case("END")
@@ -886,8 +880,8 @@ fn within_ast_depth(stmt: Stmt, tokens: usize) -> Option<Stmt> {
         .expect("AST depth checker thread panicked")
 }
 
-fn ast_depth_error(p: &Parser) -> ParseError {
-    depth_limit_error(format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"), p.peek())
+fn ast_depth_error(token: &BorrowedToken<'_>) -> ParseError {
+    depth_limit_error(format!("AST nesting depth exceeds maximum {MAX_AST_DEPTH}"), token)
 }
 
 /// Go `ErrParse.GenWithStackByArgs(message, maxDepth)`: the client reads the
@@ -1560,6 +1554,14 @@ impl<'sql> Parser<'sql> {
         } else {
             Err(self.err_here(&format!("expected '{op}'")))
         }
+    }
+
+    fn expect_one_of(&mut self, words: &[impl KwArg + Copy], message: &str) -> PResult<()> {
+        if !words.iter().any(|word| self.is_kw(*word)) {
+            return Err(self.err_here(message));
+        }
+        self.advance();
+        Ok(())
     }
 
     fn expect_kw(&mut self, kw: impl KwArg) -> PResult<()> {
