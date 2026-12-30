@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression/exprstatic"
 	"github.com/pingcap/tidb/pkg/ingestor/errdef"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -168,6 +169,13 @@ func TestBackfillRetryableErrors(t *testing.T) {
 			require.False(t, isRetryableError(err, true), err.Error())
 			require.False(t, isRetryableJobError(err, 0), err.Error())
 		}
+
+		// A *terror.Error wrapper around an untyped plain error must preserve
+		// retryUnknown behavior instead of falling back to mysql.ErrUnknown.
+		wrappedPlain := common.ErrCreateKVClient.Wrap(errors.New("transient create kv client")).GenWithStackByArgs()
+		require.True(t, isRetryableError(wrappedPlain, true))
+		require.False(t, isRetryableError(wrappedPlain, false))
+		require.True(t, isRetryableJobError(wrappedPlain, 0))
 	})
 }
 

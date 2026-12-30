@@ -2305,9 +2305,9 @@ func isRetryableError(err error, retryUnknown bool) bool {
 		}
 	}
 	if tErr == nil {
-		goerrors.As(err, &tErr)
-		if tErr != nil {
-			if causeTErr, ok := errors.Cause(tErr).(*terror.Error); ok {
+		var outer *terror.Error
+		if goerrors.As(err, &outer) {
+			if causeTErr, ok := errors.Cause(outer).(*terror.Error); ok {
 				tErr = causeTErr
 			}
 		}
