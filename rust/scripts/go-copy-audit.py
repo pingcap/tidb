@@ -43,6 +43,11 @@ mirror  a struct repeats a struct of the model or the syntax tree (`MIRRORED`):
         Go hands the model's own type around, so a private one is a copy that
         is filled in at every call. A name that Go declares too is Go's own
         type, unless it is the name of the one it repeats.
+proto   a struct repeats a generated protobuf message (`src/generated` of a
+        crate or of the client): the same three or more fields, or four that
+        make 60% of both, or five that make 85% of its own. Go hands the
+        message itself on. A name that Go declares too is Go's own type,
+        unless it is the message's.
 cast    two enums model one thing: a function turns each variant of one into the
         variant of that name of the other, and they share 60% of the variants
         of the larger; or two functions write such a conversion of two enums.
@@ -132,7 +137,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -164,6 +169,9 @@ TYPE_NAMED, TYPE_MEMBERS = (10, 0.5), (25, 0.8)
 TYPE_FIELDS = 3
 # The crates whose structs are not to be restated, and how much of one is a copy.
 MIRRORED, MIRROR_FIELDS, MIRROR_SHARE = ("tidb-model", "tidb-ast"), 3, 0.6
+# `proto`: fields equal to all of a message's; (shared, share of both); (shared, share
+# of the struct's own).
+PROTO_ALL, PROTO_BOTH, PROTO_OWN = 3, (4, 0.6), (5, 0.85)
 # `cast`: variants turned by one function, and the share of the larger enum.
 CAST_VARIANTS, CAST_SHARE = 2, 0.6
 # `enum`: the variants shared, and their share of the larger enum's.
@@ -1046,6 +1054,39 @@ def mirrors(types, declared):
             yield name, original, shared, place, home
 
 
+def messages():
+    """The generated protobuf messages: (name, place, fields)."""
+    for root in (CRATES, CLIENT):
+        for path in shape.files(root, ".rs", {"target"}):
+            if f"{os.sep}generated{os.sep}" in path:
+                code = shape.blank(shape.read(path), shape.RUST_TOKEN)
+                for m in TYPE.finditer(code):
+                    if m.group(1) == "struct":
+                        inside = code[m.end():shape.close(code, m.end() - 1) - 1]
+                        fields = {f.group(1) for f in re.finditer(r'^\s*pub (?:r#)?(\w+):', inside, re.M)}
+                        yield m.group(2), f"{os.path.relpath(path, os.path.dirname(root))}:{code.count(chr(10), 0, m.start()) + 1}", fields
+
+
+def protobuf_copies(types, declared):
+    """(struct, the message it repeats, fields shared, place, place)."""
+    known = [each for each in messages() if len(each[2]) >= 2]
+    for name, place, kind, members in types:
+        short = name.split("::")[1]
+        if kind != "struct":
+            continue
+        fields, best = set(members), ()
+        for message, home, theirs in known:
+            shared, named = len(fields & theirs), short.lower() == message.lower()
+            if short.lower() in declared and not named:
+                continue
+            if (fields == theirs and shared >= PROTO_ALL
+                    or shared >= PROTO_BOTH[0] and shared >= PROTO_BOTH[1] * len(fields | theirs)
+                    or shared >= PROTO_OWN[0] and shared >= PROTO_OWN[1] * len(fields)):
+                best = max(best, (named, shared / len(fields | theirs), shared, message, home))
+        if best:
+            yield name, best[3], best[2], place, best[4]
+
+
 ENUM = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?enum\s+(\w+)[^;{(]*\{', re.M)
 # `One::Variant(..) => Other::Variant`, the second inside `Ok(`, `Some(` or a block.
 ARM = re.compile(r'\b(\w+)::([A-Z]\w*)\s*(?:\([^()=]*(?:\([^()=]*\)[^()=]*)*\)|\{[^{}=]*\})?\s*=>\s*(?:\{\s*)?'
@@ -1361,6 +1402,10 @@ def copies(tree):
         if ("type", pair(one, two, here, there)) not in found:
             found["mirror", f"{one} {two}"] = size, f"{here} {there}"
 
+    # A protobuf message written again.
+    for one, message, size, here, there in protobuf_copies(types, declared):
+        found["proto", f"{one} {message}"] = size, f"{here} {there}"
+
     # An enum written again, and turned into the first.
     for one, two, size, places in casts(declared):
         found["cast", f"{one} {two}"] = size, " ".join(places)
@@ -1438,7 +1483,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
+        if kind not in ("type", "mirror", "proto", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

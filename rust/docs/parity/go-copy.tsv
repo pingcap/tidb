@@ -199,10 +199,8 @@ dead	tidb-chunk::with_cell_bytes_mut	11	a shorthand of tests over live code
 dead	tidb-config::deserialize	59	called through its trait
 dead	tidb-context::with_handler	8	a shorthand of tests over live code
 dead	tidb-copr::calculate_paging_retry	11	a shorthand of tests over live code
-dead	tidb-copr::encode_batch_tasks	6	a shorthand of tests over live code
 dead	tidb-copr::from_events	6	test support
 dead	tidb-copr::push_result_with_runtime	13	test support
-dead	tidb-copr::with_cache_version	5	test support
 dead	tidb-cpuprofile::threads_labelled	12	a library port: only its tests and unported callers use it
 dead	tidb-datatype::elements_mut	21	test support
 dead	tidb-datatype::from_opaque	11	a shorthand of tests over live code
@@ -487,7 +485,6 @@ fill	tidb-ast::IndexOption@from	7
 fill	tidb-bindinfo::Binding@decode_session_states	7
 fill	tidb-bindinfo::BindingState@encode_session_states	9
 fill	tidb-br::Schema@encode_to_schema	6
-fill	tidb-copr::CoprocessorRequestEnvelope@from_metadata_with_ranges	8
 fill	tidb-copr::TaskMeta@cancel_task_meta	9
 fill	tidb-datatype::MyDecimal@unmarshal_json	5
 fill	tidb-ddl::ReorgOutcome@run_add_index_reorg	6
@@ -548,13 +545,11 @@ fill	tidb-session::AccountState@account_state	5
 fill	tidb-session::ViewerState@viewer_state	20
 fill	tidb-sessionctx::LogicalPlanBuildState@save_logical_plan_build_ctx	5
 fill	tidb-sessionctx::SnapshotReadOptions@snapshot_read_options	9
-fill	tidb-sessmgr::PublishedPlan@plan_of	6
 fill	tidb-stats-handle-storage::ClusterStatsItem@loaded_columns	6
 fill	tidb-stats-handle-storage::ClusterStatsItem@loaded_indexes	6
 fill	tidb-stats-handle-util::StatsSessionVarsSnapshot@update_sctx_vars_for_stats	7
 fill	tidb-stats-util::JsonColumn@try_from	7
 fill	tidb-stmtsummary::StmtExecFastUpdate@add	27
-fill	tidb-store-driver-txn::WriteConflict@write_conflict_from_proto	5
 fill	tidb-tablecodec::TempIndexValueElem@decode	6
 fill	tidb-tblctx::ImportSettings@for_import_into	5
 fill	tikv-client-rs::ExecDetailsSnapshot@snapshot	5
@@ -1530,6 +1525,22 @@ port	tikv-client-rs::get_tiflash_stores@client.rs tikv-client-rs::get_tiflash_st
 port	tikv-client-rs::send_req_ctx tikv-client-rs::single_shard_handler	21
 port	tikv-client-rs::set tikv-client-rs::with_rpc_interceptor	7
 port	tikv-client-rs::with_cancel@context.rs tikv-client-rs::with_cancel@context.rs	4
+proto	tidb-executor::SlowQueryRows Db9SelectResponse	3	a page of the slow log's rows; only the field names are alike
+proto	tidb-kv::BufferMutation Mutation	4
+proto	tidb-kv::GcState GcState	4	Go's own gc.GCState, with its barriers and times decoded
+proto	tidb-kv::MvccInfoJson MvccInfo	3	Go's JSON of the message, whose field names and encodings the generated struct does not have
+proto	tidb-kv::MvccLockJson MvccLock	11	Go's JSON of the message, whose field names and encodings the generated struct does not have
+proto	tidb-kv::MvccWriteJson MvccWrite	8	Go's JSON of the message, whose field names and encodings the generated struct does not have
+proto	tidb-pd-client::EtcdKeyValue KeyValue	5	etcd's own mvccpb.KeyValue, which kvproto does not hold
+proto	tidb-server::PeerJson Peer	4	Go's JSON of the message, whose field names and encodings the generated struct does not have
+proto	tikv-client-rs::EncodedBatchCommandsRequest BatchCommandsRequest	3	holds each request already encoded
+proto	tikv-client-rs::MemberJson Member	9	PD's HTTP answer, whose JSON the generated struct does not read
+proto	tikv-client-rs::MembersInfo GetMembersResponse	4	Go's own pd/client/http.MembersInfo
+proto	tikv-client-rs::Region Region	4	Go's own router.Region
+proto	tikv-client-rs::RegionWithLeaderData RegionResponse	5	a cached region and its leader, without the answer's header
+proto	tikv-client-rs::ScanInnerArgs RawScanRequest	5	the arguments of one raw scan over all its regions
+proto	tikv-client-rs::TempKeyspaceMeta NamespaceMeta	6	Go's own tempKeyspaceMeta
+proto	tikv-client-rs::TxnMutation Mutation	4
 rows	tidb-ast::as_str tidb-model::fmt	3
 rows	tidb-ast::format_into tidb-ast::restore_into_with_context	3
 rows	tidb-ast::label tidb-ast::sem_command	4

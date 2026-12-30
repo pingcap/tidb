@@ -552,15 +552,11 @@ shardable_range!(kvrpcpb::ScanRequest);
 
 collect_pairs!(ScanResponse);
 
-/// Scan response whose pair errors remain available to the snapshot scanner.
-/// Region retry may inspect only the response-level error; pair errors are
-/// source-owned iterator entries and are recovered with point reads.
+/// A scan's response that leaves the errors of its pairs to the snapshot
+/// scanner, which reads those keys again one by one: the retry sees the error
+/// of the whole response only.
 #[derive(Clone)]
-pub(crate) struct ScannerBatchResponse {
-    pub(crate) pairs: Vec<kvrpcpb::KvPair>,
-    region_error: Option<crate::proto::errorpb::Error>,
-    error: Option<kvrpcpb::KeyError>,
-}
+pub(crate) struct ScannerBatchResponse(kvrpcpb::ScanResponse);
 
 #[derive(Clone, Copy)]
 pub(crate) struct PreserveScannerPairErrors;
@@ -569,32 +565,27 @@ impl Process<kvrpcpb::ScanResponse> for PreserveScannerPairErrors {
     type Out = ScannerBatchResponse;
 
     fn process(&self, input: Result<kvrpcpb::ScanResponse>) -> Result<Self::Out> {
-        let response = input?;
-        Ok(ScannerBatchResponse {
-            pairs: response.pairs,
-            region_error: response.region_error.map(|error| *error),
-            error: response.error.map(|error| *error),
-        })
+        input.map(ScannerBatchResponse)
     }
 }
 
 impl HasKeyErrors for ScannerBatchResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        self.error.take().map(|error| vec![error.into()])
+        self.0.error.take().map(|error| vec![(*error).into()])
     }
 }
 
 impl HasRegionError for ScannerBatchResponse {
     fn region_error(&mut self) -> Option<crate::proto::errorpb::Error> {
-        self.region_error.take()
+        self.0.region_error()
     }
 
     fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
-        self.region_error = Some(error);
+        self.0.set_region_error(error);
     }
 
     fn has_region_error(&self) -> bool {
-        self.region_error.is_some()
+        self.0.has_region_error()
     }
 }
 
@@ -627,7 +618,7 @@ impl Merge<ResponseWithShard<ScannerBatchResponse, (Vec<u8>, Vec<u8>)>>
             ));
         }
         Ok(ScannerRegionBatch {
-            pairs: response.0.pairs,
+            pairs: response.0 .0.pairs,
             range: response.1,
         })
     }

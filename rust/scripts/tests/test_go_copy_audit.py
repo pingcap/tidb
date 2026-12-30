@@ -581,6 +581,19 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         go = {f"{package}/x.go": f"package {package}\n\ntype ParsedRow struct {{\n}}\n" for package in ("one", "two")}
         self.assertNotIn("type", {kind for kind, _ in self.found(rust, go)})
 
+    def test_a_protobuf_message_written_again(self):
+        struct = lambda name, fields: f"pub struct {name} {{\n" + "".join(f"    pub {field}: u64,\n" for field in fields.split()) + "}\n"
+        client = {"kvproto/src/generated/kvrpcpb.rs": struct("WaitForEntry", "txn wait_for_txn key tag")}
+        found = lambda name, fields, go=None: {key for kind, key in self.found({"a/src/lib.rs": struct(name, fields)}, go, client)
+                                               if kind == "proto"}
+        key = "a::LockWait WaitForEntry"
+        self.assertEqual(found("LockWait", "txn wait_for_txn key tag"), {key})
+        self.assertEqual(found("LockWait", "txn wait_for_txn key tag seen"), {key})
+        # Most of it is its own, or Go has the type too.
+        self.assertEqual(found("LockWait", "txn key seen kept width"), set())
+        go = {"a/x.go": "package a\n\ntype LockWait struct {\n}\n"}
+        self.assertEqual(found("LockWait", "txn wait_for_txn key tag", go), set())
+
     def test_an_enum_turned_into_its_copy(self):
         one = "pub enum Lane {\n    Fast,\n    Slow,\n    Parked,\n}\n"
         two = "pub enum Track {\n    Fast,\n    Slow,\n    Parked,\n}\n"
