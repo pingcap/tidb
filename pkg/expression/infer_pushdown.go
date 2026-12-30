@@ -104,6 +104,12 @@ func canFuncBePushed(ctx EvalContext, sf *ScalarFunction, storeType kv.StoreType
 		funcFullName := fmt.Sprintf("%s.%s", sf.FuncName.L, scalarFuncSigLowerNameMap[sf.Function.PbCode().String()])
 		// Aside from checking function name, also check the pb name in case only the specific push down is disabled.
 		ret = IsPushDownEnabled(funcFullName, storeType)
+		if ret && sf.Function.PbCode() == tipb.ScalarFuncSig_WeekWithoutMode {
+			// It is sent as WeekWithMode if default_week_format is not 0. Don't check the current value here,
+			// because a cached plan can be executed after the variable is changed.
+			funcFullName = fmt.Sprintf("%s.%s", sf.FuncName.L, scalarFuncSigLowerNameMap[tipb.ScalarFuncSig_WeekWithMode.String()])
+			ret = IsPushDownEnabled(funcFullName, storeType)
+		}
 	}
 	return ret
 }

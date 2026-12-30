@@ -3129,6 +3129,20 @@ func TestTimeBuiltin(t *testing.T) {
 		tk.MustQuery(`execute week_stmt using @w`).Check(testkit.Rows("6"))
 	}
 	tk.MustQuery(`select @@last_plan_from_cache`).Check(testkit.Rows("1"))
+	// it is sent with a mode, so it must not be pushed down if that signature is disabled
+	tk.MustExec(`insert into mysql.expr_pushdown_blacklist values ('week.weekwithmode', 'tikv', '')`)
+	tk.MustExec(`admin reload expr_pushdown_blacklist`)
+	defer func() {
+		tk.MustExec(`delete from mysql.expr_pushdown_blacklist where name = 'week.weekwithmode'`)
+		tk.MustExec(`admin reload expr_pushdown_blacklist`)
+	}()
+	tk.MustExec(`prepare week_stmt from 'select id from t where week(d) = ?'`)
+	for _, tc := range []struct{ mode, id string }{{"0", "1"}, {"3", "6"}} { // the second execution uses the cached plan
+		tk.MustExec(`set default_week_format = ` + tc.mode)
+		require.Contains(t, tk.MustQuery(`explain select id from t where week(d) = 1`).Rows()[1][0], "Selection")
+		tk.MustQuery(`execute week_stmt using @w`).Check(testkit.Rows(tc.id))
+	}
+	tk.MustQuery(`select @@last_plan_from_cache`).Check(testkit.Rows("1"))
 	tk.MustExec(`set default_week_format = default`)
 
 	// for weekofyear
