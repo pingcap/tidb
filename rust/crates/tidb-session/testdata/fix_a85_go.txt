@@ -1,0 +1,44 @@
+## a_limit_reads_only_the_buffered_rows_it_needs
+create table s (a int primary key)
+insert into s values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)
+create table t (id int primary key, b varchar(20), c varchar(20), key kc (c))
+set tidb_max_chunk_size = 32
+set tidb_init_chunk_size = 1
+begin
+insert into t select x.a * 10 + y.a, concat('x', x.a), concat('y', x.a * 10 + y.a) from s x, s y
+select id from t where b + 0 = 0 limit 1
+=> ROWS 0
+select @@warning_count
+=> ROWS 1
+select id from t where b + 0 = 0 order by id limit 2
+=> ROWS 0;1
+select @@warning_count
+=> ROWS 2
+select id from t where b + 0 = 0 order by id desc limit 2
+=> ROWS 99;98
+select @@warning_count
+=> ROWS 2
+select c from t use index (kc) where c + 0 = 0 order by c limit 1
+=> ROWS y0
+select @@warning_count
+=> ROWS 1
+select c from t use index (kc) where c + 0 = 0 order by c desc limit 3
+=> ROWS y99;y98;y97
+select @@warning_count
+=> ROWS 3
+select id, b from t use index (kc) where c > 'y5' and b + 0 = 0 order by c limit 1
+=> ROWS 50|x5
+select @@warning_count
+=> ROWS 1
+select count(*) from t where b + 0 = 0
+=> ROWS 100
+select @@warning_count
+=> ROWS 100
+delete from t where id < 40
+select id from t where b + 0 = 0 order by id limit 1
+=> ROWS 40
+select @@warning_count
+=> ROWS 1
+rollback
+select count(*) from t
+=> ROWS 0

@@ -187,8 +187,7 @@ impl Session {
             let end_key = tidb_kv::Key::from_bytes(
                 tidb_tablecodec::table_key::encode_table_prefix(tbl_id + 1),
             );
-            let pairs = buffer.snapshot_of(&[(tbl_prefix.clone(), end_key.clone())]);
-            for (key, value) in pairs.entries(&tbl_prefix, &end_key, false) {
+            for (key, value) in buffer.snapshot_of(&[(tbl_prefix, end_key)]).into_entries() {
                 let written = if value.is_empty() {
                     data.delete_table_key(tbl_id, key)
                 } else {

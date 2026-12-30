@@ -60,7 +60,7 @@
 
 use tidb_kv::mem_buffer::MemBufferSnapshot;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 use tidb_goruntime::sync::RwLock;
@@ -805,13 +805,16 @@ impl MutationBuffer {
     /// for a `UnionScanExec` (see [`MemBufferSnapshot`]).
     pub fn snapshot_of(&self, ranges: &[(Key, Key)]) -> MemBufferSnapshot {
         let state = self.state();
-        let mut entries = BTreeMap::new();
+        let mut entries = Vec::new();
         for (start, end) in ranges {
-            for (key, value, _) in state.entries(Some(start.as_bytes()), Some(end.as_bytes())) {
-                entries.insert(key.as_bytes().to_vec(), value.unwrap_or_default());
-            }
+            entries.extend(
+                state
+                    .entries(Some(start.as_bytes()), Some(end.as_bytes()))
+                    .into_iter()
+                    .map(|(key, value, _)| (key, value.unwrap_or_default())),
+            );
         }
-        MemBufferSnapshot { entries }
+        MemBufferSnapshot::new(entries)
     }
     /// Copies the staged value view without consuming native flags.
     pub fn snapshot(&self) -> Vec<(Key, Option<Vec<u8>>)> {
@@ -1012,115 +1015,6 @@ impl MutationBuffer {
             return None;
         }
         Some(state)
-    }
-}
-
-/// The storage a `UnionScanExec`'s mem reader reads: Go's `memTableReader` /
-/// `memIndexReader` walk the membuffer over the reader's key ranges and
-/// decode each entry as the reader decodes a coprocessor row, and this tier's
-/// mem reader is that reader over the buffered entries alone. A tombstone is
-/// absent here, as the mem readers skip it (`len(value) == 0`).
-#[derive(Clone, Debug)]
-pub struct MemBufferStorage(Arc<MemBufferSnapshot>);
-
-impl MemBufferStorage {
-    /// A read-only view of `snapshot`.
-    #[must_use]
-    pub fn new(snapshot: Arc<MemBufferSnapshot>) -> Self {
-        Self(snapshot)
-    }
-
-    fn read_only() -> StorageError {
-        StorageError::Backend("a union scan's membuffer view is read-only".to_owned())
-    }
-
-    fn live_entries(&self, start: Option<&Key>, end: Option<&Key>) -> Vec<(Key, Vec<u8>)> {
-        use std::ops::Bound;
-        let lower = start.map_or(Bound::Unbounded, |key| {
-            Bound::Included(key.as_bytes().to_vec())
-        });
-        let upper = end.map_or(Bound::Unbounded, |key| {
-            Bound::Excluded(key.as_bytes().to_vec())
-        });
-        if let (Bound::Included(lower), Bound::Excluded(upper)) = (&lower, &upper) {
-            if lower >= upper {
-                return Vec::new();
-            }
-        }
-        self.0
-            .entries
-            .range((lower, upper))
-            .filter(|(_, value)| !value.is_empty())
-            .map(|(key, value)| (Key::from_bytes(key.clone()), value.clone()))
-            .collect()
-    }
-}
-
-impl TableStorage for MemBufferStorage {
-    fn get(&self, key: &Key) -> Result<Vec<u8>, StorageError> {
-        match self.0.get(key) {
-            Some(value) if !value.is_empty() => Ok(value),
-            _ => Err(StorageError::NotFound),
-        }
-    }
-
-    fn with_value(
-        &self,
-        key: Cow<'_, [u8]>,
-        consume: &mut dyn FnMut(Cow<'_, [u8]>),
-    ) -> Result<(), StorageError> {
-        let value = self
-            .0
-            .entries
-            .get(key.as_ref())
-            .filter(|value| !value.is_empty())
-            .ok_or(StorageError::NotFound)?;
-        consume(Cow::Borrowed(value));
-        Ok(())
-    }
-
-    fn set(&self, _key: Key, _value: Vec<u8>) -> Result<(), StorageError> {
-        Err(Self::read_only())
-    }
-
-    fn delete(&self, _key: Key) -> Result<(), StorageError> {
-        Err(Self::read_only())
-    }
-
-    fn iter(
-        &self,
-        start: Option<&Key>,
-        upper_bound: Option<&Key>,
-    ) -> Result<Box<dyn StorageIterator>, StorageError> {
-        Ok(Box::new(tidb_kv::storage::MaterializedStorageIterator::new(
-            self.live_entries(start, upper_bound),
-        )))
-    }
-
-    fn iter_reverse(
-        &self,
-        upper_bound: Option<&Key>,
-        lower_bound: Option<&Key>,
-    ) -> Result<Box<dyn StorageIterator>, StorageError> {
-        let mut entries = self.live_entries(lower_bound, upper_bound);
-        entries.reverse();
-        Ok(Box::new(tidb_kv::storage::MaterializedStorageIterator::new(
-            entries,
-        )))
-    }
-
-    fn reads_processed_keys(&self) -> bool {
-        false
-    }
-
-    fn key_count(&self) -> usize {
-        self.0.entries.len()
-    }
-
-    fn clear(&self) {}
-
-    fn clone_box(&self) -> Box<dyn TableStorage> {
-        Box::new(self.clone())
     }
 }
 
@@ -1440,7 +1334,7 @@ struct CacheTableSnapshot {
 
 impl CacheTableSnapshot {
     fn get_cached(&self, key: &Key) -> Option<Vec<u8>> {
-        self.cache.get(key).filter(|value| !value.is_empty())
+        self.cache.get(key.as_bytes()).filter(|value| !value.is_empty()).map(<[u8]>::to_vec)
     }
 
     fn batch_get_cached(&self, keys: &[Key]) -> SnapshotPairs {

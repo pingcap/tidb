@@ -159,6 +159,7 @@ mod fix_a81;
 mod fix_a82;
 mod fix_a83;
 mod fix_a84;
+mod fix_a85;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;

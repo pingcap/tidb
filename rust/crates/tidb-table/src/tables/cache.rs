@@ -240,7 +240,7 @@ impl CachedTable {
         &self,
         store: &dyn tidb_kv::kv_storage::Storage,
     ) -> Result<(tidb_kv::mem_buffer::MemBufferSnapshot, u64, i64), tidb_kv::Error> {
-        let mut buffer = tidb_kv::mem_buffer::MemBufferSnapshot::default();
+        let mut entries = Vec::new();
         let mut start_ts = 0;
         let mut total_size = 0_i64;
         let prefix = Key::from_bytes(tidb_tablecodec::table_key::gen_table_prefix(self.table_id));
@@ -248,14 +248,14 @@ impl CachedTable {
         let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_CACHE_TABLE);
         tidb_kv::run_in_new_txn(&ctx, store, true, |_, txn| {
             start_ts = txn.start_ts();
-            buffer.entries.clear();
+            entries.clear();
             total_size = 0;
             let mut iterator = txn.table_storage()?.iter(Some(&prefix), Some(&upper_bound))?;
             while iterator.valid() && iterator.key().as_bytes().starts_with(prefix.as_bytes()) {
-                let key = iterator.key().as_bytes().to_vec();
+                let key = iterator.key().clone();
                 let value = iterator.value().to_vec();
-                total_size += (key.len() + value.len()) as i64;
-                buffer.entries.insert(key, value);
+                total_size += (key.as_bytes().len() + value.len()) as i64;
+                entries.push((key, value));
                 if let Err(error) = iterator.next() {
                     iterator.close();
                     return Err(error.into());
@@ -264,7 +264,7 @@ impl CachedTable {
             iterator.close();
             Ok(())
         })?;
-        Ok((buffer, start_ts, total_size))
+        Ok((tidb_kv::mem_buffer::MemBufferSnapshot::new(entries), start_ts, total_size))
     }
 
     /// Go `UpdateLockForRead`: takes the read lock and loads the rows in the
@@ -579,12 +579,12 @@ mod tests {
         refused.init(Box::new(remote.clone()));
         refused.update_lock_for_read(Arc::clone(&store), ts, lease_duration);
         wait_until(|| remote.calls.lock().unwrap().len() == 1 && refused.token.lock().unwrap().is_some());
-        assert_eq!(refused.try_read_from_cache(ts, lease_duration).0.map(|b| b.entries.len()), None);
+        assert_eq!(refused.try_read_from_cache(ts, lease_duration).0.map(|b| b.entries().len()), None);
 
         let table = Arc::new(CachedTable::new(42));
         let remote = FakeRemote { grant_read: true, ..FakeRemote::default() };
         table.init(Box::new(remote.clone()));
-        assert_eq!(table.try_read_from_cache(ts, lease_duration).0.map(|b| b.entries.len()), None);
+        assert_eq!(table.try_read_from_cache(ts, lease_duration).0.map(|b| b.entries().len()), None);
         table.update_lock_for_read(Arc::clone(&store), ts, lease_duration);
         let lease = lease_from_ts(ts, lease_duration);
         wait_until(|| {
@@ -596,7 +596,7 @@ mod tests {
         // The rows of table 42 alone, read at the load's start ts.
         let (rows, loading) = table.try_read_from_cache(77, lease_duration);
         assert!(!loading);
-        assert_eq!(rows.unwrap().entries.keys().cloned().collect::<Vec<_>>(), [row.as_bytes().to_vec()]);
+        assert_eq!(rows.unwrap().entries(), [(row.clone(), b"v".to_vec())]);
         let (before_start, loading) = table.try_read_from_cache(76, lease_duration);
         assert!(before_start.is_none() && !loading);
         assert!(table.try_read_from_cache(lease, lease_duration).0.is_none());
