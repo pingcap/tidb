@@ -139,12 +139,12 @@ pub fn decode_as_date_time<'a, TZ: TimeZone>(
         UVARINT_FLAG => decode_uvarint(payload)?,
         _ => return Err(CodecError::InvalidKeyFlag(flag)),
     };
-    Ok((remain, Datum::new_time(from_packed_uint(packed, kind, 0, timezone)?)))
+    Ok((remain, Datum::new_time(packed_uint_to_time(packed, kind, 0, timezone)?)))
 }
 
-/// Go `Time.FromPackedUint`; a TIMESTAMP, which is stored in UTC, is then
-/// moved to `timezone`.
-fn from_packed_uint<TZ: TimeZone>(
+/// A packed value as Go reads it: `t.FromPackedUint(v)`, then a TIMESTAMP,
+/// which is stored in UTC, moved to `timezone`.
+fn packed_uint_to_time<TZ: TimeZone>(
     packed: u64,
     kind: TimeType,
     fsp: i64,
@@ -152,12 +152,10 @@ fn from_packed_uint<TZ: TimeZone>(
 ) -> Result<Time, CodecError> {
     let mut value = Time::from_packed_uint(packed, kind, fsp)
         .map_err(|_| CodecError::InvalidEncoding("invalid packed MySQL time"))?;
-    if kind == TimeType::Timestamp && !value.is_zero() {
-        if let Some(timezone) = timezone {
-            value
-                .convert_time_zone(&Utc, timezone)
-                .map_err(|_| CodecError::InvalidEncoding("invalid MySQL timestamp"))?;
-        }
+    if let (TimeType::Timestamp, Some(timezone)) = (kind, timezone) {
+        value
+            .convert_time_zone(&Utc, timezone)
+            .map_err(|_| CodecError::InvalidEncoding("invalid MySQL timestamp"))?;
     }
     Ok(value)
 }
@@ -827,7 +825,7 @@ pub fn decode_one_typed_in_timezone<'a, TZ: TimeZone>(
         (
             FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp,
             Datum::UInt(value),
-        ) => Datum::new_time(from_packed_uint(
+        ) => Datum::new_time(packed_uint_to_time(
             value,
             TimeType::from(field_type.code()),
             field_type.decimal(),

@@ -1,6 +1,6 @@
 # go-shape-audit.py's accepted debt: kind, function, value. It may only shrink.
 long	tidb-ast::format_into	189
-long	tidb-ast::restore_into	178
+long	tidb-ast::restore_into	177
 long	tidb-ast::restore_into_with_context	185
 long	tidb-domain-core::new	153
 long	tidb-executor::optimizer_cost_env	222
@@ -46,7 +46,6 @@ twice	intersectsortedranges	2
 twice	loadtableinfo	2
 twice	newossstorage	2
 twice	persiststatsbysnapshot	2
-twice	pushdownflags	2
 twice	readlastlines	2
 twice	runinnewtxn	2
 twice	scheduletaskloop	2

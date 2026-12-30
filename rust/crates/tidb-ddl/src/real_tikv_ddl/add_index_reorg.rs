@@ -658,9 +658,9 @@ impl ReorgSlot {
         }
     }
 
-    /// Go `runReorgJob`: `reorg_fn` starts on its own thread unless the job's
-    /// reorganization already runs, and this step waits for it at most one
-    /// progress interval; a step the interval ends records the rows
+    /// The start and the wait of Go `runReorgJob`: `reorg_fn` starts on its
+    /// own thread unless the job's reorganization already runs, and this
+    /// step waits for it at most one progress interval; a step the interval ends records the rows
     /// (`rc.getRowCount`) and the warnings so far (`mergeWarningsIntoJob`).
     fn run(
         &self,

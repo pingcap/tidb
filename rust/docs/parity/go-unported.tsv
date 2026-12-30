@@ -23,7 +23,7 @@ func	pkg/dxf/importinto/taskinfo	3
 func	pkg/dxf/operator	1
 func	pkg/errctx	1
 func	pkg/errno	1
-func	pkg/executor	222
+func	pkg/executor	221
 func	pkg/executor/aggfuncs	59
 func	pkg/executor/aggregate	4
 func	pkg/executor/importer	8
@@ -31,7 +31,7 @@ func	pkg/executor/internal/builder	2
 func	pkg/executor/internal/exec	3
 func	pkg/executor/internal/util	1
 func	pkg/executor/internal/vecgroupchecker	1
-func	pkg/executor/join	67
+func	pkg/executor/join	66
 func	pkg/executor/metrics	1
 func	pkg/executor/mviewdeltamergeagg	3
 func	pkg/executor/sortexec	16
@@ -142,7 +142,6 @@ func	pkg/statistics/handle/syncload	3
 func	pkg/store	2
 func	pkg/store/copr	24
 func	pkg/store/driver	2
-func	pkg/store/driver/options	1
 func	pkg/store/driver/txn	5
 func	pkg/store/helper	3
 func	pkg/structure	5
