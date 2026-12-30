@@ -575,6 +575,9 @@ func extractCancelAffinityCases(fn *ast.FuncDecl) map[string]cancelAffinityCase 
 	handled := make(map[string]cancelAffinityCase)
 	workerVars := collectWorkerVarNames(fn)
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && isFailpointCall(call) {
+			return false
+		}
 		cc, ok := n.(*ast.CaseClause)
 		if !ok {
 			return true
