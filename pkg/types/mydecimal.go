@@ -530,14 +530,7 @@ func (d *MyDecimal) FromString(str []byte) error {
 			}
 		}
 	}
-	allZero := true
-	for i := range wordBufLen {
-		if d.wordBuf[i] != 0 {
-			allZero = false
-			break
-		}
-	}
-	if allZero {
+	if d.negative && d.IsZero() {
 		d.negative = false
 	}
 	d.resultFrac = d.digitsFrac
@@ -1169,40 +1162,48 @@ func (d *MyDecimal) FromFloat64(f float64) error {
 
 // ToFloat64 converts decimal to float64 value.
 func (d *MyDecimal) ToFloat64() (f float64, err error) {
+	if d.resultFrac < d.digitsFrac {
+		var tmp MyDecimal
+		err = d.Round(&tmp, int(d.resultFrac), ModeHalfUp)
+		terror.Log(errors.Trace(err))
+		err = nil
+		d = &tmp
+	}
 	digitsInt := int(d.digitsInt)
 	digitsFrac := int(d.digitsFrac)
 	// https://en.wikipedia.org/wiki/Double-precision_floating-point_format#IEEE_754_double-precision_binary_floating-point_format:_binary64
 	// "The 53-bit significand precision gives from 15 to 17 significant decimal digits precision (2−53 ≈ 1.11 × 10−16).
 	// If a decimal string with at most 15 significant digits is converted to IEEE 754 double-precision representation,
 	// and then converted back to a decimal string with the same number of digits, the final result should match the original string."
-	// The new method is about 10.5X faster than the old one according to the benchmark in types/mydecimal_benchmark_test.go.
-	// The initial threshold here is 15, we adjusted it to 12 for compatibility with previous.
-	// We did a full test of 12 significant digits to make sure it's correct and behaves as before.
+	// Keep the 12-digit fast-path bound so the exact integer significand and 10^digitsFrac
+	// both fit without precision loss in IEEE 754 binary64, producing a single-rounded result
+	// identical to strconv.ParseFloat(d.String(), 64).
 	if digitsInt+digitsFrac > 12 {
-		f, err = strconv.ParseFloat(d.String(), 64)
+		f, err = strconv.ParseFloat(string(d.ToString()), 64)
 		if err != nil {
 			err = ErrOverflow
 		}
 		return
 	}
-	wordsInt := (digitsInt-1)/digitsPerWord + 1
+	var v int64
 	wordIdx := 0
 	for i := 0; i < digitsInt; i += digitsPerWord {
-		x := d.wordBuf[wordIdx]
+		v = v*wordBase + int64(d.wordBuf[wordIdx])
 		wordIdx++
-		// Equivalent to f += float64(x) * math.Pow10((wordsInt-wordIdx)*digitsPerWord)
-		f += float64(x) * pow10off81[(wordsInt-wordIdx)*digitsPerWord+pow10off]
 	}
-	fracStart := wordIdx
-	for i := 0; i < digitsFrac; i += digitsPerWord {
-		x := d.wordBuf[wordIdx]
+	rem := digitsFrac
+	for rem >= digitsPerWord {
+		v = v*wordBase + int64(d.wordBuf[wordIdx])
 		wordIdx++
-		// Equivalent to f += float64(x) * math.Pow10(-digitsPerWord*(wordIdx-fracStart))
-		f += float64(x) * pow10off81[-digitsPerWord*(wordIdx-fracStart)+pow10off]
+		rem -= digitsPerWord
 	}
-	// Equivalent to unit := math.Pow10(int(d.resultFrac))
-	unit := pow10off81[int(d.resultFrac)+pow10off]
-	f = math.Round(f*unit) / unit
+	if rem > 0 {
+		v = v*int64(powers10[rem]) + int64(d.wordBuf[wordIdx]/powers10[digitsPerWord-rem])
+	}
+	f = float64(v)
+	if digitsFrac > 0 {
+		f /= pow10off81[digitsFrac+pow10off]
+	}
 	if d.negative {
 		f = -f
 	}
@@ -1462,14 +1463,13 @@ func (d *MyDecimal) PrecisionAndFrac() (precision, frac int) {
 
 // IsZero checks whether it's a zero decimal.
 func (d *MyDecimal) IsZero() bool {
-	isZero := true
-	for _, val := range d.wordBuf {
-		if val != 0 {
-			isZero = false
-			break
+	end := min(digitsToWords(int(d.digitsInt))+digitsToWords(int(d.digitsFrac)), len(d.wordBuf))
+	for i := range end {
+		if d.wordBuf[i] != 0 {
+			return false
 		}
 	}
-	return isZero
+	return true
 }
 
 // FromBin Restores decimal from its binary fixed-length representation.
@@ -2051,24 +2051,29 @@ DecimalMul multiplies two decimals.
 */
 func DecimalMul(from1, from2, to *MyDecimal) error {
 	from1, from2, to = validateArgs(from1, from2, to)
+	// Leading integer zeros do not contribute to the product's precision. Count
+	// only significant digits before deciding whether fractional words fit, but
+	// keep the original offsets to the operands' fractional words.
+	leadingWords1, digitsInt1 := from1.removeLeadingZeros()
+	leadingWords2, digitsInt2 := from2.removeLeadingZeros()
 	var (
 		err         error
-		wordsInt1   = digitsToWords(int(from1.digitsInt))
+		wordsInt1   = digitsToWords(digitsInt1)
 		wordsFrac1  = digitsToWords(int(from1.digitsFrac))
-		wordsInt2   = digitsToWords(int(from2.digitsInt))
+		wordsInt2   = digitsToWords(digitsInt2)
 		wordsFrac2  = digitsToWords(int(from2.digitsFrac))
-		wordsIntTo  = digitsToWords(int(from1.digitsInt) + int(from2.digitsInt))
+		wordsIntTo  = digitsToWords(digitsInt1 + digitsInt2)
 		wordsFracTo = wordsFrac1 + wordsFrac2
-		idx1        = wordsInt1
-		idx2        = wordsInt2
+		idx1        = leadingWords1 + wordsInt1
+		idx2        = leadingWords2 + wordsInt2
 		idxTo       int
 		tmp1        = wordsIntTo
 		tmp2        = wordsFracTo
 	)
-	to.resultFrac = min(from1.resultFrac+from2.resultFrac, mysql.MaxDecimalScale)
+	to.resultFrac = int8(min(int(from1.resultFrac)+int(from2.resultFrac), mysql.MaxDecimalScale))
 	wordsIntTo, wordsFracTo, err = fixWordCntError(wordsIntTo, wordsFracTo)
 	to.negative = from1.negative != from2.negative
-	to.digitsFrac = min(from1.digitsFrac+from2.digitsFrac, notFixedDec)
+	to.digitsFrac = int8(min(int(from1.digitsFrac)+int(from2.digitsFrac), notFixedDec))
 	to.digitsInt = int8(wordsIntTo * digitsPerWord)
 	if err == ErrOverflow {
 		return err
@@ -2133,23 +2138,6 @@ func DecimalMul(from1, from2, to *MyDecimal) error {
 		startTo--
 	}
 
-	/* Now we have to check for -0.000 case */
-	if to.negative {
-		idx := 0
-		end := wordsIntTo + wordsFracTo
-		for {
-			if to.wordBuf[idx] != 0 {
-				break
-			}
-			idx++
-			/* We got decimal zero */
-			if idx == end {
-				*to = zeroMyDecimalWithFrac(to.resultFrac)
-				break
-			}
-		}
-	}
-
 	idxTo = 0
 	dToMove := wordsIntTo + digitsToWords(int(to.digitsFrac))
 	for to.wordBuf[idxTo] == 0 && to.digitsInt > digitsPerWord {
@@ -2157,14 +2145,15 @@ func DecimalMul(from1, from2, to *MyDecimal) error {
 		to.digitsInt -= digitsPerWord
 		dToMove--
 	}
-	if idxTo > 0 {
-		curIdx := 0
-		for dToMove > 0 {
-			to.wordBuf[curIdx] = to.wordBuf[idxTo]
-			curIdx++
-			idxTo++
-			dToMove--
-		}
+	if idxTo > 0 && dToMove > 0 {
+		copy(to.wordBuf[:dToMove], to.wordBuf[idxTo:idxTo+dToMove])
+	}
+	if dToMove >= 0 && dToMove < len(to.wordBuf) {
+		clear(to.wordBuf[dToMove:])
+	}
+	/* Now we have to check for -0.000 case */
+	if to.negative && to.IsZero() {
+		*to = zeroMyDecimalWithFrac(to.resultFrac)
 	}
 	return err
 }
@@ -2177,7 +2166,7 @@ func DecimalMul(from1, from2, to *MyDecimal) error {
 // fracIncr - increment of fraction
 func DecimalDiv(from1, from2, to *MyDecimal, fracIncr int) error {
 	from1, from2, to = validateArgs(from1, from2, to)
-	to.resultFrac = min(from1.resultFrac+int8(fracIncr), mysql.MaxDecimalScale)
+	to.resultFrac = int8(min(max(int(from1.resultFrac)+fracIncr, 0), mysql.MaxDecimalScale))
 	return doDivMod(from1, from2, to, nil, fracIncr)
 }
 
@@ -2453,8 +2442,9 @@ func doDivMod(from1, from2, to, mod *MyDecimal, fracIncr int) error {
 	}
 	idxTo, digitsIntTo = to.removeLeadingZeros()
 	to.digitsInt = int8(digitsIntTo)
-	if idxTo != 0 {
+	if idxTo > 0 && idxTo <= len(to.wordBuf) {
 		copy(to.wordBuf[:], to.wordBuf[idxTo:])
+		clear(to.wordBuf[len(to.wordBuf)-idxTo:])
 	}
 
 	if to.IsZero() {
