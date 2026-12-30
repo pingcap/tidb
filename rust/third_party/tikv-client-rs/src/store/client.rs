@@ -29,6 +29,9 @@ use crate::SecurityManager;
 use crate::{Error, Result};
 
 pub mod connection_thread;
+mod rpc_client;
+
+pub(crate) use rpc_client::RpcClient;
 
 const READ_TIMEOUT_SHORT: Duration = Duration::from_secs(30);
 

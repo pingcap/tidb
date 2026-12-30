@@ -1290,6 +1290,28 @@ pub struct RegionCache<Client = RetryClient<Cluster>> {
 }
 
 impl<Client> RegionCache<Client> {
+    /// Records client-go's stream-delivered TiKV health feedback for the
+    /// matching cached store. Unknown stores are intentionally ignored.
+    pub(crate) fn record_health_feedback(&self, feedback: &kvrpcpb::HealthFeedback) {
+        self.record_health_feedback_at(feedback, Instant::now());
+    }
+
+    fn record_health_feedback_at(&self, feedback: &kvrpcpb::HealthFeedback, now: Instant) {
+        let health_status = self
+            .store_cache
+            .read()
+            .unwrap()
+            .get(&feedback.store_id)
+            .map(|store| store.health_status);
+        match health_status {
+            Some(health_status) => health_status.record_health_feedback(feedback, now),
+            None => log::info!(
+                storeID = feedback.store_id;
+                "dropped health feedback info due to unknown store id"
+            ),
+        }
+    }
+
     fn read_regions(&self) -> crossbeam_utils::sync::ShardedLockReadGuard<'_, RegionCacheMap> {
         self.region_cache
             .read()
@@ -3784,28 +3806,6 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
     }
 
-    /// Records client-go's stream-delivered TiKV health feedback for the
-    /// matching cached store. Unknown stores are intentionally ignored.
-    pub(crate) fn record_health_feedback(&self, feedback: &kvrpcpb::HealthFeedback) {
-        self.record_health_feedback_at(feedback, Instant::now());
-    }
-
-    fn record_health_feedback_at(&self, feedback: &kvrpcpb::HealthFeedback, now: Instant) {
-        let health_status = self
-            .store_cache
-            .read()
-            .unwrap()
-            .get(&feedback.store_id)
-            .map(|store| store.health_status);
-        match health_status {
-            Some(health_status) => health_status.record_health_feedback(feedback, now),
-            None => log::info!(
-                storeID = feedback.store_id;
-                "dropped health feedback info due to unknown store id"
-            ),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn store_health(&self, store_id: StoreId) -> Option<HealthStatusDetail> {
         self.store_cache
@@ -4936,7 +4936,7 @@ struct RegionCacheClientEventListener<Client> {
     cache: std::sync::Weak<RegionCache<Client>>,
 }
 
-impl<Client: RetryClientTrait + Send + Sync + 'static> ClientEventListener
+impl<Client: Send + Sync + 'static> ClientEventListener
     for RegionCacheClientEventListener<Client>
 {
     fn on_health_feedback(&self, feedback: &kvrpcpb::HealthFeedback) {
@@ -4946,7 +4946,7 @@ impl<Client: RetryClientTrait + Send + Sync + 'static> ClientEventListener
     }
 }
 
-impl<Client: RetryClientTrait + Send + Sync + 'static> RegionCache<Client> {
+impl<Client: Send + Sync + 'static> RegionCache<Client> {
     pub(crate) fn client_event_listener(self: &Arc<Self>) -> Arc<dyn ClientEventListener> {
         Arc::new(RegionCacheClientEventListener {
             cache: Arc::downgrade(self),
