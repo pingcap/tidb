@@ -118,6 +118,12 @@ spare   a trait's method has a body that every implementation, of the tests too,
         replaces: an answer no one gets ("not supported", none, zero). Without it
         the compiler asks the next implementation for its own. The size is the
         number of such methods.
+relay   three or more methods of an `impl`, and 60% of them, only call the method
+        of their name of one other value (`self.inner.next()`): Go embeds that
+        value or hands it on. Give the trait a method that returns the value and
+        default bodies that ask it (`Executor::base`), or drop the wrapper: one
+        that forgets a method answers with the trait's default. The key is the
+        type and the trait; the size, the number of methods.
 
 All but `std`, `twin`, `idle`, `dead`, `unmade` and `spare` also compare the vendored client
 (third_party/tikv-client-rs) with the crates and with itself; its Go is client-go
@@ -149,7 +155,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -886,6 +892,47 @@ def spare():
         replaced = set.intersection(*given[trait])
         if own := [f"{path}:{code.count(chr(10), 0, at) + 1}:{method}" for method, at, body in methods(code, start) if body and method in replaced]:
             yield f"{path.split(os.sep)[0]}::{trait}", own
+
+
+RELAYED, RELAY_SHARE = 3, 0.6
+
+
+def relayed(name, body):
+    """The value whose method `name` this body calls with its own arguments, and nothing else."""
+    code = re.sub(r'\s+|\bmut\s|\.await\b', '', body)
+    code = re.sub(rf"^\w+::{name}\(&?((?:mut)?self\.[\w.]+)(?:,|(?=\)))", rf"\1.{name}(", code)
+    to, call, rest = code.partition(f".{name}(")
+    if not call or not re.fullmatch(r'self\.[\w.()&?]*', to):
+        return None
+    end = shape.close("(" + rest, 0) - 1
+    if not re.fullmatch(r'(?:&?\*?\w*(?:,|$))*', rest[:end - 1] if rest[end - 1:end] == ')' else rest[:end]):
+        return None
+    after = rest[end:].lstrip(')') if rest[end - 1:end] != ')' else rest[end:]
+    return to if re.fullmatch(r'(?:\?|;|\.(?:map_err|map)\([\w:]+\)|\.into\(\)|\.cloned\(\))?', after) else None
+
+
+def relays():
+    """(type and trait, number of methods, place) of the blocks that forward to one value."""
+    for path, text, code in itertools.chain(sources(CRATES), sources(CLIENT)):
+        for m in IMPL.finditer(code):
+            given, calls = 0, collections.Counter()
+            for name, at, body in methods(code, m.end() - 1):
+                if not body:
+                    continue
+                given, depth, start = given + 1, 0, at
+                while depth or code[start] != '{':
+                    depth += (code[start] in '([') - (code[start] in ')]')
+                    start += 1
+                end = shape.close(code, start)
+                if end - start < 400:
+                    calls[relayed(name, code[start + 1:end].rstrip().removesuffix('}'))] += 1
+            calls.pop(None, None)
+            if calls and (most := max(calls.values())) >= max(RELAYED, RELAY_SHARE * given):
+                header = re.sub(r'\s+', ' ', m.group(0))
+                trait = implemented(header) if TRAIT_IMPL.match(header) else None
+                kind = re.match(r"(?:.*\bfor(?!\s*<))?.*?((?:\w+::)*\w+)\s*(?:<.*>)?\s*(?:where\b.*)?\{$", re.sub(r'^\s*(?:unsafe )?impl\b', '', header))
+                name = f"{path.split(os.sep)[0]}::{kind.group(1).split('::')[-1] if kind else re.sub(r'[^$]*', '', header)[:1] + 'type'}" + (f"/{trait}" if trait else "")
+                yield name, most, f"{path}:{code.count(chr(10), 0, m.start()) + 1}"
 
 
 def go_constants(tree):
@@ -1694,6 +1741,10 @@ def copies(tree):
     for name, places in spare():
         found["spare", name] = len(places), " ".join(places)
 
+    for name, size, place in relays():
+        size_so_far, where = found.get(("relay", name), (0, ""))
+        found["relay", name] = size_so_far + size, f"{where} {place}".strip()
+
     for kind, seen, allowed in (
         ("name", names, lambda name: len(packages.get(name.replace('_', '').lower(), ()))),
         ("text", texts, lambda text: len(go_texts.get(text, ()))),
@@ -1711,7 +1762,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare"):
+        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

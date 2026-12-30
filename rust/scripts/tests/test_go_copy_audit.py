@@ -458,6 +458,22 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         self.assertEqual(spare({"a/src/lib.rs": trait.replace(" {\n        0\n    }", ";") + full.format("Live")}), {})
         self.assertEqual(spare({"a/src/lib.rs": trait}), {})
 
+    def test_an_implementation_that_only_forwards(self):
+        relay = lambda rust: {key: size for (kind, key), (size, _) in self.copies(rust).items() if kind == "relay"}
+        method = "    fn {0}(&self, at: u64) -> u64 {{\n        {1}\n    }}\n"
+        block = lambda *calls: "impl a::Store for Outer<'_> {\n" + "".join(method.format(*call) for call in calls) + "}\n"
+        calls = [("get", "self.inner.get(at)"), ("put", "self.inner.put(at)"), ("wait", "Store::wait(&self.inner, at)")]
+        own = [("name", "self.0 + at"), ("size", "self.1 * at")]
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls)}), {"a::Outer/Store": 3})
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls, *own)}), {"a::Outer/Store": 3})
+        # Half of the block is its own, two methods are few, and one calls another method.
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls, *own, ("last", "at"))}), {})
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls[:2])}), {})
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls[:2], ("wait", "self.inner.get(at)"))}), {})
+        # Two values, and the borrowed form of a type.
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls[:2], ("wait", "self.other.wait(at)"))}), {})
+        self.assertEqual(relay({"a/src/lib.rs": block(*((name, f"(**self).{name}(at)") for name, _ in calls))}), {})
+
     def test_files_about_generated_columns_are_product_code(self):
         rust = {"a/src/generated_column.rs": COMPARE.format(name="compare", trim="trim", decode="decode", weigh="weigh", order="Ordering"),
                 "a/src/lib.rs": "mod generated_column;\n"}

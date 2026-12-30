@@ -68,7 +68,6 @@ again	invalid nested repetition operator	2	two backends check their own configur
 again	is enabled in a build without tidb-failpoint/failpoints	3	the message of the macro's two arms
 again	is not supported yet	2	different error types around the same Go message
 again	ldap: malformed BER packet	2	two backends check their own configuration
-again	materialized view complete out-of-place refresh	3	Go logs it at both places
 again	materialized view complete out-of-place refresh is not supported	3	Go logs it at both places
 again	memory exceeds quota, set aggregate mode to spill-mode	2	Go logs it at both places
 again	memory exceeds quota, spill to disk now	5	Go logs it at both places
@@ -105,7 +104,6 @@ again	the domain is not running	2	a trait's default for a session or store witho
 again	the import has no data store	2	two error types: a stored string and a plain error
 again	the modified column is absent	2	the exchange's validation and the reorganization report it in their own error types
 again	the store has no timestamp oracle	5	a trait's default for a session or store without the service, one per method
-again	the store of this instance has no TiKV	2	a trait's default for a session or store without the service, one per method
 again	this DDL session pool has no store	2	a trait's default for a session or store without the service, one per method
 again	this import client has no PD HTTP client	2	a trait's default for a session or store without the service, one per method
 again	this session does not support general prepared statements	2	a trait's default for a session or store without the service, one per method
@@ -119,39 +117,39 @@ again	user_attributes=json_merge_patch(coalesce(user_attributes, '{	2	Go builds 
 again	value is too large	2	different error types around the same Go message
 again	value must not be negative	2	different error types around the same Go message
 again	writes staged outside a transaction	2	the guard of two entry points of one object
-cast	AdminStmt Plan	5
-cast	AppendOp MetaItem	4
-cast	AvailableStats AvailableStatsGuard	2
-cast	BatchKeys PointKeyKind	4
-cast	BinaryOp FormulaOp	3
-cast	ColumnDefaultValue GoAnyView	12
-cast	ColumnDefaultValue GoEqualityProjection	8
-cast	ColumnLookup RawRowValue	3
-cast	ColumnReadInner ColumnSlot	2
-cast	ColumnSlot ColumnWriteInner	2
-cast	CompareFunc EvalType	7
-cast	CompressionAlgorithm PacketCompressor	2
-cast	Datum DatumKind	19
-cast	Datum EvalType	6
-cast	Datum FieldTypeCode	4
-cast	Datum PreparedParameterType	17
-cast	Datum ValueKind	8
-cast	DmlWrite FKCascadeStmt	2
-cast	Encoding SourceCharset	2
-cast	FieldTypeCode TimeType	2
-cast	Form SubQueryCtx	4
-cast	GoJsonReferenceIdentity GoJsonSeenReference	3
-cast	Handle HandleRef	2
-cast	Handle TableHandle	2
-cast	HandleRef TableHandle	2
-cast	OpenedStatement StatementExecution	2
-cast	ReorgRun ReorgWork	2
-cast	SessionTxnMode TransactionMode	2
-cast	StartTsFuture TsFuture	2
-cast	StatementCompletion StmtOutput	3
-cast	StmtOutput StmtResult	3
-cast	StringArgument StringCells	2
-cast	SumKind SumValue	4
+cast	AdminStmt Plan	5	Go's Build makes a plan per ADMIN statement
+cast	AppendOp MetaItem	4	the list of a backup meta that an operation appends to
+cast	AvailableStats AvailableStatsGuard	2	the statistics, and the lock held while they are read
+cast	BatchKeys PointKeyKind	4	the kind of a point get's key, and its batches
+cast	BinaryOp FormulaOp	3	the parser's operators, and the compiled ones
+cast	ColumnDefaultValue GoAnyView	12	the stored default, and Go's `any` view of it
+cast	ColumnDefaultValue GoEqualityProjection	8	the stored default, and what Go's == compares of it
+cast	ColumnLookup RawRowValue	3	a column found in the row, and the row value it becomes
+cast	ColumnReadInner ColumnSlot	2	a borrowed column slot
+cast	ColumnSlot ColumnWriteInner	2	a borrowed column slot
+cast	CompareFunc EvalType	7	Go's GetCmpFunction switch from an evaluation type
+cast	CompressionAlgorithm PacketCompressor	2	the negotiated algorithm, and its compressor
+cast	Datum DatumKind	19	Go's Datum.Kind
+cast	Datum EvalType	6	Go's switch from an evaluation type to a value
+cast	Datum FieldTypeCode	4	Go's switch from a column type to a value
+cast	Datum PreparedParameterType	17	Go's switch from a parameter's kind to its type
+cast	Datum ValueKind	8	the typed value of an aggregate, as a datum
+cast	DmlWrite FKCascadeStmt	2	a planned write, and the cascade statement borrowed for it
+cast	Encoding SourceCharset	2	Lightning's config charset, and its decoder
+cast	FieldTypeCode TimeType	2	Go's Time.Type
+cast	Form SubQueryCtx	4	the form of a subquery, and the context Go sets for it
+cast	GoJsonReferenceIdentity GoJsonSeenReference	3	the identity of a reference, and the entry kept for it
+cast	Handle HandleRef	2	a borrowed handle
+cast	Handle TableHandle	2	Go's kv.Handle, and the row checksum's
+cast	HandleRef TableHandle	2	a handle borrowed for the key codec
+cast	OpenedStatement StatementExecution	2	an opened statement, and its execution
+cast	ReorgRun ReorgWork	2	what a reorganization found, and what it left to do
+cast	SessionTxnMode TransactionMode	2	the session's setting, with Go's default resolved
+cast	StartTsFuture TsFuture	2	the transaction's timestamp, over the oracle's
+cast	StatementCompletion StmtOutput	3	what a statement returned, and how it completed
+cast	StmtOutput StmtResult	3	what a statement returned, without its column names
+cast	StringArgument StringCells	2	an argument, and its cells
+cast	SumKind SumValue	4	the kind of a sum, and its value
 code	tidb-ast::redact_url tidb-br::storage_url_for_restore_hash	51	Go keeps the second frozen for its hash
 code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44	the service and its client
 code	tidb-br::match_checksum tidb-executor::table_storage_stats_rows	46	the physical IDs of a table, then unrelated sums and rows
@@ -219,7 +217,7 @@ dead	tidb-datatype::message_bytes	6	a shorthand of tests over live code
 dead	tidb-datatype::mix_duration	8	a shorthand of tests over live code
 dead	tidb-datatype::object_get	9	a shorthand of tests over live code
 dead	tidb-datatype::push_back_key	9	a shorthand of tests over live code
-dead	tidb-ddl::UnusedStore	1
+dead	tidb-ddl::UnusedStore	1	support for tests: a store no job may reach
 dead	tidb-ddl::new_index_backfiller	8	a shorthand of tests over live code
 dead	tidb-ddl::open_meta	6	called through its trait
 dead	tidb-ddl::set_poll_tiflash_interval	6	test support
@@ -237,10 +235,10 @@ dead	tidb-dxf-example::TaskExecutorImpl	1	a whole Go package ported ahead of the
 dead	tidb-dxf-example::TaskMeta	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-dxf-operator::AsyncOperator	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-dxf-operator::TransformWorker	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
-dead	tidb-dxf-operator::stringTask	1
+dead	tidb-dxf-operator::stringTask	1	support for tests: Go's stringTask
 dead	tidb-dxf-scheduler::LegacyCleanerAdapter	1	Go's adapter for task types registered through the old API; no task type here or in Go's server uses it
 dead	tidb-dxf-scheduler::register_scheduler_clean_up_factory	9	a shorthand of tests over live code
-dead	tidb-executor-join::RowBytesMap	1
+dead	tidb-executor-join::RowBytesMap	1	support for tests: Go's row bytes map of a probe
 dead	tidb-executor-join::append_build_chunk	19	test support
 dead	tidb-executor-join::split_for_concurrent_build	15	test support
 dead	tidb-executor-sortexec::num_non_empty_partitions	6	a shorthand of tests over live code
@@ -261,7 +259,7 @@ dead	tidb-go-semver::bump_patch	5	a library port: only its tests and unported ca
 dead	tidb-go-url::request_uri	16	a library port: only its tests and unported callers use it
 dead	tidb-go-zoneinfo::ParsedClock	1	Go's time.Parse, whose tests check the format it shares with Format
 dead	tidb-go-zoneinfo::parse_clock	13	a library port: only its tests and unported callers use it
-dead	tidb-goruntime::Barrier	1
+dead	tidb-goruntime::Barrier	1	support for tests: the standard library's barrier on goroutines
 dead	tidb-goruntime::BarrierWaitResult	1	support for tests: the barrier of the standard library on goroutines
 dead	tidb-goruntime::reserve_worker_for_netpoll	7	a shorthand of tests over live code
 dead	tidb-goruntime::sites_with_chains	12	a shorthand of tests over live code
@@ -507,135 +505,131 @@ dead	tidb-variable::slow_log_threshold	6	called through its trait
 dead	tidb-watcher::Event	1	Go's watcher package, which Lightning uses
 dead	tidb-watcher::FileMeta	1	Go's watcher package, which Lightning uses
 dead	tidb-watcher::fmt	7	called through its trait
-enum	AccessLocationType@model.rs AccessLocationType@store_vars.rs	3
-enum	AlterMaterializedViewAction AlterMaterializedViewStep	3
-enum	ArbitrationPriority ResourceGroupPriority	3
-enum	Assertion MutationAssertion	3
-enum	AssertionLevel@mock.rs AssertionLevel@varsutil.rs	3
+enum	AccessLocationType@model.rs AccessLocationType@store_vars.rs	3	client-go's kv.AccessLocationType, and the PD controller's own
+enum	AlterMaterializedViewAction AlterMaterializedViewStep	3	the statement's actions, and the steps of its execution
+enum	ArbitrationPriority ResourceGroupPriority	3	the memory arbitrator's, and a resource group's
+enum	Assertion MutationAssertion	3	the mock store's side of the protocol, and the client's
+enum	AssertionLevel@mock.rs AssertionLevel@varsutil.rs	3	the mock store's side of the protocol, and the variable's
 enum	AuthExchangeError HandshakeError	3	the errors of two packets, each with its own texts and codes
-enum	BatchDml MLogDMLType	3
-enum	BatchDml RowOpType	3
-enum	BinaryJSONValue InterfaceValue	8
-enum	BinaryOp UnaryOp	3
-enum	CatalogReloadPass ReloadedCatalog	3
-enum	Charset SourceCharset	6
-enum	ClientGoCollector MetricKind	7
-enum	ClientGoShortcut ShortcutKind	3
-enum	CloudClient Flavor	3
-enum	CloudClient Retryer	4
-enum	ClusterCatalogError SystemTableError	3
-enum	CmdType Response	3
-enum	ColumnOffsets VectorElements	3
-enum	CompareFunc MinMaxKind	5
-enum	DatumKind PreparedParameterType	18
-enum	EndpointType EngineType	3
-enum	EndpointType StatementRuEngine	3
-enum	EndpointType StoreType	3
-enum	ErrClass TerrorClass	22
-enum	FieldTypeValue PreparedParameterType	14
-enum	GoAnyView GoEqualityProjection	9
-enum	HandleColumn HandleType	3
-enum	Kind OptionValue	3
-enum	Kind Threshold	5
-enum	MLogSourceStmt QuerySqlType	4
-enum	MLogSourceStmt StatementClass	4
-enum	MinMaxKind ValueKind	8
-enum	OptionValue Threshold	3
-enum	PartitionKind PartitionType	5
-enum	Priority@kv_contract.rs Priority@priority.rs	3
-enum	Priority@kv_contract.rs Priority@proc.rs	3
-enum	Priority@priority.rs Priority@proc.rs	3
-enum	QuerySqlType StatementClass	5
-enum	ReplicaReadType@option.rs ReplicaReadType@store_vars.rs	5
-enum	SpillStatus@hash_join_spill_helper.rs SpillStatus@parallel_sort.rs	3
-enum	StatementCompletion StmtResult	3
-enum	StatementScope SysVarScope	3
-enum	TxnRequest TxnResponse	3
-enum	TxnRequest TxnShard	3
-enum	TxnResponse TxnShard	3
-fill	tidb-ast::IndexOption@from	7
-fill	tidb-bindinfo::Binding@decode_session_states	7
-fill	tidb-bindinfo::BindingState@encode_session_states	9
-fill	tidb-br::Schema@encode_to_schema	6
-fill	tidb-copr::TaskMeta@cancel_task_meta	9
-fill	tidb-datatype::MyDecimal@unmarshal_json	5
-fill	tidb-ddl::ReorgOutcome@run_add_index_reorg	6
-fill	tidb-domain-core::Consumption@list_resource_groups_with_ru_stats	13
-fill	tidb-domain-core::MLogStats@get_non_pseudo_physical_table_stats	6
-fill	tidb-domain::SingleSqlRecord@dump_sql_record	6
-fill	tidb-dxf-execute::SubtaskSummaryJson@serialize	6
-fill	tidb-dxf-importinto::TaskMeta@task_meta	5
-fill	tidb-executor-importer::Chunk@make_engine_chunks	8
-fill	tidb-executor-internal-exec::AdaptiveLimitSnapshot@snapshot	12
-fill	tidb-executor-join::IndexLookUpJoinRuntimeStatsSnapshot@snapshot	8
-fill	tidb-executor-sortexec::ParallelSortContext@after_parallel_batch	5
-fill	tidb-executor-sortexec::ParallelSortContext@fetch_chunks_parallel	5
-fill	tidb-executor::IndexLookUpRunTimeStatsSnapshot@snapshot	9
-fill	tidb-executor::IndexMergeRuntimeStatSnapshot@snapshot	6
-fill	tidb-executor::MergeWriterStats@run_mview_delta_merge	6
-fill	tidb-executor::PushdownStatementContext@pushdown_statement_context	18
-fill	tidb-executor::StmtExecInfo@summary_new_digest	23
-fill	tidb-executor::StmtUnits@engine_units	8
+enum	BatchDml MLogDMLType	3	BATCH's statement, and the letter Go's materialized view log keeps
+enum	BatchDml RowOpType	3	BATCH's statement, and a merged row's operation
+enum	BinaryJSONValue InterfaceValue	8	a JSON value, and Go's `any` given to the serializer
+enum	BinaryOp UnaryOp	3	the operators of ruv2's formula parser
+enum	CatalogReloadPass ReloadedCatalog	3	a pass over the catalog, and what it loaded
+enum	Charset SourceCharset	6	Go's charset.Charset names, and Lightning's config.Charset
+enum	ClientGoCollector MetricKind	7	a kind of metric, and its collector
+enum	ClientGoShortcut ShortcutKind	3	a kind of metric shortcut, and its handle
+enum	CloudClient Flavor	3	the client of each cloud, and its flavor
+enum	CloudClient Retryer	4	the client of each cloud, and its retry rule
+enum	ClusterCatalogError SystemTableError	3	the errors of two readers
+enum	CmdType Response	3	a command's type, and the responses that carry statistics
+enum	ColumnOffsets VectorElements	3	an owned or shared buffer, of offsets and of vector elements
+enum	CompareFunc MinMaxKind	5	a comparison, and the kind of a merged MIN or MAX
+enum	DatumKind PreparedParameterType	18	Go's datum kinds, and the types of a cached plan's parameters
+enum	EndpointType EngineType	3	client-go's tikvrpc.EndpointType, and the planner's engine types
+enum	EndpointType StatementRuEngine	3	client-go's tikvrpc.EndpointType, and the engines RUs are counted for
+enum	EndpointType StoreType	3	client-go's tikvrpc.EndpointType, and Go's kv.StoreType
+enum	ErrClass TerrorClass	22	Go's dbterror classes, which are the terror ones by name
+enum	FieldTypeValue PreparedParameterType	14	the values Go's fields hold, and the types of a cached plan's parameters
+enum	GoAnyView GoEqualityProjection	9	Go's `any` view of a default, and what its == compares
+enum	HandleColumn HandleType	3	how a table's handle is read, and Go's keydecoder.HandleType
+enum	Kind OptionValue	3	the values of a slow log rule, and of an IMPORT INTO option
+enum	Kind Threshold	5	the kind of a slow log threshold, and its value
+enum	MLogSourceStmt QuerySqlType	4	Go's materialized view log statement, and its metric labels
+enum	MLogSourceStmt StatementClass	4	Go's materialized view log statement, and the statement context's class
+enum	MinMaxKind ValueKind	8	the kinds of a merged MIN or MAX, and of an aggregate's value
+enum	OptionValue Threshold	3	the values of an IMPORT INTO option, and of a slow log rule
+enum	PartitionKind PartitionType	5	the partitioning with its expressions, and Go's type of it
+enum	Priority@kv_contract.rs Priority@priority.rs	3	Go's kv priority, and client-go's
+enum	Priority@kv_contract.rs Priority@proc.rs	3	Go's kv priority, and a goroutine's
+enum	Priority@priority.rs Priority@proc.rs	3	client-go's priority, and a goroutine's
+enum	QuerySqlType StatementClass	5	Go's querySQLTypes metric labels, and the statement context's class
+enum	ReplicaReadType@option.rs ReplicaReadType@store_vars.rs	5	Go's kv.ReplicaReadType, and client-go's
+enum	SpillStatus@hash_join_spill_helper.rs SpillStatus@parallel_sort.rs	3	Go declares the constants in both packages
+enum	StatementCompletion StmtResult	3	how a statement completed, and what it returned
+enum	StatementScope SysVarScope	3	the scope of ADMIN FLUSH, and of a system variable
+enum	TxnRequest TxnResponse	3	the requests a transaction sends, and their responses
+enum	TxnRequest TxnShard	3	the requests a transaction sends, and their shards
+enum	TxnResponse TxnShard	3	the responses of a transaction's requests, and the shards
+fill	tidb-ast::IndexOption@from	7	Go's IndexOption, from the options as they were written
+fill	tidb-bindinfo::Binding@decode_session_states	7	a binding from its JSON in the session states
+fill	tidb-bindinfo::BindingState@encode_session_states	9	a binding's JSON in the session states
+fill	tidb-br::Schema@encode_to_schema	6	the protobuf message of a backed-up table
+fill	tidb-copr::TaskMeta@cancel_task_meta	9	the protobuf message of a cancelled task
+fill	tidb-datatype::MyDecimal@unmarshal_json	5	a decimal from its JSON
+fill	tidb-ddl::ReorgOutcome@run_add_index_reorg	6	what a reorganization reports, which outlives its request
+fill	tidb-domain-core::Consumption@list_resource_groups_with_ru_stats	13	the protobuf message of a consumption
+fill	tidb-domain-core::MLogStats@get_non_pseudo_physical_table_stats	6	the statistics Go's MV service reads
+fill	tidb-domain::SingleSqlRecord@dump_sql_record	6	the JSON output of a plan replayer's record
+fill	tidb-dxf-execute::SubtaskSummaryJson@serialize	6	the JSON output of a subtask's summary
+fill	tidb-dxf-importinto::TaskMeta@task_meta	5	Go's LogicalPlan.ToTaskMeta
+fill	tidb-executor-importer::Chunk@make_engine_chunks	8	Go's toProtoChunk
+fill	tidb-executor-internal-exec::AdaptiveLimitSnapshot@snapshot	12	one reading of the controller's state
+fill	tidb-executor-join::IndexLookUpJoinRuntimeStatsSnapshot@snapshot	8	one reading of the atomics
+fill	tidb-executor-sortexec::ParallelSortContext@after_parallel_batch	5	the executor's trackers, borrowed beside its child
+fill	tidb-executor-sortexec::ParallelSortContext@fetch_chunks_parallel	5	the executor's trackers, borrowed beside its child
+fill	tidb-executor::IndexLookUpRunTimeStatsSnapshot@snapshot	9	one reading of the atomics
+fill	tidb-executor::IndexMergeRuntimeStatSnapshot@snapshot	6	one reading of the atomics
+fill	tidb-executor::PushdownStatementContext@pushdown_statement_context	18	what a pushed-down request says of its statement
+fill	tidb-executor::StmtExecInfo@summary_new_digest	23	Go's StmtExecInfo of a finished statement
+fill	tidb-executor::StmtUnits@engine_units	8	the units of one engine
 fill	tidb-executor::TableReaderForHandles@build	7
 fill	tidb-executor::TableReaderForHandles@execute_table_task	7
-fill	tidb-executor::TaskMeta@handle_dispatch_req	11
-fill	tidb-executor::TaskMeta@receive_results	7
-fill	tidb-grpc-transport::Dialer@dialer	7
-fill	tidb-infoschema-issyncer::CatalogReloadStats@snapshot	6
-fill	tidb-ingestor-simplesst::WriterSummary@close	9
-fill	tidb-kv::MvccLockJson@response_json	9
-fill	tidb-kv::MvccWriteJson@write_json	7
-fill	tidb-model::RecoverSchemaInfoFields@serialize	5
-fill	tidb-model::Wire@serialize	6
-fill	tidb-parser-types::JsonFieldType@from	7
-fill	tidb-pd-client::EtcdKeyValue@etcd_key_value	5
-fill	tidb-planner-core-operator-logicalop::CachedPath@filled_paths	6
-fill	tidb-planner-core-operator-logicalop::DeriveStatsEnv@derive_stats_with_context	13
-fill	tidb-planner-core-operator-physicalop::PhysicalIndexLookUpReader@build_index_look_up_task	5
-fill	tidb-planner-core-rule::InterestingColumnPruner@optimize	5
-fill	tidb-planner::AccessPath@fresh_access_path	11
+fill	tidb-executor::TaskMeta@handle_dispatch_req	11	the protobuf message of a dispatched task
+fill	tidb-executor::TaskMeta@receive_results	7	the protobuf message of a receiver
+fill	tidb-infoschema-issyncer::CatalogReloadStats@snapshot	6	one reading of the atomics
+fill	tidb-ingestor-simplesst::WriterSummary@close	9	Go's WriterSummary of a closed writer
+fill	tidb-kv::MvccLockJson@response_json	9	the JSON output of the MVCC handler
+fill	tidb-kv::MvccWriteJson@write_json	7	the JSON output of the MVCC handler
+fill	tidb-model::RecoverSchemaInfoFields@serialize	5	the fields written to JSON
+fill	tidb-model::Wire@serialize	6	the wire form of a user's identity
+fill	tidb-parser-types::JsonFieldType@from	7	the JSON form of a field type
+fill	tidb-pd-client::EtcdKeyValue@etcd_key_value	5	the protobuf message of etcd
+fill	tidb-planner-core-operator-logicalop::CachedPath@filled_paths	6	the access path in the plan's cache
+fill	tidb-planner-core-operator-physicalop::PhysicalIndexLookUpReader@build_index_look_up_task	5	Go's buildIndexLookUpTask moves the task's plans
+fill	tidb-planner-core-rule::InterestingColumnPruner@optimize	5	the pruner's settings, beside what it finds
+fill	tidb-planner::AccessPath@fresh_access_path	11	Go's new path over the same index
 fill	tidb-planner::AccessPathDerivationContext@access_path_derivation_context	8
 fill	tidb-planner::AccessPathDerivationContext@derive_stats_4_data_source	7
-fill	tidb-planner::CachedPlanParts@execution_mut	5
+fill	tidb-planner::CachedPlanParts@execution_mut	5	the parts of a cached plan that one execution borrows
 fill	tidb-planner::CostSessionValues@cost_session_values	7
 fill	tidb-planner::ExhaustContext@exhaust_context	6
-fill	tidb-planner::IndexJoinPathRebuild@index_join_path_rebuild	5
-fill	tidb-planner::LogicalJoin@correlate	6
-fill	tidb-planner::PhysicalMemTable@find_best_task_4_logical_mem_table	5
-fill	tidb-planner::PhysicalPlanCacheKey@to_owned_key	6
+fill	tidb-planner::IndexJoinPathRebuild@index_join_path_rebuild	5	Go's mutableIndexJoinRange, which outlives the build
+fill	tidb-planner::LogicalJoin@correlate	6	Go's correlate copies the join's hint fields to the Apply
+fill	tidb-planner::PhysicalMemTable@find_best_task_4_logical_mem_table	5	Go's physical plan from the logical one
+fill	tidb-planner::PhysicalPlanCacheKey@to_owned_key	6	the owned form of a borrowed key
 fill	tidb-planner::RewriterEnv@rewriter_env	6
 fill	tidb-planner::RewriterSessionFlags@new	5
-fill	tidb-planner::RuleContext@without_projection_inline	45
-fill	tidb-planner::ScanRanges@index_scan_operator_info	5
-fill	tidb-planner::ScanRanges@table_scan_operator_info	5
-fill	tidb-planner::ShowContents@show_contents	16
-fill	tidb-planner::VarAssignment@build_set_values	5
-fill	tidb-privilege::LoadedColumnGrant@cluster_image_from_registry	5
-fill	tidb-server::InitialHandshake@write_initial_handshake	5
-fill	tidb-server::SimpleServerInfo@show_upgrade	5
-fill	tidb-session::AccountState@account_state	5
-fill	tidb-session::ViewerState@viewer_state	20
-fill	tidb-sessionctx::LogicalPlanBuildState@save_logical_plan_build_ctx	5
+fill	tidb-planner::ScanRanges@index_scan_operator_info	5	the ranges both scans explain
+fill	tidb-planner::ScanRanges@table_scan_operator_info	5	the ranges both scans explain
+fill	tidb-planner::ShowContents@show_contents	16	Go's buildShow copies the statement's fields
+fill	tidb-planner::VarAssignment@build_set_values	5	Go's buildSet copies the statement's fields
+fill	tidb-privilege::LoadedColumnGrant@cluster_image_from_registry	5	a grant of the test registry, as a loaded row
+fill	tidb-server::InitialHandshake@write_initial_handshake	5	the packet's fields
+fill	tidb-server::SimpleServerInfo@show_upgrade	5	the JSON output of the upgrade handler
+fill	tidb-session::AccountState@account_state	5	what the account tables read of a session
+fill	tidb-session::ViewerState@viewer_state	20	what the instance's memory tables read of a session
+fill	tidb-sessionctx::LogicalPlanBuildState@save_logical_plan_build_ctx	5	Go's SaveLogicalPlanBuildCtx
 fill	tidb-sessionctx::SnapshotReadOptions@snapshot_read_options	10	what Go's setOptionForSnapshot reads of the statement, each with its own getter
-fill	tidb-stats-handle-storage::ClusterStatsItem@loaded_columns	6
-fill	tidb-stats-handle-storage::ClusterStatsItem@loaded_indexes	6
-fill	tidb-stats-handle-util::StatsSessionVarsSnapshot@update_sctx_vars_for_stats	7
-fill	tidb-stats-util::JsonColumn@try_from	7
-fill	tidb-stmtsummary::StmtExecFastUpdate@add	27
-fill	tidb-tablecodec::TempIndexValueElem@decode	6
-fill	tidb-tblctx::ImportSettings@for_import_into	5
-fill	tikv-client-rs::ExecDetailsSnapshot@snapshot	5
-fill	tikv-client-rs::GroupMetricsCollection@init_metrics	10
-fill	tikv-client-rs::Lock@from_lock_info	9
+fill	tidb-stats-handle-storage::ClusterStatsItem@loaded_columns	6	a loaded column as an item to store
+fill	tidb-stats-handle-storage::ClusterStatsItem@loaded_indexes	6	a loaded index as an item to store
+fill	tidb-stats-handle-util::StatsSessionVarsSnapshot@update_sctx_vars_for_stats	7	the variables Go's UpdateSCtxVarsForStats reads
+fill	tidb-stats-util::JsonColumn@try_from	7	the JSON statistics from their wire form
+fill	tidb-stmtsummary::StmtExecFastUpdate@add	27	a finished statement, borrowed for the digest it repeats
+fill	tidb-tablecodec::TempIndexValueElem@decode	6	an element of a temporary index's value
+fill	tidb-tblctx::ImportSettings@for_import_into	5	the import's variables, kept for its rows
+fill	tikv-client-rs::ExecDetailsSnapshot@snapshot	5	one reading of the atomics
+fill	tikv-client-rs::GroupMetricsCollection@init_metrics	10	the PD controller's initMetrics: one group's counters
+fill	tikv-client-rs::Lock@from_lock_info	9	client-go's NewLock
 fill	tikv-client-rs::LockInfo@lock_info	8
-fill	tikv-client-rs::MemberJson@from_pb	9
+fill	tikv-client-rs::MemberJson@from_pb	9	a PD member's JSON
 fill	tikv-client-rs::PessimisticLockRequest@pessimistic_lock_request	9
-fill	tikv-client-rs::PlanBuilder@extract_error	6
+fill	tikv-client-rs::PlanBuilder@extract_error	6	a builder's next state
 fill	tikv-client-rs::PrewriteRequest@prewrite_request	12
-fill	tikv-client-rs::Rule@into_rule	11
-fill	tikv-client-rs::RuleJson@from_rule	11
-fill	tikv-client-rs::TrafficDetailsSnapshot@snapshot	8
-fill	tikv-client-rs::Wire@marshal_json	6
+fill	tikv-client-rs::Rule@into_rule	11	a placement rule from its JSON
+fill	tikv-client-rs::RuleJson@from_rule	11	a placement rule's JSON
+fill	tikv-client-rs::TrafficDetailsSnapshot@snapshot	8	one reading of the atomics
+fill	tikv-client-rs::Wire@marshal_json	6	the controller's settings as JSON
 hand	Datum::int_bits tidb-executor-aggfuncs::update_partial_result@func_count.rs	1	takes the unsigned value apart from the signed one, whose rule differs here
 hand	Datum::int_bits tidb-expr::last_insert_id_with_id_method@pb_builtin.rs	1	takes the unsigned value apart from the signed one, whose rule differs here
 hand	Datum::int_bits tidb-planner::get_uint_from_node@point_get_plan.rs	1	takes the unsigned value apart from the signed one, whose rule differs here
@@ -1152,11 +1146,11 @@ list	tidb-expr::FUNCTION_CLASSES tidb-expr::funcs	315	the class table and the li
 list	tidb-infoschema::DDL_JOBS_COLUMNS tidb-planner::build_show_ddl_jobs_fields	12	Go has both
 list	tidb-lexer::KEYWORDS_RESERVED tidb-lexer::RESERVED_KEYWORDS	233	the second is a test's own list
 list	tidb-mysql::PRIVILEGE_NAMES tidb-parser::parse_priv_type	34	names to print and words to parse
-match	tidb-datatype::BinaryJSONValue	3
-match	tidb-datatype::DatumKind	3
-match	tidb-executor-aggfuncs::ValueKind	9
-match	tidb-planner-core-operator-logicalop::LogicalPlan	5
-match	tikv-client-rs::Op	3
+match	tidb-datatype::BinaryJSONValue	3	the arms do different things to each kind of JSON value
+match	tidb-datatype::DatumKind	3	the arms do different things to each kind of datum
+match	tidb-executor-aggfuncs::ValueKind	9	the arms do different things to each kind of value
+match	tidb-planner-core-operator-logicalop::LogicalPlan	5	a walk over the operators, one arm each
+match	tikv-client-rs::Op	3	the mock store's side of the protocol
 mirror	tidb-executor-windows::WindowPlan tidb-ast::WindowSpec	3	the executor's input with its columns resolved to offsets, not the written window
 mirror	tidb-executor::StatisticsIndex tidb-model::IndexInfo	3	the arguments of one STATISTICS row, which the integer primary key fills without an IndexInfo
 mirror	tidb-parser-types::SharedSliceSeed tidb-model::SharedScalarSliceSeed	3	decodes a slice of another element type with other null rules; tidb-parser-types is below tidb-model
@@ -1231,7 +1225,7 @@ name	expressions_to_pb_list	2	one calls the other and turns its error or session
 name	find_column_info	2	read: same name, different job
 name	find_field_name_in	2	different functions that share a name
 name	first_escape	2	read: same name, different job
-name	fixed_len	2
+name	fixed_len	2	the hash join's key, and Go's row size of a column
 name	format_address	2	different functions that share a name
 name	format_duration	3	read: same name, different job
 name	format_go_duration	2	one calls the other and turns its error or session into this layer's type
@@ -1396,7 +1390,7 @@ near	tidb-ast::target_qb_name tidb-hint::set_hint_qb_name	97	read: alike in text
 near	tidb-autoid-service::alloc_auto_id tidb-autoid-service::rebase	68	read: alike in text, different rules
 near	tidb-br::append tidb-br::flush_checksum_item	77	read: alike in text, different rules
 near	tidb-codec::append tidb-codec::append_parts	111	read: alike in text, different rules
-near	tidb-config::deserialize tikv-client-rs::deserialize	116
+near	tidb-config::deserialize tikv-client-rs::deserialize	116	TOML into two configurations' wire forms
 near	tidb-datatype::encode_sorted_object_views tidb-datatype::encode_view_array	107	read: alike in text, different rules
 near	tidb-datatype::fmt tidb-datatype::to_number	109	read: alike in text, different rules
 near	tidb-ddl::insert_masking_policy_into_sys_table tidb-ddl::update_masking_policy_names_in_sys_table	64	read: alike in text, different rules
@@ -1452,59 +1446,57 @@ near	tidb-sysutil::sysctl_fixed tidb-sysutil::sysctl_raw	100	read: alike in text
 near	tidb-table::add_column tidb-table::add_hidden_column	57	read: alike in text, different rules
 near	tidb-unistore-tikv::get_mpp_task_handler tidb-unistore-tikv::remove_mpp_task_handler	41	read: alike in text, different rules
 near	tidb-variable::tidb_auto_analyze_ratio tidb-variable::validate_auto_analyze_ratio	67	read: alike in text, different rules
-near	tikv-client-rs::all_stores tikv-client-rs::store_by_addr	33
-near	tikv-client-rs::batch_get_pairs tikv-client-rs::batch_scan_inner	73
-near	tikv-client-rs::cancel_aggressive_locking_in_statement_blocking tikv-client-rs::done_aggressive_locking_in_statement_blocking	48
-near	tikv-client-rs::clone tikv-client-rs::fork_under	47
-near	tikv-client-rs::compare_and_swap_group_controller tikv-client-rs::load_or_store_group_controller	64
-near	tikv-client-rs::delete_range tikv-client-rs::gc	63
-near	tikv-client-rs::done_aggressive_locking_in_statement_blocking tikv-client-rs::retry_aggressive_locking_in_statement_blocking	49
-near	tikv-client-rs::execute_attempt tikv-client-rs::execute_attempt_blocking	108
-near	tikv-client-rs::flush tikv-client-rs::flush_collected	38
-near	tikv-client-rs::flush_shards tikv-client-rs::raw_key_shards	80
-near	tikv-client-rs::get_key_ttl_secs tikv-client-rs::put_with_ttl	50
-near	tikv-client-rs::prewrite tikv-client-rs::prewrite_one_pc	76
-near	tikv-client-rs::raw_key_shards tikv-client-rs::shards	76
-owner	analyzeexec	2
-owner	collationinfo	2
-owner	diskusage	2
-owner	errgroup	2
-owner	errorcontext	2
-owner	executioncontext	2
-owner	fileinfo	2
-owner	filemeta	2
-owner	importclient	2
-owner	indexpartspecification	2
-owner	infocache	3
+near	tikv-client-rs::all_stores tikv-client-rs::store_by_addr	33	client-go's mock cluster: every store, and one by address
+near	tikv-client-rs::batch_get_pairs tikv-client-rs::batch_scan_inner	73	two raw requests of client-go
+near	tikv-client-rs::cancel_aggressive_locking_in_statement_blocking tikv-client-rs::done_aggressive_locking_in_statement_blocking	48	client-go's three steps of aggressive locking
+near	tikv-client-rs::clone tikv-client-rs::fork_under	47	Backoffer.Clone, and Fork with a new scope
+near	tikv-client-rs::compare_and_swap_group_controller tikv-client-rs::load_or_store_group_controller	64	the PD controller's two steps over its group map
+near	tikv-client-rs::delete_range tikv-client-rs::gc	63	two commands of the mock store
+near	tikv-client-rs::done_aggressive_locking_in_statement_blocking tikv-client-rs::retry_aggressive_locking_in_statement_blocking	49	client-go's three steps of aggressive locking
+near	tikv-client-rs::execute_attempt tikv-client-rs::execute_attempt_blocking	108	the async and the blocking form of one attempt
+near	tikv-client-rs::flush tikv-client-rs::flush_collected	38	the batch sender's flush, with and without its own builder
+near	tikv-client-rs::get_key_ttl_secs tikv-client-rs::put_with_ttl	50	two raw requests of client-go
+near	tikv-client-rs::prewrite tikv-client-rs::prewrite_one_pc	76	two commands of the mock store
+owner	analyzeexec	2	the executor, and the trait of what it runs in
+owner	collationinfo	2	Go's expression.CollationInfo, and the charset table's rows
+owner	diskusage	2	the disk quota's, and the host's
+owner	errgroup	2	Go's errctx.ErrGroup, and br's golang.org/x/sync errgroup
+owner	errorcontext	2	br's, and schemacmp's
+owner	executioncontext	2	the statement's contexts of an internal SQL executor, and topsql's
+owner	fileinfo	2	the parquet reader's, and mydump's
+owner	filemeta	2	the parquet format's, and the file watcher's
+owner	importclient	2	br's, and Lightning's
+owner	indexpartspecification	2	the parser's node, and what buildIndexColumns borrows of it
+owner	infocache	3	Go's infoschema.InfoCache, the syncer's holder of it, and what runaway queries ask of it
 owner	infoschema	4
-owner	insertvalues	2
-owner	logfile	2
-owner	memstorage	2
-owner	metawriter	2
+owner	insertvalues	2	Go's executor type, and the planner's values of an INSERT
+owner	logfile	2	the slow log's, and the log search's
+owner	memstorage	2	the in-memory key-value store of tests, and Go's objstore.MemStorage
+owner	metawriter	2	br's metautil.MetaWriter, and rtree's
 owner	pdclient	3
-owner	processcputimeupdater	2
-owner	requestbuilder	2
-owner	resourcepool	3
-owner	scanworker	2
-owner	selectresult	2
+owner	processcputimeupdater	2	Go's topsql collector interface, and its implementation
+owner	requestbuilder	2	Go's distsql.RequestBuilder, and an HTTP request's
+owner	resourcepool	3	a DDL session's, the memory pool's, and LDAP's
+owner	scanworker	2	Go's ttlworker scanWorker, and unistore's MPP scan
+owner	selectresult	2	a DistSQL response, and the executor's merge of several
 owner	sessioncontext	9
-owner	sessionmanager	2
+owner	sessionmanager	2	Go's crossks.SessionManager, and the domain's view of one
 owner	sessionpool	7
 owner	sessionvars	3
-owner	sourcetable	3
-owner	spilldiskaction	2
-owner	spillstatus	4
-owner	statementscope	2
-owner	statslocktable	2
-owner	stmtresult	2
-owner	tableentry	2
-owner	tablesource	2
-owner	traceinfo	2
-owner	txnmode	2
-owner	userinfo	2
-part	tidb-datatype::convert_to_decimal_target tidb-datatype::convert_to_reported	53	the refusals of an unconvertible value beside different conversions
-part	tidb-datatype::convert_to_duration_target tidb-datatype::convert_to_reported	53	the refusals of an unconvertible value beside different conversions
-part	tidb-datatype::convert_to_reported tidb-datatype::convert_to_vector_float32	53	the refusals of an unconvertible value beside different conversions
+owner	sourcetable	3	the importer's, the planner's of an IMPORT INTO, and the infoschema's
+owner	spilldiskaction	2	Go declares it for the row container and for the sort
+owner	spillstatus	4	Go declares the constants in each package
+owner	statementscope	2	the scope of ADMIN FLUSH, and a statement's life in its session
+owner	statslocktable	2	the statement's node, and Go's statistics lock type
+owner	stmtresult	2	Go's ruv2 type, and a statement's result
+owner	tableentry	2	the infoschema's, and the statement summary's
+owner	tablesource	2	where the planner finds tables, and a non-transactional DML's
+owner	traceinfo	2	Go's model.TraceInfo, and its tracing.TraceInfo
+owner	txnmode	2	the parser's node, and the session's mode
+owner	userinfo	2	the etcd user of a URL, and a privilege entry's
+part	tidb-datatype::convert_to_decimal_target tidb-datatype::convert_to_reported	54	the refusals of an unconvertible value beside different conversions
+part	tidb-datatype::convert_to_duration_target tidb-datatype::convert_to_reported	54	the refusals of an unconvertible value beside different conversions
+part	tidb-datatype::convert_to_reported tidb-datatype::convert_to_vector_float32	54	the refusals of an unconvertible value beside different conversions
 part	tidb-datatype::map_pair tidb-datatype::try_fold_pair	50	Go's separate walks of an expression's two arguments
 part	tidb-datatype::payload_checks tidb-datatype::validate_scalar_entry	59	the bounds checks of the decoder's hot path and of the validator
 part	tidb-ddl-build::alter_column tidb-ddl-build::check_column_default_value	54	the 1067 refusal, spelled as Go does at each site
@@ -1527,105 +1519,91 @@ part	tidb-mvservice::handle_purge_task_result_inner tidb-mvservice::run_gc_opera
 part	tidb-mvservice::handle_refresh_task_result_inner tidb-mvservice::run_gc_operation_history	52	a metric and a log line around different work
 part	tidb-parser-types::restore_bytes tidb-parser-types::source_string	54	Go's FieldType.String and FieldType.Restore, which print the flags under different conditions
 part	tidb-planner::descend@rule_aggregation_elimination.rs tidb-planner::descend@rule_eliminate_empty_selection.rs	75	two rules rebuild a node's children, as in Go
-part	tidb-planner::field_is_column tidb-planner::find_field_name_in	47	one answers yes, the other the field: Go has both walks
 part	tidb-ttl-client::unmarshal@command.rs tidb-ttl-client::unmarshal@command.rs	45	readers of two messages with some equal fields
-part	tikv-client-rs::assert_warn tikv-client-rs::exec_with_logger	50
-part	tikv-client-rs::commit_txn_blocking tikv-client-rs::execute_pipelined_commit_blocking	64
-part	tikv-client-rs::commit_txn_blocking tikv-client-rs::rollback_in_background	57
-port	tidb-autoid::status_next tidb-executor::get_auto_increment_id	8
-port	tidb-azure-sdk::get_token tidb-azure-sdk::managed_unavailable	21
-port	tidb-azure-sdk::request tidb-metering-sdk::operator	6
-port	tidb-br::download tidb-metering-sdk::download	14
-port	tidb-br::go tidb-stats-handle-util::go	14
-port	tidb-br::load_partition_stats_from_json tidb-server::load_partition_stats_from_json	10
-port	tidb-br::min tidb-mathutil::math_min	6
-port	tidb-br::tiflash_progress tidb-domain-infosync::must_get_tiflash_progress	11
-port	tidb-br::tiflash_progress tidb-server::tiflash_progress	11
-port	tidb-br::tiflash_progress_stores tidb-domain-infosync::get_tiflash_progress_stores	5
-port	tidb-br::validate_identifier tidb-go-semver::validate_identifier	9
-port	tidb-chunk::add tidb-executor-sortexec::add_chunk	4
-port	tidb-chunk::copy_construct tidb-stats::copy_construct	12
-port	tidb-cpu::get_cpu_count tidb-goruntime::cpu_count	7
-port	tidb-ddl-build::stamp_origin_default_without_session tidb-model::set_origin_default_value	8
-port	tidb-ddl::alter_schema tidb-ddl::resolve_schema_options	8
-port	tidb-ddl::create_masking_policy@executor.rs tidb-ddl::create_masking_policy@executor_masking.rs	22
-port	tidb-ddl::create_materialized_view_shadow_table tidb-executor::create_materialized_view_shadow_table	9
-port	tidb-ddl::create_materialized_view_shadow_table@executor.rs tidb-ddl::create_materialized_view_shadow_table@worker.rs	9
-port	tidb-ddl::create_schema tidb-ddl::database_charset_collation	9
-port	tidb-ddl::drop_materialized_view_shadow_table tidb-executor::drop_materialized_view_shadow_table	8
-port	tidb-ddl::drop_materialized_view_shadow_table@executor.rs tidb-ddl::drop_materialized_view_shadow_table@worker.rs	8
-port	tidb-ddl::execute_ddl tidb-executor::run_executor_call	49
-port	tidb-ddl::into_step_error tidb-variable::to_terror	4
-port	tidb-ddl::load tidb-privilege::load_table	6
-port	tidb-ddl::refresh_materialized_view_complete_out_of_place_cutover tidb-executor::refresh_materialized_view_complete_out_of_place_cutover	10
-port	tidb-ddl::refresh_materialized_view_complete_out_of_place_cutover@executor.rs tidb-ddl::refresh_materialized_view_complete_out_of_place_cutover@worker.rs	10
-port	tidb-ddl::split_context tidb-dxf-operator::new	4
-port	tidb-ddl::stop_workers tidb-session::close	13
-port	tidb-domain-core::session_factory tidb-session::init_pooled_session	13
-port	tidb-domain-core::with_executor tidb-domain::rebuild	11
-port	tidb-domain-core::with_executor tidb-domain::rebuild_sys_var_cache	5
-port	tidb-domain-core::with_executor tidb-domain::replace_from	5
-port	tidb-domain::rebuild tidb-domain::replace_from	5
-port	tidb-dxf-handle::get_cloud_storage_uri tidb-variable::get_cloud_storage_uri	10
-port	tidb-dxf-handle::new_obj_store_with_recording tidb-dxf-importinto::new_obj_store_with_recording	8
-port	tidb-executor-mviewdeltamergeagg::next tidb-executor::next	4
-port	tidb-executor::client tidb-go-http::connect	14
-port	tidb-executor::client tidb-topsql-reporter::dial	19
-port	tidb-executor::datetime_datum tidb-stmtsummary::timestamp_datum	4
-port	tidb-executor::db_user_exists tidb-privilege::db_user_exists	4
-port	tidb-executor::ddl_jobs_with_filter tidb-session::all_ddl_jobs	7
-port	tidb-executor::log_purge_warn tidb-stmtsummary::log_file_failure	10
-port	tidb-executor::next tidb-variable::renew_coprocessor_worker_scope	8
-port	tidb-executor::read_last_lines tidb-sysutil::read_last_lines	37
-port	tidb-executor::refuse_generated_insert_select_targets tidb-planner::build_select_plan_of_insert	13
-port	tidb-executor::require_brie_privilege tidb-planner::build_simple	16
-port	tidb-executor::setup_mpp_coordinator@mpp_coordinator.rs tidb-executor::setup_mpp_coordinator@mpp_gather.rs	6
-port	tidb-executor::spawn_worker tidb-variable::renew_coprocessor_worker_scope	6
-port	tidb-executor::table_user_exists tidb-privilege::table_user_exists	10
-port	tidb-expr::push_down_exprs tidb-planner-core-operator-physicalop::split_pushable_filters	9
-port	tidb-expr::quote_str tidb-go-zoneinfo::go_time_quote	5
-port	tidb-gcworker::resolve_locks tidb-kv::absorb	4
-port	tidb-go-net::split_host_port tidb-go-url::split_host_port	15
-port	tidb-infoschema-issyncer::cached_version tidb-infoschema::get_by_version	7
-port	tidb-infoschema-issyncer::get_latest tidb-infoschema::get_latest	7
-port	tidb-infoschema-issyncer::read_schema_diff tidb-meta::get_schema_diff	6
+part	tikv-client-rs::assert_warn tikv-client-rs::exec_with_logger	50	two log lines of client-go
+part	tikv-client-rs::commit_txn_blocking tikv-client-rs::execute_pipelined_commit_blocking	64	client-go's two commits
+part	tikv-client-rs::commit_txn_blocking tikv-client-rs::rollback_in_background	57	client-go's commit, and its rollback
+port	tidb-autoid::status_next tidb-executor::get_auto_increment_id	8	the allocator's next value, and the row that shows it
+port	tidb-azure-sdk::get_token tidb-azure-sdk::managed_unavailable	21	two credentials of Azure's library
+port	tidb-azure-sdk::request tidb-metering-sdk::operator	6	requests of two libraries
+port	tidb-br::download tidb-metering-sdk::download	14	br's restore, and the metering library's
+port	tidb-br::go tidb-stats-handle-util::go	14	br's pool, and the statistics'
+port	tidb-br::min tidb-mathutil::math_min	6	a sorted value's smallest, and Go's mathutil
+port	tidb-br::validate_identifier tidb-go-semver::validate_identifier	9	a name route's identifiers, and a version's
+port	tidb-chunk::add tidb-executor-sortexec::add_chunk	4	Go's List.Add, and the heap over it
+port	tidb-chunk::copy_construct tidb-stats::copy_construct	12	Go's CopyConstruct, and its size in the histogram's memory
+port	tidb-cpu::get_cpu_count tidb-goruntime::cpu_count	7	Go's cpu.GetCPUCount, and the runtime's own
+port	tidb-ddl-build::stamp_origin_default_without_session tidb-model::set_origin_default_value	8	the value a new column gets, and its setter
+port	tidb-ddl::alter_schema tidb-ddl::resolve_schema_options	8	the statement, and its options
+port	tidb-ddl::create_masking_policy@executor.rs tidb-ddl::create_masking_policy@executor_masking.rs	22	submits the job, and builds it
+port	tidb-ddl::create_materialized_view_shadow_table@executor.rs tidb-ddl::create_materialized_view_shadow_table@worker.rs	9	the trait's refusal for test doubles, and the implementation
+port	tidb-ddl::create_schema tidb-ddl::database_charset_collation	9	the statement, and its options
+port	tidb-ddl::drop_materialized_view_shadow_table@executor.rs tidb-ddl::drop_materialized_view_shadow_table@worker.rs	8	the trait's refusal for test doubles, and the implementation
+port	tidb-ddl::execute_ddl tidb-executor::run_executor_call	48	the dispatch of Go's DDLExec.Next, and its effects on the session
+port	tidb-ddl::into_step_error tidb-variable::to_terror	4	Go's toTError of a DDL step, and a variable's error
+port	tidb-ddl::load tidb-privilege::load_table	6	two readers of different tables
+port	tidb-ddl::refresh_materialized_view_complete_out_of_place_cutover@executor.rs tidb-ddl::refresh_materialized_view_complete_out_of_place_cutover@worker.rs	10	the trait's refusal for test doubles, and the implementation
+port	tidb-ddl::split_context tidb-dxf-operator::new	4	two contexts of their own
+port	tidb-ddl::stop_workers tidb-session::close	13	the schema syncer's, and the cross-keyspace sessions'
+port	tidb-domain-core::get_all_ddl_jobs tidb-server::get_all_ddl_jobs	4	over a pooled session, and over BR's own
+port	tidb-domain-core::session_factory tidb-session::init_pooled_session	13	makes a session for the pool, and readies one
+port	tidb-domain-core::with_executor tidb-domain::rebuild	11	the layers of one rebuild of the variable cache
+port	tidb-domain-core::with_executor tidb-domain::rebuild_sys_var_cache	5	the layers of one rebuild of the variable cache
+port	tidb-domain-core::with_executor tidb-domain::replace_from	5	the layers of one rebuild of the variable cache
+port	tidb-domain::rebuild tidb-domain::replace_from	5	the layers of one rebuild of the variable cache
+port	tidb-dxf-handle::get_cloud_storage_uri tidb-variable::get_cloud_storage_uri	10	the framework's prefix, over the variable's getter
+port	tidb-dxf-handle::new_obj_store_with_recording tidb-dxf-importinto::new_obj_store_with_recording	8	IMPORT INTO's error, over the framework's
+port	tidb-executor-mviewdeltamergeagg::next tidb-executor::next	4	the merge of a materialized view, and an executor of the driver
+port	tidb-executor::client tidb-go-http::connect	14	an HTTP client, and Go's dial
+port	tidb-executor::client tidb-topsql-reporter::dial	19	an HTTP client, and topsql's gRPC dial
+port	tidb-executor::datetime_datum tidb-stmtsummary::timestamp_datum	4	a DATETIME of the infoschema, and a TIMESTAMP of the summary
+port	tidb-executor::log_purge_warn tidb-stmtsummary::log_file_failure	10	two log lines
+port	tidb-executor::next tidb-variable::renew_coprocessor_worker_scope	8	the parallel apply, and the memory scope of its workers
+port	tidb-executor::read_last_lines tidb-sysutil::read_last_lines	37	Go has both
+port	tidb-executor::require_brie_privilege tidb-planner::build_simple	16	the check of a BR statement, and Go's switch over simple statements
+port	tidb-executor::setup_mpp_coordinator@mpp_coordinator.rs tidb-executor::setup_mpp_coordinator@mpp_gather.rs	6	builds the coordinator, and retries with a new one
+port	tidb-executor::spawn_worker tidb-variable::renew_coprocessor_worker_scope	6	the parallel apply, and the memory scope of its workers
+port	tidb-expr::push_down_exprs tidb-planner-core-operator-physicalop::split_pushable_filters	9	Go's PushDownExprs, and the operator's filters it splits
+port	tidb-expr::quote_str tidb-go-zoneinfo::go_time_quote	5	Go's Quote in SQL, and the time package's
+port	tidb-gcworker::resolve_locks tidb-kv::absorb	4	the GC worker's scan, and the resolver's statistics
+port	tidb-go-net::split_host_port tidb-go-url::split_host_port	15	Go's net and net/url have one each
+port	tidb-infoschema-issyncer::cached_version tidb-infoschema::get_by_version	7	Go's InfoCache, and the syncer's holder of it
+port	tidb-infoschema-issyncer::get_latest tidb-infoschema::get_latest	7	Go's InfoCache, and the syncer's holder of it
+port	tidb-infoschema-issyncer::read_schema_diff tidb-meta::get_schema_diff	6	a reader's snapshot, and the decoder
 port	tidb-infoschema::list_tables_v2 tidb-infoschema::schema_table_infos	8
-port	tidb-kv::snapshot_at tidb-store-driver-txn::snapshot_at	6
-port	tidb-lightning-mydump::set_pos@lib.rs tidb-lightning-mydump::set_pos@parser.rs	7
-port	tidb-model::has_prefix_index tidb-table::has_prefix_index	5
-port	tidb-parser::identifier_opt tidb-parser::is_identifier	7
-port	tidb-placement::is_timestamp tidb-sysutil::parse_time_stamp	5
+port	tidb-kv::snapshot_at tidb-store-driver-txn::snapshot_at	6	the trait's refusal for stores without snapshots, and the implementation
+port	tidb-lightning-mydump::set_pos@lib.rs tidb-lightning-mydump::set_pos@parser.rs	7	the CSV parser's, and the SQL parser's
+port	tidb-parser::identifier_opt tidb-parser::is_identifier	7	reads a name, and tells whether a token is one
+port	tidb-placement::is_timestamp tidb-sysutil::parse_time_stamp	5	YAML's timestamps, and the log's
 port	tidb-planner-core-operator-logicalop::has_v0_new_collation_string_handle tidb-planner::add_selection_condition_for_global_index	11
-port	tidb-planner-core-operator-logicalop::set_hint_warning tidb-planner::drop	5
-port	tidb-planner-core-operator-physicalop::get_enable_skip_scan tidb-variable::get_enable_skip_scan	4
-port	tidb-planner-core-operator-physicalop::init_schema tidb-planner::index_scan_schema	23
-port	tidb-planner::column_paths_match tidb-planner::field_is_column	4
-port	tidb-planner::rewrite_on_condition tidb-planner::rewrite_over_mock_table_plan	5
-port	tidb-resourcegroup-runaway::go_time_utc tidb-timer-tablestore::mysql_time_to_go	6
-port	tidb-server::append_eof_packet tidb-server::write_eof	11
-port	tidb-server::handle_query tidb-session::tiflash_fallback_allowed	9
-port	tidb-server::handle_stmt tidb-session::move_parse_warnings_behind_execution	12
-port	tidb-server::trace_info_ctx tidb-tracing::context_with_trace_info	10
-port	tidb-server::write_eof@conn.rs tidb-server::write_eof@resultset_writer.rs	9
-port	tidb-session::change_to_invalid tidb-sessmgr::finish_transaction	4
-port	tidb-session::for_bootstrap tidb-session::start	10
-port	tidb-session::new_provider_with_request tidb-session::txn_mode_for_begin	7
-port	tidb-session::prepare_stmt@lib.rs tidb-session::prepare_stmt@prepared.rs	8
-port	tidb-session::redact_exec_error tidb-sessionctx::redact_exec_error	6
-port	tidb-session::reset_statement_outcome tidb-variable::reset_context_of_stmt	5
-port	tidb-session::reset_text_prepared_params tidb-variable::reset_context_of_stmt	6
-port	tidb-stats-handle::get_physical_table_stats tidb-stats-handle::table_statistics	8
-port	tidb-tblctx::add_temporary_table_to_txn@lib.rs tidb-tblctx::add_temporary_table_to_txn@temporary_table.rs	6
-port	tidb-tblctx::get_temporary_table@lib.rs tidb-tblctx::get_temporary_table@temporary_table.rs	6
-port	tidb-timer::with_cancel tidb-topsql-reporter::new	4
-port	tidb-timer::with_cancel tidb-variable::coprocessor_request_cancellation	4
-port	tidb-topsql-reporter::new tidb-variable::coprocessor_request_cancellation	5
-port	tikv-client-rs::get_all_valid_tiflash_stores@client.rs tikv-client-rs::get_all_valid_tiflash_stores@region_cache.rs	8
-port	tikv-client-rs::get_tiflash_rpc_context@client.rs tikv-client-rs::get_tiflash_rpc_context@region_cache.rs	13
-port	tikv-client-rs::get_tiflash_stores@client.rs tikv-client-rs::get_tiflash_stores@region_cache.rs	5
-port	tikv-client-rs::send_req_ctx tikv-client-rs::single_shard_handler	21
-port	tikv-client-rs::set tikv-client-rs::with_rpc_interceptor	7
-port	tikv-client-rs::with_cancel@context.rs tikv-client-rs::with_cancel@context.rs	4
+port	tidb-planner-core-operator-logicalop::set_hint_warning tidb-planner::drop	5	raises a hint's warning, and gives back the ones of a rewrite
+port	tidb-planner-core-operator-physicalop::get_enable_skip_scan tidb-variable::get_enable_skip_scan	4	the enumeration's reading of the variable
+port	tidb-planner-core-operator-physicalop::init_schema tidb-planner::index_scan_schema	23	an index scan's schema, and an index merge's partial one
+port	tidb-planner::rewrite_on_condition tidb-planner::rewrite_over_mock_table_plan	5	the ON condition, over Go's mock plan
+port	tidb-resourcegroup-runaway::go_time_utc tidb-timer-tablestore::mysql_time_to_go	6	two readings of a stored time, in UTC and in the store's zone
+port	tidb-server::append_eof_packet tidb-server::write_eof	11	the bytes of the packet, and its write
+port	tidb-server::handle_query tidb-session::tiflash_fallback_allowed	9	a part of Go's handleQuery
+port	tidb-server::handle_stmt tidb-session::move_parse_warnings_behind_execution	12	a part of Go's handleStmt
+port	tidb-server::trace_info_ctx tidb-tracing::context_with_trace_info	10	the connection's trace info, in Go's context
+port	tidb-server::write_eof@conn.rs tidb-server::write_eof@resultset_writer.rs	9	a connection's write, and a result set's
+port	tidb-session::change_to_invalid tidb-sessmgr::finish_transaction	4	the session's transaction, and what the process list shows of it
+port	tidb-session::for_bootstrap tidb-session::start	10	the bootstrap's pool, and the domain's start
+port	tidb-session::new_provider_with_request tidb-session::txn_mode_for_begin	7	the provider, and the mode it begins with
+port	tidb-session::prepare_stmt@lib.rs tidb-session::prepare_stmt@prepared.rs	8	the session's, and the server session's over it
+port	tidb-session::redact_exec_error tidb-sessionctx::redact_exec_error	6	the session's setting, given to the redaction
+port	tidb-session::reset_statement_outcome tidb-variable::reset_context_of_stmt	5	parts of Go's ResetContextOfStmt
+port	tidb-session::reset_text_prepared_params tidb-variable::reset_context_of_stmt	6	parts of Go's ResetContextOfStmt
+port	tidb-stats-handle::get_physical_table_stats tidb-stats-handle::table_statistics	8	Go's GetPhysicalTableStats, and the planner's source over it
+port	tidb-tblctx::add_temporary_table_to_txn@lib.rs tidb-tblctx::add_temporary_table_to_txn@temporary_table.rs	6	the trait, and its helper
+port	tidb-tblctx::get_temporary_table@lib.rs tidb-tblctx::get_temporary_table@temporary_table.rs	6	the trait, and its helper
+port	tidb-timer::with_cancel tidb-topsql-reporter::new	4	two contexts of their own
+port	tidb-timer::with_cancel tidb-variable::coprocessor_request_cancellation	4	two contexts of their own
+port	tidb-topsql-reporter::new tidb-variable::coprocessor_request_cancellation	5	two contexts of their own
+port	tikv-client-rs::get_all_valid_tiflash_stores@client.rs tikv-client-rs::get_all_valid_tiflash_stores@region_cache.rs	8	the trait's answer without a region cache, and the region cache's
+port	tikv-client-rs::get_tiflash_rpc_context@client.rs tikv-client-rs::get_tiflash_rpc_context@region_cache.rs	13	the trait's answer without a region cache, and the region cache's
+port	tikv-client-rs::get_tiflash_stores@client.rs tikv-client-rs::get_tiflash_stores@region_cache.rs	5	the trait's answer without a region cache, and the region cache's
+port	tikv-client-rs::send_req_ctx tikv-client-rs::single_shard_handler	21	RegionRequestSender's send, and the plan's step around it
+port	tikv-client-rs::set tikv-client-rs::with_rpc_interceptor	7	a backoffer's context, and the interceptor put in one
 proto	tidb-executor::SlowQueryRows Db9SelectResponse	3	a page of the slow log's rows; only the field names are alike
 proto	tidb-kv::BufferMutation Mutation	4
 proto	tidb-kv::GcState GcState	4	Go's own gc.GCState, with its barriers and times decoded
@@ -1642,24 +1620,54 @@ proto	tikv-client-rs::RegionWithLeaderData RegionResponse	5	a cached region and 
 proto	tikv-client-rs::ScanInnerArgs RawScanRequest	5	the arguments of one raw scan over all its regions
 proto	tikv-client-rs::TempKeyspaceMeta NamespaceMeta	6	Go's own tempKeyspaceMeta
 proto	tikv-client-rs::TxnMutation Mutation	4
-rows	tidb-ast::as_str tidb-model::fmt	3
-rows	tidb-ast::format_into tidb-ast::restore_into_with_context	3
-rows	tidb-ast::label tidb-ast::sem_command	4
-rows	tidb-ast::label tidb-server::label	4
-rows	tidb-ast::restore_as_cast_type tidb-ast::restore_into_with_context	3
-rows	tidb-ast::restore_as_cast_type tidb-parser-types::type_to_str	6
-rows	tidb-ast::restore_into tidb-memory::as_str	3
-rows	tidb-ast::restore_into tidb-parser::show_stmt	3
-rows	tidb-ast::restore_into_with_context tidb-planner::func_call_with_own_grammar	3
-rows	tidb-ast::sem_command tidb-server::label	4
-rows	tidb-ast::sql tidb-executor::validate_refresh_materialized_view_stmt	4
-rows	tidb-charset::find_encoding tidb-lightning-mydump::new	5
-rows	tidb-executor::column_privileges tidb-mysql::print_name	4
-rows	tidb-executor::column_privileges tidb-planner::build_import_into	3
-rows	tidb-expr::scalar_expr_supported_by_flash tidb-expr::scalar_expr_supported_by_tikv	6
-rows	tidb-log::parse tidb-sysutil::parse_log_level	4
-rows	tidb-mysql::print_name tidb-planner::build_import_into	5
-rows	tidb-ranger::build_from_not tidb-ranger::build_from_scalar_func	3
+relay	tidb-ast::NodeBox	3	Go's node interface; a Rust box spells the methods
+relay	tidb-br::ClusterEnv/StreamMeta	5	Go embeds the meta client
+relay	tidb-br::TiDBConfig/Config	5	Go embeds the configuration
+relay	tidb-ddl::CaptureSnapshot/MetaSnapshot	4	the snapshot lent to a job's step
+relay	tidb-ddl::IndexIngestOperator/Operator	3	Go embeds the async operator
+relay	tidb-domain-core::CachedTableSessionExecutor/SqlExecutor	3	opens the session when a cached table first needs it
+relay	tidb-domain-crossks::GlobalVarCache/GlobalVarAccessor	17	another keyspace's variables beside this instance's settings
+relay	tidb-domain-crossks::RuntimeHandle/Runtime	4	Go embeds the runtime in its handle
+relay	tidb-dumpformat-parquetfile::TrackingPageReader/PageReader	3	counts the pages of the parquet library's reader
+relay	tidb-executor-windows::OrderedWindowExec/Executor	4	Go embeds PipelinedWindowExec
+relay	tidb-executor::CursorRecordSet	4	Go embeds the record set
+relay	tidb-executor::MeteredIndexJoinInner/Executor	3	counts what an index join's inner side reads
+relay	tidb-executor::SharedShuffleReceiver/Executor	3	one receiver that two operators own
+relay	tidb-expr::ContextResolver/ColumnResolver	9	answers of an evaluation context, which is another trait
+relay	tidb-expr::SchemaNameResolver/ColumnResolver	15	leaves out what Go's build without a plan context lacks
+relay	tidb-expropt::AdvisoryLockPropProvider/AdvisoryLockContext	4	Go embeds the advisory lock context
+relay	tidb-kv::CodecPdClient/PdClient	13	Go embeds the PD client
+relay	tidb-kv::InjectedStore/Storage	11	Go embeds the store
+relay	tidb-kv::PartitionHandle	10	Go embeds the handle
+relay	tidb-kv::TikvStore/RegionCacheStore	3	the store, to the crates below it
+relay	tidb-objstore::WithCompression/Storage	8	Go embeds the storage
+relay	tidb-planner-coretestsdk::MockContext/TableSource	3	support for tests: the mock context's infoschema
+relay	tidb-server::CommonNames/ClientCertVerifier	4	the TLS library's verifier, with Go's check of the common name
+relay	tidb-session::BoxedResultSetSource/ResultSetSource	7	a result set with the statement it belongs to
+relay	tidb-session::ClusterServerSession	5	the server's session interface over the session
+relay	tidb-session::Resource/SqlExecutor	3	the domain's pooled session as an extension's
+relay	tidb-session::StepTransactions/ClusterTransactions	4	the transactions of one DDL step
+relay	tidb-set::Int64SetWithMemoryUsage	4	Go embeds the set
+relay	tidb-set::name	9	Go's generated sets embed one map
+relay	tidb-store-driver-txn::MemBufferDriver/TransactionBuffer	4	Go's memBuffer over client-go's
+rows	tidb-ast::as_str tidb-model::fmt	3	a time unit's names, and a TTL job's
+rows	tidb-ast::format_into tidb-ast::restore_into_with_context	3	Go's Format and Restore
+rows	tidb-ast::label tidb-ast::sem_command	4	Go writes the metric label and the security policy's name apart
+rows	tidb-ast::label tidb-server::label	4	Go writes the statement label and the query metric's label apart
+rows	tidb-ast::restore_as_cast_type tidb-ast::restore_into_with_context	3	Go's RestoreAsCastType and Restore
+rows	tidb-ast::restore_as_cast_type tidb-parser-types::type_to_str	6	Go's RestoreAsCastType and TypeToStr
+rows	tidb-ast::restore_into tidb-memory::as_str	3	a resource group's priority, and the arbitrator's
+rows	tidb-ast::restore_into tidb-parser::show_stmt	3	a SHOW statement written, and read
+rows	tidb-ast::restore_into_with_context tidb-planner::func_call_with_own_grammar	3	a function written, and planned
+rows	tidb-ast::sem_command tidb-server::label	4	Go writes the security policy's name and the metric label apart
+rows	tidb-ast::sql tidb-executor::validate_refresh_materialized_view_stmt	4	Go's Restore, and the executor's own lower-case words
+rows	tidb-charset::find_encoding tidb-lightning-mydump::new	5	Go's encodingMap, and Lightning's config.Charset
+rows	tidb-executor::column_privileges tidb-mysql::print_name	4	the names of COLUMN_PRIVILEGES, and Go's Priv2Str
+rows	tidb-executor::column_privileges tidb-planner::build_import_into	3	the names of COLUMN_PRIVILEGES, and the checks of IMPORT INTO
+rows	tidb-expr::scalar_expr_supported_by_flash tidb-expr::scalar_expr_supported_by_tikv	6	Go's two pushdown lists
+rows	tidb-log::parse tidb-sysutil::parse_log_level	4	zap's levels, and the log search's
+rows	tidb-mysql::print_name tidb-planner::build_import_into	5	Go's Priv2Str, and the checks of IMPORT INTO
+rows	tidb-ranger::build_from_not tidb-ranger::build_from_scalar_func	3	Go's two switches of the ranger
 same	tidb-ast::eq@lib.rs tidb-ast::eq@lib.rs	45	two types
 same	tidb-ast::restore_order_by tidb-ast::restore_returning	46	an ORDER BY and a RETURNING list, joined by different separators
 same	tidb-autoid::alloc_auto_id tidb-autoid::rebase	53	two requests
@@ -1693,18 +1701,16 @@ same	tidb-planner-property::raw@lib.rs tidb-planner-property::raw@task_type.rs	3
 same	tidb-planner::resolve_indices_itself@resolve_indices.rs tidb-planner::resolve_indices_itself@resolve_indices.rs	32	Go's BasePhysicalAgg.ResolveIndices serves both aggregates; the two Rust structs have no common base
 same	tidb-planner::with_optimizer_cost_env@stmt_ctx.rs tidb-planner::with_optimizer_cost_env@stmt_ctx.rs	44	two types
 same	tidb-privilege::role_identities tikv-client-rs::group_ranges_modifications	41	both only map a list of pairs into a struct of two strings
-same	tidb-session::run_create_view tidb-session::run_set_tiflash_replica	45	two jobs
 same	tidb-unistore::bootstrap_with_multi_regions tikv-client-rs::bootstrap_with_multi_regions	124	Go has both
 same	tidb-variable::low_resolution_tso_update_interval tidb-variable::switch_ddl	38	one slot each
 same	tidb-variable::low_resolution_tso_update_interval tidb-variable::switch_stats	38	one slot each
-same	tikv-client-rs::advance_gc_safe_point tikv-client-rs::advance_txn_safe_point	41
-same	tikv-client-rs::at tikv-client-rs::slab	39
-same	tikv-client-rs::clone_then_apply_shard@requests.rs tikv-client-rs::clone_then_apply_shard@requests.rs	50
-same	tikv-client-rs::collect@metrics.rs tikv-client-rs::collect@metrics.rs	46
-same	tikv-client-rs::encode_mutations tikv-client-rs::encode_pairs	45
-same	tikv-client-rs::merge@requests.rs tikv-client-rs::merge@requests.rs	30
-same	tikv-client-rs::set_resource_control_priority_if_unset@request.rs tikv-client-rs::set_resource_control_priority_if_unset@request.rs	31
-same	tikv-client-rs::with_label_values@stats.rs tikv-client-rs::with_label_values@stats.rs	42
+same	tikv-client-rs::advance_gc_safe_point tikv-client-rs::advance_txn_safe_point	41	two calls of the PD client
+same	tikv-client-rs::at tikv-client-rs::slab	39	the slot of a task, in two slabs of different entries
+same	tikv-client-rs::clone_then_apply_shard@requests.rs tikv-client-rs::clone_then_apply_shard@requests.rs	50	two requests that keep their keys apart
+same	tikv-client-rs::collect@metrics.rs tikv-client-rs::collect@metrics.rs	46	two collectors of client-go
+same	tikv-client-rs::encode_mutations tikv-client-rs::encode_pairs	45	two messages of one codec
+same	tikv-client-rs::set_resource_control_priority_if_unset@request.rs tikv-client-rs::set_resource_control_priority_if_unset@request.rs	31	the trait's default, and the generated messages'
+same	tikv-client-rs::with_label_values@stats.rs tikv-client-rs::with_label_values@stats.rs	42	a counter's labels, and a histogram's
 std	encoding/json null tidb-model	1	a receiver-mutating seed: the value goes into the shared atomic, not a field
 std	encoding/json scanner tidb-goruntime	1	the one copy; it replaced the ones of tidb-model and tidb-datatype
 text	/sys/kernel/mm/transparent_hugepage/enabled	2	read: the same text for different jobs
@@ -1746,7 +1752,6 @@ text	failed to open file	3	read: the same text for different jobs
 text	failed to parse duration	2	read: the same text for different jobs
 text	failed to write data to file	2	read: the same text for different jobs
 text	fulltext index must specify column names	2	read: the same text for different jobs
-text	get region split size and keys failed	2	read: the same text for different jobs
 text	github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTaskExecutorNodes	2	read: the same text for different jobs
 text	github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed	2	read: the same text for different jobs
 text	github.com/pingcap/tidb/pkg/util/breakpoint/	2	read: the same text for different jobs
@@ -1792,8 +1797,7 @@ text	the domain is closed	3	read: the same text for different jobs
 text	the node's domain is closed	3	read: the same text for different jobs
 text	the store has no etcd endpoints	2	a Rust-only condition: Go's etcd client is nil there
 text	the table has no TTL info	2	read: the same text for different jobs
-text	this node has no statistics to dump	3	read: the same text for different jobs
-text	this session has no store to read DDL jobs from	2	read: the same text for different jobs
+text	this node has no statistics to dump	2	read: the same text for different jobs
 text	tidb_constraint_check_in_place_pessimistic	2	read: the same text for different jobs
 text	tidb_enable_prepared_plan_cache_memory_monitor	2	read: the same text for different jobs
 text	tidb_prepared_plan_cache_memory_guard_ratio	2	read: the same text for different jobs
@@ -1880,13 +1884,13 @@ twin	tidb-planner::build_values_list_of_insert tidb-planner::build_values_list_o
 twin	tidb-planner::get_plan_cost tidb-planner::plan_cost	1	one calls the other
 twin	tidb-store-driver-txn::stage_mutation tidb-store-driver-txn::stage_mutations	1	the client's buffer; the SQL buffer
 twin	tidb-table::fill_virtual_column_value tidb-table::fill_virtual_column_values	1	Go's FillVirtualColumnValue over a chunk, and over one row of datums, with one conversion
-type	tidb-bindinfo::Binding tidb-bindinfo::BindingState	11
-type	tidb-br::AppendOp tidb-br::MetaItem	4
+type	tidb-bindinfo::Binding tidb-bindinfo::BindingState	11	a binding, and its JSON in the session states
+type	tidb-br::AppendOp tidb-br::MetaItem	4	Go has both
 type	tidb-br::RegionInfo tikv-client-rs::RegionWithLeaderData	4	read: different types with alike fields
 type	tidb-charset::CaseRange tidb-mysql::CaseRange	4	read: different types with alike fields
 type	tidb-charset::Charset tidb-lightning-mydump::SourceCharset	6	read: different types with alike fields
-type	tidb-charset::CharsetInfo tidb-charset::StaticCharsetInfo	4
-type	tidb-datatype::Datum tidb-datatype::DatumKind	19
+type	tidb-charset::CharsetInfo tidb-charset::StaticCharsetInfo	4	the constant table of the charsets
+type	tidb-datatype::Datum tidb-datatype::DatumKind	19	Go's Datum.Kind
 type	tidb-datatype::Datum tidb-planner::PreparedParameterType	18	read: different types with alike fields
 type	tidb-datatype::DatumKind tidb-planner::PreparedParameterType	18	read: different types with alike fields
 type	tidb-datatype::JsonMyDecimal tidb-datatype::MyDecimal	5	Go's UnmarshalJSON has the same local struct for encoding/json
@@ -1895,53 +1899,51 @@ type	tidb-domain-infosync::ResourceManagerClient tikv-client-rs::ResourceGroupPr
 type	tidb-dxf-execute::SubtaskSummary tidb-dxf-execute::SubtaskSummaryJson	6	read: different types with alike fields
 type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::ConflictResolutionStepExecutor	7	Go collectConflictsStepExecutor and conflictResolutionStepExecutor
 type	tidb-executor-aggfuncs::ValueKind tidb-executor-mviewdeltamergeagg::MinMaxKind	8	read: different types with alike fields
-type	tidb-executor-aggregate::AggWorkerStat tidb-executor-aggregate::AggWorkerStatSnapshot	4
-type	tidb-executor-aggregate::HashAggRuntimeStats tidb-executor-aggregate::HashAggRuntimeStatsSnapshot	4
-type	tidb-executor-join::HashJoinV1Build tidb-executor-join::HashJoinV1Exec	8
-type	tidb-executor-join::IndexLookUpJoinRuntimeStatsSnapshot tidb-executor-join::InnerWorkerRuntimeStats	6
-type	tidb-executor-join::MergeJoinBuild tidb-executor-join::MergeJoinExec	12
+type	tidb-executor-aggregate::AggWorkerStat tidb-executor-aggregate::AggWorkerStatSnapshot	4	the atomics, and one reading of them
+type	tidb-executor-aggregate::HashAggRuntimeStats tidb-executor-aggregate::HashAggRuntimeStatsSnapshot	4	the atomics, and one reading of them
+type	tidb-executor-join::HashJoinV1Build tidb-executor-join::HashJoinV1Exec	8	the parts an executor is built from
+type	tidb-executor-join::IndexLookUpJoinRuntimeStatsSnapshot tidb-executor-join::InnerWorkerRuntimeStats	6	the atomics, and one reading of them
+type	tidb-executor-join::MergeJoinBuild tidb-executor-join::MergeJoinExec	12	the parts an executor is built from
 type	tidb-executor-mviewdeltamergeagg::MergeWriterStats tidb-executor::DeltaApplyWriterStats	5	read: different types with alike fields
 type	tidb-executor-windows::WindowPlan tidb-planner-core-operator-logicalop::LogicalWindow	4	read: different types with alike fields
 type	tidb-executor-windows::WindowPlan tidb-planner-core-operator-physicalop::PhysicalWindow	4	read: different types with alike fields
-type	tidb-executor::IndexLookUpRunTimeStats tidb-executor::IndexLookUpRunTimeStatsSnapshot	9
+type	tidb-executor::IndexLookUpRunTimeStats tidb-executor::IndexLookUpRunTimeStatsSnapshot	9	the atomics, and one reading of them
 type	tidb-executor::IndexMergeRuntimeStat tidb-executor::IndexMergeRuntimeStatSnapshot	6	read: different types with alike fields
-type	tidb-go-http::ClientBuilder tidb-go-http::Inner	4
+type	tidb-go-http::ClientBuilder tidb-go-http::Inner	4	a client, and its builder
 type	tidb-go-http::RequestBuilder tikv-client-rs::HttpRequest	4	read: different types with alike fields
 type	tidb-goruntime::Priority tidb-mysql::Priority	2	read: different types with alike fields
-type	tidb-grpc-transport::Dialer tikv-client-rs::Settings	6	read: different types with alike fields
 type	tidb-infoschema-issyncer::CatalogReloadStats tidb-infoschema-issyncer::StatCounters	6	read: different types with alike fields
 type	tidb-kv::KvIterator tidb-kv::StorageIterator	5	read: different types with alike fields
 type	tidb-kv::KvIterator tikv-client-rs::KvIterator	5	read: different types with alike fields
 type	tidb-kv::Oracle tikv-client-rs::Oracle	5	the client's methods are futures over a transaction scope; kv.Storage's oracle is the call a goroutine blocks in, in the global scope
 type	tidb-kv::StorageIterator tikv-client-rs::KvIterator	5	the object-safe form of kv.Iterator over StorageError; the client's own trait returns its error text and flags
 type	tidb-metering-sdk::MeteringData tidb-metering-sdk::PageMeteringData	5	read: different types with alike fields
-type	tidb-model::ColumnDefaultValue tidb-model::GoAnyView	12
-type	tidb-model::RecoverSchemaInfo tidb-model::RecoverSchemaInfoFields	5
+type	tidb-model::ColumnDefaultValue tidb-model::GoAnyView	12	the stored default, and Go's `any` view of it
+type	tidb-model::RecoverSchemaInfo tidb-model::RecoverSchemaInfoFields	5	a borrowed form of the fields that are written
 type	tidb-model::TraceInfo tidb-tracing::TraceInfo	3	read: different types with alike fields
 type	tidb-model::Wire tidb-parser::UserIdentity	6	read: different types with alike fields
 type	tidb-mvservice::ExecutorCounters tidb-mvservice::TaskExecutorReportCache	6	read: different types with alike fields
 type	tidb-objstore::Signer tidb-oss-sdk::Signer	4	the settings of two SDKs' signers (AWS SigV4/KS3 V2, OSS V4) that share field names
 type	tidb-planner-core-operator-physicalop::PointKeyKind tidb-planner::BatchKeys	4	one names the key kind, the other holds the keys seen of it
-type	tidb-planner::CachedPlan tidb-planner::CachedPlanParts	6
+type	tidb-planner::CachedPlan tidb-planner::CachedPlanParts	6	the parts of a cached plan that one execution borrows
 type	tidb-planner::Form tidb-planner::SubQueryCtx	4	read: different types with alike fields
 type	tidb-planner::PhysicalPlanCacheKey tidb-planner::PhysicalPlanCacheKeyRef	8	read: different types with alike fields
 type	tidb-resourcegroup-runaway::QuarantineColumns tidb-resourcegroup-runaway::QuarantineRecord	10	read: different types with alike fields
-type	tidb-resourcegroup-ruv2::CompiledFormula tidb-resourcegroup-ruv2::StatementRu	4
-type	tidb-server::QuerySqlType tidb-stmtctx::StatementClass	5
+type	tidb-resourcegroup-ruv2::CompiledFormula tidb-resourcegroup-ruv2::StatementRu	4	a formula per kind of RU, and the RUs
+type	tidb-server::QuerySqlType tidb-stmtctx::StatementClass	5	Go's querySQLTypes metric labels, and the statement context's class
 type	tidb-session::StatementLifecycle tidb-session::StoreTxnOps	4	read: different types with alike fields
-type	tidb-stats-util::JsonColumn tidb-stats-util::JsonColumnWire	8
+type	tidb-stats-util::JsonColumn tidb-stats-util::JsonColumnWire	8	the JSON statistics, and their wire form
 type	tidb-store-driver-txn::UnionIter tikv-client-rs::UnionIterator	7	read: different types with alike fields
-type	tidb-tablecodec::IndexValueSegments tidb-tablecodec::IndexValueSegmentsRef	4
-type	tidb-terror::CompatibleJsonOwned tidb-terror::CompatibleJsonRef	4
+type	tidb-terror::CompatibleJsonOwned tidb-terror::CompatibleJsonRef	4	the borrowed form of an error's JSON
 type	tidb-unistore-tikv::TxnStatus tikv-client-rs::TxnStatus	2	read: different types with alike fields
 type	tidb-variable::AssertionLevel tikv-client-rs::AssertionLevel	3	read: different types with alike fields
-type	tidb-variable::Kind tidb-variable::Threshold	5
-type	tikv-client-rs::BaseConfig tikv-client-rs::Wire	6
-type	tikv-client-rs::ClientGoCollector tikv-client-rs::MetricKind	7
+type	tidb-variable::Kind tidb-variable::Threshold	5	the kind of a slow log threshold, and its value
+type	tikv-client-rs::BaseConfig tikv-client-rs::Wire	6	the controller's settings, and their JSON
+type	tikv-client-rs::ClientGoCollector tikv-client-rs::MetricKind	7	a kind of metric, and its collector
 type	tikv-client-rs::ExecDetails tikv-client-rs::ExecDetailsSnapshot	5	read: different types with alike fields
 type	tikv-client-rs::LockInfo tikv-client-rs::LockRecord	8
 type	tikv-client-rs::Region tikv-client-rs::RegionWithLeaderData	4	read: different types with alike fields
-type	tikv-client-rs::Rule tikv-client-rs::RuleJson	11
+type	tikv-client-rs::Rule tikv-client-rs::RuleJson	11	a placement rule, and its JSON
 type	tikv-client-rs::TrafficDetails tikv-client-rs::TrafficDetailsSnapshot	8	read: different types with alike fields
 unmade	tidb-ast::IndexConstraintKind	1	Go builds ConstraintUniqKey for a column's own UNIQUE KEY; both kinds answer alike
 unmade	tidb-br::GlueClient	1	Go's glue.ClientCLP, of br's command
@@ -2030,7 +2032,7 @@ words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join:
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::probe_right_build	20	Go's probe loops, one per join type
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::produce_result	24	Go's probe loops, one per join type
 words	tidb-executor-join::init_for_scan_row_table@base_semi_join.rs tidb-executor-join::init_for_scan_row_table@outer_join_probe.rs	9	Go defines InitForScanRowTable on each probe, one call of commonInitForScanRowTable
-words	tidb-executor-join::new@base_semi_join.rs tidb-executor-join::new@outer_join_probe.rs	9
+words	tidb-executor-join::new@base_semi_join.rs tidb-executor-join::new@outer_join_probe.rs	9	the constructors of Go's two probes
 words	tidb-executor-join::run_tasks@index_lookup_hash_join.rs tidb-executor-join::run_tasks@index_lookup_join.rs	15	Go's two workers
 words	tidb-executor-sortexec::close@lib.rs tidb-executor-sortexec::close@topn.rs	13	different executors
 words	tidb-executor-windows::append_frame_results tidb-executor-windows::produce	15	Go's two window executors
@@ -2040,9 +2042,7 @@ words	tidb-executor::eval_int tidb-expr::binary_literal_eval_int	11	a handle arg
 words	tidb-executor::fetch_all_inners tidb-executor::load_inner	32	Go has the parallel and the serial apply
 words	tidb-executor::handle_generation_truncate tidb-table::handle_raw_cast_error	12	different errors kept
 words	tidb-executor::histogram_from_proto tidb-stats-handle-storage::histogram_from_json	12	two sources
-words	tidb-executor::is_isolation tidb-session::is_isolation	7	two sources
 words	tidb-executor::next@index_lookup.rs tidb-executor::next@range_group_merge.rs	8	different executors
-words	tidb-executor::read_domain_latest_index_schema tidb-session::read_domain_latest_index_schema	6	the session's own schema source comes first
 words	tidb-executor::redact_mysql_error tidb-sessionctx::redact_masking_warning	12	one rule (redact_masking_diagnostic) applied to an error and to a warning, whose types differ
 words	tidb-executor::render_physical_plan tidb-planner::gen_brief_plan	21	Go's Explain.RenderResult and genBriefPlanWithSCtx
 words	tidb-executor::report_missing_row@batch_point_get.rs tidb-executor::report_missing_row@point_get.rs	23	one key and a batch
@@ -2056,7 +2056,6 @@ words	tidb-expr::find_nth tidb-expr::replace_matches	10	one match and a replacem
 words	tidb-expr::format_address tidb-expr::write_rows	13	unrelated code of the same shape
 words	tidb-expr::from_days tidb-expr::vitess_hash	13	one vector loop each, as Go
 words	tidb-expr::map_integer tidb-expr::vitess_hash	8	one vector loop each, as Go
-words	tidb-expr::resolve tidb-planner::resolve	8	one trait method of two resolvers
 words	tidb-expr::sort_by_item_to_pb tidb-planner-core-operator-physicalop::sort_by_item_to_pb	4	Go has both
 words	tidb-expr::string_with_ctx@grouping_sets.rs tidb-expr::string_with_ctx@scalar_function.rs	2	Go has both
 words	tidb-expr::unix_nanos tidb-systimemon::unix_nanos	3	two time types
@@ -2099,7 +2098,7 @@ words	tidb-parser::parse_num_literal tidb-parser::parse_signed_literal	10	differ
 words	tidb-pd-client::origin tikv-client-rs::pick_service_url	8	the client is a library of its own
 words	tidb-plancodec::print_dynamic_partition_object tidb-planner-core-access::fmt	7	Go has both
 words	tidb-planner-cardinality::detach_index_range tidb-planner::detach_index_range	7	two contexts over one ranger function
-words	tidb-planner-cardinality::sized_column tidb-planner::has_usable_overlong_type_size_stats	6
+words	tidb-planner-cardinality::sized_column tidb-planner::has_usable_overlong_type_size_stats	6	Go writes the condition twice
 words	tidb-planner-core-operator-logicalop::add_condition_facts tidb-planner-core-operator-logicalop::extract_fd_for_semi_join	7	Go's ExtractFDForSemiJoin takes no equivalences and other conditions
 words	tidb-planner-core-operator-logicalop::prune_columns_local tidb-planner-core-operator-logicalop::rebuild_schema_after_pruning	5	different plans
 words	tidb-planner-core-operator-physicalop::child_schema tidb-planner::child_schema	7	logical and physical plans
@@ -2112,7 +2111,6 @@ words	tidb-planner::rewrite_gby_exprs_with_plan tidb-planner::rewrite_on_conditi
 words	tidb-planner::view_invalid tidb-session::view_invalid	4	different name sources
 words	tidb-privilege::export_attributes tidb-privilege::patch	14	Go has both
 words	tidb-server::poll_readable tidb-server::thread_io	17	one wait and a retried call
-words	tidb-session::ddl_job_session tidb-session::new_lock	8	system sessions with different request sources and errors
 words	tidb-session::enter_if_autocommit_off tidb-session::enter_implicit_provider	8	different statements
 words	tidb-session::get_sys_session tidb-session::open_refresh_system_session	5	one opens a session, the other hands out an opener
 words	tidb-session::log_commit_failed tidb-session::log_retried_commit	8	two messages
@@ -2135,23 +2133,21 @@ words	tikv-client-rs::append_go_json_value tikv-client-rs::append_protobuf_value
 words	tikv-client-rs::append_protobuf_value tikv-client-rs::go_json_is_empty	13	the client is a library of its own
 words	tikv-client-rs::apply_store tikv-client-rs::set_single_region_store	35	the client is a library of its own
 words	tikv-client-rs::batch_get_with_options@kv_snapshot.rs tikv-client-rs::batch_get_with_options@union_store.rs	8	the client is a library of its own
-words	tikv-client-rs::check_killed tikv-client-rs::killed_before_send	5
+words	tikv-client-rs::check_killed tikv-client-rs::killed_before_send	5	Backoffer.CheckKilled, and the check before a transaction's request
 words	tikv-client-rs::current_timestamp tikv-client-rs::store_timestamp_blocking	7	the client is a library of its own
 words	tikv-client-rs::end_bound tikv-client-rs::key_in_range	4	the client is a library of its own
-words	tikv-client-rs::flush_shards tikv-client-rs::shards	12
 words	tikv-client-rs::for_each_with_flags tikv-client-rs::get_flags	8	the client is a library of its own
 words	tikv-client-rs::get_min_timestamp@client.rs tikv-client-rs::get_min_timestamp@retry.rs	4	the client is a library of its own
 words	tikv-client-rs::go_fixed_float tikv-client-rs::go_general_float	8	the client is a library of its own
 words	tikv-client-rs::go_json_float@config.rs tikv-client-rs::go_json_float@logutil.rs	5	the client is a library of its own
 words	tikv-client-rs::is_network_read_request tikv-client-rs::is_read_request	6	the client is a library of its own
-words	tikv-client-rs::leader_store_state@client.rs tikv-client-rs::leader_store_state@region_cache.rs	3	the client is a library of its own
 words	tikv-client-rs::name tikv-client-rs::normalize_connectivity_state	8	the client is a library of its own
 words	tikv-client-rs::new_with_config@client.rs tikv-client-rs::new_with_config@client.rs	22	the client is a library of its own
 words	tikv-client-rs::protobuf_text tikv-client-rs::reflect	10	the client is a library of its own
 words	tikv-client-rs::scan tikv-client-rs::scan_with	9	the client is a library of its own
-words	tikv-client-rs::send_first tikv-client-rs::send_pessimistic_lock_first_blocking	19
+words	tikv-client-rs::send_first tikv-client-rs::send_pessimistic_lock_first_blocking	19	the first pass of a read, and of a lock
 words	tikv-client-rs::sleep_until_opt tikv-client-rs::until	5	the client is a library of its own
-words	tikv-client-rs::snapshot_read_trace_context tikv-client-rs::trace_context	6
+words	tikv-client-rs::snapshot_read_trace_context tikv-client-rs::trace_context	6	a snapshot's trace context, and a transaction's
 words	tikv-client-rs::target tikv-client-rs::trim_http_prefix	5	the client is a library of its own
 words	tikv-client-rs::typed_response@mod.rs tikv-client-rs::typed_response@txn_request.rs	3	the client is a library of its own
 words	tikv-client-rs::value@context.rs tikv-client-rs::value@trace.rs	10	the client's own context, which this one replaces (one-context step)
