@@ -343,3 +343,36 @@ func TestHashAggFinalWorkerNoDuplicateSendOnClose(t *testing.T) {
 		require.Equal(t, 1, len(outputCh))
 	})
 }
+
+func TestHashAggPartialWorkerFinalizeReleasesDrainedChunkMem(t *testing.T) {
+	memTracker := memory.NewTracker(-1, -1)
+	spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
+	require.NoError(t, err)
+
+	fieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
+	chk := chunk.NewChunkWithCapacity(fieldTypes, 4)
+	chk.AppendInt64(0, 1)
+	chkMem := chk.MemoryUsage()
+	require.Greater(t, chkMem, int64(0))
+
+	memTracker.Consume(chkMem)
+	require.Equal(t, chkMem, memTracker.BytesConsumed())
+
+	inputCh := make(chan *chunk.Chunk, 1)
+	inputCh <- chk
+	close(inputCh)
+
+	inflightSync := &sync.WaitGroup{}
+	inflightSync.Add(1)
+
+	worker := HashAggPartialWorker{
+		baseHashAggWorker: newBaseHashAggWorker(make(chan struct{}, 1), nil, 4, memTracker),
+		inputCh:           inputCh,
+		spillHelper:       spillHelper,
+		inflightChunkSync: inflightSync,
+	}
+
+	worker.finalizeWorkerProcess(false, 1, true)
+	inflightSync.Wait()
+	require.Zero(t, memTracker.BytesConsumed())
+}

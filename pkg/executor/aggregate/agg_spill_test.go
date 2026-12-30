@@ -986,7 +986,16 @@ func TestParallelHashAggSpillPanicAndKillNoDeadlock(t *testing.T) {
 			require.NoError(t, aggExec.Open(tmpCtx))
 
 			chk := exec.NewFirstChunk(aggExec)
-			err := aggExec.Next(tmpCtx, chk)
+			nextDone := make(chan error, 1)
+			go func() {
+				nextDone <- aggExec.Next(tmpCtx, chk)
+			}()
+			var err error
+			select {
+			case err = <-nextDone:
+			case <-time.After(10 * time.Second):
+				require.Fail(t, "HashAggExec.Next() timed out waiting for spill panic error")
+			}
 			require.Error(t, err)
 			require.Contains(t, err.Error(), quotaErrMsg)
 

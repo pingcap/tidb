@@ -577,25 +577,26 @@ func (e *HashAggExec) spill() error {
 
 	spillWaiter := &sync.WaitGroup{}
 	spillWaiter.Add(len(e.partialWorkers))
-	errCh := make(chan error, len(e.partialWorkers))
+	var (
+		firstErrOnce sync.Once
+		firstErr     error
+	)
 
 	for i := range e.partialWorkers {
 		go func(worker *HashAggPartialWorker) {
 			defer spillWaiter.Done()
 			if err := worker.spillDataToDisk(); err != nil {
-				errCh <- err
+				firstErrOnce.Do(func() {
+					firstErr = err
+					e.spillHelper.setError()
+					sendResultToFinalOutputCh(e.finalOutputCh, e.finishCh, &AfFinalResult{err: err})
+				})
 			}
 		}(&e.partialWorkers[i])
 	}
 
 	spillWaiter.Wait()
-	close(errCh)
-	for err := range errCh {
-		e.spillHelper.setError()
-		sendResultToFinalOutputCh(e.finalOutputCh, e.finishCh, &AfFinalResult{err: err})
-		return err
-	}
-	return nil
+	return firstErr
 }
 
 func (e *HashAggExec) waitPartialWorkerAndCloseOutputChs(waitGroup *sync.WaitGroup) {
