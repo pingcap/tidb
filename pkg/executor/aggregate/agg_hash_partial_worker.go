@@ -103,9 +103,9 @@ func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasE
 		return false
 	}
 
-	completed := false
+	succeeded := false
 	defer func() {
-		if !completed {
+		if !succeeded {
 			w.spillHelper.setError()
 		}
 		w.inflightChunkSync.Done()
@@ -124,7 +124,6 @@ func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasE
 	if err := w.updatePartialResult(ctx, w.chk, len(w.partialResultsMap)); err != nil {
 		*hasError = true
 		w.processError(err)
-		completed = true
 		return false
 	}
 	updateExecTime(w.stats, execStart)
@@ -134,7 +133,7 @@ func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasE
 	*needShuffle = true
 
 	w.intestDuringPartialWorkerRun()
-	completed = true
+	succeeded = true
 	return true
 }
 
@@ -183,6 +182,10 @@ func intestBeforePartialWorkerRun() {
 	})
 }
 
+func (w *HashAggPartialWorker) shouldStop() bool {
+	return w.checkFinishChClosed() || w.spillHelper.checkError()
+}
+
 func (w *HashAggPartialWorker) finalizeWorkerProcess(needShuffle bool, finalConcurrency int, hasError bool) {
 	// Consume all chunks to avoid hang of fetcher
 	for chk := range w.inputCh {
@@ -190,11 +193,7 @@ func (w *HashAggPartialWorker) finalizeWorkerProcess(needShuffle bool, finalConc
 		w.inflightChunkSync.Done()
 	}
 
-	if w.checkFinishChClosed() {
-		return
-	}
-
-	if hasError || w.spillHelper.checkError() {
+	if hasError || w.shouldStop() {
 		return
 	}
 
@@ -325,7 +324,7 @@ func (w *HashAggPartialWorker) prepareForSpill() {
 
 func (w *HashAggPartialWorker) spillDataToDisk() error {
 	err := w.spillDataToDiskImpl()
-	if err == nil {
+	if err == nil && !w.shouldStop() {
 		err = failpointError()
 	}
 	return err
@@ -359,6 +358,10 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 		w.partialResultsMapMem.Store(0)
 	}()
 
+	if w.shouldStop() {
+		return nil
+	}
+
 	w.prepareForSpill()
 	for _, partialResultsMap := range w.partialResultsMap {
 		for key := range partialResultsMap.M {
@@ -367,6 +370,9 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 		}
 
 		for partitionNum, keys := range w.partitionedKeysBuf {
+			if w.shouldStop() {
+				return nil
+			}
 			for _, key := range keys {
 				partialResults := partialResultsMap.M[key]
 
@@ -380,6 +386,9 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 
 				// Spill data when the tmp chunk is full or its memory usage exceeds the threshold.
 				if CheckChunkSpill(w.tmpChkForSpill) {
+					if w.shouldStop() {
+						return nil
+					}
 					if err := w.spilledChunksIO[partitionNum].Add(w.tmpChkForSpill); err != nil {
 						return err
 					}
@@ -400,7 +409,7 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 
 // The tmp chunk may not be full, so we need to manually trigger the spill action.
 func (w *HashAggPartialWorker) spillRemainingDataToDisk(partitionNum int) error {
-	if w.tmpChkForSpill.NumRows() > 0 {
+	if w.tmpChkForSpill.NumRows() > 0 && !w.shouldStop() {
 		if err := w.spilledChunksIO[partitionNum].Add(w.tmpChkForSpill); err != nil {
 			return err
 		}

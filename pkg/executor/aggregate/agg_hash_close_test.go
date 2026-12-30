@@ -376,3 +376,68 @@ func TestHashAggPartialWorkerFinalizeReleasesDrainedChunkMem(t *testing.T) {
 	inflightSync.Wait()
 	require.Zero(t, memTracker.BytesConsumed())
 }
+
+func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(finishCh chan struct{}, spillHelper *parallelHashAggSpillHelper)
+	}{
+		{
+			name: "finishCh_closed",
+			setup: func(finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
+				close(finishCh)
+			},
+		},
+		{
+			name: "peer_error_set",
+			setup: func(_ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
+				spillHelper.setError()
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memTracker := memory.NewTracker(-1, -1)
+			spillFieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeString)}
+			spillHelper, err := newSpillHelper(memTracker, nil, nil, func() *chunk.Chunk {
+				return chunk.New(spillFieldTypes, 4, 4)
+			}, spillFieldTypes)
+			require.NoError(t, err)
+
+			diskTracker := memory.NewTracker(-1, 1)
+			diskTracker.SetActionOnExceed(&testPanicAction{msg: "unexpected disk write after stop"})
+			spillHelper.diskTracker = diskTracker
+
+			finishCh := make(chan struct{}, 1)
+			partialMap := aggfuncs.NewAggPartialResultMapper()
+			partialMap.Set("k1", nil)
+			partialMap.Set("k2", nil)
+
+			worker := HashAggPartialWorker{
+				baseHashAggWorker: newBaseHashAggWorker(finishCh, nil, 4, memTracker),
+				partialResultsMap: []aggfuncs.AggPartialResultMapper{partialMap},
+				spillHelper:       spillHelper,
+			}
+			worker.partialResultsMapMem.Store(100)
+			memTracker.Consume(100)
+			t.Cleanup(func() {
+				for _, io := range worker.spilledChunksIO {
+					if io != nil {
+						io.Close()
+					}
+				}
+			})
+
+			tc.setup(finishCh, spillHelper)
+			require.NoError(t, worker.spillDataToDiskImpl())
+			for _, io := range worker.spilledChunksIO {
+				if io != nil {
+					require.Zero(t, io.NumChunks())
+				}
+			}
+			require.Zero(t, memTracker.BytesConsumed())
+			require.Zero(t, worker.partialResultsMapMem.Load())
+		})
+	}
+}

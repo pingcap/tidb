@@ -460,7 +460,10 @@ func (e *HashAggExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	return e.parallelExec(ctx, req)
 }
 
-func (e *HashAggExec) checkFinishChClosed() bool {
+func (e *HashAggExec) shouldStop() bool {
+	if e.spillHelper.checkError() {
+		return true
+	}
 	select {
 	case <-e.finishCh:
 		return true
@@ -486,9 +489,9 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 		// Wait for the finish of all partial workers
 		e.inflightChunkSync.Wait()
 
-		if !e.spillHelper.isNoSpill() && !e.spillHelper.checkError() && !e.checkFinishChClosed() {
+		if !e.spillHelper.isNoSpill() && !e.shouldStop() {
 			// Spill the remaining data
-			if err := e.spill(); err == nil {
+			if err := e.spill(); err == nil && !e.shouldStop() {
 				for i := range e.partialWorkers {
 					e.spillHelper.addListInDisks(e.partialWorkers[i].spilledChunksIO)
 					e.partialWorkers[i].spilledChunksIO = e.partialWorkers[i].spilledChunksIO[:0]
@@ -545,14 +548,14 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 		e.inflightChunkSync.Add(1)
 		input.giveBackCh <- chk
 
-		if shouldStop := e.spillIfNeed(); shouldStop {
+		if e.spillIfNeed() {
 			return
 		}
 	}
 }
 
 func (e *HashAggExec) spillIfNeed() bool {
-	if e.spillHelper.checkError() || e.checkFinishChClosed() {
+	if e.shouldStop() {
 		return true
 	}
 
@@ -562,13 +565,10 @@ func (e *HashAggExec) spillIfNeed() bool {
 
 	// Wait for the finish of all partial workers
 	e.inflightChunkSync.Wait()
-	if e.spillHelper.checkError() || e.checkFinishChClosed() {
+	if e.shouldStop() {
 		return true
 	}
-	if e.spill() != nil {
-		return true
-	}
-	return e.spillHelper.checkError() || e.checkFinishChClosed()
+	return e.spill() != nil || e.shouldStop()
 }
 
 func (e *HashAggExec) spill() error {
