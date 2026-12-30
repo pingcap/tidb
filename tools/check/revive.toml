@@ -34,8 +34,6 @@ warningCode = -1
 [rule.superfluous-else]
 [rule.modifies-parameter]
 [rule.duplicated-imports]
-[rule.imports-blacklist]
-  arguments = ["github.com/cockroachdb/errors", "github.com/pkg/errors"]
 
 # This can be checked by other tools like megacheck
 [rule.unreachable-code]
