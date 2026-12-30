@@ -851,6 +851,9 @@ pub(crate) mod hot_scatter_tests {
         let mut partitioned = table(100, "t", &[]);
         partitioned.partition = Some(tidb_model::GoShared::new(tidb_model::PartitionInfo {
             enable: true,
+            partition_type: tidb_ast::PartitionType::HASH,
+            expr: "`a`".to_owned(),
+            num: 2,
             definitions: [(101, "p0"), (102, "p1")]
                 .into_iter()
                 .map(|(id, name)| tidb_model::PartitionDefinition {
@@ -871,10 +874,10 @@ pub(crate) mod hot_scatter_tests {
                 .unwrap()
                 .iter()
                 .map(|row| (row[0].int_bits().unwrap(), row[3].int_bits(), row[11].text()))
-                .collect::<Vec<_>>()
+                .collect::<std::collections::BTreeSet<_>>()
         };
-        assert_eq!(rows(&[100]), [(101, Some(100), Some("p0".to_owned())), (102, Some(100), Some("p1".to_owned()))]);
+        assert_eq!(rows(&[100]), std::collections::BTreeSet::from([(101, Some(100), Some("p0".to_owned())), (102, Some(100), Some("p1".to_owned()))]));
         // An ID that names no table is skipped.
-        assert_eq!(rows(&[7]), []);
+        assert!(rows(&[7]).is_empty());
     }
 }
