@@ -997,7 +997,7 @@ fn visibility_failures_keep_gos_codes() {
 /// Go `ingestctrl.TestDoChecksumWithTikv` through `checksum.Executor.Execute`:
 /// the worker backoffer must receive the executor's per-request variables.
 #[test]
-fn test_do_checksum_with_tikv() {
+fn a_backoffer_shares_the_requests_variables() {
     let variables = Arc::new(tikv_client::Variables { backoff_weight: 30, ..Default::default() });
     let request = TransportRequest::new(Default::default(), Arc::new(CancelHandle::default()))
         .with_variables(Arc::clone(&variables))

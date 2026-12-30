@@ -337,7 +337,7 @@ fn test_rpad_sig() {
 /// returns the original string untouched, and every NULL argument
 /// propagates without touching the packet budget.
 #[test]
-fn test_insert_binary_sig() {
+fn insert_of_character_strings_respects_the_packet_limit() {
     let ctx = PacketWarnCtx::new(3);
     let eval = |args: [Datum; 4]| {
         let codes = [
@@ -1572,7 +1572,9 @@ fn test_vectorized_builtin_string_eval_one_vec_2() {
 /// Go `pkg/expression/builtin_test.go:126 TestIsNullFunc`.
 #[test]
 fn test_is_null_func() {
-    assert_eq!(e("isnull(1)"), "INT:0");
+    for value in ["1", "0", "''", "0.0", "0e0"] {
+        assert_eq!(e(&format!("isnull({value})")), "INT:0", "{value}");
+    }
     assert_eq!(e("isnull(NULL)"), "INT:1");
     // The typed-int signature answers through the same dispatcher.
     assert_eq!(

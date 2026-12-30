@@ -3009,24 +3009,6 @@ impl RawCells<'_> {
         }
     }
 
-    /// Go `GetJSON().GetKeys()` on a present JSON object. Other types
-    /// produce the SQL NULL result without reading their payload.
-    #[inline]
-    pub fn json_object_keys(
-        &self,
-        row: usize,
-    ) -> Result<Option<BinaryJSON>, tidb_datatype::BinaryJSONError> {
-        let range = self.column.var_byte_range(row);
-        let cell = &self.data[range.clone()];
-        let code = *cell
-            .first()
-            .expect("a JSON cell always carries its type code");
-        if code != tidb_datatype::JSON_TYPE_CODE_OBJECT {
-            return Ok(None);
-        }
-        BinaryJSON::encoded_keys(cell, self.json_layout(range)).map(Some)
-    }
-
     /// Gets layout metadata recorded for the cell, without validating its payload.
     #[inline]
     pub fn known_json_cell_layout(&self, row: usize) -> Option<tidb_datatype::EncodedJSONLayout> {

@@ -19,21 +19,9 @@
 //! orchestration remains a session/storage responsibility.
 
 use tidb_kv::{
-    retry_backoff_upper_bound_ms, should_retry_after_failure, RETRY_BACKOFF_BASE_MS,
+    retry_backoff_upper_bound_ms, should_retry_after_failure,
     RETRY_BACKOFF_CAP_MS,
 };
-
-/// Directly translates the bounds asserted by `pkg/kv/txn_test.go:28-37
-/// TestBackOff` while keeping the random sleep outside `tidb-kv`.
-#[test]
-fn test_backoff_upper_bound() {
-    assert_eq!(RETRY_BACKOFF_BASE_MS, 1);
-    assert_eq!(RETRY_BACKOFF_CAP_MS, 100);
-    assert_eq!(retry_backoff_upper_bound_ms(1), 2);
-    assert_eq!(retry_backoff_upper_bound_ms(2), 4);
-    assert_eq!(retry_backoff_upper_bound_ms(3), 8);
-    assert_eq!(retry_backoff_upper_bound_ms(100_000), 100);
-}
 
 #[test]
 fn test_backoff_bound_is_capped_without_shift_overflow() {

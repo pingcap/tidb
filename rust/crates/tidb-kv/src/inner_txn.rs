@@ -72,7 +72,7 @@ impl InnerTxnStartTsBox {
             .contains(&start_ts)
     }
 
-    /// Returns the smallest tracked timestamp strictly above `lower_limit`
+    /// Go `GetMinInnerTxnStartTS`: the smallest tracked timestamp strictly above `lower_limit`
     /// and strictly below `current_min`.
     ///
     /// Every tracked transaction is also checked for the source long-running
@@ -267,17 +267,6 @@ pub fn print_long_time_internal_txn(
     Some(observation)
 }
 
-/// Source-shaped `GetMinInnerTxnStartTS` with the registry made explicit.
-#[must_use]
-pub fn get_min_inner_txn_start_ts(
-    timestamps: &InnerTxnStartTsBox,
-    now: SystemTime,
-    lower_limit: u64,
-    current_min: u64,
-) -> u64 {
-    timestamps.get_min_start_ts(now, lower_limit, current_min)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,7 +412,7 @@ mod tests {
         box_.store_inner_txn_ts(ts3);
 
         let now = UNIX_EPOCH + Duration::from_millis(now_millis);
-        let new_min_start_ts = get_min_inner_txn_start_ts(&box_, now, low_limit, min_start_ts);
+        let new_min_start_ts = box_.get_min_start_ts(now, low_limit, min_start_ts);
         assert_eq!(new_min_start_ts, ts1);
 
         box_.delete_inner_txn_ts(ts0);

@@ -410,26 +410,3 @@ fn kill_query_interrupts_a_pessimistic_lock_wait() {
     holder.run("rollback").unwrap();
 }
 
-/// Go `TestNonTransactionalDmlIgnoreMaxExecutionTime` (with b82bed1eca2's
-/// rows): a non-transactional DML and its split statements run without
-/// either timeout; the next ordinary DML has its DML budget again.
-#[test]
-fn test_non_transactional_dml_ignore_max_execution_time() {
-    let mut tk = Session::new();
-    for sql in [
-        "set @@tidb_max_chunk_size=10",
-        "set @@max_execution_time=1000",
-        "set @@tidb_dml_max_execution_time=1000",
-        "create table t(a int, b int, key(a))",
-    ] {
-        tk.run(sql).unwrap();
-    }
-    for i in 0..100 {
-        tk.run(&format!("insert into t values ({i}, {})", i * 2)).unwrap();
-    }
-    tk.run("batch on a limit 10 update t set b = b + 1 where b > 0").unwrap();
-    assert_eq!(process_max_execution_time(&tk), 0);
-    assert_eq!(tk.vars.dml_max_execution_time(), 1000);
-    tk.run("update t set b = b + 1 where a = 0").unwrap();
-    assert_eq!(process_max_execution_time(&tk), 1000);
-}

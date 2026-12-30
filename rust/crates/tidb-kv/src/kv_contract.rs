@@ -25,7 +25,7 @@ use tidb_goruntime::sync::RwLock;
 use bytes::Bytes;
 use tokio::sync::Notify;
 
-use crate::{Key, KeyRange, ReplicaReadType, RequestSource, ResourceGroupTagBuilder};
+use crate::{KeyRange, ReplicaReadType, RequestSource, ResourceGroupTagBuilder};
 
 /// Marker appended to unchanged index KVs.
 pub const UNCOMMITTED_INDEX_KV_FLAG: u8 = b'1';
@@ -851,17 +851,6 @@ impl std::fmt::Debug for dyn RunawayChecker {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("RunawayChecker")
     }
-}
-
-/// Returns every key in one stage that satisfies `predicate`.
-pub fn find_keys_in_stage(
-    entries: impl IntoIterator<Item = (Key, crate::KeyFlags, Vec<u8>)>,
-    mut predicate: impl FnMut(&Key, crate::KeyFlags, &[u8]) -> bool,
-) -> Vec<Key> {
-    entries
-        .into_iter()
-        .filter_map(|(key, flags, value)| predicate(&key, flags, &value).then_some(key))
-        .collect()
 }
 
 /// Default/global replica scope.

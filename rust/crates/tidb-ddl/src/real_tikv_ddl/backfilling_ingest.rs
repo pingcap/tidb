@@ -440,7 +440,7 @@ mod tests {
     /// pipeline's reader and writer pools to four and six workers, waiting
     /// for the retired ones.
     #[test]
-    fn test_alter_job_on_dxf() {
+    fn tuning_a_pipeline_resizes_its_readers_and_writers() {
         let ctx = Arc::new(Context::new());
         let op = |workers| {
             Arc::new(operator::AsyncOperator::<Task, Task>::new_async_operator_with_transform(

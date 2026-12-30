@@ -137,7 +137,6 @@ pub(crate) use tidb_exprctx::{BlockEncryptionMode, Columns, Level, EvalError, Js
 pub(crate) use tidb_exprctx::ZonedNoColumns;
 pub use grouping::{GroupingFunction, GroupingMetadata, GroupingMetadataError, GroupingMode};
 pub use like::{ilike_match, like_match_with_collation};
-pub use regexp::regexp_match_bin_collation;
 pub use row::compare_datums;
 pub(crate) use tidb_datatype::{Datum, Decimal};
 use tidb_mathutil::MysqlRng;

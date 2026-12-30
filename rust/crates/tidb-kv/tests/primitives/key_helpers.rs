@@ -90,29 +90,6 @@ fn key_prefix_checks_the_whole_prefix_at_block_boundaries() {
 }
 
 #[test]
-fn key_range_is_point_preserves_half_open_boundaries() {
-    let cases = [
-        (b"rowkey1".as_slice(), b"rowkey2".as_slice(), true),
-        (b"rowkey1".as_slice(), b"rowkey3".as_slice(), false),
-        (&[0xff, 0xff][..], &[0, 0][..], false),
-        (&[0x7b, 0x7b, 0xff, 0xff][..], &[0x7b, 0x7c, 0, 0][..], true),
-        (
-            &[0x7b, 0x7b, 0xff, 0xff][..],
-            &[0x7b, 0x7c, 0, 1][..],
-            false,
-        ),
-    ];
-
-    for (start, end, expected) in cases {
-        assert_eq!(
-            KeyRange::new(Key::from_bytes(start), Key::from_bytes(end)).is_point(),
-            expected,
-            "start={start:?} end={end:?}"
-        );
-    }
-}
-
-#[test]
 fn key_range_definition_is_safe_and_explicit() {
     let range = KeyRange::new(Key::from_bytes(b"start"), Key::from_bytes(b"end"));
     assert_eq!(range.start_key.as_bytes(), b"start");

@@ -3222,7 +3222,7 @@ mod extension_connection_info_tests {
 
     /// Go `commontest.TestExtensionConnEvent`'s connection fields, with `clientConn.PeerHost`'s Unix branch.
     #[test]
-    fn test_extension_conn_event() {
+    fn a_unix_socket_connection_describes_itself() {
         let (socket, _client) = std::os::unix::net::UnixStream::pair().unwrap();
         let events = ConnectionExtensions::new(
             &ClientSocket::from(socket),

@@ -418,7 +418,7 @@ fn test_real_arithmetic_overflow_error_message() {
 // ---------------------------------------------------------------------
 
 #[test]
-fn test_vectorized_builtin_arithmetic_func() {
+fn arithmetic_families_answer_at_the_generators_boundaries() {
     // The Go harness compares vecEval against evalInt over generated
     // vectors; the Rust evaluator has ONE row-based path, so the same
     // operator families are pinned with deterministic vectors that keep the

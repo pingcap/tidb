@@ -837,18 +837,6 @@ pub fn str_to_datetime<TZ: chrono::TimeZone>(
     })
 }
 
-/// Go ParseDuration's value and truncation result with the caller's date policy.
-/// Unlike StrToDuration, this always produces TIME and rounds after extracting
-/// a datetime fallback's clock. The caller owns warning/error and NULL policy.
-pub fn parse_duration_with_flags<TZ: chrono::TimeZone>(
-    input: impl AsRef<[u8]>,
-    fsp: i64,
-    flags: ConversionFlags,
-    timezone: &TZ,
-) -> Result<Converted<MySqlDuration>, crate::DurationValueError> {
-    parse_duration_in_context(input, fsp, flags, timezone, |_| {})
-}
-
 /// Go `types.ParseDuration(ctx, str, fsp)` with the warning its datetime
 /// fallback appends through `ctx`: `ParseDatetime` reports the text it had to
 /// drop as "Truncated incorrect datetime value" and the duration still

@@ -732,7 +732,7 @@ fn materialize_on(
     Ok((rows, fields))
 }
 
-/// Go `colNames2ResultFields`: each field has its column's `RetType`, which
+/// The fields of a result as Go's `resolve.ResultField`s: each has its column's `RetType`, which
 /// `native` holds; without it, the type the wire metadata describes.
 pub(crate) fn stats_result_fields(
     fields: Vec<tidb_executor::adapter::ResultFieldMetadata>,

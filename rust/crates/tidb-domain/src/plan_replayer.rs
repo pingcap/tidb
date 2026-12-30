@@ -2832,33 +2832,6 @@ pub fn dump_sqls(sqls: &[String], zw: &mut dyn DumpArchiveWriter) -> Result<(), 
     Ok(())
 }
 
-/// Go `dumpSessionBindRecords`' file body: every binding becomes one
-/// tab-joined row of the nine columns Go selects, rows newline-terminated.
-#[must_use]
-pub fn build_session_bindings_sql(records: &[Vec<Vec<String>>]) -> String {
-    let mut out = String::new();
-    for record in records {
-        for binding in record {
-            // Go selects: OriginalSQL, BindSQL, Db, Status, CreateTime,
-            // UpdateTime, Charset, Collation, Source.
-            let row: Vec<String> = vec![
-                binding[0].clone(),
-                binding[1].clone(),
-                binding[2].clone(),
-                binding[3].clone(),
-                binding[4].clone(),
-                binding[5].clone(),
-                binding[6].clone(),
-                binding[7].clone(),
-                binding[8].clone(),
-            ];
-            out.push_str(&row.join("\t"));
-            out.push('\n');
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod dump_archive_tests {
     use super::*;
@@ -2891,28 +2864,6 @@ mod dump_archive_tests {
         );
     }
 
-    /// Go `dumpSessionBindRecords`: nine tab-joined columns per binding row.
-    #[test]
-    fn build_session_bindings_sql_joins_with_tabs() {
-        let row: Vec<String> = [
-            "select * from t",
-            "select * from t use index(i)",
-            "test",
-            "using",
-            "2026-09-06 00:00:00",
-            "2026-09-06 00:00:00",
-            "utf8mb4",
-            "utf8mb4_bin",
-            "manual",
-        ]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-        let text = build_session_bindings_sql(&[vec![row]]);
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(1, lines.len());
-        assert_eq!(9, lines[0].split('\t').count());
-    }
 }
 
 /// Go `dumpVariables`' variable source: the sys-var registry with the

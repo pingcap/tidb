@@ -1521,8 +1521,6 @@ mod tests {
     #[path = "consistent_source.rs"]
     mod consistent_source;
 
-    #[path = "charset_digester_sm3_source.rs"]
-    mod charset_digester_sm3_source;
 
     #[path = "parser_parse_restore_source.rs"]
     mod parser_parse_restore_source;

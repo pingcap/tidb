@@ -52,5 +52,4 @@ twice	pushdownflags	2
 twice	readlastlines	2
 twice	runinnewtxn	2
 twice	scheduletaskloop	2
-twice	settelemetryinfo	2
 twice	updateservicegcsafepoint	2

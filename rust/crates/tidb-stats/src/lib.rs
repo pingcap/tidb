@@ -133,5 +133,5 @@ pub use table::{
     PseudoStatsTable,
     pseudo_hist_coll, pseudo_table, CopyIntent, HistColl,
     SharedColumn, SharedIndex,
-    StatsInfo, Table, TableMemoryUsage, PSEUDO_ROW_COUNT, PSEUDO_VERSION, RATIO_OF_PSEUDO_ESTIMATE,
+    Table, TableMemoryUsage, PSEUDO_ROW_COUNT, PSEUDO_VERSION, RATIO_OF_PSEUDO_ESTIMATE,
 };

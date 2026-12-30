@@ -116,7 +116,7 @@ pub use handle::{
     PartitionHandle,
 };
 pub use inner_txn::{
-    get_min_inner_txn_start_ts, long_running_inner_txn,
+    long_running_inner_txn,
     print_long_time_internal_txn, report_min_start_ts, ActiveStartTs, InnerTxnStartTsBox,
     LongRunningInnerTxn, StartTsGuard, ACTIVE_START_TS, GLOBAL_INNER_TXN_START_TS,
     TIME_TO_PRINT_LONG_INTERNAL_TXN,
@@ -130,7 +130,7 @@ pub use kv_api::{
 };
 pub use kv_contract::{
     DmlRunawayChecker,
-    find_keys_in_stage, new_copr_request_limiter, new_query_cop_store_limiter,
+    new_copr_request_limiter, new_query_cop_store_limiter,
     set_txn_entry_size_limit, set_txn_total_size_limit, txn_entry_size_limit, txn_total_size_limit,
     CoprRequestLimiter, CoprocessorRequestAdjuster, IsolationLevel, Paging, PartitionIdAndRanges,
     PartitionedKeyRanges, Priority, QueryCopStoreLimiter, Request, RequestType, RunawayChecker, RunawayCheckerDeriver, StoreLabel, StoreType, TxnWriteLevel, WriteRunawayChecker, DEFAULT_TXN_ENTRY_SIZE_LIMIT,

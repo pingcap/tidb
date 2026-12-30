@@ -292,8 +292,12 @@ class GoCopyAudit(unittest.TestCase):
         dead = lambda rust: {key for kind, key in self.copies(rust) if kind == "dead"}
         lib = function("first", "open") + function("second", "third") + function("third", "close")
         rust = {"a/src/lib.rs": lib, "b/src/main.rs": "fn main() { a::first(1); }\n"}
-        # `third` has a caller, which has none.
-        self.assertEqual(dead(rust), {"a::second", "a::third"})
+        # `third` is part of its caller, which has none.
+        self.assertEqual(dead(rust), {"a::second"})
+        # Of two that call each other, one stands for both.
+        rust["a/src/lib.rs"] = function("first", "open") + function("second", "third") + function("third", "second")
+        self.assertEqual(dead(rust), {"a::second"})
+        rust["a/src/lib.rs"] = lib
         rust["b/src/main.rs"] = "use a::second as run;\nfn main() { a::first(1); run(2); }\n"
         self.assertEqual(dead(rust), set())
         # Its namesake in a crate that `b` does not name.
@@ -307,7 +311,7 @@ class GoCopyAudit(unittest.TestCase):
         # A call on a value is no call of a free function.
         rust["c/src/lib.rs"] = function("second", "open")
         rust["b/src/main.rs"] = "use c::Heap;\nfn main() { a::first(1).second(); }\n"
-        self.assertEqual(dead(rust), {"a::second", "a::third", "c::second"})
+        self.assertEqual(dead(rust), {"a::second", "c::second"})
         # A method in a macro has a type the text does not name.
         rust["c/src/lib.rs"] = "macro_rules! m { () => {\n    pub fn second(\n        mut self) -> u64 {\n        self.open();\n        1\n    }\n} }\n"
         self.assertNotIn("c::second", dead(rust))
@@ -325,6 +329,10 @@ class GoCopyAudit(unittest.TestCase):
         rust["a/src/lib.rs"] = "pub fn run() { other::second(1); }\n" + function("second", "open")
         # A file for tests.
         rust["a/src/more.rs"] = "#![cfg(test)]\n" + function("fourth", "close")
+        self.assertEqual(dead(rust), set())
+        # A trait from elsewhere that has the name of one here.
+        rust = {"c/src/lib.rs": "pub trait Visitor { fn visit(&self); }\npub struct It;\nimpl other::Visitor for It {\n    "
+                + function("second", "open") + "}\n", "b/src/main.rs": "fn main() { c::It; }\n"}
         self.assertEqual(dead(rust), set())
         # Support for tests has only tests to call it.
         rust = {"c/src/lib.rs": function("mock_row", "open"), "b/src/main.rs": "fn main() {}\n"}

@@ -1637,7 +1637,7 @@ fn import_into_refusal_preserves_select_targets_and_transaction() {
 
 /// Go `TestImportIntoCollAssignmentChecker`, exercised through dispatch.
 #[test]
-fn test_import_into_coll_assignment_checker() {
+fn import_into_refuses_an_unknown_function_before_reading() {
     let mut session = Session::new();
     session.run("create table import_assignment (a int)").unwrap();
     let error = session.run("import into import_assignment set a=noexist() from '/file.csv'")

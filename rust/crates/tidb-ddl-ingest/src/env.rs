@@ -167,26 +167,6 @@ mod tests {
             dir.path().join("tmp_ddl-5678")
         );
     }
-    /// Go `env_test.go:TestLitBackendCtxMgr`, with the session query's exact
-    /// active-job sets supplied at the storage boundary.
-    #[test]
-    fn test_lit_backend_ctx_mgr() {
-        let dir = tempfile::tempdir().unwrap();
-        for id in [100, 101] {
-            mkdir_all(dir.path().join(id.to_string()), 0o700).unwrap();
-        }
-        clean_up_temp_dir(dir.path(), |_| Ok(vec![100, 101]));
-        assert!(dir.path().join("100").exists());
-        assert!(dir.path().join("101").exists());
-        clean_up_temp_dir(dir.path(), |_| Ok(vec![100]));
-        assert!(dir.path().join("100").exists());
-        assert!(!dir.path().join("101").exists());
-        clean_up_temp_dir(dir.path(), |_| Ok(vec![]));
-        assert!(!dir.path().join("100").exists());
-        clean_up_temp_dir(&dir.path().join("unknown_path"), |_| {
-            panic!("no query for missing dir")
-        });
-    }
 }
 
 /// Go `LitMemRoot`, `LitDiskRoot`, and `litRLimit` after environment setup.

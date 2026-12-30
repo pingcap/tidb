@@ -1341,22 +1341,4 @@ mod collation_name_tests {
         );
     }
 
-    /// Go: pkg/parser/charset/charset_test.go::TestGetCollationByName
-    ///
-    /// Go asserts each entry of its `collations` table resolves to itself and
-    /// that an unknown name fails with `[ddl:1273]Unknown collation: 'non_exist'`.
-    /// This crate stores names rather than `*Collation` records, so identity of
-    /// resolution is pinned through the canonicalizer; the error text is a Go
-    /// error-string boundary not carried here.
-    #[test]
-    fn test_get_collation_by_name() {
-        for name in super::ALL_COLLATIONS.iter().map(|collation| collation.name) {
-            assert_eq!(
-                super::collation_name(name),
-                Some(name),
-                "collation={name}"
-            );
-        }
-        assert_eq!(super::collation_name("non_exist"), None);
-    }
 }

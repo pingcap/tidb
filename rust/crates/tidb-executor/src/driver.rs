@@ -78,7 +78,6 @@ mod record_set;
 pub use record_set::{RecordSet, ResultColumns};
 pub use tidb_planner::plan_cache;
 pub(crate) mod planner_bridge;
-pub(crate) mod set_opr;
 #[cfg(test)]
 mod tests;
 pub(crate) mod write_cast;
@@ -88,7 +87,6 @@ pub(crate) mod write_cast;
 use tidb_infoschema::*;
 pub use dml::*;
 pub use tidb_planner::plan_cache::*;
-pub use set_opr::*;
 pub(crate) use write_cast::*;
 
 pub mod error;
@@ -379,20 +377,6 @@ pub(crate) type OptimizedWrite = (
     tidb_planner_core_operator_physicalop::PhysicalPlan,
     Vec<std::sync::Arc<planner_bridge::ScalarSubqueryPlan>>,
 );
-
-pub(super) fn run_physical_set_opr_stmt(
-    set_opr: &tidb_ast::SetOprStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<SelectMeta, DriverError> {
-    run_query_stmt(
-        &QueryStmt::SetOpr(Box::new(set_opr.clone())),
-        catalog,
-        current_db,
-        ctx,
-    )
-}
 
 pub use tidb_planner::optimize::planner_error_to_driver;
 

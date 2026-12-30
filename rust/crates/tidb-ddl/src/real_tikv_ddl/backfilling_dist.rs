@@ -2115,7 +2115,7 @@ mod modification_tests {
     /// Go `addindextest2.TestAlterJobOnDXF`: 32->256 batch, 16->1024 write
     /// speed on the already-running job; global sort only changes the batch.
     #[test]
-    fn test_alter_job_on_dxf() {
+    fn new_task_metadata_updates_the_running_limits() {
         for global in [false, true] {
             let mut meta = BackfillTaskMeta::default();
             let reorg = tidb_model::DDLReorgMeta::default();

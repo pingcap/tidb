@@ -55,7 +55,8 @@ idle    the port of a Go function, by its name or by the first words of its
         live path, and the tests of the port say nothing about it, or X's
         caller was never ported. `--list` names the live functions that cite X.
         A function Go itself only tests is allowed.
-dead    a function no program reaches that ports nothing: remove it.
+dead    a function no program reaches that ports nothing: remove it. One that
+        another unreached function calls is part of that one, so not listed.
 
 All but `std`, `twin`, `idle` and `dead` also compare the crates with the vendored client
 (third_party/tikv-client-rs); `words`, `list` and `type` compare the client with
@@ -511,8 +512,15 @@ def reached_in(_):
     for which, item in enumerate(types):
         if id(item) in starts:
             reach_type(which)
+    # What the traits of a name ask for, and what they do themselves.
+    asked = collections.defaultdict(set)
+    for item in types:
+        asked[item.name] |= item.words
+    for item in functions:
+        if item.trait and item.trait == item.owner:
+            asked[item.trait].add(item.name)
     for which, item in enumerate(functions):
-        if id(item) in starts or item.trait and item.trait not in typed:
+        if id(item) in starts or item.trait and item.name not in asked[item.trait]:
             reach(which)
     for crate, names in loose.items():
         for word in names:
@@ -522,6 +530,40 @@ def reached_in(_):
         for word in item.words:
             mention(word, item.crate, file_of(item))
     return functions, {functions[which].place for which in live}
+
+
+def parts_of(functions, ports):
+    """The places of those of the unreached functions that are part of another
+    one, which calls them: of the port of a Go function, or of one that is
+    reported itself."""
+    by_name, uses = collections.defaultdict(list), {}
+    for item in functions:
+        by_name[item.name].append(item)
+    for item in functions:
+        words = {word.lstrip('.:') for word in item.words}
+        uses[item.place] = [part.place for word in words for part in by_name.get(word, ())
+                            if (word != item.name or f"::{word}" in item.words and part.place != item.place)
+                            and (part.crate == item.crate or part.public)
+                            and (not part.owner or part.owner == item.owner or part.owner in words or f".{word}" in item.words)]
+    parts = set()
+
+    def take(place):
+        work = [place]
+        while work:
+            new = set(uses[work.pop()]) - parts - ports - {place}
+            parts.update(new)
+            work += new
+
+    for item in functions:
+        if item.place in ports:
+            take(item.place)
+    rest = [item.place for item in functions if item.place not in ports | parts]
+    called = {part for place in rest for part in uses[place]}
+    # First those nothing calls, then one of each ring of functions that call each other.
+    for place in sorted(rest, key=called.__contains__):
+        if place not in parts:
+            take(place)
+    return parts
 
 
 def unreached(tree):
@@ -536,9 +578,10 @@ def unreached(tree):
                 citing[cited].append(f"{place}:{name}")
         elif place in owners:
             idle[place] = {source.split(' (')[0].split('.')[-1].lower() for source in ports(name, owners[place], text, doc, go)}
+    parts = parts_of([item for item in functions if item.place not in live], {place for place, names in idle.items() if names})
     for item in functions:
         names = idle.get(item.place)
-        if names is not None and item.lines >= IDLE_LINES and not FOR_TESTS.search(f"{item.place} {item.name}") \
+        if names is not None and item.place not in parts and item.lines >= IDLE_LINES and not FOR_TESTS.search(f"{item.place} {item.name}") \
                 and (not names or names & called):
             yield ("idle" if names else "dead"), f"{item.crate}::{item.name}", item.place, item.lines, \
                 [place for name in sorted(names) for place in citing[name]]

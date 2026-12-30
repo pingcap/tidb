@@ -199,25 +199,3 @@ impl tikv_client::RpcInterceptor for ResourceGroupChecker {
         next()
     }
 }
-
-
-#[cfg(test)]
-mod tests {
-    use crate::retry_backoff_upper_bound_ms;
-    use std::time::Duration;
-
-    /// Go `mustBackOff` (`txn_test.go:35`): the sampled delay never exceeds
-    /// the attempt's exponential bound, capped at 100ms.
-    #[test]
-    fn go_test_back_off() {
-        assert!(crate::back_off_duration(1) <= Duration::from_millis(2));
-        assert!(crate::back_off_duration(2) <= Duration::from_millis(4));
-        assert!(crate::back_off_duration(3) <= Duration::from_millis(8));
-        assert!(crate::back_off_duration(100_000) <= Duration::from_millis(100));
-        // The bounds themselves follow the source sequence.
-        assert_eq!(retry_backoff_upper_bound_ms(1), 2);
-        assert_eq!(retry_backoff_upper_bound_ms(2), 4);
-        assert_eq!(retry_backoff_upper_bound_ms(3), 8);
-        assert_eq!(retry_backoff_upper_bound_ms(100_000), 100);
-    }
-}

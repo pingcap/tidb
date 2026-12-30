@@ -26,14 +26,6 @@ use tidb_session::domain::real_tikv_node::RunConfiguredNodeError;
 
 use tidb_terror::MysqlError;
 
-/// Starts the convergence node: wide SQL over cluster storage and cluster
-/// accounts, served on the MySQL port.
-pub fn run_cluster_session_node(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
-    let spill_storage = crate::open_spill_storage(&config)?;
-    let memory_arbitrator = crate::MemoryArbitratorAuthority::open(&config)?;
-    run_cluster_session_node_with_spill(config, spill_storage, memory_arbitrator.arbitrator())
-}
-
 /// Go `realtikvtest.CreateMockStoreAndDomainAndSetup`: the node's store and
 /// domain over a running cluster, as `BootstrapSession` leaves them (the DXF
 /// loop started), without the MySQL listener, the status port or the GC

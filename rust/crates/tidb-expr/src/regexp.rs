@@ -244,50 +244,6 @@ pub(crate) fn regexp_like(text: &str, pattern: &str, match_type: &str) -> Result
     })
 }
 
-/// Whether `text` matches `pattern` anywhere within it — a genuine
-/// substring/partial match, NOT full-string anchoring — case-SENSITIVE,
-/// matching the seed evaluator's `utf8mb4_bin` convention. Empty and
-/// malformed patterns are surfaced as `Unsupported`, matching TiDB's source
-/// runtime errors rather than allowing the regex crate's empty-pattern default.
-pub(crate) fn regexp_match(text: &str, pattern: &str) -> Result<bool, EvalError> {
-    regexp_match_with_collation(text, pattern, crate::collation_derive::DERIVATION_FREE_COLLATION)
-}
-
-/// [`regexp_match`] under the collation the expression derivation aggregated
-/// over both operands (Go `deriveCollation`'s `ast.Regexp` arm).
-///
-/// Go does NOT compare through a collator here -- `getRegexpMatchType`
-/// (`pkg/expression/builtin_regexp.go`) seeds the match-type flag set with
-/// `flagI` when `collate.IsCICollation(collation)`, so a case-insensitive
-/// collation is expressed to RE2 as the `i` flag. Captured from TiDB:
-/// `'ABC' COLLATE utf8mb4_general_ci REGEXP 'abc'` is 1 where the
-/// `utf8mb4_bin` form is 0.
-///
-/// A user-supplied `match_type` can still override this: an explicit `c` flag
-/// deletes `i` again, which [`build_regexp`]'s left-to-right flag scan already
-/// reproduces because the seeded `i` is passed as the leading flag.
-pub(crate) fn regexp_match_with_collation(
-    text: &str,
-    pattern: &str,
-    collation: tidb_charset::Collation,
-) -> Result<bool, EvalError> {
-    let match_type = regexp_match_type_with_collation("", collation);
-    regexp_like(text, pattern, &match_type)
-}
-
-/// `[NOT] REGEXP` matching for the statistics TopN-assisted estimation path
-/// (`GetSelectivityByFilter`): stored values and patterns arrive as raw
-/// bytes, the estimator's own gate only reaches binary-collation string
-/// columns (Go's new-collation refusal), so the case-sensitive default
-/// matcher is exact, and any invalid UTF-8 operand or malformed pattern
-/// answers `None` — the by-value form of Go's error fallback, which declines
-/// the whole estimation.
-pub fn regexp_match_bin_collation(text: &[u8], pattern: &[u8]) -> Option<bool> {
-    let text = std::str::from_utf8(text).ok()?;
-    let pattern = std::str::from_utf8(pattern).ok()?;
-    regexp_match(text, pattern).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,14 +286,14 @@ mod tests {
 
     /// The malformed-pattern rows from Go's `TestRegexp` must fail while
     /// compiling the pattern, rather than being treated as a non-match.  The
-    /// production `regexp_match` path is deliberately exercised here instead
+    /// production `regexp_like` path is deliberately exercised here instead
     /// of testing the `regex` dependency directly.
     #[test]
     fn regexp_source_malformed_patterns() {
         for pattern in ["(", "(*", "[a", "\\"] {
             assert!(
                 matches!(
-                    regexp_match("", pattern),
+                    regexp_like("", pattern, ""),
                     Err(EvalError::Conversion(_))
                 ),
                 "pattern {pattern:?}"

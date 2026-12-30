@@ -20,7 +20,7 @@ use super::{chunk_e, e, eval_builtin_func};
 use crate::constant::{Constant, ParamMarker};
 use crate::expression::Expression;
 use crate::like::like_match_with_collation;
-use crate::regexp::{regexp_like, regexp_match};
+use crate::regexp::regexp_like;
 use crate::result_type::builtin_return_type;
 use crate::column_resolver::rewrite_expr;
 use crate::{Columns, Datum, EvalError, MysqlRng, NoColumns};
@@ -1728,7 +1728,7 @@ fn regexp() {
         if is_err {
             assert!(
                 matches!(
-                    regexp_match(input, pattern),
+                    regexp_like(input, pattern, ""),
                     Err(EvalError::Conversion(_))
                 ),
                 "pattern {pattern:?}"

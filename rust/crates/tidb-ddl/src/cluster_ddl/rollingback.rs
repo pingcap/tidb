@@ -158,8 +158,8 @@ fn delete_affinity_groups_of_tables_not_created(
         // CREATE TABLE with foreign keys persists the table before its last
         // step, so a cancelled job can keep the table and its groups.
         let meta = txn.meta();
-        let exists = match meta.table(job.schema_id, table.id) {
-            Ok(found) => found.is_some(),
+        let exists = match meta.check_table_exists(job.schema_id, table.id) {
+            Ok(exists) => exists,
             Err(tidb_meta::MetaError::DatabaseNotExists) => false,
             Err(error) => return Err(error.to_string()),
         };

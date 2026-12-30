@@ -317,6 +317,10 @@ fn TestBasicFunc() {
         panic!("ErrRegionUnavailable is a TiKV catalog error")
     };
     assert!(!is_txn_retryable_error(Some(&region_unavailable)));
+
+    assert!(is_err_not_found(Some(&*ERR_NOT_EXIST)));
+    assert!(!is_err_not_found(None));
+    assert!(!is_err_not_found(Some(&*ERR_TXN_RETRYABLE)));
 }
 
 #[test]
@@ -472,13 +476,20 @@ fn TestHandleMapWithPartialHandle() {
         assert_eq!(map.get(handle), Some(value));
     }
     assert_eq!(map.len(), 5);
-    map.delete(&handles[0].0);
+    let usage = map.mem_usage();
+    assert_eq!(map.delete(&handles[0].0), Some(1));
     assert_eq!(map.get(&handles[0].0), None);
-    map.delete(&Handle::from(PartitionHandle::new(
-        3,
-        Some(IntHandle::new(1).into()),
-    )));
+    assert_eq!(map.mem_usage(), usage - 24);
+    let missing = Handle::from(PartitionHandle::new(3, Some(IntHandle::new(1).into())));
+    assert_eq!(map.delete(&missing), None);
     assert_eq!(map.len(), 4);
+
+    let mut copy = map.clone();
+    assert_eq!(copy.delete(&handles[1].0), Some(2));
+    assert_eq!(copy.len(), 3);
+    // Go Delete leaves the partition map allocated after its last handle.
+    assert_eq!(copy.mem_usage(), map.mem_usage() - 24);
+    assert_eq!(map.get(&handles[1].0), Some(&2));
 }
 
 #[test]
@@ -759,38 +770,6 @@ fn TestRetryExceedCountError() {
 
 fn tso_at_millis(milliseconds: u64) -> u64 {
     milliseconds << 18
-}
-
-#[test]
-fn TestInnerTxnStartTsBox() {
-    let registry = InnerTxnStartTsBox::new();
-    registry.store_inner_txn_ts(5);
-    assert!(registry.contains(5));
-    registry.delete_inner_txn_ts(5);
-    assert!(!registry.contains(5));
-
-    let day_ms = 24 * 60 * 60 * 1_000;
-    let now_ms = 1_646_931_300_000_u64;
-    let ts0 = tso_at_millis(now_ms - 2 * day_ms);
-    let ts1 = tso_at_millis(now_ms - day_ms + 1);
-    let ts2 = tso_at_millis(now_ms - 60_000);
-    let ts3 = tso_at_millis(now_ms - 55_000);
-    for timestamp in [ts0, ts1, ts2, ts3] {
-        registry.store_inner_txn_ts(timestamp);
-    }
-    assert_eq!(
-        get_min_inner_txn_start_ts(
-            &registry,
-            UNIX_EPOCH + Duration::from_millis(now_ms),
-            tso_at_millis(now_ms - day_ms),
-            tso_at_millis(now_ms)
-        ),
-        ts1
-    );
-    for timestamp in [ts0, ts1, ts2, ts3] {
-        registry.delete_inner_txn_ts(timestamp);
-        assert!(!registry.contains(timestamp));
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

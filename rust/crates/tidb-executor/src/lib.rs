@@ -234,11 +234,11 @@ pub use driver::{
     bind_statement, bound_parameter_values, check_bind,
     parameter_count, parsed_parameter_count,
     prepared_query_columns, PlannedResultColumns,
-    run_delete_in, run_delete_on, run_delete_stmt, run_delete_stmt_with_physical, run_insert_in,
-    run_insert_on, run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,
+    run_delete_stmt, run_delete_stmt_with_physical, 
+    run_insert_stmt, run_insert_stmt_with_physical,
     run_select, run_select_meta_in, run_select_meta_on,
-    run_select_on, run_set_opr_stmt,
-    run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical,
+    run_select_on, 
+    run_update_stmt, run_update_stmt_with_physical,
     ImportSelectSource, SelectMeta,
 };
 use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};

@@ -828,10 +828,20 @@ impl Session {
     pub(crate) fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
         let from_cached_plan = std::mem::take(&mut self.hints_from_cached_plan);
         let own = if from_cached_plan { HintSource::CachedPlan } else { HintSource::Statement };
-        let Some(binding) = self.statement_handles.binding_hints.take() else {
-            return self.apply_hints(stmt, &statement_hints(stmt), own);
-        };
-        if from_cached_plan {
+        match self.statement_handles.binding_hints.take() {
+            None => self.apply_hints(stmt, &statement_hints(stmt), own),
+            Some(binding) => self.apply_hints_of_bound(stmt, &binding, own),
+        }
+    }
+
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn apply_hints_of_bound(
+        &mut self,
+        stmt: &Stmt,
+        binding: &tidb_planner::optimize::BindingHints,
+        own: HintSource,
+    ) -> Result<(), DriverError> {
+        if own == HintSource::CachedPlan {
             return self.apply_hints(stmt, &binding.hints, own);
         }
         self.apply_hints(stmt, &binding.replaced, own)?;

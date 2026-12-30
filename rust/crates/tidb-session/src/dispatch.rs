@@ -2651,22 +2651,35 @@ impl Session {
             privileges_checked,
             warnings_start,
         };
-        let (binding, origin, bound) = match (matched, handed_over) {
+        match (matched, handed_over) {
             (Some(mut binding), _) => match binding.statement.take() {
-                Some(bound) => (binding, stmt, bound),
-                None => return self.compile_and_execute(run, stmt, Some(&binding), select_plan, dml_plan),
+                Some(bound) => self.compile_with_binding(run, stmt, bound, &binding, select_plan, dml_plan),
+                None => self.compile_and_execute(run, stmt, Some(&binding), select_plan, dml_plan),
             },
             (None, Some(handed_over)) => {
                 let (binding, origin) = *handed_over;
-                (binding, origin, stmt)
+                self.compile_with_binding(run, origin, stmt, &binding, select_plan, dml_plan)
             }
-            (None, None) => return self.compile_and_execute(run, stmt, None, select_plan, dml_plan),
-        };
-        // Go `optimizeNoCache` plans the statement with the binding's hints,
-        // and when they give no plan, as it was written.
+            (None, None) => self.compile_and_execute(run, stmt, None, select_plan, dml_plan),
+        }
+    }
+
+    /// Go `optimizeNoCache` of `bound`, which `binding` rewrote from `origin`:
+    /// it is planned with the binding's hints, and when they give no plan, as
+    /// it was written.
+    #[inline(never)] // a frame of its own: seldom run beside its caller
+    fn compile_with_binding(
+        &mut self,
+        run: CompileInputs<'_>,
+        origin: Stmt,
+        bound: Stmt,
+        binding: &tidb_planner::optimize::SqlBinding,
+        select_plan: Option<RetainedSelectPlan<'_>>,
+        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+    ) -> Result<PendingExecution, DriverError> {
         let own_hints = self.stmt_hints.clone();
         self.apply_binding_hints(&bound, &binding.stmt_hints().hints)?;
-        let error = match self.compile_and_execute(run, bound, Some(&binding), select_plan, dml_plan) {
+        let error = match self.compile_and_execute(run, bound, Some(binding), select_plan, dml_plan) {
             Err(error) if binding.pending() => error,
             result => return result,
         };

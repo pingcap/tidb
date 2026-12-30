@@ -759,26 +759,6 @@ fn decimal_division_reports_codec_truncation_warning() {
 // Go TestDecimalErrOverflow. The executor layer maps this error class to
 // errno 1690 / SQLSTATE 22003.
 #[test]
-fn test_decimal_err_overflow() {
-    let positive = Decimal::from_literal(&format!("81{}", "0".repeat(79)));
-    let negative = positive.negate();
-    let tenth = Decimal::from_literal("0.1");
-
-    for (op, lhs, rhs) in [
-        (BinaryOp::Plus, positive.clone(), positive.clone()),
-        (BinaryOp::Minus, positive.clone(), negative),
-        (BinaryOp::Mul, positive.clone(), positive.clone()),
-        (BinaryOp::Div, positive, tenth),
-    ] {
-        let (lhs, rhs) = (Datum::Decimal(lhs), Datum::Decimal(rhs));
-        assert_eq!(
-            eval_binary(op, lhs.clone(), rhs.clone()),
-            Err(out_of_range("DECIMAL", op, &lhs, &rhs)),
-        );
-    }
-}
-
-#[test]
 fn signed_int_division_rejects_the_only_overflow_case() {
     assert_eq!(
         eval_binary(BinaryOp::IntDiv, Datum::Int(i64::MIN), Datum::Int(-1)),

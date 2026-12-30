@@ -55,12 +55,6 @@ pub fn parse(raw_url: impl AsRef<[u8]>) -> Result<URL, Error> {
     Ok(url)
 }
 
-/// Go `url.ParseRequestURI`.
-pub fn parse_request_uri(raw_url: impl AsRef<[u8]>) -> Result<URL, Error> {
-    let raw_url = raw_url.as_ref();
-    parse_inner(raw_url, true).map_err(|err| Error::url("parse", raw_url, err))
-}
-
 // Check blocks together so the compiler can compare ordinary URL bytes in parallel.
 fn contains_control_byte(raw: &[u8]) -> bool {
     let (blocks, tail) = raw.as_chunks::<32>();
