@@ -1632,7 +1632,7 @@ pub(super) fn check_partition_replica(
                 &ctx,
                 &[tidb_proto::pdpb::KeyRange { start_key, end_key }],
                 0,
-                tikv_client::RegionScanOptions { allow_follower_handle: true, ..Default::default() },
+                tikv_client::GetRegionOp { allow_follower_handle: true, ..Default::default() },
             )
             .map_err(pd_err)?;
         // For every region in the partition, if it has some corresponding peers and

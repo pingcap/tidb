@@ -1264,18 +1264,23 @@ where
     ACTIVE_TRACE_CONTEXT.scope(context, future)
 }
 
-/// [`with_trace_context`] for synchronous code: `run` and everything it
-/// starts on this thread see `context` as the active one, with no executor
-/// of its own (so `run` may block on futures itself).
-pub fn with_trace_context_sync<R>(context: TraceContext, run: impl FnOnce() -> R) -> R {
-    ACTIVE_TRACE_CONTEXT.sync_scope(context, run)
-}
-
 /// [`with_trace_context`] for the synchronous client-go stack: `run` and
 /// everything it calls see `context`, also while the goroutine parks on a
 /// future, as Go's `ctx` travels with the call ([`crate::go::TaskLocal`]).
 pub fn with_trace_context_blocking<R>(context: TraceContext, run: impl FnOnce() -> R) -> R {
     ACTIVE_TRACE_CONTEXT.sync_scope(context, run)
+}
+
+/// [`with_trace_context_blocking`] when there is a `context` to run under;
+/// `run` alone, in the caller's own, when there is none.
+pub(crate) fn with_optional_trace_context<R>(
+    context: Option<TraceContext>,
+    run: impl FnOnce() -> R,
+) -> R {
+    match context {
+        Some(context) => with_trace_context_blocking(context, run),
+        None => run(),
+    }
 }
 
 /// Scope a future spawned for one shard of a request to the spawning task's
@@ -1742,7 +1747,7 @@ mod tests {
         let caller = TraceContext::new()
             .with_value::<Statement, _>(17_u64)
             .with_trace_id(vec![1, 2]);
-        with_trace_context_sync(caller.clone(), || {
+        with_trace_context_blocking(caller.clone(), || {
             let captured = current_trace_context();
             assert!(Arc::ptr_eq(
                 caller.values.as_ref().unwrap(),

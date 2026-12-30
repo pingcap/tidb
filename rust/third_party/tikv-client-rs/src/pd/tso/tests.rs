@@ -1025,8 +1025,8 @@ async fn wait_region_entered(server: &Server) {
     .forget();
 }
 
-fn follower_scan() -> crate::pd::RegionScanOptions {
-    crate::pd::RegionScanOptions {
+fn follower_read() -> crate::pd::GetRegionOp {
+    crate::pd::GetRegionOp {
         allow_follower_handle: true,
         ..Default::default()
     }
@@ -1036,13 +1036,13 @@ fn follower_scan() -> crate::pd::RegionScanOptions {
 async fn source_pd_concurrency_metadata_requests_overlap() {
     let server = Server::start(Reply::Timestamp).await;
     let client = metadata_client(&server).await;
-    let blocked = tokio::spawn(client.clone().get_region(b"blocked".to_vec()));
+    let blocked = tokio::spawn(client.clone().get_region(b"blocked".to_vec(), Default::default()));
     wait_region_entered(&server).await;
     let others = tokio::time::timeout(Duration::from_millis(500), async {
         tokio::try_join!(
-            client.clone().get_region(b"free".to_vec()),
-            client.clone().get_all_stores(),
-            client.clone().scan_regions(b"a".to_vec(), b"z".to_vec(), 1, follower_scan()),
+            client.clone().get_region(b"free".to_vec(), Default::default()),
+            client.clone().get_all_stores(Default::default()),
+            client.clone().scan_regions(b"a".to_vec(), b"z".to_vec(), 1, follower_read()),
             client.clone().get_timestamp(),
         )
     })
@@ -1072,7 +1072,7 @@ async fn source_pd_concurrency_timestamp_wait_releases_cluster() {
     .await
     .unwrap();
     let metadata =
-        tokio::time::timeout(Duration::from_millis(500), client.clone().get_all_stores()).await;
+        tokio::time::timeout(Duration::from_millis(500), client.clone().get_all_stores(Default::default())).await;
     timestamp.abort();
     assert!(timestamp.await.unwrap_err().is_cancelled());
     assert_eq!(
@@ -1092,7 +1092,7 @@ async fn source_pd_concurrency_replacement_during_metadata_request() {
     second.service.region_id.store(2, Ordering::SeqCst);
     let client = metadata_client(&first).await;
     client.clone().get_timestamp().await.unwrap();
-    let blocked = tokio::spawn(client.clone().get_region(b"blocked".to_vec()));
+    let blocked = tokio::spawn(client.clone().get_region(b"blocked".to_vec(), Default::default()));
     wait_region_entered(&first).await;
     *first.service.leader_urls.write().unwrap() = vec![second.service.endpoint.clone()];
     let refresh = tokio::time::timeout(Duration::from_secs(1), client.reconnect_for_test()).await;
@@ -1105,7 +1105,7 @@ async fn source_pd_concurrency_replacement_during_metadata_request() {
     assert_eq!(
         client
             .clone()
-            .get_region(b"new".to_vec())
+            .get_region(b"new".to_vec(), Default::default())
             .await
             .unwrap()
             .region
@@ -1154,7 +1154,7 @@ async fn source_pd_concurrency_discovery_does_not_block_requests() {
     .await
     .unwrap();
     let metadata =
-        tokio::time::timeout(Duration::from_millis(500), client.clone().get_all_stores()).await;
+        tokio::time::timeout(Duration::from_millis(500), client.clone().get_all_stores(Default::default())).await;
     refresh.abort();
     assert!(refresh.await.unwrap_err().is_cancelled());
     server.service.stall_members.store(false, Ordering::SeqCst);
@@ -1902,7 +1902,7 @@ async fn source_pd_shutdown_cancels_metadata_and_discovery_without_reconnecting(
     let client = metadata_client(&server).await;
     let retained_oracle = client.tso_for_test().await;
     client.clone().get_timestamp().await.unwrap();
-    let request = tokio::spawn(client.clone().get_region(b"blocked".to_vec()));
+    let request = tokio::spawn(client.clone().get_region(b"blocked".to_vec(), Default::default()));
     wait_region_entered(&server).await;
     let members_before = server.service.member_requests.load(Ordering::SeqCst);
     server.service.stall_members.store(true, Ordering::SeqCst);
@@ -1941,7 +1941,7 @@ async fn source_pd_shutdown_cancels_metadata_and_discovery_without_reconnecting(
         Err(Error::ContextCanceled)
     ));
     assert!(matches!(
-        client.clone().get_all_stores().await,
+        client.clone().get_all_stores(Default::default()).await,
         Err(Error::ContextCanceled)
     ));
     assert_eq!(
@@ -2015,7 +2015,7 @@ async fn source_pd_shutdown_cancels_background_rpc_before_closing_pd() {
         "cache close must cancel its RPC before closing the PD owner"
     );
     assert!(!cache.spawn_background_task(|_| async { panic!("closed cache accepted work") }));
-    assert_eq!(client.clone().get_all_stores().await.unwrap()[0].id, 9);
+    assert_eq!(client.clone().get_all_stores(Default::default()).await.unwrap()[0].id, 9);
     client.close().await;
 }
 
@@ -2589,7 +2589,7 @@ async fn source_provider_optional_metadata_header_preserves_payload() {
         .omit_metadata_header
         .store(true, Ordering::SeqCst);
     let mut cluster = pd.cluster(Duration::from_secs(1)).await;
-    let stores = cluster.get_all_stores(Duration::from_secs(1)).await;
+    let stores = cluster.get_all_stores(Default::default(), Duration::from_secs(1)).await;
     cluster.start_close().await;
     assert_eq!(stores.unwrap().stores[0].id, 9);
 }
@@ -2800,7 +2800,7 @@ async fn pd_region_batch_native_cache_permission_fallback_and_close() {
     for _ in 0..2 {
         client
             .clone()
-            .get_region_for_cache(b"wire".to_vec(), false, false)
+            .get_region(b"wire".to_vec(), follower_read())
             .await
             .unwrap();
     }
@@ -2810,13 +2810,13 @@ async fn pd_region_batch_native_cache_permission_fallback_and_close() {
     );
     client
         .clone()
-        .get_region_for_cache(b"wire".to_vec(), false, true)
+        .get_region(b"wire".to_vec(), Default::default())
         .await
         .unwrap();
     client.set_enable_follower_handle(false);
     client
         .clone()
-        .get_region_for_cache(b"wire".to_vec(), false, false)
+        .get_region(b"wire".to_vec(), follower_read())
         .await
         .unwrap();
     assert_eq!(follower.service.region_metadata.lock().unwrap().len(), 1);
@@ -2829,7 +2829,7 @@ async fn pd_region_batch_native_cache_permission_fallback_and_close() {
         for _ in 0..2 {
             client
                 .clone()
-                .get_region_for_cache(b"wire".to_vec(), false, false)
+                .get_region(b"wire".to_vec(), follower_read())
                 .await
                 .unwrap();
         }
@@ -2839,7 +2839,7 @@ async fn pd_region_batch_native_cache_permission_fallback_and_close() {
     for _ in 0..2 {
         client
             .clone()
-            .scan_regions(b"a".to_vec(), b"z".to_vec(), 1, follower_scan())
+            .scan_regions(b"a".to_vec(), b"z".to_vec(), 1, follower_read())
             .await
             .unwrap();
     }
@@ -2859,7 +2859,7 @@ async fn pd_region_batch_native_cache_permission_fallback_and_close() {
     assert!(matches!(
         client
             .clone()
-            .get_region_for_cache(b"wire".to_vec(), false, false)
+            .get_region(b"wire".to_vec(), follower_read())
             .await,
         Err(crate::Error::ContextCanceled)
     ));
@@ -2948,7 +2948,7 @@ async fn pd_availability_batch_health_recovers_and_close_joins_stalled_probe() {
     for _ in 0..4 {
         client
             .clone()
-            .get_region_for_cache(b"wire".to_vec(), false, false)
+            .get_region(b"wire".to_vec(), follower_read())
             .await
             .unwrap();
     }
@@ -2966,7 +2966,7 @@ async fn pd_availability_batch_health_recovers_and_close_joins_stalled_probe() {
     for _ in 0..2 {
         client
             .clone()
-            .get_region_for_cache(b"wire".to_vec(), false, false)
+            .get_region(b"wire".to_vec(), follower_read())
             .await
             .unwrap();
     }
@@ -3012,7 +3012,7 @@ async fn pd_forwarding_batch_metadata_policy_and_recovery() {
     for enabled in [false, true] {
         let (leader, follower, client) = availability_pair_with_forwarding(enabled).await;
         unavailable_leader(&leader).await;
-        client.clone().get_all_stores().await.unwrap();
+        client.clone().get_all_stores(Default::default()).await.unwrap();
         let seen = follower.service.wire_routes.lock().unwrap().clone();
         let forwarded: Vec<_> = seen
             .iter()
@@ -3035,7 +3035,7 @@ async fn pd_forwarding_batch_metadata_policy_and_recovery() {
             for _ in 0..2 {
                 client
                     .clone()
-                    .get_region_for_cache(b"wire".to_vec(), false, false)
+                    .get_region(b"wire".to_vec(), follower_read())
                     .await
                     .unwrap();
             }
@@ -3073,7 +3073,7 @@ async fn pd_forwarding_batch_metadata_policy_and_recovery() {
         })
         .await
         .unwrap();
-        client.clone().get_all_stores().await.unwrap();
+        client.clone().get_all_stores(Default::default()).await.unwrap();
         let count = follower
             .service
             .wire_routes
@@ -3097,7 +3097,7 @@ async fn pd_forwarding_batch_leader_required_region_is_forwarded() {
     unavailable_leader(&leader).await;
     client
         .clone()
-        .get_region_for_cache(b"wire".to_vec(), false, true)
+        .get_region(b"wire".to_vec(), Default::default())
         .await
         .unwrap();
     let seen = follower.service.wire_routes.lock().unwrap().clone();
@@ -3118,7 +3118,7 @@ async fn pd_forwarding_batch_leader_required_region_is_forwarded() {
     let request_client = client.clone();
     let request = tokio::spawn(async move {
         request_client
-            .scan_regions(b"a".to_vec(), b"z".to_vec(), 1, follower_scan())
+            .scan_regions(b"a".to_vec(), b"z".to_vec(), 1, follower_read())
             .await
     });
     tokio::time::timeout(
@@ -4312,7 +4312,7 @@ async fn router_client_follows_the_enable_router_client_option() {
     };
     let region = client
         .clone()
-        .get_region_for_cache(b"k".to_vec(), false, false)
+        .get_region(b"k".to_vec(), follower_read())
         .await
         .unwrap();
     assert_eq!(region.region.id, 77);
@@ -4343,7 +4343,7 @@ async fn router_client_follows_the_enable_router_client_option() {
     })
     .await
     .unwrap();
-    client.clone().get_region(b"k".to_vec()).await.unwrap();
+    client.clone().get_region(b"k".to_vec(), Default::default()).await.unwrap();
     assert_eq!(routes("/pdpb.PD/GetRegion"), 1);
 
     client.set_enable_router_client(true);
@@ -4360,7 +4360,7 @@ async fn router_client_follows_the_enable_router_client_option() {
     .unwrap();
     client
         .clone()
-        .get_region_by_id_with_buckets(77)
+        .get_region_by_id(77, Default::default())
         .await
         .unwrap();
     assert_eq!(routes("/pdpb.PD/QueryRegion"), 2);
@@ -4411,7 +4411,7 @@ fn router_client_goroutines_run_on_the_pd_home() {
             .await
             .unwrap(),
         );
-        client.clone().get_region_for_cache(b"k".to_vec(), false, false).await.unwrap();
+        client.clone().get_region(b"k".to_vec(), follower_read()).await.unwrap();
         client
     });
     assert_eq!(routes("/pdpb.PD/QueryRegion"), 1);
@@ -4420,7 +4420,7 @@ fn router_client_goroutines_run_on_the_pd_home() {
     caller.block_on(async {
         let region = tokio::time::timeout(
             Duration::from_secs(5),
-            client.clone().get_region_for_cache(b"k".to_vec(), false, false),
+            client.clone().get_region(b"k".to_vec(), follower_read()),
         )
         .await
         .expect("the router client outlives the runtime that connected it")

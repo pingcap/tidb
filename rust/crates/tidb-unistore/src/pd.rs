@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use tikv_client::proto::keyspacepb::{self, KeyspaceMeta};
 use tikv_client::proto::{metapb, pdpb, resource_manager as rmpb};
 use tikv_client::{
-    Error, RegionId, RegionScanOptions, RegionWithLeader, Result, RetryClientTrait, StoreId,
+    Error, RegionId, GetRegionOp, RegionWithLeader, Result, RetryClientTrait, StoreId,
     Timestamp,
 };
 
@@ -192,7 +192,7 @@ impl RetryClientTrait for PdClient {
     }
 
     /// Go `GetRegion`.
-    async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+    async fn get_region(self: Arc<Self>, key: Vec<u8>, _: tikv_client::GetRegionOp) -> Result<RegionWithLeader> {
         self.mock_pd
             .get_region(&key)
             .map(region_with_leader)
@@ -200,7 +200,7 @@ impl RetryClientTrait for PdClient {
     }
 
     /// Go `GetPrevRegion`; an empty key is the last region.
-    async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+    async fn get_prev_region(self: Arc<Self>, key: Vec<u8>, _: tikv_client::GetRegionOp) -> Result<RegionWithLeader> {
         let found = if key.is_empty() {
             self.mock_pd.scan_regions(b"", b"", 0).pop()
         } else {
@@ -212,7 +212,7 @@ impl RetryClientTrait for PdClient {
     }
 
     /// Go `GetRegionByID`.
-    async fn get_region_by_id(self: Arc<Self>, region_id: RegionId) -> Result<RegionWithLeader> {
+    async fn get_region_by_id(self: Arc<Self>, region_id: RegionId, _: tikv_client::GetRegionOp) -> Result<RegionWithLeader> {
         self.mock_pd
             .get_region_by_id(region_id)
             .map(region_with_leader)
@@ -225,7 +225,7 @@ impl RetryClientTrait for PdClient {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: usize,
-        _options: tikv_client::RegionScanOptions,
+        _options: tikv_client::GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         Ok(self
             .mock_pd
@@ -242,7 +242,7 @@ impl RetryClientTrait for PdClient {
         self: Arc<Self>,
         ranges: Vec<pdpb::KeyRange>,
         limit: usize,
-        _options: RegionScanOptions,
+        _options: GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         let mut limit = if limit == 0 { -1 } else { limit as i64 };
         let mut regions: Vec<RegionWithLeader> = Vec::with_capacity(ranges.len());
@@ -277,12 +277,12 @@ impl RetryClientTrait for PdClient {
     }
 
     /// Go `GetStore`.
-    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>> {
+    async fn get_store(self: Arc<Self>, id: StoreId, _: tikv_client::GetStoreOp) -> Result<Option<metapb::Store>> {
         Ok(self.mock_pd.get_store(id))
     }
 
     /// Go `GetAllStores`.
-    async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+    async fn get_all_stores(self: Arc<Self>, _: tikv_client::GetStoreOp) -> Result<Vec<metapb::Store>> {
         Ok(self.mock_pd.get_all_stores())
     }
 

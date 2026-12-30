@@ -365,7 +365,7 @@ async fn run(case: &Value) -> Outcome {
             .iter()
             .map(|(name, times)| format!("{name}+{times}"))
             .collect(),
-        region_is_valid: cache.get_cached_region_by_key(&KEY.to_vec().into()).is_some(),
+        region_is_valid: cache.try_locate_key(&KEY.to_vec().into()).is_some(),
         leader: leader.unwrap_or_default(),
         slow: ids(&|id| cache.store_health_status(id).unwrap().is_slow()),
         waiting: ids(&|id| cache.estimated_store_wait_at(id, now).is_some_and(|wait| !wait.is_zero())),

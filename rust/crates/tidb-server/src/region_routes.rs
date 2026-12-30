@@ -318,7 +318,7 @@ fn get_regions_by_id(
     let pd_cli = pd_client(store)?;
     let metas = |start: &[u8], end: &[u8]| -> Result<Vec<RegionMeta>, String> {
         let range = tidb_proto::pdpb::KeyRange { start_key: start.to_vec(), end_key: end.to_vec() };
-        let opts = tikv_client::RegionScanOptions { allow_follower_handle: true, ..Default::default() };
+        let opts = tikv_client::GetRegionOp { allow_follower_handle: true, ..Default::default() };
         let regions =
             pd_cli.batch_scan_regions(&Context::background(), &[range], 0, opts).map_err(|error| error.to_string())?;
         Ok(regions.iter().map(|region| RegionMeta::of(region.meta.id, region)).collect())

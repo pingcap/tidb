@@ -6,10 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
+use futures::FutureExt;
 use crate::go::transport::Channel;
 use tonic::IntoRequest;
 use tonic::Request;
 
+use super::opt::{GetRegionOp, GetStoreOp};
 use super::service_discovery::{ChannelCache, TsoDiscovery, TsoRoute};
 use super::tso::{Cli as TsoClient, StreamBuilderFactory};
 use super::tso_service_discovery::TsoServiceDiscovery;
@@ -17,6 +20,7 @@ use crate::async_util::Cancellation;
 use crate::internal_err;
 use crate::proto::keyspacepb;
 use crate::proto::pdpb;
+use crate::proto::routerpb::router_client::RouterClient;
 use crate::Error;
 use crate::Result;
 use crate::SecurityManager;
@@ -201,6 +205,39 @@ macro_rules! pd_request {
     }};
 }
 
+/// [`Cluster::service_request`] of the method `$rpc`, which PD and its router
+/// service both have.
+macro_rules! service_request {
+    ($cluster:expr, $request:expr, $options:expr, $timeout:expr, $rpc:ident) => {
+        $cluster.service_request(
+            $request,
+            $options,
+            $timeout,
+            |mut client, request| async move {
+                client.$rpc(request).await.map(tonic::Response::into_inner)
+            },
+            |mut client, request| async move {
+                client.$rpc(request).await.map(tonic::Response::into_inner)
+            },
+        )
+    };
+}
+
+/// A region lookup of pd-client.
+#[derive(Clone)]
+pub(crate) enum RegionQuery {
+    Key(Vec<u8>),
+    PrevKey(Vec<u8>),
+    Id(u64),
+}
+
+/// What pd-client's `getServiceClient` picks: a node of the router service or
+/// a PD member.
+enum ServiceClient {
+    Router(Arc<super::router_service_discovery::RouterNode>),
+    Pd(super::region_service::RegionTarget),
+}
+
 // Construct each request while borrowing the published cluster, then retain only
 // its connection and owned arguments across I/O. The static future lifetime
 // prevents a retry caller from accidentally holding the cluster lock while waiting.
@@ -240,111 +277,33 @@ impl Cluster {
         self.route.keyspace_id
     }
 
-    pub fn get_region(
+    /// pd-client `GetRegion`, `GetPrevRegion` and `GetRegionByID`.
+    pub(crate) fn get_region(
         &self,
-        key: Vec<u8>,
+        query: RegionQuery,
+        options: GetRegionOp,
         timeout: Duration,
-    ) -> impl Future<Output = Result<pdpb::GetRegionResponse>> + Send + 'static {
-        self.get_region_with_buckets(key, timeout, false)
-    }
-
-    pub fn get_region_with_buckets(
-        &self,
-        key: Vec<u8>,
-        timeout: Duration,
-        need_buckets: bool,
-    ) -> impl Future<Output = Result<pdpb::GetRegionResponse>> + Send + 'static {
-        self.get_region_routed(key, timeout, need_buckets, false, false)
-    }
-
-    /// Region-cache lookup with explicit follower permission and previous-key selection.
-    pub fn get_region_routed(
-        &self,
-        key: Vec<u8>,
-        timeout: Duration,
-        need_buckets: bool,
-        previous: bool,
-        allow_follower: bool,
-    ) -> impl Future<Output = Result<pdpb::GetRegionResponse>> + Send + 'static {
-        let mut req = pd_request!(self.id, pdpb::GetRegionRequest);
-        req.region_key = key;
-        req.need_buckets = need_buckets;
-        self.region_request(
-            req,
-            timeout,
-            allow_follower,
-            move |mut client, request| async move {
-                if previous {
-                    client
-                        .get_prev_region(request)
-                        .await
-                        .map(tonic::Response::into_inner)
-                } else {
-                    client
-                        .get_region(request)
-                        .await
-                        .map(tonic::Response::into_inner)
-                }
-            },
-        )
-    }
-
-    pub fn get_prev_region(
-        &self,
-        key: Vec<u8>,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<pdpb::GetRegionResponse>> + Send + 'static {
-        self.get_prev_region_with_buckets(key, timeout, false)
-    }
-
-    pub fn get_prev_region_with_buckets(
-        &self,
-        key: Vec<u8>,
-        timeout: Duration,
-        need_buckets: bool,
-    ) -> impl Future<Output = Result<pdpb::GetRegionResponse>> + Send + 'static {
-        self.get_region_routed(key, timeout, need_buckets, true, false)
-    }
-
-    pub fn get_region_by_id(
-        &self,
-        id: u64,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<pdpb::GetRegionResponse>> + Send + 'static {
-        self.get_region_by_id_with_buckets(id, timeout, false)
-    }
-
-    pub fn get_region_by_id_with_buckets(
-        &self,
-        id: u64,
-        timeout: Duration,
-        need_buckets: bool,
-    ) -> impl Future<Output = Result<pdpb::GetRegionResponse>> + Send + 'static {
-        self.get_region_by_id_routed(id, timeout, need_buckets, false)
-    }
-
-    /// Region-ID lookup with explicit per-request follower permission.
-    pub fn get_region_by_id_routed(
-        &self,
-        id: u64,
-        timeout: Duration,
-        need_buckets: bool,
-        allow_follower: bool,
-    ) -> impl Future<Output = Result<pdpb::GetRegionResponse>> + Send + 'static {
-        let mut req = pd_request!(self.id, pdpb::GetRegionByIdRequest);
-        req.region_id = id;
-        req.need_buckets = need_buckets;
-        self.region_request(
-            req,
-            timeout,
-            allow_follower,
-            |mut client, request| async move {
-                client
-                    .get_region_by_id(request)
-                    .await
-                    .map(tonic::Response::into_inner)
-            },
-        )
+    ) -> BoxFuture<'static, Result<pdpb::GetRegionResponse>> {
+        let by_key = |key| {
+            let mut req = pd_request!(self.id, pdpb::GetRegionRequest);
+            req.region_key = key;
+            req.need_buckets = options.need_buckets;
+            req
+        };
+        match query {
+            RegionQuery::Key(key) => {
+                service_request!(self, by_key(key), options, timeout, get_region).boxed()
+            }
+            RegionQuery::PrevKey(key) => {
+                service_request!(self, by_key(key), options, timeout, get_prev_region).boxed()
+            }
+            RegionQuery::Id(id) => {
+                let mut req = pd_request!(self.id, pdpb::GetRegionByIdRequest);
+                req.region_id = id;
+                req.need_buckets = options.need_buckets;
+                service_request!(self, req, options, timeout, get_region_by_id).boxed()
+            }
+        }
     }
 
     /// Fetches at most `limit` consecutive PD regions from `start_key` through
@@ -355,34 +314,23 @@ impl Cluster {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: usize,
+        mut options: GetRegionOp,
         timeout: Duration,
-    ) -> impl Future<Output = Result<pdpb::ScanRegionsResponse>> + Send + 'static {
-        self.scan_regions_routed(start_key, end_key, limit, timeout, false)
-    }
-
-    /// Legacy scan excludes router service but can explicitly permit PD followers.
-    pub fn scan_regions_routed(
-        &self,
-        start_key: Vec<u8>,
-        end_key: Vec<u8>,
-        limit: usize,
-        timeout: Duration,
-        allow_follower: bool,
     ) -> impl Future<Output = Result<pdpb::ScanRegionsResponse>> + Send + 'static {
         let mut req = pd_request!(self.id, pdpb::ScanRegionsRequest);
         req.start_key = start_key;
         req.end_key = end_key;
         req.limit = i32::try_from(limit).unwrap_or(i32::MAX);
-        self.region_request(
+        // The router service has no `ScanRegions`.
+        options.allow_router_service_handle = false;
+        self.service_request(
             req,
+            options,
             timeout,
-            allow_follower,
             |mut client, request| async move {
-                client
-                    .scan_regions(request)
-                    .await
-                    .map(tonic::Response::into_inner)
+                client.scan_regions(request).await.map(tonic::Response::into_inner)
             },
+            |_, _| async { Err(tonic::Status::unimplemented("ScanRegions")) },
         )
     }
 
@@ -390,7 +338,7 @@ impl Cluster {
         &self,
         ranges: Vec<pdpb::KeyRange>,
         limit: usize,
-        options: super::retry::RegionScanOptions,
+        options: GetRegionOp,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::BatchScanRegionsResponse>> + Send + 'static {
         let mut req = pd_request!(self.id, pdpb::BatchScanRegionsRequest);
@@ -398,39 +346,8 @@ impl Cluster {
         req.limit = i32::try_from(limit).unwrap_or(i32::MAX);
         req.need_buckets = options.need_buckets;
         req.contain_all_key_range = options.output_must_contain_all_key_range;
-        // pd-client `getServiceClient`: router-service handling first.
-        let router_node = options
-            .allow_router_service_handle
-            .then(|| self.connection.router_node())
-            .flatten();
-        let routed_req = router_node.as_ref().map(|_| req.clone());
-        let future = self.region_request(
-            req,
-            timeout,
-            options.allow_follower_handle,
-            |mut client, request| async move {
-                client
-                    .batch_scan_regions(request)
-                    .await
-                    .map(tonic::Response::into_inner)
-            },
-        );
+        let future = service_request!(self, req, options, timeout, batch_scan_regions);
         async move {
-            if let (Some(node), Some(req)) = (router_node, routed_req) {
-                let mut request = super::region_service::region_request(req, true);
-                request.set_timeout(timeout);
-                let routed =
-                    crate::proto::routerpb::router_client::RouterClient::new(node.channel.clone())
-                        .batch_scan_regions(request)
-                        .await
-                        .map(tonic::Response::into_inner);
-                // `serviceClient.NeedRetry`: any error falls back to PD.
-                if let Ok(response) = routed {
-                    if response.header.as_ref().is_none_or(|h| h.error.is_none()) {
-                        return Ok(response);
-                    }
-                }
-            }
             match future.await {
                 Err(Error::GrpcAPI(status)) if status.code() == tonic::Code::Unimplemented => {
                     Err(Error::Unimplemented)
@@ -440,86 +357,101 @@ impl Cluster {
         }
     }
 
-    fn region_request<T, R, F, Fut>(
+    /// The PD leader's URL and every member's.
+    fn member_urls(&self) -> (String, Vec<String>) {
+        let url = |member: &pdpb::Member| self.connection.member_url(member);
+        (
+            self.members.leader.as_ref().and_then(url).unwrap_or_default(),
+            self.members.members.iter().filter_map(url).collect(),
+        )
+    }
+
+    /// pd-client's region and store calls: sent to the service client
+    /// `getServiceClient` picks for `options` (a router node, a PD follower or
+    /// the leader), and again to the leader when `NeedRetry` says so. `call`
+    /// asks PD and `route` its router service; see [`service_request`].
+    fn service_request<T, R, F, Fut, G, GFut>(
         &self,
         value: T,
+        options: GetRegionOp,
         timeout: Duration,
-        allowed: bool,
         call: F,
+        route: G,
     ) -> impl Future<Output = Result<R>> + Send + 'static
     where
         T: Clone + Send + Sync + 'static,
         R: PdResponse + Send + 'static,
         F: Fn(RoutedPdClient, Request<T>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = GrpcResult<R>> + Send,
+        G: Fn(RouterClient<Channel>, Request<T>) -> GFut + Send + Sync + 'static,
+        GFut: Future<Output = GrpcResult<R>> + Send,
     {
         let connection = self.connection.clone();
         let leader_client = self.rpc_client();
-        let leader = self
-            .members
-            .leader
-            .as_ref()
-            .and_then(|member| self.connection.member_url(member))
-            .unwrap_or_default();
-        let urls = self
-            .members
-            .members
-            .iter()
-            .filter_map(|member| self.connection.member_url(member))
-            .collect::<Vec<_>>();
-        let target = self.region_service.select_with_forwarding(
-            &leader,
-            &urls,
-            connection.options.get_enable_follower_handle(),
-            allowed,
-            connection.options.enable_forwarding,
-        );
+        let node = options
+            .allow_router_service_handle
+            .then(|| connection.router_node())
+            .flatten();
+        let service = match node {
+            Some(node) => ServiceClient::Router(node),
+            None => {
+                let (leader, urls) = self.member_urls();
+                let by_kind = !options.allow_router_service_handle
+                    && options.allow_follower_handle
+                    && connection.options.get_enable_follower_handle();
+                ServiceClient::Pd(self.region_service.select_with_forwarding(
+                    &leader,
+                    &urls,
+                    by_kind,
+                    !by_kind && !options.allow_router_service_handle,
+                    connection.options.enable_forwarding,
+                ))
+            }
+        };
         async move {
             let deadline = tokio::time::Instant::now() + timeout;
-            let request = async {
-                let first = async {
-                    let client = pdpb::pd_client::PdClient::with_interceptor(
-                        connection.channel(&target.endpoint).await?,
-                        super::region_service::Forwarding(target.forwarded_host.clone()),
-                    );
-                    let mut request = target.request(value.clone());
-                    request.set_timeout(
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    );
-                    call(client, request).await
-                }
-                .await;
-                let retry = target.observe_error(
-                    first.is_err(),
-                    first
-                        .as_ref()
-                        .ok()
-                        .and_then(|r| r.header())
-                        .and_then(|h| h.error.as_ref())
-                        .map(|error| error.r#type),
+            let timed = |mut request: Request<T>| {
+                request.set_timeout(
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
                 );
+                request
+            };
+            let request = async {
+                let (first, retry) = match service {
+                    ServiceClient::Router(node) => {
+                        let request = super::region_service::region_request(value.clone(), true);
+                        let client = RouterClient::new(node.channel.clone());
+                        let first = route(client, timed(request)).await;
+                        let retry = !matches!(&first, Ok(response) if header_error(response).is_none());
+                        (first, retry)
+                    }
+                    ServiceClient::Pd(target) => {
+                        let first = async {
+                            let client = pdpb::pd_client::PdClient::with_interceptor(
+                                connection.channel(&target.endpoint).await?,
+                                super::region_service::Forwarding(target.forwarded_host.clone()),
+                            );
+                            call(client, timed(target.request(value.clone()))).await
+                        }
+                        .await;
+                        let retry = target.observe_error(
+                            first.is_err(),
+                            first.as_ref().ok().and_then(header_error).map(|error| error.r#type),
+                        );
+                        (first, retry)
+                    }
+                };
                 let response = if retry {
-                    let leader_client = leader_client.await?;
-                    let mut request = Request::new(value);
-                    request.set_timeout(
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    );
-                    call(leader_client, request).await?
+                    call(leader_client.await?, timed(Request::new(value))).await?
                 } else {
                     first?
                 };
-                if let Some(error) = response.header().and_then(|h| h.error.as_ref()) {
-                    Err(Error::StringError(crate::error::protobuf_text(error)))
-                } else {
-                    Ok(response)
-                }
+                checked(response)
             };
             crate::go::transport::timeout_at(deadline, request)
                 .await
                 .map_err(|_| {
-                    Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                        "PD region request timed out",
-                    ))
+                    Error::GrpcAPI(tonic::Status::deadline_exceeded("PD request timed out"))
                 })?
         }
     }
@@ -541,66 +473,27 @@ impl Cluster {
         }
     }
 
+    /// pd-client `GetStore`.
     pub fn get_store(
         &self,
         id: u64,
+        options: GetStoreOp,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::GetStoreResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::GetStoreRequest);
-            req.store_id = id;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::GetStoreRequest);
+        req.store_id = id;
+        service_request!(self, req, options.into(), timeout, get_store)
     }
 
+    /// pd-client `GetAllStores`.
     pub fn get_all_stores(
         &self,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<pdpb::GetAllStoresResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let req = pd_request!(cluster_id, pdpb::GetAllStoresRequest);
-            req.send(&mut client, timeout).await
-        }
-    }
-
-    /// pd-client `GetAllStores(ctx, WithExcludeTombstone(),
-    /// WithAllowRouterServiceHandleStoreRequest())`: a healthy router node
-    /// answers (`routerpb.Router/GetAllStores`, as a follower-handled
-    /// request) when there is one; PD otherwise, and when the node fails
-    /// (`serviceClient.NeedRetry`).
-    pub fn get_all_stores_allowing_router_service(
-        &self,
+        options: GetStoreOp,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::GetAllStoresResponse>> + Send + 'static {
         let mut req = pd_request!(self.id, pdpb::GetAllStoresRequest);
-        req.exclude_tombstone_stores = true;
-        let node = self.connection.router_node();
-        let leader = self.rpc_client();
-        async move {
-            if let Some(node) = node {
-                let mut request = super::region_service::region_request(req.clone(), true);
-                request.set_timeout(timeout);
-                let routed =
-                    crate::proto::routerpb::router_client::RouterClient::new(node.channel.clone())
-                        .get_all_stores(request)
-                        .await
-                        .map(tonic::Response::into_inner);
-                match routed {
-                    Ok(response) if response.header.as_ref().is_none_or(|h| h.error.is_none()) => {
-                        return Ok(response)
-                    }
-                    _ => {}
-                }
-            }
-            let mut client = leader.await?;
-            req.send(&mut client, timeout).await
-        }
+        req.exclude_tombstone_stores = options.exclude_tombstone;
+        service_request!(self, req, options.into(), timeout, get_all_stores)
     }
 
     /// pd-client `GetTSAsync(ctx).Wait()` over the current TSO client.
@@ -1397,18 +1290,7 @@ fn resource_keyspace(keyspace_id: u32) -> crate::proto::resource_manager::Keyspa
 
 impl Cluster {
     fn update_region_members(&self) {
-        let leader = self
-            .members
-            .leader
-            .as_ref()
-            .and_then(|member| self.connection.member_url(member))
-            .unwrap_or_default();
-        let urls = self
-            .members
-            .members
-            .iter()
-            .filter_map(|member| self.connection.member_url(member))
-            .collect::<Vec<_>>();
+        let (leader, urls) = self.member_urls();
         self.region_service.update_members(&leader, &urls);
     }
 
@@ -2423,51 +2305,7 @@ trait PdMessage: Sized {
         req.set_timeout(timeout);
         let response = Self::rpc(req, client).await?;
 
-        if let Some(err) = response.header().and_then(|header| header.error.as_ref()) {
-            Err(Error::StringError(crate::error::protobuf_text(err)))
-        } else {
-            Ok(response)
-        }
-    }
-}
-
-#[async_trait]
-impl PdMessage for pdpb::GetRegionRequest {
-    type Client = RoutedPdClient;
-    type Response = pdpb::GetRegionResponse;
-
-    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
-        Ok(client.get_region(req).await?.into_inner())
-    }
-}
-
-#[async_trait]
-impl PdMessage for pdpb::GetRegionByIdRequest {
-    type Client = RoutedPdClient;
-    type Response = pdpb::GetRegionResponse;
-
-    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
-        Ok(client.get_region_by_id(req).await?.into_inner())
-    }
-}
-
-#[async_trait]
-impl PdMessage for pdpb::ScanRegionsRequest {
-    type Client = RoutedPdClient;
-    type Response = pdpb::ScanRegionsResponse;
-
-    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
-        Ok(client.scan_regions(req).await?.into_inner())
-    }
-}
-
-#[async_trait]
-impl PdMessage for pdpb::BatchScanRegionsRequest {
-    type Client = RoutedPdClient;
-    type Response = pdpb::BatchScanRegionsResponse;
-
-    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
-        Ok(client.batch_scan_regions(req).await?.into_inner())
+        checked(response)
     }
 }
 
@@ -2478,26 +2316,6 @@ impl PdMessage for pdpb::SplitRegionsRequest {
 
     async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
         Ok(client.split_regions(req).await?.into_inner())
-    }
-}
-
-#[async_trait]
-impl PdMessage for pdpb::GetStoreRequest {
-    type Client = RoutedPdClient;
-    type Response = pdpb::GetStoreResponse;
-
-    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
-        Ok(client.get_store(req).await?.into_inner())
-    }
-}
-
-#[async_trait]
-impl PdMessage for pdpb::GetAllStoresRequest {
-    type Client = RoutedPdClient;
-    type Response = pdpb::GetAllStoresResponse;
-
-    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
-        Ok(client.get_all_stores(req).await?.into_inner())
     }
 }
 
@@ -2682,6 +2500,18 @@ impl PdMessage for keyspacepb::LoadKeyspaceRequest {
 
 trait PdResponse {
     fn header(&self) -> Option<&pdpb::ResponseHeader>;
+}
+
+/// The error PD put in its answer's header.
+fn header_error<R: PdResponse>(response: &R) -> Option<&pdpb::Error> {
+    response.header().and_then(|header| header.error.as_ref())
+}
+
+fn checked<R: PdResponse>(response: R) -> Result<R> {
+    match header_error(&response) {
+        Some(error) => Err(Error::StringError(crate::error::protobuf_text(error))),
+        None => Ok(response),
+    }
 }
 
 impl PdResponse for pdpb::GetMembersResponse {

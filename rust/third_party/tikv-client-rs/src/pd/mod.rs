@@ -35,7 +35,7 @@ pub use self::cluster::Cluster;
 pub use self::cluster::Connection;
 pub use self::codec::{CodecPdClient, PdRegionCodec};
 pub use self::keyspace::is_keyspace_using_keyspace_level_gc;
-pub use self::retry::RegionScanOptions;
+pub use self::opt::{GetRegionOp, GetStoreOp};
 pub use self::retry::RetryClient;
 pub use self::retry::RetryClientTrait;
 

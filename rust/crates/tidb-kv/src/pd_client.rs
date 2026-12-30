@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use tidb_gocontext::Context;
 use tidb_proto::{metapb, pdpb};
-use tikv_client::RegionScanOptions;
+use tikv_client::GetRegionOp;
 
 use crate::driver::tikv_store::TikvStore;
 
@@ -167,7 +167,7 @@ pub trait PdClient: Send + Sync {
         _ctx: &Context,
         _key_ranges: &[pdpb::KeyRange],
         _limit: usize,
-        _opts: RegionScanOptions,
+        _opts: GetRegionOp,
     ) -> Result<Vec<Region>> {
         Err(not_implemented("BatchScanRegions"))
     }
@@ -321,7 +321,7 @@ impl<S: tikv_client::PdClient> PdClient for TikvStore<S> {
         ctx: &Context,
         key_ranges: &[pdpb::KeyRange],
         limit: usize,
-        opts: RegionScanOptions,
+        opts: GetRegionOp,
     ) -> Result<Vec<Region>> {
         let regions = self.pd_call(ctx, self.store().pd_client().pd_batch_scan_regions(key_ranges.to_vec(), limit, opts))?;
         Ok(regions.into_iter().map(Region::from).collect())
@@ -393,7 +393,7 @@ impl PdClient for CodecPdClient {
         ctx: &Context,
         key_ranges: &[pdpb::KeyRange],
         limit: usize,
-        opts: RegionScanOptions,
+        opts: GetRegionOp,
     ) -> Result<Vec<Region>> {
         let encoded_ranges = key_ranges
             .iter()

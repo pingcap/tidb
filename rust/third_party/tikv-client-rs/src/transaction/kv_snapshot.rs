@@ -548,10 +548,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             let build = || {
                 self.get_plan(&mu, request_key, return_commit_ts, mu.ru_details.clone(), mu.replica_read_config.clone())
             };
-            let mut plan = match mu.trace_context() {
-                Some(statement) => crate::trace::with_trace_context_sync(statement, build),
-                None => build(),
-            };
+            let mut plan = crate::trace::with_optional_trace_context(mu.trace_context(), build);
             // What the plan's layers set on the request before its first send.
             let dispatch = plan.plan_mut();
             dispatch.set_region_request_runtime_stats(
@@ -932,10 +929,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 visibility.check()?;
                 Ok::<_, crate::Error>(pairs)
             };
-            let pairs = match trace {
-                Some(statement) => crate::trace::with_trace_context_blocking(statement, read)?,
-                None => read()?,
-            };
+            let pairs = crate::trace::with_optional_trace_context(trace, read)?;
             let fetched: BTreeMap<_, _> = pairs
                 .into_iter()
                 .filter(|pair| tier == ReadTier::Buffer || !pair.value.is_empty())

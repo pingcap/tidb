@@ -635,15 +635,15 @@ impl Drop for PdRequestStats {
 pub fn pd_stats(cmd: &'static str) -> PdRequestStats {
     let metrics = crate::pd::metrics::global_metrics();
     let (duration, failed_duration) = match cmd {
-        "get_region" | "get_region_with_buckets" => (
+        "get_region" => (
             Some(metrics.cmd_duration_get_region.clone()),
             Some(metrics.cmd_failed_duration_get_region.clone()),
         ),
-        "get_prev_region" | "get_prev_region_with_buckets" => (
+        "get_prev_region" => (
             Some(metrics.cmd_duration_get_prev_region.clone()),
             Some(metrics.cmd_failed_duration_get_prev_region.clone()),
         ),
-        "get_region_by_id" | "get_region_by_id_with_buckets" => (
+        "get_region_by_id" => (
             Some(metrics.cmd_duration_get_region_by_id.clone()),
             Some(metrics.cmd_failed_duration_get_region_by_id.clone()),
         ),

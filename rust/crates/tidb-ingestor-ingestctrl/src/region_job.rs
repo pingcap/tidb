@@ -283,7 +283,7 @@ impl<S: tikv_client::PdClient> tidb_br::restore::split::ScanRegions for RemoteIm
         let regions = self
             .store
             .block_on(under_ctx(ctx, async move {
-                pd.batch_scan_regions(ranges, limit, tikv_client::RegionScanOptions::default())
+                pd.batch_scan_regions(ranges, limit, tikv_client::GetRegionOp::default())
                     .await
                     .map_err(|e| Error::Source(Arc::new(e)))
             }))

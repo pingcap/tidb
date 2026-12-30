@@ -350,7 +350,7 @@ pub trait PdClient: Send + Sync + 'static {
         self: Arc<Self>,
         _ranges: Vec<pdpb::KeyRange>,
         _limit: usize,
-        _options: crate::pd::retry::RegionScanOptions,
+        _options: crate::pd::GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         Err(crate::Error::Unimplemented)
     }
@@ -588,7 +588,7 @@ pub trait PdClient: Send + Sync + 'static {
         &self,
         _ranges: Vec<pdpb::KeyRange>,
         _limit: usize,
-        _options: crate::pd::retry::RegionScanOptions,
+        _options: crate::pd::GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         Err(crate::Error::Unimplemented)
     }
@@ -1925,7 +1925,7 @@ where
     }
 
     fn cached_region_for_key(&self, key: &Key) -> Option<RegionWithLeader> {
-        self.region_cache.get_cached_region_by_key(key)
+        self.region_cache.try_locate_key(key)
     }
 
     fn cached_region(&self, ver_id: &RegionVerId) -> Option<RegionWithLeader> {
@@ -1952,14 +1952,14 @@ where
     }
 
     async fn get_all_stores(&self) -> Result<Vec<metapb::Store>> {
-        self.pd.clone().get_all_stores().await
+        self.pd.clone().get_all_stores(Default::default()).await
     }
 
     async fn batch_scan_regions(
         &self,
         ranges: Vec<pdpb::KeyRange>,
         limit: usize,
-        options: crate::pd::retry::RegionScanOptions,
+        options: crate::pd::GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         self.region_cache
             .pd_client()
@@ -2125,7 +2125,7 @@ where
     }
 
     async fn pd_get_region(self: Arc<Self>, key: Vec<u8>) -> Result<Option<RegionWithLeader>> {
-        match self.pd.clone().get_region(key).await {
+        match self.pd.clone().get_region(key, Default::default()).await {
             Ok(region) => Ok(Some(region)),
             Err(crate::Error::RegionForKeyNotFound { .. }) => Ok(None),
             Err(e) => Err(e),
@@ -2133,7 +2133,7 @@ where
     }
 
     async fn pd_get_region_by_id(self: Arc<Self>, region_id: u64) -> Result<Option<RegionWithLeader>> {
-        match self.pd.clone().get_region_by_id(region_id).await {
+        match self.pd.clone().get_region_by_id(region_id, Default::default()).await {
             Ok(region) => Ok(Some(region)),
             Err(crate::Error::RegionNotFoundInResponse { .. }) => Ok(None),
             Err(e) => Err(e),
@@ -2153,7 +2153,7 @@ where
         self: Arc<Self>,
         ranges: Vec<pdpb::KeyRange>,
         limit: usize,
-        options: crate::pd::retry::RegionScanOptions,
+        options: crate::pd::GetRegionOp,
     ) -> Result<Vec<RegionWithLeader>> {
         self.pd.clone().batch_scan_regions(ranges, limit, options).await
     }
@@ -2163,7 +2163,7 @@ where
     }
 
     async fn pd_get_store(self: Arc<Self>, store_id: u64) -> Result<Option<metapb::Store>> {
-        self.pd.clone().get_store(store_id).await
+        self.pd.clone().get_store(store_id, Default::default()).await
     }
 
     async fn pd_scatter_regions_skip_store_limit(
@@ -3093,19 +3093,19 @@ pub mod test {
             0
         }
 
-        async fn get_region(self: Arc<Self>, _: Vec<u8>) -> Result<RegionWithLeader> {
+        async fn get_region(self: Arc<Self>, _: Vec<u8>, _: GetRegionOp) -> Result<RegionWithLeader> {
             unreachable!("pool-only fixture")
         }
-        async fn get_prev_region(self: Arc<Self>, _: Vec<u8>) -> Result<RegionWithLeader> {
+        async fn get_prev_region(self: Arc<Self>, _: Vec<u8>, _: GetRegionOp) -> Result<RegionWithLeader> {
             unreachable!("pool-only fixture")
         }
-        async fn get_region_by_id(self: Arc<Self>, _: RegionId) -> Result<RegionWithLeader> {
+        async fn get_region_by_id(self: Arc<Self>, _: RegionId, _: GetRegionOp) -> Result<RegionWithLeader> {
             unreachable!("pool-only fixture")
         }
-        async fn get_store(self: Arc<Self>, _: StoreId) -> Result<Option<metapb::Store>> {
+        async fn get_store(self: Arc<Self>, _: StoreId, _: GetStoreOp) -> Result<Option<metapb::Store>> {
             unreachable!("pool-only fixture")
         }
-        async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+        async fn get_all_stores(self: Arc<Self>, _: GetStoreOp) -> Result<Vec<metapb::Store>> {
             unreachable!("pool-only fixture")
         }
         async fn get_timestamp(self: Arc<Self>) -> Result<pdpb::Timestamp> {
@@ -3118,7 +3118,7 @@ pub mod test {
             unreachable!("pool-only fixture")
         }
     }
-    use crate::pd::RetryClient;
+    use crate::pd::{GetRegionOp, GetStoreOp, RetryClient};
     use crate::store::{KvClient, KvConnect, Request};
     use crate::Config;
 

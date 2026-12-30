@@ -921,7 +921,6 @@ impl CommitSettingsFields {
         }));
     }
 
-
     fn apply_pessimistic_lock_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
         assert!(crate::store::edit_request_context(request, |context| {
             context.sync_log = self.force_sync_log;
@@ -1147,6 +1146,15 @@ pub(super) fn snapshot_read_trace_context_of(
     };
     context.txn_start_ts = Some(version);
     Some(context)
+}
+
+/// The value of a put or an insert: TiKV stores no empty ones.
+fn not_nil(value: impl Into<Value>) -> Result<Value> {
+    let value = value.into();
+    if value.is_empty() {
+        return Err(crate::error::StaticError::CannotSetNilValue.into());
+    }
+    Ok(value)
 }
 
 /// The statement ctx for one operation: the active trace context with the
@@ -2380,7 +2388,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.snapshot.set_snapshot_resource_group_name(name);
     }
 
-
     /// client-go `KVTxn.SetResourceControlContextProvider`: per-batch resource
     /// control for this transaction and its snapshot.
     pub fn set_resource_control_context_provider(&mut self, provider: Option<ResourceControlContextProvider>) {
@@ -2487,17 +2494,8 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     /// [`Self::get`] on the caller's goroutine.
     pub fn get_blocking(&self, key: impl Into<Key>) -> Result<Option<Value>> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.snapshot_read_trace_context() {
-            Some(statement) => {
-                crate::go::block_on(crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.get_in_statement_blocking(key) }),
-                ))
-            }
-            None => self.get_in_statement_blocking(key),
-        }
+        let context = self.snapshot_read_trace_context();
+        crate::trace::with_optional_trace_context(context, || self.get_in_statement_blocking(key))
     }
 
     /// [`Self::get_in_statement`] on the caller's goroutine.
@@ -2514,27 +2512,13 @@ impl<PdC: PdClient> Transaction<PdC> {
         key: impl Into<Key>,
         options: &[GetOption],
     ) -> Result<Option<ValueEntry>> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.snapshot_read_trace_context() {
-            Some(statement) => {
-                crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.get_with_options_in_statement(key, options).await }),
-                )
-                .await
-            }
-            None => self.get_with_options_in_statement(key, options).await,
-        }
-    }
-
-    async fn get_with_options_in_statement(
-        &self,
-        key: impl Into<Key>,
-        options: &[GetOption],
-    ) -> Result<Option<ValueEntry>> {
-        self.check_allow_operation().await?;
-        self.get_union_store().get_with_options(key, options).await
+        crate::go::run_sync(move || {
+            let context = self.snapshot_read_trace_context();
+            crate::trace::with_optional_trace_context(context, || {
+                self.check_allow_operation_blocking()?;
+                crate::go::block_on(self.get_union_store().get_with_options(key, options))
+            })
+        })
     }
 
     /// Create a `get for update` request.
@@ -2585,17 +2569,8 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     /// [`Self::get_for_update`] on the caller's goroutine.
     pub fn get_for_update_blocking(&mut self, key: impl Into<Key>) -> Result<Option<Value>> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.statement_trace_context() {
-            Some(statement) => {
-                crate::go::block_on(crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.get_for_update_in_statement_blocking(key) }),
-                ))
-            }
-            None => self.get_for_update_in_statement_blocking(key),
-        }
+        let context = self.statement_trace_context();
+        crate::trace::with_optional_trace_context(context, || self.get_for_update_in_statement_blocking(key))
     }
 
     /// [`Self::get_for_update_in_statement`] on the caller's goroutine.
@@ -2631,21 +2606,6 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// # });
     /// ```
     pub async fn key_exists(&self, key: impl Into<Key>) -> Result<bool> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.snapshot_read_trace_context() {
-            Some(statement) => {
-                crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.key_exists_in_statement(key).await }),
-                )
-                .await
-            }
-            None => self.key_exists_in_statement(key).await,
-        }
-    }
-
-    async fn key_exists_in_statement(&self, key: impl Into<Key>) -> Result<bool> {
         Ok(self.get(key).await?.is_some())
     }
 
@@ -2681,28 +2641,14 @@ impl<PdC: PdClient> Transaction<PdC> {
         &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
     ) -> Result<impl Iterator<Item = KvPair>> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.snapshot_read_trace_context() {
-            Some(statement) => {
-                crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.batch_get_in_statement(keys).await }),
-                )
-                .await
-            }
-            None => self.batch_get_in_statement(keys).await,
-        }
+        crate::go::run_sync(move || {
+            let context = self.snapshot_read_trace_context();
+            crate::trace::with_optional_trace_context(context, || {
+                self.check_allow_operation_blocking()?;
+                Ok(crate::go::block_on(self.get_union_store().batch_get(keys))?.into_iter())
+            })
+        })
     }
-
-    async fn batch_get_in_statement(
-        &self,
-        keys: impl IntoIterator<Item = impl Into<Key>>,
-    ) -> Result<impl Iterator<Item = KvPair>> {
-        self.check_allow_operation().await?;
-        Ok(self.get_union_store().batch_get(keys).await?.into_iter())
-    }
-
 
     /// Batch-read snapshot entries with source `GetOption` behavior. Missing
     /// keys are omitted and every returned [`ValueEntry`] retains its commit
@@ -2721,21 +2667,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         keys: impl IntoIterator<Item = impl Into<Key>>,
         options: &[GetOption],
     ) -> Result<BTreeMap<Key, ValueEntry>> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.snapshot_read_trace_context() {
-            Some(statement) => {
-                crate::go::block_on(crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move {
-                        self.batch_get_with_options_in_statement_blocking(keys, options)
-                    }),
-                ))
-            }
-            None => {
-                self.batch_get_with_options_in_statement_blocking(keys, options)
-            }
-        }
+        let context = self.snapshot_read_trace_context();
+        crate::trace::with_optional_trace_context(context, || self.batch_get_with_options_in_statement_blocking(keys, options))
     }
 
     /// [`Self::batch_get_with_options_in_statement`] on the caller's goroutine.
@@ -2818,17 +2751,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         &mut self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
     ) -> Result<Vec<KvPair>> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.statement_trace_context() {
-            Some(statement) => {
-                crate::go::block_on(crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.batch_get_for_update_in_statement_blocking(keys) }),
-                ))
-            }
-            None => self.batch_get_for_update_in_statement_blocking(keys),
-        }
+        let context = self.statement_trace_context();
+        crate::trace::with_optional_trace_context(context, || self.batch_get_for_update_in_statement_blocking(keys))
     }
 
     /// [`Self::batch_get_for_update_in_statement`] on the caller's goroutine.
@@ -2997,13 +2921,20 @@ impl<PdC: PdClient> Transaction<PdC> {
         value: impl Into<Value>,
         options: Option<MutationOptions>,
     ) -> Result<()> {
+        self.write_buffer(key, options, |txn, key| txn.buffer.put(key, not_nil(value)?)).await
+    }
+
+    /// Writes `key` to the transaction's buffer with `write`, sets its
+    /// `options`, and flushes a pipelined buffer that is due.
+    async fn write_buffer(
+        &mut self,
+        key: impl Into<Key>,
+        options: Option<MutationOptions>,
+        write: impl FnOnce(&mut Self, Key) -> Result<()>,
+    ) -> Result<()> {
         self.check_allow_operation().await?;
         let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
-        let value = value.into();
-        if value.is_empty() {
-            return Err(crate::error::StaticError::CannotSetNilValue.into());
-        }
-        self.buffer.put(key.clone(), value)?;
+        write(self, key.clone())?;
         if let Some(options) = options {
             self.buffer.set_mutation_options(&key, options)?;
         }
@@ -3052,29 +2983,20 @@ impl<PdC: PdClient> Transaction<PdC> {
         value: impl Into<Value>,
         options: Option<MutationOptions>,
     ) -> Result<()> {
-        self.check_allow_operation().await?;
-        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
-        let value = value.into();
-        if value.is_empty() {
-            return Err(crate::error::StaticError::CannotSetNilValue.into());
-        }
-        // A key the transaction wrote is there, a deletion is not; for a key
-        // it did not write, one its snapshot already read is.
-        let exists = match self.buffer.local_value(&key) {
-            Some(value) => value.is_some(),
-            None => self.snapshot.cached_value(&key).is_some(),
+        let insert = |txn: &mut Self, key: Key| {
+            let value = not_nil(value)?;
+            // A key the transaction wrote is there, a deletion is not; for a key
+            // it did not write, one its snapshot already read is.
+            let exists = match txn.buffer.local_value(&key) {
+                Some(value) => value.is_some(),
+                None => txn.snapshot.cached_value(&key).is_some(),
+            };
+            if exists {
+                return Err(Error::DuplicateKeyInsertion);
+            }
+            txn.buffer.insert(key, value)
         };
-        if exists {
-            return Err(Error::DuplicateKeyInsertion);
-        }
-        self.buffer.insert(key.clone(), value)?;
-        if let Some(options) = options {
-            self.buffer.set_mutation_options(&key, options)?;
-        }
-        if self.is_pipelined() {
-            Box::pin(self.maybe_flush_pipelined(false)).await?;
-        }
-        Ok(())
+        self.write_buffer(key, options, insert).await
     }
 
     /// Deletes the given key and its value from the database.
@@ -3112,16 +3034,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         key: impl Into<Key>,
         options: Option<MutationOptions>,
     ) -> Result<()> {
-        self.check_allow_operation().await?;
-        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
-        self.buffer.delete(key.clone())?;
-        if let Some(options) = options {
-            self.buffer.set_mutation_options(&key, options)?;
-        }
-        if self.is_pipelined() {
-            Box::pin(self.maybe_flush_pipelined(false)).await?;
-        }
-        Ok(())
+        self.write_buffer(key, options, |txn, key| txn.buffer.delete(key)).await
     }
 
     /// Replaces the source-compatible flags of an existing buffered mutation.
@@ -3274,12 +3187,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         keys: impl IntoIterator<Item = impl Into<Key>>,
     ) -> Result<()> {
         let keys = keys.into_iter().map(Into::into).collect();
-        match self.statement_trace_context() {
-            Some(statement) => crate::trace::with_trace_context_blocking(statement, || {
-                self.lock_keys_with_context_inner_blocking(context, keys, || {})
-            }),
-            None => self.lock_keys_with_context_inner_blocking(context, keys, || {}),
-        }
+        self.lock_keys_with_context_and_callback_blocking(context, keys, || {})
+    }
+
+    fn lock_keys_with_context_and_callback_blocking(
+        &mut self,
+        context: &mut LockContext,
+        keys: Vec<Key>,
+        callback: impl FnOnce(),
+    ) -> Result<()> {
+        let statement = self.statement_trace_context();
+        crate::trace::with_optional_trace_context(statement, || {
+            self.lock_keys_with_context_inner_blocking(context, keys, callback)
+        })
     }
 
     /// Lock keys and invoke `callback` after the source aggressive-lock
@@ -3292,11 +3212,8 @@ impl<PdC: PdClient> Transaction<PdC> {
     ) -> impl Future<Output = Result<()>> + 'a {
         let keys: Vec<Key> = keys.into_iter().map(Into::into).collect();
         async move {
-            crate::go::run_sync(move || match self.statement_trace_context() {
-                Some(statement) => crate::trace::with_trace_context_blocking(statement, || {
-                    self.lock_keys_with_context_inner_blocking(context, keys, callback)
-                }),
-                None => self.lock_keys_with_context_inner_blocking(context, keys, callback),
+            crate::go::run_sync(move || {
+                self.lock_keys_with_context_and_callback_blocking(context, keys, callback)
             })
         }
     }
@@ -3711,17 +3628,8 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     /// [`Self::retry_aggressive_locking`] on the caller's goroutine.
     pub fn retry_aggressive_locking_blocking(&mut self) -> Result<()> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.statement_trace_context() {
-            Some(statement) => {
-                crate::go::block_on(crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.retry_aggressive_locking_in_statement_blocking() }),
-                ))
-            }
-            None => self.retry_aggressive_locking_in_statement_blocking(),
-        }
+        let context = self.statement_trace_context();
+        crate::trace::with_optional_trace_context(context, || self.retry_aggressive_locking_in_statement_blocking())
     }
 
     /// [`Self::retry_aggressive_locking_in_statement`] on the caller's goroutine.
@@ -3760,17 +3668,8 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     /// [`Self::cancel_aggressive_locking`] on the caller's goroutine.
     pub fn cancel_aggressive_locking_blocking(&mut self) -> Result<()> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.statement_trace_context() {
-            Some(statement) => {
-                crate::go::block_on(crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.cancel_aggressive_locking_in_statement_blocking() }),
-                ))
-            }
-            None => self.cancel_aggressive_locking_in_statement_blocking(),
-        }
+        let context = self.statement_trace_context();
+        crate::trace::with_optional_trace_context(context, || self.cancel_aggressive_locking_in_statement_blocking())
     }
 
     /// [`Self::cancel_aggressive_locking_in_statement`] on the caller's goroutine.
@@ -3842,17 +3741,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         if self.try_done_aggressive_locking_sync() {
             return Ok(());
         }
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
-        match self.statement_trace_context() {
-            Some(statement) => {
-                crate::go::block_on(crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(async move { self.done_aggressive_locking_in_statement_blocking() }),
-                ))
-            }
-            None => self.done_aggressive_locking_in_statement_blocking(),
-        }
+        let context = self.statement_trace_context();
+        crate::trace::with_optional_trace_context(context, || self.done_aggressive_locking_in_statement_blocking())
     }
 
     /// [`Self::done_aggressive_locking_in_statement`] on the caller's goroutine.
@@ -6063,10 +5953,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     log::warn!(error:% = error; "[kv] pessimisticRollback failed.");
                 }
             };
-            let run = || match trace {
-                Some(trace) => crate::trace::with_trace_context_blocking(trace, run),
-                None => run(),
-            };
+            let run = || crate::trace::with_optional_trace_context(trace, run);
             match background {
                 Some(owner) => crate::async_util::with_background_rpc_context_blocking(owner, run),
                 None => run(),
@@ -8818,7 +8705,7 @@ impl<PdC: PdClient> Committer<PdC> {
         steps.done("prewrite");
         prewrite?;
 
-        let commit_timestamp = self.prepare_txn_file_commit_timestamp().await?;
+        let commit_timestamp = crate::go::run_sync(|| self.get_commit_ts_blocking())?;
         self.txn_file_commit_timestamp = Some(commit_timestamp.clone());
         if let Some(discard_values) = discard_values.take() {
             discard_values();
@@ -9349,7 +9236,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 self.undetermined = false;
                 send_failed.store(false, atomic::Ordering::SeqCst);
                 check_min_commit_ts_gap(expired)?;
-                let commit_timestamp = match self.prepare_txn_file_commit_timestamp().await {
+                let commit_timestamp = match crate::go::run_sync(|| self.get_commit_ts_blocking()) {
                     Ok(commit_timestamp) => commit_timestamp,
                     Err(error) => {
                         log::warn!(
@@ -9413,28 +9300,27 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(false)
     }
 
+    /// What client-go's `checkAsyncCommit` and `checkOnePC` both refuse.
+    fn may_skip_second_phase(&self) -> bool {
+        self.settings.scope == crate::oracle::GLOBAL_TXN_SCOPE
+            // For TiDB, this is used by cached tables.
+            && self.settings.commit_timestamp_upper_bound.is_none()
+            && self.settings.binlog.is_none()
+            && !self.settings.pipelined.enable
+            && !self.mutations.iter().any(|mutation| {
+                matches!(
+                    kvrpcpb::Op::try_from(mutation.op),
+                    Ok(kvrpcpb::Op::SharedLock | kvrpcpb::Op::SharedPessimisticLock)
+                )
+            })
+    }
+
+    /// client-go `checkAsyncCommit`.
     fn check_async_commit(&self) -> bool {
-        let global_scope = self.settings.scope == crate::oracle::GLOBAL_TXN_SCOPE;
-        let has_commit_upper_bound = self.settings.commit_timestamp_upper_bound.is_some();
-        let has_binlog = self.settings.binlog.is_some();
-        let has_shared_locks = self.mutations.iter().any(|mutation| {
-            matches!(
-                kvrpcpb::Op::try_from(mutation.op),
-                Ok(kvrpcpb::Op::SharedLock | kvrpcpb::Op::SharedPessimisticLock)
-            )
-        });
-        if !self.options.async_commit
-            || !global_scope
-            || has_commit_upper_bound
-            || has_binlog
-            || self.settings.pipelined.enable
-            || has_shared_locks
-        {
+        if !self.options.async_commit || !self.may_skip_second_phase() {
             return false;
         }
-
-        let config = crate::config::get_global_config();
-        let async_commit = config.tikv_client.async_commit;
+        let limits = crate::config::get_global_config().tikv_client.async_commit;
         let key_bytes = self
             .mutations
             .iter()
@@ -9442,34 +9328,18 @@ impl<PdC: PdClient> Committer<PdC> {
                 total.checked_add(mutation.key.len() as u64)
             })
             .unwrap_or(u64::MAX);
-        self.mutations.len() as u64 <= async_commit.keys_limit
-            && key_bytes <= async_commit.total_key_size_limit
+        self.mutations.len() as u64 <= limits.keys_limit
+            && key_bytes <= limits.total_key_size_limit
+    }
+
+    /// client-go `checkOnePC`.
+    fn check_one_pc(&self) -> bool {
+        self.options.try_one_pc && self.may_skip_second_phase()
     }
 
     fn configure_commit_protocols(&mut self) {
-        let global_scope = self.settings.scope == crate::oracle::GLOBAL_TXN_SCOPE;
-        let has_commit_upper_bound = self.settings.commit_timestamp_upper_bound.is_some();
-        let has_binlog = self.settings.binlog.is_some();
-        let has_shared_locks = self.mutations.iter().any(|mutation| {
-            matches!(
-                kvrpcpb::Op::try_from(mutation.op),
-                Ok(kvrpcpb::Op::SharedLock | kvrpcpb::Op::SharedPessimisticLock)
-            )
-        });
-        if !global_scope
-            || has_commit_upper_bound
-            || has_binlog
-            || self.settings.pipelined.enable
-            || has_shared_locks
-        {
-            self.options.async_commit = false;
-            self.options.try_one_pc = false;
-            return;
-        }
-
-        if self.options.async_commit && !self.check_async_commit() {
-            self.options.async_commit = false;
-        }
+        self.options.async_commit = self.check_async_commit();
+        self.options.try_one_pc = self.check_one_pc();
         self.tried_async_commit |= self.options.async_commit;
         self.tried_one_pc |= self.options.try_one_pc;
     }
@@ -10007,18 +9877,7 @@ impl<PdC: PdClient> Committer<PdC> {
     /// with the commit chain's own calls synchronous and every other wait
     /// parking the goroutine.
     fn prepare_primary_commit_timestamp_blocking(&self) -> Result<Timestamp> {
-        crate::trace::client_span_event(|| "start get commit ts".to_owned());
-        let started = Instant::now();
-        let commit_version = self.get_timestamp_for_commit_blocking()?;
-        // client-go `commitDetail.GetCommitTsTime`.
-        self.detail.lock().unwrap().get_commit_ts_time = started.elapsed();
-        crate::trace::client_span_event(|| "finish get commit ts".to_owned());
-        crate::trace::client_span_tag("commitTs", || commit_version.version().to_string());
-        // Standard 2PC validates schema before transaction lifetime and the
-        // optional commit-TS upper bound. This ordering is observable when
-        // more than one check would reject the same timestamp.
-        self.check_schema_valid(commit_version.version())?;
-        self.validate_commit_timestamp(&commit_version)?;
+        let commit_version = self.get_commit_ts_blocking()?;
         // Go `twoPhaseCommitter.execute`'s beforeCommit test actions.
         if self.settings.session_id > 0 {
             if let Some(value) = crate::util::eval_failpoint_blocking("beforeCommit", crate::util::FailpointValue).ok().flatten() {
@@ -10038,16 +9897,19 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(commit_version)
     }
 
-    async fn prepare_txn_file_commit_timestamp(&self) -> Result<Timestamp> {
+    /// Asks for the commit timestamp and checks it (client-go
+    /// `twoPhaseCommitter.execute` and `txnFile`'s `executeTxnFile`).
+    fn get_commit_ts_blocking(&self) -> Result<Timestamp> {
         crate::trace::client_span_event(|| "start get commit ts".to_owned());
         let started = Instant::now();
-        let commit_version = self.get_timestamp_for_commit().await?;
-        // client-go `txn_file.go`'s `commitDetail.GetCommitTsTime`.
+        let commit_version = self.get_timestamp_for_commit_blocking()?;
+        // client-go `commitDetail.GetCommitTsTime`.
         self.detail.lock().unwrap().get_commit_ts_time = started.elapsed();
         crate::trace::client_span_event(|| "finish get commit ts".to_owned());
         crate::trace::client_span_tag("commitTs", || commit_version.version().to_string());
-        // Txn-file source order is observable: schema rejection prevents both
-        // lifetime and upper-bound checks from running.
+        // The schema is validated before the transaction's lifetime and the
+        // optional commit-TS upper bound. This ordering is observable when
+        // more than one check would reject the same timestamp.
         self.check_schema_valid(commit_version.version())?;
         self.validate_commit_timestamp(&commit_version)?;
         Ok(commit_version)
@@ -10467,7 +10329,6 @@ impl<PdC: PdClient> Committer<PdC> {
         }
         committed.map(drop)
     }
-
 
     /// [`Self::execute_cleanup_request`] on the caller's goroutine.
     pub(crate) fn execute_cleanup_request_blocking(
@@ -24971,9 +24832,7 @@ mod tests {
             settings,
         );
         assert_eq!(
-            committer
-                .prepare_txn_file_commit_timestamp()
-                .await
+            crate::go::run_sync(|| committer.get_commit_ts_blocking())
                 .unwrap()
                 .version(),
             102
@@ -25003,9 +24862,7 @@ mod tests {
             TransactionOptions::new_optimistic(),
             settings,
         );
-        let error = committer
-            .prepare_txn_file_commit_timestamp()
-            .await
+        let error = crate::go::run_sync(|| committer.get_commit_ts_blocking())
             .unwrap_err();
         assert!(error.to_string().contains("schema changed"));
         assert_eq!(*checker_calls.lock().unwrap(), vec![(100, 10)]);
@@ -25034,9 +24891,7 @@ mod tests {
             settings,
         );
         expired.rpc.set_timestamp(expired_now());
-        let error = expired
-            .prepare_txn_file_commit_timestamp()
-            .await
+        let error = crate::go::run_sync(|| expired.get_commit_ts_blocking())
             .unwrap_err();
         assert!(error.to_string().contains("txn takes too much time"));
         assert_eq!(*checker_calls.lock().unwrap(), vec![(expired_now().version(), 10)]);
@@ -25064,9 +24919,7 @@ mod tests {
             TransactionOptions::new_optimistic(),
             settings,
         );
-        let error = upper_bound
-            .prepare_txn_file_commit_timestamp()
-            .await
+        let error = crate::go::run_sync(|| upper_bound.get_commit_ts_blocking())
             .unwrap_err();
         assert!(error
             .to_string()
@@ -25177,7 +25030,7 @@ mod tests {
             TransactionOptions::new_optimistic(),
             settings,
         );
-        committer.prepare_txn_file_commit_timestamp().await.unwrap_err();
+        crate::go::run_sync(|| committer.get_commit_ts_blocking()).unwrap_err();
         // 2 + 4 + ... + 256 ms passes 300 ms, and no ninth wait of 500 ms follows.
         assert_eq!(committer.detail.lock().unwrap().lag_details.backoff_count, 8);
     }

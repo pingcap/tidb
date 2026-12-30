@@ -35,7 +35,7 @@ use crate::locate::{
 pub use crate::locate::{MixedReplicaSelection, ReplicaCandidate, ReplicaLiveness};
 use crate::pd::Cluster;
 use crate::pd::LeaderUpdate;
-use crate::pd::RegionScanOptions;
+use crate::pd::{GetRegionOp, GetStoreOp};
 use crate::pd::RetryClient;
 use crate::pd::RetryClientTrait;
 use crate::proto::kvrpcpb;
@@ -725,6 +725,14 @@ impl BatchLocateRegionMerger {
         self.merged_regions
     }
 }
+
+/// client-go `opt.WithBuckets()`: what every region load asks PD for.
+const WITH_BUCKETS: GetRegionOp = GetRegionOp {
+    need_buckets: true,
+    allow_follower_handle: false,
+    output_must_contain_all_key_range: false,
+    allow_router_service_handle: false,
+};
 
 struct RegionCacheMap {
     /// RegionVerID -> Region. It stores the concrete region caches.
@@ -1605,13 +1613,17 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         let stores = match self
             .inner_client
             .clone()
-            .get_all_stores_allowing_router_service()
+            .get_all_stores(GetStoreOp {
+                exclude_tombstone: true,
+                allow_router_service_handle: true,
+            })
             .await
         {
             Ok(stores) => stores,
             Err(error) => {
                 log::info!(error:% = error; "refresh full store list failed");
-                match self.inner_client.clone().get_all_stores().await {
+                let leader_only = GetStoreOp { exclude_tombstone: true, ..Default::default() };
+                match self.inner_client.clone().get_all_stores(leader_only).await {
                     Ok(stores) => stores,
                     Err(error) => {
                         log::info!(
@@ -1672,7 +1684,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             }
         };
         let store_id = confirm?;
-        match self.inner_client.clone().get_store(store_id).await {
+        match self.inner_client.clone().get_store(store_id, GetStoreOp::default()).await {
             Ok(Some(store)) if !is_tombstone_store(&store) => {
                 log::info!(
                     storeID = store_id,
@@ -1713,7 +1725,13 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         advance_epoch_for_tombstone: bool,
     ) -> Result<Option<Arc<Store>>> {
         let started = Instant::now();
-        let loaded = self.inner_client.clone().get_store(store_id).await;
+        // client-go `initResolve` lets the router service answer, `reResolve`
+        // asks the PD leader.
+        let options = GetStoreOp {
+            allow_router_service_handle: !advance_epoch_for_tombstone,
+            ..Default::default()
+        };
+        let loaded = self.inner_client.clone().get_store(store_id, options).await;
         // client-go times `initResolve`'s lookups and only counts
         // `reResolve`'s.
         if advance_epoch_for_tombstone {
@@ -1833,10 +1851,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
     }
 
-    /// The cached region of `key` when it answers without a load (client-go
-    /// `SplitKeyRangesByLocations` over a warm cache); `None` when a load
-    /// or reload is due.
-    pub fn get_cached_region_by_key(&self, key: &Key) -> Option<RegionWithLeader> {
+    /// client-go `TryLocateKey` (and `SplitKeyRangesByLocations` over a warm
+    /// cache): the cached region of `key` when it answers without a load,
+    /// `None` when a load or reload is due.
+    pub fn try_locate_key(&self, key: &Key) -> Option<RegionWithLeader> {
         // A peek: a region due for a reload is left flagged, for the
         // lookup that loads it (`searchCachedRegionByKey` takes the flags).
         let cache = self.read_regions();
@@ -2123,7 +2141,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     "loadRegionByID",
                     pd_region_meta_call(
                         "get_region_by_id",
-                        self.inner_client.clone().get_region_by_id_with_buckets(id),
+                        self.inner_client.clone().get_region_by_id(id, WITH_BUCKETS),
                     ),
                 )
                 .await;
@@ -2158,7 +2176,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             return Ok(region);
         }
         let region =
-            pd_region_meta_call("get_region_by_id", self.inner_client.clone().get_region_by_id_with_buckets(id))
+            pd_region_meta_call("get_region_by_id", self.inner_client.clone().get_region_by_id(id, WITH_BUCKETS))
                 .await?;
         let mut region = self.prepare_region_from_pd(region).await?;
         self.insert_region_to_cache(&mut region).await;
@@ -2290,16 +2308,25 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         &self,
         key: &Key,
         is_end_key: bool,
-        mut leader_only: bool,
+        leader_only: bool,
         backoffer: &mut RetryBackoffer,
     ) -> Result<RegionWithLeader> {
+        // The first answer may come from the router service or a follower; a
+        // retry asks the PD leader, to avoid stale region metadata.
+        let mut options = GetRegionOp {
+            allow_follower_handle: !leader_only,
+            allow_router_service_handle: !leader_only,
+            ..WITH_BUCKETS
+        };
         let mut search_prev = false;
         loop {
-            let lookup = self.inner_client.clone().get_region_for_cache(
-                key.clone().into(),
-                search_prev,
-                leader_only,
-            );
+            let pd = self.inner_client.clone();
+            let lookup = if search_prev {
+                pd.get_prev_region(key.clone().into(), options)
+            } else {
+                pd.get_region(key.clone().into(), options)
+            };
+            options = WITH_BUCKETS;
             let call = pd_region_meta_call("get_region_when_miss", lookup);
             let result = tokio::select! {
                 biased;
@@ -2318,7 +2345,6 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                         && region.region.start_key.as_slice() == <&[u8]>::from(key) =>
                 {
                     search_prev = true;
-                    leader_only = true;
                 }
                 Ok(region) => return Ok(region),
                 Err(error) if crate::request::is_decode_error(&error) => return Err(error),
@@ -2328,7 +2354,6 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                         .backoff(BO_PD_RPC, error.to_string())
                         .await
                         .map_err(|error| Error::RegionLookupRetry(Box::new(error)))?;
-                    leader_only = true;
                 }
             }
         }
@@ -2432,7 +2457,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// deliberately leave the returned metadata uncached.
     pub async fn load_region_by_id_from_pd(&self, id: RegionId) -> Result<RegionWithLeader> {
         let region =
-            pd_region_meta_call("get_region_by_id", self.inner_client.clone().get_region_by_id_with_buckets(id))
+            pd_region_meta_call("get_region_by_id", self.inner_client.clone().get_region_by_id(id, WITH_BUCKETS))
                 .await?;
         self.prepare_region_from_pd(region).await
     }
@@ -2470,7 +2495,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }];
         // A follower or the router service may answer until one of them gives
         // an unusable answer.
-        let mut options = RegionScanOptions {
+        let mut options = GetRegionOp {
             allow_follower_handle: true,
             allow_router_service_handle: true,
             ..Default::default()
@@ -2488,7 +2513,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     regions
                 }
                 Ok(_) => {
-                    options = RegionScanOptions::default();
+                    options = GetRegionOp::default();
                     crate::stats::increment_stale_region_from_pd();
                     backoffer
                         .backoff(
@@ -2526,7 +2551,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 })
                 .collect::<Vec<_>>();
             if valid_regions.is_empty() {
-                options = RegionScanOptions::default();
+                options = GetRegionOp::default();
                 crate::stats::increment_stale_region_from_pd();
                 backoffer
                     .backoff(
@@ -2648,7 +2673,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             let scan = self.inner_client.clone().batch_scan_regions(
                 ranges.to_vec(),
                 count,
-                RegionScanOptions {
+                GetRegionOp {
                     need_buckets,
                     allow_follower_handle: allow_follower,
                     allow_router_service_handle: allow_follower,
@@ -2761,22 +2786,6 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             count -= loaded;
         }
         Ok(result)
-    }
-
-    /// Cache-only counterpart of client-go's `TryLocateKey`. It does not issue
-    /// a PD request and returns `None` for expired or reload-marked metadata.
-    pub async fn try_locate_key(&self, key: &Key) -> Option<RegionWithLeader> {
-        let mut cache = self.write_regions();
-        let version = cache
-            .key_to_ver_id
-            .range::<Key, _>(..=key)
-            .next_back()
-            .map(|(_, version)| version.clone())?;
-        let region = cache.ver_id_to_region.get_mut(&version)?;
-        (region.region.contains(key)
-            && region.check_ttl(now_epoch_secs())
-            && !region.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY))
-        .then(|| region.region.clone())
     }
 
     /// Returns the exact cached version without applying TTL or reload flags,
@@ -2917,7 +2926,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             }
 
             let start_key: Key = range.start_key.clone().into();
-            let Some(mut region) = self.try_locate_key(&start_key).await else {
+            let Some(mut region) = self.try_locate_key(&start_key) else {
                 uncached_ranges.push(range);
                 continue;
             };
@@ -3048,7 +3057,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         // client-go `RegionCache.loadRegionByID`.
         let loaded = crate::trace::detached_client_span(
             "loadRegionByID",
-            pd_region_meta_call("get_region_by_id", self.inner_client.clone().get_region_by_id_with_buckets(id)),
+            pd_region_meta_call("get_region_by_id", self.inner_client.clone().get_region_by_id(id, WITH_BUCKETS)),
         )
         .await;
         let mut result = match loaded {
@@ -3512,7 +3521,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     }
 
     pub async fn read_through_all_stores(&self) -> Result<Vec<Store>> {
-        let stores = self.inner_client.clone().get_all_stores().await?;
+        let stores = self.inner_client.clone().get_all_stores(GetStoreOp::default()).await?;
         // Full discovery initializes only stores absent from the registry.
         // Existing entries retain their identity, metadata, and terminal
         // tombstone state until the normal re-resolution lifecycle updates
@@ -3529,57 +3538,36 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .map(CachedStore::resolve_state)
     }
 
-    /// Source `GetStoresByType`/`GetAllStores` cache view. Only fully resolved
-    /// stores are visible, so tombstones and entries awaiting initialization
-    /// cannot leak to callers.
+    /// client-go `storeCache.filter`: copies of the cached stores `admits`
+    /// takes. Only fully resolved ones are visible, so tombstones and entries
+    /// awaiting initialization cannot leak to callers.
+    fn filter_stores(&self, admits: impl Fn(&CachedStore) -> bool) -> Vec<Store> {
+        self.store_cache
+            .read()
+            .unwrap()
+            .values()
+            .filter(|store| store.resolve_state() == StoreResolveState::Resolved && admits(store))
+            .map(|store| store.meta.as_ref().clone())
+            .collect()
+    }
+
+    /// client-go `GetStoresByType`.
     pub fn cached_stores_by_type(&self, endpoint_type: EndpointType) -> Vec<Store> {
-        self.store_cache
-            .read()
-            .unwrap()
-            .values()
-            .filter(|store| {
-                store.resolve_state() == StoreResolveState::Resolved
-                    && store.endpoint_type == endpoint_type
-            })
-            .map(|store| store.meta.as_ref().clone())
-            .collect()
+        self.filter_stores(|store| store.endpoint_type == endpoint_type)
     }
 
+    /// client-go `GetAllStores`: the TiKV and TiFlash stores.
     pub fn cached_data_stores(&self) -> Vec<Store> {
-        self.store_cache
-            .read()
-            .unwrap()
-            .values()
-            .filter(|store| {
-                store.resolve_state() == StoreResolveState::Resolved
-                    && matches!(
-                        store.endpoint_type,
-                        EndpointType::TiKv | EndpointType::TiFlash
-                    )
-            })
-            .map(|store| store.meta.as_ref().clone())
-            .collect()
-    }
-
-    pub fn cached_tiflash_stores(&self, labels: &[metapb::StoreLabel]) -> Vec<Store> {
-        self.store_cache
-            .read()
-            .unwrap()
-            .values()
-            .filter(|store| {
-                store.resolve_state() == StoreResolveState::Resolved
-                    && store.endpoint_type == EndpointType::TiFlash
-                    && store_labels_match(&store.meta.labels, labels)
-            })
-            .map(|store| store.meta.as_ref().clone())
-            .collect()
+        self.filter_stores(|store| {
+            matches!(store.endpoint_type, EndpointType::TiKv | EndpointType::TiFlash)
+        })
     }
 
     /// Source's independent TiFlash-compute cache. It is populated only by
     /// explicit all-store discovery and remains separate from region peers.
     pub async fn get_tiflash_compute_stores(&self) -> Result<Vec<Store>> {
         self.tiflash_compute_store_cache
-            .get_or_load(&self.keyspace, || self.inner_client.clone().get_all_stores())
+            .get_or_load(&self.keyspace, || self.inner_client.clone().get_all_stores(GetStoreOp::default()))
             .await
     }
 
@@ -4338,17 +4326,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// client-go `GetTiFlashStores(labelFilter)`: the cached TiFlash stores
     /// `filter` admits.
     pub fn get_tiflash_stores(&self, filter: TiFlashLabelFilter) -> Vec<Store> {
-        self.store_cache
-            .read()
-            .unwrap()
-            .values()
-            .filter(|store| {
-                store.resolve_state() == StoreResolveState::Resolved
-                    && store.endpoint_type == EndpointType::TiFlash
-                    && filter.matches(&store.meta.labels)
-            })
-            .map(|store| store.meta.as_ref().clone())
-            .collect()
+        self.filter_stores(|store| {
+            store.endpoint_type == EndpointType::TiFlash && filter.matches(&store.meta.labels)
+        })
     }
 
     async fn select_tiflash_peer_matching(
@@ -4890,7 +4870,7 @@ pub(crate) mod test {
     use crate::common::Error;
     use crate::kv::ReplicaReadType;
     use crate::locate::ReplicaFlowsType;
-    use crate::pd::RegionScanOptions;
+    use crate::pd::{GetRegionOp, GetStoreOp};
     use crate::pd::RetryClientTrait;
     use crate::proto::keyspacepb;
     use crate::proto::metapb::RegionEpoch;
@@ -4926,12 +4906,49 @@ pub(crate) mod test {
         pub get_store_count: AtomicU64,
         pub get_store_responses: Mutex<VecDeque<Result<Option<metapb::Store>>>>,
         pub get_all_stores_count: AtomicU64,
-        pub scan_options: StdMutex<Vec<RegionScanOptions>>,
+        pub scan_options: StdMutex<Vec<GetRegionOp>>,
         pub scan_responses: Mutex<VecDeque<Result<Vec<RegionWithLeader>>>>,
         pub batch_scan_count: AtomicU64,
         pub batch_scan_unimplemented: AtomicBool,
-        pub batch_scan_options: StdMutex<Vec<RegionScanOptions>>,
+        pub batch_scan_options: StdMutex<Vec<GetRegionOp>>,
         pub batch_scan_responses: Mutex<VecDeque<Result<Vec<RegionWithLeader>>>>,
+    }
+
+    impl MockRetryClient {
+        fn record_route(&self, previous: bool, options: GetRegionOp) {
+            assert_eq!(options.allow_follower_handle, options.allow_router_service_handle);
+            let leader_only = !options.allow_follower_handle;
+            self.region_lookup_routes.lock().unwrap().push((previous, leader_only));
+        }
+
+        /// The scripted `response`, or the region `find` picks; with bucket
+        /// metadata when `options` ask for it.
+        async fn answer(
+            &self,
+            response: Option<Result<RegionWithLeader>>,
+            options: GetRegionOp,
+            find: impl FnOnce(&HashMap<RegionId, RegionWithLeader>) -> Option<RegionWithLeader>,
+        ) -> Result<RegionWithLeader> {
+            self.get_region_count.fetch_add(1, SeqCst);
+            if options.need_buckets {
+                self.get_region_with_buckets_count.fetch_add(1, SeqCst);
+            }
+            let mut region = match response {
+                Some(response) => response?,
+                None => find(&*self.regions.lock().await).ok_or_else(|| {
+                    Error::StringError("MockRetryClient: region not found".to_owned())
+                })?,
+            };
+            if options.need_buckets {
+                region.buckets = Some(metapb::Buckets {
+                    region_id: region.id(),
+                    version: 9,
+                    keys: vec![region.region.start_key.clone(), region.region.end_key.clone()],
+                    ..Default::default()
+                });
+            }
+            Ok(region)
+        }
     }
 
     #[async_trait]
@@ -4943,130 +4960,43 @@ pub(crate) mod test {
         async fn get_region(
             self: Arc<Self>,
             key: Vec<u8>,
-        ) -> Result<crate::region::RegionWithLeader> {
-            self.get_region_count.fetch_add(1, SeqCst);
-            if let Some(response) = self.get_region_responses.lock().await.pop_front() {
-                return response;
-            }
-            self.regions
-                .lock()
-                .await
-                .iter()
-                .filter(|(_, r)| r.contains(&key.clone().into()))
-                .map(|(_, r)| r.clone())
-                .next()
-                .ok_or_else(|| Error::StringError("MockRetryClient: region not found".to_owned()))
-        }
-
-        async fn get_region_for_cache(
-            self: Arc<Self>,
-            key: Vec<u8>,
-            previous: bool,
-            leader_only: bool,
+            options: GetRegionOp,
         ) -> Result<RegionWithLeader> {
-            self.region_lookup_routes
-                .lock()
-                .unwrap()
-                .push((previous, leader_only));
-            if previous {
-                self.get_prev_region_with_buckets(key).await
-            } else {
-                self.get_region_with_buckets(key).await
-            }
-        }
-
-        async fn get_region_with_buckets(
-            self: Arc<Self>,
-            key: Vec<u8>,
-        ) -> Result<crate::region::RegionWithLeader> {
-            self.get_region_with_buckets_count.fetch_add(1, SeqCst);
-            let mut region = self.get_region(key).await?;
-            region.buckets = Some(metapb::Buckets {
-                region_id: region.id(),
-                version: 9,
-                keys: vec![
-                    region.region.start_key.clone(),
-                    region.region.end_key.clone(),
-                ],
-                ..Default::default()
-            });
-            Ok(region)
+            self.record_route(false, options);
+            let key: Key = key.into();
+            self.answer(self.get_region_responses.lock().await.pop_front(), options, |regions| {
+                regions.values().find(|region| region.contains(&key)).cloned()
+            })
+            .await
         }
 
         async fn get_prev_region(
             self: Arc<Self>,
             key: Vec<u8>,
-        ) -> Result<crate::region::RegionWithLeader> {
-            self.get_region_count.fetch_add(1, SeqCst);
-            if let Some(response) = self.get_prev_region_responses.lock().await.pop_front() {
-                return response;
-            }
+            options: GetRegionOp,
+        ) -> Result<RegionWithLeader> {
+            self.record_route(true, options);
             let key: Key = key.into();
-            self.regions
-                .lock()
-                .await
-                .values()
+            self.answer(self.get_prev_region_responses.lock().await.pop_front(), options, |regions| {
                 // PD's `GetPrevRegion`: the region before the one holding the key.
-                .filter(|region| region.end_key() <= key && !region.end_key().is_empty())
-                .max_by_key(|region| region.end_key())
-                .into_iter()
-                .cloned()
-                .next()
-                .ok_or_else(|| Error::StringError("MockRetryClient: region not found".to_owned()))
-        }
-
-        async fn get_prev_region_with_buckets(
-            self: Arc<Self>,
-            key: Vec<u8>,
-        ) -> Result<crate::region::RegionWithLeader> {
-            self.get_region_with_buckets_count.fetch_add(1, SeqCst);
-            let mut region = self.get_prev_region(key).await?;
-            region.buckets = Some(metapb::Buckets {
-                region_id: region.id(),
-                version: 9,
-                keys: vec![
-                    region.region.start_key.clone(),
-                    region.region.end_key.clone(),
-                ],
-                ..Default::default()
-            });
-            Ok(region)
+                regions
+                    .values()
+                    .filter(|region| region.end_key() <= key && !region.end_key().is_empty())
+                    .max_by_key(|region| region.end_key())
+                    .cloned()
+            })
+            .await
         }
 
         async fn get_region_by_id(
             self: Arc<Self>,
-            region_id: crate::region::RegionId,
-        ) -> Result<crate::region::RegionWithLeader> {
-            self.get_region_count.fetch_add(1, SeqCst);
-            if let Some(response) = self.get_region_by_id_responses.lock().await.pop_front() {
-                return response;
-            }
-            self.regions
-                .lock()
-                .await
-                .iter()
-                .filter(|(id, _)| id == &&region_id)
-                .map(|(_, r)| r.clone())
-                .next()
-                .ok_or_else(|| Error::StringError("MockRetryClient: region not found".to_owned()))
-        }
-
-        async fn get_region_by_id_with_buckets(
-            self: Arc<Self>,
-            id: RegionId,
-        ) -> Result<crate::region::RegionWithLeader> {
-            self.get_region_with_buckets_count.fetch_add(1, SeqCst);
-            let mut region = self.get_region_by_id(id).await?;
-            region.buckets = Some(metapb::Buckets {
-                region_id: id,
-                version: 9,
-                keys: vec![
-                    region.region.start_key.clone(),
-                    region.region.end_key.clone(),
-                ],
-                ..Default::default()
-            });
-            Ok(region)
+            region_id: RegionId,
+            options: GetRegionOp,
+        ) -> Result<RegionWithLeader> {
+            self.answer(self.get_region_by_id_responses.lock().await.pop_front(), options, |regions| {
+                regions.get(&region_id).cloned()
+            })
+            .await
         }
 
         async fn scan_regions(
@@ -5074,7 +5004,7 @@ pub(crate) mod test {
             start_key: Vec<u8>,
             end_key: Vec<u8>,
             limit: usize,
-            options: RegionScanOptions,
+            options: GetRegionOp,
         ) -> Result<Vec<RegionWithLeader>> {
             self.scan_options.lock().unwrap().push(options);
             if let Some(response) = self.scan_responses.lock().await.pop_front() {
@@ -5094,7 +5024,7 @@ pub(crate) mod test {
             self: Arc<Self>,
             ranges: Vec<pdpb::KeyRange>,
             limit: usize,
-            options: RegionScanOptions,
+            options: GetRegionOp,
         ) -> Result<Vec<RegionWithLeader>> {
             self.batch_scan_count.fetch_add(1, SeqCst);
             self.batch_scan_options.lock().unwrap().push(options);
@@ -5128,6 +5058,7 @@ pub(crate) mod test {
         async fn get_store(
             self: Arc<Self>,
             id: crate::region::StoreId,
+            _: GetStoreOp,
         ) -> Result<Option<crate::proto::metapb::Store>> {
             self.get_store_count.fetch_add(1, SeqCst);
             if let Some(response) = self.get_store_responses.lock().await.pop_front() {
@@ -5144,7 +5075,10 @@ pub(crate) mod test {
             Ok(stores.iter().find(|store| store.id == id).cloned())
         }
 
-        async fn get_all_stores(self: Arc<Self>) -> Result<Vec<crate::proto::metapb::Store>> {
+        async fn get_all_stores(
+            self: Arc<Self>,
+            _: GetStoreOp,
+        ) -> Result<Vec<crate::proto::metapb::Store>> {
             self.get_all_stores_count.fetch_add(1, SeqCst);
             Ok(self.stores.lock().await.clone())
         }
@@ -5178,10 +5112,10 @@ pub(crate) mod test {
         let key: Key = b"b".to_vec().into();
         let region = cache.get_region_by_key(&key).await.unwrap();
         assert_eq!(client.get_region_count.load(SeqCst), 1);
-        assert_eq!(cache.get_cached_region_by_key(&key).map(|region| region.id()), Some(42));
+        assert_eq!(cache.try_locate_key(&key).map(|region| region.id()), Some(42));
         assert!(cache.mark_region_reload_on_access(&region.ver_id()).await);
-        assert!(cache.get_cached_region_by_key(&key).is_none());
-        assert!(cache.get_cached_region_by_key(&key).is_none(), "the probe keeps the mark");
+        assert!(cache.try_locate_key(&key).is_none());
+        assert!(cache.try_locate_key(&key).is_none(), "the probe keeps the mark");
         cache.get_region_by_key(&key).await.unwrap();
         assert_eq!(client.get_region_count.load(SeqCst), 2, "the lookup reloads the marked region");
     }
@@ -6409,7 +6343,7 @@ pub(crate) mod test {
 
         let meta_key: Key = codec.encode_key(b"m").into();
         assert_eq!(cache.get_region_by_key(&meta_key).await.unwrap().id(), 2);
-        assert!(cache.get_cached_region_by_key(&meta_key).is_some());
+        assert!(cache.try_locate_key(&meta_key).is_some());
         assert_eq!(cache.get_region_by_key(&codec.encode_key(b"t1x").into()).await.unwrap().id(), 1);
     }
 
@@ -7733,7 +7667,7 @@ pub(crate) mod test {
                 value: "a".to_owned(),
             }]
         ));
-        assert!(cache.cached_tiflash_stores(&[]).is_empty());
+        assert!(cache.get_tiflash_stores(TiFlashLabelFilter::AllTiFlashNodes).is_empty());
         cache.record_store_replica_flow(1, ReplicaFlowsType::ToLeader);
         cache.record_store_replica_flow(1, ReplicaFlowsType::ToFollower);
         cache.record_store_replica_flow(1, ReplicaFlowsType::ToFollower);
@@ -8742,7 +8676,7 @@ pub(crate) mod test {
         cache.add_region(cached.clone()).await;
 
         assert_eq!(
-            cache.try_locate_key(&vec![5].into()).await,
+            cache.try_locate_key(&vec![5].into()),
             Some(cached.clone())
         );
         assert_eq!(
@@ -8757,7 +8691,7 @@ pub(crate) mod test {
             .await
             .is_none());
         assert!(cache.mark_region_reload_on_access(&version).await);
-        assert!(cache.try_locate_key(&vec![5].into()).await.is_none());
+        assert!(cache.try_locate_key(&vec![5].into()).is_none());
         assert_eq!(cache.get_cached_region(&version).await, Some(cached));
         assert_eq!(client.get_region_count.load(SeqCst), 0);
         Ok(())
@@ -9238,7 +9172,7 @@ pub(crate) mod test {
         assert_eq!(client.batch_scan_count.load(SeqCst), 1);
         assert_eq!(
             client.batch_scan_options.lock().unwrap().as_slice(),
-            &[RegionScanOptions {
+            &[GetRegionOp {
                 need_buckets: true,
                 output_must_contain_all_key_range: true,
                 allow_follower_handle: true,
