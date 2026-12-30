@@ -20,6 +20,7 @@ use std::sync::Arc;
 use tidb_gocontext::Context;
 use tidb_timer::go_time::GoTime;
 
+use crate::service_helper::SessionPool;
 use crate::service::{MViewTask, MlogPurgeTask, RefreshAlertTask};
 
 /// An MV service error: Go's `error`, keeping the two context errors the
@@ -101,13 +102,6 @@ pub struct MlogAnalyzeTask {
     pub reason: String,
     /// Go `ratio`.
     pub ratio: f64,
-}
-
-/// Go `basic.SessionPool` as the service hands it to its task handler: the
-/// handler knows the concrete pool.
-pub trait SessionPool: Send + Sync {
-    /// The concrete pool.
-    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 /// Go `MVTaskHandler`: every task operation the service needs. A zero

@@ -36,8 +36,7 @@ use crate::service::{
 };
 use crate::task_handler::{
     err_mv_task_canceled_manually, is_mv_task_canceled_manually, MVTaskHandler, MlogAccumulationTask, MlogAnalyzeTask,
-    MvsError, SessionPool,
-};
+    MvsError, };
 use crate::time_proxy::{mvs_now, mvs_since, mvs_unix, mvs_unix_milli};
 
 pub(crate) const HISTORY_GC_DELETE_BATCH_SIZE: u64 = 10_000;
@@ -84,8 +83,8 @@ pub trait MVServiceSessionContext: Send + Sync {
     fn statement_now(&self) -> chrono::DateTime<chrono::Utc>;
 }
 
-/// Go `basic.SessionPool` of system sessions as the helper borrows them.
-pub trait MVServiceSessionPool: Send + Sync {
+/// Go `basic.SessionPool` of system sessions.
+pub trait SessionPool: Send + Sync {
     /// Go `pool.Get()` .. `pool.Put(se)` around `f`.
     fn with_session(&self, f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError>;
 }
@@ -130,29 +129,13 @@ pub struct ServiceHelper {
     pub metrics: Arc<dyn MVMetricsReporter>,
 }
 
-/// The service's [`SessionPool`] over system sessions.
-pub struct SystemSessionPool(pub Arc<dyn MVServiceSessionPool>);
-
-impl SessionPool for SystemSessionPool {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-fn pool_of(pool: &dyn SessionPool) -> Result<&dyn MVServiceSessionPool, MvsError> {
-    pool.as_any()
-        .downcast_ref::<SystemSessionPool>()
-        .map(|pool| pool.0.as_ref())
-        .ok_or_else(|| MvsError::Other("mv service: the session pool is not a system session pool".to_owned()))
-}
-
 /// Go `pool.Get()` .. `pool.Put` around one call that answers a value.
 fn with_session<T>(
     pool: &dyn SessionPool,
     mut f: impl FnMut(&dyn MVServiceSessionContext) -> Result<T, MvsError>,
 ) -> Result<T, MvsError> {
     let mut out = None;
-    pool_of(pool)?.with_session(&mut |sctx| {
+    pool.with_session(&mut |sctx| {
         out = Some(f(sctx)?);
         Ok(())
     })?;

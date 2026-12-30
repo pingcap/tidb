@@ -58,8 +58,7 @@ pub use consistenthash::ConsistentHash;
 pub use executor::{TaskExecutor, TaskFn};
 pub use metrics_reporter::MetricsReporter;
 pub use service_helper::{
-    latest_server_infos_by_instance, need_analyze_mlog, read_mlog_auto_analyze_ratio, resolve_mv_log_identity_by_id, MLogStats, should_handle_mv_create_event, MVServiceStatsHandle, MVServiceStatsSession, StatsHandleGetter, register_mv_service, ServerViews, MVServiceSessionContext, MVServiceSessionPool, ServiceHelper,
-    SystemSessionPool,
+    latest_server_infos_by_instance, need_analyze_mlog, read_mlog_auto_analyze_ratio, resolve_mv_log_identity_by_id, MLogStats, should_handle_mv_create_event, MVServiceStatsHandle, MVServiceStatsSession, StatsHandleGetter, register_mv_service, ServerViews, MVServiceSessionContext, ServiceHelper, SessionPool,
 };
 pub use server_maintainer::{int64_key_to_binary_bytes, AvailableKey, ServerConsistentHash, ServerDiscovery, ServerInfo};
 pub use service::{
@@ -73,7 +72,7 @@ pub use service_settings::{
 };
 pub use task_handler::{
     err_mv_task_canceled_manually, is_mv_task_canceled_manually, MVTaskHandler, MlogAccumulationTask, MlogAnalyzeTask,
-    MvsError, SessionPool, ERR_MV_LOG_PURGE_HANDLER_NOT_REGISTERED, ERR_MV_REFRESH_HANDLER_NOT_REGISTERED,
+    MvsError, ERR_MV_LOG_PURGE_HANDLER_NOT_REGISTERED, ERR_MV_REFRESH_HANDLER_NOT_REGISTERED,
     ERR_MV_TASK_CANCELED_MANUALLY,
 };
 pub use time_proxy::{

@@ -32,8 +32,8 @@ use crate::service::{
 };
 use crate::service_helper::{
     build_cleanup_stale_mv_refresh_alert_sql, build_clear_disabled_mv_refresh_alert_level_sql,
-    build_upsert_mv_refresh_alert_sql, latest_server_infos_by_instance, need_analyze_mlog, MLogStats, MVServiceSessionContext, MVServiceSessionPool,
-    ServiceHelper, SystemSessionPool,
+    build_upsert_mv_refresh_alert_sql, latest_server_infos_by_instance, need_analyze_mlog, MLogStats, MVServiceSessionContext, SessionPool,
+    ServiceHelper,
 };
 use crate::service_settings::default_mv_service_config;
 use crate::task_handler::{MVTaskHandler, MvsError};
@@ -456,7 +456,7 @@ impl tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext for Recording
 /// Go `recordingSessionPool`: the one session, `onGet` called first.
 pub(crate) struct RecordingSessionPool(pub(crate) Arc<RecordingSessionContext>, pub(crate) Option<Box<dyn Fn() + Send + Sync>>);
 
-impl MVServiceSessionPool for RecordingSessionPool {
+impl SessionPool for RecordingSessionPool {
     fn with_session(&self, f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError> {
         if let Some(on_get) = &self.1 {
             on_get();
@@ -466,13 +466,13 @@ impl MVServiceSessionPool for RecordingSessionPool {
 }
 
 /// `newRecordingSessionContext()` and its pool, as `SessionPool`.
-fn new_recording_session() -> (Arc<RecordingSessionContext>, SystemSessionPool) {
+fn new_recording_session() -> (Arc<RecordingSessionContext>, RecordingSessionPool) {
     let se = Arc::new(RecordingSessionContext(Arc::new(Mutex::new(RecordingSession {
         // Go `mock.NewContext()`'s statement context zone.
         statement_time_zone: "UTC".to_owned(),
         ..RecordingSession::default()
     }))));
-    (Arc::clone(&se), SystemSessionPool(Arc::new(RecordingSessionPool(Arc::clone(&se), None))))
+    (Arc::clone(&se), RecordingSessionPool(Arc::clone(&se), None))
 }
 
 /// Go `&serviceHelper{}`.
@@ -692,7 +692,7 @@ fn test_mv_service_refresh_alert_corrects_a_delayed_checkers_write() {
     let next = now.add(24 * 60 * MINUTE);
     let (se, pool) = new_recording_session();
     with_mock_info_schema(&se, vec![alerting_mv()]);
-    let pool: Arc<dyn crate::task_handler::SessionPool> = Arc::new(pool);
+    let pool: Arc<dyn SessionPool> = Arc::new(pool);
     let new_checker = |id: &str| {
         let svc = crate::service_settings::new_mv_service(
             Context::background(),
@@ -963,7 +963,7 @@ fn test_server_helper_get_current_tso_invalid_version() {
 /// Go `tryBackoffMVTaskManualCancel` over the refresh SQL with `resolve`.
 fn backoff_with(
     se: &Arc<RecordingSessionContext>,
-    pool: &SystemSessionPool,
+    pool: &RecordingSessionPool,
     next_time: &GoTime,
     resolve: fn(&dyn MVServiceSessionContext, i64) -> Result<(Option<GoTime>, bool), MvsError>,
 ) -> (bool, GoTime, Option<MvsError>) {
@@ -1139,7 +1139,7 @@ const TEST_SQL_UPDATE_PURGE_NEXT_TIME: &str = "UPDATE mysql.tidb_mlog_purge_info
 #[test]
 fn test_server_helper_try_backoff_purge_manual_cancel() {
     use crate::service::MANUAL_CANCEL_BACKOFF_DELAY;
-    let backoff = |pool: &SystemSessionPool,
+    let backoff = |pool: &RecordingSessionPool,
                    next: &GoTime,
                    resolve: fn(&dyn MVServiceSessionContext, i64) -> Result<(Option<GoTime>, bool), MvsError>| {
         crate::service_helper::try_backoff_mv_task_manual_cancel(
@@ -1242,7 +1242,7 @@ fn sampled(se: &RecordingSessionContext, name: &str) -> Vec<String> {
     se.0.lock().unwrap().restricted_var_values.iter().map(|values| values[name].clone().unwrap_or_default()).collect()
 }
 
-fn refresh_mv_ready_session() -> (Arc<RecordingSessionContext>, SystemSessionPool, GoTime) {
+fn refresh_mv_ready_session() -> (Arc<RecordingSessionContext>, RecordingSessionPool, GoTime) {
     let (se, pool) = new_recording_session();
     let expected_next_refresh = mvs_unix(1_700_000_000, 0).add(MINUTE);
     se.0.lock().unwrap().restricted_rows.insert(
@@ -1422,7 +1422,7 @@ fn purge_session_var_names() -> Vec<&'static str> {
     ]
 }
 
-fn purge_mv_log_ready_session() -> (Arc<RecordingSessionContext>, SystemSessionPool) {
+fn purge_mv_log_ready_session() -> (Arc<RecordingSessionContext>, RecordingSessionPool) {
     let (se, pool) = new_recording_session();
     setup_purge_mv_log_meta_for_test(&se, vec![ints(&[Some(mvs_unix(1_700_000_000, 0).add(MINUTE).unix())])]);
     {
@@ -1940,7 +1940,7 @@ fn auto_analyze_min_cnt() -> i64 {
 }
 
 /// Go `newMLogAnalyzeHelperForTest`.
-pub(crate) fn new_m_log_analyze_helper_for_test() -> (ServiceHelper, Arc<RecordingStatsHandle>, Arc<RecordingSessionContext>, SystemSessionPool) {
+pub(crate) fn new_m_log_analyze_helper_for_test() -> (ServiceHelper, Arc<RecordingStatsHandle>, Arc<RecordingSessionContext>, RecordingSessionPool) {
     let (se, pool) = new_recording_session();
     let (_, mlog_table) = build_mock_mv_base_and_mv_log_tables(101, 201, &[101]);
     with_mock_info_schema(&se, vec![mlog_table]);
@@ -2143,10 +2143,10 @@ fn test_server_helper_m_log_analyze_stops_queued_tasks() {
     stopped.store(false, SeqCst);
     se.0.lock().unwrap().executed_restricted_sql.clear();
     let on_get_stopped = Arc::clone(&stopped);
-    let pool = SystemSessionPool(Arc::new(RecordingSessionPool(
+    let pool = RecordingSessionPool(
         Arc::clone(&se),
         Some(Box::new(move || on_get_stopped.store(true, SeqCst))),
-    )));
+    );
     helper.analyze_mv_log(&Context::background(), &pool, 201).unwrap();
     assert!(!contains_analyze_sql(&se));
 }
