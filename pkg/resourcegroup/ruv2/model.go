@@ -24,7 +24,7 @@ import (
 type StmtUnits struct {
 	// WriteStatement is one for a write DML, including one affecting no rows.
 	WriteStatement float64
-	// OperatorNum counts final plan occurrences, including pushed operators.
+	// OperatorNum counts chargeable plan occurrences, including pushed operators.
 	OperatorNum float64
 	// WriteKeys and WriteBytes describe committed TiKV payload. Explicit
 	// transactions contribute these only on COMMIT, not on each DML.

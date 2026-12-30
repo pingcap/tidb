@@ -66,8 +66,8 @@ func TestStatementRUMPPUnits(t *testing.T) {
 	record(sender, 200, 0, 100, 50)
 	finalized, operators, ok := calculateStatementRUWithOperators(flat, stats, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{fullReport: true}, true)
 	require.True(t, ok)
-	require.Equal(t, ruv2.StmtUnits{CPUWork: 200 * math.Log2(200), ScanBytes: 300, NetBytes: 180, CrossAZNetBytes: 60, OperatorNum: 4}, finalized.units)
-	require.Equal(t, float64(1), finalized.engineRU.TiDB)
+	require.Equal(t, ruv2.StmtUnits{CPUWork: 200 * math.Log2(200), ScanBytes: 300, NetBytes: 180, CrossAZNetBytes: 60, OperatorNum: 3}, finalized.units)
+	require.Zero(t, finalized.engineRU.TiDB)
 	require.Zero(t, finalized.engineRU.TiKV)
 	require.InDelta(t, finalized.result.TotalRU, finalized.engineRU.TiDB+finalized.engineRU.TiFlash, 1e-9)
 	require.InDelta(t, finalized.result.TotalRU, operators.TotalRU, 1e-9)
@@ -90,7 +90,7 @@ func TestStatementRUMPPUnits(t *testing.T) {
 	// Missing stats still produce a best-effort value.
 	partial, ok := calculateStatementRU(flat, nil, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, true)
 	require.True(t, ok)
-	require.Equal(t, float64(31), partial.result.TotalRU) // 1 TiDB operator + 3 TiFlash operators * 10
+	require.Equal(t, float64(30), partial.result.TotalRU) // 3 TiFlash operators * 10
 	require.Equal(t, statementRUCalibrationIncomplete, partial.calibrationState)
 	_, ok = calculateStatementRU(flat, stats, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, false)
 	require.False(t, ok)
