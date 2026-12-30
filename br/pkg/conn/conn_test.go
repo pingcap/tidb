@@ -457,6 +457,162 @@ func TestGetMergeRegionSizeAndCount(t *testing.T) {
 	}
 }
 
+func TestProcessTiKVConfigsKeepsExplicitMergeThresholds(t *testing.T) {
+	const tikvConfig = "{\"coprocessor\": {\"region-split-keys\": 2560000, \"region-split-size\": \"256MiB\"}, \"import\": {\"num-threads\": 8}}"
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(r.URL.Path) == "/config" {
+			_, _ = fmt.Fprint(w, tikvConfig)
+			return
+		}
+		http.NotFoundHandler().ServeHTTP(w, r)
+	}))
+	defer mockServer.Close()
+
+	unset := func(v uint64) kvconfig.ConfigTerm[uint64] {
+		return kvconfig.ConfigTerm[uint64]{Value: v, Modified: false}
+	}
+	set := func(v uint64) kvconfig.ConfigTerm[uint64] {
+		return kvconfig.ConfigTerm[uint64]{Value: v, Modified: true}
+	}
+	cases := []struct {
+		name         string
+		size, keys   kvconfig.ConfigTerm[uint64]
+		expectedSize uint64
+		expectedKeys uint64
+	}{
+		{
+			name:         "both unset take the TiKV values",
+			size:         unset(conn.DefaultMergeRegionSizeBytes),
+			keys:         unset(conn.DefaultMergeRegionKeyCount),
+			expectedSize: 256 * units.MiB,
+			expectedKeys: 2560000,
+		},
+		{
+			name:         "explicit size is kept",
+			size:         set(4 * units.MiB),
+			keys:         unset(conn.DefaultMergeRegionKeyCount),
+			expectedSize: 4 * units.MiB,
+			expectedKeys: 2560000,
+		},
+		{
+			name:         "explicit key count above TiKV's is kept",
+			size:         unset(conn.DefaultMergeRegionSizeBytes),
+			keys:         set(3000000),
+			expectedSize: 256 * units.MiB,
+			expectedKeys: 3000000,
+		},
+		{
+			name:         "explicit key count below TiKV's is kept",
+			size:         unset(conn.DefaultMergeRegionSizeBytes),
+			keys:         set(16384),
+			expectedSize: 256 * units.MiB,
+			expectedKeys: 16384,
+		},
+	}
+
+	for _, ca := range cases {
+		t.Run(ca.name, func(t *testing.T) {
+			stores := []*metapb.Store{{
+				Id:            1,
+				State:         metapb.StoreState_Up,
+				Labels:        []*metapb.StoreLabel{{Key: "engine", Value: "tikv"}},
+				Address:       mockServer.URL,
+				StatusAddress: mockServer.URL,
+			}}
+			mgr := &conn.Mgr{PdController: &pdutil.PdController{}}
+			mgr.PdController.SetPDClient(split.NewFakePDClient(stores, false, nil))
+			kvConfigs := &kvconfig.KVConfig{
+				ImportGoroutines:    kvconfig.ConfigTerm[uint]{Value: conn.DefaultImportNumGoroutines},
+				MergeRegionSize:     ca.size,
+				MergeRegionKeyCount: ca.keys,
+			}
+			mgr.ProcessTiKVConfigs(context.Background(), kvConfigs, mockServer.Client())
+			require.EqualValues(t, ca.expectedSize, kvConfigs.MergeRegionSize.Value)
+			require.EqualValues(t, ca.expectedKeys, kvConfigs.MergeRegionKeyCount.Value)
+		})
+	}
+}
+
+func TestProcessTiKVConfigsMixedStoresWithExplicitKeyCount(t *testing.T) {
+	newTiKV := func(config string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimSpace(r.URL.Path) == "/config" {
+				_, _ = fmt.Fprint(w, config)
+				return
+			}
+			http.NotFoundHandler().ServeHTTP(w, r)
+		}))
+	}
+	// Store A has fewer split keys, so its size is the conservative one.
+	storeA := newTiKV("{\"coprocessor\": {\"region-split-keys\": 1000000, \"region-split-size\": \"256MiB\"}, \"import\": {\"num-threads\": 8}}")
+	defer storeA.Close()
+	storeB := newTiKV("{\"coprocessor\": {\"region-split-keys\": 2000000, \"region-split-size\": \"512MiB\"}, \"import\": {\"num-threads\": 8}}")
+	defer storeB.Close()
+
+	store := func(id uint64, server *httptest.Server) *metapb.Store {
+		return &metapb.Store{
+			Id:            id,
+			State:         metapb.StoreState_Up,
+			Labels:        []*metapb.StoreLabel{{Key: "engine", Value: "tikv"}},
+			Address:       server.URL,
+			StatusAddress: server.URL,
+		}
+	}
+	orders := map[string][]*metapb.Store{
+		"A first": {store(1, storeA), store(2, storeB)},
+		"B first": {store(1, storeB), store(2, storeA)},
+	}
+	for name, stores := range orders {
+		t.Run(name, func(t *testing.T) {
+			mgr := &conn.Mgr{PdController: &pdutil.PdController{}}
+			mgr.PdController.SetPDClient(split.NewFakePDClient(stores, false, nil))
+			kvConfigs := &kvconfig.KVConfig{
+				ImportGoroutines:    kvconfig.ConfigTerm[uint]{Value: conn.DefaultImportNumGoroutines},
+				MergeRegionSize:     kvconfig.ConfigTerm[uint64]{Value: conn.DefaultMergeRegionSizeBytes},
+				MergeRegionKeyCount: kvconfig.ConfigTerm[uint64]{Value: 3000000, Modified: true},
+			}
+			mgr.ProcessTiKVConfigs(context.Background(), kvConfigs, storeA.Client())
+			require.EqualValues(t, 256*units.MiB, kvConfigs.MergeRegionSize.Value)
+			require.EqualValues(t, 3000000, kvConfigs.MergeRegionKeyCount.Value)
+		})
+	}
+}
+
+func TestProcessTiKVConfigsKeepsDefaultsWhenAStoreFails(t *testing.T) {
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, "{\"coprocessor\": {\"region-split-keys\": 2560000, \"region-split-size\": \"256MiB\"}, \"import\": {\"num-threads\": 128}}")
+	}))
+	defer mockServer.Close()
+
+	// The second store has no status address, so fetching its config fails
+	// after the first store has already succeeded.
+	stores := []*metapb.Store{
+		{
+			Id:            1,
+			State:         metapb.StoreState_Up,
+			Labels:        []*metapb.StoreLabel{{Key: "engine", Value: "tikv"}},
+			Address:       mockServer.URL,
+			StatusAddress: mockServer.URL,
+		},
+		{
+			Id:     2,
+			State:  metapb.StoreState_Up,
+			Labels: []*metapb.StoreLabel{{Key: "engine", Value: "tikv"}},
+		},
+	}
+	mgr := &conn.Mgr{PdController: &pdutil.PdController{}}
+	mgr.PdController.SetPDClient(split.NewFakePDClient(stores, false, nil))
+	kvConfigs := &kvconfig.KVConfig{
+		ImportGoroutines:    kvconfig.ConfigTerm[uint]{Value: conn.DefaultImportNumGoroutines},
+		MergeRegionSize:     kvconfig.ConfigTerm[uint64]{Value: conn.DefaultMergeRegionSizeBytes},
+		MergeRegionKeyCount: kvconfig.ConfigTerm[uint64]{Value: conn.DefaultMergeRegionKeyCount},
+	}
+	mgr.ProcessTiKVConfigs(context.Background(), kvConfigs, mockServer.Client())
+	require.EqualValues(t, conn.DefaultMergeRegionSizeBytes, kvConfigs.MergeRegionSize.Value)
+	require.EqualValues(t, conn.DefaultMergeRegionKeyCount, kvConfigs.MergeRegionKeyCount.Value)
+	require.EqualValues(t, conn.DefaultImportNumGoroutines, kvConfigs.ImportGoroutines.Value)
+}
+
 func TestIsLogBackupEnabled(t *testing.T) {
 	cases := []struct {
 		stores  []*metapb.Store
