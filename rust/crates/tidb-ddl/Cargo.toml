@@ -12,6 +12,7 @@ description = "Go pkg/ddl's worker side: the owner-stepped DDL job scheduler, th
 workspace = true
 
 [dependencies]
+tidb-syssession = { path = "../tidb-syssession" }
 tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-size = { path = "../tidb-size" }

@@ -24,6 +24,8 @@ use tidb_model::{ColumnInfo, GoShared};
 use tidb_resolve::ResultField;
 use tidb_sqlexec::{ExecutionContext, RecordSet, SimpleRecordSet};
 use tidb_sqlescape::SqlArg;
+use tidb_syssession::SessionVars;
+use tikv_client::proto::kvrpcpb::DiskFullOpt;
 
 use super::{DestroyMode, Error, Pool, ResourcePool, Result, Session, SessionContext, Transaction};
 
@@ -57,10 +59,7 @@ struct MockContext {
     owns_lock: AtomicBool,
     registered: AtomicBool,
     closed: AtomicBool,
-    disk_option: AtomicBool,
-    autocommit: AtomicBool,
-    restricted: AtomicBool,
-    timezone_set: AtomicBool,
+    vars: Mutex<SessionVars>,
 }
 
 impl MockContext {
@@ -79,10 +78,7 @@ impl MockContext {
             owns_lock: AtomicBool::new(false),
             registered: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            disk_option: AtomicBool::new(false),
-            autocommit: AtomicBool::new(false),
-            restricted: AtomicBool::new(false),
-            timezone_set: AtomicBool::new(false),
+            vars: Mutex::new(SessionVars::new()),
         }
     }
 
@@ -163,8 +159,6 @@ impl SessionContext for MockContext {
         Ok(())
     }
 
-    fn set_in_txn(&self, _in_txn: bool) {}
-
     fn stmt_commit(&self, _context: &dyn ExecutionContext) {}
 
     fn commit_txn(&self, _context: &dyn ExecutionContext) -> Result<()> {
@@ -185,10 +179,6 @@ impl SessionContext for MockContext {
     }
 
     fn stmt_rollback(&self, _context: &dyn ExecutionContext, _is_pessimistic_retry: bool) {}
-
-    fn rollback_txn(&self, _context: &dyn ExecutionContext) {
-        self.finish();
-    }
 
     fn request_source(&self, _context: &dyn ExecutionContext) -> Option<String> {
         None
@@ -222,24 +212,42 @@ impl SessionContext for MockContext {
         Err(std::io::Error::other(format!("unexpected SQL: {query}")).into())
     }
 
-    fn set_autocommit(&self, enabled: bool) {
-        self.autocommit.store(enabled, Ordering::SeqCst);
+}
+
+impl tidb_syssession::SessionVarsProvider for MockContext {
+    fn affected_rows(&self) -> u64 {
+        0
     }
 
-    fn set_restricted_sql(&self, enabled: bool) {
-        self.restricted.store(enabled, Ordering::SeqCst);
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut SessionVars)) -> tidb_sqlexec::Result<()> {
+        f(&mut self.vars.lock().unwrap());
+        Ok(())
+    }
+}
+
+impl tidb_syssession::SessionContext for MockContext {
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
     }
 
-    fn set_statement_timezone_to_session_location(&self) {
-        self.timezone_set.store(true, Ordering::SeqCst);
+    fn rollback_txn(&self, _context: &dyn ExecutionContext) {
+        self.finish();
     }
 
-    fn allow_on_almost_full(&self) {
-        self.disk_option.store(true, Ordering::SeqCst);
+    fn has_prepared_txn_future(&self) -> bool {
+        false
     }
 
-    fn clear_disk_full_option(&self) {
-        self.disk_option.store(false, Ordering::SeqCst);
+    fn txn_valid(&self) -> tidb_sqlexec::Result<bool> {
+        Ok(self.txn.lock().unwrap().is_some())
+    }
+
+    fn sql_executor(&self) -> Arc<dyn tidb_sqlexec::SqlExecutor> {
+        unreachable!("the package takes `get_sql_executor`")
+    }
+
+    fn restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
+        unreachable!("the package runs no restricted statement")
     }
 
     fn register_internal_session(&self) {
@@ -249,15 +257,20 @@ impl SessionContext for MockContext {
         }
     }
 
-    fn delete_internal_session(&self) {
+    fn unregister_internal_session(&self) {
         self.registered.store(false, Ordering::SeqCst);
         if let Some(txn) = self.txn.lock().unwrap().as_ref() {
             self.internal_start_ts.lock().unwrap().remove(&txn.start_ts);
         }
     }
 
-    fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+    fn contains_internal_session(&self) -> bool {
+        self.registered.load(Ordering::SeqCst)
+    }
+
+    fn store_internal_session(&self) -> bool {
+        self.register_internal_session();
+        true
     }
 }
 
@@ -353,10 +366,12 @@ fn session_pool() {
         DestroyMode::ResourcePool,
     )));
     let context = pool.get().unwrap();
-    assert!(context.autocommit.load(Ordering::SeqCst));
-    assert!(context.restricted.load(Ordering::SeqCst));
-    assert!(context.timezone_set.load(Ordering::SeqCst));
-    assert!(context.disk_option.load(Ordering::SeqCst));
+    {
+        let vars = context.vars.lock().unwrap();
+        assert!(vars.is_autocommit());
+        assert!(vars.restricted_sql);
+        assert_eq!(vars.disk_full_opt, DiskFullOpt::AllowedOnAlmostFull);
+    }
     let session = Session::new(Arc::clone(&context));
     session.begin(&tidb_sqlexec::BackgroundContext).unwrap();
     let start_ts = session.txn().unwrap().unwrap().start_ts();

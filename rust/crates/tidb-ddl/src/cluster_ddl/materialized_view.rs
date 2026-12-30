@@ -2280,17 +2280,16 @@ pub fn build_create_materialized_view_data(
         .as_ref()
         .filter(|info| !info.read().sql_content.is_empty())
         .ok_or_else(|| invalid_ddl_job("create materialized view: invalid select sql"))?;
+    use tidb_syssession::GetSessionVars as _;
     let session = tidb_ddl_build::session_pool::pooled_session(sess_pool)?;
     (|| {
         // Go master `initCreateMaterializedViewBuildSession(sessCtx, job,
         // mviewTableInfo, schemaName)`.
-        let mut init = None;
-        if !session.with_session_vars(&mut |vars| {
-            init = Some(init_create_materialized_view_build_session(vars, build, &build.schema_name));
-        }) {
-            return Err(tidb_terror::MysqlError::unknown("the DDL session has no session variables"));
-        }
-        let restore = init.expect("the session ran the initialization")?;
+        let restore = session
+            .session_vars(|vars| {
+                Ok::<_, tidb_sqlexec::SqlExecError>(init_create_materialized_view_build_session(vars, build, &build.schema_name))
+            })
+            .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))??;
         let built = (|| {
             // Go master `buildCreateMaterializedViewData`: a TiKV store builds
             // by IMPORT INTO (`buildCreateMaterializedViewImportSQL`, with the
@@ -2344,11 +2343,10 @@ pub fn build_create_materialized_view_data(
             }
             Ok(read_ts)
         })();
-        let mut restore = Some(restore);
-        session.with_session_vars(&mut |vars| {
-            if let Some(restore) = restore.take() {
-                restore.restore(vars);
-            }
+        // A closed session has nothing to restore.
+        let _ = session.session_vars(|vars| {
+            restore.restore(vars);
+            Ok::<_, tidb_sqlexec::SqlExecError>(())
         });
         built
     })()

@@ -338,9 +338,16 @@ impl StepSession {
         args: &[tidb_sqlescape::SqlArg<'_>],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
         let se = self.sess(start_ts)?;
-        let original = se.session().swap_in_mview_maintenance(true);
+        use tidb_syssession::GetSessionVars as _;
+        let sctx = se.session();
+        let swap_in_maintenance = |enabled| {
+            sctx.session_vars(|vars| Ok::<_, tidb_sqlexec::SqlExecError>(std::mem::replace(&mut vars.in_mview_maintenance, enabled)))
+                .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))
+        };
+        let original = swap_in_maintenance(true)?;
         let result = tidb_ddl_build::session_pool::execute(&se, sql, label, args);
-        se.session().swap_in_mview_maintenance(original);
+        // A closed session has nothing to restore.
+        let _ = swap_in_maintenance(original);
         result
     }
 }

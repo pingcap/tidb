@@ -18,7 +18,6 @@
 //! out (Go `sysSessionPool`'s factory), the workload repository's sessions
 //! and the internal binding writer.
 
-use tidb_syssession::GetSessionVars as _;
 use tidb_gocontext::GoContext as _;
 use super::*;
 
@@ -1197,11 +1196,6 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         self.new_txn_in_mode(context, tidb_ast::TransactionMode::Pessimistic)
     }
 
-    /// Go `SessionVars.SetInTxn`: this session's `InTxn` is its open
-    /// transaction context, which `new_txn` opened and the commit or
-    /// rollback closes, so there is no separate flag to set.
-    fn set_in_txn(&self, _in_txn: bool) {}
-
     /// Go `StmtCommit`: each statement here already merged its writes into
     /// the transaction's buffer when it finished.
     fn stmt_commit(&self, _context: &dyn tidb_sqlexec::ExecutionContext) {}
@@ -1232,10 +1226,6 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
     /// Go `StmtRollback`: a failed statement here already dropped its own
     /// writes from the transaction's buffer.
     fn stmt_rollback(&self, _context: &dyn tidb_sqlexec::ExecutionContext, _is_pessimistic_retry: bool) {}
-
-    fn rollback_txn(&self, context: &dyn tidb_sqlexec::ExecutionContext) {
-        <Self as tidb_syssession::SessionContext>::rollback_txn(self, context);
-    }
 
     fn request_source(&self, context: &dyn tidb_sqlexec::ExecutionContext) -> Option<String> {
         context_request_source(context).map(|source| source.source_type.to_string())
@@ -1273,62 +1263,10 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         }
     }
 
-    fn set_autocommit(&self, enabled: bool) {
-        // A closed session has no variable to set.
-        let _ = self.set_system_var("autocommit", if enabled { "ON" } else { "OFF" });
-    }
-
-    fn set_restricted_sql(&self, enabled: bool) {
-        let _ = self.with_session(|session| {
-            session.session.set_restricted_sql(enabled);
-            Ok(())
-        });
-    }
-
-    fn swap_in_mview_maintenance(&self, enabled: bool) -> bool {
-        self.with_session(|session| Ok(std::mem::replace(&mut session.session.vars.in_mview_maintenance, enabled)))
-            .unwrap_or_default()
-    }
-
-    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> bool {
-        self.with_session(|session| {
-            f(&mut session.session.vars);
-            Ok(())
-        })
-        .is_ok()
-    }
-
     fn statement_warnings(&self) -> Vec<tidb_context::SqlWarn> {
         self.with_session(|session| Ok(session.session.warnings.clone())).unwrap_or_default()
     }
 
-    /// Go copies `SessionVars.Location()` into the statement context; this
-    /// session's statements read the session's zone directly.
-    fn set_statement_timezone_to_session_location(&self) {}
-
-    fn allow_on_almost_full(&self) {
-        self.with_session_vars(&mut |vars| {
-            vars.disk_full_opt = tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull;
-        });
-    }
-
-    fn clear_disk_full_option(&self) {
-        self.with_session_vars(&mut |vars| {
-            vars.disk_full_opt = tikv_client::proto::kvrpcpb::DiskFullOpt::NotAllowedOnFull;
-        });
-    }
-
-    fn register_internal_session(&self) {
-        <Self as tidb_syssession::SessionContext>::register_internal_session(self);
-    }
-
-    fn delete_internal_session(&self) {
-        <Self as tidb_syssession::SessionContext>::unregister_internal_session(self);
-    }
-
-    fn close(&self) {
-        <Self as tidb_syssession::SessionContext>::close(self);
-    }
 }
 
 /// Go `kv.Transaction` as `pkg/ddl/session` reads it.
