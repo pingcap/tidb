@@ -17,7 +17,7 @@ use tidb_ingestor_engineapi::ConflictInfo;
 use tidb_log::{Field, Logger, Value};
 
 use crate::collect_conflicts::handle_conflicted_kvs;
-use crate::proto::{self, ConflictResolutionStepMeta, TaskMeta};
+use crate::proto::{self, BaseExternalMeta as _, ConflictResolutionStepMeta, TaskMeta};
 use crate::task_executor::{as_std, get_table_importer, step_err, StepImporter};
 use crate::{plain, Error};
 
@@ -88,7 +88,7 @@ impl ConflictResolutionStepExecutor {
     ) -> Result<(), Error> {
         let ti = self.table_importer.get()?;
         let mut step_meta: ConflictResolutionStepMeta = proto::unmarshal(&subtask.meta)?;
-        step_meta.read_external(ctx, obj_store.as_ref())?;
+        step_meta.read_json_from_external_storage(ctx, obj_store.as_ref())?;
         let concurrency = self.get_resource().cpu.capacity().max(1) as usize;
         for (kv_group, ci) in step_meta.infos.infos() {
             let mut result = self.resolve_conflicts_of_kv_group(ctx, &ti, obj_store, concurrency, kv_group, ci);

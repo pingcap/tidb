@@ -32,7 +32,7 @@ use tidb_objstore_recording::AccessStats;
 use crate::metrics::METRICS_MANAGER;
 use crate::planner::build_controller_for_plan;
 use crate::proto::{
-    self, allocator_type_code, Checksum, ImportStepMeta, MergeSortStepMeta, PostProcessStepMeta, TaskMeta, WriteIngestStepMeta,
+    BaseExternalMeta as _, self, allocator_type_code, Checksum, ImportStepMeta, MergeSortStepMeta, PostProcessStepMeta, TaskMeta, WriteIngestStepMeta,
 };
 use crate::{plain, Error};
 
@@ -336,7 +336,7 @@ impl ImportStepExecutor {
             None
         };
         if let Some(recorded) = &recorded {
-            meta.read_external(ctx, recorded.store.as_ref())?;
+            meta.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         }
         let chunks = meta.chunks.take().unwrap_or_default();
         logger.info("start processing chunks", &[Field::new("chunkCount", Value::I64(chunks.len() as i64))]);
@@ -503,7 +503,7 @@ impl ImportStepExecutor {
         // With global sort, the external fields go to external storage.
         if let Some(store) = shared.global_sort_store {
             meta.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
-            meta.write_external(ctx, store.as_ref())?;
+            meta.write_json_to_external_storage(ctx, store.as_ref())?;
         }
         subtask.meta = meta.marshal();
         Ok(())
@@ -919,7 +919,7 @@ impl MergeSortStepExecutor {
             &self.summary,
             self.get_meter_recorder(),
         )?;
-        sm.read_external(ctx, recorded.store.as_ref())?;
+        sm.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         let logger = self.logger.with_fields(&[
             Field::new("subtask-id", Value::I64(subtask.base.id)),
             Field::string("kv-group", &*sm.kv_group),
@@ -975,7 +975,7 @@ impl MergeSortStepExecutor {
         meta.recorded_conflict_kv_count = sorted.conflict_info.count;
         meta.sorted_kv_meta = sorted;
         meta.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
-        meta.write_external(ctx, store.as_ref())?;
+        meta.write_json_to_external_storage(ctx, store.as_ref())?;
         subtask.meta = meta.marshal();
         Ok(())
     }
@@ -1043,7 +1043,7 @@ impl WriteAndIngestStepExecutor {
             &self.summary,
             self.get_meter_recorder(),
         )?;
-        sm.read_external(ctx, recorded.store.as_ref())?;
+        sm.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         let logger = self.logger.with_fields(&[
             Field::new("subtask-id", Value::I64(subtask.base.id)),
             Field::string("kv-group", &*sm.kv_group),
@@ -1140,7 +1140,7 @@ impl WriteAndIngestStepExecutor {
         meta.recorded_conflict_kv_count = conflict_info.count;
         meta.sorted_kv_meta.conflict_info = conflict_info;
         meta.external_path = tidb_ingestor_globalsort::subtask_meta_path(self.task_id, subtask.base.id);
-        meta.write_external(ctx, store.as_ref())?;
+        meta.write_json_to_external_storage(ctx, store.as_ref())?;
         subtask.meta = meta.marshal();
         Ok(())
     }

@@ -23,7 +23,7 @@ use tidb_variable::table_delta::TableDelta;
 
 use crate::metrics::METRICS_MANAGER;
 use crate::planner::{get_step_of_encode, LogicalPlan};
-use crate::proto::{CollectConflictsStepMeta, TaskMeta};
+use crate::proto::{BaseExternalMeta as _, CollectConflictsStepMeta, TaskMeta};
 use crate::{plain, Error};
 
 /// Go `warningIndexCount`: importing into a table with more indexes is known
@@ -203,7 +203,7 @@ fn write_prepared_chunk_map(
         external_path: tidb_ingestor_globalsort::prepared_meta_path(task_id),
         chunk_map: Some(chunk_map),
     };
-    let result = meta.write_external(ctx, store.as_ref());
+    let result = meta.write_json_to_external_storage(ctx, store.as_ref());
     store.close();
     result.map(|()| meta.external_path)
 }

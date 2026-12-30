@@ -4,6 +4,7 @@
 //! `pkg/executor/import_into_query_test.go`: the SELECT of IMPORT INTO ...
 //! FROM SELECT captured on the submitter and run on a worker session.
 
+use tidb_dxf_importinto::proto::BaseExternalMeta as _;
 use super::sql_kit::{exec_all, q, session};
 use super::*;
 use tidb_executor_importer::chunk_process::QueryChunk;
@@ -459,7 +460,7 @@ fn new_query_subtask(sort_store: &dyn tidb_objstore::storeapi::Storage, id: i64)
         &tidb_dxf::step_2_str(&tidb_dxf::IMPORT_INTO, tidb_dxf::IMPORT_STEP_QUERY),
         id as usize,
     );
-    input.write_external(&ctx, sort_store).unwrap();
+    input.write_json_to_external_storage(&ctx, sort_store).unwrap();
     tidb_dxf::Subtask {
         base: tidb_dxf::SubtaskBase { id, task_id: QUERY_STEP_TASK_ID, ..Default::default() },
         meta: input.marshal(),
@@ -475,7 +476,7 @@ fn query_step_output(
     let mut output: tidb_dxf_importinto::proto::ImportStepMeta =
         tidb_dxf_importinto::proto::unmarshal(&subtask.meta).unwrap();
     assert_eq!(output.external_path, tidb_ingestor_globalsort::subtask_meta_path(QUERY_STEP_TASK_ID, subtask.base.id));
-    output.read_external(&tidb_gocontext::Context::background(), sort_store).unwrap();
+    output.read_json_from_external_storage(&tidb_gocontext::Context::background(), sort_store).unwrap();
     output
 }
 

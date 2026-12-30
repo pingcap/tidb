@@ -193,7 +193,7 @@ fn is_zero(v: &u64) -> bool {
 
 /// A struct's JSON fields in Go field order, each marked when Go tags it
 /// `external:"true"`: Go `globalsort.BaseExternalMeta`'s two encodings.
-struct GoFields(Vec<(&'static str, String, bool)>);
+pub struct GoFields(Vec<(&'static str, String, bool)>);
 
 impl GoFields {
     fn new() -> Self {
@@ -253,17 +253,51 @@ impl<V: serde::Serialize> serde::Serialize for GoIntMap<'_, V> {
     }
 }
 
-/// The meta decoded from its external fields, `None` when it has none.
-fn read_external_fields<T: serde::de::DeserializeOwned>(
-    ctx: &tidb_gocontext::Context,
-    store: &dyn tidb_objstore::storeapi::Storage,
-    path: &str,
-) -> Result<Option<T>, Error> {
-    let data = tidb_ingestor_globalsort::read_json_from_external_storage(ctx, store, path).map_err(|e| plain(e.to_string()))?;
-    data.map(|data| unmarshal(&data)).transpose()
+/// Go `globalsort.BaseExternalMeta`, which every step's meta embeds: the
+/// fields tagged `external:"true"` go to the file at `ExternalPath`, when the
+/// meta has one, and the others stay in the subtask's row.
+pub trait BaseExternalMeta {
+    /// Go `ExternalPath`.
+    fn external_path(&self) -> &str;
+
+    /// The meta's JSON fields.
+    fn fields(&self) -> GoFields;
+
+    /// Replaces the external fields by those of `json`.
+    ///
+    /// # Errors
+    /// `json` is not the meta's.
+    fn set_external_fields(&mut self, json: &[u8]) -> Result<(), Error>;
+
+    /// Go `Marshal`.
+    #[must_use]
+    fn marshal(&self) -> Vec<u8> {
+        self.fields().marshal(self.external_path())
+    }
+
+    /// Go `WriteJSONToExternalStorage`.
+    ///
+    /// # Errors
+    /// The file could not be written.
+    fn write_json_to_external_storage(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, self.external_path(), || self.fields().external())
+            .map_err(|e| plain(e.to_string()))
+    }
+
+    /// Go `ReadJSONFromExternalStorage`.
+    ///
+    /// # Errors
+    /// The file could not be read.
+    fn read_json_from_external_storage(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+        match tidb_ingestor_globalsort::read_json_from_external_storage(ctx, store, self.external_path()) {
+            Ok(Some(json)) => self.set_external_fields(&json),
+            Ok(None) => Ok(()),
+            Err(e) => Err(plain(e.to_string())),
+        }
+    }
 }
 
-impl ImportStepMeta {
+impl BaseExternalMeta for ImportStepMeta {
     fn fields(&self) -> GoFields {
         GoFields::new()
             .add("ExternalPath", &self.external_path, false)
@@ -276,29 +310,12 @@ impl ImportStepMeta {
             .add_if(self.recorded_conflict_kv_count != 0, "RecordedConflictKVCount", &self.recorded_conflict_kv_count, false)
     }
 
-    /// Go `Marshal`.
-    #[must_use]
-    pub fn marshal(&self) -> Vec<u8> {
-        self.fields().marshal(&self.external_path)
+    fn external_path(&self) -> &str {
+        &self.external_path
     }
 
-    /// Go `WriteJSONToExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
-            .map_err(|e| plain(e.to_string()))
-    }
-
-    /// Go `ReadJSONFromExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        let Some(ext) = read_external_fields::<Self>(ctx, store, &self.external_path)? else {
-            return Ok(());
-        };
+    fn set_external_fields(&mut self, json: &[u8]) -> Result<(), Error> {
+        let ext: Self = unmarshal(json)?;
         self.chunks = ext.chunks;
         self.sorted_data_meta = ext.sorted_data_meta;
         self.sorted_index_metas = ext.sorted_index_metas;
@@ -336,7 +353,7 @@ fn add_sorted_kv_meta(f: GoFields, m: &SortedKVMeta, external: bool) -> GoFields
         .add("conflict-info", &m.conflict_info, external)
 }
 
-impl MergeSortStepMeta {
+impl BaseExternalMeta for MergeSortStepMeta {
     fn fields(&self) -> GoFields {
         let f = GoFields::new()
             .add("ExternalPath", &self.external_path, false)
@@ -350,29 +367,12 @@ impl MergeSortStepMeta {
         )
     }
 
-    /// Go `Marshal`.
-    #[must_use]
-    pub fn marshal(&self) -> Vec<u8> {
-        self.fields().marshal(&self.external_path)
+    fn external_path(&self) -> &str {
+        &self.external_path
     }
 
-    /// Go `WriteJSONToExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
-            .map_err(|e| plain(e.to_string()))
-    }
-
-    /// Go `ReadJSONFromExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        let Some(ext) = read_external_fields::<Self>(ctx, store, &self.external_path)? else {
-            return Ok(());
-        };
+    fn set_external_fields(&mut self, json: &[u8]) -> Result<(), Error> {
+        let ext: Self = unmarshal(json)?;
         self.data_files = ext.data_files;
         self.sorted_kv_meta = ext.sorted_kv_meta;
         Ok(())
@@ -411,7 +411,7 @@ pub struct WriteIngestStepMeta {
     pub ts: u64,
 }
 
-impl WriteIngestStepMeta {
+impl BaseExternalMeta for WriteIngestStepMeta {
     fn fields(&self) -> GoFields {
         GoFields::new()
             .add("ExternalPath", &self.external_path, false)
@@ -425,29 +425,12 @@ impl WriteIngestStepMeta {
             .add("ts", &self.ts, false)
     }
 
-    /// Go `Marshal`.
-    #[must_use]
-    pub fn marshal(&self) -> Vec<u8> {
-        self.fields().marshal(&self.external_path)
+    fn external_path(&self) -> &str {
+        &self.external_path
     }
 
-    /// Go `WriteJSONToExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
-            .map_err(|e| plain(e.to_string()))
-    }
-
-    /// Go `ReadJSONFromExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        let Some(ext) = read_external_fields::<Self>(ctx, store, &self.external_path)? else {
-            return Ok(());
-        };
+    fn set_external_fields(&mut self, json: &[u8]) -> Result<(), Error> {
+        let ext: Self = unmarshal(json)?;
         self.sorted_kv_meta = ext.sorted_kv_meta;
         self.data_files = ext.data_files;
         self.stat_files = ext.stat_files;
@@ -521,7 +504,7 @@ pub struct CollectConflictsStepMeta {
     pub too_many_conflicts_from_index: bool,
 }
 
-impl CollectConflictsStepMeta {
+impl BaseExternalMeta for CollectConflictsStepMeta {
     fn fields(&self) -> GoFields {
         let filenames = self.conflicted_row_filenames.as_deref().unwrap_or_default();
         GoFields::new()
@@ -535,29 +518,12 @@ impl CollectConflictsStepMeta {
             .add_if(self.too_many_conflicts_from_index, "too-many-conflicts-from-index", &true, false)
     }
 
-    /// Go `Marshal`.
-    #[must_use]
-    pub fn marshal(&self) -> Vec<u8> {
-        self.fields().marshal(&self.external_path)
+    fn external_path(&self) -> &str {
+        &self.external_path
     }
 
-    /// Go `WriteJSONToExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
-            .map_err(|e| plain(e.to_string()))
-    }
-
-    /// Go `ReadJSONFromExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        let Some(ext) = read_external_fields::<Self>(ctx, store, &self.external_path)? else {
-            return Ok(());
-        };
+    fn set_external_fields(&mut self, json: &[u8]) -> Result<(), Error> {
+        let ext: Self = unmarshal(json)?;
         self.infos = ext.infos;
         Ok(())
     }
@@ -573,7 +539,7 @@ pub struct PreparedMeta {
     pub chunk_map: Option<BTreeMap<i32, Vec<Chunk>>>,
 }
 
-impl PreparedMeta {
+impl BaseExternalMeta for PreparedMeta {
     fn fields(&self) -> GoFields {
         let chunk_map = self.chunk_map.as_ref().map(|m| m.iter().map(|(k, v)| (i64::from(*k), v.clone())).collect());
         GoFields::new().add("ExternalPath", &self.external_path, false).add_if(
@@ -584,31 +550,12 @@ impl PreparedMeta {
         )
     }
 
-    /// Go `Marshal`.
-    #[must_use]
-    pub fn marshal(&self) -> Vec<u8> {
-        self.fields().marshal(&self.external_path)
+    fn external_path(&self) -> &str {
+        &self.external_path
     }
 
-    /// Go `WriteJSONToExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
-            .map_err(|e| plain(e.to_string()))
-    }
-
-    /// Go `ReadJSONFromExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        if self.external_path.is_empty() {
-            return Ok(());
-        }
-        let data = store.read_file(ctx, &self.external_path).map_err(|e| plain(e.to_string()))?;
-        let v: Value = serde_json::from_slice(&data).map_err(|e| plain(e.to_string()))?;
+    fn set_external_fields(&mut self, json: &[u8]) -> Result<(), Error> {
+        let v: Value = serde_json::from_slice(json).map_err(|e| plain(e.to_string()))?;
         self.chunk_map = parse_chunk_map(v.get("chunk_map"))?;
         Ok(())
     }
@@ -625,34 +572,17 @@ pub struct ConflictResolutionStepMeta {
     pub infos: KVGroupConflictInfos,
 }
 
-impl ConflictResolutionStepMeta {
+impl BaseExternalMeta for ConflictResolutionStepMeta {
     fn fields(&self) -> GoFields {
         GoFields::new().add("ExternalPath", &self.external_path, false).add("infos", &self.infos, true)
     }
 
-    /// Go `Marshal`.
-    #[must_use]
-    pub fn marshal(&self) -> Vec<u8> {
-        self.fields().marshal(&self.external_path)
+    fn external_path(&self) -> &str {
+        &self.external_path
     }
 
-    /// Go `WriteJSONToExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
-            .map_err(|e| plain(e.to_string()))
-    }
-
-    /// Go `ReadJSONFromExternalStorage`.
-    ///
-    /// # Errors
-    /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        let Some(ext) = read_external_fields::<Self>(ctx, store, &self.external_path)? else {
-            return Ok(());
-        };
+    fn set_external_fields(&mut self, json: &[u8]) -> Result<(), Error> {
+        let ext: Self = unmarshal(json)?;
         self.infos = ext.infos;
         Ok(())
     }
@@ -743,7 +673,7 @@ mod tests {
                         if path.is_empty() {
                             return (m.marshal(), None);
                         }
-                        m.write_external(ctx, store).unwrap();
+                        m.write_json_to_external_storage(ctx, store).unwrap();
                         (m.marshal(), Some(tidb_objstore::storeapi::Storage::read_file(store, ctx, path).unwrap()))
                     }),
                 ));
@@ -824,10 +754,10 @@ mod tests {
             ts: 42,
             ..WriteIngestStepMeta::default()
         };
-        m.write_external(&ctx, &store).unwrap();
+        m.write_json_to_external_storage(&ctx, &store).unwrap();
         let mut back: WriteIngestStepMeta = unmarshal(&m.marshal()).unwrap();
         assert_eq!(back.data_files, None);
-        back.read_external(&ctx, &store).unwrap();
+        back.read_json_from_external_storage(&ctx, &store).unwrap();
         assert_eq!(back, m);
     }
 
@@ -866,11 +796,11 @@ mod tests {
             assert_eq!(String::from_utf8(m.marshal()).unwrap(), rec["internal"].as_str().unwrap(), "{name} internal");
             let dir = tempfile::tempdir().unwrap();
             let store = tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap();
-            m.write_external(&ctx, &store).unwrap();
+            m.write_json_to_external_storage(&ctx, &store).unwrap();
             let file = std::fs::read_to_string(dir.path().join(&m.external_path)).unwrap();
             assert_eq!(file, rec["external"].as_str().unwrap(), "{name} external");
             let mut back = PreparedMeta { external_path: m.external_path.clone(), ..PreparedMeta::default() };
-            back.read_external(&ctx, &store).unwrap();
+            back.read_json_from_external_storage(&ctx, &store).unwrap();
             assert_eq!(back.chunk_map.unwrap_or_default(), m.chunk_map.clone().unwrap_or_default(), "{name}");
         }
     }

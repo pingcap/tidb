@@ -26,7 +26,7 @@ use tidb_ingestor_simplesst::KVPair;
 use tidb_log::{Field, Logger, Value};
 
 use crate::conflict_resolution::{conflict_collector, create_encoders, kv_store};
-use crate::proto::{self, CollectConflictsStepMeta, Checksum, TaskMeta};
+use crate::proto::{self, BaseExternalMeta as _, CollectConflictsStepMeta, Checksum, TaskMeta};
 use crate::task_executor::{as_std, get_table_importer, step_err, StepImporter};
 use crate::{plain, Error};
 
@@ -81,7 +81,7 @@ impl CollectConflictsStepExecutor {
             self.get_meter_recorder(),
         )?;
         let mut st_meta: CollectConflictsStepMeta = proto::unmarshal(&subtask.meta)?;
-        st_meta.read_external(ctx, recorded.store.as_ref())?;
+        st_meta.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         let res = self.get_resource();
         let mut state = reset_for_new_subtask(&self.logger, subtask.base.id, &res, ti.get_key_space());
         let concurrency = res.cpu.capacity().max(1) as usize;
