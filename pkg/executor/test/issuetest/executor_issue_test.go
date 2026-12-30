@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/log"
 	_ "github.com/pingcap/tidb/pkg/autoid_service"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/executor"
@@ -38,6 +39,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestIssue24210(t *testing.T) {
@@ -838,4 +841,38 @@ func TestIssue66753(t *testing.T) {
 		Check(testkit.Rows("2026-03-05 22:00:00"))
 	tk.MustQuery("SELECT v, updated_at, updated_hour FROM t_tz_idx IGNORE INDEX(idx_v2) WHERE id = 1").
 		Check(testkit.Rows("3 2026-03-05 22:35:40.500 2026-03-05 22:00:00"))
+}
+
+func TestIssue75488(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (a int, b int)")
+	tk.MustExec("create table t2 (a int, b int)")
+	tk.MustExec("insert into t1 values (1, 1), (2, 2), (3, 3)")
+	tk.MustExec("insert into t2 values (1, 1), (2, 2), (3, 3)")
+	// The plan is Projection -> Apply, and the inner side of the Apply has a parallel Projection.
+	sql := "select /*+ hash_agg() */ t1.a, (select /*+ no_decorrelate() */ sum(t2.b * t1.b) from t2 where t2.a > t1.a) from t1"
+	tk.MustQuery(sql).Sort().Check(testkit.Rows("1 5", "2 6", "3 <nil>"))
+
+	core, recorded := observer.New(zap.ErrorLevel)
+	restoreLog := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.ErrorLevel)})
+	defer restoreLog()
+
+	// The failpoint lets the top Projection and the inner Projection of the first outer
+	// row open. For the second outer row the inner Projection's Open returns before it
+	// resets its own state.
+	fp := "github.com/pingcap/tidb/pkg/executor/mockProjectionExecBaseExecutorOpenReturnedError"
+	require.NoError(t, failpoint.Enable(fp, `2*return(false)->return(true)`))
+	err := tk.QueryToErr(sql)
+	require.NoError(t, failpoint.Disable(fp))
+	require.EqualError(t, err, "mock ProjectionExec.baseExecutor.Open returned error")
+	// Closing the Projection again must not panic by closing finishCh twice.
+	for _, entry := range recorded.All() {
+		for _, field := range entry.Context {
+			if field.Key == "error" {
+				require.NotContains(t, fmt.Sprint(field.Interface), "close of closed channel", entry.Message)
+			}
+		}
+	}
 }
