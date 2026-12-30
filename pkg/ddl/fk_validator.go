@@ -156,6 +156,14 @@ type fkOpRecover struct {
 	snap   meta.Reader
 }
 
+// Single-table checks fail early. The owner also checks the published table transition.
+type fkOpModifyCol struct {
+	schema string
+	tbl    *model.TableInfo
+	oldCol *model.ColumnInfo
+	newCol *model.ColumnInfo
+}
+
 type fkOpDropCol struct {
 	schema string
 	tbl    *model.TableInfo
@@ -169,16 +177,26 @@ type fkOpDropIdx struct {
 	projectCols func([]ast.CIStr)
 }
 
-func (fkOpAdd) isFKOp()     {}
-func (fkOpDrop) isFKOp()    {}
-func (fkOpIsolate) isFKOp() {}
-func (fkOpRecover) isFKOp() {}
-func (fkOpDropCol) isFKOp() {}
-func (fkOpDropIdx) isFKOp() {}
+type fkOpTransition struct {
+	schema string
+	oldTbl *model.TableInfo
+	newTbl *model.TableInfo
+}
+
+func (fkOpTransition) isFKOp() {}
+func (fkOpAdd) isFKOp()        {}
+func (fkOpDrop) isFKOp()       {}
+func (fkOpIsolate) isFKOp()    {}
+func (fkOpRecover) isFKOp()    {}
+func (fkOpModifyCol) isFKOp()  {}
+func (fkOpDropCol) isFKOp()    {}
+func (fkOpDropIdx) isFKOp()    {}
 
 func (v fkValidator) validate(op fkOp) error {
 	var err error
 	switch op := op.(type) {
+	case fkOpTransition:
+		err = v.validateTableTransition(op)
 	case fkOpAdd:
 		err = v.validateAdd(op)
 	case fkOpDrop:
@@ -187,6 +205,8 @@ func (v fkValidator) validate(op fkOp) error {
 		err = v.validateLifecycle(op.schema, op.tbl, op.action)
 	case fkOpRecover:
 		err = v.validateRecovery(op.schema, op.info, op.snap)
+	case fkOpModifyCol:
+		err = v.validateColumnChange(op.schema, op.tbl, op.oldCol, op.newCol)
 	case fkOpDropCol:
 		err = v.validateDropColumn(op.schema, op.tbl, op.col)
 	case fkOpDropIdx:
@@ -381,8 +401,7 @@ func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.
 		if col == nil {
 			return dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(fkInfo.Cols[i])
 		}
-		if col.GetType() != refCol.GetType() || mysql.HasUnsignedFlag(col.GetFlag()) != mysql.HasUnsignedFlag(refCol.GetFlag()) ||
-			col.GetCharset() != refCol.GetCharset() || col.GetCollate() != refCol.GetCollate() {
+		if !compatibleFKTypes(col, refCol) {
 			return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(col.Name, refCol.Name, fkInfo.Name)
 		}
 	}
@@ -390,6 +409,225 @@ func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.
 		return infoschema.ErrForeignKeyNoIndexInParent.GenWithStackByArgs(fkInfo.Name, fkInfo.RefTable)
 	}
 	return nil
+}
+
+func validateTableFKTransition(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo) error {
+	if tblInfo.State != model.StatePublic || job.IsRollingback() ||
+		job.Type == model.ActionRefreshMeta || job.Type == model.ActionRepairTable {
+		return nil
+	}
+	is, err := ownerFKInfoSchema(jobCtx)
+	if err != nil {
+		return err
+	}
+	oldTbl, ok := is.TableInfoByID(tblInfo.ID)
+	if !ok {
+		return nil
+	}
+	return validateFK(is, job, fkOpTransition{
+		schema: job.SchemaName,
+		oldTbl: oldTbl,
+		newTbl: tblInfo,
+	})
+}
+
+// validateTableTransition checks only newly broken invariants. Later DDL steps can
+// legitimately see columns and indexes that have already left StatePublic.
+func (v fkValidator) validateTableTransition(op fkOpTransition) error {
+	schema, oldTbl, newTbl := op.schema, op.oldTbl, op.newTbl
+	// The snapshot still indexes incoming references by the original table name.
+	edges, err := v.liveTableEdges(schema, oldTbl.Name.L, newTbl.ForeignKeys)
+	if err != nil {
+		return err
+	}
+	if len(edges) == 0 {
+		return nil
+	}
+	if oldTbl.GetPartitionInfo() == nil && newTbl.GetPartitionInfo() != nil {
+		return infoschema.ErrForeignKeyOnPartitioned
+	}
+	if oldTbl.TTLInfo == nil && newTbl.TTLInfo != nil &&
+		slices.ContainsFunc(edges, func(e fkEdge) bool {
+			return e.child != nil
+		}) {
+		return dbterror.ErrUnsupportedTTLReferencedByFK
+	}
+	if !vardef.EnableForeignKey.Load() {
+		return nil
+	}
+
+	match := fkIndexMatchForJob(v.job)
+	var checked map[int64]bool
+	for _, edge := range edges {
+		oldNames, newNames := edge.cols, edge.cols
+		renamed := false
+		for i, name := range edge.cols {
+			oldCol, newCol := transitionColumns(oldTbl, newTbl, name, edge.outgoing != nil)
+			if oldCol == nil || oldCol.State != model.StatePublic {
+				continue
+			}
+			if newCol == nil || newCol.State != model.StatePublic {
+				if edge.child != nil {
+					return dbterror.ErrFkColumnCannotDropChild.GenWithStackByArgs(
+						name.L, edge.name, edge.child.ChildTable,
+					)
+				}
+				return dbterror.ErrFkColumnCannotDrop.GenWithStackByArgs(name.L, edge.name)
+			}
+			if oldCol.Name.L != newCol.Name.L {
+				if !renamed {
+					oldNames, newNames = slices.Clone(edge.cols), slices.Clone(edge.cols)
+					renamed = true
+				}
+				oldNames[i], newNames[i] = oldCol.Name, newCol.Name
+			}
+			if checked[oldCol.ID] || (sameFKColumnType(oldCol, newCol) &&
+				mysql.HasNotNullFlag(oldCol.GetFlag()) == mysql.HasNotNullFlag(newCol.GetFlag())) {
+				continue
+			}
+			if checked == nil {
+				checked = make(map[int64]bool)
+			}
+			checked[oldCol.ID] = true
+			if err := v.validateColumnEdges(edges, oldCol, newCol, newCol.Name, op); err != nil {
+				return err
+			}
+		}
+		if !hasSupportingIndex(newTbl, newTbl.Indices, newNames, match) {
+			for _, idx := range oldTbl.Indices {
+				if idx.State == model.StatePublic && model.IsIndexPrefixCoveredForForeignKey(oldTbl, idx, oldNames...) {
+					return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(idx.Name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Outgoing constraints already use the new name. Incoming references still use
+// the old name. During a row reorg swap the non-public column in each snapshot
+// points to its public counterpart through ChangeStateInfo.
+func transitionColumns(
+	oldTbl, newTbl *model.TableInfo, name ast.CIStr, outgoing bool,
+) (oldCol, newCol *model.ColumnInfo) {
+	if outgoing {
+		newCol = model.FindColumnInfo(newTbl.Columns, name.L)
+		if newCol == nil || newCol.State != model.StatePublic {
+			return model.FindColumnInfo(oldTbl.Columns, name.L), newCol
+		}
+		return publicColumnByID(oldTbl, newCol.ID), newCol
+	}
+	oldCol = model.FindColumnInfo(oldTbl.Columns, name.L)
+	if oldCol == nil || oldCol.State != model.StatePublic {
+		return oldCol, nil
+	}
+	return oldCol, publicColumnByID(newTbl, oldCol.ID)
+}
+
+func publicColumnByID(tbl *model.TableInfo, id int64) *model.ColumnInfo {
+	col := model.FindColumnInfoByID(tbl.Columns, id)
+	if col != nil && col.State != model.StatePublic && col.ChangeStateInfo != nil {
+		offset := col.ChangeStateInfo.DependencyColumnOffset
+		if offset >= 0 && offset < len(tbl.Columns) {
+			return tbl.Columns[offset]
+		}
+	}
+	return col
+}
+
+func sameFKColumnType(a, b *model.ColumnInfo) bool {
+	return compatibleFKTypes(a, b) && a.GetFlen() == b.GetFlen() && a.GetDecimal() == b.GetDecimal()
+}
+
+func (v fkValidator) validateColumnChange(
+	dbName string, tbInfo *model.TableInfo, originalCol, newCol *model.ColumnInfo,
+) error {
+	if !vardef.EnableForeignKey.Load() {
+		return nil
+	}
+	edges, err := v.liveTableEdges(dbName, tbInfo.Name.L, tbInfo.ForeignKeys)
+	if err != nil {
+		return err
+	}
+	return v.validateColumnEdges(edges, originalCol, newCol, originalCol.Name, fkOpTransition{
+		schema: dbName,
+		oldTbl: tbInfo,
+		newTbl: tbInfo,
+	})
+}
+
+// The handler sees the original outgoing names, while publication sees any renames.
+func (v fkValidator) validateColumnEdges(
+	edges []fkEdge, originalCol, newCol *model.ColumnInfo, outgoingName ast.CIStr,
+	op fkOpTransition,
+) error {
+	unchanged := sameFKColumnType(newCol, originalCol)
+	for _, edge := range edges {
+		name := originalCol.Name
+		if edge.outgoing != nil {
+			name = outgoingName
+		}
+		for i, col := range edge.cols {
+			if col.L != name.L {
+				continue
+			}
+			if fk := edge.outgoing; fk != nil && mysql.HasNotNullFlag(newCol.GetFlag()) &&
+				(fk.OnDelete == int(ast.ReferOptionSetNull) ||
+					fk.OnUpdate == int(ast.ReferOptionSetNull)) {
+				return infoschema.ErrForeignKeyColumnNotNull.GenWithStackByArgs(newCol.Name.O, fk.Name)
+			}
+			if unchanged {
+				continue
+			}
+			other, err := v.transitionOppositeColumn(edge, i, op)
+			if err != nil {
+				return err
+			}
+			if other == nil {
+				continue
+			}
+			if !compatibleFKTypes(newCol, other) {
+				child, parent := newCol.Name, other.Name
+				if edge.child != nil {
+					child, parent = other.Name, originalCol.Name
+				}
+				return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(child, parent, edge.name)
+			}
+			if !isAcceptableForeignKeyColumnChange(newCol, originalCol, other) {
+				if ref := edge.child; ref != nil {
+					return dbterror.ErrForeignKeyColumnCannotChangeChild.GenWithStackByArgs(
+						originalCol.Name, edge.name, ref.ChildSchema.L+"."+ref.ChildTable.L,
+					)
+				}
+				return dbterror.ErrForeignKeyColumnCannotChange.GenWithStackByArgs(
+					originalCol.Name, edge.name,
+				)
+			}
+		}
+	}
+	return nil
+}
+
+// Both endpoints of a self-reference may change in one charset conversion.
+func (v fkValidator) transitionOppositeColumn(edge fkEdge, i int, op fkOpTransition) (*model.ColumnInfo, error) {
+	schema, oldTbl, newTbl := op.schema, op.oldTbl, op.newTbl
+	if fk := edge.outgoing; fk != nil && fk.RefSchema.L == schema && fk.RefTable.L == newTbl.Name.L {
+		return model.FindColumnInfo(newTbl.Columns, fk.RefCols[i].L), nil
+	}
+	if ref := edge.child; ref != nil && ref.ChildSchema.L == schema && ref.ChildTable.L == oldTbl.Name.L {
+		fk := model.FindFKInfoByName(newTbl.ForeignKeys, ref.ChildFKName.L)
+		if fk == nil {
+			return nil, nil
+		}
+		return model.FindColumnInfo(newTbl.Columns, fk.Cols[i].L), nil
+	}
+	return v.oppositeColumn(edge, i)
+}
+
+func compatibleFKTypes(a, b *model.ColumnInfo) bool {
+	return a.GetType() == b.GetType() &&
+		mysql.HasUnsignedFlag(a.GetFlag()) == mysql.HasUnsignedFlag(b.GetFlag()) &&
+		a.GetCharset() == b.GetCharset() && a.GetCollate() == b.GetCollate()
 }
 
 func isAcceptableForeignKeyColumnChange(newCol, originalCol, relatedCol *model.ColumnInfo) bool {

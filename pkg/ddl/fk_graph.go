@@ -104,8 +104,9 @@ func (g fkGraph) liveTableEdges(schema, name string, outgoing []*model.FKInfo) (
 	for _, fk := range outgoing {
 		if fk.Version >= model.FKVersion1 {
 			edges = append(edges, fkEdge{
-				cols: fk.Cols,
-				name: fk.Name,
+				cols:     fk.Cols,
+				name:     fk.Name,
+				outgoing: fk,
 			})
 		}
 	}
@@ -128,9 +129,10 @@ func (g fkGraph) liveTableEdges(schema, name string, outgoing []*model.FKInfo) (
 
 // fkEdge describes one local endpoint. A self-reference has both roles.
 type fkEdge struct {
-	cols  []ast.CIStr
-	name  ast.CIStr
-	child *model.ReferredFKInfo
+	cols     []ast.CIStr
+	name     ast.CIStr
+	child    *model.ReferredFKInfo
+	outgoing *model.FKInfo
 }
 
 // References inside the target set, including self-references, do not block the drop.
@@ -218,6 +220,26 @@ func (g fkGraph) relatedTable(schema, table ast.CIStr) (*model.TableInfo, error)
 		return nil, fkLookupError{err}
 	}
 	return tbl, err
+}
+
+// oppositeColumn resolves only the endpoint needed by a column change.
+func (g fkGraph) oppositeColumn(edge fkEdge, i int) (*model.ColumnInfo, error) {
+	if fk := edge.outgoing; fk != nil {
+		parent, err := g.relatedTable(fk.RefSchema, fk.RefTable)
+		if err != nil {
+			return nil, err
+		}
+		col := model.FindColumnInfo(parent.Columns, fk.RefCols[i].L)
+		if col == nil {
+			return nil, infoschema.ErrColumnNotExists.GenWithStackByArgs(fk.RefCols[i].L, parent.Name.L)
+		}
+		return col, nil
+	}
+	child, fk, err := g.childConstraint(edge.child)
+	if err != nil || fk == nil {
+		return nil, err
+	}
+	return model.FindColumnInfo(child.Columns, fk.Cols[i].L), nil
 }
 
 func (g fkGraph) childConstraint(ref *model.ReferredFKInfo) (*model.TableInfo, *model.FKInfo, error) {

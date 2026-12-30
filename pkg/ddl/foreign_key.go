@@ -16,18 +16,14 @@ package ddl
 
 import (
 	"context"
-	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/infoschema"
-	infoschemactx "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 )
@@ -293,130 +289,6 @@ func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName 
 		}
 	}
 
-	return nil
-}
-
-func checkTableHasForeignKeyReferred(is infoschemactx.MetaOnlyInfoSchema, schema, tbl string, ignoreTables []ast.Ident, fkCheck bool) *model.ReferredFKInfo {
-	if !fkCheck {
-		return nil
-	}
-	referredFKs := is.GetTableReferredForeignKeys(schema, tbl)
-	for _, referredFK := range referredFKs {
-		found := false
-		for _, tb := range ignoreTables {
-			if referredFK.ChildSchema.L == tb.Schema.L && referredFK.ChildTable.L == tb.Name.L {
-				found = true
-				break
-			}
-		}
-		if found {
-			continue
-		}
-		if is.TableExists(referredFK.ChildSchema, referredFK.ChildTable) {
-			return referredFK
-		}
-	}
-	return nil
-}
-
-func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo, planner *multiSchemaPlanner) error {
-	// Rollback can remove a staged index that was never available for enforcement.
-	if idxInfo.State != model.StatePublic {
-		return nil
-	}
-	referredFKs := is.GetTableReferredForeignKeys(dbName, tbInfo.Name.L)
-	if len(tbInfo.ForeignKeys) == 0 && len(referredFKs) == 0 {
-		return nil
-	}
-	remainIdxs := make([]*model.IndexInfo, 0, len(tbInfo.Indices))
-	for _, idx := range tbInfo.Indices {
-		if idx.ID == idxInfo.ID {
-			continue
-		}
-		remainIdxs = append(remainIdxs, idx)
-	}
-	checkFn := func(cols []ast.CIStr) error {
-		if !model.IsIndexPrefixCoveredForForeignKey(tbInfo, idxInfo, cols...) {
-			return nil
-		}
-		if tbInfo.PKIsHandle && len(cols) == 1 {
-			refColInfo := model.FindColumnInfo(tbInfo.Columns, cols[0].L)
-			if refColInfo != nil && mysql.HasPriKeyFlag(refColInfo.GetFlag()) {
-				return nil
-			}
-		}
-		for _, index := range remainIdxs {
-			if model.IsIndexPrefixCoveredForForeignKey(tbInfo, index, cols...) {
-				return nil
-			}
-		}
-		return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(idxInfo.Name)
-	}
-	for _, fk := range tbInfo.ForeignKeys {
-		if fk.Version < model.FKVersion1 {
-			continue
-		}
-		err := checkFn(fk.Cols)
-		if err != nil {
-			return err
-		}
-	}
-	for _, referredFK := range referredFKs {
-		cols := referredFK.Cols
-		if planner != nil {
-			cols = slices.Clone(cols)
-			planner.projectForeignKeyColumns(cols)
-		}
-		err := checkFn(cols)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func checkIndexNeededInForeignKeyInOwner(infoCache *infoschema.InfoCache, job *model.Job, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo) error {
-	if !vardef.EnableForeignKey.Load() {
-		return nil
-	}
-	is := infoCache.GetLatest()
-	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo, nil)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return err
-	}
-	return nil
-}
-
-func checkDropColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, colName string) error {
-	for _, fkInfo := range tbInfo.ForeignKeys {
-		for _, col := range fkInfo.Cols {
-			if col.L == colName {
-				return dbterror.ErrFkColumnCannotDrop.GenWithStackByArgs(colName, fkInfo.Name)
-			}
-		}
-	}
-	referredFKs := is.GetTableReferredForeignKeys(dbName, tbInfo.Name.L)
-	for _, referredFK := range referredFKs {
-		for _, col := range referredFK.Cols {
-			if col.L == colName {
-				return dbterror.ErrFkColumnCannotDropChild.GenWithStackByArgs(colName, referredFK.ChildFKName, referredFK.ChildTable)
-			}
-		}
-	}
-	return nil
-}
-
-func checkDropColumnWithForeignKeyConstraintInOwner(infoCache *infoschema.InfoCache, job *model.Job, tbInfo *model.TableInfo, colName string) error {
-	if !vardef.EnableForeignKey.Load() {
-		return nil
-	}
-	is := infoCache.GetLatest()
-	err := checkDropColumnWithForeignKeyConstraint(is, job.SchemaName, tbInfo, colName)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return errors.Trace(err)
-	}
 	return nil
 }
 

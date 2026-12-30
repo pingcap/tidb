@@ -4541,8 +4541,14 @@ func (e *executor) AlterTableTTLInfoOrEnable(ctx sessionctx.Context, ident ast.I
 	var job *model.Job
 	if ttlInfo != nil {
 		tblInfo.TTLInfo = ttlInfo
-		err = checkTTLInfoValid(ident.Schema, tblInfo, is)
-		if err != nil {
+		if err := checkTTLInfoValid(tblInfo); err != nil {
+			return err
+		}
+		if err := validateFK(is, nil, fkOpIsolate{
+			schema: schema.Name.L,
+			tbl:    tblInfo,
+			action: model.ActionAlterTTLInfo,
+		}); err != nil {
 			return err
 		}
 	} else {

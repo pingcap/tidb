@@ -1882,10 +1882,17 @@ func updateVersionAndTableInfo(jobCtx *jobContext, job *model.Job, tblInfo *mode
 		default:
 		}
 	})
-	if shouldUpdateVer && (job.MultiSchemaInfo == nil || !job.MultiSchemaInfo.SkipVersion) {
-		ver, err = updateSchemaVersion(jobCtx, job, multiInfos...)
-		if err != nil {
+	if shouldUpdateVer {
+		// Multi-schema sub-jobs share a schema version, but each can break an FK invariant.
+		failpoint.InjectCall("beforeValidateTableFKTransition", job, tblInfo)
+		if err = validateTableFKTransition(jobCtx, job, tblInfo); err != nil {
 			return 0, errors.Trace(err)
+		}
+		if job.MultiSchemaInfo == nil || !job.MultiSchemaInfo.SkipVersion {
+			ver, err = updateSchemaVersion(jobCtx, job, multiInfos...)
+			if err != nil {
+				return 0, errors.Trace(err)
+			}
 		}
 	}
 

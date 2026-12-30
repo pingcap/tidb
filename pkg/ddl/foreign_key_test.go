@@ -478,6 +478,25 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		return getClonedTableInfoFromDomain(t, "test", table, dom)
 	}
 	const beforeStep = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+	checkRetry := func(t *testing.T, target, evict string, run func()) {
+		t.Helper()
+		ok, v2 := infoschema.IsV2(dom.InfoSchema())
+		require.True(t, ok)
+		var injected, retried atomic.Bool
+		testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+			if job.TableName != target && job.Type != model.ActionCreateTables {
+				return
+			}
+			if injected.CompareAndSwap(false, true) {
+				v2.EvictTable(ast.NewCIStr("test"), ast.NewCIStr(evict))
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError", "1*return(true)")
+			} else if job.Error != nil && strings.Contains(job.Error.Error(), "mockLoadTableInfoError") {
+				retried.Store(true)
+			}
+		})
+		run()
+		require.True(t, retried.Load())
+	}
 	createSetNullPair := func(tk *testkit.TestKit) {
 		tk.MustExec("create table p(id int primary key)")
 		tk.MustExec("create table c(id int, pid int, key(pid), constraint fk foreign key(pid) references p(id) on delete set null)")
@@ -495,6 +514,28 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 			tk.MustExec("create table if not exists p (x int) partition by hash(x) partitions 2")
 		}
 		tk.MustQuery("select id from p").Check(testkit.Rows())
+	})
+	t.Run("AddTTLWithForeignKeyDisabled", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(id int primary key, t timestamp)")
+		tk.MustExec("create table c(id int, pid int, " +
+			"constraint fk foreign key(pid) references p(id))")
+		tk.MustExec("set global tidb_enable_foreign_key=0")
+		defer tk.MustExec("set global tidb_enable_foreign_key=1")
+
+		tk.MustGetDBError("alter table p ttl = `t` + interval 1 day",
+			dbterror.ErrUnsupportedTTLReferencedByFK)
+	})
+
+	t.Run("AddPrimaryKeyWithSetNullForeignKey", func(t *testing.T) {
+		tk := newSession(t)
+		createSetNullPair(tk)
+		tk.MustGetDBError("alter table c modify pid int not null", infoschema.ErrForeignKeyColumnNotNull)
+		tk.MustGetErrCode("alter table c add primary key (pid)", 1830)
+		tbl := tableInfo(t, "c")
+		require.Len(t, tbl.Indices, 1)
+		require.Equal(t, "pid", tbl.Indices[0].Name.L)
+		tk.MustExec("insert into c values (1, null)")
 	})
 
 	createPair := func(tk *testkit.TestKit) {
@@ -645,4 +686,12 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		require.Len(t, indices, 1)
 		require.Equal(t, "unsafe_idx", indices[0].Name.L)
 	})
+	tk := newSession(t)
+	tk.MustExec("create table retry_fk(id int, key(id), a int, key i(a))")
+	tk.MustExec("create table retry_child(pid int,foreign key(pid) references retry_fk(id))")
+	for _, sql := range []string{"rename index i to j", "alter index j invisible", "alter column a set default 2", "shard_row_id_bits=2"} {
+		t.Run(sql, func(t *testing.T) {
+			checkRetry(t, "retry_fk", "retry_child", func() { tk.MustExec("alter table retry_fk " + sql) })
+		})
+	}
 }
