@@ -27,7 +27,6 @@
 //! validator); this crate only knows when to ask and what to do with the
 //! answer: the three client-go call sites, in [`super::coordinator`].
 
-use std::sync::Arc;
 
 /// Go `domain.ErrInfoSchemaChanged` (8028) or `ErrInfoSchemaExpired` (8027).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -56,7 +55,6 @@ pub trait SchemaLeaseChecker: Send + Sync {
     fn check_by_schema_ver(
         &self,
         check_ts: u64,
-        related_physical_table_ids: &[i64],
     ) -> Result<(), SchemaLeaseError>;
 
     /// Go `domain.NewSchemaChecker(validator, schemaVer, nil, true).Check(txnTS)`
@@ -68,43 +66,5 @@ pub trait SchemaLeaseChecker: Send + Sync {
     /// The rendered `ErrInfoSchemaChanged` or `ErrInfoSchemaExpired`.
     fn check_schema_ver(&self, _check_ts: u64, _schema_ver: i64) -> Result<(), SchemaLeaseError> {
         Ok(())
-    }
-
-    /// Go `SetOptionsBeforeCommit` (fd418040e3b): a transaction that skipped
-    /// MDL on some table turns off `kv.EnableAsyncCommit` and `kv.Enable1PC`,
-    /// so standard 2PC re-validates the schema at commit ts after prewrite.
-    fn forces_two_phase_commit(&self) -> bool {
-        false
-    }
-}
-
-/// What one transaction carries to its commit: the session's checker and
-/// the physical tables the transaction wrote (Go `TxnCtx.TableDeltaMap`'s
-/// keys, `base.go:585-596`).
-#[derive(Clone)]
-pub struct SchemaLease {
-    /// The session's checker.
-    pub checker: Arc<dyn SchemaLeaseChecker>,
-    /// The physical table (or partition) IDs the transaction wrote.
-    pub related_physical_table_ids: Vec<i64>,
-}
-
-impl SchemaLease {
-    /// Go `checkSchemaValid` for a transaction that carries a checker.
-    pub fn check(&self, check_ts: u64) -> Result<(), SchemaLeaseError> {
-        self.checker
-            .check_by_schema_ver(check_ts, &self.related_physical_table_ids)
-    }
-}
-
-impl std::fmt::Debug for SchemaLease {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SchemaLease")
-            .field(
-                "related_physical_table_ids",
-                &self.related_physical_table_ids,
-            )
-            .finish_non_exhaustive()
     }
 }

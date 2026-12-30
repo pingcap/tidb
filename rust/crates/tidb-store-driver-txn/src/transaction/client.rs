@@ -544,14 +544,14 @@ impl<S: PdClient> TikvTxn<S> {
             .set_commit_timestamp_upper_bound_check(move |commit_ts| (check.0)(commit_ts));
     }
 
-    /// Attaches the SQL schema validity check to the native commit lifecycle.
-    pub fn set_schema_lease(&mut self, lease: SchemaLease) {
+    /// Go `txn.SetOption(kv.SchemaChecker, checker)`.
+    pub fn set_schema_lease_checker(&mut self, checker: Arc<dyn SchemaLeaseChecker>) {
         self.kv_txn
             .inner_mut()
             .set_schema_version(Arc::new(DriverSchemaVersion));
         self.kv_txn
             .inner_mut()
-            .set_schema_lease_checker(Arc::new(DriverSchemaChecker { lease }));
+            .set_schema_lease_checker(Arc::new(DriverSchemaChecker { checker }));
     }
     /// Go `GetMemDB().SelectValueHistory(key, len(value) != 0)` on this
     /// transaction's buffer, empty without a non-delete value.
@@ -650,7 +650,7 @@ impl tikv_client::transaction::SchemaVersion for DriverSchemaVersion {
     }
 }
 struct DriverSchemaChecker {
-    lease: SchemaLease,
+    checker: Arc<dyn SchemaLeaseChecker>,
 }
 impl tikv_client::transaction::SchemaLeaseChecker for DriverSchemaChecker {
     fn check_by_schema_version(
@@ -659,8 +659,8 @@ impl tikv_client::transaction::SchemaLeaseChecker for DriverSchemaChecker {
         _version: &dyn tikv_client::transaction::SchemaVersion,
     ) -> tikv_client::Result<tikv_client::transaction::RelatedSchemaChange> {
         // Go returns the checker's error itself; the commit's error carries it.
-        self.lease
-            .check(timestamp)
+        self.checker
+            .check_by_schema_ver(timestamp)
             .map_err(|error| tikv_client::Error::External(Box::new(error)))?;
         Ok(tikv_client::transaction::RelatedSchemaChange {
             physical_table_ids: Vec::new(),

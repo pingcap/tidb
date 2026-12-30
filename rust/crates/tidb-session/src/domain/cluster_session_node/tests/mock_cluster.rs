@@ -374,7 +374,6 @@ impl TxnFuture for MockPendingTransaction {
         self.cluster.opened.fetch_add(1, Ordering::AcqRel);
         Ok(Box::new(MockSessionTransaction {
             start_ts: self.start_ts,
-            opened_at: std::time::Instant::now(),
             data: self.data,
             cluster: self.cluster,
             max_ts: false,
@@ -549,17 +548,12 @@ pub(super) struct MockSessionTransaction {
     pub(super) cluster: Arc<MockCluster>,
     pub(super) max_ts: bool,
     pub(super) pessimistic: bool,
-    pub(super) opened_at: std::time::Instant,
     pub(super) commit_hook: Option<CommitHook>,
 }
 
 impl OpenClusterTransaction for MockSessionTransaction {
     fn start_ts(&self) -> u64 {
         self.start_ts
-    }
-
-    fn opened_at(&self) -> std::time::Instant {
-        self.opened_at
     }
 
     fn set_txn_source(&mut self, source: u64) {

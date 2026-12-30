@@ -71,10 +71,6 @@ pub trait OpenClusterTransaction: Send {
     /// refreshes them at every statement until then.
     fn set_activation_options(&self, _options: &mut dyn FnMut() -> SessionTransactionOptions) {}
 
-    /// The wall clock this transaction began at (Go's
-    /// `tidb_session_transaction_duration_seconds` start point).
-    fn opened_at(&self) -> std::time::Instant;
-
     /// Rebinds all subsequent requests to the statement's resolved resource
     /// group while retaining the transaction and its timestamp.
     fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError>;
@@ -96,12 +92,14 @@ pub trait OpenClusterTransaction: Send {
         level: tidb_proto::KvrpcAssertionLevel,
     ) -> Result<(), StorageError>;
 
-    /// Go `SetOptionsBeforeCommit`'s `kv.SchemaChecker` option
-    /// (`base.go:606-615`): the session's schema lease checker, asked at
-    /// commit whether the schema this transaction was planned against is
-    /// still in force. A tier with no validator commits unchecked, as Go
-    /// does without the option.
+    /// Go `txn.SetOption(kv.SchemaChecker, checker)`: the commit asks it
+    /// whether the schema the transaction was planned against is still in
+    /// force.
     fn set_schema_lease_checker(&mut self, _checker: Arc<dyn SchemaLeaseChecker>) {}
+
+    /// Go `txn.SetOption(kv.EnableAsyncCommit, ...)` and
+    /// `SetOption(kv.Enable1PC, ...)`.
+    fn set_commit_protocol(&mut self, _protocol: crate::transaction::CommitProtocol) {}
 
     /// Go `kv.TxnSource`: who writes the transaction, for TiCDC. A tier
     /// without a TiKV client has nobody to tell.

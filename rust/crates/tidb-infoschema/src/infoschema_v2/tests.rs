@@ -1958,3 +1958,26 @@ fn a_table_id_is_resolved_once_per_image() {
     drop(indexes);
     assert!(Arc::ptr_eq(&answered.expect("answered from the pins").expect("filed"), &found));
 }
+
+/// Go `testRetryOnFlashbackInProgress`. Go's third case cancels the ctx,
+/// which the loaders here do not take.
+#[test]
+fn test_retry_on_flashback_in_progress() {
+    let mut attempts = 0;
+    let result = retry_on_flashback_in_progress(|| {
+        attempts += 1;
+        if attempts == 1 {
+            return Err(ClusterCatalogError::Snapshot("region 1 is in flashback progress, FlashbackStartTS is 1".into()));
+        }
+        Ok(attempts)
+    });
+    assert_eq!((result.unwrap(), attempts), (2, 2));
+
+    let mut attempts = 0;
+    let result = retry_on_flashback_in_progress(|| -> Result<(), _> {
+        attempts += 1;
+        Err(ClusterCatalogError::Snapshot("context canceled".into()))
+    });
+    assert!(matches!(result, Err(ClusterCatalogError::Snapshot(message)) if message == "context canceled"));
+    assert_eq!(attempts, 1);
+}

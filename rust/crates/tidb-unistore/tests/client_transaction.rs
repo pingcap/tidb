@@ -329,16 +329,11 @@ fn store_facade_preserves_snapshot_and_commit_timestamps() {
 
 #[test]
 fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
-    use tidb_kv::transaction::{BufferMutation, SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
+    use tidb_kv::transaction::{BufferMutation, SchemaLeaseChecker, SchemaLeaseError};
     struct Changed;
     impl SchemaLeaseChecker for Changed {
-        fn check_by_schema_ver(
-            &self,
-            check_ts: u64,
-            table_ids: &[i64],
-        ) -> Result<(), SchemaLeaseError> {
+        fn check_by_schema_ver(&self, check_ts: u64) -> Result<(), SchemaLeaseError> {
             assert!(check_ts > 0);
-            assert_eq!(table_ids, &[42]);
             Err(SchemaLeaseError {
                 error: tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED
                     .gen_with_stack("schema changed"),
@@ -347,10 +342,7 @@ fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
     }
     let store = Store::new();
     let mut txn = store.facade();
-    txn.set_schema_lease(SchemaLease {
-        checker: Arc::new(Changed),
-        related_physical_table_ids: vec![42],
-    });
+    txn.set_schema_lease_checker(Arc::new(Changed));
     let outcome = txn
         .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"invalid".to_vec()).unwrap()],

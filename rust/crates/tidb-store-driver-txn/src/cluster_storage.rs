@@ -865,25 +865,18 @@ impl MutationBuffer {
             .collect()
     }
 
-    /// Each staged key that has a value, read in place in the MemDB
-    /// (no copy of the keys).
-    pub fn for_each_staged_key(&self, mut visit: impl FnMut(&[u8])) {
+    /// The staged keys that have a value, copied out, without their values.
+    pub fn staged_keys(&self) -> Vec<Key> {
+        let mut keys = Vec::with_capacity(self.len());
         let walked: Result<(), std::convert::Infallible> = self.owned_state().memdb.read(|buffer| {
             buffer.for_each_with_flags(|key, _, value| {
                 if value.is_some() {
-                    visit(key);
+                    keys.push(Key::from_bytes(key.to_vec()));
                 }
                 Ok(())
             })
         });
         let Ok(()) = walked;
-    }
-
-    /// The staged keys that have a value, copied out, without their values.
-    /// The commit reads them in place ([`Self::for_each_staged_key`]).
-    pub fn staged_keys(&self) -> Vec<Key> {
-        let mut keys = Vec::with_capacity(self.len());
-        self.for_each_staged_key(|key| keys.push(Key::from_bytes(key.to_vec())));
         keys
     }
 

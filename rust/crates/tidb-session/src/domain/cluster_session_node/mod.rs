@@ -702,17 +702,11 @@ impl NodeCommitHooks {
 }
 
 impl CommitHooks for NodeCommitHooks {
-    /// Go `SetOptionsBeforeCommit` (`base.go:560-616`): the checker a commit
-    /// carries -- the node's validator and the schema version this
-    /// transaction was planned against (`GetTxnInfoSchema().SchemaMetaVersion()`:
-    /// the version pinned at `BEGIN`, or the autocommit statement's own).
-    /// The physical tables it wrote and the MDL switch are read at commit.
-    ///
     /// Go `RecordSkippedMDL` records each skipped table with its physical
     /// partition IDs, and `SetOptionsBeforeCommit` leaves temporary tables
     /// out of the skipped IDs it validates (fd418040e3b); both are read here
     /// off the transaction's infoschema.
-    fn schema_lease_checker(&self, skipped_mdl_table_ids: &[i64]) -> Option<Arc<dyn SchemaLeaseChecker>> {
+    fn non_temp_skipped_ids(&self, skipped_mdl_table_ids: &[i64]) -> Vec<i64> {
         let mut skipped = Vec::new();
         if !skipped_mdl_table_ids.is_empty() {
             let catalog = self
@@ -735,13 +729,25 @@ impl CommitHooks for NodeCommitHooks {
             skipped.sort_unstable();
             skipped.dedup();
         }
+        skipped
+    }
+
+    /// The checker over the node's validator and the schema version this
+    /// transaction was planned against (`GetTxnInfoSchema().SchemaMetaVersion()`:
+    /// the version pinned at `BEGIN`, or the autocommit statement's own).
+    fn schema_lease_checker(
+        &self,
+        related_table_ids: Vec<i64>,
+        skipped_mdl_table_ids: Vec<i64>,
+    ) -> Option<Arc<dyn SchemaLeaseChecker>> {
         self.shared.schema_validator.as_ref().map(|validator| {
             Arc::new(
                 tidb_domain_core::domain::schema_lease::SessionSchemaLeaseChecker::new(
                     Arc::clone(validator),
                     self.schema_version,
-                )
-                .with_skipped_mdl_table_ids(skipped),
+                    related_table_ids,
+                    skipped_mdl_table_ids,
+                ),
             ) as Arc<dyn SchemaLeaseChecker>
         })
     }
@@ -1676,7 +1682,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
                 return error;
             }
         };
-        let Some(checker) = self.commit_hooks().schema_lease_checker(&[]) else {
+        let Some(checker) = self.commit_hooks().schema_lease_checker(Vec::new(), Vec::new()) else {
             return error;
         };
         match checker.check_schema_ver(start_ts, stmt_schema_ver) {

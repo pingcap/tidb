@@ -711,7 +711,6 @@ impl ClusterTransactions for StepTransactions {
             inner: Arc::clone(&self.inner),
             start_ts: self.start_ts,
             binding: self.binding.clone(),
-            opened_at: std::time::Instant::now(),
         })
     }
 }
@@ -730,7 +729,6 @@ struct StepTransaction {
     inner: Arc<dyn ClusterTransactions>,
     start_ts: u64,
     binding: Option<(u64, tidb_store_driver_txn::cluster_storage::NativeMemDb)>,
-    opened_at: std::time::Instant,
 }
 
 impl tidb_store_driver_txn::open_transaction::OpenClusterTransaction for StepTransaction {
@@ -749,10 +747,6 @@ impl tidb_store_driver_txn::open_transaction::OpenClusterTransaction for StepTra
 
     fn start_ts(&self) -> u64 {
         self.start_ts
-    }
-
-    fn opened_at(&self) -> std::time::Instant {
-        self.opened_at
     }
 
     fn set_resource_group_name(&self, _name: &str) -> Result<(), tidb_kv::storage::StorageError> {

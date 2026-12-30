@@ -82,10 +82,16 @@ impl CommitHooksSource<'_> {
 /// infoschema a write-conflict message is rewritten against
 /// (`tryReplaceWriteConflictError`, `session.go:862`).
 pub trait CommitHooks {
-    /// The schema lease checker this transaction commits under, if the server
-    /// has a validator; `skipped_mdl_table_ids` are the tables the
-    /// transaction skipped MDL on (Go `GetSkippedMDLTableIDs`).
-    fn schema_lease_checker(&self, skipped_mdl_table_ids: &[i64]) -> Option<Arc<dyn SchemaLeaseChecker>>;
+    /// Go `domain.NewSchemaChecker` / `NewSchemaCheckerWithSkippedMDL` of the
+    /// transaction, if the server has a validator.
+    fn schema_lease_checker(
+        &self,
+        related_table_ids: Vec<i64>,
+        skipped_mdl_table_ids: Vec<i64>,
+    ) -> Option<Arc<dyn SchemaLeaseChecker>>;
+    /// Go `SetOptionsBeforeCommit`'s `nonTempSkippedIDs`: the physical IDs of
+    /// the skipped tables, temporary ones left out.
+    fn non_temp_skipped_ids(&self, skipped_mdl_table_ids: &[i64]) -> Vec<i64>;
     /// Go `GetSkippedMDLTableIDs` with `HasReadOnlySkippedMDL`'s markers
     /// (fd418040e3b): the tables this connection's live transaction skipped
     /// MDL on, each with whether a read-only access skipped it.
@@ -202,6 +208,8 @@ enum TxnKind {
 struct EnteredTxn {
     kind: TxnKind,
     provider: Box<dyn TxnContextProvider>,
+    /// Go `TxnCtx.CreateTime`.
+    create_time: std::time::Instant,
 }
 
 /// What the start of a session's transactions takes from the session (Go
@@ -539,6 +547,11 @@ impl TxnManager {
             .map(|entered| entered.provider.txn())
     }
 
+    /// Go `TxnCtx.CreateTime` of the session's transaction.
+    pub(crate) fn create_time(&self) -> Option<std::time::Instant> {
+        self.txn.as_ref().map(|entered| entered.create_time)
+    }
+
     /// The provider of the session's transaction, read-only.
     #[must_use]
     pub fn provider(&self) -> Option<&dyn TxnContextProvider> {
@@ -562,6 +575,7 @@ impl TxnManager {
         self.txn = Some(EnteredTxn {
             kind: TxnKind::Explicit,
             provider: new_provider_with_request(false, pessimistic, isolation, txn),
+            create_time: std::time::Instant::now(),
         });
     }
 
@@ -701,6 +715,7 @@ impl TxnManager {
         self.txn = Some(EnteredTxn {
             kind,
             provider: new_provider_with_request(false, pessimistic, &session.isolation_for_provider(), txn),
+            create_time: std::time::Instant::now(),
         });
     }
 
@@ -725,6 +740,7 @@ impl TxnManager {
         self.txn = Some(EnteredTxn {
             kind: if statement_only { TxnKind::Implicit } else { TxnKind::Stale },
             provider: new_provider_with_request(true, false, "", txn),
+            create_time: std::time::Instant::now(),
         });
     }
 
@@ -1092,7 +1108,8 @@ impl TxnManager {
         let ended = self
             .current()
             .filter(|_| session.current_tso().value() != 0)
-            .map(|txn| EndedTxn { pessimistic: txn.is_pessimistic(), created: txn.opened_at(), start_ts });
+            .zip(self.create_time())
+            .map(|(txn, created)| EndedTxn { pessimistic: txn.is_pessimistic(), created, start_ts });
         let outcome = self.commit_autocommit_txn(session, hooks, &mut commit_trace);
         // Go `doCommit` ends a valid transaction with `ClearDiskFullOpt`.
         if ended.is_some() {
@@ -1151,8 +1168,8 @@ impl TxnManager {
         record_abort_txn_duration(session, pessimistic, created);
     }
 
-    /// Rolls back an autocommit transaction refused before its commit.
-    fn abandon_autocommit_txn(&mut self, session: &mut Session, transaction: Box<dyn OpenClusterTransaction>) {
+    /// Rolls back a transaction refused before its commit.
+    fn abandon_txn(&mut self, session: &mut Session, transaction: Box<dyn OpenClusterTransaction>) {
         self.pin = None;
         self.buffer
             .set_memory_footprint_change_hook(std::sync::Arc::new(|_: u64| {}));
@@ -1210,7 +1227,7 @@ impl TxnManager {
         // Go `doCommit` under `WriteChecker.CommitContext`: the execution was
         // cancelled after its last request.
         if let Some(runaway) = runaway.filter(|runaway| runaway.execution().is_cancelled()) {
-            self.abandon_autocommit_txn(session, transaction);
+            self.abandon_txn(session, transaction);
             return Err(crate::statement_lifecycle::handle_pending_sql_killer_signal(session)
                 .or_else(|| runaway.execution_error().err().map(|error| MysqlError::from_terror(&error)))
                 .unwrap_or_else(|| MysqlError::unknown("context canceled")));
@@ -1225,35 +1242,15 @@ impl TxnManager {
         // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): re-check
         // read-only mode before committing a non-read-only autocommit txn.
         if self.has_pending_writes() && session.is_restricted_by_read_only_mode() {
-            self.abandon_autocommit_txn(session, transaction);
+            self.abandon_txn(session, transaction);
             return Err(
                 tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE),
             );
         }
-        let pipelined = self.buffer.is_pipelined();
-        if !pipelined {
-            let skipped_mdl_table_ids = self.note_skipped_mdl_tables(hooks);
-            if let Some(checker) = hooks.schema_lease_checker(&skipped_mdl_table_ids) {
-                transaction.set_schema_lease_checker(checker);
-            }
-        }
         let renew = session.start_cached_table_renew_lease()?;
-        if pipelined {
-            // Go `SetOptionsBeforeCommit`: a pipelined transaction already
-            // flushed its mutations into the stores, so it takes no option;
-            // the invariants its designed use keeps are checked instead.
-            Self::check_pipelined_before_commit(session, renew.is_some())?;
-        } else {
-            transaction.set_txn_source(Self::txn_source(session)?);
-            if let Some(renew) = &renew {
-                transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
-            }
-            // Go: "If an auto-commit optimistic transaction can retry in
-            // pessimistic mode, do not resolve locks when prewrite": the
-            // retry waits for them, within `innodb_lock_wait_timeout`.
-            if self.could_retry {
-                transaction.set_prewrite_encounter_lock_policy(PrewriteEncounterLockPolicy::NoResolve);
-            }
+        if let Err(error) = self.set_options_before_commit(session, hooks, &mut *transaction, renew.as_ref()) {
+            self.abandon_txn(session, transaction);
+            return Err(error);
         }
         let temporary = session
             .stage_temporary_data_commit(&self.buffer)
@@ -1282,6 +1279,56 @@ impl TxnManager {
         // Go `finishStmt`'s `FinishExecuteStmt` after the commit ran.
         session.finish_txn_fair_locking(true);
         outcome
+    }
+
+    /// Go `SetOptionsBeforeCommit(txn, commitTSChecker)`.
+    fn set_options_before_commit(
+        &mut self,
+        session: &Session,
+        hooks: &dyn CommitHooks,
+        transaction: &mut dyn OpenClusterTransaction,
+        renew: Option<&CachedTableRenewLease>,
+    ) -> Result<(), MysqlError> {
+        // A pipelined transaction already flushed its mutations into the
+        // stores, so it takes no option; the invariants its designed use
+        // keeps are checked instead.
+        if self.buffer.is_pipelined() {
+            return Self::check_pipelined_before_commit(session, renew.is_some());
+        }
+        let skipped = self.note_skipped_mdl_tables(hooks);
+        let skipped = hooks.non_temp_skipped_ids(&skipped);
+        // Go: "Schema change on global temporary tables doesn't affect
+        // transactions."
+        let mut related: Vec<i64> = {
+            let temporary = session.txn_temporary_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let deltas = session.txn_writes.table_delta_map.snapshot();
+            deltas.keys().copied().filter(|id| !temporary.contains_key(id)).collect()
+        };
+        for id in &skipped {
+            if !related.contains(id) {
+                related.push(*id);
+            }
+        }
+        // Go: "transactions that skipped MDL on any table must use standard
+        // 2PC to re-validate schema at commitTS after prewrite".
+        if !skipped.is_empty() {
+            transaction.set_commit_protocol(tidb_store_driver_txn::transaction::CommitProtocol::two_phase_only());
+        }
+        if let Some(checker) = hooks.schema_lease_checker(related, skipped) {
+            transaction.set_schema_lease_checker(checker);
+        }
+        transaction.set_txn_source(Self::txn_source(session)?);
+        if let Some(renew) = renew {
+            transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
+        }
+        // Go: "If an auto-commit optimistic transaction can retry in
+        // pessimistic mode, do not resolve locks when prewrite": the retry
+        // waits for them, within `innodb_lock_wait_timeout`. COMMIT has left
+        // `InTxn` when it reaches here.
+        if self.could_retry && session.is_autocommit() && !transaction.is_pessimistic() {
+            transaction.set_prewrite_encounter_lock_policy(PrewriteEncounterLockPolicy::NoResolve);
+        }
+        Ok(())
     }
 
     /// Go `SetOptionsBeforeCommit`'s `kv.TxnSource`: a session TiCDC writes
@@ -1355,16 +1402,14 @@ impl TxnManager {
         (
             Option<CachedTableRenewLease>,
             Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::storage::StagingHandle)>,
-            u64,
         ),
         MysqlError,
     > {
-        let txn_source = Self::txn_source(session)?;
         let renew = session.start_cached_table_renew_lease()?;
         let temporary = session
             .stage_temporary_data_commit(&self.buffer)
             .map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
-        Ok((renew, temporary, txn_source))
+        Ok((renew, temporary))
     }
 
     fn commit_once(
@@ -1387,8 +1432,8 @@ impl TxnManager {
         }
         // What can refuse the commit before it starts runs while the manager
         // still owns the transaction, so a refusal rolls it back whole.
-        let (renew, temporary, txn_source) = match self.explicit() {
-            None => (None, None, 0),
+        let (renew, temporary) = match self.explicit() {
+            None => (None, None),
             Some(_) => match self.prepare_commit(session) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -1398,11 +1443,9 @@ impl TxnManager {
             },
         };
         session.current_tso().clear();
-        // Read before the transaction's pin releases the connection's
-        // related-table record, where the skipped tables live.
-        let skipped_mdl_table_ids = self.note_skipped_mdl_tables(hooks);
-        self.pin = None;
-        let Some(mut transaction) = self.take_explicit() else {
+        let created = self.create_time();
+        let Some((mut transaction, created)) = self.take_explicit().zip(created) else {
+            self.pin = None;
             self.end_stale();
             if let Some(observer) = session.transaction_observer() {
                 observer.finished();
@@ -1412,10 +1455,13 @@ impl TxnManager {
             debug_assert!(self.buffer.is_empty(), "writes staged outside a transaction");
             return Ok(());
         };
-        if let Some(checker) = hooks.schema_lease_checker(&skipped_mdl_table_ids) {
-            transaction.set_schema_lease_checker(checker);
+        // Before the pin releases the connection's related-table record, where
+        // the skipped tables live.
+        if let Err(error) = self.set_options_before_commit(session, hooks, &mut *transaction, renew.as_ref()) {
+            self.abandon_txn(session, transaction);
+            return Err(error);
         }
-        transaction.set_txn_source(txn_source);
+        self.pin = None;
         let write_details = self.buffer_write_details();
         // Go `session.Commit`'s `recordOnTransactionExecution`
         // (`session.go:897`): the transaction's wall-clock duration since
@@ -1423,16 +1469,12 @@ impl TxnManager {
         // mode and the commit's outcome.
         *commit_trace = CommitTrace::start(session, &*transaction, self.buffer.is_pipelined(), write_details.0);
         let pessimistic = transaction.is_pessimistic();
-        let txn_opened_at = transaction.opened_at();
         // Go `CommitTxn` -> `setLastTxnInfoBeforeTxnEnd`: the start-only
         // record is written before the commit, and the commit hook
         // overwrites it only when a commit really ran.
         let start_ts = transaction.start_ts_if_active();
         if let Some(start_ts) = start_ts {
             session.record_started_txn_info(start_ts);
-        }
-        if let Some(renew) = &renew {
-            transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
         }
         // Go `LazyTxn.Commit`: the commit and its deferred cleanup may
         // release MemDB memory after the session tracker has been killed;
@@ -1458,7 +1500,7 @@ impl TxnManager {
                 session,
                 commit_result.is_err(),
                 session.txn_ctx_statement_count(),
-                EndedTxn { pessimistic, created: txn_opened_at, start_ts: start_ts.unwrap_or(0) },
+                EndedTxn { pessimistic, created, start_ts: start_ts.unwrap_or(0) },
             );
         }
         match commit_result {

@@ -45,24 +45,21 @@ pub struct SessionSchemaLeaseChecker {
     /// transaction skipped, which still need commit-time schema-delta
     /// validation while MDL is enabled.
     skipped_mdl_table_ids: Vec<i64>,
+    /// Go `relatedTableIDs`: the physical tables the transaction wrote or
+    /// locked rows of, and the skipped ones.
+    related_table_ids: Vec<i64>,
 }
 
 impl SessionSchemaLeaseChecker {
-    /// Go `NewSchemaChecker` for a transaction started at `schema_ver`.
-    pub fn new(validator: Arc<SchemaValidator>, schema_ver: i64) -> Self {
-        Self {
-            validator,
-            schema_ver,
-            skipped_mdl_table_ids: Vec::new(),
-        }
-    }
-
-    /// Go `NewSchemaCheckerWithSkippedMDL`: the checker of a transaction that
-    /// skipped MDL on `skipped_mdl_table_ids`.
-    #[must_use]
-    pub fn with_skipped_mdl_table_ids(mut self, skipped_mdl_table_ids: Vec<i64>) -> Self {
-        self.skipped_mdl_table_ids = skipped_mdl_table_ids;
-        self
+    /// Go `NewSchemaChecker` / `NewSchemaCheckerWithSkippedMDL` for a
+    /// transaction planned at `schema_ver`.
+    pub fn new(
+        validator: Arc<SchemaValidator>,
+        schema_ver: i64,
+        related_table_ids: Vec<i64>,
+        skipped_mdl_table_ids: Vec<i64>,
+    ) -> Self {
+        Self { validator, schema_ver, skipped_mdl_table_ids, related_table_ids }
     }
 }
 
@@ -70,31 +67,17 @@ impl SchemaLeaseChecker for SessionSchemaLeaseChecker {
     fn check_by_schema_ver(
         &self,
         check_ts: u64,
-        related_physical_table_ids: &[i64],
     ) -> Result<(), SchemaLeaseError> {
         // Go `needCheckSchemaByDelta = !sessVars.TxnCtx.EnableMDL`, and the
         // validator's own `vardef.IsMDLEnabled()` reading inside `Check` is
         // the same global switch; this node reads it once here for both.
         let mdl_enabled = tidb_vardef::is_mdl_enabled(false);
         self.validator.set_mdl_enabled(mdl_enabled);
-        // Go `SetOptionsBeforeCommit` (fd418040e3b): the written IDs retain
-        // the MDL-skipped ones in case MDL is disabled before the check runs;
-        // while MDL is enabled only the skipped ones are checked, by delta.
-        let mut related = related_physical_table_ids.to_vec();
-        for id in &self.skipped_mdl_table_ids {
-            if !related.contains(id) {
-                related.push(*id);
-            }
-        }
         checked(if self.skipped_mdl_table_ids.is_empty() {
-            SchemaChecker::new(&*self.validator, self.schema_ver, Some(&related), !mdl_enabled)
+            SchemaChecker::new(&*self.validator, self.schema_ver, Some(&self.related_table_ids), !mdl_enabled)
         } else {
-            SchemaChecker::new_with_skipped_mdl(&*self.validator, self.schema_ver, &related, &self.skipped_mdl_table_ids)
+            SchemaChecker::new_with_skipped_mdl(&*self.validator, self.schema_ver, &self.related_table_ids, &self.skipped_mdl_table_ids)
         }, check_ts)
-    }
-
-    fn forces_two_phase_commit(&self) -> bool {
-        !self.skipped_mdl_table_ids.is_empty()
     }
 
     fn check_schema_ver(&self, check_ts: u64, schema_ver: i64) -> Result<(), SchemaLeaseError> {
@@ -150,8 +133,8 @@ mod tests {
         };
         validator.update(ts_at(now), 10, 11, Some(&change));
         tidb_vardef::set_enable_mdl(true);
-        let checker = SessionSchemaLeaseChecker::new(Arc::clone(&validator), 10);
-        assert_eq!(checker.check_by_schema_ver(ts_at(now + 1), &[77]), Ok(()));
+        let checker = SessionSchemaLeaseChecker::new(Arc::clone(&validator), 10, vec![77], Vec::new());
+        assert_eq!(checker.check_by_schema_ver(ts_at(now + 1)), Ok(()));
     }
 
     /// With MDL off, the delta scan decides: a table the transaction wrote
@@ -169,9 +152,9 @@ mod tests {
         };
         validator.update(ts_at(now), 10, 11, Some(&change));
         tidb_vardef::set_enable_mdl(false);
-        let checker = SessionSchemaLeaseChecker::new(Arc::clone(&validator), 10);
+        let checker = SessionSchemaLeaseChecker::new(Arc::clone(&validator), 10, vec![77], Vec::new());
         let error = checker
-            .check_by_schema_ver(ts_at(now + 1), &[77])
+            .check_by_schema_ver(ts_at(now + 1))
             .expect_err("changed table");
         assert_eq!(error.error.code().value(), 8028);
         assert!(
@@ -188,7 +171,8 @@ mod tests {
             error.error.message()
         );
         // A table the change did not touch commits.
-        assert_eq!(checker.check_by_schema_ver(ts_at(now + 1), &[78]), Ok(()));
+        let other = SessionSchemaLeaseChecker::new(Arc::clone(&validator), 10, vec![78], Vec::new());
+        assert_eq!(other.check_by_schema_ver(ts_at(now + 1)), Ok(()));
         tidb_vardef::set_enable_mdl(true);
     }
 
@@ -201,9 +185,9 @@ mod tests {
         let validator = Arc::new(SchemaValidator::new(Duration::from_secs(45)));
         validator.update(ts_at(now_ms()), 0, 10, None);
         validator.stop();
-        let checker = SessionSchemaLeaseChecker::new(Arc::clone(&validator), 10);
+        let checker = SessionSchemaLeaseChecker::new(Arc::clone(&validator), 10, vec![77], Vec::new());
         let error = checker
-            .check_by_schema_ver(ts_at(now_ms()), &[77])
+            .check_by_schema_ver(ts_at(now_ms()))
             .expect_err("stopped");
         assert_eq!(error.error.code().value(), 8027);
         assert!(
@@ -227,10 +211,10 @@ mod tests {
         validator.stop();
         validator.restart(12);
         validator.update(ts_at(now_ms()), 10, 12, None);
-        let checker = SessionSchemaLeaseChecker::new(Arc::clone(&validator), 11);
+        let checker = SessionSchemaLeaseChecker::new(Arc::clone(&validator), 11, vec![77], Vec::new());
         assert_eq!(
             checker
-                .check_by_schema_ver(ts_at(now_ms()), &[77])
+                .check_by_schema_ver(ts_at(now_ms()))
                 .expect_err("below floor")
                 .error
                 .code()

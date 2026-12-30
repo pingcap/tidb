@@ -360,8 +360,8 @@ impl StatementLifecycle<'_> {
                 && self.session.in_transaction()
                 && should_rollback_txn_on_error(error, pessimistic)
             {
-                let ended = self.txn.explicit().map(|txn| (txn.start_ts_if_active().unwrap_or(0), txn.opened_at()));
-                let (start_ts, created) = ended.unwrap_or((0, std::time::Instant::now()));
+                let start_ts = self.txn.explicit().and_then(|txn| txn.start_ts_if_active()).unwrap_or(0);
+                let created = self.txn.create_time().unwrap_or_else(std::time::Instant::now);
                 let txn = tidb_log::Field::new("txn", tidb_log::Value::U64(start_ts));
                 if error.identity == Some(tidb_kv::ERR_SHARED_LOCK_LOST.identity()) {
                     let error = tidb_logutil::zap_error(error.error_string());
@@ -959,8 +959,8 @@ impl StatementLifecycle<'_> {
         if self.session.statement_handles.compile_failed {
             return;
         }
-        if let Some((pessimistic, created)) = self.txn.current().map(|txn| (txn.is_pessimistic(), txn.opened_at())) {
-            self.txn.record_autocommit_abort(self.session, pessimistic, created);
+        if let Some((txn, created)) = self.txn.current().zip(self.txn.create_time()) {
+            self.txn.record_autocommit_abort(self.session, txn.is_pessimistic(), created);
         }
     }
 

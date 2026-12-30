@@ -166,8 +166,7 @@ of this plan.
   into ctx values (R3-5) and the session vars `newLockCtx` reads.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
-  `Commit(ctx)` takes no mutations. Left: `Storage::begin_read_only`
-  (Go `GetSnapshot` returns a `Snapshot`, not a transaction). After R3:
+  `Commit(ctx)` takes no mutations. After R3:
   the reads take Go's `ctx`; the generic
   `kv_api::Snapshot` (associated types, not object-safe) is the Go
   interface the object-safe one should become; `scan` / `scan_regions`

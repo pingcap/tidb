@@ -326,9 +326,6 @@ mod tests {
         fn start_ts(&self) -> u64 {
             10
         }
-        fn opened_at(&self) -> std::time::Instant {
-            std::time::Instant::now()
-        }
         fn set_resource_group_name(&self, _name: &str) -> Result<(), tidb_kv::storage::StorageError> {
             Ok(())
         }

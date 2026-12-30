@@ -63,7 +63,7 @@ use crate::open_transaction::OpenClusterTransaction;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
-use tidb_kv::transaction::{BufferMutation, SchemaLease, SchemaLeaseChecker};
+use tidb_kv::transaction::{BufferMutation, SchemaLeaseChecker};
 use crate::transaction::snapshot::TikvSnapshot;
 use crate::transaction::{TikvStorage, TikvTxn, StoreClient};
 use tidb_kv::Key;
@@ -337,22 +337,10 @@ where
     /// The state the transaction and its statement handles share.
     shared: Arc<TxnShared<S>>,
     start_ts: u64,
-    /// Wall clock of BEGIN, Go's
-    /// `tidb_session_transaction_duration_seconds` start point.
-    opened_at: std::time::Instant,
     /// Whether this is a pessimistic transaction -- decided by the
     /// session's `tidb_txn_mode` at `BEGIN`, Go's `DefTiDBTxnMode`
     /// (pessimistic) being the default.
     pessimistic: bool,
-    /// The session's schema lease checker, carried into the commit together
-    /// with the physical tables the commit writes (Go
-    /// `SetOptionsBeforeCommit`, `base.go:560-616`).
-    schema_lease_checker: Option<Arc<dyn SchemaLeaseChecker>>,
-    /// Go `kv.CommitTSUpperBoundCheck` (`SetOptionsBeforeCommit`).
-    commit_ts_upper_bound_check: Option<crate::session_commit_protocol::CommitTsUpperBoundCheck>,
-    prewrite_encounter_lock_policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
-    /// Go `kv.TxnSource`, 0 when nobody set it.
-    txn_source: u64,
 }
 
 /// What a session transaction shares with its statement handles, in one
@@ -425,14 +413,9 @@ impl<S: StoreClient> SessionTransaction<S> {
             transaction.set_pessimistic(true);
         }
         Box::new(Self {
-            opened_at: std::time::Instant::now(),
             shared: TxnShared::new(Some(transaction)),
             start_ts,
             pessimistic,
-            schema_lease_checker: None,
-            commit_ts_upper_bound_check: None,
-            prewrite_encounter_lock_policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy::default(),
-            txn_source: 0,
         })
     }
 
@@ -500,22 +483,6 @@ impl<S: StoreClient> SessionTransaction<S> {
         buffer: &MutationBuffer,
         extra: Vec<BufferMutation>,
     ) -> Result<u64, MysqlError> {
-        // The staged keys' tables, read in the MemDB where they are: the
-        // keys are not copied out for it.
-        let schema_lease = self.schema_lease_checker.clone().map(|checker| {
-            let mut related_physical_table_ids = Vec::new();
-            let mut note = |key: &[u8]| {
-                let id = tidb_tablecodec::table_key::decode_table_id(key);
-                if id > 0 {
-                    related_physical_table_ids.push(id);
-                }
-            };
-            buffer.for_each_staged_key(&mut note);
-            extra.iter().map(BufferMutation::key).for_each(note);
-            related_physical_table_ids.sort_unstable();
-            related_physical_table_ids.dedup();
-            SchemaLease { checker, related_physical_table_ids }
-        });
         if buffer.is_empty() && extra.is_empty() {
             leave_session_transaction(&mut self.shared.txn()).map_err(storage_sql_error)?;
             return Ok(0);
@@ -524,21 +491,6 @@ impl<S: StoreClient> SessionTransaction<S> {
         // `ErrInvalidTxn`, which `ToTiDBErr` makes `kv.ErrInvalidTxn`.
         let ended = self.shared.txn().take();
         let mut transaction = ended.ok_or_else(|| storage_sql_error(invalid_txn()))?;
-        if let Some(lease) = schema_lease {
-            // Go `SetOptionsBeforeCommit`: a transaction that skipped
-            // MDL commits by standard 2PC.
-            if lease.checker.forces_two_phase_commit() {
-                transaction.set_commit_protocol(crate::transaction::CommitProtocol::two_phase_only());
-            }
-            transaction.set_schema_lease(lease);
-        }
-        transaction.set_prewrite_encounter_lock_policy(self.prewrite_encounter_lock_policy);
-        if let Some(check) = self.commit_ts_upper_bound_check.clone() {
-            transaction.set_commit_ts_upper_bound_check(check);
-        }
-        if self.txn_source != 0 {
-            transaction.set_txn_source(self.txn_source);
-        }
         transaction.set_idx_name_cache(buffer.table_info_cache());
         // The extra writes go into the same MemBuffer, then Go `Commit`.
         transaction
@@ -601,11 +553,6 @@ impl<S: StoreClient> OpenClusterTransaction for SessionTransaction<S> {
         self.shared.with_txn(|transaction| transaction.kv_txn.inner().is_read_only()).unwrap_or(true)
     }
 
-    /// Wall clock of BEGIN (Go's transaction-duration start point).
-    fn opened_at(&self) -> std::time::Instant {
-        self.opened_at
-    }
-
     /// Go `txn.SetOption(kv.ResourceGroupName, name)`: the group of every
     /// later request of the transaction, which each statement refreshes.
     fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
@@ -631,33 +578,35 @@ impl<S: StoreClient> OpenClusterTransaction for SessionTransaction<S> {
             .ok_or_else(invalid_txn)
     }
 
-    /// Binds the session's schema lease checker to this transaction's commit
-    /// (Go `txn.SetOption(kv.SchemaChecker, domain.NewSchemaChecker(...))`,
-    /// `base.go:606-615`). The physical tables the checker is asked about are
-    /// taken from the mutations at commit time.
+    /// See [`TikvTxn::set_schema_lease_checker`].
     fn set_schema_lease_checker(&mut self, checker: Arc<dyn SchemaLeaseChecker>) {
-        self.schema_lease_checker = Some(checker);
+        self.shared.with_txn(|transaction| transaction.set_schema_lease_checker(checker));
     }
 
-    /// Go `txn.SetOption(kv.TxnSource, source)`, applied to the commit.
+    /// See [`TikvTxn::set_commit_protocol`].
+    fn set_commit_protocol(&mut self, protocol: crate::transaction::CommitProtocol) {
+        self.shared.with_txn(|transaction| transaction.set_commit_protocol(protocol));
+    }
+
+    /// See [`TikvTxn::set_txn_source`].
     fn set_txn_source(&mut self, source: u64) {
-        self.txn_source = source;
+        self.shared.with_txn(|transaction| transaction.set_txn_source(source));
     }
 
-    /// Go `SetOptionsBeforeCommit`'s `kv.PrewriteEncounterLockPolicy`.
+    /// See [`TikvTxn::set_prewrite_encounter_lock_policy`].
     fn set_prewrite_encounter_lock_policy(
         &mut self,
         policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
     ) {
-        self.prewrite_encounter_lock_policy = policy;
+        self.shared.with_txn(|transaction| transaction.set_prewrite_encounter_lock_policy(policy));
     }
 
-    /// Go `SetOptionsBeforeCommit`'s `kv.CommitTSUpperBoundCheck`.
+    /// See [`TikvTxn::set_commit_ts_upper_bound_check`].
     fn set_commit_ts_upper_bound_check(
         &mut self,
         check: crate::session_commit_protocol::CommitTsUpperBoundCheck,
     ) {
-        self.commit_ts_upper_bound_check = Some(check);
+        self.shared.with_txn(|transaction| transaction.set_commit_ts_upper_bound_check(check));
     }
 
     /// A read handle onto this transaction, for one statement to bind.
@@ -1150,24 +1099,6 @@ pub fn classify(error: tidb_kv::Error) -> StorageError {
         ));
     }
     StorageError::from_kv_error(error)
-}
-
-/// Go `SetOptionsBeforeCommit` (`base.go:585-596`): the physical table (or
-/// partition) IDs a commit writes, which is what the schema lease check is
-/// asked about. Go reads them off `TxnCtx.TableDeltaMap`, filled per DML
-/// statement with the physical ID of every table written; here the same
-/// set is the table prefix of every mutation key, which is by construction
-/// the physical ID. A key outside the table space (`decode_table_id` answers
-/// `0`) is not a table and is skipped, as Go's map never held it.
-pub fn physical_table_ids(mutations: &[BufferMutation]) -> Vec<i64> {
-    let mut ids: Vec<i64> = mutations
-        .iter()
-        .map(|mutation| tidb_tablecodec::table_key::decode_table_id(mutation.key()))
-        .filter(|id| *id > 0)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
 }
 
 /// Go session's commit error as the SQL error it reports:

@@ -37,7 +37,6 @@ use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
-use std::time::Instant;
 
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
@@ -228,7 +227,6 @@ struct Pending {
     /// checkpoint included, which is the statement's one staging (Go
     /// `LazyTxn.stagingHandle`).
     buffer: Option<MutationBuffer>,
-    checker: Option<Arc<dyn SchemaLeaseChecker>>,
     /// Go `enterFairLockingOnValid`: fair locking was started while the
     /// transaction was pending, for the activation to start.
     enter_fair_locking_on_valid: bool,
@@ -251,7 +249,6 @@ impl Pending {
             resource_group: None,
             assertion_level: None,
             buffer,
-            checker: None,
             enter_fair_locking_on_valid: false,
             failed: None,
             related: None,
@@ -267,7 +264,6 @@ impl Pending {
 
 struct Shared {
     pessimistic: bool,
-    created_at: Instant,
     state: Mutex<Pending>,
 }
 
@@ -317,15 +313,12 @@ impl Shared {
             }
         });
         match opened {
-            Ok(mut transaction) => {
+            Ok(transaction) => {
                 if let Some(buffer) = &state.buffer {
                     transaction.bind_mutation_buffer(buffer);
                 }
                 if std::mem::take(&mut state.enter_fair_locking_on_valid) {
                     transaction.start_fair_locking()?;
-                }
-                if let Some(checker) = &state.checker {
-                    transaction.set_schema_lease_checker(Arc::clone(checker));
                 }
                 Self::replay_statement_settings(state, transaction.as_ref())?;
                 state.open = Some(transaction);
@@ -442,7 +435,6 @@ impl LazyClusterTransaction {
         Self {
             shared: Arc::new(Shared {
                 pessimistic,
-                created_at: Instant::now(),
                 state: Mutex::new(state),
             }),
         }
@@ -570,10 +562,6 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
     }
 
-    fn opened_at(&self) -> Instant {
-        self.shared.created_at
-    }
-
     fn set_activation_resource_group(&self, name: &str) -> Result<(), StorageError> {
         let mut state = self.shared.state();
         if state.open.is_none() {
@@ -607,11 +595,17 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
     }
 
+    /// A transaction never opened commits nothing to check.
     fn set_schema_lease_checker(&mut self, checker: Arc<dyn SchemaLeaseChecker>) {
-        let mut state = self.shared.state();
-        match state.open.as_mut() {
-            Some(transaction) => transaction.set_schema_lease_checker(checker),
-            None => state.checker = Some(checker),
+        if let Some(transaction) = self.shared.state().open.as_mut() {
+            transaction.set_schema_lease_checker(checker);
+        }
+    }
+
+    /// See [`Self::set_schema_lease_checker`].
+    fn set_commit_protocol(&mut self, protocol: tidb_store_driver_txn::transaction::CommitProtocol) {
+        if let Some(transaction) = self.shared.state().open.as_mut() {
+            transaction.set_commit_protocol(protocol);
         }
     }
 

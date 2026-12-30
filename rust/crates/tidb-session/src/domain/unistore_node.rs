@@ -124,47 +124,6 @@ mod transaction_buffer_tests {
     }
 
     #[test]
-    fn bound_session_commit_checks_tables_from_appended_mutations() {
-        use tidb_kv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
-        #[derive(Default)]
-        struct CheckedTables(tidb_goruntime::sync::Mutex<Vec<Vec<i64>>>);
-        impl SchemaLeaseChecker for CheckedTables {
-            fn check_by_schema_ver(&self, _: u64, tables: &[i64]) -> Result<(), SchemaLeaseError> {
-                self.0.lock().unwrap().push(tables.to_vec());
-                Ok(())
-            }
-        }
-        let (_pd, opener) = in_process_write_stack().unwrap();
-        let mut transaction = SessionTransaction::new(
-            opener.begin().unwrap(),
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-            false,
-        );
-        let checked = Arc::new(CheckedTables::default());
-        transaction.set_schema_lease_checker(checked.clone());
-        let buffer = MutationBuffer::new();
-        transaction.bind_mutation_buffer(&buffer);
-        let table_key = |id| {
-            tidb_tablecodec::table_key::encode_row_key_with_handle(
-                id,
-                &tidb_tablecodec::table_key::RecordHandle::Int(1),
-            )
-        };
-        buffer
-            .set(Key::from_bytes(table_key(10)), b"row".to_vec())
-            .unwrap();
-        transaction
-            .commit_with(
-                &buffer,
-                vec![BufferMutation::set(table_key(20), b"row").unwrap()],
-            )
-            .unwrap();
-        let tables = checked.0.lock().unwrap();
-        assert!(!tables.is_empty(), "commit must check the schema lease");
-        assert!(tables.iter().all(|ids| ids == &[10, 20]), "{tables:?}");
-    }
-
-    #[test]
     fn restricted_session_commit_keeps_locks_when_attaching_an_empty_sql_handle() {
         let (_pd, opener) = in_process_write_stack().unwrap();
         let transaction = SessionTransaction::new(

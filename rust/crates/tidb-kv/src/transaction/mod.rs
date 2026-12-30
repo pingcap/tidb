@@ -24,5 +24,5 @@ pub use mutation_plan::MutationPlan;
 pub use pessimistic::{
     LockWaitTime,
 };
-pub use schema_lease::{SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
+pub use schema_lease::{SchemaLeaseChecker, SchemaLeaseError};
 

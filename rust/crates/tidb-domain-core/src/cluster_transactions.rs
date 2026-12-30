@@ -245,7 +245,6 @@ pub trait TxnFuture: Send {
 pub struct MaxTsReadTransaction {
     transactions: Arc<dyn ClusterTransactions>,
     resource_group: Mutex<std::borrow::Cow<'static, str>>,
-    opened_at: std::time::Instant,
 }
 
 impl MaxTsReadTransaction {
@@ -255,7 +254,6 @@ impl MaxTsReadTransaction {
         Self {
             transactions,
             resource_group: Mutex::new(resource_group),
-            opened_at: std::time::Instant::now(),
         }
     }
 }
@@ -269,10 +267,6 @@ impl fmt::Debug for MaxTsReadTransaction {
 impl OpenClusterTransaction for MaxTsReadTransaction {
     fn start_ts(&self) -> u64 {
         u64::MAX
-    }
-
-    fn opened_at(&self) -> std::time::Instant {
-        self.opened_at
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
