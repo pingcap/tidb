@@ -666,9 +666,6 @@ func TestAffinityTableGroupSyntaxUnsupported(t *testing.T) {
 		{"show affinity table groups like 'g%'", "SHOW AFFINITY TABLE GROUPS"},
 		{"show affinity table group status g where single_region = 'NO'", "SHOW AFFINITY TABLE GROUP STATUS"},
 		{"show create affinity table group g", "SHOW CREATE AFFINITY TABLE GROUP"},
-		{"create table t1 (a int) affinity table group = g partition by hash (a) partitions 4", "AFFINITY TABLE GROUP"},
-		{"create table t1 (a int) /*T![affinity_table_group] AFFINITY TABLE GROUP = `g` */ partition by hash (a) partitions 4", "AFFINITY TABLE GROUP"},
-		{"create temporary table t1 (a int) affinity table group 'g'", "AFFINITY TABLE GROUP"},
 		{"alter table t affinity table group = g", "AFFINITY TABLE GROUP"},
 		{"alter table t /*T![affinity_table_group] AFFINITY TABLE GROUP = `g` */", "AFFINITY TABLE GROUP"},
 		{"alter table t comment = 'x' affinity table group = g", "AFFINITY TABLE GROUP"},
@@ -677,7 +674,6 @@ func TestAffinityTableGroupSyntaxUnsupported(t *testing.T) {
 		err := tk.ExecToErr(c.sql)
 		require.EqualError(t, err, plannererrors.ErrNotSupportedYet.GenWithStackByArgs(c.name).Error(), c.sql)
 	}
-	// Rejected statements leave no table behind and no option applied.
-	tk.MustQuery("show tables like 't1'").Check(testkit.Rows())
+	// Rejected statements leave no option applied.
 	tk.MustQuery("select table_comment from information_schema.tables where table_schema = 'test' and table_name = 't'").Check(testkit.Rows("c"))
 }

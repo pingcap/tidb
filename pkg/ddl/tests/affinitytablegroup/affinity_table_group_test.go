@@ -369,6 +369,7 @@ func TestAffinityTableGroupCapability(t *testing.T) {
 		sql string
 	}{
 		{model.ActionCreateAffinityTableGroup, "create affinity table group g2 partitions 1 member_slots = 1"},
+		{model.ActionCreateTable, "create table test.t (a int) affinity table group = g partition by hash (a) partitions 1"},
 		{model.ActionDropAffinityTableGroup, "drop affinity table group g"},
 	} {
 		groups := pd.snapshot()

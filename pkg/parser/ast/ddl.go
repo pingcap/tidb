@@ -3881,6 +3881,9 @@ const (
 	TableAffinityLevelTable = "table"
 	// TableAffinityLevelPartition means partition-level affinity.
 	TableAffinityLevelPartition = "partition"
+	// TableAffinityLevelPartitionGroup means that the table is a member of an
+	// affinity table group. Only the AFFINITY TABLE GROUP option sets it.
+	TableAffinityLevelPartitionGroup = "partition_group"
 )
 
 // NormalizeTableAffinityLevel normalizes the affinity level to lower case and checks if it's valid.

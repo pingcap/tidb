@@ -945,6 +945,11 @@ type SessionVars struct {
 	// InRestrictedSQL indicates if the session is handling restricted SQL execution.
 	InRestrictedSQL bool
 
+	// InTraceStmt indicates if the session is executing the statement of a user
+	// under TRACE. TRACE also sets InRestrictedSQL, but the statement still has to
+	// follow the privileges of the user, see SkipMaskingPolicy.
+	InTraceStmt bool
+
 	// InExplainExplore indicates if this statement is under EXPLAIN EXPLORE.
 	InExplainExplore bool
 
@@ -3392,6 +3397,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.LastTxnInfo = s.LastTxnInfo
 	if s.LastQueryInfo.StartTS != 0 {
 		sessionStates.LastQueryInfo = &s.LastQueryInfo
+		sessionStates.LastQueryInfoErrorChecked = s.LastQueryInfo.ErrMsg != ""
 	}
 	if s.LastDDLInfo.SeqNum != 0 {
 		sessionStates.LastDDLInfo = &s.LastDDLInfo
@@ -3407,6 +3413,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.LastAffectedRows = s.StmtCtx.PrevAffectedRows
 	sessionStates.LastInsertID = s.StmtCtx.PrevLastInsertID
 	sessionStates.Warnings = s.StmtCtx.GetWarnings()
+	sessionStates.WarningsChecked = len(sessionStates.Warnings) != 0
 	return
 }
 
@@ -3427,6 +3434,10 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	s.LastTxnInfo = sessionStates.LastTxnInfo
 	if sessionStates.LastQueryInfo != nil {
 		s.LastQueryInfo = *sessionStates.LastQueryInfo
+		if !sessionStates.LastQueryInfoErrorChecked {
+			// Old snapshots may carry values from a statement that read masked columns.
+			s.LastQueryInfo.ErrMsg = ""
+		}
 	}
 	if sessionStates.LastDDLInfo != nil {
 		s.LastDDLInfo = *sessionStates.LastDDLInfo
@@ -3441,7 +3452,11 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	// Decode StatementContext.
 	s.StmtCtx.PrevAffectedRows = sessionStates.LastAffectedRows
 	s.StmtCtx.PrevLastInsertID = sessionStates.LastInsertID
-	s.StmtCtx.SetWarnings(sessionStates.Warnings)
+	warnings := sessionStates.Warnings
+	if !sessionStates.WarningsChecked {
+		warnings = stmtctx.RedactLegacySessionWarnings(warnings)
+	}
+	s.StmtCtx.SetWarnings(warnings)
 	return
 }
 
@@ -4191,6 +4206,14 @@ func ToTiPBTiFlashPreAggMode(mode string) (tipb.TiFlashPreAggMode, bool) {
 	default:
 		return tipb.TiFlashPreAggMode_ForcePreAgg, false
 	}
+}
+
+// SkipMaskingPolicy indicates whether column masking policies, including their
+// RESTRICT ON settings, do not apply to the current statement. Only internal SQL
+// is exempt. A statement under TRACE is a user statement, although it runs with
+// InRestrictedSQL.
+func (s *SessionVars) SkipMaskingPolicy() bool {
+	return s.InRestrictedSQL && !s.InTraceStmt
 }
 
 // UseLowResolutionTSO indicates whether low resolution tso could be used for execution.
