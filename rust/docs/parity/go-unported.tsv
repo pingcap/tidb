@@ -190,10 +190,11 @@ func	pkg/util/logutil	18
 func	pkg/util/mathutil	1
 func	pkg/util/memory	18
 func	pkg/util/metricsutil	1
-func	pkg/util/mvmap	1
+func	pkg/util/mvmap	3
 func	pkg/util/partialjson	1
 func	pkg/util/plancodec	5
 func	pkg/util/printer	7
+func	pkg/util/queue	1
 func	pkg/util/ranger	3
 func	pkg/util/redact	1
 func	pkg/util/regexpr-router	1
@@ -433,6 +434,7 @@ test	pkg/types	4
 test	pkg/types/parser_driver	1
 test	pkg/util	20
 test	pkg/util/admin	1
+test	pkg/util/arena	2
 test	pkg/util/chunk	13
 test	pkg/util/coldpath	1
 test	pkg/util/collate	1
@@ -457,6 +459,7 @@ test	pkg/util/logutil	1
 test	pkg/util/memory	5
 test	pkg/util/metricsutil	2
 test	pkg/util/mviewutil	1
+test	pkg/util/mvmap	2
 test	pkg/util/paging	1
 test	pkg/util/plancodec	3
 test	pkg/util/printer	2

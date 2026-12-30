@@ -4408,16 +4408,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tidb-arena"
-version = "0.0.0"
-dependencies = [
- "tidb-dev-unify",
- "tidb-jemalloc",
- "yoke",
- "zerocopy",
-]
-
-[[package]]
 name = "tidb-ast"
 version = "0.0.0"
 dependencies = [
@@ -11608,14 +11598,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tidb-mvmap"
-version = "0.0.0"
-dependencies = [
- "tidb-dev-unify",
- "tidb-jemalloc",
-]
-
-[[package]]
 name = "tidb-mvservice"
 version = "0.0.0"
 dependencies = [
@@ -13359,14 +13341,6 @@ dependencies = [
  "tidb-mysql",
  "zlib-rs",
  "zstd",
-]
-
-[[package]]
-name = "tidb-queue"
-version = "0.0.0"
-dependencies = [
- "tidb-dev-unify",
- "tidb-jemalloc",
 ]
 
 [[package]]

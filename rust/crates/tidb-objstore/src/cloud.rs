@@ -543,14 +543,17 @@ impl ObjectBody {
         }
     }
 
-    /// Go `prefetch.NewReader` over the body when `prefetch_size > 0`.
+    /// Go `s3ObjectReader.setReader`: `prefetch.NewReader` over the body when
+    /// `prefetch_size > 0`.
     fn prefetched(&self, prefetch_size: usize) -> Option<tidb_prefetch::PrefetchReader> {
         let body = self.at(self.pos, self.end);
         (prefetch_size > 0 && self.pos < self.end)
             .then(|| tidb_prefetch::new_reader(body, self.end - self.pos, prefetch_size, || Ok(())))
     }
 
-    /// The next piece of the body; an empty one at its end.
+    /// The next piece of the body; an empty one at its end. A body that broke
+    /// off is asked for again from `pos`, as Go `azblobObjectReader.reopenReader`
+    /// and `s3ObjectReader.Read` do.
     async fn next(&mut self) -> opendal::Result<opendal::Buffer> {
         let mut retry_cnt = 0;
         loop {
