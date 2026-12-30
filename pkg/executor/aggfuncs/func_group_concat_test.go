@@ -49,6 +49,48 @@ func TestGroupConcat(t *testing.T) {
 	test2.orderBy = true
 	testMultiArgsAggFunc(t, ctx, test2)
 
+	// GROUP_CONCAT ... ORDER BY on an ENUM column should sort by the enum index,
+	// consistent with a plain ORDER BY, instead of by the element name.
+	elems := []string{"b", "a", "C"}
+	enumTp := types.NewFieldType(mysql.TypeEnum)
+	enumTp.SetElems(elems)
+	enumTp.SetCollate("utf8mb4_general_ci")
+	testMultiArgsAggFunc(t, ctx, multiArgsAggTest{
+		dataTypes: []*types.FieldType{enumTp},
+		retType:   types.NewFieldType(mysql.TypeString),
+		numRows:   len(elems),
+		dataGens: []func(i int) types.Datum{
+			func(i int) types.Datum {
+				e, err := types.ParseEnumValue(elems, uint64(i+1))
+				require.NoError(t, err)
+				return types.NewCollateMysqlEnumDatum(e, enumTp.GetCollate())
+			},
+		},
+		funcName: ast.AggFuncGroupConcat,
+		results:  []types.Datum{types.NewDatum(nil), types.NewDatum("C a b")},
+		orderBy:  true,
+	})
+
+	// SET is also ordered by its numeric value, so cover it as well.
+	setTp := types.NewFieldType(mysql.TypeSet)
+	setTp.SetElems(elems)
+	setTp.SetCollate("utf8mb4_general_ci")
+	testMultiArgsAggFunc(t, ctx, multiArgsAggTest{
+		dataTypes: []*types.FieldType{setTp},
+		retType:   types.NewFieldType(mysql.TypeString),
+		numRows:   len(elems),
+		dataGens: []func(i int) types.Datum{
+			func(i int) types.Datum {
+				e, err := types.ParseSetValue(elems, uint64(1)<<i)
+				require.NoError(t, err)
+				return types.NewMysqlSetDatum(e, setTp.GetCollate())
+			},
+		},
+		funcName: ast.AggFuncGroupConcat,
+		results:  []types.Datum{types.NewDatum(nil), types.NewDatum("C a b")},
+		orderBy:  true,
+	})
+
 	defer func() {
 		err := ctx.GetSessionVars().SetSystemVar(vardef.GroupConcatMaxLen, "1024")
 		require.NoError(t, err)
