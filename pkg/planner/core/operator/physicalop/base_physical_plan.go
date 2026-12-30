@@ -144,6 +144,12 @@ func (p *BasePhysicalPlan) GetChildReqProps(idx int) *property.PhysicalProperty 
 	return p.childrenReqProps[idx]
 }
 
+// RequiresHashPartition reports whether the child must provide a hash distribution.
+func (p *BasePhysicalPlan) RequiresHashPartition(idx int) bool {
+	return idx >= 0 && idx < len(p.childrenReqProps) && p.childrenReqProps[idx] != nil &&
+		p.childrenReqProps[idx].MPPPartitionTp == property.HashType
+}
+
 // StatsCount implements the base.PhysicalPlan.<5th> interface.
 func (p *BasePhysicalPlan) StatsCount() float64 {
 	return p.StatsInfo().RowCount

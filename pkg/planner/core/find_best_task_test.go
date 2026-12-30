@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
@@ -28,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/statistics"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/stretchr/testify/require"
@@ -362,5 +364,66 @@ func TestRangeCountSkyline(t *testing.T) {
 		require.Equal(t, tc.want, result)
 		result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, rhs, lhs, ctx.GetSessionVars().GetAllowPreferRangeScan())
 		require.Equal(t, -tc.want, result)
+	}
+}
+
+func TestMPPProjectionPreservesHashKeys(t *testing.T) {
+	ctx := mock.NewContext()
+	ctx.Store = &mock.Store{Client: &mock.Client{}}
+	fieldType := types.NewFieldType(mysql.TypeVarchar)
+	a := &expression.Column{UniqueID: 1, RetType: fieldType}
+	b := &expression.Column{UniqueID: 2, RetType: fieldType}
+	alias := &expression.Column{UniqueID: 3, RetType: fieldType}
+	keys := []*property.MPPPartitionColumn{
+		{Col: a, CollateID: mysql.UTF8MB4DefaultCollationID},
+		{Col: b, CollateID: mysql.BinaryDefaultCollationID},
+	}
+	required := &property.PhysicalProperty{
+		TaskTp:           property.MppTaskType,
+		MPPPartitionTp:   property.HashType,
+		MPPPartitionCols: keys,
+	}
+	scan := (PhysicalTableScan{}).Init(ctx, 0)
+	scan.SetSchema(expression.NewSchema(a, b))
+	child := &MppTask{p: scan, partTp: property.HashType, hashCols: keys}
+
+	for _, tc := range []struct {
+		name      string
+		exprs     []expression.Expression
+		schema    *expression.Schema
+		parentKey *expression.Column
+		preserves bool
+	}{
+		{"reordered", []expression.Expression{b, a}, expression.NewSchema(b, a), b, true},
+		{"renamed", []expression.Expression{a, b}, expression.NewSchema(a, alias), alias, false},
+		{"pruned", []expression.Expression{a}, expression.NewSchema(a), b, false},
+		{"replaced", []expression.Expression{a, a}, expression.NewSchema(a, b), b, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logical := (logicalop.LogicalProjection{Exprs: tc.exprs}).Init(ctx, 0)
+			logical.SetSchema(tc.schema)
+			parentProp := required.CloneEssentialFields()
+			parentProp.MPPPartitionCols = []*property.MPPPartitionColumn{
+				keys[0], {Col: tc.parentKey, CollateID: keys[1].CollateID},
+			}
+			_, ok := logical.TryToGetChildProp(parentProp)
+			require.Equal(t, tc.preserves, ok)
+
+			project := func(prop *property.PhysicalProperty) base.Task {
+				p := (PhysicalProjection{Exprs: tc.exprs}).Init(ctx, nil, 0, prop)
+				p.SetSchema(tc.schema)
+				return p.Attach2Task(child)
+			}
+			mpp := project(&property.PhysicalProperty{TaskTp: property.MppTaskType}).(*MppTask)
+			if tc.preserves {
+				require.Equal(t, property.HashType, mpp.partTp)
+				require.Equal(t, keys, mpp.hashCols)
+			} else {
+				require.Equal(t, property.AnyType, mpp.partTp)
+				require.Empty(t, mpp.hashCols)
+				require.True(t, project(required).Invalid())
+			}
+			require.Equal(t, keys, child.hashCols)
+		})
 	}
 }
