@@ -140,6 +140,11 @@ func validEqualCond(ctx EvalContext, cond Expression) (*Column, *Constant) {
 // and PAD SPACE equality ignores trailing spaces that CONCAT preserves.
 func canSubstituteJoinKey(src, tgt *Column, sf *ScalarFunction, idx int) bool {
 	switch src.RetType.EvalType() {
+	case types.ETJson:
+		// JSON compares integers to doubles with a tolerance, but compares
+		// two doubles exactly. Even comparisons to constants can distinguish
+		// equal join keys such as [1] and [1.0].
+		return false
 	case types.ETString:
 		// ENUM and SET compare by label, but numeric contexts expose the
 		// element position or bit mask, which depends on declaration order.
@@ -158,8 +163,6 @@ func canSubstituteJoinKey(src, tgt *Column, sf *ScalarFunction, idx int) bool {
 		}
 	}
 
-	// For other types, matching metadata alone does not guarantee identical
-	// representations. For example, JSON_TYPE distinguishes 1 from 1.0.
 	// Direct comparisons and IN lists use value equality. A nested cast or
 	// function is checked at its own argument before it can be substituted.
 	args := sf.GetArgs()

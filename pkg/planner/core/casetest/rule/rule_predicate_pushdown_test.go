@@ -229,6 +229,23 @@ func TestIssue73283(t *testing.T) {
 		tk.MustQuery(query).Check(testkit.Rows())
 		tk.MustQuery("explain format='brief' " + query).CheckNotContain("json_type(test.i.k)")
 	})
+	t.Run("anti_join_json_constants", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table o (k json not null)")
+		tk.MustExec("create table i like o")
+		tk.MustExec("insert into o values ('[1]')")
+		tk.MustExec("insert into i values ('[1.0]')")
+		// The scalar subquery produces a JSON constant before propagation.
+		// The two keys compare equal, but only the integer matches this bound.
+		const bound = "(select json_array(0.999999999))"
+		tk.MustQuery("select o.k = i.k, o.k <= " + bound + ", i.k <= " + bound + " from o, i").Check(testkit.Rows("1 1 0"))
+		for _, pred := range []string{"<= " + bound, "= " + bound, "in (" + bound + ", (select json_array(2)))"} {
+			query := "select o.k from o where o.k " + pred + " and not exists (select 1 from i where i.k = o.k)"
+			tk.MustQuery(query).Check(testkit.Rows())
+			tk.MustQuery("explain format='brief' " + query).CheckNotContain("(test.i.k,")
+		}
+	})
 	t.Run("nested_in_non_null_keys", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)
