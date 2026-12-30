@@ -49,7 +49,7 @@ use tidb_infoschema_issyncer::real_tikv_catalog::reload;
 use crate::real_tikv_ddl::{
     get_history_job_by_id, run_persisted_ddl_job,
     ClusterDdlReport,
-    DdlSchemaSync, IndexBackfiller, PersistedDdlJobOutcome, SchemaVersionNotifier,
+    DdlSchemaSync, IndexBackfiller, PersistedDdlJobOutcome,
 };
 
 use tidb_store_driver_txn::transaction::TikvStorage;
@@ -1286,7 +1286,6 @@ where
 
     fn run_loop(
         opener: Arc<TikvStorage<S>>,
-        notifier: Option<Arc<EtcdClient>>,
         schema_sync: Arc<ClusterSchemaSync<S>>,
         wake: Arc<(Mutex<u64>, Condvar)>,
         server_state: Arc<dyn Syncer>,
@@ -1475,7 +1474,6 @@ where
                             .name("ddl-job-worker".to_owned())
                             .stack_size(tidb_worker_stack::WORKER_STACK_BYTES), {
                             let opener = Arc::clone(&opener);
-                            let notifier = notifier.clone();
                             let schema_sync = Arc::clone(&schema_sync);
                             let wake = Arc::clone(&wake);
                             let stop = Arc::clone(&stop);
@@ -1495,9 +1493,6 @@ where
                             let running_count = running_count.clone();
                             move || {
                                 let start = std::time::Instant::now();
-                                let notifier_ref = notifier.as_ref().map(|client| {
-                                    Arc::as_ref(client) as &dyn SchemaVersionNotifier
-                                });
                                 let check_owner = || {
                                     if stop.load(Ordering::Acquire) || !is_owner(owner.as_ref()) {
                                         Err("DDL worker stopped or ownership lost".to_owned())
@@ -1521,7 +1516,6 @@ where
                                     Arc::clone(&opener),
                                     job_w,
                                     job_done.as_deref(),
-                                    notifier_ref,
                                     &backfiller,
                                     schema_sync.as_ref(),
                                     &check_owner,
@@ -1691,7 +1685,6 @@ where
             .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
             .spawn({
                 let opener = Arc::clone(&self.opener);
-                let notifier = self.notifier.clone();
                 let schema_sync = Arc::clone(&self.schema_sync);
                 let wake = Arc::clone(&self.wake);
                 let stop = Arc::clone(&stop);
@@ -1717,7 +1710,6 @@ where
                 move || {
                     Self::run_loop(
                         opener,
-                        notifier,
                         schema_sync,
                         wake,
                         server_state,
@@ -2529,7 +2521,6 @@ mod schema_sync_tests {
         opener: Arc<TikvStorage<S>>,
         job_id: i64,
         job_done: Option<&crate::real_tikv_ddl::JobDoneCh>,
-        notifier: Option<&dyn SchemaVersionNotifier>,
         backfiller: &dyn IndexBackfiller,
         sync: &dyn DdlSchemaSync,
         check_owner: &(dyn Fn() -> Result<(), String> + Sync),
@@ -2546,6 +2537,7 @@ mod schema_sync_tests {
         }
         impl DdlSchemaSync for StopAtBarrier<'_> {
             fn owner_id(&self) -> &str { self.inner.owner_id() }
+            fn owner_update_global_version(&self, version: i64) -> Result<(), String> { self.inner.owner_update_global_version(version) }
             fn wait_version_synced(&self, id: i64, version: i64, check_assumed_server: bool) -> Result<(), String> {
                 let result = self.inner.wait_version_synced(id, version, check_assumed_server);
                 if let Err(error) = &result { *self.stopped.lock().unwrap() = Some(error.clone()); }
@@ -2571,7 +2563,7 @@ mod schema_sync_tests {
             result
         };
         let result = crate::real_tikv_ddl::run_persisted_ddl_job(
-            Arc::clone(&opener), job_w, job_done, notifier, backfiller,
+            Arc::clone(&opener), job_w, job_done, backfiller,
             &sync, &check, &wait,
         );
         if result.is_err() && paused() {
@@ -2767,10 +2759,14 @@ mod schema_sync_tests {
         };
         use tidb_kv::transaction::BufferMutation;
 
-        struct Barrier(Mutex<Vec<(i64, i64)>>, AtomicBool);
+        struct Barrier(Mutex<Vec<(i64, i64)>>, AtomicBool, Mutex<Vec<i64>>);
         impl DdlSchemaSync for Barrier {
             fn owner_id(&self) -> &str {
                 "non-mdl-owner"
+            }
+            fn owner_update_global_version(&self, version: i64) -> Result<(), String> {
+                self.2.lock().unwrap().push(version);
+                Err("notification unavailable".into())
             }
             fn wait_version_synced(&self, id: i64, version: i64, _: bool) -> Result<(), String> {
                 self.0.lock().unwrap().push((id, version));
@@ -2855,21 +2851,12 @@ mod schema_sync_tests {
                 &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0
             )
             .unwrap();
-        let barrier = Barrier(Mutex::new(Vec::new()), AtomicBool::new(true));
-        struct FailedNotifier(Mutex<Vec<i64>>);
-        impl SchemaVersionNotifier for FailedNotifier {
-            fn notify(&self, version: i64) -> Result<(), String> {
-                self.0.lock().unwrap().push(version);
-                Err("notification unavailable".into())
-            }
-        }
-        let notifier = FailedNotifier(Mutex::new(Vec::new()));
+        let barrier = Barrier(Mutex::new(Vec::new()), AtomicBool::new(true), Mutex::new(Vec::new()));
         let run = |job_id| {
             run_persisted_ddl_job(
                 opener.clone(),
                 job_id,
                 None,
-                Some(&notifier),
                 &test_backfiller(&opener),
                 &barrier,
                 &|| Ok(()),
@@ -2883,7 +2870,7 @@ mod schema_sync_tests {
             "the worker must reach the schema-version barrier: {outcome:?}"
         );
         assert_eq!(
-            *notifier.0.lock().unwrap(),
+            *barrier.2.lock().unwrap(),
             vec![before + if recover { 2 } else { 1 }]
         );
         assert!(outcome.is_err());
@@ -3003,6 +2990,7 @@ mod schema_sync_tests {
             JobVersion, SchemaState,
         };
         struct Barrier {
+            unannounced: AtomicBool,
             fail: AtomicBool,
             waits: Mutex<Vec<(i64, i64)>>,
             cleaned: Mutex<Vec<i64>>,
@@ -3010,6 +2998,9 @@ mod schema_sync_tests {
         impl DdlSchemaSync for Barrier {
             fn owner_id(&self) -> &str {
                 "replacement-owner"
+            }
+            fn owner_update_global_version(&self, _: i64) -> Result<(), String> {
+                if self.unannounced.load(Ordering::Relaxed) { Err("etcd unavailable".into()) } else { Ok(()) }
             }
             fn wait_version_synced(&self, id: i64, version: i64, _: bool) -> Result<(), String> {
                 self.waits.lock().unwrap().push((id, version));
@@ -3022,12 +3013,6 @@ mod schema_sync_tests {
             fn clean_job_versions(&self, id: i64) -> Result<(), String> {
                 self.cleaned.lock().unwrap().push(id);
                 Ok(())
-            }
-        }
-        struct FailedNotifier;
-        impl SchemaVersionNotifier for FailedNotifier {
-            fn notify(&self, _: i64) -> Result<(), String> {
-                Err("etcd unavailable".into())
             }
         }
         let (_pd, opener) = crate::embedded_store::in_process_write_stack().unwrap();
@@ -3052,19 +3037,20 @@ mod schema_sync_tests {
         })));
         seed(&mut job);
         let barrier = Barrier {
+            unannounced: AtomicBool::new(false),
             fail: AtomicBool::new(true),
             waits: Mutex::new(Vec::new()),
             cleaned: Mutex::new(Vec::new()),
         };
         let retry_waits = std::sync::atomic::AtomicUsize::new(0);
         let run = |id,
-                   notifier: Option<&dyn SchemaVersionNotifier>,
+                   unannounced: bool,
                    check: &(dyn Fn() -> Result<(), String> + Sync)| {
+            barrier.unannounced.store(unannounced, Ordering::Relaxed);
             run_persisted_ddl_job(
                 opener.clone(),
                 id,
                 None,
-                notifier,
                 &test_backfiller(&opener),
                 &barrier,
                 check,
@@ -3085,7 +3071,7 @@ mod schema_sync_tests {
                 Err("owner lost".into())
             }
         };
-        assert!(run(500, None, &lost_before_commit).is_err());
+        assert!(run(500, false, &lost_before_commit).is_err());
         assert_eq!(
             tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener)
                 .unwrap()
@@ -3097,7 +3083,7 @@ mod schema_sync_tests {
             JobState::QUEUEING
         );
         assert_eq!(retry_waits.load(Ordering::Relaxed), 0);
-        assert!(run(500, Some(&FailedNotifier), &|| Ok(())).is_err());
+        assert!(run(500, true, &|| Ok(())).is_err());
         assert_eq!(
             retry_waits.load(Ordering::Relaxed),
             1,
@@ -3111,7 +3097,7 @@ mod schema_sync_tests {
             "Go delivery refreshes after the notification failure and recovers the committed barrier"
         );
         assert!(matches!(
-            run(500, Some(&FailedNotifier), &|| Ok(())),
+            run(500, true, &|| Ok(())),
             Err(ClusterDdlError::SchemaSync(_))
         ));
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
@@ -3123,7 +3109,7 @@ mod schema_sync_tests {
             .is_none());
         assert!(barrier.cleaned.lock().unwrap().is_empty());
         barrier.fail.store(false, Ordering::Relaxed);
-        run(500, Some(&FailedNotifier), &|| Ok(())).unwrap();
+        run(500, true, &|| Ok(())).unwrap();
         let history = get_history_job_by_id(&*opener, 500)
             .unwrap()
             .unwrap();
@@ -3146,12 +3132,12 @@ mod schema_sync_tests {
         job.fill_args(Some(GoShared::new(tidb_model::DropSchemaArgs::default())));
         seed(&mut job);
         barrier.fail.store(true, Ordering::Relaxed);
-        assert!(run(502, None, &|| Ok(())).is_err());
+        assert!(run(502, false, &|| Ok(())).is_err());
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
         assert_eq!(active[0].schema_state, SchemaState::WRITE_ONLY);
         assert_eq!(active[0].state, JobState::RUNNING);
         barrier.fail.store(false, Ordering::Relaxed);
-        run(502, None, &|| Ok(())).unwrap();
+        run(502, false, &|| Ok(())).unwrap();
         let waits = barrier.waits.lock().unwrap();
         assert_eq!(
             &waits[3..],
@@ -3186,14 +3172,14 @@ mod schema_sync_tests {
                 Err("owner lost".into())
             }
         };
-        assert!(run(503, None, &lost_before_cancel_commit).is_err());
+        assert!(run(503, false, &lost_before_cancel_commit).is_err());
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
         assert_eq!(active[0].state, JobState::QUEUEING);
         assert_eq!(active[0].error_count, 2);
         assert!(get_history_job_by_id(&*opener, 503)
             .unwrap()
             .is_none());
-        run(503, Some(&FailedNotifier), &|| Ok(())).unwrap();
+        run(503, true, &|| Ok(())).unwrap();
         let history = get_history_job_by_id(&*opener, 503)
             .unwrap()
             .unwrap();
@@ -3237,14 +3223,14 @@ mod schema_sync_tests {
                 Err("owner lost".into())
             }
         };
-        assert!(run(504, None, &lost_before_pause_commit).is_err());
+        assert!(run(504, false, &lost_before_pause_commit).is_err());
         assert_eq!(
             load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap()[0].state,
             JobState::PAUSING
         );
         let clean_count = barrier.cleaned.lock().unwrap().len();
         assert_eq!(
-            run(504, Some(&FailedNotifier), &|| Ok(())).unwrap(),
+            run(504, true, &|| Ok(())).unwrap(),
             PersistedDdlJobOutcome::Paused
         );
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
@@ -3255,7 +3241,7 @@ mod schema_sync_tests {
         // A fresh worker has no in-memory continuation, so this also proves
         // the durable checkpoint drives recovery after owner replacement.
         assert_eq!(
-            run(504, Some(&FailedNotifier), &|| Ok(())).unwrap(),
+            run(504, true, &|| Ok(())).unwrap(),
             PersistedDdlJobOutcome::Paused
         );
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
@@ -3289,7 +3275,7 @@ mod schema_sync_tests {
         })));
         seed(&mut other);
         assert_eq!(
-            run(506, None, &|| Ok(())).unwrap(),
+            run(506, false, &|| Ok(())).unwrap(),
             PersistedDdlJobOutcome::Finished
         );
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
@@ -3301,7 +3287,7 @@ mod schema_sync_tests {
         // and follows the normal schema barrier.
         set_job_row_state(&opener, timeout, 504, JobState::QUEUEING);
         assert_eq!(
-            run(504, None, &|| Ok(())).unwrap(),
+            run(504, false, &|| Ok(())).unwrap(),
             PersistedDdlJobOutcome::Finished
         );
         let history = get_history_job_by_id(&*opener, 504)
@@ -3327,7 +3313,7 @@ mod schema_sync_tests {
             }))),
         })));
         seed(&mut cancelled);
-        run(600, Some(&FailedNotifier), &|| Ok(())).unwrap();
+        run(600, true, &|| Ok(())).unwrap();
         let history = get_history_job_by_id(&*opener, 600)
             .unwrap()
             .unwrap();
@@ -3392,7 +3378,7 @@ mod schema_sync_tests {
         failed.id = 604;
         seed(&mut failed);
         assert_eq!(
-            run(604, None, &|| Ok(())).unwrap(),
+            run(604, false, &|| Ok(())).unwrap(),
             PersistedDdlJobOutcome::Finished
         );
         let history = get_history_job_by_id(&*opener, 604)
@@ -3412,12 +3398,12 @@ mod schema_sync_tests {
                 Err("owner lost".into())
             }
         };
-        assert!(run(602, None, &lost_before_error_commit).is_err());
+        assert!(run(602, false, &lost_before_error_commit).is_err());
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
         assert_eq!(active[0].error_count, 0);
         assert_eq!(active[0].state, JobState::QUEUEING);
         let run_until_error_count = |count| {
-            run(602, None, &|| {
+            run(602, false, &|| {
                 let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
                 if active
                     .iter()
@@ -3448,7 +3434,7 @@ mod schema_sync_tests {
         assert_eq!(active[0].error_count, 2);
         assert_eq!(active[0].state, JobState::CANCELLING);
         assert_eq!(tidb_vardef::ddl_error_count_limit(), 0);
-        run(602, None, &|| Ok(())).unwrap();
+        run(602, false, &|| Ok(())).unwrap();
         let history = get_history_job_by_id(&*opener, 602)
             .unwrap()
             .unwrap();
@@ -3472,7 +3458,6 @@ mod schema_sync_tests {
             let result = run_persisted_ddl_job(
                 opener.clone(),
                 id,
-                None,
                 None,
                 &test_backfiller(&opener),
                 &barrier,
@@ -3503,7 +3488,7 @@ mod schema_sync_tests {
                 assert!(matches!(result, Err(ClusterDdlError::SchemaSync(_))));
                 set_limit(0);
                 assert_eq!(
-                    run(id, None, &|| Ok(())).unwrap(),
+                    run(id, false, &|| Ok(())).unwrap(),
                     PersistedDdlJobOutcome::Finished
                 );
             } else {
@@ -3607,7 +3592,6 @@ mod schema_sync_tests {
             opener.clone(),
             700,
             None,
-            None,
             &test_backfiller(&opener),
             &barrier,
             &|| Ok(()),
@@ -3635,7 +3619,6 @@ mod schema_sync_tests {
         let result = run_persisted_ddl_job(
             opener.clone(),
             700,
-            None,
             None,
             &test_backfiller(&opener),
             &barrier,
@@ -3684,7 +3667,6 @@ mod schema_sync_tests {
             opener.clone(),
             704,
             None,
-            None,
             &test_backfiller(&opener),
             &barrier,
             &|| Ok(()),
@@ -3698,7 +3680,7 @@ mod schema_sync_tests {
             .is_none());
         barrier.fail.store(false, Ordering::Relaxed);
         assert_eq!(
-            run(704, None, &|| Ok(())).unwrap(),
+            run(704, false, &|| Ok(())).unwrap(),
             PersistedDdlJobOutcome::Finished
         );
         let history = get_history_job_by_id(&*opener, 704)
@@ -3756,7 +3738,6 @@ mod schema_sync_tests {
             opener.clone(),
             702,
             None,
-            None,
             &test_backfiller(&opener),
             &barrier,
             &lost_owner,
@@ -3769,7 +3750,6 @@ mod schema_sync_tests {
         let result = run_persisted_ddl_job(
             opener.clone(),
             702,
-            None,
             None,
             &test_backfiller(&opener),
             &barrier,
@@ -3846,7 +3826,6 @@ mod schema_sync_tests {
                 opener.clone(),
                 703,
                 None,
-                None,
                 &test_backfiller(&opener),
                 &barrier,
                 &|| Ok(()),
@@ -3878,7 +3857,6 @@ mod schema_sync_tests {
             run_persisted_ddl_job(
                 opener.clone(),
                 703,
-                None,
                 None,
                 &test_backfiller(&opener),
                 &barrier,
@@ -3943,6 +3921,9 @@ mod schema_sync_tests {
         impl DdlSchemaSync for Synced {
             fn owner_id(&self) -> &str {
                 "owner"
+            }
+            fn owner_update_global_version(&self, _: i64) -> Result<(), String> {
+                Ok(())
             }
             fn wait_version_synced(&self, _: i64, _: i64, _: bool) -> Result<(), String> {
                 Ok(())
@@ -4015,7 +3996,6 @@ mod schema_sync_tests {
             opener.clone(),
             700,
             Some(&done),
-            None,
             &test_backfiller(&opener),
             &Synced,
             &|| Ok(()),
@@ -4183,6 +4163,17 @@ where
         Some(Arc::clone(&self.catalog))
     }
 
+    /// Tried again until it succeeds, as in Go, or until the wait for the
+    /// version would have ended.
+    fn owner_update_global_version(&self, version: i64) -> Result<(), String> {
+        let Some(syncer) = self.schema_version_syncer.as_ref() else {
+            return Ok(());
+        };
+        let (context, _cancel) =
+            tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout);
+        syncer.owner_update_global_version(&context, version)
+    }
+
     fn wait_version_synced(
         &self,
         ddl_job_id: i64,
@@ -4195,25 +4186,6 @@ where
         };
         let (context, _cancel) =
             tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout);
-        // Go `updateGlobalVersionAndWaitSynced`: `OwnerUpdateGlobalVersion`
-        // before the wait. With etcd that write is the notifier's
-        // (`notify_schema_version`); the in-memory syncer announces to this
-        // node's own reload loop, whose pass wakes the MDL check that
-        // acknowledges the version.
-        if self.notifier.is_none() {
-            if let Err(error) = syncer.owner_update_global_version(&context, version) {
-                tidb_ddl_logutil::ddl_logger().info(
-                    "update latest schema version failed",
-                    &[
-                        tidb_log::Field::new("ver", tidb_log::Value::I64(version)),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error.clone())),
-                    ],
-                );
-                if tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
-                    return Err(error);
-                }
-            }
-        }
         syncer
             .wait_version_synced(&context, ddl_job_id, version, check_assumed_server)
             .map(|_summary| ())

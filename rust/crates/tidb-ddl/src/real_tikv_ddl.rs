@@ -24,9 +24,7 @@
 //! Go's owner does: `pkg/ddl/job_worker.go` calls
 //! `schemaVerSyncer.OwnerUpdateGlobalVersion` once the version is durable, so
 //! every other node's etcd watch fires instead of waiting out its lease. The
-//! notification is deliberately *after* the commit and deliberately not fatal
-//! — see [`SchemaVersionNotifier`] — and the etcd key, value encoding, and
-//! watch side are documented in [`tidb_infoschema_issyncer::catalog_watch`]'s module doc.
+//! watch side is documented in [`tidb_infoschema_issyncer::catalog_watch`]'s module doc.
 
 use tidb_logutil::zap_error;
 use std::fmt;
@@ -372,25 +370,6 @@ pub enum ClusterDdlReport {
     },
 }
 
-/// Announces a committed schema version so peers reload without waiting for
-/// their lease tick.
-///
-/// The committed version is already durable in TiKV. Persisted workers
-/// propagate publication failure in MDL mode; without MDL they still wait for
-/// loaded self-version keys, which periodic schema reload can advance.
-/// Direct publication retains its existing best-effort notification policy.
-pub trait SchemaVersionNotifier {
-    /// Publishes `version`; the owner decides the source-mode failure policy.
-    fn notify(&self, version: i64) -> Result<(), String>;
-}
-
-impl SchemaVersionNotifier for tidb_pd_client::EtcdClient {
-    fn notify(&self, version: i64) -> Result<(), String> {
-        self.put(tidb_ddl_util::DDL_GLOBAL_SCHEMA_VERSION.as_bytes(), version.to_string().as_bytes())
-            .map_err(|error| error.to_string())
-    }
-}
-
 /// Stages the index entries an index change owes for the rows a table already
 /// holds.
 ///
@@ -583,6 +562,10 @@ pub trait IngestChunkEncoder: Send {
 pub trait DdlSchemaSync {
     /// Stable owner id stored in `mysql.tidb_mdl_info.owner_id`.
     fn owner_id(&self) -> &str;
+
+    /// Go `schemaVerSyncer.OwnerUpdateGlobalVersion`: announces a committed
+    /// version, so the other nodes reload before their lease tick.
+    fn owner_update_global_version(&self, version: i64) -> Result<(), String>;
 
     /// Waits until every registered node has acknowledged `version` for
     /// `ddl_job_id`; with `check_assumed_server`, the assumed servers of
@@ -894,7 +877,6 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     opener: Arc<TikvStorage<S>>,
     job_w: tidb_model::JobW,
     job_done: Option<&JobDoneCh>,
-    notifier: Option<&dyn SchemaVersionNotifier>,
     backfiller: &dyn IndexBackfiller,
     schema_sync: &dyn DdlSchemaSync,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
@@ -909,7 +891,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     }
     tidb_traceevent::run_recorded(&ctx, || {
         run_delivered_job(
-            opener, job_w, job_done, notifier, backfiller, schema_sync, check_owner, wait_retry,
+            opener, job_w, job_done, backfiller, schema_sync, check_owner, wait_retry,
         )
     })
 }
@@ -919,7 +901,6 @@ fn run_delivered_job<S: StoreClient>(
     opener: Arc<TikvStorage<S>>,
     mut job_w: tidb_model::JobW,
     job_done: Option<&JobDoneCh>,
-    notifier: Option<&dyn SchemaVersionNotifier>,
     backfiller: &dyn IndexBackfiller,
     schema_sync: &dyn DdlSchemaSync,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
@@ -971,7 +952,7 @@ fn run_delivered_job<S: StoreClient>(
     // the scheduler.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
         let result = transit_one_job_step_and_wait_sync(
-            &opener, &job_w, &mut schema_state, job_done, notifier,
+            &opener, &job_w, &mut schema_state, job_done,
             backfiller, schema_sync, check_owner, wait_retry, &reorg_slot,
         );
         let sync_failed = match result {
@@ -1221,7 +1202,6 @@ fn wait_previous_version_synced<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
     schema_state: &crate::cluster_ddl::DdlJobSchemaState,
     job: &tidb_model::Job,
-    notifier: Option<&dyn SchemaVersionNotifier>,
     schema_sync: &dyn DdlSchemaSync,
 ) -> Result<(), ClusterDdlError> {
     let tracker = &schema_state.worker.unsynced_jobs;
@@ -1239,7 +1219,7 @@ fn wait_previous_version_synced<S: StoreClient>(
             clean_mdl_info(schema_state, schema_sync, job);
         }
     } else if job.last_schema_version > 0 {
-        wait_version_synced_without_mdl(opener.as_ref(), job, notifier, schema_sync)?;
+        wait_version_synced_without_mdl(opener.as_ref(), job, schema_sync)?;
     }
     tracker.set_already_run_once(job.id);
     Ok(())
@@ -1250,7 +1230,6 @@ fn wait_previous_version_synced<S: StoreClient>(
 fn wait_version_synced_without_mdl(
     store: &dyn Storage,
     job: &tidb_model::Job,
-    notifier: Option<&dyn SchemaVersionNotifier>,
     schema_sync: &dyn DdlSchemaSync,
 ) -> Result<(), ClusterDdlError> {
     if !(job.is_running() || job.is_rollingback() || job.is_done() || job.is_rollback_done()) {
@@ -1269,7 +1248,7 @@ fn wait_version_synced_without_mdl(
         store.current_version().map_err(|error| failed("get current version failed", error.to_string()))?;
     let version = tidb_meta::transaction::new_reader(store.get_snapshot(version)).get_schema_version_with_non_empty_diff();
     let version = version.map_err(|error| failed("get global version failed", error.to_string()))?;
-    update_global_version_and_wait_synced(false, job, version, notifier, schema_sync)
+    update_global_version_and_wait_synced(false, job, version, schema_sync)
 }
 
 /// Go `updateGlobalVersionAndWaitSynced`.
@@ -1277,7 +1256,6 @@ fn update_global_version_and_wait_synced(
     mdl_enabled: bool,
     job: &tidb_model::Job,
     latest_schema_version: i64,
-    notifier: Option<&dyn SchemaVersionNotifier>,
     schema_sync: &dyn DdlSchemaSync,
 ) -> Result<(), ClusterDdlError> {
     if !(job.is_running()
@@ -1292,7 +1270,7 @@ fn update_global_version_and_wait_synced(
         log_unchanged_schema_version(job);
         return Ok(());
     }
-    if let Err(error) = owner_update_global_version(notifier, latest_schema_version) {
+    if let Err(error) = schema_sync.owner_update_global_version(latest_schema_version) {
         tidb_ddl_logutil::ddl_logger().info(
             "update latest schema version failed",
             &[
@@ -1316,7 +1294,6 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
     job_w: &tidb_model::JobW,
     schema_state: &mut crate::cluster_ddl::DdlJobSchemaState,
     job_done: Option<&JobDoneCh>,
-    notifier: Option<&dyn SchemaVersionNotifier>,
     backfiller: &dyn IndexBackfiller,
     schema_sync: &dyn DdlSchemaSync,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
@@ -1327,7 +1304,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
     let job = tidb_model::GoShared::clone(job_w.job.as_ref().expect("a delivered job"));
     schema_state.mdl_enabled = tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen());
     schema_state.delivered_job = job_w.clone();
-    wait_previous_version_synced(opener, schema_state, &job.read(), notifier, schema_sync)?;
+    wait_previous_version_synced(opener, schema_state, &job.read(), schema_sync)?;
 
     // Go runs a reorganization inside the step that waits for it, so the step
     // starts before it.
@@ -1403,7 +1380,6 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
         schema_state.mdl_enabled,
         &synced_job,
         committed.schema_ver,
-        notifier,
         schema_sync,
     )?;
     check_owner().map_err(ClusterDdlError::SchemaSync)?;
@@ -1884,18 +1860,6 @@ pub fn classify_session_ddl_commit_error(
     }
 }
 
-/// Go `schemaVerSyncer.OwnerUpdateGlobalVersion`; a store without etcd has
-/// nobody to tell.
-fn owner_update_global_version(notifier: Option<&dyn SchemaVersionNotifier>, version: i64) -> Result<(), String> {
-    notifier.map_or(Ok(()), |notifier| notifier.notify(version))?;
-    // Not a log line: rust/scripts/run-realtikv-ddl-notify.sh greps it on
-    // stderr. Go logs nothing on success.
-    if notifier.is_some() {
-        eprintln!("{{\"event\":\"schema_version_notified\",\"schema_version\":{version}}}");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2017,16 +1981,13 @@ mod tests {
     /// version is durable and every node's lease tick still finds it.
     #[test]
     fn a_failed_announcement_ends_the_step_only_under_metadata_locks() {
-        struct Broken;
-        impl SchemaVersionNotifier for Broken {
-            fn notify(&self, _: i64) -> Result<(), String> {
-                Err("etcd 127.0.0.1:2379 unreachable".to_owned())
-            }
-        }
         struct Synced(std::sync::Mutex<Vec<i64>>);
         impl DdlSchemaSync for Synced {
             fn owner_id(&self) -> &str {
                 "owner"
+            }
+            fn owner_update_global_version(&self, _: i64) -> Result<(), String> {
+                Err("etcd 127.0.0.1:2379 unreachable".to_owned())
             }
             fn wait_version_synced(&self, _: i64, version: i64, _: bool) -> Result<(), String> {
                 self.0.lock().unwrap().push(version);
@@ -2040,7 +2001,7 @@ mod tests {
         job.state = tidb_model::JobState::RUNNING;
         for mdl_enabled in [true, false] {
             let sync = Synced(std::sync::Mutex::new(Vec::new()));
-            let result = update_global_version_and_wait_synced(mdl_enabled, &job, 61, Some(&Broken), &sync);
+            let result = update_global_version_and_wait_synced(mdl_enabled, &job, 61, &sync);
             assert_eq!(result.is_err(), mdl_enabled);
             assert_eq!(*sync.0.lock().unwrap(), if mdl_enabled { vec![] } else { vec![61] });
         }

@@ -413,11 +413,6 @@ rust_node -e "CREATE TABLE ${DATABASE}.${RUST_TABLE} (
   id BIGINT PRIMARY KEY CLUSTERED,
   v BIGINT NOT NULL
 )"
-if ! grep -qF '"event":"schema_version_notified"' "${RUST_LOG_FILE}"; then
-  echo "the Rust node committed its catalog change without announcing the version" >&2
-  tail -60 "${RUST_LOG_FILE}" >&2
-  exit 1
-fi
 
 GO_NOTICED_TENTHS=$(await_tenths "[[ \$(${MYSQL_CLIENT} --protocol=tcp -h 127.0.0.1 \
   -P ${GO_SQL_PORT} -uroot --connect-timeout=5 ${MYSQL_PLUGIN_ARGS[*]} -Nse \
