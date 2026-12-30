@@ -744,6 +744,62 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	h3, h4 := kv.IntHandle(3), kv.IntHandle(4)
+	for _, tc := range []struct {
+		name      string
+		puts      []kv.Handle
+		deletes   []kv.Handle
+		rowExists bool
+		want      kv.Handle
+	}{
+		{"latest delete removes normal owner", []kv.Handle{h2}, []kv.Handle{h1}, false, h2},
+		{"earlier delete moves normal owner", []kv.Handle{h2}, []kv.Handle{h1, h3}, true, h2},
+		{"normal owner's row is missing", []kv.Handle{h2}, []kv.Handle{h3}, false, h2},
+		{"live normal owner takes precedence", []kv.Handle{h2}, []kv.Handle{h3}, true, h1},
+		{"missing row's own put is stale", []kv.Handle{h1}, []kv.Handle{h3}, false, nil},
+		{"latest pending put wins", []kv.Handle{h2, h3}, []kv.Handle{h1}, false, h3},
+		{"older put survives a later owner's delete", []kv.Handle{h2, h3}, []kv.Handle{h3, h1}, false, h2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			defer func() { require.NoError(t, txn.Rollback()) }()
+			for _, h := range tc.puts {
+				_, err = runningIdx.Create(ctx, txn, value, h, nil, table.DupKeyCheckSkip)
+				require.NoError(t, err)
+			}
+			for _, h := range tc.deletes {
+				require.NoError(t, runningIdx.Delete(ctx, txn, value, h))
+			}
+			// Backfill ingests h1 from its snapshot after the temporary writes.
+			_, err = inapplicableIdx.Create(ctx, txn, value, h1, nil)
+			require.NoError(t, err)
+			if tc.rowExists {
+				rowKey := tablecodec.EncodeRecordKey(tablecodec.GenTableRecordPrefix(tblInfo.ID), h1)
+				require.NoError(t, txn.GetMemBuffer().Set(rowKey, []byte{1}))
+			}
+
+			dupHandle, err := runningIdx.Create(ctx, txn, value, h4, nil)
+			if tc.want == nil {
+				require.NoError(t, err)
+				require.Nil(t, dupHandle)
+				return
+			}
+			require.ErrorIs(t, err, kv.ErrKeyExists)
+			require.Equal(t, tc.want, dupHandle)
+			if tc.want != h1 {
+				dupHandle, err = deleteOnlyIdx.Create(ctx, txn, value, h4, nil)
+				require.ErrorIs(t, err, kv.ErrKeyExists)
+				require.Equal(t, tc.want, dupHandle)
+
+				dupHandle, err = mergingIdx.Create(ctx, txn, value, h4, nil)
+				require.NoError(t, err)
+				require.Nil(t, dupHandle)
+			}
+		})
+	}
+
 	t.Run("rollback delete-only marker frees the old value for a running reader", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		txn, err := store.Begin()
