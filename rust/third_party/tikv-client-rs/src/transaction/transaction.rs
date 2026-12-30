@@ -5175,7 +5175,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 .entry(<&[u8]>::from(&key).to_vec())
                 .or_insert(entry.actual_for_update_ts.version());
             self.buffer
-                .lock_with_returned_value(key, false, Some(&entry.value))
+                .lock_with_returned_value(key, false, entry.value.exists)
                 .expect("aggressive exclusive lock cannot violate lock-mode invariants");
         }
     }
@@ -6686,13 +6686,14 @@ impl<PdC: PdClient> Transaction<PdC> {
         lock_type: kvrpcpb::Op,
         wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode,
         context: &mut LockContext,
-    ) -> Result<Vec<KvPair>> {
+    ) -> Result<()> {
         let need_value = context.return_values;
         let locks = keys
             .into_iter()
             .map(|key| (key, kvrpcpb::Assertion::None))
             .collect();
         self.pessimistic_lock_impl_blocking(locks, need_value, lock_type, 0, wake_up_mode, false, Some(context))
+            .map(drop)
     }
 
     fn pessimistic_lock_upgrade_with_context_options_blocking(
@@ -6700,7 +6701,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         keys: Vec<Key>,
         wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode,
         context: &mut LockContext,
-    ) -> Result<Vec<KvPair>> {
+    ) -> Result<()> {
         let locks = keys
             .into_iter()
             .map(|key| (key, kvrpcpb::Assertion::None))
@@ -6714,6 +6715,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             true,
             Some(context),
         )
+        .map(drop)
     }
 
     /// [`Self::execute_pessimistic_lock_request`] on the caller's goroutine (Part F): the same steps,
@@ -6978,6 +6980,8 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// with the lock chain's own calls synchronous and every other wait
     /// parking the goroutine.
     #[allow(clippy::too_many_arguments)]
+    /// The rows it locked that exist go to `context`, or are the result when
+    /// there is none.
     fn pessimistic_lock_impl_blocking(
         &mut self,
         locks: Vec<(Key, kvrpcpb::Assertion)>,
@@ -7275,7 +7279,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             )
         };
 
-        let output = match output {
+        let PessimisticLockOutput { mut returned_values, max_locked_with_conflict_ts } = match output {
             Ok(output) => output,
             Err(error) => {
                 return Err(self.pessimistic_lock_failed(
@@ -7289,20 +7293,25 @@ impl<PdC: PdClient> Transaction<PdC> {
                 ))
             }
         };
-        if output.max_locked_with_conflict_ts > for_update_ts.version() {
-            self.options.push_for_update_ts(Timestamp::from_version(
-                output.max_locked_with_conflict_ts,
-            ));
+        if max_locked_with_conflict_ts > for_update_ts.version() {
+            self.options.push_for_update_ts(Timestamp::from_version(max_locked_with_conflict_ts));
         }
+        let aggressive = self.aggressive_locking.is_some()
+            && wake_up_mode == kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock;
+        // The row goes to one place, and to the aggressive locking's entry.
+        let hand_over = |value: &mut ReturnedValue| {
+            if aggressive { value.value.clone() } else { std::mem::take(&mut value.value) }
+        };
+        let mut pairs = Vec::new();
         if let Some(context) = context.as_deref_mut() {
             context.max_locked_with_conflict_ts = context
                 .max_locked_with_conflict_ts
-                .max(output.max_locked_with_conflict_ts);
+                .max(max_locked_with_conflict_ts);
             if let Some(aggressive) = self.aggressive_locking.as_mut() {
                 aggressive.max_locked_with_conflict_ts =
                     aggressive.max_locked_with_conflict_ts.max(context.max_locked_with_conflict_ts);
             }
-            for (key, value) in &output.returned_values {
+            for (key, value) in &mut returned_values {
                 let expose = value.locked_with_conflict_ts != 0
                     || context.return_values
                     || context.check_existence;
@@ -7310,36 +7319,31 @@ impl<PdC: PdClient> Transaction<PdC> {
                     continue;
                 }
                 let logical_key = key.clone().truncate_keyspace(self.store.keyspace);
-                let mut value = value.clone();
                 // In ForceLock normal results, CheckExistence populates
                 // only Exists. A conflict result always carries its value
                 // regardless of the load-value options.
-                if value.locked_with_conflict_ts == 0 && !context.return_values {
-                    value.value.clear();
-                }
-                context.insert_returned_value(<&[u8]>::from(&logical_key).to_vec(), value);
+                let row = if value.locked_with_conflict_ts != 0 || context.return_values {
+                    hand_over(value)
+                } else {
+                    Vec::new()
+                };
+                context.insert_returned_value(logical_key.into(), ReturnedValue { value: row, ..*value });
             }
+        } else {
+            pairs.extend(
+                returned_values
+                    .iter_mut()
+                    .filter(|(_, value)| value.exists)
+                    .map(|(key, value)| KvPair::new(key.clone(), hand_over(value))),
+            );
         }
 
-        let returned_values_map: Option<BTreeMap<&Key, &ReturnedValue>> =
-            (output.returned_values.len() > 8).then(|| {
-                output
-                    .returned_values
-                    .iter()
-                    .map(|(k, v)| (k, v))
-                    .collect()
-            });
-        let lookup_returned_value = |key: &Key| -> Option<&ReturnedValue> {
-            if let Some(map) = returned_values_map.as_ref() {
-                map.get(key).copied()
-            } else {
-                // Last entry wins, matching `BTreeMap::from_iter` semantics.
-                output
-                    .returned_values
-                    .iter()
-                    .rev()
-                    .find_map(|(k, v)| (k == key).then_some(v))
-            }
+        returned_values.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let position = |returned_values: &[(Key, ReturnedValue)], key: &Key| {
+            returned_values.binary_search_by(|(returned, _)| returned.cmp(key)).ok()
+        };
+        let exists = |returned_values: &[(Key, ReturnedValue)], key: &Key| {
+            position(returned_values, key).map(|at| returned_values[at].1.exists)
         };
         let lock_only_if_exists = context
             .as_deref()
@@ -7349,7 +7353,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         } else {
             locks
                 .iter()
-                .any(|(key, _)| lookup_returned_value(key).is_none_or(|value| value.exists))
+                .any(|(key, _)| exists(&returned_values, key) != Some(false))
         };
         if assigned_primary && !any_locked {
             self.reset_auto_heartbeat();
@@ -7359,8 +7363,6 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.buffer.primary_key_or(&locks[first_key_idx].0);
         }
 
-        let aggressive = self.aggressive_locking.is_some()
-            && wake_up_mode == kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock;
         if any_locked {
             crate::go::block_on(self.start_auto_heartbeat(context.as_deref()));
         }
@@ -7369,25 +7371,15 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         let mut aggressive_lock_error = None;
         for (key, assertion) in locks {
-            if lock_only_if_exists
-                && lookup_returned_value(&key).is_some_and(|value| !value.exists)
-            {
+            let returned_exists = exists(&returned_values, &key);
+            if lock_only_if_exists && returned_exists == Some(false) {
                 continue;
             }
-            let inferred_value = match assertion {
-                kvrpcpb::Assertion::NotExist => Some(ReturnedValue {
-                    exists: false,
-                    ..Default::default()
-                }),
-                kvrpcpb::Assertion::Exist => Some(ReturnedValue {
-                    exists: true,
-                    ..Default::default()
-                }),
-                _ => None,
-            };
-            let returned_value = lookup_returned_value(&key).or(inferred_value.as_ref());
+            let value_exists = returned_exists.unwrap_or(assertion != kvrpcpb::Assertion::NotExist);
             if aggressive {
-                let value = lookup_returned_value(&key).cloned().unwrap_or_default();
+                let value = position(&returned_values, &key)
+                    .map(|at| std::mem::take(&mut returned_values[at].1))
+                    .unwrap_or_default();
                 if value.locked_with_conflict_ts != 0
                     && value.locked_with_conflict_ts <= for_update_ts.version()
                 {
@@ -7422,15 +7414,15 @@ impl<PdC: PdClient> Transaction<PdC> {
                     );
             } else if lock_type == kvrpcpb::Op::SharedPessimisticLock {
                 self.buffer
-                    .lock_with_returned_value(key, true, returned_value)
+                    .lock_with_returned_value(key, true, value_exists)
                     .map_err(|error| Error::StringError(error.to_owned()))?;
             } else if is_shared_lock_upgrade {
                 self.buffer
-                    .lock_with_returned_value_for_upgrade(key, returned_value)
+                    .lock_with_returned_value_for_upgrade(key, value_exists)
                     .map_err(|error| Error::StringError(error.to_owned()))?;
             } else {
                 self.buffer
-                    .lock_with_returned_value(key, false, returned_value)
+                    .lock_with_returned_value(key, false, value_exists)
                     .map_err(|error| Error::StringError(error.to_owned()))?;
             }
             if !is_shared_lock_upgrade {
@@ -7442,7 +7434,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             return Err(error);
         }
 
-        Ok(output.pairs)
+        Ok(pairs)
     }
 
     /// The regions a lock request of several keys covers: the mutations of the
@@ -7535,7 +7527,6 @@ impl<PdC: PdClient> Transaction<PdC> {
                     )
                 {
                     Ok(mut secondary_output) => {
-                        primary_output.pairs.append(&mut secondary_output.pairs);
                         primary_output
                             .returned_values
                             .append(&mut secondary_output.returned_values);
@@ -15709,14 +15700,7 @@ mod tests {
         let key = Key::from(b"key".to_vec());
         transaction
             .buffer
-            .lock_with_returned_value(
-                key.clone(),
-                false,
-                Some(&crate::ReturnedValue {
-                    exists: true,
-                    ..Default::default()
-                }),
-            )
+            .lock_with_returned_value(key.clone(), false, true)
             .unwrap();
         transaction
             .buffer

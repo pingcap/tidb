@@ -1618,8 +1618,8 @@ impl Batchable for kvrpcpb::PessimisticLockRequest {
 #[derive(Clone, Copy)]
 pub(crate) struct CollectPessimisticLock;
 
+/// The results of a lock request, in request order.
 pub(crate) struct PessimisticLockOutput {
-    pub(crate) pairs: Vec<KvPair>,
     pub(crate) returned_values: Vec<(Key, crate::ReturnedValue)>,
     pub(crate) max_locked_with_conflict_ts: u64,
 }
@@ -1646,7 +1646,6 @@ pub(super) fn collect_pessimistic_lock(
         });
     }
 
-    let mut pairs = Vec::new();
     let mut returned_values = Vec::new();
     let mut max_locked_with_conflict_ts = 0;
     for ResponseWithShard(response, (mutations, wake_up_mode)) in
@@ -1670,6 +1669,7 @@ pub(super) fn collect_pessimistic_lock(
         }
         if !response.results.is_empty() {
             assert_eq!(response.results.len(), mutations.len());
+            returned_values.reserve_exact(mutations.len());
             for (mutation, result) in mutations.into_iter().zip(response.results) {
                 if result.r#type == kvrpcpb::PessimisticLockKeyResultType::LockResultFailed as i32 {
                     return Err(Error::PessimisticLockRetry);
@@ -1677,17 +1677,14 @@ pub(super) fn collect_pessimistic_lock(
                 max_locked_with_conflict_ts =
                     max_locked_with_conflict_ts.max(result.locked_with_conflict_ts);
                 returned_values.push((
-                    Key::from(mutation.key.clone()),
+                    Key::from(mutation.key),
                     crate::ReturnedValue {
-                        value: result.value.clone(),
+                        value: result.value,
                         exists: result.existence,
                         locked_with_conflict_ts: result.locked_with_conflict_ts,
                         already_locked: false,
                     },
                 ));
-                if result.existence {
-                    pairs.push(KvPair::new(Key::from(mutation.key), result.value));
-                }
             }
             continue;
         }
@@ -1700,29 +1697,27 @@ pub(super) fn collect_pessimistic_lock(
         if !response.not_founds.is_empty() {
             assert_eq!(response.not_founds.len(), mutations.len());
         }
+        returned_values.reserve_exact(mutations.len());
+        let mut values = response.values.into_iter();
         for (index, mutation) in mutations.into_iter().enumerate() {
-            let value = response.values.get(index).cloned().unwrap_or_default();
+            let value = values.next().unwrap_or_default();
             let not_found = response
                 .not_founds
                 .get(index)
                 .copied()
                 .unwrap_or_else(|| value.is_empty());
             returned_values.push((
-                Key::from(mutation.key.clone()),
+                Key::from(mutation.key),
                 crate::ReturnedValue {
-                    value: value.clone(),
+                    value,
                     exists: !not_found,
                     locked_with_conflict_ts: 0,
                     already_locked: false,
                 },
             ));
-            if !not_found {
-                pairs.push(KvPair::new(Key::from(mutation.key), value));
-            }
         }
     }
     Ok(PessimisticLockOutput {
-        pairs,
         returned_values,
         max_locked_with_conflict_ts,
     })
@@ -1743,7 +1738,9 @@ impl Merge<ResponseWithShard<kvrpcpb::PessimisticLockResponse, (Vec<kvrpcpb::Mut
             >,
         >,
     ) -> Result<Self::Out> {
-        collect_pessimistic_lock(input).map(|output| output.pairs)
+        let output = collect_pessimistic_lock(input)?;
+        let existing = output.returned_values.into_iter().filter(|(_, value)| value.exists);
+        Ok(existing.map(|(key, value)| KvPair::new(key, value.value)).collect())
     }
 }
 

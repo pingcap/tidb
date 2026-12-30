@@ -485,7 +485,7 @@ impl Buffer {
 
     /// Lock the given key if necessary.
     pub fn lock(&mut self, key: Key) {
-        self.lock_with_returned_value(key, false, None)
+        self.lock_with_returned_value(key, false, true)
             .expect("exclusive lock cannot violate lock-mode invariants");
     }
 
@@ -493,27 +493,26 @@ impl Buffer {
         &mut self,
         key: Key,
         shared: bool,
-        returned: Option<&crate::ReturnedValue>,
+        value_exists: bool,
     ) -> std::result::Result<(), &'static str> {
-        self.lock_with_returned_value_inner(key, shared, returned, false)
+        self.lock_with_returned_value_inner(key, shared, value_exists, false)
     }
 
     pub(crate) fn lock_with_returned_value_for_upgrade(
         &mut self,
         key: Key,
-        returned: Option<&crate::ReturnedValue>,
+        value_exists: bool,
     ) -> std::result::Result<(), &'static str> {
-        self.lock_with_returned_value_inner(key, false, returned, true)
+        self.lock_with_returned_value_inner(key, false, value_exists, true)
     }
 
     fn lock_with_returned_value_inner(
         &mut self,
         key: Key,
         shared: bool,
-        returned: Option<&crate::ReturnedValue>,
+        value_exists: bool,
         allow_shared_upgrade: bool,
     ) -> std::result::Result<(), &'static str> {
-        let returned_exists = returned.map(|value| value.exists);
         // LockContext returns values at for_update_ts to TiDB's lock cache.
         // They cannot populate the snapshot cache, which reads at start_ts.
         if shared {
@@ -530,7 +529,6 @@ impl Buffer {
         let effective_shared =
             shared && (!current_flags.has_locked() || current_flags.has_locked_in_share_mode());
         let logical_key = self.logical_key(&key);
-        let value_exists = returned_exists.unwrap_or(true);
         let value_flag = if value_exists {
             FlagsOp::SetKeyLockedValueExists
         } else {
@@ -557,7 +555,7 @@ impl Buffer {
     /// the primary key; an exclusive primary must already exist.
     #[cfg(test)]
     pub(crate) fn lock_shared(&mut self, key: Key) -> std::result::Result<(), &'static str> {
-        self.lock_with_returned_value(key, true, None)
+        self.lock_with_returned_value(key, true, true)
     }
 
     #[cfg(test)]
@@ -1102,14 +1100,7 @@ mod tests {
         // locks the key in the MemDB and stages no value.
         let key: Key = b"record".to_vec().into();
         let mut buffer = Buffer::new(true);
-        let returned = crate::ReturnedValue {
-            value: b"new".to_vec(),
-            exists: true,
-            ..Default::default()
-        };
-        buffer
-            .lock_with_returned_value(key.clone(), false, Some(&returned))
-            .unwrap();
+        buffer.lock_with_returned_value(key.clone(), false, true).unwrap();
         assert!(buffer.memdb_flags(&key).has_locked());
         assert_eq!(buffer.local_value(&key), None);
     }
