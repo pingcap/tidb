@@ -5942,7 +5942,11 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 	// before any body subquery is pre-evaluated. Disabling preprocessing here
 	// turned uncorrelated subqueries into Apply operators and changed semantics
 	// of aggregates, DISTINCT ORDER BY and window functions (#75540).
+<<<<<<< HEAD
 	if tableInfo.View.Security == pmodel.SecurityDefiner {
+=======
+	if tableInfo.View.Security == ast.SecurityDefiner {
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 		b.definerViewStack = append(b.definerViewStack, definerViewPrivilegeCtx{
 			definer:        tableInfo.View.Definer,
 			outerVisitInfo: originalVisitInfo,
@@ -5962,6 +5966,12 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 			terror.ErrorNotEqual(err, plannererrors.ErrFieldNotInGroupBy) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrMixOfGroupFuncAndFields) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrViewNoExplain) &&
+<<<<<<< HEAD
+=======
+			terror.ErrorNotEqual(err, expression.ErrFunctionsNoopImpl) &&
+			terror.ErrorNotEqual(err, exeerrors.ErrDeadlock) &&
+			terror.ErrorNotEqual(err, kv.ErrSharedLockLost) &&
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 			// A subquery denied by the pre-evaluation privilege check reports
 			// the caller's access-denied error; definer-side failures become
 			// the invalid-view error below.
