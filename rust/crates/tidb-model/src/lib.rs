@@ -147,7 +147,7 @@ pub use affinity_table_group::{
 pub use resource_group::{
     ResourceGroupBackgroundSettings, ResourceGroupInfo, ResourceGroupRunawayAction,
     ResourceGroupRunawaySettings, ResourceGroupRunawayWatch, ResourceGroupSettings,
-    ResourceGroupShared, DEFAULT_RESOURCE_GROUP_NAME,
+    DEFAULT_RESOURCE_GROUP_NAME,
 };
 pub use schema_diff::{AffectedOption, SchemaDiff};
 pub use schema_state::SchemaState;

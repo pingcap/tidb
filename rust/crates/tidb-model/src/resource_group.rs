@@ -15,19 +15,21 @@
 //! Complete transcreation of `pkg/meta/model/resource_group.go`.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
-use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::de::MapAccess;
 use serde::ser::SerializeMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use tidb_ast::{
     priority_value_to_name, CiString, RunawayActionType, RunawayWatchType, MEDIUM_PRIORITY_VALUE,
 };
 
 use crate::go_duration::format_go_duration;
+use crate::go_runtime::GoShared;
 use crate::schema_state::SchemaState;
-use crate::serde_helpers::go_json_field_matches;
+use crate::serde_helpers::{
+    go_json_field_matches, ignore_unknown, impl_go_json_deserialize, impl_go_json_merge_object, FatalSeed,
+    NullNoopSeed, OptionSharedMergeSeed, OptionValueSliceSeed, ValueMergeSeed,
+};
 use crate::setting_builder::{write_setting_integer_to_builder, write_setting_item_to_builder, write_setting_string_to_builder};
 
 /// Go `unlimitedRURate`: the RU-rate sentinel meaning unlimited.
@@ -117,77 +119,6 @@ impl From<RunawayWatchType> for ResourceGroupRunawayWatch {
     }
 }
 
-/// A concurrency-safe representation of a Go pointer shared by a shallow
-/// struct copy. Cloning this value preserves pointer identity.
-pub struct ResourceGroupShared<T>(Arc<RwLock<T>>);
-
-impl<T> ResourceGroupShared<T> {
-    /// Allocates a new shared Go-pointer value.
-    pub fn new(value: T) -> Self {
-        Self(Arc::new(RwLock::new(value)))
-    }
-
-    /// Reads the shared value. Poisoning does not exist in Go, so a panic while
-    /// holding the lock does not permanently make the catalog value unusable.
-    pub fn read(&self) -> RwLockReadGuard<'_, T> {
-        self.0
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Mutates the shared value while preserving shallow-clone aliasing.
-    pub fn write(&self) -> RwLockWriteGuard<'_, T> {
-        self.0
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Reports Go pointer identity.
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl<T> Clone for ResourceGroupShared<T> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-impl<T: std::fmt::Debug> std::fmt::Debug for ResourceGroupShared<T> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_tuple("ResourceGroupShared")
-            .field(&*self.read())
-            .finish()
-    }
-}
-
-impl<T: Clone + PartialEq> PartialEq for ResourceGroupShared<T> {
-    fn eq(&self, other: &Self) -> bool {
-        if self.ptr_eq(other) {
-            return true;
-        }
-        let left = self.read().clone();
-        let right = other.read().clone();
-        left == right
-    }
-}
-
-impl<T: Clone + Eq> Eq for ResourceGroupShared<T> {}
-
-impl<T: Serialize> Serialize for ResourceGroupShared<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.read().serialize(serializer)
-    }
-}
-
-impl<T> From<T> for ResourceGroupShared<T> {
-    fn from(value: T) -> Self {
-        Self::new(value)
-    }
-}
-
 /// Go `ResourceGroupRunawaySettings`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ResourceGroupRunawaySettings {
@@ -219,7 +150,7 @@ pub struct ResourceGroupBackgroundSettings {
 }
 
 /// Go `ResourceGroupSettings`.
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ResourceGroupSettings {
     /// Request units per second.
     #[serde(rename = "ru_per_sec")]
@@ -236,25 +167,30 @@ pub struct ResourceGroupSettings {
     /// Burst limit (`-1` unlimited, `-2` moderated).
     pub burst_limit: i64,
     /// Shared Go pointer to runaway settings.
-    pub runaway: Option<ResourceGroupShared<ResourceGroupRunawaySettings>>,
+    pub runaway: Option<GoShared<ResourceGroupRunawaySettings>>,
     /// Shared Go pointer to background settings.
-    pub background: Option<ResourceGroupShared<ResourceGroupBackgroundSettings>>,
+    pub background: Option<GoShared<ResourceGroupBackgroundSettings>>,
 }
 
-impl Clone for ResourceGroupSettings {
-    fn clone(&self) -> Self {
-        Self {
-            ru_rate: self.ru_rate,
-            priority: self.priority,
-            cpu_limiter: self.cpu_limiter.clone(),
-            io_read_bandwidth: self.io_read_bandwidth.clone(),
-            io_write_bandwidth: self.io_write_bandwidth.clone(),
-            burst_limit: self.burst_limit,
-            runaway: self.runaway.clone(),
-            background: self.background.clone(),
+impl PartialEq for ResourceGroupSettings {
+    fn eq(&self, other: &Self) -> bool {
+        fn same<T: Clone + PartialEq>(one: Option<&GoShared<T>>, other: Option<&GoShared<T>>) -> bool {
+            match (one, other) {
+                (Some(one), Some(other)) => one.deep_value_eq(other),
+                (one, other) => one.is_none() && other.is_none(),
+            }
         }
+        let plain = |it: &Self| (it.ru_rate, it.priority, it.burst_limit);
+        plain(self) == plain(other)
+            && self.cpu_limiter == other.cpu_limiter
+            && self.io_read_bandwidth == other.io_read_bandwidth
+            && self.io_write_bandwidth == other.io_write_bandwidth
+            && same(self.runaway.as_ref(), other.runaway.as_ref())
+            && same(self.background.as_ref(), other.background.as_ref())
     }
 }
+
+impl Eq for ResourceGroupSettings {}
 
 impl ResourceGroupSettings {
     /// Go `NewResourceGroupSettings`: zero settings with medium priority.
@@ -503,276 +439,93 @@ impl Serialize for ResourceGroupInfo {
     }
 }
 
-struct GoCiString(CiString);
-
-impl<'de> Deserialize<'de> for GoCiString {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct GoCiStringVisitor;
-
-        impl<'de> Visitor<'de> for GoCiStringVisitor {
-            type Value = GoCiString;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a Go ast.CIStr JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut original = String::new();
-                let mut lowercase = String::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if go_json_field_matches(&key, "O") {
-                        if let Some(value) = map.next_value::<Option<String>>()? {
-                            original = value;
-                        }
-                    } else if go_json_field_matches(&key, "L") {
-                        if let Some(value) = map.next_value::<Option<String>>()? {
-                            lowercase = value;
-                        }
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                let value = serde_json::from_value(serde_json::json!({
-                    "O": original,
-                    "L": lowercase,
-                }))
-                .map_err(serde::de::Error::custom)?;
-                Ok(GoCiString(value))
-            }
-        }
-
-        deserializer.deserialize_map(GoCiStringVisitor)
+impl_go_json_merge_object!(ResourceGroupRunawaySettings, destination, map, key, {
+    if go_json_field_matches(&key, "exec_elapsed_time_ms") {
+        map.next_value_seed(NullNoopSeed(&mut destination.exec_elapsed_time_ms))?;
+    } else if go_json_field_matches(&key, "processed_keys") {
+        map.next_value_seed(NullNoopSeed(&mut destination.processed_keys))?;
+    } else if go_json_field_matches(&key, "request_unit") {
+        map.next_value_seed(NullNoopSeed(&mut destination.request_unit))?;
+    } else if go_json_field_matches(&key, "action") {
+        map.next_value_seed(NullNoopSeed(&mut destination.action))?;
+    } else if go_json_field_matches(&key, "switch_group_name") {
+        map.next_value_seed(NullNoopSeed(&mut destination.switch_group_name))?;
+    } else if go_json_field_matches(&key, "watch_type") {
+        map.next_value_seed(NullNoopSeed(&mut destination.watch_type))?;
+    } else if go_json_field_matches(&key, "watch_duration_ms") {
+        map.next_value_seed(NullNoopSeed(&mut destination.watch_duration_ms))?;
+    } else {
+        ignore_unknown(&mut map)?;
     }
-}
+});
 
-fn update_runaway_field<'de, A: MapAccess<'de>>(
-    value: &mut ResourceGroupRunawaySettings,
+impl_go_json_deserialize!(ResourceGroupRunawaySettings);
+
+impl_go_json_merge_object!(ResourceGroupBackgroundSettings, destination, map, key, {
+    if go_json_field_matches(&key, "job_types") {
+        map.next_value_seed(OptionValueSliceSeed(&mut destination.job_types))?;
+    } else if go_json_field_matches(&key, "utilization_limit") {
+        map.next_value_seed(NullNoopSeed(&mut destination.resource_util_limit))?;
+    } else {
+        ignore_unknown(&mut map)?;
+    }
+});
+
+impl_go_json_deserialize!(ResourceGroupBackgroundSettings);
+
+/// Reads `key`'s value when it is a field of [`ResourceGroupSettings`], which
+/// `ResourceGroupInfo` embeds; `settings` is asked for only then, as Go
+/// allocates an embedded pointer at its first field.
+fn merge_settings_field<'a, 'de, A: MapAccess<'de>>(
+    settings: impl FnOnce() -> &'a mut ResourceGroupSettings,
     key: &str,
     map: &mut A,
 ) -> Result<bool, A::Error> {
-    if go_json_field_matches(key, "exec_elapsed_time_ms") {
-        if let Some(next) = map.next_value::<Option<u64>>()? {
-            value.exec_elapsed_time_ms = next;
-        }
-    } else if go_json_field_matches(key, "processed_keys") {
-        if let Some(next) = map.next_value::<Option<i64>>()? {
-            value.processed_keys = next;
-        }
-    } else if go_json_field_matches(key, "request_unit") {
-        if let Some(next) = map.next_value::<Option<i64>>()? {
-            value.request_unit = next;
-        }
-    } else if go_json_field_matches(key, "action") {
-        if let Some(next) = map.next_value::<Option<ResourceGroupRunawayAction>>()? {
-            value.action = next;
-        }
-    } else if go_json_field_matches(key, "switch_group_name") {
-        if let Some(next) = map.next_value::<Option<String>>()? {
-            value.switch_group_name = next;
-        }
-    } else if go_json_field_matches(key, "watch_type") {
-        if let Some(next) = map.next_value::<Option<ResourceGroupRunawayWatch>>()? {
-            value.watch_type = next;
-        }
-    } else if go_json_field_matches(key, "watch_duration_ms") {
-        if let Some(next) = map.next_value::<Option<i64>>()? {
-            value.watch_duration_ms = next;
-        }
-    } else {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-impl<'de> Deserialize<'de> for ResourceGroupRunawaySettings {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RunawayVisitor;
-        impl<'de> Visitor<'de> for RunawayVisitor {
-            type Value = ResourceGroupRunawaySettings;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a Go ResourceGroupRunawaySettings JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut value = ResourceGroupRunawaySettings::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if !update_runaway_field(&mut value, &key, &mut map)? {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(value)
-            }
-        }
-        deserializer.deserialize_map(RunawayVisitor)
-    }
-}
-
-fn update_background_field<'de, A: MapAccess<'de>>(
-    value: &mut ResourceGroupBackgroundSettings,
-    key: &str,
-    map: &mut A,
-) -> Result<bool, A::Error> {
-    if go_json_field_matches(key, "job_types") {
-        value.job_types = map.next_value::<Option<Vec<String>>>()?;
-    } else if go_json_field_matches(key, "utilization_limit") {
-        if let Some(next) = map.next_value::<Option<u64>>()? {
-            value.resource_util_limit = next;
-        }
-    } else {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-impl<'de> Deserialize<'de> for ResourceGroupBackgroundSettings {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BackgroundVisitor;
-        impl<'de> Visitor<'de> for BackgroundVisitor {
-            type Value = ResourceGroupBackgroundSettings;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a Go ResourceGroupBackgroundSettings JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut value = ResourceGroupBackgroundSettings::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if !update_background_field(&mut value, &key, &mut map)? {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(value)
-            }
-        }
-        deserializer.deserialize_map(BackgroundVisitor)
-    }
-}
-
-fn is_settings_key(key: &str) -> bool {
-    [
-        "ru_per_sec",
-        "priority",
-        "cpu_limit",
-        "io_read_bandwidth",
-        "io_write_bandwidth",
-        "burst_limit",
-        "runaway",
-        "background",
-    ]
-    .iter()
-    .any(|candidate| go_json_field_matches(key, candidate))
-}
-
-fn update_settings_field<'de, A: MapAccess<'de>>(
-    value: &mut ResourceGroupSettings,
-    key: &str,
-    map: &mut A,
-) -> Result<(), A::Error> {
     if go_json_field_matches(key, "ru_per_sec") {
-        if let Some(next) = map.next_value::<Option<u64>>()? {
-            value.ru_rate = next;
-        }
+        map.next_value_seed(NullNoopSeed(&mut settings().ru_rate))?;
     } else if go_json_field_matches(key, "priority") {
-        if let Some(next) = map.next_value::<Option<u64>>()? {
-            value.priority = next;
-        }
+        map.next_value_seed(NullNoopSeed(&mut settings().priority))?;
     } else if go_json_field_matches(key, "cpu_limit") {
-        if let Some(next) = map.next_value::<Option<String>>()? {
-            value.cpu_limiter = next;
-        }
+        map.next_value_seed(NullNoopSeed(&mut settings().cpu_limiter))?;
     } else if go_json_field_matches(key, "io_read_bandwidth") {
-        if let Some(next) = map.next_value::<Option<String>>()? {
-            value.io_read_bandwidth = next;
-        }
+        map.next_value_seed(NullNoopSeed(&mut settings().io_read_bandwidth))?;
     } else if go_json_field_matches(key, "io_write_bandwidth") {
-        if let Some(next) = map.next_value::<Option<String>>()? {
-            value.io_write_bandwidth = next;
-        }
+        map.next_value_seed(NullNoopSeed(&mut settings().io_write_bandwidth))?;
     } else if go_json_field_matches(key, "burst_limit") {
-        if let Some(next) = map.next_value::<Option<i64>>()? {
-            value.burst_limit = next;
-        }
+        map.next_value_seed(NullNoopSeed(&mut settings().burst_limit))?;
     } else if go_json_field_matches(key, "runaway") {
-        value.runaway = map
-            .next_value::<Option<ResourceGroupRunawaySettings>>()?
-            .map(ResourceGroupShared::new);
+        map.next_value_seed(OptionSharedMergeSeed(&mut settings().runaway))?;
     } else if go_json_field_matches(key, "background") {
-        value.background = map
-            .next_value::<Option<ResourceGroupBackgroundSettings>>()?
-            .map(ResourceGroupShared::new);
+        map.next_value_seed(OptionSharedMergeSeed(&mut settings().background))?;
     } else {
-        unreachable!("caller checks is_settings_key")
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
-impl<'de> Deserialize<'de> for ResourceGroupSettings {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SettingsVisitor;
-        impl<'de> Visitor<'de> for SettingsVisitor {
-            type Value = ResourceGroupSettings;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a Go ResourceGroupSettings JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut value = ResourceGroupSettings::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if is_settings_key(&key) {
-                        update_settings_field(&mut value, &key, &mut map)?;
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(value)
-            }
-        }
-        deserializer.deserialize_map(SettingsVisitor)
+impl_go_json_merge_object!(ResourceGroupSettings, destination, map, key, {
+    if !merge_settings_field(|| &mut *destination, &key, &mut map)? {
+        ignore_unknown(&mut map)?;
     }
-}
+});
 
-impl<'de> Deserialize<'de> for ResourceGroupInfo {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct InfoVisitor;
-        impl<'de> Visitor<'de> for InfoVisitor {
-            type Value = ResourceGroupInfo;
+impl_go_json_deserialize!(ResourceGroupSettings);
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a Go ResourceGroupInfo JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut value = ResourceGroupInfo::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if is_settings_key(&key) {
-                        let settings = value
-                            .settings
-                            .get_or_insert_with(|| Box::new(ResourceGroupSettings::default()));
-                        update_settings_field(settings, &key, &mut map)?;
-                    } else if go_json_field_matches(&key, "id") {
-                        if let Some(next) = map.next_value::<Option<i64>>()? {
-                            value.id = next;
-                        }
-                    } else if go_json_field_matches(&key, "name") {
-                        if let Some(next) = map.next_value::<Option<GoCiString>>()? {
-                            value.name = next.0;
-                        }
-                    } else if go_json_field_matches(&key, "state") {
-                        if let Some(next) = map.next_value::<Option<SchemaState>>()? {
-                            value.state = next;
-                        }
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(value)
-            }
-        }
-        deserializer.deserialize_map(InfoVisitor)
+impl_go_json_merge_object!(ResourceGroupInfo, destination, map, key, {
+    let settings = &mut destination.settings;
+    if merge_settings_field(|| settings.get_or_insert_default(), &key, &mut map)? {
+    } else if go_json_field_matches(&key, "id") {
+        map.next_value_seed(NullNoopSeed(&mut destination.id))?;
+    } else if go_json_field_matches(&key, "name") {
+        map.next_value_seed(FatalSeed(ValueMergeSeed(&mut destination.name)))?;
+    } else if go_json_field_matches(&key, "state") {
+        map.next_value_seed(NullNoopSeed(&mut destination.state))?;
+    } else {
+        ignore_unknown(&mut map)?;
     }
-}
+});
+
+impl_go_json_deserialize!(ResourceGroupInfo);
 
 #[cfg(test)]
 mod tests {

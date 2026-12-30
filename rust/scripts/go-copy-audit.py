@@ -169,6 +169,8 @@ HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code 
      r'\s*(?:_|(?:\w+::)*Datum::Null)\s*=>\s*(?:0|None|Some\(0\)|return\b)'),
     ("SqlArg", "tidb-sqlescape/src/", "",
      r'Self::\w+\(\w+\)\s*=>\s*(?:\w+::)*SqlArg::\w+\('),
+    ("impl_go_json_merge_object!", "tidb-model/src/serde_helpers.rs", "",
+     r'while let Some\(\w+\) = \w+\.next_key::<String>\(\)\?\s*\{'),
     ("with_truncate_level", "tidb-exprctx/src/", "",
      r'\.with_ignore_truncate_err\([^;]{0,60}?Level::Ignore\)\s*\.with_truncate_as_warning\([^;]{0,60}?Level::Warn\)'),
 )]
@@ -195,6 +197,7 @@ STD = (
     ("strconv.ParseBool", re.compile(r'"1"\s*\|\s*"t"'), "tidb-go-strconv"),
     ("net/url errors", re.compile(r'invalid URL escape|invalid semicolon separator'), "tidb-go-url"),
     ("time.ParseDuration", re.compile(r'time: (?:invalid duration|missing unit|unknown unit)'), "tidb-config-configtypes"),
+    ("a Go pointer", re.compile(r'\bstruct \w+<T>\(\s*(?:pub )?(?:\w+::)*Arc<(?:\w+::)*(?:RwLock|Mutex)<T>>\)'), "tidb-model"),
     ("sync.WaitGroup", re.compile(r'\bstruct \w*WaitGroup\b'), "tidb-goruntime"),
     ("encoding/hex", re.compile(r"encoding/hex: |b'a'\s*\.\.=\s*b'f'\s*=>"), "tidb-goruntime"),
     ("encoding/base64", re.compile(r'illegal base64 data|general_purpose::STANDARD\b'), "tidb-goruntime"),

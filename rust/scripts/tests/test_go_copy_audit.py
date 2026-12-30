@@ -414,6 +414,7 @@ class GoCopyAudit(unittest.TestCase):
             ("a", "Datum::to_bytes_ref", "match it { Datum::Int(it) => it.to_string(), Datum::UInt(it) => it.to_string(), _ => none() }"),
             ("a", "Datum::int_bits", "match row.first() { Some(Datum::Int(it)) => Some(*it), Some(Datum::UInt(it)) => Some(*it as i64), _ => None }"),
             ("a", "SqlArg", "match self { Self::Text(it) => tidb_sqlescape::SqlArg::string(it.as_bytes()), Self::Id(it) => tidb_sqlescape::SqlArg::Signed(*it) }"),
+            ("tidb-model", "impl_go_json_merge_object!", "while let Some(key) = map.next_key::<String>()? { read(key, map)?; }"),
             ("a", "with_truncate_level", "flags.with_ignore_truncate_err(level == Level::Ignore).with_truncate_as_warning(level == Level::Warn)"),
         )
         self.assertEqual([helper for _, helper, _ in by_hand], [helper for helper, *_ in audit.HAND])
@@ -429,6 +430,11 @@ class GoCopyAudit(unittest.TestCase):
         source = "struct TaskWaitGroup {\n    left: Mutex<usize>,\n}\n"
         self.assertIn(("std", "sync.WaitGroup a"), self.found({"a/src/lib.rs": source}))
         self.assertEqual(self.found({"tidb-goruntime/src/wait.rs": source}), set())
+
+    def test_a_go_pointer_of_our_own(self):
+        source = "pub struct SharedSettings<T>(Arc<RwLock<T>>);\n"
+        self.assertIn(("std", "a Go pointer a"), self.found({"a/src/lib.rs": source}))
+        self.assertEqual(self.found({"tidb-model/src/go_runtime.rs": source}), set())
 
     def test_a_type_with_the_same_name_and_members(self):
         rust = {f"{crate}/src/lib.rs": "pub struct ParsedRow {\n    pub id: i64,\n    pub row: Vec<Datum>,\n    pub length: usize,\n}\n"

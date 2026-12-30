@@ -121,41 +121,31 @@ impl<'sql> Parser<'sql> {
         Ok(unit.to_owned())
     }
 
+    /// `NAME(unit, expr, expr)`: the grammar both of the next two share.
+    fn parse_timestamp_unit_call(&mut self) -> PResult<(tidb_ast::Name, String, [Box<Expr>; 2])> {
+        let name = self.parse_call_name()?;
+        let unit = self.parse_timestamp_unit()?;
+        self.expect_op(",")?;
+        let first = self.parse_expression(prec::NONE)?;
+        self.expect_op(",")?;
+        let second = self.parse_expression(prec::NONE)?;
+        self.expect_op(")")?;
+        Ok((name, unit, [Box::new(first), Box::new(second)]))
+    }
+
     /// `TIMESTAMPADD(unit, interval, datetime_expr)` — see
     /// `tidb_ast::Expr::TimestampAdd`'s own doc for why `unit` is a
     /// dedicated field, not an ordinary parsed argument expression.
     pub(crate) fn parse_timestamp_add(&mut self) -> PResult<Expr> {
-        let name = self.parse_call_name()?;
-        let unit = self.parse_timestamp_unit()?;
-        self.expect_op(",")?;
-        let interval = self.parse_expression(prec::NONE)?;
-        self.expect_op(",")?;
-        let expr = self.parse_expression(prec::NONE)?;
-        self.expect_op(")")?;
-        Ok(Expr::TimestampAdd {
-            name,
-            unit,
-            interval: Box::new(interval),
-            expr: Box::new(expr),
-        })
+        let (name, unit, [interval, expr]) = self.parse_timestamp_unit_call()?;
+        Ok(Expr::TimestampAdd { name, unit, interval, expr })
     }
 
     /// `TIMESTAMPDIFF(unit, expr1, expr2)` — see
     /// `tidb_ast::Expr::TimestampDiff`'s own doc.
     pub(crate) fn parse_timestamp_diff(&mut self) -> PResult<Expr> {
-        let name = self.parse_call_name()?;
-        let unit = self.parse_timestamp_unit()?;
-        self.expect_op(",")?;
-        let expr1 = self.parse_expression(prec::NONE)?;
-        self.expect_op(",")?;
-        let expr2 = self.parse_expression(prec::NONE)?;
-        self.expect_op(")")?;
-        Ok(Expr::TimestampDiff {
-            name,
-            unit,
-            expr1: Box::new(expr1),
-            expr2: Box::new(expr2),
-        })
+        let (name, unit, [expr1, expr2]) = self.parse_timestamp_unit_call()?;
+        Ok(Expr::TimestampDiff { name, unit, expr1, expr2 })
     }
 
     /// `DATE_ADD`/`DATE_SUB '(' Expression ',' "INTERVAL" Expression TimeUnit ')'`.

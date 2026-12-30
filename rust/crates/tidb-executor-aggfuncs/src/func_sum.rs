@@ -88,6 +88,76 @@ pub(crate) fn eval_real(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, row: Ro
     })
 }
 
+/// Adds the group's new values to a `DISTINCT` aggregate's set, which Go's
+/// `UpdatePartialResult` of `SUM`, `AVG` and the variances each do; the memory
+/// the set grew by.
+pub(crate) fn insert_distinct_reals(
+    base: &BaseAggFunc,
+    sctx: &AggFuncUpdateContext,
+    rows_in_group: &[Row<'_>],
+    val_set: &mut Float64SetWithMemoryUsage,
+) -> Result<i64, ExecError> {
+    let mut mem_delta = 0;
+    for row in rows_in_group {
+        let Some(input) = eval_real(base, sctx, *row)? else {
+            continue;
+        };
+        if !val_set.contains(input) {
+            mem_delta += val_set.insert(input);
+        }
+    }
+    Ok(mem_delta)
+}
+
+/// [`insert_distinct_reals`] of decimals, keyed by their hash form.
+pub(crate) fn insert_distinct_decimals(
+    base: &BaseAggFunc,
+    sctx: &AggFuncUpdateContext,
+    rows_in_group: &[Row<'_>],
+    val_set: &mut StringToDecimalMapWithMemoryUsage,
+) -> Result<i64, ExecError> {
+    let mut mem_delta = 0;
+    for row in rows_in_group {
+        let Some(input) = eval_decimal(base, sctx, *row)? else {
+            continue;
+        };
+        let key_str = GoString::from(input.to_hash_key()?.into_vec());
+        if val_set.get(&key_str).is_some() {
+            continue;
+        }
+        let key_len = key_str.len() as i64;
+        mem_delta +=
+            val_set.insert(key_str, Box::new(input.to_my_decimal())) + key_len + MYDECIMAL_STRUCT_SIZE as i64;
+    }
+    Ok(mem_delta)
+}
+
+/// Adds one partial result's `DISTINCT` values to another's, as Go's
+/// `MergePartialResult` does; the memory the set grew by.
+pub(crate) fn merge_distinct_reals(src: &Float64SetWithMemoryUsage, dst: &mut Float64SetWithMemoryUsage) -> i64 {
+    let mut mem_delta = 0;
+    for val in src.iter() {
+        if !dst.contains(val) {
+            mem_delta += dst.insert(val);
+        }
+    }
+    mem_delta
+}
+
+/// [`merge_distinct_reals`] of decimals.
+pub(crate) fn merge_distinct_decimals(
+    src: &StringToDecimalMapWithMemoryUsage,
+    dst: &mut StringToDecimalMapWithMemoryUsage,
+) -> i64 {
+    let mut mem_delta = 0;
+    for (key, val) in src.iter() {
+        if dst.get(key).is_none() {
+            mem_delta += dst.insert(key.clone(), val.clone());
+        }
+    }
+    mem_delta
+}
+
 /// Go `EvalDecimal`: `None` for NULL.
 pub(crate) fn eval_decimal(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, row: Row<'_>) -> Result<Option<Decimal>, ExecError> {
     Ok(match eval(base, sctx, row)? {
@@ -400,17 +470,7 @@ impl BaseSumDistinct4Float64 {
 
     fn update(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4SumDistinctFloat64>(pr);
-        let mut mem_delta = 0;
-        for row in rows_in_group {
-            let Some(input) = eval_real(&self.base, sctx, *row)? else {
-                continue;
-            };
-            if p.val_set.contains(input) {
-                continue;
-            }
-            mem_delta += p.val_set.insert(input);
-        }
-        Ok(mem_delta)
+        insert_distinct_reals(&self.base, sctx, rows_in_group, &mut p.val_set)
     }
 
     fn append_final(&self, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
@@ -442,16 +502,7 @@ impl BaseSumDistinct4Float64 {
     }
 
     fn merge(&self, src: &mut PartialResult, dst: &mut PartialResult) -> i64 {
-        let source: Vec<f64> = partial::<PartialResult4SumDistinctFloat64>(src).val_set.iter().collect();
-        let d = partial::<PartialResult4SumDistinctFloat64>(dst);
-        let mut mem_delta = 0;
-        for val in source {
-            if d.val_set.contains(val) {
-                continue;
-            }
-            mem_delta += d.val_set.insert(val);
-        }
-        mem_delta
+        merge_distinct_reals(&partial::<PartialResult4SumDistinctFloat64>(src).val_set, &mut partial::<PartialResult4SumDistinctFloat64>(dst).val_set)
     }
 }
 
@@ -470,23 +521,7 @@ impl BaseSumDistinct4Decimal {
 
     fn update(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4SumDistinctDecimal>(pr);
-        let mut mem_delta = 0;
-        for row in rows_in_group {
-            let Some(input) = eval_decimal(&self.base, sctx, *row)? else {
-                continue;
-            };
-            let hash = input
-                .to_hash_key()?;
-            let key_str = GoString::from(hash.into_vec());
-            if p.val_set.get(&key_str).is_some() {
-                continue;
-            }
-            let key_len = key_str.len() as i64;
-            mem_delta += p.val_set.insert(key_str, Box::new(input.to_my_decimal()))
-                + key_len
-                + MYDECIMAL_STRUCT_SIZE as i64;
-        }
-        Ok(mem_delta)
+        insert_distinct_decimals(&self.base, sctx, rows_in_group, &mut p.val_set)
     }
 
     fn append_final(&self, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
@@ -524,20 +559,7 @@ impl BaseSumDistinct4Decimal {
     }
 
     fn merge(&self, src: &mut PartialResult, dst: &mut PartialResult) -> i64 {
-        let source: Vec<(GoString, MyDecimal)> = partial::<PartialResult4SumDistinctDecimal>(src)
-            .val_set
-            .iter()
-            .map(|(key, val)| (key.clone(), (**val).clone()))
-            .collect();
-        let d = partial::<PartialResult4SumDistinctDecimal>(dst);
-        let mut mem_delta = 0;
-        for (key, val) in source {
-            if d.val_set.get(&key).is_some() {
-                continue;
-            }
-            mem_delta += d.val_set.insert(key, Box::new(val));
-        }
-        mem_delta
+        merge_distinct_decimals(&partial::<PartialResult4SumDistinctDecimal>(src).val_set, &mut partial::<PartialResult4SumDistinctDecimal>(dst).val_set)
     }
 }
 

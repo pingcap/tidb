@@ -19,7 +19,7 @@ use tidb_model::serde_helpers::to_go_json;
 use tidb_model::{
     ResourceGroupBackgroundSettings, ResourceGroupInfo, ResourceGroupRunawayAction,
     ResourceGroupRunawaySettings, ResourceGroupRunawayWatch, ResourceGroupSettings,
-    ResourceGroupShared, SchemaState,
+    GoShared, SchemaState,
 };
 
 fn go_json<T: serde::Serialize>(value: &T) -> String {
@@ -67,7 +67,7 @@ fn info_nil_embedding_and_full_json_match_go() {
             io_read_bandwidth: "read".to_owned(),
             io_write_bandwidth: "write".to_owned(),
             burst_limit: i64::MIN,
-            runaway: Some(ResourceGroupShared::new(ResourceGroupRunawaySettings {
+            runaway: Some(GoShared::new(ResourceGroupRunawaySettings {
                 exec_elapsed_time_ms: u64::MAX,
                 processed_keys: i64::MIN,
                 request_unit: i64::MAX,
@@ -76,7 +76,7 @@ fn info_nil_embedding_and_full_json_match_go() {
                 watch_type: ResourceGroupRunawayWatch(i32::MIN),
                 watch_duration_ms: -7,
             })),
-            background: Some(ResourceGroupShared::new(ResourceGroupBackgroundSettings {
+            background: Some(GoShared::new(ResourceGroupBackgroundSettings {
                 job_types: Some(vec!["stats".to_owned(), "x<y".to_owned(), String::new()]),
                 resource_util_limit: u64::MAX,
             })),

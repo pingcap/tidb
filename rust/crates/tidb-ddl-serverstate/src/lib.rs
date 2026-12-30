@@ -31,8 +31,10 @@ use tidb_metrics::ddl::{
     UPDATE_GLOBAL_STATE,
 };
 use tidb_metrics::ret_label;
-use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, Visitor};
-use serde::{Deserializer, Serialize};
+use serde::Serialize;
+use tidb_model::serde_helpers::{
+    go_json_field_matches, go_json_unmarshal, ignore_unknown, impl_go_json_merge_object, NullNoopSeed,
+};
 use tidb_log::{Field, Value};
 use tidb_ddl_util::watcher::Watcher;
 use tidb_pd_client::{EtcdClient, EtcdError};
@@ -86,84 +88,17 @@ impl StateInfo {
 
     /// Go `StateInfo.Unmarshal`.
     pub fn unmarshal(&mut self, bytes: &[u8]) -> Result<(), serde_json::Error> {
-        // encoding/json validates the complete input before touching the
-        // receiver, then applies valid fields in encounter order even when a
-        // different field has a type error.
-        serde_json::from_slice::<IgnoredAny>(bytes)?;
-        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-        StateInfoSeed {
-            state: &mut self.state,
-        }
-        .deserialize(&mut deserializer)?;
-        deserializer.end()
+        go_json_unmarshal(self, bytes)
     }
 }
 
-struct StateInfoSeed<'a> {
-    state: &'a mut String,
-}
-
-impl<'de> DeserializeSeed<'de> for StateInfoSeed<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct StateInfoVisitor<'a> {
-            state: &'a mut String,
-        }
-
-        impl<'de> Visitor<'de> for StateInfoVisitor<'_> {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a server state object or null")
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_map<A>(self, mut fields: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut type_error = false;
-                while let Some(key) = fields.next_key::<String>()? {
-                    // encoding/json prefers an exact tag match, then accepts a
-                    // Unicode-folded match. For the ASCII tag `state`, long-s
-                    // is the only additional Unicode simple-fold spelling.
-                    let matches_state = key.eq_ignore_ascii_case("state")
-                        || key
-                            .strip_prefix('\u{17f}')
-                            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("tate"));
-                    if matches_state {
-                        match fields.next_value::<serde_json::Value>()? {
-                            serde_json::Value::Null => {}
-                            serde_json::Value::String(value) => *self.state = value,
-                            _ => type_error = true,
-                        }
-                    } else {
-                        fields.next_value::<IgnoredAny>()?;
-                    }
-                }
-                if type_error {
-                    return Err(A::Error::custom(
-                        "cannot unmarshal non-string JSON into StateInfo.state",
-                    ));
-                }
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_any(StateInfoVisitor { state: self.state })
+impl_go_json_merge_object!(StateInfo, destination, map, key, {
+    if go_json_field_matches(&key, "state") {
+        map.next_value_seed(NullNoopSeed(&mut destination.state))?;
+    } else {
+        ignore_unknown(&mut map)?;
     }
-}
+});
 
 /// Failures exposed by the server-state syncer.
 #[derive(Debug)]

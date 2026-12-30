@@ -18,7 +18,10 @@ use chrono::{DateTime, FixedOffset};
 use tidb_ast::{CiString, MaskingPolicyRestrictOps};
 
 use crate::schema_state::SchemaState;
-use crate::serde_helpers::go_json_field_matches;
+use crate::serde_helpers::{
+    go_json_field_matches, ignore_unknown, impl_go_json_deserialize, impl_go_json_merge_object, FatalSeed,
+    FatalValueSeed, NullNoopSeed, ValueMergeSeed,
+};
 
 /// Go `MaskingPolicyAlterAction`: the attribute a policy DDL job changes.
 /// Its persisted values match release-8.5 and stay independent of parser
@@ -240,100 +243,55 @@ impl Default for MaskingPolicyInfo {
     }
 }
 
-impl<'de> serde::Deserialize<'de> for MaskingPolicyInfo {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct MaskingPolicyInfoVisitor;
+/// A time as Go's `Time.UnmarshalJSON` reads it.
+#[derive(serde::Deserialize)]
+struct GoTimeJson(
+    #[serde(deserialize_with = "tidb_go_time_layout::go_time_json::deserialize")] DateTime<FixedOffset>,
+);
 
-        impl<'de> serde::de::Visitor<'de> for MaskingPolicyInfoVisitor {
-            type Value = MaskingPolicyInfo;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a Go MaskingPolicyInfo JSON object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut policy = MaskingPolicyInfo::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if go_json_field_matches(&key, "id") {
-                        if let Some(value) = map.next_value::<Option<i64>>()? {
-                            policy.id = value;
-                        }
-                    } else if go_json_field_matches(&key, "name") {
-                        if let Some(value) = map.next_value::<Option<CiString>>()? {
-                            policy.name = value;
-                        }
-                    } else if go_json_field_matches(&key, "db_name") {
-                        if let Some(value) = map.next_value::<Option<CiString>>()? {
-                            policy.db_name = value;
-                        }
-                    } else if go_json_field_matches(&key, "table_name") {
-                        if let Some(value) = map.next_value::<Option<CiString>>()? {
-                            policy.table_name = value;
-                        }
-                    } else if go_json_field_matches(&key, "table_id") {
-                        if let Some(value) = map.next_value::<Option<i64>>()? {
-                            policy.table_id = value;
-                        }
-                    } else if go_json_field_matches(&key, "column_name") {
-                        if let Some(value) = map.next_value::<Option<CiString>>()? {
-                            policy.column_name = value;
-                        }
-                    } else if go_json_field_matches(&key, "column_id") {
-                        if let Some(value) = map.next_value::<Option<i64>>()? {
-                            policy.column_id = value;
-                        }
-                    } else if go_json_field_matches(&key, "expression") {
-                        if let Some(value) = map.next_value::<Option<String>>()? {
-                            policy.expression = value;
-                        }
-                    } else if go_json_field_matches(&key, "status") {
-                        if let Some(value) = map.next_value::<Option<MaskingPolicyStatus>>()? {
-                            policy.status = value;
-                        }
-                    } else if go_json_field_matches(&key, "masking_type") {
-                        if let Some(value) = map.next_value::<Option<MaskingPolicyType>>()? {
-                            policy.masking_type = value;
-                        }
-                    } else if go_json_field_matches(&key, "restrict_ops") {
-                        if let Some(value) = map.next_value::<Option<MaskingPolicyRestrictOps>>()? {
-                            policy.restrict_ops = value;
-                        }
-                    } else if go_json_field_matches(&key, "created_at") {
-                        if let Some(value) = map.next_value::<Option<String>>()? {
-                            policy.created_at = tidb_go_time_layout::parse_rfc3339(&value)
-                                .map_err(serde::de::Error::custom)?;
-                        }
-                    } else if go_json_field_matches(&key, "updated_at") {
-                        if let Some(value) = map.next_value::<Option<String>>()? {
-                            policy.updated_at = tidb_go_time_layout::parse_rfc3339(&value)
-                                .map_err(serde::de::Error::custom)?;
-                        }
-                    } else if go_json_field_matches(&key, "created_by") {
-                        if let Some(value) = map.next_value::<Option<String>>()? {
-                            policy.created_by = value;
-                        }
-                    } else if go_json_field_matches(&key, "updated_by") {
-                        if let Some(value) = map.next_value::<Option<String>>()? {
-                            policy.updated_by = value;
-                        }
-                    } else if go_json_field_matches(&key, "state") {
-                        if let Some(value) = map.next_value::<Option<SchemaState>>()? {
-                            policy.state = value;
-                        }
-                    } else {
-                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(policy)
-            }
+impl_go_json_merge_object!(MaskingPolicyInfo, destination, map, key, {
+    if go_json_field_matches(&key, "id") {
+        map.next_value_seed(NullNoopSeed(&mut destination.id))?;
+    } else if go_json_field_matches(&key, "name") {
+        map.next_value_seed(FatalSeed(ValueMergeSeed(&mut destination.name)))?;
+    } else if go_json_field_matches(&key, "db_name") {
+        map.next_value_seed(FatalSeed(ValueMergeSeed(&mut destination.db_name)))?;
+    } else if go_json_field_matches(&key, "table_name") {
+        map.next_value_seed(FatalSeed(ValueMergeSeed(&mut destination.table_name)))?;
+    } else if go_json_field_matches(&key, "table_id") {
+        map.next_value_seed(NullNoopSeed(&mut destination.table_id))?;
+    } else if go_json_field_matches(&key, "column_name") {
+        map.next_value_seed(FatalSeed(ValueMergeSeed(&mut destination.column_name)))?;
+    } else if go_json_field_matches(&key, "column_id") {
+        map.next_value_seed(NullNoopSeed(&mut destination.column_id))?;
+    } else if go_json_field_matches(&key, "expression") {
+        map.next_value_seed(NullNoopSeed(&mut destination.expression))?;
+    } else if go_json_field_matches(&key, "status") {
+        map.next_value_seed(NullNoopSeed(&mut destination.status))?;
+    } else if go_json_field_matches(&key, "masking_type") {
+        map.next_value_seed(NullNoopSeed(&mut destination.masking_type))?;
+    } else if go_json_field_matches(&key, "restrict_ops") {
+        map.next_value_seed(NullNoopSeed(&mut destination.restrict_ops))?;
+    } else if go_json_field_matches(&key, "created_at") {
+        if let Some(GoTimeJson(time)) = map.next_value_seed(FatalValueSeed::new())? {
+            destination.created_at = time;
         }
-
-        deserializer.deserialize_map(MaskingPolicyInfoVisitor)
+    } else if go_json_field_matches(&key, "updated_at") {
+        if let Some(GoTimeJson(time)) = map.next_value_seed(FatalValueSeed::new())? {
+            destination.updated_at = time;
+        }
+    } else if go_json_field_matches(&key, "created_by") {
+        map.next_value_seed(NullNoopSeed(&mut destination.created_by))?;
+    } else if go_json_field_matches(&key, "updated_by") {
+        map.next_value_seed(NullNoopSeed(&mut destination.updated_by))?;
+    } else if go_json_field_matches(&key, "state") {
+        map.next_value_seed(NullNoopSeed(&mut destination.state))?;
+    } else {
+        ignore_unknown(&mut map)?;
     }
-}
+});
+
+impl_go_json_deserialize!(MaskingPolicyInfo);
 
 /// Rust's explicit equivalent of Go's nil-safe `(*MaskingPolicyInfo).Clone`.
 pub fn clone_masking_policy_info(policy: Option<&MaskingPolicyInfo>) -> Option<MaskingPolicyInfo> {

@@ -4399,128 +4399,15 @@ impl PhysicalPlan {
     /// children in either Go or Rust.
     #[must_use]
     pub fn extract_correlated_cols(&self) -> Vec<CorrelatedColumn> {
-        fn expressions<'a>(
-            result: &mut Vec<CorrelatedColumn>,
-            values: impl IntoIterator<Item = &'a tidb_expr::expression::Expression>,
-        ) {
-            for expression in values {
-                result.extend(tidb_expr::simple_expr::extract_cor_columns(expression));
-            }
-        }
-
-        fn hash_join_conditions(join: &PhysicalHashJoin, result: &mut Vec<CorrelatedColumn>) {
-            for condition in join
-                .equal_conditions
-                .iter()
-                .chain(&join.na_equal_conditions)
-            {
-                result.extend(tidb_expr::simple_expr::extract_cor_columns(
-                    &tidb_expr::expression::Expression::ScalarFunction(condition.clone()),
-                ));
-            }
-            expressions(result, &join.left_conditions);
-            expressions(result, &join.right_conditions);
-            expressions(result, &join.other_conditions);
-        }
-
-        fn aggregation_conditions(
-            functions: &[tidb_expression_aggregation::AggFuncDesc],
-            group_by: &[tidb_expr::expression::Expression],
-            result: &mut Vec<CorrelatedColumn>,
-        ) {
-            expressions(result, group_by);
-            for function in functions {
-                expressions(result, function.args());
-            }
-        }
-
         let mut result = Vec::new();
-        match self {
-            Self::Window(op) => {
-                for function in &op.window_func_descs {
-                    expressions(&mut result, &function.base.args);
-                }
-                if let Some(frame) = &op.frame {
-                    for bound in frame.start.iter().chain(frame.end.iter()) {
-                        expressions(&mut result, &bound.calc_funcs);
-                    }
-                }
+        operator_parts(self, &mut |part| match part {
+            PlanPart::Expression(expression) => result.extend(tidb_expr::simple_expr::extract_cor_columns(expression)),
+            PlanPart::Plan(plan) => result.extend(extract_correlated_cols_4_physical_plan(plan)),
+        });
+        if let Self::Apply(_) = self {
+            if let Some(outer_schema) = self.children().first().and_then(Self::schema) {
+                result.retain(|column| !outer_schema.contains(&column.column));
             }
-            Self::Selection(op) => expressions(&mut result, &op.conditions),
-            // Go `PhysicalUnionScan.ExtractCorrelatedCols`.
-            Self::UnionScan(op) => expressions(&mut result, &op.conditions),
-            Self::Projection(op) => expressions(&mut result, &op.exprs),
-            Self::HashJoin(op) => hash_join_conditions(op, &mut result),
-            Self::MergeJoin(op) => {
-                expressions(&mut result, &op.left_conditions);
-                expressions(&mut result, &op.right_conditions);
-                expressions(&mut result, &op.other_conditions);
-            }
-            Self::IndexJoin(op) => {
-                expressions(&mut result, &op.left_conditions);
-                expressions(&mut result, &op.right_conditions);
-                expressions(&mut result, &op.other_conditions);
-            }
-            Self::IndexHashJoin(hash) => {
-                let op = &hash.physical_index_join;
-                expressions(&mut result, &op.left_conditions);
-                expressions(&mut result, &op.right_conditions);
-                expressions(&mut result, &op.other_conditions);
-            }
-            Self::Sort(op) => expressions(&mut result, op.by_items.iter().map(|item| &item.expr)),
-            Self::Apply(op) => {
-                hash_join_conditions(&op.hash_join, &mut result);
-                if let Some(outer_schema) = self.children().first().and_then(Self::schema) {
-                    result.retain(|column| !outer_schema.contains(&column.column));
-                }
-            }
-            Self::TableScan(op) => {
-                expressions(&mut result, &op.access_condition);
-                expressions(&mut result, &op.late_materialization_filter_condition);
-            }
-            Self::IndexScan(op) => expressions(&mut result, &op.access_condition),
-            Self::TableReader(op) => {
-                if let Some(plan) = op.table_plan.as_ref() {
-                    result.extend(extract_correlated_cols_4_physical_plan(plan));
-                }
-            }
-            Self::IndexReader(op) => {
-                if let Some(plan) = op.index_plan.as_ref() {
-                    result.extend(extract_correlated_cols_4_physical_plan(plan));
-                }
-            }
-            Self::IndexLookUpReader(op) => {
-                if let Some(plan) = op.table_plan.as_ref() {
-                    result.extend(extract_correlated_cols_4_physical_plan(plan));
-                }
-                if let Some(plan) = op.index_plan.as_ref() {
-                    result.extend(extract_correlated_cols_4_physical_plan(plan));
-                }
-            }
-            Self::IndexMergeReader(op) => {
-                if let Some(plan) = op.table_plan.as_ref() {
-                    result.extend(extract_correlated_cols_4_physical_plan(plan));
-                }
-                for plan in &op.partial_plans_raw {
-                    result.extend(extract_correlated_cols_4_physical_plan(plan));
-                }
-            }
-            Self::TopN(op) => expressions(&mut result, op.by_items.iter().map(|item| &item.expr)),
-            Self::HashAgg(op) => {
-                aggregation_conditions(&op.agg_funcs, &op.group_by_items, &mut result);
-            }
-            Self::StreamAgg(op) => {
-                aggregation_conditions(&op.agg_funcs, &op.group_by_items, &mut result);
-            }
-            // Go `PhysicalCTE.ExtractCorrelatedCols`: the seed and recursive
-            // plans hang off the node, not its children.
-            Self::CTE(op) => {
-                result.extend(extract_correlated_cols_4_physical_plan(&op.seed_plan));
-                if let Some(recursive) = op.recur_plan.as_ref() {
-                    result.extend(extract_correlated_cols_4_physical_plan(recursive));
-                }
-            }
-            _ => {}
         }
         result
     }
@@ -4796,150 +4683,188 @@ fn extract_outer_apply_correlated_cols_helper(
     (result, all_outer_schemas)
 }
 
+/// What an operator holds beside its children: an expression, or a plan its
+/// reader or CTE runs.
+enum PlanPart<'a> {
+    Expression(&'a tidb_expr::expression::Expression),
+    Plan(&'a PhysicalPlan),
+}
+
+/// [`PlanPart`], to change.
+enum PlanPartMut<'a> {
+    Expression(&'a mut tidb_expr::expression::Expression),
+    Plan(&'a mut PhysicalPlan),
+}
+
+/// One walk over the parts that Go's `ExtractCorrelatedCols` overrides read,
+/// written once for `&` and `&mut`.
+macro_rules! operator_parts {
+    ($name:ident, $part:ident $(, $mutable:tt)?) => {
+        fn $name(plan: &$($mutable)? PhysicalPlan, visit: &mut impl FnMut($part<'_>)) {
+            fn expressions<'a>(
+                values: impl IntoIterator<Item = &'a $($mutable)? tidb_expr::expression::Expression>,
+                visit: &mut impl FnMut($part<'_>),
+            ) {
+                for expression in values {
+                    visit($part::Expression(expression));
+                }
+            }
+            fn conditions(
+                [left, right, other]: [&$($mutable)? Vec<tidb_expr::expression::Expression>; 3],
+                visit: &mut impl FnMut($part<'_>),
+            ) {
+                expressions(left, visit);
+                expressions(right, visit);
+                expressions(other, visit);
+            }
+            fn hash_join(join: &$($mutable)? PhysicalHashJoin, visit: &mut impl FnMut($part<'_>)) {
+                for function in &$($mutable)? join.equal_conditions {
+                    expressions(&$($mutable)? function.args, visit);
+                }
+                for function in &$($mutable)? join.na_equal_conditions {
+                    expressions(&$($mutable)? function.args, visit);
+                }
+                conditions(
+                    [&$($mutable)? join.left_conditions, &$($mutable)? join.right_conditions, &$($mutable)? join.other_conditions],
+                    visit,
+                );
+            }
+            fn index_join(join: &$($mutable)? PhysicalIndexJoin, visit: &mut impl FnMut($part<'_>)) {
+                conditions(
+                    [&$($mutable)? join.left_conditions, &$($mutable)? join.right_conditions, &$($mutable)? join.other_conditions],
+                    visit,
+                );
+            }
+            fn aggregation(
+                functions: &$($mutable)? [tidb_expression_aggregation::AggFuncDesc],
+                group_by: &$($mutable)? [tidb_expr::expression::Expression],
+                visit: &mut impl FnMut($part<'_>),
+            ) {
+                expressions(group_by, visit);
+                for function in functions {
+                    expressions(&$($mutable)? function.base.args, visit);
+                }
+            }
+
+            match plan {
+                PhysicalPlan::Window(op) => {
+                    for function in &$($mutable)? op.window_func_descs {
+                        expressions(&$($mutable)? function.base.args, visit);
+                    }
+                    if let Some(frame) = &$($mutable)? op.frame {
+                        for bound in [&$($mutable)? frame.start, &$($mutable)? frame.end].into_iter().flatten() {
+                            expressions(&$($mutable)? bound.calc_funcs, visit);
+                        }
+                    }
+                }
+                PhysicalPlan::Selection(op) => expressions(&$($mutable)? op.conditions, visit),
+                PhysicalPlan::UnionScan(op) => expressions(&$($mutable)? op.conditions, visit),
+                PhysicalPlan::Projection(op) => expressions(&$($mutable)? op.exprs, visit),
+                PhysicalPlan::HashJoin(op) => hash_join(op, visit),
+                PhysicalPlan::MergeJoin(op) => {
+                    let op = &$($mutable)? **op;
+                    conditions(
+                        [&$($mutable)? op.left_conditions, &$($mutable)? op.right_conditions, &$($mutable)? op.other_conditions],
+                        visit,
+                    );
+                }
+                PhysicalPlan::IndexJoin(op) => index_join(op, visit),
+                PhysicalPlan::IndexHashJoin(op) => index_join(&$($mutable)? op.physical_index_join, visit),
+                PhysicalPlan::Apply(op) => hash_join(&$($mutable)? op.hash_join, visit),
+                PhysicalPlan::Sort(op) => {
+                    for item in &$($mutable)? op.by_items {
+                        visit($part::Expression(&$($mutable)? item.expr));
+                    }
+                }
+                PhysicalPlan::TopN(op) => {
+                    for item in &$($mutable)? op.by_items {
+                        visit($part::Expression(&$($mutable)? item.expr));
+                    }
+                }
+                PhysicalPlan::TableScan(op) => {
+                    expressions(&$($mutable)? op.access_condition, visit);
+                    expressions(&$($mutable)? op.late_materialization_filter_condition, visit);
+                }
+                PhysicalPlan::IndexScan(op) => expressions(&$($mutable)? op.access_condition, visit),
+                PhysicalPlan::HashAgg(op) => {
+                    let op = &$($mutable)? **op;
+                    aggregation(&$($mutable)? op.agg_funcs, &$($mutable)? op.group_by_items, visit);
+                }
+                PhysicalPlan::StreamAgg(op) => {
+                    let op = &$($mutable)? **op;
+                    aggregation(&$($mutable)? op.agg_funcs, &$($mutable)? op.group_by_items, visit);
+                }
+                PhysicalPlan::TableReader(op) => {
+                    if let Some(plan) = &$($mutable)? op.table_plan {
+                        visit($part::Plan(plan));
+                    }
+                }
+                PhysicalPlan::IndexReader(op) => {
+                    if let Some(plan) = &$($mutable)? op.index_plan {
+                        visit($part::Plan(plan));
+                    }
+                }
+                PhysicalPlan::IndexLookUpReader(op) => {
+                    if let Some(plan) = &$($mutable)? op.table_plan {
+                        visit($part::Plan(plan));
+                    }
+                    if let Some(plan) = &$($mutable)? op.index_plan {
+                        visit($part::Plan(plan));
+                    }
+                }
+                PhysicalPlan::IndexMergeReader(op) => {
+                    if let Some(plan) = &$($mutable)? op.table_plan {
+                        visit($part::Plan(plan));
+                    }
+                    for plan in &$($mutable)? op.partial_plans_raw {
+                        visit($part::Plan(plan));
+                    }
+                }
+                PhysicalPlan::CTE(op) => {
+                    visit($part::Plan(&$($mutable)? op.seed_plan));
+                    if let Some(plan) = &$($mutable)? op.recur_plan {
+                        visit($part::Plan(plan));
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+}
+operator_parts!(operator_parts, PlanPart);
+operator_parts!(operator_parts_mut, PlanPartMut, mut);
+
 fn visit_physical_correlated_columns_mut(
     plan: &mut PhysicalPlan,
     visitor: &mut impl FnMut(&mut CorrelatedColumn),
 ) {
-    fn expressions(
-        values: &mut [tidb_expr::expression::Expression],
-        visitor: &mut impl FnMut(&mut CorrelatedColumn),
-    ) {
-        for expression in values {
-            tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(expression, visitor);
-        }
-    }
-
-    fn scalar_functions(
-        values: &mut [tidb_expr::expression::SharedScalarFunction],
-        visitor: &mut impl FnMut(&mut CorrelatedColumn),
-    ) {
-        for function in values {
-            for argument in &mut function.args {
-                tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(argument, visitor);
-            }
-        }
-    }
-
-    fn hash_join(join: &mut PhysicalHashJoin, visitor: &mut impl FnMut(&mut CorrelatedColumn)) {
-        scalar_functions(&mut join.equal_conditions, visitor);
-        scalar_functions(&mut join.na_equal_conditions, visitor);
-        expressions(&mut join.left_conditions, visitor);
-        expressions(&mut join.right_conditions, visitor);
-        expressions(&mut join.other_conditions, visitor);
-    }
-
-    fn aggregation(
-        functions: &mut [tidb_expression_aggregation::AggFuncDesc],
-        group_by: &mut [tidb_expr::expression::Expression],
-        visitor: &mut impl FnMut(&mut CorrelatedColumn),
-    ) {
-        expressions(group_by, visitor);
-        for function in functions {
-            expressions(&mut function.base.args, visitor);
-        }
-    }
-
+    use tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut;
+    operator_parts_mut(plan, &mut |part| match part {
+        PlanPartMut::Expression(expression) => visit_expression_correlated_columns_mut(expression, visitor),
+        PlanPartMut::Plan(plan) => visit_physical_correlated_columns_mut(plan, visitor),
+    });
+    // What Go's `ExtractCorrelatedCols` leaves out, but shares the columns.
     match plan {
-        PhysicalPlan::Selection(op) => expressions(&mut op.conditions, visitor),
-        PhysicalPlan::UnionScan(op) => expressions(&mut op.conditions, visitor),
-        PhysicalPlan::Projection(op) => expressions(&mut op.exprs, visitor),
         PhysicalPlan::Expand(op) => {
             for grouping_set in op.grouping_sets.iter_mut() {
                 for grouping_exprs in grouping_set.iter_mut() {
-                    expressions(grouping_exprs, visitor);
+                    for expression in grouping_exprs.iter_mut() {
+                        visit_expression_correlated_columns_mut(expression, visitor);
+                    }
                 }
             }
-            for level in &mut op.level_exprs {
-                expressions(level, visitor);
+            for expression in op.level_exprs.iter_mut().flatten() {
+                visit_expression_correlated_columns_mut(expression, visitor);
             }
         }
-        PhysicalPlan::HashJoin(op) => hash_join(op, visitor),
-        PhysicalPlan::MergeJoin(op) => {
-            expressions(&mut op.left_conditions, visitor);
-            expressions(&mut op.right_conditions, visitor);
-            expressions(&mut op.other_conditions, visitor);
-        }
-        PhysicalPlan::IndexJoin(op) => {
-            expressions(&mut op.left_conditions, visitor);
-            expressions(&mut op.right_conditions, visitor);
-            expressions(&mut op.other_conditions, visitor);
-        }
-        PhysicalPlan::IndexHashJoin(hash) => {
-            let op = &mut hash.physical_index_join;
-            expressions(&mut op.left_conditions, visitor);
-            expressions(&mut op.right_conditions, visitor);
-            expressions(&mut op.other_conditions, visitor);
-        }
-        PhysicalPlan::Sort(op) => {
-            for item in &mut op.by_items {
-                tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(&mut item.expr, visitor);
-            }
-        }
-        PhysicalPlan::Apply(op) => {
-            hash_join(&mut op.hash_join, visitor);
-            for column in &mut op.outer_schema {
-                visitor(column);
-            }
-        }
-        PhysicalPlan::TableScan(op) => {
-            expressions(&mut op.access_condition, visitor);
-            expressions(&mut op.late_materialization_filter_condition, visitor);
-        }
-        PhysicalPlan::IndexScan(op) => expressions(&mut op.access_condition, visitor),
-        PhysicalPlan::TableReader(op) => {
-            if let Some(plan) = op.table_plan.as_mut() {
-                visit_physical_correlated_columns_mut(plan, visitor);
-            }
-        }
-        PhysicalPlan::IndexReader(op) => {
-            if let Some(plan) = op.index_plan.as_mut() {
-                visit_physical_correlated_columns_mut(plan, visitor);
-            }
-        }
-        PhysicalPlan::IndexLookUpReader(op) => {
-            if let Some(plan) = op.table_plan.as_mut() {
-                visit_physical_correlated_columns_mut(plan, visitor);
-            }
-            if let Some(plan) = op.index_plan.as_mut() {
-                visit_physical_correlated_columns_mut(plan, visitor);
-            }
-        }
-        PhysicalPlan::IndexMergeReader(op) => {
-            if let Some(plan) = op.table_plan.as_mut() {
-                visit_physical_correlated_columns_mut(plan, visitor);
-            }
-            for plan in &mut op.partial_plans_raw {
-                visit_physical_correlated_columns_mut(plan, visitor);
-            }
-        }
-        PhysicalPlan::TopN(op) => {
-            for item in &mut op.by_items {
-                tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(&mut item.expr, visitor);
-            }
-        }
-        PhysicalPlan::HashAgg(op) => {
-            let op = &mut **op;
-            aggregation(&mut op.agg_funcs, &mut op.group_by_items, visitor);
-        }
-        PhysicalPlan::StreamAgg(op) => {
-            let op = &mut **op;
-            aggregation(&mut op.agg_funcs, &mut op.group_by_items, visitor);
-        }
+        PhysicalPlan::Apply(op) => op.outer_schema.iter_mut().for_each(&mut *visitor),
         PhysicalPlan::Window(op) => {
-            for function in &mut op.window_func_descs {
-                expressions(&mut function.base.args, visitor);
-            }
             if let Some(frame) = &mut op.frame {
-                for bound in frame.start.iter_mut().chain(frame.end.iter_mut()) {
-                    expressions(&mut bound.calc_funcs, visitor);
-                    expressions(&mut bound.compare_cols, visitor);
+                for bound in [&mut frame.start, &mut frame.end].into_iter().flatten() {
+                    for expression in &mut bound.compare_cols {
+                        visit_expression_correlated_columns_mut(expression, visitor);
+                    }
                 }
-            }
-        }
-        PhysicalPlan::CTE(op) => {
-            visit_physical_correlated_columns_mut(&mut op.seed_plan, visitor);
-            if let Some(recursive) = op.recur_plan.as_mut() {
-                visit_physical_correlated_columns_mut(recursive, visitor);
             }
         }
         PhysicalPlan::ShuffleReceiver(op) => visit_physical_correlated_columns_mut(&mut op.data_source, visitor),

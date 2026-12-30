@@ -33,7 +33,7 @@ use tidb_hack::GoToLower;
 use tidb_model::{
     ResourceGroupBackgroundSettings, ResourceGroupInfo,
     ResourceGroupRunawayAction as RunawayAction, ResourceGroupRunawaySettings,
-    ResourceGroupSettings, ResourceGroupShared, DEFAULT_RESOURCE_GROUP_NAME,
+    ResourceGroupSettings, GoShared, DEFAULT_RESOURCE_GROUP_NAME,
 };
 
 use crate::Session;
@@ -98,7 +98,7 @@ fn build_resource_group(
                     for option in options {
                         set_direct_resource_group_runaway_option(&mut runaway, option)?;
                     }
-                    Some(ResourceGroupShared::new(runaway))
+                    Some(GoShared::new(runaway))
                 };
             }
             ResourceGroupOption::Background(options) => {
@@ -114,7 +114,7 @@ fn build_resource_group(
                 for option in options {
                     set_direct_resource_group_background_option(&mut background, option)?;
                 }
-                settings.background = Some(ResourceGroupShared::new(background));
+                settings.background = Some(GoShared::new(background));
             }
         }
     }

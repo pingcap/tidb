@@ -405,7 +405,7 @@ where
 /// Each value is then decoded through an independent deserializer. A semantic
 /// error in one member therefore cannot poison the parent stream, allowing the
 /// caller to retain Go's first error and still process every later member.
-pub(crate) fn deserialize_go_object<'de, D, V>(
+pub fn deserialize_go_object<'de, D, V>(
     deserializer: D,
     visitor: V,
 ) -> Result<V::Value, D::Error>
@@ -425,6 +425,7 @@ where
 /// structs. Values are buffered as raw members first, so duplicate keys retain
 /// source order and a recoverable value error does not prevent later fields
 /// from being applied, matching `encoding/json`.
+#[macro_export]
 macro_rules! impl_go_json_merge_object {
     ($type:ty, $destination:ident, $map:ident, $key:ident, { $($body:tt)* }) => {
         impl $crate::serde_helpers::GoJsonMerge for $type {
@@ -475,7 +476,7 @@ macro_rules! impl_go_json_merge_object {
     };
 }
 
-pub(crate) use impl_go_json_merge_object;
+pub use impl_go_json_merge_object;
 
 /// Implements fresh-value `Deserialize` through [`GoJsonMerge`]. A JSON null
 /// leaves the Go zero value unchanged; every non-null value is delegated to
@@ -599,7 +600,7 @@ where
 
 /// Detects a fatal custom-unmarshal error after it crosses nested raw-member
 /// decoder boundaries.
-pub(crate) fn is_fatal_json_error(error: &impl std::fmt::Display) -> bool {
+pub fn is_fatal_json_error(error: &impl std::fmt::Display) -> bool {
     error.to_string().contains(FATAL_JSON_ERROR_PREFIX)
 }
 
@@ -613,7 +614,7 @@ pub(crate) fn normalize_fatal_json_error(error: serde_json::Error) -> serde_json
 }
 
 /// Receiver-mutating object decoder used by Go `json.Unmarshal` ports.
-pub(crate) trait GoJsonMerge {
+pub trait GoJsonMerge {
     /// Decodes one non-null JSON object into the existing receiver.
     fn go_json_merge<'de, D>(&mut self, deserializer: D) -> Result<(), D::Error>
     where
@@ -625,7 +626,7 @@ pub(crate) trait GoJsonMerge {
 /// the receiver as it is, and the fields before a failing one stay assigned.
 /// The raw members are kept (no `serde_json::Value`), so duplicate keys, a
 /// number above `u64` and the members after an error behave as in Go.
-pub(crate) fn go_json_unmarshal<T: GoJsonMerge>(receiver: &mut T, bytes: &[u8]) -> Result<(), serde_json::Error> {
+pub fn go_json_unmarshal<T: GoJsonMerge>(receiver: &mut T, bytes: &[u8]) -> Result<(), serde_json::Error> {
     let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
     if raw.get() == "null" {
         return Ok(());
@@ -808,7 +809,7 @@ where
 }
 
 /// Deserializes a non-pointer field while treating JSON null as a no-op.
-pub(crate) struct NullNoopSeed<'a, T>(pub(crate) &'a mut T);
+pub struct NullNoopSeed<'a, T>(pub &'a mut T);
 
 impl<'de, T> DeserializeSeed<'de> for NullNoopSeed<'_, T>
 where
@@ -1430,7 +1431,7 @@ where
 }
 
 /// Consumes one unknown JSON field, matching Go's default unknown-field rule.
-pub(crate) fn ignore_unknown<'de, A>(map: &mut A) -> Result<(), A::Error>
+pub fn ignore_unknown<'de, A>(map: &mut A) -> Result<(), A::Error>
 where
     A: MapAccess<'de>,
 {

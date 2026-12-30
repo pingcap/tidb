@@ -26,7 +26,7 @@ use tidb_set::Float64SetWithMemoryUsage;
 
 use crate::agg_func::{deserialize_partial_result_common, partial, AggFuncUpdateContext, BaseAggFunc, PartialResult};
 use crate::spill_serialize_helper::SerializeHelper;
-use crate::func_sum::eval_real;
+use crate::func_sum::{eval_real, insert_distinct_reals, merge_distinct_reals};
 
 /// Go `DefPartialResult4VarPopFloat64Size`.
 pub const DEF_PARTIAL_RESULT_4_VAR_POP_FLOAT64_SIZE: i64 = 24;
@@ -139,31 +139,12 @@ impl BaseVarPopAggFunc {
 
     fn update_distinct(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4VarPopDistinctFloat64>(pr);
-        let mut mem_delta = 0;
-        for row in rows_in_group {
-            let Some(input) = eval_real(&self.base, sctx, *row)? else {
-                continue;
-            };
-            if p.val_set.contains(input) {
-                continue;
-            }
-            mem_delta += p.val_set.insert(input);
-        }
-        Ok(mem_delta)
+        insert_distinct_reals(&self.base, sctx, rows_in_group, &mut p.val_set)
     }
 
     /// Go `mergePartialResult4VarPopDistinctFloat64`.
     fn merge_distinct(src: &mut PartialResult, dst: &mut PartialResult) -> i64 {
-        let source: Vec<f64> = partial::<PartialResult4VarPopDistinctFloat64>(src).val_set.iter().collect();
-        let d = partial::<PartialResult4VarPopDistinctFloat64>(dst);
-        let mut mem_delta = 0;
-        for val in source {
-            if d.val_set.contains(val) {
-                continue;
-            }
-            mem_delta += d.val_set.insert(val);
-        }
-        mem_delta
+        merge_distinct_reals(&partial::<PartialResult4VarPopDistinctFloat64>(src).val_set, &mut partial::<PartialResult4VarPopDistinctFloat64>(dst).val_set)
     }
 }
 

@@ -168,6 +168,12 @@ impl<T> GoShared<T> {
     }
 }
 
+impl<T> From<T> for GoShared<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+
 impl<T> Clone for GoShared<T> {
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0))
