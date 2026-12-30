@@ -1,4 +1,124 @@
 # go-copy-audit.py's known copies: kind, key, size, reason. It may only shrink.
+again	() is defined more than once, only the last definition takes effect	2	Go's two window checks
+again	ADMIN ALTER DDL JOBS	2	the statement's restored text and the name the security policy matches
+again	ADMIN CREATE WORKLOAD SNAPSHOT	2	the statement's restored text and the name the security policy matches
+again	ADMIN SET BDR ROLE	2	the statement's restored text and the name the security policy matches
+again	ADMIN SHOW BDR ROLE	2	the statement's restored text and the name the security policy matches
+again	ADMIN SHOW DDL JOB QUERIES	2	the statement's restored text and the name the security policy matches
+again	ADMIN UNSET BDR ROLE	2	the statement's restored text and the name the security policy matches
+again	DELETE FROM mysql.global_grants WHERE user =	2	the row's own statement text; Go writes both
+again	EOF before all requested top-level members were found	2	two readers with different ends of input
+again	FROM (SELECT 1) AS	2	the start of two different rewritten queries
+again	For float(M,D), double(M,D) or decimal(M,D), M must be >= D	2	two checks of Go's, before and after the length is known
+again	INSERT IGNORE INTO  mysql.global_variables (`VARIABLE_NAME`, `VARIABLE_VALUE`) VALUES (	2	the row's own statement text; Go writes both
+again	Load Stats: file path is empty	2	the plan's and the SQL statement's own refusal
+again	MyDecimal word is outside base-1e9 storage	2	each operation guards its own words
+again	RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs	2	a serializer's struct name, required by serde in both directions
+again	SELECT Password FROM mysql.password_history WHERE User=	3	one counts the reused passwords, the other reads them
+again	SELECT count(*) FROM mysql.password_history WHERE User=	3	one counts the reused passwords, the other reads them
+again	TiDB peer RPC client is not installed	2	the guard of two RPC entry points
+again	Truncated incorrect DOUBLE value	2	the warning's writer and the reader that matches its text
+again	UPDATE HIGH_PRIORITY mysql.global_variables SET VARIABLE_VALUE =	2	the row's own statement text; Go writes both
+again	Unsupported expr *ast.DefaultExpr when source table not provided	3	two branches of one check, with different columns
+again	You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use	4	the parser's two entry points raise it from different states
+again	[schema:1146]Table which ID =	2	different error types around the same Go message
+again	a child task has no plan	6	a guard on a plan shape the planner never builds, at each reader of it
+again	a clock marker never folds	2	a debug guard of an internal contract, at each entry point
+again	a date-part argument reached the signature without its ETDatetime cast	2	a debug guard of an internal contract, at each entry point
+again	a hash join has lost a child	2	a guard on a plan shape the planner never builds, at each reader of it
+again	a join key column has no comparable encoding	2	the encoder and the size pass each refuse the type
+again	a meta reader does not write	2	a debug guard of an internal contract, at each entry point
+again	a physical Apply has an invalid inner child	2	a guard on a plan shape the planner never builds, at each reader of it
+again	a physical Apply has the wrong child count	2	a guard on a plan shape the planner never builds, at each reader of it
+again	a physical PointGet does not retain exactly one key	2	a guard on a plan shape the planner never builds, at each reader of it
+again	a physical unique-index PointGet does not retain exactly one key	2	a guard on a plan shape the planner never builds, at each reader of it
+again	a transaction entered over another	3	the guard of two entry points of one object
+again	an extra row handle is not an integer handle	2	the guard of two entry points of one object
+again	an index merge's table scan has no handle columns	2	a guard on a plan shape the planner never builds, at each reader of it
+again	an index scan reads an index path	2	a guard on a plan shape the planner never builds, at each reader of it
+again	an index-merge partial has no scan	3	a guard on a plan shape the planner never builds, at each reader of it
+again	append_bytes on a fixed-length column	3	a debug guard of an internal contract, at each entry point
+again	attach2_task: a child task is missing	2	a guard on a plan shape the planner never builds, at each reader of it
+again	authentication packet write failed	2	two loops of the connection's life end with the same words, as in Go
+again	batch point partition routes lost alignment	2	a debug guard of an internal contract, at each entry point
+again	bucket name is empty	2	two backends check their own configuration
+again	cannot create session for the same keyspace	2	Go logs it at both places
+again	cipher.newCFB: IV length must equal block size	2	two backends check their own configuration
+again	cluster peer worker panicked	2	two loops of the connection's life end with the same words, as in Go
+again	connection running loop panic	3	two loops of the connection's life end with the same words, as in Go
+again	contains an embedded NUL	2	two backends check their own configuration
+again	did not find expected key	2	two readers with different ends of input
+again	expected ';' between statements	2	the parser's two entry points raise it from different states
+again	expected a table option after the comma	2	the parser's two entry points raise it from different states
+again	expected the rest of a table option	3	the parser's two entry points raise it from different states
+again	failed to get PD the label rules	2	Go logs it at both places
+again	failed to get local ingest mode reader or writer	2	Go logs it at both places
+again	failed to load schema diff	2	Go logs it at both places
+again	goroutine ended without a result	2	the goroutine and the blocking spawn each report it
+again	handleHelper does not hold both join children's maps	2	a debug guard of an internal contract, at each entry point
+again	histogram bucket count cannot be negative	3	a debug guard of an internal contract, at each entry point
+again	index hash join has no outer child	2	a guard on a plan shape the planner never builds, at each reader of it
+again	index lookup join has no outer child	2	a guard on a plan shape the planner never builds, at each reader of it
+again	index out of Go slice bounds	3	a debug guard of an internal contract, at each entry point
+again	index out of range [	2	a debug guard of an internal contract, at each entry point
+again	index scan schema requires the statement column allocator	2	a guard on a plan shape the planner never builds, at each reader of it
+again	integer divide by zero	3	a debug guard of an internal contract, at each entry point
+again	invalid native join key cell	2	the encoder and the size pass each refuse the type
+again	invalid nested repetition operator	2	two backends check their own configuration
+again	is enabled in a build without tidb-failpoint/failpoints	3	the message of the macro's two arms
+again	is not supported yet	2	different error types around the same Go message
+again	ldap: malformed BER packet	2	two backends check their own configuration
+again	materialized view complete out-of-place refresh	3	Go logs it at both places
+again	materialized view complete out-of-place refresh is not supported	3	Go logs it at both places
+again	memory exceeds quota, set aggregate mode to spill-mode	2	Go logs it at both places
+again	memory exceeds quota, spill to disk now	5	Go logs it at both places
+again	missing closing ]: `	2	the parser's two entry points raise it from different states
+again	nonempty default chunk has no fields	2	a debug guard of an internal contract, at each entry point
+again	not a valid log file	2	two backends check their own configuration
+again	not an AES signature	2	two backends check their own configuration
+again	null or a JSON object	2	serde's description of what two visitors expect
+again	one value for each result column	2	a debug guard of an internal contract, at each entry point
+again	prepared SELECT plan generation changed before executor construction	2	the check before and after the optimizer runs
+again	priority queue not initialized	2	the guard of two entry points of one object
+again	probe-preserved outer join does not scan the build row table	2	a debug guard of an internal contract, at each entry point
+again	query has some unsupported Node	4	a guard on a plan shape the planner never builds, at each reader of it
+again	recursive CTE output storage is absent	2	a guard on a plan shape the planner never builds, at each reader of it
+again	result undetermined, close this connection	2	two loops of the connection's life end with the same words, as in Go
+again	serialized key exceeds preallocation	2	a debug guard of an internal contract, at each entry point
+again	serialized key too large	3	a debug guard of an internal contract, at each entry point
+again	server info is not initialized	2	the guard of two entry points of one object
+again	short temporary index value	2	the guard of two entry points of one object
+again	some parameters may be overwritten when constant propagation	2	Go logs it at both places
+again	spawn_local outside a goroutine	2	the goroutine and the blocking spawn each report it
+again	spill file is not open	2	the guard of two entry points of one object
+again	sst writer is closed	2	the guard of two entry points of one object
+again	statement did not request a client-local file	2	a trait's default for a session or store without the service, one per method
+again	statistics statements run on the session's node	2	a trait's default for a session or store without the service, one per method
+again	status endpoint claim operations are unavailable	3	a trait's default for a session or store without the service, one per method
+again	store is not initialized	2	the guard of two entry points of one object
+again	storeless global variables reader only executes fetchTableValues	2	a debug guard of an internal contract, at each entry point
+again	sync load stats channel closed unexpectedly	2	Go logs it at both places
+again	syntax error: unexpected EOF	2	two readers with different ends of input
+again	system clock exceeds the UUID time domain	2	two conversions of the system clock
+again	the DDL session pool has no running node	2	a trait's default for a session or store without the service, one per method
+again	the domain is not running	2	a trait's default for a session or store without the service, one per method
+again	the import has no data store	2	two error types: a stored string and a plain error
+again	the modified column is absent	2	the exchange's validation and the reorganization report it in their own error types
+again	the store has no timestamp oracle	5	a trait's default for a session or store without the service, one per method
+again	the store of this instance has no TiKV	2	a trait's default for a session or store without the service, one per method
+again	this DDL session pool has no store	2	a trait's default for a session or store without the service, one per method
+again	this import client has no PD HTTP client	2	a trait's default for a session or store without the service, one per method
+again	this session does not support general prepared statements	2	a trait's default for a session or store without the service, one per method
+again	transit one job step and wait sync failed	2	Go logs it at both places
+again	uncorrelated subquery allocated the wrong number of output columns	2	a guard on a plan shape the planner never builds, at each reader of it
+again	unexpected builtin signature for match_against	2	a debug guard of an internal contract, at each entry point
+again	unexpected lock in TiDB memory-table response	2	different error types around the same Go message
+again	unique index key encoding failed	2	an executor's and the planner driver's error types
+again	unsupported YAML construct in a placement option	2	two backends check their own configuration
+again	user_attributes=json_merge_patch(coalesce(user_attributes, '{	2	Go builds the update in two functions
+again	value is too large	2	different error types around the same Go message
+again	value must not be negative	2	different error types around the same Go message
+again	writes staged outside a transaction	2	the guard of two entry points of one object
 code	tidb-ast::redact_url tidb-br::storage_url_for_restore_hash	51	Go keeps the second frozen for its hash
 code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44	the service and its client
 code	tidb-br::match_checksum tidb-executor::table_storage_stats_rows	46	the physical IDs of a table, then unrelated sums and rows
@@ -1132,7 +1252,6 @@ near	tidb-sysutil::sysctl_fixed tidb-sysutil::sysctl_raw	100	read: alike in text
 near	tidb-table::add_column tidb-table::add_hidden_column	57	read: alike in text, different rules
 near	tidb-unistore-tikv::get_mpp_task_handler tidb-unistore-tikv::remove_mpp_task_handler	41	read: alike in text, different rules
 near	tidb-variable::tidb_auto_analyze_ratio tidb-variable::validate_auto_analyze_ratio	67	read: alike in text, different rules
-part	tidb-ast::restore_into tidb-ast::restore_into_bytes	65	text and bytes: a character set's bytes cannot go through a String
 part	tidb-datatype::convert_to_decimal_target tidb-datatype::convert_to_reported	53	the refusals of an unconvertible value beside different conversions
 part	tidb-datatype::convert_to_duration_target tidb-datatype::convert_to_reported	53	the refusals of an unconvertible value beside different conversions
 part	tidb-datatype::convert_to_reported tidb-datatype::convert_to_vector_float32	53	the refusals of an unconvertible value beside different conversions
@@ -1539,6 +1658,7 @@ words	tidb-dbterror::std_err_msg tidb-terror::std_err_msg	8	two error catalogs, 
 words	tidb-ddl-build::convert tidb-table::convert_column_value	11	a partition bound's strict conversion and a column value's; other flags and errors
 words	tidb-ddl-build::convert_in tidb-ddl::convert_to	3	two contexts over one conversion
 words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3	two containers
+words	tidb-ddl-build::index_by_id tidb-table::index_by_id	7	one reads the DDL's table with its own error, the other the check's
 words	tidb-ddl::internal_ddl_context tidb-ddl::split_context	2	with and without a deadline
 words	tidb-ddl::masking_policy_type_from_expr tidb-model::new	9	the parsed type and the stored one
 words	tidb-ddl::on_drop_index tidb-ddl::plan_rollback_add_index	44	two jobs
@@ -1585,7 +1705,6 @@ words	tidb-executor::slow_log_sample_logger tidb-stats-handle-autoanalyze-priori
 words	tidb-executor::unix_nanos tidb-expr::unix_nanos	4	two time types
 words	tidb-executor::unix_nanos tidb-systimemon::unix_nanos	3	two time types
 words	tidb-executor::with_pruned_partitions@index_lookup.rs tidb-executor::with_pruned_partitions@index_reader.rs	15	Go writes the step in buildIndexReader and in buildIndexLookUpReader
-words	tidb-expr::cast_string_as_decimal tidb-session::parse_decimal_param	16	Go's builtinCastStringAsDecimalSig and ExecBinaryParam: they share FromString; each treats its errors differently
 words	tidb-expr::eval_int tidb-expr::eval_int_constant	6	two inputs
 words	tidb-expr::find_nth tidb-expr::replace_matches	10	one match and a replacement
 words	tidb-expr::format_address tidb-expr::write_rows	13	unrelated code of the same shape

@@ -122,6 +122,12 @@ fn resource_group_allows_paging_size_bytes(ctx: &crate::StmtContext, resource_gr
         .is_some_and(|burst_limit| burst_limit >= 0)
 }
 
+fn scan_table(scan: &tidb_planner_core_operator_physicalop::PhysicalTableScan) -> Result<&tidb_model::GoShared<tidb_model::TableInfo>, ExecError> {
+    scan.table
+        .as_ref()
+        .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))
+}
+
 #[cfg(test)]
 mod paging_size_bytes_tests {
     use std::sync::Arc;
@@ -507,10 +513,7 @@ impl TableReaderExecutor {
 
     /// The scan's table metadata (shared, not copied).
     fn scanned_table_info(&self) -> Result<tidb_model::GoShared<tidb_model::TableInfo>, ExecError> {
-        crate::mpp_gather::get_table_scan(&self.table_plan)?
-            .table
-            .clone()
-            .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))
+        scan_table(crate::mpp_gather::get_table_scan(&self.table_plan)?).cloned()
     }
 
     /// Go's `TableReaderExecutor` over `table_plan` (a reader's
@@ -565,11 +568,7 @@ impl TableReaderExecutor {
         let ts = crate::mpp_gather::get_table_scan(table_plan)?;
         // Two facts of the table, read in place (not a copy of its metadata).
         let (is_common_handle, temporary) = {
-            let table = ts
-                .table
-                .as_ref()
-                .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))?
-                .read();
+            let table = scan_table(ts)?.read();
             (table.is_common_handle, table.temp_table_type != tidb_model::TempTableType::NONE)
         };
         let store = ctx

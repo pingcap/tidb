@@ -46,26 +46,20 @@ use tidb_terror::{TerrorCode, TerrorError};
 /// Go `Constant.EvalString` on an empty row: `None` is NULL. A byte that is not
 /// UTF-8 reads as U+FFFD.
 fn eval_string(ctx: &dyn BuildContext, arg: &Expression) -> Result<Option<String>, EvalError> {
+    Ok(eval_bytes(ctx, arg)?.map(|text| tidb_goruntime::go_utf8_text(&text).into_owned()))
+}
+
+fn eval_bytes(ctx: &dyn BuildContext, arg: &Expression) -> Result<Option<Vec<u8>>, EvalError> {
     match ctx.eval_constant(arg)? {
         Datum::Null => Ok(None),
-        value => value
-            .to_bytes()
-            .map(|text| Some(tidb_goruntime::go_utf8_text(&text).into_owned()))
-            .map_err(|_| EvalError::Unsupported("the constant has no string form")),
+        value => value.to_bytes().map(Some).map_err(|_| EvalError::Unsupported("the constant has no string form")),
     }
 }
 
 /// Go `getExpressionFsp`.
 fn get_expression_fsp(ctx: &dyn BuildContext, expression: &Expression) -> Result<i64, EvalError> {
     if matches!(expression, Expression::Constant(_)) {
-        let value = ctx.eval_constant(expression)?;
-        if value.is_null() {
-            return Ok(0);
-        }
-        let text = value
-            .to_bytes()
-            .map_err(|_| EvalError::Unsupported("the constant has no string form"))?;
-        return Ok(i64::from(get_fsp(&text)));
+        return Ok(eval_bytes(ctx, expression)?.map_or(0, |text| i64::from(get_fsp(&text))));
     }
     let wrapped =
         wrap_with_cast_as_time(ctx, expression.clone(), FieldType::new(FieldTypeCode::Datetime))?;

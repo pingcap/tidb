@@ -48,6 +48,9 @@ name    more crates define a free function of this name (two words or more)
 text    more crates contain this message (four words or more, or 40
         characters) than Go files do: a check, an error or a statement written
         again. Texts of `expect` and of assertions do not count.
+again   more functions of one crate or of several write this message than Go
+        writes it: Go refuses or reports it in one place, which the others
+        should call. Not for a text of `text`, nor for a failpoint's path.
 part    two functions of one crate share 40 to 99 tokens in runs of 24 or more,
         and the Go functions they port do not: a piece Go wrote once, or called.
 idiom   a run of 14 tokens, whatever its texts, stands in more than 12 functions:
@@ -98,7 +101,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "name", "text", "part", "idiom", "hand", "std", "twin", "idle", "dead")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -135,6 +138,8 @@ NO_REASON = re.compile(r'inside (?:its|the|their) callers?\b', re.I)
 # Two Go functions this alike are copies in Go.
 GO_COPY = 0.6
 LONG_TEXT = 40
+# `again`: Go names a failpoint without its package.
+FAILPOINT = "github.com/pingcap/tidb/"
 # A run found in more functions than this is a language idiom.
 IDIOM = 12
 # `part`: the run, its names, the tokens in all, and the run Go's two may not share.
@@ -258,8 +263,9 @@ def tokens(body):
 
 
 def go_side(tree):
-    """Name -> packages and message -> files, of Go's product code."""
-    packages, texts = collections.defaultdict(set), collections.defaultdict(set)
+    """Name -> packages, message -> files and message -> times written, of Go's
+    product code."""
+    packages, texts, times = collections.defaultdict(set), collections.defaultdict(set), collections.Counter()
     for part in ("pkg", "br", "cmd", "lightning", "dumpling"):
         for path in shape.files(os.path.join(tree, part), ".go", {"testdata"}):
             if path.endswith("_test.go"):
@@ -267,10 +273,12 @@ def go_side(tree):
             text = shape.read(path)
             for m in shape.GO_TOKEN.finditer(text):
                 if m.group(0)[0] in '"`':
-                    texts[message('"' + m.group(0)[1:-1] + '"')].add(path)
+                    said = message('"' + m.group(0)[1:-1] + '"')
+                    texts[said].add(path)
+                    times[said] += 1
             for m in shape.GO_FN.finditer(shape.blank(text, shape.GO_TOKEN)):
                 packages[m.group(1).lower()].add(os.path.dirname(path))
-    return packages, texts
+    return packages, texts, times
 
 
 GO_METHOD = re.compile(r'^func\s+(?:\(\s*(?:\w+\s+)?\*?(\w+)[^)]*\)\s*)?(\w+)', re.M)
@@ -961,7 +969,7 @@ def copies(tree):
     """(kind, key) -> (size, where)."""
     spans = collections.defaultdict(list)
     functions, plains, names, texts = [], [], collections.defaultdict(dict), collections.defaultdict(dict)
-    go, facts, impls = go_functions(tree), [], {}
+    go, facts, impls, writers = go_functions(tree), [], {}, collections.defaultdict(set)
     for path, text, code, start, name, brace, end in itertools.chain(functions_of(CRATES), functions_of(CLIENT)):
         body, plain, messages = tokens(text[brace:end])
         spans[path].append((brace, end))
@@ -981,8 +989,10 @@ def copies(tree):
             names[name].setdefault(crate, place)
         for each in messages:
             texts[each].setdefault(crate, place)
+            if crate != os.path.basename(CLIENT) and not each.startswith(FAILPOINT):
+                writers[each].add(place)
     tables, types = tables_and_types(spans)
-    packages, go_texts = go_side(tree)
+    packages, go_texts, go_times = go_side(tree)
     found = {}
     everything = functions + tables
     runs = shared_runs(everything)
@@ -1103,10 +1113,16 @@ def copies(tree):
             if len(crates) > max(allowed(key), 1):
                 found[kind, key.replace('\t', ' ')] = len(crates), " ".join(sorted(crates.values()))
 
+    # A message of one Go function, written by several.
+    for said, places in writers.items():
+        key = said.replace('\t', ' ')
+        if len(places) > max(go_times[said], 1) and ("text", key) not in found:
+            found["again", key] = len(places), " ".join(sorted(places))
+
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "text", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
+        if kind not in ("type", "mirror", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

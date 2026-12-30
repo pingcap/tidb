@@ -395,7 +395,7 @@ impl Ingestor {
         };
         let _paused = if self.cfg.pause_pd_scheduler_scope == PAUSE_PD_SCHEDULER_SCOPE_TABLE {
             tidb_log::info("pause pd scheduler of table scope", &[]);
-            let pd_http = crate::region_job::pd_http_cli(self.importer.pd_http_client())?;
+            let pd_http = crate::region_job::available_pd_http(self.importer.pd_http_client())?;
             Some(
                 tidb_br::pdutil::pause_schedulers_by_key_range(pd_http, &encode(&start_key), &encode(&end_key))
                     .map_err(Error::Other)?,

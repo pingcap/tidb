@@ -206,16 +206,17 @@ pub struct RemoteImportClient<S: tikv_client::PdClient> {
     support_multi_ingest: std::sync::OnceLock<bool>,
     clients: Mutex<HashMap<u64, ImportSstClient>>,
 }
+
 /// Go `local.pdHTTPCli`, which a store without PD's HTTP addresses has none
 /// of.
-pub(crate) fn pd_http_cli<C>(client: Option<C>) -> Result<C> {
+pub(crate) fn available_pd_http<C>(client: Option<C>) -> Result<C> {
     client.ok_or_else(|| Error::Other("pd http client is not available".into()))
 }
 
 impl<S: tikv_client::PdClient> RemoteImportClient<S> {
     /// Go `local.pdHTTPCli`.
     fn pd_http_cli(&self) -> Result<tikv_client::pd_http::Client> {
-        pd_http_cli(self.store.pd_http_client())
+        available_pd_http(self.store.pd_http_client())
     }
 
     /// Go `newImportClientFactory`.

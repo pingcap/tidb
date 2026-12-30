@@ -157,7 +157,7 @@ fn initialized_env() -> Result<&'static env::LightningEnv> {
     env::lightning_env().ok_or_else(|| Error::Other("ingest environment is not initialized".into()))
 }
 
-fn reorg_meta(job: &Job) -> Result<&tidb_model::GoShared<tidb_model::DDLReorgMeta>> {
+fn job_reorg_meta(job: &Job) -> Result<&tidb_model::GoShared<tidb_model::DDLReorgMeta>> {
     Ok(job
         .reorg_meta
         .as_ref()
@@ -199,7 +199,7 @@ pub fn create_local_backend<S: tikv_client::PdClient>(
     adjusted_worker_concurrency: usize,
 ) -> Result<Arc<Backend>> {
     let resources = initialized_env()?;
-    let meta = reorg_meta(job)?.read();
+    let meta = job_reorg_meta(job)?.read();
     let cfg = config_of(
         &meta,
         gen_job_sort_path(job.id, check_dup)?,
@@ -245,7 +245,7 @@ pub fn create_ingestor<S: tikv_client::PdClient>(
     concurrency: usize,
     adjusted_worker_concurrency: usize,
 ) -> Result<Arc<Ingestor>> {
-    let meta = reorg_meta(job)?.read();
+    let meta = job_reorg_meta(job)?.read();
     let cfg = config_of(&meta, std::path::PathBuf::new(), false, concurrency, true, adjusted_worker_concurrency)?;
     tidb_ddl_logutil::ddl_ingest_logger().info(
         "create ingestor for globally sorted index data",

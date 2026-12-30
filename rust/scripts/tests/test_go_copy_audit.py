@@ -278,6 +278,21 @@ class GoCopyAudit(unittest.TestCase):
         self.assertIn(("name", "read_row_count"), found)
         self.assertIn(("text", "the row has no count of its own"), found)
 
+    def test_a_message_of_one_go_function_written_by_two(self):
+        refusal = '    if it.busy() {{\n        return Err(refuse("the queue takes no more jobs", it));\n    }}\n    Ok({})\n'
+        rust = {"a/src/lib.rs": "".join(f"fn {name}(it: &It) -> Out {{\n{refusal.format(name)}}}\n" for name in ("push", "steal"))}
+        go = lambda times: {"x/x.go": "package x\n" + "".join(
+            f'\nfunc F{which}() error {{\n\treturn errors.New("the queue takes no more jobs")\n}}\n' for which in range(times))}
+        row = "again", "the queue takes no more jobs"
+        self.assertIn(row, self.found(rust))
+        self.assertIn(row, self.found(rust, go(1)))
+        self.assertNotIn(row, self.found(rust, go(2)))
+        # One text in two crates is `text`; a failpoint's path is no message.
+        apart = {f"{crate}/src/lib.rs": f"fn {name}(it: &It) -> Out {{\n{refusal.format(name)}}}\n" for crate, name in (("a", "push"), ("b", "steal"))}
+        self.assertEqual({kind for kind, key in self.found(apart) if key == row[1]}, {"text"})
+        path = {"a/src/lib.rs": rust["a/src/lib.rs"].replace("the queue takes no more jobs", "github.com/pingcap/tidb/pkg/x/theQueueTakesNoMoreJobs")}
+        self.assertNotIn("again", {kind for kind, _ in self.found(path)})
+
     def test_a_standard_library_function_written_again(self):
         source = 'fn read(s: &str) -> Result<i64, String> {{\n    s.parse().map_err(|_| format!("strconv.Atoi: parsing {{s:?}}: bad"))\n}}\n'.format()
         self.assertEqual(self.found({"a/src/lib.rs": source}), {("std", "strconv errors a")})

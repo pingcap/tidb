@@ -907,11 +907,7 @@ fn point_partition_id(
         return Ok(Some(point.table_id));
     };
     let table = point_partition_table(point, catalog)?;
-    let pi = table
-        .meta()
-        .read()
-        .get_partition_info()
-        .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
+    let pi = point_partition_info(&table)?;
     let id = pi.read().definitions.snapshot().get(idx).map(|definition| definition.id);
     id.map(Some).ok_or_else(|| DriverError::unsupported("point partition ordinal is out of range"))
 }
@@ -936,6 +932,14 @@ fn point_partition_table(
         .ok_or_else(|| DriverError::unsupported("point partition logical table is absent"))
 }
 
+fn no_partition_metadata() -> DriverError {
+    DriverError::unsupported("point partition metadata is absent")
+}
+
+fn point_partition_info(table: &TableCommon) -> Result<tidb_model::GoShared<tidb_model::PartitionInfo>, DriverError> {
+    table.meta().read().get_partition_info().ok_or_else(no_partition_metadata)
+}
+
 /// Go `PointGetPlan.PrunePartitions`: `(isTableDual, PartitionIdx)`.
 pub(crate) fn prune_partitions(
     point: &PointGetPlan,
@@ -946,17 +950,13 @@ pub(crate) fn prune_partitions(
         return Ok((false, None));
     };
     let table = point_partition_table(point, catalog)?;
-    table
-        .partition()
-        .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
+    if table.partition().is_none() {
+        return Err(no_partition_metadata());
+    }
     // Go: `_tidb_rowid` + one named partition reads that partition, or
     // nothing while the running DDL hides it (`IDsInDDLToIgnore`).
     if point.index_id.is_none() && !table.read_meta().has_clustered_index() && routing.names.len() == 1 {
-        let pi = table
-            .meta()
-            .read()
-            .get_partition_info()
-            .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
+        let pi = point_partition_info(&table)?;
         let pi = pi.read();
         for (idx, definition) in pi.definitions.snapshot().iter().enumerate() {
             if definition.name.original().go_lower_eq(&routing.names[0]) {
