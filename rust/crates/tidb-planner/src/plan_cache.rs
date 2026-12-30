@@ -251,7 +251,7 @@ impl PlanCacheParams {
 
 /// The number of `?` markers a statement carries, which `COM_STMT_PREPARE`
 /// reports to the client.
-pub fn parameter_count(sql: &str, sql_mode: tidb_lexer::SqlMode) -> Result<usize, DriverError> {
+pub fn parameter_count(sql: &str, sql_mode: tidb_mysql::SqlMode) -> Result<usize, DriverError> {
     tidb_parser::parse_with_sql_mode(sql, sql_mode)
         .map(|stmt| parsed_parameter_count(&stmt))
         .map_err(|e| DriverError::from(tidb_util::misc::syntax_error(format!("{e:?}"))))
@@ -412,7 +412,7 @@ mod tests {
             ),
             ("SELECT o_d_id FROM orders WHERE (o_w_id, o_d_id, o_id) IN ((?,?,?),(?,?,?))", 6),
         ] {
-            assert_eq!(parameter_count(sql, tidb_lexer::SqlMode::default()).unwrap(), count);
+            assert_eq!(parameter_count(sql, tidb_mysql::SqlMode::default()).unwrap(), count);
             let values: Vec<Datum> = (1..=count as i64).map(Datum::Int).collect();
             let bound = super::bind_statement(tidb_parser::parse(sql).unwrap(), &values).unwrap();
             assert_eq!(super::bound_parameter_values(&bound).unwrap().unwrap().to_vec(), values, "{sql}");

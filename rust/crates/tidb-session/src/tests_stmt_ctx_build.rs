@@ -563,14 +563,14 @@ fn ddl_job_metadata_uses_the_session_snapshot() {
     assert_eq!(context.ddl_cdc_write_source(), 9);
     assert_eq!(context.ddl_reorg_priority(), 2);
     assert_eq!(context.ddl_session_alias(), "ddl-owner");
-    let original_mode = context.ddl_sql_mode();
-    for (mode, expected) in [("", 0), ("ANSI_QUOTES", tidb_mysql::ModeANSIQuotes.0)] {
+    let original_mode = context.sql_mode();
+    for (mode, expected) in [("", tidb_mysql::ModeNone), ("ANSI_QUOTES", tidb_mysql::ModeANSIQuotes)] {
         session.run(&format!("SET sql_mode = '{mode}'")).unwrap();
         for is_dml in [false, true] {
-            assert_eq!(session.statement_context(is_dml).ddl_sql_mode(), expected);
+            assert_eq!(session.statement_context(is_dml).sql_mode(), expected);
         }
         // Go's captured Job.SQLMode is independent of later SETs.
-        assert_eq!(context.ddl_sql_mode(), original_mode);
+        assert_eq!(context.sql_mode(), original_mode);
     }
 }
 

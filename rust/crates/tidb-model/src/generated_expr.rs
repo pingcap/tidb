@@ -44,14 +44,14 @@ pub fn parse_expression(expression: &str) -> Result<Expr, tidb_parser::ParseErro
 /// of an expression restored from metadata (materialized view schedules).
 pub fn parse_expression_with_sql_mode(
     expression: &str,
-    sql_mode: tidb_lexer::SqlMode,
+    sql_mode: tidb_mysql::SqlMode,
 ) -> Result<Expr, tidb_parser::ParseError> {
     parse_expression_in(expression, Some(sql_mode))
 }
 
 fn parse_expression_in(
     expression: &str,
-    sql_mode: Option<tidb_lexer::SqlMode>,
+    sql_mode: Option<tidb_mysql::SqlMode>,
 ) -> Result<Expr, tidb_parser::ParseError> {
     let sql = format!("select {expression}");
     let first = match sql_mode {

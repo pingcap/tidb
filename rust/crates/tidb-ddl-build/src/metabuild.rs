@@ -90,16 +90,12 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         StmtContext::ddl_query(self)
     }
 
-    fn ddl_sql_mode(&self) -> i64 {
-        StmtContext::ddl_sql_mode(self)
-    }
-
     fn build_parser_config(&self) -> tidb_parser::ParserConfig {
         self.parser_config()
     }
 
-    fn sql_mode(&self) -> tidb_lexer::SqlMode {
-        StmtContext::sql_mode(self)
+    fn sql_mode(&self) -> tidb_mysql::SqlMode {
+        (**self).sql_mode()
     }
 
     fn ddl_query_rewrite(&self) -> Option<(String, String)> {

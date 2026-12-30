@@ -69,10 +69,7 @@ fn string_literal_aliases() {
     // A string is an alias whatever it holds; the SQL mode says what it holds.
     let sql = r"select 1 'F\ETCH'";
     assert_eq!(r(sql), "SELECT 1 AS `FETCH`");
-    let mode = SqlMode {
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeNoBackslashEscapes;
     assert_eq!(
         parse_with_sql_mode(sql, mode).unwrap().restore(),
         r"SELECT 1 AS `F\ETCH`"
@@ -83,10 +80,7 @@ fn string_literal_aliases() {
 fn implicit_string_aliases_follow_sql_mode() {
     let sql = r"SELECT 1 'F\ETCH'";
     assert_eq!(r(sql), "SELECT 1 AS `FETCH`");
-    let mode = SqlMode {
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeNoBackslashEscapes;
     assert_eq!(
         parse_with_sql_mode(sql, mode).unwrap().restore(),
         r"SELECT 1 AS `F\ETCH`"

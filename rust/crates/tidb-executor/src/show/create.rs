@@ -185,7 +185,7 @@ pub fn construct_result_of_show_create_table(
     with_allocators: bool,
     masking_policies: &[tidb_model::MaskingPolicyInfo],
 ) -> Result<String, DriverError> {
-    let ansi_quotes = ctx.sql_mode().ansi_quotes;
+    let ansi_quotes = ctx.sql_mode().has_ansi_quotes_mode();
     // Go `ConstructResultOfShowCreateTable` (`executor/show.go:1073`): the
     // header names the table's kind, and the two temporary spellings are NOT
     // symmetric -- a global one prints `GLOBAL TEMPORARY` while a local one
@@ -424,7 +424,7 @@ pub fn construct_result_of_show_create_table(
             let info = info.read();
             info.parser_type.is_empty() && info.index_fields.as_ref().is_some_and(|fields| !fields.is_empty())
         });
-        let no_backslash_escapes = ctx.sql_mode().no_backslash_escapes;
+        let no_backslash_escapes = ctx.sql_mode().has_no_backslash_escapes_mode();
         let table = if is_hypo { hypo_table.as_ref().unwrap_or(table) } else { table };
         let columns = index
             .column_offsets

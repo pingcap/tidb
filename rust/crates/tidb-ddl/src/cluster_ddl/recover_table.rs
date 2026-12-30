@@ -771,7 +771,7 @@ fn rewrite_recovered_view_schema(
     };
     let mut stmt = tidb_parser::parse_with_sql_mode_and_connection(
         &definition,
-        tidb_sessionctx::scanner_sql_mode(sql_mode),
+        sql_mode,
         &info.charset,
         &info.collate,
     )

@@ -600,7 +600,7 @@ pub fn eval_materialized_schedule_expr(
     let ctx = ScheduleEvalContext { sql_mode, now };
     let expr = tidb_model::generated_expr::parse_expression_with_sql_mode(
         expr_sql,
-        tidb_sessionctx::scanner_sql_mode(sql_mode),
+        sql_mode,
     )
     .map_err(|error| MysqlError::unknown(error.compatibility_message(expr_sql)))?;
     let built = tidb_expr::simple_expr::build_simple_expr(&ctx, &expr, &tidb_expr::simple_expr::BuildOptions::default())

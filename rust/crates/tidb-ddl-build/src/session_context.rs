@@ -47,10 +47,8 @@ pub trait DdlSessionContext: Send + Sync {
     fn sql_killer(&self) -> Option<std::sync::Arc<tidb_sqlkiller::SqlKiller>> {
         None
     }
-    /// The complete `SessionVars.SQLMode` the job records.
-    fn ddl_sql_mode(&self) -> i64;
-    /// The lexer's view of the SQL mode (`ANSI_QUOTES` and friends).
-    fn sql_mode(&self) -> tidb_lexer::SqlMode;
+    /// Go `SessionVars.SQLMode`, which the job records.
+    fn sql_mode(&self) -> tidb_mysql::SqlMode;
     /// Go `SessionVars.BuildParserConfig()`: the session's parser switches.
     fn build_parser_config(&self) -> tidb_parser::ParserConfig {
         tidb_parser::ParserConfig::default()
@@ -247,11 +245,7 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
         (**self).sql_killer()
     }
 
-    fn ddl_sql_mode(&self) -> i64 {
-        (**self).ddl_sql_mode()
-    }
-
-    fn sql_mode(&self) -> tidb_lexer::SqlMode {
+    fn sql_mode(&self) -> tidb_mysql::SqlMode {
         (**self).sql_mode()
     }
 

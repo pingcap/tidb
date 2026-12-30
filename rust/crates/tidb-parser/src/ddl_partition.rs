@@ -410,7 +410,7 @@ fn parse_alter_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
         return Ok(AlterPartitionAction::SetAffinityPolicy {
             partition,
             policy: parser.parse_affinity_policy_literal()?,
-            no_backslash_escapes: parser.no_backslash_escapes,
+            no_backslash_escapes: parser.sql_mode.has_no_backslash_escapes_mode(),
         });
     }
     if parser.is_kw(kw::ATTRIBUTES) {

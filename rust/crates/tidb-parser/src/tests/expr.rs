@@ -948,10 +948,7 @@ fn pipes_as_concat_sql_mode_matches_go() {
     fn concat(sql: &str) -> String {
         parse_with_sql_mode(
             sql,
-            SqlMode {
-                pipes_as_concat: true,
-                ..SqlMode::default()
-            },
+            tidb_mysql::ModePipesAsConcat,
         )
         .unwrap()
         .restore()
@@ -1043,10 +1040,7 @@ fn high_not_precedence_sql_mode_matches_go() {
 
     let high_not = parse_with_sql_mode(
         "SELECT NOT 1 BETWEEN -5 AND 5",
-        SqlMode {
-            high_not_precedence: true,
-            ..SqlMode::default()
-        },
+        tidb_mysql::ModeHighNotPrecedence,
     )
     .unwrap();
     assert_eq!(high_not.restore(), "SELECT !1 BETWEEN -5 AND 5");

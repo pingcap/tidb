@@ -2362,7 +2362,7 @@ fn check_job_submission_precedes_every_schema_transition() {
     });
     let context = tidb_sessionctx::StmtContext::for_query()
         .with_enable_check_constraint(true)
-        .with_ddl_sql_mode(sql_mode)
+        .with_sql_mode(tidb_mysql::SqlMode(sql_mode))
         .with_connection_id(Some(77))
         .with_ddl_job_context(9, 2, "ddl-alias")
         .with_statement_kv_context(Some(kv_context))
@@ -3643,7 +3643,7 @@ fn cluster_create_default_admission_uses_the_captured_date_modes() {
     let permissive = tidb_sessionctx::StmtContext::for_query()
         .with_strict(true)
         .with_date_modes(tidb_datatype::DateModes::default())
-        .with_ddl_sql_mode(tidb_mysql::ModeStrictTransTables.0)
+        .with_sql_mode(tidb_mysql::ModeStrictTransTables)
         .with_time_zone(tidb_datatype::SessionTimeZone::utc());
     assert!(
         admitted(&Ddl::of(&parsed, "u6", &permissive)),

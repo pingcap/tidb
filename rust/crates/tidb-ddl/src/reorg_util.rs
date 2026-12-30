@@ -31,7 +31,7 @@ pub static LAST_REORG_META_FAST_REORG_DISABLED: std::sync::atomic::AtomicBool = 
 pub(crate) fn new_ddl_reorg_meta(context: &dyn DdlSessionContext) -> tidb_model::DDLReorgMeta {
     let vars = context.ddl_reorg_vars();
     tidb_model::DDLReorgMeta::new(
-        context.ddl_sql_mode() as u64,
+        context.sql_mode().0 as u64,
         tidb_model::TimeZoneLocation::new(vars.time_zone_name.clone(), vars.time_zone_offset),
         vars.resource_group_name.clone(),
     )

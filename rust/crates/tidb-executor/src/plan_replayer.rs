@@ -563,7 +563,7 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
         let origin_text = String::from_utf8_lossy(contents).into_owned();
         let stmts = tidb_parser::parse_multi_with_sql_mode_and_config(
             &origin_text,
-            tidb_sessionctx::scanner_sql_mode(self.load_session_vars().sql_mode()),
+            self.load_session_vars().sql_mode(),
             self.load_session_vars().build_parser_config(),
         )
         .map_err(|error| {

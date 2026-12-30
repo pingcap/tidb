@@ -401,10 +401,7 @@ fn field_type_argument_arity_matches_go() {
 /// FLOAT only under REAL_AS_FLOAT. CREATE and ALTER share this field-type leaf.
 #[test]
 fn real_as_float_sql_mode_matches_go() {
-    let mode = SqlMode {
-        real_as_float: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeRealAsFloat;
     assert_eq!(
         parse_with_sql_mode("create table t(a real)", mode)
             .expect("REAL_AS_FLOAT CREATE source row")

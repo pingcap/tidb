@@ -459,7 +459,7 @@ impl<'a> InsertValues<'a> {
             if !has_value && meta.no_default_value {
                 let error = tidb_table::table_errors::ERR_NO_DEFAULT_VALUE
                     .gen_with_stack_by_args(&[meta.name.original().into()]);
-                if self.ctx.session_sql_mode().has_strict_mode() {
+                if self.ctx.sql_mode().has_strict_mode() {
                     return Err(DriverError::from(error));
                 }
                 self.ctx.append_sql_warn(SqlWarn::raised(WarningLevel::Warning, error));

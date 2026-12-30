@@ -878,7 +878,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// mode has to travel with the statement; it travels on
     /// [`crate::StmtContext`], which every executor entry already
     /// takes, rather than on ~30 separate parameters.
-    fn scanner_sql_mode(&self) -> tidb_lexer::SqlMode {
+    fn scanner_sql_mode(&self) -> tidb_mysql::SqlMode {
         let vars = self.session_vars();
         let mut sql_mode = vars.sql_mode();
         // Go `session.ParseSQL`: an internal session (`isInternal`, Go
@@ -887,7 +887,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         if vars.restricted_sql {
             sql_mode = tidb_mysql::SqlMode(sql_mode.0 & !tidb_mysql::ModeNoBackslashEscapes.0);
         }
-        crate::scanner_sql_mode(sql_mode)
+        sql_mode
     }
 
     /// Parses one statement of THIS session, under the `sql_mode` in force
@@ -1657,7 +1657,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 session_txn_future: self.session_txn_future(),
             }),
             locked_tables: self.locked_tables(),
-            ddl_sql_mode: snapshot.sql_mode.0,
+            sql_mode: snapshot.sql_mode,
         };
         let cache = self
             .session_vars()

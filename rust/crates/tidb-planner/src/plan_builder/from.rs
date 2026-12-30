@@ -493,7 +493,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         };
         // Go's preprocessor runs `checkNonUniqTableAlias` over each query
         // block's join tree before the block is built.
-        check_non_uniq_table_alias(join, self.ctx.ddl_sql_mode() & tidb_mysql::consts::ModeOracle.0 != 0)?;
+        check_non_uniq_table_alias(join, self.ctx.sql_mode() & tidb_mysql::ModeOracle != tidb_mysql::ModeNone)?;
         // Go `buildTableRefs` enters `buildResultSetNode(ctx, from, false)`.
         self.is_cte = false;
         let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);

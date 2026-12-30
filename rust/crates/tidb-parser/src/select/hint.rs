@@ -16,7 +16,8 @@
 //! the statement scanner's raw tokens.
 
 use tidb_ast::{Hint, HintKind, HintTable, LeadingElement};
-use tidb_lexer::{BorrowedToken, Lexer, SqlMode, TokenKind};
+use tidb_lexer::{BorrowedToken, Lexer, TokenKind};
+use tidb_mysql::SqlMode;
 
 use crate::{
     advance_line_column, go_line_column, near_excerpt, parentheses_depth_error, parser_errors,
@@ -98,13 +99,8 @@ impl Parser<'_> {
             return Ok(Vec::new());
         }
         let token = self.bump();
-        let sql_mode = SqlMode {
-            ansi_quotes: self.ansi_quotes,
-            no_backslash_escapes: self.no_backslash_escapes,
-            ..SqlMode::default()
-        };
         let start = go_line_column(self.source, token.offset);
-        let parsed = parse_hint(&token.text, sql_mode, start);
+        let parsed = parse_hint(&token.text, self.sql_mode, start);
         if let Some(error) = parsed.depth_error {
             return Err(error);
         }

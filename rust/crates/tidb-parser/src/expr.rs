@@ -62,7 +62,7 @@ impl<'sql> Parser<'sql> {
         // predicate being no BitExpr. Under HIGH_NOT_PRECEDENCE, NOT is `!`, a
         // SimpleExpr.
         let (left, level) = match self.peek().keyword {
-            kw::NOT if !self.high_not_precedence => (self.parse_prefix_expr(min_prec)?, prec::NOT),
+            kw::NOT if !self.sql_mode.has_high_not_precedence_mode() => (self.parse_prefix_expr(min_prec)?, prec::NOT),
             kw::MATCH => (self.parse_prefix_expr(min_prec)?, prec::NOT),
             kw::INTERVAL => match self.parse_interval(min_prec >= prec::UNARY)? {
                 Interval::Call(call) => (call, u8::MAX),
@@ -228,7 +228,7 @@ impl<'sql> Parser<'sql> {
             // which `pkg/parser/expr_parser.go:216` compiles to a `CONCAT()`
             // CALL rather than a `BinaryExpr` -- at `precConcat`, well above
             // the `precOr` the same spelling carries by default.
-            if self.pipes_as_concat && self.is_op("||") {
+            if self.sql_mode.has_pipes_as_concat_mode() && self.is_op("||") {
                 if prec::CONCAT < min_prec || level < prec::CONCAT {
                     break;
                 }

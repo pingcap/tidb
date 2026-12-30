@@ -27,7 +27,7 @@ tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-owner = { path = "../tidb-owner" }
-tidb-lexer = { path = "../tidb-lexer" }
+tidb-mysql = { path = "../tidb-mysql" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }

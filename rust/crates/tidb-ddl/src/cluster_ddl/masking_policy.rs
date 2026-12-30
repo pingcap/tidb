@@ -1111,7 +1111,7 @@ fn build_rebound_masking_policy_query(
 ) -> Result<String, String> {
     let mut stmt = tidb_parser::parse_with_sql_mode_and_connection(
         &job.query.to_string(),
-        tidb_sessionctx::scanner_sql_mode(tidb_mysql::consts::SqlMode(job.sql_mode)),
+        tidb_mysql::SqlMode(job.sql_mode),
         &job.charset.to_string(),
         &job.collate.to_string(),
     )

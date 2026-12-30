@@ -907,7 +907,7 @@ pub(crate) fn session_job(context: &dyn DdlSessionContext, action: ActionType) -
         context.ddl_query_rewrite().as_ref(),
     )
     .into();
-    job.sql_mode = context.ddl_sql_mode();
+    job.sql_mode = context.sql_mode().0;
     job.cdc_write_source = context.ddl_cdc_write_source();
     job.trace_info = Some(GoShared::new(TraceInfo {
         session_alias: context.ddl_session_alias().into(),

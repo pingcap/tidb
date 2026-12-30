@@ -42,7 +42,7 @@ fn show_restored_create_database(vars: &StmtContext, db: &DBInfo, br_comment: &s
         placement.as_deref(),
         db.read_only,
         true,
-        vars.sql_mode().ansi_quotes,
+        vars.sql_mode().has_ansi_quotes_mode(),
     );
     format!("{br_comment}{}", rows[0][1].get_string())
 }
@@ -79,7 +79,7 @@ fn show_restored_create_table(
     if table.is_view() {
         let text = crate::show::create::construct_result_of_show_create_view(
             table,
-            vars.sql_mode().ansi_quotes,
+            vars.sql_mode().has_ansi_quotes_mode(),
         );
         return Ok(format!("{br_comment}{text}"));
     }
@@ -96,7 +96,7 @@ fn show_restored_create_table(
         };
         return Ok(format!(
             "{br_comment}{}",
-            crate::ddl_sequence::show_create_sequence(&sequence, vars.session_sql_mode())
+            crate::ddl_sequence::show_create_sequence(&sequence, vars.sql_mode())
         ));
     }
     let common = tidb_table::table_from_meta::table_from_meta(

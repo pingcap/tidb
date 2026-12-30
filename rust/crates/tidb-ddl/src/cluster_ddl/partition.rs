@@ -89,7 +89,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             let definitions = tidb_ddl_build::partition::append_partition_defs(
                 &part_info.definitions.snapshot(),
                 part_info.partition_type,
-                self.context.sql_mode().ansi_quotes,
+                self.context.sql_mode().has_ansi_quotes_mode(),
             );
             rewrite_query_string(
                 self.context,
@@ -176,7 +176,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         }
         // Use the last generated partition as First, i.e. do not drop it.
         let dropped = &definitions[null_offset..null_offset + generated.len() - 1];
-        let ansi_quotes = self.context.sql_mode().ansi_quotes;
+        let ansi_quotes = self.context.sql_mode().has_ansi_quotes_mode();
         let names = dropped
             .iter()
             .map(|definition| tidb_ddl_build::partition::escape_identifier(definition.name.original(), ansi_quotes))
@@ -296,7 +296,7 @@ pub(super) fn rewrite_partition_query_string(
     let definitions = tidb_ddl_build::partition::append_partition_defs(
         &partition.read().definitions.snapshot(),
         partition.read().partition_type,
-        context.sql_mode().ansi_quotes,
+        context.sql_mode().has_ansi_quotes_mode(),
     );
     let definitions = definitions.trim_start_matches('\n').to_owned();
     rewrite_query_string(context, ("Can't find INTERVAL definition in prepare stmt", "INTERVAL definition"), interval.original_text(), definitions)

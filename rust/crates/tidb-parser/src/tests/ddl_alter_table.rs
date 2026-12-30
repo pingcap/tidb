@@ -521,10 +521,7 @@ fn alter_table_affinity_policy_requires_identifiers_and_algorithm_keywords() {
         r("alter table *.t affinity_policy='fixed'"),
         "ALTER TABLE `*`.`t` AFFINITY_POLICY = 'fixed'"
     );
-    let ansi = tidb_lexer::SqlMode {
-        ansi_quotes: true,
-        ..tidb_lexer::SqlMode::default()
-    };
+    let ansi = tidb_mysql::ModeANSIQuotes;
     let sql = r#"alter table "db"."t" partition "p0" affinity_policy='fixed'"#;
     assert_eq!(
         parse_with_sql_mode(sql, ansi).unwrap().restore(),
@@ -680,10 +677,7 @@ fn alter_table_affinity_policy_matches_go() {
             r"'fi\xed'",
         ),
     ] {
-        let mode = tidb_lexer::SqlMode {
-            no_backslash_escapes,
-            ..tidb_lexer::SqlMode::default()
-        };
+        let mode = if no_backslash_escapes { tidb_mysql::ModeNoBackslashEscapes } else { tidb_mysql::ModeNone };
         let sql = format!("alter table t affinity_policy={literal}");
         let stmt = parse_with_sql_mode(&sql, mode).unwrap();
         let alt = ddl_payload!(stmt.clone(), AlterTable);

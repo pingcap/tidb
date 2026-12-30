@@ -82,7 +82,7 @@ impl<S: StoreClient> DdlClient<S> {
                     .map_err(tidb_syssession::SysSessionError::new)?;
             tidb_ddl_jobsubmit::build_alter_table_mode_job(
                 vars.ddl_cdc_write_source(),
-                vars.ddl_sql_mode(),
+                vars.sql_mode().0,
                 target,
             )
             .map(|job| {

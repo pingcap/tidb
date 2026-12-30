@@ -197,7 +197,7 @@ impl<'sql> Parser<'sql> {
             // REAL follows the same SQL-mode switch as field types. It still
             // takes no parenthesized CAST argument in either mode.
             self.advance();
-            Ok(if self.real_as_float {
+            Ok(if self.sql_mode.has_real_as_float_mode() {
                 CastType::Float
             } else {
                 CastType::Double

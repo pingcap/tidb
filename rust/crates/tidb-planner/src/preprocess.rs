@@ -2956,7 +2956,7 @@ pub fn validate_query_usage(
 
     let mut visitor = QueryUsage {
         error: None,
-        oracle_mode: ctx.ddl_sql_mode() & tidb_mysql::ModeOracle.0 != 0,
+        oracle_mode: ctx.sql_mode() & tidb_mysql::ModeOracle != tidb_mysql::ModeNone,
     };
     tidb_ast::Visitable::accept_ref(query, &mut visitor);
     visitor.error.map_or(Ok(()), |error| Err(error.into()))

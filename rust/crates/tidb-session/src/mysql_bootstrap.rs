@@ -194,7 +194,7 @@ fn must_execute(
 fn bootstrap_context(sql: &str) -> tidb_sessionctx::StmtContext {
     tidb_ddl_build::table_info_build::default_ddl_statement_context()
         .with_strict(false)
-        .with_ddl_sql_mode(0)
+        .with_sql_mode(tidb_mysql::ModeNone)
         .with_clustered_index_def_mode(tidb_vardef::modes::ClusteredIndexDefMode::INT_ONLY)
         .with_ddl_query(sql)
         .configure(|ctx| {

@@ -124,7 +124,7 @@ impl<'sql> Parser<'sql> {
 
     /// `NOT Expression`; under `HIGH_NOT_PRECEDENCE`, `NOT SimpleExpr`.
     fn parse_not(&mut self, min_prec: u8) -> PResult<Expr> {
-        let (precedence, op) = if self.high_not_precedence {
+        let (precedence, op) = if self.sql_mode.has_high_not_precedence_mode() {
             (prec::UNARY, Op::NotSymbol)
         } else {
             (prec::NOT, Op::NotKeyword)

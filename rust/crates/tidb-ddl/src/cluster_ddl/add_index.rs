@@ -779,7 +779,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 index_name,
                 index_part_specifications: job_index_parts(&statement.parts).into(),
                 index_option: Some(GoShared::new(option)),
-                sql_mode: self.context.ddl_sql_mode() as u64,
+                sql_mode: self.context.sql_mode().0 as u64,
                 is_pk: true,
                 auto_pre_split: matches!(pre_split_regions, Some(tidb_ast::IndexPreSplitRegions::Auto)),
                 split_opt: split_opt.map(GoShared::new),

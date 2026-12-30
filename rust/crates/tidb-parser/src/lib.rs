@@ -99,7 +99,7 @@ pub enum ParseParam {
 }
 use tidb_charset::{Encoding, TransformOp};
 use tidb_hack::raw_bytes;
-use tidb_lexer::SqlMode;
+use tidb_mysql::SqlMode;
 use tidb_lexer::{
     is_reserved, BorrowedToken, Lexer, TokenKind,
 };
@@ -700,24 +700,13 @@ struct Parser<'sql> {
     string_projection_offset: Option<usize>,
     connection_charset: &'sql str,
     connection_collation: &'sql str,
-    real_as_float: bool,
-    /// `NO_BACKSLASH_ESCAPES`: a backslash in a string literal is an
-    /// ordinary character, so `Parser::decode_string` leaves it alone.
-    /// `sql_mode` ANSI_QUOTES, which the hint scanner heeds too.
-    ansi_quotes: bool,
-    no_backslash_escapes: bool,
-    high_not_precedence: bool,
-    ignore_space: bool,
-    /// `PIPES_AS_CONCAT`: `||` builds `CONCAT(a, b)` at [`prec::CONCAT`]
-    /// instead of a boolean `OR`.
-    pipes_as_concat: bool,
+    /// Go `Parser.lexer.sqlMode`.
+    sql_mode: SqlMode,
     strict_double_type_check: bool,
     /// Go `Scanner.client`: the encoding the SQL bytes are in.
     charset_client: Encoding,
     /// Go `Scanner.connection`: the encoding string literals convert to.
     charset_connection: Encoding,
-    /// Go `sqlMode.HasStrictMode()` as the scanner reads it.
-    strict_mode: bool,
     warnings: Vec<HintDiagnostic>,
     paren_depth_error: Option<ParseError>,
     recursive_ast_depth_error: Option<ParseError>,
@@ -973,16 +962,10 @@ impl<'sql> Parser<'sql> {
             string_projection_offset: None,
             connection_charset: charset,
             connection_collation: collation,
-            real_as_float: sql_mode.real_as_float,
-            ansi_quotes: sql_mode.ansi_quotes,
-            no_backslash_escapes: sql_mode.no_backslash_escapes,
-            high_not_precedence: sql_mode.high_not_precedence,
-            ignore_space: sql_mode.ignore_space,
-            pipes_as_concat: sql_mode.pipes_as_concat,
+            sql_mode,
             strict_double_type_check: true,
             charset_client: encodings.charset_client,
             charset_connection: encodings.charset_connection,
-            strict_mode: sql_mode.strict_mode,
             warnings: lexer_warnings
                 .into_iter()
                 .map(|message| match message.strip_prefix("[parser:8066]") {
@@ -1007,7 +990,7 @@ impl<'sql> Parser<'sql> {
     /// here, so `NO_BACKSLASH_ESCAPES` cannot be honored by one production
     /// and dropped by the next.
     fn decode_string(&self, raw: &str) -> String {
-        let lit = decode_string_with_mode(raw, self.no_backslash_escapes, self.charset_client);
+        let lit = decode_string_with_mode(raw, self.sql_mode.has_no_backslash_escapes_mode(), self.charset_client);
         self.convert2_connection(lit).0
     }
 
@@ -1037,7 +1020,7 @@ impl<'sql> Parser<'sql> {
         let same_encoding = client == self.charset_connection;
         let error = error.map(|error| LiteralConversionError {
             error,
-            refused: self.strict_mode && same_encoding,
+            refused: self.sql_mode.has_strict_mode() && same_encoding,
         });
         if error.as_ref().is_some_and(|error| error.refused) {
             return (lit, error);
@@ -1095,7 +1078,7 @@ impl<'sql> Parser<'sql> {
                     let offset = token.offset;
                     let lit = decode_string_with_mode(
                         &token.text,
-                        self.no_backslash_escapes,
+                        self.sql_mode.has_no_backslash_escapes_mode(),
                         self.charset_client,
                     );
                     let Some(conversion) = self.convert2_connection(lit).1 else {
@@ -1147,7 +1130,7 @@ impl<'sql> Parser<'sql> {
     /// string literal in hex; `NO_BACKSLASH_ESCAPES` says how it reads one.
     fn set_node_text(&self, node: &mut tidb_ast::NodeText, text: &str) {
         node.set_text(Some(self.text_encoding()), raw_bytes::str_to_bytes(text));
-        node.set_no_backslash_escapes(self.no_backslash_escapes);
+        node.set_no_backslash_escapes(self.sql_mode.has_no_backslash_escapes_mode());
     }
 
     /// Consumes the next token and decodes it as a string literal. The
@@ -1191,7 +1174,7 @@ impl<'sql> Parser<'sql> {
         match rest.as_bytes().first() {
             // Go's `singleAtIdentifier` keeps its literal unconverted.
             Some(b'\'') | Some(b'"') => {
-                decode_string_with_mode(rest, self.no_backslash_escapes, self.charset_client)
+                decode_string_with_mode(rest, self.sql_mode.has_no_backslash_escapes_mode(), self.charset_client)
             }
             Some(b'`') => {
                 tidb_lexer::unquote_backticks(rest, self.charset_client).into_owned()
@@ -1252,16 +1235,10 @@ impl<'sql> Parser<'sql> {
             string_projection_offset: None,
             connection_charset: tidb_mysql::DefaultCharset,
             connection_collation: tidb_mysql::DefaultCollationName,
-            real_as_float: false,
-            ansi_quotes: sql_mode.ansi_quotes,
-            no_backslash_escapes: sql_mode.no_backslash_escapes,
-            high_not_precedence: false,
-            ignore_space: false,
-            pipes_as_concat: false,
+            sql_mode,
             strict_double_type_check: true,
             charset_client: tidb_charset::find_encoding(tidb_mysql::DefaultCharset),
             charset_connection: tidb_charset::find_encoding(tidb_mysql::DefaultCharset),
-            strict_mode: false,
             warnings: Vec::new(),
             paren_depth_error: None,
             recursive_ast_depth_error: None,
@@ -1346,7 +1323,7 @@ impl<'sql> Parser<'sql> {
     fn scanned_offset(&self, token: &BorrowedToken) -> usize {
         let end = token.end_offset;
         let word = &self.source.as_bytes()[token.offset..end];
-        if !self.ignore_space || !word.first().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$')) {
+        if !self.sql_mode.has_ignore_space_mode() || !word.first().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$')) {
             return end;
         }
         let rest = &self.source[end..];

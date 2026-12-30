@@ -41,7 +41,7 @@ impl Session {
         let collation = self.vars.get_system("collation_connection").unwrap_or_else(|_| "utf8mb4_bin".to_owned());
         let node = tidb_parser::parse_with_sql_mode_config_and_connection(
             sql,
-            tidb_sessionctx::scanner_sql_mode(self.vars.sql_mode()),
+            self.vars.sql_mode(),
             self.vars.build_parser_config(),
             &charset,
             &collation,

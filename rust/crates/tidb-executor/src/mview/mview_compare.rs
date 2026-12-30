@@ -286,7 +286,7 @@ fn build_compare_materialized_view_output_create_table_sql<S: MvSession>(
     let ctx = ddl.statement_context(false);
     let table_def =
         crate::show::create::construct_result_of_show_create_table(output_schema, output_table, &common, &ctx, false, &[])?;
-    let ansi_quotes = ctx.sql_mode().ansi_quotes;
+    let ansi_quotes = ctx.sql_mode().has_ansi_quotes_mode();
     let escape = |name: &str| crate::show::create::escape_name(name, ansi_quotes);
     let prefix = format!("CREATE TABLE {}", escape(output_table));
     let Some(rest) = table_def.strip_prefix(&prefix) else {

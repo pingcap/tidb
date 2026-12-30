@@ -1091,7 +1091,7 @@ impl<'sql> Parser<'sql> {
             }
             _ if self.peek().kind == TokenKind::Ident => AlterTableAction::SetAffinityPolicy {
                 policy: self.parse_affinity_policy_literal()?,
-                no_backslash_escapes: self.no_backslash_escapes,
+                no_backslash_escapes: self.sql_mode.has_no_backslash_escapes_mode(),
             },
             _ => {
                 let mut options = Vec::new();

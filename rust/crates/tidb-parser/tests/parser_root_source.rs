@@ -17,7 +17,6 @@
 use tidb_ast::{AdminStmt, DmlStmt, Expr, ExtendedStatsType, QueryStmt, RestoreContext, Stmt};
 use tidb_parser_format::RestoreFlags;
 use tidb_parser::{parse, parse_multi, parse_multi_with_sql_mode, parse_with_sql_mode};
-use tidb_lexer::SqlMode;
 
 #[test]
 fn test_parentheses_depth_on_native_stack() {
@@ -981,10 +980,7 @@ fn test_simple() {
     )
     .unwrap();
 
-    let ansi = SqlMode {
-        ansi_quotes: true,
-        ..SqlMode::default()
-    };
+    let ansi = tidb_mysql::ModeANSIQuotes;
     let statement = parse_with_sql_mode(r#"select t."dot"=10 from t;"#, ansi).unwrap();
     let Stmt::Query(query) = statement else {
         panic!("expected SELECT");
@@ -996,10 +992,7 @@ fn test_simple() {
 fn test_special_comments() {
     assert!(parse(r#"SELECT /*! '\' */;"#).is_err());
 
-    let mode = SqlMode {
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeNoBackslashEscapes;
     assert!(tidb_parser::parse_with_sql_mode(r#"SELECT /*! '\' */;"#, mode).is_ok());
 
     let statements = parse_multi_with_sql_mode("/*! SET x = 1; SELECT 2 */", mode).unwrap();

@@ -5321,7 +5321,7 @@ mod reorg_context_tests {
     /// in the job's zone, as a NULL bound for a `TIMESTAMP NOT NULL` column does.
     fn reorg_statement_context(vars: &tidb_ddl_build::session_pool::ReorgSessionVars) -> tidb_sessionctx::StmtContext {
         tidb_ddl_build::table_info_build::default_ddl_statement_context()
-            .with_ddl_sql_mode(vars.sql_mode)
+            .with_sql_mode(tidb_mysql::SqlMode(vars.sql_mode))
             .with_lazy_clock(None, vars.time_zone.clone())
             .for_reorg()
     }

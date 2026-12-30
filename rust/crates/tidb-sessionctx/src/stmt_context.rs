@@ -1642,8 +1642,8 @@ pub struct StmtContextSessionState {
     /// a foreign-key cascade's `CheckTableLock` reads; `None` with table
     /// locks disabled (`enable-table-lock`).
     pub locked_tables: Option<LockedTables>,
-    /// Complete typed SQL mode used by DDL.
-    pub ddl_sql_mode: i64,
+    /// Go `SessionVars.SQLMode`.
+    pub sql_mode: tidb_mysql::SqlMode,
     /// The session-scoped values every statement of the session shares:
     /// one handle, kept by a pooled context while it stays the same.
     pub scope: Arc<StmtSessionScope>,
@@ -1721,8 +1721,7 @@ impl Default for StmtContextSessionState {
             mdl_related_table: None,
             statement_handles: None,
             locked_tables: None,
-            ddl_sql_mode: tidb_mysql::get_sql_mode(tidb_mysql::DefaultSQLMode)
-                .map_or(0, |mode| mode.0),
+            sql_mode: tidb_mysql::get_sql_mode(tidb_mysql::DefaultSQLMode).unwrap_or_default(),
         }
     }
 }
@@ -3037,7 +3036,7 @@ pub struct StmtContextData {
     /// `ONLY_FULL_GROUP_BY`, `NO_UNSIGNED_SUBTRACTION`,
     /// `NO_AUTO_VALUE_ON_ZERO`, the scanner's flags, and the bitset a DDL job
     /// persists (`model.Job.SQLMode`).
-    ddl_sql_mode: i64,
+    sql_mode: tidb_mysql::SqlMode,
     /// Original DDL text persisted in Go `model.Job.Query` before submission.
     ddl_query: String,
     /// Go `SessionVars.EnableRowLevelChecksum`, captured for DDL admission.
@@ -3294,21 +3293,21 @@ impl StmtContextData {
 
     /// The session's `SQLMode` this statement runs under.
     #[must_use]
-    pub fn session_sql_mode(&self) -> tidb_mysql::SqlMode {
-        tidb_mysql::SqlMode(self.ddl_sql_mode)
+    pub fn sql_mode(&self) -> tidb_mysql::SqlMode {
+        self.sql_mode
     }
 
     /// Turns `bits` of the session `SQLMode` on or off.
     fn set_sql_mode_bits(&mut self, bits: tidb_mysql::SqlMode, on: bool) {
-        let mode = self.session_sql_mode();
-        self.ddl_sql_mode = if on { (mode | bits).0 } else { (mode & !bits).0 };
+        let mode = self.sql_mode();
+        self.sql_mode = if on { mode | bits } else { mode & !bits };
     }
 
     /// Makes `SQLMode.HasStrictMode()` answer `strict`, keeping whichever
     /// strict bit is already set.
     fn set_strict_sql_mode(&mut self, strict: bool) {
         use tidb_mysql::consts as m;
-        if strict != self.session_sql_mode().has_strict_mode() {
+        if strict != self.sql_mode().has_strict_mode() {
             if strict {
                 self.set_sql_mode_bits(m::ModeStrictTransTables, true);
             } else {
@@ -3435,22 +3434,6 @@ context_configuration! {
         self.selected_lock_keys = keys;
         self
     }
-
-    /// Attaches the session's scanner `sql_mode` flags, which every re-parse
-    /// this statement performs must lex under.
-    #[must_use]
-    pub fn with_sql_mode(mut self, sql_mode: tidb_lexer::SqlMode) -> Self {
-        use tidb_mysql::consts as m;
-        self.set_sql_mode_bits(m::ModeRealAsFloat, sql_mode.real_as_float);
-        self.set_sql_mode_bits(m::ModeNoBackslashEscapes, sql_mode.no_backslash_escapes);
-        self.set_sql_mode_bits(m::ModeANSIQuotes, sql_mode.ansi_quotes);
-        self.set_sql_mode_bits(m::ModeHighNotPrecedence, sql_mode.high_not_precedence);
-        self.set_sql_mode_bits(m::ModeIgnoreSpace, sql_mode.ignore_space);
-        self.set_sql_mode_bits(m::ModePipesAsConcat, sql_mode.pipes_as_concat);
-        self.set_strict_sql_mode(sql_mode.strict_mode);
-        self
-    }
-
 
     /// Attaches `NO_UNSIGNED_SUBTRACTION` for expression build and runtime.
     #[must_use]
@@ -4510,7 +4493,7 @@ statement_context_fields! {
             rpc_interceptor: Default::default(),
             sequences: session.sequences,
             memory: StatementMemorySlot(Some(memory)),
-            ddl_sql_mode: session.ddl_sql_mode,
+            sql_mode: session.sql_mode,
             ddl_query: String::new(),
             ddl_enable_row_level_checksum: false,
             ddl_reorg_vars: None,
@@ -4784,7 +4767,7 @@ impl StmtContext {
         is_single_insert: bool,
         enable_strict_not_null_check: bool,
     ) -> Self {
-        let error = (self.session_sql_mode().has_strict_mode() || is_single_insert)
+        let error = (self.sql_mode().has_strict_mode() || is_single_insert)
             && enable_strict_not_null_check
             && !self.ignore_err;
         self.bad_null = if error {
@@ -5040,10 +5023,10 @@ impl StmtContext {
             .unwrap_or_else(|| self.memory.get().clone())
     }
 
-    /// Attaches the complete session SQL mode that Go persists in DDL jobs.
+    /// Sets Go `SessionVars.SQLMode`.
     #[must_use]
-    pub fn with_ddl_sql_mode(mut self, sql_mode: i64) -> Self {
-        self.ddl_sql_mode = sql_mode;
+    pub fn with_sql_mode(mut self, sql_mode: tidb_mysql::SqlMode) -> Self {
+        self.sql_mode = sql_mode;
         self
     }
 
@@ -5058,8 +5041,7 @@ impl StmtContext {
     #[must_use]
     pub fn for_system_session(&self) -> Self {
         self.clone()
-            .with_ddl_sql_mode(0)
-            .with_sql_mode(tidb_lexer::SqlMode::default())
+            .with_sql_mode(tidb_mysql::ModeNone)
             .with_strict(false)
             .with_only_full_group_by(false)
             .with_parser_config(tidb_parser::ParserConfig::default())
@@ -5174,12 +5156,6 @@ impl StmtContext {
         self.vars.range_max_count
     }
 
-    /// The scanner `sql_mode` flags for this statement's re-parses.
-    #[must_use]
-    pub fn sql_mode(&self) -> tidb_lexer::SqlMode {
-        scanner_sql_mode(self.session_sql_mode())
-    }
-
     /// The parser configuration for this statement's re-parses.
     #[must_use]
     pub fn parser_config(&self) -> tidb_parser::ParserConfig {
@@ -5193,11 +5169,6 @@ impl StmtContext {
         &self.handles.regions.0
     }
 
-    /// The complete numeric SQL mode captured for a persisted DDL job.
-    #[must_use]
-    pub fn ddl_sql_mode(&self) -> i64 {
-        self.ddl_sql_mode
-    }
 
     /// Original DDL text for the persisted job envelope.
     #[must_use]
@@ -5290,7 +5261,7 @@ impl StmtContext {
     /// Whether subtraction must use a signed result domain.
     #[must_use]
     pub fn no_unsigned_subtraction(&self) -> bool {
-        self.session_sql_mode().has_no_unsigned_subtraction_mode()
+        self.sql_mode().has_no_unsigned_subtraction_mode()
     }
 
     /// The statement snapshot of `div_precision_increment`.
@@ -6877,7 +6848,7 @@ impl StmtContext {
     /// Whether `ONLY_FULL_GROUP_BY` is in effect for this statement.
     #[must_use]
     pub fn only_full_group_by(&self) -> bool {
-        self.session_sql_mode().has_only_full_group_by()
+        self.sql_mode().has_only_full_group_by()
     }
 
     /// Whether generated expressions may reference AUTO_INCREMENT columns.
@@ -7856,7 +7827,7 @@ impl StmtContext {
     /// The SQL mode's temporal bits; see Go `pkg/table`'s zero-date checks.
     #[must_use]
     pub fn date_modes(&self) -> tidb_datatype::DateModes {
-        self.session_sql_mode().into()
+        self.sql_mode().into()
     }
 
     /// The date modes the statement's type flags were built from.
@@ -7929,7 +7900,7 @@ impl StmtContext {
     pub fn for_reorg(&self) -> Self {
         let mut context = self.clone();
         context.reorg = true;
-        let mode = tidb_mysql::SqlMode(self.ddl_sql_mode);
+        let mode = self.sql_mode;
         let strict = mode.has_strict_mode();
         context.strict = strict;
         context.ignore_err = false;
@@ -8270,7 +8241,7 @@ impl StmtContext {
     /// STORED as zero, which is what `NO_AUTO_VALUE_ON_ZERO` asks for.
     #[must_use]
     pub fn auto_increment_zero_is_explicit(&self) -> bool {
-        self.session_sql_mode().has_no_auto_value_on_zero_mode()
+        self.sql_mode().has_no_auto_value_on_zero_mode()
     }
 
     /// `@@auto_increment_increment` and `@@auto_increment_offset` as the
@@ -8704,7 +8675,7 @@ impl tidb_metabuild::EvalContext for StmtContext {
     /// Go `SessionVars.SQLMode`, which this context carries whole as the
     /// mode a DDL job persists.
     fn sql_mode(&self) -> tidb_mysql::SqlMode {
-        tidb_mysql::SqlMode(self.ddl_sql_mode)
+        self.sql_mode
     }
 
     /// Go `TypeCtx().Flags()` of a statement `ResetContextOfStmt` set up as
@@ -9043,7 +9014,7 @@ impl Columns for StmtContext {
     }
 
     fn strict_sql_mode(&self) -> bool {
-        self.session_sql_mode().has_strict_mode()
+        self.sql_mode().has_strict_mode()
     }
 
     fn type_flags(&self) -> tidb_datatype::ConversionFlags {
@@ -9975,21 +9946,6 @@ mod tests {
         drop(disk2);
         drop(mem4);
         drop(disk4);
-    }
-}
-
-/// The scanner's view of a session `SQLMode` (Go's lexer reads these bits
-/// from the same mode).
-#[must_use]
-pub const fn scanner_sql_mode(mode: tidb_mysql::SqlMode) -> tidb_lexer::SqlMode {
-    tidb_lexer::SqlMode {
-        real_as_float: mode.has_real_as_float_mode(),
-        no_backslash_escapes: mode.has_no_backslash_escapes_mode(),
-        ansi_quotes: mode.has_ansi_quotes_mode(),
-        high_not_precedence: mode.has_high_not_precedence_mode(),
-        ignore_space: mode.has_ignore_space_mode(),
-        pipes_as_concat: mode.has_pipes_as_concat_mode(),
-        strict_mode: mode.has_strict_mode(),
     }
 }
 

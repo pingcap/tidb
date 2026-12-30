@@ -73,7 +73,7 @@ pub(crate) fn pre_split_index_regions(
     };
     // Go `newReorgExprCtxWithReorgMeta`.
     let expr_ctx = tidb_ddl_build::table_info_build::default_ddl_statement_context()
-        .with_ddl_sql_mode(vars.sql_mode)
+        .with_sql_mode(tidb_mysql::SqlMode(vars.sql_mode))
         .with_lazy_clock(None, vars.time_zone.clone())
         .for_reorg();
     let auto_cfg = get_auto_pre_split_config();

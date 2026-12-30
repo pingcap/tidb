@@ -183,7 +183,7 @@ impl<'sql> Parser<'sql> {
     /// Go `FullTextParserSpec`.
     pub(crate) fn parse_full_text_parser_spec(&mut self) -> PResult<FullTextParserSpec> {
         let mut spec = FullTextParserSpec::by_sql_name(&self.parse_identifier()?);
-        spec.no_backslash_escapes = self.no_backslash_escapes;
+        spec.no_backslash_escapes = self.sql_mode.has_no_backslash_escapes_mode();
         if self.is_op("(") {
             self.advance();
             loop {

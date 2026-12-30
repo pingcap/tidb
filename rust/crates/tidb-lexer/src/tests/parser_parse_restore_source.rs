@@ -214,10 +214,7 @@ fn func_call_expr_offset_identifier_spans() {
 /// spans become identifiers (not strings) under that flag.
 #[test]
 fn sql_mode_ansi_quotes_double_quoted_identifiers() {
-    let mode = SqlMode {
-        ansi_quotes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeANSIQuotes;
     let mut lexer = Lexer::new(r#"CREATE TABLE "table" ("id" int)"#).with_sql_mode(mode);
     let mut idents = Vec::new();
     loop {
@@ -526,10 +523,7 @@ fn high_not_precedence_mode_token_stream() {
         .into_iter()
         .map(|token| (token.kind, token.text))
         .collect();
-    let mode = SqlMode {
-        high_not_precedence: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeHighNotPrecedence;
     let high_not: Vec<_> = Lexer::new(not_sql)
         .with_sql_mode(mode)
         .tokenize()

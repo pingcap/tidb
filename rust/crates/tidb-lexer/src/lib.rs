@@ -82,35 +82,7 @@ use reader::Reader;
 use std::borrow::Cow;
 use tidb_charset::Encoding;
 use tidb_hack::raw_bytes;
-
-/// SQL mode flags that change tokenization. Mirrors the subset of
-/// `mysql.SQLMode` the scanner consults. The all-`false` default matches
-/// TiDB's default SQL mode (escapes on, no ANSI quotes).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SqlMode {
-    /// `REAL_AS_FLOAT`: REAL is parsed as FLOAT instead of DOUBLE.
-    pub real_as_float: bool,
-    /// `NO_BACKSLASH_ESCAPES`: backslash is an ordinary character in strings.
-    pub no_backslash_escapes: bool,
-    /// `ANSI_QUOTES`: double-quoted values are identifiers, not strings.
-    pub ansi_quotes: bool,
-    /// `HIGH_NOT_PRECEDENCE`: keyword `NOT` binds like unary `!`.
-    pub high_not_precedence: bool,
-    /// `IGNORE_SPACE`: spaces before `(` do not stop builtin recognition.
-    pub ignore_space: bool,
-    /// `PIPES_AS_CONCAT`: `||` is string concatenation rather than `OR`.
-    ///
-    /// Go's scanner (`pkg/parser/lexer.go:248`) rewrites the `pipes` token
-    /// to `pipesAsOr` when this is UNSET, so the flag reaches the grammar as
-    /// a token identity; this lexer has one `||` operator token and the
-    /// parser reads the flag directly instead.
-    pub pipes_as_concat: bool,
-    /// Go `SQLMode.HasStrictMode` (`STRICT_TRANS_TABLES` or
-    /// `STRICT_ALL_TABLES`): `Scanner.convert2Connection` refuses a string
-    /// literal the client encoding cannot decode, instead of warning, when
-    /// the client and connection encodings are the same.
-    pub strict_mode: bool,
-}
+use tidb_mysql::SqlMode;
 
 /// The scanner. Construct with [`Lexer::new`], then pull tokens with
 /// [`Lexer::next_token`] until [`TokenKind::Eof`].
@@ -389,7 +361,7 @@ impl<'a> Lexer<'a> {
             TokenKind::BitLit => LiteralValue::Bytes(decode_bit_literal(raw)),
             TokenKind::Str => LiteralValue::String(decode_quoted_string(
                 &self.r.src()[token.offset..token.end_offset],
-                self.sql_mode.no_backslash_escapes,
+                self.sql_mode.has_no_backslash_escapes_mode(),
                 self.client,
             )),
             TokenKind::Keyword if raw == b"\\N" => LiteralValue::String(raw.to_vec()),
@@ -454,7 +426,7 @@ impl<'a> Lexer<'a> {
         }
 
         // ANSI_QUOTES: a double-quoted string is a (quoted) identifier instead.
-        if self.sql_mode.ansi_quotes && kind == TokenKind::Str && self.r.byte_at(start) == b'"' {
+        if self.sql_mode.has_ansi_quotes_mode() && kind == TokenKind::Str && self.r.byte_at(start) == b'"' {
             kind = TokenKind::Ident;
         }
 
@@ -478,7 +450,7 @@ impl<'a> Lexer<'a> {
                 TokenKind::Ident if raw.starts_with('"') => Cow::Owned(
                     String::from_utf8_lossy(&decode_quoted_string(
                         raw,
-                        self.sql_mode.no_backslash_escapes,
+                        self.sql_mode.has_no_backslash_escapes_mode(),
                         self.client,
                     ))
                     .into_owned(),
@@ -521,7 +493,7 @@ impl<'a> Lexer<'a> {
         // Builtin function keywords normally require an adjacent `(`. Under
         // IGNORE_SPACE, Go scans past whitespace for this one decision without
         // consuming it from the input stream.
-        let check_bt_func = if self.sql_mode.ignore_space {
+        let check_bt_func = if self.sql_mode.has_ignore_space_mode() {
             let mut offset = self.r.offset();
             while is_space(self.r.byte_at(offset)) {
                 offset += 1;
@@ -636,7 +608,7 @@ impl<'a> Lexer<'a> {
             while let Some(special) = find_string_special(
                 &bytes[self.r.offset()..],
                 ending,
-                self.sql_mode.no_backslash_escapes,
+                self.sql_mode.has_no_backslash_escapes_mode(),
             ) {
                 let offset = self.r.offset() + special;
                 self.r.set_offset(offset + 1);
@@ -661,7 +633,7 @@ impl<'a> Lexer<'a> {
                     return (TokenKind::Str, start, self.r.offset());
                 }
                 self.r.inc(); // doubled quote -> literal quote
-            } else if ch0 == b'\\' && !self.sql_mode.no_backslash_escapes {
+            } else if ch0 == b'\\' && !self.sql_mode.has_no_backslash_escapes_mode() {
                 if self.r.eof() {
                     return (TokenKind::Invalid, start, self.r.offset());
                 }

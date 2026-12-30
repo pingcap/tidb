@@ -15,7 +15,7 @@
 //! Complete source cases from `pkg/parser/hintparser_test.go::TestParseHint`.
 
 use tidb_ast::{Hint, HintKind, HintTable, LeadingElement};
-use tidb_lexer::SqlMode;
+use tidb_mysql::SqlMode;
 use tidb_parser::{parse_hint, parse_with_warnings};
 
 fn table(table: &HintTable) -> String {
@@ -107,7 +107,8 @@ fn signature(hint: &Hint) -> String {
 }
 
 fn assert_hints(input: &str, ansi_quotes: bool, expected: &[&str]) {
-    let result = parse_hint(&format!("/*+{input}*/"), SqlMode { ansi_quotes, ..SqlMode::default() }, (1, 0));
+    let sql_mode = if ansi_quotes { tidb_mysql::ModeANSIQuotes } else { tidb_mysql::ModeNone };
+    let result = parse_hint(&format!("/*+{input}*/"), sql_mode, (1, 0));
     assert!(
         result.diagnostics.is_empty(),
         "{input}: diagnostics={:?}, hints={:?}",

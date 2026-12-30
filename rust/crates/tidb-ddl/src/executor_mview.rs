@@ -290,7 +290,7 @@ pub(crate) fn alter_materialized_view_log_steps(
         let (purge_method, purge_start_with, purge_next) =
             tidb_ddl_build::materialized_view::build_mlog_purge_meta(&expr_ctx, Some(purge))?;
         let update_purge_schedule = purge.start_with.is_some() || purge.next.is_some();
-        let sql_mode = context.ddl_sql_mode();
+        let sql_mode = context.sql_mode().0;
         let mut job = crate::cluster_ddl::session_job(context, ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE);
         job.schema_id = schema.id;
         job.table_id = mlog.id;
@@ -1120,7 +1120,7 @@ pub(crate) fn create_materialized_view_plan(
         validate_create_materialized_view_query(&context.metabuild_context(), &base_schema, &base_table, &base, &mlog_columns, &select)?;
     // FAST refresh starts from the stored SUM. Clipping it on overflow would
     // lose information later refreshes need.
-    if analysis.has_sum && !tidb_mysql::SqlMode(context.ddl_sql_mode()).has_strict_mode() {
+    if analysis.has_sum && !context.sql_mode().has_strict_mode() {
         return Err(tidb_dbterror::unsupported_ddl(
             "CREATE MATERIALIZED VIEW with SUM requires strict SQL mode (STRICT_TRANS_TABLES or STRICT_ALL_TABLES)",
         ));
@@ -1202,7 +1202,7 @@ pub(crate) fn create_materialized_view_job(
     let (alert_warning_sec, alert_overdue_sec, alert_refresh_failed) =
         tidb_ddl_build::materialized_view::parse_mview_attributes(&stmt.attributes)?;
     let vars = context.ddl_reorg_vars();
-    let sql_mode = context.ddl_sql_mode();
+    let sql_mode = context.sql_mode().0;
     info.materialized_view = Some(GoShared::new(tidb_model::table::MaterializedViewInfo {
         base_table_ids: vec![plan.base.id].into(),
         init_build_state: tidb_model::table::MViewInitBuildState::BUILDING,
@@ -1497,7 +1497,7 @@ pub(crate) fn alter_materialized_view_steps(
             tidb_ast::AlterMaterializedViewAction::Refresh(refresh) => {
                 let (refresh_method, refresh_start_with, refresh_next) =
                     tidb_ddl_build::materialized_view::build_mview_refresh_meta(&expr_ctx, Some(refresh))?;
-                let sql_mode = context.ddl_sql_mode();
+                let sql_mode = context.sql_mode().0;
                 let args = tidb_model::AlterMaterializedViewRefreshArgs {
                     refresh_method,
                     refresh_start_with: refresh_start_with.clone(),

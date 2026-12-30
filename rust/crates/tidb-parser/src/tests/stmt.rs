@@ -34,10 +34,7 @@ fn root_statement_preserves_source_text_and_position() {
 /// `pkg/parser/parser_test.go::TestSQLModeANSIQuotes`.
 #[test]
 fn test_sql_mode_ansi_quotes() {
-    let mode = SqlMode {
-        ansi_quotes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeANSIQuotes;
     for sql in [
         r#"CREATE TABLE "table" ("id" int)"#,
         r#"select * from t "tt""#,

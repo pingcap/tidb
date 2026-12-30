@@ -405,10 +405,7 @@ fn test_scan_string() {
 
 #[test]
 fn test_scan_string_with_no_backslash_escapes_mode() {
-    let mode = SqlMode {
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeNoBackslashEscapes;
     let cases: &[(&str, &[u8])] = &[
         ("' \\n\\tTest String'", br" \n\tTest String"),
         ("'\\x\\B'", br"\x\B"),
@@ -623,10 +620,7 @@ fn test_int() {
 
 #[test]
 fn test_sql_mode_ansi_quotes() {
-    let mode = SqlMode {
-        ansi_quotes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeANSIQuotes;
     for (input, kind, text, decoded) in [
         (r#""identifier""#, TokenKind::Ident, "identifier", None),
         ("`identifier`", TokenKind::Ident, "identifier", None),
@@ -780,10 +774,7 @@ fn charset_lookup_folds_non_ascii_with_gos_simple_case_mapping() {
 /// the identifier text resolves backslash escapes AND doubled quotes.
 #[test]
 fn ansi_quotes_identifier_text_is_the_decoded_buffer_like_go() {
-    let mode = SqlMode {
-        ansi_quotes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeANSIQuotes;
     for (input, text) in [
         (r#""a\tb""#, "a\tb"),
         (r#""a\nb""#, "a\nb"),
@@ -796,11 +787,7 @@ fn ansi_quotes_identifier_text_is_the_decoded_buffer_like_go() {
         assert_eq!(token.text, text, "{input}");
     }
     // NO_BACKSLASH_ESCAPES keeps the backslash, like Go's scanString.
-    let mode = SqlMode {
-        ansi_quotes: true,
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let mode = tidb_mysql::ModeANSIQuotes | tidb_mysql::ModeNoBackslashEscapes;
     let mut lexer = Lexer::new(r#""a\tb""#).with_sql_mode(mode);
     let token = lexer.next_token();
     assert_eq!(token.text, r#"a\tb"#);
@@ -874,10 +861,7 @@ fn test_builtin_func_as_identifier() {
         "VAR_POP",
         "VAR_SAMP",
     ];
-    let ignore_space = SqlMode {
-        ignore_space: true,
-        ..SqlMode::default()
-    };
+    let ignore_space = tidb_mysql::ModeIgnoreSpace;
     for name in whitespace_funcs {
         assert!(
             is_builtin_keyword(name),
@@ -1001,7 +985,7 @@ fn gbk_client_skips_multibyte_characters_in_quotes() {
 
 #[test]
 fn quoted_string_search_handles_utf8_escapes_and_end_of_input() {
-    use crate::{Lexer, LiteralValue, SqlMode, TokenKind};
+    use crate::{Lexer, LiteralValue, TokenKind};
 
     let mut lexer = Lexer::new("'雪''x\\_\\%\\n' tail");
     assert_eq!(
@@ -1011,10 +995,7 @@ fn quoted_string_search_handles_utf8_escapes_and_end_of_input() {
     assert_eq!(lexer.next_token().text, "tail");
     assert_eq!(Lexer::new("'a\\'").next_token().kind, TokenKind::Invalid);
 
-    let no_backslash = SqlMode {
-        no_backslash_escapes: true,
-        ..SqlMode::default()
-    };
+    let no_backslash = tidb_mysql::ModeNoBackslashEscapes;
     assert_eq!(
         Lexer::new("'a\\'").with_sql_mode(no_backslash).next_literal(),
         LiteralValue::String(b"a\\".to_vec()),

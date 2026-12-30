@@ -42,7 +42,6 @@ tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-autoid = { path = "../tidb-autoid" }
-tidb-lexer = { path = "../tidb-lexer" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
 tidb-variable = { path = "../tidb-variable" }

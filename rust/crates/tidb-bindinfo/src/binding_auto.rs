@@ -219,7 +219,7 @@ fn get_binding_plan_info(
     check: ExplorePrivilegeChecker<'_>,
 ) -> Result<Vec<BindingPlanInfo>, DriverError> {
     let parse = |sql: &str, charset: &str, collation: &str| {
-        tidb_parser::parse_with_sql_mode_and_connection(sql, tidb_lexer::SqlMode::default(), charset, collation)
+        tidb_parser::parse_with_sql_mode_and_connection(sql, tidb_mysql::ModeNone, charset, collation)
     };
     let (where_cond, value) = if by_digest {
         ("where sql_digest = %?", sql_or_digest.to_owned())

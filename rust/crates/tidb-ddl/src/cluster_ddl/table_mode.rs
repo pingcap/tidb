@@ -62,7 +62,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         };
         let built = tidb_ddl_jobsubmit::build_alter_table_mode_job(
             self.context.ddl_cdc_write_source(),
-            self.context.ddl_sql_mode(),
+            self.context.sql_mode().0,
             &tidb_model::AlterTableModeTarget {
                 schema_id,
                 schema_name,

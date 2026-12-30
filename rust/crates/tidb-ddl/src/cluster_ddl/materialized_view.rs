@@ -659,7 +659,7 @@ fn init_mview_definition_session(
     let time_zone = location.read().clone();
     let div_precision_increment = u32::try_from(info.definition_div_precision_increment).unwrap_or_default();
     Ok(tidb_ddl_build::table_info_build::default_ddl_statement_context()
-        .with_ddl_sql_mode(info.definition_sql_mode)
+        .with_sql_mode(tidb_mysql::SqlMode(info.definition_sql_mode))
         .with_lazy_clock(None, time_zone)
         .with_vars(|vars| vars.div_precision_increment = div_precision_increment)
         .with_current_db(Some(db_name.into()))
@@ -669,7 +669,7 @@ fn init_mview_definition_session(
 /// Go master `ddl.parseSelectFromSQL`: `sql` parsed under `sql_mode`, one
 /// SELECT.
 fn parse_select_from_sql(sql: &str, sql_mode: i64) -> Result<tidb_ast::SelectStmt, tidb_terror::MysqlError> {
-    let sql_mode = tidb_sessionctx::scanner_sql_mode(tidb_mysql::SqlMode(sql_mode));
+    let sql_mode = tidb_mysql::SqlMode(sql_mode);
     let statements = tidb_parser::parse_multi_with_sql_mode_and_config(sql, sql_mode, tidb_parser::ParserConfig::default())
         .map_err(|error| tidb_terror::MysqlError::unknown(error.compatibility_message(sql)))?;
     let [statement] = statements.as_slice() else {
