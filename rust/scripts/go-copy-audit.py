@@ -53,6 +53,7 @@ again   more functions of one crate or of several write this message than Go
         should call. Not for a text of `text`, nor for a failpoint's path.
 part    two functions of one crate share 40 to 99 tokens in runs of 24 or more,
         and the Go functions they port do not: a piece Go wrote once, or called.
+        Everywhere, a writer of bytes counts as the writer of text it repeats.
 idiom   a run of 14 tokens, whatever its texts, stands in more than 12 functions:
         everybody writes by hand what should be one function. The key is the
         code itself.
@@ -134,7 +135,7 @@ TYPE_FIELDS = 3
 # The crates whose structs are not to be restated, and how much of one is a copy.
 MIRRORED, MIRROR_FIELDS, MIRROR_SHARE = ("tidb-model", "tidb-ast"), 3, 0.6
 # What was once accepted, and was a copy every time.
-NO_REASON = re.compile(r'inside (?:its|the|their) callers?\b', re.I)
+NO_REASON = re.compile(r'inside (?:its|the|their) callers?\b|\btext and bytes\b', re.I)
 # Two Go functions this alike are copies in Go.
 GO_COPY = 0.6
 LONG_TEXT = 40
@@ -207,6 +208,8 @@ UNSEEN = {"expect", "expect_err", "unreachable!", "panic!", "todo!", "assert!", 
           "debug_assert!", "debug_assert_eq!"}
 PLACE = re.compile(r'\{[^{}]*\}|%[-+#.\d*]*[a-zA-Z]')
 VARIABLE = "_"
+BYTES = re.compile(r'^b(?=r?#*["\'])')
+WRITES = {"extend_from_slice": "push_str"}
 # `std`: what gives a Go standard library function away, and the crate that ports it.
 STD = (
     ("strconv errors", re.compile(r'strconv\.\w+: parsing'), "tidb-go-strconv"),
@@ -237,7 +240,8 @@ def tokens(body):
     found = [m for m in TOKEN.finditer(body) if not m.group(0).startswith(("//", "/*")) and not m.group("life")]
     out, plain, messages = [], [], set()
     for i, m in enumerate(found):
-        token = bare = m.group(0)
+        # A writer of bytes reads like the writer of text it repeats.
+        token = bare = BYTES.sub("", WRITES.get(m.group(0), m.group(0)))
         if m.group("text"):
             bare = '""'
             if not UNSEEN & {found[j].group(0) for j in range(max(i - 2, 0), i)}:

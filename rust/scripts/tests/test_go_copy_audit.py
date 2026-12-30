@@ -413,6 +413,14 @@ class GoCopyAudit(unittest.TestCase):
         apart = {"x/x.go": go["x/x.go"].split("func CloseJob")[0] + "func CloseJob(it int) int {\n\treturn 2\n}\n"}
         self.assertEqual({key for kind, key in self.found(rust, apart) if kind == "part"}, {"a::close_job a::open_job"})
 
+    def test_a_statement_written_as_text_and_as_bytes(self):
+        words = ("CREATE", "TABLE", "IF NOT", "LIKE", "AS OF", "ENGINE", "COMMENT", "CHARSET")
+        write = lambda call, b: "".join(f"    if it.has_{i} {{\n        out.{call}({b}\" {word} \");\n    }}\n" for i, word in enumerate(words))
+        rust = {"a/src/lib.rs": f"fn restore(it: &It, out: &mut String) {{\n    it.open(1);\n{write('push_str', '')}}}\n"
+                                f"fn restore_bytes(it: &It, out: &mut Vec<u8>) {{\n    it.seal();\n    it.shut(2, 3);\n{write('extend_from_slice', 'b')}}}\n"}
+        self.assertIn(("near", "a::restore a::restore_bytes"), self.found(rust))
+        self.assertTrue(audit.NO_REASON.search("text and bytes: a character set's bytes cannot go through a String"))
+
     def test_a_piece_repeated_everywhere(self):
         def kinds(count):
             rust = {"a/src/lib.rs": "".join(

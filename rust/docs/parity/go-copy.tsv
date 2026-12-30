@@ -1275,6 +1275,7 @@ part	tidb-model::decode_finished_add_index_scalar_v1 tidb-model::get_finished_mo
 part	tidb-model::serialize@reorg.rs tidb-model::serialize@reorg.rs	51	serializers of structs with the same first fields
 part	tidb-mvservice::handle_purge_task_result_inner tidb-mvservice::run_gc_operation_history	52	a metric and a log line around different work
 part	tidb-mvservice::handle_refresh_task_result_inner tidb-mvservice::run_gc_operation_history	52	a metric and a log line around different work
+part	tidb-parser-types::restore_bytes tidb-parser-types::source_string	54	Go's FieldType.String and FieldType.Restore, which print the flags under different conditions
 part	tidb-planner::descend@rule_aggregation_elimination.rs tidb-planner::descend@rule_eliminate_empty_selection.rs	75	two rules rebuild a node's children, as in Go
 part	tidb-planner::field_is_column tidb-planner::find_field_name_in	47	one answers yes, the other the field: Go has both walks
 part	tidb-ttl-client::unmarshal@command.rs tidb-ttl-client::unmarshal@command.rs	45	readers of two messages with some equal fields
