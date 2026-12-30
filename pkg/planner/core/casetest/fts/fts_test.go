@@ -152,6 +152,26 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		)
 	)`)
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
+	t.Run("score equivalent full-text conjuncts retained by the optimizer", func(t *testing.T) {
+		const a = "fts_match_word('apple', a)"
+		const match = "apple IN test.t_multi.a"
+		const both = "(" + match + " AND " + match + ")"
+		for _, tc := range []struct{ name, rhs, tree string }{
+			{"deduplicated conjunct", a, match},
+			{"repeated OR branch", "(" + a + " or " + a + ")", both},
+			{"double negation", "not not " + a, both},
+			{"explicit default parser", "fts_match_word('apple', a with parser standard)", both},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+				from := " from t_multi where " + a + " and " + tc.rhs
+				score := tc.tree + "->_FTS_SCORE"
+				tk.MustQuery("explain format='brief' select " + a + from).CheckContain("ftsIndex:" + score)
+				tk.MustQuery("explain format='brief' select " + a + " as score" + from +
+					" order by score desc limit 1").CheckContain("ftsIndex:top1 " + score)
+			})
+		}
+	})
 	t.Run("boolean predicates on a multi-column index", func(t *testing.T) {
 		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
 		const (

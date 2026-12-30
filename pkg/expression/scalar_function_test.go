@@ -356,6 +356,31 @@ func TestMatchFTSQueryPBAndMarkFiltersAcceptsMatchWordRoot(t *testing.T) {
 	matchCount, ok = matchFTSQueryPBAndMarkFilters(root, newMatch("bar"))
 	require.True(t, ok)
 	require.Zero(t, matchCount)
+
+	t.Run("all equivalent conjuncts score", func(t *testing.T) {
+		first, duplicate, other := newMatch("foo"), newMatch("foo"), newMatch("bar")
+		nested := &tipb.Expr{
+			Tp:       tipb.ExprType_ScalarFunc,
+			Sig:      tipb.ScalarFuncSig_LogicalAnd,
+			Children: []*tipb.Expr{duplicate, other},
+		}
+		query := &tipb.Expr{
+			Tp:       tipb.ExprType_ScalarFunc,
+			Sig:      tipb.ScalarFuncSig_LogicalAnd,
+			Children: []*tipb.Expr{first, nested},
+		}
+		candidate := newMatch("foo")
+		require.True(t, FTSQueryPBMatchesScoringExpr(query, *candidate))
+		require.Equal(t, candidate, first)
+		require.Empty(t, nested.Val)
+		require.Equal(t, candidate, duplicate)
+		clause, err := DecodeFTSQueryClause(*other)
+		require.NoError(t, err)
+		require.Equal(t, FtsScoreModeFilter, clause.ScoreMode)
+		// SELECT can reuse the score chosen by ORDER BY but cannot switch to another match.
+		require.True(t, FTSQueryPBMatchesScoringExpr(query, *candidate))
+		require.False(t, FTSQueryPBMatchesScoringExpr(query, *newMatch("bar")))
+	})
 }
 
 func TestIssue23309(t *testing.T) {
