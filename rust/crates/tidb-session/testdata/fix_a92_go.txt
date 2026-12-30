@@ -1,0 +1,55 @@
+## functions_keep_the_clauses_own_error
+create table t1(a int, b json)
+create table t2(a int, b json)
+select a from t1 union all select a from t2 order by t1.a
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by ifnull(t1.a,1)
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by abs(t1.a)
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by t1.a+1
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by if(t1.a,1,2)
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by -t1.a
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by case when t1.a then 1 end
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by t1.a in (1,2)
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by t1.a like 'x'
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by t1.a is null
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by cast(t1.a as char)
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union all select a from t2 order by coalesce(1,abs(t1.a))
+=> ERR 1250 Table 't1' from one of the SELECTs cannot be used in global ORDER clause
+select a from t1 union select a from t2 order by coalesce(1,abs(t1.a))
+=> ERR 1054 Unknown column 't1.a' in 'order clause'
+select a from t1 union all select a from t2 order by ifnull(zz,1)
+=> ERR 1054 Unknown column 'zz' in 'order clause'
+select a from t1 union all select a from t2 order by abs(zz.a)
+=> ERR 1250 Table 'zz' from one of the SELECTs cannot be used in global ORDER clause
+create table t3(a json, index i((cast(ifnull(a,'[]') as unsigned array))))
+=> ERR 8200 Unsupported creating expression index containing unsafe functions without allow-expression-index in config
+create table t4(a json, index i((ifnull(cast(a as unsigned array),1))))
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+create table t5(a json, index i((abs(cast(a as unsigned array)))))
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+create table t6(a json, index i((if(1,cast(a as unsigned array),1))))
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+create table t7(a json, b int as (ifnull(cast(a as unsigned array),1)))
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+create table t8(a json, b int as (abs(cast(a as unsigned array))))
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+create table t9(a json, index i((interval(cast(a as unsigned array),1))))
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+create index j on t1((coalesce(cast(b as unsigned array),1)))
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+create index j on t1((cast(b as unsigned array)+1))
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+select ifnull(cast(b as unsigned array),1) from t1
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+select abs(cast(b as unsigned array)) from t1
+=> ERR 1235 This version of TiDB doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'

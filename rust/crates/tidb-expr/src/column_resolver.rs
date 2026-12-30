@@ -97,24 +97,33 @@ pub trait MatchAgainstPlanCtx {
 /// schema/name resolution Go's `expression_rewriter` performs against the
 /// plan's schema (`resolveColumn`).
 pub trait ColumnResolver {
+    /// The resolver this one is but for its [`Self::fold_mode`]: every method
+    /// below that this one does not define answers as that one does, and a
+    /// decorator of this one wraps that one instead (Go's rewriter has one
+    /// pair of fold counters however deep the expression is). `None` for a
+    /// resolver of its own.
+    fn base(&self) -> Option<&dyn ColumnResolver> {
+        None
+    }
+
     /// Go `er.planCtx != nil`: whether the expression is rewritten for a
     /// plan. A table's own expressions are built without one, and refuse the
     /// nodes that need it (`requirePlanCtx`).
     fn has_plan_ctx(&self) -> bool {
-        true
+        self.base().is_none_or(|base| base.has_plan_ctx())
     }
 
     /// Go `er.planCtx` for a MATCH AGAINST; a rewrite outside the planner
     /// has none.
     fn match_against_plan_ctx(&self) -> Option<&dyn MatchAgainstPlanCtx> {
-        None
+        self.base()?.match_against_plan_ctx()
     }
 
     /// Go `expressionRewriter.preserveMaskingDependencies` with the builder's
     /// `maskingSources`: set, each function the rewrite builds records the
     /// arguments it was built from (`maskingSource` / `setMaskingSource`).
     fn masking_sources(&self) -> Option<&crate::substitute_source::SubstituteSources> {
-        None
+        self.base()?.masking_sources()
     }
 
     /// Go `expressionRewriter.checkMaskingStateWrite`: `stored` is kept in
@@ -122,13 +131,17 @@ pub trait ColumnResolver {
     /// `shape` in the error. A plan builder's resolver records it, to check
     /// the masking policies of the columns it reads against the plan the
     /// rewrite belongs to.
-    fn record_masking_state_write(&self, _stored: &Expression, _shape: &'static str) {}
+    fn record_masking_state_write(&self, stored: &Expression, shape: &'static str) {
+        if let Some(base) = self.base() {
+            base.record_masking_state_write(stored, shape);
+        }
+    }
 
     /// Go `planCtx.rollExpand` as the rewriter's `ast.Grouping` arm reads it
     /// for the rewritten GROUPING arguments `args`. Outside a ROLLUP block it
     /// is nil, which is `ErrInvalidGroupFuncUse`.
-    fn roll_expand_grouping(&self, _args: &[Expression]) -> Result<RollExpandGrouping, EvalError> {
-        Err(EvalError::InvalidGroupFuncUse)
+    fn roll_expand_grouping(&self, args: &[Expression]) -> Result<RollExpandGrouping, EvalError> {
+        self.base().map_or(Err(EvalError::InvalidGroupFuncUse), |base| base.roll_expand_grouping(args))
     }
 
     /// Resolves `path` (e.g. `["t", "a"]` or `["a"]`) to
@@ -137,17 +150,21 @@ pub trait ColumnResolver {
 
     /// Go's session user-variable owner: declared types are resolved at build time.
     fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {
-        None
+        self.base()?.user_vars()
     }
 
     /// Go `er.planCtx.builder.ctx.BuiltinFunctionUsageInc`. A rewrite with no
     /// plan builder behind it (Go's nil `planCtx`) counts nothing.
-    fn builtin_function_usage_inc(&self, _scalar_func_sig_name: &'static str) {}
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
+        if let Some(base) = self.base() {
+            base.builtin_function_usage_inc(scalar_func_sig_name);
+        }
+    }
 
     /// The current typed value of a prepared marker. Its absolute order is
     /// retained in the compiled expression, independently of this snapshot.
-    fn get_param_value(&self, _order: usize) -> Result<Datum, EvalError> {
-        Err(EvalError::ParamIndexExceedParamCounts)
+    fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        self.base().map_or(Err(EvalError::ParamIndexExceedParamCounts), |base| base.get_param_value(order))
     }
 
     /// Resolves `path` to a COMPLETE output column rather than the three
@@ -165,6 +182,9 @@ pub trait ColumnResolver {
     /// source name. Overrides return all metadata in one lookup; rewriting
     /// does not resolve the name again after receiving a complete column.
     fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
+        if let Some(base) = self.base() {
+            return base.resolve_column(path);
+        }
         let (index, ret_type, unique_id) = self.resolve(path)?;
         let mut col = Column::new(unique_id, ret_type);
         col.index = index as i64;
@@ -182,6 +202,9 @@ pub trait ColumnResolver {
     /// Go `toColumn`'s `ErrAmbiguous`: several columns of one scope match, and
     /// no scope further out is asked.
     fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, EvalError> {
+        if let Some(base) = self.base() {
+            return base.resolve_expression(path);
+        }
         Ok(self.resolve_column(path).map(Expression::Column))
     }
 
@@ -190,12 +213,15 @@ pub trait ColumnResolver {
     /// default is Go's `expressionClause` spelling, which is what a resolver
     /// without a statement clause reports.
     fn clause_message(&self) -> &'static str {
-        "expression"
+        self.base().map_or("expression", |base| base.clause_message())
     }
 
     /// The name Go's `toColumn` quotes for a column that resolved to nothing:
     /// `v.String()`, the lower-case reference.
     fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
+        if let Some(base) = self.base() {
+            return base.unknown_column_name(path);
+        }
         tidb_ast::ColumnName::from_path(path).to_string()
     }
 
@@ -203,6 +229,9 @@ pub trait ColumnResolver {
     /// `ErrUnknownColumn` over [`Self::unknown_column_name`] in
     /// [`Self::clause_message`].
     fn unknown_column_error(&self, path: &[tidb_ast::Name]) -> EvalError {
+        if let Some(base) = self.base() {
+            return base.unknown_column_error(path);
+        }
         EvalError::UnknownColumnInClause(self.unknown_column_name(path), self.clause_message())
     }
 
@@ -211,16 +240,16 @@ pub trait ColumnResolver {
     /// crosses a Projection or aggregate boundary; execution still binds by
     /// index and unique id. Resolvers without source-name metadata keep the
     /// empty default.
-    fn orig_name(&self, _path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
-        None
+    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
+        self.base()?.orig_name(path)
     }
 
     /// Resolves a planner-owned column-shaped value to the constant it
     /// represents. Go uses this for an evaluated scalar subquery: its
     /// `Constant` keeps `SubqueryRefID` for EXPLAIN, while estimation and
     /// execution consume the ordinary datum.
-    fn resolve_constant(&self, _path: &[tidb_ast::Name]) -> Option<Expression> {
-        None
+    fn resolve_constant(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
+        self.base()?.resolve_constant(path)
     }
 
     /// Whether any column path in this resolver can currently materialize as
@@ -228,22 +257,22 @@ pub trait ColumnResolver {
     /// columns can use this to keep an ordinary AST borrowed instead of
     /// cloning it speculatively.
     fn has_resolved_constants(&self) -> bool {
-        false
+        self.base().is_some_and(|base| base.has_resolved_constants())
     }
 
     /// Resolves a `DEFAULT(column)` leaf to the statement-scoped constant its
     /// DML planner prepared. A default implementation keeps ordinary query
     /// resolvers unaware of write-only metadata; write resolvers override it
     /// after materializing defaults in Go's planning order.
-    fn resolve_default(&self, _path: &[tidb_ast::Name]) -> Option<Expression> {
-        None
+    fn resolve_default(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
+        self.base()?.resolve_default(path)
     }
 
     /// Go `evalDefaultExprWithPlanCtx`: `DEFAULT(column)` inside a query,
     /// resolved through the plan's name scopes with Go's own errors (1052,
     /// 1054, 1364). `None` leaves the leaf to [`Self::resolve_default`].
-    fn resolve_default_in_query(&self, _path: &[tidb_ast::Name]) -> Option<Result<Expression, EvalError>> {
-        None
+    fn resolve_default_in_query(&self, path: &[tidb_ast::Name]) -> Option<Result<Expression, EvalError>> {
+        self.base()?.resolve_default_in_query(path)
     }
 
     /// Resolves `VALUES(column)` to the offset and type Go's rewriter hands
@@ -257,6 +286,9 @@ pub trait ColumnResolver {
     ///
     /// `FindFieldName`'s `ErrNonUniq`.
     fn resolve_values(&self, path: &[tidb_ast::Name]) -> Result<Option<(usize, FieldType)>, EvalError> {
+        if let Some(base) = self.base() {
+            return base.resolve_values(path);
+        }
         Ok(self.resolve(path).map(|(index, field_type, _)| (index, field_type)))
     }
 
@@ -276,19 +308,25 @@ pub trait ColumnResolver {
     /// literals are built under the same session context as ordinary casts;
     /// a resolver with no session uses TiDB's shipped default mode.
     fn date_modes(&self) -> tidb_datatype::DateModes {
-        tidb_datatype::DateModes::TIDB_DEFAULT_SQL_MODE
+        self.base().map_or(tidb_datatype::DateModes::TIDB_DEFAULT_SQL_MODE, |base| base.date_modes())
     }
 
     /// Go's `BuildContext.GetCharsetInfo`: the connection charset/collation
     /// stamped onto ordinary string literals and string results with no
     /// stronger collation source.
     fn connection_charset_info(&self) -> (&str, &str) {
-        crate::collation_derive::connection_charset_info()
+        match self.base() {
+            Some(base) => base.connection_charset_info(),
+            None => crate::collation_derive::connection_charset_info(),
+        }
     }
 
     /// The charset/collation Go's parser stamps on string literals and
     /// `CAST(... AS CHAR)`: those of the session when it parsed the statement.
     fn parser_charset_info(&self) -> (&str, &str) {
+        if let Some(base) = self.base() {
+            return base.parser_charset_info();
+        }
         self.comparison_context()
             .and_then(tidb_exprctx::Columns::parser_charset_info)
             .unwrap_or_else(|| self.connection_charset_info())
@@ -298,6 +336,9 @@ pub trait ColumnResolver {
     /// literal takes (`adjustUTF8MB4Collation`). A resolver bound to a live
     /// statement reads the session variable through it.
     fn get_default_collation_for_utf8mb4(&self) -> String {
+        if let Some(base) = self.base() {
+            return base.get_default_collation_for_utf8mb4();
+        }
         self.comparison_context()
             .and_then(|ctx| ctx.sysvar(None, "default_collation_for_utf8mb4"))
             .and_then(|value| {
@@ -312,18 +353,18 @@ pub trait ColumnResolver {
     /// Go reads the process globals while building this function and uses the
     /// same rendered value to set its result width.
     fn tidb_info_len(&self) -> usize {
-        tidb_printer::get_tidb_info().len()
+        self.base().map_or_else(|| tidb_printer::get_tidb_info().len(), |base| base.tidb_info_len())
     }
 
     /// The third argument Go supplies to `like()` when SQL omitted `ESCAPE`.
     /// Session-aware resolvers override this for `NO_BACKSLASH_ESCAPES`.
     fn like_default_escape(&self) -> u8 {
-        b'\\'
+        self.base().map_or(b'\\', |base| base.like_default_escape())
     }
 
     /// Whether integer subtraction is forced onto the signed result domain.
     fn no_unsigned_subtraction(&self) -> bool {
-        false
+        self.base().is_some_and(|base| base.no_unsigned_subtraction())
     }
 
     /// The live statement context Go's comparison builder uses while
@@ -332,39 +373,35 @@ pub trait ColumnResolver {
     /// build time; context-free resolvers retain the historical no-warning
     /// structural rewrite.
     fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
-        None
+        self.base()?.comparison_context()
     }
 
     /// The statement's `div_precision_increment` used to build `/` metadata.
     fn div_precision_increment(&self) -> u32 {
-        4
+        self.base().map_or(4, |base| base.div_precision_increment())
     }
 
     /// Go `SessionVars.CurrentDB`, used to qualify an unknown function name.
     fn current_database(&self) -> Option<String> {
-        None
+        self.base()?.current_database()
     }
 
     /// Go `expressionRewriter.allowBuildCastArray`: only a functional
     /// index's generated expression may build `CAST(... AS ... ARRAY)`.
     fn allow_build_cast_array(&self) -> bool {
-        false
-    }
-
-    /// The resolver a fold-mode decorator wraps, so a nested one wraps that
-    /// and not the decorator (Go's rewriter has one pair of counters however
-    /// deep the expression is); `None` for any other resolver.
-    fn fold_mode_base(&self) -> Option<&dyn ColumnResolver> {
-        None
+        self.base().is_some_and(|base| base.allow_build_cast_array())
     }
 
     /// Construction mode inherited from the current AST parent.
     fn fold_mode(&self) -> ConstantFoldMode {
-        ConstantFoldMode::Normal
+        self.base().map_or(ConstantFoldMode::Normal, |base| base.fold_mode())
     }
 
     /// Folds the node just built in its statement context and selected mode.
     fn fold_constant(&self, expression: &mut Expression, mode: ConstantFoldMode) {
+        if let Some(base) = self.base() {
+            return base.fold_constant(expression, mode);
+        }
         if mode != ConstantFoldMode::Disabled {
             crate::constant_fold::derive_constant_null_flag(expression);
         }
@@ -376,6 +413,9 @@ pub trait ColumnResolver {
     /// Session-backed resolvers override this; the standalone default carries
     /// only the explicitly supplied timezone.
     fn eval_constant(&self, expression: &Expression) -> Result<Datum, EvalError> {
+        if let Some(base) = self.base() {
+            return base.eval_constant(expression);
+        }
         // The fold context COLLECTS the warnings the expression raises
         // (go appends them to StmtCtx.warnings): ADDDATE('abc', INTERVAL 1
         // DAY) warns `Incorrect datetime value: 'abc'` even on an empty
@@ -386,112 +426,17 @@ pub trait ColumnResolver {
     }
 }
 
-// Keep a borrowed resolver's complete context, including trait objects, when
-// passing it through the rewriter's statically dispatched recursive helpers.
-impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
-    fn has_plan_ctx(&self) -> bool {
-        (**self).has_plan_ctx()
+// A borrowed resolver, passed through the rewriter's statically dispatched
+// recursive helpers.
+impl ColumnResolver for &dyn ColumnResolver {
+    fn base(&self) -> Option<&dyn ColumnResolver> {
+        Some(*self)
     }
-    fn match_against_plan_ctx(&self) -> Option<&dyn MatchAgainstPlanCtx> {
-        (**self).match_against_plan_ctx()
-    }
-    fn masking_sources(&self) -> Option<&crate::substitute_source::SubstituteSources> {
-        (**self).masking_sources()
-    }
-    fn record_masking_state_write(&self, stored: &Expression, shape: &'static str) {
-        (**self).record_masking_state_write(stored, shape);
-    }
-    fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
-        (**self).comparison_context()
-    }
-    fn get_default_collation_for_utf8mb4(&self) -> String {
-        (**self).get_default_collation_for_utf8mb4()
-    }
-    fn unknown_column_error(&self, path: &[tidb_ast::Name]) -> EvalError {
-        (**self).unknown_column_error(path)
-    }
-    fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {
-        (**self).user_vars()
-    }
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
-        (**self).builtin_function_usage_inc(scalar_func_sig_name);
-    }
-    fn allow_build_cast_array(&self) -> bool {
-        (**self).allow_build_cast_array()
-    }
-
-    fn roll_expand_grouping(&self, args: &[Expression]) -> Result<RollExpandGrouping, EvalError> {
-        (**self).roll_expand_grouping(args)
-    }
-
     fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         (**self).resolve(path)
     }
-    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
-        (**self).resolve_column(path)
-    }
-    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, EvalError> {
-        (**self).resolve_expression(path)
-    }
-    fn clause_message(&self) -> &'static str {
-        (**self).clause_message()
-    }
-    fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
-        (**self).unknown_column_name(path)
-    }
-    fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
-        (**self).get_param_value(order)
-    }
-    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
-        (**self).orig_name(path)
-    }
-    fn resolve_constant(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
-        (**self).resolve_constant(path)
-    }
-    fn has_resolved_constants(&self) -> bool {
-        (**self).has_resolved_constants()
-    }
-    fn resolve_default(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
-        (**self).resolve_default(path)
-    }
-    fn resolve_default_in_query(&self, path: &[tidb_ast::Name]) -> Option<Result<Expression, EvalError>> {
-        (**self).resolve_default_in_query(path)
-    }
-    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Result<Option<(usize, FieldType)>, EvalError> {
-        (**self).resolve_values(path)
-    }
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
         (**self).time_zone()
-    }
-    fn date_modes(&self) -> tidb_datatype::DateModes {
-        (**self).date_modes()
-    }
-    fn connection_charset_info(&self) -> (&str, &str) {
-        (**self).connection_charset_info()
-    }
-    fn tidb_info_len(&self) -> usize {
-        (**self).tidb_info_len()
-    }
-    fn like_default_escape(&self) -> u8 {
-        (**self).like_default_escape()
-    }
-    fn no_unsigned_subtraction(&self) -> bool {
-        (**self).no_unsigned_subtraction()
-    }
-    fn div_precision_increment(&self) -> u32 {
-        (**self).div_precision_increment()
-    }
-    fn current_database(&self) -> Option<String> {
-        (**self).current_database()
-    }
-    fn fold_mode(&self) -> ConstantFoldMode {
-        (**self).fold_mode()
-    }
-    fn fold_constant(&self, expression: &mut Expression, mode: ConstantFoldMode) {
-        (**self).fold_constant(expression, mode);
-    }
-    fn eval_constant(&self, expression: &Expression) -> Result<Datum, EvalError> {
-        (**self).eval_constant(expression)
     }
 }
 
