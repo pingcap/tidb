@@ -357,3 +357,53 @@ func TestMaxMinCountSlidingWindow(t *testing.T) {
 		"7 1 1",
 	))
 }
+
+func TestCountDistinctCoalesceDateDatetimeIssue75399(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set time_zone = '+00:00'")
+	tk.MustExec("drop table if exists coalesce_dates")
+	tk.MustExec("create table coalesce_dates (id int, a date, b datetime(6))")
+	tk.MustExec("insert into coalesce_dates values (1, '2024-01-01', null), (2, null, '2024-01-01 00:00:00.000000')")
+
+	tk.MustQuery(`
+		SELECT COALESCE(l.a,l.b) = COALESCE(r.a,r.b) AS eq
+		FROM coalesce_dates AS l CROSS JOIN coalesce_dates AS r
+		WHERE l.id = 1 AND r.id = 2`).Check(testkit.Rows("1"))
+	tk.MustQuery("SELECT COUNT(*) AS group_size FROM coalesce_dates GROUP BY COALESCE(a,b)").Check(testkit.Rows("2"))
+
+	for _, conc := range []int{1, 4} {
+		tk.MustExec(fmt.Sprintf("set @@tidb_hashagg_partial_concurrency = %d", conc))
+		tk.MustExec(fmt.Sprintf("set @@tidb_hashagg_final_concurrency = %d", conc))
+		tk.MustQuery("SELECT COUNT(DISTINCT COALESCE(a,b)) AS distinct_count FROM coalesce_dates").Check(testkit.Rows("1"))
+		tk.MustQuery(`SELECT COUNT(DISTINCT COALESCE(CAST(a AS DATETIME(6)),b)) AS cast_count FROM coalesce_dates`).Check(testkit.Rows("1"))
+	}
+
+	// Grouped COUNT(DISTINCT ...) uses the same key encoding.
+	tk.MustQuery("SELECT COUNT(DISTINCT COALESCE(a,b)) FROM coalesce_dates GROUP BY id > 0").Check(testkit.Rows("1"))
+	tk.MustQuery("SELECT id % 2, COUNT(DISTINCT COALESCE(a,b)) FROM coalesce_dates GROUP BY id % 2 ORDER BY 1").Check(testkit.Rows("0 1", "1 1"))
+	// APPROX_COUNT_DISTINCT shares the encoder.
+	tk.MustQuery("SELECT APPROX_COUNT_DISTINCT(COALESCE(a,b)) FROM coalesce_dates").Check(testkit.Rows("1"))
+	// Values that are not equal must stay distinct.
+	tk.MustExec("insert into coalesce_dates values (3, '2024-01-02', null), (4, null, '2024-01-01 00:00:00.000001')")
+	tk.MustQuery("SELECT COUNT(DISTINCT COALESCE(a,b)) FROM coalesce_dates").Check(testkit.Rows("3"))
+
+	// DATETIME values with different fsp that compare equal.
+	tk.MustExec("drop table if exists fsp_t")
+	tk.MustExec("create table fsp_t (id int, a datetime(0), b datetime(6))")
+	tk.MustExec("insert into fsp_t values (1, '2024-01-01 10:00:00', null), (2, null, '2024-01-01 10:00:00.000000'), (3, '2024-01-01 10:00:01', null)")
+	tk.MustQuery("SELECT COUNT(DISTINCT COALESCE(a,b)) FROM fsp_t").Check(testkit.Rows("2"))
+
+	// TIMESTAMP and DATETIME that compare equal, including in a non-UTC session time zone.
+	tk.MustExec("drop table if exists ts_t")
+	tk.MustExec("create table ts_t (id int, a timestamp(6) null, b datetime(6))")
+	tk.MustExec("insert into ts_t values (1, '2024-01-01 00:00:00', null), (2, null, '2024-01-01 00:00:00')")
+	tk.MustQuery("SELECT COUNT(DISTINCT COALESCE(a,b)) FROM ts_t").Check(testkit.Rows("1"))
+	tk.MustExec("set time_zone = '+08:00'")
+	tk.MustExec("drop table if exists ts_t2")
+	tk.MustExec("create table ts_t2 (id int, a timestamp(6) null, b datetime(6))")
+	tk.MustExec("insert into ts_t2 values (1, '2024-01-01 00:00:00', null), (2, null, '2024-01-01 00:00:00')")
+	tk.MustQuery("SELECT COALESCE(l.a,l.b) = COALESCE(r.a,r.b) FROM ts_t2 AS l CROSS JOIN ts_t2 AS r WHERE l.id = 1 AND r.id = 2").Check(testkit.Rows("1"))
+	tk.MustQuery("SELECT COUNT(DISTINCT COALESCE(a,b)) FROM ts_t2").Check(testkit.Rows("1"))
+}
