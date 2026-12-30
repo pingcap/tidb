@@ -470,7 +470,7 @@ impl tidb_domain_affinity::PdAffinityClient for FlashbackAffinityPdClient {
     fn get_region_label_rules_by_ids(
         &self,
         _: &[String],
-    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+    ) -> Result<Vec<tidb_domain_affinity::LabelRule>, tidb_domain_affinity::PdHttpError> {
         unreachable!("GetRegionLabelRulesByIDs")
     }
 

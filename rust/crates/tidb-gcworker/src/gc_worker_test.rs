@@ -2572,7 +2572,7 @@ impl GcAffinityMockPdClient {
         ids.filter_map(|id| {
             groups.get(&id).map(|count| {
                 let mut state = tidb_domain_affinity::AffinityGroupState::default();
-                state.group.id = id.clone();
+                state.affinity_group.id = id.clone();
                 state.range_count = *count as i64;
                 (id, state)
             })
@@ -2610,7 +2610,7 @@ impl tidb_domain_affinity::PdAffinityClient for GcAffinityMockPdClient {
     fn get_region_label_rules_by_ids(
         &self,
         _: &[String],
-    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+    ) -> Result<Vec<tidb_domain_affinity::LabelRule>, tidb_domain_affinity::PdHttpError> {
         unreachable!("GetRegionLabelRulesByIDs")
     }
 

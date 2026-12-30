@@ -34,6 +34,7 @@ use tidb_goruntime::go_hex::encode_to_string;
 use tidb_goruntime::go_runtime::{GoSharedSlice, GoSliceElementLayout};
 use tidb_model::go_runtime::GoShared;
 use tidb_tablecodec::table_key::gen_table_prefix;
+pub use tikv_client::pd_http::RegionLabel;
 
 /// Go's private `keyspaceKey`.
 const KEYSPACE_KEY: &str = "keyspace";
@@ -59,23 +60,6 @@ pub const RULE_INDEX_DATABASE: i64 = 1;
 pub const RULE_INDEX_TABLE: i64 = 2;
 /// Go `RuleIndexPartition`.
 pub const RULE_INDEX_PARTITION: i64 = 3;
-
-/// Go `pd.RegionLabel`, including the optional expiry fields preserved by the
-/// package's `pd.LabelRule` alias boundary.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(default)]
-pub struct RegionLabel {
-    /// The label key.
-    pub key: String,
-    /// The label value.
-    pub value: String,
-    /// PD's optional expiry duration.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub ttl: String,
-    /// PD's optional expiry start time.
-    #[serde(default, rename = "start_at", skip_serializing_if = "String::is_empty")]
-    pub start_at: String,
-}
 
 /// The failures `pkg/ddl/label` reports.
 #[derive(Clone, Debug, PartialEq, Eq)]

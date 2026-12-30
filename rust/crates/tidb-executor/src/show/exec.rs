@@ -324,16 +324,15 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     text(&info.table),
                     info.partition.as_deref().map_or(Datum::Null, text),
                     state
-                        .filter(|state| state.group.leader_store_id != 0)
+                        .filter(|state| state.leader_store_id != 0)
                         .map_or(Datum::Null, |state| {
-                            Datum::UInt(state.group.leader_store_id)
+                            Datum::UInt(state.leader_store_id)
                         }),
                     state
-                        .filter(|state| !state.group.voter_store_ids.is_empty())
+                        .filter(|state| !state.voter_store_ids.is_empty())
                         .map_or(Datum::Null, |state| {
                             text(
                                 &state
-                                    .group
                                     .voter_store_ids
                                     .iter()
                                     .map(u64::to_string)
@@ -353,7 +352,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     state.map_or(Datum::Null, |state| Datum::Int(state.affinity_region_count)),
                     // Go dae13f380e6: PD's policy, `auto` when PD reports none.
                     state.map_or(Datum::Null, |state| {
-                        text(match state.group.balance_policy.as_str() {
+                        text(match state.balance_policy.as_str() {
                             "" => tidb_ast::TABLE_AFFINITY_POLICY_AUTO,
                             policy => policy,
                         })

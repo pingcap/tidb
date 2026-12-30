@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use tidb_ast::CiString;
 use tidb_domain_affinity::{
-    AffinityGroupKeyRange, AffinityGroupState, AffinityGroupStates, AffinityGroups, PdAffinityClient, PdHttpError, RegionLabelRule,
+    AffinityGroupKeyRange, AffinityGroupState, AffinityGroupStates, AffinityGroups, PdAffinityClient, PdHttpError, LabelRule,
 };
 use tidb_domain_serverinfo::serverinfo_syncer::set_affinity_table_group_capability_for_test;
 use tidb_goruntime::sync::Mutex;
@@ -73,7 +73,7 @@ impl FakePdState {
         ids.filter_map(|id| {
             self.ranges.get(id).map(|ranges| {
                 let mut state = AffinityGroupState::default();
-                state.group.id = id.clone();
+                state.affinity_group.id = id.clone();
                 state.range_count = ranges.len() as i64;
                 (id.clone(), state)
             })
@@ -114,7 +114,7 @@ impl PdAffinityClient for FakePd {
         Ok(pd.states(ids.iter()))
     }
 
-    fn get_region_label_rules_by_ids(&self, rule_ids: &[String]) -> Result<Vec<RegionLabelRule>, PdHttpError> {
+    fn get_region_label_rules_by_ids(&self, rule_ids: &[String]) -> Result<Vec<LabelRule>, PdHttpError> {
         let mut pd = self.0.lock().unwrap();
         pd.before(OP_RANGES)?;
         let hex = tidb_goruntime::go_hex::encode_to_string;
@@ -126,7 +126,7 @@ impl PdAffinityClient for FakePd {
                     .iter()
                     .map(|range| serde_json::json!({"start_key": hex(&range.start_key), "end_key": hex(&range.end_key)}))
                     .collect();
-                Some(RegionLabelRule { id: rule_id.clone(), data: serde_json::Value::Array(data) })
+                Some(LabelRule { id: rule_id.clone(), data: serde_json::Value::Array(data), ..LabelRule::default() })
             })
             .collect())
     }

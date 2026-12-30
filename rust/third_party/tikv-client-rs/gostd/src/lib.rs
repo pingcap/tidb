@@ -14,6 +14,7 @@ pub mod base64;
 pub mod context;
 pub mod filepath;
 pub mod json;
+pub mod json_fields;
 pub mod strconv;
 // Reads the CPU's clock counters.
 #[allow(unsafe_code)]

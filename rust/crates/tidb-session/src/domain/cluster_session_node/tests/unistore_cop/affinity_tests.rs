@@ -185,8 +185,8 @@ impl PdAffinityClient for TruncateAffinityPdClient {
             .filter_map(|id| {
                 rules.get(id).map(|ranges| {
                     let mut state = AffinityGroupState::default();
-                    state.group.id = id.clone();
-                    state.group.balance_policy = policies.get(id).cloned().unwrap_or_default();
+                    state.affinity_group.id = id.clone();
+                    state.affinity_group.balance_policy = policies.get(id).cloned().unwrap_or_default();
                     state.range_count = ranges.len() as i64;
                     (id.clone(), state)
                 })
@@ -207,7 +207,7 @@ impl PdAffinityClient for TruncateAffinityPdClient {
     fn get_region_label_rules_by_ids(
         &self,
         _: &[String],
-    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, PdHttpError> {
+    ) -> Result<Vec<tidb_domain_affinity::LabelRule>, PdHttpError> {
         unreachable!("GetRegionLabelRulesByIDs")
     }
 
@@ -1364,7 +1364,7 @@ fn alter_affinity_policy(
 fn affinity_policies(ids: &[String]) -> Vec<String> {
     let groups = tidb_domain_affinity::get_groups(ids).unwrap();
     ids.iter()
-        .map(|id| groups.get(id).map_or_else(|| "missing".to_owned(), |group| group.group.balance_policy.clone()))
+        .map(|id| groups.get(id).map_or_else(|| "missing".to_owned(), |group| group.balance_policy.clone()))
         .collect()
 }
 

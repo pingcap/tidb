@@ -6790,6 +6790,7 @@ dependencies = [
  "tidb-go-url",
  "tidb-goruntime",
  "tidb-jemalloc",
+ "tikv-client",
  "tracing",
 ]
 
@@ -12081,6 +12082,7 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-tablecodec",
  "tidb-tracing",
+ "tikv-client",
 ]
 
 [[package]]

@@ -33,7 +33,7 @@ use crate::common::{
 use crate::constraint::new_constraint_direct;
 use crate::constraints::{add_constraint, new_constraints_direct, new_constraints_from_yaml};
 use crate::errors::{PlacementError, PlacementErrorKind};
-use crate::pd::{LabelConstraintOp, PeerRoleType, Rule};
+use crate::pd::{self, PeerRoleType, Rule};
 use crate::rule::{new_rule, RuleBuilder};
 use crate::yaml_lite::unmarshal_strict_string_slice;
 
@@ -41,8 +41,7 @@ use crate::yaml_lite::unmarshal_strict_string_slice;
 /// rule cache.
 ///
 /// Go declares it as `type Bundle pd.GroupBundle`, aliasing the PD HTTP
-/// client's group DTO to hang more methods off it; the four JSON fields are
-/// that DTO's, so this struct is both (see [`crate::pd`]).
+/// client's group to hang more methods off it, and casts between the two.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bundle {
@@ -62,6 +61,20 @@ pub struct Bundle {
     /// that distinction back: PD treats both as an empty rule list.
     #[serde(rename = "rules", deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub rules: Vec<Rule>,
+}
+
+/// Go's `(*placement.Bundle)(groupBundle)` cast.
+impl From<pd::GroupBundle> for Bundle {
+    fn from(pd::GroupBundle { id, index, r#override, rules }: pd::GroupBundle) -> Self {
+        Self { id, index, r#override, rules }
+    }
+}
+
+/// Go's `(*pd.GroupBundle)(bundle)` cast.
+impl From<Bundle> for pd::GroupBundle {
+    fn from(Bundle { id, index, r#override, rules }: Bundle) -> Self {
+        Self { id, index, r#override, rules }
+    }
 }
 
 /// Go `NewBundle`: creates a bundle with the provided ID.
@@ -122,7 +135,7 @@ pub fn new_bundle_from_constraints_options(
             // For example:
             // CONSTRAINTS='{ "+region=us-east-1":2, "+region=us-east-2": 2, "+region=us-west-1": 1}'
             let normal_replicas_rules = RuleBuilder::new()
-                .set_role(PeerRoleType::VOTER)
+                .set_role(pd::VOTER)
                 .set_constraint_str(constraints)
                 .build_rules_with_dict_constraints_only()?;
             rules.extend(normal_replicas_rules);
@@ -163,7 +176,7 @@ pub fn new_bundle_from_constraints_options(
     // Create leader rule.
     // If no constraints, we need create default leader rule.
     if leader_replicas > 0 {
-        let leader_rule = new_rule(PeerRoleType::LEADER, leader_replicas, leader_constraints);
+        let leader_rule = new_rule(pd::LEADER, leader_replicas, leader_constraints);
         rules.push(leader_rule);
     }
 
@@ -171,7 +184,7 @@ pub fn new_bundle_from_constraints_options(
     // If no constraints, we need create default follower rules.
     if follower_replicas > 0 {
         let mut builder = RuleBuilder::new();
-        builder.set_role(PeerRoleType::VOTER);
+        builder.set_role(pd::VOTER);
         builder.set_replicas_num(follower_replicas);
         builder.set_skip_check_replicas_consistent(
             need_create_default && explicit_follower_count == 0,
@@ -192,7 +205,7 @@ pub fn new_bundle_from_constraints_options(
 
     // Create learner rules.
     let mut builder = RuleBuilder::new();
-    builder.set_role(PeerRoleType::LEARNER);
+    builder.set_role(pd::LEARNER);
     builder.set_replicas_num(explicit_learner_count);
     builder.set_constraint_str(learner_constraints);
     let mut learner_rules = builder
@@ -273,7 +286,7 @@ pub fn new_bundle_from_sugar_options(
     // bundle.
     if primary_region.is_empty() && regions.is_empty() {
         rules.push(new_rule(
-            PeerRoleType::VOTER,
+            pd::VOTER,
             followers + 1,
             new_constraints_direct(Vec::new()),
         ));
@@ -315,21 +328,21 @@ pub fn new_bundle_from_sugar_options(
     };
 
     rules.push(new_rule(
-        PeerRoleType::LEADER,
+        pd::LEADER,
         1,
         new_constraints_direct(vec![new_constraint_direct(
             "region",
-            LabelConstraintOp::IN,
+            pd::IN,
             &[primary_region],
         )]),
     ));
     if primary_count > 1 {
         rules.push(new_rule(
-            PeerRoleType::VOTER,
+            pd::VOTER,
             primary_count - 1,
             new_constraints_direct(vec![new_constraint_direct(
                 "region",
-                LabelConstraintOp::IN,
+                pd::IN,
                 &[primary_region],
             )]),
         ));
@@ -342,18 +355,18 @@ pub fn new_bundle_from_sugar_options(
         regions.remove(primary_index);
         if regions.is_empty() {
             rules.push(new_rule(
-                PeerRoleType::VOTER,
+                pd::VOTER,
                 cnt,
                 new_constraints_direct(Vec::new()),
             ));
         } else {
             let values: Vec<&str> = regions.iter().map(String::as_str).collect();
             rules.push(new_rule(
-                PeerRoleType::VOTER,
+                pd::VOTER,
                 cnt,
                 new_constraints_direct(vec![new_constraint_direct(
                     "region",
-                    LabelConstraintOp::IN,
+                    pd::IN,
                     &values,
                 )]),
             ));
@@ -479,10 +492,10 @@ impl ConstraintsGroup {
         for rule in std::mem::take(&mut self.rules) {
             let role = rule.role.clone();
             // Add the rule to the map based on its role.
-            if role == PeerRoleType::LEADER || role == PeerRoleType::VOTER {
+            if role == pd::LEADER || role == pd::VOTER {
                 self.can_became_leader = true;
             }
-            if role == PeerRoleType::LEADER {
+            if role == pd::LEADER {
                 self.is_leader_group = true;
             }
             match rules_by_role.iter_mut().find(|(key, _)| *key == role) {
@@ -515,7 +528,7 @@ impl ConstraintsGroup {
         let mut new_rules = Vec::with_capacity(self.rules.len());
         for rule in std::mem::take(&mut self.rules) {
             // Learner is not transformable, it should be promoted by PD.
-            if rule.role == PeerRoleType::LEARNER {
+            if rule.role == pd::LEARNER {
                 new_rules.push(rule);
                 continue;
             }
@@ -530,7 +543,7 @@ impl ConstraintsGroup {
             }
         }
         if let Some(mut merged) = merged_rule {
-            merged.role = PeerRoleType::VOTER;
+            merged.role = pd::VOTER;
             new_rules.push(merged);
         }
         self.rules = new_rules;
@@ -658,7 +671,7 @@ impl Bundle {
         self.r#override = true;
         let mut new_rules = Vec::with_capacity(self.rules.len());
         for (index, rule) in self.rules.iter().enumerate() {
-            let mut copied = rule.clone_rule();
+            let mut copied = rule.clone();
             copied.id = format!("{}_rule_{index}", policy_name.go_to_lower());
             copied.group_id.clone_from(&self.id);
             copied.start_key_hex.clone_from(&start_key);
@@ -713,7 +726,7 @@ impl Bundle {
             let start_key = tidb_goruntime::go_hex::encode_to_string(&encode_bytes_owned(&gen_table_prefix(new_id)));
             let end_key = tidb_goruntime::go_hex::encode_to_string(&encode_bytes_owned(&gen_table_prefix(new_id + 1)));
             for (position, rule) in basic_rules.iter().enumerate() {
-                let mut clone = rule.clone_rule();
+                let mut clone = rule.clone();
                 // For the rules of one element id, distinguish the rule ids to
                 // avoid PD's overlap.
                 clone.id = format!("{rule_id}_{position}");
@@ -783,9 +796,9 @@ impl Bundle {
 
 /// Go `isValidLeaderRule`.
 fn is_valid_leader_rule(rule: &Rule, dc_label_key: &str) -> bool {
-    if rule.role == PeerRoleType::LEADER && rule.count == 1 {
+    if rule.role == pd::LEADER && rule.count == 1 {
         for constraint in &rule.label_constraints {
-            if constraint.op == LabelConstraintOp::IN
+            if constraint.op == pd::IN
                 && constraint.key == dc_label_key
                 && constraint.values.len() == 1
             {

@@ -28,7 +28,7 @@ use crate::common::{
 use crate::constraint::new_constraint_direct;
 use crate::constraints::new_constraints_direct;
 use crate::errors::PlacementErrorKind;
-use crate::pd::{LabelConstraint, LabelConstraintOp, PeerRoleType, Rule};
+use crate::pd::{self, LabelConstraint, LabelConstraintOp, PeerRoleType, Rule};
 use crate::rule::tests::match_rules;
 use crate::rule::{new_rule, new_rules};
 
@@ -205,8 +205,8 @@ fn test_get_leader_dc_by_bundle() {
                 id: group_id(1),
                 rules: vec![zone_rule(
                     "12",
-                    PeerRoleType::LEADER,
-                    LabelConstraintOp::IN,
+                    pd::LEADER,
+                    pd::IN,
                     "zone",
                     &["bj"],
                     1,
@@ -221,8 +221,8 @@ fn test_get_leader_dc_by_bundle() {
                 id: group_id(1),
                 rules: vec![zone_rule(
                     "12",
-                    PeerRoleType::VOTER,
-                    LabelConstraintOp::IN,
+                    pd::VOTER,
+                    pd::IN,
                     "zone",
                     &["bj"],
                     3,
@@ -238,16 +238,16 @@ fn test_get_leader_dc_by_bundle() {
                 rules: vec![
                     zone_rule(
                         "11",
-                        PeerRoleType::LEADER,
-                        LabelConstraintOp::IN,
+                        pd::LEADER,
+                        pd::IN,
                         "zone",
                         &["sh"],
                         1,
                     ),
                     zone_rule(
                         "12",
-                        PeerRoleType::VOTER,
-                        LabelConstraintOp::IN,
+                        pd::VOTER,
+                        pd::IN,
                         "zone",
                         &["bj"],
                         3,
@@ -263,8 +263,8 @@ fn test_get_leader_dc_by_bundle() {
                 id: group_id(1),
                 rules: vec![zone_rule(
                     "11",
-                    PeerRoleType::LEADER,
-                    LabelConstraintOp::IN,
+                    pd::LEADER,
+                    pd::IN,
                     "fake",
                     &["sh"],
                     1,
@@ -279,8 +279,8 @@ fn test_get_leader_dc_by_bundle() {
                 id: group_id(1),
                 rules: vec![zone_rule(
                     "11",
-                    PeerRoleType::LEADER,
-                    LabelConstraintOp::NOT_IN,
+                    pd::LEADER,
+                    pd::NOT_IN,
                     "zone",
                     &["sh"],
                     1,
@@ -295,8 +295,8 @@ fn test_get_leader_dc_by_bundle() {
                 id: group_id(1),
                 rules: vec![zone_rule(
                     "11",
-                    PeerRoleType::LEADER,
-                    LabelConstraintOp::IN,
+                    pd::LEADER,
+                    pd::IN,
                     "zone",
                     &["sh", "bj"],
                     1,
@@ -312,24 +312,24 @@ fn test_get_leader_dc_by_bundle() {
                 rules: vec![
                     zone_rule(
                         "15",
-                        PeerRoleType::LEADER,
-                        LabelConstraintOp::NOT_IN,
+                        pd::LEADER,
+                        pd::NOT_IN,
                         ENGINE_LABEL_KEY,
                         &[ENGINE_LABEL_TIFLASH],
                         1,
                     ),
                     zone_rule(
                         "14",
-                        PeerRoleType::LEADER,
-                        LabelConstraintOp::NOT_IN,
+                        pd::LEADER,
+                        pd::NOT_IN,
                         "disk",
                         &["ssd", "hdd"],
                         1,
                     ),
                     zone_rule(
                         "13",
-                        PeerRoleType::LEADER,
-                        LabelConstraintOp::IN,
+                        pd::LEADER,
+                        pd::IN,
                         "zone",
                         &["bj"],
                         1,
@@ -345,8 +345,8 @@ fn test_get_leader_dc_by_bundle() {
                 id: group_id(1),
                 rules: vec![zone_rule(
                     "16",
-                    PeerRoleType::LEADER,
-                    LabelConstraintOp::IN,
+                    pd::LEADER,
+                    pd::IN,
                     "zone",
                     &["sh"],
                     2,
@@ -362,16 +362,16 @@ fn test_get_leader_dc_by_bundle() {
                 rules: vec![
                     zone_rule(
                         "17",
-                        PeerRoleType::LEADER,
-                        LabelConstraintOp::IN,
+                        pd::LEADER,
+                        pd::IN,
                         "zone",
                         &["sh"],
                         1,
                     ),
                     zone_rule(
                         "18",
-                        PeerRoleType::LEADER,
-                        LabelConstraintOp::IN,
+                        pd::LEADER,
+                        pd::IN,
                         "zone",
                         &["bj"],
                         1,
@@ -402,12 +402,12 @@ fn test_string() {
         ..Bundle::default()
     };
 
-    let rules1 = new_rules(&PeerRoleType::VOTER, 3, r#"["+zone=sh", "+zone=sh"]"#)
+    let rules1 = new_rules(&pd::VOTER, 3, r#"["+zone=sh", "+zone=sh"]"#)
         .expect("valid constraints");
-    let rules2 = new_rules(&PeerRoleType::VOTER, 4, r#"["-zone=sh", "+zone=bj"]"#)
+    let rules2 = new_rules(&pd::VOTER, 4, r#"["-zone=sh", "+zone=bj"]"#)
         .expect("valid constraints");
     let rules3 = new_rules(
-        &PeerRoleType::VOTER,
+        &pd::VOTER,
         3,
         r#"["-engine=tiflash", "-engine=tiflash_compute"]"#,
     )
@@ -462,7 +462,7 @@ fn test_new_bundle_from_options() {
     let region = |value: &str| {
         new_constraints_direct(vec![new_constraint_direct(
             "region",
-            LabelConstraintOp::IN,
+            pd::IN,
             &[value],
         )])
     };
@@ -470,7 +470,7 @@ fn test_new_bundle_from_options() {
         name: "empty 1",
         input: Some(PlacementSettings::default()),
         output: vec![new_rule(
-            PeerRoleType::VOTER,
+            pd::VOTER,
             3,
             new_constraints_direct(vec![]),
         )],
@@ -502,8 +502,8 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("us")),
-            new_rule(PeerRoleType::VOTER, 2, region("us")),
+            new_rule(pd::LEADER, 1, region("us")),
+            new_rule(pd::VOTER, 2, region("us")),
         ],
         err: None,
     });
@@ -517,9 +517,9 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("us")),
-            new_rule(PeerRoleType::VOTER, 1, region("us")),
-            new_rule(PeerRoleType::VOTER, 1, new_constraints_direct(vec![])),
+            new_rule(pd::LEADER, 1, region("us")),
+            new_rule(pd::VOTER, 1, region("us")),
+            new_rule(pd::VOTER, 1, new_constraints_direct(vec![])),
         ],
         err: None,
     });
@@ -533,13 +533,13 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("us")),
+            new_rule(pd::LEADER, 1, region("us")),
             new_rule(
-                PeerRoleType::VOTER,
+                pd::VOTER,
                 1,
                 new_constraints_direct(vec![new_constraint_direct(
                     "region",
-                    LabelConstraintOp::IN,
+                    pd::IN,
                     &["bj", "sh"],
                 )]),
             ),
@@ -555,7 +555,7 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![new_rule(
-            PeerRoleType::VOTER,
+            pd::VOTER,
             3,
             new_constraints_direct(vec![]),
         )],
@@ -570,7 +570,7 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![new_rule(
-            PeerRoleType::VOTER,
+            pd::VOTER,
             3,
             new_constraints_direct(vec![]),
         )],
@@ -631,9 +631,9 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("us")),
-            new_rule(PeerRoleType::VOTER, 2, region("us")),
-            new_rule(PeerRoleType::VOTER, 3, region("sh")),
+            new_rule(pd::LEADER, 1, region("us")),
+            new_rule(pd::VOTER, 2, region("us")),
+            new_rule(pd::VOTER, 3, region("sh")),
         ],
         err: None,
     });
@@ -649,9 +649,9 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("us")),
-            new_rule(PeerRoleType::VOTER, 2, region("us")),
-            new_rule(PeerRoleType::VOTER, 3, region("sh")),
+            new_rule(pd::LEADER, 1, region("us")),
+            new_rule(pd::VOTER, 2, region("us")),
+            new_rule(pd::VOTER, 3, region("sh")),
         ],
         err: None,
     });
@@ -670,9 +670,9 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("sh")),
-            new_rule(PeerRoleType::VOTER, 2, region("sh")),
-            new_rule(PeerRoleType::VOTER, 2, region("bj")),
+            new_rule(pd::LEADER, 1, region("sh")),
+            new_rule(pd::VOTER, 2, region("sh")),
+            new_rule(pd::VOTER, 2, region("bj")),
         ],
         err: None,
     });
@@ -684,8 +684,8 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("us")),
-            new_rule(PeerRoleType::VOTER, 2, region("us")),
+            new_rule(pd::LEADER, 1, region("us")),
+            new_rule(pd::VOTER, 2, region("us")),
         ],
         err: None,
     });
@@ -699,9 +699,9 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("us")),
-            new_rule(PeerRoleType::VOTER, 2, region("us")),
-            new_rule(PeerRoleType::LEARNER, 2, region("us")),
+            new_rule(pd::LEADER, 1, region("us")),
+            new_rule(pd::VOTER, 2, region("us")),
+            new_rule(pd::LEARNER, 2, region("us")),
         ],
         err: None,
     });
@@ -713,8 +713,8 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("as")),
-            new_rule(PeerRoleType::VOTER, 2, new_constraints_direct(vec![])),
+            new_rule(pd::LEADER, 1, region("as")),
+            new_rule(pd::VOTER, 2, new_constraints_direct(vec![])),
         ],
         err: None,
     });
@@ -727,8 +727,8 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("as")),
-            new_rule(PeerRoleType::VOTER, 4, new_constraints_direct(vec![])),
+            new_rule(pd::LEADER, 1, region("as")),
+            new_rule(pd::VOTER, 4, new_constraints_direct(vec![])),
         ],
         err: None,
     });
@@ -741,8 +741,8 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("as")),
-            new_rule(PeerRoleType::VOTER, 2, region("us")),
+            new_rule(pd::LEADER, 1, region("as")),
+            new_rule(pd::VOTER, 2, region("us")),
         ],
         err: None,
     });
@@ -755,13 +755,13 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, region("as")),
+            new_rule(pd::LEADER, 1, region("as")),
             new_rule(
-                PeerRoleType::VOTER,
+                pd::VOTER,
                 2,
                 new_constraints_direct(vec![new_constraint_direct(
                     "region",
-                    LabelConstraintOp::NOT_IN,
+                    pd::NOT_IN,
                     &["us"],
                 )]),
             ),
@@ -788,8 +788,8 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, new_constraints_direct(vec![])),
-            new_rule(PeerRoleType::VOTER, 2, region("bj")),
+            new_rule(pd::LEADER, 1, new_constraints_direct(vec![])),
+            new_rule(pd::VOTER, 2, region("bj")),
         ],
         err: None,
     });
@@ -887,13 +887,13 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, new_constraints_direct(vec![])),
+            new_rule(pd::LEADER, 1, new_constraints_direct(vec![])),
             new_rule(
-                PeerRoleType::VOTER,
+                pd::VOTER,
                 1,
                 new_constraints_direct(vec![new_constraint_direct(
                     "disk",
-                    LabelConstraintOp::IN,
+                    pd::IN,
                     &["ssd"],
                 )]),
             ),
@@ -919,9 +919,9 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::LEADER, 1, new_constraints_direct(vec![])),
-            new_rule(PeerRoleType::VOTER, 2, new_constraints_direct(vec![])),
-            new_rule(PeerRoleType::LEARNER, 2, region("us")),
+            new_rule(pd::LEADER, 1, new_constraints_direct(vec![])),
+            new_rule(pd::VOTER, 2, new_constraints_direct(vec![])),
+            new_rule(pd::LEARNER, 2, region("us")),
         ],
         err: None,
     });
@@ -943,7 +943,7 @@ fn test_new_bundle_from_options() {
             constraints: r#"{"+region=us": 3}"#.to_owned(),
             ..PlacementSettings::default()
         }),
-        output: vec![new_rule(PeerRoleType::VOTER, 3, region("us"))],
+        output: vec![new_rule(pd::VOTER, 3, region("us"))],
         err: None,
     });
 
@@ -956,9 +956,9 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::VOTER, 2, region("us-east-1")),
-            new_rule(PeerRoleType::VOTER, 2, region("us-east-2")),
-            new_rule(PeerRoleType::VOTER, 1, region("us-west-1")),
+            new_rule(pd::VOTER, 2, region("us-east-1")),
+            new_rule(pd::VOTER, 2, region("us-east-2")),
+            new_rule(pd::VOTER, 1, region("us-west-1")),
         ],
         err: None,
     });
@@ -971,8 +971,8 @@ fn test_new_bundle_from_options() {
             ..PlacementSettings::default()
         }),
         output: vec![
-            new_rule(PeerRoleType::VOTER, 3, region("us-east")),
-            new_rule(PeerRoleType::LEARNER, 1, region("us-west")),
+            new_rule(pd::VOTER, 3, region("us-east")),
+            new_rule(pd::LEARNER, 1, region("us-west")),
         ],
         err: None,
     });
@@ -1002,7 +1002,7 @@ fn test_reset_bundle_with_single_rule() {
         ..Bundle::default()
     };
 
-    bundle.rules = new_rules(&PeerRoleType::VOTER, 3, r#"["+zone=sh", "+zone=sh"]"#)
+    bundle.rules = new_rules(&pd::VOTER, 3, r#"["+zone=sh", "+zone=sh"]"#)
         .expect("valid constraints");
 
     bundle.reset(RULE_INDEX_TABLE, &[3]);
@@ -1079,15 +1079,15 @@ fn test_tidy() {
         ..Bundle::default()
     };
 
-    let mut rules0 = new_rules(&PeerRoleType::VOTER, 1, r#"["+zone=sh", "+zone=sh"]"#)
+    let mut rules0 = new_rules(&pd::VOTER, 1, r#"["+zone=sh", "+zone=sh"]"#)
         .expect("valid constraints");
     assert_eq!(1, rules0.len());
     rules0[0].count = 0; // Test pruning useless rules.
 
-    let rules1 = new_rules(&PeerRoleType::VOTER, 4, r#"["-zone=sh", "+zone=bj"]"#)
+    let rules1 = new_rules(&pd::VOTER, 4, r#"["-zone=sh", "+zone=bj"]"#)
         .expect("valid constraints");
     assert_eq!(1, rules1.len());
-    let rules2 = new_rules(&PeerRoleType::VOTER, 0, r#"{"-zone=sh,+zone=bj": 4}}"#)
+    let rules2 = new_rules(&pd::VOTER, 0, r#"{"-zone=sh,+zone=bj": 4}}"#)
         .expect("valid constraints");
     bundle.rules.extend(rules0.clone());
     bundle.rules.extend(rules1);
@@ -1100,13 +1100,13 @@ fn test_tidy() {
     assert_eq!(2, bundle.rules[0].label_constraints.len());
 
     // Merge.
-    let rules3 = new_rules(&PeerRoleType::FOLLOWER, 4, "").expect("valid constraints");
+    let rules3 = new_rules(&pd::FOLLOWER, 4, "").expect("valid constraints");
     assert_eq!(1, rules3.len());
 
-    let rules4 = new_rules(&PeerRoleType::FOLLOWER, 5, "").expect("valid constraints");
+    let rules4 = new_rules(&pd::FOLLOWER, 5, "").expect("valid constraints");
     assert_eq!(1, rules4.len());
 
-    rules0[0].role = PeerRoleType::VOTER;
+    rules0[0].role = pd::VOTER;
     bundle.rules.extend(rules0);
     bundle.rules.extend(rules3);
     bundle.rules.extend(rules4);
@@ -1144,7 +1144,7 @@ fn test_tidy2() {
     let rack = |value: &str| {
         vec![new_constraint_direct(
             "rack",
-            LabelConstraintOp::IN,
+            pd::IN,
             &[value],
         )]
     };
@@ -1173,13 +1173,13 @@ fn test_tidy2() {
             "Rules with empty constraints are merged",
             Bundle {
                 rules: vec![
-                    rule("1", PeerRoleType::LEADER, Vec::new(), 1),
-                    rule("2", PeerRoleType::VOTER, Vec::new(), 2),
+                    rule("1", pd::LEADER, Vec::new(), 1),
+                    rule("2", pd::VOTER, Vec::new(), 2),
                 ],
                 ..Bundle::default()
             },
             Bundle {
-                rules: vec![rule("0", PeerRoleType::VOTER, Vec::new(), 3)],
+                rules: vec![rule("0", pd::VOTER, Vec::new(), 3)],
                 ..Bundle::default()
             },
         ),
@@ -1187,13 +1187,13 @@ fn test_tidy2() {
             "Rules with same constraints are merged, Leader + Follower",
             Bundle {
                 rules: vec![
-                    rule("1", PeerRoleType::LEADER, rack("1"), 1),
-                    rule("2", PeerRoleType::FOLLOWER, rack("1"), 2),
+                    rule("1", pd::LEADER, rack("1"), 1),
+                    rule("2", pd::FOLLOWER, rack("1"), 2),
                 ],
                 ..Bundle::default()
             },
             Bundle {
-                rules: vec![rule("0", PeerRoleType::VOTER, rack("1"), 3)],
+                rules: vec![rule("0", pd::VOTER, rack("1"), 3)],
                 ..Bundle::default()
             },
         ),
@@ -1201,13 +1201,13 @@ fn test_tidy2() {
             "Rules with same constraints are merged, Leader + Voter",
             Bundle {
                 rules: vec![
-                    rule("1", PeerRoleType::LEADER, rack("1"), 1),
-                    rule("2", PeerRoleType::VOTER, rack("1"), 2),
+                    rule("1", pd::LEADER, rack("1"), 1),
+                    rule("2", pd::VOTER, rack("1"), 2),
                 ],
                 ..Bundle::default()
             },
             Bundle {
-                rules: vec![rule("0", PeerRoleType::VOTER, rack("1"), 3)],
+                rules: vec![rule("0", pd::VOTER, rack("1"), 3)],
                 ..Bundle::default()
             },
         ),
@@ -1215,14 +1215,14 @@ fn test_tidy2() {
             "Rules with same constraints and role are merged,  Leader + Follower + Voter",
             Bundle {
                 rules: vec![
-                    rule("1", PeerRoleType::LEADER, rack("1"), 1),
-                    rule("2", PeerRoleType::FOLLOWER, rack("1"), 1),
-                    rule("3", PeerRoleType::VOTER, rack("1"), 1),
+                    rule("1", pd::LEADER, rack("1"), 1),
+                    rule("2", pd::FOLLOWER, rack("1"), 1),
+                    rule("3", pd::VOTER, rack("1"), 1),
                 ],
                 ..Bundle::default()
             },
             Bundle {
-                rules: vec![rule("0", PeerRoleType::VOTER, rack("1"), 3)],
+                rules: vec![rule("0", pd::VOTER, rack("1"), 3)],
                 ..Bundle::default()
             },
         ),
@@ -1230,17 +1230,17 @@ fn test_tidy2() {
             "Rules with same constraints and role are merged,  Leader + Follower + Voter + Learner",
             Bundle {
                 rules: vec![
-                    rule("1", PeerRoleType::LEADER, rack("1"), 1),
-                    rule("2", PeerRoleType::FOLLOWER, rack("1"), 1),
-                    rule("3", PeerRoleType::VOTER, rack("1"), 1),
-                    rule("4", PeerRoleType::LEARNER, rack("1"), 2),
+                    rule("1", pd::LEADER, rack("1"), 1),
+                    rule("2", pd::FOLLOWER, rack("1"), 1),
+                    rule("3", pd::VOTER, rack("1"), 1),
+                    rule("4", pd::LEARNER, rack("1"), 2),
                 ],
                 ..Bundle::default()
             },
             Bundle {
                 rules: vec![
-                    rule("0", PeerRoleType::VOTER, rack("1"), 3),
-                    rule("3", PeerRoleType::LEARNER, rack("1"), 2),
+                    rule("0", pd::VOTER, rack("1"), 3),
+                    rule("3", pd::LEARNER, rack("1"), 2),
                 ],
                 ..Bundle::default()
             },
@@ -1249,18 +1249,18 @@ fn test_tidy2() {
             "Rules with same constraints and role are merged,  Leader + Follower + Learner | Follower",
             Bundle {
                 rules: vec![
-                    rule("1", PeerRoleType::LEADER, rack("1"), 1),
-                    rule("2", PeerRoleType::FOLLOWER, rack("1"), 1),
-                    rule("3", PeerRoleType::LEARNER, rack("1"), 1),
-                    rule("4", PeerRoleType::FOLLOWER, rack("2"), 1),
+                    rule("1", pd::LEADER, rack("1"), 1),
+                    rule("2", pd::FOLLOWER, rack("1"), 1),
+                    rule("3", pd::LEARNER, rack("1"), 1),
+                    rule("4", pd::FOLLOWER, rack("2"), 1),
                 ],
                 ..Bundle::default()
             },
             Bundle {
                 rules: vec![
-                    rule("0", PeerRoleType::VOTER, rack("1"), 2),
-                    rule("2", PeerRoleType::LEARNER, rack("1"), 1),
-                    rule("3", PeerRoleType::FOLLOWER, rack("2"), 1),
+                    rule("0", pd::VOTER, rack("1"), 2),
+                    rule("2", pd::LEARNER, rack("1"), 1),
+                    rule("3", pd::FOLLOWER, rack("2"), 1),
                 ],
                 ..Bundle::default()
             },
@@ -1269,19 +1269,19 @@ fn test_tidy2() {
             "Rules with same constraints and role are merged,  Leader + Follower + Learner | Voter",
             Bundle {
                 rules: vec![
-                    rule("1", PeerRoleType::LEADER, rack("1"), 1),
-                    rule("2", PeerRoleType::FOLLOWER, rack("1"), 1),
-                    rule("3", PeerRoleType::LEARNER, rack("1"), 1),
-                    rule("4", PeerRoleType::VOTER, rack("2"), 1),
+                    rule("1", pd::LEADER, rack("1"), 1),
+                    rule("2", pd::FOLLOWER, rack("1"), 1),
+                    rule("3", pd::LEARNER, rack("1"), 1),
+                    rule("4", pd::VOTER, rack("2"), 1),
                 ],
                 ..Bundle::default()
             },
             Bundle {
                 rules: vec![
-                    rule("0", PeerRoleType::LEADER, rack("1"), 1),
-                    rule("1", PeerRoleType::FOLLOWER, rack("1"), 1),
-                    rule("2", PeerRoleType::LEARNER, rack("1"), 1),
-                    rule("3", PeerRoleType::VOTER, rack("2"), 1),
+                    rule("0", pd::LEADER, rack("1"), 1),
+                    rule("1", pd::FOLLOWER, rack("1"), 1),
+                    rule("2", pd::LEARNER, rack("1"), 1),
+                    rule("3", pd::VOTER, rack("2"), 1),
                 ],
                 ..Bundle::default()
             },
@@ -1290,15 +1290,15 @@ fn test_tidy2() {
             "Rules with different constraints are kept separate",
             Bundle {
                 rules: vec![
-                    rule("1", PeerRoleType::LEADER, rack("1"), 1),
-                    rule("2", PeerRoleType::FOLLOWER, rack("2"), 1),
+                    rule("1", pd::LEADER, rack("1"), 1),
+                    rule("2", pd::FOLLOWER, rack("2"), 1),
                 ],
                 ..Bundle::default()
             },
             Bundle {
                 rules: vec![
-                    rule("0", PeerRoleType::LEADER, rack("1"), 1),
-                    rule("1", PeerRoleType::FOLLOWER, rack("2"), 1),
+                    rule("0", pd::LEADER, rack("1"), 1),
+                    rule("1", pd::FOLLOWER, rack("2"), 1),
                 ],
                 ..Bundle::default()
             },

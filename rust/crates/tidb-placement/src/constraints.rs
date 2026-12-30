@@ -20,7 +20,7 @@ use crate::constraint::{
     constraint_compatible_with, new_constraint, restore_constraint, ConstraintCompatibility,
 };
 use crate::errors::{PlacementError, PlacementErrorKind};
-use crate::pd::{LabelConstraint, PeerRoleType};
+use crate::pd::{self, LabelConstraint, PeerRoleType};
 use crate::rule::{ATTRIBUTE_EVICT_LEADER, ATTRIBUTE_PREFIX};
 use crate::yaml_lite::unmarshal_strict_string_slice;
 
@@ -58,8 +58,8 @@ pub(crate) fn pre_check_dict_constraint_str(
     for label in label_str.split(',') {
         if let Some(attribute) = label.strip_prefix(ATTRIBUTE_PREFIX) {
             if attribute == ATTRIBUTE_EVICT_LEADER {
-                if *role == PeerRoleType::VOTER {
-                    override_role = PeerRoleType::FOLLOWER;
+                if *role == pd::VOTER {
+                    override_role = pd::FOLLOWER;
                 }
             } else {
                 return Err(PlacementError::wrap(
@@ -185,7 +185,7 @@ mod tests {
     use super::{add_constraint, new_constraints, restore_constraints};
     use crate::constraint::new_constraint;
     use crate::errors::PlacementErrorKind;
-    use crate::pd::{LabelConstraint, LabelConstraintOp};
+    use crate::pd::{self, LabelConstraint, LabelConstraintOp};
 
     fn labels(values: &[&str]) -> Vec<String> {
         values.iter().copied().map(str::to_owned).collect()
@@ -233,7 +233,7 @@ mod tests {
 
         let mut with_conflict = base.clone();
         with_conflict.push(LabelConstraint {
-            op: LabelConstraintOp::NOT_IN,
+            op: pd::NOT_IN,
             key: "zone".to_owned(),
             values: vec!["sh".to_owned()],
         });
