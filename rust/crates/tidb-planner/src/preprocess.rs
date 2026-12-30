@@ -2798,13 +2798,13 @@ mod preprocessor_tests {
 
     #[test]
     fn name_const_requires_the_source_literal_shapes() {
-        use tidb_ast::{BinaryOp, Expr, UnaryOp};
+        use tidb_ast::{Op, Expr, };
 
         let string = || Expr::String("hello".to_owned());
         let int = || Expr::Int("1".into());
         assert!(check_name_const_args(&[string(), int()]).is_ok());
         assert!(
-            check_name_const_args(&[string(), Expr::Unary(UnaryOp::Minus, Box::new(int()))])
+            check_name_const_args(&[string(), Expr::Unary(Op::Minus, Box::new(int()))])
                 .is_ok()
         );
 
@@ -2813,7 +2813,7 @@ mod preprocessor_tests {
             vec![string(), Expr::Column(tidb_ast::name_path(["b"]))],
             vec![
                 string(),
-                Expr::Binary(BinaryOp::Plus, Box::new(int()), Box::new(int())),
+                Expr::Binary(Op::Plus, Box::new(int()), Box::new(int())),
             ],
             vec![
                 Expr::Func {

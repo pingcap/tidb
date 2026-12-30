@@ -32,7 +32,7 @@ use crate::expression::Expression;
 use crate::wrap_cast::type_of;
 use crate::scalar_function::{string_with_ctx, ScalarFunction};
 use crate::EvalError;
-use tidb_ast::BinaryOp;
+use tidb_ast::Op;
 use tidb_chunk::row::Row;
 use tidb_exprctx::context::Columns;
 use tidb_mysql::consts::{MaxDecimalWidth, MaxRealWidth};
@@ -583,7 +583,7 @@ pub(crate) const fn bigint(unsigned: bool) -> &'static str {
 /// integer multiplication have signatures of their own.
 pub(crate) fn eval_arithmetic(
     function: &ScalarFunction,
-    op: BinaryOp,
+    op: Op,
     domain: EvalType,
     ctx: &dyn Columns,
     lhs: &Datum,
@@ -594,20 +594,20 @@ pub(crate) fn eval_arithmetic(
         EvalType::Int => {
             let [a, b] = [eval_int(lhs)?, eval_int(rhs)?].map(Option::unwrap_or_default);
             match op {
-                BinaryOp::Plus => plus_int(function, ctx, a, b),
-                BinaryOp::Minus => minus_int(function, ctx, a, b),
-                BinaryOp::IntDiv => int_divide_int(function, ctx, a, b),
+                Op::Plus => plus_int(function, ctx, a, b),
+                Op::Minus => minus_int(function, ctx, a, b),
+                Op::IntDiv => int_divide_int(function, ctx, a, b),
                 _ => Ok(Datum::UInt(crate::scalar_function::bit_operation(op, a as u64, b as u64))),
             }
         }
         EvalType::Real => {
             let [a, b] = [eval_real(lhs, ctx)?, eval_real(rhs, ctx)?].map(Option::unwrap_or_default);
             match op {
-                BinaryOp::Plus => plus_real(function, ctx, a, b),
-                BinaryOp::Minus => minus_real(function, ctx, a, b),
-                BinaryOp::Mul => multiply_real(function, ctx, a, b),
-                BinaryOp::Div => divide_real(function, ctx, a, b),
-                BinaryOp::Mod => mod_real(ctx, a, b),
+                Op::Plus => plus_real(function, ctx, a, b),
+                Op::Minus => minus_real(function, ctx, a, b),
+                Op::Mul => multiply_real(function, ctx, a, b),
+                Op::Div => divide_real(function, ctx, a, b),
+                Op::Mod => mod_real(ctx, a, b),
                 _ => Err(EvalError::Unsupported("real arithmetic signature")),
             }
         }
@@ -616,12 +616,12 @@ pub(crate) fn eval_arithmetic(
                 return Err(EvalError::Unsupported("un-cast types.ETDecimal argument"));
             };
             match op {
-                BinaryOp::Plus => plus_decimal(function, ctx, a, b),
-                BinaryOp::Minus => minus_decimal(function, ctx, a, b),
-                BinaryOp::Mul => multiply_decimal(function, ctx, a, b),
-                BinaryOp::Div => divide_decimal(function, ctx, a, b),
-                BinaryOp::IntDiv => int_divide_decimal(function, ctx, a, b),
-                BinaryOp::Mod => mod_decimal(ctx, a, b),
+                Op::Plus => plus_decimal(function, ctx, a, b),
+                Op::Minus => minus_decimal(function, ctx, a, b),
+                Op::Mul => multiply_decimal(function, ctx, a, b),
+                Op::Div => divide_decimal(function, ctx, a, b),
+                Op::IntDiv => int_divide_decimal(function, ctx, a, b),
+                Op::Mod => mod_decimal(ctx, a, b),
                 _ => Err(EvalError::Unsupported("decimal arithmetic signature")),
             }
         }

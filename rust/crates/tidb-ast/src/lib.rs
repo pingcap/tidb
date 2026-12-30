@@ -356,7 +356,7 @@ pub use mview::{
     RefreshMaterializedViewObserveType, RefreshMaterializedViewStmt,
     CANCEL_MATERIALIZED_VIEW_REFRESH_JOB_COMMAND,
 };
-use tidb_parser_opcode::Op;
+pub use tidb_parser_opcode::Op;
 pub use affinity_table_group::{
     CreateAffinityTableGroupStmt, DropAffinityTableGroupStmt, RepairAffinityTableGroupStmt,
 };

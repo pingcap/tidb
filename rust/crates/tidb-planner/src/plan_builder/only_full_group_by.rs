@@ -47,9 +47,8 @@
 use std::collections::{HashMap, HashSet};
 
 use tidb_ast::{
-    expression_deep_equal, BinaryOp, Expr, Join, JoinNode, JoinType, SelectStmt,
-    UnaryOp,
-};
+    expression_deep_equal, Op, Expr, Join, JoinNode, JoinType, SelectStmt,
+    };
 use tidb_datatype::{FieldName, FieldTypeFlags};
 
 use tidb_infoschema::table_source::TableSource;
@@ -685,7 +684,7 @@ fn build_func_depend_col(
     cond: &Expr,
     names: &[FieldName],
 ) -> Result<Option<(usize, usize)>, PlanError> {
-    let Expr::Binary(BinaryOp::Eq, left, right) = cond else {
+    let Expr::Binary(Op::Eq, left, right) = cond else {
         return Ok(None);
     };
     let (Expr::Column(left), Expr::Column(right)) = (&**left, &**right) else {
@@ -718,7 +717,7 @@ fn split_where(where_clause: &Expr) -> Vec<&Expr> {
     while let Some(expr) = stack.pop() {
         match expr {
             Expr::Paren(inner) => stack.push(inner),
-            Expr::Binary(BinaryOp::LogicAnd, left, right) => {
+            Expr::Binary(Op::LogicAnd, left, right) => {
                 stack.push(right);
                 stack.push(left);
             }
@@ -738,7 +737,7 @@ fn split_where(where_clause: &Expr) -> Vec<&Expr> {
 pub fn extract_single_value_col_names_from_where(where_clause: &Expr) -> Vec<&Expr> {
     let mut found = Vec::new();
     for cond in split_where(where_clause) {
-        let Expr::Binary(BinaryOp::Eq, left, right) = cond else {
+        let Expr::Binary(Op::Eq, left, right) = cond else {
             continue;
         };
         if is_literal(right) {
@@ -844,7 +843,7 @@ fn qualified_name(offset: usize, names: &[FieldName]) -> String {
 #[must_use]
 pub fn get_inner_from_parentheses_and_unary_plus(expr: &Expr) -> &Expr {
     match expr {
-        Expr::Paren(inner) | Expr::Unary(UnaryOp::Plus, inner) => {
+        Expr::Paren(inner) | Expr::Unary(Op::Plus, inner) => {
             get_inner_from_parentheses_and_unary_plus(inner)
         }
         other => other,

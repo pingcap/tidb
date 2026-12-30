@@ -8,7 +8,7 @@ use crate::builtin_arithmetic::{
     bigint, eval_arithmetic, minus_overflow_check, mod_int, overflow_error, unsigned_args,
 };
 use crate::{Columns, EvalError};
-use tidb_ast::BinaryOp;
+use tidb_ast::Op;
 use tidb_chunk::{chunk::Chunk, column::Column};
 use tidb_datatype::{Datum, EvalType};
 
@@ -21,8 +21,8 @@ pub(super) fn eval(
 ) -> Result<(), EvalError> {
     let (op, domain) = match function.pb_builtin.kernel {
         Kernel::Binary(op, domain) => (op, domain),
-        Kernel::IntegerMultiply { .. } => (BinaryOp::Mul, EvalType::Int),
-        Kernel::IntegerMod { .. } => (BinaryOp::Mod, EvalType::Int),
+        Kernel::IntegerMultiply { .. } => (Op::Mul, EvalType::Int),
+        Kernel::IntegerMod { .. } => (Op::Mod, EvalType::Int),
         _ => return abs(function, ctx, input, result),
     };
     // Go always evaluates the complete left operand before the right operand.
@@ -31,9 +31,9 @@ pub(super) fn eval(
     let reuse_right = domain == EvalType::Int
         && matches!(
             op,
-            BinaryOp::Plus | BinaryOp::Minus | BinaryOp::Mod | BinaryOp::IntDiv
+            Op::Plus | Op::Minus | Op::Mod | Op::IntDiv
         );
-    let separate_result = domain == EvalType::Decimal && op == BinaryOp::IntDiv;
+    let separate_result = domain == EvalType::Decimal && op == Op::IntDiv;
     let buffer;
     if reuse_right || separate_result {
         buffer = vec_eval::read_argument(&function.args[0], domain, ctx, input)?.into_contiguous();
@@ -81,19 +81,19 @@ pub(super) fn eval(
             };
             return overflow.map_err(|()| overflow_error(function, bigint(unsigned), "*", ctx));
         }
-        (_, BinaryOp::Plus | BinaryOp::Minus, EvalType::Int) => {
+        (_, Op::Plus | Op::Minus, EvalType::Int) => {
             return add_or_subtract_int(function, op, ctx, result, buffer);
         }
-        (_, BinaryOp::Plus | BinaryOp::Minus | BinaryOp::Mul, EvalType::Real) => {
+        (_, Op::Plus | Op::Minus | Op::Mul, EvalType::Real) => {
             return real_arithmetic(function, op, ctx, result, buffer);
         }
         (
             _,
-            BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor
-            | BinaryOp::LeftShift
-            | BinaryOp::RightShift,
+            Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::LeftShift
+            | Op::RightShift,
             EvalType::Int,
         ) => {
             super::builtin_op_vec::bitwise(op, result, buffer);
@@ -156,27 +156,27 @@ fn checked_int_rows(
 
 fn add_or_subtract_int(
     function: &ScalarFunction,
-    op: BinaryOp,
+    op: Op,
     ctx: &dyn Columns,
     result: &mut Column,
     left: &Column,
 ) -> Result<(), EvalError> {
     // The result buffer holds the right argument in both Go signatures.
     let [left_unsigned, right_unsigned] = unsigned_args(function);
-    let signed = (op == BinaryOp::Minus && ctx.no_unsigned_subtraction())
+    let signed = (op == Op::Minus && ctx.no_unsigned_subtraction())
         || (!left_unsigned && !right_unsigned);
     let status = match (op, left_unsigned, right_unsigned) {
-        (BinaryOp::Plus, false, false) => checked_int_rows(result, left, false, |b, a| {
+        (Op::Plus, false, false) => checked_int_rows(result, left, false, |b, a| {
             (a as i64).checked_add(b as i64).map(|value| value as u64)
         }),
-        (BinaryOp::Plus, true, true) => checked_int_rows(result, left, false, u64::checked_add),
-        (BinaryOp::Plus, true, false) => {
+        (Op::Plus, true, true) => checked_int_rows(result, left, false, u64::checked_add),
+        (Op::Plus, true, false) => {
             checked_int_rows(result, left, false, |b, a| a.checked_add_signed(b as i64))
         }
-        (BinaryOp::Plus, false, true) => {
+        (Op::Plus, false, true) => {
             checked_int_rows(result, left, false, |b, a| b.checked_add_signed(a as i64))
         }
-        (BinaryOp::Minus, _, _) => checked_int_rows(result, left, false, |b, a| {
+        (Op::Minus, _, _) => checked_int_rows(result, left, false, |b, a| {
             (!minus_overflow_check(
                 left_unsigned,
                 right_unsigned,
@@ -188,13 +188,13 @@ fn add_or_subtract_int(
         }),
         _ => unreachable!(),
     };
-    let symbol = if op == BinaryOp::Plus { "+" } else { "-" };
+    let symbol = if op == Op::Plus { "+" } else { "-" };
     status.map_err(|()| overflow_error(function, bigint(!signed), symbol, ctx))
 }
 
 fn real_arithmetic(
     function: &ScalarFunction,
-    op: BinaryOp,
+    op: Op,
     ctx: &dyn Columns,
     result: &mut Column,
     right: &Column,
@@ -204,14 +204,14 @@ fn real_arithmetic(
         for (row, (cell, other)) in cells.iter_mut().zip(source.fixed_cells()).enumerate() {
             let (a, b) = (f64::from_ne_bytes(*cell), f64::from_ne_bytes(*other));
             let overflow = match op {
-                BinaryOp::Mul => {
+                Op::Mul => {
                     // Go writes the product before checking for infinity.
                     let value = a * b;
                     *cell = value.to_ne_bytes();
                     value.is_infinite()
                 }
-                BinaryOp::Plus | BinaryOp::Minus => {
-                    let value = if op == BinaryOp::Plus { a + b } else { a - b };
+                Op::Plus | Op::Minus => {
+                    let value = if op == Op::Plus { a + b } else { a - b };
                     if value.is_finite() {
                         *cell = value.to_ne_bytes();
                     }
@@ -226,8 +226,8 @@ fn real_arithmetic(
         Ok(())
     });
     let symbol = match op {
-        BinaryOp::Plus => "+",
-        BinaryOp::Minus => "-",
+        Op::Plus => "+",
+        Op::Minus => "-",
         _ => "*",
     };
     status.map_err(|()| overflow_error(function, "DOUBLE", symbol, ctx))

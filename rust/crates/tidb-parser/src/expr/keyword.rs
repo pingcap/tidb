@@ -125,9 +125,9 @@ impl<'sql> Parser<'sql> {
     /// `NOT Expression`; under `HIGH_NOT_PRECEDENCE`, `NOT SimpleExpr`.
     fn parse_not(&mut self, min_prec: u8) -> PResult<Expr> {
         let (precedence, op) = if self.high_not_precedence {
-            (prec::UNARY, UnaryOp::Not)
+            (prec::UNARY, Op::NotSymbol)
         } else {
-            (prec::NOT, UnaryOp::NotKeyword)
+            (prec::NOT, Op::NotKeyword)
         };
         if min_prec > precedence {
             return Err(self.err_here("NOT not allowed at this precedence"));
@@ -221,7 +221,7 @@ impl<'sql> Parser<'sql> {
         self.expect_op(",")?;
         let right = self.parse_expression(prec::NONE)?;
         self.expect_op(")")?;
-        Ok(Expr::Binary(BinaryOp::Mod, Box::new(left), Box::new(right)))
+        Ok(Expr::Binary(Op::Mod, Box::new(left), Box::new(right)))
     }
 
     /// The string function `INSERT(...)`, which Go names `insert_func`.
@@ -264,7 +264,7 @@ impl<'sql> Parser<'sql> {
             let number = self.parse_signed_num()?;
             let value = Expr::Int(tidb_ast::Name::new(number.unsigned_abs().to_string()));
             args.push(if number < 0 {
-                Expr::Unary(UnaryOp::Minus, Box::new(value))
+                Expr::Unary(Op::Minus, Box::new(value))
             } else {
                 value
             });

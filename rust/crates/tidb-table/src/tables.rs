@@ -3349,7 +3349,7 @@ impl TableCommon {
         fn collect(expr: &tidb_ast::Expr, not_null: &mut HashSet<String>) -> bool {
             match expr {
                 tidb_ast::Expr::Paren(inner) => collect(inner, not_null),
-                tidb_ast::Expr::Binary(tidb_ast::BinaryOp::LogicAnd, left, right) => {
+                tidb_ast::Expr::Binary(tidb_ast::Op::LogicAnd, left, right) => {
                     collect(left, not_null) && collect(right, not_null)
                 }
                 tidb_ast::Expr::Is {

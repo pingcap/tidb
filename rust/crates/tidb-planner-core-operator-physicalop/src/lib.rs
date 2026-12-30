@@ -686,40 +686,6 @@ impl PhysicalApply {
     }
 }
 
-/// The cache-rebuild slice shared by Go's `PhysicalIndexJoin`,
-/// `PhysicalIndexHashJoin`, and `PhysicalIndexMergeJoin`.
-///
-/// Index-join ranges are mutable: execute-time parameters rebuild the range
-/// template and the resulting ranges must also be copied into the inner
-/// reader's pushed-down scan.  Keeping that state on the physical node makes
-/// cached replay independent of another optimizer pass.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IndexJoinCompareOp {
-    /// `ge`.
-    Ge,
-    /// `gt`.
-    Gt,
-    /// `lt`.
-    Lt,
-    /// `le`.
-    Le,
-}
-
-impl IndexJoinCompareOp {
-    /// The Go `OpType` entry: the comparison's function name after
-    /// `index_join_path.go:677-685` normalized it to `target_col op arg`
-    /// (`symmetricOp` when the target column was the right operand).
-    #[must_use]
-    pub const fn go_name(self) -> &'static str {
-        match self {
-            Self::Ge => "ge",
-            Self::Gt => "gt",
-            Self::Lt => "lt",
-            Self::Le => "le",
-        }
-    }
-}
-
 /// Go `ColWithCmpFuncManager`, retained on `PhysicalIndexJoin` after its
 /// inner access path is completed.
 #[derive(Clone, Debug)]
@@ -731,7 +697,7 @@ pub struct ColWithCmpFuncManager {
     /// Go `ColLength`.
     pub col_length: i64,
     /// Go `OpType`, normalized to `target_col op arg`.
-    pub ops: Vec<IndexJoinCompareOp>,
+    pub ops: Vec<&'static str>,
     /// Go `opArg`, evaluated against one outer row per probe.
     pub args: Vec<tidb_expr::expression::Expression>,
 }
@@ -764,7 +730,7 @@ impl ColWithCmpFuncManager {
             .map(|(op, value)| {
                 tidb_expr::new_function_base(
                     &tidb_exprctx::NoColumns,
-                    op.go_name(),
+                    op,
                     tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny),
                     vec![
                         target.clone(),
@@ -809,7 +775,7 @@ impl ColWithCmpFuncManager {
             + self
                 .ops
                 .iter()
-                .map(|op| op.go_name().len() as i64)
+                .map(|op| op.len() as i64)
                 .sum::<i64>()
             + self.args.iter().map(|arg| arg.memory_usage()).sum::<i64>()
             + self.ops.len() as i64 * tmp_constant.memory_usage()

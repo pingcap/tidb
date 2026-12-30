@@ -24,7 +24,7 @@
 
 use std::any::Any;
 
-use tidb_ast::{Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, BinaryOp, ColumnName, DeleteKind, Expr, Join, JoinNode, QueryStmt, TableRef, UpdateKind, Visitable, Visitor};
+use tidb_ast::{Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, Op, ColumnName, DeleteKind, Expr, Join, JoinNode, QueryStmt, TableRef, UpdateKind, Visitable, Visitor};
 use tidb_parser_format::RestoreFlags;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::DriverError;
@@ -1235,9 +1235,9 @@ fn do_one_job(
             } else {
                 // `where (x <= job.end) || (x is null)`
                 Expr::Binary(
-                    BinaryOp::LogicOr,
+                    Op::LogicOr,
                     Box::new(Expr::Binary(
-                        BinaryOp::Le,
+                        Op::Le,
                         column(),
                         Box::new(value(&job.end)?),
                     )),
@@ -1256,7 +1256,7 @@ fn do_one_job(
         let condition = match original_condition {
             None => condition,
             Some(original) => Expr::Binary(
-                BinaryOp::LogicAnd,
+                Op::LogicAnd,
                 Box::new(condition),
                 Box::new(original.clone()),
             ),

@@ -60,7 +60,7 @@ use crate::expr_collation::CollationInfo;
 use crate::expression::{ConstLevel, Expression, SCALAR_FUNCTION_FLAG};
 use crate::grouping::{GroupingMetadata, GroupingMetadataError, GroupingMode};
 use crate::schema::Schema;
-use tidb_ast::{BinaryOp, CiString, UnaryOp};
+use tidb_ast::{Op, CiString, };
 use tidb_chunk::row::Row;
 use tidb_codec::{encode_compact_bytes, encode_int};
 use tidb_datatype::{Datum, EvalType, FieldType};
@@ -213,23 +213,15 @@ pub fn is_unfoldable_function(name: &str) -> bool {
         )
 }
 
-/// The Go scalar-function name for a binary operator (inverse of
-/// [`binary_op_for_name`]); used when building a [`ScalarFunction`] from an AST
-/// operator.
-#[must_use]
-pub fn binary_op_name(op: BinaryOp) -> &'static str {
-    op.opcode().name()
-}
-
 /// The Go scalar-function name for a unary operator (inverse of
 /// [`unary_op_for_name`]). `Not`/`NotKeyword` share the `not` function.
 #[must_use]
-pub fn unary_op_name(op: UnaryOp) -> &'static str {
+pub fn unary_op_name(op: Op) -> &'static str {
     match op {
-        UnaryOp::Plus => "unaryplus",
-        UnaryOp::Minus => "unaryminus",
-        UnaryOp::BitNeg => "bitneg",
-        UnaryOp::Not | UnaryOp::NotKeyword => "not",
+        Op::Plus => "unaryplus",
+        Op::Minus => "unaryminus",
+        Op::NotSymbol => "not",
+        _ => op.name(),
     }
 }
 
@@ -1955,35 +1947,6 @@ mod tests {
 
     fn real_ft() -> FieldType {
         FieldType::new(FieldTypeCode::Double)
-    }
-
-    #[test]
-    fn binary_operator_names_delegate_to_the_opcode_authority() {
-        for operator in [
-            BinaryOp::Plus,
-            BinaryOp::Minus,
-            BinaryOp::Mul,
-            BinaryOp::Div,
-            BinaryOp::IntDiv,
-            BinaryOp::Mod,
-            BinaryOp::BitAnd,
-            BinaryOp::BitOr,
-            BinaryOp::BitXor,
-            BinaryOp::LeftShift,
-            BinaryOp::RightShift,
-            BinaryOp::Eq,
-            BinaryOp::NullEq,
-            BinaryOp::Ne,
-            BinaryOp::Lt,
-            BinaryOp::Le,
-            BinaryOp::Gt,
-            BinaryOp::Ge,
-            BinaryOp::LogicAnd,
-            BinaryOp::LogicOr,
-            BinaryOp::LogicXor,
-        ] {
-            assert_eq!(binary_op_name(operator), operator.opcode().name());
-        }
     }
 
     struct PacketColumns {

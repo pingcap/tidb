@@ -25,7 +25,8 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 
-use tidb_planner_core_operator_physicalop::{ColWithCmpFuncManager, IndexJoinCompareOp};
+use tidb_expr::builtin_compare::symmetric_op;
+use tidb_planner_core_operator_physicalop::ColWithCmpFuncManager;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_property::IndexJoinRuntimeProp;
 use tidb_planner_util::path::AccessPath;
@@ -528,9 +529,9 @@ fn index_join_path_build_col_manager(
             continue;
         };
         let name = function.func_name.lowercase();
-        if !matches!(name, "le" | "lt" | "ge" | "gt") {
+        let Some(op) = ["le", "lt", "ge", "gt"].into_iter().find(|op| *op == name) else {
             continue;
-        }
+        };
         let [left, right] = function.args.as_slice() else {
             continue;
         };
@@ -538,7 +539,7 @@ fn index_join_path_build_col_manager(
             .as_column()
             .is_some_and(|column| column.unique_id == next_col.unique_id)
         {
-            (compare_op(name), right)
+            (op, right)
         } else if right
             .as_column()
             .is_some_and(|column| column.unique_id == next_col.unique_id)
@@ -546,7 +547,7 @@ fn index_join_path_build_col_manager(
             // "The column manager always build expression in the form of col
             // op arg1. So we need use the symmetric one of the current
             // function."
-            (compare_op(symmetric_op(name)), left)
+            (symmetric_op(op).expect("a comparison"), left)
         } else {
             continue;
         };
@@ -566,25 +567,6 @@ fn index_join_path_build_col_manager(
         args,
     });
     (manager, last_col_accesses)
-}
-
-fn compare_op(name: &str) -> IndexJoinCompareOp {
-    match name {
-        "ge" => IndexJoinCompareOp::Ge,
-        "gt" => IndexJoinCompareOp::Gt,
-        "lt" => IndexJoinCompareOp::Lt,
-        _ => IndexJoinCompareOp::Le,
-    }
-}
-
-/// Go `symmetricOp`.
-fn symmetric_op(name: &str) -> &'static str {
-    match name {
-        "lt" => "gt",
-        "ge" => "le",
-        "gt" => "lt",
-        _ => "ge",
-    }
 }
 
 /// Go `indexJoinPathBuildTmpRange`: the template ranges over the key and
@@ -1204,7 +1186,7 @@ mod tests {
                     .map(|(op, arg)| {
                         format!(
                             "{}(Column#{}, {})",
-                            op.go_name(),
+                            op,
                             manager.target_col.unique_id,
                             render(arg)
                         )

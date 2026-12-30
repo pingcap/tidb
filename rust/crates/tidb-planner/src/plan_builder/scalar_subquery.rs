@@ -21,7 +21,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use tidb_ast::{BinaryOp, Expr, QueryStmt, Visitable as _};
+use tidb_ast::{Op, Expr, QueryStmt, Visitable as _};
 use tidb_datatype::FieldName;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
@@ -30,7 +30,7 @@ use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 use super::marker::{MarkerKind, PlanMarker};
-use super::{compare_op_from_binary, window, PlanBuilder, SubqueryKind};
+use super::{window, PlanBuilder, SubqueryKind};
 use crate::expression_rewriter::leave::masking_state_write_func_args;
 use crate::expression_rewriter::{ClauseCode, ScalarSubqueryOutcome, SubQueryCtx};
 
@@ -89,7 +89,7 @@ struct Ancestor {
 impl Ancestor {
     fn of(expr: &Expr) -> Self {
         Self {
-            connective: matches!(expr, Expr::Paren(_) | Expr::Binary(BinaryOp::LogicAnd | BinaryOp::LogicOr, ..)),
+            connective: matches!(expr, Expr::Paren(_) | Expr::Binary(Op::LogicAnd | Op::LogicOr, ..)),
             state_write: match expr {
                 Expr::Assign { .. } => true,
                 Expr::Func { name, args, .. } => !args.is_empty() && masking_state_write_func_args(name).is_some(),
@@ -103,7 +103,7 @@ impl Ancestor {
 #[derive(Clone, Copy)]
 enum Form<'e> {
     Scalar,
-    Compare { op: BinaryOp, left: &'e Expr, all: bool },
+    Compare { op: Op, left: &'e Expr, all: bool },
     In { left: &'e Expr, not: bool },
     Exists { not: bool },
 }
@@ -290,8 +290,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         }
         let outcome = match (form, &left) {
             (Form::Compare { op, all, .. }, Some(left)) => {
-                let op = compare_op_from_binary(op)
-                    .ok_or_else(|| PlanError::internal("invalid quantified comparison operator"))?;
                 ScalarSubqueryOutcome::Applied(rewriter.handle_compare_subquery(outer, left, inner, op, all, hint_flags)?)
             }
             (Form::In { not, .. }, Some(left)) => ScalarSubqueryOutcome::Applied(rewriter.handle_in_subquery(

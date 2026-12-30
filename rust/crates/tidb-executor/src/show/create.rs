@@ -791,7 +791,7 @@ fn format_split_value(value: &str) -> String {
                 String::from_utf8_lossy(&tidb_datatype::wrap_in_single_quotes(value.as_bytes()))
                     .into_owned()
             }
-            tidb_ast::Expr::Unary(tidb_ast::UnaryOp::Minus, inner) => format!("-{}", format(inner)),
+            tidb_ast::Expr::Unary(tidb_ast::Op::Minus, inner) => format!("-{}", format(inner)),
             other => other.format(),
         }
     }

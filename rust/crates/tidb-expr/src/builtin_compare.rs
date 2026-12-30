@@ -24,13 +24,13 @@ use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
 use std::cmp::Ordering;
-use tidb_ast::BinaryOp;
+use tidb_ast::Op;
 use tidb_datatype::{CollationCollator as _, Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
 
-/// The comparison operators `refineArgs` runs for, and the operator each
-/// becomes when the constant is on the LEFT (Go `symmetricOp`,
-/// `pkg/expression/builtin_compare.go`).
-fn symmetric_op(name: &str) -> Option<&'static str> {
+/// Go `symmetricOp`: `a op b` is equal to `b symmetricOp a`. `None` for a
+/// function that is no comparison.
+#[must_use]
+pub fn symmetric_op(name: &str) -> Option<&'static str> {
     Some(match name {
         "lt" => "gt",
         "gt" => "lt",
@@ -2170,14 +2170,14 @@ impl crate::builtin::FunctionClass for CompareFunctionClass {
 /// Go `resOfLT`, `resOfLE`, `resOfGT`, `resOfGE`, `resOfEQ` and `resOfNE`.
 /// `<=>` is an equality: the comparers order two NULLs equal.
 #[inline]
-pub(crate) fn res_of(op: BinaryOp, order: Ordering) -> bool {
+pub(crate) fn res_of(op: Op, order: Ordering) -> bool {
     match op {
-        BinaryOp::Lt => order.is_lt(),
-        BinaryOp::Le => order.is_le(),
-        BinaryOp::Gt => order.is_gt(),
-        BinaryOp::Ge => order.is_ge(),
-        BinaryOp::Eq | BinaryOp::NullEq => order.is_eq(),
-        BinaryOp::Ne => order.is_ne(),
+        Op::Lt => order.is_lt(),
+        Op::Le => order.is_le(),
+        Op::Gt => order.is_gt(),
+        Op::Ge => order.is_ge(),
+        Op::Eq | Op::NullEq => order.is_eq(),
+        Op::Ne => order.is_ne(),
         _ => unreachable!("{op:?} is not a comparison"),
     }
 }
@@ -2187,7 +2187,7 @@ pub(crate) fn res_of(op: BinaryOp, order: Ordering) -> bool {
 /// `<=>` NULL.
 pub(crate) fn eval_comparison(
     function: &ScalarFunction,
-    op: BinaryOp,
+    op: Op,
     domain: EvalType,
     ctx: &dyn Columns,
     row: tidb_chunk::row::Row<'_>,
@@ -2197,7 +2197,7 @@ pub(crate) fn eval_comparison(
     };
     let compare = CompareFunc::of(domain, function.derived_collation());
     let (order, is_null) = compare.compare(ctx, lhs, rhs, row, row)?;
-    if is_null && op != BinaryOp::NullEq {
+    if is_null && op != Op::NullEq {
         return Ok(Datum::Null);
     }
     Ok(Datum::Int(i64::from(res_of(op, order))))

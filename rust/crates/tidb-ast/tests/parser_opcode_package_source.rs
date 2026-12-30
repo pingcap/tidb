@@ -16,7 +16,6 @@
 
 use std::io;
 
-use tidb_ast::{BinaryOp, UnaryOp};
 use tidb_parser_opcode::Op;
 use tidb_parser_format::{RestoreCtx, RestoreFlags};
 
@@ -153,42 +152,4 @@ fn restore_transforms_only_keywords_through_the_shared_context() {
     let mut zero = RestoreCtx::new(RestoreFlags::DEFAULT, String::new());
     Op::Invalid.restore(&mut zero);
     assert_eq!(zero.into_inner(), "");
-}
-
-#[test]
-fn expression_operator_adapters_delegate_to_the_opcode_authority() {
-    assert_eq!(UnaryOp::Plus.opcode(), Op::Plus);
-    assert_eq!(UnaryOp::Minus.opcode(), Op::Minus);
-    assert_eq!(UnaryOp::BitNeg.opcode(), Op::BitNeg);
-    assert_eq!(UnaryOp::Not.opcode(), Op::NotSymbol);
-    assert_eq!(UnaryOp::NotKeyword.opcode(), Op::NotKeyword);
-
-    let binary = [
-        (BinaryOp::Plus, Op::Plus),
-        (BinaryOp::Minus, Op::Minus),
-        (BinaryOp::Mul, Op::Mul),
-        (BinaryOp::Div, Op::Div),
-        (BinaryOp::Mod, Op::Mod),
-        (BinaryOp::IntDiv, Op::IntDiv),
-        (BinaryOp::BitOr, Op::BitOr),
-        (BinaryOp::BitAnd, Op::BitAnd),
-        (BinaryOp::BitXor, Op::BitXor),
-        (BinaryOp::LeftShift, Op::LeftShift),
-        (BinaryOp::RightShift, Op::RightShift),
-        (BinaryOp::Eq, Op::Eq),
-        (BinaryOp::NullEq, Op::NullEq),
-        (BinaryOp::Ge, Op::Ge),
-        (BinaryOp::Gt, Op::Gt),
-        (BinaryOp::Le, Op::Le),
-        (BinaryOp::Lt, Op::Lt),
-        (BinaryOp::Ne, Op::Ne),
-        (BinaryOp::LogicAnd, Op::LogicAnd),
-        (BinaryOp::LogicOr, Op::LogicOr),
-        (BinaryOp::LogicXor, Op::LogicXor),
-    ];
-    for (adapter, op) in binary {
-        assert_eq!(adapter.opcode(), op);
-    }
-
-    assert_eq!(UnaryOp::NotKeyword.canonical_literal(), "not ");
 }

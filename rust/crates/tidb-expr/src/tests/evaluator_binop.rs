@@ -33,12 +33,12 @@
 
 use super::e;
 use crate::{Datum, Decimal, EvalError};
-use tidb_ast::BinaryOp;
+use tidb_ast::Op;
 use tidb_datatype::{BinaryLiteral, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType};
 use tidb_charset::Collation;
 
-fn apply(op: BinaryOp, l: Datum, r: Datum) -> Datum {
-    super::builtin(crate::scalar_function::binary_op_name(op), &[l.clone(), r.clone()])
+fn apply(op: Op, l: Datum, r: Datum) -> Datum {
+    super::builtin(op.name(), &[l.clone(), r.clone()])
         .unwrap_or_else(|err| panic!("{l:?} {op:?} {r:?} must evaluate: {err:?}"))
 }
 
@@ -56,32 +56,32 @@ fn b(value: bool) -> Datum {
 #[allow(clippy::approx_constant)]
 fn binop_comparison_source_table() {
     #[allow(clippy::type_complexity)]
-    let table: Vec<(Datum, BinaryOp, Datum, i64)> = vec![
+    let table: Vec<(Datum, Op, Datum, i64)> = vec![
         // test EQ
-        (Datum::Int(1), BinaryOp::Eq, Datum::Int(2), 0),
-        (b(false), BinaryOp::Eq, b(false), 1),
-        (b(false), BinaryOp::Eq, b(true), 0),
-        (b(true), BinaryOp::Eq, b(true), 1),
-        (b(true), BinaryOp::Eq, b(false), 0),
-        (Datum::new_string_datum("1"), BinaryOp::Eq, b(true), 1),
-        (Datum::new_string_datum("1"), BinaryOp::Eq, b(false), 0),
+        (Datum::Int(1), Op::Eq, Datum::Int(2), 0),
+        (b(false), Op::Eq, b(false), 1),
+        (b(false), Op::Eq, b(true), 0),
+        (b(true), Op::Eq, b(true), 1),
+        (b(true), Op::Eq, b(false), 0),
+        (Datum::new_string_datum("1"), Op::Eq, b(true), 1),
+        (Datum::new_string_datum("1"), Op::Eq, b(false), 0),
         // test NEQ
-        (Datum::Int(1), BinaryOp::Ne, Datum::Int(2), 1),
-        (b(false), BinaryOp::Ne, b(false), 0),
-        (b(false), BinaryOp::Ne, b(true), 1),
-        (b(true), BinaryOp::Ne, b(true), 0),
-        (Datum::new_string_datum("1"), BinaryOp::Ne, b(true), 0),
-        (Datum::new_string_datum("1"), BinaryOp::Ne, b(false), 1),
+        (Datum::Int(1), Op::Ne, Datum::Int(2), 1),
+        (b(false), Op::Ne, b(false), 0),
+        (b(false), Op::Ne, b(true), 1),
+        (b(true), Op::Ne, b(true), 0),
+        (Datum::new_string_datum("1"), Op::Ne, b(true), 0),
+        (Datum::new_string_datum("1"), Op::Ne, b(false), 1),
         // test GT, GE
-        (Datum::Int(1), BinaryOp::Gt, Datum::Int(0), 1),
-        (Datum::Int(1), BinaryOp::Gt, Datum::Int(1), 0),
-        (Datum::Int(1), BinaryOp::Ge, Datum::Int(1), 1),
-        (Datum::Real(3.14), BinaryOp::Gt, Datum::Int(3), 1),
-        (Datum::Real(3.14), BinaryOp::Ge, Datum::Real(3.14), 1),
+        (Datum::Int(1), Op::Gt, Datum::Int(0), 1),
+        (Datum::Int(1), Op::Gt, Datum::Int(1), 0),
+        (Datum::Int(1), Op::Ge, Datum::Int(1), 1),
+        (Datum::Real(3.14), Op::Gt, Datum::Int(3), 1),
+        (Datum::Real(3.14), Op::Ge, Datum::Real(3.14), 1),
         // test LT, LE
-        (Datum::Int(1), BinaryOp::Lt, Datum::Int(2), 1),
-        (Datum::Int(1), BinaryOp::Lt, Datum::Int(1), 0),
-        (Datum::Int(1), BinaryOp::Le, Datum::Int(1), 1),
+        (Datum::Int(1), Op::Lt, Datum::Int(2), 1),
+        (Datum::Int(1), Op::Lt, Datum::Int(1), 0),
+        (Datum::Int(1), Op::Le, Datum::Int(1), 1),
     ];
     for (lhs, op, rhs, expected) in table {
         let result = apply(op, lhs.clone(), rhs.clone());
@@ -99,12 +99,12 @@ fn binop_comparison_source_table() {
 #[test]
 fn binop_comparison_source_null_table() {
     for op in [
-        BinaryOp::Eq,
-        BinaryOp::Ne,
-        BinaryOp::Lt,
-        BinaryOp::Le,
-        BinaryOp::Gt,
-        BinaryOp::Ge,
+        Op::Eq,
+        Op::Ne,
+        Op::Lt,
+        Op::Le,
+        Op::Gt,
+        Op::Ge,
     ] {
         for rhs in [Datum::Null, Datum::Int(1)] {
             assert_eq!(
@@ -122,69 +122,69 @@ fn binop_comparison_source_null_table() {
 /// 15 Go rows, 15 ported.
 #[test]
 fn binop_logic_source_table() {
-    let table: Vec<(Datum, BinaryOp, Datum, Datum)> = vec![
-        (Datum::Null, BinaryOp::LogicAnd, Datum::Int(1), Datum::Null),
+    let table: Vec<(Datum, Op, Datum, Datum)> = vec![
+        (Datum::Null, Op::LogicAnd, Datum::Int(1), Datum::Null),
         (
             Datum::Null,
-            BinaryOp::LogicAnd,
+            Op::LogicAnd,
             Datum::Int(0),
             Datum::Int(0),
         ),
-        (Datum::Null, BinaryOp::LogicOr, Datum::Int(1), Datum::Int(1)),
-        (Datum::Null, BinaryOp::LogicOr, Datum::Int(0), Datum::Null),
-        (Datum::Null, BinaryOp::LogicXor, Datum::Int(1), Datum::Null),
-        (Datum::Null, BinaryOp::LogicXor, Datum::Int(0), Datum::Null),
+        (Datum::Null, Op::LogicOr, Datum::Int(1), Datum::Int(1)),
+        (Datum::Null, Op::LogicOr, Datum::Int(0), Datum::Null),
+        (Datum::Null, Op::LogicXor, Datum::Int(1), Datum::Null),
+        (Datum::Null, Op::LogicXor, Datum::Int(0), Datum::Null),
         (
             Datum::Int(1),
-            BinaryOp::LogicAnd,
-            Datum::Int(0),
-            Datum::Int(0),
-        ),
-        (
-            Datum::Int(1),
-            BinaryOp::LogicAnd,
-            Datum::Int(1),
-            Datum::Int(1),
-        ),
-        (
-            Datum::Int(1),
-            BinaryOp::LogicOr,
-            Datum::Int(0),
-            Datum::Int(1),
-        ),
-        (
-            Datum::Int(1),
-            BinaryOp::LogicOr,
-            Datum::Int(1),
-            Datum::Int(1),
-        ),
-        (
-            Datum::Int(0),
-            BinaryOp::LogicOr,
+            Op::LogicAnd,
             Datum::Int(0),
             Datum::Int(0),
         ),
         (
             Datum::Int(1),
-            BinaryOp::LogicXor,
+            Op::LogicAnd,
+            Datum::Int(1),
+            Datum::Int(1),
+        ),
+        (
+            Datum::Int(1),
+            Op::LogicOr,
             Datum::Int(0),
             Datum::Int(1),
         ),
         (
             Datum::Int(1),
-            BinaryOp::LogicXor,
+            Op::LogicOr,
+            Datum::Int(1),
+            Datum::Int(1),
+        ),
+        (
+            Datum::Int(0),
+            Op::LogicOr,
+            Datum::Int(0),
+            Datum::Int(0),
+        ),
+        (
+            Datum::Int(1),
+            Op::LogicXor,
+            Datum::Int(0),
+            Datum::Int(1),
+        ),
+        (
+            Datum::Int(1),
+            Op::LogicXor,
             Datum::Int(1),
             Datum::Int(0),
         ),
         (
             Datum::Int(0),
-            BinaryOp::LogicXor,
+            Op::LogicXor,
             Datum::Int(0),
             Datum::Int(0),
         ),
         (
             Datum::Int(0),
-            BinaryOp::LogicXor,
+            Op::LogicXor,
             Datum::Int(1),
             Datum::Int(1),
         ),
@@ -204,45 +204,45 @@ fn binop_logic_source_table() {
 /// plus the NULL propagation rows. 11 Go rows, 11 ported.
 #[test]
 fn binop_bitop_source_table() {
-    let table: Vec<(Datum, BinaryOp, Datum, Datum)> = vec![
+    let table: Vec<(Datum, Op, Datum, Datum)> = vec![
         (
             Datum::Int(1),
-            BinaryOp::BitAnd,
+            Op::BitAnd,
             Datum::Int(1),
             Datum::UInt(1),
         ),
         (
             Datum::Int(1),
-            BinaryOp::BitOr,
+            Op::BitOr,
             Datum::Int(1),
             Datum::UInt(1),
         ),
         (
             Datum::Int(1),
-            BinaryOp::BitXor,
+            Op::BitXor,
             Datum::Int(1),
             Datum::UInt(0),
         ),
         (
             Datum::Int(1),
-            BinaryOp::LeftShift,
+            Op::LeftShift,
             Datum::Int(1),
             Datum::UInt(2),
         ),
         (
             Datum::Int(2),
-            BinaryOp::RightShift,
+            Op::RightShift,
             Datum::Int(1),
             Datum::UInt(1),
         ),
-        (Datum::Null, BinaryOp::BitAnd, Datum::Int(1), Datum::Null),
-        (Datum::Int(1), BinaryOp::BitAnd, Datum::Null, Datum::Null),
-        (Datum::Null, BinaryOp::BitOr, Datum::Int(1), Datum::Null),
-        (Datum::Null, BinaryOp::BitXor, Datum::Int(1), Datum::Null),
-        (Datum::Null, BinaryOp::LeftShift, Datum::Int(1), Datum::Null),
+        (Datum::Null, Op::BitAnd, Datum::Int(1), Datum::Null),
+        (Datum::Int(1), Op::BitAnd, Datum::Null, Datum::Null),
+        (Datum::Null, Op::BitOr, Datum::Int(1), Datum::Null),
+        (Datum::Null, Op::BitXor, Datum::Int(1), Datum::Null),
+        (Datum::Null, Op::LeftShift, Datum::Int(1), Datum::Null),
         (
             Datum::Null,
-            BinaryOp::RightShift,
+            Op::RightShift,
             Datum::Int(1),
             Datum::Null,
         ),
@@ -275,59 +275,59 @@ fn zero_datetime() -> Datum {
 #[test]
 fn binop_numeric_source_table() {
     let dec = |text: &str| Datum::new_decimal(Decimal::from_literal(text));
-    let table: Vec<(Datum, BinaryOp, Datum, Option<f64>)> = vec![
+    let table: Vec<(Datum, Op, Datum, Option<f64>)> = vec![
         // plus
-        (Datum::Int(1), BinaryOp::Plus, Datum::Int(1), Some(2.0)),
-        (Datum::Int(1), BinaryOp::Plus, Datum::UInt(1), Some(2.0)),
+        (Datum::Int(1), Op::Plus, Datum::Int(1), Some(2.0)),
+        (Datum::Int(1), Op::Plus, Datum::UInt(1), Some(2.0)),
         // (1 + '1') and (1 + []byte("1")) are Go rows this engine refuses; see
         // `binop_numeric_source_string_operand_rows` below.
-        (Datum::Int(1), BinaryOp::Plus, dec("1"), Some(2.0)),
-        (Datum::UInt(1), BinaryOp::Plus, Datum::Int(1), Some(2.0)),
-        (Datum::UInt(1), BinaryOp::Plus, Datum::UInt(1), Some(2.0)),
-        (Datum::UInt(1), BinaryOp::Plus, Datum::Int(-1), Some(0.0)),
+        (Datum::Int(1), Op::Plus, dec("1"), Some(2.0)),
+        (Datum::UInt(1), Op::Plus, Datum::Int(1), Some(2.0)),
+        (Datum::UInt(1), Op::Plus, Datum::UInt(1), Some(2.0)),
+        (Datum::UInt(1), Op::Plus, Datum::Int(-1), Some(0.0)),
         (
             Datum::Int(1),
-            BinaryOp::Plus,
+            Op::Plus,
             Datum::BinaryLiteral(BinaryLiteral::from_uint(1, None)),
             Some(2.0),
         ),
         (
             Datum::Int(1),
-            BinaryOp::Plus,
+            Op::Plus,
             Datum::new_enum(MysqlEnum::new("a", 1), Collation::Utf8Mb4Bin),
             Some(2.0),
         ),
         (
             Datum::Int(1),
-            BinaryOp::Plus,
+            Op::Plus,
             Datum::new_set(MysqlSet::new("a", 1), Collation::Utf8Mb4Bin),
             Some(2.0),
         ),
         // minus
-        (Datum::Int(1), BinaryOp::Minus, Datum::Int(1), Some(0.0)),
-        (Datum::Int(1), BinaryOp::Minus, Datum::UInt(1), Some(0.0)),
-        (Datum::Int(1), BinaryOp::Minus, Datum::Real(1.0), Some(0.0)),
-        (Datum::Int(1), BinaryOp::Minus, dec("1"), Some(0.0)),
-        (Datum::UInt(1), BinaryOp::Minus, Datum::Int(1), Some(0.0)),
-        (Datum::UInt(1), BinaryOp::Minus, Datum::UInt(1), Some(0.0)),
-        (dec("1"), BinaryOp::Minus, Datum::Int(1), Some(0.0)),
+        (Datum::Int(1), Op::Minus, Datum::Int(1), Some(0.0)),
+        (Datum::Int(1), Op::Minus, Datum::UInt(1), Some(0.0)),
+        (Datum::Int(1), Op::Minus, Datum::Real(1.0), Some(0.0)),
+        (Datum::Int(1), Op::Minus, dec("1"), Some(0.0)),
+        (Datum::UInt(1), Op::Minus, Datum::Int(1), Some(0.0)),
+        (Datum::UInt(1), Op::Minus, Datum::UInt(1), Some(0.0)),
+        (dec("1"), Op::Minus, Datum::Int(1), Some(0.0)),
         // mul
-        (Datum::Int(1), BinaryOp::Mul, Datum::Int(1), Some(1.0)),
-        (Datum::Int(1), BinaryOp::Mul, Datum::UInt(1), Some(1.0)),
-        (Datum::Int(1), BinaryOp::Mul, Datum::Real(1.0), Some(1.0)),
-        (Datum::Int(1), BinaryOp::Mul, dec("1"), Some(1.0)),
-        (Datum::UInt(1), BinaryOp::Mul, Datum::Int(1), Some(1.0)),
-        (Datum::UInt(1), BinaryOp::Mul, Datum::UInt(1), Some(1.0)),
-        (zero_datetime(), BinaryOp::Mul, Datum::Int(0), Some(0.0)),
+        (Datum::Int(1), Op::Mul, Datum::Int(1), Some(1.0)),
+        (Datum::Int(1), Op::Mul, Datum::UInt(1), Some(1.0)),
+        (Datum::Int(1), Op::Mul, Datum::Real(1.0), Some(1.0)),
+        (Datum::Int(1), Op::Mul, dec("1"), Some(1.0)),
+        (Datum::UInt(1), Op::Mul, Datum::Int(1), Some(1.0)),
+        (Datum::UInt(1), Op::Mul, Datum::UInt(1), Some(1.0)),
+        (zero_datetime(), Op::Mul, Datum::Int(0), Some(0.0)),
         (
             Datum::new_duration(MySqlDuration::from_nanoseconds(0, 0).expect("zero duration")),
-            BinaryOp::Mul,
+            Op::Mul,
             Datum::Int(0),
             Some(0.0),
         ),
         (
             Datum::new_time(Time::current(TimeType::DateTime)),
-            BinaryOp::Mul,
+            Op::Mul,
             Datum::Int(0),
             Some(0.0),
         ),
@@ -337,7 +337,7 @@ fn binop_numeric_source_table() {
                 now.set_fsp(6).expect("fsp 6");
                 now
             }),
-            BinaryOp::Mul,
+            Op::Mul,
             Datum::Int(0),
             Some(0.0),
         ),
@@ -345,45 +345,45 @@ fn binop_numeric_source_table() {
             Datum::new_duration(
                 MySqlDuration::from_nanoseconds(100_000_000, 6).expect("0.1s duration"),
             ),
-            BinaryOp::Mul,
+            Op::Mul,
             Datum::Int(0),
             Some(0.0),
         ),
         // div
-        (Datum::Int(1), BinaryOp::Div, Datum::Real(1.0), Some(1.0)),
-        (Datum::Int(1), BinaryOp::Div, Datum::Real(0.0), None),
-        (Datum::Int(1), BinaryOp::Div, Datum::Int(2), Some(0.5)),
-        (Datum::Int(1), BinaryOp::Div, Datum::Int(0), None),
+        (Datum::Int(1), Op::Div, Datum::Real(1.0), Some(1.0)),
+        (Datum::Int(1), Op::Div, Datum::Real(0.0), None),
+        (Datum::Int(1), Op::Div, Datum::Int(2), Some(0.5)),
+        (Datum::Int(1), Op::Div, Datum::Int(0), None),
         // int div
-        (Datum::Int(1), BinaryOp::IntDiv, Datum::Int(2), Some(0.0)),
-        (Datum::Int(1), BinaryOp::IntDiv, Datum::UInt(2), Some(0.0)),
-        (Datum::Int(1), BinaryOp::IntDiv, Datum::Int(0), None),
-        (Datum::Int(1), BinaryOp::IntDiv, Datum::UInt(0), None),
-        (Datum::UInt(1), BinaryOp::IntDiv, Datum::Int(2), Some(0.0)),
-        (Datum::UInt(1), BinaryOp::IntDiv, Datum::UInt(2), Some(0.0)),
-        (Datum::UInt(1), BinaryOp::IntDiv, Datum::Int(0), None),
-        (Datum::UInt(1), BinaryOp::IntDiv, Datum::UInt(0), None),
+        (Datum::Int(1), Op::IntDiv, Datum::Int(2), Some(0.0)),
+        (Datum::Int(1), Op::IntDiv, Datum::UInt(2), Some(0.0)),
+        (Datum::Int(1), Op::IntDiv, Datum::Int(0), None),
+        (Datum::Int(1), Op::IntDiv, Datum::UInt(0), None),
+        (Datum::UInt(1), Op::IntDiv, Datum::Int(2), Some(0.0)),
+        (Datum::UInt(1), Op::IntDiv, Datum::UInt(2), Some(0.0)),
+        (Datum::UInt(1), Op::IntDiv, Datum::Int(0), None),
+        (Datum::UInt(1), Op::IntDiv, Datum::UInt(0), None),
         (
             Datum::Real(1.0),
-            BinaryOp::IntDiv,
+            Op::IntDiv,
             Datum::Real(2.0),
             Some(0.0),
         ),
         // mod
-        (Datum::Int(10), BinaryOp::Mod, Datum::Int(2), Some(0.0)),
-        (Datum::Int(10), BinaryOp::Mod, Datum::UInt(2), Some(0.0)),
-        (Datum::Int(10), BinaryOp::Mod, Datum::Int(0), None),
-        (Datum::Int(10), BinaryOp::Mod, Datum::UInt(0), None),
-        (Datum::Int(-10), BinaryOp::Mod, Datum::UInt(2), Some(0.0)),
-        (Datum::UInt(10), BinaryOp::Mod, Datum::Int(2), Some(0.0)),
-        (Datum::UInt(10), BinaryOp::Mod, Datum::UInt(2), Some(0.0)),
-        (Datum::UInt(10), BinaryOp::Mod, Datum::Int(0), None),
-        (Datum::UInt(10), BinaryOp::Mod, Datum::UInt(0), None),
-        (Datum::UInt(10), BinaryOp::Mod, Datum::Int(-2), Some(0.0)),
-        (Datum::Real(10.0), BinaryOp::Mod, Datum::Int(2), Some(0.0)),
-        (Datum::Real(10.0), BinaryOp::Mod, Datum::Int(0), None),
-        (dec("10"), BinaryOp::Mod, Datum::Int(2), Some(0.0)),
-        (dec("10"), BinaryOp::Mod, Datum::Int(0), None),
+        (Datum::Int(10), Op::Mod, Datum::Int(2), Some(0.0)),
+        (Datum::Int(10), Op::Mod, Datum::UInt(2), Some(0.0)),
+        (Datum::Int(10), Op::Mod, Datum::Int(0), None),
+        (Datum::Int(10), Op::Mod, Datum::UInt(0), None),
+        (Datum::Int(-10), Op::Mod, Datum::UInt(2), Some(0.0)),
+        (Datum::UInt(10), Op::Mod, Datum::Int(2), Some(0.0)),
+        (Datum::UInt(10), Op::Mod, Datum::UInt(2), Some(0.0)),
+        (Datum::UInt(10), Op::Mod, Datum::Int(0), None),
+        (Datum::UInt(10), Op::Mod, Datum::UInt(0), None),
+        (Datum::UInt(10), Op::Mod, Datum::Int(-2), Some(0.0)),
+        (Datum::Real(10.0), Op::Mod, Datum::Int(2), Some(0.0)),
+        (Datum::Real(10.0), Op::Mod, Datum::Int(0), None),
+        (dec("10"), Op::Mod, Datum::Int(2), Some(0.0)),
+        (dec("10"), Op::Mod, Datum::Int(0), None),
     ];
     for (lhs, op, rhs, expected) in table {
         let result = apply(op, lhs.clone(), rhs.clone());
@@ -411,24 +411,24 @@ fn binop_numeric_source_table() {
 /// `tidb-session/src/tests_core.rs` `division_by_zero`.
 #[test]
 fn binop_numeric_source_zero_divisor_table() {
-    let table: Vec<(Datum, BinaryOp, Datum)> = vec![
+    let table: Vec<(Datum, Op, Datum)> = vec![
         // div
-        (Datum::Int(1), BinaryOp::Div, Datum::Real(0.0)),
-        (Datum::Int(1), BinaryOp::Div, Datum::Int(0)),
+        (Datum::Int(1), Op::Div, Datum::Real(0.0)),
+        (Datum::Int(1), Op::Div, Datum::Int(0)),
         // int div
-        (Datum::Int(1), BinaryOp::IntDiv, Datum::Int(0)),
-        (Datum::Int(1), BinaryOp::IntDiv, Datum::UInt(0)),
-        (Datum::UInt(1), BinaryOp::IntDiv, Datum::Int(0)),
-        (Datum::UInt(1), BinaryOp::IntDiv, Datum::UInt(0)),
+        (Datum::Int(1), Op::IntDiv, Datum::Int(0)),
+        (Datum::Int(1), Op::IntDiv, Datum::UInt(0)),
+        (Datum::UInt(1), Op::IntDiv, Datum::Int(0)),
+        (Datum::UInt(1), Op::IntDiv, Datum::UInt(0)),
         // mod
-        (Datum::Int(10), BinaryOp::Mod, Datum::Int(0)),
-        (Datum::Int(10), BinaryOp::Mod, Datum::UInt(0)),
-        (Datum::UInt(10), BinaryOp::Mod, Datum::Int(0)),
-        (Datum::UInt(10), BinaryOp::Mod, Datum::UInt(0)),
-        (Datum::Real(10.0), BinaryOp::Mod, Datum::Int(0)),
+        (Datum::Int(10), Op::Mod, Datum::Int(0)),
+        (Datum::Int(10), Op::Mod, Datum::UInt(0)),
+        (Datum::UInt(10), Op::Mod, Datum::Int(0)),
+        (Datum::UInt(10), Op::Mod, Datum::UInt(0)),
+        (Datum::Real(10.0), Op::Mod, Datum::Int(0)),
         (
             Datum::new_decimal(Decimal::from_literal("10")),
-            BinaryOp::Mod,
+            Op::Mod,
             Datum::Int(0),
         ),
     ];
@@ -457,7 +457,7 @@ fn binop_numeric_source_zero_divisor_table() {
 fn binop_numeric_source_string_operand_rows() {
     // Go: 1 + '1' is 2, via the ETReal cast of the string.
     assert_eq!(
-        apply(BinaryOp::Plus, Datum::Int(1), Datum::new_string_datum("1"))
+        apply(Op::Plus, Datum::Int(1), Datum::new_string_datum("1"))
             .to_f64()
             .expect("numeric result")
             .value,
@@ -467,13 +467,13 @@ fn binop_numeric_source_string_operand_rows() {
     for (lhs, op, rhs, want) in [
         (
             Datum::Int(1),
-            BinaryOp::Plus,
+            Op::Plus,
             Datum::Bytes(b"1".to_vec()),
             2.0,
         ),
         (
             Datum::new_string_datum("1"),
-            BinaryOp::Minus,
+            Op::Minus,
             Datum::Bytes(b"1".to_vec()),
             0.0,
         ),
@@ -520,35 +520,35 @@ fn temporal_operand_takes_gos_numeric_context() {
 
     // fsp 0 -> Go's ETInt.
     assert_eq!(
-        apply(BinaryOp::Mul, datetime.clone(), Datum::Int(0)),
+        apply(Op::Mul, datetime.clone(), Datum::Int(0)),
         Datum::Int(0)
     );
     assert_eq!(
-        apply(BinaryOp::Plus, datetime.clone(), Datum::Int(0)),
+        apply(Op::Plus, datetime.clone(), Datum::Int(0)),
         Datum::Int(20_200_102_030_405)
     );
     assert_eq!(
-        apply(BinaryOp::Mul, datetime.clone(), Datum::Int(1)),
+        apply(Op::Mul, datetime.clone(), Datum::Int(1)),
         Datum::Int(20_200_102_030_405)
     );
     assert_eq!(
-        apply(BinaryOp::IntDiv, datetime.clone(), Datum::Int(1)),
+        apply(Op::IntDiv, datetime.clone(), Datum::Int(1)),
         Datum::Int(20_200_102_030_405)
     );
     assert_eq!(
-        apply(BinaryOp::Mod, datetime.clone(), Datum::Int(2)),
+        apply(Op::Mod, datetime.clone(), Datum::Int(2)),
         Datum::Int(1)
     );
     assert_eq!(
-        apply(BinaryOp::Plus, date.clone(), Datum::Int(0)),
+        apply(Op::Plus, date.clone(), Datum::Int(0)),
         Datum::Int(20_200_102)
     );
     assert_eq!(
-        apply(BinaryOp::Mul, time.clone(), Datum::Int(0)),
+        apply(Op::Mul, time.clone(), Datum::Int(0)),
         Datum::Int(0)
     );
     assert_eq!(
-        apply(BinaryOp::Plus, time.clone(), Datum::Int(0)),
+        apply(Op::Plus, time.clone(), Datum::Int(0)),
         Datum::Int(10_000)
     );
 
@@ -562,11 +562,11 @@ fn temporal_operand_takes_gos_numeric_context() {
 
     // A `TIME` comparison, which took the same panicking path.
     assert_eq!(
-        apply(BinaryOp::Eq, time.clone(), time.clone()),
+        apply(Op::Eq, time.clone(), time.clone()),
         Datum::Int(1)
     );
     assert_eq!(
-        apply(BinaryOp::Lt, time.clone(), time.clone()),
+        apply(Op::Lt, time.clone(), time.clone()),
         Datum::Int(0)
     );
     // Against a STRING this tier compares as TEXT, because
@@ -586,29 +586,29 @@ fn temporal_operand_takes_gos_numeric_context() {
     // select t = 'xyz'     from tt         NULL  and only there does 1292 fire
     // ```
     assert_eq!(
-        apply(BinaryOp::Eq, time.clone(), Datum::new_string_datum("1:00:00")),
+        apply(Op::Eq, time.clone(), Datum::new_string_datum("1:00:00")),
         Datum::Int(0)
     );
     assert_eq!(
-        apply(BinaryOp::Eq, time.clone(), Datum::new_string_datum("01:00:00")),
+        apply(Op::Eq, time.clone(), Datum::new_string_datum("01:00:00")),
         Datum::Int(1)
     );
     assert_eq!(
-        apply(BinaryOp::Gt, time.clone(), Datum::new_string_datum("00:30:00")),
+        apply(Op::Gt, time.clone(), Datum::new_string_datum("00:30:00")),
         Datum::Int(1)
     );
     assert_eq!(
-        apply(BinaryOp::Eq, time.clone(), Datum::Int(10_000)),
+        apply(Op::Eq, time.clone(), Datum::Int(10_000)),
         Datum::Int(1)
     );
     // An unparseable literal is FALSE here, not NULL: the 1292-and-NULL path
     // belongs to the duration domain, which a column-less pair never enters.
     assert_eq!(
-        apply(BinaryOp::NullEq, time.clone(), Datum::new_string_datum("xyz")),
+        apply(Op::NullEq, time.clone(), Datum::new_string_datum("xyz")),
         Datum::Int(0)
     );
     assert_eq!(
-        apply(BinaryOp::Eq, time, Datum::new_string_datum("zzz")),
+        apply(Op::Eq, time, Datum::new_string_datum("zzz")),
         Datum::Int(0)
     );
 }

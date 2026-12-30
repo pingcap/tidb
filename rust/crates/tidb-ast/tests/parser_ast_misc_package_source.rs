@@ -15,7 +15,7 @@
 //! Behavioral tests retained from the Go source inventory.
 
 use tidb_ast::{
-    AdminStmt, AnalyzeTableStmt, BeginStmt, BinaryOp, BrieKind, BrieOption,
+    AdminStmt, AnalyzeTableStmt, BeginStmt, Op, BrieKind, BrieOption,
     BrieOptionValue, BrieStmt, CompactReplicaKind, CompletionType, DdlStmt, DropStatsStmt,
     Expr, FlushStmt, FlushStmtType, GrantLevel,
     GrantStmt, Hint, HintKind, HintTable, JoinNode, KillStmt, KillTarget,
@@ -1212,7 +1212,7 @@ struct BinaryGtAHundred;
 impl BinaryGtAHundred {
     /// `a > 10`.
     fn expr() -> Expr {
-        Expr::Binary(BinaryOp::Gt, Box::new(column(&["a"])), Box::new(int("10")))
+        Expr::Binary(Op::Gt, Box::new(column(&["a"])), Box::new(int("10")))
     }
 }
 

@@ -894,7 +894,7 @@ mod tests {
                 table: Some(crate::name_path(["parent"])),
                 parts: Some(vec![IndexPart::Expr {
                     expr: Expr::Binary(
-                        crate::BinaryOp::Plus,
+                        crate::Op::Plus,
                         Box::new(Expr::Column(crate::name_path(["id"]))),
                         Box::new(Expr::Int("1".into())),
                     ),

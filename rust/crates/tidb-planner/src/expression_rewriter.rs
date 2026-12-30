@@ -543,44 +543,6 @@ pub enum ScalarSubqueryOutcome {
     },
 }
 
-/// The already-rewritten pieces of `ast.CompareSubqueryExpr` that
-/// [`ExpressionRewriter::handle_compare_subquery`] needs; the AST walk that
-/// produces them is a boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CompareOp {
-    /// Go `opcode.EQ`.
-    Eq,
-    /// Go `opcode.NE`.
-    Ne,
-    /// Go `opcode.NullEQ`.
-    NullEq,
-    /// Go `opcode.LT`.
-    Lt,
-    /// Go `opcode.LE`.
-    Le,
-    /// Go `opcode.GT`.
-    Gt,
-    /// Go `opcode.GE`.
-    Ge,
-}
-
-impl CompareOp {
-    /// Go `opcode.Op.String()`, which is the function name
-    /// `handleOtherComparableSubq` builds the comparison with.
-    #[must_use]
-    pub const fn func_name(self) -> &'static str {
-        match self {
-            Self::Eq => "eq",
-            Self::Ne => "ne",
-            Self::NullEq => "nulleq",
-            Self::Lt => "lt",
-            Self::Le => "le",
-            Self::Gt => "gt",
-            Self::Ge => "ge",
-        }
-    }
-}
-
 impl<C: Columns> Drop for ExpressionRewriter<'_, C> {
     /// Go `StatementContext.SetHintWarning`: each hint warning the rewrite raised --
     /// `NO_DECORRELATE()` inapplicable or in conflict with
@@ -688,13 +650,13 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         &self,
         l: &Expression,
         r: &Expression,
-        op: tidb_ast::BinaryOp,
+        op: tidb_ast::Op,
     ) -> Result<Expression, RewriteError> {
         leave::construct_binary_op_function(
             l,
             r,
             op,
-            &|op, left, right| self.new_function(tidb_expr::scalar_function::binary_op_name(op), tiny(), vec![left, right]),
+            &|op, left, right| self.new_function(op.name(), tiny(), vec![left, right]),
             &|conditions, name| {
                 if name == "and" { compose_cnf_condition(conditions) } else { compose_dnf_condition(conditions) }
                     .expect("a row comparison has at least one pair")
@@ -1031,7 +993,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 }
             }
         }
-        let condition = self.construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Eq)?;
+        let condition = self.construct_binary_op_function(&l, &r, tidb_ast::Op::Eq)?;
         let as_scalar = self.as_scalar;
         self.build_semi_apply(
             outer,
@@ -1081,7 +1043,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         outer: LogicalPlan,
         lexpr: &Expression,
         mut np: LogicalPlan,
-        op: CompareOp,
+        op: tidb_ast::Op,
         all: bool,
         hint_flags: u64,
     ) -> Result<LogicalPlan, RewriteError> {
@@ -1098,7 +1060,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         );
 
         // Go: only `(a,b,c) = any (...)` and `(a,b,c) != all (...)` may be rows.
-        let can_multi_col = (!all && op == CompareOp::Eq) || (all && op == CompareOp::Ne);
+        let can_multi_col = (!all && op == tidb_ast::Op::Eq) || (all && op == tidb_ast::Op::Ne);
         let l_len = get_row_len(lexpr);
         if !can_multi_col && (l_len != 1 || np_schema.len() != 1) {
             return Err(RewriteError::Eval(tidb_exprctx::EvalError::OperandColumns(1)));
@@ -1111,15 +1073,15 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let rexpr = self.row_of_schema(&np_schema)?;
         // Go: "Lexpr cannot compare with rexpr by different collate".
         tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
-            op.func_name(),
+            op.name(),
             tidb_datatype::EvalType::Int,
             &[lexpr.clone(), rexpr.clone()],
         )
         .map_err(RewriteError::Eval)?;
 
         let mut plan = match op {
-            CompareOp::Eq if all => self.handle_eq_all(outer, lexpr, &rexpr, np, no_decorrelate)?,
-            CompareOp::Eq => {
+            tidb_ast::Op::Eq if all => self.handle_eq_all(outer, lexpr, &rexpr, np, no_decorrelate)?,
+            tidb_ast::Op::Eq => {
                 // `a = any(subq)` is `a in (subq)`.
                 self.as_scalar = true;
                 self.build_semi_apply_from_equal_subq(
@@ -1131,7 +1093,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                     no_decorrelate,
                 )?
             }
-            CompareOp::Ne if all => {
+            tidb_ast::Op::Ne if all => {
                 // `a != all(subq)` is `a not in (subq)`.
                 self.as_scalar = true;
                 self.build_semi_apply_from_equal_subq(
@@ -1143,19 +1105,19 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                     no_decorrelate,
                 )?
             }
-            CompareOp::Ne => self.handle_ne_any(outer, lexpr, &rexpr, np, no_decorrelate)?,
-            CompareOp::NullEq => return Err(RewriteError::NullEqQuantifierUnsupported),
+            tidb_ast::Op::Ne => self.handle_ne_any(outer, lexpr, &rexpr, np, no_decorrelate)?,
+            tidb_ast::Op::NullEq => return Err(RewriteError::NullEqQuantifierUnsupported),
             _ => {
                 // Go: `< all` and `> any` need MIN; `> all` and `< any` need MAX.
-                let use_min = (matches!(op, CompareOp::Lt | CompareOp::Le) && all)
-                    || (matches!(op, CompareOp::Gt | CompareOp::Ge) && !all);
+                let use_min = (matches!(op, tidb_ast::Op::Lt | tidb_ast::Op::Le) && all)
+                    || (matches!(op, tidb_ast::Op::Gt | tidb_ast::Op::Ge) && !all);
                 self.handle_other_comparable_subq(
                     outer,
                     lexpr,
                     &rexpr,
                     np,
                     use_min,
-                    op.func_name(),
+                    op.name(),
                     all,
                     no_decorrelate,
                 )?
@@ -1751,7 +1713,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 lhs = set_expr_column_in_operand(lhs);
                 rhs = mark_in_operand_expr(rhs);
             }
-            on_conds.push(self.construct_binary_op_function(&lhs, &rhs, tidb_ast::BinaryOp::Eq)?);
+            on_conds.push(self.construct_binary_op_function(&lhs, &rhs, tidb_ast::Op::Eq)?);
         }
         Ok(on_conds)
     }

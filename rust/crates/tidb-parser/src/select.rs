@@ -75,7 +75,7 @@ use tidb_lexer::kw;
 use tidb_ast::{
     Cte, Expr, Join, JoinNode, JoinType, Limit,
     OrderItem, QueryStmt, SampleMethod, SampleUnit, SelectField, SelectStatementKind, SelectStmt,
-    SetOp, SetOprStmt, SetOprTerm, SetOprTermBody, TableRef, TableSample, UnaryOp, WindowDef,
+    SetOp, SetOprStmt, SetOprTerm, SetOprTermBody, TableRef, TableSample, Op, WindowDef,
     WithClause,
 };
 use tidb_lexer::TokenKind;
@@ -982,7 +982,7 @@ fn non_empty_alias(name: tidb_ast::Name) -> Option<tidb_ast::Name> {
 
 fn is_string_value_literal(expr: &Expr) -> bool {
     let mut inner = expr;
-    while let Expr::Paren(next) | Expr::Unary(UnaryOp::Plus, next) = inner {
+    while let Expr::Paren(next) | Expr::Unary(Op::Plus, next) = inner {
         inner = next;
     }
     matches!(inner, Expr::String(_))

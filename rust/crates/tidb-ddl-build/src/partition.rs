@@ -1338,17 +1338,17 @@ fn check_partition_expr_allowed(
         Expr::Paren(inner) => check_partition_expr_allowed(inner, table),
         Expr::Extract { value, .. } => check_partition_expr_allowed(value, table),
         // Go `AllowedPartition4UnaryOpMap`.
-        Expr::Unary(tidb_ast::UnaryOp::Plus | tidb_ast::UnaryOp::Minus, inner) => {
+        Expr::Unary(tidb_ast::Op::Plus | tidb_ast::Op::Minus, inner) => {
             no_timestamp_args(&[inner.as_ref()])?;
             check_partition_expr_allowed(inner, table)
         }
         // Go `AllowedPartition4BinaryOpMap`.
         Expr::Binary(
-            tidb_ast::BinaryOp::Plus
-            | tidb_ast::BinaryOp::Minus
-            | tidb_ast::BinaryOp::Mul
-            | tidb_ast::BinaryOp::IntDiv
-            | tidb_ast::BinaryOp::Mod,
+            tidb_ast::Op::Plus
+            | tidb_ast::Op::Minus
+            | tidb_ast::Op::Mul
+            | tidb_ast::Op::IntDiv
+            | tidb_ast::Op::Mod,
             left,
             right,
         ) => {

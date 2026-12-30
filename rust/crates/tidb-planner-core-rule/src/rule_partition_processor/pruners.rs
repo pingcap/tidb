@@ -2115,13 +2115,7 @@ fn go_sort_search(n: usize, mut predicate: impl FnMut(usize) -> bool) -> usize {
 
 /// Go `opposite`: the comparison with its operands exchanged.
 fn opposite(op: &str) -> &str {
-    match op {
-        "lt" => "gt",
-        "gt" => "lt",
-        "le" => "ge",
-        "ge" => "le",
-        same => same,
-    }
+    tidb_expr::builtin_compare::symmetric_op(op).unwrap_or(op)
 }
 
 /// Go `partitionRangePruner`, with the walk over a condition that both of its

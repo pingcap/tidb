@@ -579,14 +579,9 @@ impl ExtractHelper {
                 continue;
             };
             if !col_on_left {
-                fn_name = match fn_name.as_str() {
-                    "gt" => "lt",
-                    "ge" => "le",
-                    "lt" => "gt",
-                    "le" => "ge",
-                    other => other,
+                if let Some(symmetric) = tidb_expr::builtin_compare::symmetric_op(&fn_name) {
+                    fn_name = symmetric.to_owned();
                 }
-                .to_owned();
             }
             let Some(timestamp) = datum_to_unix_nanos(ctx, &datums[0], timezone, conservative_time_range) else {
                 remained.push(expr);

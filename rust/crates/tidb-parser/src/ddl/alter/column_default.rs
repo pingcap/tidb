@@ -14,7 +14,7 @@
 
 //! Go `HandParser.parseAlterAlter`'s ALTER-column-default branch.
 
-use tidb_ast::{AlterColumnDefault, AlterTableAction, Expr, UnaryOp};
+use tidb_ast::{AlterColumnDefault, AlterTableAction, Expr, Op};
 use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
@@ -86,9 +86,9 @@ pub(crate) fn starts_signed_literal(parser: &Parser, n: usize) -> bool {
 pub(crate) fn parse_signed_literal(parser: &mut Parser) -> PResult<Expr> {
     if parser.is_op("+") || parser.is_op("-") {
         let operator = if parser.is_op("+") {
-            UnaryOp::Plus
+            Op::Plus
         } else {
-            UnaryOp::Minus
+            Op::Minus
         };
         parser.bump();
         if !matches!(
@@ -134,7 +134,7 @@ fn is_signed_literal(expression: &Expr) -> bool {
             | Expr::Bool(_)
     ) || matches!(
         expression,
-        Expr::Unary(UnaryOp::Plus | UnaryOp::Minus, value)
+        Expr::Unary(Op::Plus | Op::Minus, value)
             if matches!(**value, Expr::Int(_) | Expr::Decimal(_) | Expr::Float(_))
     )
 }

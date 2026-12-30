@@ -777,7 +777,7 @@ fn was_written_as_literal(field: &SelectField) -> bool {
         return false;
     };
     let mut inner = expr;
-    while let Expr::Paren(next) | Expr::Unary(crate::UnaryOp::Plus, next) = inner {
+    while let Expr::Paren(next) | Expr::Unary(crate::Op::Plus, next) = inner {
         inner = next;
     }
     inner.is_value_expr()

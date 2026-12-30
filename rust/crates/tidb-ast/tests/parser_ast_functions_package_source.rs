@@ -183,7 +183,7 @@ fn func_call_expr_restore() {
         (
             func(
                 "ABS",
-                vec![Expr::Unary(tidb_ast::UnaryOp::Minus, Box::new(int("1024")))],
+                vec![Expr::Unary(tidb_ast::Op::Minus, Box::new(int("1024")))],
             ),
             "ABS(-1024)",
         ),

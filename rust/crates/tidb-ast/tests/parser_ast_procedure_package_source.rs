@@ -15,7 +15,7 @@
 //! Behavioral tests retained from the Go source inventory.
 
 use tidb_ast::{
-    AdminStmt, BinaryOp, ColumnType, ColumnTypeArg, CreateProcedureStmt, Expr,
+    AdminStmt, Op, ColumnType, ColumnTypeArg, CreateProcedureStmt, Expr,
     NodeBox, ProcedureDeclaration, ProcedureHandlerAction, ProcedureHandlerCondition,
     ProcedureParameter, ProcedureParameterMode, ProcedureStatement, ProcedureWhen,
     QueryStmt, SelectField, SelectStatementKind, SelectStmt, SessionStmt, SetStmt, Stmt,
@@ -34,7 +34,7 @@ fn int(value: &str) -> Expr {
     Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
 }
 
-fn binary(op: BinaryOp, l: Expr, r: Expr) -> Expr {
+fn binary(op: Op, l: Expr, r: Expr) -> Expr {
     Expr::Binary(op, Box::new(l), Box::new(r))
 }
 
@@ -379,7 +379,7 @@ fn procedure_restore() {
         (
             create_procedure(
                 vec![parameter(ProcedureParameterMode::In, "id", ty("INT", "11"))],
-                while_set_and_select(binary(BinaryOp::Lt, column(&["id"]), int("10"))),
+                while_set_and_select(binary(Op::Lt, column(&["id"]), int("10"))),
             ),
             "CREATE PROCEDURE `proc_2`( IN `id` INT(11)) BEGIN WHILE `id`<10 DO SET @@SESSION.`id`=`id`+1;SELECT 1;END WHILE; END",
         ),
@@ -479,7 +479,7 @@ fn procedure_restore() {
                 searched_case(
                     vec![
                         (eq_id_one(), vec![select_expr(int("1"))]),
-                        (binary(BinaryOp::Eq, column(&["id"]), int("2")), vec![select_expr(int("2"))]),
+                        (binary(Op::Eq, column(&["id"]), int("2")), vec![select_expr(int("2"))]),
                     ],
                     Vec::new(),
                 ),
@@ -492,7 +492,7 @@ fn procedure_restore() {
                 searched_case(
                     vec![
                         (eq_id_one(), vec![select_expr(int("1"))]),
-                        (binary(BinaryOp::Eq, column(&["id"]), int("2")), vec![select_expr(int("2"))]),
+                        (binary(Op::Eq, column(&["id"]), int("2")), vec![select_expr(int("2"))]),
                     ],
                     vec![select_expr(int("3"))],
                 ),
@@ -535,15 +535,15 @@ fn func_from_unixtime() -> Expr {
 }
 
 fn greater_i_one() -> Expr {
-    binary(BinaryOp::Gt, column(&["i"]), int("1"))
+    binary(Op::Gt, column(&["i"]), int("1"))
 }
 
 fn eq_i_three() -> Expr {
-    binary(BinaryOp::Eq, column(&["i"]), int("3"))
+    binary(Op::Eq, column(&["i"]), int("3"))
 }
 
 fn eq_id_one() -> Expr {
-    binary(BinaryOp::Eq, column(&["id"]), int("1"))
+    binary(Op::Eq, column(&["id"]), int("1"))
 }
 
 fn decimal_type(flen: u32, scale: u32) -> ColumnType {
@@ -565,7 +565,7 @@ fn set_session_id_plus_one() -> ProcedureStatement {
     let stmt = Stmt::Session(NodeBox::new(SessionStmt::Set(Box::new(SetStmt {
         variables: vec![VariableAssignment::system(
             "id",
-            binary(BinaryOp::Plus, column(&["id"]), int("1")),
+            binary(Op::Plus, column(&["id"]), int("1")),
         )],
     }))));
     ProcedureStatement::Sql(Box::new(stmt))
@@ -672,7 +672,7 @@ fn labeled_while_block() -> ProcedureStatement {
                 action: ProcedureHandlerAction::Continue,
                 conditions: vec![ProcedureHandlerCondition::SqlState("ssss".to_string())],
                 body: Box::new(while_loop(binary(
-                    BinaryOp::Lt,
+                    Op::Lt,
                     column(&["id"]),
                     int("10"),
                 ))),
@@ -744,7 +744,7 @@ fn labeled_nested_while_end_label() -> ProcedureStatement {
         statements: vec![ProcedureStatement::Label {
             name: "labelname".to_string(),
             statement: Box::new(ProcedureStatement::While {
-                condition: binary(BinaryOp::Lt, column(&["id"]), int("10")),
+                condition: binary(Op::Lt, column(&["id"]), int("10")),
                 body: vec![set_session_id_plus_one(), select_expr(int("1"))],
             }),
         }],
@@ -758,7 +758,7 @@ fn labeled_repeat() -> ProcedureStatement {
             name: "labelname".to_string(),
             statement: Box::new(ProcedureStatement::Repeat {
                 body: vec![set_session_id_plus_one(), select_expr(int("1"))],
-                condition: binary(BinaryOp::Lt, column(&["id"]), int("10")),
+                condition: binary(Op::Lt, column(&["id"]), int("10")),
             }),
         }],
     }

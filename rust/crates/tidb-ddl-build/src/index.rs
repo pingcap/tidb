@@ -201,18 +201,18 @@ fn check_index_condition(
         tidb_ast::Expr::Binary(op, left, right) => {
             if !matches!(
                 op,
-                tidb_ast::BinaryOp::Eq
-                    | tidb_ast::BinaryOp::Ne
-                    | tidb_ast::BinaryOp::Gt
-                    | tidb_ast::BinaryOp::Lt
-                    | tidb_ast::BinaryOp::Ge
-                    | tidb_ast::BinaryOp::Le
+                tidb_ast::Op::Eq
+                    | tidb_ast::Op::Ne
+                    | tidb_ast::Op::Gt
+                    | tidb_ast::Op::Lt
+                    | tidb_ast::Op::Ge
+                    | tidb_ast::Op::Le
             ) {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
                         .gen_with_stack_by_args(&[(format!(
                             "binary operation {} is not supported",
-                            op.opcode().name()
+                            op.name()
                         ))
                         .into()]),
                 ));

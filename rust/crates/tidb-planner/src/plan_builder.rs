@@ -225,7 +225,7 @@ use tidb_exprctx::EvalError;
 
 use tidb_planner_core_base::ColumnIdAllocator;
 use crate::expression_rewriter::{
-    ClauseCode, CompareOp, ExprRewriterPlanCtx, ExpressionRewriter,
+    ClauseCode, ExprRewriterPlanCtx, ExpressionRewriter,
     RewriteError, RewriterEnv, RewriterHints, RewriterSessionFlags,
     SubQueryCtx,
 };
@@ -1223,10 +1223,10 @@ impl tidb_expr::column_resolver::MatchAgainstPlanCtx for PlanScopeResolver<'_> {
 /// a parenthesis, an AND, an OR or a NOT (Go `inDirectMatchBooleanContext`).
 fn direct_match_nodes(expr: &Expr, nodes: &mut Vec<*const Expr>) {
     match expr {
-        Expr::Paren(inner) | Expr::Unary(tidb_ast::UnaryOp::Not | tidb_ast::UnaryOp::NotKeyword, inner) => {
+        Expr::Paren(inner) | Expr::Unary(tidb_ast::Op::NotSymbol | tidb_ast::Op::NotKeyword, inner) => {
             direct_match_nodes(inner, nodes);
         }
-        Expr::Binary(tidb_ast::BinaryOp::LogicAnd | tidb_ast::BinaryOp::LogicOr, lhs, rhs) => {
+        Expr::Binary(tidb_ast::Op::LogicAnd | tidb_ast::Op::LogicOr, lhs, rhs) => {
             direct_match_nodes(lhs, nodes);
             direct_match_nodes(rhs, nodes);
         }
@@ -4114,7 +4114,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             while let Some(expr) = stack.pop() {
                 match expr {
                     Expr::Paren(inner) => stack.push(inner),
-                    Expr::Binary(tidb_ast::BinaryOp::LogicAnd, left, right) => {
+                    Expr::Binary(tidb_ast::Op::LogicAnd, left, right) => {
                         stack.push(right);
                         stack.push(left);
                     }
@@ -5400,22 +5400,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             plan = self.build_final_projection_with_masking(plan, old_len, None)?;
         }
         Ok((plan, self.get_opt_flag()))
-    }
-}
-
-/// The `CompareOp` a quantified comparison's `ast.BinaryOp` names, or `None`
-/// for an operator Go refuses. Shared by the filter and projection subquery
-/// lowering.
-fn compare_op_from_binary(op: tidb_ast::BinaryOp) -> Option<CompareOp> {
-    match op {
-        tidb_ast::BinaryOp::Eq => Some(CompareOp::Eq),
-        tidb_ast::BinaryOp::NullEq => Some(CompareOp::NullEq),
-        tidb_ast::BinaryOp::Ge => Some(CompareOp::Ge),
-        tidb_ast::BinaryOp::Gt => Some(CompareOp::Gt),
-        tidb_ast::BinaryOp::Le => Some(CompareOp::Le),
-        tidb_ast::BinaryOp::Lt => Some(CompareOp::Lt),
-        tidb_ast::BinaryOp::Ne => Some(CompareOp::Ne),
-        _ => None,
     }
 }
 

@@ -1224,7 +1224,7 @@ fn and_mv_where(sctx: Parse<'_>, sel: &mut SelectStmt, mv_sel: &SelectStmt) -> R
     };
     let mv_where = strip_column_qualifier(&clone_expr_by_restore(sctx, mv_where)?);
     sel.where_clause = Some(match sel.where_clause.take() {
-        Some(own) => Expr::Binary(tidb_ast::BinaryOp::LogicAnd, Box::new(own), Box::new(mv_where)),
+        Some(own) => Expr::Binary(tidb_ast::Op::LogicAnd, Box::new(own), Box::new(mv_where)),
         None => mv_where,
     });
     Ok(())
@@ -2045,14 +2045,6 @@ pub fn split_mlog_commit_ts_filter_selectivity(
     Some((remaining, selectivity))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BoundOp {
-    Gt,
-    Ge,
-    Lt,
-    Le,
-}
-
 /// Go master `mlogCommitTSFilterWindow`.
 #[derive(Default)]
 struct MLogCommitTSFilterWindow {
@@ -2074,13 +2066,10 @@ impl MLogCommitTSFilterWindow {
         let tidb_expr::expression::Expression::ScalarFunction(sf) = expr else {
             return false;
         };
-        let op = match sf.func_name.lowercase() {
-            "gt" => BoundOp::Gt,
-            "ge" => BoundOp::Ge,
-            "lt" => BoundOp::Lt,
-            "le" => BoundOp::Le,
-            _ => return false,
-        };
+        let op = sf.func_name.lowercase();
+        if !matches!(op, "gt" | "ge" | "lt" | "le") {
+            return false;
+        }
         let [left, right] = sf.get_args() else {
             return false;
         };
@@ -2091,34 +2080,35 @@ impl MLogCommitTSFilterWindow {
         // interval as (lower, upper]. Normalize an inclusive SQL lower bound to the
         // preceding millisecond. Retained lower bounds, including the UpdateTS
         // fallback, must not be adjusted here.
-        if op == BoundOp::Ge {
+        if op == "ge" {
             value = normalize_mlog_commit_ts_inclusive_lower(value);
         }
         match op {
-            BoundOp::Gt | BoundOp::Ge => {
+            "gt" | "ge" => {
                 if self.lower_tso.is_none_or(|lower| value > lower) {
                     self.lower_tso = Some(value);
                 }
             }
-            BoundOp::Lt | BoundOp::Le => {
+            "lt" | "le" => {
                 if self.upper_tso.is_none_or(|upper| value < upper) {
                     self.upper_tso = Some(value);
                 }
             }
+            _ => return false,
         }
         true
     }
 }
 
 /// Go master `extractMLogCommitTSFilterBound`.
-fn extract_mlog_commit_ts_filter_bound(
+fn extract_mlog_commit_ts_filter_bound<'a>(
     eval: &dyn tidb_exprctx::Columns,
     commit_ts_col: &tidb_expr::column::Column,
-    op: BoundOp,
+    op: &'a str,
     left: &tidb_expr::expression::Expression,
     right: &tidb_expr::expression::Expression,
-) -> Option<(BoundOp, u64)> {
-    use tidb_expr::expression::Expression;
+) -> Option<(&'a str, u64)> {
+    use tidb_expr::{builtin_compare::symmetric_op, expression::Expression};
     let constant = |expr| match tidb_expr::expr_util::predicates::get_uint64_from_constant(expr, eval) {
         Some((value, false)) => Some(value),
         _ => None,
@@ -2128,13 +2118,7 @@ fn extract_mlog_commit_ts_filter_bound(
     }
     if matches!(right, Expression::Column(_)) && commit_ts_col.equal_column(right) {
         let value = constant(left)?;
-        let flipped = match op {
-            BoundOp::Gt => BoundOp::Lt,
-            BoundOp::Ge => BoundOp::Le,
-            BoundOp::Lt => BoundOp::Gt,
-            BoundOp::Le => BoundOp::Ge,
-        };
-        return Some((flipped, value));
+        return Some((symmetric_op(op)?, value));
     }
     None
 }
@@ -2194,7 +2178,7 @@ fn estimate_mlog_commit_ts_selectivity(
 mod mlog_commit_ts_stats_tests {
     use super::{
         estimate_mlog_commit_ts_selectivity, extract_mlog_commit_ts_filter_bound, normalize_mlog_commit_ts_inclusive_lower,
-        split_mlog_commit_ts_filter_selectivity, BoundOp, MLogCommitTSFilterWindow,
+        split_mlog_commit_ts_filter_selectivity, MLogCommitTSFilterWindow,
     };
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
@@ -2241,12 +2225,12 @@ mod mlog_commit_ts_stats_tests {
         let other = Expression::Column(commit_ts_col(2));
         let column = Expression::Column(col.clone());
         let cases = [
-            ("column on left", BoundOp::Gt, &column, &constant(42), Some(BoundOp::Gt)),
-            ("column on right", BoundOp::Gt, &constant(42), &column, Some(BoundOp::Lt)),
-            ("column on right greater or equal", BoundOp::Ge, &constant(42), &column, Some(BoundOp::Le)),
-            ("column on right less than", BoundOp::Lt, &constant(42), &column, Some(BoundOp::Gt)),
-            ("column on right inclusive", BoundOp::Le, &constant(42), &column, Some(BoundOp::Ge)),
-            ("different commit ts column", BoundOp::Gt, &other, &constant(42), None),
+            ("column on left", "gt", &column, &constant(42), Some("gt")),
+            ("column on right", "gt", &constant(42), &column, Some("lt")),
+            ("column on right greater or equal", "ge", &constant(42), &column, Some("le")),
+            ("column on right less than", "lt", &constant(42), &column, Some("gt")),
+            ("column on right inclusive", "le", &constant(42), &column, Some("ge")),
+            ("different commit ts column", "gt", &other, &constant(42), None),
         ];
         for (name, op, left, right, expected) in cases {
             let got = extract_mlog_commit_ts_filter_bound(&NoColumns, &col, op, left, right);

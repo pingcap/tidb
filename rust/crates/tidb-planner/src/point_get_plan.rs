@@ -918,9 +918,9 @@ fn get_name_value_pairs(
     pairs: &mut Vec<NameValuePair>,
     expr: &tidb_ast::Expr,
 ) -> Option<bool> {
-    use tidb_ast::{BinaryOp, Expr};
+    use tidb_ast::{Op, Expr};
     match expr {
-        Expr::Binary(BinaryOp::LogicAnd, lhs, rhs) => {
+        Expr::Binary(Op::LogicAnd, lhs, rhs) => {
             let is_table_dual =
                 get_name_value_pairs(ctx, target, pairs, lhs)? || get_name_value_pairs(ctx, target, pairs, rhs)?;
             if is_table_dual {
@@ -928,7 +928,7 @@ fn get_name_value_pairs(
             }
             Some(is_table_dual)
         }
-        Expr::Binary(BinaryOp::Eq, lhs, rhs) => {
+        Expr::Binary(Op::Eq, lhs, rhs) => {
             let (path, constant) = match (&**lhs, &**rhs) {
                 (Expr::Column(path), other) | (other, Expr::Column(path)) => (path, other),
                 _ => return None,

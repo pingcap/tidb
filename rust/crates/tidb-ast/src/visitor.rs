@@ -239,7 +239,7 @@ mod tests {
             when_clauses: vec![(
                 Expr::Int("1".into()),
                 Expr::Binary(
-                    crate::BinaryOp::Plus,
+                    crate::Op::Plus,
                     Box::new(Expr::Int("2".into())),
                     Box::new(Expr::Int("3".into())),
                 ),
@@ -323,7 +323,7 @@ mod tests {
     fn procedure_control_flow_reaches_nested_expressions() {
         let mut statement = ProcedureStatement::While {
             condition: Expr::Binary(
-                crate::BinaryOp::Lt,
+                crate::Op::Lt,
                 Box::new(Expr::Column(crate::name_path(["id"]))),
                 Box::new(Expr::Int("10".into())),
             ),

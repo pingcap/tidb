@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use tidb_ast::{Expr, LoadDataOption, UnaryOp};
+use tidb_ast::{Expr, LoadDataOption, Op};
 
 use crate::import::{ImportSessionInfo, Plan, PostOpLevel};
 use crate::DriverError;
@@ -119,11 +119,11 @@ fn classify(value: &Expr) -> OptionValue {
         Expr::Bit(value) => option_text(value.as_bytes()),
         Expr::CharsetBinary { value, .. } => classify(value),
         Expr::Int(text) => text.parse::<i64>().map_or(OptionValue::Other, OptionValue::Int),
-        Expr::Unary(UnaryOp::Plus, inner) => match classify(inner) {
+        Expr::Unary(Op::Plus, inner) => match classify(inner) {
             OptionValue::Int(value) => OptionValue::Int(value),
             _ => OptionValue::Other,
         },
-        Expr::Unary(UnaryOp::Minus, inner) => match classify(inner) {
+        Expr::Unary(Op::Minus, inner) => match classify(inner) {
             OptionValue::Int(value) => value.checked_neg().map_or(OptionValue::Other, OptionValue::Int),
             _ => OptionValue::Other,
         },

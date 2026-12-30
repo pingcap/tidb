@@ -784,15 +784,8 @@ impl<'a> Builder<'a> {
                 (col, constant, scalar.func_name.lowercase())
             } else if let Expression::Column(col) = &scalar.args[1] {
                 let constant = &scalar.args[0];
-                // The mirrored operand order flips the inequality.
-                let op = match scalar.func_name.lowercase() {
-                    "ge" => OP_LE,
-                    "gt" => OP_LT,
-                    "lt" => OP_GT,
-                    "le" => OP_GE,
-                    other => other,
-                };
-                (col, constant, op)
+                let op = scalar.func_name.lowercase();
+                (col, constant, tidb_expr::builtin_compare::symmetric_op(op).unwrap_or(op))
             } else {
                 return Points::new();
             };

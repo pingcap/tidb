@@ -610,7 +610,7 @@ fn prepared_statements() {
         tidb_ast::Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Execute {
             name: "stmt".to_owned(),
             using: vec![tidb_ast::Expr::Binary(
-                tidb_ast::BinaryOp::Plus,
+                tidb_ast::Op::Plus,
                 Box::new(tidb_ast::Expr::Int("1".into())),
                 Box::new(tidb_ast::Expr::Int("2".into())),
             )],

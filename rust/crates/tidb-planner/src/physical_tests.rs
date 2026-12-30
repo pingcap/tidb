@@ -2149,7 +2149,7 @@ fn index_join_compare_filters_weigh_what_gos_manager_allocates() {
         target_col: target_col.clone(),
         target_index_offset: 0,
         col_length: tidb_datatype::UNSPECIFIED_LENGTH,
-        ops: vec![IndexJoinCompareOp::Gt, IndexJoinCompareOp::Le],
+        ops: vec!["gt", "le"],
         args: vec![
             tidb_expr::expression::Expression::Column(outer.clone()),
             tidb_expr::expression::Expression::Column(outer.clone()),

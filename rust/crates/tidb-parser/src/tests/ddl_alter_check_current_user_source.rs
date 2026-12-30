@@ -40,7 +40,7 @@ fn alter_add_check_bare_current_user_restores_as_nullary_function() {
     assert!(matches!(
         &check.expression,
         tidb_ast::Expr::Binary(
-            tidb_ast::BinaryOp::Ne,
+            tidb_ast::Op::Ne,
             left,
             right,
         ) if matches!(

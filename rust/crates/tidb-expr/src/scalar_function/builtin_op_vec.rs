@@ -5,7 +5,7 @@
 use super::{Kernel, ScalarFunction, vec_eval};
 use crate::arg_eval_type::{eval_int, eval_real};
 use crate::{Columns, EvalError};
-use tidb_ast::{BinaryOp, UnaryOp};
+use tidb_ast::{Op, };
 use tidb_chunk::{chunk::Chunk, column::Column};
 use tidb_datatype::{Datum, EvalType, MyDecimal};
 
@@ -23,20 +23,20 @@ pub(super) fn logic(
     vec_eval::eval_into(&function.args[0], EvalType::Int, ctx, input, result)?;
     let before_right = ctx.warning_count();
     let right = vec_eval::read_argument(&function.args[1], EvalType::Int, ctx, input);
-    if op != BinaryOp::LogicXor && (right.is_err() || ctx.warning_count() > before_right) {
+    if op != Op::LogicXor && (right.is_err() || ctx.warning_count() > before_right) {
         ctx.truncate_warnings(before_left);
         return super::builtin_control_vec::fallback(function, ctx, input, result);
     }
     let right = right?;
     match op {
-        BinaryOp::LogicAnd => logic_columns(right, result, |a, b, pa, pb| {
+        Op::LogicAnd => logic_columns(right, result, |a, b, pa, pb| {
             (a & b, (pa & pb) | (pa & !a) | (pb & !b))
         }),
-        BinaryOp::LogicOr => logic_columns(right, result, |a, b, pa, pb| {
+        Op::LogicOr => logic_columns(right, result, |a, b, pa, pb| {
             let value = (pa & a) | (pb & b);
             (value, (pa & pb) | value)
         }),
-        BinaryOp::LogicXor => logic_columns(right, result, |a, b, pa, pb| (a ^ b, pa & pb)),
+        Op::LogicXor => logic_columns(right, result, |a, b, pa, pb| (a ^ b, pa & pb)),
         _ => unreachable!(),
     }
     Ok(())
@@ -111,7 +111,7 @@ fn logic_columns(
 
 /// Go's bitwise signatures evaluate both Int64 operands, merge nulls, and
 /// update every packed row, including the hidden values of null rows.
-pub(super) fn bitwise(op: BinaryOp, result: &mut Column, right: &Column) {
+pub(super) fn bitwise(op: Op, result: &mut Column, right: &Column) {
     fn update(result: &mut Column, right: &Column, calculate: impl Fn(u64, u64) -> u64) {
         let source = right.raw_cells();
         result.with_fixed_cells_mut(|cells, _| {
@@ -122,11 +122,11 @@ pub(super) fn bitwise(op: BinaryOp, result: &mut Column, right: &Column) {
         });
     }
     match op {
-        BinaryOp::BitAnd => update(result, right, |a, b| bit_operation(BinaryOp::BitAnd, a, b)),
-        BinaryOp::BitOr => update(result, right, |a, b| bit_operation(BinaryOp::BitOr, a, b)),
-        BinaryOp::BitXor => update(result, right, |a, b| bit_operation(BinaryOp::BitXor, a, b)),
-        BinaryOp::LeftShift => update(result, right, |a, b| bit_operation(BinaryOp::LeftShift, a, b)),
-        BinaryOp::RightShift => update(result, right, |a, b| bit_operation(BinaryOp::RightShift, a, b)),
+        Op::BitAnd => update(result, right, |a, b| bit_operation(Op::BitAnd, a, b)),
+        Op::BitOr => update(result, right, |a, b| bit_operation(Op::BitOr, a, b)),
+        Op::BitXor => update(result, right, |a, b| bit_operation(Op::BitXor, a, b)),
+        Op::LeftShift => update(result, right, |a, b| bit_operation(Op::LeftShift, a, b)),
+        Op::RightShift => update(result, right, |a, b| bit_operation(Op::RightShift, a, b)),
         _ => unreachable!(),
     }
 }
@@ -134,16 +134,16 @@ pub(super) fn bitwise(op: BinaryOp, result: &mut Column, right: &Column) {
 /// Go `builtin{BitAnd,BitOr,BitXor,LeftShift,RightShift}Sig` over two values.
 /// A shift by 64 or more bits is 0.
 #[inline]
-pub(crate) fn bit_operation(op: BinaryOp, a: u64, b: u64) -> u64 {
+pub(crate) fn bit_operation(op: Op, a: u64, b: u64) -> u64 {
     let shift = |shifted: fn(u64, u32) -> Option<u64>| {
         u32::try_from(b).ok().and_then(|b| shifted(a, b)).unwrap_or(0)
     };
     match op {
-        BinaryOp::BitAnd => a & b,
-        BinaryOp::BitOr => a | b,
-        BinaryOp::BitXor => a ^ b,
-        BinaryOp::LeftShift => shift(u64::checked_shl),
-        BinaryOp::RightShift => shift(u64::checked_shr),
+        Op::BitAnd => a & b,
+        Op::BitOr => a | b,
+        Op::BitXor => a ^ b,
+        Op::LeftShift => shift(u64::checked_shl),
+        Op::RightShift => shift(u64::checked_shr),
         _ => unreachable!("{op:?} is not a bit operation"),
     }
 }
@@ -151,7 +151,7 @@ pub(crate) fn bit_operation(op: BinaryOp, a: u64, b: u64) -> u64 {
 /// Go `builtinUnaryMinus{Int,Real,Decimal}Sig.eval*`, `builtinBitNegSig.evalInt`.
 pub(super) fn unary_row(
     function: &ScalarFunction,
-    op: UnaryOp,
+    op: Op,
     ctx: &dyn Columns,
     row: tidb_chunk::row::Row<'_>,
 ) -> Result<Datum, EvalError> {
@@ -162,18 +162,18 @@ pub(super) fn unary_row(
         return Ok(Datum::Null);
     }
     match (op, domain) {
-        (UnaryOp::BitNeg, EvalType::Int) => {
+        (Op::BitNeg, EvalType::Int) => {
             Ok(Datum::UInt(!(eval_int(&value)?.unwrap_or_default() as u64)))
         }
-        (UnaryOp::Minus, EvalType::Int) => {
+        (Op::Minus, EvalType::Int) => {
             let bits = eval_int(&value)?.unwrap_or_default();
             negate_int(bits.to_ne_bytes(), crate::wrap_cast::type_of(arg).is_unsigned())
                 .map(|cell| Datum::Int(i64::from_ne_bytes(cell)))
         }
-        (UnaryOp::Minus, EvalType::Real) => {
+        (Op::Minus, EvalType::Real) => {
             Ok(Datum::Real(-eval_real(&value, ctx)?.unwrap_or_default()))
         }
-        (UnaryOp::Minus, EvalType::Decimal) => match value {
+        (Op::Minus, EvalType::Decimal) => match value {
             Datum::Decimal(value) => Ok(Datum::Decimal(value.negate())),
             _ => Err(EvalError::Unsupported("un-cast types.ETDecimal argument")),
         },
@@ -361,12 +361,12 @@ pub(super) fn unary(
         unreachable!()
     };
     let domain = function.get_static_type().expect("unary type").eval_type();
-    let unsigned = op == UnaryOp::Minus
+    let unsigned = op == Op::Minus
         && domain == EvalType::Int
         && function.args[0]
             .static_type()
             .is_some_and(|field| field.is_unsigned());
-    if op == UnaryOp::Minus && (input.sel().is_some() || input.num_rows() <= 64) {
+    if op == Op::Minus && (input.sel().is_some() || input.num_rows() <= 64) {
         match domain {
             EvalType::Int => {
                 return project_negation(
@@ -419,7 +419,7 @@ pub(super) fn unary(
     }
     vec_eval::eval_into(&function.args[0], domain, ctx, input, result)?;
     match (op, domain) {
-        (UnaryOp::BitNeg, EvalType::Int) => {
+        (Op::BitNeg, EvalType::Int) => {
             result.with_fixed_cells_mut(|cells, _| {
                 for cell in cells {
                     *cell = (!u64::from_ne_bytes(*cell)).to_ne_bytes();
@@ -427,14 +427,14 @@ pub(super) fn unary(
             });
             return Ok(());
         }
-        (UnaryOp::Minus, EvalType::Int) => {
+        (Op::Minus, EvalType::Int) => {
             return if unsigned {
                 result.try_map_fixed_rows(|cell| negate_int(cell, true).map(Some))
             } else {
                 result.try_map_fixed_rows(|cell| negate_int(cell, false).map(Some))
             };
         }
-        (UnaryOp::Minus, EvalType::Real) => {
+        (Op::Minus, EvalType::Real) => {
             result.with_fixed_cells_mut(|cells, _| {
                 for cell in cells {
                     negate_real(cell);
@@ -442,7 +442,7 @@ pub(super) fn unary(
             });
             return Ok(());
         }
-        (UnaryOp::Minus, EvalType::Decimal) => {
+        (Op::Minus, EvalType::Decimal) => {
             result.with_fixed_cells_mut(|cells, bitmap| {
                 for (row, cell) in cells.iter_mut().enumerate() {
                     if bitmap[row >> 3] & (1 << (row & 7)) != 0 {

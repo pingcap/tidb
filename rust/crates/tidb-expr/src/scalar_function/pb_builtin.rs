@@ -22,7 +22,7 @@ use tidb_exprctx::context::{Columns, EvalError};
 use crate::builtin_arithmetic::{eval_arithmetic, mod_int, multiply_int};
 use crate::builtin_compare::{eval_comparison, CompareFunc};
 use crate::expression::{ConstLevel, Expression};
-use tidb_ast::BinaryOp;
+use tidb_ast::Op;
 use tidb_charset::Collation;
 use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, MySqlDuration, VectorFloat32};
@@ -813,9 +813,9 @@ fn crc32_values(values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Kernel {
-    Binary(BinaryOp, EvalType),
+    Binary(Op, EvalType),
     /// Go comparisons evaluate both typed operands before applying NULL semantics.
-    Compare(BinaryOp, EvalType),
+    Compare(Op, EvalType),
     In(EvalType),
     Like,
     Ilike,
@@ -823,10 +823,10 @@ pub(crate) enum Kernel {
     DateArithmetic {
         subtract: bool,
     },
-    Logic(BinaryOp),
+    Logic(Op),
     /// Go `builtinBitNegSig` / `builtinUnaryMinus*Sig` over their one
     /// argument.
-    Unary(tidb_ast::UnaryOp),
+    Unary(tidb_ast::Op),
     IntegerMod {
         unsigned: [bool; 2],
     },
@@ -901,22 +901,22 @@ impl PbBuiltin {
     pub(crate) fn get_signature_by_pb(signature: ScalarFuncSig) -> Option<Self> {
         use ScalarFuncSig::*;
         let kernel = match signature {
-            PlusInt => Kernel::Binary(BinaryOp::Plus, EvalType::Int),
-            PlusReal => Kernel::Binary(BinaryOp::Plus, EvalType::Real),
-            MinusInt => Kernel::Binary(BinaryOp::Minus, EvalType::Int),
-            MinusReal => Kernel::Binary(BinaryOp::Minus, EvalType::Real),
+            PlusInt => Kernel::Binary(Op::Plus, EvalType::Int),
+            PlusReal => Kernel::Binary(Op::Plus, EvalType::Real),
+            MinusInt => Kernel::Binary(Op::Minus, EvalType::Int),
+            MinusReal => Kernel::Binary(Op::Minus, EvalType::Real),
             MultiplyInt => Kernel::IntegerMultiply { unsigned: false },
             MultiplyIntUnsigned => Kernel::IntegerMultiply { unsigned: true },
-            MultiplyReal => Kernel::Binary(BinaryOp::Mul, EvalType::Real),
-            IntDivideInt => Kernel::Binary(BinaryOp::IntDiv, EvalType::Int),
-            IntDivideDecimal => Kernel::Binary(BinaryOp::IntDiv, EvalType::Decimal),
-            PlusDecimal => Kernel::Binary(BinaryOp::Plus, EvalType::Decimal),
-            MinusDecimal => Kernel::Binary(BinaryOp::Minus, EvalType::Decimal),
-            MultiplyDecimal => Kernel::Binary(BinaryOp::Mul, EvalType::Decimal),
-            DivideReal => Kernel::Binary(BinaryOp::Div, EvalType::Real),
-            DivideDecimal => Kernel::Binary(BinaryOp::Div, EvalType::Decimal),
-            ModReal => Kernel::Binary(BinaryOp::Mod, EvalType::Real),
-            ModDecimal => Kernel::Binary(BinaryOp::Mod, EvalType::Decimal),
+            MultiplyReal => Kernel::Binary(Op::Mul, EvalType::Real),
+            IntDivideInt => Kernel::Binary(Op::IntDiv, EvalType::Int),
+            IntDivideDecimal => Kernel::Binary(Op::IntDiv, EvalType::Decimal),
+            PlusDecimal => Kernel::Binary(Op::Plus, EvalType::Decimal),
+            MinusDecimal => Kernel::Binary(Op::Minus, EvalType::Decimal),
+            MultiplyDecimal => Kernel::Binary(Op::Mul, EvalType::Decimal),
+            DivideReal => Kernel::Binary(Op::Div, EvalType::Real),
+            DivideDecimal => Kernel::Binary(Op::Div, EvalType::Decimal),
+            ModReal => Kernel::Binary(Op::Mod, EvalType::Real),
+            ModDecimal => Kernel::Binary(Op::Mod, EvalType::Decimal),
             ModIntSignedSigned => Kernel::IntegerMod {
                 unsigned: [false, false],
             },
@@ -929,59 +929,59 @@ impl PbBuiltin {
             ModIntUnsignedUnsigned => Kernel::IntegerMod {
                 unsigned: [true, true],
             },
-            LtInt => Kernel::Compare(BinaryOp::Lt, EvalType::Int),
-            LeInt => Kernel::Compare(BinaryOp::Le, EvalType::Int),
-            GtInt => Kernel::Compare(BinaryOp::Gt, EvalType::Int),
-            GeInt => Kernel::Compare(BinaryOp::Ge, EvalType::Int),
-            EqInt => Kernel::Compare(BinaryOp::Eq, EvalType::Int),
-            NeInt => Kernel::Compare(BinaryOp::Ne, EvalType::Int),
-            LtReal => Kernel::Compare(BinaryOp::Lt, EvalType::Real),
-            LeReal => Kernel::Compare(BinaryOp::Le, EvalType::Real),
-            GtReal => Kernel::Compare(BinaryOp::Gt, EvalType::Real),
-            GeReal => Kernel::Compare(BinaryOp::Ge, EvalType::Real),
-            EqReal => Kernel::Compare(BinaryOp::Eq, EvalType::Real),
-            NeReal => Kernel::Compare(BinaryOp::Ne, EvalType::Real),
-            LtDecimal => Kernel::Compare(BinaryOp::Lt, EvalType::Decimal),
-            LeDecimal => Kernel::Compare(BinaryOp::Le, EvalType::Decimal),
-            GtDecimal => Kernel::Compare(BinaryOp::Gt, EvalType::Decimal),
-            GeDecimal => Kernel::Compare(BinaryOp::Ge, EvalType::Decimal),
-            EqDecimal => Kernel::Compare(BinaryOp::Eq, EvalType::Decimal),
-            NeDecimal => Kernel::Compare(BinaryOp::Ne, EvalType::Decimal),
-            LtString => Kernel::Compare(BinaryOp::Lt, EvalType::String),
-            LeString => Kernel::Compare(BinaryOp::Le, EvalType::String),
-            GtString => Kernel::Compare(BinaryOp::Gt, EvalType::String),
-            GeString => Kernel::Compare(BinaryOp::Ge, EvalType::String),
-            EqString => Kernel::Compare(BinaryOp::Eq, EvalType::String),
-            NeString => Kernel::Compare(BinaryOp::Ne, EvalType::String),
-            LtTime => Kernel::Compare(BinaryOp::Lt, EvalType::Datetime),
-            LeTime => Kernel::Compare(BinaryOp::Le, EvalType::Datetime),
-            GtTime => Kernel::Compare(BinaryOp::Gt, EvalType::Datetime),
-            GeTime => Kernel::Compare(BinaryOp::Ge, EvalType::Datetime),
-            EqTime => Kernel::Compare(BinaryOp::Eq, EvalType::Datetime),
-            NeTime => Kernel::Compare(BinaryOp::Ne, EvalType::Datetime),
+            LtInt => Kernel::Compare(Op::Lt, EvalType::Int),
+            LeInt => Kernel::Compare(Op::Le, EvalType::Int),
+            GtInt => Kernel::Compare(Op::Gt, EvalType::Int),
+            GeInt => Kernel::Compare(Op::Ge, EvalType::Int),
+            EqInt => Kernel::Compare(Op::Eq, EvalType::Int),
+            NeInt => Kernel::Compare(Op::Ne, EvalType::Int),
+            LtReal => Kernel::Compare(Op::Lt, EvalType::Real),
+            LeReal => Kernel::Compare(Op::Le, EvalType::Real),
+            GtReal => Kernel::Compare(Op::Gt, EvalType::Real),
+            GeReal => Kernel::Compare(Op::Ge, EvalType::Real),
+            EqReal => Kernel::Compare(Op::Eq, EvalType::Real),
+            NeReal => Kernel::Compare(Op::Ne, EvalType::Real),
+            LtDecimal => Kernel::Compare(Op::Lt, EvalType::Decimal),
+            LeDecimal => Kernel::Compare(Op::Le, EvalType::Decimal),
+            GtDecimal => Kernel::Compare(Op::Gt, EvalType::Decimal),
+            GeDecimal => Kernel::Compare(Op::Ge, EvalType::Decimal),
+            EqDecimal => Kernel::Compare(Op::Eq, EvalType::Decimal),
+            NeDecimal => Kernel::Compare(Op::Ne, EvalType::Decimal),
+            LtString => Kernel::Compare(Op::Lt, EvalType::String),
+            LeString => Kernel::Compare(Op::Le, EvalType::String),
+            GtString => Kernel::Compare(Op::Gt, EvalType::String),
+            GeString => Kernel::Compare(Op::Ge, EvalType::String),
+            EqString => Kernel::Compare(Op::Eq, EvalType::String),
+            NeString => Kernel::Compare(Op::Ne, EvalType::String),
+            LtTime => Kernel::Compare(Op::Lt, EvalType::Datetime),
+            LeTime => Kernel::Compare(Op::Le, EvalType::Datetime),
+            GtTime => Kernel::Compare(Op::Gt, EvalType::Datetime),
+            GeTime => Kernel::Compare(Op::Ge, EvalType::Datetime),
+            EqTime => Kernel::Compare(Op::Eq, EvalType::Datetime),
+            NeTime => Kernel::Compare(Op::Ne, EvalType::Datetime),
             InInt => Kernel::In(EvalType::Int),
             InString => Kernel::In(EvalType::String),
-            LtDuration => Kernel::Compare(BinaryOp::Lt, EvalType::Duration),
-            LeDuration => Kernel::Compare(BinaryOp::Le, EvalType::Duration),
-            GtDuration => Kernel::Compare(BinaryOp::Gt, EvalType::Duration),
-            GeDuration => Kernel::Compare(BinaryOp::Ge, EvalType::Duration),
-            EqDuration => Kernel::Compare(BinaryOp::Eq, EvalType::Duration),
-            NeDuration => Kernel::Compare(BinaryOp::Ne, EvalType::Duration),
-            NullEqDuration => Kernel::Compare(BinaryOp::NullEq, EvalType::Duration),
-            LtJson => Kernel::Compare(BinaryOp::Lt, EvalType::Json),
-            LeJson => Kernel::Compare(BinaryOp::Le, EvalType::Json),
-            GtJson => Kernel::Compare(BinaryOp::Gt, EvalType::Json),
-            GeJson => Kernel::Compare(BinaryOp::Ge, EvalType::Json),
-            EqJson => Kernel::Compare(BinaryOp::Eq, EvalType::Json),
-            NeJson => Kernel::Compare(BinaryOp::Ne, EvalType::Json),
-            NullEqJson => Kernel::Compare(BinaryOp::NullEq, EvalType::Json),
-            LtVectorFloat32 => Kernel::Compare(BinaryOp::Lt, EvalType::VectorFloat32),
-            LeVectorFloat32 => Kernel::Compare(BinaryOp::Le, EvalType::VectorFloat32),
-            GtVectorFloat32 => Kernel::Compare(BinaryOp::Gt, EvalType::VectorFloat32),
-            GeVectorFloat32 => Kernel::Compare(BinaryOp::Ge, EvalType::VectorFloat32),
-            EqVectorFloat32 => Kernel::Compare(BinaryOp::Eq, EvalType::VectorFloat32),
-            NeVectorFloat32 => Kernel::Compare(BinaryOp::Ne, EvalType::VectorFloat32),
-            NullEqVectorFloat32 => Kernel::Compare(BinaryOp::NullEq, EvalType::VectorFloat32),
+            LtDuration => Kernel::Compare(Op::Lt, EvalType::Duration),
+            LeDuration => Kernel::Compare(Op::Le, EvalType::Duration),
+            GtDuration => Kernel::Compare(Op::Gt, EvalType::Duration),
+            GeDuration => Kernel::Compare(Op::Ge, EvalType::Duration),
+            EqDuration => Kernel::Compare(Op::Eq, EvalType::Duration),
+            NeDuration => Kernel::Compare(Op::Ne, EvalType::Duration),
+            NullEqDuration => Kernel::Compare(Op::NullEq, EvalType::Duration),
+            LtJson => Kernel::Compare(Op::Lt, EvalType::Json),
+            LeJson => Kernel::Compare(Op::Le, EvalType::Json),
+            GtJson => Kernel::Compare(Op::Gt, EvalType::Json),
+            GeJson => Kernel::Compare(Op::Ge, EvalType::Json),
+            EqJson => Kernel::Compare(Op::Eq, EvalType::Json),
+            NeJson => Kernel::Compare(Op::Ne, EvalType::Json),
+            NullEqJson => Kernel::Compare(Op::NullEq, EvalType::Json),
+            LtVectorFloat32 => Kernel::Compare(Op::Lt, EvalType::VectorFloat32),
+            LeVectorFloat32 => Kernel::Compare(Op::Le, EvalType::VectorFloat32),
+            GtVectorFloat32 => Kernel::Compare(Op::Gt, EvalType::VectorFloat32),
+            GeVectorFloat32 => Kernel::Compare(Op::Ge, EvalType::VectorFloat32),
+            EqVectorFloat32 => Kernel::Compare(Op::Eq, EvalType::VectorFloat32),
+            NeVectorFloat32 => Kernel::Compare(Op::Ne, EvalType::VectorFloat32),
+            NullEqVectorFloat32 => Kernel::Compare(Op::NullEq, EvalType::VectorFloat32),
             InReal => Kernel::In(EvalType::Real),
             InDecimal => Kernel::In(EvalType::Decimal),
             InTime => Kernel::In(EvalType::Datetime),
@@ -991,21 +991,21 @@ impl PbBuiltin {
             IlikeSig => Kernel::Ilike,
             FtsMatchWord => Kernel::Row(fts_match_word_row),
             FtsMatchExpression => Kernel::Row(fts_match_against_row),
-            LogicalAnd => Kernel::Logic(BinaryOp::LogicAnd),
-            LogicalOr => Kernel::Logic(BinaryOp::LogicOr),
-            LogicalXor => Kernel::Logic(BinaryOp::LogicXor),
-            NullEqInt => Kernel::Compare(BinaryOp::NullEq, EvalType::Int),
-            NullEqReal => Kernel::Compare(BinaryOp::NullEq, EvalType::Real),
-            NullEqDecimal => Kernel::Compare(BinaryOp::NullEq, EvalType::Decimal),
-            NullEqString => Kernel::Compare(BinaryOp::NullEq, EvalType::String),
-            NullEqTime => Kernel::Compare(BinaryOp::NullEq, EvalType::Datetime),
-            BitAndSig => Kernel::Binary(BinaryOp::BitAnd, EvalType::Int),
-            BitOrSig => Kernel::Binary(BinaryOp::BitOr, EvalType::Int),
-            BitXorSig => Kernel::Binary(BinaryOp::BitXor, EvalType::Int),
-            LeftShift => Kernel::Binary(BinaryOp::LeftShift, EvalType::Int),
-            RightShift => Kernel::Binary(BinaryOp::RightShift, EvalType::Int),
-            BitNegSig => Kernel::Unary(tidb_ast::UnaryOp::BitNeg),
-            UnaryMinusInt | UnaryMinusDecimal | UnaryMinusReal => Kernel::Unary(tidb_ast::UnaryOp::Minus),
+            LogicalAnd => Kernel::Logic(Op::LogicAnd),
+            LogicalOr => Kernel::Logic(Op::LogicOr),
+            LogicalXor => Kernel::Logic(Op::LogicXor),
+            NullEqInt => Kernel::Compare(Op::NullEq, EvalType::Int),
+            NullEqReal => Kernel::Compare(Op::NullEq, EvalType::Real),
+            NullEqDecimal => Kernel::Compare(Op::NullEq, EvalType::Decimal),
+            NullEqString => Kernel::Compare(Op::NullEq, EvalType::String),
+            NullEqTime => Kernel::Compare(Op::NullEq, EvalType::Datetime),
+            BitAndSig => Kernel::Binary(Op::BitAnd, EvalType::Int),
+            BitOrSig => Kernel::Binary(Op::BitOr, EvalType::Int),
+            BitXorSig => Kernel::Binary(Op::BitXor, EvalType::Int),
+            LeftShift => Kernel::Binary(Op::LeftShift, EvalType::Int),
+            RightShift => Kernel::Binary(Op::RightShift, EvalType::Int),
+            BitNegSig => Kernel::Unary(tidb_ast::Op::BitNeg),
+            UnaryMinusInt | UnaryMinusDecimal | UnaryMinusReal => Kernel::Unary(tidb_ast::Op::Minus),
             IntIsNull => Kernel::IsNull(EvalType::Int),
             RealIsNull => Kernel::IsNull(EvalType::Real),
             DecimalIsNull => Kernel::IsNull(EvalType::Decimal),
@@ -2046,23 +2046,23 @@ impl PbBuiltin {
     fn eval_logic(
         self,
         function: &ScalarFunction,
-        op: BinaryOp,
+        op: Op,
         ctx: &dyn Columns,
         row: Row<'_>,
     ) -> Result<Datum, EvalError> {
         let left = eval_condition(&function.args, 0, ctx, row)?;
-        if (op == BinaryOp::LogicAnd && left == Some(false))
-            || (op == BinaryOp::LogicOr && left == Some(true))
+        if (op == Op::LogicAnd && left == Some(false))
+            || (op == Op::LogicOr && left == Some(true))
         {
             return Ok(Datum::Int(i64::from(left.unwrap())));
         }
         let right = eval_condition(&function.args, 1, ctx, row)?;
         Ok(match (op, left, right) {
-            (BinaryOp::LogicAnd, _, Some(false)) => Datum::Int(0),
-            (BinaryOp::LogicOr, _, Some(true)) => Datum::Int(1),
+            (Op::LogicAnd, _, Some(false)) => Datum::Int(0),
+            (Op::LogicOr, _, Some(true)) => Datum::Int(1),
             (_, None, _) | (_, _, None) => Datum::Null,
             // Go `builtinLogicXorSig`: true when exactly one is.
-            (BinaryOp::LogicXor, Some(left), Some(right)) => Datum::Int(i64::from(left != right)),
+            (Op::LogicXor, Some(left), Some(right)) => Datum::Int(i64::from(left != right)),
             (_, _, Some(value)) => Datum::Int(i64::from(value)),
         })
     }
@@ -2071,7 +2071,7 @@ impl PbBuiltin {
     fn eval_binary(
         self,
         function: &ScalarFunction,
-        op: BinaryOp,
+        op: Op,
         domain: EvalType,
         ctx: &dyn Columns,
         row: Row<'_>,
@@ -2085,7 +2085,7 @@ impl PbBuiltin {
         // read both operands before the NULL check; the other
         // signatures return on a NULL left.
         let reads_both =
-            domain == EvalType::Real && matches!(op, BinaryOp::Plus | BinaryOp::Mod);
+            domain == EvalType::Real && matches!(op, Op::Plus | Op::Mod);
         if left.is_null() && !reads_both {
             return Ok(Datum::Null);
         }

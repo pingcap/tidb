@@ -568,7 +568,7 @@ fn eq_any_is_rewritten_like_in() {
     let lexpr = Expression::Column(col(1));
     er.ctx_stack_append(lexpr.clone(), name("t", "a"));
     let plan = er
-        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), CompareOp::Eq, false, 0)
+        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), tidb_ast::Op::Eq, false, 0)
         .expect("= any");
     // `= any` sets asScalar, so the semi join carries an aux column.
     assert_eq!(join_type_of(&plan), LogicalJoinType::LeftOuterSemi);
@@ -581,7 +581,7 @@ fn ne_all_is_rewritten_like_not_in() {
     let lexpr = Expression::Column(col(1));
     er.ctx_stack_append(lexpr.clone(), name("t", "a"));
     let plan = er
-        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), CompareOp::Ne, true, 0)
+        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), tidb_ast::Op::Ne, true, 0)
         .expect("!= all");
     assert_eq!(join_type_of(&plan), LogicalJoinType::AntiLeftOuterSemi);
 }
@@ -589,10 +589,10 @@ fn ne_all_is_rewritten_like_not_in() {
 #[test]
 fn lt_any_compares_against_max_and_gt_any_against_min() {
     for (op, all, expected) in [
-        (CompareOp::Lt, false, "max"),
-        (CompareOp::Lt, true, "min"),
-        (CompareOp::Gt, false, "min"),
-        (CompareOp::Gt, true, "max"),
+        (tidb_ast::Op::Lt, false, "max"),
+        (tidb_ast::Op::Lt, true, "min"),
+        (tidb_ast::Op::Gt, false, "min"),
+        (tidb_ast::Op::Gt, true, "max"),
     ] {
         let f = Fixture::new();
         let mut er = f.rewriter(RewriterSessionFlags::default());
@@ -617,7 +617,7 @@ fn lt_any_compares_against_max_and_gt_any_against_min() {
 
 #[test]
 fn ne_any_and_eq_all_count_distinct_inner_values() {
-    for (op, all) in [(CompareOp::Ne, false), (CompareOp::Eq, true)] {
+    for (op, all) in [(tidb_ast::Op::Ne, false), (tidb_ast::Op::Eq, true)] {
         let f = Fixture::new();
         let mut er = f.rewriter(RewriterSessionFlags::default());
         let lexpr = Expression::Column(col(1));
@@ -641,7 +641,7 @@ fn null_eq_quantifiers_are_refused() {
     let lexpr = Expression::Column(col(1));
     er.ctx_stack_append(lexpr.clone(), name("t", "a"));
     let err = er
-        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), CompareOp::NullEq, true, 0)
+        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), tidb_ast::Op::NullEq, true, 0)
         .expect_err("<=> all");
     assert_eq!(err, RewriteError::NullEqQuantifierUnsupported);
 }
@@ -659,7 +659,7 @@ fn an_ordered_quantifier_refuses_a_row_on_the_left() {
         .expect("row");
     er.ctx_stack_append(lexpr.clone(), FieldName::default());
     let err = er
-        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), CompareOp::Lt, false, 0)
+        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), tidb_ast::Op::Lt, false, 0)
         .expect_err("row < any");
     assert_eq!(
         err,
@@ -675,7 +675,7 @@ fn a_scalar_quantifier_projects_the_condition_as_an_extra_column() {
     let lexpr = Expression::Column(col(1));
     er.ctx_stack_append(lexpr.clone(), name("t", "a"));
     let plan = er
-        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), CompareOp::Lt, false, 0)
+        .handle_compare_subquery(f.outer(), &lexpr, f.inner(), tidb_ast::Op::Lt, false, 0)
         .expect("< any as a value");
     // A value is needed, so the apply is INNER and a projection appends it.
     let LogicalPlan::Projection(proj) = &plan else {
@@ -707,7 +707,7 @@ fn row_equality_becomes_a_conjunction() {
         )
         .expect("row");
     let cond = er
-        .construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Eq)
+        .construct_binary_op_function(&l, &r, tidb_ast::Op::Eq)
         .expect("row eq");
     let items = split_cnf_items(&cond);
     assert_eq!(items.len(), 2);
@@ -738,7 +738,7 @@ fn row_ordering_becomes_a_lexicographic_disjunction() {
         )
         .expect("row");
     let cond = er
-        .construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Ge)
+        .construct_binary_op_function(&l, &r, tidb_ast::Op::Ge)
         .expect("row ge");
     // `(a0,a1) >= (b0,b1)` is `a0 > b0 or (a0 = b0 and a1 >= b1)`: the PREFIX
     // comparison is strict even though the operator is not.
@@ -765,7 +765,7 @@ fn mismatched_row_widths_are_refused() {
         .expect("row");
     let r = Expression::Column(col(3));
     let err = er
-        .construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Eq)
+        .construct_binary_op_function(&l, &r, tidb_ast::Op::Eq)
         .expect_err("width mismatch");
     assert_eq!(
         err,

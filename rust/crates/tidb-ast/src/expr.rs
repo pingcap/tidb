@@ -485,9 +485,9 @@ pub enum Expr {
         value: Box<Expr>,
     },
     /// A prefix unary operation.
-    Unary(UnaryOp, Box<Expr>),
+    Unary(Op, Box<Expr>),
     /// An infix binary operation.
-    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    Binary(Op, Box<Expr>, Box<Expr>),
     /// A parenthesized expression (parentheses are preserved, as in the Go AST).
     Paren(Box<Expr>),
     /// A row/tuple constructor, 2+ elements, used for row-wise comparison
@@ -928,7 +928,7 @@ pub enum Expr {
     /// `expr <op> ANY|ALL (query)`, including a set-operation query.
     CompareSubquery {
         /// The comparison operator.
-        op: BinaryOp,
+        op: Op,
         /// The left operand.
         left: Box<Expr>,
         /// `true` for `ALL`, `false` for `ANY`/`SOME`.
