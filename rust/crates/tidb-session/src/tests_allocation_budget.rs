@@ -158,7 +158,7 @@ const SHAPES: &[Shape] = &[
         steps: &[("update t set c1 = c1 + 1 where id = ?", &[4])],
         cost: [
             cost(228, 32554, 231, 60176, "Get 1, Prewrite 1, TSO 1"),
-            cost(332, 41290, 269, 59536, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(343, 42204, 269, 59536, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_update_index`.
@@ -166,7 +166,7 @@ const SHAPES: &[Shape] = &[
         steps: &[("update t set c2 = c2 + 1 where id = ?", &[5])],
         cost: [
             cost(287, 35729, 241, 60176, "Get 1, Prewrite 1, TSO 1"),
-            cost(400, 44981, 279, 59536, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(411, 45902, 279, 59536, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_insert`. A cached INSERT reuses its plan's value expressions (Go
@@ -175,7 +175,7 @@ const SHAPES: &[Shape] = &[
         steps: &[("insert into t values (?, ?, ?, ?, ?, ?)", &[NEXT, NEXT, 1, NEXT, NEXT, NEXT])],
         cost: [
             cost(213, 27690, 208, 56928, "Prewrite 1, TSO 1"),
-            cost(328, 37905, 247, 56928, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(338, 38806, 247, 56928, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_write_only`.
