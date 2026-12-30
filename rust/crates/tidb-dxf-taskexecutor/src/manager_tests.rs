@@ -45,7 +45,7 @@ fn new_manager(ctx: &Context, id: &str, table: &Arc<MockTaskTable>) -> Arc<Manag
 fn expect_runtime_from_new_session(table: &MockTaskTable, keyspace: &str) {
     let runtime = Arc::new(MockRuntime { keyspace: keyspace.to_owned(), se_pool: None });
     let server = MockServer { runtime: Some(runtime), ..MockServer::default() };
-    table.set_session(Arc::new(MockSession { keyspace: keyspace.to_owned(), server: Some(Arc::new(server)) }));
+    table.set_session(Arc::new(MockSession::new(keyspace, Some(Arc::new(server)))));
 }
 
 fn exec_info(task: &TaskBase) -> TaskExecInfo {
@@ -231,7 +231,7 @@ impl CrossKeyspaceStartCase {
         let server = Arc::new(MockServer::default());
         ctrl.ret(key::get_task_by_id(task.base.id), StorageResult::Ok(task.clone()));
         let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
-        task_table.set_session(Arc::new(MockSession { keyspace: "SYSTEM".to_owned(), server: Some(server_dyn) }));
+        task_table.set_session(Arc::new(MockSession::new("SYSTEM", Some(server_dyn))));
         Self { ctrl, task_table, manager, task, server }
     }
 
@@ -719,7 +719,7 @@ fn test_start_task_executor_resolve_task_runtime_from_task_keyspace() {
     }
     ctrl.ret(key::get_task_by_id(task.base.id), StorageResult::Ok(task.clone()));
     let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
-    mock_task_table.set_session(Arc::new(MockSession { keyspace: INSTANCE_KS.to_owned(), server: Some(server_dyn) }));
+    mock_task_table.set_session(Arc::new(MockSession::new(INSTANCE_KS, Some(server_dyn))));
     ctrl.ret(mock_executor.key("Init"), Ok::<(), Error>(()));
     let (run_tx, run_rx) = tidb_goruntime::chan::bounded::<()>(0);
     {
@@ -779,7 +779,7 @@ fn test_start_task_executor_resolve_task_runtime_error() {
 
     ctrl.ret(key::get_task_by_id(task.base.id), StorageResult::Ok(task.clone()));
     let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
-    mock_task_table.set_session(Arc::new(MockSession { keyspace: INSTANCE_KS.to_owned(), server: Some(server_dyn) }));
+    mock_task_table.set_session(Arc::new(MockSession::new(INSTANCE_KS, Some(server_dyn))));
 
     assert!(!m.start_task_executor(&task.base));
     assert_eq!(*server.acquired.lock().unwrap(), vec![(TASK_KS.to_owned(), tidb_dxf_dxfutil::gen_holder_id("executor", task.base.id))]);

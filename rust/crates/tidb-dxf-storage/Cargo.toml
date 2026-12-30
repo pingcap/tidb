@@ -13,6 +13,8 @@ workspace = true
 [features]
 # Test-only fault injection: Go's `failpoint.Inject`s.
 failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
+# Go `pkg/domain/sqlsvrapi/mock` for other packages' tests.
+mock = ["dep:tidb-owner", "dep:tidb-variable"]
 
 [dependencies]
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
@@ -39,6 +41,8 @@ tidb-vardef = { path = "../tidb-vardef" }
 tracing = "0.1"
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-model = { path = "../tidb-model" }
+tidb-owner = { path = "../tidb-owner", optional = true }
+tidb-variable = { path = "../tidb-variable", optional = true }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
@@ -48,7 +52,7 @@ tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
-tidb-dxf-storage = { path = ".", features = ["failpoints"] }
+tidb-dxf-storage = { path = ".", features = ["failpoints", "mock"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }

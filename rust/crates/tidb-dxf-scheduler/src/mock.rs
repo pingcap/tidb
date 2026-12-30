@@ -25,6 +25,8 @@ use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use tidb_dxf::{ManagedNode, Step, Subtask, SubtaskBase, SubtaskState, Task, TaskBase, TaskState};
 use tidb_dxf_execute::SubtaskSummary;
 use tidb_dxf_storage::{Result, SessionContext, SessionExecutor, SubtaskError};
+#[cfg(test)]
+pub(crate) use tidb_dxf_storage::mock::{new_session_pool_for_store, MockRuntime, MockRuntimeHandle, MockServer, MockSession};
 
 use crate::scheduler::ServerInfoSource;
 use crate::TaskManager;
@@ -461,89 +463,6 @@ impl crate::Extension for MockExtension {
     }
 }
 
-/// Go `utilmock.NewContext()` with a store of the keyspace, and Go's
-/// `sessionWithSQLServer` when it has a server.
-pub(crate) struct MockSession {
-    pub(crate) keyspace: String,
-    pub(crate) server: Option<std::sync::Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>>>,
-}
-
-impl tidb_syssession::SessionContext for MockSession {
-    fn close(&self) {}
-    fn rollback_txn(&self, _: &dyn tidb_sqlexec::ExecutionContext) {}
-    fn has_prepared_txn_future(&self) -> bool {
-        false
-    }
-    fn txn_valid(&self) -> std::result::Result<bool, tidb_sqlexec::SqlExecError> {
-        Ok(false)
-    }
-    fn sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::SqlExecutor> {
-        unreachable!("the tests run no SQL")
-    }
-    fn restricted_sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
-        unreachable!("the tests run no SQL")
-    }
-    fn register_internal_session(&self) {}
-    fn unregister_internal_session(&self) {}
-    fn contains_internal_session(&self) -> bool {
-        false
-    }
-    fn store_internal_session(&self) -> bool {
-        true
-    }
-    fn affected_rows(&self) -> u64 {
-        0
-    }
-    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> std::result::Result<(), tidb_sqlexec::SqlExecError> {
-        f(&mut tidb_syssession::SessionVars::new());
-        Ok(())
-    }
-}
-
-impl SessionContext for MockSession {
-    fn sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller> {
-        std::sync::Arc::default()
-    }
-    fn commit_txn(&self, _: &dyn tidb_sqlexec::ExecutionContext) -> Result<()> {
-        Ok(())
-    }
-    fn store_keyspace(&self) -> String {
-        self.keyspace.clone()
-    }
-    fn get_store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
-        panic!("unexpected GetStore")
-    }
-
-    fn get_sql_server(&self) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>> {
-        std::sync::Arc::clone(self.server.as_ref().expect("the session has a server"))
-    }
-}
-
-/// Go `newSessionPoolForStore`: one session of the store's keyspace.
-pub(crate) fn new_session_pool_for_store(keyspace: &str) -> std::sync::Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
-    let keyspace = keyspace.to_owned();
-    std::sync::Arc::new(tidb_syssession::AdvancedSessionPool::<dyn SessionContext>::new(1, move || {
-        Ok(std::sync::Arc::new(MockSession { keyspace: keyspace.clone(), server: None }) as std::sync::Arc<dyn SessionContext>)
-    }))
-}
-
-/// Go `sqlsvrapimock.MockRuntime` over a store of the keyspace.
-pub(crate) struct MockRuntime {
-    pub(crate) keyspace: String,
-    pub(crate) se_pool: Option<std::sync::Arc<dyn tidb_syssession::Pool<dyn SessionContext>>>,
-}
-
-impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntime {
-    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
-    fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,_target:&tidb_model::AlterTableModeTarget)->std::result::Result<(),String> {panic!("unexpected Go mock AlterTableMode call")}
-    fn store_keyspace(&self) -> String {
-        self.keyspace.clone()
-    }
-    fn sys_session_pool(&self) -> std::sync::Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
-        std::sync::Arc::clone(self.se_pool.as_ref().expect("the test sets a session pool"))
-    }
-}
-
 /// Go `mock.MockScheduler`: the task it returns, and the extension's
 /// answers.
 pub(crate) struct MockScheduler {
@@ -583,59 +502,3 @@ impl crate::Scheduler for MockScheduler {
     }
 }
 
-/// Go `sqlsvrapimock.MockKSRuntimeHandle` over a store of the keyspace.
-pub(crate) struct MockRuntimeHandle {
-    pub(crate) keyspace: String,
-    pub(crate) released: std::sync::atomic::AtomicUsize,
-}
-
-impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntimeHandle {
-    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
-    fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,_target:&tidb_model::AlterTableModeTarget)->std::result::Result<(),String> {panic!("unexpected Go mock AlterTableMode call")}
-    fn store_keyspace(&self) -> String {
-        self.keyspace.clone()
-    }
-    fn sys_session_pool(&self) -> std::sync::Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
-        unreachable!("Go's handle answers a nil pool")
-    }
-}
-
-impl tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext> for MockRuntimeHandle {
-    fn release(&self, close_if_idle: bool) {
-        assert!(!close_if_idle, "Go expects Release(false)");
-        self.released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-    fn as_runtime(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>> {
-        self
-    }
-}
-
-/// Go `sqlsvrapimock.MockServer`.
-#[derive(Default)]
-pub(crate) struct MockServer {
-    pub(crate) runtime: Option<std::sync::Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>>>,
-    pub(crate) acquire: Mutex<VecDeque<std::result::Result<std::sync::Arc<MockRuntimeHandle>, String>>>,
-    pub(crate) acquired: Mutex<Vec<(String, String)>>,
-}
-
-impl tidb_domain_sqlsvrapi::Server<dyn SessionContext> for MockServer {
-    fn get_ddl_owner_mgr(&self) -> Option<std::sync::Arc<dyn tidb_owner::Manager>> {
-        panic!("the test does not expect GetDDLOwnerMgr")
-    }
-    fn get_runtime(&self) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>> {
-        std::sync::Arc::clone(self.runtime.as_ref().expect("the test expects GetRuntime"))
-    }
-    fn acquire_ks_runtime(
-        &self,
-        target_ks: &str,
-        holder_id: &str,
-    ) -> std::result::Result<std::sync::Arc<dyn tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext>>, String> {
-        self.acquired.lock().unwrap().push((target_ks.to_owned(), holder_id.to_owned()));
-        self.acquire
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("the test expects AcquireKSRuntime")
-            .map(|handle| handle as std::sync::Arc<dyn tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext>>)
-    }
-}

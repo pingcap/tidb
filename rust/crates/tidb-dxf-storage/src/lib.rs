@@ -25,6 +25,8 @@ use tidb_jemalloc as _;
 
 mod converter;
 mod history;
+#[cfg(feature = "mock")]
+pub mod mock;
 mod nodes;
 mod subtask_state;
 mod subtask_table;

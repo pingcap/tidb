@@ -354,7 +354,7 @@ fn new_runtime_with_store(keyspace: &str) -> Arc<MockRuntime> {
 fn expect_runtime_from_new_session(task_mgr: &MockTaskManager, runtime: Arc<MockRuntime>) {
     let keyspace = runtime.keyspace.clone();
     let server = MockServer { runtime: Some(runtime), ..MockServer::default() };
-    task_mgr.set_session(Arc::new(MockSession { keyspace, server: Some(Arc::new(server)) }));
+    task_mgr.set_session(Arc::new(MockSession::new(&keyspace, Some(Arc::new(server)))));
 }
 
 /// The schedulers Go's `NewBaseScheduler` + `GetTestSchedulerExt` factory
@@ -453,7 +453,7 @@ impl CrossKeyspaceStartCase {
         };
         let server = Arc::new(MockServer::default());
         let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
-        task_mgr.set_session(Arc::new(MockSession { keyspace: "SYSTEM".to_owned(), server: Some(server_dyn) }));
+        task_mgr.set_session(Arc::new(MockSession::new("SYSTEM", Some(server_dyn))));
         Self { task_mgr, manager, task, server }
     }
 

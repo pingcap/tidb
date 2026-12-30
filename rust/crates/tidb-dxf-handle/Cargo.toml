@@ -50,7 +50,7 @@ tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
-tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints"] }
+tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints", "mock"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }

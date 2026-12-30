@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 # Go `pkg/dxf/framework/mock`'s `MockTaskManager` for other packages' tests.
-mock = ["dep:tidb-syssession", "dep:tidb-sqlexec", "dep:tidb-domain-sqlsvrapi"]
+mock = []
 # Test-only fault injection: Go's `failpoint.Inject`s.
 failpoints = ["tidb-failpoint/failpoints"]
 
@@ -21,8 +21,6 @@ tidb-traceevent = { path = "../tidb-traceevent" }
 tikv-client.workspace = true
 tidb-worker-stack = { path = "../tidb-worker-stack" }
 tidb-goruntime = { path = "../tidb-goruntime" }
-tidb-model = { path = "../tidb-model" }
-tidb-owner = { path = "../tidb-owner" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-cpu = { path = "../tidb-cpu" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
@@ -47,13 +45,10 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-util-disttask = { path = "../tidb-util-disttask" }
 tidb-vardef = { path = "../tidb-vardef" }
 
-tidb-syssession = { path = "../tidb-syssession", optional = true }
-tidb-sqlexec = { path = "../tidb-sqlexec", optional = true }
-tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi", optional = true }
-tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
+tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints", "mock"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 chrono.workspace = true
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
@@ -70,7 +65,6 @@ tidb-cpu = { path = "../tidb-cpu", features = ["failpoints", "intest"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
 tidb-dxf-scheduler = { path = ".", features = ["failpoints", "mock"] }
-tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }

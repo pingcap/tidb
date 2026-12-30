@@ -44,7 +44,7 @@ tidb-dev-unify = { path = "../../crates/tidb-dev-unify" }
 tidb-disk = { path = "../../crates/tidb-disk", features = ["failpoints", "intest"] }
 tidb-domain-core = { path = "../../crates/tidb-domain-core", features = ["test-util"] }
 tidb-dxf-scheduler = { path = "../../crates/tidb-dxf-scheduler", features = ["failpoints", "mock"] }
-tidb-dxf-storage = { path = "../../crates/tidb-dxf-storage", features = ["failpoints"] }
+tidb-dxf-storage = { path = "../../crates/tidb-dxf-storage", features = ["failpoints", "mock"] }
 tidb-dxf-taskexecutor = { path = "../../crates/tidb-dxf-taskexecutor", features = ["failpoints"] }
 tidb-encrypt = { path = "../../crates/tidb-encrypt", features = ["testexport"] }
 tidb-executor = { path = "../../crates/tidb-executor", features = ["test-util"] }

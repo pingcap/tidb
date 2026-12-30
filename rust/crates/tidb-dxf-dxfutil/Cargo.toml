@@ -12,13 +12,12 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-tidb-kv = { path = "../tidb-kv" }
-tidb-owner = { path = "../tidb-owner" }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
+tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints", "mock"] }
 tidb-model = { path = "../tidb-model" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
@@ -29,7 +28,6 @@ tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
-tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
