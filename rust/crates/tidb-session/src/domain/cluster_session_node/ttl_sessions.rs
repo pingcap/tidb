@@ -52,42 +52,10 @@ pub(super) fn read_global(state: &ClusterStatsSessionState, name: &str) -> Resul
         .map_err(|error| error.to_string())
 }
 
-/// Go `SessionVars.SetSystemVar(name, value)` on the session.
-pub(super) fn write_system(state: &ClusterStatsSessionState, name: &str, value: impl Into<String>) -> Result<(), tidb_sqlexec::SqlExecError> {
-    state.with_session(|session| {
-        session
-            .session
-            .set_internal_system_var(name, value.into())
-            .map_err(|error| tidb_domain_core::sys_session::stats_session_error(format!("{error:?}")))
-    })
-}
-
 fn location_of(state: &ClusterStatsSessionState) -> SessionTimeZone {
     state
         .with_session(|session| Ok(session.session.vars().session_time_zone().into()))
         .unwrap_or(SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC))
-}
-
-impl tidb_timer_tablestore::store::SessionContext for ClusterStatsSessionContext {
-    fn get_enable_index_merge(&self) -> bool {
-        read_system(&self.state, tidb_vardef::tidb_vars::TIDB_ENABLE_INDEX_MERGE)
-            .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
-    }
-
-    fn set_enable_index_merge(&self, enable: bool) {
-        self.set_var(
-            tidb_vardef::tidb_vars::TIDB_ENABLE_INDEX_MERGE,
-            if enable { "ON" } else { "OFF" },
-        );
-    }
-
-    fn location(&self) -> SessionTimeZone {
-        location_of(&self.state)
-    }
-
-    fn get_global_system_var(&self, name: &str) -> tidb_timer::error::Result<String> {
-        read_global(&self.state, name).map_err(tidb_timer::error::TimerError::message)
-    }
 }
 
 impl tidb_ttl_ttlworker::SysSessionContext for ClusterStatsSessionContext {

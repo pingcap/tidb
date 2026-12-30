@@ -16,6 +16,7 @@
 //! saved by Go's statements on a statistics session, inside the transaction
 //! the caller wraps around them (`util.CallWithSCtx(..., util.FlagWrapTxn)`).
 
+use tidb_syssession::GetSessionVars as _;
 use tidb_datatype::DatumRow as _;
 use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecError;
@@ -379,7 +380,7 @@ pub fn insert_col_stats_2_kv<C: StatsSessionContext + ?Sized>(
     let count = row.get_int64(0);
     let mut has_stats_update = false;
     // Go `sctx.GetExprCtx()`.
-    let zone = tidb_timeutil::parse_time_zone(&sctx.location())?;
+    let zone = sctx.session_vars(|vars| Ok::<_, SqlExecError>(vars.session_time_zone()))?;
     let expr_ctx = tidb_tblctx::StaticMutateContext::for_reorg_meta(0, zone.into());
     for col_info in col_infos {
         if col_info.is_virtual_generated() {

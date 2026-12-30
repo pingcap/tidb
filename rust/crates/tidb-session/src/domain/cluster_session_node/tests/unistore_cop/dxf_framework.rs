@@ -16,6 +16,7 @@
 //! `table_test.go` and `task_state_test.go`, `handle`'s and `planner`'s),
 //! over the embedded unistore node's DXF session pool.
 
+use tidb_syssession::GetSessionVars as _;
 use super::*;
 use chrono::{DateTime, FixedOffset, Local, TimeZone as _};
 use tidb_dxf::*;
@@ -39,7 +40,7 @@ struct ClientSessions(Arc<tidb_domain_core::sys_session::DxfSessionPool>);
 impl ClientSessions {
     fn client(session: &tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>) -> tidb_sqlexec::Result<()> {
         session.with_session_context(|context| {
-            context.set_system_var("tidb_txn_mode", "pessimistic").map_err(|error| tidb_sqlexec::SqlExecError::from(error.to_string()))
+            context.set_system_var("tidb_txn_mode", "pessimistic")
         })
     }
 }

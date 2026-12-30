@@ -14502,7 +14502,6 @@ dependencies = [
  "tidb-tiflashcompute",
  "tidb-tikvutil",
  "tidb-timer",
- "tidb-timer-tablestore",
  "tidb-timeutil",
  "tidb-tls",
  "tidb-topsql",
@@ -15552,6 +15551,7 @@ dependencies = [
  "tidb-stats-handle-storage",
  "tidb-stats-handle-util",
  "tidb-store-driver-txn",
+ "tidb-syssession",
  "tidb-systimemon",
  "tidb-table",
  "tidb-traceevent",
@@ -15836,7 +15836,6 @@ dependencies = [
  "tidb-table",
  "tidb-tblctx",
  "tidb-terror",
- "tidb-timeutil",
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",
@@ -16589,6 +16588,7 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",
+ "tidb-variable",
 ]
 
 [[package]]

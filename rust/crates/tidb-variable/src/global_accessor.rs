@@ -181,6 +181,8 @@ pub trait GlobalVarAccessor: crate::GlobalSysvarAccessor + std::fmt::Debug {
 #[derive(Debug, Default)]
 pub struct MockGlobalAccessor {
     vals: Mutex<HashMap<String, String>>,
+    /// How many more reads of a name succeed; see [`Self::fail_after`].
+    failing: Mutex<HashMap<String, usize>>,
 }
 
 impl MockGlobalAccessor {
@@ -194,7 +196,15 @@ impl MockGlobalAccessor {
                     .map(|def| (def.name.to_owned(), crate::sysvar::effective_default(def)))
                     .collect(),
             ),
+            failing: Mutex::default(),
         }
+    }
+
+    /// Reads of the GLOBAL `name` fail once `reads` of them succeeded: what
+    /// Go's tests wrap the mock for (`failingStatsGlobalAccessor`,
+    /// `faultyGlobalAccessor`).
+    pub fn fail_after(&self, name: &str, reads: usize) {
+        self.failing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_owned(), reads);
     }
 
     fn value(&self, name: &str) -> Result<String, VarError> {
@@ -211,7 +221,11 @@ impl MockGlobalAccessor {
             .unwrap_or_else(|| crate::sysvar::effective_default(def)))
     }
 
-    fn store(&self, name: &str, value: String) -> Result<(), VarError> {
+    /// Go `SetGlobalSysVarOnly`: stores `value` unchecked.
+    ///
+    /// # Errors
+    /// The variable is unknown.
+    pub fn set_global_sys_var_only(&self, name: &str, value: String) -> Result<(), VarError> {
         let def = crate::find_sys_var(name)?;
         if def.name == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI {
             crate::cloud_storage::set_cloud_storage_uri(
@@ -242,6 +256,9 @@ impl GlobalVarAccessor for MockGlobalAccessor {
 
     fn get_for_global_scope(&self, name: &str) -> Result<String, VarError> {
         crate::find_sys_var_for_global_read(name)?;
+        if let Some(reads) = self.failing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(name) {
+            *reads = reads.checked_sub(1).ok_or_else(|| VarError::unknown(format!("mock global read failure: {name}")))?;
+        }
         self.value(name)
     }
 
@@ -259,7 +276,7 @@ impl GlobalVarAccessor for MockGlobalAccessor {
         let value = def
             .validate_in_scope(&value, crate::sysvar::SCOPE_GLOBAL)
             .map_err(|error| crate::vars::validation_var_error(name, &value, error))?;
-        self.store(name, value)
+        self.set_global_sys_var_only(name, value)
     }
 
     fn set_instance_sys_var(&self, name: &str, _value: String) -> Result<(), VarError> {
@@ -269,7 +286,7 @@ impl GlobalVarAccessor for MockGlobalAccessor {
 
     fn reset(&self, name: &str) -> Result<(), VarError> {
         let def = crate::find_sys_var(name)?;
-        self.store(name, crate::sysvar::effective_default(def))
+        self.set_global_sys_var_only(name, crate::sysvar::effective_default(def))
             .map(|_| ())
     }
 

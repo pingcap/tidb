@@ -38,7 +38,6 @@ tidb-util-disttask = { path = "../tidb-util-disttask" }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-ttl-client = { path = "../tidb-ttl-client" }
 tidb-timer = { path = "../tidb-timer" }
-tidb-timer-tablestore = { path = "../tidb-timer-tablestore" }
 tidb-structure = { path = "../tidb-structure" }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop" }
 tidb-planner-core-operator-logicalop = { path = "../tidb-planner-core-operator-logicalop" }

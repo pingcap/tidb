@@ -30,8 +30,9 @@ use tidb_ast::Stmt;
 use tidb_datatype::Datum;
 use tidb_resolve::ResultFieldRef;
 use tidb_sqlexec::{
-    ExecutionContext, OptionFuncAlias, RecordSet, RestrictedSqlExecutor, SqlExecutor,
+    ExecutionContext, OptionFuncAlias, RecordSet, RestrictedSqlExecutor, SqlExecError, SqlExecutor,
 };
+pub use tidb_variable::SessionVars;
 use tidb_sqlescape::SqlArg;
 
 /// Maximum size of a system-session pool.
@@ -87,12 +88,62 @@ pub trait SessionContext: Send + Sync {
     fn contains_internal_session(&self) -> bool;
     /// Attempts to register the context, returning whether it is registered.
     fn store_internal_session(&self) -> bool;
+    /// Go `GetSessionVars().StmtCtx.AffectedRows()`: the rows the last
+    /// statement changed.
+    fn affected_rows(&self) -> u64;
+    /// Go `GetSessionVars()`: runs `f` on the session's variables.
+    ///
+    /// # Errors
+    /// The session is closed.
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut SessionVars)) -> std::result::Result<(), SqlExecError>;
     /// Go `ctx.SetValue(schemaReadOnlyBypassKey{}, databases)`, answering
     /// the previous value (see [`SchemaReadOnlyBypass`]).
     fn swap_schema_read_only_bypass(&self, databases: Vec<String>) -> Vec<String> {
         databases
     }
 }
+
+/// Go `sctx.GetSessionVars()`'s reads and writes by name.
+pub trait GetSessionVars: SessionContext {
+    /// What `f` answers for the session's variables.
+    ///
+    /// # Errors
+    /// The session is closed, or `f`'s error.
+    fn session_vars<T, E: Into<SqlExecError>>(
+        &self,
+        f: impl FnOnce(&mut SessionVars) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, SqlExecError> {
+        let (mut f, mut answer) = (Some(f), None);
+        self.with_session_vars(&mut |vars| answer = f.take().map(|f| f(vars)))?;
+        answer.expect("the session runs the callback").map_err(Into::into)
+    }
+
+    /// Go `SessionVars.GetSessionOrGlobalSystemVar`.
+    ///
+    /// # Errors
+    /// The variable is unknown.
+    fn get_system_var(&self, name: &str) -> std::result::Result<String, SqlExecError> {
+        self.session_vars(|vars| vars.get_system(name))
+    }
+
+    /// Go `SessionVars.GetGlobalSystemVar`.
+    ///
+    /// # Errors
+    /// The variable is unknown, or its stored value cannot be read.
+    fn get_global_system_var(&self, name: &str) -> std::result::Result<String, SqlExecError> {
+        self.session_vars(|vars| vars.get_global(name))
+    }
+
+    /// Go `SessionVars.SetSystemVar`.
+    ///
+    /// # Errors
+    /// The variable refuses the value.
+    fn set_system_var(&self, name: &str, value: impl Into<String>) -> std::result::Result<(), SqlExecError> {
+        self.session_vars(|vars| vars.set_system(name, value.into()))
+    }
+}
+
+impl<C: SessionContext + ?Sized> GetSessionVars for C {}
 
 /// Go `privilege.WithInternalSchemaReadOnlyBypass` (bf712cf67f6):
 /// "authorizes a trusted internal operation for the specified databases. The
@@ -1403,6 +1454,13 @@ mod tests {
             }
             self.stored.store(true, Ordering::SeqCst);
             true
+        }
+        fn affected_rows(&self) -> u64 {
+            0
+        }
+        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> std::result::Result<(), tidb_sqlexec::SqlExecError> {
+            f(&mut tidb_variable::SessionVars::new());
+            Ok(())
         }
     }
 

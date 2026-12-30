@@ -14,6 +14,7 @@
 
 //! What `pkg/workloadlearning` does with a pooled system session.
 
+use tidb_syssession::GetSessionVars as _;
 use tidb_datatype::Datum;
 use tidb_domain_core::sys_session::DomainSysSession;
 use tidb_sqlescape::SqlArg;
@@ -51,6 +52,7 @@ impl tidb_workloadlearning::Session for ClusterStatsSessionContext {
     }
 
     fn enable_non_prepared_plan_cache(&self) {
-        DomainSysSession::set_enable_non_prepared_plan_cache(self, true);
+        // A closed session has no variable to set.
+        let _ = self.set_system_var(tidb_vardef::tidb_vars::TIDB_ENABLE_NON_PREPARED_PLAN_CACHE, "ON");
     }
 }

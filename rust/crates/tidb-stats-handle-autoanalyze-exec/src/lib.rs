@@ -37,7 +37,8 @@ use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_stats_handle_util::{AutoAnalyzeProcIdGenerator, AutoAnalyzeTracker, StatsSessionContext, STATS_CONTEXT};
 use tidb_sqlescape::SqlArg;
-
+use tidb_syssession::GetSessionVars as _;
+use tidb_vardef::option_values::tidb_opt_on;
 
 static AUTO_ANALYZE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
     let counter = CounterVec::new(
@@ -56,10 +57,6 @@ static AUTO_ANALYZE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// The additional session state consumed by Go `RunAnalyzeStmt`.
 pub trait AutoAnalyzeSessionContext: tidb_syssession::SessionContext {
-    /// Go `SessionVars.PartitionPruneMode.Load`.
-    fn partition_prune_mode(&self) -> String;
-    /// Go `SessionVars.EnableAnalyzeSnapshot`.
-    fn enable_analyze_snapshot(&self) -> bool;
     /// This session as a [`Dispatcher`] uses it; `None` for a session that
     /// cannot dispatch (Go hands the dispatcher the whole
     /// `sessionctx.Context` and asserts that it is a `waitingProcess`).
@@ -207,10 +204,14 @@ pub fn run_analyze_stmt_with_ctx(
     let process_id = proc_ids.auto_analyze_proc_id();
     let tracker = Arc::new(AutoAnalyzeTracker::new(Arc::clone(sys_proc_tracker)));
     let untracker = Arc::clone(&tracker);
+    let (analyze_snapshot, prune_mode) = context.session_vars(|vars| {
+        let snapshot = vars.get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT)?;
+        Ok::<_, SqlExecError>((tidb_opt_on(&snapshot), vars.partition_prune_mode().to_owned()))
+    })?;
     let options = [
         exec_option_for_analyze_version(stats_version, need_version_rewrite_warn, sql, params),
-        get_analyze_snapshot_option(context.enable_analyze_snapshot()),
-        get_partition_prune_mode_option(context.partition_prune_mode()),
+        get_analyze_snapshot_option(analyze_snapshot),
+        get_partition_prune_mode_option(prune_mode),
         Arc::new(exec_option_use_cur_session),
         exec_option_with_sys_proc_track(
             process_id,
@@ -446,18 +447,15 @@ use tidb_charset::Collation;
     struct SessionForTest {
         restricted: Arc<dyn RestrictedSqlExecutor>,
         registered: AtomicBool,
-        prune_mode: String,
-        analyze_snapshot: bool,
+        vars: tidb_goruntime::sync::Mutex<tidb_syssession::SessionVars>,
     }
 
     impl SessionForTest {
         fn new(restricted: Arc<dyn RestrictedSqlExecutor>) -> Self {
-            Self {
-                restricted,
-                registered: AtomicBool::new(false),
-                prune_mode: "dynamic".to_owned(),
-                analyze_snapshot: true,
-            }
+            let mut vars = tidb_syssession::SessionVars::new();
+            vars.set_system(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE, "dynamic".to_owned()).unwrap();
+            vars.set_system(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT, "ON".to_owned()).unwrap();
+            Self { restricted, registered: AtomicBool::new(false), vars: tidb_goruntime::sync::Mutex::new(vars) }
         }
     }
 
@@ -488,17 +486,16 @@ use tidb_charset::Collation;
         fn store_internal_session(&self) -> bool {
             self.registered.swap(true, Ordering::SeqCst)
         }
-    }
-
-    impl AutoAnalyzeSessionContext for SessionForTest {
-        fn partition_prune_mode(&self) -> String {
-            self.prune_mode.clone()
+        fn affected_rows(&self) -> u64 {
+            0
         }
-
-        fn enable_analyze_snapshot(&self) -> bool {
-            self.analyze_snapshot
+        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> Result<(), SqlExecError> {
+            f(&mut self.vars.lock().unwrap());
+            Ok(())
         }
     }
+
+    impl AutoAnalyzeSessionContext for SessionForTest {}
 
     /// The IDs a runner tracked, untracked and killed.
     #[derive(Default)]

@@ -4,6 +4,7 @@
 //! subtask's chunks into a data and an index engine and ingests them; the
 //! `post-process` step rebases the allocators and verifies the checksum.
 
+use tidb_syssession::GetSessionVars as _;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1216,13 +1217,6 @@ struct SessionChecksum<'a> {
     se: &'a dyn SessionContext,
 }
 
-fn storage_driver_err(e: tidb_dxf_storage::StorageError) -> tidb_driver_error::DriverError {
-    match e {
-        tidb_dxf_storage::StorageError::Terror(t) => tidb_driver_error::DriverError::from(t),
-        e => unknown_driver_error(e),
-    }
-}
-
 impl table_import::ChecksumSession for SessionChecksum<'_> {
     fn exec_sql(&self, sql: &str) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_driver_error::DriverError> {
         // Go `util.WithInternalSourceType(checkCtx, tidbkv.InternalImportInto)`.
@@ -1231,7 +1225,7 @@ impl table_import::ChecksumSession for SessionChecksum<'_> {
             .map_err(tidb_driver_error::sql_exec_driver_error)
     }
     fn set_system_var(&self, name: &str, value: &str) -> Result<(), tidb_driver_error::DriverError> {
-        self.se.set_system_var(name, value).map_err(storage_driver_err)
+        self.se.set_system_var(name, value).map_err(tidb_driver_error::sql_exec_driver_error)
     }
     fn distsql_scan_concurrency(&self) -> usize {
         tidb_dxf_storage::exec_sql(self.ctx, self.se, "select @@tidb_distsql_scan_concurrency", &[])
@@ -1241,7 +1235,7 @@ impl table_import::ChecksumSession for SessionChecksum<'_> {
             .unwrap_or(15)
     }
     fn set_distsql_scan_concurrency(&self, n: usize) {
-        let _ = self.se.set_system_var("tidb_distsql_scan_concurrency", &n.to_string());
+        let _ = self.se.set_system_var("tidb_distsql_scan_concurrency", n.to_string());
     }
     fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller> {
         self.se.sql_killer()

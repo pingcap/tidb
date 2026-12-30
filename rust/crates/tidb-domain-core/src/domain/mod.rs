@@ -3104,9 +3104,10 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
 
     fn queue_session(&self) -> Result<tidb_stats_handle_autoanalyze_priorityqueue::QueueSession, String> {
         use tidb_stats_handle_autoanalyze_exec::{
-            get_auto_analyze_parameters, parse_auto_analyze_ratio, AutoAnalyzeSessionContext,
+            get_auto_analyze_parameters, parse_auto_analyze_ratio,
         };
         use tidb_stats_handle_autoanalyze_priorityqueue::QueueSession;
+        use tidb_syssession::GetSessionVars as _;
         let mut session = None;
         tidb_stats_handle_util::call_with_sctx(
             self.session_pool.as_ref(),
@@ -3116,11 +3117,17 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
                     .get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO)
                     .map_or("", String::as_str);
                 let locked = tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
+                let (prune_mode, analyze_version) = sctx.session_vars(|vars| {
+                    Ok::<_, tidb_sqlexec::SqlExecError>((
+                        PartitionPruneMode::from_str_value(vars.partition_prune_mode()),
+                        i32::try_from(vars.analyze_version())?,
+                    ))
+                })?;
                 session = Some(QueueSession {
                     locked_tables: locked.into_iter().collect(),
-                    prune_mode: PartitionPruneMode::from_str_value(&AutoAnalyzeSessionContext::partition_prune_mode(sctx)),
+                    prune_mode,
                     auto_analyze_ratio: parse_auto_analyze_ratio(ratio),
-                    analyze_version: i32::try_from(tidb_stats_handle_util::StatsSessionContext::analyze_version(sctx))?,
+                    analyze_version,
                     current_ts: tidb_stats_handle_util::get_start_ts(sctx)?,
                 });
                 Ok(())

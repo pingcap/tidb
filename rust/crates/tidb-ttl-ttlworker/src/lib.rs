@@ -123,9 +123,8 @@ pub type Session = dyn tidb_ttl::session::Session<
     + Sync;
 
 /// The `sessionctx.Context` a `syssession.Pool` hands out, as this package
-/// needs it: the timer table store's session surface, plus the session the
-/// TTL statements run on.
-pub trait SysSessionContext: tidb_timer_tablestore::store::SessionContext {
+/// needs it, plus the session the TTL statements run on.
+pub trait SysSessionContext: tidb_syssession::SessionContext {
     /// The session's context as `pkg/ttl/session.NewSession` wraps it.
     fn ttl_session_context(&self) -> Arc<dyn TtlSessionContext>;
 }

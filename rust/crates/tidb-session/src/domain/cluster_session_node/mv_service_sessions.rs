@@ -21,7 +21,6 @@ use tidb_sqlescape::SqlArg;
 use tidb_syssession::SessionContext as _;
 
 use super::sessions::ClusterStatsSessionContext;
-use super::ttl_sessions::{read_system, write_system};
 
 /// A statement error as the service compares it: its MySQL code kept.
 fn mvs_error(error: tidb_sqlexec::SqlExecError) -> MvsError {
@@ -39,10 +38,6 @@ fn maintenance_context() -> tikv_client::trace::TraceContext {
 }
 
 impl MVServiceSessionContext for ClusterStatsSessionContext {
-    fn stats_session(&self) -> &dyn tidb_mvservice::MVServiceStatsSession {
-        self
-    }
-
     fn exec_restricted_sql(&self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, MvsError> {
         let options: [tidb_sqlexec::OptionFuncAlias; 1] = [std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)];
         self.restricted_sql_executor()
@@ -53,10 +48,6 @@ impl MVServiceSessionContext for ClusterStatsSessionContext {
 
     fn execute_internal(&self, sql: &str) -> Result<(), MvsError> {
         self.sql_executor().execute_internal(&maintenance_context(), sql, &[]).map(|_| ()).map_err(mvs_error)
-    }
-
-    fn affected_rows(&self) -> u64 {
-        tidb_stats_handle_util::StatsSessionContext::affected_rows(self)
     }
 
     fn table_info_by_id(&self, id: i64) -> Option<tidb_model::TableInfo> {
@@ -75,18 +66,6 @@ impl MVServiceSessionContext for ClusterStatsSessionContext {
         })
         .ok()
         .flatten()
-    }
-
-    fn get_global_system_var(&self, name: &str) -> Result<String, MvsError> {
-        tidb_stats_handle_util::StatsSessionContext::global_system_var(self, name).map_err(mvs_error)
-    }
-
-    fn system_var(&self, name: &str) -> Option<String> {
-        read_system(&self.state, name).ok()
-    }
-
-    fn set_system_var(&self, name: &str, value: &str) -> Result<(), MvsError> {
-        write_system(&self.state, name, value).map_err(mvs_error)
     }
 
     fn store_current_version(&self) -> Result<u64, MvsError> {

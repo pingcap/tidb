@@ -27,6 +27,7 @@ use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_model::TableInfo;
 use tidb_sqlescape::SqlArg;
+use tidb_syssession::GetSessionVars as _;
 use tidb_timer::go_time::{GoTime, MINUTE};
 
 use crate::server_maintainer::{ServerDiscovery, ServerInfo};
@@ -53,29 +54,19 @@ const MV_LOG_PURGE_HISTORY_ORPHANED_REASON: &str = "task heartbeat expired befor
 /// (`ExecOptionUseCurSession`), the latest schema without the session's
 /// temporary tables, its variables and store.
 #[allow(clippy::missing_errors_doc)]
-pub trait MVServiceSessionContext: Send + Sync {
-    /// Go `se.(sessionctx.Context)` as the statistics packages read it
-    /// (`statsutil.UpdateSCtxVarsForStats`, `lockstats.QueryLockedTables`,
-    /// `statsautoanalyzeexec`): the same session.
-    fn stats_session(&self) -> &dyn MVServiceStatsSession;
+pub trait MVServiceSessionContext:
+    tidb_stats_handle_util::StatsSessionContext + tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext
+{
     /// Go `GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx,
     /// ExecOptionUseCurSession, sql, args...)` under
     /// `kv.InternalTxnMViewMaintenance`.
     fn exec_restricted_sql(&self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, MvsError>;
     /// Go `GetSQLExecutor().ExecuteInternal(ctx, sql)`.
     fn execute_internal(&self, sql: &str) -> Result<(), MvsError>;
-    /// Go `GetSessionVars().StmtCtx.AffectedRows()` of the last statement.
-    fn affected_rows(&self) -> u64;
     /// Go `GetLatestISWithoutSessExt().TableByID(id).Meta()`.
     fn table_info_by_id(&self, id: i64) -> Option<TableInfo>;
     /// Go `GetLatestISWithoutSessExt().SchemaByID(id).Name.L`.
     fn schema_name_by_id(&self, id: i64) -> Option<String>;
-    /// Go `GetSessionVars().GetGlobalSystemVar(ctx, name)`.
-    fn get_global_system_var(&self, name: &str) -> Result<String, MvsError>;
-    /// Go `GetSessionVars().GetSystemVar(name)`.
-    fn system_var(&self, name: &str) -> Option<String>;
-    /// Go `GetSessionVars().SetSystemVar(name, value)`.
-    fn set_system_var(&self, name: &str, value: &str) -> Result<(), MvsError>;
     /// Go `GetStore().CurrentVersion(kv.GlobalTxnScope).Ver`.
     fn store_current_version(&self) -> Result<u64, MvsError>;
     /// Go `GetSessionVars().StmtCtx`'s statement time (the session's
@@ -85,17 +76,6 @@ pub trait MVServiceSessionContext: Send + Sync {
 
 /// Go `basic.SessionPool` of system sessions.
 pub type SessionPool = dyn tidb_syssession::SessionPool<dyn MVServiceSessionContext>;
-
-/// The statistics session surface of a pooled system session.
-pub trait MVServiceStatsSession:
-    tidb_stats_handle_util::StatsSessionContext + tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext
-{
-}
-
-impl<T> MVServiceStatsSession for T where
-    T: tidb_stats_handle_util::StatsSessionContext + tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext + ?Sized
-{
-}
 
 /// The part of Go `statstypes.StatsHandle` the MV log analysis uses: the
 /// cached statistics and (Go `AutoAnalyzeProcIDGenerator`) the auto
@@ -396,7 +376,7 @@ fn apply_mv_maintenance_session_var_best_effort(
     if origin == target {
         return;
     }
-    match sctx.set_system_var(name, &target) {
+    match sctx.set_system_var(name, target.as_str()) {
         Ok(()) => restores.push((name.to_owned(), origin)),
         Err(err) => bg_logger().warn(
             "mv service: failed to apply session var from global setting, fallback to current session value",
@@ -411,7 +391,7 @@ fn apply_mv_maintenance_session_var_best_effort(
 
 fn restore_session_vars(sctx: &dyn MVServiceSessionContext, restores: Vec<(String, String)>) {
     for (name, origin) in restores.into_iter().rev() {
-        if let Err(err) = sctx.set_system_var(&name, &origin) {
+        if let Err(err) = sctx.set_system_var(&name, origin.as_str()) {
             bg_logger().warn(
                 "mv service: failed to restore session var after maintenance",
                 &[
@@ -448,7 +428,7 @@ fn apply_mv_refresh_session_vars_from_global(sctx: &dyn MVServiceSessionContext)
         let Some(target) = get_global_system_var_best_effort(sctx, name) else {
             continue;
         };
-        let origin = sctx.system_var(name).unwrap_or_default();
+        let origin = sctx.get_system_var(name).unwrap_or_default();
         apply_mv_maintenance_session_var_best_effort(sctx, name, origin, target, &mut restores);
     }
     restores
@@ -470,7 +450,7 @@ fn apply_mv_maintenance_session_vars_from_global(sctx: &dyn MVServiceSessionCont
         let Some(target) = get_global_system_var_best_effort(sctx, name) else {
             continue;
         };
-        let origin = sctx.system_var(name).unwrap_or_default();
+        let origin = sctx.get_system_var(name).unwrap_or_default();
         apply_mv_maintenance_session_var_best_effort(sctx, name, origin, target, &mut restores);
     }
     restores
@@ -502,7 +482,7 @@ impl ServiceHelper {
         if self.mlog_analyze_stopped(ctx) {
             return false;
         }
-        let parameters = tidb_stats_handle_autoanalyze_exec::get_auto_analyze_parameters(sctx.stats_session());
+        let parameters = tidb_stats_handle_autoanalyze_exec::get_auto_analyze_parameters(sctx);
         let get = |name: &str| parameters.get(name).cloned().unwrap_or_default();
         let (start, end) = match tidb_stats_handle_autoanalyze_exec::parse_auto_analysis_window(
             &get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_START_TIME),
@@ -1018,7 +998,7 @@ impl MVTaskHandler for ServiceHelper {
         }
         pool.call(|sctx| {
             let concurrency = tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY;
-            let origin = sctx.system_var(concurrency).unwrap_or_default();
+            let origin = sctx.get_system_var(concurrency).unwrap_or_default();
             let mut restores = Vec::new();
             apply_mv_maintenance_session_var_best_effort(sctx, concurrency, origin, "1".to_owned(), &mut restores);
             Self::run_with_restores(sctx, restores, || {
@@ -1068,7 +1048,7 @@ impl MVTaskHandler for ServiceHelper {
                 return Ok(tasks);
             }
             let locked_tables =
-                tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx.stats_session()).map_err(sql_exec_error)?;
+                tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx).map_err(sql_exec_error)?;
             let rows = exec_rc_restricted_sql_with_session(sctx, FETCH_SQL, &[])?;
             let ratio = read_mlog_auto_analyze_ratio(sctx);
             let min_count = tidb_stats::AUTO_ANALYZE_MIN_CNT.load(std::sync::atomic::Ordering::SeqCst);
@@ -1106,7 +1086,7 @@ impl MVTaskHandler for ServiceHelper {
             return Err(MvsError::Other("mv service sys process tracker is nil".to_owned()));
         };
         pool.call(|sctx| {
-            let stats_sctx = sctx.stats_session();
+            let stats_sctx = sctx;
             let _restore_stats_vars =
                 tidb_stats_handle_util::update_sctx_vars_for_stats(stats_sctx).map_err(sql_exec_error)?;
 
@@ -1131,7 +1111,9 @@ impl MVTaskHandler for ServiceHelper {
             if !self.can_analyze_mlog(ctx, sctx) {
                 return Ok(());
             }
-            let table_stats_ver = tidb_stats_handle_util::StatsSessionContext::analyze_version(stats_sctx);
+            let table_stats_ver = stats_sctx
+                .session_vars(|vars| Ok::<_, tidb_sqlexec::SqlExecError>(vars.analyze_version()))
+                .map_err(sql_exec_error)?;
             let need_version_rewrite_warn = !tidb_stats::analyze_version_matches(
                 Some(i64::from(stats_tbl.stats_ver)),
                 stats_tbl.pseudo,

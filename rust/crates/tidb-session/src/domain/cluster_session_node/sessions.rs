@@ -18,6 +18,7 @@
 //! out (Go `sysSessionPool`'s factory), the workload repository's sessions
 //! and the internal binding writer.
 
+use tidb_syssession::GetSessionVars as _;
 use tidb_gocontext::GoContext as _;
 use super::*;
 
@@ -505,8 +506,6 @@ pub(crate) fn historical_catalog_error(
 
 pub(crate) struct ClusterStatsSessionState {
     pub(crate) session: Mutex<Option<Session>>,
-    /// Go `SessionVars.GlobalVarsAccessor`.
-    global_vars: Arc<dyn tidb_variable::GlobalVarAccessor>,
     registered: std::sync::atomic::AtomicBool,
 }
 
@@ -878,10 +877,8 @@ impl ClusterStatsSessionContext {
     }
 
     fn with_step(session: Session, step: bool) -> Self {
-        let global_vars = session.vars.global_sysvars();
         let state = Arc::new(ClusterStatsSessionState {
             session: Mutex::new(Some(session)),
-            global_vars,
             registered: std::sync::atomic::AtomicBool::new(false),
         });
         Self {
@@ -896,26 +893,6 @@ impl ClusterStatsSessionContext {
         callback: impl FnOnce(&mut ClusterServerSession<'_>) -> Result<T, tidb_sqlexec::SqlExecError>,
     ) -> Result<T, tidb_sqlexec::SqlExecError> {
         self.state.with_session(callback)
-    }
-
-    /// The session's value of `name` (empty when unreadable).
-    fn var_text(&self, name: &str) -> String {
-        <Self as tidb_stats_handle_util::StatsSessionContext>::system_var(self, name).unwrap_or_default()
-    }
-
-    pub(super) fn set_var(&self, name: &str, value: impl Into<String>) {
-        self.try_set_var(name, value).expect("validated global variable must be valid in an internal session");
-    }
-
-    /// Sets the session's `name`; a variable with a global scope alone keeps
-    /// its value.
-    fn try_set_var(&self, name: &str, value: impl Into<String>) -> Result<(), tidb_sqlexec::SqlExecError> {
-        self.with_session(|session| match session.session.set_internal_system_var(name, value.into()) {
-            Err(error) if !error.equal(&tidb_variable::variable_errors::ERR_GLOBAL_VARIABLE) => {
-                Err(stats_session_error(format!("{error:?}")))
-            }
-            _ => Ok(()),
-        })
     }
 
 }
@@ -938,21 +915,6 @@ impl tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext for ClusterSt
         Some(self)
     }
 
-    fn partition_prune_mode(&self) -> String {
-        <Self as tidb_stats_handle_util::StatsSessionContext>::partition_prune_mode(self)
-    }
-
-    fn enable_analyze_snapshot(&self) -> bool {
-        self.with_session(|session| {
-            session
-                .session
-                .vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT)
-                .map(|value| tidb_vardef::option_values::tidb_opt_on(&value))
-                .map_err(|error| stats_session_error(format!("{error:?}")))
-        })
-        .unwrap_or(false)
-    }
 }
 
 impl ClusterStatsSessionContext {
@@ -1035,15 +997,21 @@ impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
         self.register_internal_session();
         true
     }
+
+    /// Go `StatementContext.AffectedRows()`: the last statement's OK-packet count.
+    fn affected_rows(&self) -> u64 {
+        self.with_session(|session| Ok(session.session.affected_rows())).unwrap_or(0)
+    }
+
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> Result<(), tidb_sqlexec::SqlExecError> {
+        self.with_session(|session| {
+            f(&mut session.session.vars);
+            Ok(())
+        })
+    }
 }
 
 impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext {
-    /// Go `StatementContext.AffectedRows()`: the last statement's OK-packet count.
-    fn affected_rows(&self) -> u64 {
-        self.with_session(|session| Ok(session.session.affected_rows()))
-            .unwrap_or(0)
-    }
-
     fn latest_table_meta_by_id(
         &self,
         table_id: i64,
@@ -1057,120 +1025,6 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
         })
         .ok()
         .flatten()
-    }
-
-    fn global_system_var(&self, name: &str) -> Result<String, tidb_sqlexec::SqlExecError> {
-        self.state
-            .global_vars
-            .get(name)
-            .map_err(|error| stats_session_error(format!("{error:?}")))
-    }
-
-    fn set_analyze_partition_concurrency(&self, concurrency: i64) {
-        self.set_var(
-            tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY,
-            concurrency.to_string(),
-        );
-    }
-
-    fn set_analyze_version(&self, version: i64) {
-        self.set_var(
-            tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION,
-            version.to_string(),
-        );
-    }
-
-    fn set_analyze_store_batch_size(&self, value: &str) -> Result<(), tidb_sqlexec::SqlExecError> {
-        self.try_set_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE, value)
-    }
-
-    fn set_partition_prune_mode(&self, mode: &str) {
-        self.set_var(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE, mode);
-    }
-
-    fn partition_prune_mode(&self) -> String {
-        self.with_session(|session| Ok(session.session.vars().partition_prune_mode().to_owned()))
-        .unwrap_or_default()
-    }
-
-    fn set_enable_analyze_snapshot(&self, enabled: bool) {
-        self.set_var(
-            tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT,
-            if enabled { "ON" } else { "OFF" },
-        );
-    }
-
-    fn set_analyze_skip_column_types(&self, value: std::collections::BTreeSet<String>) {
-        self.set_var(
-            tidb_vardef::tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES,
-            value.into_iter().collect::<Vec<_>>().join(","),
-        );
-    }
-
-    fn set_skip_missing_partition_stats(&self, enabled: bool) {
-        self.set_var(
-            tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS,
-            if enabled { "ON" } else { "OFF" },
-        );
-    }
-
-    fn set_lock_wait_timeout(&self, milliseconds: i64) {
-        self.set_var(
-            "innodb_lock_wait_timeout",
-            (milliseconds / 1_000).to_string(),
-        );
-    }
-
-    fn set_time_zone(&self, value: &str) -> Result<(), tidb_sqlexec::SqlExecError> {
-        super::ttl_sessions::write_system(&self.state, "time_zone", value)
-    }
-
-    fn location(&self) -> String {
-        super::ttl_sessions::read_system(&self.state, "time_zone").unwrap_or_else(|_| "SYSTEM".to_owned())
-    }
-
-    fn set_statement_time_zone(&self, _value: &str) {
-        // Rust constructs its statement context from SessionVars at every
-        // statement boundary, so set_time_zone above updates both authorities.
-    }
-
-    fn statement_time_zone(&self) -> String {
-        // The statement context's zone is the session's (see above).
-        <Self as tidb_stats_handle_util::StatsSessionContext>::location(self)
-    }
-
-    fn system_var(&self, name: &str) -> Option<String> {
-        super::ttl_sessions::read_system(&self.state, name).ok()
-    }
-
-    fn analyze_skip_column_types(&self) -> std::collections::BTreeSet<String> {
-        tidb_variable::varsutil::parse_analyze_skip_column_types(
-            &self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES),
-        )
-    }
-
-    fn enable_analyze_snapshot(&self) -> bool {
-        tidb_vardef::option_values::tidb_opt_on(&self.var_text(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT))
-    }
-
-    fn skip_missing_partition_stats(&self) -> bool {
-        tidb_vardef::option_values::tidb_opt_on(&self.var_text(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS))
-    }
-
-    fn analyze_partition_concurrency(&self) -> i64 {
-        self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY).parse().unwrap_or_default()
-    }
-
-    fn analyze_version(&self) -> i64 {
-        self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION).parse().unwrap_or_default()
-    }
-
-    fn analyze_store_batch_size(&self) -> i64 {
-        self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE).parse().unwrap_or_default()
-    }
-
-    fn lock_wait_timeout(&self) -> i64 {
-        self.var_text("innodb_lock_wait_timeout").parse::<i64>().unwrap_or_default().wrapping_mul(1_000)
     }
 
     fn transaction_start_ts(&self, active: bool) -> Result<u64, tidb_sqlexec::SqlExecError> {
@@ -1412,7 +1266,8 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
     }
 
     fn set_autocommit(&self, enabled: bool) {
-        self.set_var("autocommit", if enabled { "ON" } else { "OFF" });
+        // A closed session has no variable to set.
+        let _ = self.set_system_var("autocommit", if enabled { "ON" } else { "OFF" });
     }
 
     fn set_restricted_sql(&self, enabled: bool) {
@@ -1555,37 +1410,6 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
             session.session.bind_analyze_stats_handle(handle);
             Ok(())
         });
-    }
-
-    fn set_enable_non_prepared_plan_cache(&self, enabled: bool) {
-        self.set_var(
-            tidb_vardef::tidb_vars::TIDB_ENABLE_NON_PREPARED_PLAN_CACHE,
-            if enabled { "ON" } else { "OFF" },
-        );
-    }
-
-    fn cost_model_version(&self) -> i64 {
-        self.with_session(|session| {
-            Ok(session
-                .session
-                .vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION)
-                .ok()
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or(0))
-        })
-        .unwrap_or(0)
-    }
-
-    fn enable_paging(&self) -> bool {
-        self.with_session(|session| {
-            Ok(session
-                .session
-                .vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_PAGING)
-                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)))
-        })
-        .unwrap_or(false)
     }
 
     /// Go `ddlHandlerImpl.HandleDDLEvent`'s subscriber, its statements on

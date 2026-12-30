@@ -15,6 +15,7 @@
 
 //! Go `task_table.go`: task submission and the task queries.
 
+use tidb_syssession::GetSessionVars as _;
 use std::collections::HashMap;
 
 use tidb_datatype::DatumRow as _;
@@ -487,12 +488,12 @@ impl TaskManager {
         subtasks: &[Subtask],
     ) -> Result<()> {
         self.with_new_txn(ctx, &mut |se| {
-            let bak = se.mem_quota_query();
-            let raised = bak < tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY;
+            let bak = se.get_system_var(tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY)?;
+            let raised = bak.parse::<i64>().is_ok_and(|bak| bak < tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY);
             if raised {
                 se.set_system_var(
                     tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY,
-                    &tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY.to_string(),
+                    tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY.to_string(),
                 )?;
             }
             let outcome = Self::update_task_state_step(ctx, se, task, next_state, next_step).and_then(|()| {
@@ -506,7 +507,7 @@ impl TaskManager {
                 Self::insert_subtasks(ctx, se, subtasks)
             });
             if raised {
-                let _ = se.set_system_var(tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY, &bak.to_string());
+                let _ = se.set_system_var(tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY, bak);
             }
             outcome
         })

@@ -62,7 +62,7 @@ impl ClusterNotifierSession {
         // `GetSessionVars().StmtCtx.AffectedRows()`.
         self.with_context(|context| {
             crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_DDL_NOTIFIER, sql, args)
-                .map(|_| tidb_stats_handle_util::StatsSessionContext::affected_rows(context))
+                .map(|_| tidb_syssession::SessionContext::affected_rows(context))
         })
     }
 

@@ -344,6 +344,13 @@ impl tidb_syssession::SessionContext for MockSession {
     fn store_internal_session(&self) -> bool {
         true
     }
+    fn affected_rows(&self) -> u64 {
+        0
+    }
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> std::result::Result<(), tidb_sqlexec::SqlExecError> {
+        f(&mut tidb_syssession::SessionVars::new());
+        Ok(())
+    }
 }
 
 impl SessionContext for MockSession {
@@ -351,22 +358,6 @@ impl SessionContext for MockSession {
         Arc::default()
     }
     fn commit_txn(&self, _: &dyn tidb_sqlexec::ExecutionContext) -> Result<()> {
-        Ok(())
-    }
-    fn txn_entry_size_limit(&self) -> u64 {
-        0
-    }
-    fn set_txn_entry_size_limit(&self, _: u64) {}
-    fn global_txn_entry_size_limit(&self) -> u64 {
-        0
-    }
-    fn affected_rows(&self) -> u64 {
-        0
-    }
-    fn mem_quota_query(&self) -> i64 {
-        0
-    }
-    fn set_system_var(&self, _: &str, _: &str) -> Result<()> {
         Ok(())
     }
     fn store_keyspace(&self) -> String {
