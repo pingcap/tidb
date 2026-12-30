@@ -991,12 +991,7 @@ pub(crate) fn build_mem_index_merge_reader(
     let mut partial_readers = Vec::with_capacity(merge.partial_plans_raw.len());
     for partial in &merge.partial_plans_raw {
         if let Some(scan) = embedded_index_scan(partial) {
-            let index = table_info
-                .indices
-                .iter_deref()
-                .find(|index| index.read().id == scan.index_id)
-                .map(|index| index.read().clone())
-                .ok_or_else(|| DriverError::unsupported("an index-merge partial's index is absent from its table"))?;
+            let index = table_info                .find_index_by_id(scan.index_id)                .map(|index| index.read().clone())                .ok_or_else(|| DriverError::unsupported("an index-merge partial's index is absent from its table"))?;
             if index.global {
                 if let Some(partitions) = &pruned_partitions {
                     partition_id_map.extend(partitions.iter().copied());

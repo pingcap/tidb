@@ -981,6 +981,21 @@ impl SessionExtendedInfoSchema {
         );
     }
 
+    /// The V2 schema's table `item`, unless the catalog itself holds one of
+    /// that name.
+    fn v2_only_entry(
+        &self,
+        v2: &infoschema_v2::InfoSchemaV2,
+        item: &infoschema_v2::TableItem,
+        refill: bool,
+    ) -> Option<(&CatalogTableKey, &Arc<infoschema_v2::CachedTable>)> {
+        let key = CatalogTableKey::new(item.db_name.lowercase(), item.table_name.lowercase());
+        if self.schema.databases.get(&key.database).is_some_and(|db| db.tables.contains_key(&key.table)) {
+            return None;
+        }
+        self.v2_pins.get_entry(v2, &key, refill).ok()?
+    }
+
     /// The tables of `database` (a lowercase key), by stored name.
     pub fn tables_of(
         &self,
@@ -993,9 +1008,7 @@ impl SessionExtendedInfoSchema {
             .flat_map(|database| database.tables.iter())
             .chain(self.v2().into_iter().flat_map(move |v2| {
                 v2.schema_simple_table_infos(&database).into_iter().filter_map(move |item| {
-                    let key = CatalogTableKey::new(item.db_name.lowercase(), item.table_name.lowercase());
-                    if self.schema.databases.get(&key.database).is_some_and(|db| db.tables.contains_key(&key.table)) { return None; }
-                    let (key, table) = self.v2_pins.get_entry(v2, &key, false).ok()??;
+                    let (key, table) = self.v2_only_entry(v2, &item, false)?;
                     Some((&key.table, &table.table))
                 })
             }))
@@ -2288,9 +2301,7 @@ impl SessionExtendedInfoSchema {
             let mut items = Vec::new();
             if let Some(v2) = self.v2() { v2.iterate_all_table_items(|item| { items.push(item); true }); }
             items.into_iter().filter_map(|item| {
-                let key = CatalogTableKey::new(item.db_name.lowercase(), item.table_name.lowercase());
-                if self.schema.databases.get(&key.database).is_some_and(|db| db.tables.contains_key(&key.table)) { return None; }
-                let (key, table) = self.v2_pins.get_entry(self.v2()?, &key, true).ok()??;
+                let (key, table) = self.v2_only_entry(self.v2()?, &item, true)?;
                 Some((key.database.clone(), key.table.as_str(), table.table.as_ref()))
             })
         })

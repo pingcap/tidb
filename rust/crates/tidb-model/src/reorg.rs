@@ -29,8 +29,8 @@ use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::job::{JobMeta, TimeZoneLocation};
 use crate::serde_helpers::{
     deserialize_go_object, go_json_field_matches, ignore_unknown, impl_go_json_deserialize, impl_go_json_merge_object,
-    FatalSeed, FatalValueSeed, NullDefaultSeed, NullNoopSeed,
-    OptionSharedAtomicReplaceSeed, OptionSharedMergeSeed, OptionSharedScalarSeed,
+    FatalSeed, FatalValueSeed, NullNoopSeed, OptionSharedAtomicReplaceSeed,
+    OptionSharedGoStringMapMergeSeed, OptionSharedMergeSeed, OptionSharedScalarSeed,
 };
 
 /// Go `BackfillState` (a `byte`): the state of the backfill-merge process.
@@ -336,65 +336,6 @@ impl<'de> DeserializeSeed<'de> for OptionSharedWarningMapSeed<'_> {
     }
 }
 
-struct OptionSharedWarningCountMapSeed<'a>(&'a mut Option<GoShared<DDLWarningCountMap>>);
-
-impl<'de> DeserializeSeed<'de> for OptionSharedWarningCountMapSeed<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct WarningCountMapVisitor<'a>(&'a mut Option<GoShared<DDLWarningCountMap>>);
-
-        impl<'de> Visitor<'de> for WarningCountMapVisitor<'_> {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or a warning-count map")
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                deserialize_go_object(deserializer, self)
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let pointer = self.0.get_or_insert_with(|| GoShared::new(BTreeMap::new()));
-                let mut first_error = None;
-                while let Some(key) = map.next_key::<GoString>()? {
-                    let mut value = 0_i64;
-                    if let Err(error) = map.next_value_seed(NullDefaultSeed(&mut value)) {
-                        first_error.get_or_insert(error);
-                    }
-                    pointer.write().insert(key, value);
-                }
-                if let Some(error) = first_error {
-                    return Err(error);
-                }
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_option(WarningCountMapVisitor(self.0))
-    }
-}
-
 fn zero_terror_error() -> TerrorError {
     TerrorError::compatible(TerrorCode::new(0), "")
 }
@@ -497,7 +438,7 @@ impl_go_json_merge_object!(DDLReorgMeta, destination, map, key, {
             &mut destination.warnings,
         ))?;
     } else if go_json_field_matches(&key, "warnings_count") {
-        map.next_value_seed(OptionSharedWarningCountMapSeed(
+        map.next_value_seed(OptionSharedGoStringMapMergeSeed(
             &mut destination.warnings_count,
         ))?;
     } else if go_json_field_matches(&key, "location") {
@@ -723,7 +664,7 @@ impl_go_json_merge_object!(BackfillMeta, destination, map, key, {
             &mut destination.warnings,
         ))?;
     } else if go_json_field_matches(&key, "warnings_count") {
-        map.next_value_seed(OptionSharedWarningCountMapSeed(
+        map.next_value_seed(OptionSharedGoStringMapMergeSeed(
             &mut destination.warnings_count,
         ))?;
     } else if go_json_field_matches(&key, "location") {

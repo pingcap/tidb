@@ -737,24 +737,7 @@ impl TableReaderExecutor {
     /// Go `NewSortedSelectResults`' `buildKeyColumns` over `byItems`: each
     /// item's column at its position in the reader's schema.
     fn sort_by_items(&self) -> Result<Vec<tidb_expression_aggregation::ByItems>, ExecError> {
-        let schema = self.meta.schema();
-        self.by_items
-            .iter()
-            .map(|item| {
-                let tidb_expr::expression::Expression::Column(column) = &item.expr else {
-                    return Err(ExecError::Internal("a sorted table read orders by a non-column".into()));
-                };
-                let position = usize::try_from(schema.column_index(column))
-                    .map_err(|_| ExecError::Internal("a sorted table read's key is absent from its schema".into()))?;
-                let mut column = schema.columns[position].clone();
-                column.index = i64::try_from(position).unwrap_or(i64::MAX);
-                Ok(tidb_expression_aggregation::ByItems {
-                    expr: tidb_expr::expression::Expression::Column(column),
-                    desc: item.desc,
-                    nulls_high: item.nulls_high,
-                })
-            })
-            .collect()
+        by_items_at_output(&self.by_items, self.meta.schema())
     }
 
     /// Go `columns`.
@@ -1224,6 +1207,30 @@ impl ReaderPlanMemo {
         *self.net_data_size[usize::from(enable_chunk_rpc)]
             .get_or_init(|| table_plan.cop_net_data_size(false, enable_chunk_rpc))
     }
+}
+
+/// The order keys, whose columns are read at their positions in `output`.
+pub(crate) fn by_items_at_output(
+    by_items: &[tidb_expression_aggregation::ByItems],
+    output: &tidb_expr::schema::Schema,
+) -> Result<Vec<tidb_expression_aggregation::ByItems>, ExecError> {
+    by_items
+        .iter()
+        .map(|item| {
+            let tidb_expr::expression::Expression::Column(column) = &item.expr else {
+                return Err(ExecError::Internal("a sorted read orders by a non-column".into()));
+            };
+            let position = usize::try_from(output.column_index(column))
+                .map_err(|_| ExecError::Internal("a sorted read's key is absent from its schema".into()))?;
+            let mut column = output.columns[position].clone();
+            column.index = i64::try_from(position).unwrap_or(i64::MAX);
+            Ok(tidb_expression_aggregation::ByItems {
+                expr: tidb_expr::expression::Expression::Column(column),
+                desc: item.desc,
+                nulls_high: item.nulls_high,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

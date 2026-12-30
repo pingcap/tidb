@@ -2419,14 +2419,7 @@ impl Session {
                 self.assert_txn_manager_info_schema(None);
             });
         }
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
-            self.record_assert("assertTxnManagerInRunStmt");
-            self.assert_txn_manager_info_schema(None);
-        });
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
-            self.record_assert("assertTxnManagerAfterBuildExecutor");
-            self.assert_txn_manager_info_schema(None);
-        });
+        self.assert_run_statement_path();
     }
 
     /// The current database one statement runs under, shared with the

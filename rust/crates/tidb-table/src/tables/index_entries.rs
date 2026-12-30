@@ -374,27 +374,33 @@ impl TableCommon {
             .collect())
     }
 
+    /// The index `index_id` names.
+    fn index_by_id(&self, index_id: i64) -> Result<&Index, KvTableError> {
+        self.indexes
+            .iter()
+            .find(|index| index.read().id == index_id)
+            .ok_or_else(|| KvTableError::Decode("no such index".to_owned()))
+    }
+
+    /// The physical tables whose key ranges hold `index`'s entries.
+    fn index_physical_ids(&self, index: &Index) -> Vec<i64> {
+        if index.read().global {
+            vec![self.global_index_table_id(index.read().id)]
+        } else {
+            self.record_physical_ids()
+        }
+    }
+
     /// Every entry of index `index_id`, as `ADMIN CHECK` reads them.
     pub fn index_entry_records_for_check(
         &mut self,
         store: &dyn TableStorage,
         index_id: i64,
     ) -> Result<Vec<IndexEntryForCheck>, KvTableError> {
-        let Some(index) = self
-            .indexes
-            .iter()
-            .find(|index| index.read().id == index_id)
-            .cloned()
-        else {
-            return Err(KvTableError::Decode("no such index".to_owned()));
-        };
+        let index = self.index_by_id(index_id)?.clone();
         let common = !self.common_handle_offsets().is_empty();
         let mut entries = Vec::new();
-        let physical_ids = if index.read().global {
-            vec![self.global_index_table_id(index.read().id)]
-        } else {
-            self.record_physical_ids()
-        };
+        let physical_ids = self.index_physical_ids(&index);
         for physical_id in physical_ids {
             let (low, high) = crate::tables::index_key_bounds(physical_id, index_id);
             let mut iterator = store
@@ -1729,9 +1735,7 @@ impl TableCommon {
         values: &[Datum],
         zone: &SessionTimeZone,
     ) -> Result<Option<UniquePointRead>, KvTableError> {
-        let Some(index) = self.indexes.iter().find(|index| index.read().id == index_id) else {
-            return Err(KvTableError::Decode("no such index".to_owned()));
-        };
+        let index = self.index_by_id(index_id)?;
         if !index.read().unique || values.contains(&Datum::Null) {
             // Only a distinct entry stores the handle in its value.
             return Ok(None);
@@ -1748,11 +1752,7 @@ impl TableCommon {
         let encoded = Encoder::new(self.use_new_collation)
             .encode_key_in_timezone(zone, values)
             .map_err(|e| KvTableError::Encode(format!("{e:?}")))?;
-        let physical_ids = if index.read().global {
-            vec![self.global_index_table_id(index.read().id)]
-        } else {
-            self.record_physical_ids()
-        };
+        let physical_ids = self.index_physical_ids(&index);
         Ok(Some(UniquePointRead {
             physical_ids,
             index_id: index.read().id,
@@ -1795,24 +1795,13 @@ impl TableCommon {
         zone: &SessionTimeZone,
         route_ctx: Option<&dyn tidb_exprctx::Columns>,
     ) -> Result<Vec<Option<(Key, Option<i64>)>>, KvTableError> {
-        let Some(index) = self
-            .indexes
-            .iter()
-            .find(|index| index.read().id == index_id)
-            .cloned()
-        else {
-            return Err(KvTableError::Decode("no such index".to_owned()));
-        };
+        let index = self.index_by_id(index_id)?.clone();
         if !index.read().unique || index.has_prefix_index() {
             return Err(KvTableError::Decode(
                 "batch point lookup requires a non-prefix unique index".to_owned(),
             ));
         }
-        let physical_ids = if index.read().global {
-            vec![self.global_index_table_id(index.read().id)]
-        } else {
-            self.record_physical_ids()
-        };
+        let physical_ids = self.index_physical_ids(&index);
         let routed = match (physical_ids.as_slice(), route_ctx) {
             ([_], _) => None,
             (_, Some(ctx)) if self.partition.is_some() => Some(ctx),

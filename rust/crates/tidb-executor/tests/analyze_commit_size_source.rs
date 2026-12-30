@@ -69,7 +69,7 @@ fn full_histogram(id: i64, is_index: bool) -> ClusterStatsItem {
 #[test]
 fn stats_item_inserts_use_go_statement_batches() {
     let item = full_histogram(1, false);
-    assert_eq!(save_topn_sql(4242, &item).len(), 10);
+    assert_eq!(save_topn_sql(4242, &item).expect("top-n builds").len(), 10);
     assert_eq!(save_buckets_sql(4242, &item).expect("buckets build").len(), 26);
 
     let mut oversized = full_histogram(1, false);
@@ -94,7 +94,7 @@ fn stats_item_inserts_use_go_statement_batches() {
         },
     ]
     .into();
-    assert_eq!(save_topn_sql(4242, &oversized).len(), 2);
+    assert_eq!(save_topn_sql(4242, &oversized).expect("top-n builds").len(), 2);
     assert_eq!(save_buckets_sql(4242, &oversized).expect("buckets build").len(), 2);
 }
 

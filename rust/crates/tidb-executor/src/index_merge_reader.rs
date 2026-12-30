@@ -1474,12 +1474,7 @@ pub(crate) fn build_partial_index_worker(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<crate::index_merge_reader::PartialIndexWorker, DriverError> {
-    let index = table_info
-        .indices
-        .iter_deref()
-        .find(|index| index.read().id == scan.index_id)
-        .map(|index| index.read().clone())
-        .ok_or_else(|| DriverError::unsupported("an index-merge partial's index is absent from its table"))?;
+    let index = table_info        .find_index_by_id(scan.index_id)        .map(|index| index.read().clone())        .ok_or_else(|| DriverError::unsupported("an index-merge partial's index is absent from its table"))?;
     let partitioned = table_info.get_partition_info().is_some();
     // Go `e.partitionTableMode`: a dynamically pruned partitioned table.
     let partition_table_mode = partitioned && !ctx.static_partition_prune() && scan.physical_table_id == table_info.id;

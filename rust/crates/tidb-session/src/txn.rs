@@ -580,14 +580,8 @@ impl Session {
         }
     }
 
-    /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor`'s
-    /// checks for a statement that runs as a `SimpleExec` (transaction
-    /// control).
-    pub(crate) fn assert_simple_statement_path(&mut self) {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
-            self.record_assert("assertTxnManagerInCompile");
-            self.assert_txn_manager_info_schema(None);
-        });
+    /// Go `runStmt` and `ExecStmt.buildExecutor`'s checks.
+    pub(crate) fn assert_run_statement_path(&mut self) {
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
             self.record_assert("assertTxnManagerInRunStmt");
             self.assert_txn_manager_info_schema(None);
@@ -596,6 +590,17 @@ impl Session {
             self.record_assert("assertTxnManagerAfterBuildExecutor");
             self.assert_txn_manager_info_schema(None);
         });
+    }
+
+    /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor`'s
+    /// checks for a statement that runs as a `SimpleExec` (transaction
+    /// control).
+    pub(crate) fn assert_simple_statement_path(&mut self) {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
+            self.record_assert("assertTxnManagerInCompile");
+            self.assert_txn_manager_info_schema(None);
+        });
+        self.assert_run_statement_path();
     }
 
     /// Go `ExecStmt.handlePessimisticLockError` / `AddAssertEntranceForLockError`.

@@ -39,7 +39,6 @@
 //! Go. `mysql.column_stats_usage` remains a separate predicate-column input.
 //! `cm_sketch` is left NULL because analyze v2 stores no CMSketch.
 
-use std::ops::Range;
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
 use tidb_sqlescape::{must_escape_sql, must_escape_sql_text, SqlArg};
@@ -53,38 +52,74 @@ const LOADED_STATS_BATCH_INSERT_SIZE: usize = 10;
 /// Go `maxInsertLength` in `pkg/statistics/handle/storage/save.go`.
 const LOADED_STATS_MAX_INSERT_LENGTH: usize = 1024 * 1024;
 
+/// One row of a batched insert: its text for this tier's parser, and the
+/// length Go's own spelling of it has, which the batches are cut by.
+struct InsertRow {
+    text: String,
+    go_length: usize,
+}
+
+impl InsertRow {
+    fn new(format: &str, arguments: &[SqlArg<'_>]) -> Self {
+        Self { text: must_escape_sql_text(format, arguments), go_length: must_escape_sql(format, arguments).len() }
+    }
+}
+
+/// The insert statements over `count` rows as Go's `saveTopNToStorage` and
+/// `saveBucketsToStorage` cut them: ten rows, or the escaped 1 MiB boundary.
+fn insert_in_batches(
+    prefix: &str,
+    count: usize,
+    mut row: impl FnMut(usize) -> Result<InsertRow, StatsWriteError>,
+) -> Result<Vec<String>, StatsWriteError> {
+    let mut statements = Vec::new();
+    let mut start = 0;
+    while start < count {
+        let mut end = (start + LOADED_STATS_BATCH_INSERT_SIZE).min(count);
+        let mut sql = String::from(prefix);
+        let mut go_length = prefix.len();
+        for index in start..end {
+            let row = row(index)?;
+            if index > start {
+                if go_length + 1 + row.go_length > LOADED_STATS_MAX_INSERT_LENGTH {
+                    end = index;
+                    break;
+                }
+                sql.push(',');
+                go_length += 1;
+            }
+            sql.push_str(&row.text);
+            go_length += row.go_length;
+        }
+        statements.push(sql);
+        start = end;
+    }
+    Ok(statements)
+}
+
 /// Go `saveTopNToStorage`'s `INSERT mysql.stats_top_n` statements for one
-/// histogram, in its batches (ten rows, the escaped 1 MiB boundary), as
-/// text for this tier's parser (`must_escape_sql_text`).
-pub fn save_topn_sql(table_id: i64, item: &ClusterStatsItem) -> Vec<String> {
+/// histogram.
+pub fn save_topn_sql(table_id: i64, item: &ClusterStatsItem) -> Result<Vec<String>, StatsWriteError> {
     let Some(topn) = &item.topn else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let entries = topn.entries();
-    loaded_topn_batches(table_id, item)
-        .into_iter()
-        .map(|range| {
-            let mut sql = String::from(
-                "insert into mysql.stats_top_n (table_id, is_index, hist_id, value, count) values ",
-            );
-            for (offset, entry) in entries[range].iter().enumerate() {
-                if offset > 0 {
-                    sql.push(',');
-                }
-                sql.push_str(&must_escape_sql_text(
-                    "(%?, %?, %?, %?, %?)",
-                    &[
-                        SqlArg::Signed(table_id),
-                        SqlArg::Signed(i64::from(item.is_index)),
-                        SqlArg::Signed(item.id),
-                        SqlArg::Bytes(Some(&entry.encoded)),
-                        SqlArg::Unsigned(entry.count),
-                    ],
-                ));
-            }
-            sql
-        })
-        .collect()
+    insert_in_batches(
+        "insert into mysql.stats_top_n (table_id, is_index, hist_id, value, count) values ",
+        entries.len(),
+        |index| {
+            Ok(InsertRow::new(
+                "(%?, %?, %?, %?, %?)",
+                &[
+                    SqlArg::Signed(table_id),
+                    SqlArg::Signed(i64::from(item.is_index)),
+                    SqlArg::Signed(item.id),
+                    SqlArg::Bytes(Some(&entries[index].encoded)),
+                    SqlArg::Unsigned(entries[index].count),
+                ],
+            ))
+        },
+    )
 }
 
 /// Go `saveBucketsToStorage`'s `INSERT mysql.stats_buckets` statements for
@@ -95,25 +130,20 @@ pub fn save_buckets_sql(
     item: &ClusterStatsItem,
 ) -> Result<Vec<String>, StatsWriteError> {
     let buckets = &item.histogram.buckets;
-    let mut statements = Vec::new();
-    for range in loaded_bucket_batches(table_id, item)? {
-        let mut sql = String::from("insert into mysql.stats_buckets (table_id, is_index, hist_id, bucket_id, count, repeats, lower_bound, upper_bound, ndv) values ");
-        for index in range.clone() {
+    insert_in_batches(
+        "insert into mysql.stats_buckets (table_id, is_index, hist_id, bucket_id, count, repeats, lower_bound, upper_bound, ndv) values ",
+        buckets.len(),
+        |index| {
             let bucket = &buckets[index];
-            let lower = convert_bound_to_blob(&bucket.lower_bound)?;
+            let previous_count = index.checked_sub(1).map_or(0, |previous| buckets[previous].count);
             let upper = convert_bound_to_blob(&bucket.upper_bound)?;
-            let blob = |value: &Datum| match value {
-                Datum::Bytes(bytes) => Some(bytes.clone()),
+            let lower = convert_bound_to_blob(&bucket.lower_bound)?;
+            let blob = |value| match value {
+                Datum::Bytes(bytes) => Some(bytes),
                 _ => None,
             };
-            let (lower, upper) = (blob(&lower), blob(&upper));
-            let previous_count = index
-                .checked_sub(1)
-                .map_or(0, |previous| buckets[previous].count);
-            if index > range.start {
-                sql.push(',');
-            }
-            sql.push_str(&must_escape_sql_text(
+            let (lower, upper) = (blob(lower), blob(upper));
+            Ok(InsertRow::new(
                 "(%?, %?, %?, %?, %?, %?, %?, %?, %?)",
                 &[
                     SqlArg::Signed(table_id),
@@ -126,11 +156,9 @@ pub fn save_buckets_sql(
                     SqlArg::Bytes(upper.as_deref()),
                     SqlArg::Signed(bucket.ndv),
                 ],
-            ));
-        }
-        statements.push(sql);
-    }
-    Ok(statements)
+            ))
+        },
+    )
 }
 
 /// How a column's `mysql.column_stats_usage.last_analyzed_at` is stamped
@@ -169,7 +197,7 @@ pub fn save_stats_item_sql(
         "delete from mysql.stats_top_n where table_id = %? and is_index = %? and hist_id = %?",
         &key,
     )];
-    statements.extend(save_topn_sql(table_id, item));
+    statements.extend(save_topn_sql(table_id, item)?);
     statements.push(must_escape_sql_text(
         "delete from mysql.stats_fm_sketch where table_id = %? and is_index = %? and hist_id = %?",
         &key,
@@ -254,96 +282,6 @@ pub enum InsertTableStatsStatement {
         /// Column or index ID.
         hist_id: i64,
     },
-}
-
-fn loaded_topn_batches(table_id: i64, item: &ClusterStatsItem) -> Vec<Range<usize>> {
-    const PREFIX: &str =
-        "insert into mysql.stats_top_n (table_id, is_index, hist_id, value, count) values ";
-    let Some(topn) = &item.topn else {
-        return Vec::new();
-    };
-    let entries = topn.entries();
-    let mut batches = Vec::new();
-    let mut start = 0;
-    while start < entries.len() {
-        let mut end = (start + LOADED_STATS_BATCH_INSERT_SIZE).min(entries.len());
-        let mut sql_len = PREFIX.len();
-        for (index, entry) in entries.iter().enumerate().take(end).skip(start) {
-            let row = must_escape_sql(
-                "(%?, %?, %?, %?, %?)",
-                &[
-                    SqlArg::Signed(table_id),
-                    SqlArg::Signed(i64::from(item.is_index)),
-                    SqlArg::Signed(item.id),
-                    SqlArg::Bytes(Some(&entry.encoded)),
-                    SqlArg::Unsigned(entry.count),
-                ],
-            );
-            let row_len = row.len() + usize::from(index > start);
-            if index > start && sql_len + row_len > LOADED_STATS_MAX_INSERT_LENGTH {
-                end = index;
-                break;
-            }
-            sql_len += row_len;
-        }
-        batches.push(start..end);
-        start = end;
-    }
-    batches
-}
-
-fn loaded_bucket_batches(
-    table_id: i64,
-    item: &ClusterStatsItem,
-) -> Result<Vec<Range<usize>>, StatsWriteError> {
-    const PREFIX: &str = "insert into mysql.stats_buckets (table_id, is_index, hist_id, bucket_id, count, repeats, lower_bound, upper_bound, ndv) values ";
-    let buckets = &item.histogram.buckets;
-    let mut batches = Vec::new();
-    let mut start = 0;
-    while start < buckets.len() {
-        let mut end = (start + LOADED_STATS_BATCH_INSERT_SIZE).min(buckets.len());
-        let mut sql_len = PREFIX.len();
-        for (index, bucket) in buckets.iter().enumerate().take(end).skip(start) {
-            let lower = convert_bound_to_blob(&bucket.lower_bound)?;
-            let upper = convert_bound_to_blob(&bucket.upper_bound)?;
-            let lower = match &lower {
-                Datum::Null => None,
-                Datum::Bytes(value) => Some(value.as_slice()),
-                other => unreachable!("blob conversion returned {other:?}"),
-            };
-            let upper = match &upper {
-                Datum::Null => None,
-                Datum::Bytes(value) => Some(value.as_slice()),
-                other => unreachable!("blob conversion returned {other:?}"),
-            };
-            let previous_count = index
-                .checked_sub(1)
-                .map_or(0, |previous| buckets[previous].count);
-            let row = must_escape_sql(
-                "(%?, %?, %?, %?, %?, %?, %?, %?, %?)",
-                &[
-                    SqlArg::Signed(table_id),
-                    SqlArg::Signed(i64::from(item.is_index)),
-                    SqlArg::Signed(item.id),
-                    SqlArg::Signed(index as i64),
-                    SqlArg::Signed(bucket.count - previous_count),
-                    SqlArg::Signed(bucket.repeat),
-                    SqlArg::Bytes(lower),
-                    SqlArg::Bytes(upper),
-                    SqlArg::Signed(bucket.ndv),
-                ],
-            );
-            let row_len = row.len() + usize::from(index > start);
-            if index > start && sql_len + row_len > LOADED_STATS_MAX_INSERT_LENGTH {
-                end = index;
-                break;
-            }
-            sql_len += row_len;
-        }
-        batches.push(start..end);
-        start = end;
-    }
-    Ok(batches)
 }
 
 /// Go `convertBoundToBlob`: `Datum.ConvertTo(TypeBlob)`.

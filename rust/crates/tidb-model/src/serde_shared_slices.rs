@@ -16,14 +16,14 @@
 
 use std::collections::BTreeMap;
 
-use serde::de::{DeserializeSeed, Visitor};
+use serde::de::DeserializeSeed;
 use serde::{Deserialize, Deserializer};
 
 use crate::go_runtime::{go_64_slice_decode_capacity, GoShared};
 use tidb_goruntime::go_runtime::GoSliceElementLayout;
 use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::serde_helpers::{
-    is_fatal_json_error, GoJsonMerge, RawArrayMembers, RawObjectMembers, SharedStringSliceSeed,
+    deserialize_nullable, is_fatal_json_error, Nullable, GoJsonMerge, RawArrayMembers, RawObjectMembers, SharedStringSliceSeed,
 };
 
 /// Decodes a Go slice of scalar values while preserving receiver backing,
@@ -58,72 +58,52 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct ScalarSliceVisitor<'a, T> {
-            destination: &'a mut GoSharedSlice<T>,
-            element_size: usize,
-            layout: GoSliceElementLayout,
+        deserialize_nullable(self, deserializer)
+    }
+}
+
+impl<'de, T> Nullable<'de> for SharedScalarSliceSeed<'_, T>
+where
+    T: Clone + Default + Deserialize<'de>,
+{
+    const EXPECTED: &'static str = "null or an array of scalar values";
+
+    fn clear(self) {
+        *self.destination = GoSharedSlice::default();
+    }
+
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
+        let mut first_error = None;
+        let updates = match serde_json::from_str::<Vec<Option<T>>>(raw.get()) {
+            Ok(values) => values,
+            Err(_) => {
+                // Go keeps decoding after a type error. A failed element,
+                // like null, preserves the receiver's initialized slot.
+                let RawArrayMembers(elements) =
+                    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                elements
+                    .into_iter()
+                    .map(|raw| {
+                        serde_json::from_str::<Option<T>>(raw.get()).unwrap_or_else(
+                            |error| {
+                                first_error.get_or_insert_with(|| error.to_string());
+                                None
+                            },
+                        )
+                    })
+                    .collect()
+            }
+        };
+        self.destination
+            .merge_decoded_slots(updates, self.element_size, self.layout);
+        if let Some(error) = first_error {
+            return Err(serde::de::Error::custom(error));
         }
-
-        impl<'de, T> Visitor<'de> for ScalarSliceVisitor<'_, T>
-        where
-            T: Clone + Default + Deserialize<'de>,
-        {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or an array of scalar values")
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.destination = GoSharedSlice::default();
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.destination = GoSharedSlice::default();
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
-                let mut first_error = None;
-                let updates = match serde_json::from_str::<Vec<Option<T>>>(raw.get()) {
-                    Ok(values) => values,
-                    Err(_) => {
-                        // Go keeps decoding after a type error. A failed element,
-                        // like null, preserves the receiver's initialized slot.
-                        let RawArrayMembers(elements) =
-                            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
-                        elements
-                            .into_iter()
-                            .map(|raw| {
-                                serde_json::from_str::<Option<T>>(raw.get()).unwrap_or_else(
-                                    |error| {
-                                        first_error.get_or_insert_with(|| error.to_string());
-                                        None
-                                    },
-                                )
-                            })
-                            .collect()
-                    }
-                };
-                self.destination
-                    .merge_decoded_slots(updates, self.element_size, self.layout);
-                if let Some(error) = first_error {
-                    return Err(serde::de::Error::custom(error));
-                }
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_option(ScalarSliceVisitor {
-            destination: self.destination,
-            element_size: self.element_size,
-            layout: self.layout,
-        })
+        Ok(())
     }
 }
 
@@ -160,76 +140,56 @@ where
     where
         D: Deserializer<'de>,
     {
-        struct ObjectSliceVisitor<'a, T> {
-            destination: &'a mut GoSharedSlice<T>,
-            element_size: usize,
-            layout: GoSliceElementLayout,
-        }
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de, T> Visitor<'de> for ObjectSliceVisitor<'_, T>
-        where
-            T: Clone + Default + GoJsonMerge,
-        {
-            type Value = ();
+impl<'de, T> Nullable<'de> for SharedObjectSliceSeed<'_, T>
+where
+    T: Clone + Default + GoJsonMerge,
+{
+    const EXPECTED: &'static str = "null or an array of JSON structs";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or an array of JSON structs")
+    fn clear(self) {
+        *self.destination = GoSharedSlice::default();
+    }
+
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
+        let decoded_len = elements.len();
+        let mut first_error = None;
+        for (index, raw) in elements.into_iter().enumerate() {
+            let capacity = go_64_slice_decode_capacity(
+                self.destination.capacity(),
+                index + 1,
+                self.element_size,
+                self.layout,
+            );
+            self.destination.prepare_decode_slot(index, capacity);
+            if raw.get() == "null" {
+                continue;
             }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.destination = GoSharedSlice::default();
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.destination = GoSharedSlice::default();
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
-                let decoded_len = elements.len();
-                let mut first_error = None;
-                for (index, raw) in elements.into_iter().enumerate() {
-                    let capacity = go_64_slice_decode_capacity(
-                        self.destination.capacity(),
-                        index + 1,
-                        self.element_size,
-                        self.layout,
-                    );
-                    self.destination.prepare_decode_slot(index, capacity);
-                    if raw.get() == "null" {
-                        continue;
-                    }
-                    let mut value = self.destination.decode_slot(index);
-                    let mut element = serde_json::Deserializer::from_str(raw.get());
-                    let result = value
-                        .go_json_merge(&mut element)
-                        .and_then(|()| element.end());
-                    self.destination.set_decode_slot(index, value);
-                    if let Err(error) = result {
-                        if is_fatal_json_error(&error) {
-                            return Err(serde::de::Error::custom(error));
-                        }
-                        first_error.get_or_insert_with(|| error.to_string());
-                    }
-                }
-                self.destination.finish_decode(decoded_len);
-                if let Some(error) = first_error {
+            let mut value = self.destination.decode_slot(index);
+            let mut element = serde_json::Deserializer::from_str(raw.get());
+            let result = value
+                .go_json_merge(&mut element)
+                .and_then(|()| element.end());
+            self.destination.set_decode_slot(index, value);
+            if let Err(error) = result {
+                if is_fatal_json_error(&error) {
                     return Err(serde::de::Error::custom(error));
                 }
-                Ok(())
+                first_error.get_or_insert_with(|| error.to_string());
             }
         }
-
-        deserializer.deserialize_option(ObjectSliceVisitor {
-            destination: self.destination,
-            element_size: self.element_size,
-            layout: self.layout,
-        })
+        self.destination.finish_decode(decoded_len);
+        if let Some(error) = first_error {
+            return Err(serde::de::Error::custom(error));
+        }
+        Ok(())
     }
 }
 
@@ -247,63 +207,51 @@ impl<'de> DeserializeSeed<'de> for SharedNestedStringSliceSeed<'_> {
     where
         D: Deserializer<'de>,
     {
-        struct NestedStringSliceVisitor<'a>(&'a mut GoSharedSlice<GoSharedSlice<String>>);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de> Visitor<'de> for NestedStringSliceVisitor<'_> {
-            type Value = ();
+impl<'de> Nullable<'de> for SharedNestedStringSliceSeed<'_> {
+    const EXPECTED: &'static str = "null or an array of string arrays";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or an array of string arrays")
+    fn clear(self) {
+        *self.0 = GoSharedSlice::default();
+    }
+
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
+        let decoded_len = elements.len();
+        let mut first_error = None;
+        for (index, raw) in elements.into_iter().enumerate() {
+            let capacity = go_64_slice_decode_capacity(
+                self.0.capacity(),
+                index + 1,
+                24,
+                GoSliceElementLayout::PointerBearing,
+            );
+            self.0.prepare_decode_slot(index, capacity);
+            if raw.get() == "null" {
+                self.0.set_decode_slot(index, GoSharedSlice::default());
+                continue;
             }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = GoSharedSlice::default();
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = GoSharedSlice::default();
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let RawArrayMembers(elements) = RawArrayMembers::deserialize(deserializer)?;
-                let decoded_len = elements.len();
-                let mut first_error = None;
-                for (index, raw) in elements.into_iter().enumerate() {
-                    let capacity = go_64_slice_decode_capacity(
-                        self.0.capacity(),
-                        index + 1,
-                        24,
-                        GoSliceElementLayout::PointerBearing,
-                    );
-                    self.0.prepare_decode_slot(index, capacity);
-                    if raw.get() == "null" {
-                        self.0.set_decode_slot(index, GoSharedSlice::default());
-                        continue;
-                    }
-                    let mut value = self.0.decode_slot(index);
-                    let mut element = serde_json::Deserializer::from_str(raw.get());
-                    let result = SharedStringSliceSeed(&mut value)
-                        .deserialize(&mut element)
-                        .and_then(|()| element.end());
-                    self.0.set_decode_slot(index, value);
-                    if let Err(error) = result {
-                        first_error.get_or_insert_with(|| error.to_string());
-                    }
-                }
-                self.0.finish_decode(decoded_len);
-                if let Some(error) = first_error {
-                    return Err(serde::de::Error::custom(error));
-                }
-                Ok(())
+            let mut value = self.0.decode_slot(index);
+            let mut element = serde_json::Deserializer::from_str(raw.get());
+            let result = SharedStringSliceSeed(&mut value)
+                .deserialize(&mut element)
+                .and_then(|()| element.end());
+            self.0.set_decode_slot(index, value);
+            if let Err(error) = result {
+                first_error.get_or_insert_with(|| error.to_string());
             }
         }
-
-        deserializer.deserialize_option(NestedStringSliceVisitor(self.0))
+        self.0.finish_decode(decoded_len);
+        if let Some(error) = first_error {
+            return Err(serde::de::Error::custom(error));
+        }
+        Ok(())
     }
 }
 
@@ -321,62 +269,50 @@ impl<'de> DeserializeSeed<'de> for SharedIntBoolMapSeed<'_> {
     where
         D: Deserializer<'de>,
     {
-        struct IntBoolMapVisitor<'a>(&'a mut Option<GoShared<BTreeMap<i64, bool>>>);
+        deserialize_nullable(self, deserializer)
+    }
+}
 
-        impl<'de> Visitor<'de> for IntBoolMapVisitor<'_> {
-            type Value = ();
+impl<'de> Nullable<'de> for SharedIntBoolMapSeed<'_> {
+    const EXPECTED: &'static str = "null or an object with signed integer keys";
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or an object with signed integer keys")
-            }
+    fn clear(self) {
+        *self.0 = None;
+    }
 
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                *self.0 = None;
-                Ok(())
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let RawObjectMembers(members) = RawObjectMembers::deserialize(deserializer)?;
-                let destination = self.0.get_or_insert_with(|| GoShared::new(BTreeMap::new()));
-                let mut first_error = None;
-                for (key, raw) in members {
-                    let mut value = false;
-                    if raw.get() != "null" {
-                        let mut element = serde_json::Deserializer::from_str(raw.get());
-                        match bool::deserialize(&mut element).and_then(|decoded| {
-                            element.end()?;
-                            Ok(decoded)
-                        }) {
-                            Ok(decoded) => value = decoded,
-                            Err(error) => {
-                                first_error.get_or_insert_with(|| error.to_string());
-                            }
-                        }
-                    }
-                    match key.parse::<i64>() {
-                        Ok(key) => {
-                            destination.write().insert(key, value);
-                        }
-                        Err(error) => {
-                            first_error.get_or_insert_with(|| error.to_string());
-                        }
+    fn read<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let RawObjectMembers(members) = RawObjectMembers::deserialize(deserializer)?;
+        let destination = self.0.get_or_insert_with(|| GoShared::new(BTreeMap::new()));
+        let mut first_error = None;
+        for (key, raw) in members {
+            let mut value = false;
+            if raw.get() != "null" {
+                let mut element = serde_json::Deserializer::from_str(raw.get());
+                match bool::deserialize(&mut element).and_then(|decoded| {
+                    element.end()?;
+                    Ok(decoded)
+                }) {
+                    Ok(decoded) => value = decoded,
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| error.to_string());
                     }
                 }
-                if let Some(error) = first_error {
-                    return Err(serde::de::Error::custom(error));
+            }
+            match key.parse::<i64>() {
+                Ok(key) => {
+                    destination.write().insert(key, value);
                 }
-                Ok(())
+                Err(error) => {
+                    first_error.get_or_insert_with(|| error.to_string());
+                }
             }
         }
-
-        deserializer.deserialize_option(IntBoolMapVisitor(self.0))
+        if let Some(error) = first_error {
+            return Err(serde::de::Error::custom(error));
+        }
+        Ok(())
     }
 }

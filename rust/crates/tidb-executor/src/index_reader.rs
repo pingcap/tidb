@@ -225,27 +225,7 @@ impl IndexReaderExecutor {
                     .map_err(|_| ExecError::Internal("an index reader output column is absent from its plans".into()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let by_items = scan
-            .by_items
-            .iter()
-            .map(|item| {
-                let tidb_expr::expression::Expression::Column(column) = &item.expr else {
-                    return Err(ExecError::Internal("an index reader orders by a non-column".into()));
-                };
-                // Go `buildKeyColumns`: `schema.ColumnIndex(col)` of the
-                // reader's output.
-                let output = meta.schema();
-                let position = usize::try_from(output.column_index(column))
-                    .map_err(|_| ExecError::Internal("an index reader's order key is absent from its output".into()))?;
-                let mut column = output.columns[position].clone();
-                column.index = i64::try_from(position).unwrap_or(i64::MAX);
-                Ok(tidb_expression_aggregation::ByItems {
-                    expr: tidb_expr::expression::Expression::Column(column),
-                    desc: item.desc,
-                    nulls_high: item.nulls_high,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let by_items = crate::table_reader::by_items_at_output(&scan.by_items, meta.schema())?;
         let dummy = table_info.read().temp_table_type != tidb_model::TempTableType::NONE;
         Ok(Self {
             meta,
