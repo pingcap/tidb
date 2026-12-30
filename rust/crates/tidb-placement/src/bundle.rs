@@ -621,6 +621,10 @@ impl Bundle {
         regrouped.id = id(&self.id);
         for rule in &mut regrouped.rules {
             (rule.start_key_hex, rule.end_key_hex) = range(&rule.start_key_hex, &rule.end_key_hex)?;
+            // The PD client serializes a raw key when its hex field is empty.
+            // Do not restore the old keyspace when the new bound is unbounded.
+            rule.start_key.clear();
+            rule.end_key.clear();
             rule.group_id.clone_from(&regrouped.id);
         }
         Ok(regrouped)

@@ -48,6 +48,30 @@ fn rule_with_id(id: &str) -> Rule {
     }
 }
 
+/// PD fills both raw and hex keys. Stripping a keyspace prefix from a
+/// whole-keyspace rule must leave both bounds empty even after a JSON round trip.
+#[test]
+fn regroup_drops_the_previous_keyspace_bounds() {
+    let mut bundle = new_bundle(1);
+    bundle.rules.push(Rule {
+        start_key: vec![b'x', 0, 0, 1],
+        end_key: vec![b'x', 0, 0, 2],
+        ..Rule::default()
+    });
+    let held: Bundle = serde_json::from_value(serde_json::to_value(bundle).unwrap()).unwrap();
+    let decoded = held
+        .regroup(str::to_owned, |start, end| {
+            assert!(!start.is_empty() && !end.is_empty());
+            Ok((String::new(), String::new()))
+        })
+        .unwrap();
+    let cloned = decoded.clone();
+    let wire = serde_json::to_value(&cloned).unwrap();
+    assert_eq!(wire["rules"][0]["start_key"], "");
+    assert_eq!(wire["rules"][0]["end_key"], "");
+    assert_eq!(cloned, decoded);
+}
+
 /// Go `TestEmpty` (`bundle_test.go`).
 #[test]
 fn test_empty() {

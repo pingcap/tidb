@@ -142,7 +142,19 @@ mod tests {
     use super::*;
     use crate::pd::resource_group_value;
 
-    fn bundle_json(group: &str, start: &str, end: &str) -> PdValue {
+    fn bundle_json(group: &str, start_space: u8, end_space: u8) -> PdValue {
+        // PD stores memcomparable region keys, including the keyspace prefix.
+        let bound = |space, table| {
+            let mut key = vec![b'x', 0, 0, space];
+            key.extend_from_slice(&tidb_tablecodec::table_key::gen_table_prefix(table));
+            key
+        };
+        let range = serde_json::to_value(tidb_placement::pd::Rule {
+            start_key: bound(start_space, 100),
+            end_key: bound(end_space, 101),
+            ..Default::default()
+        })
+        .unwrap();
         serde_json::json!({
             "group_id": group,
             "group_index": 40,
@@ -151,8 +163,8 @@ mod tests {
                 "group_id": group,
                 "id": "table_rule_100_0",
                 "index": 40,
-                "start_key": start,
-                "end_key": end,
+                "start_key": range["start_key"],
+                "end_key": range["end_key"],
                 "role": "voter",
                 "count": 3,
                 "label_constraints": [{"key": "region", "op": "in", "values": ["us"]}],
@@ -165,11 +177,14 @@ mod tests {
     #[test]
     fn pd_additions_and_defaults_compare_equal() {
         let key = ObjectKey::placement_bundle("keyspace-1-TiDB_DDL_100");
-        let wanted = bundle_json(&key.id, "78000001748000000000000064", "78000001748000000000000065");
-        let mut held = bundle_json(&key.id, "78000001748000000000000064", "78000001748000000000000065");
+        let wanted = bundle_json(&key.id, 1, 1);
+        let mut held = wanted.clone();
         held["rules"][0]["create_timestamp"] = serde_json::json!(1_700_000_000);
         held["rules"][0]["is_witness"] = serde_json::json!(false);
-        held["rules"][0]["start_key"] = serde_json::json!("78000001748000000000000064".to_uppercase());
+        let start = wanted["rules"][0]["start_key"].as_str().unwrap();
+        let upper = start.to_ascii_uppercase();
+        assert_ne!(upper, start);
+        held["rules"][0]["start_key"] = PdValue::String(upper);
         assert!(in_sync(&key, Some(&wanted), Some(&held), Some(1)).unwrap());
     }
 
@@ -178,11 +193,8 @@ mod tests {
     #[test]
     fn another_tenants_range_or_a_cleared_field_compares_unequal() {
         let key = ObjectKey::placement_bundle("keyspace-1-TiDB_DDL_100");
-        let wanted = bundle_json(&key.id, "78000001748000000000000064", "78000001748000000000000065");
-        for held in [
-            bundle_json(&key.id, "78000002748000000000000064", "78000001748000000000000065"),
-            bundle_json(&key.id, "78000001748000000000000064", "78000002748000000000000065"),
-        ] {
+        let wanted = bundle_json(&key.id, 1, 1);
+        for held in [bundle_json(&key.id, 2, 1), bundle_json(&key.id, 1, 2)] {
             assert!(!in_sync(&key, Some(&wanted), Some(&held), Some(1)).unwrap());
         }
         let mut cleared = wanted.clone();
