@@ -103,7 +103,13 @@ func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasE
 		return false
 	}
 
-	defer w.inflightChunkSync.Done()
+	completed := false
+	defer func() {
+		if !completed {
+			w.spillHelper.setError()
+		}
+		w.inflightChunkSync.Done()
+	}()
 	updateWaitTime(w.stats, waitStart)
 
 	w.intestDuringPartialWorkerRun()
@@ -118,6 +124,7 @@ func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasE
 	if err := w.updatePartialResult(ctx, w.chk, len(w.partialResultsMap)); err != nil {
 		*hasError = true
 		w.processError(err)
+		completed = true
 		return false
 	}
 	updateExecTime(w.stats, execStart)
@@ -127,6 +134,7 @@ func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasE
 	*needShuffle = true
 
 	w.intestDuringPartialWorkerRun()
+	completed = true
 	return true
 }
 

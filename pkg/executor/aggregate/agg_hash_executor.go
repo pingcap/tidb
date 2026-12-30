@@ -545,14 +545,14 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 		e.inflightChunkSync.Add(1)
 		input.giveBackCh <- chk
 
-		if hasError := e.spillIfNeed(); hasError {
+		if shouldStop := e.spillIfNeed(); shouldStop {
 			return
 		}
 	}
 }
 
 func (e *HashAggExec) spillIfNeed() bool {
-	if e.spillHelper.checkError() {
+	if e.spillHelper.checkError() || e.checkFinishChClosed() {
 		return true
 	}
 
@@ -562,7 +562,13 @@ func (e *HashAggExec) spillIfNeed() bool {
 
 	// Wait for the finish of all partial workers
 	e.inflightChunkSync.Wait()
-	return e.spill() != nil
+	if e.spillHelper.checkError() || e.checkFinishChClosed() {
+		return true
+	}
+	if e.spill() != nil {
+		return true
+	}
+	return e.spillHelper.checkError() || e.checkFinishChClosed()
 }
 
 func (e *HashAggExec) spill() error {
