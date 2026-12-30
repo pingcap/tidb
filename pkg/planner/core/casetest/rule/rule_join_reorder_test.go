@@ -248,3 +248,31 @@ func TestGreedyOutputRowsAlternativeRound(t *testing.T) {
 		}
 	})
 }
+
+func TestIssue69986(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("CREATE TABLE t0(c0 INT)")
+	tk.MustExec("CREATE TABLE t1(c0 INT)")
+	tk.MustExec("SET tidb_opt_enable_advanced_join_reorder = 1")
+	tk.MustExec("CREATE VIEW v0(c0) AS SELECT 1 FROM t0, t1")
+	for _, threshold := range []string{"0", "10"} {
+		tk.MustExec("SET tidb_opt_join_reorder_threshold = " + threshold)
+		tk.MustQuery("SELECT t0.c0 FROM (SELECT 1 AS c0 FROM t0, t1) v0, t1 LEFT JOIN t0 ON t1.c0 = t0.c0").Check(testkit.Rows())
+		tk.MustQuery("SELECT t0.c0 FROM v0, t1 LEFT JOIN t0 ON t1.c0 = t0.c0").Check(testkit.Rows())
+	}
+	tk.MustExec("drop view v0")
+	tk.MustExec("drop table t0,t1")
+	tk.MustExec("CREATE TABLE t1 (a int, b int, c int)")
+	tk.MustExec("CREATE TABLE t2 (a int, b int, c int)")
+	tk.MustExec("CREATE TABLE t3 (a int, b int, c int)")
+	tk.MustExec("CREATE TABLE t4 (a int, b int, c int)")
+	tk.MustExec("INSERT INTO t1 VALUES (1,3,0), (2,2,0), (3,2,0)")
+	tk.MustExec("INSERT INTO t2 VALUES (3,3,0), (4,2,0), (5,3,0)")
+	tk.MustExec("INSERT INTO t3 VALUES (1,2,0), (2,2,0)")
+	tk.MustExec("INSERT INTO t4 VALUES (3,2,0), (4,2,0)")
+	tk.MustExec("SET tidb_opt_join_reorder_threshold = 0")
+	tk.MustQuery("SELECT count(*) FROM (t3,t4) LEFT JOIN (t1,t2) ON t3.b=t2.b").Check(testkit.Rows("12"))
+	tk.MustExec("SET tidb_opt_join_reorder_threshold = 4")
+	tk.MustQuery("SELECT count(*) FROM (t3,t4) LEFT JOIN (t1,t2) ON t3.b=t2.b").Check(testkit.Rows("12"))
+}
