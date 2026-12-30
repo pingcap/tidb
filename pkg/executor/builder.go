@@ -5746,7 +5746,9 @@ func dedupHandles(lookUpContents []*join.IndexJoinLookUpContent) ([]kv.Handle, [
 		isValidHandle := true
 		handle := kv.IntHandle(content.Keys[0].GetInt64())
 		for _, key := range content.Keys {
-			if handle.IntValue() != key.GetInt64() {
+			// A null-safe equal join key can be NULL, but a handle is never NULL. GetInt64 returns 0 for NULL,
+			// so the key must be skipped here instead of being looked up as handle 0.
+			if key.IsNull() || handle.IntValue() != key.GetInt64() {
 				isValidHandle = false
 				break
 			}

@@ -157,6 +157,28 @@ func TestIndexJoinNullEQUniqueKey(t *testing.T) {
 		"<nil> 11 21",
 		"<nil> 11 22",
 	))
+
+	// Issue 75708: a NULL key must not be looked up as handle 0 of an integer clustered primary key.
+	tk.MustExec("create table outer_t(a int, b int)")
+	tk.MustExec("insert into outer_t values (null, null), (null, 0), (0, null), (0, 0), (1, 1)")
+	for _, inner := range []string{
+		"create table inner_t(a int primary key clustered)",
+		"create table inner_t(a int unsigned primary key clustered)",
+		"create table inner_t(a int primary key clustered) partition by hash(a) partitions 2",
+	} {
+		tk.MustExec("drop table if exists inner_t")
+		tk.MustExec(inner)
+		tk.MustExec("insert into inner_t values (0), (1)")
+		tk.MustExec("analyze table inner_t")
+		for hint, plan := range map[string]string{"INL_JOIN": "IndexJoin", "INL_HASH_JOIN": "IndexHashJoin"} {
+			sql = "select /*+ " + hint + "(inner_t) */ outer_t.a, outer_t.b, inner_t.a from outer_t join inner_t on outer_t.a <=> inner_t.a"
+			tk.MustHavePlan(sql, plan)
+			tk.MustQuery(sql).Sort().Check(testkit.Rows("0 0 0", "0 <nil> 0", "1 1 1"))
+			sql = "select /*+ " + hint + "(inner_t) */ outer_t.a, outer_t.b, inner_t.a from outer_t join inner_t on outer_t.a <=> inner_t.a and outer_t.b <=> inner_t.a"
+			tk.MustHavePlan(sql, plan)
+			tk.MustQuery(sql).Sort().Check(testkit.Rows("0 0 0", "1 1 1"))
+		}
+	}
 }
 
 func TestIndexJoinNullEQOuterJoin(t *testing.T) {
