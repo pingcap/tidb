@@ -942,11 +942,8 @@ pub(crate) fn latest_job(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     job_id: i64,
 ) -> Result<Option<tidb_model::Job>, ClusterDdlError> {
-    let pool = sess_pool.sess_pool().ok_or_else(||
-        ClusterDdlError::backfill_message("the DDL session pool has no sessions".to_owned()))?;
-    match tidb_ddl_systable::Manager::get_job_by_id(
-        &tidb_ddl_systable::SystemTableManager::new(pool), job_id,
-    ) {
+    let manager = crate::sys_tbl_mgr(sess_pool).map_err(|error| ClusterDdlError::backfill(&error))?;
+    match tidb_ddl_systable::Manager::get_job_by_id(&manager, job_id) {
         Ok(job) => Ok(job.job.map(|job| job.read().clone())),
         Err(tidb_ddl_systable::SystemTableManagerError::NotFound) => Ok(None),
         Err(error) => Err(ClusterDdlError::backfill(&error)),

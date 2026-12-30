@@ -90,13 +90,9 @@ fn switch_mdl<S: StoreClient>(
         return Ok(());
     }
     // Check if there is any DDL running, on a session of `d.sessPool`.
-    let pool = sess_pool
-        .sess_pool()
-        .ok_or_else(|| "the DDL session pool has no sessions".to_owned())?;
-    let sess_ctx = pool.get().map_err(|error| error.to_string())?;
-    let checked = check_mdl_switchable(&tidb_ddl_session::Session::new(Arc::clone(&sess_ctx)), enable);
-    pool.put(sess_ctx);
-    checked?;
+    let pooled = tidb_ddl_build::session_pool::pooled_session(sess_pool).map_err(|error| error.message)?;
+    check_mdl_switchable(&pooled.session(), enable)?;
+    drop(pooled);
     tidb_vardef::set_enable_mdl(enable);
     let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL);
     let written = tidb_kv::run_in_new_txn(&ctx, opener, true, |_, txn| {

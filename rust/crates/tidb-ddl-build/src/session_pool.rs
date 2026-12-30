@@ -124,6 +124,23 @@ pub trait AutoPreSplitStatsProvider: Send + Sync {
     ) -> Result<Option<tidb_stats::Column>, tidb_terror::MysqlError>;
 }
 
+/// Go `ddl.sessPool` of a DDL that a node has started.
+///
+/// # Errors
+/// No node has bound the pool.
+pub fn sess_pool_of(source: &dyn DdlSessionPool) -> Result<std::sync::Arc<tidb_ddl_session::DynPool>, tidb_terror::MysqlError> {
+    source.sess_pool().ok_or_else(|| tidb_terror::MysqlError::unknown("the DDL session pool has no sessions"))
+}
+
+/// A session of [`sess_pool_of`], which goes back when it is dropped.
+///
+/// # Errors
+/// No node has bound the pool, or the session failed to open.
+pub fn pooled_session(source: &dyn DdlSessionPool) -> Result<tidb_ddl_session::PooledSession, tidb_terror::MysqlError> {
+    tidb_ddl_session::PooledSession::get(sess_pool_of(source)?)
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))
+}
+
 /// Go `pkg/ddl/session.Pool` as the DDL package uses it: the sessions the
 /// domain hands DDL, for a job the domain submits itself and for the data
 /// checks the owner runs as restricted SQL -- `checkModifyColumnData` and

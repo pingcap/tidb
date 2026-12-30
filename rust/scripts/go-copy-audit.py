@@ -180,6 +180,8 @@ HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code 
      r'Self::\w+\(\w+\)\s*=>\s*(?:\w+::)*SqlArg::\w+\('),
     ("impl_go_json_merge_object!", "tidb-model/src/serde_helpers.rs", "",
      r'while let Some\(\w+\) = \w+\.next_key::<String>\(\)\?\s*\{'),
+    ("PooledSession", "tidb-ddl-session/src/lib.rs", "",
+     r'\bpool\.(?:put|destroy)\((?:se|sess|session)(?:_ctx)?\)'),
     ("with_truncate_level", "tidb-exprctx/src/", "",
      r'\.with_ignore_truncate_err\([^;]{0,60}?Level::Ignore\)\s*\.with_truncate_as_warning\([^;]{0,60}?Level::Warn\)'),
 )]

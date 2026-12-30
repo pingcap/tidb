@@ -968,12 +968,9 @@ impl TableImporter {
     }
 
     /// Go `OpenIndexEngine`. The Rust local engine has no compaction, so
-    /// Go's compaction threshold is not computed.
+    /// Go's compaction threshold, all that tells the two apart, is not computed.
     pub fn open_index_engine(&self, ctx: &Context, engine_id: i32) -> Result<OpenedEngine<'_>, String> {
-        let cfg = EngineConfig { table_info: self.table_info.clone(), ..EngineConfig::default() };
-        self.engine_manager()
-            .open_engine(ctx, &cfg, &self.controller.full_table_name(), engine_id)
-            .map_err(|e| e.to_string())
+        self.open_data_engine(ctx, engine_id)
     }
 
     /// Go `OpenDataEngine`.

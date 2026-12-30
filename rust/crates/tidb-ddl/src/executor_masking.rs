@@ -233,12 +233,12 @@ impl MaskingExec<'_> {
                 }
             }
         }
-        let Some(pool) = &self.pool else {
+        let Some(pool) = self.pool.clone() else {
             return Ok(None);
         };
-        let se = pool.get().map_err(|error| MysqlError::unknown(error.to_string()))?;
+        let se = tidb_ddl_session::PooledSession::get(pool).map_err(|error| MysqlError::unknown(error.to_string()))?;
         let rows = tidb_ddl_build::session_pool::execute(
-            &tidb_ddl_session::DdlSession::new(std::sync::Arc::clone(&se)),
+            &se.session(),
             "SELECT policy_id, policy_name, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by\nFROM mysql.tidb_masking_policy\nWHERE table_id = %? AND LOWER(policy_name) = %?\nORDER BY policy_id\nLIMIT 1",
             "get-masking-policy-by-name-for-ddl",
             &[
@@ -246,7 +246,7 @@ impl MaskingExec<'_> {
                 tidb_sqlescape::SqlArg::from(name.as_str()),
             ],
         );
-        pool.put(se);
+        drop(se);
         let Some(row) = rows?.into_iter().next() else {
             return Ok(None);
         };

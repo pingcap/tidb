@@ -597,23 +597,21 @@ pub fn decode_meta_key(key: &[u8]) -> Result<(Vec<u8>, Vec<u8>), TableKeyError> 
 
 /// Encodes a structure hash-data metadata key and field.
 pub fn encode_meta_key(key: &[u8], field: &[u8]) -> Vec<u8> {
-    let mut encoded = Vec::with_capacity(
-        META_PREFIX.len()
-            + tidb_codec::encoded_bytes_len(key.len())
-            + ID_LEN
-            + tidb_codec::encoded_bytes_len(field.len()),
-    );
-    encoded.extend_from_slice(META_PREFIX);
-    tidb_codec::encode_bytes(&mut encoded, key);
-    tidb_codec::encode_uint(&mut encoded, HASH_DATA_FLAG);
+    let mut encoded = meta_key_prefix(key, tidb_codec::encoded_bytes_len(field.len()));
     tidb_codec::encode_bytes(&mut encoded, field);
     encoded
 }
 
 /// Encodes the prefix shared by every field of one structure hash-data key.
 pub fn encode_meta_key_prefix(key: &[u8]) -> Vec<u8> {
-    let mut encoded =
-        Vec::with_capacity(META_PREFIX.len() + tidb_codec::encoded_bytes_len(key.len()) + ID_LEN);
+    meta_key_prefix(key, 0)
+}
+
+/// [`encode_meta_key_prefix`] with room for `field_len` more bytes.
+fn meta_key_prefix(key: &[u8], field_len: usize) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(
+        META_PREFIX.len() + tidb_codec::encoded_bytes_len(key.len()) + ID_LEN + field_len,
+    );
     encoded.extend_from_slice(META_PREFIX);
     tidb_codec::encode_bytes(&mut encoded, key);
     tidb_codec::encode_uint(&mut encoded, HASH_DATA_FLAG);

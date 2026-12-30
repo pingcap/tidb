@@ -63,10 +63,9 @@ where
         let running = if filter.skip_running_jobs {
             Vec::new()
         } else {
-            tidb_ddl::ddl_history::with_pool_session(self.sess_pool.as_ref(), |se| {
-                tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "1 order by job_id")
-                    .map_err(|error| error.to_string())
-            })?
+            let se = tidb_ddl_build::session_pool::pooled_session(self.sess_pool.as_ref()).map_err(|error| error.message)?;
+            tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(&se.session(), "1 order by job_id")
+                .map_err(|error| error.to_string())?
         };
         if filter.skip_history_jobs {
             return Ok((running, Vec::new()));
@@ -95,9 +94,9 @@ where
     }
 
     fn get_ddl_info_with_new_txn(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
-        let jobs = tidb_ddl::ddl_history::with_pool_session(self.sess_pool.as_ref(), |se| {
-            tidb_ddl::ddl_history::get_2_jobs_from_table(se).map_err(|error| error.to_string())
-        })?;
+        let se = tidb_ddl_build::session_pool::pooled_session(self.sess_pool.as_ref()).map_err(|error| error.message)?;
+        let jobs = tidb_ddl::ddl_history::get_2_jobs_from_table(&se.session()).map_err(|error| error.to_string())?;
+        drop(se);
         let mut transaction = self.opener.begin().map_err(|error| error.to_string())?;
         let schema_ver = Mutator::new(KvTransaction::new(&mut *transaction))
             .get_schema_version_with_non_empty_diff()

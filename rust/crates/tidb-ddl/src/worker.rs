@@ -1361,8 +1361,7 @@ where
         let general_ddl_worker_pool = WorkerPool::new(GENERAL_WORKER_CNT);
         let mut job_workers: Vec<tidb_goruntime::proc::JoinHandle<()>> = Vec::new();
         // Go `schedule`: the scheduler's one session of `s.sessPool`.
-        let mut se: Option<(Arc<tidb_ddl_session::DynPool>, Arc<dyn tidb_ddl_session::SessionContext>)> =
-            None;
+        let mut se: Option<tidb_ddl_session::PooledSession> = None;
         let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
         let mut schedule = || while !stop.load(Ordering::Acquire) {
             // The wake generation is read BEFORE the jobs are loaded: a job
@@ -1395,8 +1394,8 @@ where
                 && general_ddl_worker_pool.available() == 0;
             if se.is_none() {
                 if let Some(pool) = session_pool.sess_pool() {
-                    match pool.get() {
-                        Ok(sess_ctx) => se = Some((pool, sess_ctx)),
+                    match tidb_ddl_session::PooledSession::get(pool) {
+                        Ok(pooled) => se = Some(pooled),
                         Err(error) => tidb_ddl_logutil::sample_logger()
                             .warn("load and deliver jobs failed", &[zap_error(error)]),
                     }
@@ -1407,9 +1406,9 @@ where
                 Ok(Vec::new())
             } else {
                 match &se {
-                    Some((_, sess_ctx)) => tikv_client::trace::with_trace_context_blocking(trace_ctx.clone(), || {
+                    Some(pooled) => tikv_client::trace::with_trace_context_blocking(trace_ctx.clone(), || {
                         load_ddl_jobs(
-                            &tidb_ddl_session::Session::new(Arc::clone(sess_ctx)),
+                            &pooled.session(),
                             min_job_id,
                             &running_jobs.all_ids(),
                         )
@@ -1629,9 +1628,7 @@ where
         if !stop.load(Ordering::Acquire) {
             let _ = stopped.recv();
         }
-        if let Some((pool, sess_ctx)) = se {
-            pool.put(sess_ctx);
-        }
+        drop(se);
         // Go `jobScheduler.close`: `s.cancel(...)` and `s.wg.Wait()` for the
         // job workers and the recalculator.
         recalc_cancel.cancel();
@@ -2034,13 +2031,10 @@ where
         let session_pool = Arc::clone(&self.scheduler.session_pool);
         let worker = tidb_worker_stack::sql_worker_thread("ddl-min-job-id-refresher")
             .spawn(move || {
-                refresher.start(&stopped, |previous| match session_pool.sess_pool() {
-                    Some(pool) => tidb_ddl_systable::Manager::get_min_job_id(
-                        &tidb_ddl_systable::SystemTableManager::new(pool),
-                        previous,
-                    )
-                    .map_err(|error| error.to_string()),
-                    None => Err("the DDL session pool has no sessions".to_owned()),
+                refresher.start(&stopped, |previous| {
+                    crate::sys_tbl_mgr(&*session_pool)
+                        .and_then(|manager| tidb_ddl_systable::Manager::get_min_job_id(&manager, previous))
+                        .map_err(|error| error.to_string())
                 });
             })
             .map_err(|error| error.to_string())?;
@@ -2682,10 +2676,9 @@ mod schema_sync_tests {
     ) -> Result<Vec<tidb_model::Job>, crate::real_tikv_ddl::ClusterDdlError> {
         let backfiller = test_backfiller(&opener);
         let pool = backfiller.session_pool().unwrap();
-        crate::ddl_history::with_pool_session(pool.as_ref(), |se| {
-            crate::ddl_job_scheduler::get_jobs_by_sql(se, &format!("job_id >= {min_job_id} order by job_id"))
-                .map_err(|error| error.to_string())
-        }).map_err(crate::real_tikv_ddl::ClusterDdlError::NotCommitted)
+        let se = tidb_ddl_build::session_pool::pooled_session(pool.as_ref()).unwrap();
+        crate::ddl_job_scheduler::get_jobs_by_sql(&se.session(), &format!("job_id >= {min_job_id} order by job_id"))
+            .map_err(|error| crate::real_tikv_ddl::ClusterDdlError::NotCommitted(error.to_string()))
     }
 
     /// The backfiller the node builds, using real system-session SQL.

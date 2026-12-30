@@ -308,11 +308,8 @@ pub use recover_table::{
 /// Go `sysTblMgr.GetMDLVer` on the scheduler's session pool: the version a
 /// step of the job published that no owner has seen synchronized yet.
 pub fn get_mdl_ver(worker: &DdlStepWorker, ddl_job_id: i64) -> Result<Option<i64>, DdlPlanError> {
-    let pool = worker
-        .sess_pool
-        .sess_pool()
-        .ok_or_else(|| DdlPlanError::Encode("the DDL session pool has no sessions".to_owned()))?;
-    match tidb_ddl_systable::Manager::get_mdl_ver(&tidb_ddl_systable::SystemTableManager::new(pool), ddl_job_id) {
+    let manager = crate::sys_tbl_mgr(&*worker.sess_pool).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+    match tidb_ddl_systable::Manager::get_mdl_ver(&manager, ddl_job_id) {
         Ok(version) => Ok(Some(version)),
         Err(tidb_ddl_systable::SystemTableManagerError::NotFound) => Ok(None),
         Err(error) => {

@@ -1756,17 +1756,8 @@ pub(crate) fn load_create_materialized_view_build_result(
     if let Some(error) = call.1 {
         return Err(error);
     }
-    let pool = sess_pool
-        .sess_pool()
-        .ok_or_else(|| tidb_terror::MysqlError::unknown("the DDL session pool has no sessions"))?;
-    let se = pool.get().map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
-    let result = read_create_materialized_view_build_result(
-        &tidb_ddl_session::DdlSession::new(std::sync::Arc::clone(&se)),
-        job_id,
-        table_id,
-    );
-    pool.put(se);
-    result
+    let pooled = tidb_ddl_build::session_pool::pooled_session(sess_pool)?;
+    read_create_materialized_view_build_result(&pooled.session(), job_id, table_id)
 }
 
 /// Go `finishCreateMaterializedViewBuild`: persist the successful build's
@@ -1784,11 +1775,8 @@ pub(crate) fn finish_create_materialized_view_build(
     }
     let (job_id, table_id) = (build.job_id, build.mview.id);
     let result = format!(r#"{{"mview_build_read_tso":{read_ts}}}"#);
-    let pool = sess_pool
-        .sess_pool()
-        .ok_or_else(|| tidb_terror::MysqlError::unknown("the DDL session pool has no sessions"))?;
-    let se_ctx = pool.get().map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
-    let se = tidb_ddl_session::DdlSession::new(std::sync::Arc::clone(&se_ctx));
+    let pooled = tidb_ddl_build::session_pool::pooled_session(sess_pool)?;
+    let se = pooled.session();
     let outcome = (|| {
         let mut retry_times = tidb_dxf_scheduler::retry_sql_times();
         let mut backoffer = tidb_dxf_scheduler::new_retry_backoffer();
@@ -1927,7 +1915,7 @@ pub(crate) fn finish_create_materialized_view_build(
             return Ok(());
         }
     })();
-    pool.put(se_ctx);
+    drop((se, pooled));
     outcome?;
     is_reorg_runnable()
 }
@@ -2316,11 +2304,8 @@ pub fn build_create_materialized_view_data(
         .as_ref()
         .filter(|info| !info.read().sql_content.is_empty())
         .ok_or_else(|| invalid_ddl_job("create materialized view: invalid select sql"))?;
-    let pool = sess_pool
-        .sess_pool()
-        .ok_or_else(|| tidb_terror::MysqlError::unknown("the DDL session pool has no sessions"))?;
-    let session = pool.get().map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
-    let result = (|| {
+    let session = tidb_ddl_build::session_pool::pooled_session(sess_pool)?;
+    (|| {
         // Go master `initCreateMaterializedViewBuildSession(sessCtx, job,
         // mviewTableInfo, schemaName)`.
         let mut init = None;
@@ -2390,9 +2375,7 @@ pub fn build_create_materialized_view_data(
             }
         });
         built
-    })();
-    pool.put(session);
-    result
+    })()
 }
 
 /// What planning the build's INSERT refuses in the view's column names, which
@@ -2694,14 +2677,10 @@ fn prewrite_create_materialized_view_refresh_info(
     sessions: &DdlStepWorker,
     mview_id: i64,
 ) -> Result<(), DdlPlanError> {
-    let pool = sessions
-        .sess_pool
-        .sess_pool()
-        .ok_or_else(|| DdlPlanError::Encode("the DDL session pool has no sessions".to_owned()))?;
-    let session_ctx = pool.get().map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+    let session_ctx = tidb_ddl_build::session_pool::pooled_session(&*sessions.sess_pool).map_err(|error| DdlPlanError::Encode(error.message))?;
     let context = tidb_sqlexec::BackgroundContext;
-    let session = tidb_ddl_session::Session::new(std::sync::Arc::clone(&session_ctx));
-    let result = (|| {
+    let session = session_ctx.session();
+    (|| {
         session.begin(&context).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
         let mut committed = false;
         let done = (|| {
@@ -2732,9 +2711,7 @@ fn prewrite_create_materialized_view_refresh_info(
             session.rollback();
         }
         done
-    })();
-    pool.put(session_ctx);
-    result
+    })()
 }
 
 /// Go master `mviewutil.InsertRefreshSourceIDs` on the step's session: the

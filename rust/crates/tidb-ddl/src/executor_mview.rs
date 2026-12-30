@@ -388,14 +388,8 @@ pub(crate) fn best_effort_update_materialized_schedule_info_next_unix_seconds(
     next_unix_seconds: Option<i64>,
     warnings: &mut Vec<tidb_context::SqlWarn>,
 ) -> Result<bool, MysqlError> {
-    let pool = session_pool
-        .sess_pool()
-        .ok_or_else(|| MysqlError::unknown("the DDL session pool has no sessions"))?;
-    let sess_ctx = pool.get().map_err(|error| MysqlError::unknown(error.to_string()))?;
-    let session = tidb_ddl_session::Session::new(std::sync::Arc::clone(&sess_ctx));
-    let result = update_schedule_info_row(&session, spec, object_id, next_unix_seconds, warnings);
-    pool.put(sess_ctx);
-    result
+    let pooled = tidb_ddl_build::session_pool::pooled_session(session_pool)?;
+    update_schedule_info_row(&pooled.session(), spec, object_id, next_unix_seconds, warnings)
 }
 
 fn update_schedule_info_row<C: tidb_ddl_session::SessionContext + ?Sized>(
@@ -1277,13 +1271,8 @@ pub(crate) fn materialized_view_query_output_types(
     select_sql: &str,
     context: &dyn DdlSessionContext,
 ) -> Result<Vec<tidb_datatype::FieldType>, MysqlError> {
-    let pool = session_pool
-        .sess_pool()
-        .ok_or_else(|| MysqlError::unknown("the DDL session pool has no sessions"))?;
-    let sess_ctx = pool.get().map_err(|error| MysqlError::unknown(error.to_string()))?;
-    let result = query_output_types_on(&*sess_ctx, select_sql, context);
-    pool.put(sess_ctx);
-    result
+    let session = tidb_ddl_build::session_pool::pooled_session(session_pool)?;
+    query_output_types_on(&*session, select_sql, context)
 }
 
 fn query_output_types_on(
@@ -1390,11 +1379,8 @@ pub(crate) fn delete_materialized_view_refresh_alert(
     session_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     mview_id: i64,
 ) -> Result<(), MysqlError> {
-    let pool = session_pool
-        .sess_pool()
-        .ok_or_else(|| MysqlError::unknown("the DDL session pool has no sessions"))?;
-    let sess_ctx = pool.get().map_err(|error| MysqlError::unknown(error.to_string()))?;
-    let session = tidb_ddl_session::Session::new(std::sync::Arc::clone(&sess_ctx));
+    let pooled = tidb_ddl_build::session_pool::pooled_session(session_pool)?;
+    let session = pooled.session();
     let context = tidb_sqlexec::BackgroundContext;
     let id = [tidb_sqlescape::SqlArg::Signed(mview_id)];
     let mut result = session
@@ -1413,7 +1399,7 @@ pub(crate) fn delete_materialized_view_refresh_alert(
             &tidb_infoschema::err_table_not_exists("mysql", "tidb_mview_refresh_alert"),
         ));
     }
-    let result = result
+    result
         .and_then(|_| {
             session
                 .execute(
@@ -1433,9 +1419,7 @@ pub(crate) fn delete_materialized_view_refresh_alert(
             } else {
                 error
             }
-        });
-    pool.put(sess_ctx);
-    result
+        })
 }
 
 /// One planned action of Go master's `executor.AlterMaterializedView`.

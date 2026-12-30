@@ -833,11 +833,9 @@ pub(crate) fn get_job_by_id(
     backfiller: &dyn IndexBackfiller,
     job_id: i64,
 ) -> Result<tidb_model::JobW, tidb_ddl_systable::SystemTableManagerError> {
-    let pool = backfiller.session_pool().and_then(|pool| pool.sess_pool())
+    let pool = backfiller.session_pool()
         .ok_or_else(|| tidb_ddl_systable::SystemTableManagerError::Sql("the DDL session pool has no sessions".to_owned()))?;
-    tidb_ddl_systable::Manager::get_job_by_id(
-        &tidb_ddl_systable::SystemTableManager::new(pool), job_id,
-    )
+    tidb_ddl_systable::Manager::get_job_by_id(&crate::sys_tbl_mgr(&*pool)?, job_id)
 }
 
 /// The end of one round of Go `jobScheduler.deliveryJob`: refresh after a step, retry transient read
@@ -1485,11 +1483,8 @@ where
     let systable = |error: tidb_ddl_systable::SystemTableManagerError| {
         ClusterDdlError::from(tidb_ddl_jobsubmit::JobSubmitError::Encode(error.to_string()))
     };
-    let pool = opts.sess_pool.sess_pool().ok_or_else(|| {
-        systable(tidb_ddl_systable::SystemTableManagerError::Sql("the DDL session pool has no sessions".to_owned()))
-    })?;
     let found = tidb_ddl_systable::Manager::has_flashback_cluster_job(
-        &tidb_ddl_systable::SystemTableManager::new(pool),
+        &crate::sys_tbl_mgr(&*opts.sess_pool).map_err(systable)?,
         opts.min_job_id_refresher.get_curr_min_job_id(),
     )
     .map_err(systable)?;

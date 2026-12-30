@@ -2280,10 +2280,7 @@ pub(super) fn execute_dist_task<S: StoreClient>(
         }
         Err(error) => return Err(ClusterDdlError::backfill(&error)),
     };
-    let pool = sess_pool
-        .sess_pool()
-        .ok_or_else(|| ClusterDdlError::backfill_message("the DDL session pool has no sessions".to_owned()))?;
-    let sys_tbl_mgr = tidb_ddl_systable::SystemTableManager::new(pool);
+    let sys_tbl_mgr = crate::sys_tbl_mgr(sess_pool).map_err(|error| ClusterDdlError::backfill(&error))?;
     // Go `done`: closed when the task wait returns, which ends the modify loop.
     let (done_tx, done) = tidb_goruntime::chan::bounded::<()>(0);
     tidb_goruntime::thread::scope(|scope| {

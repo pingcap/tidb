@@ -88,6 +88,15 @@ pub use worker::{executor, ExecutorStore};
 /// Go `JobWrapper`: a job, typed arguments and its ID-allocation ownership.
 pub use tidb_ddl_jobsubmit::JobSpec as JobWrapper;
 
+/// Go `sysTblMgr`: the system tables read on sessions of the DDL's pool.
+pub(crate) fn sys_tbl_mgr(
+    source: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+) -> Result<tidb_ddl_systable::SystemTableManager, tidb_ddl_systable::SystemTableManagerError> {
+    tidb_ddl_build::session_pool::sess_pool_of(source)
+        .map(tidb_ddl_systable::SystemTableManager::new)
+        .map_err(|error| tidb_ddl_systable::SystemTableManagerError::Sql(error.message))
+}
+
 /// Go `OnExist`: what creating an object does on a name collision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OnExist {

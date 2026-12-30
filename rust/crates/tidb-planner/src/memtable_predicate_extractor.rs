@@ -2165,9 +2165,9 @@ impl MemTableExtractor {
             }
             Self::HotRegionsHistoryTable(e) => {
                 !e.skip_request
-                    && uint_keeps(&e.region_ids, value("region_id"))
-                    && uint_keeps(&e.store_ids, value("store_id"))
-                    && uint_keeps(&e.peer_ids, value("peer_id"))
+                    && number_keeps(&e.region_ids, value("region_id"))
+                    && number_keeps(&e.store_ids, value("store_id"))
+                    && number_keeps(&e.peer_ids, value("peer_id"))
                     && bool_keeps(&e.is_learners, value("is_learner"))
                     && bool_keeps(&e.is_leaders, value("is_leader"))
                     && set_keeps(&e.hot_region_types, value("type"), false)
@@ -2176,7 +2176,7 @@ impl MemTableExtractor {
             Self::MetricSummaryTable(e) => {
                 !e.skip_request
                     && set_keeps(&e.metrics_names, value("metrics_name"), true)
-                    && float_keeps(&e.quantiles, value("quantile"))
+                    && number_keeps(&e.quantiles, value("quantile"))
             }
             Self::InspectionResultTable(e) => {
                 !e.skip_inspection
@@ -2187,7 +2187,7 @@ impl MemTableExtractor {
                 !e.skip_inspection
                     && set_keeps(&e.rules, value("rule"), true)
                     && set_keeps(&e.metric_names, value("metrics_name"), true)
-                    && float_keeps(&e.quantiles, value("quantile"))
+                    && number_keeps(&e.quantiles, value("quantile"))
             }
             Self::InspectionRuleTable(e) => {
                 !e.skip_request && set_keeps(&e.types, value("type"), true)
@@ -2212,8 +2212,8 @@ impl MemTableExtractor {
             }
             Self::TikvRegionPeers(e) => {
                 !e.skip_request
-                    && uint_keeps(&e.region_ids, value("region_id"))
-                    && uint_keeps(&e.store_ids, value("store_id"))
+                    && number_keeps(&e.region_ids, value("region_id"))
+                    && number_keeps(&e.store_ids, value("store_id"))
             }
             // Its readers list only what it names.
             Self::InfoSchema(e) => !e.skip_request,
@@ -2302,15 +2302,15 @@ fn set_keeps(set: &StringSet, value: Option<Option<String>>, to_lower: bool) -> 
     }
 }
 
-fn uint_keeps(ids: &[u64], value: Option<Option<String>>) -> bool {
-    if ids.is_empty() {
+fn number_keeps<T: std::str::FromStr + PartialEq>(numbers: &[T], value: Option<Option<String>>) -> bool {
+    if numbers.is_empty() {
         return true;
     }
     match value {
         None => true,
         Some(value) => value
-            .and_then(|value| value.parse::<u64>().ok())
-            .is_some_and(|id| ids.contains(&id)),
+            .and_then(|value| value.parse::<T>().ok())
+            .is_some_and(|number| numbers.contains(&number)),
     }
 }
 
@@ -2320,18 +2320,6 @@ fn bool_keeps(roles: &[bool], value: Option<Option<String>>) -> bool {
         Some(value) => value
             .and_then(|value| value.parse::<i64>().ok())
             .is_some_and(|role| roles.contains(&(role == 1))),
-    }
-}
-
-fn float_keeps(values: &[f64], value: Option<Option<String>>) -> bool {
-    if values.is_empty() {
-        return true;
-    }
-    match value {
-        None => true,
-        Some(value) => value
-            .and_then(|value| value.parse::<f64>().ok())
-            .is_some_and(|value| values.contains(&value)),
     }
 }
 

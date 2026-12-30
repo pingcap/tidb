@@ -894,13 +894,9 @@ fn with_profiling_request_log(r: &Request<'_>) {
 
 /// Go `serveError`.
 fn serve_error(code: u16, text: &str) -> axum::response::Response {
-    axum::http::Response::builder()
-        .status(code)
-        .header("content-type", "text/plain; charset=utf-8")
-        .header("x-go-pprof", "1")
-        .header("x-content-type-options", "nosniff")
-        .body(axum::body::Body::from(format!("{text}\n")))
-        .expect("status response headers")
+    let mut response = http_error(code, text);
+    response.headers_mut().insert("x-go-pprof", axum::http::HeaderValue::from_static("1"));
+    response
 }
 
 /// Go `/debug/zip` (`withProfilingRequestLog`): a zip of the process's

@@ -211,12 +211,7 @@ unsafe impl lock_api::RawMutex for RawMutex {
     #[inline]
     #[track_caller]
     fn lock(&self) {
-        #[cfg(feature = "lock-count")]
-        count::note(Location::caller(), std::ptr::from_ref(self).addr());
-        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            return;
-        }
-        self.lock_slow(Location::caller());
+        self.lock_at(Location::caller());
     }
 
     #[inline]

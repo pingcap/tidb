@@ -429,6 +429,7 @@ class GoCopyAudit(unittest.TestCase):
             ("a", "Datum::int_bits", "match row.first() { Some(Datum::Int(it)) => Some(*it), Some(Datum::UInt(it)) => Some(*it as i64), _ => None }"),
             ("a", "SqlArg", "match self { Self::Text(it) => tidb_sqlescape::SqlArg::string(it.as_bytes()), Self::Id(it) => tidb_sqlescape::SqlArg::Signed(*it) }"),
             ("tidb-model", "impl_go_json_merge_object!", "while let Some(key) = map.next_key::<String>()? { read(key, map)?; }"),
+            ("a", "PooledSession", "let sess_ctx = pool.get()?; let out = read(&sess_ctx); pool.put(sess_ctx); out"),
             ("a", "with_truncate_level", "flags.with_ignore_truncate_err(level == Level::Ignore).with_truncate_as_warning(level == Level::Warn)"),
         )
         self.assertEqual([helper for _, helper, _ in by_hand], [helper for helper, *_ in audit.HAND])
