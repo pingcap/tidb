@@ -249,6 +249,41 @@ class GoCopyAudit(unittest.TestCase):
         own = enum + "impl Outcome {\n" + "".join(callers) + "}\n"
         self.assertNotIn(("match", "a::Outcome"), self.found({"a/src/lib.rs": own}))
 
+    def test_a_struct_filled_from_one_other_value(self):
+        names = "ansi_quotes strict_mode ignore_space high_not_precedence pipes_as_concat".split()
+        flags = "struct Flags {\n" + "".join(f"    {name}: bool,\n" for name in names) + "}\n"
+        fill = lambda value: "fn flags_of(mode: Mode, given: &Given) -> Flags {\n    Flags {\n" + "".join(
+            f"        {name}: {value.format(name)},\n" for name in names) + "    }\n}\n"
+        self.assertIn(("fill", "a::Flags@flags_of"), self.found({"a/src/lib.rs": flags + fill("mode.has_{}_mode()")}))
+        # Read from elsewhere, and a clone of the type itself.
+        self.assertNotIn("fill", {kind for kind, _ in self.found({"a/src/lib.rs": flags + fill("given.option(mode, 3)")})})
+        clone = "impl Flags {\n    fn copy(&self) -> Self {\n        Self {\n" + "".join(
+            f"            {name}: self.{name},\n" for name in names) + "        }\n    }\n}\n"
+        self.assertNotIn("fill", {kind for kind, _ in self.found({"a/src/lib.rs": flags + clone})})
+
+    def test_one_go_function_ported_whole_in_two_places(self):
+        go = {"x/x.go": "package x\n\nfunc Escape(name string, mode Mode) string {\n\treturn name\n}\n"}
+        bytes_form = """/// {doc}
+pub fn escape(name: &[u8], mode: Mode) -> Vec<u8> {{
+    let quote = mode.quote();
+    let mut out = vec![quote];
+    out.extend(name.iter().flat_map(|byte| std::iter::repeat_n(*byte, 1 + usize::from(*byte == quote))));
+    out
+}}
+"""
+        text_form = """/// {doc}
+pub fn quoted_name(name: &str, ansi: bool) -> String {{
+    let mark = if ansi {{ '"' }} else {{ '`' }};
+    let twice: String = [mark, mark].iter().collect();
+    format!("{{mark}}{{}}{{mark}}", name.replace(mark, &twice))
+}}
+"""
+        found = lambda one, two: {kind for kind, _ in self.found(
+            {"a/src/lib.rs": bytes_form.format(doc=one), "b/src/lib.rs": text_form.format(doc=two)}, go)}
+        self.assertIn("port", found("Go `x.Escape`.", "Go `Escape`: the name in quotes."))
+        # A part of it.
+        self.assertNotIn("port", found("Go `x.Escape`.", "Go `Escape`'s quote."))
+
     def test_a_list_kept_twice(self):
         table = TABLE.format(visible="", name="WORDS", rows=ROWS)
         arms = "fn code_of(word: &str) -> u32 {\n    match word {\n" + "".join(

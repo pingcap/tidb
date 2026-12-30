@@ -62,6 +62,14 @@ match   three functions or more, none of them a method of the enum, each name 80
         of the variants of one enum of eight or more: every caller answers each
         case by hand, where Go has one function that does and a few results.
         The size is the number of functions.
+fill    a function writes a struct of ours by reading five or more of its fields,
+        and 60% of them, from the members of those names of one other value
+        (`Settings { ansi_quotes: mode.has_ansi_quotes(), .. }`): the struct
+        says again what that value's type says, and Go hands the value on. The
+        key is the struct and the function. A clone of one's own type is none.
+port    the comments of two functions of two files each open with one Go function,
+        whole ("Go `X`." or "Go `X`:", not "Go `X`'s checks"), and neither calls
+        the other: Go has one, whatever the two take and however they do it.
 name    more crates define a free function of this name (two words or more)
         than Go packages do: helpers such as `datum_u64`.
 text    more crates contain this message (four words or more, or 40
@@ -124,7 +132,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "cast", "enum", "rows", "match", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -164,6 +172,8 @@ ENUM_VARIANTS, ENUM_SHARE = 3, 0.6
 MATCH_VARIANTS, MATCH_SHARE, MATCHES = 8, 0.8, 3
 # `rows`: the rows shared, their share of the smaller table's, and the functions
 # that may hold one row before it says nothing.
+FILL_FIELDS, FILL_SHARE = 5, 0.6
+PORT_LINES = 4
 ROWS, ROWS_SHARE, ROW_COMMON = 3, 0.5, 25
 # What was once accepted, and was a copy every time.
 NO_REASON = re.compile(r'inside (?:its|the|their) callers?\b|\btext and bytes\b', re.I)
@@ -847,8 +857,9 @@ OPENS = re.compile(r"\s*/// (?:The )?(?:client-go's |client-go |Go(?:'s| master'
                    r"`(?:[\w/.]+ ?:: ?)?((?:[(*\w)]+\.)*)(\w+)(?:\([^`]*\))?`")
 # One function or table: its file (a `_vec` folder is one Go file), its code lines (0
 # for a table), its words with their weights, its short texts, the names it uses, the
-# type and the trait it belongs to, and the Go functions it ports.
-Fact = collections.namedtuple("Fact", "name place crate vendored home lines words texts uses owner trait go")
+# type and the trait it belongs to, the Go functions it ports, and whether its comment
+# says that it is all of one.
+Fact = collections.namedtuple("Fact", "name place crate vendored home lines words texts uses owner trait go whole", defaults=(False,))
 
 
 def blocks(code):
@@ -1189,6 +1200,60 @@ def matched_everywhere():
                 yield enum, len(places), " ".join([declared, *places])
 
 
+LITERAL = re.compile(r'(?<![\w>])(?:\w+::)*([A-Z]\w*)\s*\{')
+READS = re.compile(r'\W*(\w+)((?:\s*\.\s*\w+(?:\(\))?\??)+)')
+
+
+def filled():
+    """(struct and function, fields, place) of the structs a function fills from
+    the members of one other value."""
+    flat = lambda name: name.replace('_', '').lower()
+    for root in (CRATES, CLIENT):
+        structs, impls = collections.defaultdict(set), {}
+        for path, _, code in sources(root):
+            for m in TYPE.finditer(code):
+                if m.group(1) == "struct":
+                    structs[m.group(2)].add(path.split(os.sep)[0])
+        for path, text, code, start, name, brace, end in functions_of(root):
+            if path not in impls:
+                impls[path] = list(blocks(code))
+            owner = next((owner for first, last, owner, _ in impls[path] if first < start < last), "")
+            for m in LITERAL.finditer(code, brace, end):
+                struct = owner if m.group(1) == "Self" else m.group(1)
+                if struct not in structs:
+                    continue
+                body, depth, fields = "", 0, []
+                for char in code[m.end():shape.close(code, m.end() - 1) - 1] + ',':
+                    depth -= char in ')]}'
+                    if char == ',' and not depth:
+                        fields.append(body.strip())
+                        body = ""
+                    else:
+                        body += char
+                    depth += char in '([{'
+                fields = [field for field in fields if field and not field.startswith('..')]
+                sources_of = collections.Counter()
+                for field in fields:
+                    member, _, value = field.partition(':')
+                    if (read := READS.match(value)) and flat(member.strip()) in flat(read.group(2)):
+                        sources_of[read.group(1)] += 1
+                (value, size), = sources_of.most_common(1) or (("", 0),)
+                if size >= max(FILL_FIELDS, FILL_SHARE * len(fields)) and not (value == "self" and struct == owner):
+                    yield f"{path.split(os.sep)[0]}::{struct}@{name}", size, f"{path}:{text.count(chr(10), 0, m.start()) + 1}"
+
+
+def ported_twice(facts):
+    """The pairs of functions of two files that each say they are all of one Go function."""
+    groups = collections.defaultdict(list)
+    for fact in facts:
+        if fact.whole and len(fact.go) == 1 and fact.lines >= PORT_LINES:
+            groups[fact.vendored, *fact.go].append(fact)
+    for group in groups.values():
+        for one, two in itertools.combinations(group, 2):
+            if one.place.split(':')[0] != two.place.split(':')[0] and two.name not in one.uses and one.name not in two.uses:
+                yield one, two
+
+
 def copies(tree):
     """(kind, key) -> (size, where)."""
     spans = collections.defaultdict(list)
@@ -1209,7 +1274,8 @@ def copies(tree):
         vendored = crate == os.path.basename(CLIENT)
         facts.append(Fact(name, place, crate, vendored, HOME.sub(r"\1", path), shape.code_lines(code, start, end), weights, short,
                           {token.split('::')[-1] for token in body}, owner, trait,
-                          ports(name, owner, text, shape.doc_start(text, start), their_go if vendored else go)))
+                          ports(name, owner, text, shape.doc_start(text, start), their_go if vendored else go),
+                          bool((m := OPENS.match(text, shape.doc_start(text, start))) and text[m.end()] in ".:\n")))
         if '_' in name and len(body) >= NAME_FLOOR and not code[code.rfind('\n', 0, start) + 1:start + 1][:1].isspace():
             names[name].setdefault(crate, place)
         for each in messages:
@@ -1313,6 +1379,16 @@ def copies(tree):
     for enum, size, places in matched_everywhere():
         found["match", enum] = size, places
 
+    # A struct that says again what another value says.
+    for key, size, place in filled():
+        found["fill", key] = max(found.get(("fill", key), (0, "")), (size, place))
+
+    # One Go function, ported whole in two places.
+    for one, two in ported_twice(facts):
+        keys = [pair(f"{one.crate}::{one.name}", f"{two.crate}::{two.name}", *places) for places in ((), (one.place, two.place))]
+        if not any((kind, key) in found for kind in KINDS for key in keys):
+            found["port", keys[1]] = min(one.lines, two.lines), f"{one.place} {two.place}"
+
     # A piece of two functions of one crate.
     for (left, right), size in shared_runs(functions, PART_RUN, PART_NAMES).items():
         (one, here, _), (two, there, _) = functions[left], functions[right]
@@ -1362,7 +1438,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "cast", "enum", "match", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
+        if kind not in ("type", "mirror", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]
