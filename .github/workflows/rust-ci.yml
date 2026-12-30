@@ -1,0 +1,154 @@
+# Basic CI for the Rust SQL node under rust/ (branch hparser-integration),
+# sized for GitHub-hosted ubuntu-latest runners (4 vCPU, 16 GB RAM).
+#
+#   build  blocking     cargo build --locked -p tidb-server
+#   lint   report-only  rustfmt, go-port-census
+#   test   report-only  the crates whose test build does not link tidb-session
+#
+# Follow-ups that need a larger runner: the full test suite (the other ~170
+# crates all link tidb-session; ~18,600 tests, 33 min and a ~39 GiB target dir
+# on a 16-core box), clippy, the container image, and the integration tests.
+name: rust
+
+on:
+  pull_request:
+    branches: [hparser-integration]
+    paths: ["rust/**", ".github/workflows/rust-ci.yml"]
+  push:
+    branches: [hparser-integration]
+    paths: ["rust/**", ".github/workflows/rust-ci.yml"]
+
+concurrency:
+  group: rust-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Many tests assume the developers' time zone; keep it until they are made
+  # zone-independent.
+  TZ: Asia/Shanghai
+
+defaults:
+  run:
+    working-directory: rust
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: System packages
+        # protoc for tidb-proto's build script; cmake and clang for native dependencies.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang
+      - name: Toolchain (pinned by rust/rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          # rust/.cargo/config.toml asks for 12 jobs; use what the runner has.
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      # Caches third-party dependencies only. Saved on pushes to the branch;
+      # pull requests (forks included) restore that cache and never write.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          shared-key: build
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build tidb-server
+        run: cargo build --locked -p tidb-server
+      - name: Disk usage
+        if: always()
+        run: df -h / && du -sh target
+
+  # Report-only until the branch is clean: rustfmt currently reports diffs.
+  # Left out on purpose:
+  #   - scripts/dev-unify.py --check: its output depends on the host platform
+  #     (up to date on macOS, "stale" on Linux).
+  #   - clippy on the whole workspace: too heavy for a hosted runner.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Toolchain (pinned by rust/rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: rustfmt
+        run: |
+          cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.txt" 2>&1 && exit 0
+          echo "rustfmt: $(grep -c '^Diff in' "$RUNNER_TEMP/fmt.txt") diffs; the first lines:"
+          head -n 40 "$RUNNER_TEMP/fmt.txt"
+          exit 1
+      - name: go-port-census
+        if: always()
+        run: python3 -I scripts/go-port-census.py --check
+
+  # Report-only for now: known failures are shown as they are, not excluded.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang
+      - name: Toolchain (pinned by rust/rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          shared-key: test
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Select packages
+        id: select
+        # Every workspace crate whose test build does not depend on
+        # tidb-session: the parser, lexer, AST, types, model, config and
+        # utility crates. Anything that links tidb-session needs nearly the
+        # whole workspace built and is left to the full suite.
+        run: |
+          python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, subprocess
+          meta = json.loads(subprocess.run(
+              ["cargo", "metadata", "--locked", "--format-version", "1"],
+              check=True, capture_output=True).stdout)
+          members = set(meta["workspace_members"])
+          name = {p["id"]: p["name"] for p in meta["packages"]}
+          deps = {n["id"]: [d["pkg"] for d in n["deps"]] for n in meta["resolve"]["nodes"]}
+          def closure(root):
+              seen, todo = {root}, [root]
+              while todo:
+                  for dep in deps[todo.pop()]:
+                      if dep not in seen:
+                          seen.add(dep)
+                          todo.append(dep)
+              return seen
+          heavy = next(i for i in members if name[i] == "tidb-session")
+          light = sorted(name[i] for i in members if heavy not in closure(i))
+          print("packages=" + " ".join("-p " + n for n in light))
+          PY
+      - name: Build tests
+        run: cargo nextest run --locked --cargo-profile gate ${{ steps.select.outputs.packages }} --no-run
+      - name: Run tests
+        run: |
+          # Some tests need more than the default 1024 open files.
+          ulimit -n 8192
+          cargo nextest run --locked --cargo-profile gate ${{ steps.select.outputs.packages }} --no-fail-fast --test-threads num-cpus
+      - name: Disk usage
+        if: always()
+        run: df -h / && du -sh target
