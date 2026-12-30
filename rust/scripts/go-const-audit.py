@@ -40,7 +40,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LEDGER = os.path.join(ROOT, "docs", "parity", "go-const.tsv")
 OWNERS = ("crates/tidb-mysql/", "crates/tidb-errno/")
-TEST_FILE = re.compile(r"/(tests?|benches|testdata|examples)/|/tests?_|_tests?(_\w+)?\.rs$|/tests?\.rs$|_test_source|test_util|testkit|/mock|tidb-dxf-testutil|tidb-test-isolation|coretestsdk")
+TEST_FILE = re.compile(r"/(tests?|benches|testdata|examples)/|/tests?_|_tests?(_\w+)?\.rs$|/tests?\.rs$|_test_source|test_util|testkit|/mock|tidb-dxf-testutil|coretestsdk")
 TEST_MODULE = re.compile(r"^#\[cfg\((?:test|all\(test[^\n]*)\)\]\n(?:#\[[^\n]*\]\n)*(?:pub(?:\([a-z]+\))? )?mod \w+ \{.*?^\}\n", re.M | re.S)
 CONST = re.compile(r"^ *(?:pub(?:\([^)]*\))? )?(?:const|static) ([A-Za-z]\w*): ([^=;]+)=\s*([^;]+);", re.M)
 LITERAL = re.compile(r'^(?:b?"[^"]*"|true|false|[-+*/<() \d_.xa-fA-FiuszeE]+|(?:std::time::|core::time::)?Duration::from_\w+\([\d_ *]+\))$')

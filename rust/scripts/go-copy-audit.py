@@ -94,7 +94,8 @@ idiom   a run of 14 tokens, whatever its texts, stands in more than 12 functions
         everybody writes by hand what should be one function. The key is the
         code itself.
 hand    a function does by hand what a helper of this repository does (`HAND`):
-        a list read or written with its separators, a lookup by name or ID.
+        a list read or written with its separators, a lookup by name or ID; in
+        test code (`TEST_HAND`), a loop that polls until a deadline.
 std     a crate writes a function of Go's standard library again: an error text
         of `strconv`, `net/url`, `encoding/hex` and the like, or their digit
         tables, outside the crate that ports it (`STD`).
@@ -124,6 +125,17 @@ relay   three or more methods of an `impl`, and 60% of them, only call the metho
         default bodies that ask it (`Executor::base`), or drop the wrapper: one
         that forgets a method answers with the trait's default. The key is the
         type and the trait; the size, the number of methods.
+hidden  an `impl` keeps the default of a trait's method, which answers without
+        `self` (none, zero, false), while its type has a field or a method of
+        that name: a reader of the trait does not see the value (the evaluator
+        found no clock in a context that holds one). Override the method, or give
+        it no default. The size is the number of such methods.
+double  a function or `impl` of 50 tokens or more in test code, most of which (60%
+        in runs of 20) is written in another test file too: a helper, a mock or
+        a whole test. A test stays beside the code it tests; a helper moves to the
+        crate's shared test module, or to the crate that owns what it mocks,
+        under its `intest`, `mock` or `test-util` feature. The size is the tokens
+        of the copies.
 
 All but `std`, `twin`, `idle`, `dead`, `unmade` and `spare` also compare the vendored client
 (third_party/tikv-client-rs) with the crates and with itself; its Go is client-go
@@ -155,7 +167,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "double")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -933,6 +945,114 @@ def relays():
                 kind = re.match(r"(?:.*\bfor(?!\s*<))?.*?((?:\w+::)*\w+)\s*(?:<.*>)?\s*(?:where\b.*)?\{$", re.sub(r'^\s*(?:unsafe )?impl\b', '', header))
                 name = f"{path.split(os.sep)[0]}::{kind.group(1).split('::')[-1] if kind else re.sub(r'[^$]*', '', header)[:1] + 'type'}" + (f"/{trait}" if trait else "")
                 yield name, most, f"{path}:{code.count(chr(10), 0, m.start()) + 1}"
+
+
+GETTER = re.compile(r'^(?:get|is)_')
+SELF_TYPE = re.compile(r"\bfor\s+&?(?:'\w+\s+)?(?:mut\s+)?((?:\w+::)*\w+)")
+STRUCT = re.compile(r'\bstruct\s+(\w+)[^{;(]*\{')
+FIELD = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:', re.M)
+
+
+def hidden():
+    """(type and trait, number of methods, place) of the blocks that keep a trait's default for a value their type has."""
+    plain = lambda name: GETTER.sub('', name).replace('_', '')
+    defaults, held, blocks = collections.defaultdict(dict), collections.defaultdict(set), []
+    for path, _, code in itertools.chain(sources(CRATES), sources(CLIENT)):
+        crate = path.split(os.sep)[0]
+        for m in TRAIT.finditer(code):
+            defaults[m.group(1)].setdefault(crate, set())
+            for name, at, body in methods(code, m.end() - 1):
+                # `at` is where the parameters begin.
+                start = code.find('{', at) if body else -1
+                if start >= 0 and 'self' in code[at:start] and 'self' not in code[start:shape.close(code, start)]:
+                    defaults[m.group(1)][crate].add(name)
+        for m in STRUCT.finditer(code):
+            held[crate, m.group(1)].update(plain(name) for name in FIELD.findall(code[m.end():shape.close(code, m.end() - 1)]))
+        for m in IMPL.finditer(code):
+            header = re.sub(r'\s+', ' ', m.group(0))
+            given = [name for name, at, _ in methods(code, m.end() - 1) if 'self' in code[at:code.find(')', at)]]
+            if TRAIT_IMPL.match(header):
+                if of := SELF_TYPE.search(header):
+                    blocks.append((crate, of.group(1).split('::')[-1], implemented(header), given, f"{path}:{code.count(chr(10), 0, m.start()) + 1}"))
+            elif of := re.match(r"\s*impl\s*(?:<[^{]*?>\s+(?=[A-Z]))?((?:\w+::)*\w+)", header):
+                held[crate, of.group(1).split('::')[-1]].update(map(plain, given))
+    for crate, name, trait, given, place in blocks:
+        # The crate's own trait of that name, or those of the others.
+        kept = defaults[trait].get(crate) if crate in defaults[trait] else set().union(*defaults[trait].values())
+        if missed := [method for method in kept - set(given) if plain(method) in held[crate, name]]:
+            yield f"{crate}::{name}/{trait}", len(missed), f"{place} {' '.join(sorted(missed))}"
+
+
+# As `HAND`, for the helpers of test code: (helper, home, code).
+TEST_HAND = [(helper, home, re.compile(code)) for helper, home, code in (
+    ("eventually", "tidb-goruntime/",
+     r'while\b(?:[^{}"]|"[^"\n]*")*?(?:&& (?:std::time::)?Instant::now\(\) < \w+ \{|\{\s*assert!\(\s*(?:std::time::)?Instant::now\(\) < \w+\b[^;]*;)'
+     r'\s*[\w:]*(?:sleep\([^;]*\)|yield_now\(\));\s*\}'),
+)]
+
+
+DOUBLE = 50, 1500
+DOUBLE_RUN = 20
+DOUBLE_SHARE = 0.6
+DOUBLE_SHARED = 100
+TEST_ITEM = re.compile(r'^( *)(?:pub(?:\([^)]*\))? )?(?:(?:unsafe |async |const )*fn (\w+)|impl\b[^\n{;]*)', re.M)
+TEST_TOKEN = re.compile(r'[A-Za-z_]\w*|\d[\w.]*|"[^"\n]*"|[^\s\w]')
+
+
+def test_blocks(bounds):
+    """(name, path, line, text, tokens) of the outermost functions and `impl`s of test code whose tokens are in `bounds`."""
+    product = {path: code for path, _, code in shape.product_sources(CRATES)}
+    for path in shape.files(CRATES, ".rs", {"target", "generated"}):
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        path = os.path.relpath(path, CRATES)
+        code, taken = product.get(path), 0
+        for m in TEST_ITEM.finditer(text):
+            # The product's code is not blank in `code`.
+            if m.start() < taken or code is not None and not code[m.end(1)].isspace():
+                continue
+            brace, close = text.find('{', m.end()), text.find(f"\n{m[1]}}}\n", m.end())
+            # `;` ends a declaration, but not in an array's type.
+            if brace < 0 or close < brace or ';' in re.sub(r'\[[^\[\]]*\]', '', text[m.end():brace]):
+                continue
+            body = [token for line in text[m.start():close].split('\n') if not line.lstrip().startswith('//')
+                    for token in TEST_TOKEN.findall(line)]
+            if bounds[0] <= len(body) <= bounds[1]:
+                taken = close
+                file = os.path.basename(path).removesuffix('.rs')
+                name = m[2] or ' '.join(m[0].split()[1:])
+                yield f"{path.split(os.sep)[0]}/{file}::{name}", path, text.count(chr(10), 0, m.start()) + 1, text[m.start():close], body
+
+
+def doubles():
+    """(key, tokens, places) of the test code that is written in several files."""
+    items = [(name, f"{path}:{line}", body) for name, path, line, _, body in test_blocks(DOUBLE)]
+    seen = collections.defaultdict(set)
+    for which, (_, _, body) in enumerate(items):
+        for at in range(len(body) - DOUBLE_RUN + 1):
+            seen[hash(tuple(body[at:at + DOUBLE_RUN]))].add(which)
+    shared, group = collections.Counter(), list(range(len(items)))
+    for which in seen.values():
+        # What a hundred items share is a literal's or a call's shape.
+        if len(which) <= DOUBLE_SHARED:
+            shared.update(itertools.combinations(sorted(which), 2))
+
+    def head(which):
+        while group[which] != which:
+            which = group[which]
+        return which
+    file = lambda which: items[which][1].rsplit(':', 1)[0]
+    for (one, two), runs in shared.items():
+        longest = max(len(items[one][2]), len(items[two][2]))
+        if file(one) != file(two) and runs >= DOUBLE_SHARE * (longest - DOUBLE_RUN + 1):
+            group[head(two)] = head(one)
+    groups = collections.defaultdict(list)
+    for which in range(len(items)):
+        groups[head(which)].append(which)
+    for members in groups.values():
+        if len(members) > 1:
+            yield (" ".join(sorted({items[which][0].replace(' ', '_') for which in members})),
+                   sum(len(items[which][2]) for which in members[1:]), [items[which][1] for which in members])
 
 
 def go_constants(tree):
@@ -1721,6 +1841,11 @@ def copies(tree):
                     key = "hand", f"{helper} {crate}::{name}@{os.path.basename(path)}"
                     found[key] = times + found.get(key, (0,))[0], f"{path}:{text.count(chr(10), 0, start) + 1}"
 
+    for name, path, line, text, _ in test_blocks((0, math.inf)):
+        for helper, home, by_hand in TEST_HAND:
+            if not path.startswith(home) and (times := len(by_hand.findall(text))):
+                found["hand", f"{helper} {name}"] = times, f"{path}:{line}"
+
     for (name, crate), places in standard_library().items():
         found["std", f"{name} {crate}"] = len(places), " ".join(places)
 
@@ -1744,6 +1869,11 @@ def copies(tree):
     for name, size, place in relays():
         size_so_far, where = found.get(("relay", name), (0, ""))
         found["relay", name] = size_so_far + size, f"{where} {place}".strip()
+    for name, size, place in hidden():
+        found["hidden", name] = size, place
+
+    for name, size, places in doubles():
+        found["double", name] = size, " ".join(places)
 
     for kind, seen, allowed in (
         ("name", names, lambda name: len(packages.get(name.replace('_', '').lower(), ()))),
@@ -1762,7 +1892,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay"):
+        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "double"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

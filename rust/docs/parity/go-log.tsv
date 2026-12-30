@@ -793,7 +793,6 @@ pkg/timer/runtime	worker.go	Debug	call OnPreSchedEvent
 pkg/timer/runtime	worker.go	Debug	call OnSchedEvent
 pkg/timer/runtime	worker.go	Info	manual trigger request detected
 pkg/timer/tablestore	notifier.go	Error	failed to create notify event
-pkg/ttl/cache	infoschema.go	Warn	fail to build info schema cache
 pkg/ttl/cache	table.go	Info	TTL table raw key ranges split
 pkg/ttl/ttlworker	scan.go	Warn	unrecognized message for ttlScanWorker
 pkg/types	datum.go	Warn	unknown collation

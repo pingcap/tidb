@@ -458,6 +458,48 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         self.assertEqual(spare({"a/src/lib.rs": trait.replace(" {\n        0\n    }", ";") + full.format("Live")}), {})
         self.assertEqual(spare({"a/src/lib.rs": trait}), {})
 
+    def test_test_code_written_in_two_files(self):
+        double = lambda rust: {key for (kind, key), _ in self.copies(rust).items() if kind == "double"}
+        helper = """fn {0}(session: &mut Session, sql: &str) -> Vec<String> {{
+    let mut out = match session.run(sql).unwrap() {{
+        StmtResult::Rows(rows) => rows.into_iter().map(|row| row.join("|")).collect::<Vec<_>>(),
+        other => panic!("expected rows, got {{other:?}}"),
+    }};
+    out.{1}();
+    out
+}}
+"""
+        module = "#[cfg(test)]\nmod tests {{\n{0}}}\n"
+        inside = "".join(f"    {line}\n" for line in helper.format("rows", "sort").splitlines())
+        # Two files of one crate, an inline test module, a renamed and edited copy.
+        self.assertEqual(double({"a/tests/one.rs": helper.format("rows", "sort"), "a/tests/two.rs": helper.format("rows", "sort")}),
+                         {"a/one::rows a/two::rows"})
+        self.assertEqual(double({"a/src/lib.rs": module.format(inside), "b/tests/all.rs": helper.format("lines_of", "dedup")}),
+                         {"a/lib::rows b/all::lines_of"})
+        # A mock is one copy, not one for each method.
+        mock = lambda name: f"impl Store for {name} {{\n{inside}}}\n"
+        self.assertEqual(double({"a/tests/one.rs": mock("Fake"), "b/tests/all.rs": mock("Empty")}), {"a/one::Store_for_Fake b/all::Store_for_Empty"})
+        self.assertEqual(double({"a/src/lib.rs": mock("Real"), "b/src/lib.rs": mock("Other")}), set())
+        # An array in the signature.
+        salt = "pub fn {0}(reader: &mut Reader) -> [u8; 20] {{\n" + "".join(f"    let part{at} = reader.take({at}, HANDSHAKE_{at});\n" for at in range(9)) + "    join()\n}}\n"
+        self.assertEqual(double({"a/tests/one.rs": salt.format("salt"), "b/tests/all.rs": salt.format("salt_of")}), {"a/one::salt b/all::salt_of"})
+        # Product code is the other kinds' matter; one file alone, and a different body.
+        self.assertEqual(double({"a/src/lib.rs": inside, "b/tests/all.rs": helper.format("rows", "sort")}), set())
+        self.assertEqual(double({"a/tests/one.rs": helper.format("rows", "sort") + helper.format("sorted", "sort")}), set())
+        self.assertEqual(double({"a/tests/one.rs": helper.format("rows", "sort"), "a/tests/two.rs": ADD}), set())
+
+    def test_a_test_that_does_by_hand_what_a_helper_does(self):
+        by_hand = lambda rust: {key for kind, key in self.found(rust) if kind == "hand"}
+        wait = "fn {0}(done: &Flag) {{\n    let deadline = Instant::now() + SOON;\n    while !done.load() {1}\n}}\n"
+        for loop in ('{ assert!(std::time::Instant::now() < deadline, "{} left", done.left()); proc::sleep(TICK); }',
+                     "&& Instant::now() < deadline { std::thread::yield_now(); }"):
+            self.assertEqual(by_hand({"a/tests/one.rs": wait.format("finished", loop)}), {"eventually a/one::finished"})
+            self.assertEqual(by_hand({"tidb-goruntime/tests/one.rs": wait.format("finished", loop)}), set())
+            # The product's wait has its own rules.
+            self.assertEqual(by_hand({"a/src/lib.rs": wait.format("finished", loop)}), set())
+        # A loop that does more than wait.
+        self.assertEqual(by_hand({"a/tests/one.rs": wait.format("finished", "{ assert!(Instant::now() < deadline); done.nudge(); sleep(TICK); }")}), set())
+
     def test_an_implementation_that_only_forwards(self):
         relay = lambda rust: {key: size for (kind, key), (size, _) in self.copies(rust).items() if kind == "relay"}
         method = "    fn {0}(&self, at: u64) -> u64 {{\n        {1}\n    }}\n"
@@ -473,6 +515,22 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         # Two values, and the borrowed form of a type.
         self.assertEqual(relay({"a/src/lib.rs": block(*calls[:2], ("wait", "self.other.wait(at)"))}), {})
         self.assertEqual(relay({"a/src/lib.rs": block(*((name, f"(**self).{name}(at)") for name, _ in calls))}), {})
+
+    def test_a_trait_default_hides_a_value(self):
+        hidden = lambda rust: {key: (size, where) for (kind, key), (size, where) in self.copies(rust).items() if kind == "hidden"}
+        trait = "pub trait Columns {\n    fn location(&self) -> Zone;\n    fn params(&self) -> usize {\n        0\n    }\n" \
+                "    fn clock(&self) -> usize {\n        self.params()\n    }\n}\n"
+        given = "impl Columns for Context<'_> {{\n    fn location(&self) -> Zone {{\n        self.zone\n    }}\n{0}}}\n"
+        params = "    fn params(&self) -> usize {\n        self.params\n    }\n"
+        field = "pub struct Context<'a> {\n    pub params: usize,\n    clock: usize,\n}\n"
+        method = "pub struct Context<'a>(usize);\nimpl<'a> Context<'a> {\n    pub fn get_params(&self) -> usize {\n        self.0\n    }\n}\n"
+        # A field or a method of the default's name; `clock` answers with `self`.
+        for held in (field, method):
+            self.assertEqual(hidden({"a/src/lib.rs": trait, "b/src/lib.rs": held + given.format("")}),
+                             {"b::Context/Columns": (1, f"b/src/lib.rs:{5 if held is field else 7} params")})
+            self.assertEqual(hidden({"a/src/lib.rs": trait, "b/src/lib.rs": held + given.format(params)}), {})
+        # A type that has no such value, and a namesake in another crate.
+        self.assertEqual(hidden({"a/src/lib.rs": trait, "b/src/lib.rs": "pub struct Context(usize);\n" + given.format(""), "c/src/lib.rs": field}), {})
 
     def test_files_about_generated_columns_are_product_code(self):
         rust = {"a/src/generated_column.rs": COMPARE.format(name="compare", trim="trim", decode="decode", weigh="weigh", order="Ordering"),

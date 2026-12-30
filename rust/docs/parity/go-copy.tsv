@@ -302,10 +302,12 @@ dead	tidb-log::lock_with_timeout_action	7	a library port: only its tests and unp
 dead	tidb-log::with_caller_skip	4	a library port: only its tests and unported callers use it
 dead	tidb-log::write	6	a library port: only its tests and unported callers use it
 dead	tidb-logutil::ProxyField	1	Go logs the proxy settings from its commands, not from the server
+dead	tidb-logutil::capture_log	11	test support
 dead	tidb-master-key::CachedKeys	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-master-key::IvType	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-master-key::MasterKey	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-master-key::fmt	7	called through its trait
+dead	tidb-memory::NoRecorder	1	test support
 dead	tidb-memory::cancel_channel	4	test support
 dead	tidb-memory::new_default	10	a shorthand of tests over live code
 dead	tidb-memory::new_inherit_with_limit	11	a shorthand of tests over live code
@@ -505,6 +507,33 @@ dead	tidb-variable::slow_log_threshold	6	called through its trait
 dead	tidb-watcher::Event	1	Go's watcher package, which Lightning uses
 dead	tidb-watcher::FileMeta	1	Go's watcher package, which Lightning uses
 dead	tidb-watcher::fmt	7	called through its trait
+double	tidb-br/tests::SplitClient_for_FakeSplitClient tidb-br/tests::SplitClient_for_RecordingSplitClient	386	two mocks of the split client: one fails calls by count, the other records them
+double	tidb-chunk/tests_codec::codec_field_types tidb-executor/pipeline::wide_types	70	the benchmark and the codec test take different column lists
+double	tidb-copr/native_transport_tests::range tidb-distsql/region_task_builder_source::kr	56	three lines of a key-range fixture in two crates
+double	tidb-dbterror/lib::ddl_errors_match_go_fixture tidb-exeerrors/lib::errors_match_go_fixture	255	each crate checks its own error table against its own fixture
+double	tidb-ddl-session/tests::tidb_syssession::SessionVarsProvider_for_MockContext tidb-ttl/session_test::SessionVarsProvider_for_MockContext	69	each mock session keeps its own variables
+double	tidb-ddl/cluster_ddl_source::apply_mutations tidb-session/mysql_bootstrap_classic_source::apply_mutations	95	each crate has its own in-memory meta store
+double	tidb-ddl/cluster_ddl_source::int_only_context tidb-session/mysql_bootstrap_tableinfo_source::int_only_context	73	one call of the public constructor; only the option values repeat
+double	tidb-ddl/index::std::fmt::Display_for_Wrapped tidb-dxf-storage/task_table::std::fmt::Display_for_Wrapped	55	each test wraps an error of its own crate
+double	tidb-ddl/recover_table::RegionStore_for_BarrierStore tidb-logutil-consistency/tests::RegionStore_for_OneRecord	236	one store waits at a barrier, the other answers one record
+double	tidb-domain-core/cluster_session::index tidb-session/catalog_load::index	97	an index literal in two crates' tests
+double	tidb-domain/tests::process_switch_tests tidb-session/tests_support::process_switch_tests	74	a lock of one test process; each crate has its own process
+double	tidb-ingestor-ingestctrl/local::tidb_br::restore::split::SplitAndScatter_for_TwoRegions tidb-ingestor-ingestctrl/region_job::tidb_br::restore::split::SplitAndScatter_for_MockImportClient	119	the required methods of a trait neither test calls
+double	tidb-planner-core-operator-logicalop/operator_tests::apply_extract_col_groups_panics_on_a_childless_apply_like_go tidb-planner-core-operator-logicalop/tests::a_childless_apply_panics_when_extracting_fd_like_go	99	one checks the column groups, the other the functional dependencies
+double	tidb-planner-core-operator-logicalop/operator_tests::grouping_set tidb-planner/rule_tail_tests::grouping_set	51	one line of fixture in two crates
+double	tidb-planner-core-operator-logicalop/operator_tests::join_extract_col_groups_panics_on_a_childless_left_outer_join_like_go tidb-planner-core-operator-logicalop/tests::a_childless_outer_join_panics_when_extracting_fd_like_go	99	one checks the column groups, the other the functional dependencies
+double	tidb-planner-core-operator-physicalop/final_mode_agg::agg tidb-planner/physicalop_final_mode_agg_split_source::agg_func	57	one call of the public constructor in two crates
+double	tidb-planner-core-rule/rule_collect_plan_stats::eq tidb-planner/derive_stats_tests::eq_condition tidb-planner/rule_semi_join_rewrite::equal	106	one call of the shared function builder in two crates
+double	tidb-regexpr-router/tests::fetch_extend_column tidb-table-router/tests::table_extractors_have_priority_and_concatenate_capture_groups	277	Go has the test in both router packages
+double	tidb-regexpr-router/tests::rule tidb-table-router/tests::rule	70	Go has the fixture in both router packages
+double	tidb-selection/lib::Selectable_for_TestSlice tidb-selection/selection::Selectable_for_TestSlice	79	the benchmark is a crate of its own
+double	tidb-server/concurrent_mysql_sessions_source::QuerySession_for_Session tidb-server/mysql_client_lifecycle_source::QuerySession_for_RejectingSession tidb-server/support::QuerySession_for_IdleSession	195	the required methods; each session answers its own way
+double	tidb-server/realtikv_txntest::test_stale_read_no_extra_tso_request tidb-session/sessiontxn_txn_context_test::test_stale_read_no_extra_tso_request	195	one runs on real TiKV, the other on the mock store
+double	tidb-store-driver-txn/mutable_transaction_runtime_source::BatchGetter_for_Snapshot tidb-store-driver-txn/transaction_read_source::BatchGetter_for_MockSnapshot	100	the mocks differ in error type and commit timestamp
+double	tidb-store-driver-txn/mutable_transaction_runtime_source::Getter_for_Snapshot tidb-store-driver-txn/transaction_read_source::Getter_for_MockBuffer	75	the mocks differ in error type and commit timestamp
+double	tidb-store-driver-txn/mutable_transaction_runtime_source::Snapshot tidb-store-driver-txn/transaction_read_source::MockSnapshot	88	the mocks differ in error type and commit timestamp
+double	tidb-stringutil/stringutil::measure tidb-tracing/tracing::measure	64	each benchmark is a crate of its own
+double	tidb-topsql-reporter/ru_window_aggregator::ru_key tidb-topsql-stmtstats/test_support::ru_key	57	a struct literal in two crates' tests
 enum	AccessLocationType@model.rs AccessLocationType@store_vars.rs	3	client-go's kv.AccessLocationType, and the PD controller's own
 enum	AlterMaterializedViewAction AlterMaterializedViewStep	3	the statement's actions, and the steps of its execution
 enum	ArbitrationPriority ResourceGroupPriority	3	the memory arbitrator's, and a resource group's
@@ -587,17 +616,17 @@ fill	tidb-planner-core-operator-logicalop::CachedPath@filled_paths	6	the access 
 fill	tidb-planner-core-operator-physicalop::PhysicalIndexLookUpReader@build_index_look_up_task	5	Go's buildIndexLookUpTask moves the task's plans
 fill	tidb-planner-core-rule::InterestingColumnPruner@optimize	5	the pruner's settings, beside what it finds
 fill	tidb-planner::AccessPath@fresh_access_path	11	Go's new path over the same index
-fill	tidb-planner::AccessPathDerivationContext@access_path_derivation_context	8
-fill	tidb-planner::AccessPathDerivationContext@derive_stats_4_data_source	7
+fill	tidb-planner::AccessPathDerivationContext@access_path_derivation_context	8	open: Go passes its one PlanContext; P3 of go-shape-refactors-execplan.md
+fill	tidb-planner::AccessPathDerivationContext@derive_stats_4_data_source	8	open: Go passes its one PlanContext; P3 of go-shape-refactors-execplan.md
 fill	tidb-planner::CachedPlanParts@execution_mut	5	the parts of a cached plan that one execution borrows
-fill	tidb-planner::CostSessionValues@cost_session_values	7
-fill	tidb-planner::ExhaustContext@exhaust_context	6
+fill	tidb-planner::CostSessionValues@cost_session_values	7	open: Go passes its one PlanContext; P3 of go-shape-refactors-execplan.md
+fill	tidb-planner::ExhaustContext@exhaust_context	6	open: Go passes its one PlanContext; P3 of go-shape-refactors-execplan.md
 fill	tidb-planner::IndexJoinPathRebuild@index_join_path_rebuild	5	Go's mutableIndexJoinRange, which outlives the build
 fill	tidb-planner::LogicalJoin@correlate	6	Go's correlate copies the join's hint fields to the Apply
 fill	tidb-planner::PhysicalMemTable@find_best_task_4_logical_mem_table	5	Go's physical plan from the logical one
 fill	tidb-planner::PhysicalPlanCacheKey@to_owned_key	6	the owned form of a borrowed key
-fill	tidb-planner::RewriterEnv@rewriter_env	6
-fill	tidb-planner::RewriterSessionFlags@new	5
+fill	tidb-planner::RewriterEnv@rewriter_env	6	open: Go passes its one PlanContext; P3 of go-shape-refactors-execplan.md
+fill	tidb-planner::RewriterSessionFlags@new	5	open: Go passes its one PlanContext; P3 of go-shape-refactors-execplan.md
 fill	tidb-planner::ScanRanges@index_scan_operator_info	5	the ranges both scans explain
 fill	tidb-planner::ScanRanges@table_scan_operator_info	5	the ranges both scans explain
 fill	tidb-planner::ShowContents@show_contents	16	Go's buildShow copies the statement's fields
@@ -634,12 +663,20 @@ hand	Datum::to_bytes_ref tidb-expr::go_value_text@cast.rs	1	Go's %v, which print
 hand	Datum::to_bytes_ref tidb-expr::interval@date_arithmetic.rs	1	an interval's text, whose numbers follow Go's own conversions
 hand	error_chain tidb-go-http::failed_on_the_connection@lib.rs	1	the crate is below tidb-terror
 hand	error_chain tidb-objstore::chain_text@retry.rs	1	the crate is below tidb-terror
+hand	eventually tidb-ristretto/tests::close_drains_operations_and_declines_new_lookups	1	races the closing state on purpose; it must not wait between looks
+hand	eventually tidb-session/storage_class_interval::test_storage_class_interval_recalc_denied_by_bdr_does_not_fail_other_ddl	1	a bounded wait inside a failpoint callback, which must not panic on the DDL worker
 hand	find_column_info tidb-ddl::check_index_in_modifiable_columns@modify_column.rs	1	looks in the columns being modified, by offset as well
 hand	find_index_by_id tidb-planner::init_stats@init_stats.rs	1	walks all the indexes, not one by ID
 hand	impl_go_json_merge_object! tidb-model::deserialize@column.rs	1	a set, whose keys are the values: no field names
 hand	schema_and_name tidb-planner::build_data_source@plan_builder.rs	1	answers a name without a schema differently
 hand	schema_and_name tidb-util::key@misc.rs	1	answers a name without a schema differently
 hand	specific_access_denied tidb-expr::err_specific_access_denied_for@misc.rs	1	an evaluation error with its own arguments
+hidden	tidb-copr::NativeCopResponse/Response	1	the worker's method of that name records the stats; the iterator around it answers
+hidden	tidb-expr::SchemaNameResolver/ColumnResolver	1	its columns are not the base resolver's, so it is not one but for its fold mode
+hidden	tikv-client-rs::ArtIterator/KvIterator	1	dropping the iterator releases what it holds
+hidden	tikv-client-rs::MockPdClient/PdClient	4	a mock of the region calls; the tests of those four set them on its other form
+hidden	tikv-client-rs::RpcClient/KvClient	1	a mock: a closed one fails the call itself
+hidden	tikv-client-rs::SnapshotIterator/KvIterator	1	dropping the iterator releases what it holds
 idiom	. code ( ) { FieldTypeCode::Tiny | FieldTypeCode::Short | FieldTypeCode::Int24 | FieldTypeCode::Long | FieldTypeCode::LongLong	21	the five integer types in a match arm, as Go lists them
 idle	tidb-ast::get_full_text_parser_type_by_name	14	its feature is not ported (the drift register)
 idle	tidb-ast::origin_text_position	11	one of the node types only tests read it on
