@@ -691,6 +691,8 @@ func (w *worker) transitOneJobStep(
 				return 0, err
 			}
 			switch job.Type {
+			case model.ActionAlterMaterializedViewRefresh, model.ActionAlterMaterializedViewLogPurge:
+				w.applyMVScheduleAfterSchemaSync(job)
 			case model.ActionMViewRefreshOutOfPlaceCutover:
 				w.cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx, job)
 			case model.ActionAlterTableAffinity:
@@ -1103,7 +1105,10 @@ func (w *worker) runOneJobStep(
 	// same KV transaction under the outer `stepSavepoint` in `transitOneJobStep`:
 	// unhandled errors, cancellations, and panics discard both KV writes and in-memory
 	// job mutations unless a rollback converter explicitly calls `keepRollbackTransition`.
-	if spec, ok := lookupActionSpec(job.Type); ok {
+	if job.Type != model.ActionMultiSchemaChange && job.MultiSchemaInfo != nil &&
+		job.MultiSchemaInfo.Revertible && !job.IsRollingback() {
+		ver, err = stageMultiSchemaSubJob(w, jobCtx, job)
+	} else if spec, ok := lookupActionSpec(job.Type); ok {
 		ver, err = spec.runStep(w, jobCtx, job)
 	} else {
 		// Invalid job, cancel it.

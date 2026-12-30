@@ -316,6 +316,8 @@ GRANT SUPER ON *.* to setglobal_a@localhost;
 connect (setglobala,localhost,setglobal_a,,);
 connection setglobala;
 set global innodb_commit_concurrency=16;
+--error ErrSpecificAccessDenied
+set global tidb_cloud_storage_uri='gs://sort?credentials-file=creds.json';
 disconnect setglobala;
 
 connect (setglobalb,localhost,setglobal_b,,);
@@ -431,7 +433,8 @@ connection default;
 CREATE USER 'test_import_into'@'localhost';
 GRANT SELECT ON privilege__privileges.* TO 'test_import_into'@'localhost';
 flush privileges;
-CREATE TABLE IF NOT EXISTS t(a int);
+DROP TABLE IF EXISTS t;
+CREATE TABLE t(a int);
 connect (test_import_into,localhost,test_import_into,,privilege__privileges);
 connection test_import_into;
 --error ErrTableaccessDenied
@@ -471,6 +474,14 @@ flush privileges;
 connection test_import_into;
 --error ErrSpecificAccessDenied
 IMPORT INTO t FROM '/file.csv';
+--error ErrSpecificAccessDenied
+LOAD DATA INFILE 'gs://bucket/data.csv?credentials-file=creds.json' INTO TABLE t;
+--error ErrSpecificAccessDenied
+IMPORT INTO t FROM 'gcs://bucket/data.csv?credentials-file=creds.json';
+--error ErrSpecificAccessDenied
+IMPORT INTO t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='gs://sort?credentials-file=creds.json';
+LOAD DATA LOCAL INFILE './t/executor/load_data_missing_defaults.csv' INTO TABLE t WITH cloud_storage_uri='gs://sort?credentials-file=creds.json';
+SELECT a FROM t ORDER BY a;
 
 connection default;
 DROP USER 'test_import_into'@'localhost';

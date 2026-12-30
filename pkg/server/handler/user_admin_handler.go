@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -239,6 +240,19 @@ func (h UserDeleteHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	ctx := kv.WithInternalSourceType(req.Context(), kv.InternalTxnOthers)
+	releaseLock, err := acquireUserAdminDeleteLock(ctx, h.store, userAdminLockTimeoutInSeconds)
+	if err != nil {
+		statusCode := http.StatusInternalServerError
+		if isUserAdminDeleteLockContention(err) {
+			statusCode = http.StatusConflict
+		}
+		err = errors.Annotate(err, "failed to acquire user admin delete lock")
+		auditUserAdminStmt(req, auditStmt, err)
+		WriteErrorWithCode(w, statusCode, err)
+		return
+	}
+	defer releaseLock()
+
 	se, err := session.CreateSession(h.store)
 	if err != nil {
 		auditUserAdminStmt(req, auditStmt, err)
@@ -246,13 +260,6 @@ func (h UserDeleteHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	defer se.Close()
-	if err := se.GetAdvisoryLock(userAdminDeleteLock, userAdminLockTimeoutInSeconds); err != nil {
-		err = errors.Annotate(err, "failed to acquire user admin delete lock")
-		auditUserAdminStmt(req, auditStmt, err)
-		WriteErrorWithCode(w, http.StatusConflict, err)
-		return
-	}
-	defer se.ReleaseAdvisoryLock(userAdminDeleteLock)
 
 	exists, err := userHostExists(ctx, se, username, defaultUserHost)
 	if err != nil {
@@ -496,6 +503,50 @@ func (h UserRolesHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 type roleIdentity struct {
 	name string
 	host string
+}
+
+// acquireUserAdminDeleteLock holds an uncommitted pessimistic primary-key lock on
+// mysql.tidb to serialize status-API user deletions without sharing mysql.advisory_locks.
+func acquireUserAdminDeleteLock(ctx context.Context, store kv.Storage, timeoutSeconds int64) (func(), error) {
+	lockSe, err := session.CreateSession(store)
+	if err != nil {
+		return nil, err
+	}
+	release := func() {
+		rollbackCtx := kv.WithInternalSourceType(context.WithoutCancel(ctx), kv.InternalTxnOthers)
+		_, rollbackErr := lockSe.ExecuteInternal(rollbackCtx, "ROLLBACK")
+		terror.Log(rollbackErr)
+		lockSe.Close()
+	}
+	if _, err := lockSe.ExecuteInternal(ctx, "SET innodb_lock_wait_timeout = %?", timeoutSeconds); err != nil {
+		release()
+		return nil, err
+	}
+	if _, err := lockSe.ExecuteInternal(ctx, "BEGIN PESSIMISTIC"); err != nil {
+		release()
+		return nil, err
+	}
+	if _, err := lockSe.ExecuteInternal(
+		ctx,
+		"INSERT INTO mysql.tidb (VARIABLE_NAME, VARIABLE_VALUE) VALUES (%?, '')",
+		userAdminDeleteLock,
+	); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func isUserAdminDeleteLockContention(err error) bool {
+	if err == nil {
+		return false
+	}
+	err = storeerr.ToTiDBErr(err)
+	return storeerr.ErrLockWaitTimeout.Equal(err) ||
+		storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err) ||
+		exeerrors.ErrDeadlock.Equal(err) ||
+		kv.ErrWriteConflict.Equal(err) ||
+		kv.ErrWriteConflictInTiDB.Equal(err)
 }
 
 func userHostExists(ctx context.Context, se sessionapi.Session, username, host string) (bool, error) {
