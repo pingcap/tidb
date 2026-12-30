@@ -32,7 +32,11 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+<<<<<<< HEAD
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
+=======
+	_ "github.com/pingcap/tidb/pkg/planner/core" // Initialize expression building for generated columns in size estimates.
+>>>>>>> 2cceb0728ea (ddl: validate generated column expressions before schema changes (#73881))
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"go.uber.org/zap"
 )

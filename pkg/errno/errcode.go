@@ -915,6 +915,7 @@ const (
 	ErrSpatialFunctionalIndex                                = 3760
 	ErrWrongKeyColumnFunctionalIndex                         = 3761
 	ErrFunctionalIndexOnField                                = 3762
+	ErrGeneratedColumnNamedFunctionIsNotAllowed              = 3763
 	ErrGeneratedColumnRowValueIsNotAllowed                   = 3764
 	ErrDefValGeneratedNamedFunctionIsNotAllowed              = 3770
 	ErrFKIncompatibleColumns                                 = 3780
