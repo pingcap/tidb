@@ -2042,7 +2042,12 @@ func ParseTimeFromFloatString(ctx Context, str string, tp byte, fsp int) (Time, 
 						sec = 1
 					}
 					if core, ok := FromDateChecked(0, 0, 0, 0, 0, sec, micro); ok {
-						return NewTime(core, tp, fsp), nil
+						t := NewTime(core, tp, fsp)
+						t.SetType(tp)
+						if err = t.Check(ctx); err != nil {
+							return NewTime(ZeroCoreTime, tp, DefaultFsp), errors.Trace(err)
+						}
+						return t, nil
 					}
 				}
 			}

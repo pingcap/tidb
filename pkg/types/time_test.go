@@ -832,6 +832,13 @@ func TestParseTimeFromFloatStringZeroDateFraction(t *testing.T) {
 		require.NoError(t, err, test.Input)
 		require.Equal(t, test.Expect, v.String(), test.Input)
 	}
+
+	// A nonzero zero-date fraction is not a valid nonzero TIMESTAMP, so it
+	// fails validation just like 0.10 does.
+	for _, input := range []string{"0.09", "0.10"} {
+		_, err := types.ParseTimeFromFloatString(typeCtx, input, mysql.TypeTimestamp, 6)
+		require.Error(t, err, input)
+	}
 }
 
 func TestParseFrac(t *testing.T) {
