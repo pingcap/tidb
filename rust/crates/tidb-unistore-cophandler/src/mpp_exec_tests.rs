@@ -38,7 +38,7 @@ const INDEX_ID: i64 = 1;
 
 fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
     store
-        .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+        .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
             mutations: vec![KvrpcMutation {
                 op: KvrpcOp::Put as i32,
                 key: key.clone(),
@@ -47,7 +47,7 @@ fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
             }],
             primary_lock: key.clone(),
             start_version: 10,
-            ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+            ..tidb_proto::kvrpcpb::PrewriteRequest::default()
         })
         .expect("prewrites");
     store.commit(&[key], 10, 11).expect("commits");

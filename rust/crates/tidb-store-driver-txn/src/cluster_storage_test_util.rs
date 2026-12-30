@@ -184,7 +184,7 @@ impl std::fmt::Debug for UnistoreCoprocessor {
 struct OneRegionStore<'s>(&'s tidb_unistore_tikv::mvcc_store::MvccStore);
 
 impl tidb_unistore_dbreader::DbReader for OneRegionStore<'_> {
-    fn scan(&self, req: &tidb_unistore_dbreader::ScanReq) -> Vec<tidb_unistore_dbreader::KvPair> {
+    fn scan(&self, req: &tidb_proto::kvrpcpb::ScanRequest) -> Vec<tidb_unistore_dbreader::KvPair> {
         tidb_unistore_dbreader::DbReader::scan(self.0, req)
     }
 
@@ -256,11 +256,11 @@ impl tidb_kv::Client for UnistoreCoprocessor {
         if let Some(primary) = mutations.first().map(|mutation| mutation.key.clone()) {
             let keys: Vec<Vec<u8>> = mutations.iter().map(|mutation| mutation.key.clone()).collect();
             store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations,
                     primary_lock: primary,
                     start_version: 1,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .expect("the snapshot's rows prewrite");
             store.commit(&keys, 1, 2).expect("the snapshot's rows commit");

@@ -49,7 +49,7 @@ impl RecordedDdlSession {
             let handler = &stack.handler;
             handler
                 .store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: before
                         .iter()
                         .map(|(key, value)| tidb_proto::KvrpcMutation {

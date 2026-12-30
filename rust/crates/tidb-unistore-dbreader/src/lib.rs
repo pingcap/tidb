@@ -82,30 +82,12 @@ pub struct KvPair {
     pub commit_ts: u64,
 }
 
-/// The `ScanRequest` fields Go's `Scan` reads.
-#[derive(Clone, Debug, Default)]
-pub struct ScanReq {
-    /// `StartKey`.
-    pub start_key: Vec<u8>,
-    /// `EndKey`; empty falls to the store's internal-key prefix (the region-bound
-    /// fallback is a narrowing: no region context in this slice).
-    pub end_key: Vec<u8>,
-    /// `Limit`.
-    pub limit: u32,
-    /// `Version`.
-    pub version: u64,
-    /// `SampleStep`.
-    pub sample_step: u32,
-    /// `Reverse`.
-    pub reverse: bool,
-}
-
 /// Go `dbreader.DBReader` as the coprocessor reads through it: the committed
 /// rows of a key range at a read version, each blocking lock answered as the
 /// pair's error.
 pub trait DbReader {
     /// Go `Scan` over `req`'s range and version.
-    fn scan(&self, req: &ScanReq) -> Vec<KvPair>;
+    fn scan(&self, req: &tidb_proto::kvrpcpb::ScanRequest) -> Vec<KvPair>;
 
     /// Go `DBReader.ExtraDbReaderProvider`, nil for a reader built outside a
     /// request.
@@ -115,7 +97,7 @@ pub trait DbReader {
 }
 
 impl<T: DbReader + ?Sized> DbReader for &T {
-    fn scan(&self, req: &ScanReq) -> Vec<KvPair> {
+    fn scan(&self, req: &tidb_proto::kvrpcpb::ScanRequest) -> Vec<KvPair> {
         (**self).scan(req)
     }
 

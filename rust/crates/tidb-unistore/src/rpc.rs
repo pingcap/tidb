@@ -924,7 +924,7 @@ mod tests {
                 .unwrap();
         let store = &handler.store;
         store
-            .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+            .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                 mutations: vec![tidb_proto::KvrpcMutation {
                     op: tidb_proto::KvrpcOp::Put as i32,
                     key: key.clone(),
@@ -971,7 +971,7 @@ mod tests {
         );
         rpc.handler
             .store
-            .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+            .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                 mutations: vec![tidb_proto::KvrpcMutation {
                     op: tidb_proto::KvrpcOp::Put as i32,
                     key: locked.clone(),

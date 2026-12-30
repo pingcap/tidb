@@ -578,7 +578,7 @@ impl NodeConn {
         let handler = self.mock_store().stack.rpc.handler();
         handler
             .store
-            .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+            .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                 mutations: vec![KvrpcMutation {
                     op: op as i32,
                     key: key.to_vec(),
@@ -588,7 +588,7 @@ impl NodeConn {
                 primary_lock: key.to_vec(),
                 start_version: start,
                 lock_ttl: 3000,
-                ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                ..tidb_proto::kvrpcpb::PrewriteRequest::default()
             })
             .map_err(|error| format!("prewrite: {error:?}"))?;
         handler

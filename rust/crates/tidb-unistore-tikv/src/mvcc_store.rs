@@ -60,14 +60,13 @@
 use tidb_proto::deadlock::{DeadlockResponse, WaitForEntry};
 use tidb_proto::kvrpcpb::{MvccInfo, MvccLock, MvccValue, MvccWrite};
 use tidb_unistore_dbreader::KvPair;
-use tidb_unistore_dbreader::ScanReq;
 use tidb_unistore_kverrors::KvError;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::{RwLock, RwLockReadGuard};
 
-use tidb_proto::{KvrpcLockInfo, KvrpcMutation, KvrpcOp, KvrpcTxnAction};
+use tidb_proto::{KvrpcLockInfo, KvrpcCheckTxnStatusRequest, KvrpcPessimisticLockRequest, KvrpcPrewriteRequest, KvrpcScanRequest, KvrpcMutation, KvrpcOp, KvrpcTxnAction};
 
 use tidb_unistore_lockstore::MemStore;
 use tidb_unistore_mvcc::db_writer::WriteBatch as _;
@@ -212,43 +211,6 @@ pub fn gc_compaction_filter(
         _ => {}
     }
     GcDecision::Keep
-}
-
-/// The `PrewriteRequest` fields the optimistic path reads.
-#[derive(Clone, Debug, Default)]
-pub struct PrewriteReq {
-    /// `Mutations`, any order; `sortPrewrite` orders them here.
-    pub mutations: Vec<KvrpcMutation>,
-    /// `PrimaryLock`.
-    pub primary_lock: Vec<u8>,
-    /// `StartVersion`.
-    pub start_version: u64,
-    /// `LockTtl`.
-    pub lock_ttl: u64,
-    /// `ForUpdateTs`: non-zero selects the pessimistic path, which REFUSES.
-    pub for_update_ts: u64,
-    /// `MinCommitTs`.
-    pub min_commit_ts: u64,
-    /// `MaxCommitTs`: an async/1PC `minCommitTS` past this falls back to
-    /// sync commit.
-    pub max_commit_ts: u64,
-    /// `UseAsyncCommit` — refused by name.
-    pub use_async_commit: bool,
-    /// `TryOnePc` — refused by name.
-    pub try_one_pc: bool,
-    /// `Secondaries`.
-    pub secondaries: Vec<Vec<u8>>,
-    /// `PessimisticActions`, positionally matching `mutations`; empty means
-    /// none. Values are Go's `PrewriteRequest_DO_PESSIMISTIC_CHECK` /
-    /// `DO_CONSTRAINT_CHECK` / `SKIP_PESSIMISTIC_CHECK`.
-    pub pessimistic_actions: Vec<tidb_proto::KvrpcPessimisticAction>,
-    /// `ForUpdateTsConstraints`: `(index, expected_for_update_ts)` pairs.
-    pub for_update_ts_constraints: Vec<(usize, u64)>,
-    /// `AssertionLevel`: any non-`Off` value makes prewrite verify each
-    /// mutation's `Assertion` against the latest committed version. Go's
-    /// unistore deliberately checks even at `Fast` level (its comment: don't
-    /// assume the store skips), so only `Off` disables.
-    pub assertion_level: i32,
 }
 
 /// What one prewrite publishes in its response, Go's `reqCtx` fields that
@@ -458,7 +420,7 @@ impl MvccStore {
     }
 
     /// Go `MVCCStore.Prewrite` (`mvcc.go:761`), optimistic arm only.
-    pub fn prewrite(&self, req: &PrewriteReq) -> Result<(), KvError> {
+    pub fn prewrite(&self, req: &KvrpcPrewriteRequest) -> Result<(), KvError> {
         self.prewrite_with_outcome(req).map(|_| ())
     }
 
@@ -466,7 +428,7 @@ impl MvccStore {
     /// them on the request context (`reqCtx.asyncMinCommitTS`,
     /// `reqCtx.onePCCommitTS`) and publishes both in `KvPrewrite`
     /// (`server.go:419-424`).
-    pub fn prewrite_with_outcome(&self, req: &PrewriteReq) -> Result<PrewriteOutcome, KvError> {
+    pub fn prewrite_with_outcome(&self, req: &KvrpcPrewriteRequest) -> Result<PrewriteOutcome, KvError> {
         // Go `sortPrewrite`.
         let mut mutations = req.mutations.clone();
         mutations.sort_by(|a, b| a.key.cmp(&b.key));
@@ -493,7 +455,7 @@ impl MvccStore {
     /// past `MaxCommitTs` falls back to sync commit; otherwise it raises
     /// the request's `MinCommitTs`. The drawn ts rides back to the caller:
     /// 1PC commits at it and async commit publishes it in the response.
-    fn effective_prewrite_req(&self, req: &PrewriteReq) -> Result<(PrewriteReq, u64), KvError> {
+    fn effective_prewrite_req(&self, req: &KvrpcPrewriteRequest) -> Result<(KvrpcPrewriteRequest, u64), KvError> {
         if !(req.use_async_commit || req.try_one_pc) {
             return Ok((req.clone(), 0));
         }
@@ -524,7 +486,7 @@ impl MvccStore {
         &self,
         mutations: &[KvrpcMutation],
         items: &[Option<(Vec<u8>, DbUserMeta)>],
-        req: &PrewriteReq,
+        req: &KvrpcPrewriteRequest,
         min_commit_ts: u64,
     ) -> Result<Option<u64>, KvError> {
         if req.max_commit_ts > 0 && min_commit_ts > req.max_commit_ts {
@@ -553,7 +515,7 @@ impl MvccStore {
     fn prewrite_optimistic(
         &self,
         mutations: &[KvrpcMutation],
-        req: &PrewriteReq,
+        req: &KvrpcPrewriteRequest,
     ) -> Result<PrewriteOutcome, KvError> {
         let start_ts = req.start_version;
         // Stage 1 — "Must check the LockStore first."
@@ -613,7 +575,7 @@ impl MvccStore {
         &self,
         mutations: &[KvrpcMutation],
         items: &[Option<(Vec<u8>, DbUserMeta)>],
-        req: &PrewriteReq,
+        req: &KvrpcPrewriteRequest,
     ) -> Result<PrewriteOutcome, KvError> {
         let (req, min_commit_ts) = self.effective_prewrite_req(req)?;
         // Go `reqCtx.asyncMinCommitTS` (`mvcc.go:947`), published as the
@@ -702,10 +664,10 @@ impl MvccStore {
                 }
             }
         }
-        let dummy_prewrite_req = PrewriteReq {
+        let dummy_prewrite_req = KvrpcPrewriteRequest {
             primary_lock: primary_key.to_vec(),
             start_version: start_ts,
-            ..PrewriteReq::default()
+            ..KvrpcPrewriteRequest::default()
         };
         let mut batch = WriteBatch::new(start_ts, 0);
         for (mutation, item) in mutations.iter().zip(&items) {
@@ -1435,7 +1397,7 @@ fn append_scanned_lock(locks: &mut Vec<KvrpcLockInfo>, key: &[u8], value: &[u8],
 
 /// The span `req` scans: an open end takes the region's (Go's `reqCtx`
 /// bounds), and a forward walk never reaches the internal keys.
-fn scan_bounds(ctx: &ReadContext, req: &ScanReq) -> (Vec<u8>, Vec<u8>) {
+fn scan_bounds(ctx: &ReadContext, req: &KvrpcScanRequest) -> (Vec<u8>, Vec<u8>) {
     if req.reverse {
         let start = if req.end_key.is_empty() {
             ctx.region_raw_start.clone()
@@ -1693,7 +1655,7 @@ impl MvccStore {
     /// wins (a lock pair beats the data pair, because it was appended
     /// first), empty values dropped, capped at the limit.
     #[must_use]
-    pub fn scan(&self, req: &ScanReq) -> Vec<KvPair> {
+    pub fn scan(&self, req: &KvrpcScanRequest) -> Vec<KvPair> {
         self.scan_with(&ReadContext::default(), req)
     }
 
@@ -1701,7 +1663,7 @@ impl MvccStore {
     /// committed data alone, no lock consulted -- what Go's MPP
     /// `tableScanExec` reads (only the coprocessor path checks locks).
     #[must_use]
-    pub fn db_reader_scan(&self, ctx: &ReadContext, req: &ScanReq) -> Vec<KvPair> {
+    pub fn db_reader_scan(&self, ctx: &ReadContext, req: &KvrpcScanRequest) -> Vec<KvPair> {
         let (start_key, end_key) = scan_bounds(ctx, req);
         match self.db_reader_scan_range(ctx, req, &start_key, &end_key) {
             Ok(scanned) => scanned,
@@ -1715,7 +1677,7 @@ impl MvccStore {
     fn db_reader_scan_range(
         &self,
         ctx: &ReadContext,
-        req: &ScanReq,
+        req: &KvrpcScanRequest,
         start_key: &[u8],
         end_key: &[u8],
     ) -> Result<Vec<KvPair>, KvPair> {
@@ -1796,7 +1758,7 @@ impl MvccStore {
     /// pairs at all; SI and `RCCheckTS` collect through their `checkLock`
     /// arms.
     #[must_use]
-    pub fn scan_with(&self, ctx: &ReadContext, req: &ScanReq) -> Vec<KvPair> {
+    pub fn scan_with(&self, ctx: &ReadContext, req: &KvrpcScanRequest) -> Vec<KvPair> {
         let (start_key, end_key) = scan_bounds(ctx, req);
         let mut lock_pairs = Vec::new();
         if req.sample_step == 0 && (ctx.is_snapshot_isolation() || ctx.is_rc_check_ts_isolation_level()) {
@@ -1929,25 +1891,6 @@ pub struct TxnStatus {
     pub lock_info: Option<Box<KvrpcLockInfo>>,
 }
 
-/// The `CheckTxnStatusRequest` fields Go reads.
-#[derive(Clone, Debug, Default)]
-pub struct CheckTxnStatusReq {
-    /// `PrimaryKey`.
-    pub primary_key: Vec<u8>,
-    /// `LockTs`.
-    pub lock_ts: u64,
-    /// `CallerStartTs`.
-    pub caller_start_ts: u64,
-    /// `CurrentTs`.
-    pub current_ts: u64,
-    /// `RollbackIfNotExist`.
-    pub rollback_if_not_exist: bool,
-    /// `ForceSyncCommit`.
-    pub force_sync_commit: bool,
-    /// `ResolvingPessimisticLock`.
-    pub resolving_pessimistic_lock: bool,
-}
-
 /// Go `oracle.ExtractPhysical`: the millisecond half of a TSO.
 const fn extract_physical(ts: u64) -> u64 {
     ts >> 18
@@ -1960,7 +1903,7 @@ impl MvccStore {
     /// Go `MVCCStore.CheckTxnStatus` (`mvcc.go:497`): what a reader blocked
     /// by a lock asks about the lock's PRIMARY — alive, expired, committed,
     /// or gone — and what the store does about each answer.
-    pub fn check_txn_status(&self, req: &CheckTxnStatusReq) -> Result<TxnStatus, KvError> {
+    pub fn check_txn_status(&self, req: &KvrpcCheckTxnStatusRequest) -> Result<TxnStatus, KvError> {
         let _latches = self.latches.acquire(&hash_vals_of(&[req.primary_key.clone()]));
         let mut batch = WriteBatch::new(req.lock_ts, 0);
         let buf = self.lock_bytes(&req.primary_key);
@@ -2149,38 +2092,6 @@ impl MvccStore {
     }
 }
 
-/// The `PessimisticLockRequest` fields the no-wait slice reads.
-#[derive(Clone, Debug, Default)]
-pub struct PessimisticLockReq {
-    /// `Mutations` — `Op_PessimisticLock` per key.
-    pub mutations: Vec<KvrpcMutation>,
-    /// `PrimaryLock`.
-    pub primary_lock: Vec<u8>,
-    /// `StartVersion`.
-    pub start_version: u64,
-    /// `ForUpdateTs`.
-    pub for_update_ts: u64,
-    /// `LockTtl`.
-    pub lock_ttl: u64,
-    /// `ReturnValues`.
-    pub return_values: bool,
-    /// `CheckExistence`.
-    pub check_existence: bool,
-    /// `LockOnlyIfExists`.
-    pub lock_only_if_exists: bool,
-    /// `Force` — Go `req.Force`: lock DESPITE a newer commit, answering the
-    /// latest value and its commit_ts instead of a write conflict.
-    pub force: bool,
-    /// `WaitTimeout`, milliseconds: how long a conflicting lock is waited
-    /// for; [`tidb_unistore_lockwaiter::LOCK_NO_WAIT`] answers at once, zero is the
-    /// store's limit.
-    pub wait_timeout: i64,
-    /// `IsFirstLock`: the statement's first lock skips deadlock detection.
-    pub is_first_lock: bool,
-    /// `Context.ResourceGroupTag`, for the deadlock detector's diagnostics.
-    pub resource_group_tag: Vec<u8>,
-}
-
 /// What `PessimisticLock` answers under `WakeUpModeNormal`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PessimisticLockResult {
@@ -2202,7 +2113,7 @@ impl MvccStore {
     /// waiting form.
     pub fn pessimistic_lock(
         &self,
-        req: &PessimisticLockReq,
+        req: &KvrpcPessimisticLockRequest,
     ) -> Result<PessimisticLockResult, KvError> {
         let (result, waiter) = self.pessimistic_lock_with_waiter(req);
         if let Some(waiter) = waiter {
@@ -2217,7 +2128,7 @@ impl MvccStore {
     /// error, for the caller to wait on outside the store.
     pub fn pessimistic_lock_with_waiter(
         &self,
-        req: &PessimisticLockReq,
+        req: &KvrpcPessimisticLockRequest,
     ) -> (
         Result<PessimisticLockResult, KvError>,
         Option<std::sync::Arc<tidb_unistore_lockwaiter::Waiter>>,
@@ -2230,7 +2141,7 @@ impl MvccStore {
     /// Go `MVCCStore.pessimisticLockInner`.
     fn pessimistic_lock_inner(
         &self,
-        req: &PessimisticLockReq,
+        req: &KvrpcPessimisticLockRequest,
         waiter: &mut Option<std::sync::Arc<tidb_unistore_lockwaiter::Waiter>>,
     ) -> Result<PessimisticLockResult, KvError> {
         let mut mutations = req.mutations.clone();
@@ -2255,7 +2166,7 @@ impl MvccStore {
                         req.is_first_lock,
                         req.wait_timeout,
                         &mutation.key,
-                        &req.resource_group_tag,
+                        req.context.as_ref().map_or(&[], |context| &context.resource_group_tag),
                     );
                     return Err(err);
                 }
@@ -2302,7 +2213,9 @@ impl MvccStore {
         let mut result = PessimisticLockResult::default();
         // Go's `req.Force` arm answers the FIRST key's latest committed
         // value and commit_ts alongside the granted lock.
-        if req.force {
+        #[allow(deprecated)]
+        let force = req.force;
+        if force {
             if let Some(Some((value, meta))) = items.first() {
                 result.value = value.clone();
                 result.commit_ts = meta.commit_ts();
@@ -2333,7 +2246,7 @@ impl MvccStore {
     fn prewrite_pessimistic(
         &self,
         mutations: &[KvrpcMutation],
-        req: &PrewriteReq,
+        req: &KvrpcPrewriteRequest,
     ) -> Result<PrewriteOutcome, KvError> {
         use tidb_proto::KvrpcPessimisticAction;
         let start_ts = req.start_version;
@@ -2342,15 +2255,16 @@ impl MvccStore {
         let mut req = req.clone();
         let mut expected_for_update: std::collections::BTreeMap<usize, u64> =
             std::collections::BTreeMap::new();
-        for (index, expected) in &req.for_update_ts_constraints {
-            if *index >= mutations.len() {
+        for constraint in &req.for_update_ts_constraints {
+            let index = constraint.index as usize;
+            if index >= mutations.len() {
                 return Err(KvError::Message(format!(
                     "prewrite request invalid: for_update_ts constraint set for index {} while {} mutations were given",
                     index,
                     mutations.len()
                 )));
             }
-            expected_for_update.insert(*index, *expected);
+            expected_for_update.insert(index, constraint.expected_for_update_ts);
         }
         for (i, mutation) in mutations.iter().enumerate() {
             if mutation.op == KvrpcOp::CheckNotExists as i32 {
@@ -2365,11 +2279,11 @@ impl MvccStore {
             let is_pessimistic_check = req
                 .pessimistic_actions
                 .get(i)
-                .is_some_and(|action| *action == KvrpcPessimisticAction::DoPessimisticCheck);
+                .is_some_and(|action| *action == KvrpcPessimisticAction::DoPessimisticCheck as i32);
             let need_constraint_check = req
                 .pessimistic_actions
                 .get(i)
-                .is_some_and(|action| *action == KvrpcPessimisticAction::DoConstraintCheck);
+                .is_some_and(|action| *action == KvrpcPessimisticAction::DoConstraintCheck as i32);
             let lock_match = lock
                 .as_ref()
                 .is_some_and(|lock| lock.hdr.start_ts == start_ts);
@@ -2522,7 +2436,7 @@ fn build_pessimistic_lock(
     mutation: &KvrpcMutation,
     item: Option<&(Vec<u8>, DbUserMeta)>,
     latest_extra: Option<&DbUserMeta>,
-    req: &PessimisticLockReq,
+    req: &KvrpcPessimisticLockRequest,
 ) -> Result<Option<Lock>, KvError> {
     if let Some((value, meta)) = item {
         let mut meta = meta;
@@ -2532,7 +2446,9 @@ fn build_pessimistic_lock(
             }
         }
         // Go `buildPessimisticLock`: `Force` skips the conflict check whole.
-        if !req.force && meta.commit_ts() > req.for_update_ts {
+        #[allow(deprecated)]
+        let force = req.force;
+        if !force && meta.commit_ts() > req.for_update_ts {
             return Err(KvError::Conflict {
                 reason: tidb_proto::kvrpcpb::write_conflict::Reason::PessimisticRetry,
                 start_ts: req.start_version,
@@ -2701,7 +2617,7 @@ struct RollbackAction {
 fn build_prewrite_lock(
     mutation: &KvrpcMutation,
     existing: Option<&(Vec<u8>, DbUserMeta)>,
-    req: &PrewriteReq,
+    req: &KvrpcPrewriteRequest,
 ) -> Result<Lock, KvError> {
     if req.assertion_level != tidb_proto::KvrpcAssertionLevel::Off as i32 {
         match existing.filter(|(value, _)| !value.is_empty()) {
@@ -2760,7 +2676,7 @@ fn build_prewrite_lock(
 }
 
 impl tidb_unistore_dbreader::DbReader for MvccStore {
-    fn scan(&self, req: &ScanReq) -> Vec<KvPair> {
+    fn scan(&self, req: &KvrpcScanRequest) -> Vec<KvPair> {
         MvccStore::scan(self, req)
     }
 }
@@ -2785,7 +2701,7 @@ mod tests {
                     std::thread::spawn(move || {
                         barrier.wait();
                         store
-                            .prewrite(&PrewriteReq {
+                            .prewrite(&KvrpcPrewriteRequest {
                                 mutations: vec![KvrpcMutation {
                                     op: KvrpcOp::Put as i32,
                                     key: key.clone(),
@@ -2795,7 +2711,7 @@ mod tests {
                                 primary_lock: key,
                                 start_version: round * 100 + offset,
                                 lock_ttl: 3000,
-                                ..PrewriteReq::default()
+                                ..KvrpcPrewriteRequest::default()
                             })
                             .is_ok()
                     })
@@ -2846,12 +2762,12 @@ mod tests {
         ttl: u64,
     ) {
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(key, value)],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 lock_ttl: ttl,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("prewrite succeeds");
     }
@@ -2877,11 +2793,11 @@ mod tests {
         must_prewrite_optimistic(&mut store, key, key, b"v1", 10, 200);
         store.commit(&[key.to_vec()], 10, 20).expect("commits");
         let err = store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(key, b"v2")],
                 primary_lock: key.to_vec(),
                 start_version: 15,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect_err("write conflict");
         assert_eq!(
@@ -2912,11 +2828,11 @@ mod tests {
         let key = b"locked".as_slice();
         must_prewrite_optimistic(&mut store, key, key, b"v", 7, 200);
         let err = store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(key, b"w")],
                 primary_lock: key.to_vec(),
                 start_version: 9,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect_err("their lock blocks us");
         let KvError::Locked(info) = err else {
@@ -2960,12 +2876,12 @@ mod tests {
         let store = MvccStore::new();
         let key = b"k".as_slice();
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(key, b"v")],
                 primary_lock: key.to_vec(),
                 start_version: 40,
                 min_commit_ts: 50,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("prewrites");
         assert_eq!(
@@ -2989,11 +2905,11 @@ mod tests {
             .rollback(&[key.to_vec()], 60)
             .expect("rollback of nothing");
         let err = store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(key, b"v")],
                 primary_lock: key.to_vec(),
                 start_version: 60,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect_err("the rollback record wins");
         assert_eq!(err, KvError::AlreadyRollback);
@@ -3009,11 +2925,11 @@ mod tests {
         // And a re-sent prewrite of the same txn refuses.
         assert_eq!(
             store
-                .prewrite(&PrewriteReq {
+                .prewrite(&KvrpcPrewriteRequest {
                     mutations: vec![put(key, b"v")],
                     primary_lock: key.to_vec(),
                     start_version: 70,
-                    ..PrewriteReq::default()
+                    ..KvrpcPrewriteRequest::default()
                 })
                 .expect_err("refused"),
             KvError::AlreadyRollback
@@ -3062,18 +2978,18 @@ mod tests {
         };
         assert_eq!(
             store
-                .prewrite(&PrewriteReq {
+                .prewrite(&KvrpcPrewriteRequest {
                     mutations: vec![check.clone()],
                     primary_lock: key.to_vec(),
                     start_version: 110,
-                    ..PrewriteReq::default()
+                    ..KvrpcPrewriteRequest::default()
                 })
                 .expect_err("exists"),
             KvError::KeyAlreadyExists { key: key.to_vec() }
         );
         // Delete it, then the check passes — and adds NO lock.
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![KvrpcMutation {
                     op: KvrpcOp::Del as i32,
                     key: key.to_vec(),
@@ -3081,16 +2997,16 @@ mod tests {
                 }],
                 primary_lock: key.to_vec(),
                 start_version: 120,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("delete prewrites");
         store.commit(&[key.to_vec()], 120, 121).expect("commits");
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![check],
                 primary_lock: key.to_vec(),
                 start_version: 130,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("gone now");
         assert!(
@@ -3102,9 +3018,9 @@ mod tests {
     #[test]
     fn the_async_paths_refuse_by_name() {
         let store = MvccStore::new();
-        let refuse = store.prewrite(&PrewriteReq {
+        let refuse = store.prewrite(&KvrpcPrewriteRequest {
             use_async_commit: true,
-            ..PrewriteReq::default()
+            ..KvrpcPrewriteRequest::default()
         });
         assert!(matches!(refuse, Err(KvError::Unported(_))));
     }
@@ -3114,10 +3030,10 @@ mod tests {
         // Go `pessimisticLockInner` (`mvcc.go:251`): the contract error is
         // raised before any key is examined.
         let store = MvccStore::new();
-        let refuse = store.pessimistic_lock(&PessimisticLockReq {
+        let refuse = store.pessimistic_lock(&KvrpcPessimisticLockRequest {
             lock_only_if_exists: true,
             return_values: false,
-            ..PessimisticLockReq::default()
+            ..KvrpcPessimisticLockRequest::default()
         });
         match refuse {
             Err(KvError::Unported(message)) => {
@@ -3141,7 +3057,7 @@ mod tests {
         );
         let key = b"hbk".as_slice();
         store
-            .pessimistic_lock(&PessimisticLockReq {
+            .pessimistic_lock(&KvrpcPessimisticLockRequest {
                 mutations: vec![KvrpcMutation {
                     op: KvrpcOp::PessimisticLock as i32,
                     key: key.to_vec(),
@@ -3150,7 +3066,7 @@ mod tests {
                 primary_lock: b"other".to_vec(),
                 start_version: 5,
                 for_update_ts: 5,
-                ..PessimisticLockReq::default()
+                ..KvrpcPessimisticLockRequest::default()
             })
             .expect("locks");
         assert_eq!(
@@ -3164,11 +3080,11 @@ mod tests {
         // Go `prewritePessimistic` (`mvcc.go:856-858`): the formatted range
         // check carries the offending index and the mutation count.
         let store = MvccStore::new();
-        let refuse = store.prewrite(&PrewriteReq {
+        let refuse = store.prewrite(&KvrpcPrewriteRequest {
             mutations: vec![put(b"ck", b"v")],
             for_update_ts: 10,
-            for_update_ts_constraints: vec![(3, 10)],
-            ..PrewriteReq::default()
+            for_update_ts_constraints: vec![tidb_proto::KvrpcForUpdateTsConstraint { index: 3, expected_for_update_ts: 10 }],
+            ..KvrpcPrewriteRequest::default()
         });
         match refuse {
             Err(KvError::Message(message)) => assert_eq!(
@@ -3188,7 +3104,7 @@ mod tests {
         let store = MvccStore::new();
         let key = b"pess".as_slice();
         store
-            .pessimistic_lock(&PessimisticLockReq {
+            .pessimistic_lock(&KvrpcPessimisticLockRequest {
                 mutations: vec![KvrpcMutation {
                     op: KvrpcOp::PessimisticLock as i32,
                     key: key.to_vec(),
@@ -3198,21 +3114,21 @@ mod tests {
                 start_version: 10,
                 for_update_ts: 10,
                 lock_ttl: 5000,
-                ..PessimisticLockReq::default()
+                ..KvrpcPessimisticLockRequest::default()
             })
             .expect("locks");
         let lock = decode_lock(&store.lock_bytes(key));
         assert_eq!(lock.hdr.op, KvrpcOp::PessimisticLock as i32 as u8);
         assert_eq!(lock.hdr.for_update_ts, 10);
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(key, b"v")],
                 primary_lock: key.to_vec(),
                 start_version: 10,
                 for_update_ts: 10,
                 lock_ttl: 100,
-                pessimistic_actions: vec![KvrpcPessimisticAction::DoPessimisticCheck],
-                ..PrewriteReq::default()
+                pessimistic_actions: vec![KvrpcPessimisticAction::DoPessimisticCheck as i32],
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("prewrites over the pessimistic lock");
         let lock = decode_lock(&store.lock_bytes(key));
@@ -3223,13 +3139,13 @@ mod tests {
 
         // And without the pessimistic lock, DO_PESSIMISTIC_CHECK refuses.
         let err = store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(b"other", b"v")],
                 primary_lock: b"other".to_vec(),
                 start_version: 20,
                 for_update_ts: 20,
-                pessimistic_actions: vec![KvrpcPessimisticAction::DoPessimisticCheck],
-                ..PrewriteReq::default()
+                pessimistic_actions: vec![KvrpcPessimisticAction::DoPessimisticCheck as i32],
+                ..KvrpcPrewriteRequest::default()
             })
             .expect_err("no lock to check");
         assert_eq!(err, KvError::PessimisticLockNotFound);
@@ -3245,7 +3161,7 @@ mod tests {
         must_prewrite_optimistic(&mut store, key, key, b"v", 10, 200);
         store.commit(&[key.to_vec()], 10, 30).expect("commits");
         let err = store
-            .pessimistic_lock(&PessimisticLockReq {
+            .pessimistic_lock(&KvrpcPessimisticLockRequest {
                 mutations: vec![KvrpcMutation {
                     op: KvrpcOp::PessimisticLock as i32,
                     key: key.to_vec(),
@@ -3254,7 +3170,7 @@ mod tests {
                 primary_lock: key.to_vec(),
                 start_version: 20,
                 for_update_ts: 25,
-                ..PessimisticLockReq::default()
+                ..KvrpcPessimisticLockRequest::default()
             })
             .expect_err("the commit at 30 is newer than for-update 25");
         assert!(matches!(
@@ -3267,7 +3183,7 @@ mod tests {
         ));
         // Succeeds once the for-update ts sees the commit.
         store
-            .pessimistic_lock(&PessimisticLockReq {
+            .pessimistic_lock(&KvrpcPessimisticLockRequest {
                 mutations: vec![KvrpcMutation {
                     op: KvrpcOp::PessimisticLock as i32,
                     key: key.to_vec(),
@@ -3276,7 +3192,7 @@ mod tests {
                 primary_lock: key.to_vec(),
                 start_version: 20,
                 for_update_ts: 35,
-                ..PessimisticLockReq::default()
+                ..KvrpcPessimisticLockRequest::default()
             })
             .expect("locks at 35");
         store.pessimistic_rollback(&[key.to_vec()], 20, 35).unwrap();
@@ -3295,13 +3211,13 @@ mod tests {
             must_prewrite_optimistic(&mut store, &k, &k, &k, 1, 200);
             store.commit(&[k], 1, 2).expect("commits");
         }
-        let mut req = ScanReq {
+        let mut req = KvrpcScanRequest {
             start_key: gen(100),
             end_key: gen(900),
             limit: 100,
             version: 2,
             sample_step: 10,
-            ..ScanReq::default()
+            ..KvrpcScanRequest::default()
         };
         let pairs = store.scan(&req);
         assert_eq!(pairs.len(), 80);
@@ -3326,12 +3242,12 @@ mod tests {
             store.commit(&[key.to_vec()], ts, ts + 1).expect("commits");
         }
         must_prewrite_optimistic(&mut store, b"b", b"b", b"w", 15, 200);
-        let pairs = store.scan(&ScanReq {
+        let pairs = store.scan(&KvrpcScanRequest {
             start_key: b"a".to_vec(),
             end_key: b"z".to_vec(),
             limit: 10,
             version: 20,
-            ..ScanReq::default()
+            ..KvrpcScanRequest::default()
         });
         assert_eq!(pairs.len(), 3);
         assert_eq!(pairs[0].key, b"a");
@@ -3340,12 +3256,12 @@ mod tests {
         assert!(pairs[1].error.is_some(), "the lock is the answer for b");
         assert_eq!(pairs[2].key, b"c");
         // Below the lock's start ts the same scan sees no lock at all.
-        let pairs = store.scan(&ScanReq {
+        let pairs = store.scan(&KvrpcScanRequest {
             start_key: b"a".to_vec(),
             end_key: b"z".to_vec(),
             limit: 10,
             version: 14,
-            ..ScanReq::default()
+            ..KvrpcScanRequest::default()
         });
         assert_eq!(pairs.len(), 2, "only committed data below the lock");
     }
@@ -3359,7 +3275,7 @@ mod tests {
         }
         // Delete b: a committed empty value, dropped by the valid-pairs walk.
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![KvrpcMutation {
                     op: KvrpcOp::Del as i32,
                     key: b"b".to_vec(),
@@ -3367,28 +3283,28 @@ mod tests {
                 }],
                 primary_lock: b"b".to_vec(),
                 start_version: 20,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("prewrites");
         store.commit(&[b"b".to_vec()], 20, 21).expect("commits");
-        let forward = store.scan(&ScanReq {
+        let forward = store.scan(&KvrpcScanRequest {
             start_key: b"a".to_vec(),
             end_key: Vec::new(), // falls to INTERNAL_KEY_PREFIX
             limit: 10,
             version: 30,
-            ..ScanReq::default()
+            ..KvrpcScanRequest::default()
         });
         assert_eq!(
             forward.iter().map(|p| p.key.clone()).collect::<Vec<_>>(),
             vec![b"a".to_vec(), b"c".to_vec()]
         );
-        let reverse = store.scan(&ScanReq {
+        let reverse = store.scan(&KvrpcScanRequest {
             start_key: b"z".to_vec(),
             end_key: b"a".to_vec(),
             limit: 10,
             version: 30,
             reverse: true,
-            ..ScanReq::default()
+            ..KvrpcScanRequest::default()
         });
         assert_eq!(
             reverse.iter().map(|p| p.key.clone()).collect::<Vec<_>>(),
@@ -3409,7 +3325,7 @@ mod tests {
         }
         for key in [b"a".as_slice(), b"b"] {
             store
-                .prewrite(&PrewriteReq {
+                .prewrite(&KvrpcPrewriteRequest {
                     mutations: vec![KvrpcMutation {
                         op: KvrpcOp::Del as i32,
                         key: key.to_vec(),
@@ -3417,17 +3333,17 @@ mod tests {
                     }],
                     primary_lock: key.to_vec(),
                     start_version: 20,
-                    ..PrewriteReq::default()
+                    ..KvrpcPrewriteRequest::default()
                 })
                 .expect("prewrites");
             store.commit(&[key.to_vec()], 20, 21).expect("commits");
         }
-        let pairs = store.scan(&ScanReq {
+        let pairs = store.scan(&KvrpcScanRequest {
             start_key: b"a".to_vec(),
             end_key: Vec::new(),
             limit: 2,
             version: 30,
-            ..ScanReq::default()
+            ..KvrpcScanRequest::default()
         });
         assert_eq!(
             pairs.iter().map(|p| p.key.clone()).collect::<Vec<_>>(),
@@ -3465,13 +3381,13 @@ mod tests {
         let mut current_ts = 5_u64;
         let check = |store: &mut MvccStore, lock_ts, caller, current| {
             store
-                .check_txn_status(&CheckTxnStatusReq {
+                .check_txn_status(&KvrpcCheckTxnStatusRequest {
                     primary_key: pk.to_vec(),
                     lock_ts,
                     caller_start_ts: caller,
                     current_ts: current,
                     rollback_if_not_exist: true,
-                    ..CheckTxnStatusReq::default()
+                    ..KvrpcCheckTxnStatusRequest::default()
                 })
                 .expect("checks")
         };
@@ -3486,13 +3402,13 @@ mod tests {
         // Using same startTs, prewrite fails: checkTxnStatus rollbacked it.
         let (val, lock_ttl, min_commit_ts) = (b"val".as_slice(), 100_u64, 20_u64);
         let err = store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(pk, val)],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 lock_ttl,
                 min_commit_ts,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect_err("rollbacked");
         assert_eq!(err, KvError::AlreadyRollback);
@@ -3500,13 +3416,13 @@ mod tests {
         // Prewrite a large txn at start ts 2.
         start_ts = 2;
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(pk, val)],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 lock_ttl,
                 min_commit_ts,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("prewrites");
         let status = check(&mut store, start_ts, caller_start_ts, current_ts);
@@ -3570,22 +3486,22 @@ mod tests {
         let pk = b"pk".as_slice();
         let start_ts = 5_u64 << 18;
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(pk, b"v")],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 lock_ttl: 10,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("prewrites");
         // physical(start)=5, ttl=10; current physical 20 > 15: expired.
         let status = store
-            .check_txn_status(&CheckTxnStatusReq {
+            .check_txn_status(&KvrpcCheckTxnStatusRequest {
                 primary_key: pk.to_vec(),
                 lock_ts: start_ts,
                 current_ts: 20 << 18,
                 rollback_if_not_exist: true,
-                ..CheckTxnStatusReq::default()
+                ..KvrpcCheckTxnStatusRequest::default()
             })
             .expect("checks");
         assert_eq!(status.action, KvrpcTxnAction::TtlExpireRollback);
@@ -3593,11 +3509,11 @@ mod tests {
         // And the rollback record now refuses the transaction forever.
         assert_eq!(
             store
-                .prewrite(&PrewriteReq {
+                .prewrite(&KvrpcPrewriteRequest {
                     mutations: vec![put(pk, b"v")],
                     primary_lock: pk.to_vec(),
                     start_version: start_ts,
-                    ..PrewriteReq::default()
+                    ..KvrpcPrewriteRequest::default()
                 })
                 .expect_err("refused"),
             KvError::AlreadyRollback
@@ -3608,10 +3524,10 @@ mod tests {
     fn check_without_rollback_flag_is_txn_not_found() {
         let store = MvccStore::new();
         let err = store
-            .check_txn_status(&CheckTxnStatusReq {
+            .check_txn_status(&KvrpcCheckTxnStatusRequest {
                 primary_key: b"nothing".to_vec(),
                 lock_ts: 9,
-                ..CheckTxnStatusReq::default()
+                ..KvrpcCheckTxnStatusRequest::default()
             })
             .expect_err("not found");
         assert_eq!(
@@ -3631,11 +3547,11 @@ mod tests {
         let mut store = MvccStore::new();
         for key in [b"ra".as_slice(), b"rb"] {
             store
-                .prewrite(&PrewriteReq {
+                .prewrite(&KvrpcPrewriteRequest {
                     mutations: vec![put(key, b"v")],
                     primary_lock: b"ra".to_vec(),
                     start_version: 7,
-                    ..PrewriteReq::default()
+                    ..KvrpcPrewriteRequest::default()
                 })
                 .expect("prewrites");
         }
@@ -3655,11 +3571,11 @@ mod tests {
         assert!(store.lock_bytes(b"rx").is_empty());
         assert_eq!(
             store
-                .prewrite(&PrewriteReq {
+                .prewrite(&KvrpcPrewriteRequest {
                     mutations: vec![put(b"rx", b"v")],
                     primary_lock: b"rx".to_vec(),
                     start_version: 20,
-                    ..PrewriteReq::default()
+                    ..KvrpcPrewriteRequest::default()
                 })
                 .expect_err("tombstoned"),
             KvError::AlreadyRollback
@@ -3710,11 +3626,11 @@ mod tests {
         assert_eq!(status, SecondaryLocksStatus::default());
         assert_eq!(
             store
-                .prewrite(&PrewriteReq {
+                .prewrite(&KvrpcPrewriteRequest {
                     mutations: vec![put(secondary, val)],
                     primary_lock: secondary.to_vec(),
                     start_version: 6,
-                    ..PrewriteReq::default()
+                    ..KvrpcPrewriteRequest::default()
                 })
                 .expect_err("tombstoned"),
             KvError::AlreadyRollback
@@ -3741,12 +3657,12 @@ mod tests {
 
     fn must_prewrite_op(store: &mut MvccStore, pk: &[u8], m: KvrpcMutation, start_ts: u64) {
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![m],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 lock_ttl: 100,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("prewrite succeeds");
     }
@@ -3882,12 +3798,12 @@ mod tests {
         store.rollback(&[kr.to_vec()], 5).expect("pre-rollback");
         assert!(
             store
-                .prewrite(&PrewriteReq {
+                .prewrite(&KvrpcPrewriteRequest {
                     mutations: vec![mutation(KvrpcOp::Lock, kr, b"")],
                     primary_lock: kr.to_vec(),
                     start_version: 5,
                     lock_ttl: 100,
-                    ..PrewriteReq::default()
+                    ..KvrpcPrewriteRequest::default()
                 })
                 .is_err(),
             "the standing rollback refuses the late prewrite"
@@ -3901,22 +3817,22 @@ mod tests {
         let store = MvccStore::new();
         let (k, v) = (b"tk".as_slice(), b"v".as_slice());
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::Put, k, v)],
                 primary_lock: k.to_vec(),
                 start_version: 10,
                 lock_ttl: 100,
                 min_commit_ts: 11,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("prewrites");
         let status = store
-            .check_txn_status(&CheckTxnStatusReq {
+            .check_txn_status(&KvrpcCheckTxnStatusRequest {
                 primary_key: k.to_vec(),
                 lock_ts: 10,
                 caller_start_ts: 20,
                 current_ts: 20,
-                ..CheckTxnStatusReq::default()
+                ..KvrpcCheckTxnStatusRequest::default()
             })
             .expect("the status answers");
         assert_eq!(status.action, KvrpcTxnAction::MinCommitTsPushed);
@@ -3933,13 +3849,13 @@ mod tests {
         let key = b"key".as_slice();
         let lock_at = |store: &mut MvccStore, for_update_ts: u64| {
             store
-                .pessimistic_lock(&PessimisticLockReq {
+                .pessimistic_lock(&KvrpcPessimisticLockRequest {
                     mutations: vec![mutation(KvrpcOp::PessimisticLock, key, b"")],
                     primary_lock: key.to_vec(),
                     start_version: 1,
                     for_update_ts,
                     lock_ttl: 100,
-                    ..PessimisticLockReq::default()
+                    ..KvrpcPessimisticLockRequest::default()
                 })
                 .expect("locks");
         };
@@ -3983,13 +3899,13 @@ mod tests {
         for_update_ts: u64,
     ) {
         store
-            .pessimistic_lock(&PessimisticLockReq {
+            .pessimistic_lock(&KvrpcPessimisticLockRequest {
                 mutations: vec![mutation(KvrpcOp::PessimisticLock, key, b"")],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 for_update_ts,
                 lock_ttl: 100,
-                ..PessimisticLockReq::default()
+                ..KvrpcPessimisticLockRequest::default()
             })
             .expect("locks");
     }
@@ -4003,14 +3919,14 @@ mod tests {
         for_update_ts: u64,
     ) {
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![m],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 lock_ttl: ttl,
                 for_update_ts,
-                pessimistic_actions: vec![tidb_proto::KvrpcPessimisticAction::DoPessimisticCheck],
-                ..PrewriteReq::default()
+                pessimistic_actions: vec![tidb_proto::KvrpcPessimisticAction::DoPessimisticCheck as i32],
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("the pessimistic prewrite lands");
     }
@@ -4028,35 +3944,35 @@ mod tests {
         must_prewrite_op(&mut store, k, mutation(KvrpcOp::Put, k, v), 5);
         // Conflict with the standing lock.
         assert!(store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::Put, k, v)],
                 primary_lock: k.to_vec(),
                 start_version: 6,
                 lock_ttl: 100,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .is_err());
         must_commit(&mut store, k, 5, 10);
         must_get_val(&store, k, v, 10);
         // Delayed prewrite after committing.
         assert!(store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::Put, k, v)],
                 primary_lock: k.to_vec(),
                 start_version: 5,
                 lock_ttl: 100,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .is_err());
         assert!(store.lock_bytes(k).is_empty(), "unlocked");
         // Write conflict below the commit.
         assert!(store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::Put, k, v)],
                 primary_lock: k.to_vec(),
                 start_version: 6,
                 lock_ttl: 100,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .is_err());
         assert!(store.lock_bytes(k).is_empty(), "unlocked");
@@ -4065,12 +3981,12 @@ mod tests {
         store.rollback(&[k.to_vec()], 12).expect("rolls back");
         // Cannot retry the SAME ts past its rollback record.
         assert!(store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::Put, k, b"")],
                 primary_lock: k.to_vec(),
                 start_version: 12,
                 lock_ttl: 100,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .is_err());
         // A LATER transaction can.
@@ -4092,12 +4008,12 @@ mod tests {
             b"v3".as_slice(),
         );
         let insert = |store: &mut MvccStore, value: &[u8], ts: u64| {
-            store.prewrite(&PrewriteReq {
+            store.prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::Insert, k1, value)],
                 primary_lock: k1.to_vec(),
                 start_version: ts,
                 lock_ttl: 100,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
         };
         must_prewrite_op(&mut store, k1, mutation(KvrpcOp::Put, k1, v1), 1);
@@ -4135,13 +4051,13 @@ mod tests {
         let mut store = MvccStore::new();
         let (key1, val1) = (b"key1".as_slice(), b"val1".as_slice());
         store
-            .pessimistic_lock(&PessimisticLockReq {
+            .pessimistic_lock(&KvrpcPessimisticLockRequest {
                 mutations: vec![mutation(KvrpcOp::PessimisticLock, key1, b"")],
                 primary_lock: key1.to_vec(),
                 start_version: 1,
                 for_update_ts: 1,
                 lock_ttl: 1000,
-                ..PessimisticLockReq::default()
+                ..KvrpcPessimisticLockRequest::default()
             })
             .expect("locks");
         must_prewrite_pessimistic(
@@ -4159,13 +4075,13 @@ mod tests {
 
         let (key2, val2) = (b"key2".as_slice(), b"val2".as_slice());
         store
-            .pessimistic_lock(&PessimisticLockReq {
+            .pessimistic_lock(&KvrpcPessimisticLockRequest {
                 mutations: vec![mutation(KvrpcOp::PessimisticLock, key2, b"")],
                 primary_lock: key2.to_vec(),
                 start_version: 3,
                 for_update_ts: 3,
                 lock_ttl: 300,
-                ..PessimisticLockReq::default()
+                ..KvrpcPessimisticLockRequest::default()
             })
             .expect("locks");
         must_prewrite_pessimistic(
@@ -4222,12 +4138,12 @@ mod tests {
         let mut store = MvccStore::new();
         let (k, v) = (b"ta".as_slice(), b"v".as_slice());
         let check = |store: &mut MvccStore, ts: u64| {
-            store.prewrite(&PrewriteReq {
+            store.prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::CheckNotExists, k, b"")],
                 primary_lock: k.to_vec(),
                 start_version: ts,
                 lock_ttl: 100,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
         };
         must_prewrite_op(&mut store, k, mutation(KvrpcOp::Put, k, v), 1);
@@ -4255,12 +4171,12 @@ mod tests {
         must_commit(&mut store, pk, 100, 101);
         let recall = |store: &mut MvccStore, lock_ts: u64| {
             store
-                .check_txn_status(&CheckTxnStatusReq {
+                .check_txn_status(&KvrpcCheckTxnStatusRequest {
                     primary_key: pk.to_vec(),
                     lock_ts,
                     caller_start_ts: 130,
                     current_ts: 130,
-                    ..CheckTxnStatusReq::default()
+                    ..KvrpcCheckTxnStatusRequest::default()
                 })
                 .expect("the status answers")
                 .commit_ts
@@ -4351,14 +4267,15 @@ mod tests {
         must_prewrite_op(&mut store, k, mutation(KvrpcOp::Put, k, v), 5);
         must_commit(&mut store, k, 5, 10);
         let result = store
-            .pessimistic_lock(&PessimisticLockReq {
+            .pessimistic_lock(&KvrpcPessimisticLockRequest {
                 mutations: vec![mutation(KvrpcOp::PessimisticLock, k, b"")],
                 primary_lock: k.to_vec(),
                 start_version: 1,
                 for_update_ts: 1,
                 lock_ttl: 100,
+                #[allow(deprecated)]
                 force: true,
-                ..PessimisticLockReq::default()
+                ..KvrpcPessimisticLockRequest::default()
             })
             .expect("force locks past the newer commit");
         assert_eq!(result.value, v);
@@ -4426,13 +4343,13 @@ mod tests {
     ) -> Result<(), KvError> {
         let mut m = mutation(KvrpcOp::Put, key, value);
         m.assertion = assertion as i32;
-        store.prewrite(&PrewriteReq {
+        store.prewrite(&KvrpcPrewriteRequest {
             mutations: vec![m],
             primary_lock: pk.to_vec(),
             start_version: start_ts,
             lock_ttl: ttl,
             assertion_level: level as i32,
-            ..PrewriteReq::default()
+            ..KvrpcPrewriteRequest::default()
         })
     }
 
@@ -4454,7 +4371,7 @@ mod tests {
         use tidb_proto::KvrpcPessimisticAction;
         let mut m = mutation(KvrpcOp::Put, key, value);
         m.assertion = assertion as i32;
-        store.prewrite(&PrewriteReq {
+        store.prewrite(&KvrpcPrewriteRequest {
             mutations: vec![m],
             primary_lock: pk.to_vec(),
             start_version: start_ts,
@@ -4464,14 +4381,14 @@ mod tests {
                 .iter()
                 .map(|is_lock| {
                     if *is_lock {
-                        KvrpcPessimisticAction::DoPessimisticCheck
+                        KvrpcPessimisticAction::DoPessimisticCheck as i32
                     } else {
-                        KvrpcPessimisticAction::SkipPessimisticCheck
+                        KvrpcPessimisticAction::SkipPessimisticCheck as i32
                     }
                 })
                 .collect(),
             assertion_level: level as i32,
-            ..PrewriteReq::default()
+            ..KvrpcPrewriteRequest::default()
         })
     }
 
@@ -4794,12 +4711,12 @@ mod tests {
 
         let pairs = store.scan_with(
             &ctx,
-            &ScanReq {
+            &KvrpcScanRequest {
                 start_key: b"t0".to_vec(),
                 end_key: b"t5".to_vec(),
                 limit: 100,
                 version: 100,
-                ..ScanReq::default()
+                ..KvrpcScanRequest::default()
             },
         );
         assert_eq!(pairs.len(), expected.len());
@@ -4863,12 +4780,12 @@ mod tests {
         // Scan.
         let pairs = store.scan_with(
             &ctx,
-            &ScanReq {
+            &KvrpcScanRequest {
                 start_key: b"t1".to_vec(),
                 end_key: b"t4".to_vec(),
                 limit: 100,
                 version: 80,
-                ..ScanReq::default()
+                ..KvrpcScanRequest::default()
             },
         );
         assert_eq!(pairs.len(), 3);
@@ -4942,13 +4859,13 @@ mod tests {
         let scan = |store: &MvccStore, version: u64, reverse: bool| {
             store.scan_with(
                 &ctx,
-                &ScanReq {
+                &KvrpcScanRequest {
                     start_key: b"a".to_vec(),
                     end_key: b"z".to_vec(),
                     limit: 100,
                     version,
                     reverse,
-                    ..ScanReq::default()
+                    ..KvrpcScanRequest::default()
                 },
             )
         };
@@ -4991,7 +4908,7 @@ mod tests {
         secondaries: &[&[u8]],
     ) {
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![put(key, value)],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
@@ -4999,7 +4916,7 @@ mod tests {
                 min_commit_ts,
                 use_async_commit: true,
                 secondaries: secondaries.iter().map(|s| s.to_vec()).collect(),
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("the async-commit prewrite lands");
     }
@@ -5062,13 +4979,13 @@ mod tests {
 
         // Full 1PC: the prewrite IS the commit.
         let outcome = store
-            .prewrite_with_outcome(&PrewriteReq {
+            .prewrite_with_outcome(&KvrpcPrewriteRequest {
                 mutations: vec![put(pk, val)],
                 primary_lock: pk.to_vec(),
                 start_version: 1,
                 lock_ttl: LOCK_TTL,
                 try_one_pc: true,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("the 1PC prewrite lands");
         assert!(outcome.one_pc_commit_ts > 1, "the drawn ts commits");
@@ -5086,14 +5003,14 @@ mod tests {
         // request to a plain two-phase prewrite.
         let (fk, fval) = (b"onepc-fallback".as_slice(), b"fallbackVal".as_slice());
         let fallback = store
-            .prewrite_with_outcome(&PrewriteReq {
+            .prewrite_with_outcome(&KvrpcPrewriteRequest {
                 mutations: vec![put(fk, fval)],
                 primary_lock: fk.to_vec(),
                 start_version: 5,
                 lock_ttl: LOCK_TTL,
                 try_one_pc: true,
                 max_commit_ts: 6,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("the fallback prewrite lands");
         assert_eq!(fallback.one_pc_commit_ts, 0, "the store declined 1PC");
@@ -5142,13 +5059,13 @@ mod tests {
         for_update_ts: u64,
     ) {
         store
-            .pessimistic_lock(&PessimisticLockReq {
+            .pessimistic_lock(&KvrpcPessimisticLockRequest {
                 mutations: vec![mutation(KvrpcOp::PessimisticLock, key, b"")],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 for_update_ts,
                 lock_ttl: LOCK_TTL,
-                ..PessimisticLockReq::default()
+                ..KvrpcPessimisticLockRequest::default()
             })
             .expect_err("the pessimistic lock must be refused");
     }
@@ -5157,12 +5074,12 @@ mod tests {
     // prewrite over a standing lock.
     fn must_prewrite_lock_err(store: &mut MvccStore, pk: &[u8], key: &[u8], start_ts: u64) {
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::Lock, key, b"")],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 lock_ttl: LOCK_TTL,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect_err("the lock prewrite must be refused");
     }
@@ -5200,14 +5117,14 @@ mod tests {
         for_update_ts: u64,
     ) {
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::Put, key, value)],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 lock_ttl: LOCK_TTL,
                 for_update_ts,
-                pessimistic_actions: vec![tidb_proto::KvrpcPessimisticAction::DoPessimisticCheck],
-                ..PrewriteReq::default()
+                pessimistic_actions: vec![tidb_proto::KvrpcPessimisticAction::DoPessimisticCheck as i32],
+                ..KvrpcPrewriteRequest::default()
             })
             .expect_err("the pessimistic prewrite must be refused");
     }
@@ -5222,14 +5139,14 @@ mod tests {
         for_update_ts: u64,
     ) {
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::Del, key, b"")],
                 primary_lock: pk.to_vec(),
                 start_version: start_ts,
                 lock_ttl: LOCK_TTL,
                 for_update_ts,
-                pessimistic_actions: vec![tidb_proto::KvrpcPessimisticAction::DoPessimisticCheck],
-                ..PrewriteReq::default()
+                pessimistic_actions: vec![tidb_proto::KvrpcPessimisticAction::DoPessimisticCheck as i32],
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("the pessimistic delete lands");
     }
@@ -5402,13 +5319,13 @@ mod tests {
         must_acquire_pessimistic_lock(&mut store, k, k, 40, 40);
         must_locked(&store, k, true);
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&KvrpcPrewriteRequest {
                 mutations: vec![mutation(KvrpcOp::Put, k, v)],
                 primary_lock: k.to_vec(),
                 start_version: 40,
                 lock_ttl: LOCK_TTL,
                 min_commit_ts: 40,
-                ..PrewriteReq::default()
+                ..KvrpcPrewriteRequest::default()
             })
             .expect("Go's PrewriteOptimistic succeeds here");
         must_locked(&store, k, true);

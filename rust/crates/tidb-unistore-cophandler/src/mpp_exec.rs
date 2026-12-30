@@ -49,7 +49,7 @@ use tidb_proto::tipb;
 use tidb_tablecodec::table_key::TableHandle;
 use tidb_kv::{CommonHandle, Handle, IntHandle, Key};
 use tidb_unistore_dbreader::{
-    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
+    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult,
 };
 
 use crate::eval_context::RequestEvalContext;
@@ -294,13 +294,14 @@ fn scan_range(
     } else {
         (range.start.to_vec(), range.end.to_vec())
     };
-    db_reader.scan(&ScanReq {
+    db_reader.scan(&tidb_proto::kvrpcpb::ScanRequest {
         start_key,
         end_key,
         limit: u32::MAX,
         version: start_ts,
         sample_step: 0,
         reverse: desc,
+        ..Default::default()
     })
 }
 

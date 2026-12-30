@@ -34,7 +34,7 @@
 
 use tidb_kv::REQ_TYPE_DAG;
 use tidb_unistore_cophandler::handle_cop_request;
-use tidb_unistore_tikv::mvcc_store::{MvccStore, PessimisticLockReq, PrewriteReq};
+use tidb_unistore_tikv::mvcc_store::{MvccStore};
 use tidb_unistore_kverrors::KvError;
 use prost::Message;
 use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
@@ -133,7 +133,7 @@ fn cop_init_row(store: &mut MvccStore, key: &[u8], handle: i64, slot: usize) {
     use tidb_proto::{KvrpcMutation, KvrpcOp};
     let start_version = START_TS + 2 * slot as u64;
     store
-        .prewrite(&PrewriteReq {
+        .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
             mutations: vec![KvrpcMutation {
                 op: KvrpcOp::Put as i32,
                 key: key.to_vec(),
@@ -143,7 +143,7 @@ fn cop_init_row(store: &mut MvccStore, key: &[u8], handle: i64, slot: usize) {
             primary_lock: key.to_vec(),
             start_version,
             lock_ttl: LOCK_TTL_COP,
-            ..PrewriteReq::default()
+            ..tidb_proto::kvrpcpb::PrewriteRequest::default()
         })
         .expect("prewrites");
     store
@@ -379,7 +379,7 @@ fn check_txn_status_reports_a_foreign_primary_and_rolls_it_back() {
     let primary_there = b"another_key";
     let start_ts = 43_u64;
     store
-        .pessimistic_lock(&PessimisticLockReq {
+        .pessimistic_lock(&tidb_proto::kvrpcpb::PessimisticLockRequest {
             mutations: vec![KvrpcMutation {
                 op: KvrpcOp::PessimisticLock as i32,
                 key: pk_here.to_vec(),
@@ -388,18 +388,18 @@ fn check_txn_status_reports_a_foreign_primary_and_rolls_it_back() {
             primary_lock: primary_there.to_vec(),
             start_version: start_ts,
             for_update_ts: start_ts,
-            ..PessimisticLockReq::default()
+            ..tidb_proto::kvrpcpb::PessimisticLockRequest::default()
         })
         .expect("locks");
 
     let err = store
-        .check_txn_status(&tidb_unistore_tikv::mvcc_store::CheckTxnStatusReq {
+        .check_txn_status(&tidb_proto::kvrpcpb::CheckTxnStatusRequest {
             primary_key: pk_here.to_vec(),
             lock_ts: start_ts,
             caller_start_ts: 44,
             current_ts: 44,
             rollback_if_not_exist: true,
-            ..tidb_unistore_tikv::mvcc_store::CheckTxnStatusReq::default()
+            ..tidb_proto::kvrpcpb::CheckTxnStatusRequest::default()
         })
         .expect_err("the mismatch refuses");
     let KvError::PrimaryMismatch { key, lock } = err else {
@@ -413,7 +413,7 @@ fn check_txn_status_reports_a_foreign_primary_and_rolls_it_back() {
     store.pessimistic_rollback(&[pk_here.to_vec()], start_ts, start_ts).unwrap();
     let start_version = 44_u64;
     store
-        .prewrite(&PrewriteReq {
+        .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
             mutations: vec![{
                 use tidb_proto::{KvrpcMutation, KvrpcOp};
                 KvrpcMutation {
@@ -426,7 +426,7 @@ fn check_txn_status_reports_a_foreign_primary_and_rolls_it_back() {
             primary_lock: pk_here.to_vec(),
             start_version,
             lock_ttl: 100,
-            ..PrewriteReq::default()
+            ..tidb_proto::kvrpcpb::PrewriteRequest::default()
         })
         .expect("the key freed up");
     store
@@ -446,7 +446,7 @@ fn check_secondary_locks_rolls_back_a_pessimistic_secondary() {
     let store = MvccStore::new();
     let (pk, secondary) = (b"pk".as_slice(), b"secondary".as_slice());
     store
-        .pessimistic_lock(&PessimisticLockReq {
+        .pessimistic_lock(&tidb_proto::kvrpcpb::PessimisticLockRequest {
             mutations: vec![KvrpcMutation {
                 op: KvrpcOp::PessimisticLock as i32,
                 key: secondary.to_vec(),
@@ -455,7 +455,7 @@ fn check_secondary_locks_rolls_back_a_pessimistic_secondary() {
             primary_lock: pk.to_vec(),
             start_version: 11,
             for_update_ts: 11,
-            ..PessimisticLockReq::default()
+            ..tidb_proto::kvrpcpb::PessimisticLockRequest::default()
         })
         .expect("locks");
 
@@ -469,7 +469,7 @@ fn check_secondary_locks_rolls_back_a_pessimistic_secondary() {
     // observable together — a re-prewrite of the same transaction dies on
     // the rollback record rather than colliding with any lock.
     let err = store
-        .prewrite(&PrewriteReq {
+        .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
             mutations: vec![KvrpcMutation {
                 op: KvrpcOp::Put as i32,
                 key: secondary.to_vec(),
@@ -479,7 +479,7 @@ fn check_secondary_locks_rolls_back_a_pessimistic_secondary() {
             primary_lock: secondary.to_vec(),
             start_version: 11,
             lock_ttl: 200,
-            ..PrewriteReq::default()
+            ..tidb_proto::kvrpcpb::PrewriteRequest::default()
         })
         .expect_err("the tombstone stands");
     assert_eq!(err, KvError::AlreadyRollback);
@@ -496,7 +496,7 @@ fn min_commit_ts_pushes_keep_the_floor_until_a_commit_above_it() {
     let (k, v) = (b"tk".as_slice(), b"v".as_slice());
     let put_at = |store: &mut MvccStore, start_version: u64, min_commit_ts: u64| {
         store
-            .prewrite(&PrewriteReq {
+            .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                 mutations: vec![KvrpcMutation {
                     op: KvrpcOp::Put as i32,
                     key: k.to_vec(),
@@ -507,18 +507,18 @@ fn min_commit_ts_pushes_keep_the_floor_until_a_commit_above_it() {
                 start_version,
                 lock_ttl: 100,
                 min_commit_ts,
-                ..PrewriteReq::default()
+                ..tidb_proto::kvrpcpb::PrewriteRequest::default()
             })
             .expect("prewrites");
     };
     let push_at = |store: &mut MvccStore, lock_ts: u64, caller: u64| {
         store
-            .check_txn_status(&tidb_unistore_tikv::mvcc_store::CheckTxnStatusReq {
+            .check_txn_status(&tidb_proto::kvrpcpb::CheckTxnStatusRequest {
                 primary_key: k.to_vec(),
                 lock_ts,
                 caller_start_ts: caller,
                 current_ts: caller,
-                ..tidb_unistore_tikv::mvcc_store::CheckTxnStatusReq::default()
+                ..tidb_proto::kvrpcpb::CheckTxnStatusRequest::default()
             })
             .expect("MustCheckTxnStatus")
     };

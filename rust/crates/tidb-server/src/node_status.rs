@@ -1459,12 +1459,12 @@ pub(crate) mod tests {
             let key = keyspace.encode_key(key);
             handler
                 .store
-                .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
+                .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
                     mutations: vec![KvrpcMutation { op: KvrpcOp::Put as i32, key: key.to_vec(), value: b"v".to_vec(), ..KvrpcMutation::default() }],
                     primary_lock: key.to_vec(),
                     start_version: start,
                     lock_ttl: 1,
-                    ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
+                    ..tidb_proto::kvrpcpb::PrewriteRequest::default()
                 })
                 .unwrap();
         };
