@@ -153,7 +153,7 @@ fn decimal_column(id: i64, flen: i64, decimal: i64) -> ColumnInfo {
 fn encode(ids: &[i64], values: &[Datum]) -> Vec<u8> {
     let utc = SessionTimeZone::utc();
     let mut buffer = Vec::new();
-    encode_row(Some(&utc), ids, values, &mut buffer).unwrap();
+    encode_row(Some(&utc), ids, values, &tidb_rowcodec::RowChecksumPolicy::None, &mut buffer).unwrap();
     buffer
 }
 

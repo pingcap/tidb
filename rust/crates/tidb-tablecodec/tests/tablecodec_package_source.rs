@@ -1255,7 +1255,7 @@ fn clustered_v1_bin_padding_restores_memcomparable_bytes() {
     .unwrap();
     let key = encode_index_seek_key(1, 1, &indexed);
     let mut restored = Vec::new();
-    encode_row(None, &[1], &[Datum::UInt(2)], &mut restored).unwrap();
+    encode_row(None, &[1], &[Datum::UInt(2)], &tidb_rowcodec::RowChecksumPolicy::None, &mut restored).unwrap();
     let mut value = vec![0, INDEX_VERSION_FLAG, 1];
     value.extend_from_slice(&restored);
 
@@ -1286,7 +1286,7 @@ fn clustered_v1_zero_bin_padding_still_validates_the_terminal_group() {
     let mut encoded = vec![BYTES_FLAG];
     encode_bytes(&mut encoded, b"more than one group");
     let mut restored = Vec::new();
-    encode_row(None, &[1], &[Datum::UInt(0)], &mut restored).unwrap();
+    encode_row(None, &[1], &[Datum::UInt(0)], &tidb_rowcodec::RowChecksumPolicy::None, &mut restored).unwrap();
     let mut value = vec![0, INDEX_VERSION_FLAG, 1];
     value.extend_from_slice(&restored);
 
@@ -1483,7 +1483,7 @@ fn extensible_index_value_preserves_missing_handle() {
 #[test]
 fn new_row_portal_is_rowcodec_compatible() {
     let mut encoded = Vec::new();
-    encode_row(Some(&UTC), &[1], &[Datum::Int(7)], &mut encoded).unwrap();
+    encode_row(Some(&UTC), &[1], &[Datum::Int(7)], &tidb_rowcodec::RowChecksumPolicy::None, &mut encoded).unwrap();
     assert_eq!(
         decode_table_row_to_map(
             &encoded,
@@ -1625,7 +1625,7 @@ fn row_portals_decode_into_existing_maps() {
     );
 
     let mut new = Vec::new();
-    encode_row(Some(&UTC), &[1], &[Datum::Int(8)], &mut new).unwrap();
+    encode_row(Some(&UTC), &[1], &[Datum::Int(8)], &tidb_rowcodec::RowChecksumPolicy::None, &mut new).unwrap();
     decode_table_row_into_map(&new, &columns, Some(&UTC), &mut existing).unwrap();
     assert_eq!(
         existing,

@@ -34,7 +34,7 @@ use tidb_codec::{
     JSON_FLAG, NIL_FLAG, VARINT_FLAG, VECTOR_FLOAT32_FLAG,
 };
 use tidb_rowcodec::{
-    decode_row_to_map, decode_shared_row_to_map_with_fields, encode_row_with_values,
+    decode_row_to_map, decode_shared_row_to_map_with_fields, encode_row,
     is_new_format, RowChecksumPolicy, RowPackageError,
     MIN_SHARED_ROW_VALUE_BYTES,
 };
@@ -279,7 +279,7 @@ pub fn encode_table_row(
     }
     if new_format {
         let mut output = Vec::new();
-        encode_row_with_values(
+        encode_row(
             timezone,
             column_ids,
             row,

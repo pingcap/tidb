@@ -610,6 +610,32 @@ fn is_index_scan_request(req: &tidb_proto::CoprocessorRequest) -> bool {
         && !has(tidb_proto::tipb::ExecType::TypePartitionTableScan)
 }
 
+/// Go `RequestBuilder.SetFromSessionVars`: a paged request starts at
+/// `tidb_min_paging_size` rows.
+#[test]
+fn the_first_page_holds_the_sessions_minimum() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 2282);
+    exec_all(&mut tk, &["create table t_page (id int primary key, v int)", "insert into t_page values (1, 1), (2, 2), (3, 3)"]);
+    for minimum in [None, Some(7)] {
+        if let Some(minimum) = minimum {
+            exec_all(&mut tk, &[&format!("set @@tidb_min_paging_size={minimum}")]);
+        }
+        let pages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&pages);
+        stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+            if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::coprocessor::Request>() {
+                if request.paging_size > 0 {
+                    seen.lock().unwrap().push(request.paging_size);
+                }
+            }
+        })));
+        assert_eq!(q(&mut tk, "select id from t_page where v > 1 limit 1"), [["2"]]);
+        stack.rpc.set_send_hook(None);
+        assert_eq!(pages.lock().unwrap().first(), Some(&minimum.unwrap_or(128)));
+    }
+}
+
 /// Go `TestQueryCopStoreLimiterLimitsSameStoreCoprRequests`:
 /// `tidb_query_cop_store_limit` bounds the coprocessor requests one query has
 /// in flight at a store.

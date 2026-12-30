@@ -107,7 +107,7 @@ impl Handle {
     }
 }
 
-/// Checksum policy accepted by [`encode_row_with_checksum`].
+/// Checksum policy accepted by [`encode_row`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RowChecksumPolicy {
     /// Do not append checksum bytes.
@@ -308,35 +308,9 @@ impl From<CodecError> for RowPackageError {
     }
 }
 
-/// Encodes a typed new-format row without a checksum.
+/// Go `(*Encoder).Encode`: appends a new-format row, with the checksum that
+/// `checksum` asks for.
 pub fn encode_row(
-    timezone: Option<&SessionTimeZone>,
-    column_ids: &[i64],
-    values: &[Datum],
-    buffer: &mut Vec<u8>,
-) -> Result<(), RowPackageError> {
-    encode_row_with_checksum(
-        timezone,
-        column_ids,
-        values,
-        &RowChecksumPolicy::None,
-        buffer,
-    )
-}
-
-/// Encodes a typed new-format row and applies the requested checksum policy.
-pub fn encode_row_with_checksum(
-    timezone: Option<&SessionTimeZone>,
-    column_ids: &[i64],
-    values: &[Datum],
-    checksum: &RowChecksumPolicy,
-    buffer: &mut Vec<u8>,
-) -> Result<(), RowPackageError> {
-    encode_row_with_values(timezone, column_ids, values, checksum, buffer)
-}
-
-/// Encodes a row whose datums may borrow their payloads.
-pub fn encode_row_with_values(
     timezone: Option<&SessionTimeZone>,
     column_ids: &[i64],
     values: &[impl Borrow<Datum>],

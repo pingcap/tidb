@@ -273,6 +273,10 @@ pub struct CostSessionOpts {
     pub mem_quota: i64,
     /// `tidb_enable_paging`.
     pub enable_paging: bool,
+    /// Go `SessionVars.MinPagingSize` (`tidb_min_paging_size`).
+    pub min_paging_size: u64,
+    /// Go `SessionVars.MaxPagingSize` (`tidb_max_paging_size`).
+    pub max_paging_size: u64,
     /// Go `SessionVars.UseHashJoinV2`: `tidb_hash_join_version` selects the
     /// optimized hash join and the build supports it. The planner then
     /// enumerates Go's second shape for semi and anti-semi joins, the build
@@ -354,6 +358,8 @@ impl Default for CostSessionOpts {
             enable_tmp_storage_on_oom: true,
             mem_quota: 0,
             enable_paging: true,
+            min_paging_size: tidb_paging::MIN_PAGING_SIZE,
+            max_paging_size: tidb_paging::MIN_ALLOWED_MAX_PAGING_SIZE,
             use_hash_join_v2: true,
             mpp_allowed: true,
             mpp_enforced: false,

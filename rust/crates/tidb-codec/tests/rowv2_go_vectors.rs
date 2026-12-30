@@ -63,7 +63,7 @@ fn column(id: i64, field_type: FieldType) -> ColumnInfo {
 fn encode(ids: &[i64], values: &[Datum]) -> Vec<u8> {
     let utc = SessionTimeZone::utc();
     let mut encoded = Vec::new();
-    encode_row(Some(&utc), ids, values, &mut encoded).unwrap();
+    encode_row(Some(&utc), ids, values, &tidb_rowcodec::RowChecksumPolicy::None, &mut encoded).unwrap();
     encoded
 }
 

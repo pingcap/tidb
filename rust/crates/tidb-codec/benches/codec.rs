@@ -78,7 +78,7 @@ fn benchmark_checksum(row: &mut RowData) {
 
 fn benchmark_row_encode(values: &[Datum], output: &mut Vec<u8>) {
     output.clear();
-    encode_row(None, &[1, 2, 3], values, output).unwrap();
+    encode_row(None, &[1, 2, 3], values, &tidb_rowcodec::RowChecksumPolicy::None, output).unwrap();
     black_box(&output);
 }
 
@@ -95,7 +95,7 @@ fn benchmark_encode_from_old_row(old_row: &[u8], output: &mut Vec<u8>) {
         input = remainder;
         values.push(value);
     }
-    encode_row(None, &column_ids, &values, output).unwrap();
+    encode_row(None, &column_ids, &values, &tidb_rowcodec::RowChecksumPolicy::None, output).unwrap();
     black_box(&output);
 }
 

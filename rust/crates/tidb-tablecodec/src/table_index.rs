@@ -36,7 +36,7 @@ use tidb_codec::{
 };
 use tidb_rowcodec::{
     decode_raw_uint, decode_row_to_old_bytes, decode_row_to_old_bytes_in_order,
-    encode_row_with_values, ColumnInfo, RawRowValue, RowChecksumPolicy, RowDecoder,
+    encode_row, ColumnInfo, RawRowValue, RowChecksumPolicy, RowDecoder,
     RowPackageError, ROW_CODEC_VERSION,
 };
 
@@ -1054,7 +1054,7 @@ fn generate_index_value_v0<'a>(
                     .ok_or(TableIndexError::Metadata("invalid index column offset"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        encode_row_with_values(
+        encode_row(
             timezone,
             &ids,
             indexed_values,
@@ -1156,7 +1156,7 @@ fn generate_index_value_v1<'a>(
             ids.extend(common_pk_ids());
             data.extend(handle_restored_data.iter().map(Cow::Borrowed));
         }
-        encode_row_with_values(timezone, &ids, &data, &RowChecksumPolicy::None, &mut value)?;
+        encode_row(timezone, &ids, &data, &RowChecksumPolicy::None, &mut value)?;
     }
     if untouched {
         value[0] = 1;

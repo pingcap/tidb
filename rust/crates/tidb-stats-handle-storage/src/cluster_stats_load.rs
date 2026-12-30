@@ -18,8 +18,6 @@
 //! statistics back is Go's statements in [`crate::read`].
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::FieldType;
 use tidb_model::table_info::TableInfo;
@@ -28,10 +26,8 @@ use tidb_stats::cmsketch::{
 };
 use tidb_stats::histogram::Histogram;
 use tidb_stats::{
-    ColAndIdxExistenceMap, Column, ColumnInfo, HistColl, Index, StatsLoadedStatus,
-    Table,
+    Column, ColumnInfo, Index, StatsLoadedStatus,
 };
-
 
 /// One column's or one index's statistics, as one cluster snapshot holds them.
 #[derive(Clone, Debug)]
@@ -58,133 +54,19 @@ pub struct ClusterStatsItem {
     pub fm_sketch: Option<tidb_stats::FmSketch>,
 }
 
-/// Everything one cluster snapshot says about one table's statistics.
+/// What one ANALYZE of a table saves.
 #[derive(Clone, Debug)]
 pub struct ClusterTableStats {
     /// The physical table ID these rows key on.
     pub table_id: i64,
-    /// `mysql.stats_meta.version`, the TSO the stats were last written at.
-    pub version: u64,
     /// `mysql.stats_meta.snapshot`, the snapshot TSO whose rows ANALYZE read.
     pub snapshot: u64,
-    /// `mysql.stats_meta.modify_count`: rows changed since that write.
-    pub modify_count: i64,
     /// `mysql.stats_meta.count`: the table's estimated row count.
     pub row_count: u64,
-    /// Go `statistics.Table.LastAnalyzeVersion`: initialized from the analyze
-    /// snapshot and advanced by analyzed column/index histogram versions.
-    pub last_analyze_version: u64,
-    /// `mysql.stats_meta.last_stats_histograms_version`, Go's independent
-    /// table-level histogram refresh marker.
-    pub last_stats_hist_version: u64,
     /// Column histograms, in `hist_id` order.
     pub columns: Vec<ClusterStatsItem>,
     /// Index histograms, in `hist_id` order.
     pub indexes: Vec<ClusterStatsItem>,
-}
-
-impl ClusterTableStats {
-    fn analyzed_histogram_version(&self) -> u64 {
-        self.columns
-            .iter()
-            .chain(&self.indexes)
-            .filter(|item| item.stats_ver != 0)
-            .map(|item| item.histogram.last_update_version)
-            .max()
-            .unwrap_or_default()
-    }
-
-    /// The column histogram for one column ID.
-    #[must_use]
-    pub fn column(&self, id: i64) -> Option<&ClusterStatsItem> {
-        self.columns.iter().find(|item| item.id == id)
-    }
-
-    /// The index histogram for one index ID.
-    #[must_use]
-    pub fn index(&self, id: i64) -> Option<&ClusterStatsItem> {
-        self.indexes.iter().find(|item| item.id == id)
-    }
-
-    /// Converts the storage row image into Go's canonical `statistics.Table`.
-    /// Planner-specific views must be derived from this full table rather
-    /// than cached independently.
-    #[must_use]
-    pub fn to_statistics_table(&self, table_info: &TableInfo) -> Arc<Table> {
-
-        let row_count = stats_meta_count_as_go_int64(self.row_count);
-        let stats_version = self
-            .columns
-            .iter()
-            .chain(&self.indexes)
-            .map(|item| item.stats_ver)
-            .max()
-            .unwrap_or_default();
-        let mut hist_coll = HistColl::new(
-            self.table_id,
-            row_count,
-            self.modify_count,
-            self.columns.len(),
-            self.indexes.len(),
-        );
-        hist_coll.stats_version = i32::try_from(stats_version).unwrap_or_else(|_| {
-            if stats_version.is_negative() {
-                i32::MIN
-            } else {
-                i32::MAX
-            }
-        });
-        let mut existence =
-            ColAndIdxExistenceMap::new(table_info.columns.len(), table_info.indices.len());
-
-        // Go `statistics.PseudoTable` seeds schema-visible items as known,
-        // but not analyzed. Storage may have a real stats_meta row before
-        // any column or index histogram rows exist; starting from the schema
-        // keeps later load decisions and `ColAndIdxExistenceMap` queries
-        // equivalent to that metadata-only table.
-        for column in table_info.cols().iter_deref() {
-            let column = column.read();
-            if column.state == tidb_model::SchemaState::PUBLIC && !column.hidden {
-                existence.insert_column(column.id, false);
-            }
-        }
-        for index in table_info.indices.iter_deref() {
-            let index = index.read();
-            if index.state == tidb_model::SchemaState::PUBLIC {
-                existence.insert_index(index.id, false);
-            }
-        }
-
-        for item in &self.columns {
-            let Some(column) = item.to_column(self.table_id, table_info) else {
-                continue;
-            };
-            existence.insert_column(
-                item.id,
-                item.stats_ver != 0 || item.histogram.ndv > 0 || item.histogram.null_count > 0,
-            );
-            hist_coll.set_column(item.id, column);
-        }
-        for item in &self.indexes {
-            let Some(index) = item.to_index(self.table_id, table_info) else {
-                continue;
-            };
-            existence.insert_index(item.id, item.stats_ver != 0);
-            hist_coll.set_index(item.id, index);
-        }
-
-        Arc::new(Table {
-            existence_map: Some(Arc::new(RwLock::new(existence))),
-            hist_coll,
-            version: self.version,
-            last_analyze_version: self
-                .last_analyze_version
-                .max(self.analyzed_histogram_version()),
-            last_stats_hist_version: self.last_stats_hist_version.max(self.snapshot),
-            table_info_update_ts: table_info.update_ts,
-            is_pk_handle: table_info.pk_is_handle,
-        })
-    }
 }
 
 impl ClusterStatsItem {
@@ -246,116 +128,4 @@ pub fn column_types_of(table: &TableInfo) -> BTreeMap<i64, FieldType> {
             (column.id, column.field_type.clone())
         })
         .collect()
-}
-
-fn stats_meta_count_as_go_int64(count: u64) -> i64 {
-    // Go's chunk.Row.GetInt64 reads the same eight-byte slot that its unsigned
-    // SQL decoder populated. Preserve that two's-complement result rather
-    // than adding a Rust-only saturation policy.
-    count as i64
-}
-
-#[cfg(test)]
-mod tests {
-    use tidb_ast::CiString;
-    use tidb_datatype::FieldTypeCode;
-    use tidb_model::{GoShared, GoSharedPointerSlice};
-
-    use super::*;
-
-    /// Every bound fixture below is the exact `mysql.stats_buckets` blob a
-    /// live v8.5.7 playground wrote for `ANALYZE TABLE` over a known
-    /// distribution, read back with `hex(lower_bound)`. They are the reason
-    /// this module claims to know the encoding rather than assume it.
-
-    #[test]
-    fn storage_image_builds_the_canonical_full_statistics_table() {
-        let mut primary_type = FieldType::new(FieldTypeCode::LongLong);
-        primary_type.set_flag(tidb_datatype::FieldTypeFlags::PRI_KEY);
-        let table_info = TableInfo {
-            id: 7,
-            update_ts: 55,
-            pk_is_handle: true,
-            columns: GoSharedPointerSlice::from_handles(vec![Some(GoShared::new(
-                tidb_model::column::ColumnInfo {
-                    id: 1,
-                    name: CiString::new("A"),
-                    field_type: primary_type,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::column::ColumnInfo::default()
-                },
-            ))]),
-            ..TableInfo::default()
-        };
-        let stats = ClusterTableStats {
-            table_id: 7,
-            version: 42,
-            snapshot: 40,
-            modify_count: 3,
-            row_count: 100,
-            last_analyze_version: 40,
-            last_stats_hist_version: 43,
-            columns: vec![
-                ClusterStatsItem {
-                    id: 1,
-                    is_index: false,
-                    stats_ver: 2,
-                    flag: 1,
-                    load_status: StatsLoadedStatus::full_load(),
-                    histogram: Histogram {
-                        id: 1,
-                        ndv: 10,
-                        last_update_version: 41,
-                        ..Histogram::default()
-                    },
-                    topn: Some(TopN::new(0)),
-                    cms: None,
-                    fm_sketch: None,
-                },
-                // A dropped column's stale mysql.stats_histograms row is not
-                // retained in Go's statistics.Table.
-                ClusterStatsItem {
-                    id: 99,
-                    is_index: false,
-                    stats_ver: 2,
-                    flag: 0,
-                    load_status: StatsLoadedStatus::all_evicted(),
-                    histogram: Histogram {
-                        id: 99,
-                        ..Histogram::default()
-                    },
-                    topn: None,
-                    cms: None,
-                    fm_sketch: None,
-                },
-            ],
-            indexes: Vec::new(),
-        };
-
-        let table = stats.to_statistics_table(&table_info);
-        assert_eq!(table.hist_coll.physical_id, 7);
-        assert_eq!(table.hist_coll.realtime_count, 100);
-        assert_eq!(table.hist_coll.modify_count, 3);
-        assert_eq!(table.hist_coll.stats_version, 2);
-        assert_eq!(table.version, 42);
-        assert_eq!(table.last_analyze_version, 41);
-        assert_eq!(table.last_stats_hist_version, 43);
-        assert_eq!(table.table_info_update_ts, 55);
-        assert!(table.is_pk_handle);
-        let column = table.hist_coll.get_column(1).unwrap();
-        assert_eq!(column.info.as_ref().unwrap().read().name.lowercase(), "a");
-        assert!(column.is_handle);
-        assert!(column.is_full_load());
-        assert!(table.hist_coll.get_column(99).is_none());
-        let existence = table.existence_map.as_ref().unwrap().read().unwrap();
-        assert!(existence.has_analyzed(1, false));
-        assert!(!existence.has(99, false));
-    }
-
-    #[test]
-    fn stats_meta_unsigned_count_uses_go_get_int64_bits() {
-        assert_eq!(stats_meta_count_as_go_int64(i64::MAX as u64), i64::MAX);
-        assert_eq!(stats_meta_count_as_go_int64(i64::MAX as u64 + 1), i64::MIN);
-        assert_eq!(stats_meta_count_as_go_int64(u64::MAX), -1);
-    }
 }

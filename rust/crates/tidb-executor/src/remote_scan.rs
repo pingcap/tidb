@@ -28,6 +28,7 @@ pub(crate) fn statement_paging(ctx: &crate::StmtContext) -> bool {
 pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
     let source = ctx.request_source();
     let policy = ctx.coprocessor_read_policy();
+    let session = &tidb_planner::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx).session;
     DistSQLContext {
         warning_handler: ctx.cop_warning_sink(),
         in_restricted_sql: source.internal,
@@ -46,9 +47,10 @@ pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
         dist_sql_concurrency: ctx.dist_sql_scan_concurrency(),
         priority: get_kv_priority(ctx.statement_priority()),
         paging: PagingConfig {
-            enabled: statement_paging(ctx),
+            enabled: session.enable_paging,
+            min_size: session.min_paging_size,
+            max_size: session.max_paging_size,
             size_bytes: crate::table_reader::paging_size_bytes(ctx),
-            ..PagingConfig::source_defaults()
         },
         store_batch_size: ctx.store_batch_size(),
         resource_group_name: ctx.resource_group_name().to_owned(),

@@ -183,12 +183,6 @@ impl ResolvedGlobals {
 
 pub use crate::VarError;
 
-impl crate::session_vars::SystemVars for SessionVars {
-    fn get_system(&self, name: &str) -> Option<String> {
-        SessionVars::get_system(self, name).ok()
-    }
-}
-
 /// A session's system-variable state: the variables it has overridden (Go's
 /// `SessionVars.systems`) plus the shared GLOBAL table.
 ///

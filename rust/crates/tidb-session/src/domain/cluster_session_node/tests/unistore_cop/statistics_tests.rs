@@ -2502,11 +2502,7 @@ fn analyze_results_save_stats_meta_as_go() {
     let save = |table_id: i64, snapshot: u64, row_count: u64, base_count: i64, mv: bool, analyze_snapshot: bool| {
         let stats = ClusterTableStats {
             table_id,
-            version: 0,
             snapshot,
-            last_analyze_version: 0,
-            last_stats_hist_version: 0,
-            modify_count: 0,
             row_count,
             columns: Vec::new(),
             indexes: Vec::new(),

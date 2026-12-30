@@ -662,6 +662,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         env.session.enable_tmp_storage_on_oom = tmp_storage_on_oom;
         env.session.mem_quota = mem_quota;
         env.session.enable_paging = enabled("tidb_enable_paging", true);
+        let paging_size = |name: &str, default: i64| {
+            let value = self.session_vars().system_value(name).unwrap_or_default();
+            tidb_variable::varsutil::tidb_opt_positive_int32(&value, default) as u64
+        };
+        env.session.min_paging_size =
+            paging_size(tidb_vardef::tidb_vars::TIDB_MIN_PAGING_SIZE, tidb_vardef::defaults::DEF_MIN_PAGING_SIZE);
+        env.session.max_paging_size =
+            paging_size(tidb_vardef::tidb_vars::TIDB_MAX_PAGING_SIZE, tidb_vardef::defaults::DEF_MAX_PAGING_SIZE);
         env.session.use_hash_join_v2 = self
             .session_vars()
             .system_value(tidb_vardef::tidb_vars::TIDB_HASH_JOIN_VERSION)

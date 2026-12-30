@@ -7498,6 +7498,49 @@ fn statement_context_answers_executor_session_vars() {
     );
 }
 
+/// Go `TestConcurrencyVariables`, and `TestNewSessionVars`' worker counts and
+/// batch sizes: a count left unset follows `tidb_executor_concurrency`.
+#[test]
+fn test_concurrency_variables() {
+    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+    use tidb_vardef::defaults::*;
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2283)).expect("session opens");
+    let context = |tk: &Session| tk.statement_context_of(false, false, true, true);
+    let executor = usize::try_from(DEF_EXECUTOR_CONCURRENCY).unwrap();
+    let shuffle = |tk: &Session| {
+        let options = context(tk).optimizer_cost_env().session.shuffle_options;
+        (options.window_concurrency, options.merge_join_concurrency, options.stream_agg_concurrency)
+    };
+    let ctx = context(&tk);
+    assert_eq!(ctx.executor_concurrency(), executor);
+    assert_eq!(ctx.index_lookup_concurrency(), executor);
+    assert_eq!(ctx.index_lookup_join_concurrency(), executor);
+    assert_eq!(ctx.projection_concurrency(), executor);
+    assert_eq!(ctx.hashagg_concurrency(), (executor, executor));
+    assert_eq!(ctx.optimizer_cost_env().session.hash_join_concurrency, DEF_EXECUTOR_CONCURRENCY as f64);
+    assert_eq!(ctx.optimizer_cost_env().session.union_concurrency, DEF_EXECUTOR_CONCURRENCY as f64);
+    assert_eq!(ctx.dist_sql_scan_concurrency(), DEF_DIST_SQL_SCAN_CONCURRENCY as u64);
+    assert_eq!(ctx.index_join_batch_size(), DEF_INDEX_JOIN_BATCH_SIZE as usize);
+    assert_eq!(ctx.index_lookup_size(), DEF_INDEX_LOOKUP_SIZE as usize);
+    assert_eq!(
+        shuffle(&tk),
+        (executor, DEF_TIDB_MERGE_JOIN_CONCURRENCY as usize, DEF_TIDB_STREAM_AGG_CONCURRENCY as usize)
+    );
+
+    rows(&mut tk, "set tidb_window_concurrency = 2");
+    rows(&mut tk, "set tidb_merge_join_concurrency = 2");
+    rows(&mut tk, "set tidb_streamagg_concurrency = 2");
+    assert_eq!(shuffle(&tk), (2, 2, 2));
+
+    let raised = executor + 1;
+    rows(&mut tk, &format!("set tidb_executor_concurrency = {raised}"));
+    let ctx = context(&tk);
+    assert_eq!(ctx.index_lookup_concurrency(), raised);
+    assert_eq!(ctx.index_lookup_join_concurrency(), raised);
+    assert_eq!(ctx.optimizer_cost_env().session.hash_join_concurrency, raised as f64);
+    assert_eq!(shuffle(&tk), (2, 2, 2));
+}
 
 /// Go `TestLoadDataMissingDefaults` (9919555d3a5): a field missing from a
 /// LOAD DATA row takes its column's default (a constant, an expression
