@@ -85,10 +85,7 @@ impl NodeDdlSessionPool {
         opener: tidb_store_driver_txn::transaction::TikvStorage<S>,
         timeout: std::time::Duration,
     ) -> Result<Arc<Self>, String> {
-        let lease = tidb_domain_core::node_config::parse_file_schema_lease(
-            &tidb_config::config_tree::config::get_global_config().lease,
-        ).map_err(|error| error.to_string())?;
-        let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone()));
+        let (lease, row_ids) = configured_lease_and_row_ids(&opener)?;
         Self::for_store_with_mode(
             opener, timeout, row_ids, false,
             lease, true, &|_| false,
@@ -104,10 +101,7 @@ impl NodeDdlSessionPool {
         opener: tidb_store_driver_txn::transaction::TikvStorage<S>,
         timeout: std::time::Duration,
     ) -> Result<Arc<Self>, String> {
-        let lease = tidb_domain_core::node_config::parse_file_schema_lease(
-            &tidb_config::config_tree::config::get_global_config().lease,
-        ).map_err(|error| error.to_string())?;
-        let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone()));
+        let (lease, row_ids) = configured_lease_and_row_ids(&opener)?;
         let system_db_filter = |db: &tidb_model::db::DBInfo| !tidb_metadef::db::is_system_db(db.name.lowercase());
         Self::for_store_with_mode(opener, timeout, row_ids, false, lease, false, &system_db_filter)
     }
@@ -188,10 +182,36 @@ impl NodeDdlSessionPool {
         ))));
     }
 
+    fn running_domain(&self) -> Result<Arc<Domain>, MysqlError> {
+        self.domain
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))
+    }
+
+    /// A system session with the DDL's settings.
+    fn open_ddl_session(&self) -> Result<crate::Session, MysqlError> {
+        let mut session = self.running_domain()?.open_system_session()?;
+        set_up_ddl_session(&mut session);
+        Ok(session)
+    }
+
     /// The domain [`Self::for_bootstrap`] built and owns.
     pub(crate) fn store_domain(&self) -> Option<Arc<Domain>> {
         self.store_domain.as_ref().map(|owned| Arc::clone(&owned.domain))
     }
+}
+
+/// The configured schema lease, and the row-id allocators of `opener`'s store.
+fn configured_lease_and_row_ids<S: tidb_store_driver_txn::transaction::StoreClient>(
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
+) -> Result<(std::time::Duration, Arc<dyn tidb_table::table_from_meta::TableAutoIds>), String> {
+    let lease = tidb_domain_core::node_config::parse_file_schema_lease(
+        &tidb_config::config_tree::config::get_global_config().lease,
+    )
+    .map_err(|error| error.to_string())?;
+    let row_ids = tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone());
+    Ok((lease, Arc::new(row_ids)))
 }
 
 /// Go `mustExecute` for one bootstrap DDL statement, on `domain`'s DDL.
@@ -378,22 +398,12 @@ impl DdlSessionPool for NodeDdlSessionPool {
 
     /// A fresh system session of the node under the DDL's request source.
     fn get(&self) -> Result<Box<dyn tidb_ddl_build::session_pool::DdlSysSession>, MysqlError> {
-        let domain = self
-            .domain
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
-        let mut session = domain.open_system_session()?;
-        set_up_ddl_session(&mut session);
+        let session = self.open_ddl_session()?;
         Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
     }
 
     fn current_version(&self) -> Result<u64, MysqlError> {
-        let domain = self
-            .domain
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
+        let domain = self.running_domain()?;
         domain.transactions.store().get_oracle().get_timestamp().map_err(MysqlError::unknown)
     }
 
@@ -413,11 +423,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
     }
 
     fn tiflash_store_count(&self) -> Result<u64, MysqlError> {
-        let domain = self
-            .domain
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
+        let domain = self.running_domain()?;
         domain
             .ddl
             .tiflash_store_count()
@@ -430,13 +436,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
     }
 
     fn open_sql_session(&self) -> Result<tidb_ddl_session::DdlSession, MysqlError> {
-        let domain = self
-            .domain
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
-        let mut session = domain.open_system_session()?;
-        set_up_ddl_session(&mut session);
+        let session = self.open_ddl_session()?;
         Ok(ddl_session(session))
     }
 
@@ -445,11 +445,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
         start_ts: u64,
         buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
     ) -> Result<tidb_ddl_session::DdlSession, MysqlError> {
-        let domain = self
-            .domain
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
+        let domain = self.running_domain()?;
         let transactions: Arc<dyn ClusterTransactions> = Arc::new(StepTransactions {
             inner: Arc::clone(&domain.transactions),
             start_ts,

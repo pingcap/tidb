@@ -791,13 +791,26 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// Go `oracle.GetLowResolutionTimestampAsync`: the oracle's cached last
     /// timestamp, refreshed every `tidb_low_resolution_tso_update_interval`.
     pub fn get_low_resolution_timestamp_async(&self) -> StoreTimestampFuture {
+        self.timestamp_future(|oracle, option| oracle.get_low_resolution_timestamp_async(option))
+    }
+
+    /// A request of the store's oracle in the global transaction scope. It is
+    /// handed to the TSO dispatcher here, whose locks may park a goroutine:
+    /// it holds no runtime guard.
+    fn timestamp_future(
+        &self,
+        request: impl FnOnce(
+            &dyn tikv_client::oracle::Oracle,
+            &tikv_client::oracle::OracleOption,
+        ) -> Box<dyn tikv_client::oracle::TimestampFuture>,
+    ) -> StoreTimestampFuture {
         let option = tikv_client::oracle::OracleOption {
             txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
         StoreTimestampFuture {
             runtime: Arc::clone(&self.runtime),
             future: tikv_client::transaction::in_runtime_unless_goroutine(&self.runtime, || {
-                self.store.get_oracle().get_low_resolution_timestamp_async(&option)
+                request(&*self.store.get_oracle(), &option)
             }),
         }
     }
@@ -816,17 +829,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// oracle.GlobalTxnScope})`: a timestamp request dispatched now on the
     /// store's oracle, waited for by [`StoreTimestampFuture::wait`].
     pub fn get_timestamp_async(&self) -> StoreTimestampFuture {
-        let option = tikv_client::oracle::OracleOption {
-            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
-        };
-        // The request is handed to the TSO dispatcher here, whose locks may
-        // park a goroutine: it holds no runtime guard.
-        StoreTimestampFuture {
-            runtime: Arc::clone(&self.runtime),
-            future: tikv_client::transaction::in_runtime_unless_goroutine(&self.runtime, || {
-                self.store.get_oracle().get_timestamp_async(&option)
-            }),
-        }
+        self.timestamp_future(|oracle, option| oracle.get_timestamp_async(option))
     }
 
     /// Go `KVStore.GetLockResolver().Resolving()`: the locks this store's

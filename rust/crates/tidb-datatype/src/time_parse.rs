@@ -277,6 +277,15 @@ pub fn adjust_year(year: i64, adjust_zero: bool) -> Result<i64, TimeError> {
     Ok(converted.value)
 }
 
+/// Go `adjustYear`: MySQL's two-digit year window.
+pub(crate) const fn adjust_two_digit_year(year: i64) -> i64 {
+    match year {
+        0..=69 => 2000 + year,
+        70..=99 => 1900 + year,
+        _ => year,
+    }
+}
+
 pub(crate) fn adjust_year_with_event(year: i64, adjust_zero: bool) -> Converted<i64> {
     if year == 0 && !adjust_zero {
         return Converted {
@@ -284,11 +293,7 @@ pub(crate) fn adjust_year_with_event(year: i64, adjust_zero: bool) -> Converted<
             event: None,
         };
     }
-    let adjusted = match year {
-        0..=69 => 2000 + year,
-        70..=99 => 1900 + year,
-        _ => year,
-    };
+    let adjusted = adjust_two_digit_year(year);
     let value = if adjusted < 0 {
         0
     } else {
@@ -920,7 +925,7 @@ fn parse_datetime_fields<'a, TZ: TimeZone>(
     if !is_float && parts[0].len() <= 2 {
         let all_zero = fields.iter().all(|field| *field == 0) && fraction.is_empty();
         if !all_zero {
-            fields[0] = adjust_two_digit_year(fields[0]);
+            fields[0] = adjust_two_digit_year(i64::from(fields[0])) as i32;
         }
     }
 
@@ -1101,7 +1106,7 @@ fn parse_compact(input: &[u8], fields: &mut [i32; 6]) -> Result<(), TimeError> {
         offset += width;
     }
     if !matches!(input.len(), 8 | 14) {
-        fields[0] = adjust_two_digit_year(fields[0]);
+        fields[0] = adjust_two_digit_year(i64::from(fields[0])) as i32;
     }
     Ok(())
 }
@@ -1139,14 +1144,6 @@ fn checked_core(fields: [i32; 6], microsecond: i64) -> Result<CoreTime, TimeErro
         0,
     )
     .map(Time::core_time)
-}
-
-const fn adjust_two_digit_year(year: i32) -> i32 {
-    match year {
-        0..=69 => 2000 + year,
-        70..=99 => 1900 + year,
-        _ => year,
-    }
 }
 
 /// Parses TiDB's numeric datetime representation.

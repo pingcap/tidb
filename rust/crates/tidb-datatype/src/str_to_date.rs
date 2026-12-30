@@ -284,16 +284,9 @@ fn parse_year<'a>(
     limit: usize,
 ) -> Result<&'a [u8], TimeError> {
     let (year, digits, remaining) = parse_digits_with_len(input, limit)?;
-    parsed.year = if digits <= 2 { adjust_year(year) } else { year } as i32;
+    let year = i64::from(year);
+    parsed.year = if digits <= 2 { crate::time_parse::adjust_two_digit_year(year) } else { year } as i32;
     Ok(remaining)
-}
-
-fn adjust_year(year: u32) -> u32 {
-    match year {
-        0..=69 => 2000 + year,
-        70..=99 => 1900 + year,
-        _ => year,
-    }
 }
 
 fn parse_compound_time<'a>(

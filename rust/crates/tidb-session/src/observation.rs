@@ -1173,7 +1173,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            observation.cop_stats.merge_owned_commit_details(commit_details);
+            observation.cop_stats.merge_exec_details(commit_details);
         }
         if let Some(details) = self.statement_kv_context.take_lock_details() {
             // Go `StmtCtx.MergeLockKeysExecDetails` and

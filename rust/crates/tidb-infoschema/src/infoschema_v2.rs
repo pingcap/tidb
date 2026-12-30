@@ -757,17 +757,6 @@ impl InfoSchemaV2 {
         }
         self.keep_alive();
         let item = self.table_item_by_id(id)?;
-        if is_special_db(item.db_name.lowercase()) {
-            return self
-                .data
-                .indexes
-                .read()
-                .unwrap()
-                .specials
-                .get(item.db_name.lowercase())
-                .and_then(|(_, tables)| tables.get(item.table_name.lowercase()))
-                .cloned();
-        }
         self.table_for_item(&item, refill.unwrap_or(false)).ok()
     }
     /// The table an item names, by its id (Go `TableByID` reads by id, so

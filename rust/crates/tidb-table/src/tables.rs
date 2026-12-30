@@ -4238,7 +4238,10 @@ pub fn hypo_table(
     database: &str,
     table: &TableCommon,
 ) -> Option<TableCommon> {
-    let (info, _) = hypo.table_info_for(database, &table.read_meta());
+    hypo_table_from(hypo.get_hypo_index_table_info(database, &table.read_meta()).0)
+}
+
+fn hypo_table_from(info: Option<tidb_model::TableInfo>) -> Option<TableCommon> {
     crate::table_from_meta::table_from_meta(&info?, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
 }
 
@@ -4252,10 +4255,8 @@ pub fn hypo_kv_indexes(
     database: &str,
     table: &TableCommon,
 ) -> Vec<Index> {
-    let (info, indexes) = hypo.table_info_for(database, &table.read_meta());
-    let hypo_table = info.and_then(|info| {
-        crate::table_from_meta::table_from_meta(&info, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
-    });
+    let (info, indexes) = hypo.get_hypo_index_table_info(database, &table.read_meta());
+    let hypo_table = hypo_table_from(info);
     let columns = hypo_table.as_ref().unwrap_or(table).deletable_cols();
     indexes
         .into_iter()

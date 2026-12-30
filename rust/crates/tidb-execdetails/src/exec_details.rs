@@ -327,22 +327,9 @@ impl StatementDetails {
 }
 
 impl SyncExecDetails {
-    /// Go `MergeExecDetails`.
-    pub fn merge_exec_details(&self, commit_details: Option<&CommitDetails>) {
-        let Some(commit_details) = commit_details else {
-            return;
-        };
-        let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.current_mut();
-        match &mut inner.exec_details.commit_detail {
-            Some(existing) => existing.merge(commit_details),
-            None => inner.exec_details.commit_detail = Some(commit_details.clone()),
-        }
-    }
-
-    /// [`Self::merge_exec_details`] of details the caller hands over: the
-    /// first is kept as it is, as Go keeps its pointer, not copied.
-    pub fn merge_owned_commit_details(&self, commit_details: CommitDetails) {
+    /// Go `MergeExecDetails`: the first details are kept as they are, as Go
+    /// keeps its pointer, not copied.
+    pub fn merge_exec_details(&self, commit_details: CommitDetails) {
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
         let inner = guard.current_mut();
         match &mut inner.exec_details.commit_detail {

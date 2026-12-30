@@ -420,7 +420,7 @@ impl IndexLookUpExecutor {
                     .hypo_indexes()
                     .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
                 let database = is.physical_kv_table_database_by_id(scan.physical_table_id).unwrap_or_default();
-                let (hypo_info, indexes) = hypo.table_info_for(&database, &table_meta.read());
+                let (hypo_info, indexes) = hypo.get_hypo_index_table_info(&database, &table_meta.read());
                 let index = indexes
                     .into_iter()
                     .find(|index| index.id == scan.index_id)

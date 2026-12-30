@@ -699,7 +699,7 @@ impl crate::table_source::TableSource for PlannerCatalog {
         let Some(info) = self.find_table(db_name, table_name).and_then(|table| table.table_info.clone()) else {
             return Vec::new();
         };
-        let (_, indexes) = hypo.table_info_for(db_name, &info.read());
+        let (_, indexes) = hypo.get_hypo_index_table_info(db_name, &info.read());
         indexes.into_iter().map(tidb_model::GoShared::new).collect()
     }
 
@@ -710,7 +710,7 @@ impl crate::table_source::TableSource for PlannerCatalog {
     ) -> Option<crate::table_source::SourceTable> {
         let hypo = self.hypo_indexes.as_deref()?;
         let info = table.table_info.as_ref()?;
-        let (hypo_info, _) = hypo.table_info_for(db_name, &info.read());
+        let (hypo_info, _) = hypo.get_hypo_index_table_info(db_name, &info.read());
         let common = tidb_table::table_from_meta::table_from_meta(
             &hypo_info?,
             &tidb_table::table_from_meta::AutoIdSource::Unavailable,

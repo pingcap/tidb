@@ -628,35 +628,12 @@ impl Wake for ThreadWake {
     }
 }
 
-fn park_on<F: Future>(mut future: Pin<&mut F>) -> F::Output {
-    thread_local! {
-        static WAKER: Waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
-    }
-    WAKER.with(|waker| {
-        let mut cx = Context::from_waker(waker);
-        loop {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                return output;
-            }
-            // unpark keeps a permit if the wake raced the poll.
-            std::thread::park();
-        }
-    })
+fn park_on<F: Future>(future: Pin<&mut F>) -> F::Output {
+    park_on_until(future, None).expect("a wait without a deadline ends with its output")
 }
 
-/// Waits for `future` as [`block_on`] does, giving up at `deadline`: `None`
-/// when it passed first.
-pub fn block_on_until<F: Future>(future: F, deadline: std::time::Instant) -> Option<F::Output> {
-    let mut future = std::pin::pin!(future);
-    if is_goroutine() {
-        return block_on(async {
-            tokio::select! {
-                biased;
-                output = future => Some(output),
-                () = WorkerSleep::until(deadline) => None,
-            }
-        });
-    }
+/// [`park_on`], giving up at `deadline`.
+fn park_on_until<F: Future>(mut future: Pin<&mut F>, deadline: Option<std::time::Instant>) -> Option<F::Output> {
     thread_local! {
         static WAKER: Waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
     }
@@ -666,6 +643,10 @@ pub fn block_on_until<F: Future>(future: F, deadline: std::time::Instant) -> Opt
             if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
                 return Some(output);
             }
+            let Some(deadline) = deadline else {
+                std::thread::park();
+                continue;
+            };
             let now = std::time::Instant::now();
             if now >= deadline {
                 return None;
@@ -673,6 +654,22 @@ pub fn block_on_until<F: Future>(future: F, deadline: std::time::Instant) -> Opt
             std::thread::park_timeout(deadline - now);
         }
     })
+}
+
+/// Waits for `future` as [`block_on`] does, giving up at `deadline`: `None`
+/// when it passed first.
+pub fn block_on_until<F: Future>(future: F, deadline: std::time::Instant) -> Option<F::Output> {
+    let future = std::pin::pin!(future);
+    if is_goroutine() {
+        return block_on(async {
+            tokio::select! {
+                biased;
+                output = future => Some(output),
+                () = WorkerSleep::until(deadline) => None,
+            }
+        });
+    }
+    park_on_until(future, Some(deadline))
 }
 
 /// Go's `time.NewTimer(wait).C`. The first poll picks a worker's timer
@@ -3491,12 +3488,22 @@ where
 {
     assert!(is_goroutine(), "spawn_local outside a goroutine");
     let (job, handle) = with_result(f);
-    let task = task(job, stack_bytes, Location::caller())?;
+    push_local(job, stack_bytes, Location::caller())?;
+    Ok(handle)
+}
+
+/// Starts `job` on the caller's worker.
+fn push_local(
+    job: impl FnOnce() + 'static,
+    stack_bytes: usize,
+    caller: &'static Location<'static>,
+) -> std::io::Result<()> {
+    let task = task(job, stack_bytes, caller)?;
     SCHED.with(|sched| {
         let sched = sched.get().expect("a goroutine runs on a worker");
         sched.push(G::new(task, priority() as u8, sched));
     });
-    Ok(handle)
+    Ok(())
 }
 
 /// [`spawn_local`] for a goroutine nobody joins: no result slot. A panic
@@ -3510,12 +3517,7 @@ where
     let job = move || {
         let _ = catch_unwind(AssertUnwindSafe(f));
     };
-    let task = task(job, stack_bytes, Location::caller())?;
-    SCHED.with(|sched| {
-        let sched = sched.get().expect("a goroutine runs on a worker");
-        sched.push(G::new(task, priority() as u8, sched));
-    });
-    Ok(())
+    push_local(job, stack_bytes, Location::caller())
 }
 
 #[cfg(test)]
