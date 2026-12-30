@@ -467,6 +467,8 @@ type StatementContext struct {
 	UseDynamicPruneMode bool
 	// ColRefFromPlan mark the column ref used by assignment in update statement.
 	ColRefFromUpdatePlan intset.FastIntSet
+	// SkipAlternativeLogicalPlans prevents re-evaluating unsafe expressions during plan rebuilds.
+	SkipAlternativeLogicalPlans bool
 	// AlternativeLogicalPlanDecorrelatedApply indicates whether the current logical
 	// optimization round decorrelated at least one Apply into Join.
 	AlternativeLogicalPlanDecorrelatedApply bool
@@ -665,6 +667,7 @@ const (
 // ResetAlternativeLogicalPlanSignals clears the statement-local signals used by the
 // alternative logical plan feature.
 func (sc *StatementContext) ResetAlternativeLogicalPlanSignals() {
+	sc.SkipAlternativeLogicalPlans = false
 	sc.AlternativeLogicalPlanDecorrelatedApply = false
 	sc.AlternativeLogicalPlanSameOrderIndexJoin = false
 	sc.AlternativeLogicalPlanPreferCorrelate = false

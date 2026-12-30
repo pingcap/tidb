@@ -282,3 +282,24 @@ var booleanFunctions = map[string]struct{}{
 	ast.JSONValid:          {},
 	ast.RegexpLike:         {},
 }
+
+// IsFunctionSafeToReuse reports whether a lower-case function name can be reused
+// within one statement before rewriting and constant folding. It classifies only
+// the function itself; callers must also check its arguments.
+func IsFunctionSafeToReuse(name string) bool {
+	if !IsFunctionSupported(name) {
+		return false
+	}
+	if _, ok := mutableEffectsFunctions[name]; ok {
+		return false
+	}
+	if _, ok := unFoldableFunctions[name]; ok {
+		return false
+	}
+	// These stateful functions are not covered by the categories above.
+	switch name {
+	case ast.LastInsertId, ast.GetLock, ast.ReleaseLock, ast.ReleaseAllLocks, ast.IsFreeLock, ast.IsUsedLock:
+		return false
+	}
+	return true
+}

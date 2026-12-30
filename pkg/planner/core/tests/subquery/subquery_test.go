@@ -233,8 +233,8 @@ func TestInSubqueryRewrite(t *testing.T) {
 		tk.MustQuery("show warnings").Check(testkit.Rows())
 		tk.MustExec("set tidb_opt_insubq_to_join_and_agg = 0")
 		tk.MustQuery(query).Check(testkit.Rows("2"))
-		tk.MustQuery("show warnings").Check(testkit.Rows(
-			"Warning 1105 Implicit type or collation conversion on join keys (test.t_outer.id = test.t_inner.a) may make indexes unusable"))
+		// 8.5 does not emit a join-key conversion warning for this plan.
+		tk.MustQuery("show warnings").Check(testkit.Rows())
 		tk.MustExec("set tidb_opt_insubq_to_join_and_agg = default")
 
 		tk.MustExec("delete from t_inner")

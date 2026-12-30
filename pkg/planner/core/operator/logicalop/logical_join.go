@@ -154,10 +154,11 @@ type LogicalJoin struct {
 	FullSchema *expression.Schema
 	FullNames  types.NameSlice
 
-	// PreferCorrelate is set to true when this SemiJoin originated from a non-correlated
-	// IN subquery during the correlate alternative round, indicating that the CorrelateSolver
-	// should convert it back to a correlated Apply with index lookups.
+	// PreferCorrelate marks an IN or NOT IN join for conversion to a correlated Apply.
 	PreferCorrelate bool
+	// CanTreatUnknownAsFalse allows CorrelateSolver to treat an IN result of
+	// UNKNOWN as FALSE when doing so preserves the rows that pass the filter.
+	CanTreatUnknownAsFalse bool
 
 	// EqualCondOutCnt indicates the estimated count of joined rows after evaluating `EqualConditions`.
 	EqualCondOutCnt float64
