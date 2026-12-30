@@ -1125,11 +1125,11 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 
 	var userAttributes []string
 	if s.CommentOrAttributeOption != nil {
-		if s.CommentOrAttributeOption.Type == ast.UserCommentType {
-			userAttributes = append(userAttributes, fmt.Sprintf("\"metadata\": {\"comment\": \"%s\"}", s.CommentOrAttributeOption.Value))
-		} else if s.CommentOrAttributeOption.Type == ast.UserAttributeType {
-			userAttributes = append(userAttributes, fmt.Sprintf("\"metadata\": %s", s.CommentOrAttributeOption.Value))
+		entry, err := buildUserMetadataEntry(s.CommentOrAttributeOption)
+		if err != nil {
+			return err
 		}
+		userAttributes = append(userAttributes, entry)
 	}
 
 	if s.ResourceGroupNameOption != nil {
@@ -2145,11 +2145,11 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 
 		var newAttributes []string
 		if s.CommentOrAttributeOption != nil {
-			if s.CommentOrAttributeOption.Type == ast.UserCommentType {
-				newAttributes = append(newAttributes, fmt.Sprintf(`"metadata": {"comment": "%s"}`, s.CommentOrAttributeOption.Value))
-			} else {
-				newAttributes = append(newAttributes, fmt.Sprintf(`"metadata": %s`, s.CommentOrAttributeOption.Value))
+			entry, err := buildUserMetadataEntry(s.CommentOrAttributeOption)
+			if err != nil {
+				return err
 			}
+			newAttributes = append(newAttributes, entry)
 		}
 		if s.ResourceGroupNameOption != nil {
 			if !vardef.EnableResourceControl.Load() {
@@ -2795,6 +2795,22 @@ func effectiveAuthPlugin(plugin, defaultPlugin string) string {
 		return mysql.AuthNativePassword
 	}
 	return defaultPlugin
+}
+
+// buildUserMetadataEntry turns a COMMENT or ATTRIBUTE option into a JSON
+// key/value fragment `"metadata": {...}` suitable for embedding inside a
+// user_attributes JSON object. The caller composes the surrounding object.
+// A COMMENT is free text, so it has to be encoded as a JSON string, while an
+// ATTRIBUTE is already a JSON object.
+func buildUserMetadataEntry(option *ast.CommentOrAttributeOption) (string, error) {
+	if option.Type != ast.UserCommentType {
+		return fmt.Sprintf(`"metadata": %s`, option.Value), nil
+	}
+	encoded, err := json.Marshal(option.Value)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`"metadata": {"comment": %s}`, encoded), nil
 }
 
 // buildAdditionalPasswordEntry turns the user's current authentication_string
