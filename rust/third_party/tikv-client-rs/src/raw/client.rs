@@ -28,9 +28,10 @@ use crate::request::PlanBuilder;
 use crate::request::TruncateKeyspace;
 use crate::request::{build_keyspace_name, keyspace_from_pd_meta, Keyspace};
 use crate::request::{plan, Collect};
-use crate::request::{CollectError, CollectSingle, ResponseWithShard};
+use crate::request::plan::{DefaultProcessor, Merge, Process};
+use crate::request::{CollectError, CollectSingle, ResponseWithShard, Shardable};
 use crate::retry::{RetryBackoffer, BO_REGION_MISS, BO_TIKV_RPC};
-use crate::store::{HasRegionError, RegionStore};
+use crate::store::{HasKeyErrors, HasRegionError, HasRegionErrors, RegionStore};
 use crate::Backoff;
 use crate::BoundRange;
 use crate::ColumnFamily;
@@ -461,6 +462,68 @@ impl<PdC: PdClient> Client<PdC> {
             .max_execution_duration(RAW_MAX_WRITE_EXECUTION_DURATION)
     }
 
+    /// client-go `sendReq`: sends a request about one key to its region.
+    async fn send_req<Req>(
+        &self,
+        request: PlanBuilder<PdC, Dispatch<Req>, NoTarget>,
+    ) -> Result<Req::Response>
+    where
+        Req: KvRequest + Shardable,
+        Req::Response: Clone + Sync + HasKeyErrors + HasRegionErrors + HasRegionError,
+        CollectSingle: Merge<Req::Response, Out = Req::Response>,
+    {
+        request
+            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
+            .merge(CollectSingle)
+            .extract_error()
+            .plan()
+            .execute()
+            .await
+            .map_err(normalize_raw_error)
+    }
+
+    /// client-go `sendBatchReq`: sends a write of many keys to their regions.
+    async fn send_batch_req<Req>(&self, request: Req) -> Result<()>
+    where
+        Req: KvRequest + Shardable,
+        Req::Response: HasKeyErrors + HasRegionError,
+    {
+        self.max_execution_plan(request)
+            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
+            .extract_error()
+            .plan()
+            .execute()
+            .await
+            .map_err(normalize_raw_error)
+            .map(drop)
+    }
+
+    /// client-go `sendReq` for a range: sends `request` to the region its
+    /// range starts in, and answers the response with that region's end.
+    async fn send_range_req<Req>(
+        &self,
+        request: PlanBuilder<PdC, Dispatch<Req>, NoTarget>,
+    ) -> Result<(Req::Response, Vec<u8>)>
+    where
+        Req: KvRequest + Shardable<Shard = (Vec<u8>, Vec<u8>)>,
+        Req::Response: Clone + Sync + HasKeyErrors + HasRegionError,
+    {
+        let mut responses = request
+            .preserve_shard()
+            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
+            .one_region(false)
+            .merge(CollectError)
+            .plan()
+            .execute()
+            .await
+            .map_err(normalize_raw_error)?;
+        let ResponseWithShard(response, (_, end_key)) = responses
+            .pop()
+            .expect("a non-empty RawKV range has one boundary-region response");
+        debug_assert!(responses.is_empty());
+        Ok((response, end_key))
+    }
+
     /// Create a new 'get' request.
     ///
     /// Once resolved this request will result in the fetching of the value associated with the
@@ -483,14 +546,7 @@ impl<PdC: PdClient> Client<PdC> {
         let _metric = RawKvMetricTimer::command("get");
         let key = key.into().encode_keyspace(self.keyspace, KeyMode::Raw);
         let request = new_raw_get_request(key, self.cf.clone());
-        let plan = self
-            .plan(request)
-            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
-            .merge(CollectSingle)
-            .extract_error()
-            .post_process_default()
-            .plan();
-        plan.execute().await.map_err(normalize_raw_error)
+        DefaultProcessor.process(self.send_req(self.plan(request)).await)
     }
 
     /// Create a new 'batch get' request.
@@ -519,24 +575,12 @@ impl<PdC: PdClient> Client<PdC> {
         &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
     ) -> Result<Vec<Option<Value>>> {
-        let _metric = RawKvMetricTimer::command("batch_get");
         let keys = keys.into_iter().map(Into::into).collect::<Vec<Key>>();
-        let request_keys = keys
-            .iter()
-            .cloned()
-            .map(|key| key.encode_keyspace(self.keyspace, KeyMode::Raw));
-        let request = new_raw_batch_get_request(request_keys, self.cf.clone());
-        let plan = self
-            .max_execution_plan(request)
-            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
-            .merge(Collect)
-            .plan();
-        let values = plan
-            .execute()
-            .await
-            .map_err(normalize_raw_error)?
+        let values = self
+            .batch_get_pairs(keys.iter().cloned())
+            .await?
             .into_iter()
-            .map(|pair: KvPair| (pair.key().clone(), pair.value().clone()))
+            .map(|KvPair(key, value)| (key, value))
             .collect::<HashMap<_, _>>();
         Ok(keys
             .into_iter()
@@ -589,14 +633,7 @@ impl<PdC: PdClient> Client<PdC> {
         crate::stats::observe_rawkv_size("key", key.len());
         let key = key.encode_keyspace(self.keyspace, KeyMode::Raw);
         let request = new_raw_get_key_ttl_request(key, self.cf.clone());
-        let plan = self
-            .plan(request)
-            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
-            .merge(CollectSingle)
-            .extract_error()
-            .post_process_default()
-            .plan();
-        plan.execute().await.map_err(normalize_raw_error)
+        DefaultProcessor.process(self.send_req(self.plan(request)).await)
     }
 
     /// Create a new 'put' request.
@@ -632,14 +669,7 @@ impl<PdC: PdClient> Client<PdC> {
         crate::stats::observe_rawkv_size("value", value.len());
         let key = key.encode_keyspace(self.keyspace, KeyMode::Raw);
         let request = new_raw_put_request(key, value, self.cf.clone(), ttl_secs, self.atomic);
-        let plan = self
-            .plan(request)
-            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
-            .merge(CollectSingle)
-            .extract_error()
-            .plan();
-        plan.execute().await.map_err(normalize_raw_error)?;
-        Ok(())
+        self.send_req(self.plan(request)).await.map(drop)
     }
 
     /// Create a new 'batch put' request.
@@ -725,13 +755,7 @@ impl<PdC: PdClient> Client<PdC> {
             self.cf.clone(),
             self.atomic,
         );
-        let plan = self
-            .max_execution_plan(request)
-            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
-            .extract_error()
-            .plan();
-        plan.execute().await.map_err(normalize_raw_error)?;
-        Ok(())
+        self.send_batch_req(request).await
     }
 
     /// Create a new 'delete' request.
@@ -755,14 +779,7 @@ impl<PdC: PdClient> Client<PdC> {
         let _metric = RawKvMetricTimer::command("delete");
         let key = key.into().encode_keyspace(self.keyspace, KeyMode::Raw);
         let request = new_raw_delete_request(key, self.cf.clone(), self.atomic);
-        let plan = self
-            .max_execution_plan(request)
-            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
-            .merge(CollectSingle)
-            .extract_error()
-            .plan();
-        plan.execute().await.map_err(normalize_raw_error)?;
-        Ok(())
+        self.send_req(self.max_execution_plan(request)).await.map(drop)
     }
 
     /// Create a new 'batch delete' request.
@@ -788,13 +805,7 @@ impl<PdC: PdClient> Client<PdC> {
             .into_iter()
             .map(|k| k.into().encode_keyspace(self.keyspace, KeyMode::Raw));
         let request = new_raw_batch_delete_request(keys, self.cf.clone(), self.atomic);
-        let plan = self
-            .max_execution_plan(request)
-            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
-            .extract_error()
-            .plan();
-        plan.execute().await.map_err(normalize_raw_error)?;
-        Ok(())
+        self.send_batch_req(request).await
     }
 
     /// Create a new 'delete range' request.
@@ -844,20 +855,7 @@ impl<PdC: PdClient> Client<PdC> {
                 (start_key.clone(), end_key.clone()).into(),
                 self.cf.clone(),
             );
-            let mut responses = self
-                .max_execution_plan(request)
-                .preserve_shard()
-                .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
-                .one_region(false)
-                .merge(CollectError)
-                .plan()
-                .execute()
-                .await
-                .map_err(normalize_raw_error)?;
-            let ResponseWithShard(_, (_, actual_end_key)) = responses
-                .pop()
-                .expect("a non-empty RawKV range has one boundary-region response");
-            debug_assert!(responses.is_empty());
+            let (_, actual_end_key) = self.send_range_req(self.max_execution_plan(request)).await?;
             if actual_end_key.is_empty() {
                 break;
             }
@@ -878,20 +876,7 @@ impl<PdC: PdClient> Client<PdC> {
         let mut checksum = crate::RawChecksum::default();
         while end_key.as_ref().is_none_or(|end| &start_key < end) {
             let request = new_raw_checksum_request((start_key.clone(), end_key.clone()).into());
-            let mut responses = self
-                .plan(request)
-                .preserve_shard()
-                .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
-                .one_region(false)
-                .merge(CollectError)
-                .plan()
-                .execute()
-                .await
-                .map_err(normalize_raw_error)?;
-            let ResponseWithShard(response, (_, actual_end_key)) = responses
-                .pop()
-                .expect("a non-empty RawKV range has one boundary-region response");
-            debug_assert!(responses.is_empty());
+            let (response, actual_end_key) = self.send_range_req(self.plan(request)).await?;
             checksum.crc64_xor ^= response.checksum;
             checksum.total_kvs += response.total_kvs;
             checksum.total_bytes += response.total_bytes;
@@ -1116,14 +1101,7 @@ impl<PdC: PdClient> Client<PdC> {
             previous_value.into(),
             self.cf.clone(),
         );
-        let plan = self
-            .max_execution_plan(req)
-            .retry_multi_region_with_retry_backoffer(self.retry_backoffer())
-            .merge(CollectSingle)
-            .extract_error()
-            .post_process_default()
-            .plan();
-        plan.execute().await.map_err(normalize_raw_error)
+        DefaultProcessor.process(self.send_req(self.max_execution_plan(req)).await)
     }
 
     pub async fn coprocessor(

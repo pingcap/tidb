@@ -346,10 +346,14 @@ fn set_region_peer(
 
 #[async_trait]
 pub trait Request: Any + Sync + Send + 'static {
+    /// Sends the request over `client`, which forwards it to
+    /// `forwarded_host` (client-go `tikvrpc.Request.ForwardedHost`) unless
+    /// that is empty.
     async fn dispatch(
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
+        forwarded_host: &str,
     ) -> Result<Box<dyn Any>>;
     fn label(&self) -> &'static str;
     /// client-go `tikvrpc.Request.Type`. Each request type's label is a
@@ -623,17 +627,6 @@ pub trait Request: Any + Sync + Send + 'static {
             .map(|request| request.tp)
     }
 
-    /// Dispatch with source `tikvrpc.Request.ForwardedHost` transport
-    /// metadata. Implementations that do not represent a TiKV RPC retain the
-    /// ordinary dispatch behavior by default.
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
-        _forwarded_host: &str,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch(client, timeout).await
-    }
 }
 
 fn request_start_timestamp(request: &dyn Any) -> u64 {
@@ -821,6 +814,20 @@ fn with_forwarded_host<T>(
     Ok(request)
 }
 
+/// Sends `$request` over the unary method `$method` of `$client`.
+macro_rules! send_unary {
+    ($request:expr, $client:expr, $method:ident, $timeout:expr, $forwarded_host:expr) => {{
+        let mut request = with_forwarded_host($request.into_request(), $forwarded_host)?;
+        request.set_timeout($timeout);
+        $client
+            .clone()
+            .$method(request)
+            .await
+            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
+            .map_err(Error::from)
+    }};
+}
+
 macro_rules! impl_request {
     ($name: ident, $fun: ident, $label: literal) => {
         impl_request!($name, $fun, $label, true);
@@ -832,39 +839,13 @@ macro_rules! impl_request {
                 &self,
                 client: &TikvClient<Channel>,
                 timeout: Duration,
-            ) -> Result<Box<dyn Any>> {
-                let mut wire_request = self.clone();
-                if $accepts_context {
-                    fill_context_default_request_origin(&mut wire_request.context);
-                }
-                let mut req = with_forwarded_host(wire_request.into_request(), "")?;
-                req.set_timeout(timeout);
-                client
-                    .clone()
-                    .$fun(req)
-                    .await
-                    .map(|r| Box::new(r.into_inner()) as Box<dyn Any>)
-                    .map_err(Error::from)
-            }
-
-            async fn dispatch_with_forwarded_host(
-                &self,
-                client: &TikvClient<Channel>,
-                timeout: Duration,
                 forwarded_host: &str,
             ) -> Result<Box<dyn Any>> {
                 let mut wire_request = self.clone();
                 if $accepts_context {
                     fill_context_default_request_origin(&mut wire_request.context);
                 }
-                let mut req = with_forwarded_host(wire_request.into_request(), forwarded_host)?;
-                req.set_timeout(timeout);
-                client
-                    .clone()
-                    .$fun(req)
-                    .await
-                    .map(|r| Box::new(r.into_inner()) as Box<dyn Any>)
-                    .map_err(Error::from)
+                send_unary!(wire_request, client, $fun, timeout, forwarded_host)
             }
 
             fn label(&self) -> &'static str {
@@ -1143,31 +1124,9 @@ macro_rules! impl_store_request {
                 &self,
                 client: &TikvClient<Channel>,
                 timeout: Duration,
-            ) -> Result<Box<dyn Any>> {
-                let mut request = with_forwarded_host(self.clone().into_request(), "")?;
-                request.set_timeout(timeout);
-                client
-                    .clone()
-                    .$fun(request)
-                    .await
-                    .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-                    .map_err(Error::from)
-            }
-
-            async fn dispatch_with_forwarded_host(
-                &self,
-                client: &TikvClient<Channel>,
-                timeout: Duration,
                 forwarded_host: &str,
             ) -> Result<Box<dyn Any>> {
-                let mut request = with_forwarded_host(self.clone().into_request(), forwarded_host)?;
-                request.set_timeout(timeout);
-                client
-                    .clone()
-                    .$fun(request)
-                    .await
-                    .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-                    .map_err(Error::from)
+                send_unary!(self.clone(), client, $fun, timeout, forwarded_host)
             }
 
             fn label(&self) -> &'static str {
@@ -1327,6 +1286,7 @@ impl Request for debugpb::GetRegionPropertiesRequest {
         &self,
         _client: &TikvClient<Channel>,
         _timeout: Duration,
+        _forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         Err(Error::StringError(
             "GetRegionProperties requires KvRpcClient's debug service channel".to_owned(),
@@ -1358,6 +1318,7 @@ impl Request for tikvpb::BatchCommandsEmptyRequest {
         &self,
         _client: &TikvClient<Channel>,
         _timeout: Duration,
+        _forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         Ok(Box::new(tikvpb::BatchCommandsEmptyResponse::default()))
     }
@@ -1391,31 +1352,9 @@ impl Request for kvrpcpb::CompactRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), "")?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .compact(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), forwarded_host)?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .compact(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
+        send_unary!(self.clone(), client, compact, timeout, forwarded_host)
     }
 
     fn label(&self) -> &'static str {
@@ -1451,31 +1390,9 @@ impl Request for kvrpcpb::StoreSafeTsRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), "")?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .get_store_safe_ts(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), forwarded_host)?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .get_store_safe_ts(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
+        send_unary!(self.clone(), client, get_store_safe_ts, timeout, forwarded_host)
     }
 
     fn label(&self) -> &'static str {
@@ -1528,35 +1445,11 @@ impl Request for coprocessor::Request {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        let mut wire_request = self.clone();
-        fill_context_default_request_origin(&mut wire_request.context);
-        let mut request = with_forwarded_host(wire_request.into_request(), "")?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .coprocessor(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         let mut wire_request = self.clone();
         fill_context_default_request_origin(&mut wire_request.context);
-        let mut request = with_forwarded_host(wire_request.into_request(), forwarded_host)?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .coprocessor(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
+        send_unary!(wire_request, client, coprocessor, timeout, forwarded_host)
     }
 
     fn label(&self) -> &'static str {
@@ -1689,14 +1582,6 @@ impl Request for coprocessor::Request {
 #[async_trait]
 impl Request for CoprocessorStreamRequest {
     async fn dispatch(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch_with_forwarded_host(client, timeout, "").await
-    }
-
-    async fn dispatch_with_forwarded_host(
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
@@ -1844,14 +1729,6 @@ impl Request for BatchCoprocessorStreamRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch_with_forwarded_host(client, timeout, "").await
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         let mut request = with_forwarded_host(self.wire_request().into_request(), forwarded_host)?;
@@ -1990,14 +1867,6 @@ impl Request for MppStreamRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch_with_forwarded_host(client, timeout, "").await
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         let mut request = with_forwarded_host(self.0.clone().into_request(), forwarded_host)?;
@@ -2060,31 +1929,9 @@ impl Request for mpp::DispatchTaskRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), "")?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .dispatch_mpp_task(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        let mut request = with_forwarded_host(self.clone().into_request(), forwarded_host)?;
-        request.set_timeout(timeout);
-        client
-            .clone()
-            .dispatch_mpp_task(request)
-            .await
-            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-            .map_err(Error::from)
+        send_unary!(self.clone(), client, dispatch_mpp_task, timeout, forwarded_host)
     }
 
     fn label(&self) -> &'static str {

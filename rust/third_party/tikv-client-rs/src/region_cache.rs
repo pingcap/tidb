@@ -662,34 +662,29 @@ impl BatchLocateRegionMerger {
         }
     }
 
-    fn append_region(&mut self, loaded_region: RegionWithLeader) {
-        let start_key = loaded_region.region.start_key.as_slice();
-        if start_key.is_empty()
-            || self
-                .last_end_key
-                .as_ref()
-                .is_some_and(|last_end| last_end.as_slice() >= start_key)
-        {
-            self.merged_regions.push(loaded_region);
-            self.record_loaded_end();
-            return;
-        }
+    /// Whether the regions merged so far reach `key`.
+    fn reaches(&self, key: &[u8]) -> bool {
+        self.last_end_key.as_ref().is_some_and(|last_end| last_end.as_slice() >= key)
+    }
 
-        while self.cached_index < self.cached_regions.len() {
-            let cached = &self.cached_regions[self.cached_index];
-            if self
-                .last_end_key
-                .as_ref()
-                .is_some_and(|last_end| last_end.as_slice() >= cached.region.end_key.as_slice())
-            {
-                self.cached_index += 1;
-                continue;
-            }
-            if cached.region.start_key >= loaded_region.region.start_key {
-                break;
-            }
+    /// Merges the next cached region, unless the ones before it cover it.
+    fn append_cached(&mut self) {
+        let cached = &self.cached_regions[self.cached_index];
+        if !self.reaches(&cached.region.end_key) {
             self.merged_regions.push(cached.clone());
-            self.cached_index += 1;
+        }
+        self.cached_index += 1;
+    }
+
+    fn append_region(&mut self, loaded_region: RegionWithLeader) {
+        let start_key = &loaded_region.region.start_key;
+        if !start_key.is_empty() && !self.reaches(start_key) {
+            while let Some(cached) = self.cached_regions.get(self.cached_index) {
+                if !self.reaches(&cached.region.end_key) && cached.region.start_key >= *start_key {
+                    break;
+                }
+                self.append_cached();
+            }
         }
         self.merged_regions.push(loaded_region);
         self.record_loaded_end();
@@ -712,15 +707,7 @@ impl BatchLocateRegionMerger {
 
     fn build(mut self) -> Vec<RegionWithLeader> {
         while self.cached_index < self.cached_regions.len() {
-            let cached = &self.cached_regions[self.cached_index];
-            if !self
-                .last_end_key
-                .as_ref()
-                .is_some_and(|last_end| last_end.as_slice() >= cached.region.end_key.as_slice())
-            {
-                self.merged_regions.push(cached.clone());
-            }
-            self.cached_index += 1;
+            self.append_cached();
         }
         self.merged_regions
     }
@@ -824,12 +811,7 @@ impl StoreResolveState {
 
 impl std::fmt::Display for StoreResolveState {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unresolved => formatter.write_str("unresolved"),
-            Self::Resolved => formatter.write_str("resolved"),
-            Self::NeedCheck => formatter.write_str("needCheck"),
-            Self::Tombstone => formatter.write_str("tombstone"),
-        }
+        formatter.write_str(self.go_name())
     }
 }
 

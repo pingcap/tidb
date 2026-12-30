@@ -170,17 +170,13 @@ impl TxnResponse {
 /// override, so the methods with a default are all forwarded too.
 #[async_trait]
 impl Request for TxnRequest {
-    async fn dispatch(&self, client: &TikvClient<Channel>, timeout: Duration) -> Result<Box<dyn Any>> {
-        self.wire().dispatch(client, timeout).await
-    }
-
-    async fn dispatch_with_forwarded_host(
+    async fn dispatch(
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        self.wire().dispatch_with_forwarded_host(client, timeout, forwarded_host).await
+        self.wire().dispatch(client, timeout, forwarded_host).await
     }
 
     fn label(&self) -> &'static str {

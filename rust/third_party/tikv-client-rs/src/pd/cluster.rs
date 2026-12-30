@@ -246,6 +246,20 @@ impl Cluster {
         self.discovery.service_mode()
     }
 
+    /// Sends `request` to PD's leader. The future owns what it needs, so it
+    /// outlives a reconnect that replaces the cluster.
+    fn send<M>(
+        &self,
+        request: M,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<M::Response>> + Send + 'static
+    where
+        M: PdMessage<Client = RoutedPdClient> + Send + 'static,
+    {
+        let client = self.rpc_client();
+        async move { request.send(&mut client.await?, timeout).await }
+    }
+
     fn rpc_client(&self) -> impl Future<Output = Result<RoutedPdClient>> + Send + 'static {
         let connection = self.connection.clone();
         let regions = self.region_service.clone();
@@ -462,15 +476,10 @@ impl Cluster {
         retry_limit: u64,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::SplitRegionsResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::SplitRegionsRequest);
-            req.split_keys = split_keys;
-            req.retry_limit = retry_limit;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::SplitRegionsRequest);
+        req.split_keys = split_keys;
+        req.retry_limit = retry_limit;
+        self.send(req, timeout)
     }
 
     /// pd-client `GetStore`.
@@ -516,8 +525,8 @@ impl Cluster {
         &self,
         timeout: Duration,
     ) -> impl Future<Output = Result<Timestamp>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
+        let request = pd_request!(self.id, pdpb::GetMinTsRequest);
+        let sent = self.send(request, timeout);
         // Go `getTSOProvider()`: the TSO server while a TSO service
         // discovery exists.
         let classic = self.tso_svc_discovery.is_none();
@@ -528,9 +537,7 @@ impl Cluster {
             if classic {
                 return ordinary.await;
             }
-            let mut client = client.await?;
-            let request = pd_request!(cluster_id, pdpb::GetMinTsRequest);
-            match request.send(&mut client, timeout).await {
+            match sent.await {
                 Err(Error::GrpcAPI(status)) if status.code() == tonic::Code::Unimplemented => {
                     ordinary.await
                 }
@@ -546,30 +553,18 @@ impl Cluster {
         timestamp: u64,
         timeout: Duration,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut request = pd_request!(cluster_id, pdpb::SetExternalTimestampRequest);
-            request.timestamp = timestamp;
-            request.send(&mut client, timeout).await.map(|_| ())
-        }
+        let mut request = pd_request!(self.id, pdpb::SetExternalTimestampRequest);
+        request.timestamp = timestamp;
+        let sent = self.send(request, timeout);
+        async move { sent.await.map(drop) }
     }
 
     pub fn get_external_timestamp(
         &self,
         timeout: Duration,
     ) -> impl Future<Output = Result<u64>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let request = pd_request!(cluster_id, pdpb::GetExternalTimestampRequest);
-            request
-                .send(&mut client, timeout)
-                .await
-                .map(|response: pdpb::GetExternalTimestampResponse| response.timestamp)
-        }
+        let sent = self.send(pd_request!(self.id, pdpb::GetExternalTimestampRequest), timeout);
+        async move { sent.await.map(|response| response.timestamp) }
     }
 
     pub fn update_safepoint(
@@ -577,14 +572,9 @@ impl Cluster {
         safepoint: u64,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::UpdateGcSafePointResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::UpdateGcSafePointRequest);
-            req.safe_point = safepoint;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::UpdateGcSafePointRequest);
+        req.safe_point = safepoint;
+        self.send(req, timeout)
     }
 
     /// PD `UpdateGCSafePointV2`: a keyspace's GC safe point, never lowered.
@@ -594,17 +584,12 @@ impl Cluster {
         safe_point: u64,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::UpdateGcSafePointV2Response>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::UpdateGcSafePointV2Request);
-            req.keyspace = Some(pdpb::update_gc_safe_point_v2_request::Keyspace::KeyspaceId(
-                keyspace_id,
-            ));
-            req.safe_point = safe_point;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::UpdateGcSafePointV2Request);
+        req.keyspace = Some(pdpb::update_gc_safe_point_v2_request::Keyspace::KeyspaceId(
+            keyspace_id,
+        ));
+        req.safe_point = safe_point;
+        self.send(req, timeout)
     }
 
     /// PD `UpdateServiceGCSafePoint`: sets (or, with a zero TTL, removes)
@@ -616,17 +601,12 @@ impl Cluster {
         safe_point: u64,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::UpdateServiceGcSafePointResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
         let service_id = service_id.as_bytes().to_vec();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::UpdateServiceGcSafePointRequest);
-            req.service_id = service_id;
-            req.ttl = ttl;
-            req.safe_point = safe_point;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::UpdateServiceGcSafePointRequest);
+        req.service_id = service_id;
+        req.ttl = ttl;
+        req.safe_point = safe_point;
+        self.send(req, timeout)
     }
 
     /// PD `UpdateServiceSafePointV2`: `update_service_gc_safe_point` for a
@@ -639,19 +619,14 @@ impl Cluster {
         safe_point: u64,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::UpdateServiceSafePointV2Response>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
         let service_id = service_id.as_bytes().to_vec();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::UpdateServiceSafePointV2Request);
-            req.keyspace =
-                Some(pdpb::update_service_safe_point_v2_request::Keyspace::KeyspaceId(keyspace_id));
-            req.service_id = service_id;
-            req.ttl = ttl;
-            req.safe_point = safe_point;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::UpdateServiceSafePointV2Request);
+        req.keyspace =
+            Some(pdpb::update_service_safe_point_v2_request::Keyspace::KeyspaceId(keyspace_id));
+        req.service_id = service_id;
+        req.ttl = ttl;
+        req.safe_point = safe_point;
+        self.send(req, timeout)
     }
 
     pub fn get_gc_state(
@@ -659,15 +634,10 @@ impl Cluster {
         keyspace_id: u32,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::GetGcStateResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::GetGcStateRequest);
-            req.keyspace_scope = Some(keyspace_scope(keyspace_id));
-            req.exclude_gc_barriers = true;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::GetGcStateRequest);
+        req.keyspace_scope = Some(keyspace_scope(keyspace_id));
+        req.exclude_gc_barriers = true;
+        self.send(req, timeout)
     }
 
     pub fn advance_txn_safe_point(
@@ -676,15 +646,10 @@ impl Cluster {
         target: u64,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::AdvanceTxnSafePointResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::AdvanceTxnSafePointRequest);
-            req.keyspace_scope = Some(keyspace_scope(keyspace_id));
-            req.target = target;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::AdvanceTxnSafePointRequest);
+        req.keyspace_scope = Some(keyspace_scope(keyspace_id));
+        req.target = target;
+        self.send(req, timeout)
     }
 
     pub fn advance_gc_safe_point(
@@ -693,15 +658,10 @@ impl Cluster {
         target: u64,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::AdvanceGcSafePointResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::AdvanceGcSafePointRequest);
-            req.keyspace_scope = Some(keyspace_scope(keyspace_id));
-            req.target = target;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::AdvanceGcSafePointRequest);
+        req.keyspace_scope = Some(keyspace_scope(keyspace_id));
+        req.target = target;
+        self.send(req, timeout)
     }
 
     /// pd-client `GCStatesClient.SetGCBarrier`.
@@ -713,17 +673,12 @@ impl Cluster {
         ttl_seconds: i64,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::SetGcBarrierResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::SetGcBarrierRequest);
-            req.keyspace_scope = Some(keyspace_scope(keyspace_id));
-            req.barrier_id = barrier_id;
-            req.barrier_ts = barrier_ts;
-            req.ttl_seconds = ttl_seconds;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::SetGcBarrierRequest);
+        req.keyspace_scope = Some(keyspace_scope(keyspace_id));
+        req.barrier_id = barrier_id;
+        req.barrier_ts = barrier_ts;
+        req.ttl_seconds = ttl_seconds;
+        self.send(req, timeout)
     }
 
     /// pd-client `GCStatesClient.DeleteGCBarrier`.
@@ -733,15 +688,10 @@ impl Cluster {
         barrier_id: String,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::DeleteGcBarrierResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::DeleteGcBarrierRequest);
-            req.keyspace_scope = Some(keyspace_scope(keyspace_id));
-            req.barrier_id = barrier_id;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::DeleteGcBarrierRequest);
+        req.keyspace_scope = Some(keyspace_scope(keyspace_id));
+        req.barrier_id = barrier_id;
+        self.send(req, timeout)
     }
 
     pub fn scatter_regions(
@@ -750,15 +700,10 @@ impl Cluster {
         group: String,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::ScatterRegionResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::ScatterRegionRequest);
-            req.regions_id = region_ids;
-            req.group = group;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::ScatterRegionRequest);
+        req.regions_id = region_ids;
+        req.group = group;
+        self.send(req, timeout)
     }
 
     /// pd-client `ScatterRegion(regionID)`: the legacy one-region scatter,
@@ -769,14 +714,9 @@ impl Cluster {
         region_id: u64,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::ScatterRegionResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::ScatterRegionRequest);
-            req.region_id = region_id;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::ScatterRegionRequest);
+        req.region_id = region_id;
+        self.send(req, timeout)
     }
 
     /// pd-client `ScatterRegions(ids, opt.WithSkipStoreLimit())`.
@@ -785,15 +725,10 @@ impl Cluster {
         region_ids: Vec<u64>,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::ScatterRegionResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::ScatterRegionRequest);
-            req.regions_id = region_ids;
-            req.skip_store_limit = true;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::ScatterRegionRequest);
+        req.regions_id = region_ids;
+        req.skip_store_limit = true;
+        self.send(req, timeout)
     }
 
     pub fn get_operator(
@@ -801,14 +736,9 @@ impl Cluster {
         region_id: u64,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::GetOperatorResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let mut req = pd_request!(cluster_id, pdpb::GetOperatorRequest);
-            req.region_id = region_id;
-            req.send(&mut client, timeout).await
-        }
+        let mut req = pd_request!(self.id, pdpb::GetOperatorRequest);
+        req.region_id = region_id;
+        self.send(req, timeout)
     }
 
     /// PD `GetAllKeyspaces`: up to `limit` keyspaces whose ids are at least
@@ -885,13 +815,8 @@ impl Cluster {
         &self,
         timeout: Duration,
     ) -> impl Future<Output = Result<pdpb::GetMembersResponse>> + Send + 'static {
-        let cluster_id = self.id;
-        let client = self.rpc_client();
-        async move {
-            let mut client = client.await?;
-            let req = pd_request!(cluster_id, pdpb::GetMembersRequest);
-            req.send(&mut client, timeout).await
-        }
+        let req = pd_request!(self.id, pdpb::GetMembersRequest);
+        self.send(req, timeout)
     }
 
     /// pd-client `StoreGlobalConfig`.

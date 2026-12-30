@@ -780,10 +780,10 @@ mod tests {
                                 let request = crate::store::CoprocessorStreamRequest::new(
                                     crate::proto::coprocessor::Request::default(),
                                 );
-                                client.dispatch_with_forwarded_host(&request, host).await
+                                client.send_request(&request, None, None, host).await
                             } else {
                                 let request = kvrpcpb::PrewriteRequest::default();
-                                client.dispatch_with_forwarded_host(&request, host).await
+                                client.send_request(&request, None, None, host).await
                             }
                             .unwrap();
                         }
@@ -820,8 +820,8 @@ mod tests {
                 .await
                 .expect("a connection dials on its first request");
             let error = client
-                .dispatch_with_timeout_and_forwarded_host(
-                    &kvrpcpb::PrewriteRequest::default(),
+                .send_request(
+                    &kvrpcpb::PrewriteRequest::default(), None,
                     Some(Duration::from_secs(1)),
                     "",
                 )
@@ -851,8 +851,10 @@ mod tests {
             vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         );
-        rpc.dispatch_with_forwarded_host(
+        rpc.send_request(
             &crate::proto::kvrpcpb::PrewriteRequest::default(),
+            None,
+            None,
             "store-2",
         )
         .await
@@ -908,7 +910,7 @@ mod tests {
         let metrics_before =
             crate::stats::tikv_store_rpc_samples("CopStream", "765432", "false", "true", source);
         let response = client
-            .dispatch_with_forwarded_host(&request, "store-2")
+            .send_request(&request, None, None, "store-2")
             .await
             .unwrap();
         let mut response = response
@@ -931,13 +933,15 @@ mod tests {
         );
 
         let error = client
-            .dispatch_with_forwarded_host(
+            .send_request(
                 &crate::store::CoprocessorStreamRequest::new(
                     crate::proto::coprocessor::Request::default(),
                 )
                 .with_api_v2_codec(
                     crate::request::ApiV2Codec::new(crate::request::KeyMode::Txn, 7).unwrap(),
                 ),
+                None,
+                None,
                 "store-2",
             )
             .await
@@ -1205,13 +1209,13 @@ mod tests {
             ..Default::default()
         };
         let (first, second) = tokio::join!(
-            other_client.dispatch_with_timeout_and_forwarded_host(
-                &request,
+            other_client.send_request(
+                &request, None,
                 Some(Duration::from_secs(1)),
                 ""
             ),
-            client.dispatch_with_timeout_and_forwarded_host(
-                &request,
+            client.send_request(
+                &request, None,
                 Some(Duration::from_secs(1)),
                 ""
             )
@@ -1231,13 +1235,13 @@ mod tests {
             ..request.clone()
         };
         let (short, long) = tokio::join!(
-            client.dispatch_with_timeout_and_forwarded_host(
-                &independently_timed,
+            client.send_request(
+                &independently_timed, None,
                 Some(Duration::from_millis(1)),
                 ""
             ),
-            client.dispatch_with_timeout_and_forwarded_host(
-                &independently_timed,
+            client.send_request(
+                &independently_timed, None,
                 Some(Duration::from_secs(1)),
                 ""
             )
@@ -1261,23 +1265,23 @@ mod tests {
             ..request.clone()
         };
         let (sync, asynchronous, lite, batch) = tokio::join!(
-            client.dispatch_with_timeout_and_forwarded_host(
-                &request,
+            client.send_request(
+                &request, None,
                 Some(Duration::from_secs(1)),
                 ""
             ),
-            client.dispatch_with_timeout_and_forwarded_host(
-                &async_request,
+            client.send_request(
+                &async_request, None,
                 Some(Duration::from_secs(1)),
                 ""
             ),
-            client.dispatch_with_timeout_and_forwarded_host(
-                &lite_request,
+            client.send_request(
+                &lite_request, None,
                 Some(Duration::from_secs(1)),
                 ""
             ),
-            client.dispatch_with_timeout_and_forwarded_host(
-                &batch_request,
+            client.send_request(
+                &batch_request, None,
                 Some(Duration::from_secs(1)),
                 ""
             )
@@ -1518,8 +1522,10 @@ mod tests {
         // service, so reaching that route produces gRPC Unimplemented rather
         // than failing to encode the deliberately invalid forwarding value.
         let error = client
-            .dispatch_with_forwarded_host(
+            .send_request(
                 &crate::proto::debugpb::GetRegionPropertiesRequest::default(),
+                None,
+                None,
                 "invalid\nmetadata",
             )
             .await
@@ -1585,70 +1591,33 @@ mod tests {
 
 #[async_trait]
 pub trait KvClient {
+    /// [`Self::send_request`] with the client's own deadline, to the store
+    /// itself: what a client without a transport answers with.
     async fn dispatch(&self, req: &dyn Request) -> Result<Box<dyn Any>>;
 
-    /// Dispatch with an optional caller-specific deadline. Generic clients
-    /// retain their existing behavior; concrete RPC clients apply it to both
-    /// unary and batch transports.
-    async fn dispatch_with_timeout(
-        &self,
-        req: &dyn Request,
-        _timeout: Option<Duration>,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch(req).await
-    }
-
-    /// Dispatches through a physical store while asking it to forward to the
-    /// logical target. Generic clients retain direct dispatch by default.
-    async fn dispatch_with_forwarded_host(
-        &self,
-        req: &dyn Request,
-        _forwarded_host: &str,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch(req).await
-    }
-
-    /// Forwarding variant of [`Self::dispatch_with_timeout`].
-    async fn dispatch_with_timeout_and_forwarded_host(
-        &self,
-        req: &dyn Request,
-        timeout: Option<Duration>,
-        forwarded_host: &str,
-    ) -> Result<Box<dyn Any>> {
-        match timeout {
-            Some(_) => self.dispatch_with_timeout(req, timeout).await,
-            None => self.dispatch_with_forwarded_host(req, forwarded_host).await,
-        }
-    }
-
-    /// [`Self::dispatch_with_timeout_and_forwarded_host`] of `req` with the
-    /// resource-control interceptor's `patch` applied to what is sent. A
-    /// client that sends its own copy applies it there; this default copies
-    /// the request once.
-    async fn dispatch_patched(
+    /// client-go `Client.SendRequest`: `req` with the resource-control
+    /// interceptor's `patch` applied to what is sent, under `timeout` (the
+    /// client's own when `None`), through this store to `forwarded_host`
+    /// (empty: to the store itself). A client that sends its own copy applies
+    /// the patch there; this default copies the request once and dispatches it.
+    async fn send_request(
         &self,
         req: &dyn Request,
         patch: Option<&ResourceControlPatch>,
-        timeout: Option<Duration>,
-        forwarded_host: &str,
+        _timeout: Option<Duration>,
+        _forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         let patched = patch.and_then(|patch| {
             let mut owned = req.clone_request()?;
             owned.apply_resource_control_patch(patch);
             Some(owned)
         });
-        match patched {
-            Some(owned) => {
-                self.dispatch_with_timeout_and_forwarded_host(&*owned, timeout, forwarded_host)
-                    .await
-            }
-            None => self.dispatch_with_timeout_and_forwarded_host(req, timeout, forwarded_host).await,
-        }
+        self.dispatch(patched.as_deref().unwrap_or(req)).await
     }
 
     /// client-go `Client.SendRequest` on the caller's goroutine (Part F of
     /// the go-shaped hot path plan). The default waits for
-    /// [`Self::dispatch_patched`] under `ctx`; the TiKV transport queues a
+    /// [`Self::send_request`] under `ctx`; the TiKV transport queues a
     /// batched request and parks on its reply.
     fn send_request_blocking(
         &self,
@@ -1661,7 +1630,7 @@ pub trait KvClient {
     where
         Self: Sync,
     {
-        wait_for(ctx, ctx.scope(self.dispatch_patched(req, patch, timeout, forwarded_host)))
+        wait_for(ctx, ctx.scope(self.send_request(req, patch, timeout, forwarded_host)))
     }
 
     /// Installs the source `ClientEventListener` for this concrete transport.
@@ -2257,31 +2226,9 @@ impl KvRpcClient {
         })
     }
 
-    /// Dispatches a source request through a forwarding store. This is the
-    /// transport counterpart to client-go's `Request.ForwardedHost`; callers
-    /// that own a request wrapper can select a forwarded target without
-    /// mutating the generated protobuf payload.
-    pub(crate) async fn dispatch_with_forwarded_host(
-        &self,
-        request: &dyn Request,
-        forwarded_host: &str,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch_with_timeout_and_forwarded_host(request, None, forwarded_host)
-            .await
-    }
-
-    pub(crate) async fn dispatch_with_timeout_and_forwarded_host(
-        &self,
-        request: &dyn Request,
-        timeout: Option<Duration>,
-        forwarded_host: &str,
-    ) -> Result<Box<dyn Any>> {
-        self.dispatch_patched_inner(request, None, timeout, forwarded_host).await
-    }
-
     /// The dispatch chain with the resource-control `patch` carried to the
     /// copy each transport makes of the request (one copy per send).
-    pub(crate) async fn dispatch_patched_inner(
+    pub(crate) async fn send_request(
         &self,
         request: &dyn Request,
         patch: Option<&ResourceControlPatch>,
@@ -2436,7 +2383,7 @@ impl KvRpcClient {
                 };
                 format!("rpcClient.{method}, region ID: {region_id}, type: {command}").into()
             },
-            self.send_request(request, patch, timeout, forwarded_host),
+            self.send_rpc(request, patch, timeout, forwarded_host),
         )
         .await
     }
@@ -2454,7 +2401,7 @@ impl KvRpcClient {
         let Some(debug_clients) = self.debug_clients.as_ref() else {
             let result = crate::trace::with_grpc_open_tracing(
                 self.open_tracing_enable,
-                request.dispatch(&self.rpc_clients[index], timeout.unwrap_or(self.timeout)),
+                request.dispatch(&self.rpc_clients[index], timeout.unwrap_or(self.timeout), ""),
             )
             .await;
             store_metrics.rpc.observe(
@@ -2509,7 +2456,7 @@ impl KvRpcClient {
         self.set_connection_state(index, GrpcConnectionState::Connecting);
         let mut result = crate::trace::with_grpc_open_tracing(
             self.open_tracing_enable,
-            request.dispatch_with_forwarded_host(&self.rpc_clients[index], timeout, forwarded_host),
+            request.dispatch(&self.rpc_clients[index], timeout, forwarded_host),
         )
         .await
         .map_err(|error| self.wrap_connection_error(error));
@@ -2542,7 +2489,7 @@ impl KvRpcClient {
     // inlined here, each such branch kept its temporaries (128-byte errors,
     // 700-byte batch entries, whole inner futures) as separate slots of this
     // poll function's stack frame, 22 KB that every KV request walked.
-    async fn send_request(
+    async fn send_rpc(
         &self,
         request: &dyn Request,
         patch: Option<&ResourceControlPatch>,
@@ -2564,7 +2511,7 @@ impl KvRpcClient {
             .await;
         }
         // Submit synchronously before any `.await` so the encoded request is
-        // never captured inside `send_request`'s async Future state machine.
+        // never captured inside `send_rpc`'s async Future state machine.
         let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
             return Box::pin(self.send_unpatched_unary_request(
                 request,
@@ -2699,7 +2646,7 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        wait_for(ctx, ctx.scope(self.dispatch_patched_inner(request, patch, timeout, forwarded_host)))
+        wait_for(ctx, ctx.scope(self.send_request(request, patch, timeout, forwarded_host)))
     }
 
     fn connection_pool_is_closed(&self) -> bool {
@@ -2910,48 +2857,17 @@ type BatchReplyDropped = tokio::sync::oneshot::error::RecvError;
 #[async_trait]
 impl KvClient for KvRpcClient {
     async fn dispatch(&self, request: &dyn Request) -> Result<Box<dyn Any>> {
-        self.dispatch_with_forwarded_host(request, "").await
+        KvRpcClient::send_request(self, request, None, None, "").await
     }
 
-    async fn dispatch_with_forwarded_host(
-        &self,
-        request: &dyn Request,
-        forwarded_host: &str,
-    ) -> Result<Box<dyn Any>> {
-        KvRpcClient::dispatch_with_forwarded_host(self, request, forwarded_host).await
-    }
-
-    async fn dispatch_with_timeout(
-        &self,
-        request: &dyn Request,
-        timeout: Option<Duration>,
-    ) -> Result<Box<dyn Any>> {
-        KvRpcClient::dispatch_with_timeout_and_forwarded_host(self, request, timeout, "").await
-    }
-
-    async fn dispatch_with_timeout_and_forwarded_host(
-        &self,
-        request: &dyn Request,
-        timeout: Option<Duration>,
-        forwarded_host: &str,
-    ) -> Result<Box<dyn Any>> {
-        KvRpcClient::dispatch_with_timeout_and_forwarded_host(
-            self,
-            request,
-            timeout,
-            forwarded_host,
-        )
-        .await
-    }
-
-    async fn dispatch_patched(
+    async fn send_request(
         &self,
         request: &dyn Request,
         patch: Option<&ResourceControlPatch>,
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        self.dispatch_patched_inner(request, patch, timeout, forwarded_host).await
+        KvRpcClient::send_request(self, request, patch, timeout, forwarded_host).await
     }
 
     fn send_request_blocking(

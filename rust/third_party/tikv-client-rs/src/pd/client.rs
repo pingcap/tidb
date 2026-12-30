@@ -801,9 +801,11 @@ pub trait PdClient: Send + Sync + 'static {
 async fn request_health_feedback<KvC: KvConnect>(rpc_client: &RpcClient<KvC>, address: &str) -> Result<()> {
     let client = rpc_client.get_conn_pool(address, crate::store::EndpointType::TiKv).await?;
     let response = client
-        .dispatch_with_timeout(
+        .send_request(
             &kvrpcpb::GetHealthFeedbackRequest::default(),
+            None,
             Some(Duration::from_secs(2)),
+            "",
         )
         .await?
         .downcast::<kvrpcpb::GetHealthFeedbackResponse>()
@@ -3436,14 +3438,6 @@ pub mod test {
         impl KvClient for ListenerTrackingKvClient {
             async fn dispatch(&self, req: &dyn Request) -> Result<Box<dyn std::any::Any>> {
                 self.inner.dispatch(req).await
-            }
-
-            async fn dispatch_with_timeout(
-                &self,
-                req: &dyn Request,
-                timeout: Option<Duration>,
-            ) -> Result<Box<dyn std::any::Any>> {
-                self.inner.dispatch_with_timeout(req, timeout).await
             }
 
             fn set_event_listener(&self, _listener: Arc<dyn crate::store::ClientEventListener>) {

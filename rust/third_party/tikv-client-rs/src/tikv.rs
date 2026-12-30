@@ -80,6 +80,7 @@ pub use crate::retry::{
 };
 pub use crate::store::{
     BatchCoprocessorStreamRequest, BatchCoprocessorStreamResponse, ClientEventListener,
+    ResourceControlPatch,
     EndpointType, KvClient as Client, KvConnect, KvRpcClient, MppStreamRequest, MppStreamResponse,
     RegionStore, Request, Store, TikvConnect,
 };
@@ -1052,7 +1053,7 @@ async fn request_store_safe_ts(keyspace: Keyspace, store: &Store) -> Result<u64>
     ));
     let response = store
         .safe_ts_client
-        .dispatch_with_timeout(&request, Some(READ_TIMEOUT_SHORT))
+        .send_request(&request, None, Some(READ_TIMEOUT_SHORT), "")
         .await?
         .downcast::<kvrpcpb::StoreSafeTsResponse>()
         .map_err(|_| Error::StringError("invalid StoreSafeTS response type".to_owned()))?;
@@ -1514,12 +1515,12 @@ impl<PdC: PdClient> KvStore<PdC> {
             // client-go `interceptedClient.SendRequest`: the ctx's interceptor
             // (`interceptor.GetRPCInterceptorFromCtx`) runs around the send.
             let response = match crate::interceptor::get_rpc_interceptor_from_ctx(&trace_context) {
-                None => client.dispatch_with_timeout(&*request, Some(timeout)).await?,
+                None => client.send_request(&*request, None, Some(timeout), "").await?,
                 Some(interceptor) => {
                     let request: &dyn Request = &*request;
                     let client = &client;
                     let next: crate::interceptor::RpcNext<'_> = Arc::new(move || {
-                        Box::pin(client.dispatch_with_timeout(request, Some(timeout)))
+                        Box::pin(client.send_request(request, None, Some(timeout), ""))
                             as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
                     });
                     interceptor.wrap(address, request, next).await?

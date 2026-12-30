@@ -113,13 +113,7 @@ impl MvccStore {
             .read()
             .expect("MVCC store lock poisoned")
             .get(key)
-            .and_then(|entries| {
-                entries
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.commit_ts <= read_ts)
-            })
-            .and_then(|entry| entry.value.clone())
+            .and_then(|versions| visible_value(versions, read_ts))
     }
 
     pub fn scan(
@@ -136,13 +130,8 @@ impl MvccStore {
                 lower.is_none_or(|bound| key.as_slice() >= bound)
                     && upper.is_none_or(|bound| key.as_slice() < bound)
             })
-            .filter_map(|(key, entries)| {
-                entries
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.commit_ts <= read_ts)
-                    .and_then(|entry| entry.value.clone())
-                    .map(|value| (key.clone(), value))
+            .filter_map(|(key, versions)| {
+                visible_value(versions, read_ts).map(|value| (key.clone(), value))
             })
             .collect()
     }
@@ -155,6 +144,12 @@ impl MvccStore {
             .cloned()
             .unwrap_or_default()
     }
+}
+
+/// The value a read at `read_ts` sees among a key's `versions`, oldest first.
+fn visible_value(versions: &[VersionedValue], read_ts: Timestamp) -> Option<Vec<u8>> {
+    let visible = versions.iter().rev().find(|version| version.commit_ts <= read_ts)?;
+    visible.value.clone()
 }
 
 #[cfg(test)]

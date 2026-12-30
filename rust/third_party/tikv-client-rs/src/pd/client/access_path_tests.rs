@@ -60,12 +60,13 @@ impl KvConnect for ScriptedConnect {
 #[async_trait::async_trait]
 impl KvClient for ScriptedClient {
     async fn dispatch(&self, request: &dyn Request) -> Result<Box<dyn Any>> {
-        self.dispatch_with_timeout_and_forwarded_host(request, None, "").await
+        self.send_request(request, None, None, "").await
     }
 
-    async fn dispatch_with_timeout_and_forwarded_host(
+    async fn send_request(
         &self,
         request: &dyn Request,
+        _patch: Option<&crate::store::ResourceControlPatch>,
         _timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {

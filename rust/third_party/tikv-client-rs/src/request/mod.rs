@@ -277,7 +277,7 @@ mod test {
 
         #[async_trait]
         impl Request for MockKvRequest {
-            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration) -> Result<Box<dyn Any>> {
+            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration, _: &str) -> Result<Box<dyn Any>> {
                 Ok(Box::new(MockRpcResponse { region_error: None }))
             }
 
@@ -538,7 +538,7 @@ mod test {
 
         #[async_trait]
         impl Request for MockKvRequest {
-            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration) -> Result<Box<dyn Any>> {
+            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration, _: &str) -> Result<Box<dyn Any>> {
                 Ok(Box::new(MockOkResponse))
             }
 
@@ -766,7 +766,7 @@ mod test {
 
         #[async_trait]
         impl Request for MockKvRequest {
-            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration) -> Result<Box<dyn Any>> {
+            async fn dispatch(&self, _: &TikvClient<Channel>, _: Duration, _: &str) -> Result<Box<dyn Any>> {
                 Ok(Box::new(MockOkResponse))
             }
 

@@ -343,19 +343,8 @@ pub struct MvccInfo {
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum MockError {
-    #[error("key is locked, key: {key:?}, primary: {primary:?}, txnStartTS: {start_ts}, forUpdateTs: {for_update_ts}, LockType: {lock_type:?}")]
-    Locked {
-        key: Vec<u8>,
-        primary: Vec<u8>,
-        start_ts: u64,
-        for_update_ts: u64,
-        ttl: u64,
-        txn_size: u64,
-        lock_type: Op,
-        min_commit_ts: u64,
-        use_async_commit: bool,
-        secondaries: Vec<Vec<u8>>,
-    },
+    #[error("key is locked, key: {:?}, primary: {:?}, txnStartTS: {}, forUpdateTs: {}, LockType: {:?}", .0.key, .0.primary, .0.start_ts, .0.for_update_ts, .0.lock_type)]
+    Locked(LockInfo),
     #[error("key is locked by shared lock holders, key: {key:?}")]
     SharedLocked { key: Vec<u8>, locks: Vec<LockInfo> },
     #[error("key already exist, key: {key:?}")]
@@ -759,33 +748,29 @@ impl MockEngine {
     }
 
     pub fn commit(&self, keys: &[Vec<u8>], start_ts: u64, commit_ts: u64) -> Result<(), MockError> {
-        let mut state = self.state.write().expect("mock engine lock poisoned");
-        let result = (|| {
-            let original = state.entries.clone();
-            for key in keys {
-                if let Err(error) = commit_key(&mut state, key, start_ts, commit_ts) {
-                    state.entries = original;
-                    return Err(error);
-                }
-            }
-            Ok(())
-        })();
-        state.deadlock_detector.clean_up(start_ts);
-        result
+        self.end_transaction(keys, start_ts, |state, key| {
+            commit_key(state, key, start_ts, commit_ts)
+        })
     }
 
     pub fn rollback(&self, keys: &[Vec<u8>], start_ts: u64) -> Result<(), MockError> {
+        self.end_transaction(keys, start_ts, |state, key| rollback_key(state, key, start_ts))
+    }
+
+    /// Ends the transaction on all of `keys`, or on none when one refuses. Its
+    /// deadlock edges are gone either way.
+    fn end_transaction(
+        &self,
+        keys: &[Vec<u8>],
+        start_ts: u64,
+        end_key: impl Fn(&mut State, &[u8]) -> Result<(), MockError>,
+    ) -> Result<(), MockError> {
         let mut state = self.state.write().expect("mock engine lock poisoned");
-        let result = (|| {
-            let original = state.entries.clone();
-            for key in keys {
-                if let Err(error) = rollback_key(&mut state, key, start_ts) {
-                    state.entries = original;
-                    return Err(error);
-                }
-            }
-            Ok(())
-        })();
+        let original = state.entries.clone();
+        let result = keys.iter().try_for_each(|key| end_key(&mut state, key));
+        if result.is_err() {
+            state.entries = original;
+        }
         state.deadlock_detector.clean_up(start_ts);
         result
     }
@@ -1382,18 +1367,7 @@ fn get_from_state(
 }
 
 fn lock_error(key: &[u8], lock: &LockRecord) -> MockError {
-    MockError::Locked {
-        key: key.to_vec(),
-        primary: lock.primary.clone(),
-        start_ts: lock.start_ts,
-        for_update_ts: lock.for_update_ts,
-        ttl: lock.ttl,
-        txn_size: lock.txn_size,
-        lock_type: lock.op,
-        min_commit_ts: lock.min_commit_ts,
-        use_async_commit: lock.use_async_commit,
-        secondaries: lock.secondaries.clone(),
-    }
+    MockError::Locked(lock_info(key, lock))
 }
 
 fn shared_lock_error(key: &[u8], locks: impl Iterator<Item = LockRecord>) -> MockError {
@@ -2121,7 +2095,7 @@ mod tests {
         ));
         assert!(matches!(
             errors.as_slice(),
-            [Some(MockError::Locked { start_ts: 10, .. })]
+            [Some(MockError::Locked(LockInfo { start_ts: 10, .. }))]
         ));
         let locks = engine.scan_locks(key, b"exclusive\0", u64::MAX).unwrap();
         assert_eq!(locks.len(), 1);
@@ -2346,7 +2320,7 @@ mod tests {
         assert_eq!(errors, vec![None, None]);
         assert!(matches!(
             engine.get(b"b", 10, IsolationLevel::SnapshotIsolation, &[]),
-            Err(MockError::Locked { .. })
+            Err(MockError::Locked(_))
         ));
         engine.resolve_lock(b"", b"", 5, 8).unwrap();
         assert_eq!(
@@ -2421,11 +2395,11 @@ mod tests {
         );
         assert!(matches!(
             get(&engine, b"key", 41),
-            Err(MockError::Locked { .. })
+            Err(MockError::Locked(_))
         ));
         assert!(matches!(
             get(&engine, b"key2", u64::MAX),
-            Err(MockError::Locked { .. })
+            Err(MockError::Locked(_))
         ));
         assert_eq!(
             get(&engine, b"key", u64::MAX).unwrap(),
@@ -3048,10 +3022,10 @@ mod tests {
             false,
         );
         let start_ts = match pairs[0].error.as_ref() {
-            Some(MockError::Locked { start_ts, .. }) => *start_ts,
+            Some(MockError::Locked(LockInfo { start_ts, .. })) => *start_ts,
             other => panic!("expected the first pair to be locked, got {other:?}"),
         };
-        assert!(matches!(pairs[1].error, Some(MockError::Locked { .. })));
+        assert!(matches!(pairs[1].error, Some(MockError::Locked(_))));
 
         let pairs = engine.scan(
             b"p1",
@@ -3072,7 +3046,7 @@ mod tests {
         assert_eq!(prewrite(&engine, &[(b"x", b"A")], b"x", 5, 0), vec![None]);
         assert!(matches!(
             prewrite(&engine, &[(b"x", b"B")], b"x", 10, 0)[0],
-            Some(MockError::Locked { .. })
+            Some(MockError::Locked(_))
         ));
         engine.rollback(&[b"x".to_vec()], 5).unwrap();
         assert!(engine.commit(&[b"x".to_vec()], 5, 10).is_err());
@@ -3663,7 +3637,7 @@ mod tests {
         assert!(lock(&engine, b"b", 20, 20).0[0].is_none());
         assert!(matches!(
             lock(&engine, b"b", 10, 21).0[0],
-            Some(MockError::Locked { .. })
+            Some(MockError::Locked(_))
         ));
         assert!(matches!(
             lock(&engine, b"a", 20, 22).0[0],
@@ -3680,11 +3654,11 @@ mod tests {
 
         assert!(matches!(
             pessimistic_lock(&engine, b"a", 10, 21),
-            Some(MockError::Locked { start_ts: 20, .. })
+            Some(MockError::Locked(LockInfo { start_ts: 20, .. }))
         ));
         assert!(matches!(
             pessimistic_lock(&engine, b"b", 10, 31),
-            Some(MockError::Locked { start_ts: 30, .. })
+            Some(MockError::Locked(LockInfo { start_ts: 30, .. }))
         ));
         assert!(matches!(
             pessimistic_lock(&engine, b"c", 20, 22),
@@ -3706,7 +3680,7 @@ mod tests {
         assert_eq!(pessimistic_lock(&engine, b"c", 10, 10), None);
         assert!(matches!(
             pessimistic_lock(&engine, b"a", 10, 21),
-            Some(MockError::Locked { .. })
+            Some(MockError::Locked(_))
         ));
 
         assert!(matches!(
@@ -3715,7 +3689,7 @@ mod tests {
         ));
         assert!(matches!(
             pessimistic_lock(&engine, b"c", 20, 22),
-            Some(MockError::Locked { .. })
+            Some(MockError::Locked(_))
         ));
     }
 
@@ -3727,7 +3701,7 @@ mod tests {
         assert_eq!(pessimistic_lock(&engine, b"c", 10, 12), None);
         assert!(matches!(
             pessimistic_lock(&engine, b"a", 10, 21),
-            Some(MockError::Locked { .. })
+            Some(MockError::Locked(_))
         ));
 
         assert!(matches!(
@@ -3736,7 +3710,7 @@ mod tests {
         ));
         assert!(matches!(
             pessimistic_lock(&engine, b"c", 20, 22),
-            Some(MockError::Locked { .. })
+            Some(MockError::Locked(_))
         ));
     }
 
@@ -3747,16 +3721,16 @@ mod tests {
         assert_eq!(pessimistic_lock(&engine, b"c", 10, 10), None);
         assert!(matches!(
             pessimistic_lock(&engine, b"a", 10, 21),
-            Some(MockError::Locked { .. })
+            Some(MockError::Locked(_))
         ));
 
         assert!(matches!(
             engine.cleanup(b"c", 10, 10),
-            Err(MockError::Locked { .. })
+            Err(MockError::Locked(_))
         ));
         assert!(matches!(
             pessimistic_lock(&engine, b"c", 20, 22),
-            Some(MockError::Locked { .. })
+            Some(MockError::Locked(_))
         ));
     }
 
@@ -3785,7 +3759,7 @@ mod tests {
             assert_eq!(pessimistic_lock(&engine, b"d", 10, 11), None);
             assert!(matches!(
                 pessimistic_lock(&engine, b"a", 10, 21),
-                Some(MockError::Locked { .. })
+                Some(MockError::Locked(_))
             ));
 
             if batch {

@@ -885,11 +885,26 @@ impl Default for CommitSettingsFields {
 
 impl CommitSettingsFields {
     fn decorate_request_context(&self, context: &mut kvrpcpb::Context, timeout: Duration) {
+        self.set_write(context);
+        self.set_origin(context, timeout);
+        self.set_resource_group_tag(context);
+    }
+
+    /// How TiKV treats a commit's writes.
+    fn set_write(&self, context: &mut kvrpcpb::Context) {
         context.sync_log = self.force_sync_log;
         context.disk_full_opt = self.disk_full_option as i32;
         context.txn_source = self.transaction_source;
+    }
+
+    /// Who sends the request, and how long TiKV may work on it.
+    fn set_origin(&self, context: &mut kvrpcpb::Context, timeout: Duration) {
         context.request_source = self.request_source.context_value();
         context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+    }
+
+    /// The fixed tag; a transaction without one may have a tagger.
+    fn set_resource_group_tag(&self, context: &mut kvrpcpb::Context) {
         if let Some(tag) = &self.resource_group_tag {
             context.resource_group_tag.clone_from(tag);
         }
@@ -913,19 +928,15 @@ impl CommitSettingsFields {
     fn apply_cleanup_request_context<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
         assert!(crate::store::edit_request_context(request, |context| {
             context.sync_log = self.force_sync_log;
-            context.request_source = self.request_source.context_value();
-            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-            if let Some(tag) = &self.resource_group_tag {
-                context.resource_group_tag.clone_from(tag);
-            }
+            self.set_origin(context, timeout);
+            self.set_resource_group_tag(context);
         }));
     }
 
     fn apply_pessimistic_lock_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
         assert!(crate::store::edit_request_context(request, |context| {
             context.sync_log = self.force_sync_log;
-            context.request_source = self.request_source.context_value();
-            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+            self.set_origin(context, timeout);
         }));
     }
 
@@ -935,26 +946,15 @@ impl CommitSettingsFields {
         timeout: Duration,
     ) {
         assert!(crate::store::edit_request_context(request, |context| {
-            context.request_source = self.request_source.context_value();
-            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-        }));
-    }
-
-    fn apply_heartbeat_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
-        assert!(crate::store::edit_request_context(request, |context| {
-            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+            self.set_origin(context, timeout);
         }));
     }
 
     fn apply_pipelined_resolve_request<R: StoreRequest>(&self, request: &mut R) {
         assert!(crate::store::edit_request_context(request, |context| {
-            context.sync_log = self.force_sync_log;
-            context.disk_full_opt = self.disk_full_option as i32;
-            context.txn_source = self.transaction_source;
+            self.set_write(context);
             context.request_source = "external_pdml".to_owned();
-            if let Some(tag) = &self.resource_group_tag {
-                context.resource_group_tag.clone_from(tag);
-            }
+            self.set_resource_group_tag(context);
         }));
     }
 
@@ -968,9 +968,7 @@ impl CommitSettingsFields {
             .get_or_insert_with(kvrpcpb::Context::default);
         context.cluster_id = cluster_id;
         context.request_source = self.request_source.context_value();
-        if let Some(tag) = &self.resource_group_tag {
-            context.resource_group_tag.clone_from(tag);
-        }
+        self.set_resource_group_tag(context);
     }
 
     fn apply_txn_file_prewrite(
@@ -4820,8 +4818,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             primary_key,
             self.start_instant.elapsed().as_millis() as u64 + managed_lock_ttl(),
         );
-        self.commit_settings
-            .apply_heartbeat_request(&mut request, MAX_WRITE_EXECUTION_TIME);
+        request.set_max_execution_duration_ms(MAX_WRITE_EXECUTION_TIME.as_millis() as u64);
         let plan = plan_with_keyspace_name(
             self.store.rpc.clone(),
             self.store.keyspace,
@@ -6529,7 +6526,7 @@ impl<PdC: PdClient> KeepAlive<PdC> {
         let mut request = new_heart_beat_request(self.start_ts.clone(), self.primary_key.clone(), new_ttl);
         request.min_commit_ts = self.min_commit_ts.get();
         request.is_txn_file = self.is_txn_file;
-        self.settings.apply_heartbeat_request(&mut request, MAX_WRITE_EXECUTION_TIME);
+        request.set_max_execution_duration_ms(MAX_WRITE_EXECUTION_TIME.as_millis() as u64);
         let plan = plan_with_keyspace_name(
             self.rpc.clone(),
             self.keyspace,

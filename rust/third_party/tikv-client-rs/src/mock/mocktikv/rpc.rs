@@ -1639,31 +1639,8 @@ fn txn_mutation(mutation: &kvrpcpb::Mutation) -> TxnMutation {
 
 fn key_error(error: MockError) -> kvrpcpb::KeyError {
     match error {
-        MockError::Locked {
-            key,
-            primary,
-            start_ts,
-            for_update_ts,
-            ttl,
-            txn_size,
-            lock_type,
-            min_commit_ts,
-            use_async_commit,
-            secondaries,
-        } => kvrpcpb::KeyError {
-            locked: Some(kvrpcpb::LockInfo {
-                key,
-                primary_lock: primary,
-                lock_version: start_ts,
-                lock_ttl: ttl,
-                txn_size,
-                lock_type: proto_op(lock_type),
-                lock_for_update_ts: for_update_ts,
-                min_commit_ts,
-                use_async_commit,
-                secondaries,
-                ..Default::default()
-            }),
+        MockError::Locked(lock) => kvrpcpb::KeyError {
+            locked: Some(proto_lock_info(lock)),
             ..Default::default()
         },
         MockError::SharedLocked { key, locks } => kvrpcpb::KeyError {

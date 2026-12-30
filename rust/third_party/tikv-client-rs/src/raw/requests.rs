@@ -791,19 +791,9 @@ impl Request for RawCoprocessorRequest {
         &self,
         client: &TikvClient<Channel>,
         timeout: Duration,
-    ) -> Result<Box<dyn Any>> {
-        self.inner.dispatch(client, timeout).await
-    }
-
-    async fn dispatch_with_forwarded_host(
-        &self,
-        client: &TikvClient<Channel>,
-        timeout: Duration,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        self.inner
-            .dispatch_with_forwarded_host(client, timeout, forwarded_host)
-            .await
+        self.inner.dispatch(client, timeout, forwarded_host).await
     }
 
     fn label(&self) -> &'static str {

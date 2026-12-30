@@ -1072,7 +1072,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             let started = snapshot_read.and_then(|hook| hook.start(request));
             let dispatch = crate::trace::with_rpc_send_async(
                 async_first_send,
-                client.dispatch_patched(request, None, self.env.request_timeout, &self.forwarded_host),
+                client.send_request(request, None, self.env.request_timeout, &self.forwarded_host),
             );
             let result = match execution_details_trace_handler.clone() {
                 Some(handler) => crate::trace::with_trace_exec_details(handler, dispatch).await,
@@ -1690,6 +1690,17 @@ fn idle_owner_span_slot(owner: &Arc<Mutex<RetryBackoffer>>) -> Option<crate::tra
 }
 
 impl SnapshotRegionBackoff {
+    /// The state of a retry owner that starts as `backoff`.
+    fn owning(&self, backoff: RetryBackoffer) -> Self {
+        let backoff = Arc::new(Mutex::new(backoff));
+        Self {
+            client_spans: idle_owner_span_slot(&backoff),
+            backoff,
+            stats: self.stats.clone(),
+            disabled: self.disabled,
+        }
+    }
+
     pub(crate) fn new(
         legacy_backoff: Backoff,
         stats: Option<Arc<SnapshotRuntimeStats>>,
@@ -1765,21 +1776,12 @@ impl RegionRetryState for SnapshotRegionBackoff {
     }
 
     fn fork(&self) -> (Self, Cancellation) {
-        let backoff = self
+        let (backoff, cancellation) = self
             .backoff
             .try_lock()
-            .expect("snapshot retry owner must be idle while it is forked");
-        let (backoff, cancellation) = backoff.fork();
-        let backoff = Arc::new(Mutex::new(backoff));
-        (
-            Self {
-                client_spans: idle_owner_span_slot(&backoff),
-                backoff,
-                stats: self.stats.clone(),
-                disabled: self.disabled,
-            },
-            cancellation,
-        )
+            .expect("snapshot retry owner must be idle while it is forked")
+            .fork();
+        (self.owning(backoff), cancellation)
     }
 
     fn clone_for_snapshot_sibling(&self) -> Self {
@@ -1788,13 +1790,7 @@ impl RegionRetryState for SnapshotRegionBackoff {
             .try_lock()
             .expect("snapshot retry owner must be idle while it is cloned")
             .clone();
-        let backoff = Arc::new(Mutex::new(backoff));
-        Self {
-            client_spans: idle_owner_span_slot(&backoff),
-            backoff,
-            stats: self.stats.clone(),
-            disabled: self.disabled,
-        }
+        self.owning(backoff)
     }
 
     fn sleep_and_types(&self) -> Option<(u64, Vec<&'static str>)> {
@@ -5578,6 +5574,16 @@ impl<P: Plan + Shardable> Clone for PreserveShard<P> {
     }
 }
 
+impl<P: Plan + Shardable> PreserveShard<P> {
+    fn with_shard(&self, response: P::Result) -> ResponseWithShard<P::Result, P::Shard> {
+        let shard = self
+            .shard
+            .clone()
+            .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard");
+        ResponseWithShard(response, shard)
+    }
+}
+
 #[async_trait]
 impl<P> Plan for PreserveShard<P>
 where
@@ -5587,34 +5593,19 @@ where
 
     async fn execute(&self) -> Result<Self::Result> {
         let res = self.inner.execute().await?;
-        let shard = self
-            .shard
-            .as_ref()
-            .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
-            .clone();
-        Ok(ResponseWithShard(res, shard))
+        Ok(self.with_shard(res))
     }
 
     fn execute_attempt(&mut self) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
         Box::pin(async move {
             let res = self.inner.execute_attempt().await?;
-            let shard = self
-                .shard
-                .as_ref()
-                .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
-                .clone();
-            Ok(ResponseWithShard(res, shard))
+            Ok(self.with_shard(res))
         })
     }
 
     fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
         let res = self.inner.execute_attempt_blocking(ctx)?;
-        let shard = self
-            .shard
-            .as_ref()
-            .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
-            .clone();
-        Ok(ResponseWithShard(res, shard))
+        Ok(self.with_shard(res))
     }
 
     fn resume_attempt(
@@ -5624,12 +5615,7 @@ where
     ) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
         Box::pin(async move {
             let res = self.inner.resume_attempt(first.map(|response| response.0), hints).await?;
-            let shard = self
-                .shard
-                .as_ref()
-                .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
-                .clone();
-            Ok(ResponseWithShard(res, shard))
+            Ok(self.with_shard(res))
         })
     }
 
