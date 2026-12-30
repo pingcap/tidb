@@ -1393,8 +1393,9 @@ func (b *executorBuilder) buildInsert(v *physicalop.Insert) exec.Executor {
 		return b.buildReplace(ivs)
 	}
 	insert := &InsertExec{
-		InsertValues: ivs,
-		OnDuplicate:  append(v.OnDuplicate, v.GenCols.OnDuplicates...),
+		InsertValues:       ivs,
+		OnDuplicate:        append(v.OnDuplicate, v.GenCols.OnDuplicates...),
+		schema4OnDuplicate: v.Schema4OnDuplicate,
 	}
 	return insert
 }

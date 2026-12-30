@@ -25,13 +25,85 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/external"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/stretchr/testify/require"
 )
+
+func TestInsertOnDuplicateKeyDuringDDL(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table src (sid varchar(16), amount bigint, extra bigint)")
+	tk.MustExec("insert into src values ('abcdefgh', 42, 17)")
+
+	for _, tc := range []struct {
+		alter         string
+		state         model.SchemaState
+		extraWritable int
+	}{
+		{"modify column d varchar(16)", model.StateWriteReorganization, 1},
+		{"add column x bigint default 5", model.StateWriteOnly, 1},
+		{"add column x bigint default 5, add column y bigint default 6", model.StateWriteOnly, 2},
+	} {
+		t.Run(tc.alter, func(t *testing.T) {
+			ddl := testkit.NewTestKit(t, store)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists dst")
+			tk.MustExec(`create table dst (id varchar(16) primary key, a bigint, b bigint, c bigint,
+				d bigint, ts timestamp default '2000-01-01 00:00:00' on update current_timestamp,
+				g bigint as (a+b+c) stored)`)
+			tk.MustExec("insert into dst (id,a,b,c,d) values ('abcdefgh',1,2,3,4)")
+
+			paused := make(chan struct{})
+			resume := make(chan struct{})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.TableName != "dst" {
+					return
+				}
+				state := job.SchemaState
+				if job.MultiSchemaInfo != nil {
+					subs := job.MultiSchemaInfo.SubJobs
+					state = subs[len(subs)-1].SchemaState
+				}
+				if state == tc.state {
+					select {
+					case paused <- struct{}{}:
+						<-resume
+					case <-resume:
+					}
+				}
+			})
+			done := make(chan error, 1)
+			go func() { done <- ddl.ExecToErr("alter table test.dst " + tc.alter) }()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+				t.Fatal("DDL finished without reaching the requested state")
+			case <-paused:
+			}
+			func() {
+				defer func() {
+					close(resume)
+					require.NoError(t, <-done)
+				}()
+				tbl := external.GetTableByName(t, tk, "test", "dst")
+				require.Len(t, tbl.WritableCols(), len(tbl.Cols())+tc.extraWritable)
+				tk.MustExec(`insert into dst (id,a) select sid,amount from src
+					on duplicate key update a=amount, b=extra, c=values(a)`)
+			}()
+			tk.MustExec("admin check table dst")
+			tk.MustQuery("select a,b,c,d,g,ts > '2000-01-01 00:00:00' from dst").Check(testkit.Rows("42 17 42 4 101 1"))
+		})
+	}
+}
 
 func TestInsertOnDuplicateKeyWithBinlog(t *testing.T) {
 	store := testkit.CreateMockStore(t)
