@@ -772,11 +772,11 @@ func ftsExplainFields(p *PhysicalTableScan, clause expression.QueryClause, norma
 	if normalized {
 		redactMode = errors.RedactLogEnable
 	}
-	options := clause.WordOptions
+	options := clause.MatchOptions
 	fields := make([]string, len(clause.Fields))
 	for i, field := range clause.Fields {
 		fields[i] = ftsExplainColumnName(p, field.ColID)
-		if options == (expression.FTSWordOptions{}) {
+		if options == (expression.FTSMatchOptions{}) {
 			continue
 		}
 		parser := ast.GetFullTextParserTypeByName(field.IndexField)

@@ -344,7 +344,7 @@ func resolveFTSQueryClause(index *model.IndexInfo, info *expression.FTSInfo) (*e
 				return nil, errors.Errorf("FTS_MATCH_WORD requires a text column for the EXACT parser, got %s", column.OrigName)
 			}
 		case ast.FullTextParserTypeNgramV1, ast.FullTextParserTypePathHierarchyV1:
-			if clause.WordOptions.Distance > 0 || clause.WordOptions.LastAsPrefix {
+			if clause.MatchOptions.Distance > 0 || clause.MatchOptions.LastAsPrefix {
 				return nil, errors.Errorf("FTS_MATCH_WORD distance > 0 or last_as_prefix = TRUE is not supported by the %s parser for column %s", parserType.SQLName(), column.OrigName)
 			}
 		}

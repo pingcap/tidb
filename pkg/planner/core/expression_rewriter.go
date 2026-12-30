@@ -4003,7 +4003,7 @@ func ftsMatchWordParserArg(call *ast.FuncCallExpr) (*expression.Constant, error)
 			return nil, plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD fields must be columns")
 		}
 	}
-	var options expression.FTSWordOptions
+	var options expression.FTSMatchOptions
 	if opts := call.FTSOptions; opts != nil {
 		options.Operator = opts.Operator
 		if opts.Distance != nil {

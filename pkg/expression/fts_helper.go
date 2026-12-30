@@ -49,9 +49,9 @@ type FTSInfo struct {
 	Clause   *QueryClause
 }
 
-// FTSWordOptions applies to each field of a match independently. An empty
+// FTSMatchOptions applies to each field of a match independently. An empty
 // operator selects the analyzer default (AND for NGRAM, OR otherwise).
-type FTSWordOptions struct {
+type FTSMatchOptions struct {
 	Operator     string `json:"operator,omitempty"`
 	Distance     int64  `json:"distance,omitempty"`
 	LastAsPrefix bool   `json:"last_as_prefix,omitempty"`
@@ -59,13 +59,13 @@ type FTSWordOptions struct {
 
 // NewFTSParserArg builds a match argument using the default word options.
 func NewFTSParserArg(names []string) (*Constant, error) {
-	return NewFTSMatchWordArg(names, FTSWordOptions{})
+	return NewFTSMatchWordArg(names, FTSMatchOptions{})
 }
 
 // NewFTSMatchWordArg keeps selectors and options in a single canonical constant
 // so cloning, hashing and column substitution preserve the match semantics.
 // Default options retain the original comma-separated selector encoding.
-func NewFTSMatchWordArg(names []string, options FTSWordOptions) (*Constant, error) {
+func NewFTSMatchWordArg(names []string, options FTSMatchOptions) (*Constant, error) {
 	var canonical []string
 	for i, name := range names {
 		if name == "" {
@@ -81,7 +81,7 @@ func NewFTSMatchWordArg(names []string, options FTSWordOptions) (*Constant, erro
 		canonical[i] = string(parser)
 	}
 	encoded := strings.Join(canonical, ",")
-	if options != (FTSWordOptions{}) {
+	if options != (FTSMatchOptions{}) {
 		data, err := json.Marshal(options)
 		if err != nil {
 			return nil, err
@@ -93,15 +93,15 @@ func NewFTSMatchWordArg(names []string, options FTSWordOptions) (*Constant, erro
 	return arg, nil
 }
 
-func decodeFTSMatchWordArg(expr Expression, fieldCount int) ([]string, FTSWordOptions, bool) {
-	var options FTSWordOptions
+func decodeFTSMatchWordArg(expr Expression, fieldCount int) ([]string, FTSMatchOptions, bool) {
+	var options FTSMatchOptions
 	arg, ok := expr.(*Constant)
 	if !ok || arg.DeferredExpr != nil || arg.ParamMarker != nil || arg.Value.Kind() != types.KindString {
 		return nil, options, false
 	}
 	encoded, data, hasOptions := strings.Cut(arg.Value.GetString(), "|")
 	if hasOptions {
-		if json.Unmarshal([]byte(data), &options) != nil || options == (FTSWordOptions{}) ||
+		if json.Unmarshal([]byte(data), &options) != nil || options == (FTSMatchOptions{}) ||
 			options.Distance < 0 || options.Distance > 2 ||
 			(options.Operator != "" && options.Operator != "AND" && options.Operator != "OR") {
 			return nil, options, false
@@ -211,11 +211,11 @@ func InterpretFullTextSearchExpr(expr Expression) *FTSInfo {
 		FuncName: x.FuncName.L,
 		Columns:  columns,
 		Clause: &QueryClause{
-			Version:     FTSQueryClauseVersion,
-			ScoreMode:   FtsScoreModeInherit,
-			Query:       queryText,
-			Fields:      fields,
-			WordOptions: options,
+			Version:      FTSQueryClauseVersion,
+			ScoreMode:    FtsScoreModeInherit,
+			Query:        queryText,
+			Fields:       fields,
+			MatchOptions: options,
 		},
 	}
 }
@@ -237,8 +237,8 @@ type QueryClause struct {
 	// compatible with the target column type.
 	Query any `json:"query"`
 	// The query fields.
-	Fields      []QueryField   `json:"fields"`
-	WordOptions FTSWordOptions `json:"word_options,omitzero"`
+	Fields       []QueryField    `json:"fields"`
+	MatchOptions FTSMatchOptions `json:"match_options,omitzero"`
 }
 
 func fullTextParserNameEqual(left, right string) bool {
@@ -451,7 +451,7 @@ func ftsQueryPBEqual(left, right *tipb.Expr) bool {
 }
 
 func ftsQueryClauseEqual(left, right QueryClause) bool {
-	if left.Version != right.Version || left.WordOptions != right.WordOptions ||
+	if left.Version != right.Version || left.MatchOptions != right.MatchOptions ||
 		normalizeFTSScoreMode(left.ScoreMode) != normalizeFTSScoreMode(right.ScoreMode) ||
 		len(left.Fields) != len(right.Fields) {
 		return false
