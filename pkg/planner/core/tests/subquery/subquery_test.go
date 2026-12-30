@@ -169,6 +169,8 @@ func TestInSubqueryRewrite(t *testing.T) {
 		// two outer rows first gives the predicate a second call that passes.
 		for _, rhs := range []string{
 			"select r.k from rand_rhs r join rand_filter f on f.p = r.id where rand(9) > 0.5",
+			"select r.k from (rand_rhs r join rand_filter f on f.p = r.id and rand(9) > f.p-r.id+0.5) join rand_filter g on g.p = r.id",
+			"select d.k from (select id, k, rand(9) as v from rand_rhs) d join rand_filter f on f.p = d.id and d.v > 0.5",
 			"select r.k from rand_filter f left join rand_rhs r on f.p = r.id and rand(9) > 0.5",
 			"select r.k from rand_filter f left join rand_rhs r on f.p = r.id and rand(9) > 0.5 where f.p >= 1",
 			"select k from (select r.k, rand(9) as v from rand_rhs r join rand_filter f on f.p = r.id) d where v > 0.5",

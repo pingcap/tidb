@@ -1367,37 +1367,48 @@ func isInnerColumnOrCastOf(expr expression.Expression, col *expression.Column) b
 	return ok && c.EqualColumn(col)
 }
 
-// inSubqueryPredicatesAreImmutable checks the WHERE and ON predicates directly
-// below the subquery's SELECT projection. Join reordering and correlated Apply
-// can change how often these predicates are evaluated.
-func inSubqueryPredicatesAreImmutable(p base.LogicalPlan) bool {
-	if proj, ok := p.(*logicalop.LogicalProjection); ok {
-		p = proj.Children()[0]
-	}
-	if sel, ok := p.(*logicalop.LogicalSelection); ok {
-		if !allInSubqueryItems(sel.Conditions, expression.IsImmutableFunc) {
+// inSubqueryPredicatesAreImmutable follows WHERE and ON predicates through
+// the join tree. Reordering can evaluate a nested predicate once per outer
+// match. Track referenced columns so unused volatile projections stay harmless.
+func inSubqueryPredicatesAreImmutable(p base.LogicalPlan, used []*expression.Column) bool {
+	switch x := p.(type) {
+	case *logicalop.LogicalSelection:
+		if !allInSubqueryItems(x.Conditions, expression.IsImmutableFunc) {
 			return false
 		}
-		p = sel.Children()[0]
-		if proj, ok := p.(*logicalop.LogicalProjection); ok {
-			// WHERE can directly reference a volatile derived column by name.
-			for _, col := range expression.ExtractColumnsFromExpressions(nil, sel.Conditions, nil) {
-				if i := proj.Schema().ColumnIndex(col); i >= 0 && !expression.IsImmutableFunc(proj.Exprs[i]) {
-					return false
-				}
+		used = expression.ExtractColumnsFromExpressions(used, x.Conditions, nil)
+		return inSubqueryPredicatesAreImmutable(x.Children()[0], used)
+	case *logicalop.LogicalProjection:
+		var inputs []*expression.Column
+		// Check each referenced expression once even if a parent uses it repeatedly.
+		for i, needed := range expression.GetUsedList(x.SCtx().GetExprCtx().GetEvalCtx(), used, x.Schema()) {
+			if !needed {
+				continue
 			}
+			if !expression.IsImmutableFunc(x.Exprs[i]) {
+				return false
+			}
+			inputs = append(inputs, expression.ExtractColumns(x.Exprs[i])...)
 		}
-	}
-	if apply, ok := p.(*logicalop.LogicalApply); ok {
-		p = &apply.LogicalJoin
-	}
-	if join, ok := p.(*logicalop.LogicalJoin); ok {
-		// At plan construction, equal conditions compare plain columns.
-		return allInSubqueryItems(join.LeftConditions, expression.IsImmutableFunc) &&
-			allInSubqueryItems(join.RightConditions, expression.IsImmutableFunc) &&
-			allInSubqueryItems(join.OtherConditions, expression.IsImmutableFunc)
+		return inSubqueryPredicatesAreImmutable(x.Children()[0], inputs)
+	case *logicalop.LogicalApply:
+		return inSubqueryPredicatesAreImmutable(&x.LogicalJoin, used)
+	case *logicalop.LogicalJoin:
+		if !inSubqueryJoinIsImmutable(x) {
+			return false
+		}
+		left, right := x.ExtractUsedCols(used)
+		return inSubqueryPredicatesAreImmutable(x.Children()[0], left) &&
+			inSubqueryPredicatesAreImmutable(x.Children()[1], right)
 	}
 	return true
+}
+
+func inSubqueryJoinIsImmutable(join *logicalop.LogicalJoin) bool {
+	// At plan construction, equal conditions compare plain columns.
+	return allInSubqueryItems(join.LeftConditions, expression.IsImmutableFunc) &&
+		allInSubqueryItems(join.RightConditions, expression.IsImmutableFunc) &&
+		allInSubqueryItems(join.OtherConditions, expression.IsImmutableFunc)
 }
 
 // exposeInSubqueryOuterHandle passes the outer row handle through projections.
@@ -1467,8 +1478,10 @@ func canCorrelateInInner(p base.LogicalPlan) bool {
 		return allInSubqueryItems(x.Exprs, expression.IsImmutableFunc)
 	case *logicalop.LogicalSelection:
 		return allInSubqueryItems(x.Conditions, expression.IsImmutableFunc)
-	case *logicalop.LogicalJoin, *logicalop.LogicalApply:
-		return inSubqueryPredicatesAreImmutable(p)
+	case *logicalop.LogicalJoin:
+		return inSubqueryJoinIsImmutable(x)
+	case *logicalop.LogicalApply:
+		return inSubqueryJoinIsImmutable(&x.LogicalJoin)
 	case *logicalop.LogicalSort:
 		return allInSubqueryItems(x.ByItems, immutableOrder)
 	case *logicalop.LogicalTopN:
@@ -1635,14 +1648,15 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		allInSubqueryItems(onConds, expression.IsImmutableFunc) && projectionIsImmutable(planCtx.plan) && projectionIsImmutable(np) {
 		// The correlate alternative skips both rewrites so CorrelateSolver can
 		// turn the semi join into a correlated Apply with index lookups.
-		if sessVars.EnableAlternativeLogicalPlans && inSubqueryPredicatesAreImmutable(np) {
+		immutablePredicates := inSubqueryPredicatesAreImmutable(np, slices.Clip(np.Schema().Columns))
+		if sessVars.EnableAlternativeLogicalPlans && immutablePredicates {
 			sessVars.StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
 		}
 		// When Cartesian joins are disabled, the inner join needs a cross-table equality.
 		allowCartesian := AllowCartesianProduct.Load()
 		if !sessVars.EnableCorrelateSubquery && (allowCartesian || slices.ContainsFunc(onConds, isCrossTableEQ)) {
 			keys = er.inSubqueryDistinctKeys(lexpr, onConds, np)
-			if keys == nil && allowCartesian && !planCtx.builder.buildingCTE && inSubqueryPredicatesAreImmutable(np) {
+			if keys == nil && allowCartesian && !planCtx.builder.buildingCTE && immutablePredicates {
 				// Deduplicating after the join lets reorder introduce a Cartesian
 				// join between the outer table and a table from the subquery.
 				outerHandle = exposeInSubqueryOuterHandle(outer)
