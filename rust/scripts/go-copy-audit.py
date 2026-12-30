@@ -90,9 +90,10 @@ dead    a function no program reaches that ports nothing: remove it. One that
         Also a type that no program names and Go does not declare; a re-export
         is no use of it.
 
-All but `std`, `twin`, `idle` and `dead` also compare the crates with the vendored client
-(third_party/tikv-client-rs); `words`, `list` and `type` compare the client with
-itself too. scripts/tests/test_go_copy_audit.py plants a copy for each kind.
+All but `std`, `twin`, `idle` and `dead` also compare the vendored client
+(third_party/tikv-client-rs) with the crates and with itself; its Go is client-go
+and the PD client, read from the module cache at the versions of go.mod.
+scripts/tests/test_go_copy_audit.py plants a copy for each kind.
 
 A pair that ports two Go functions which are copies in Go too is not reported.
 
@@ -311,12 +312,31 @@ def go_side(tree):
 GO_METHOD = re.compile(r'^func\s+(?:\(\s*(?:\w+\s+)?\*?(\w+)[^)]*\)\s*)?(\w+)', re.M)
 
 
-def go_functions(tree):
+def go_parts(tree):
+    return [os.path.join(tree, part) for part in ("pkg", "br", "cmd", "lightning", "dumpling")]
+
+
+def client_go(tree):
+    """The Go modules the vendored client ports, at the versions `tree` uses,
+    in the module cache."""
+    mod = os.path.join(tree, "go.mod")
+    if not os.path.exists(mod):
+        return []
+    cache = os.environ.get("GOMODCACHE") or os.path.join((os.environ.get("GOPATH") or os.path.expanduser("~/go")).split(os.pathsep)[0], "pkg/mod")
+    modules = [os.path.join(cache, f"{name}@{version}")
+               for name, version in re.findall(r'^\s+(github\.com/tikv/(?:client-go/v2|pd/client)) (\S+)', shape.read(mod), re.M)]
+    for module in modules:
+        if not os.path.isdir(module):
+            sys.exit(f"{module} is missing: run `go mod download` in {tree}")
+    return modules
+
+
+def go_functions(tree, directories):
     """Lowercase name -> receiver type or "" -> Go's product functions so
     named, as "Name (file)"; the parser's test driver repeats `types`."""
     functions = collections.defaultdict(lambda: collections.defaultdict(set))
-    for part in ("pkg", "br", "cmd", "lightning", "dumpling"):
-        for path in shape.files(os.path.join(tree, part), ".go", {"testdata", "tests", "test_driver"}):
+    for directory in directories:
+        for path in shape.files(directory, ".go", {"testdata", "tests", "test_driver", "integration_tests", "examples"}):
             if not path.endswith("_test.go"):
                 for m in GO_METHOD.finditer(shape.blank(shape.read(path), shape.GO_TOKEN)):
                     owner = m.group(1) or ""
@@ -717,7 +737,7 @@ def idle_traits():
 def unreached(tree):
     """(kind, function, place, code lines, live functions that cite the same Go
     function) of the functions no program reaches."""
-    go, called, (functions, live, types) = go_functions(tree), called_in_go(tree), reached()
+    go, called, (functions, live, types) = go_functions(tree, go_parts(tree)), called_in_go(tree), reached()
     owners, citing, idle = {item.place: item.owner for item in functions}, collections.defaultdict(list), {}
     for path, text, code, start, name, _, _ in functions_of(CRATES):
         place, doc = f"{path}:{text.count(chr(10), 0, start) + 1}", shape.doc_start(text, start)
@@ -796,7 +816,7 @@ def twins(tree):
     """(name, place, name, place) of the live functions that say the same."""
     in_go = collections.Counter(
         meaning(re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', '_', source.split(' (')[0].split('.')[-1]))
-        for owners in go_functions(tree).values() for sources_ in owners.values() for source in sources_)
+        for owners in go_functions(tree, go_parts(tree)).values() for sources_ in owners.values() for source in sources_)
     functions, live, _ = reached()
     signatures = {f"{path}:{text.count(chr(10), 0, start) + 1}": signature(code, start, brace)
                   for path, text, code, start, _, brace, _ in functions_of(CRATES)}
@@ -863,12 +883,9 @@ def words(body):
 
 def ports(name, owner, text, doc, go):
     """The Go functions a Rust function ports: the one its comment opens with, or
-    its namesake; of the same type if Go has that. The client's Go is not at hand:
-    `go` is None and only the comment counts."""
+    its namesake; of the same type if Go has that."""
     flat, owner = name.replace('_', '').lower(), owner.lower()
     m = OPENS.match(text, doc)
-    if go is None:
-        return frozenset([f"client-go {m.group(1)}{m.group(2)}"] if m else ())
     if m and (named := go.get(m.group(2).lower())):
         receiver = re.sub(r'\W', '', m.group(1).rstrip('.').split('.')[-1]).lower()
         return frozenset(named.get(receiver) if receiver in named and receiver else
@@ -986,7 +1003,7 @@ def twin_types(types, declared):
         # Go's own pair: two packages declare the name, or each name is a Go type.
         elif members == others and names[0] == names[1] and here.split(os.sep)[0] != there.split(os.sep)[0]:
             twice = in_go < 2
-        elif here.split(':')[0] == there.split(':')[0] or in_go > (names[0] == names[1]):
+        elif in_go > (names[0] == names[1]):
             twice = False
         else:
             twice = any(weight >= least and share >= part for least, part in
@@ -1135,17 +1152,12 @@ def pair(one, two, here="", there=""):
     return " ".join(sorted((one, two)))
 
 
-def in_client(one, two):
-    """Whether both are the vendored client's: its many request wrappers look
-    alike, so only `words` compares it with itself."""
-    return all(name.startswith(os.path.basename(CLIENT) + "::") for name in (one, two))
-
-
 def copies(tree):
     """(kind, key) -> (size, where)."""
     spans = collections.defaultdict(list)
     functions, plains, names, texts = [], [], collections.defaultdict(dict), collections.defaultdict(dict)
-    go, facts, impls, writers = go_functions(tree), [], {}, collections.defaultdict(set)
+    go, facts, impls, writers = go_functions(tree, go_parts(tree)), [], {}, collections.defaultdict(set)
+    their_go = go_functions(tree, client_go(tree))
     for path, text, code, start, name, brace, end in itertools.chain(functions_of(CRATES), functions_of(CLIENT)):
         body, plain, messages = tokens(text[brace:end])
         spans[path].append((brace, end))
@@ -1160,7 +1172,7 @@ def copies(tree):
         vendored = crate == os.path.basename(CLIENT)
         facts.append(Fact(name, place, crate, vendored, HOME.sub(r"\1", path), shape.code_lines(code, start, end), weights, short,
                           {token.split('::')[-1] for token in body}, owner, trait,
-                          ports(name, owner, text, shape.doc_start(text, start), None if vendored else go)))
+                          ports(name, owner, text, shape.doc_start(text, start), their_go if vendored else go)))
         if '_' in name and len(body) >= NAME_FLOOR and not code[code.rfind('\n', 0, start) + 1:start + 1][:1].isspace():
             names[name].setdefault(crate, place)
         for each in messages:
@@ -1180,8 +1192,6 @@ def copies(tree):
         if size < RUN_IN_ONE_CRATE and one.split("::")[0] == two.split("::")[0]:
             continue
         key = "code", pair(one, two)
-        if in_client(one, two):
-            continue
         found[key] = max(found.get(key, (0, "")), (size, f"{here} {there}"))
 
     # The same code under other names.
@@ -1196,7 +1206,7 @@ def copies(tree):
         for i, left in enumerate(group):
             for right in group[i + 1:]:
                 (one, here, body), (two, there, _) = functions[left], functions[right]
-                if ("code", pair(one, two)) not in found and not in_client(one, two):
+                if ("code", pair(one, two)) not in found:
                     key = "same", pair(one, two, here, there)
                     found[key] = max(found.get(key, (0, "")), (len(body), f"{here} {there}"))
 
@@ -1218,7 +1228,7 @@ def copies(tree):
     small = [f for f in functions if NEAR_FLOOR <= len(f[2]) <= NEAR_CEILING]
     for (left, right), size in shared_runs(small, NEAR_RUN, NEAR_NAMES, NEAR_NAMES_IN_ALL).items():
         (one, here, body), (two, there, other) = small[left], small[right]
-        if one == two or in_client(one, two) or size < NEAR_SHARE * min(len(body), len(other)):
+        if one == two or size < NEAR_SHARE * min(len(body), len(other)):
             continue
         key = pair(one, two)
         if not any((kind, key) in found for kind in ("code", "same", "tiny")):
@@ -1267,15 +1277,14 @@ def copies(tree):
     # A piece of two functions of one crate.
     for (left, right), size in shared_runs(functions, PART_RUN, PART_NAMES).items():
         (one, here, _), (two, there, _) = functions[left], functions[right]
-        if size < PART or one.split("::")[0] != two.split("::")[0] or in_client(one, two):
+        if size < PART or one.split("::")[0] != two.split("::")[0]:
             continue
         keys = pair(one, two), pair(one, two, here, there)
         if not any((kind, key) in found for kind in KINDS for key in keys) and not go_shares(tree, facts[left].go, facts[right].go):
             found["part", keys[1] if one == two else keys[0]] = size, f"{here} {there}"
 
-    own = [function for function in functions if not in_client(function[0], function[0])]
-    for run, holders in idioms(own):
-        found["idiom", run.replace('\t', ' ')] = len(holders), " ".join(own[which][1] for which in sorted(holders)[:4])
+    for run, holders in idioms(functions):
+        found["idiom", run.replace('\t', ' ')] = len(holders), " ".join(functions[which][1] for which in sorted(holders)[:4])
 
     for path, text, code, start, name, brace, end in functions_of(CRATES):
         crate = path.split(os.sep)[0]

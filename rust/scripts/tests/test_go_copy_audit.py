@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPEC = importlib.util.spec_from_file_location("go_copy_audit", os.path.join(HERE, "..", "go-copy-audit.py"))
@@ -117,13 +118,16 @@ ROWS = "".join(f'    ("{word}", {i}),\n' for i, word in enumerate("alter create 
 
 
 class GoCopyAudit(unittest.TestCase):
-    def found(self, rust, go=None, client=None):
+    def found(self, rust, go=None, client=None, client_go=None):
         """The copies; a planted function has no caller."""
-        return {(kind, key) for kind, key in self.copies(rust, go, client) if kind != "dead"}
+        return {(kind, key) for kind, key in self.copies(rust, go, client, client_go) if kind != "dead"}
 
-    def copies(self, rust, go=None, client=None):
+    def copies(self, rust, go=None, client=None, client_go=None):
+        """`client_go` is client-go at the version go.mod names."""
+        module = {"go.mod": "module x\n\nrequire (\n\tgithub.com/tikv/client-go/v2 v2.1.0\n)\n"} if client_go else {}
         with tempfile.TemporaryDirectory() as root:
-            for base, sources in (("crates", rust), ("go/pkg", go or {}), ("tikv-client-rs", client or {})):
+            for base, sources in (("crates", rust), ("go/pkg", go or {}), ("tikv-client-rs", client or {}), ("go", module),
+                                  ("mod/github.com/tikv/client-go/v2@v2.1.0", client_go or {})):
                 for path, text in sources.items():
                     path = os.path.join(root, base, path)
                     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -132,7 +136,8 @@ class GoCopyAudit(unittest.TestCase):
             before = audit.CRATES, audit.CLIENT
             audit.CRATES, audit.CLIENT = os.path.join(root, "crates"), os.path.join(root, "tikv-client-rs")
             try:
-                return audit.copies(os.path.join(root, "go"))
+                with mock.patch.dict(os.environ, GOMODCACHE=os.path.join(root, "mod")):
+                    return audit.copies(os.path.join(root, "go"))
             finally:
                 audit.CRATES, audit.CLIENT = before
 
@@ -167,6 +172,17 @@ class GoCopyAudit(unittest.TestCase):
 
     def test_an_edited_copy_in_one_crate(self):
         self.assertIn(("near", "a::add_rule a::put_rule"), self.found({"a/src/lib.rs": ADD + EDITED}))
+
+    def test_the_client_compared_with_itself(self):
+        client = {"src/lib.rs": "/// client-go `addRule`.\n" + ADD + "/// client-go `putRule`.\n" + EDITED}
+        copy = "near", "tikv-client-rs::add_rule tikv-client-rs::put_rule"
+        self.assertIn(copy, self.found({}, client=client))
+        # client-go has both.
+        body = "func %s(rule *Rule) error {\n\tif err := rule.Valid(); err != nil {\n\t\treturn err\n\t}\n\treturn insert(rule)\n}\n"
+        theirs = {"rules/rules.go": "package rules\n" + body % "addRule" + body % "putRule"}
+        self.assertNotIn(copy, self.found({}, client=client, client_go=theirs))
+        # TiDB's functions of these names are not the client's.
+        self.assertIn(copy, self.found({}, go=theirs, client=client))
 
     def test_a_tiny_helper_in_two_crates(self):
         self.assertIn(("tiny", "a::is_blank b::no_text"), self.found({
@@ -247,6 +263,14 @@ class GoCopyAudit(unittest.TestCase):
         # Go declares both.
         go = {"x/x.go": "package x\n\ntype Stage int\n\ntype Phase int\n"}
         self.assertEqual(self.types(enum("Stage", STAGES), enum("Phase", STAGES), go), set())
+
+    def test_two_types_of_one_file(self):
+        # The second has a field more.
+        more = RECORD.format(name="PauseInfo", text="Arc<str>", number="i64").replace("    pub payload", "    pub attempts: u8,\n    pub payload")
+        source = RECORD.format(name="Pause", text="String", number="u64") + more
+        self.assertEqual(self.types(source, ""), {"a::Pause a::PauseInfo"})
+        go = {"x/x.go": "package x\n\ntype Pause struct {\n}\n\ntype PauseInfo struct {\n}\n"}
+        self.assertEqual(self.types(source, "", go), set())
 
     def test_a_record_declared_twice(self):
         rust = {"a/src/lib.rs": RECORD.format(name="Pause", text="String", number="u64"),
