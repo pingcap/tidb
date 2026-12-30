@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	utilhint "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/intset"
@@ -409,14 +410,22 @@ func (p *LogicalJoin) BuildKeyInfo(selfSchema *expression.Schema, childSchema []
 		for _, expr := range p.EqualConditions {
 			ln := expr.GetArgs()[0].(*expression.Column)
 			rn := expr.GetArgs()[1].(*expression.Column)
+			// A comparison can equate distinct unique-key values, e.g. 'a' and
+			// 'A' stored under utf8mb4_bin but joined under utf8mb4_general_ci.
+			_, cmpColl := expr.CharsetAndCollation()
+			matchesKey := func(key expression.KeyInfo, col *expression.Column) bool {
+				return len(key) == 1 && key[0].Equal(evalCtx, col) &&
+					(key[0].RetType.EvalType() != types.ETString || !collate.NewCollationEnabled() ||
+						collate.CompatibleCollate(key[0].RetType.GetCollate(), cmpColl))
+			}
 			for _, key := range childSchema[0].Keys {
-				if len(key) == 1 && key[0].Equal(evalCtx, ln) {
+				if matchesKey(key, ln) {
 					lOk = true
 					break
 				}
 			}
 			for _, key := range childSchema[1].Keys {
-				if len(key) == 1 && key[0].Equal(evalCtx, rn) {
+				if matchesKey(key, rn) {
 					rOk = true
 					break
 				}

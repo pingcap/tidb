@@ -54,6 +54,10 @@ type LogicalAggregation struct {
 	// NoCopPushDown indicates if planner must not push this agg down to coprocessor.
 	// It is true when the agg is in the outer child tree of apply.
 	NoCopPushDown bool
+
+	// GroupByOuterHandle marks IN deduplication. All outputs are first_row
+	// of outer columns determined by the grouped handle.
+	GroupByOuterHandle bool
 }
 
 // Init initializes LogicalAggregation.
@@ -66,6 +70,7 @@ func (la LogicalAggregation) Init(ctx base.PlanContext, offset int) *LogicalAggr
 
 // Hash64 implements the base.Hash64.<0th> interface.
 func (la *LogicalAggregation) Hash64(h base2.Hasher) {
+	h.HashBool(la.GroupByOuterHandle)
 	h.HashInt(len(la.AggFuncs))
 	for _, one := range la.AggFuncs {
 		one.Hash64(h)
@@ -89,7 +94,7 @@ func (la *LogicalAggregation) Equals(other any) bool {
 		return false
 	}
 	la2, ok := other.(*LogicalAggregation)
-	if !ok {
+	if !ok || la.GroupByOuterHandle != la2.GroupByOuterHandle {
 		return false
 	}
 	if len(la.AggFuncs) != len(la2.AggFuncs) || len(la.GroupByItems) != len(la2.GroupByItems) || len(la.PossibleProperties) != len(la2.PossibleProperties) {
@@ -690,8 +695,17 @@ func (la *LogicalAggregation) splitCondForAggregation(predicates []expression.Ex
 		exprsOriginal = append(exprsOriginal, fun.Args[0])
 	}
 	groupByColumns := expression.NewSchema(la.GetGroupByCols()...)
+	if la.GroupByOuterHandle {
+		// All matches for an outer handle have the same outer column values.
+		groupByColumns = la.Schema()
+	}
 	// It's almost the same as pushDownCNFPredicatesForAggregation, except that the condition is a slice.
 	for _, cond := range predicates {
+		// Evaluate volatile filters once per outer row, after deduplication.
+		if la.GroupByOuterHandle && !expression.IsImmutableFunc(cond) {
+			ret = append(ret, cond)
+			continue
+		}
 		subCondsToPush, subRet := la.pushDownDNFPredicatesForAggregation(cond, groupByColumns, exprsOriginal)
 		if len(subCondsToPush) > 0 {
 			condsToPush = append(condsToPush, subCondsToPush...)

@@ -1707,10 +1707,13 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		}
 		planCtx.plan = join
 		if outerHandle != nil {
-			planCtx.plan, er.err = planCtx.builder.buildDistinctForSchema(join, outerSchema, outerNames, outerHandle)
+			var distinct *logicalop.LogicalAggregation
+			distinct, er.err = planCtx.builder.buildDistinctForSchema(join, outerSchema, outerNames, outerHandle)
 			if er.err != nil {
 				return v, true
 			}
+			distinct.GroupByOuterHandle = true
+			planCtx.plan = distinct
 		}
 	} else {
 		// A different subquery may have requested the correlate round for the

@@ -154,6 +154,35 @@ func TestInSubqueryRewrite(t *testing.T) {
 		tk.MustQuery(query).Sort().Check(testkit.Rows("1", "1", "2", "2"))
 	})
 
+	t.Run("comparison collation overrides unique key", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=off, tidb_opt_enable_semi_join_rewrite=off, tidb_opt_insubq_to_join_and_agg=on")
+		tk.MustExec("create table outer_bin (id int primary key clustered, k varchar(12) collate utf8mb4_bin not null)")
+		tk.MustExec("create table inner_bin (k varchar(12) collate utf8mb4_bin not null unique)")
+		tk.MustExec("insert into outer_bin values (1,'a'),(2,'z')")
+		tk.MustExec("insert into inner_bin values ('a'),('A')")
+		// Both inner values match one outer row under the explicit comparison collation.
+		tk.MustQuery("select count(*) from outer_bin where k collate utf8mb4_general_ci in (select k from inner_bin)").Check(testkit.Rows("1"))
+	})
+
+	t.Run("outer filter below handle deduplication", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=off, tidb_opt_enable_semi_join_rewrite=off, tidb_opt_insubq_to_join_and_agg=on")
+		tk.MustExec("create table outer_ci (id int primary key clustered, k varchar(12) collate utf8mb4_general_ci, status varchar(10), key idx_status(status))")
+		tk.MustExec("create table inner_ci (k varchar(12) collate utf8mb4_general_ci)")
+		tk.MustExec("insert into outer_ci values (1,'a','x'),(2,'a','y'),(3,'z','x')")
+		tk.MustExec("insert into inner_ci values ('a'),('A')")
+		const q = "select id from outer_ci where k in (select k from inner_ci) and status='x'"
+		plan := tk.MustQuery("explain format='brief' " + q)
+		plan.CheckContain("group by:test.outer_ci.id")
+		plan.CheckContain("index:idx_status(status)")
+		plan.CheckContain(`range:["x","x"]`)
+		tk.MustQuery(q).Check(testkit.Rows("1"))
+		// RAND(9) is below 0.5 on its first draw and above 0.5 on the second.
+		// Only one outer row passes both filters, with two inner matches.
+		tk.MustQuery(q + " and rand(9)>0.5").Check(testkit.Rows())
+	})
+
 	t.Run("volatile RHS predicates", func(t *testing.T) {
 		tk := newTestKit(t)
 		tk.MustExec("set tidb_executor_concurrency=1")
