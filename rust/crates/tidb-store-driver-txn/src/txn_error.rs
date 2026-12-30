@@ -28,7 +28,8 @@ use tidb_tablecodec::table_key::{decode_key_head, KeyHead};
 use tidb_tablecodec::{decode_handle_to_datum_map, decode_table_row_to_map, render_index_values_from_columns, INDEX_ID_MASK};
 
 use tidb_tablecodec::table_key::{decode_index_key, decode_meta_key, decode_record_key, hex};
-use tidb_kv::driver::transaction_error::{RedactArg, WriteConflict, WriteConflictArgs};
+use tidb_kv::driver::transaction_error::{RedactArg, WriteConflictArgs};
+use tikv_client::proto::kvrpcpb::{write_conflict::Reason, WriteConflict};
 use tidb_mysql::errors::RedactionMode;
 use tidb_kv::TXN_RETRYABLE_MARK;
 use tidb_store_driver_error::driver_error::ConvertedDriverError;
@@ -191,23 +192,8 @@ pub fn new_write_conflict_args(conflict: &WriteConflict, redaction: RedactionMod
         key_rest: RedactArg::Str(key_rest).redact(redaction),
         primary_table_id: RedactArg::Str(primary_table_id).redact(redaction),
         primary_rest: RedactArg::Str(primary_rest).redact(redaction),
-        reason: conflict.reason.clone(),
-    }
-}
-
-/// Go `newWriteConflictError`'s fields of TiKV's `WriteConflict`, its
-/// reason by name.
-#[must_use]
-pub fn write_conflict_from_proto(conflict: &tikv_client::proto::kvrpcpb::WriteConflict) -> WriteConflict {
-    let reason = tikv_client::proto::kvrpcpb::write_conflict::Reason::try_from(conflict.reason)
-        .map_or_else(|_| conflict.reason.to_string(), |reason| reason.as_str_name().to_owned());
-    WriteConflict {
-        start_ts: conflict.start_ts,
-        conflict_ts: conflict.conflict_ts,
-        conflict_commit_ts: conflict.conflict_commit_ts,
-        key: conflict.key.clone(),
-        primary: conflict.primary.clone(),
-        reason,
+        reason: Reason::try_from(conflict.reason)
+            .map_or_else(|_| conflict.reason.to_string(), |reason| reason.as_str_name().to_owned()),
     }
 }
 
@@ -261,7 +247,7 @@ pub fn extract_key_err_with_redaction(
         .find_map(|e| e.downcast_ref::<tikv_client::error::WriteConflictError>())
     {
         return Box::new(TransactionError::write_conflict(
-            write_conflict_from_proto(&conflict.conflict),
+            conflict.conflict.clone(),
             redaction,
         ));
     }

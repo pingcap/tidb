@@ -744,20 +744,21 @@ mod tests {
                 rows
             }
             "DATA_LOCK_WAITS" => {
-                struct Waits(Vec<tidb_kv::lock_waits::DataLockWait>);
+                struct Waits(Vec<tidb_proto::deadlock::WaitForEntry>);
                 impl tidb_kv::lock_waits::DataLockWaitsProvider for Waits {
-                    fn lock_waits(&self) -> Result<Vec<tidb_kv::lock_waits::DataLockWait>, String> {
+                    fn lock_waits(&self) -> Result<Vec<tidb_proto::deadlock::WaitForEntry>, String> {
                         Ok(self.0.clone())
                     }
                 }
                 let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
                 tag.set_sql_digest(&[0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x44]);
                 session.set_data_lock_waits_provider(Arc::new(Waits(vec![
-                    tidb_kv::lock_waits::DataLockWait {
+                    tidb_proto::deadlock::WaitForEntry {
                         txn: 1,
                         wait_for_txn: 2,
                         key: vec![],
                         resource_group_tag: tag.encode_tag_with_key(&[]),
+                        ..Default::default()
                     },
                 ])));
                 let tidb_session::StmtResult::Rows(rows) = session
@@ -1036,9 +1037,9 @@ mod tests {
         session.set_user(tidb_parser::auth::UserIdentity::authenticated("digest_reader", "localhost", "digest_reader", "%"));
         session.set_process_privilege(true);
         session.set_restricted_sql_executor(sql.clone());
-        struct Waits(Vec<tidb_kv::lock_waits::DataLockWait>);
+        struct Waits(Vec<tidb_proto::deadlock::WaitForEntry>);
         impl tidb_kv::lock_waits::DataLockWaitsProvider for Waits {
-            fn lock_waits(&self) -> Result<Vec<tidb_kv::lock_waits::DataLockWait>, String> {
+            fn lock_waits(&self) -> Result<Vec<tidb_proto::deadlock::WaitForEntry>, String> {
                 Ok(self.0.clone())
             }
         }
@@ -1049,7 +1050,7 @@ mod tests {
                     .map(|digest| {
                         let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
                         tag.set_sql_digest(digest);
-                        tidb_kv::lock_waits::DataLockWait {
+                        tidb_proto::deadlock::WaitForEntry {
                             resource_group_tag: tag.encode_tag_with_key(&[]),
                             ..Default::default()
                         }

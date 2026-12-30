@@ -252,13 +252,14 @@ impl MockCluster {
                 // `newWriteConflictError` renders them; the first staged key
                 // stands in for the primary.
                 return Err(Box::new(tidb_store_driver_txn::txn_error::TransactionError::write_conflict(
-                    tidb_kv::driver::transaction_error::WriteConflict {
+                    tidb_proto::kvrpcpb::WriteConflict {
                         start_ts,
                         conflict_ts: 0,
                         conflict_commit_ts: *last,
                         key: key.as_bytes().to_vec(),
                         primary: staged[0].0.as_bytes().to_vec(),
-                        reason: "Optimistic".to_owned(),
+                        reason: tidb_proto::kvrpcpb::write_conflict::Reason::Optimistic.into(),
+                        ..Default::default()
                     },
                     tidb_mysql::errors::RedactionMode::Disabled,
                 )));

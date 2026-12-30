@@ -683,7 +683,7 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
 }
 
 impl tidb_kv::lock_waits::DataLockWaitsProvider for ClusterDataLockWaits {
-    fn lock_waits(&self) -> Result<Vec<tidb_kv::lock_waits::DataLockWait>, String> {
+    fn lock_waits(&self) -> Result<Vec<tidb_proto::deadlock::WaitForEntry>, String> {
         // Go `dataLockWaitsTableRetriever.initialize`.
         let mut entries = self.store.get_lock_waits()?;
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks").is_none() {
@@ -695,17 +695,7 @@ impl tidb_kv::lock_waits::DataLockWaitsProvider for ClusterDataLockWaits {
                 ..tidb_proto::KvrpcWaitForEntry::default()
             }));
         }
-        Ok({
-            entries
-                .into_iter()
-                .map(|entry| tidb_kv::lock_waits::DataLockWait {
-                    txn: entry.txn,
-                    wait_for_txn: entry.wait_for_txn,
-                    key: entry.key,
-                    resource_group_tag: entry.resource_group_tag,
-                })
-                .collect()
-        })
+        Ok(entries)
     }
 }
 

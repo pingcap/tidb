@@ -23,7 +23,7 @@
 //! them are the opposite of what the obvious guess would be.
 
 use crate::tests_support::*;
-use tidb_kv::lock_waits::DataLockWait;
+use tidb_proto::deadlock::WaitForEntry;
 use crate::*;
 
 /// The gap this module exists for: `USE mysql` must SUCCEED.
@@ -422,10 +422,10 @@ fn workload_repository_source_tables_are_planner_visible() {
 }
 
 #[derive(Clone)]
-struct MockDataLockWaits(Vec<DataLockWait>);
+struct MockDataLockWaits(Vec<WaitForEntry>);
 
 impl DataLockWaitsProvider for MockDataLockWaits {
-    fn lock_waits(&self) -> Result<Vec<DataLockWait>, String> {
+    fn lock_waits(&self) -> Result<Vec<WaitForEntry>, String> {
         Ok(self.0.clone())
     }
 }
@@ -437,11 +437,12 @@ impl DataLockWaitsProvider for MockDataLockWaits {
 fn data_lock_waits_reads_the_storage_provider_with_go_privilege_and_encoding() {
     let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
     tag.set_sql_digest(&[0xab, 0xcd]);
-    let provider = std::sync::Arc::new(MockDataLockWaits(vec![DataLockWait {
+    let provider = std::sync::Arc::new(MockDataLockWaits(vec![WaitForEntry {
         txn: 1,
         wait_for_txn: 2,
         key: b"t\x80\x00\x00\x00\x00\x00\x03\xe7_r\x80\x00\x00\x00\x00\x00\x00\x01".to_vec(),
         resource_group_tag: tag.encode_tag_with_key(&[]),
+        ..Default::default()
     }]));
 
     let mut session = Session::new();

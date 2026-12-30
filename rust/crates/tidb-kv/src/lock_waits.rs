@@ -15,21 +15,10 @@
 //! Go `kv.Storage.GetLockWaits`: the wait-for edges the storage backend
 //! reports for `information_schema.DATA_LOCK_WAITS`.
 
-/// One pessimistic wait-for edge returned by the active storage backend.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DataLockWait {
-    /// Transaction waiting for the lock.
-    pub txn: u64,
-    /// Transaction currently holding the lock.
-    pub wait_for_txn: u64,
-    /// Encoded locked key.
-    pub key: Vec<u8>,
-    /// Encoded TopSQL resource-group tag.
-    pub resource_group_tag: Vec<u8>,
-}
+use tidb_proto::deadlock::WaitForEntry;
 
 /// Storage boundary for `information_schema.DATA_LOCK_WAITS`.
 pub trait DataLockWaitsProvider: Send + Sync {
     /// Reads the current wait-for edges from the backend.
-    fn lock_waits(&self) -> Result<Vec<DataLockWait>, String>;
+    fn lock_waits(&self) -> Result<Vec<WaitForEntry>, String>;
 }

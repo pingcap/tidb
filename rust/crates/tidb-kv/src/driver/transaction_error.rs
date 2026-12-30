@@ -22,24 +22,6 @@ use tidb_mysql::errors::RedactionMode;
 
 use crate::TXN_RETRYABLE_MARK;
 
-/// Structured fields returned by TiKV for one write conflict.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WriteConflict {
-    /// Start timestamp of the transaction that encountered the conflict.
-    pub start_ts: u64,
-    /// Start timestamp of the conflicting transaction.
-    pub conflict_ts: u64,
-    /// Commit timestamp of the conflicting transaction.
-    pub conflict_commit_ts: u64,
-    /// Encoded table, record, index, metadata, or raw conflicting key.
-    pub key: Vec<u8>,
-    /// Encoded primary-lock key associated with the conflict.
-    pub primary: Vec<u8>,
-    /// TiKV-provided explanation of the conflict.
-    pub reason: String,
-}
-
-
 /// One string argument of a generated error after Go `errors.RedactErrorArg`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RedactArg {
