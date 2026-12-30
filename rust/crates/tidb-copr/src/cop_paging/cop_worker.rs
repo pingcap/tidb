@@ -352,7 +352,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopShared<S> {
         } else if metadata.is_staleness {
             (ReplicaReadType::Mixed, true)
         } else {
-            (tidb_kv::map_replica_read_type(metadata.replica_read.raw()).into(), false)
+            (tidb_kv::driver::options::get_tikv_replica_read_type(metadata.replica_read), false)
         };
         ReplicaReadConfig {
             read_type,
@@ -471,11 +471,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // even when row-count paging is off.
             predicted_read_bytes: if metadata.paging.size_bytes == 0 { 0 } else { shared.ema.predict() },
             limiter: limiter.clone().map(|limiter| limiter as Arc<dyn tikv_client::RequestAttemptLimiter>),
-            // Go `getEndPointType(task.storeType)`.
-            endpoint_type: match metadata.store_type {
-                tidb_kv::StoreType::TiFlash => tikv_client::EndpointType::TiFlash,
-                _ => tikv_client::EndpointType::TiKv,
-            },
+            endpoint_type: crate::store::get_end_point_type(metadata.store_type),
             replica_read: shared.replica_read(&task),
             input_request_source: true,
             first_read_type: task.first_read_type,

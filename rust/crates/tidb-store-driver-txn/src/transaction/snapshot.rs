@@ -440,13 +440,7 @@ fn apply_read_options<S: PdClient>(
     options: &tidb_kv::SnapshotReadOptions,
 ) {
     use tikv_client::{ReplicaReadAdjustment, ReplicaReadSelectorOption, ReplicaReadType};
-    let mode = match options.replica_read.raw() {
-        1 => ReplicaReadType::Follower,
-        2..=4 => ReplicaReadType::Mixed,
-        5 => ReplicaReadType::Learner,
-        6 => ReplicaReadType::PreferLeader,
-        _ => ReplicaReadType::Leader,
-    };
+    let mode = tidb_kv::driver::options::get_tikv_replica_read_type(options.replica_read);
     // set_replica_read replaces the entire native replica configuration,
     // clearing the previous statement's labels and stale flag first.
     snapshot.set_replica_read(mode);

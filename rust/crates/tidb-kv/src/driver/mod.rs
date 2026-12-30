@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/store/driver`'s store (`tikv_store`) and the write-conflict
-//! arguments its errors carry (`transaction_error`).
+//! Go `pkg/store/driver`'s store (`tikv_store`), its `options` and the
+//! write-conflict arguments its errors carry (`transaction_error`).
 
 pub mod gc;
+pub mod options;
 pub mod tikv_store;
 pub mod transaction_error;
 

@@ -43,7 +43,6 @@ pub mod cluster_storage;
 pub mod batch_getter;
 mod cache_db;
 mod checker;
-mod client;
 pub mod tikv_errors;
 mod counter;
 pub mod driver;
@@ -95,10 +94,6 @@ pub use checker::{
     REQ_SUB_TYPE_BASIC, REQ_SUB_TYPE_DESC, REQ_SUB_TYPE_GROUP_BY, REQ_SUB_TYPE_SIGNATURE,
     REQ_SUB_TYPE_TOP_N, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_INDEX,
     REQ_TYPE_SELECT,
-};
-pub use client::{
-    endpoint_type, map_replica_read_type, BackoffMetadata,
-    ClientReplicaReadType, EndpointType,
 };
 pub use counter::{get_int64, inc_int64, CounterError, CounterStorage};
 pub use error::{

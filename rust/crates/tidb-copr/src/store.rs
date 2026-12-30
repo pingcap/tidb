@@ -23,6 +23,18 @@ use crate::cop_client::CopClient;
 use crate::cop_paging::{CopRuntimeConfig, NativeCopTransport};
 use crate::copr_cache::{CoprCache, CoprCacheError};
 
+/// Go `getEndPointType`.
+pub(crate) fn get_end_point_type(t: tidb_kv::StoreType) -> tikv_client::EndpointType {
+    match t {
+        tidb_kv::StoreType::TiFlash if tidb_config::config_tree::config::get_global_config().disaggregated_tiflash => {
+            tikv_client::EndpointType::TiFlashCompute
+        }
+        tidb_kv::StoreType::TiFlash => tikv_client::EndpointType::TiFlash,
+        tidb_kv::StoreType::TiDb => tikv_client::EndpointType::TiDb,
+        _ => tikv_client::EndpointType::TiKv,
+    }
+}
+
 /// Go `copr.Store`: the TiKV store with its coprocessor cache, which every
 /// client of the store shares.
 pub struct Store<S: tikv_client::PdClient = tikv_client::PdRpcClient> {

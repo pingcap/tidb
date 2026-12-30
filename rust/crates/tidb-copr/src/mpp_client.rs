@@ -1215,11 +1215,7 @@ impl<S: tikv_client::PdClient> MppTarget<S> {
         Self {
             store: store.clone(),
             address: address.to_owned(),
-            store_type: if config.disaggregated_tiflash {
-                tikv_client::tikv::EndpointType::TiFlashCompute
-            } else {
-                tikv_client::tikv::EndpointType::TiFlash
-            },
+            store_type: crate::store::get_end_point_type(tidb_kv::StoreType::TiFlash),
             compute_cache: config.disaggregated_tiflash && (!config.use_auto_scaler || config.use_columnar),
             rpc_interceptor: rpc_interceptor.clone(),
         }

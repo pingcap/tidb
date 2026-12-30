@@ -1074,10 +1074,15 @@ fn a_request_carries_the_statements_context() {
 /// Go `SendReqCtx(..., getEndPointType(task.storeType), ...)`.
 #[test]
 fn a_task_goes_to_its_kind_of_store() {
-    for (store_type, endpoint_type) in [
-        (tidb_kv::StoreType::TiKv, tikv_client::EndpointType::TiKv),
-        (tidb_kv::StoreType::TiFlash, tikv_client::EndpointType::TiFlash),
+    let config = tidb_config::config_tree::config::retain_global_config();
+    for (disaggregated_tiflash, store_type, endpoint_type) in [
+        (false, tidb_kv::StoreType::TiKv, tikv_client::EndpointType::TiKv),
+        (false, tidb_kv::StoreType::TiFlash, tikv_client::EndpointType::TiFlash),
+        (true, tidb_kv::StoreType::TiFlash, tikv_client::EndpointType::TiFlashCompute),
     ] {
+        let mut current = (*config).clone();
+        current.disaggregated_tiflash = disaggregated_tiflash;
+        tidb_config::config_tree::config::store_global_config(current);
         let store = Arc::new(MockCopStore::new(&[], |_, _| Ok(Default::default())));
         let mut request = metadata(&[("a", "z")]);
         request.store_type = store_type;
@@ -1086,6 +1091,7 @@ fn a_task_goes_to_its_kind_of_store() {
         worker.handle(task).unwrap();
         assert_eq!(store.sent(|sent| sent.endpoint_type), [endpoint_type]);
     }
+    tidb_config::config_tree::config::store_global_config(config);
 }
 
 /// Go `CopClient.Send`: batch and TiDB coprocessor requests have clients of
