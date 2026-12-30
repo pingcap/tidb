@@ -27,10 +27,12 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/copr"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
 	"github.com/pingcap/tidb/pkg/ddl/testargsv1"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -39,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/tests/v3/integration"
@@ -681,6 +684,112 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 		} {
 			tk.MustGetDBError(sql, dbterror.ErrModifyColumnReferencedByPartialCondition)
 		}
+	})
+
+	t.Run("folded predicate backfill scan excludes folded column", func(t *testing.T) {
+		if *testkit.WithTiKV == "" {
+			if kerneltype.IsClassic() && testargsv1.ForceV1 {
+				t.Skip("standalone TiDB uses DDL job v2")
+			}
+			standalone := kv.StandAloneTiDB
+			fastReorg := vardef.EnableFastReorg.Swap(true)
+			kv.StandAloneTiDB = true
+			t.Cleanup(func() {
+				kv.StandAloneTiDB = standalone
+				vardef.EnableFastReorg.Store(fastReorg)
+			})
+		}
+
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		dropFoldedScanTable := func() {
+			_, _ = tk.Exec("alter table t_folded_scan drop index idx_folded")
+			_, _ = tk.Exec("alter table t_folded_scan drop index idx_folded_false")
+			tk.MustExec("drop table if exists t_folded_scan")
+		}
+		dropFoldedScanTable()
+		t.Cleanup(dropFoldedScanTable)
+
+		tk.MustExec("create table t_folded_scan (id int primary key, payload longblob not null, v int, b int)")
+		tk.MustExec("insert into t_folded_scan values (1, 'big-payload', 10, 5)")
+		tk.MustExec("alter table t_folded_scan add index idx_folded(v) where payload is not null")
+		tk.MustExec("alter table t_folded_scan add index idx_folded_false(v) where payload is null")
+		tk.MustExec("alter table t_folded_scan add index idx_unfolded(v) where b > 0")
+
+		tbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_folded_scan"))
+		require.NoError(t, err)
+		tblInfo := tbl.Meta()
+		payloadCol := model.FindColumnInfo(tblInfo.Columns, "payload")
+		require.NotNil(t, payloadCol)
+		idxFolded := tblInfo.FindIndexByName("idx_folded")
+		idxFoldedFalse := tblInfo.FindIndexByName("idx_folded_false")
+		idxUnfolded := tblInfo.FindIndexByName("idx_unfolded")
+		require.NotNil(t, idxFolded)
+		require.NotNil(t, idxFoldedFalse)
+		require.NotNil(t, idxUnfolded)
+
+		require.Len(t, idxFolded.AffectColumn, 1)
+		require.Equal(t, "payload", idxFolded.AffectColumn[0].Name.L)
+		require.Len(t, idxFoldedFalse.AffectColumn, 1)
+		require.Equal(t, "payload", idxFoldedFalse.AffectColumn[0].Name.L)
+		tk.MustGetDBError("alter table t_folded_scan rename column payload to payload2", dbterror.ErrModifyColumnReferencedByPartialCondition)
+
+		exprCtx := tk.Session().GetExprCtx()
+		pushDownFlags := tk.Session().GetSessionVars().StmtCtx.PushDownFlags()
+		scanColNames := func(base *copr.CopContextBase) []string {
+			names := make([]string, 0, len(base.ScanColumnInfos))
+			for _, col := range base.ScanColumnInfos {
+				names = append(names, col.Name.L)
+			}
+			return names
+		}
+
+		singleCtx, err := copr.NewCopContextSingleIndex(exprCtx, pushDownFlags, tblInfo, idxFolded, "")
+		require.NoError(t, err)
+		require.Equal(t, []string{"id", "v"}, scanColNames(singleCtx.GetBase()))
+		cond, err := singleCtx.GetCondition()
+		require.NoError(t, err)
+		require.NotNil(t, cond)
+		require.Empty(t, expression.ExtractColumns(cond))
+		val, isNull, err := cond.EvalInt(exprCtx.GetEvalCtx(), chunk.Row{})
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, int64(1), val)
+
+		singleFalseCtx, err := copr.NewCopContextSingleIndex(exprCtx, pushDownFlags, tblInfo, idxFoldedFalse, "")
+		require.NoError(t, err)
+		require.Equal(t, []string{"id", "v"}, scanColNames(singleFalseCtx.GetBase()))
+		cond, err = singleFalseCtx.GetCondition()
+		require.NoError(t, err)
+		require.NotNil(t, cond)
+		require.Empty(t, expression.ExtractColumns(cond))
+		val, isNull, err = cond.EvalInt(exprCtx.GetEvalCtx(), chunk.Row{})
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, int64(0), val)
+
+		multiCtx, err := copr.NewCopContextMultiIndex(exprCtx, pushDownFlags, tblInfo, []*model.IndexInfo{idxFolded, idxUnfolded}, "")
+		require.NoError(t, err)
+		require.Equal(t, []string{"id", "v", "b"}, scanColNames(multiCtx.GetBase()))
+		cond, err = multiCtx.GetCondition()
+		require.NoError(t, err)
+		require.NotNil(t, cond)
+		for _, c := range expression.ExtractColumns(cond) {
+			require.NotEqual(t, payloadCol.ID, c.ID)
+		}
+
+		multiFoldedCtx, err := copr.NewCopContextMultiIndex(exprCtx, pushDownFlags, tblInfo, []*model.IndexInfo{idxFolded, idxFoldedFalse}, "")
+		require.NoError(t, err)
+		require.Equal(t, []string{"id", "v"}, scanColNames(multiFoldedCtx.GetBase()))
+		cond, err = multiFoldedCtx.GetCondition()
+		require.NoError(t, err)
+		require.NotNil(t, cond)
+		require.Empty(t, expression.ExtractColumns(cond))
+		val, isNull, err = cond.EvalInt(exprCtx.GetEvalCtx(), chunk.Row{})
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, int64(1), val)
 	})
 }
 

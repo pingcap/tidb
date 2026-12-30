@@ -199,14 +199,12 @@ func NewCopContextSingleIndex(
 	idxInfo *model.IndexInfo,
 	requestSource string,
 ) (*CopContextSingleIndex, error) {
-	cols := make([]*model.IndexColumn, 0, len(idxInfo.Columns)+len(idxInfo.AffectColumn))
-	cols = append(cols, idxInfo.Columns...)
+	cols := idxInfo.Columns
 	neededCols, err := tables.ExtractColumnsFromCondition(exprCtx, idxInfo, tblInfo, false)
 	if err != nil {
 		return nil, err
 	}
 	cols = append(cols, neededCols...)
-	cols = append(cols, idxInfo.AffectColumn...)
 	cols = tables.DedupIndexColumns(cols)
 
 	base, err := NewCopContextBase(exprCtx, pushDownFlags, tblInfo, cols, requestSource)
@@ -280,7 +278,6 @@ func NewCopContextMultiIndex(
 			return nil, err
 		}
 		allIdxCols = append(allIdxCols, neededCols...)
-		allIdxCols = append(allIdxCols, idxInfo.AffectColumn...)
 	}
 	allIdxCols = tables.DedupIndexColumns(allIdxCols)
 
