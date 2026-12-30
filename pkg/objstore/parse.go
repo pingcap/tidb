@@ -15,6 +15,7 @@
 package objstore
 
 import (
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"reflect"
@@ -51,6 +52,19 @@ func (o BackendOptions) Redacted() BackendOptions {
 	o.GCS.Endpoint = redactEndpoint(o.GCS.Endpoint)
 	o.Azblob.Endpoint = redactEndpoint(o.Azblob.Endpoint)
 	return o
+}
+
+// String formats a redacted copy of BackendOptions so fmt formatting (%v/%s)
+// cannot accidentally leak credentials into logs or error messages.
+func (o BackendOptions) String() string {
+	type rawBackendOptions BackendOptions
+	return fmt.Sprintf("%+v", rawBackendOptions(o.Redacted()))
+}
+
+// GoString formats a redacted copy of BackendOptions for %#v formatting.
+func (o BackendOptions) GoString() string {
+	type rawBackendOptions BackendOptions
+	return fmt.Sprintf("%#v", rawBackendOptions(o.Redacted()))
 }
 
 // Unlike storage URLs, endpoints cannot be local paths. Require a scheme and

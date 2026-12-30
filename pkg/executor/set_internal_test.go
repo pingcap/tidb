@@ -19,6 +19,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,9 +32,22 @@ func TestRedactSysVarValue(t *testing.T) {
 		vardef.TiDBExpEmbedNvidiaNIMAPIKey,
 		vardef.TiDBExpEmbedGeminiAPIKey,
 	} {
-		require.Equal(t, "******", redactSysVarValue(name, "secret-api-key"))
+		require.Equal(t, vardef.MaskPwd, redactSysVarValue(name, "secret-api-key"))
 		require.Empty(t, redactSysVarValue(name, ""))
 	}
+	// Every registered IsSensitive sysvar (including newly added ones) must be redacted automatically.
+	for name, sv := range variable.GetSysVars() {
+		if sv.IsSensitive {
+			require.Equal(t, vardef.MaskPwd, redactSysVarValue(name, "secret-val"), name)
+			require.Empty(t, redactSysVarValue(name, ""), name)
+		}
+	}
+	const customVar = "test_dynamic_sensitive_sysvar"
+	variable.RegisterSysVar(&variable.SysVar{Name: customVar, Scope: vardef.ScopeGlobal, Type: vardef.TypeStr, IsSensitive: true})
+	t.Cleanup(func() { variable.UnregisterSysVar(customVar) })
+	require.Equal(t, vardef.MaskPwd, redactSysVarValue(customVar, "secret-token"))
+	require.Empty(t, redactSysVarValue(customVar, ""))
+
 	require.Equal(t, "ordinary-value", redactSysVarValue("ordinary-variable", "ordinary-value"))
 	storageURL := "s3://bucket?secret-access-key=secret"
 	require.Equal(t, ast.RedactURL(storageURL), redactSysVarValue(
