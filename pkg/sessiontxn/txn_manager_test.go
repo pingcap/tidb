@@ -50,6 +50,7 @@ func TestEnterNewTxn(t *testing.T) {
 
 	mgr := sessiontxn.GetTxnManager(tk.Session())
 
+	var expectedWarmupTS, oldActiveTS, firstBeginTS uint64
 	cases := []struct {
 		name    string
 		prepare func(t *testing.T)
@@ -168,6 +169,81 @@ func TestEnterNewTxn(t *testing.T) {
 			},
 			check: func(t *testing.T, sctx sessionctx.Context) {
 				checkTxnWithBeginStmt(t, sctx, false, true)
+			},
+		},
+		{
+			name: "EnterNewTxnWithBeginStmt reuses pending warmup future without extra TSO",
+			prepare: func(t *testing.T) {
+				err := mgr.EnterNewTxn(context.TODO(), &sessiontxn.EnterNewTxnRequest{
+					Type: sessiontxn.EnterNewTxnBeforeStmt,
+				})
+				require.NoError(t, err)
+				require.NoError(t, mgr.OnStmtStart(context.TODO(), nil))
+				ts, err := tk.Session().GetStore().GetOracle().GetTimestamp(context.Background(), &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+				require.NoError(t, err)
+				// Advance oracle so a fresh TSO fetch would return a strictly larger TS.
+				nextTS, err := tk.Session().GetStore().GetOracle().GetTimestamp(context.Background(), &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+				require.NoError(t, err)
+				require.Greater(t, nextTS, ts)
+				// Simulate a pending warmup future prepared for this BEGIN statement.
+				require.NoError(t, tk.Session().PrepareTSFuture(context.Background(), sessiontxn.ConstantFuture(ts), oracle.GlobalTxnScope))
+				expectedWarmupTS = ts
+			},
+			request: &sessiontxn.EnterNewTxnRequest{
+				Type: sessiontxn.EnterNewTxnWithBeginStmt,
+			},
+			check: func(t *testing.T, sctx sessionctx.Context) {
+				txn := checkBasicActiveTxn(t, sctx)
+				checkTxnWithBeginStmt(t, sctx, false, true)
+				require.Equal(t, expectedWarmupTS, txn.StartTS())
+			},
+		},
+		{
+			name: "EnterNewTxnWithBeginStmt does not reuse active txn with nil history",
+			prepare: func(t *testing.T) {
+				tk.MustExec("set @@autocommit=0")
+				err := mgr.EnterNewTxn(context.TODO(), &sessiontxn.EnterNewTxnRequest{
+					Type: sessiontxn.EnterNewTxnBeforeStmt,
+				})
+				require.NoError(t, err)
+				require.NoError(t, mgr.OnStmtStart(context.TODO(), nil))
+				require.NoError(t, mgr.AdviseWarmup())
+				txn, err := mgr.ActivateTxn()
+				require.NoError(t, err)
+				require.True(t, txn.Valid())
+				require.True(t, tk.Session().GetSessionVars().InTxn())
+				require.Nil(t, tk.Session().GetSessionVars().TxnCtx.History)
+				oldActiveTS = txn.StartTS()
+			},
+			request: &sessiontxn.EnterNewTxnRequest{
+				Type: sessiontxn.EnterNewTxnWithBeginStmt,
+			},
+			check: func(t *testing.T, sctx sessionctx.Context) {
+				txn := checkBasicActiveTxn(t, sctx)
+				checkTxnWithBeginStmt(t, sctx, false, true)
+				require.Greater(t, txn.StartTS(), oldActiveTS)
+			},
+		},
+		{
+			name: "EnterNewTxnWithBeginStmt consecutive explicit begin with nil history",
+			prepare: func(t *testing.T) {
+				err := mgr.EnterNewTxn(context.TODO(), &sessiontxn.EnterNewTxnRequest{
+					Type: sessiontxn.EnterNewTxnWithBeginStmt,
+				})
+				require.NoError(t, err)
+				txn, err := tk.Session().Txn(false)
+				require.NoError(t, err)
+				require.True(t, txn.Valid())
+				require.Nil(t, tk.Session().GetSessionVars().TxnCtx.History)
+				firstBeginTS = txn.StartTS()
+			},
+			request: &sessiontxn.EnterNewTxnRequest{
+				Type: sessiontxn.EnterNewTxnWithBeginStmt,
+			},
+			check: func(t *testing.T, sctx sessionctx.Context) {
+				txn := checkBasicActiveTxn(t, sctx)
+				checkTxnWithBeginStmt(t, sctx, false, true)
+				require.Greater(t, txn.StartTS(), firstBeginTS)
 			},
 		},
 		{
