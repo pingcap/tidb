@@ -824,12 +824,23 @@ func (b *builtinTruncateIntSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, 
 			continue
 		}
 		if buf64s[i] < 0 {
-			// -MinInt = MinInt, special case
-			if buf64s[i] == mathutil.MinInt {
+			// -MinInt = MinInt, special case. Any precision below -19 truncates
+			// every signed BIGINT to zero, and 10^19 does not fit in int64.
+			if buf64s[i] == mathutil.MinInt || buf64s[i] < -int64(len(uint64Pow10)-1) {
 				i64s[i] = 0
+				continue
+			}
+			unit := uint64Pow10[-buf64s[i]]
+			negative := i64s[i] < 0
+			abs := uint64(i64s[i])
+			if negative {
+				abs = -abs
+			}
+			abs = abs / unit * unit
+			if negative {
+				i64s[i] = -int64(abs)
 			} else {
-				shift := int64(math.Pow10(int(-buf64s[i])))
-				i64s[i] = i64s[i] / shift * shift
+				i64s[i] = int64(abs)
 			}
 		}
 	}
@@ -869,13 +880,14 @@ func (b *builtinTruncateUintSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk,
 		}
 
 		if buf64s[i] < 0 {
-			// -MinInt = MinInt, special case
-			if buf64s[i] == mathutil.MinInt {
+			// -MinInt = MinInt, special case. Any precision below -19 truncates
+			// every unsigned BIGINT to zero, and 10^19 is the last unit that fits in uint64.
+			if buf64s[i] == mathutil.MinInt || buf64s[i] < -int64(len(uint64Pow10)-1) {
 				i64s[i] = 0
-			} else {
-				shift := uint64(math.Pow10(int(-buf64s[i])))
-				i64s[i] = int64(uint64(i64s[i]) / shift * shift)
+				continue
 			}
+			unit := uint64Pow10[-buf64s[i]]
+			i64s[i] = int64(uint64(i64s[i]) / unit * unit)
 		}
 	}
 	return nil

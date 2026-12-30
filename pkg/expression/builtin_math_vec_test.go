@@ -15,11 +15,14 @@
 package expression
 
 import (
+	"math"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/stretchr/testify/require"
 )
 
 var vecBuiltinMathCases = map[string][]vecExprBenchCase{
@@ -169,6 +172,45 @@ func TestVectorizedBuiltinMathFunc(t *testing.T) {
 
 func TestVectorizedBuiltinMathFuncForRand(t *testing.T) {
 	testVectorizedBuiltinFuncForRand(t, vecBuiltinMathCases1)
+}
+
+func TestVecTruncateIntPrecision(t *testing.T) {
+	ctx := createContext(t)
+	intType := types.NewFieldType(mysql.TypeLonglong)
+	unitType := types.NewFieldType(mysql.TypeLonglong)
+
+	// Signed BIGINT: MinInt64 with precision -20 and -18.
+	colX := &Column{RetType: intType, Index: 0}
+	colD := &Column{RetType: unitType, Index: 1}
+	f, err := funcs[ast.Truncate].getFunction(ctx, []Expression{colX, colD})
+	require.NoError(t, err)
+	require.True(t, f.vectorized() && f.isChildrenVectorized())
+	input := chunk.NewChunkWithCapacity([]*types.FieldType{intType, unitType}, 2)
+	input.AppendInt64(0, math.MinInt64)
+	input.AppendInt64(1, -20)
+	input.AppendInt64(0, math.MinInt64)
+	input.AppendInt64(1, -18)
+	result := chunk.NewColumn(types.NewFieldType(mysql.TypeLonglong), 2)
+	require.NoError(t, vecEvalType(ctx, f, types.ETInt, input, result))
+	require.Equal(t, int64(0), result.GetInt64(0))
+	require.Equal(t, int64(-9000000000000000000), result.GetInt64(1))
+
+	// Unsigned BIGINT: MaxUint64 with precision -20 and -19.
+	uintType := types.NewFieldType(mysql.TypeLonglong)
+	uintType.AddFlag(mysql.UnsignedFlag)
+	colX = &Column{RetType: uintType, Index: 0}
+	f, err = funcs[ast.Truncate].getFunction(ctx, []Expression{colX, colD})
+	require.NoError(t, err)
+	require.True(t, f.vectorized() && f.isChildrenVectorized())
+	input = chunk.NewChunkWithCapacity([]*types.FieldType{uintType, unitType}, 2)
+	input.AppendUint64(0, math.MaxUint64)
+	input.AppendInt64(1, -20)
+	input.AppendUint64(0, math.MaxUint64)
+	input.AppendInt64(1, -19)
+	result = chunk.NewColumn(types.NewFieldType(mysql.TypeLonglong), 2)
+	require.NoError(t, vecEvalType(ctx, f, types.ETInt, input, result))
+	require.Equal(t, int64(0), result.GetInt64(0))
+	require.Equal(t, uint64(10000000000000000000), result.GetUint64(1))
 }
 
 func BenchmarkVectorizedBuiltinMathEvalOneVec(b *testing.B) {
