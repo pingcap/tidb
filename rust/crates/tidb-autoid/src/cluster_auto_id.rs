@@ -64,6 +64,7 @@ use crate::autoid_errors::{ERR_AUTOINC_READ_FAILED, ERR_INVALID_INCREMENT_AND_OF
 use crate::counter_txn::run_counter_txn;
 use crate::AutoIdCall;
 use crate::{advance, calc_needed_batch_size, AllocatorRuntimeStats, AutoIdStore, AutoIdStoreError};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::CtxError;
 use tidb_log::{Field, Value};
 use tidb_meta::key;

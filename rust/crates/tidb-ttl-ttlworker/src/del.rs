@@ -14,6 +14,7 @@
 
 //! Go `pkg/ttl/ttlworker/del.go`.
 
+use tidb_gocontext::GoContext as _;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};

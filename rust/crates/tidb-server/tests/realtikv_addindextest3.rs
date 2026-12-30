@@ -14,6 +14,7 @@
 
 //! Go `tests/realtikvtest/addindextest3`, over [`crate::realtikvtest`].
 
+use tidb_gocontext::GoContext as _;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Once};
 use tidb_goruntime::sync::Mutex;

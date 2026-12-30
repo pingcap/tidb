@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use tidb_dxf::{ExtraParams, Task, TaskBase, TaskType, TASK_STATE_FAILED, TASK_STATE_PAUSED, TASK_STATE_REVERTED, TASK_STATE_SUCCEED};
 use tidb_dxf_storage::{get_dxf_svc_task_mgr, get_task_manager, StorageError};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{Context, CtxError};
 use tidb_log::{Field, Value};
 

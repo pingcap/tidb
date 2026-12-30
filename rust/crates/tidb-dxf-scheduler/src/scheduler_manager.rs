@@ -25,6 +25,7 @@ use tidb_dxf::{
     get_max_concurrent_task, Task, TaskBase, TaskState, TaskType, MAX_CONCURRENT_TASK_UPPER_BOUND, TASK_STATE_FAILED,
     TASK_STATE_MODIFYING, TASK_STATE_PENDING, TASK_STATE_RESUMING, TASK_STATE_RUNNING,
 };
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 

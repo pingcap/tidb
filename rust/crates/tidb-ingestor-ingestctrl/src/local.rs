@@ -14,6 +14,7 @@ use tidb_br::logutil;
 use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
 use tidb_goruntime::chan::{Receiver, Sender, bounded};
 use tidb_goruntime::sync::Mutex;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_ingestor_engineapi::Range;
 use tidb_log::{Field, Value};

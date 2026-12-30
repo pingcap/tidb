@@ -27,6 +27,7 @@ use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_proto::backup::{CipherInfo, File, StorageBackend};

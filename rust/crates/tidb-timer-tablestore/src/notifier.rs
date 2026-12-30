@@ -19,6 +19,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context as GoContext};
 use tidb_goruntime::chan::{after, bounded, never, Receiver, Sender};
 use tidb_goruntime::proc::JoinHandle;

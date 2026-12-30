@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use tidb_goruntime::chan::{bounded, unbounded, Receiver, Sender};
 use tidb_goruntime::select;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_model::{DBInfo, Job, TableInfo};

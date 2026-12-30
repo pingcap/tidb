@@ -11,6 +11,7 @@
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 pub mod base64;
+pub mod context;
 pub mod filepath;
 pub mod json;
 pub mod strconv;

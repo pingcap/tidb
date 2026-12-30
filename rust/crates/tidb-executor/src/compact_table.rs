@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use tidb_ast::{CompactReplicaKind, CompactTableStmt};
 use tidb_domain::cluster_topology::ClusterServer;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_hack::GoCaseCompare;
 use tidb_kv::tiflash_client::TiFlashClient;

@@ -38,6 +38,7 @@ use tidb_goruntime::chan::{Receiver, Sender, bounded, never};
 use tidb_goruntime::select_biased;
 use tidb_datatype::Datum;
 use tidb_datatype::SessionTimeZone;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_model::ColumnInfo;
 use tidb_parser::auth::UserIdentity;

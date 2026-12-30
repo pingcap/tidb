@@ -232,6 +232,7 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
 
 #[cfg(test)]
 mod tests {
+    use tidb_gocontext::GoContext as _;
     use super::*;
 
     #[test]

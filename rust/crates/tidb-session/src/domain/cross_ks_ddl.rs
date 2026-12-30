@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 use tidb_domain_core::sys_session::DxfSessionPool;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_model::{AlterTableModeTarget, Job, JobArgsValue};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};

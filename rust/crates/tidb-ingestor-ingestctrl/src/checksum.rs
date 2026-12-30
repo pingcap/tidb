@@ -9,6 +9,7 @@ use std::time::Duration;
 use tidb_lightning_log::{begin_logutil_task, wrap_logutil, Logger};
 use tidb_log::{Field, Level, Value};
 use tidb_logutil::zap_error;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 
 /// Go `MinDistSQLScanConcurrency`.

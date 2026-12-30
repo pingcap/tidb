@@ -17,6 +17,7 @@ use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
 use tidb_executor_importer::chunk_process::ChunkError;
 use tidb_executor_importer::kv_encode::TableKVEncoder;
 use tidb_executor_importer::table_import::TableImporter;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 
 type StepResult<T> = tidb_dxf_execute::Result<T>;

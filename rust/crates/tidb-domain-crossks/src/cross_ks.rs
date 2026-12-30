@@ -5,6 +5,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_domain_sqlsvrapi::{KsRuntimeHandle, Runtime};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 
 /// Go `crossKSRuntimeIdleTimeout`.

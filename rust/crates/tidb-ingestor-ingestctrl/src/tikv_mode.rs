@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_proto::import_sstpb as sst;
 

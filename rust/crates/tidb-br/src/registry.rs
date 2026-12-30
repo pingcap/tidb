@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use tidb_ast::CiString;
 use tidb_datatype::Datum;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_model::TableInfo;

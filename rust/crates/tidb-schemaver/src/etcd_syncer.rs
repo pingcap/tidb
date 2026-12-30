@@ -45,6 +45,7 @@
 //!
 //! Its session is [`tidb_util::etcd::Session`].
 
+use tidb_gocontext::GoContext as _;
 use std::collections::HashMap;
 use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;

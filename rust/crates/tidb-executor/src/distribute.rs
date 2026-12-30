@@ -20,6 +20,7 @@ use std::collections::HashMap;
 
 use tidb_datatype::Datum;
 use tidb_planner::common_plans::DistributeTable;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Logger, Value};
 use tidb_kv::region_map::RegionStore;

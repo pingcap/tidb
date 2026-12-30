@@ -101,6 +101,7 @@ use tidb_dxf::{
 };
 use tidb_dxf_execute::SubtaskSummary;
 use tidb_dxf_storage::{SessionContext, SessionExecutor, StorageError, TaskHandle};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 

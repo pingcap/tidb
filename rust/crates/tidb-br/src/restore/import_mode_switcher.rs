@@ -20,6 +20,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 use tidb_proto::import_sstpb::{self, import_sst_client::ImportSstClient};

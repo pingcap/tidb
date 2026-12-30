@@ -24,6 +24,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_ast::{BrieKind, BrieStmt};
 use tidb_datatype::{Datum, Time, TimeType};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 
 const CLEAR_INTERVAL: Duration = Duration::from_secs(10 * 60);

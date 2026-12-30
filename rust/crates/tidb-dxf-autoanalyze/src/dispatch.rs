@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use tidb_dxf::{ExtraParams, TaskBase, AUTO_ANALYZE, TASK_STATE_SUCCEED};
 use tidb_dxf_handle::HandleError;
 use tidb_dxf_storage::TaskManager;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_goruntime::chan::Receiver;
 use tidb_log::{Field, Value};

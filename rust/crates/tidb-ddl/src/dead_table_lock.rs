@@ -16,6 +16,7 @@
 //! `util.DeadTableLockChecker` (`pkg/ddl/util/dead_table_lock_checker.go`):
 //! the owner releases the table locks of servers that died holding them.
 
+use tidb_gocontext::GoContext as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

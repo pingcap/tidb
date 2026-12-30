@@ -24,6 +24,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_proto::{errorpb, logbackup, metapb};
 

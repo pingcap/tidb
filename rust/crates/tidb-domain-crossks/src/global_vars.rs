@@ -9,6 +9,7 @@ use std::time::Duration;
 use tidb_datatype::Datum;
 use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_domain::sysvar_cache;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_goruntime::chan::{self, Receiver, Sender};
 use tidb_goruntime::sync::{Mutex, RwLock};

@@ -12,6 +12,7 @@ use tidb_goruntime::sync::RwLock;
 use tidb_goruntime::chan::{Receiver, Sender, bounded};
 use tidb_goruntime::select_biased;
 use tidb_datatype::Datum;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_lightning_backend::EngineWriter;
 use tidb_lightning_metric::Common;

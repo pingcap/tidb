@@ -25,6 +25,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use prost::Message as _;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_objstore::storeapi::{CopySpec, Storage};

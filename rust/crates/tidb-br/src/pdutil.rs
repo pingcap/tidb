@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use serde_json::Value as Json;
 use tidb_go_semver::Version;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tikv_client::pd_http;

@@ -17,6 +17,7 @@
 //! CREATE TABLE jobs under `tidb_enable_fast_create_table`, and inserts the
 //! batch into the job table in one transaction.
 
+use tidb_gocontext::GoContext as _;
 use std::sync::Arc;
 
 use tidb_ddl_jobsubmit::JobSpec;

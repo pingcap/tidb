@@ -2,6 +2,7 @@
 //! Go `pkg/server/handler/tikvhandler/keyspace_jobs_test.go` (Go master
 //! 30455d447d6).
 
+use tidb_gocontext::GoContext as _;
 use super::*;
 use std::sync::atomic::AtomicI32;
 use tidb_goruntime::chan as mpsc;

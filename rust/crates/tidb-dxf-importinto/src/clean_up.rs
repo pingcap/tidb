@@ -10,6 +10,7 @@ use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
 use tidb_dxf::Task;
 use tidb_dxf_scheduler::{BatchCleaner, Cleaner};
 use tidb_executor_importer::chunk_process::ChunkError;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 

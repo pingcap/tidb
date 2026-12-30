@@ -23,6 +23,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_goruntime::chan::{Receiver, Sender};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 use tidb_proto::logbackup;

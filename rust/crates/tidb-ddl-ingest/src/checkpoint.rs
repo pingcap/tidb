@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_goruntime::chan::{bounded, tick, Receiver, Sender};
 use tidb_goruntime::goroutine::GoHandle;

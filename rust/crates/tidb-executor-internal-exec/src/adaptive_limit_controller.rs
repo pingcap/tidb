@@ -21,6 +21,7 @@ use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tidb_goruntime::chan::{Receiver, Sender};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{Context, CtxError};
 
 /// Go `adaptiveYieldWindowSize`.

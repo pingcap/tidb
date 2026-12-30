@@ -21,6 +21,7 @@
 //! order and joins each outer row with the inner rows its encoded key finds
 //! through the [`Joiner`].
 
+use tidb_gocontext::GoContext as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;

@@ -16,6 +16,7 @@
 //! with the executor methods that queue those jobs (`CreateSchemaWithInfo`,
 //! `AlterSchema`, `DropSchema`).
 
+use tidb_gocontext::GoContext as _;
 use super::add_index::action_step;
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::table::job_args;

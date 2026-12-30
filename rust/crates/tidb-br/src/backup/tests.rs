@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tidb_goruntime::chan::Sender;
 use tidb_goruntime::select;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_proto::backup::{self as backuppb, BackupRequest, BackupResponse};
 use tidb_proto::{kvrpcpb, metapb};

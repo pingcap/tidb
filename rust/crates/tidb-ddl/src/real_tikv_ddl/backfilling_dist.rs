@@ -13,6 +13,7 @@ use tidb_dxf::*;
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
 use tidb_dxf_scheduler::{BaseScheduler, Scheduler};
 use tidb_dxf_taskexecutor::{BaseTaskExecutor, TaskExecutor};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 type Error = Arc<dyn std::error::Error + Send + Sync>;
 fn plain(message: impl Into<String>) -> Error {

@@ -11,6 +11,7 @@ use tidb_driver_error::panic_recovery::{as_std_error, ErrorGroupWithRecover};
 use tidb_goruntime::sync::Mutex;
 use tidb_ingestor_engineapi::{IngestData, Range};
 use tidb_log::Field;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_proto::{errorpb, import_sstpb as sst, kvrpcpb, metapb};
 use tikv_client::request::{EncodeKeyspace, KeyMode, Keyspace};

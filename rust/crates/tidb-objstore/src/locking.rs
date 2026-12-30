@@ -4,6 +4,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 
 use crate::error::{Error, Result};

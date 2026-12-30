@@ -26,6 +26,7 @@ use tidb_dxf::{
 };
 use tidb_dxf_execute::{StepExecFrameworkInfo, StepExecutor};
 use tidb_dxf_storage::StorageError;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{Context, CtxError};
 
 use crate::manager::{MAX_SUBTASK_CHECK_INTERVAL, SUBTASK_CHECK_INTERVAL, TASK_CHECK_INTERVAL};

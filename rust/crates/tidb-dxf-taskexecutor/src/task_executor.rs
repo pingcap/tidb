@@ -27,6 +27,7 @@ use tidb_dxf::{
 };
 use tidb_dxf_execute::StepExecutor;
 use tidb_dxf_storage::StorageError;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelCauseFunc, CancelFunc, Context};
 use tidb_log::{Field, Level, Value};
 

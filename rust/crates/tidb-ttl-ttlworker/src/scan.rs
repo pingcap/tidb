@@ -14,6 +14,7 @@
 
 //! Go `pkg/ttl/ttlworker/scan.go`.
 
+use tidb_gocontext::GoContext as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

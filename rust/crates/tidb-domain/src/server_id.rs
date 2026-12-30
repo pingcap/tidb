@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use tidb_domain_serverinfo::serverinfo_syncer::{put_kv_to_etcd, EtcdOps, Syncer};
 use tidb_globalconn::{MAX_SERVER_ID32, MAX_SERVER_ID64};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_goruntime::sync::Mutex;
 use tidb_log::{Field, Value};

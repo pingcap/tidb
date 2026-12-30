@@ -14,6 +14,7 @@
 
 //! Go `pkg/ttl/client/command.go`.
 
+use tidb_gocontext::GoContext as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;

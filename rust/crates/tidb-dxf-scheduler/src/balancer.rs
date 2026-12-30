@@ -19,6 +19,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_dxf::{SubtaskBase, Task, TaskBase, SUBTASK_STATE_RUNNING};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 

@@ -14,6 +14,7 @@
 
 //! Go `pkg/ttl/ttlworker/timer.go`.
 
+use tidb_gocontext::GoContext as _;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;

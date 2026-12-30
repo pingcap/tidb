@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 
 use crate::TaskManager;

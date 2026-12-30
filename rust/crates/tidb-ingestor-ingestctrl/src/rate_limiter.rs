@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{Context, CtxError};
 
 const RATE_PER_SEC_MULTIPLIER: usize = 1000;

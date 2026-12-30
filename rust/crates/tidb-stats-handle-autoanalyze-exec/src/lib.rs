@@ -33,6 +33,7 @@ use tidb_sqlexec::{
     get_partition_prune_mode_option, exec_option_with_sys_proc_track, OptionFuncAlias, SqlExecError,
     TrackProc, Tracker,
 };
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_stats_handle_util::{AutoAnalyzeProcIdGenerator, AutoAnalyzeTracker, StatsSessionContext, STATS_CONTEXT};
 use tidb_sqlescape::SqlArg;
@@ -241,7 +242,7 @@ impl<'a> KillAtCancel<'a> {
     ) -> Self {
         let (done, killed) = tidb_goruntime::chan::bounded::<()>(0);
         let sys_proc_tracker = Arc::clone(sys_proc_tracker);
-        let stop = Context::after_func(ctx, move || {
+        let stop = ctx.after_func(move || {
             let _done = done;
             sys_proc_tracker.kill_sys_process(process_id);
         });

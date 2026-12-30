@@ -9994,6 +9994,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
+ "tikv-client-gostd",
 ]
 
 [[package]]

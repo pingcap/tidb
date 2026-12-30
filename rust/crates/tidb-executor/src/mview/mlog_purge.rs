@@ -22,6 +22,7 @@
 //! A statement this node runs is never Go's internal (scheduled) SQL, so the
 //! purge method is `manual` and the next purge time is not derived here.
 
+use tidb_gocontext::GoContext as _;
 use std::time::{Duration, Instant};
 
 use tidb_ast::PurgeMaterializedViewLogStmt;

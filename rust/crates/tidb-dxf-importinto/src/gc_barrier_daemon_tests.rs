@@ -14,6 +14,7 @@
 
 //! Go `gc_barrier_daemon_test.go`.
 
+use tidb_gocontext::GoContext as _;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicI32;
 use std::time::Instant;

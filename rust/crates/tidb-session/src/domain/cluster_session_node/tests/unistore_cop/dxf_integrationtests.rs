@@ -24,6 +24,7 @@ use tidb_dxf_execute::StepExecutor;
 use tidb_dxf_mock::{MockStepExecutor, StepResult};
 use tidb_dxf_storage::TaskManager;
 use tidb_dxf_testutil as testutil;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_gomock::{Controller, Times};
 

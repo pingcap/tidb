@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message as _;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_proto::backup::StreamBackupTaskInfo;

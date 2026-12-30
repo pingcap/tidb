@@ -19,6 +19,7 @@
 use std::sync::Arc;
 
 use tidb_goruntime::chan::Receiver;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context as GoContext};
 
 use tidb_timeutil::TimeZone;

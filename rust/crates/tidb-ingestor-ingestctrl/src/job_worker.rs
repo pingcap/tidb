@@ -246,6 +246,7 @@ pub fn is_retryable_import_tikv_error(error: &(dyn std::error::Error + 'static))
 
 #[cfg(test)]
 mod tests {
+    use tidb_gocontext::GoContext as _;
     use super::*;
     use crate::region_job::RegionInfo;
     use tidb_ingestor_engineapi::Range;

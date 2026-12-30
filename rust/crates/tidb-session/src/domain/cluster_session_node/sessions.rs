@@ -18,6 +18,7 @@
 //! out (Go `sysSessionPool`'s factory), the workload repository's sessions
 //! and the internal binding writer.
 
+use tidb_gocontext::GoContext as _;
 use super::*;
 
 /// Go `session.CreateSession` and `createSessionWithOpt` over the domain: the sessions the session package opens on it.

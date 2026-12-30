@@ -26,6 +26,7 @@
 use std::sync::{Arc, Weak};
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;

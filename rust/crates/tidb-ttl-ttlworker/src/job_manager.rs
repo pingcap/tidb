@@ -14,6 +14,7 @@
 
 //! Go `pkg/ttl/ttlworker/job_manager.go`.
 
+use tidb_gocontext::GoContext as _;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;

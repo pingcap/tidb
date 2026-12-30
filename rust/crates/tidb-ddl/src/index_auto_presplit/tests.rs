@@ -14,6 +14,7 @@
 
 //! Go `pkg/ddl/index_auto_presplit_test.go`.
 
+use tidb_gocontext::GoContext as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;

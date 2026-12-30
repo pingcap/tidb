@@ -17,6 +17,7 @@
 //! `ActionRecalculateStorageClassInterval` jobs for tables whose partitions
 //! newly cross their `less_than` time.
 
+use tidb_gocontext::GoContext as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

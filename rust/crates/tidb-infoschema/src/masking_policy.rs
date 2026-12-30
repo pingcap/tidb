@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_ast::CiString;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{Context, CtxError};
 use tidb_datatype::Datum;
 use tidb_model::MaskingPolicyInfo;

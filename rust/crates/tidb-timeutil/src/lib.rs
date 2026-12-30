@@ -15,6 +15,7 @@
 //! TiDB time-zone utilities and context-aware sleep.
 
 // Every test binary runs on jemalloc, as the server binary does.
+use tidb_gocontext::GoContext as _;
 #[cfg(test)]
 use tidb_jemalloc as _;
 

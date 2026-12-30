@@ -33,6 +33,7 @@ use std::time::Duration;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::select;
 use sha2::{Digest, Sha256};
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_proto::backup::CipherInfo;

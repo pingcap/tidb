@@ -14,6 +14,7 @@
 
 //! Go `pkg/ttl/client/notification.go`.
 
+use tidb_gocontext::GoContext as _;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;

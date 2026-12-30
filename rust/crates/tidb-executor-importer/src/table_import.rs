@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use tidb_datatype::DatumRow as _;
 use tidb_driver_error::panic_recovery::ErrorGroupWithRecover;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_goruntime::chan::Receiver;
 use tidb_goruntime::goroutine::GoHandle;

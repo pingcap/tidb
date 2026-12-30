@@ -9,6 +9,7 @@ use tidb_driver_error::DriverError;
 use tidb_executor_importer::chunk_process::QueryChunk;
 use tidb_executor_importer::query_source::{self, QuerySource, SourceTable};
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
+use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_terror::MysqlError;
 
