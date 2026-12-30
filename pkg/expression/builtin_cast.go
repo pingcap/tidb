@@ -1011,7 +1011,7 @@ func (b *builtinCastIntAsIntSig) evalInt(ctx EvalContext, row chunk.Row) (res in
 	if isNull || err != nil {
 		return
 	}
-	if b.inUnion && mysql.HasUnsignedFlag(b.tp.GetFlag()) && res < 0 {
+	if b.inUnion && mysql.HasUnsignedFlag(b.tp.GetFlag()) && !mysql.HasUnsignedFlag(b.args[0].GetType(ctx).GetFlag()) && res < 0 {
 		res = 0
 	}
 	return

@@ -1540,6 +1540,37 @@ func TestCastIntAsIntVec(t *testing.T) {
 	}
 }
 
+func TestCastIntAsIntUnsignedSourceInUnion(t *testing.T) {
+	ctx := mock.NewContext()
+	retType := types.NewFieldType(mysql.TypeLonglong)
+	srcType := types.NewFieldType(mysql.TypeLonglong)
+	srcType.AddFlag(mysql.UnsignedFlag)
+	col := &Column{RetType: srcType, Index: 0}
+	baseFunc, err := newBaseBuiltinFunc(ctx, "", []Expression{col}, retType)
+	require.NoError(t, err)
+	cast := &builtinCastIntAsIntSig{newBaseBuiltinCastFunc(baseFunc, true)}
+	cast.tp.AddFlag(mysql.UnsignedFlag)
+
+	values := []int64{math.MinInt64, -1, 42}
+	input := chunk.NewChunkWithCapacity([]*types.FieldType{srcType}, len(values))
+	for _, v := range values {
+		input.AppendInt64(0, v)
+	}
+	result := chunk.NewColumn(types.NewFieldType(mysql.TypeLonglong), len(values))
+	require.NoError(t, cast.vecEvalInt(ctx, input, result))
+	require.Equal(t, values, result.Int64s())
+
+	it := chunk.NewIterator4Chunk(input)
+	i := 0
+	for row := it.Begin(); row != it.End(); row = it.Next() {
+		v, isNull, err := cast.evalInt(ctx, row)
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, values[i], v)
+		i++
+	}
+}
+
 // for issue https://github.com/pingcap/tidb/issues/16825
 func TestCastStringAsDecimalSigWithUnsignedFlagInUnion(t *testing.T) {
 	col := &Column{RetType: types.NewFieldType(mysql.TypeString), Index: 0}
