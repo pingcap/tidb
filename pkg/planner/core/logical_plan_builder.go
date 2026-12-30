@@ -4999,6 +4999,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		authErr = plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", sessionVars.User.AuthUsername, sessionVars.User.AuthHostname, tableInfo.Name.L)
 	}
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, dbName.L, tableInfo.Name.L, "", authErr)
+	b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = len(b.buildingViewStack) > 0
 
 	if tbl.Type().IsVirtualTable() {
 		if tn.TableSample != nil {
@@ -5716,7 +5717,7 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 	b.visitInfo = append(originalVisitInfo, b.visitInfo...)
 
 	if b.ctx.GetSessionVars().StmtCtx.InExplainStmt {
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, "", plannererrors.ErrViewNoExplain)
+		b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, plannererrors.ErrViewNoExplain)
 	}
 
 	if len(tableInfo.Columns) != selectLogicalPlan.Schema().Len() {
@@ -7863,6 +7864,18 @@ func appendVisitInfo(vi []visitInfo, priv mysql.PrivilegeType, db, tbl, col stri
 		table:     tbl,
 		column:    col,
 		err:       err,
+	})
+}
+
+// appendNormalTableVisitInfo is used when the name always refers to a normal table, view or sequence, even if there is
+// a local temporary table with the same name.
+func appendNormalTableVisitInfo(vi []visitInfo, priv mysql.PrivilegeType, db, tbl string, err error) []visitInfo {
+	return append(vi, visitInfo{
+		privilege:            priv,
+		db:                   db,
+		table:                tbl,
+		err:                  err,
+		ignoreLocalTempTable: true,
 	})
 }
 
