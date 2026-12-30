@@ -504,19 +504,21 @@ func TestBindingCacheFullLoadReconciliation(t *testing.T) {
 		defer cache.Close()
 		keep := mk("keep", "SELECT * FROM db1.t", 3, StatusEnabled)
 		disabled := mk("disabled", "SELECT * FROM db2.t", 3, StatusDisabled)
+		emptyDigest := mk("", "SELECT * FROM db7.t", 3, StatusEnabled)
 		gone := mk("gone", "SELECT * FROM db3.t", 1, StatusEnabled)
 		outdatedDel := mk("outdated-del", "SELECT * FROM db4.t", 5, StatusEnabled)
-		for _, b := range []*Binding{keep, disabled, gone, outdatedDel} {
+		for _, b := range []*Binding{keep, disabled, emptyDigest, gone, outdatedDel} {
 			require.NoError(t, cache.SetBinding(b.SQLDigest, b))
 		}
 		rec := &bindingCacheBatchLoadRecorder{BindingCache: cache}
 		u := &bindingCacheUpdater{BindingCache: rec}
 		inserted := mk("inserted", "SELECT * FROM db5.t", 6, StatusEnabled)
-		live := map[string]struct{}{"keep": {}, "disabled": {}, "inserted": {}}
+		live := map[string]struct{}{"keep": {}, "disabled": {}, "": {}, "inserted": {}}
 		require.NoError(t, u.applyBindings([]*Binding{mk("outdated-del", "SELECT * FROM db4.t", 1, StatusDeleted), inserted}, false, nil, live))
 		require.ElementsMatch(t, []string{"gone", "outdated-del"}, rec.removed)
 		require.Same(t, keep, cache.GetBinding("keep"))
 		require.Same(t, disabled, cache.GetBinding("disabled"))
+		require.Same(t, emptyDigest, cache.GetBinding(""))
 		require.Same(t, inserted, cache.GetBinding("inserted"))
 
 		// Preserve SetBinding error even when a subsequent binding succeeds.

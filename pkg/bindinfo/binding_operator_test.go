@@ -286,7 +286,7 @@ func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
 		now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
 		nodeBTK := testkit.NewTestKit(t, store)
 		pool := &toggleableSessionPool{mockSessionPool: &mockSessionPool{nodeBTK.Session()}}
-		nodeB := bindinfo.NewBindingHandle(pool)
+		nodeB := bindinfo.NewBindingCacheUpdater(pool)
 		defer nodeB.Close()
 		bindinfo.SetSyncClockForTest(nodeB, func() time.Time { return now })
 
@@ -380,8 +380,8 @@ func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
 		require.Zero(t, prepareCount)
 		require.Nil(t, nodeB.GetBinding(sqlDigest))
 
-		// 30 minutes of 1*Lease ticks: zero extra full loads or reconciliations.
-		for range int((30 * time.Minute) / lease) {
+		// Steady-state 1*Lease ticks well past GC retention: zero extra full loads or reconciliations.
+		for range 30 {
 			now = now.Add(lease)
 			require.NoError(t, nodeB.SyncFromStorageToCache())
 		}
@@ -422,6 +422,42 @@ func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
 		require.Equal(t, 2, fullLoads)
 		require.LessOrEqual(t, reconciles-5, 10)
 		require.Zero(t, prepareCount)
+
+		// Empty-cache lag sync skips reconciliation without arming cooldown, so a slow
+		// empty-cache load that introduces a binding still reconciles immediately next tick.
+		nodeB.RemoveBinding(sqlDigestKeep)
+		require.Empty(t, nodeB.GetAllBindings())
+		now = now.Add(5 * lease)
+		tk.MustExec(createSQL)
+		reconcilesBeforeEmptyLag := reconciles
+		onPrepare = func() { now = now.Add(5 * lease) }
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		onPrepare = nil
+		require.Equal(t, reconcilesBeforeEmptyLag, reconciles)
+		require.NotNil(t, nodeB.GetBinding(sqlDigest))
+
+		dropAndGC(query, sqlDigest)
+		now = now.Add(lease)
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		require.Equal(t, reconcilesBeforeEmptyLag+1, reconciles)
+		require.Nil(t, nodeB.GetBinding(sqlDigest))
+
+		// Live row with NULL sql_digest is preserved across lag reconciliation and evicted once deleted.
+		tk.MustExec(`INSERT INTO mysql.bind_info
+			(original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source, sql_digest, plan_digest)
+			VALUES ('select * from test . t_gc_repro where a = ?', 'SELECT * FROM test.t_gc_repro WHERE a = 1', 'test', 'enabled', NOW(), NOW(), '', '', 'manual', NULL, NULL)`)
+		now = now.Add(lease)
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		require.NotNil(t, nodeB.GetBinding(""))
+		now = now.Add(5 * lease)
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		require.Equal(t, reconcilesBeforeEmptyLag+2, reconciles)
+		require.NotNil(t, nodeB.GetBinding(""))
+		tk.MustExec("DELETE FROM mysql.bind_info WHERE sql_digest IS NULL AND source != 'builtin'")
+		now = now.Add(5 * lease)
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		require.Equal(t, reconcilesBeforeEmptyLag+3, reconciles)
+		require.Nil(t, nodeB.GetBinding(""))
 	})
 
 	t.Run("full load reuses unchanged cached bindings", func(t *testing.T) {
@@ -436,7 +472,7 @@ func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
 		prepareCount := 0
 		bindinfo.SetPrepareHintsObserverForTest(nodeBTK.Session(), func(_ *bindinfo.Binding) { prepareCount++ })
 		defer bindinfo.SetPrepareHintsObserverForTest(nodeBTK.Session(), nil)
-		nodeB := bindinfo.NewBindingHandle(&mockSessionPool{nodeBTK.Session()})
+		nodeB := bindinfo.NewBindingCacheUpdater(&mockSessionPool{nodeBTK.Session()})
 		defer nodeB.Close()
 
 		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))

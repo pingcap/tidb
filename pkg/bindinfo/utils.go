@@ -155,30 +155,35 @@ func readBindingsFromStorageWithReconcile(sPool util.DestroyableSessionPool, che
 	err = callWithSCtx(sPool, false, func(sctx sessionctx.Context) error {
 		var rows, liveDigestRows []chunk.Row
 		if fetchLiveDigests {
-			if _, err := exec(sctx, "BEGIN OPTIMISTIC"); err != nil {
-				return err
-			}
-			var txnErr error
-			rows, _, txnErr = execRows(sctx, selectStmt, args...)
-			if txnErr == nil {
-				liveDigestRows, _, txnErr = execRows(sctx,
-					`SELECT DISTINCT sql_digest FROM mysql.bind_info WHERE status != %? AND original_sql != %? AND sql_digest IS NOT NULL`,
-					StatusDeleted, BuiltinPseudoSQL4BindLock)
-			}
-			if _, rbErr := exec(sctx, "ROLLBACK"); rbErr != nil {
-				terror.Log(errors.Trace(rbErr))
-				if txnErr == nil {
-					txnErr = rbErr
+			if txnErr := func() (txnErr error) {
+				if _, err := exec(sctx, "BEGIN OPTIMISTIC"); err != nil {
+					return err
 				}
-			}
-			if txnErr != nil {
+				defer func() {
+					if _, rbErr := exec(sctx, "ROLLBACK"); rbErr != nil {
+						terror.Log(errors.Trace(rbErr))
+						if txnErr == nil {
+							txnErr = rbErr
+						}
+					}
+				}()
+				rows, _, txnErr = execRows(sctx, selectStmt, args...)
+				if txnErr == nil {
+					liveDigestRows, _, txnErr = execRows(sctx,
+						`SELECT DISTINCT sql_digest FROM mysql.bind_info WHERE status != %? AND original_sql != %?`,
+						StatusDeleted, BuiltinPseudoSQL4BindLock)
+				}
+				return txnErr
+			}(); txnErr != nil {
 				return txnErr
 			}
 			liveDigests = make(map[string]struct{}, len(liveDigestRows))
 			for _, row := range liveDigestRows {
-				if !row.IsNull(0) && row.GetString(0) != "" {
-					liveDigests[row.GetString(0)] = struct{}{}
+				digest := ""
+				if !row.IsNull(0) {
+					digest = row.GetString(0)
 				}
+				liveDigests[digest] = struct{}{}
 			}
 		} else {
 			var err error
@@ -207,13 +212,11 @@ func readBindingsFromStorageWithReconcile(sPool util.DestroyableSessionPool, che
 			}
 			if hErr := prepareHints(sctx, binding); hErr != nil {
 				bindingLogger().Warn("failed to generate bind record from data row", zap.Error(hErr))
-				if binding.SQLDigest != "" {
-					if skippedMaxTime == nil {
-						skippedMaxTime = make(map[string]types.Time)
-					}
-					if prev, ok := skippedMaxTime[binding.SQLDigest]; !ok || binding.UpdateTime.Compare(prev) > 0 {
-						skippedMaxTime[binding.SQLDigest] = binding.UpdateTime
-					}
+				if skippedMaxTime == nil {
+					skippedMaxTime = make(map[string]types.Time)
+				}
+				if prev, ok := skippedMaxTime[binding.SQLDigest]; !ok || binding.UpdateTime.Compare(prev) > 0 {
+					skippedMaxTime[binding.SQLDigest] = binding.UpdateTime
 				}
 				continue
 			}

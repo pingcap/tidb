@@ -132,11 +132,14 @@ func (u *bindingCacheUpdater) loadFromStorageToCache(fullLoad, fromRemote, allow
 	lastUpdateTime := u.lastUpdateTime.Load().(types.Time)
 	isFullLoad := fullLoad || lastUpdateTime.IsZero()
 	reconcileDeleted := false
+	clearedEmptyPending := false
 	if allowLagReconcile && !isFullLoad && Lease > 0 {
 		threshold := reconcileLagLease * Lease
 		lagged := !u.lastSyncStart.IsZero() && syncStart.Sub(u.lastSyncStart) >= threshold
 		if lagged || u.pendingReconcile {
-			if u.lastReconcileEnd.IsZero() || syncStart.Sub(u.lastReconcileEnd) >= threshold {
+			if len(u.getAllCachedDigests()) == 0 {
+				clearedEmptyPending = u.pendingReconcile
+			} else if u.lastReconcileEnd.IsZero() || syncStart.Sub(u.lastReconcileEnd) >= threshold {
 				reconcileDeleted = true
 				bindingLogger().Info("reconciling binding deletions after sync lag",
 					zap.Bool("deferred", u.pendingReconcile),
@@ -189,9 +192,8 @@ func (u *bindingCacheUpdater) loadFromStorageToCache(fullLoad, fromRemote, allow
 		}
 		return nil
 	}
-	fetchLiveDigests := reconcileDeleted && len(u.getAllCachedDigests()) > 0
 	condition := fmt.Sprintf(`%s ORDER BY update_time, create_time`, timeCondition)
-	bindings, skippedMaxTime, liveDigests, err := readBindingsFromStorageWithReconcile(u.sPool, nil, reuseCached, fetchLiveDigests, condition)
+	bindings, skippedMaxTime, liveDigests, err := readBindingsFromStorageWithReconcile(u.sPool, nil, reuseCached, reconcileDeleted, condition)
 	if err != nil {
 		return err
 	}
@@ -220,7 +222,7 @@ func (u *bindingCacheUpdater) loadFromStorageToCache(fullLoad, fromRemote, allow
 	if isFullLoad || allowLagReconcile {
 		u.lastSyncStart = syncStart
 	}
-	if isFullLoad {
+	if isFullLoad || clearedEmptyPending {
 		u.pendingReconcile = false
 	} else if reconcileDeleted {
 		u.lastReconcileEnd = syncEnd
@@ -342,7 +344,7 @@ func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool, 
 			}
 			current, seen := selected[digest]
 			if seen {
-				if current.binding == nil {
+				if current.binding == nil && !current.skip {
 					// Already scheduled for removal via removedCandidates.
 					continue
 				}
