@@ -18,6 +18,7 @@ tidb-log = { path = "../tidb-log" }
 tidb-ddl-notifier = { path = "../tidb-ddl-notifier" }
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-vardef = { path = "../tidb-vardef" }
+tidb-variable = { path = "../tidb-variable" }
 hashbrown.workspace = true
 tikv-client.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }

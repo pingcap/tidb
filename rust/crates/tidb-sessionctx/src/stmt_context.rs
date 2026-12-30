@@ -14,6 +14,7 @@
 
 //! The per-statement evaluation context, which is Go's `StatementContext`.
 
+use tidb_exprctx::TruncateFlags as _;
 use tidb_hack::shared::Shared;
 use tidb_stmtctx::ProcessPlanInfo;
 use tidb_kv::keys_read::KeysReadBudget;
@@ -4961,8 +4962,7 @@ impl StmtContext {
         // map with those three written is the whole input rather than an
         // approximation of one.
         let type_flags = tidb_datatype::ConversionFlags::default()
-            .with_ignore_truncate_err(self.truncate == Level::Ignore)
-            .with_truncate_as_warning(self.truncate == Level::Warn)
+            .with_truncate_level(self.truncate)
             .with_ignore_zero_in_date_err(self.ignore_zero_in_date());
         let mut err_levels = LevelMap::strict();
         err_levels[ErrGroup::DividedByZero] = self.division_by_zero;
@@ -7890,8 +7890,9 @@ impl StmtContext {
         self.vars.apply_cache_capacity
     }
 
-    /// Sets how a truncation is reported, Go's `errctx.ErrGroupTruncate`
-    /// entry in the level map.
+    /// Go `exprctx.CtxWithHandleTruncateErrLevel`: sets how a truncation is
+    /// reported, the `errctx.ErrGroupTruncate` entry of the level map and the
+    /// type flags that follow it.
     #[must_use]
     pub fn with_truncate_level(mut self, truncate: Level) -> Self {
         self.truncate = truncate;
@@ -7944,8 +7945,7 @@ impl StmtContext {
         tidb_util::misc::get_type_flags_for_insert(
             self.statement_string_flags(tidb_datatype::DEFAULT_STATEMENT_FLAGS)
                 .with_allow_negative_to_unsigned(false)
-                .with_ignore_truncate_err(self.truncate == Level::Ignore)
-                .with_truncate_as_warning(self.truncate == Level::Warn),
+                .with_truncate_level(self.truncate),
             self.type_flag_date_modes(),
             self.strict,
         )
@@ -7958,8 +7958,7 @@ impl StmtContext {
     #[must_use]
     pub fn ddl_default_conversion_flags(&self) -> tidb_datatype::ConversionFlags {
         self.statement_string_flags(tidb_datatype::DEFAULT_STATEMENT_FLAGS)
-            .with_ignore_truncate_err(false)
-            .with_truncate_as_warning(false)
+            .with_truncate_level(Level::Error)
             .with_allow_negative_to_unsigned(false)
             .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
             .with_ignore_zero_in_date_err(
@@ -9105,8 +9104,7 @@ impl Columns for StmtContext {
         // the expression context's base.
         self.string_type_flags
             .with_ignore_zero_date_err(true)
-            .with_ignore_truncate_err(self.truncate == Level::Ignore)
-            .with_truncate_as_warning(self.truncate == Level::Warn)
+            .with_truncate_level(self.truncate)
             .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
             .with_ignore_zero_in_date_err(self.ignore_zero_in_date())
             .with_allow_negative_to_unsigned(matches!(

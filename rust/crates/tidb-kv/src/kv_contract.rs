@@ -235,7 +235,8 @@ impl PartitionedKeyRanges {
         Self::new_partitioned_with_hints(ranges, Vec::new())
     }
 
-    /// Constructs non-partitioned ranges without hints.
+    /// Constructs non-partitioned ranges without hints: what Go makes with
+    /// `SetToNonPartitioned` of one table's ranges.
     #[must_use]
     pub fn new_non_partitioned(ranges: Vec<KeyRange>) -> Self {
         Self {
@@ -284,15 +285,6 @@ impl PartitionedKeyRanges {
     #[must_use]
     pub fn first_partition_ranges(&self) -> &[KeyRange] {
         self.ranges.first().map_or(&[], Vec::as_slice)
-    }
-
-    /// Marks a zero/one-group value non-partitioned.
-    pub fn set_to_non_partitioned(&mut self) -> Result<(), &'static str> {
-        if self.ranges.len() > 1 {
-            return Err("you want to change the partitioned ranges to non-partitioned ranges");
-        }
-        self.partitioned = false;
-        Ok(())
     }
 
     /// Returns whether the outer grouping represents partitions.

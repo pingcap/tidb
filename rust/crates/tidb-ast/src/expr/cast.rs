@@ -289,14 +289,14 @@ pub(crate) fn restore_typed_literal(keyword: &str, expr: &Expr, out: &mut String
 /// type` form, [`CastStyle::Convert`]'s `, type` form, and
 /// [`CastStyle::JsonSumCrc32`]'s own `AS type` form.
 pub(crate) fn restore_cast_type(ty: &CastType, array: bool, out: &mut String) {
-    restore_cast_type_kw(ty, array, false, out);
+    restore_as_cast_type(ty, array, false, out);
 }
 
-/// [`restore_cast_type`] with Go `RestoreKeyWordLowercase` semantics: every
+/// Go `FieldType.RestoreAsCastType`: [`restore_cast_type`] with Go `RestoreKeyWordLowercase` semantics: every
 /// type keyword prints in lower case (and the charset value with it), exactly
 /// what a generated column's stored expression carries in Go
 /// (`format.RestoreKeyWordLowercase` in `pkg/ddl/add_column.go`).
-pub(crate) fn restore_cast_type_kw(ty: &CastType, array: bool, lowercase: bool, out: &mut String) {
+pub(crate) fn restore_as_cast_type(ty: &CastType, array: bool, lowercase: bool, out: &mut String) {
     let kw = |name: &str, out: &mut String| {
         if lowercase {
             out.push_str(&name.to_ascii_lowercase());

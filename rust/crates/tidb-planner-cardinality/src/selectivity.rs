@@ -409,6 +409,7 @@ pub fn selectivity(
         )?
         .est;
         nodes.push(StatsNode {
+            // Go `RowEstimate.DivideAll`; nothing reads the two bounds.
             selectivity: estimate / realtime,
             partial_cover,
             min_access_conditions_for_dnf,

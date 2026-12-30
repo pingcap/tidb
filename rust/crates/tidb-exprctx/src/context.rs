@@ -375,6 +375,21 @@ pub enum JsonError {
 
 pub use tidb_errctx::Level;
 
+/// The two type flags that say how a truncation at one level is handled, as
+/// Go's `CtxWithHandleTruncateErrLevel` sets them together.
+pub trait TruncateFlags {
+    /// The same flags with truncation handled at `level`.
+    #[must_use]
+    fn with_truncate_level(self, level: Level) -> Self;
+}
+
+impl TruncateFlags for tidb_datatype::ConversionFlags {
+    fn with_truncate_level(self, level: Level) -> Self {
+        self.with_ignore_truncate_err(level == Level::Ignore)
+            .with_truncate_as_warning(level == Level::Warn)
+    }
+}
+
 /// The session `time_zone` surfaced through [`Columns::time_zone`].
 ///
 /// The type itself lives in `tidb-datatype` because the storage codecs need
@@ -710,8 +725,7 @@ pub trait Columns {
     /// flags; statement contexts supply their own statement-class policy.
     fn type_flags(&self) -> tidb_datatype::ConversionFlags {
         tidb_datatype::DEFAULT_STATEMENT_FLAGS
-            .with_ignore_truncate_err(self.truncate_level() == Level::Ignore)
-            .with_truncate_as_warning(self.truncate_level() == Level::Warn)
+            .with_truncate_level(self.truncate_level())
             .with_ignore_zero_in_date_err(true)
             .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
     }

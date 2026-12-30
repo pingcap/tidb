@@ -16,6 +16,7 @@
 //!
 //! See the module header of [`super`] for the package's boundaries.
 
+use tidb_exprctx::TruncateFlags as _;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -186,8 +187,7 @@ pub fn ctx_with_handle_truncate_err_level(ctx: &ExprContext, level: Level) -> Ex
     let eval_ctx = ctx.get_eval_ctx();
     let original_flags = eval_ctx.type_flags();
     let flags = original_flags
-        .with_truncate_as_warning(level == Level::Warn)
-        .with_ignore_truncate_err(level == Level::Ignore);
+        .with_truncate_level(level);
     let original_levels = eval_ctx.err_level_map();
     if flags == original_flags && original_levels.get(ErrGroup::Truncate) == level {
         return ctx.apply([]);

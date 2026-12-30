@@ -15372,6 +15372,7 @@ dependencies = [
  "tidb-tracing",
  "tidb-util",
  "tidb-vardef",
+ "tidb-variable",
  "tikv-client",
 ]
 

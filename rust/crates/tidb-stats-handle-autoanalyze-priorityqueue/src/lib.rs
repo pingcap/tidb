@@ -17,6 +17,7 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+pub use tidb_variable::session_vars::PartitionPruneMode;
 
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use serde::{Serialize, Serializer};
@@ -839,15 +840,6 @@ impl PqHeapImpl {
     }
 }
 
-/// Go `variable.PartitionPruneMode` as consumed by this package.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PartitionPruneMode {
-    /// One queue job per physical partition.
-    Static,
-    /// One queue job per logical partitioned table.
-    Dynamic,
-}
-
 /// Go notifier's only externally returned queue-handler error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DdlHandleError {
@@ -1057,7 +1049,7 @@ impl AnalysisPriorityQueue {
                     self.push_without_lock(state, job);
                 }
             }
-            PartitionPruneMode::Dynamic => {
+            _ => {
                 let job = self
                     .source
                     .get_non_pseudo_physical_table_stats(table.id)
@@ -1161,7 +1153,7 @@ impl AnalysisPriorityQueue {
                 }
                 factory.create_static_partition_analysis_job(&table, physical_id, stats)
             }
-            PartitionPruneMode::Dynamic => {
+            _ => {
                 if session.locked_tables.contains(&table.id) {
                     return None;
                 }

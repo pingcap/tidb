@@ -21,6 +21,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_goruntime::chan::{Receiver, Sender};
+use tidb_goruntime::go_json_literal;
 use serde::{Deserialize, Serialize};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
@@ -58,17 +59,13 @@ fn raw_message(data: &str) -> &str {
     }
 }
 
-fn json_string(text: &str) -> String {
-    serde_json::to_string(text).expect("a string always marshals")
-}
-
 impl CmdRequest {
     /// Go `json.Marshal(&CmdRequest{...})`.
     pub fn marshal(&self) -> String {
         format!(
             "{{\"request_id\":{},\"cmd_type\":{},\"data\":{}}}",
-            json_string(&self.request_id),
-            json_string(&self.cmd_type),
+            go_json_literal(self.request_id.as_bytes()),
+            go_json_literal(self.cmd_type.as_bytes()),
             raw_message(&self.data)
         )
     }
@@ -114,8 +111,8 @@ impl CmdResponse {
     fn marshal(&self) -> String {
         format!(
             "{{\"request_id\":{},\"error_message\":{},\"data\":{}}}",
-            json_string(&self.request_id),
-            json_string(&self.error_message),
+            go_json_literal(self.request_id.as_bytes()),
+            go_json_literal(self.error_message.as_bytes()),
             raw_message(&self.data)
         )
     }

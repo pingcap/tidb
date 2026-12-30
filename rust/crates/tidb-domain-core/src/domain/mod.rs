@@ -36,6 +36,7 @@ pub mod stats_maintenance;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use tidb_datatype::{wrap_str_in_single_quotes, DatumRow as _};
+use tidb_variable::session_vars::PartitionPruneMode;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
 use std::time::{Duration, Instant, SystemTime};
@@ -1365,11 +1366,7 @@ impl Domain {
         let prune_mode = get(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE)?;
         Ok(tidb_stats_handle_autoanalyze_refresher::RefreshParameters {
             auto_analyze_ratio: get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO)?,
-            prune_mode: if prune_mode.eq_ignore_ascii_case("static") {
-                tidb_stats_handle_autoanalyze_priorityqueue::PartitionPruneMode::Static
-            } else {
-                tidb_stats_handle_autoanalyze_priorityqueue::PartitionPruneMode::Dynamic
-            },
+            prune_mode: PartitionPruneMode::from_str_value(&prune_mode),
             start_time: get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_START_TIME)?,
             end_time: get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_END_TIME)?,
             max_concurrency: get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_CONCURRENCY)?
@@ -1447,7 +1444,7 @@ impl Domain {
             .global_vars
             .get(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE)
             .map_err(|error| format!("{error:?}"))?;
-        let is_dynamic_mode = prune_mode.eq_ignore_ascii_case("dynamic");
+        let is_dynamic_mode = PartitionPruneMode::from_str_value(&prune_mode) == PartitionPruneMode::Dynamic;
         let Some(partition) = table.get_partition_info() else {
             return handle.table_json(database_name, table, table.id);
         };
@@ -3119,7 +3116,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
         use tidb_stats_handle_autoanalyze_exec::{
             get_auto_analyze_parameters, parse_auto_analyze_ratio, AutoAnalyzeSessionContext,
         };
-        use tidb_stats_handle_autoanalyze_priorityqueue::{PartitionPruneMode, QueueSession};
+        use tidb_stats_handle_autoanalyze_priorityqueue::QueueSession;
         let mut session = None;
         tidb_stats_handle_util::call_with_sctx(
             self.session_pool.as_ref(),
@@ -3131,11 +3128,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
                 let locked = tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
                 session = Some(QueueSession {
                     locked_tables: locked.into_iter().collect(),
-                    prune_mode: if AutoAnalyzeSessionContext::partition_prune_mode(sctx).eq_ignore_ascii_case("static") {
-                        PartitionPruneMode::Static
-                    } else {
-                        PartitionPruneMode::Dynamic
-                    },
+                    prune_mode: PartitionPruneMode::from_str_value(&AutoAnalyzeSessionContext::partition_prune_mode(sctx)),
                     auto_analyze_ratio: parse_auto_analyze_ratio(ratio),
                     analyze_version: i32::try_from(tidb_stats_handle_util::StatsSessionContext::analyze_version(sctx))?,
                     current_ts: tidb_stats_handle_util::get_start_ts(sctx)?,

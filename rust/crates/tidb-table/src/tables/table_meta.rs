@@ -25,6 +25,7 @@
 //! operations that read and write these -- encode, decode, index maintenance,
 //! scan -- stay in the parent module.
 
+use tidb_exprctx::TruncateFlags as _;
 use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_tablecodec::table_key::RecordHandle;
 use tidb_datatype::{ConversionFlags, Datum, FieldType, SessionTimeZone};
@@ -65,12 +66,7 @@ impl RowDecodeContext {
         Self {
             type_flags: ctx
                 .write_conversion_flags()
-                .with_ignore_truncate_err(
-                    tidb_exprctx::Columns::truncate_level(ctx) == tidb_exprctx::Level::Ignore,
-                )
-                .with_truncate_as_warning(
-                    tidb_exprctx::Columns::truncate_level(ctx) == tidb_exprctx::Level::Warn,
-                ),
+                .with_truncate_level(tidb_exprctx::Columns::truncate_level(ctx)),
             zone: ctx.session_zone(),
             expression: ctx.to_shared(),
             qualifier: None,

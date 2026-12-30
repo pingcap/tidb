@@ -715,7 +715,7 @@ fn restore_func_cast_expr(cast: &super::cast::CastExpr, out: &mut String, contex
     // Go `RestoreKeyWordLowercase` (`pkg/ddl/add_column.go`'s
     // generated-column restore) prints the keywords lower case; every other
     // caller keeps the default upper case.
-    super::cast::restore_cast_type_kw(&cast.cast_type, cast.array, context.flags().has_keyword_lowercase(), out);
+    super::cast::restore_as_cast_type(&cast.cast_type, cast.array, context.flags().has_keyword_lowercase(), out);
     out.push(')');
 }
 

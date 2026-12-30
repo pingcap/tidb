@@ -21,6 +21,7 @@
 //! (`pkg/ddl/reorg.go`). Here the system-table writer uses one too, where Go
 //! writes `mysql.*` rows through an internal session's `INSERT`.
 
+use tidb_exprctx::TruncateFlags as _;
 use std::sync::{Arc, OnceLock, PoisonError};
 use tidb_goruntime::sync::Mutex;
 
@@ -349,8 +350,7 @@ impl Columns for StaticMutateContext {
         }
         ConversionFlags::default()
             .with_ignore_zero_date_err(true)
-            .with_ignore_truncate_err(self.truncate == Level::Ignore)
-            .with_truncate_as_warning(self.truncate == Level::Warn)
+            .with_truncate_level(self.truncate)
             .with_ignore_invalid_date_err(self.date_modes.allow_invalid_dates)
             .with_ignore_zero_in_date_err(true)
             .with_allow_negative_to_unsigned(true)
@@ -433,8 +433,7 @@ impl MutateContext for StaticMutateContext {
         tidb_util::misc::get_type_flags_for_insert(
             tidb_datatype::DEFAULT_STATEMENT_FLAGS
                 .with_allow_negative_to_unsigned(false)
-                .with_ignore_truncate_err(self.truncate == Level::Ignore)
-                .with_truncate_as_warning(self.truncate == Level::Warn),
+                .with_truncate_level(self.truncate),
             self.date_modes,
             self.strict,
         )

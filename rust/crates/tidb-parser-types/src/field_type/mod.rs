@@ -1323,73 +1323,6 @@ impl FieldType {
         String::from_utf8(bytes)
             .unwrap_or_else(|error| tidb_goruntime::decode_go_utf8_lossy(error.as_bytes()))
     }
-
-    /// Restores the restricted type grammar used by `CAST` expressions.
-    pub fn restore_as_cast_type(&self, explicit_charset: bool) -> String {
-        let mut output = String::new();
-        match self.array_element_code() {
-            FieldTypeCode::VarString | FieldTypeCode::String => {
-                let binary = self.charset_name.as_ref() == "binary"
-                    && self.collation_name.as_ref() == "binary";
-                output.push_str(if binary { "BINARY" } else { "CHAR" });
-                if self.flen != UNSPECIFIED_LENGTH {
-                    output.push_str(&format!("({})", self.flen));
-                }
-                if explicit_charset && !binary {
-                    if self.has_flag(FieldTypeFlags::BINARY) {
-                        output.push_str(" BINARY");
-                    }
-                    if self.charset_name.as_ref() != "binary"
-                        && self.charset_name.as_ref() != "utf8mb4"
-                    {
-                        output.push_str(" CHARSET ");
-                        output.push_str(&tidb_mysql::to_uppercase_cow(&self.charset_name));
-                    }
-                }
-            }
-            FieldTypeCode::Date => output.push_str("DATE"),
-            FieldTypeCode::Datetime => {
-                output.push_str("DATETIME");
-                if self.decimal > 0 {
-                    output.push_str(&format!("({})", self.decimal));
-                }
-            }
-            FieldTypeCode::NewDecimal => {
-                output.push_str("DECIMAL");
-                if self.flen > 0 && self.decimal > 0 {
-                    output.push_str(&format!("({}, {})", self.flen, self.decimal));
-                } else if self.flen > 0 {
-                    output.push_str(&format!("({})", self.flen));
-                }
-            }
-            FieldTypeCode::Duration => {
-                output.push_str("TIME");
-                if self.decimal > 0 {
-                    output.push_str(&format!("({})", self.decimal));
-                }
-            }
-            FieldTypeCode::LongLong => {
-                output.push_str(if self.is_unsigned() {
-                    "UNSIGNED"
-                } else {
-                    "SIGNED"
-                });
-            }
-            FieldTypeCode::Json => output.push_str("JSON"),
-            FieldTypeCode::Double => output.push_str("DOUBLE"),
-            FieldTypeCode::Float => output.push_str("FLOAT"),
-            FieldTypeCode::Year => output.push_str("YEAR"),
-            FieldTypeCode::VectorFloat32 => output.push_str("VECTOR"),
-            FieldTypeCode::Geometry => {
-                output.push_str(&self.geometry_type().name().to_ascii_uppercase());
-            }
-            _ => {}
-        }
-        if self.is_array() {
-            output.push_str(" ARRAY");
-        }
-        output
-    }
 }
 
 // SQL restore doubles single quotes and preserves all other source bytes.
@@ -1528,23 +1461,10 @@ mod tests {
         );
     }
 
-    /// Go `FieldType.RestoreAsCastType` emits the explicit charset clause for
-    /// every charset other than `binary` and `utf8mb4`, including an empty
-    /// source spelling. Keep that degenerate-but-observable output intact.
     #[test]
     fn restore_charset_uses_go_simple_uppercase() {
         let field = FieldType::parser(FieldTypeCode::String).with_charset_name("ußﬂ");
         assert_eq!(field.restore_bytes(), "CHAR CHARACTER SET Ußﬂ".as_bytes());
-        assert_eq!(field.restore_as_cast_type(true), "CHAR CHARSET Ußﬂ");
-    }
-
-    #[test]
-    fn restore_as_cast_type_keeps_explicit_empty_charset_clause() {
-        let field_type = FieldType::new(FieldTypeCode::VarString)
-            .with_charset_name("")
-            .with_collation_name("");
-        assert_eq!(field_type.restore_as_cast_type(true), "CHAR CHARSET ");
-        assert_eq!(field_type.restore_as_cast_type(false), "CHAR");
     }
 
     fn hash_field_type(field_type: &FieldType) -> u64 {

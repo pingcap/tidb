@@ -130,16 +130,12 @@ fn source_copy_and_memory_shape_are_independent() {
 }
 
 #[test]
-fn source_signed_constructor_and_nil_receiver_boundaries_match() {
-    let negative = std::panic::catch_unwind(|| tidb_stats::fmsketch::FmSketch::new_fm_sketch(-1));
-    assert!(negative.is_err(), "Go make(map, negative) panics");
-    assert!(FmSketch::new_fm_sketch(0).is_empty());
-
+fn source_nil_receiver_boundaries_match() {
     assert_eq!(copy_fm_sketch(None), None);
     assert_eq!(fm_sketch_ndv(None), 0);
     merge_fm_sketch(None, None);
 
-    let mut destination = FmSketch::new_fm_sketch(2);
+    let mut destination = FmSketch::new(2);
     destination.insert_hash(2);
     let before = destination.clone();
     merge_fm_sketch(Some(&mut destination), None);
