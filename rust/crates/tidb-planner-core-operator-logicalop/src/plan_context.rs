@@ -64,6 +64,7 @@ impl DisabledLogicalRules {
 /// Go's rules reach the session through the plan; this enum tree has no
 /// back-pointer to a session, so the context is threaded explicitly. Every
 /// field here is a Go `sessionctx` read, named.
+#[derive(Clone)]
 pub struct RuleContext<'a> {
     /// Go `SessionVars.RiskRangeSkewRatio`, `RiskEqSkewRatio`, and
     /// `GetOptObjective()` inputs used by histogram cardinality estimation.

@@ -401,6 +401,7 @@ pub mod table_scan;
 pub mod tikv_single_gather;
 pub mod topn;
 pub mod union_all;
+pub mod test_support;
 pub mod union_scan;
 pub mod window;
 

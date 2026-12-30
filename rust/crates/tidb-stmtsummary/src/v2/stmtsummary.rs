@@ -1211,7 +1211,7 @@ impl StmtLogWriter for FileLogWriter {
 }
 
 /// Go `stmtLogStorage`, reduced to the marshalling and line-writing Go's zap
-/// core performs. SEED evidence for `v2/logger.go`.
+/// core performs.
 pub struct StmtLogStorage {
     writer: Arc<dyn StmtLogWriter>,
 }

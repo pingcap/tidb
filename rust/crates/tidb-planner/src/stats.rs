@@ -32,7 +32,7 @@ use tidb_planner_core_base::PlanError;
 use tidb_planner_property::stats_info::StatsInfo;
 
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
-use tidb_planner_core_operator_logicalop::rewrite::{DataSourceStatsDeriver, DeriveStatsEnv};
+use tidb_planner_core_operator_logicalop::{plan_context::RuleContext, rewrite::DataSourceStatsDeriver};
 
 #[cfg(test)]
 pub(crate) fn analyzed_filter_selectivity(
@@ -156,7 +156,7 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
         &self,
         op: &mut DataSource,
         self_schema: &Schema,
-        env: &DeriveStatsEnv<'_>,
+        rule_context: &RuleContext<'_>,
     ) -> Result<(StatsInfo, bool), PlanError> {
         // Go `initStats` (`core/stats.go`) always attaches at least the
         // pseudo table before DeriveStats runs; a source with no
@@ -177,7 +177,7 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
             // otherwise.
             for position in 0..op.all_possible_access_paths.len() {
                 if op.all_possible_access_paths[position].is_single_scan.is_none() {
-                    fix_single_scan(op, position, env);
+                    fix_single_scan(op, position, rule_context);
                 }
             }
         }
@@ -185,24 +185,23 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
             Some(stats) if op.possible_access_paths.is_some() => return Ok((stats, no_conds)),
             installed => installed,
         };
-        let rule_context = env.rule_context;
-        let evaluate = tidb_ranger::points::StatementRangerEvaluator(env.eval_context);
+        let evaluate = tidb_ranger::points::StatementRangerEvaluator(rule_context.eval_context);
         let derivation = crate::access_path::AccessPathDerivationContext {
-            opt_prefix_index_single_scan: env.opt_prefix_index_single_scan,
-            expr_pushdown_blacklist: env.expr_pushdown_blacklist,
-            selectivity_factor: env.selectivity_factor,
-            estimator_options: env.estimator_options.clone(),
-            range_max_size: env.range_max_size,
-            range_fallback_handler: env.range_fallback_handler,
+            opt_prefix_index_single_scan: rule_context.opt_prefix_index_single_scan,
+            expr_pushdown_blacklist: &rule_context.expr_pushdown_blacklist,
+            selectivity_factor: rule_context.selectivity_factor,
+            estimator_options: rule_context.estimator_options.clone(),
+            range_max_size: rule_context.range_max_size,
+            range_fallback_handler: rule_context.range_fallback_handler,
             expression_evaluator: &evaluate,
-            plan_cache_marker: env.plan_cache_marker(),
-            used_stats_recorder: rule_context.and_then(|context| context.used_stats_recorder),
-            push_down_warning_sink: rule_context.and_then(|context| context.derive_stats_sink).map(|sink| sink as _),
+            plan_cache_marker: rule_context.plan_cache_marker.filter(|_| rule_context.use_plan_cache),
+            used_stats_recorder: rule_context.used_stats_recorder,
+            push_down_warning_sink: rule_context.derive_stats_sink.map(|sink| sink as _),
         };
         if installed.is_none() {
             // Go preprocesses pushed predicates before deriving ranges and
             // selectivity, retaining casts in projections.
-            tidb_expr::expr_util::eliminate_no_precision_loss_casts(&mut op.pushed_down_conds, env.builder);
+            tidb_expr::expr_util::eliminate_no_precision_loss_casts(&mut op.pushed_down_conds, rule_context.builder);
             if let Some(recorder) = derivation.used_stats_recorder {
                 recorder.record_used_info(op.physical_table_id, op.statistic_table.as_deref());
             }
@@ -210,27 +209,27 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
         crate::access_path::ordinary::fill_index_paths(op, &derivation)?;
         let mut stats = match installed {
             Some(stats) => stats,
-            None => derive_stats_by_filter(op, &table_stats, self_schema, &derivation, env),
+            None => derive_stats_by_filter(op, &table_stats, self_schema, &derivation, rule_context),
         };
         // The heuristic-pruned paths become `ds.PossibleAccessPaths`.
-        derive_path_stats_and_try_heuristics(op, &derivation, env)?;
+        derive_path_stats_and_try_heuristics(op, &derivation, rule_context)?;
         let (index_merge_max_count, warning) = crate::access_path::generate_index_merge_path(
             op,
             &derivation,
-            env.index_merge_enabled,
-            rule_context.is_some_and(|context| context.no_index_merge_hint),
+            rule_context.index_merge_enabled,
+            rule_context.no_index_merge_hint,
             // Go fix control 52869, true when unset.
-            rule_context.is_none_or(|context| context.index_merge_skip_range_scan_check),
+            rule_context.index_merge_skip_range_scan_check,
         )?;
         crate::access_path::clean_access_path_for_fts(op)?;
         if let Some(warning) = warning {
-            env.eval_context.append_warning(1105, &warning);
+            rule_context.eval_context.append_warning(1105, &warning);
         }
         // Go `generateIndexMergePath`: merges built from AllConds may see
         // more filters than the stats derived from PushedDownConds, so the
         // largest merge row count caps the DataSource's rows.
         if let Some(max_rows) = index_merge_max_count.filter(|&max_rows| stats.row_count() > max_rows) {
-            let scaled = table_stats.scale_by_expect_cnt(max_rows, env.scale_ndv_skew_ratio);
+            let scaled = table_stats.scale_by_expect_cnt(max_rows, rule_context.scale_ndv_skew_ratio);
             op.base.base.set_stats_shared(Some(scaled.clone()));
             stats = scaled.into_inner();
         }
@@ -238,7 +237,7 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
             get_general_attributes_from_paths(op.possible_paths().into_iter().flatten(), table_stats.row_count());
         op.access_path_min_selectivity = min_selectivity;
         if index_force {
-            if let Some(sink) = rule_context.and_then(|context| context.derive_stats_sink) {
+            if let Some(sink) = rule_context.derive_stats_sink {
                 sink.set_index_force();
             }
         }
@@ -249,9 +248,9 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
 /// Go `derivePathStatsAndTryHeuristics` fixes `IsSingleScan` with the first
 /// stats profile; join reorder can derive this before the final column-pruning
 /// pass.
-fn fix_single_scan(op: &mut DataSource, position: usize, env: &DeriveStatsEnv<'_>) {
+fn fix_single_scan(op: &mut DataSource, position: usize, rule_context: &RuleContext<'_>) {
     op.all_possible_access_paths[position].is_single_scan =
-        Some(path_is_single_scan(op, position, env.opt_prefix_index_single_scan));
+        Some(path_is_single_scan(op, position, rule_context.opt_prefix_index_single_scan));
 }
 
 /// Go `deriveStatsByFilter(ds, conds, filledPaths)`, set as the source's
@@ -261,7 +260,7 @@ fn derive_stats_by_filter(
     table_stats: &StatsInfo,
     self_schema: &Schema,
     derivation: &crate::access_path::AccessPathDerivationContext<'_>,
-    env: &DeriveStatsEnv<'_>,
+    rule_context: &RuleContext<'_>,
 ) -> StatsInfo {
     let filled_paths = op.derive_stats_filled_paths();
     // `Selectivity` reports the columns and indexes it reads to the
@@ -275,7 +274,7 @@ fn derive_stats_by_filter(
     let mlog_split = {
         let table_info = op.table_info.as_ref().map(|info| info.read());
         crate::mview::split_mlog_commit_ts_filter_selectivity(
-            env.eval_context,
+            rule_context.eval_context,
             table_info.as_deref(),
             self_schema,
             &op.pushed_down_conds,
@@ -295,9 +294,9 @@ fn derive_stats_by_filter(
     // Go's table statistics always carry a collection.
     .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
         * mlog_commit_ts_selectivity;
-    let stats = table_stats.scale(selectivity, env.scale_ndv_skew_ratio);
+    let stats = table_stats.scale(selectivity, rule_context.scale_ndv_skew_ratio);
     for position in 0..op.all_possible_access_paths.len() {
-        fix_single_scan(op, position, env);
+        fix_single_scan(op, position, rule_context);
     }
     op.base.base.set_stats(Some(stats.clone()));
     stats
@@ -345,7 +344,7 @@ fn get_general_attributes_from_paths<'p>(
 fn derive_path_stats_and_try_heuristics(
     ds: &mut DataSource,
     context: &crate::access_path::AccessPathDerivationContext<'_>,
-    env: &DeriveStatsEnv<'_>,
+    rule_context: &RuleContext<'_>,
 ) -> Result<(), PlanError> {
     use tidb_planner_core_operator_logicalop::data_source::{PossibleAccessPath, PREFER_TIFLASH};
     use crate::access_path::ordinary::{derive_index_path_stats, fill_table_path};
@@ -358,7 +357,7 @@ fn derive_path_stats_and_try_heuristics(
     let mut is_refined_path = false;
     // step1: a TiFlash preference builds the TiFlash path ahead.
     let mut tiflash_path = None;
-    let is_mpp_enforced = env.rule_context.is_some_and(|context| context.mpp_enforced);
+    let is_mpp_enforced = rule_context.mpp_enforced;
     let prefer_tiflash = ds.prefer_store_type & PREFER_TIFLASH != 0;
     if (prefer_tiflash || is_mpp_enforced) && ds.has_tiflash() {
         if let Some(position) = ds
@@ -377,17 +376,17 @@ fn derive_path_stats_and_try_heuristics(
             true
         } else {
             ds.derive_access_path(position, |ds, path| {
-                derive_index_path_stats(ds, path, context, env.opt_prefix_index_single_scan)
+                derive_index_path_stats(ds, path, context, rule_context.opt_prefix_index_single_scan)
             })?;
             ds.all_possible_access_paths[position]
                 .is_single_scan
-                .unwrap_or_else(|| path_is_single_scan(ds, position, env.opt_prefix_index_single_scan))
+                .unwrap_or_else(|| path_is_single_scan(ds, position, rule_context.opt_prefix_index_single_scan))
         };
         // step3: the heuristic rules. An explicit locking read filters the
         // engines only at physical planning, so a TiFlash path must not prune
         // the TiKV point lookup before then.
         let path = &ds.all_possible_access_paths[position];
-        if path.is_tiflash_path() && ds.is_for_update_read && env.eval_context.txn_is_explicit() {
+        if path.is_tiflash_path() && ds.is_for_update_read && rule_context.eval_context.txn_is_explicit() {
             continue;
         }
         if path.ranges.is_empty() {
@@ -491,7 +490,7 @@ fn derive_path_stats_and_try_heuristics(
             if single_scan { " with single scan" } else { " with double scan" },
         )
     };
-    if let Some(sink) = env.rule_context.and_then(|context| context.derive_stats_sink) {
+    if let Some(sink) = rule_context.derive_stats_sink {
         sink.append_planner_note(note);
     }
     ds.possible_access_paths = Some(possible);

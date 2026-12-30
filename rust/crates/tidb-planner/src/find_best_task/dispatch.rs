@@ -999,7 +999,6 @@ pub(crate) fn common_handle_cols(
     tidb_planner_util::handle_cols::HandleCols::of_table(ds.table_info.as_ref()?, columns)
 }
 
-/// Go `hasV0NewCollationStringHandle`.
 /// Go `PhysicalIndexScan.AddSelectionConditionForGlobalIndex`
 /// (`physical_index_scan.go:443`): a global index holds every partition's
 /// entries, so its scan keeps only the partitions the statement reads --

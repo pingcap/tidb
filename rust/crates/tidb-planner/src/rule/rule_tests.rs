@@ -31,7 +31,6 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
-use tidb_expr::expr_util::builder::RealFunctionBuilder;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
@@ -55,65 +54,16 @@ use tidb_planner_core_operator_logicalop::sort::LogicalSort;
 use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPartitionUnionAll, LogicalPlan, LogicalUnionScan};
 
-pub(crate) const TEST_BUILDER: RealFunctionBuilder<'static, tidb_exprctx::NoColumns> = RealFunctionBuilder::new(&tidb_exprctx::NoColumns);
+pub(crate) use tidb_planner_core_operator_logicalop::test_support::TEST_BUILDER;
 
 /// A [`RuleContext`] over a caller-owned allocator, for tests elsewhere in the
 /// crate as well as this file.
 pub(crate) fn test_context(allocator: &PlanIdAllocator) -> RuleContext<'_> {
-    static COLUMN_ALLOCATOR: tidb_planner_core_base::ColumnIdAllocator =
-        tidb_planner_core_base::ColumnIdAllocator::new();
     RuleContext {
-        estimator_options: Default::default(),
-        allocator,
-        column_allocator: &COLUMN_ALLOCATOR,
-        builder: &TEST_BUILDER,
-        eval_context: &tidb_exprctx::NoColumns,
-        use_plan_cache: false,
-        plan_cache_marker: None,
-        // Go's `AllowDeriveTopN` defaults ON in `sessionVars`.
-        allow_derive_topn: true,
-        expr_pushdown_blacklist: Default::default(),
-        disabled_rules: DisabledLogicalRules::default(),
-        statistics_load: None,
-        opt_index_prune_threshold: 20,
-        skip_scan_enabled: &|| false,
-        opt_prefix_index_single_scan: true,
-        index_merge_enabled: true,
-        no_index_merge_hint: false,
-        in_explain_stmt: false,
-        range_max_size: 0,
-        selectivity_factor: tidb_planner_core_cost::SELECTION_FACTOR,
-        range_fallback_handler: None,
-        always_keep_join_key: true,
-        enable_unsafe_substitute: false,
-        enable_semi_join_rewrite: false,
-        // Go's `OptimizerEnableNAAJ` defaults ON in `sessionVars`.
-        enable_null_aware_anti_join: true,
-        enable_no_decorrelate_in_select: false,
-        allow_eliminate_apply: true,
-        prefer_index_merge_by_fix_control: false,
-        index_merge_skip_range_scan_check: true,
-        index_lookup_push_down_session: Default::default(),
-        isolation_read_engines: "tikv,tiflash,tidb",
-        tiflash_engine_removed_due_to_strict_sql_mode: false,
-        join_reorder_threshold: 0,
-        group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-        scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
-        allow_agg_push_down: false,
-        advanced_join_reorder: true,
-        cartesian_join_order_threshold: 0.0,
-        join_reorder_through_proj: false,
-        join_reorder_through_sel: false,
-        outer_join_reorder: true,
-        advanced_join_hint: true,
-        hint_warning_sink: None,
-        used_stats_recorder: None,
-        derive_stats_sink: None,
-        mpp_enforced: false,
-        cte_optimizer: None,
         data_source_stats: &crate::stats::CoreDataSourceStats,
         predicate_simplifier: &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
         access_path_resolver: &crate::access_path::CoreAccessPathResolver,
+        ..tidb_planner_core_operator_logicalop::test_support::test_context(allocator)
     }
 }
 

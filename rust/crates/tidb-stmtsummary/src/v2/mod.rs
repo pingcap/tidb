@@ -14,33 +14,9 @@
 
 //! Go `pkg/util/stmtsummary/v2`: the persistent statement-summary backend.
 //!
-//! This is a thin module root; each Go file of the package keeps its own Rust
-//! module, and each module header states its own complete-vs-SEED status:
-//!
-//! - [`record`] — Go `record.go`: complete.
-//! - [`self::column`] — Go `column.go`: complete.
-//! - [`stmtsummary`] — Go `stmtsummary.go`: complete.
-//! - [`reader`] — Go `reader.go`: complete.
-//!
-//! The v2 package as a whole is therefore still not a full package claim:
-//! Go `v2/logger.go`'s zap-core plumbing (the no-op `stmtLogEncoder` and the
-//! `WrapCore` rewiring) is ecosystem machinery, and its file sink is
-//! `tidb-log`'s; the `marshal*` and
-//! `stmtLogStorage` surfaces land as the [`stmtsummary::StmtLogStorage`] and
-//! [`record`] carve-outs. Four of its five production files port whole, with
-//! the fifth reduced to those boundaries.
-//!
-//! Two carve-outs from `v2/logger.go` exist because the three ported files
-//! cannot stand without them, and both are SEED evidence for `logger.go` rather
-//! than a port of it:
-//!
-//! - `marshalStmtRecord` / `marshalEvictedStmtRecord` /
-//!   `marshalStmtRecordWithEvicted` live in [`record`], because `record.go`'s
-//!   own upstream test drives them.
-//! - `stmtLogStorage` is reduced to [`stmtsummary::StmtLogStorage`] over the
-//!   [`stmtsummary::StmtLogWriter`] boundary, because `NewStmtSummary` in
-//!   `stmtsummary.go` constructs one. `logger.go`'s zap encoder and its
-//!   lumberjack rotation are absent.
+//! Each Go file of the package keeps its own Rust module. Of `v2/logger.go`,
+//! the records' JSON is in [`record`] and the storage that writes them in
+//! [`stmtsummary`]; its zap encoder and core are `tidb-log`'s.
 
 pub mod column;
 pub mod reader;

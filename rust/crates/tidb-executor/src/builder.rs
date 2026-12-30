@@ -4019,10 +4019,6 @@ impl Executor for MeteredIndexJoinInner {
     }
 }
 
-/// Go's per-task inner reader stats for an index join's leaf
-/// ([`build_index_lookup_source`]): every task -- the session's own reader
-/// and the ones a lane opens from its fork -- records its `Next`s and
-/// `Close` into the reader plan's stats.
 /// The inner reader's `BasicRuntimeStats` in the statement's
 /// `RuntimeStatsColl`, registered when a task first uses the reader: Go
 /// registers them as `buildExecutorForIndexJoin` builds the reader for a

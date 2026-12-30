@@ -812,24 +812,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// Go `SimpleExec.executeFlush`'s `FlushPrivileges` arm: reload the
     /// privilege cache and notify the domain.
     fn flush_privileges(&mut self) -> Result<(), DriverError>;
-    /// Go `ShowDDLExec`'s rows: the DDL owner, this node and the running
-    /// jobs.
     /// Go `ddl.OwnerManager`, when this node runs DDL.
     fn ddl_owner_manager(&self) -> Option<&std::sync::Arc<dyn tidb_owner::Manager>>;
     /// Go `GetDDLInfoWithNewTxn`'s store.
     fn ddl_job_history_store(&self) -> Option<&std::sync::Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>;
     /// The cluster's schema version, for a session with no DDL (0 without one).
     fn cluster_schema_version(&self) -> i64;
-    /// Go `ShowDDLExec.Next` (`executor/show_ddl.go`): one row describing the
-    /// DDL owner and this node.
-    ///
-    /// Two of Go's six columns are structurally empty here rather than
-    /// invented. `RUNNING_JOBS` and `QUERY` join the owner's in-flight job
-    /// list, and this node publishes a catalog change in one transaction
-    /// instead of queueing a job, so no later statement can ever observe one
-    /// in flight. The owner columns name THIS node: it runs no election
-    /// (`pkg/owner` is unported), and every catalog change it accepts, it
-    /// performs itself, which is what a single-node deployment reports.
     /// Go `ShowDDLExec` as `buildShowDDL` prepares it: the owner from the
     /// DDL owner manager (`GetOwnerID`, its address from
     /// `infosync.GetServerInfoByID`), this node's id, and `GetDDLInfoWithNewTxn`'s

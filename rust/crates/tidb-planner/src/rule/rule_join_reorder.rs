@@ -163,7 +163,7 @@ fn optimize_recursive(
             return match attempt {
                 Ok(plan) => Ok(plan),
                 Err(_) if context.join_reorder_through_proj => {
-                    let fallback_context = without_projection_inline(context);
+                    let fallback_context = RuleContext { join_reorder_through_proj: false, ..context.clone() };
                     optimize_recursive(&fallback_context, original_join_root)
                 }
                 Err(error) => Err(error),
@@ -180,60 +180,6 @@ fn optimize_recursive(
     }
     plan.set_children(optimized);
     Ok(plan)
-}
-
-fn without_projection_inline<'a>(context: &RuleContext<'a>) -> RuleContext<'a> {
-    RuleContext {
-        estimator_options: context.estimator_options.clone(),
-        allocator: context.allocator,
-        column_allocator: context.column_allocator,
-        builder: context.builder,
-        eval_context: context.eval_context,
-        use_plan_cache: context.use_plan_cache,
-        plan_cache_marker: context.plan_cache_marker,
-        allow_derive_topn: context.allow_derive_topn,
-        allow_agg_push_down: context.allow_agg_push_down,
-        expr_pushdown_blacklist: context.expr_pushdown_blacklist.clone(),
-        disabled_rules: context.disabled_rules.clone(),
-        statistics_load: context.statistics_load,
-        opt_index_prune_threshold: context.opt_index_prune_threshold,
-        skip_scan_enabled: context.skip_scan_enabled,
-        opt_prefix_index_single_scan: context.opt_prefix_index_single_scan,
-        index_merge_enabled: context.index_merge_enabled,
-        no_index_merge_hint: context.no_index_merge_hint,
-        in_explain_stmt: context.in_explain_stmt,
-        range_max_size: context.range_max_size,
-        selectivity_factor: context.selectivity_factor,
-        range_fallback_handler: context.range_fallback_handler,
-        always_keep_join_key: context.always_keep_join_key,
-        enable_unsafe_substitute: context.enable_unsafe_substitute,
-        enable_semi_join_rewrite: context.enable_semi_join_rewrite,
-        enable_null_aware_anti_join: context.enable_null_aware_anti_join,
-        enable_no_decorrelate_in_select: context.enable_no_decorrelate_in_select,
-        allow_eliminate_apply: context.allow_eliminate_apply,
-        prefer_index_merge_by_fix_control: context.prefer_index_merge_by_fix_control,
-        index_merge_skip_range_scan_check: context.index_merge_skip_range_scan_check,
-        index_lookup_push_down_session: context.index_lookup_push_down_session,
-        isolation_read_engines: context.isolation_read_engines,
-        tiflash_engine_removed_due_to_strict_sql_mode: context.tiflash_engine_removed_due_to_strict_sql_mode,
-        join_reorder_threshold: context.join_reorder_threshold,
-        group_ndv_skew_ratio: context.group_ndv_skew_ratio,
-        scale_ndv_skew_ratio: context.scale_ndv_skew_ratio,
-        advanced_join_reorder: context.advanced_join_reorder,
-        cartesian_join_order_threshold: context.cartesian_join_order_threshold,
-        join_reorder_through_proj: false,
-        join_reorder_through_sel: context.join_reorder_through_sel,
-        outer_join_reorder: context.outer_join_reorder,
-        advanced_join_hint: context.advanced_join_hint,
-        hint_warning_sink: context.hint_warning_sink,
-        used_stats_recorder: context.used_stats_recorder,
-        derive_stats_sink: context.derive_stats_sink,
-        mpp_enforced: context.mpp_enforced,
-        cte_optimizer: context.cte_optimizer,
-        data_source_stats: &crate::stats::CoreDataSourceStats,
-        predicate_simplifier: &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
-        access_path_resolver: &crate::access_path::CoreAccessPathResolver,
-    }
 }
 
 /// Go `extractJoinGroupImpl`.

@@ -63,9 +63,6 @@ pub fn build_ordered<C: Columns + Send + 'static>(
     }
 }
 
-/// Go `Build`: the concrete executor for a window physical plan.
-/// `enable_pipelined_window_exec` is Go's
-/// `GetSessionVars().EnablePipelinedWindowExec`.
 /// The memory trackers Go's window executor opens: its own, labelled with
 /// the plan ID, and the statement's it attaches to (f5cf8f63376).
 #[derive(Default)]
