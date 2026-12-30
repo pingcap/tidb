@@ -152,6 +152,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // fields appended before it: `b.w` and `w` are one field.
         let mut appended: Vec<tidb_ast::NamePath> = Vec::new();
         for path in references.values.iter().chain(&references.columns) {
+            // Go `insertPlan.TableColNames.FindAstColName(colName.Name)`.
             let in_target = matches!(super::find_field_name(&target_names, path), Ok(Some(_)));
             let selected = |path: &[tidb_ast::Name]| {
                 select.fields.fields().iter().any(|field| {

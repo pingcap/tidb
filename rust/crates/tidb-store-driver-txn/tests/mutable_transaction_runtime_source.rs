@@ -21,7 +21,6 @@ use tidb_store_driver_txn::driver::read::{TransactionReadDriver, TransactionRead
 use tidb_kv::{AssertionOp, BatchGetError, BatchGetOptions, BatchGetter, FlagsOp, Getter, GetOptions, Key, KeyFlags, KvIterator, StagingHandle, ValueEntry};
 use tidb_store_driver_txn::driver::mem_buffer::MemBufferDriver;
 use tidb_store_driver_txn::driver::mem_buffer::MemBufferBackend;
-use tidb_util::prefix_helper::del_key_with_prefix;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TestError {
@@ -555,27 +554,4 @@ fn buffer_snapshot_views_are_stable_and_pipelined_views_are_empty() {
     );
     assert!(!pipelined.snapshot_iter(&k("a"), None).valid());
     assert!(!pipelined.snapshot_iter_reverse(None, None).valid());
-}
-
-#[test]
-fn prefix_delete_consumes_the_same_mutable_driver_and_clones_before_mutation() {
-    let buffer = MemBufferDriver::new(FakeBackend::default(), false);
-    let snapshot = Snapshot::new(&[("meta/a", "one"), ("meta/b", "two"), ("other", "keep")]);
-    let mut transaction = TransactionReadDriver::new(buffer, snapshot);
-    transaction.set(k("meta/c"), b"three".to_vec()).unwrap();
-
-    del_key_with_prefix(&mut transaction, &k("meta/")).unwrap();
-    for key in [k("meta/a"), k("meta/b"), k("meta/c")] {
-        assert_eq!(
-            transaction.get(&key, GetOptions::default()),
-            Err(TestError::NotFound)
-        );
-    }
-    assert_eq!(
-        transaction
-            .get(&k("other"), GetOptions::default())
-            .unwrap()
-            .value,
-        b"keep"
-    );
 }

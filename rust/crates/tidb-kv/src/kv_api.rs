@@ -118,11 +118,6 @@ pub trait Retriever: Getter {
     ) -> Result<Self::Iterator, <Self as Getter>::Error>;
 }
 
-/// Combined retrieval and mutation contract.
-pub trait RetrieverMutator: Retriever + Mutator<Error = <Self as Getter>::Error> {}
-
-impl<T> RetrieverMutator for T where T: Retriever + Mutator<Error = <T as Getter>::Error> {}
-
 /// Go `kv.Response`: the stream of result subsets one send returns.
 pub trait Response {
     /// Go `Response.Next`: pulls one result subset, or `None` after natural

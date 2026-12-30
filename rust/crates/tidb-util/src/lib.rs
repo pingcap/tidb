@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/util`'s root package (`misc`, `prefix_helper`).
+//! Go `pkg/util`'s root package (`misc`).
+//! Go reaches `prefix_helper.go` from its tests only (`TestPrefixFilter`), but
+//! for `RowKeyPrefixFilter`, by which a scan skips the rest of a row that is one
+//! key.
 //! Every `pkg/util/*` subpackage is its own crate (`tidb-memory`,
 //! `tidb-logutil`, ...); Go's build tags are `tidb-build-tags`' features.
 
@@ -23,7 +26,6 @@ use tidb_jemalloc as _;
 pub mod etcd;
 pub mod gogc;
 pub mod misc;
-pub mod prefix_helper;
 pub use tidb_util_serviceurl as service_url;
 pub mod split;
 pub mod wait_group_wrapper;

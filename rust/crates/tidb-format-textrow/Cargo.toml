@@ -17,7 +17,6 @@ tidb-charset = { path = "../tidb-charset" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-mysql = { path = "../tidb-mysql" }
-tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-datatype = { path = "../tidb-datatype" }
 
 [dev-dependencies]

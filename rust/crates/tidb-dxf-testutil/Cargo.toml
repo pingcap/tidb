@@ -20,7 +20,6 @@ chrono.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 rand = "0.10"
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
-tidb-cpu = { path = "../tidb-cpu", features = ["failpoints"] }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-dxf-handle = { path = "../tidb-dxf-handle" }
 tidb-dxf-mock = { path = "../tidb-dxf-mock" }

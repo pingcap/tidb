@@ -51,7 +51,6 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-config = { path = "../tidb-config" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-gocontext = { path = "../tidb-gocontext" }
-tidb-expr = { path = "../tidb-expr" }
 tidb-meta-masking = { path = "../tidb-meta-masking" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }

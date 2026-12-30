@@ -15,9 +15,7 @@ tidb-store-helper = { path = "../tidb-store-helper" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-ttlcache = { path = "../tidb-ttlcache" }
-tokio = { workspace = true }
 tikv-client = { workspace = true }
-tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

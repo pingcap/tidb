@@ -19,6 +19,7 @@ test-util = [
 ]
 
 [dependencies]
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-size = { path = "../tidb-size" }
 tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }
 tidb-go-net = { path = "../tidb-go-net" }
@@ -39,7 +40,6 @@ tidb-objstore = { path = "../tidb-objstore" }
 tidb-br = { path = "../tidb-br" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-table-filter = { path = "../tidb-table-filter" }
-tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
@@ -103,12 +103,10 @@ tidb-lock = { path = "../tidb-lock" }
 tidb-sessmgr = { path = "../tidb-sessmgr" }
 tidb-session-cursor = { path = "../tidb-session-cursor" }
 tidb-txninfo = { path = "../tidb-txninfo" }
-tidb-planner-costusage = { path = "../tidb-planner-costusage" }
 tidb-planner-indexadvisor = { path = "../tidb-planner-indexadvisor" }
 tidb-context = { path = "../tidb-context" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-execdetails = { path = "../tidb-execdetails" }
-tidb-filter = { path = "../tidb-filter" }
 tidb-format = { path = "../tidb-format" }
 tidb-globalconn = { path = "../tidb-globalconn" }
 tidb-logutil = { path = "../tidb-logutil" }
@@ -214,7 +212,6 @@ tidb-parser = { path = "../tidb-parser" }
 tidb-planner = { path = "../tidb-planner" }
 tidb-mviewutil = { path = "../tidb-mviewutil" }
 tidb-planner-util = { path = "../tidb-planner-util" }
-tidb-telemetry = { path = "../tidb-telemetry" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-resourcegroup-ruv2 = { path = "../tidb-resourcegroup-ruv2" }
 tidb-proto = { path = "../tidb-proto" }

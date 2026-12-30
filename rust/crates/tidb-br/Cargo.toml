@@ -44,7 +44,6 @@ tidb-kv = { path = "../tidb-kv" }
 tidb-distsql = { path = "../tidb-distsql" }
 tidb-ranger = { path = "../tidb-ranger" }
 tidb-meta = { path = "../tidb-meta" }
-tidb-structure = { path = "../tidb-structure" }
 tidb-ddl-label = { path = "../tidb-ddl-label" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-cdcutil = { path = "../tidb-cdcutil" }

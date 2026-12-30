@@ -15,8 +15,10 @@
 //! Source-shaped `pkg/types/datum.go::Datum.ConvertTo` implementation.
 //!
 //! Contextful conversion reports typed diagnostics at their originating stage
-//! through the caller's warning sink. The legacy value/event interface shares
-//! the value engine, but cannot represent multiple diagnostics for one value.
+//! through the caller's warning sink.
+//!
+//! Go reaches `ChangeReverseResultByUpperLowerBound` from its test only
+//! (`TestChangeReverseResultByUpperLowerBound`), so it is not here.
 
 use std::borrow::Cow;
 
@@ -44,15 +46,6 @@ use crate::{
     ScalarConversionEvent, SessionTimeZone, Time, TimeType, VectorFloat32, UNSPECIFIED_LENGTH,
 };
 
-/// Direction used by reverse expression evaluation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RoundingType {
-    /// Round toward positive infinity.
-    Ceiling,
-    /// Round toward negative infinity.
-    Floor,
-}
-
 /// The type, scale and policy of one conversion to a time.
 struct MysqlTimeTarget<'a> {
     kind: TimeType,
@@ -74,9 +67,6 @@ impl MysqlTimeTarget<'_> {
         text: &dyn Fn() -> String,
         diagnostics: &mut Diagnostics<'_, '_>,
     ) -> Result<Converted<Datum>, DatumValueError> {
-        if !diagnostics.enabled() {
-            return Err(DatumValueError::IncorrectTemporal(fallback));
-        }
         diagnostics.error(|| crate::types_errors::ERR_WRONG_VALUE.generate(text()));
         self.finish(fallback, Some(ScalarConversionEvent::Truncated))
     }
@@ -220,7 +210,7 @@ impl MysqlTimeTarget<'_> {
                 }
                 // Go `scanTimeArgs` returns the strconv error as is, which
                 // `ErrWrongValue.Equal` does not match.
-                if let (crate::TimeError::Syntax(text), true) = (&error, diagnostics.enabled()) {
+                if let crate::TimeError::Syntax(text) = &error {
                     diagnostics.error(|| {
                         TerrorError::compatible(tidb_terror::CODE_UNKNOWN, text.clone())
                     });
@@ -249,50 +239,6 @@ impl MysqlTimeTarget<'_> {
 }
 
 impl Datum {
-    /// Converts this datum into the target MySQL field domain.
-    ///
-    /// This is the pure value/event half of Go `Datum.ConvertTo`. Callers own
-    /// statement warning/error policy and consume [`Converted::event`].
-    ///
-    /// Go's `Datum.ConvertTo` takes a `types.Context`, which carries a
-    /// LOCATION beside the flags, and hands it to `ParseTime`. This overload
-    /// keeps the zone-free callers unchanged by supplying UTC; a caller that
-    /// owns a session zone must use [`Datum::convert_to_in`], because a
-    /// `TIMESTAMP` target is range-checked in that zone.
-    pub(crate) fn convert_to(
-        &self,
-        target: &FieldType,
-        flags: ConversionFlags,
-    ) -> Result<Converted<Self>, DatumValueError> {
-        self.convert_to_in(target, flags, SessionTimeZone::utc_ref())
-    }
-
-    /// Go `Datum.ConvertTo(ctx, target)` with the statement's own
-    /// `ctx.Location()`.
-    ///
-    /// The zone is not decoration: Go's `checkTimestampType` converts a
-    /// `TIMESTAMP` out of `ctx.Location()` into UTC before comparing it
-    /// against `MinTimestamp`/`MaxTimestamp`, so which literals a
-    /// `TIMESTAMP` column admits MOVES with the session zone -- on the write
-    /// path and on the DDL `DEFAULT` path alike.
-    pub(crate) fn convert_to_in(
-        &self,
-        target: &FieldType,
-        flags: ConversionFlags,
-        zone: &SessionTimeZone,
-    ) -> Result<Converted<Self>, DatumValueError> {
-        // These targets need the source's handled-error state before their next
-        // stage, even when the legacy caller only consumes a value/event pair.
-        let context = matches!(
-            target.code(),
-            FieldTypeCode::Year | FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Bit
-        )
-        .then(|| {
-            crate::ConversionContext::without_warnings(flags, zone)
-        });
-        self.convert_to_reported(target, flags, zone, &mut Diagnostics::new(context.as_ref()))
-    }
-
     /// Go `Datum.ToFloat64`: conversion diagnostics belong to the source
     /// value, without ConvertTo's destination-width or non-finite checks.
     pub fn to_f64_in_context(
@@ -300,7 +246,7 @@ impl Datum {
         context: &crate::ConversionContext<'_>,
     ) -> Result<DatumConversion, DatumValueError> {
         let mut diagnostics = Diagnostics::new(Some(context));
-        let converted = self.to_float_reported(context.flags(), &mut diagnostics)?;
+        let converted = self.to_float_reported(&mut diagnostics)?;
         if diagnostics.unmapped {
             return Err(DatumValueError::Unsupported(
                 self.kind(),
@@ -313,14 +259,10 @@ impl Datum {
         })
     }
 
-    fn to_float_reported(
-        &self,
-        flags: ConversionFlags,
-        diagnostics: &mut Diagnostics<'_, '_>,
-    ) -> Result<Converted<f64>, DatumValueError> {
+    fn to_float_reported(&self, diagnostics: &mut Diagnostics<'_, '_>) -> Result<Converted<f64>, DatumValueError> {
         Ok(match self {
             Self::BinaryLiteral(value) | Self::Bit(value) => {
-                let (integer, failed) = diagnostics.binary_integer(value, flags);
+                let (integer, failed) = diagnostics.binary_integer(value);
                 Converted {
                     value: integer as f64,
                     event: failed.then_some(ScalarConversionEvent::Truncated),
@@ -339,9 +281,9 @@ impl Datum {
         })
     }
 
-    /// Converts through the same value engine while preserving each stage's
-    /// typed diagnostics and the caller-owned warning order. The zone is the
-    /// evaluated session location; the context supplies flags and warning policy.
+    /// Go `Datum.ConvertTo(ctx, target)`: the value, and the error Go returns
+    /// beside it; warnings go to the context in Go's order. The zone is
+    /// `ctx.Location()`, which decides the literals a `TIMESTAMP` admits.
     /// Unported diagnostic stages return `DatumValueError::Unsupported`; they
     /// must not be treated as successful contextful conversions.
     pub fn convert_to_in_context(
@@ -382,7 +324,7 @@ impl Datum {
             | FieldTypeCode::Long
             | FieldTypeCode::LongLong => {
                 if target.is_unsigned() {
-                    if matches!(self, Self::VectorFloat32(_)) && diagnostics.enabled() {
+                    if matches!(self, Self::VectorFloat32(_)) {
                         diagnostics.invalid_conversion(self.kind(), target.code());
                         return Ok(exact(Self::Null));
                     }
@@ -398,13 +340,10 @@ impl Datum {
                     self,
                     Self::VectorFloat32(_) | Self::MinNotNull | Self::MaxValue
                 ) {
-                    if !diagnostics.enabled() {
-                        return Err(DatumValueError::Unsupported(self.kind(), "float"));
-                    }
                     diagnostics.invalid_conversion(self.kind(), target.code());
                     return Ok(exact(Self::Null));
                 }
-                let converted = self.to_float_reported(flags, diagnostics)?;
+                let converted = self.to_float_reported(diagnostics)?;
                 let produced = produce_float_reported(converted.value, target, diagnostics);
                 let event = numeric_conversion_event(converted.event, produced.event, flags);
                 Ok(Converted {
@@ -425,9 +364,6 @@ impl Datum {
             | FieldTypeCode::LongBlob => {
                 let (bytes, error) = self.string_conversion_bytes(target, flags)?.into_parts();
                 let produced = if let Some(error) = error {
-                    if !diagnostics.enabled() {
-                        return Err(DatumValueError::Comparison(error.to_string()));
-                    }
                     // Go returns the transformed bytes and parser error together,
                     // without applying width production or HandleTruncate.
                     diagnostics.error(|| error.to_terror());
@@ -608,7 +544,7 @@ impl Datum {
                 target,
             )),
             Self::BinaryLiteral(value) | Self::Bit(value) => {
-                let (integer, failed) = diagnostics.binary_integer(value, flags);
+                let (integer, failed) = diagnostics.binary_integer(value);
                 if failed {
                     // Go signed conversion returns zero on a literal error.
                     Converted {
@@ -625,7 +561,7 @@ impl Datum {
                 crate::convert::json_to_int_reported(value, false, target, flags, diagnostics)
             }
             // Go `Datum.toInt64`'s default arm, a plain error beside zero.
-            Self::VectorFloat32(value) if diagnostics.enabled() => {
+            Self::VectorFloat32(value) => {
                 diagnostics.error(|| {
                     TerrorError::compatible(
                         tidb_terror::CODE_UNKNOWN,
@@ -730,7 +666,7 @@ impl Datum {
                 target,
             )),
             Self::BinaryLiteral(value) | Self::Bit(value) => {
-                let (integer, failed) = diagnostics.binary_integer(value, flags);
+                let (integer, failed) = diagnostics.binary_integer(value);
                 if failed {
                     // Go keeps MaxUint64 and skips target bounds on error.
                     Converted {
@@ -817,7 +753,7 @@ impl Datum {
         } else {
             match self {
                 Self::BinaryLiteral(value) | Self::Bit(value) => {
-                    let (integer, failed) = diagnostics.binary_integer(value, flags);
+                    let (integer, failed) = diagnostics.binary_integer(value);
                     Converted {
                         value: Decimal::from_uint(integer),
                         event: failed.then_some(ScalarConversionEvent::Truncated),
@@ -842,23 +778,11 @@ impl Datum {
                 | Self::Time(_)
                 | Self::Duration(_) => self.to_decimal()?,
                 _ => {
-                    if !diagnostics.enabled() {
-                        return Err(DatumValueError::Unsupported(self.kind(), "decimal"));
-                    }
                     diagnostics.invalid_conversion(self.kind(), target.code());
                     return Ok(exact(Self::Null));
                 }
             }
         };
-        if !diagnostics.enabled()
-            && target.flen() != UNSPECIFIED_LENGTH
-            && target.decimal() != UNSPECIFIED_LENGTH
-            && target.flen() < target.decimal()
-        {
-            return Err(DatumValueError::Comparison(
-                "For float(M,D), double(M,D) or decimal(M,D), M must be >= D".to_owned(),
-            ));
-        }
         let original = converted.value;
         let produced = produce_decimal_reported(original.clone(), target, diagnostics);
         let (mut value, mut event) = match produced {
@@ -924,9 +848,6 @@ impl Datum {
                 Cow::Owned(self.sql_string().map_err(conversion_error)?.into_bytes())
             }
             _ => {
-                if !diagnostics.enabled() {
-                    return Err(DatumValueError::Unsupported(self.kind(), "time"));
-                }
                 diagnostics.invalid_conversion(self.kind(), target.code());
                 return Ok(Converted {
                     value: Self::Null,
@@ -1007,9 +928,6 @@ impl Datum {
                 Cow::Owned(text.into_bytes())
             }
             _ => {
-                if !diagnostics.enabled() {
-                    return Err(DatumValueError::Unsupported(self.kind(), "duration"));
-                }
                 diagnostics.invalid_conversion(self.kind(), target.code());
                 return Ok(exact(Self::Null));
             }
@@ -1020,15 +938,10 @@ impl Datum {
         });
         let converted = match parsed {
             Ok(converted) => converted,
-            Err(error) => {
-                if !diagnostics.enabled() {
-                    return Err(conversion_error(error));
-                }
-                Converted {
-                    value: MySqlDuration::from_raw_parts(0, 0),
-                    event: Some(ScalarConversionEvent::Truncated),
-                }
-            }
+            Err(_) => Converted {
+                value: MySqlDuration::from_raw_parts(0, 0),
+                event: Some(ScalarConversionEvent::Truncated),
+            },
         };
         if converted.event.is_some() {
             // Return the raw error beside the value; table.CastColumnValue
@@ -1234,7 +1147,7 @@ impl Datum {
                     _ => unreachable!(),
                 };
                 let (value, failed) =
-                    diagnostics.binary_integer(&BinaryLiteral::from(bytes), flags);
+                    diagnostics.binary_integer(&BinaryLiteral::from(bytes));
                 Converted {
                     value,
                     event: failed.then_some(ScalarConversionEvent::Truncated),
@@ -1309,9 +1222,6 @@ impl Datum {
             Self::Bytes(value) => VectorFloat32::parse(&String::from_utf8_lossy(value))
                 .map_err(|error| DatumValueError::Comparison(error.to_string()))?,
             _ => {
-                if !diagnostics.enabled() {
-                    return Err(DatumValueError::Unsupported(self.kind(), "vector float32"));
-                }
                 diagnostics.invalid_conversion(self.kind(), target.code());
                 return Ok(exact(Self::Null));
             }
@@ -1381,11 +1291,6 @@ fn produce_decimal_reported(
         value = value.unsigned_production_zero();
     }
     Some(Converted { value, event })
-}
-
-/// Source `ProduceFloatWithSpecifiedTp`.
-pub fn produce_float_with_specified_tp(value: f64, target: &FieldType) -> Converted<f64> {
-    produce_float_reported(value, target, &mut Diagnostics::new(None))
 }
 
 /// Go float production with its original error, without general Datum conversion.
@@ -1524,7 +1429,7 @@ fn produce_string_reported(
     let mut event = None;
     if let Some(split) = split {
         // Only the error path needs the original logical length for messages.
-        let data_len = if byte_limited || !diagnostics.enabled() {
+        let data_len = if byte_limited {
             value.len()
         } else {
             crate::collation::go_rune_count(&value)
@@ -1687,102 +1592,6 @@ pub fn get_min_value(target: &FieldType) -> Datum {
     }
 }
 
-/// Source `ChangeReverseResultByUpperLowerBound`.
-pub fn change_reverse_result_by_upper_lower_bound(
-    target: &FieldType,
-    result: &Datum,
-    rounding: RoundingType,
-    flags: ConversionFlags,
-) -> Result<Converted<Datum>, DatumValueError> {
-    let mut converted = result.convert_to(target, flags)?;
-    if matches!(converted.event, Some(ScalarConversionEvent::Overflow(_))) {
-        return Ok(converted);
-    }
-    let source_bound = source_kind_bound(result, rounding);
-    if converted
-        .value
-        .compare(
-            &source_bound,
-            source_bound.collation().unwrap_or(Collation::Binary),
-        )?
-        .is_eq()
-    {
-        converted.value = match rounding {
-            RoundingType::Ceiling => get_max_value(target),
-            RoundingType::Floor => get_min_value(target),
-        };
-    } else if matches!(rounding, RoundingType::Ceiling) {
-        converted.value = increment_for_reverse(converted.value, target);
-    }
-    Ok(converted)
-}
-
-fn source_kind_bound(source: &Datum, rounding: RoundingType) -> Datum {
-    let maximum = matches!(rounding, RoundingType::Ceiling);
-    match source {
-        Datum::Int(_) => Datum::Int(if maximum { i64::MAX } else { i64::MIN }),
-        Datum::UInt(_) => Datum::UInt(if maximum { u64::MAX } else { 0 }),
-        Datum::Float32(_) => Datum::Float32(if maximum {
-            f64::from(f32::MAX)
-        } else {
-            -f64::from(f32::MAX)
-        }),
-        Datum::Real(_) => Datum::Real(if maximum { f64::MAX } else { -f64::MAX }),
-        Datum::Decimal(value) => {
-            // Go takes the integer digits for the scale of the bound.
-            let digits_int = i32::from(value.digits_int());
-            let flen = digits_int + i32::from(value.digits_frac());
-            Datum::new_decimal(Decimal::new_max_or_min_dec(
-                !maximum,
-                flen.min(tidb_mysql::consts::MaxDecimalWidth as i32),
-                digits_int.min(tidb_mysql::consts::MaxDecimalScale as i32),
-            ))
-        }
-        _ => {
-            if maximum {
-                Datum::MaxValue
-            } else {
-                Datum::MinNotNull
-            }
-        }
-    }
-}
-
-fn increment_for_reverse(value: Datum, target: &FieldType) -> Datum {
-    match value {
-        Datum::Int(value) => Datum::Int(
-            value
-                .checked_add(1)
-                .filter(|next| *next <= integer_signed_upper_bound(target.code()))
-                .unwrap_or(value),
-        ),
-        Datum::UInt(value) => Datum::UInt(
-            value
-                .checked_add(1)
-                .filter(|next| *next <= integer_unsigned_upper_bound(target.code()))
-                .unwrap_or(value),
-        ),
-        Datum::Float32(value) => Datum::Float32(if value < f64::from(f32::MAX) {
-            value + 1.0
-        } else {
-            value
-        }),
-        Datum::Real(value) => Datum::Real(if value < f64::MAX { value + 1.0 } else { value }),
-        Datum::Decimal(value) => {
-            let maximum = get_max_value(target);
-            if maximum
-                .compare(&Datum::new_decimal(value.clone()), Collation::Binary)
-                .is_ok_and(|ordering| ordering.is_eq())
-            {
-                Datum::new_decimal(value)
-            } else {
-                Datum::new_decimal(value.add(&Decimal::from_int(1)))
-            }
-        }
-        other => other,
-    }
-}
-
 fn decimal_to_signed(
     value: &Decimal,
     lower: i64,
@@ -1919,6 +1728,31 @@ const fn field_target_name(code: FieldTypeCode) -> &'static str {
 #[path = "datum_convert_go_tests.rs"]
 mod go_tests;
 
+/// Go `Datum.ConvertTo` in a context that drops its warnings.
+#[cfg(test)]
+impl Datum {
+    pub(crate) fn convert_silently(&self, target: &FieldType, flags: ConversionFlags) -> Result<DatumConversion, DatumValueError> {
+        self.convert_silently_in(target, flags, SessionTimeZone::utc_ref())
+    }
+
+    pub(crate) fn convert_silently_in(
+        &self,
+        target: &FieldType,
+        flags: ConversionFlags,
+        zone: &SessionTimeZone,
+    ) -> Result<DatumConversion, DatumValueError> {
+        self.convert_to_in_context(target, &crate::ConversionContext::without_warnings(flags, zone), zone)
+    }
+}
+
+#[cfg(test)]
+impl DatumConversion {
+    /// The code of the error; 0 for none.
+    pub(crate) fn code(&self) -> u16 {
+        self.error.as_ref().map_or(0, |error| error.to_sql_error().code)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tidb_context::{WarnHandler as _, WarnHandlerExt as _};
@@ -1958,7 +1792,7 @@ mod tests {
             Datum::Json(BinaryJSON::parse("\"2024-01-02 03:04:05.123456\"").unwrap()),
         ] {
             let converted = source
-                .convert_to(
+                .convert_silently(
                     &FieldType::new(FieldTypeCode::Date),
                     crate::DEFAULT_STATEMENT_FLAGS,
                 )
@@ -1971,11 +1805,13 @@ mod tests {
         // Unlike the expression JSON signature, Datum.ConvertTo calls
         // Unquote: native JSON time keeps its quotes and is not a date string.
         assert!(Datum::Json(BinaryJSON::from_time(time))
-            .convert_to(
+            .convert_silently(
                 &FieldType::new(FieldTypeCode::Date),
                 crate::DEFAULT_STATEMENT_FLAGS
             )
-            .is_err());
+            .unwrap()
+            .error
+            .is_some());
     }
 
     #[test]
@@ -2055,12 +1891,11 @@ mod tests {
             result.error.unwrap().to_sql_error().message,
             "Incorrect timestamp value: '1960-01-01 12:34:56'"
         );
-        assert!(Datum::UInt(20240102030405)
-            .convert_to(
-                &FieldType::new(FieldTypeCode::Timestamp),
-                crate::DEFAULT_STATEMENT_FLAGS
-            )
-            .is_err());
+        // `convertToMysqlTimestamp` has no KindUint64 case.
+        let refused = Datum::UInt(20240102030405)
+            .convert_silently(&FieldType::new(FieldTypeCode::Timestamp), crate::DEFAULT_STATEMENT_FLAGS)
+            .unwrap();
+        assert_eq!((refused.value.is_null(), refused.code()), (true, 1105));
     }
     #[test]
     fn duration_batch_datum_uses_parse_duration_and_caller_date_flags() {
@@ -2072,7 +1907,7 @@ mod tests {
             ("2024-02-31 12:34:56", "12:34:56"),
         ] {
             let converted = crate::Datum::new_string_datum(input.to_owned())
-                .convert_to_in(&target, flags, &zone)
+                .convert_silently_in(&target, flags, &zone)
                 .unwrap();
             assert_eq!(converted.value.sql_string().unwrap(), expected, "{input}");
         }
@@ -2147,11 +1982,11 @@ mod tests {
                     ] {
                         let input = Datum::Decimal(Decimal::from_string(text).0);
                         let target = FieldType::new(code).with_decimal(fsp);
-                        let actual = input.convert_to_in(&target, crate::STRICT_FLAGS, &zone);
+                        let actual = input.convert_silently_in(&target, crate::STRICT_FLAGS, &zone);
                         let case = format!("{zone:?} {code:?} fsp={fsp} input={text}");
+                        let actual = actual.unwrap_or_else(|error| panic!("{case}: {error:?}"));
                         if let Some(expected) = expected {
-                            let actual = actual.unwrap_or_else(|error| panic!("{case}: {error:?}"));
-                            assert!(actual.event.is_none(), "{case}");
+                            assert_eq!(actual.code(), 0, "{case}");
                             let expected = if code == FieldTypeCode::Date {
                                 expected[..10].to_string()
                             } else if fsp == 6
@@ -2164,7 +1999,7 @@ mod tests {
                             };
                             assert_eq!(actual.value.sql_string().unwrap(), expected, "{case}");
                         } else {
-                            assert!(actual.is_err(), "{case}: {actual:?}");
+                            assert_eq!(actual.code(), 1292, "{case}");
                         }
                     }
                 }
@@ -2225,7 +2060,7 @@ mod tests {
         };
 
         assert_eq!(
-            time.convert_to_in(
+            time.convert_silently_in(
                 &year,
                 crate::DEFAULT_STATEMENT_FLAGS.with_cast_time_to_year_through_concat(true),
                 &zone,
@@ -2239,7 +2074,7 @@ mod tests {
         // assertion is the branch, not a literal: a fixed year would be a
         // test that expires.
         let calendar = time
-            .convert_to_in(&year, crate::DEFAULT_STATEMENT_FLAGS, &zone)
+            .convert_silently_in(&year, crate::DEFAULT_STATEMENT_FLAGS, &zone)
             .unwrap()
             .value;
         assert_eq!(
@@ -2257,38 +2092,27 @@ mod tests {
         let year = FieldType::new(FieldTypeCode::Year);
         let duration = Datum::new_duration(MySqlDuration::new(200, 0, 0, 0, 0).unwrap());
         let converted = duration
-            .convert_to(
+            .convert_silently(
                 &year,
                 crate::DEFAULT_STATEMENT_FLAGS.with_cast_time_to_year_through_concat(true),
             )
             .unwrap();
 
         assert_eq!(converted.value, Datum::Int(2155));
-        assert_eq!(
-            converted.event,
-            Some(ScalarConversionEvent::Overflow(
-                ScalarConversionError::Overflow {
-                    value: "2000000".to_owned(),
-                    target: FieldTypeCode::Year,
-                }
-            ))
-        );
+        assert_eq!(converted.code(), 1264);
     }
 
     #[test]
     fn overflowing_year_text_returns_zero_beside_the_error() {
         let converted = Datum::new_string_datum("99999999999999999999999999999999999")
-            .convert_to(
+            .convert_silently(
                 &FieldType::new(FieldTypeCode::Year),
                 crate::DEFAULT_STATEMENT_FLAGS.with_ignore_truncate_err(true),
             )
             .unwrap();
 
         assert_eq!(converted.value, Datum::Int(0));
-        assert!(matches!(
-            converted.event,
-            Some(ScalarConversionEvent::Overflow(_))
-        ));
+        assert_eq!(converted.code(), 1690);
     }
 
     #[test]
@@ -2299,10 +2123,10 @@ mod tests {
             .with_decimal(1);
         assert_eq!(
             source
-                .convert_to(&float, crate::STRICT_FLAGS)
+                .convert_silently(&float, crate::STRICT_FLAGS)
                 .unwrap()
-                .event,
-            Some(ScalarConversionEvent::Truncated)
+                .code(),
+            1292
         );
     }
 
@@ -2312,27 +2136,22 @@ mod tests {
         let decimal = FieldType::new(FieldTypeCode::NewDecimal)
             .with_flen(3)
             .with_decimal(1);
-        for flags in [
-            crate::STRICT_FLAGS,
-            crate::STRICT_FLAGS.with_truncate_as_warning(true),
-            crate::STRICT_FLAGS.with_ignore_truncate_err(true),
+        for (flags, code) in [
+            (crate::STRICT_FLAGS, 1292),
+            // The text's truncation is handled, so the overflow is returned.
+            (crate::STRICT_FLAGS.with_truncate_as_warning(true), 1690),
+            (crate::STRICT_FLAGS.with_ignore_truncate_err(true), 1690),
         ] {
-            assert_eq!(
-                source.convert_to(&decimal, flags).unwrap().event,
-                Some(ScalarConversionEvent::Truncated)
-            );
+            assert_eq!(source.convert_silently(&decimal, flags).unwrap().code(), code);
         }
         let unsigned = FieldType::new(FieldTypeCode::NewDecimal)
             .with_flen(10)
             .with_decimal(2)
             .with_added_flags(FieldTypeFlags::UNSIGNED);
         let converted = Datum::new_string_datum("-12.345")
-            .convert_to(&unsigned, crate::STRICT_FLAGS)
+            .convert_silently(&unsigned, crate::STRICT_FLAGS)
             .unwrap();
-        assert!(
-            matches!(converted.event, Some(ScalarConversionEvent::Overflow(_))),
-            "a rounding warning must not hide a later fatal unsigned overflow"
-        );
+        assert_eq!(converted.code(), 1690, "a rounding warning must not hide a later fatal unsigned overflow");
     }
 
     #[test]
@@ -2341,16 +2160,16 @@ mod tests {
             .with_flen(2)
             .with_collation(Collation::Binary);
         let converted = Datum::new_string_datum("ab  ")
-            .convert_to(&binary, crate::STRICT_FLAGS)
+            .convert_silently(&binary, crate::STRICT_FLAGS)
             .unwrap();
         assert_eq!(converted.value.as_raw_bytes(), Some(&b"ab"[..]));
-        assert_eq!(converted.event, Some(ScalarConversionEvent::Truncated));
+        assert_eq!(converted.code(), 1406);
 
         let text = FieldType::new(FieldTypeCode::Blob)
             .with_flen(3)
             .with_collation(Collation::Utf8Mb4Bin);
         let converted = Datum::new_string_datum("a界z")
-            .convert_to(&text, crate::STRICT_FLAGS)
+            .convert_silently(&text, crate::STRICT_FLAGS)
             .unwrap();
         assert_eq!(converted.value.as_raw_bytes(), Some(&b"a"[..]));
 
@@ -2381,14 +2200,14 @@ mod tests {
             FieldType::new(FieldTypeCode::Tiny).with_added_flags(FieldTypeFlags::UNSIGNED);
         assert_eq!(
             Datum::Int(128)
-                .convert_to(&signed_tiny, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&signed_tiny, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
             Datum::Int(127)
         );
         assert_eq!(
             Datum::Int(-1)
-                .convert_to(&unsigned_tiny, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&unsigned_tiny, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
             Datum::UInt(255)
@@ -2399,7 +2218,7 @@ mod tests {
             .with_decimal(2);
         assert_eq!(
             Datum::Real(123.456)
-                .convert_to(&float, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&float, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
             Datum::Float32(f64::from(123.46_f32))
@@ -2409,17 +2228,17 @@ mod tests {
             .with_flen(3)
             .with_collation(Collation::Utf8Mb4Bin);
         let converted = Datum::new_string_datum("abcd")
-            .convert_to(&string, crate::DEFAULT_STATEMENT_FLAGS)
+            .convert_silently(&string, crate::DEFAULT_STATEMENT_FLAGS)
             .unwrap();
         assert_eq!(converted.value.as_raw_bytes(), Some(&b"abc"[..]));
-        assert!(converted.event.is_some());
+        assert_eq!(converted.code(), 1406);
 
         let decimal = FieldType::new(FieldTypeCode::NewDecimal)
             .with_flen(5)
             .with_decimal(2);
         assert_eq!(
             Datum::new_decimal(Decimal::from_literal("12.345"))
-                .convert_to(&decimal, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&decimal, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
             Datum::new_decimal(Decimal::from_literal("12.35"))
@@ -2430,21 +2249,18 @@ mod tests {
     fn contextual_integer_conversion_keeps_first_fatal_error() {
         let target = FieldType::new(FieldTypeCode::Tiny);
         let source = Datum::new_string_datum("128tail".to_owned());
-        let strict = source.convert_to(&target, crate::STRICT_FLAGS).unwrap();
+        let strict = source.convert_silently(&target, crate::STRICT_FLAGS).unwrap();
         assert_eq!(strict.value, Datum::Int(127));
         // Go StrToInt retains the prefix error after successful ParseInt;
         // toSignedInteger only substitutes the range error if err == nil.
-        assert_eq!(strict.event, Some(ScalarConversionEvent::Truncated));
+        assert_eq!(strict.code(), 1292);
         let warn = source
-            .convert_to(
+            .convert_silently(
                 &target,
                 crate::DEFAULT_STATEMENT_FLAGS.with_truncate_as_warning(true),
             )
             .unwrap();
-        assert!(matches!(
-            warn.event,
-            Some(ScalarConversionEvent::Overflow(_))
-        ));
+        assert_eq!(warn.code(), 1690);
     }
 
     /// Go's signed string conversion keeps the parse/truncation error when a
@@ -2462,19 +2278,16 @@ mod tests {
         ] {
             let signed = input
                 .clone()
-                .convert_to(&signed_tiny, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&signed_tiny, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap();
             assert_eq!(signed.value, Datum::Int(127));
-            assert_eq!(signed.event, Some(ScalarConversionEvent::Truncated));
+            assert_eq!(signed.code(), 1292);
 
             let unsigned = input
-                .convert_to(&unsigned_tiny, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&unsigned_tiny, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap();
             assert_eq!(unsigned.value, Datum::UInt(255));
-            assert!(matches!(
-                unsigned.event,
-                Some(ScalarConversionEvent::Overflow(_))
-            ));
+            assert_eq!(unsigned.code(), 1690);
         }
     }
 
@@ -2497,20 +2310,17 @@ mod tests {
                 (&signed, Datum::Int(0), Datum::Int(123)),
                 (&unsigned, Datum::UInt(0), Datum::UInt(123)),
             ] {
-                let strict = input.convert_to(target, crate::STRICT_FLAGS).unwrap();
+                let strict = input.convert_silently(target, crate::STRICT_FLAGS).unwrap();
                 assert_eq!(strict.value, strict_value);
-                assert!(matches!(
-                    strict.event,
-                    Some(ScalarConversionEvent::Overflow(_))
-                ));
+                assert_eq!(strict.code(), 1690);
 
                 for flags in [
                     crate::STRICT_FLAGS.with_truncate_as_warning(true),
                     crate::STRICT_FLAGS.with_ignore_truncate_err(true),
                 ] {
-                    let converted = input.convert_to(target, flags).unwrap();
+                    let converted = input.convert_silently(target, flags).unwrap();
                     assert_eq!(converted.value, warning_value);
-                    assert_eq!(converted.event, Some(ScalarConversionEvent::Truncated));
+                    assert_eq!(converted.code(), 0);
                 }
             }
         }
@@ -2580,15 +2390,10 @@ mod tests {
             let target = FieldType::new(FieldTypeCode::Varchar)
                 .with_flen(255)
                 .with_collation(output_collation);
-            let converted = input.convert_to(&target, crate::DEFAULT_STATEMENT_FLAGS);
+            let converted = input.convert_silently(&target, crate::DEFAULT_STATEMENT_FLAGS).unwrap();
             match expected {
-                Some(expected) => {
-                    assert_eq!(
-                        converted.unwrap().value.as_raw_bytes(),
-                        Some(expected.as_slice())
-                    );
-                }
-                None => assert!(converted.is_err()),
+                Some(expected) => assert_eq!(converted.value.as_raw_bytes(), Some(expected.as_slice())),
+                None => assert_eq!(converted.code(), 1300),
             }
         }
     }
@@ -2600,7 +2405,7 @@ mod tests {
             .with_collation(Collation::Binary);
         assert_eq!(
             Datum::new_string_datum("b")
-                .convert_to(&enum_type, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&enum_type, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
             Datum::new_enum(parse_enum_value(&["a", "b"], 2).unwrap(), Collation::Binary)
@@ -2611,7 +2416,7 @@ mod tests {
             .with_collation(Collation::Binary);
         assert_eq!(
             Datum::UInt(3)
-                .convert_to(&set_type, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&set_type, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
             Datum::new_set(parse_set_value(&["a", "b"], 3).unwrap(), Collation::Binary)
@@ -2620,7 +2425,7 @@ mod tests {
         let bit_type = FieldType::new(FieldTypeCode::Bit).with_flen(9);
         assert_eq!(
             Datum::UInt(0x101)
-                .convert_to(&bit_type, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&bit_type, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
             Datum::new_mysql_bit(BinaryLiteral::from(&[0x01, 0x01]))
@@ -2629,7 +2434,7 @@ mod tests {
         let json_type = FieldType::new(FieldTypeCode::Json);
         assert_eq!(
             Datum::new_string_datum(r#"{"a":1}"#)
-                .convert_to(&json_type, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&json_type, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
             Datum::new_json(BinaryJSON::parse(r#"{"a":1}"#).unwrap())
@@ -2638,7 +2443,7 @@ mod tests {
         let vector_type = FieldType::new(FieldTypeCode::VectorFloat32).with_flen(2);
         assert_eq!(
             Datum::new_string_datum("[1,2]")
-                .convert_to(&vector_type, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&vector_type, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
             Datum::new_vector_float32(VectorFloat32::parse("[1,2]").unwrap())
@@ -2647,7 +2452,7 @@ mod tests {
         let datetime = FieldType::new(FieldTypeCode::Datetime).with_decimal(0);
         assert_eq!(
             Datum::new_string_datum("2011-01-01 11:11:11")
-                .convert_to(&datetime, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&datetime, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value
                 .sql_string()
@@ -2657,7 +2462,7 @@ mod tests {
         let duration = FieldType::new(FieldTypeCode::Duration).with_decimal(0);
         assert_eq!(
             Datum::new_string_datum("12:34:56")
-                .convert_to(&duration, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&duration, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value
                 .sql_string()
@@ -2673,17 +2478,13 @@ mod tests {
     fn numeric_zero_temporal_conversion_obeys_zero_date_flag() {
         let datetime = FieldType::new(FieldTypeCode::Datetime);
         let strict = Datum::Int(0)
-            .convert_to(&datetime, crate::STRICT_FLAGS)
-            .expect_err("strict numeric zero must be rejected by ParseTimeFromNum");
-        assert_eq!(
-            strict,
-            DatumValueError::IncorrectTemporal(
-                Time::new(CoreTime::default(), TimeType::DateTime, 0).unwrap()
-            )
-        );
+            .convert_silently(&datetime, crate::STRICT_FLAGS)
+            .unwrap();
+        assert_eq!(strict.value, Datum::Time(Time::new(CoreTime::default(), TimeType::DateTime, 0).unwrap()));
+        assert_eq!(strict.code(), 1292);
 
         let permissive = Datum::Int(0)
-            .convert_to(&datetime, crate::DEFAULT_STATEMENT_FLAGS)
+            .convert_silently(&datetime, crate::DEFAULT_STATEMENT_FLAGS)
             .expect("DefaultStmtFlags ignore zero-date errors");
         assert!(matches!(permissive.value, Datum::Time(time) if time.is_zero()));
     }
@@ -2702,16 +2503,16 @@ mod tests {
         ];
         for (input, expected) in double_rows {
             let converted = input
-                .convert_to(&double, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&double, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap();
             assert_eq!(converted.value, Datum::Real(expected), "{input:?}");
-            assert_eq!(converted.event, None, "{input:?}");
+            assert_eq!(converted.code(), 0, "{input:?}");
         }
 
         // Go's `byte(123)` becomes its unsupported KindInterface. Raw is the
         // corresponding unsupported stored kind in the Rust representation.
         assert!(Datum::new_raw([123])
-            .convert_to(&double, crate::DEFAULT_STATEMENT_FLAGS)
+            .convert_silently(&double, crate::DEFAULT_STATEMENT_FLAGS)
             .is_err());
 
         for (input, expected) in [
@@ -2720,16 +2521,13 @@ mod tests {
             (f64::INFINITY, f64::INFINITY),
         ] {
             let converted = Datum::Real(input)
-                .convert_to(&double, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&double, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap();
             let Datum::Real(actual) = converted.value else {
                 panic!("DOUBLE conversion returned another datum kind")
             };
             assert_eq!(actual, expected);
-            assert!(matches!(
-                converted.event,
-                Some(ScalarConversionEvent::Overflow(_))
-            ));
+            assert_eq!(converted.code(), 1690);
         }
 
         let float = FieldType::new(FieldTypeCode::Float);
@@ -2738,10 +2536,10 @@ mod tests {
             Datum::new_string_datum("281.37"),
         ] {
             let converted = input
-                .convert_to(&float, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&float, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap();
             assert_eq!(converted.value, Datum::Float32(f64::from(281.37_f32)));
-            assert_eq!(converted.event, None);
+            assert_eq!(converted.code(), 0);
         }
     }
 
@@ -2767,10 +2565,10 @@ mod tests {
             ),
         ] {
             let converted = input
-                .convert_to(&uint32, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&uint32, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap();
             assert_eq!(converted.value, Datum::UInt(expected));
-            assert_eq!(converted.event.is_some(), overflow);
+            assert_eq!(converted.code(), if overflow { 1690 } else { 0 });
         }
     }
 
@@ -2814,10 +2612,10 @@ mod tests {
             ),
         ] {
             let converted = input
-                .convert_to(&target, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&target, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap();
             assert_eq!(converted.value, Datum::new_json(expected), "{input:?}");
-            assert_eq!(converted.event, None, "{input:?}");
+            assert_eq!(converted.code(), 0, "{input:?}");
         }
 
         for input in [
@@ -2826,7 +2624,7 @@ mod tests {
         ] {
             assert!(
                 input
-                    .convert_to(&target, crate::DEFAULT_STATEMENT_FLAGS)
+                    .convert_silently(&target, crate::DEFAULT_STATEMENT_FLAGS)
                     .is_err(),
                 "{input:?}"
             );
@@ -2849,13 +2647,10 @@ mod tests {
         ] {
             let target = FieldType::new(FieldTypeCode::Bit).with_flen(flen);
             let converted = Datum::new_string_datum(text)
-                .convert_to(&target, crate::DEFAULT_STATEMENT_FLAGS)
+                .convert_silently(&target, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap();
-            let Datum::Bit(value) = converted.value else {
-                panic!("BIT conversion returned another datum kind");
-            };
-            assert_eq!(value.as_bytes(), expected, "{text} BIT({flen})");
-            assert_eq!(converted.event.is_some(), truncated, "{text} BIT({flen})");
+            assert_eq!(converted.code(), if truncated { 1406 } else { 0 }, "{text} BIT({flen})");
+            assert_eq!(converted.value, Datum::new_mysql_bit(BinaryLiteral::from(expected)), "{text} BIT({flen})");
         }
     }
 
@@ -2883,136 +2678,13 @@ mod tests {
             let target = FieldType::new(FieldTypeCode::NewDecimal)
                 .with_flen(flen)
                 .with_decimal(scale);
-            let converted = Datum::new_decimal(Decimal::from_literal(input))
-                .convert_to(&target, crate::DEFAULT_STATEMENT_FLAGS)
-                .unwrap();
-            assert_eq!(
-                converted.value.as_decimal().unwrap().to_string(),
-                expected,
-                "{input} DECIMAL({flen},{scale})"
-            );
-            assert_eq!(
-                matches!(converted.event, Some(ScalarConversionEvent::Overflow(_))),
-                overflow,
-                "overflow: {input} DECIMAL({flen},{scale})"
-            );
-            assert_eq!(
-                converted.event == Some(ScalarConversionEvent::RoundedToScale),
-                rounded,
-                "rounded: {input} DECIMAL({flen},{scale})"
-            );
+            let warnings = tidb_context::StaticWarnHandler::default();
+            let context = crate::ConversionContext::new(crate::DEFAULT_STATEMENT_FLAGS, crate::ConversionLocation::UTC, &warnings);
+            let converted = produce_dec_with_specified_tp(Decimal::from_literal(input), &target, &context);
+            let case = format!("{input} DECIMAL({flen},{scale})");
+            assert_eq!(converted.value.as_decimal().unwrap().to_string(), expected, "{case}");
+            assert_eq!(converted.code(), if overflow { 1690 } else { 0 }, "{case}");
+            assert_eq!(warnings.warning_count(), usize::from(rounded), "{case}");
         }
-    }
-
-    #[test]
-    fn test_change_reverse_result_by_upper_lower_bound() {
-        let unsigned = FieldType::new(FieldTypeCode::LongLong).with_unsigned(true);
-        assert_eq!(get_min_value(&unsigned), Datum::UInt(0));
-        assert_eq!(get_max_value(&unsigned), Datum::UInt(u64::MAX));
-
-        let double = FieldType::new(FieldTypeCode::Double)
-            .with_flen(23)
-            .with_decimal(UNSPECIFIED_LENGTH);
-        let decimal = FieldType::new(FieldTypeCode::NewDecimal)
-            .with_flen(30)
-            .with_decimal(3);
-        for (input, target, rounding, expected) in vec![
-            (
-                Datum::Int(1),
-                unsigned.clone(),
-                RoundingType::Ceiling,
-                Datum::UInt(2),
-            ),
-            (
-                Datum::Int(1),
-                unsigned.clone(),
-                RoundingType::Floor,
-                Datum::UInt(1),
-            ),
-            (
-                Datum::Int(i64::MAX),
-                unsigned.clone(),
-                RoundingType::Ceiling,
-                Datum::UInt(u64::MAX),
-            ),
-            (
-                Datum::Int(i64::MAX),
-                unsigned,
-                RoundingType::Floor,
-                Datum::UInt(i64::MAX as u64),
-            ),
-            (
-                Datum::Int(1),
-                double.clone(),
-                RoundingType::Ceiling,
-                Datum::Real(2.0),
-            ),
-            (
-                Datum::Int(1),
-                double.clone(),
-                RoundingType::Floor,
-                Datum::Real(1.0),
-            ),
-            (
-                Datum::Int(i64::MAX),
-                double.clone(),
-                RoundingType::Ceiling,
-                get_max_value(&double),
-            ),
-            (
-                Datum::Int(i64::MAX),
-                double,
-                RoundingType::Floor,
-                Datum::Real(i64::MAX as f64),
-            ),
-            (
-                Datum::Int(1),
-                decimal.clone(),
-                RoundingType::Ceiling,
-                Datum::new_decimal(Decimal::from_int(2)),
-            ),
-            (
-                Datum::Int(1),
-                decimal.clone(),
-                RoundingType::Floor,
-                Datum::new_decimal(Decimal::from_int(1)),
-            ),
-            (
-                Datum::Int(i64::MAX),
-                decimal.clone(),
-                RoundingType::Ceiling,
-                get_max_value(&decimal),
-            ),
-            (
-                Datum::Int(i64::MAX),
-                decimal,
-                RoundingType::Floor,
-                Datum::new_decimal(Decimal::from_int(i64::MAX)),
-            ),
-        ] {
-            let converted = change_reverse_result_by_upper_lower_bound(
-                &target,
-                &input,
-                rounding,
-                crate::DEFAULT_STATEMENT_FLAGS,
-            )
-            .unwrap();
-            assert_eq!(converted.event, None, "{input:?} -> {target:?}");
-            assert_eq!(
-                converted
-                    .value
-                    .compare(&expected, Collation::Binary)
-                    .unwrap(),
-                std::cmp::Ordering::Equal,
-                "{input:?} -> {target:?}: {:?} versus {expected:?}",
-                converted.value
-            );
-        }
-        // Go `NewMaxOrMinDec(true, 3, 3)`: no integer digit.
-        let mut fraction = FieldType::new(FieldTypeCode::NewDecimal);
-        fraction.set_flen(3);
-        fraction.set_decimal(3);
-        assert_eq!(get_min_value(&fraction).as_decimal().unwrap().to_string(), "-0.999");
-        assert_eq!(get_max_value(&fraction).as_decimal().unwrap().to_string(), "0.999");
     }
 }

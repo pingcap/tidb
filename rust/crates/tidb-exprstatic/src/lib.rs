@@ -21,8 +21,11 @@
 //!
 //! Go's `MakeEvalContextStatic` and `MakeExprContextStatic` detach a cursor's
 //! evaluation from its session; a statement here owns its context, so there is
-//! nothing to convert. Go's `LoadSystemVars` serves Lightning's encoder, whose
-//! context here is `tidb_tblctx::StaticMutateContext`.
+//! nothing to convert (`TestMakeEvalContextStatic`, `TestMakeExprContextStatic`).
+//! Go's `LoadSystemVars` (`loadSessionVarsInternal`,
+//! `newSessionVarsWithSystemVariables`, `currentTimeFuncFromStringVal`;
+//! `TestEvalCtxLoadSystemVars`, `TestExprCtxLoadSystemVars`) serves Lightning's
+//! encoder, whose context here is `tidb_tblctx::StaticMutateContext`.
 //!
 //! # Adaptations
 //!

@@ -12,6 +12,7 @@ description = "Go pkg/ddl's worker side: the owner-stepped DDL job scheduler, th
 workspace = true
 
 [dependencies]
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-size = { path = "../tidb-size" }
 tidb-store-helper = { path = "../tidb-store-helper" }
@@ -22,7 +23,6 @@ tidb-stats = { path = "../tidb-stats" }
 tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-tracing = { path = "../tidb-tracing" }
 foldhash.workspace = true
-tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-go-semver = { path = "../tidb-go-semver" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-ddl-ingest = { path = "../tidb-ddl-ingest" }
@@ -37,8 +37,6 @@ tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
 tidb-ingestor-engineapi = { path = "../tidb-ingestor-engineapi" }
 tidb-objstore = { path = "../tidb-objstore" }
-tidb-dxf-metering = { path = "../tidb-dxf-metering" }
-tidb-objstore-recording = { path = "../tidb-objstore-recording" }
 tidb-ingestor-errdef = { path = "../tidb-ingestor-errdef" }
 tidb-lightning-metric = { path = "../tidb-lightning-metric" }
 tidb-lightning-common = { path = "../tidb-lightning-common" }

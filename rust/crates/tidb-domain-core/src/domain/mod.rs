@@ -3214,7 +3214,8 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         if catalog.is_v2() {
             return match (catalog.table_info_by_id(table_id), catalog.schema_name_by_table_id(table_id)) {
                 (Some(table), Some(schema_name)) => tidb_stats_handle_autoanalyze_priorityqueue::TableLookup::Found { schema_name, table: Arc::new(table.read().clone()) },
-                _ => tidb_stats_handle_autoanalyze_priorityqueue::TableLookup::TableMissing,
+                (Some(_), None) => tidb_stats_handle_autoanalyze_priorityqueue::TableLookup::SchemaMissing,
+                (None, _) => tidb_stats_handle_autoanalyze_priorityqueue::TableLookup::TableMissing,
             };
         }
         for database in &catalog.stored_schemas() {

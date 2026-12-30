@@ -21,7 +21,6 @@ tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-go-rand = { path = "../tidb-go-rand" }
 tidb-zeropool = { path = "../tidb-zeropool" }
-tidb-hack = { path = "../tidb-hack" }
 bytes.workspace = true
 itoa = "1"
 parking_lot = "0.12"

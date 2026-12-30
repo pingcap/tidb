@@ -166,6 +166,7 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
                 let generated = metadata.generated.as_ref()?;
                 (!generated.stored
                     && generated
+                        .expression
                         .dependencies
                         .iter()
                         .any(|dependency| dependency.go_lower_eq(name)))

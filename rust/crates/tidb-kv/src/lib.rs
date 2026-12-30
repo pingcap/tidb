@@ -116,12 +116,12 @@ pub use inner_txn::{
     LongRunningInnerTxn, StartTsGuard, ACTIVE_START_TS, GLOBAL_INNER_TXN_START_TS,
     TIME_TO_PRINT_LONG_INTERNAL_TXN,
 };
-pub use iteration::{next_until, KvIterator};
+pub use iteration::KvIterator;
 pub use key::{key_range_slice_mem_usage, Entry, Key, KeyRange};
 pub use key_flags::{AssertionState, FlagsOp, KeyFlags};
 pub use keyspace::{is_system_ks, is_user_ks, SYSTEM_KEYSPACE};
 pub use kv_api::{
-    Client, CopErrorResponse, Mutator, Response, Retriever, RetrieverMutator, StagingHandle,
+    Client, CopErrorResponse, Mutator, Response, Retriever, StagingHandle,
 };
 pub use store_type::StoreType;
 pub use kv_contract::{

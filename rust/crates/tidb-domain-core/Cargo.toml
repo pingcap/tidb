@@ -25,7 +25,6 @@ tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-domain-crossks = { path = "../tidb-domain-crossks" }
 tidb-dxf-metering = { path = "../tidb-dxf-metering" }
 tidb-metering-sdk = { path = "../tidb-metering-sdk" }
-tidb-structure = { path = "../tidb-structure" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-ttl-ttlworker = { path = "../tidb-ttl-ttlworker" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
@@ -40,12 +39,10 @@ tidb-util-disttask = { path = "../tidb-util-disttask" }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-ttl-client = { path = "../tidb-ttl-client" }
 tidb-intest = { path = "../tidb-intest" }
-tidb-ddl-jobsubmit = { path = "../tidb-ddl-jobsubmit" }
 tidb-stats-util = { path = "../tidb-stats-util" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-pdhelper = { path = "../tidb-pdhelper" }
-tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-infoschema-perfschema = { path = "../tidb-infoschema-perfschema" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
@@ -110,7 +107,6 @@ tidb-stats-handle-autoanalyze-refresher = { path = "../tidb-stats-handle-autoana
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-stats-handle-metrics = { path = "../tidb-stats-handle-metrics" }
 tidb-stats-handle-usage = { path = "../tidb-stats-handle-usage" }
-tidb-errno = { path = "../tidb-errno" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
 tikv-client.workspace = true

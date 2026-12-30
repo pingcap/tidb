@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
-tidb-build-tags = { path = "../tidb-build-tags" }
 tidb-resourcemanager-poolmanager = { path = "../tidb-resourcemanager-poolmanager" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 tracing = "0.1"

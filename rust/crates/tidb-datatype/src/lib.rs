@@ -145,10 +145,10 @@ pub use datum::{
     DatumKind, DatumStringError, DatumValueError, StringDatum, EMPTY_DATUM_SIZE,
 };
 pub use datum_convert::{
-    change_reverse_result_by_upper_lower_bound, get_max_value, get_min_value,
-    produce_dec_with_specified_tp, produce_float_with_specified_tp,
+    get_max_value, get_min_value,
+    produce_dec_with_specified_tp,
     produce_float_with_type_in_context, produce_string_with_type,
-    produce_str_with_specified_tp, DatumConversion, RoundingType,
+    produce_str_with_specified_tp, DatumConversion,
 };
 pub use datum_eval::{compute_plus, DatumArithmeticError};
 pub use decimal::Decimal;
@@ -176,7 +176,7 @@ pub use explain_format::{
     EXPLAIN_FORMAT_TRADITIONAL, EXPLAIN_FORMAT_TRUE_CARD_COST, EXPLAIN_FORMAT_VERBOSE,
 };
 pub use field_name::{
-    contains_column, FieldName, FieldNameMetadata, IdentifierMetadata, OutputNames, QualifiedColumnName,
+    FieldName, FieldNameMetadata, IdentifierMetadata, OutputNames, QualifiedColumnName,
     EMPTY_NAME,
 };
 pub use field_type::{

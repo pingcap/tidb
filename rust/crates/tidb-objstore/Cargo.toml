@@ -29,7 +29,6 @@ hmac = "0.13"
 sha1 = { workspace = true }
 quick-xml = { version = "0.42", features = ["serialize"] }
 url = "2"
-percent-encoding = "2"
 flate2 = { workspace = true }
 futures = { workspace = true }
 opendal = { version = "0.60", features = ["services-s3", "services-azblob", "services-gcs", "services-oss"] }

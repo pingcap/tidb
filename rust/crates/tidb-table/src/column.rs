@@ -68,7 +68,7 @@ impl Column {
     /// Go `Column.GeneratedExpr`: the parsed generation expression.
     #[must_use]
     pub fn generated_expr(&self) -> Option<&tidb_ast::Expr> {
-        self.generated.as_ref().map(|generated| &generated.source)
+        self.generated.as_ref().map(|generated| &generated.expression.source)
     }
 }
 

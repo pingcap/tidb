@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
-tidb-util-serviceurl = { path = "../tidb-util-serviceurl" }
 foldhash.workspace = true
 tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-metaservice = { path = "../tidb-metaservice" }

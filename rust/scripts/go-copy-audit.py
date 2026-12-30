@@ -109,10 +109,13 @@ idle    the port of a Go function, by its name or by the first words of its
         A function Go itself only tests is allowed.
 dead    a function no program reaches that ports nothing: remove it. One that
         another unreached function calls is part of that one, so not listed.
-        Also a type that no program names and Go does not declare; a re-export
-        is no use of it.
+        Also a type that no program names; a re-export is no use of it. When Go
+        declares the type, the live code holds the same state in some other one.
+unmade  an enum has variants that the product code only matches and never makes:
+        the rule that made them moved elsewhere, and the arms answer nothing. Not
+        a variant that Go declares as a constant. The size is the number of them.
 
-All but `std`, `twin`, `idle` and `dead` also compare the vendored client
+All but `std`, `twin`, `idle`, `dead` and `unmade` also compare the vendored client
 (third_party/tikv-client-rs) with the crates and with itself; its Go is client-go
 and the PD client, read from the module cache at the versions of go.mod.
 scripts/tests/test_go_copy_audit.py plants a copy for each kind.
@@ -122,6 +125,7 @@ A pair that ports two Go functions which are copies in Go too is not reported.
 The fix is to call one of them: move it to the lowest crate both can use. The baseline is
 docs/parity/go-copy.tsv: kind, key, size, reason. It may only shrink.
 """
+import bisect
 import collections
 import difflib
 import functools
@@ -141,7 +145,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -818,6 +822,115 @@ def unreached(tree):
     for name, place in idle_traits():
         if not FOR_TESTS.search(f"{place} {name}".lower()):
             yield "dead", f"{place.split(os.sep)[0]}::{name}", place, 1, []
+
+
+def go_constants(tree):
+    """The names of Go's constants and variables, in lower case."""
+    names = set()
+    for part in ("pkg", "br", "cmd", "lightning", "dumpling"):
+        for path in shape.files(os.path.join(tree, part), ".go", {"testdata"}):
+            if not path.endswith("_test.go"):
+                code = shape.blank(shape.read(path), shape.GO_TOKEN)
+                names.update(name.lower() for name in re.findall(r'^(?:const|var)[ \t]+([A-Za-z]\w*)', code, re.M))
+                for m in re.finditer(r'^(?:const|var)[ \t]*\(\n(.*?)^\)', code, re.M | re.S):
+                    names.update(name.lower() for name in re.findall(r'^\t([A-Za-z]\w*)', m.group(1), re.M))
+    return names
+
+
+PATTERN_NEXT = re.compile(r'\s*(=>|\|(?!\|)|if\b|=(?![=>]))')
+
+
+def brackets(code):
+    """Of each closing bracket, where it was opened; and the other way round."""
+    pairs, stack = {}, []
+    for m in re.finditer(r'[(\[{}\])]', code):
+        if m.group(0) in '([{':
+            stack.append(m.start())
+        elif stack:
+            pairs[m.start()] = stack.pop()
+            pairs[pairs[m.start()]] = m.start()
+    return pairs
+
+
+def in_pattern(code, end, pairs, around):
+    """Whether the path that ends at `end` stands in a pattern, not in a value."""
+    held = re.match(r'\s*[({]', code[end:end + 200])
+    if held and pairs.get(end + held.end() - 1):
+        end = pairs[end + held.end() - 1] + 1
+    while True:
+        if PATTERN_NEXT.match(code, end):
+            return True
+        opened = around(end)
+        if opened is None:
+            return False
+        before = code[max(opened - 120, 0):opened].rstrip()
+        if code[opened] == '{':
+            # A field of a struct, or a statement of a block.
+            depth, last = 0, opened + 1
+            for at in range(opened + 1, end):
+                depth += (code[at] in '([{') - (code[at] in ')]}')
+                if code[at] == ',' and not depth:
+                    last = at + 1
+            if not re.match(r'\s*\w+\s*:(?!:)', code[last:end]):
+                return False
+        elif before.endswith('!'):
+            # `matches!(value, PATTERN)`
+            depth, comma = 0, False
+            for char in code[opened + 1:end]:
+                depth += (char in '([{') - (char in ')]}')
+                comma |= char == ',' and not depth
+            return bool(re.search(r'\b(?:debug_)?(?:assert_)?matches!$', before)) and comma
+        end = pairs.get(opened, len(code)) + 1
+
+
+def unmade(tree):
+    """(enum, places) of the variants that no product code makes."""
+    enums, bodies = [], collections.defaultdict(list)
+    for path, text, code in sources(CRATES):
+        for m in ENUM.finditer(code):
+            opened, end = m.end() - 1, shape.close(code, m.end() - 1)
+            bodies[path].append((m.start(), end))
+            head = text[shape.doc_start(text, m.start()):m.start()]
+            if re.search(r'Deserialize|FromPrimitive|EnumString|EnumIter', head) or FOR_TESTS.search(f"{path} {m.group(1)}".lower()):
+                continue
+            chosen = set(re.findall(r'#\[default\]\s*(\w+)', code[opened:end]))
+            enums.append((m.group(1), path, text, opened, end, variants(code, opened) - chosen))
+    known = {variant for *_, names in enums for variant in names}
+    made = collections.defaultdict(set)
+    for path, _, code in sources(CRATES):
+        alias = {other: name for line in IMPORT.findall(code) for name, other in re.findall(r'(\w+)\s+as\s+(\w+)', line)}
+        code = IMPORT.sub(lambda m: re.sub(r'\S', ' ', m.group(0)), code)
+        pairs, spans = brackets(code), None
+        for m in re.finditer(r'\b[A-Z]\w*\b', code):
+            if m.group(0) not in known or any(start < m.start() < end for start, end in bodies[path]):
+                continue
+            if spans is None:
+                opens = sorted((a, b) for a, b in pairs.items() if a < b)
+                spans = [a for a, _ in opens]
+
+            def around(at):
+                which = bisect.bisect_left(spans, at) - 1
+                while which >= 0 and opens[which][1] < at:
+                    which -= 1
+                return spans[which] if which >= 0 else None
+
+            if not in_pattern(code, m.end(), pairs, around):
+                of = re.search(r'(\w+)\s*(?:::<[^>]*>\s*)?(?:<[^<>]*>\s*)?::\s*$', code[max(m.start() - 80, 0):m.start()])
+                made[m.group(0)].add(alias.get(of.group(1), of.group(1)) if of else "")
+    constants, names = go_constants(tree), {name for name, *_ in enums}
+    for name, path, text, opened, end, own in enums:
+        first = re.match(r'[A-Z][a-z0-9]*', name)
+        places = []
+        for variant in own:
+            # Made under this name, by itself, or under an alias of the enum.
+            if any(of in (name, "Self", "") or of not in names for of in made[variant]):
+                continue
+            if {variant.lower(), (name + variant).lower(), ((first.group(0) if first else "") + variant).lower()} & constants:
+                continue
+            at = re.search(rf'^\s*(?:#\[[^\]]*\]\s*)*{variant}\b', shape.blank(text, shape.RUST_TOKEN)[opened:end], re.M)
+            places.append(f"{path}:{text.count(chr(10), 0, opened + (at.end() if at else 0)) + 1}:{variant}")
+        if places:
+            yield f"{path.split(os.sep)[0]}::{name}", sorted(places)
 
 
 def idle_ports(tree):
@@ -1509,6 +1622,11 @@ def copies(tree):
         where = f"{place} live: {' '.join(live[:3]) or 'none'}" if kind == "idle" else place
         found[kind, name] = max(found.get((kind, name), (0, "")), (lines, where))
 
+    for name, places in unmade(tree):
+        if ("dead", name) not in found:
+            size, where = found.get(("unmade", name), (0, ""))
+            found["unmade", name] = size + len(places), " ".join([*where.split(), *places])
+
     for kind, seen, allowed in (
         ("name", names, lambda name: len(packages.get(name.replace('_', '').lower(), ()))),
         ("text", texts, lambda text: len(go_texts.get(text, ()))),
@@ -1526,7 +1644,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
+        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

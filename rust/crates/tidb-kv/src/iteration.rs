@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `kv.Iterator` and `NextUntil` (`pkg/kv/iter.go`).
+//! Go `kv.Iterator` (`pkg/kv/kv.go`).
 
 use crate::Key;
 
@@ -39,20 +39,4 @@ pub trait KvIterator {
 
     /// Closes the iterator.
     fn close(&mut self);
-}
-
-/// Advances an iterator until `fn_key_cmp` matches or the iterator is invalid.
-///
-/// This is a direct translation of `pkg/kv/iter.go:19 NextUntil`: the current
-/// key is tested before each call to `next`, a matching key is not consumed,
-/// and no cleanup is performed because the Go caller owns the iterator.
-pub fn next_until<I, F>(iterator: &mut I, mut fn_key_cmp: F) -> Result<(), I::Error>
-where
-    I: KvIterator,
-    F: FnMut(&Key) -> bool,
-{
-    while iterator.valid() && !fn_key_cmp(iterator.key()) {
-        iterator.next()?;
-    }
-    Ok(())
 }

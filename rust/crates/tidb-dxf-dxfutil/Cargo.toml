@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-kv = { path = "../tidb-kv" }
-tidb-meta = { path = "../tidb-meta" }
 tidb-owner = { path = "../tidb-owner" }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }

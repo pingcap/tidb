@@ -46,7 +46,6 @@ tidb-planner-cardinality = { path = "../tidb-planner-cardinality" }
 tidb-param = { path = "../tidb-param" }
 tidb-ddl-jobsubmit = { path = "../tidb-ddl-jobsubmit" }
 tidb-ddl-systable = { path = "../tidb-ddl-systable" }
-tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec" }
 tidb-executor-lockstats = { path = "../tidb-executor-lockstats" }
 tidb-planner-core-metrics = { path = "../tidb-planner-core-metrics" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
@@ -76,7 +75,6 @@ tidb-domain-affinity = { path = "../tidb-domain-affinity" }
 tidb-domain-globalconfigsync = { path = "../tidb-domain-globalconfigsync" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-domainutil = { path = "../tidb-domainutil" }
 tidb-replayer = { path = "../tidb-replayer" }
 tidb-resourcegroup-runaway = { path = "../tidb-resourcegroup-runaway" }
@@ -89,7 +87,6 @@ tidb-breakpoint = { path = "../tidb-breakpoint" }
 tidb-context = { path = "../tidb-context" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-execdetails = { path = "../tidb-execdetails" }
-tidb-fastrand = { path = "../tidb-fastrand" }
 tidb-globalconn = { path = "../tidb-globalconn" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-logutil-consistency = { path = "../tidb-logutil-consistency" }
@@ -121,7 +118,6 @@ bytes.workspace = true
 tidb-versioninfo = { path = "../tidb-versioninfo" }
 tidb-vitess = { path = "../tidb-vitess" }
 tidb-driver-error = { path = "../tidb-driver-error" }
-tidb-fixcontrol = { path = "../tidb-fixcontrol" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-stats-handle-autoanalyze = { path = "../tidb-stats-handle-autoanalyze" }
 tidb-table = { path = "../tidb-table" }

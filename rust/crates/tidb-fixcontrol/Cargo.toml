@@ -9,7 +9,6 @@ description = "TiDB optimizer fix control: Go pkg/planner/util/fixcontrol (Rust 
 
 [dependencies]
 tidb-go-strconv = { path = "../tidb-go-strconv" }
-tidb-mysql = { path = "../tidb-mysql" }
 
 [lints]
 workspace = true

@@ -55,7 +55,6 @@ serde_json = { workspace = true }
 tidb-hack = { path = "../tidb-hack" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-chunk = { path = "../tidb-chunk" }
-tidb-codec = { path = "../tidb-codec" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-config = { path = "../tidb-config" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }

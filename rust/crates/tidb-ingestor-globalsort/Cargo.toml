@@ -11,10 +11,10 @@ description = "Go pkg/ingestor/globalsort: merge sort, range splitting and the e
 workspace = true
 
 [dependencies]
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-lightning-metric = { path = "../tidb-lightning-metric" }
 prometheus = { version = "0.14", default-features = false }
 tidb-driver-error = { path = "../tidb-driver-error" }
-tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 hex = "0.4"
 serde.workspace = true
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }

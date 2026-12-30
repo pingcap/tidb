@@ -102,13 +102,7 @@ fn chain(stored: bool) -> Vec<Slot> {
         GeneratedColumnDefinition {
             expr_text: text.to_owned(),
             stored,
-            expr: built,
-            dependencies: resolver.dependency_names(),
-            source: expr,
-            build_zone: tidb_datatype::SessionTimeZone::utc(),
-            build_like_default_escape: b'\\',
-            zone_sensitive: resolver.zone_was_read(),
-            like_default_escape_sensitive: resolver.like_default_escape_was_read(),
+            expression: StoredExpression::new(built, &expr, &resolver, &tidb_datatype::SessionTimeZone::utc(), b'\\'),
         }.into()
     };
     vec![

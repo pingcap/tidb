@@ -27,8 +27,6 @@ chrono.workspace = true
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 itoa = "1"
 memchr = "2"
-num-bigint = "0.4"
-num-integer = "0.1"
 ryu.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }

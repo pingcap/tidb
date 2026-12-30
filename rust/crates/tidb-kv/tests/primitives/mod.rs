@@ -15,7 +15,6 @@
 //! Source-derived transaction cases owned by this crate.
 
 mod handle;
-mod iteration;
 mod key_helpers;
 mod key_version;
 mod retry;

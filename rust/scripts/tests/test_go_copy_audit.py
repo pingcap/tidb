@@ -409,8 +409,8 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
                 "b/src/main.rs": "pub use a::Spare;\nfn main() { let kept: Option<a::Kept> = None; }\n"}
         # An import and its own `impl` are no use of it.
         self.assertEqual(dead(rust), {"a::Spare"})
-        # A type of Go's is judged by its functions.
-        self.assertEqual(dead(rust, {"x/x.go": "package x\n\ntype Spare[T any] struct {\n}\n"}), set())
+        # Nor is it an excuse that Go declares the type: the live code holds its state elsewhere.
+        self.assertEqual(dead(rust, {"x/x.go": "package x\n\ntype Spare[T any] struct {\n}\n"}), {"a::Spare"})
         rust["b/src/main.rs"] = "fn main() { let kept: Option<(a::Kept, a::Spare)> = None; }\n"
         self.assertEqual(dead(rust), set())
         # A trait that only its implementations name, and whose methods nothing calls.
@@ -421,6 +421,35 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         self.assertEqual(dead(rust), set())
         rust["b/src/main.rs"] = "fn main() { let kept: Option<(a::Kept, &dyn a::Paged)> = None; }\n"
         self.assertEqual(dead(rust), set())
+
+    def test_a_variant_nothing_makes(self):
+        unmade = lambda made, matched, go=None, head="": {key: size for (kind, key), (size, _) in self.copies(
+            {"a/src/lib.rs": f"{head}pub enum Refusal {{\n    Busy,\n    Gone(u64),\n    Late {{ by: u64 }},\n}}\n"
+             f"pub fn make(it: &It) -> Refusal {{\n    {made}\n}}\npub fn say(it: &Refusal) -> &str {{\n    {matched}\n}}\n",
+             "b/src/main.rs": "fn main() { a::say(&a::make(1)); }\n"}, go).items() if kind == "unmade"}
+        say = "match it { Refusal::Busy => A, Refusal::Gone(_) | Refusal::Late { .. } => B }"
+        row = lambda size: {"a::Refusal": size}
+        self.assertEqual(unmade("Refusal::Busy", say), row(2))
+        # The tests of a value are patterns too.
+        self.assertEqual(unmade("Refusal::Busy", "if let Refusal::Gone(it) = it { return A } matches!(it, Refusal::Late { by: 1 })"), row(2))
+        # Values: of an arm, after a guard, in a call, in the last line of a block before another.
+        self.assertEqual(unmade("if it.n == LIMIT {\n        return Err(Refusal::Gone(1));\n    }\n    match it { One => Refusal::Busy, _ if it.late() => Refusal::Late { by: 1 } }", say), {})
+        self.assertEqual(unmade("let by = Some(Refusal::Late { by: 1 });\n    it.map(Refusal::Gone).unwrap_or(Refusal::Busy)", say), {})
+        # Under another name.
+        other = "use Refusal as Kind;\npub enum Kind { One }\n"
+        self.assertEqual(unmade("[Kind::Busy, Kind::Gone(1), Kind::Late { by: 1 }]", say, head=other).get("a::Refusal"), None)
+        # Go declares the constant; only a comment names the variant.
+        go = {"x/x.go": "package x\n\nconst (\n\tRefusalGone = iota\n\tLate\n)\n"}
+        self.assertEqual(unmade("Refusal::Busy // or Refusal::Late", say, go), {})
+
+    def test_files_about_generated_columns_are_product_code(self):
+        rust = {"a/src/generated_column.rs": COMPARE.format(name="compare", trim="trim", decode="decode", weigh="weigh", order="Ordering"),
+                "a/src/lib.rs": "mod generated_column;\n"}
+        twice = {**rust, "b/src/lib.rs": rust["a/src/generated_column.rs"].replace("fn compare", "fn order")}
+        self.assertIn(("same", "a::compare b::order"), self.found(twice))
+        # What a tool wrote is no one's copy.
+        made = {("b/src/order_generated.rs" if path == "b/src/lib.rs" else path): text for path, text in twice.items()}
+        self.assertNotIn(("same", "a::compare b::order"), self.found(made))
 
     def test_code_no_program_reaches(self):
         body = "(it: &It) -> u64 {{\n        {call}(it);\n        it.count()\n    }}\n"

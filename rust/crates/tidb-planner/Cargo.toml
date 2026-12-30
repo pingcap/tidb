@@ -81,7 +81,6 @@ tidb-go-regexp = { path = "../tidb-go-regexp" }
 tidb-intset = { path = "../tidb-intset" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-paging = { path = "../tidb-paging" }
-tidb-printer = { path = "../tidb-printer" }
 tidb-sem-compat = { path = "../tidb-sem-compat" }
 tidb-sem-v2 = { path = "../tidb-sem-v2" }
 tidb-bindinfo = { path = "../tidb-bindinfo" }

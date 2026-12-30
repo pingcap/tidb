@@ -120,7 +120,7 @@ fn validate_names(expression: &mut Expr, table: &TableInfo) -> Result<(), Resolv
     let missing = if let Expr::Column(path) = &*expression {
         let name = path.last().map_or("", |part| part.as_str());
         let key = tidb_mysql::to_lowercase_cow(name);
-        (!contains_column(table, &key)).then(|| name.to_owned())
+        crate::column::find_column_info(&table.columns, &key).is_none().then(|| name.to_owned())
     } else {
         let mut names = ColumnNames::default();
         expression.accept(&mut names);
@@ -133,19 +133,6 @@ fn validate_names(expression: &mut Expr, table: &TableInfo) -> Result<(), Resolv
         }),
         None => Ok(()),
     }
-}
-
-fn contains_column(table: &TableInfo, key: &str) -> bool {
-    table
-        .columns
-        .visit_deref(|_, column| {
-            if column.name.lowercase() == key {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-        .is_break()
 }
 
 // Keep the first two spellings inline. A third spelling promotes the
@@ -196,7 +183,7 @@ impl ColumnNames {
         if self.many.is_empty() {
             let first = self.first?;
             let Some(second) = self.second else {
-                return (!contains_column(table, first.lowercase()))
+                return crate::column::find_column_info(&table.columns, first.lowercase()).is_none()
                     .then(|| first.original().to_owned());
             };
             let mut found_first = false;

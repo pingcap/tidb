@@ -1,8 +1,8 @@
 {
- "1": 25,
+ "1": 24,
  "2": 55,
  "3": 33,
- "4": 414,
+ "4": 420,
  "5": 3,
  "6": 8,
  "6.builder_field_copies": 0,
@@ -10,7 +10,7 @@
  "6.session_fields": 197,
  "6.statement_context_builders": 5,
  "6.statement_var_snapshot_fields": 35,
- "6.stmt_context_fields": 138,
- "6.stmt_context_with_setters": 131,
+ "6.stmt_context_fields": 139,
+ "6.stmt_context_with_setters": 132,
  "6.stmt_ctx_session_methods": 105
 }

@@ -17,7 +17,6 @@ tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-core = { path = "../tidb-domain-core" }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-dxf = { path = "../tidb-dxf" }
-tidb-dxf-dxfutil = { path = "../tidb-dxf-dxfutil" }
 tidb-dxf-execute = { path = "../tidb-dxf-execute" }
 tidb-dxf-handle = { path = "../tidb-dxf-handle" }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler" }

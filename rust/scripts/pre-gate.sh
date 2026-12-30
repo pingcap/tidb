@@ -33,6 +33,7 @@ finish() {
   done
 }
 
+start unused-deps python3 -I scripts/unused-deps.py
 start dev-unify python3 -I scripts/dev-unify.py --check
 start go-port-census python3 scripts/go-port-census.py --check
 start client-tokio-audit python3 scripts/client-tokio-audit.py --check

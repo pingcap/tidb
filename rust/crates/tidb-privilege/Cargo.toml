@@ -20,7 +20,6 @@ tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-dbterror = { path = "../tidb-dbterror" }
-tidb-fastrand = { path = "../tidb-fastrand" }
 tidb-sem-compat = { path = "../tidb-sem-compat" }
 tidb-extension = { path = "../tidb-extension" }
 tidb-stringutil = { path = "../tidb-stringutil" }
@@ -36,7 +35,6 @@ tidb-privilege-ldap = { path = "../tidb-privilege-ldap" }
 tidb-sessionstates = { path = "../tidb-sessionstates" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
-tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-mysql = { path = "../tidb-mysql" }

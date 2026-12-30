@@ -20,7 +20,6 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
-tidb-owner = { path = "../tidb-owner" }
 chrono.workspace = true
 serde_json.workspace = true
 tidb-backoff = { path = "../tidb-backoff" }

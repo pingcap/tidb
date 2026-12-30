@@ -1691,8 +1691,7 @@ fn db_name_by_table_id(is: &dyn InfoSchema, table_id: i64) -> Result<String, Str
 
 /// Go master `hasColumn`.
 fn has_column(t: &TableInfo, col_name: &str) -> bool {
-    let col_name = tidb_hack::go_to_lower(col_name);
-    t.columns.iter_deref().any(|c| c.read().name.lowercase() == col_name)
+    tidb_model::column::find_column_info(&t.columns, col_name).is_some()
 }
 
 /// Go `ast.TableName{Schema, Name}`.

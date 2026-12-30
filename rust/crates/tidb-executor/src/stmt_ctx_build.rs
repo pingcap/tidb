@@ -2163,7 +2163,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn process_plan_info_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<crate::ProcessPlanInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `published_last_insert_id`, read.
     fn published_last_insert_id_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<Option<u64>>>;
-    /// Go `PlanCtxExtended.readonlyUserVars`, read.
+    /// Go `PlanContext.GetReadonlyUserVarMap`.
     fn readonly_user_vars_ref(&self) -> &Arc<std::collections::HashSet<String>>;
     /// Go `SessionVars` / `StmtCtx` state `rand`, read.
     fn rand_ref(&self) -> &Arc<MysqlRng>;

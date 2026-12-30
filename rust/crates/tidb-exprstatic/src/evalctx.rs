@@ -926,7 +926,8 @@ mod tests {
         );
     }
 
-    // Go `TestUpdateStaticEvalContext`. Go's `deeptest` reflection walk over
+    // Go `TestUpdateStaticEvalContext`. Go's reflection walk
+    // (`deeptest`'s `assertDeepClonedEqual`) over
     // `evalCtxState` has no Rust counterpart; the fields it compares are
     // asserted directly.
     #[test]

@@ -16,7 +16,6 @@ workspace = true
 
 [dependencies]
 tidb-go-strconv = { path = "../tidb-go-strconv" }
-tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-datatype = { path = "../tidb-datatype" }
 
 [dev-dependencies]

@@ -39,7 +39,6 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 tikv-client.workspace = true
 tidb-autoid = { path = "../tidb-autoid" }
 tidb-kv = { path = "../tidb-kv" }
-chrono = { workspace = true }
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 crc32fast = { workspace = true }
 tidb-hack = { path = "../tidb-hack" }
