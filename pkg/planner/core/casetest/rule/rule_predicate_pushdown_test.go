@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -228,6 +229,37 @@ func TestIssue73283(t *testing.T) {
 		plan.CheckContain("random_bytes(test.o.k)")
 		plan.CheckNotContain("random_bytes(test.i.k)")
 		tk.MustQuery(query).Check(testkit.Rows())
+	})
+	t.Run("anti_join_deferred_random_bytes", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("set names binary")
+		tk.MustExec("set tidb_enable_prepared_plan_cache = 1")
+		tk.MustExec("create table o (k bigint not null)")
+		tk.MustExec("create table i like o")
+		tk.MustExec("insert into o values (128)")
+		tk.MustExec("insert into i values (128)")
+		// With plan caching the right-hand side is a deferred constant. Check
+		// both column and constant propagation independently of the random draw.
+		for _, tc := range []struct{ predicate, op string }{
+			{"o.k > ord(random_bytes(1))", "gt"},
+			{"o.k = 128 + ord(random_bytes(1)) % 2", "eq"},
+		} {
+			tk.MustExec("prepare st from 'select o.k from o where " + tc.predicate +
+				" and not exists (select 1 from i where i.k = o.k)'")
+			first := tk.MustQuery("execute st")
+			cached := tk.MustQuery("execute st")
+			require.True(t, tk.Session().GetSessionVars().FoundInPlanCache)
+			process := tk.Session().ShowProcess()
+			tk.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*util.ProcessInfo{process}})
+			plan := tk.MustQuery(fmt.Sprintf("explain for connection %d", process.ID))
+			plan.CheckContain("eq(test.o.k, test.i.k)")
+			plan.CheckContain(tc.op + "(test.o.k,")
+			require.Equal(t, 1, strings.Count(fmt.Sprint(plan.Rows()), "test.i.k"), tc.predicate)
+			first.Check(testkit.Rows())
+			cached.Check(testkit.Rows())
+			tk.MustExec("deallocate prepare st")
+		}
 	})
 	t.Run("anti_join_enum_zero", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))

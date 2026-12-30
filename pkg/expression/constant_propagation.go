@@ -130,7 +130,12 @@ func validEqualCond(ctx EvalContext, cond Expression) (*Column, *Constant) {
 		}
 		col, con := ValidCompareConstantPredicateHelper(ctx, eq, true)
 		if col == nil {
-			return ValidCompareConstantPredicateHelper(ctx, eq, false)
+			col, con = ValidCompareConstantPredicateHelper(ctx, eq, false)
+		}
+		// A volatile deferred expression is not a fixed value for this column.
+		// Substituting it into a join key could draw a different value.
+		if con != nil && !IsImmutableFunc(con) {
+			return nil, nil
 		}
 		return col, con
 	}
@@ -206,7 +211,9 @@ func tryToReplaceCond(ctx BuildContext, src *Column, tgt *Column, cond Expressio
 	}
 	sf, ok := cond.(*ScalarFunction)
 	if !ok {
-		return false, false, cond
+		// Cached plans can hide volatile calls such as RANDOM_BYTES(1) in
+		// deferred constants. A copied predicate would evaluate them again.
+		return false, !IsImmutableFunc(cond), cond
 	}
 	replaced := false
 	var args []Expression

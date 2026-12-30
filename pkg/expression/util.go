@@ -1439,6 +1439,8 @@ func IsMutableEffectsExpr(expr Expression) bool {
 // This expression can be evaluated by using `expr.Eval(chunk.Row{})` directly and the result won't change if it's immutable.
 func IsImmutableFunc(expr Expression) bool {
 	switch x := expr.(type) {
+	case *Constant:
+		return x.DeferredExpr == nil || IsImmutableFunc(x.DeferredExpr)
 	case *ScalarFunction:
 		if !x.hasImmutableSignature() {
 			return false
