@@ -2827,6 +2827,12 @@ func (b *builtinFieldIntSig) CloneWithArgs(args []Expression) builtinFunc {
 	return newSig
 }
 
+func (b *builtinFieldDecimalSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinFieldDecimalSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
 func (b *builtinFieldRealSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinFieldRealSig{}
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)

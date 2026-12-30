@@ -122,6 +122,56 @@ func (b *builtinFieldRealSig) vectorized() bool {
 
 // vecEvalInt evals FIELD(str,str1,str2,str3,...).
 // See https://dev.mysql.com/doc/refman/5.7/en/string-functions.html#function_field
+func (b *builtinFieldDecimalSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
+	n := input.NumRows()
+	buf0, err := b.bufAllocator.get()
+	if err != nil {
+		return err
+	}
+	defer b.bufAllocator.put(buf0)
+	if err := b.args[0].VecEvalDecimal(ctx, input, buf0); err != nil {
+		return err
+	}
+	buf1, err := b.bufAllocator.get()
+	if err != nil {
+		return err
+	}
+	defer b.bufAllocator.put(buf1)
+
+	arg0 := buf0.Decimals()
+
+	result.ResizeInt64(n, false)
+	i64s := result.Int64s()
+	for i := 0; i < n; i++ {
+		i64s[i] = 0
+	}
+	for i := 1; i < len(b.args); i++ {
+		if err := b.args[i].VecEvalDecimal(ctx, input, buf1); err != nil {
+			return err
+		}
+
+		arg1 := buf1.Decimals()
+
+		for j := 0; j < n; j++ {
+			if i64s[j] > 0 || buf0.IsNull(j) || buf1.IsNull(j) {
+				continue
+			}
+
+			if arg0[j].Compare(&arg1[j]) == 0 {
+
+				i64s[j] = int64(i)
+			}
+		}
+	}
+	return nil
+}
+
+func (b *builtinFieldDecimalSig) vectorized() bool {
+	return true
+}
+
+// vecEvalInt evals FIELD(str,str1,str2,str3,...).
+// See https://dev.mysql.com/doc/refman/5.7/en/string-functions.html#function_field
 func (b *builtinFieldStringSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
 	n := input.NumRows()
 	buf0, err := b.bufAllocator.get()

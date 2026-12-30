@@ -153,6 +153,7 @@ var (
 	_ builtinFunc = &builtinInstrUTF8Sig{}
 	_ builtinFunc = &builtinInstrSig{}
 	_ builtinFunc = &builtinFieldRealSig{}
+	_ builtinFunc = &builtinFieldDecimalSig{}
 	_ builtinFunc = &builtinFieldIntSig{}
 	_ builtinFunc = &builtinFieldStringSig{}
 	_ builtinFunc = &builtinWeightStringSig{}
@@ -2952,19 +2953,23 @@ func (c *fieldFunctionClass) getFunction(ctx BuildContext, args []Expression) (b
 		return nil, err
 	}
 
-	isAllString, isAllNumber := true, true
-	for i, length := 0, len(args); i < length; i++ {
-		argTp := args[i].GetType(ctx.GetEvalCtx()).EvalType()
-		isAllString = isAllString && (argTp == types.ETString)
-		isAllNumber = isAllNumber && (argTp == types.ETInt)
+	allString, allInt, allExact := true, true, true
+	for _, arg := range args {
+		tp := arg.GetType(ctx.GetEvalCtx()).EvalType()
+		allString = allString && tp == types.ETString
+		allInt = allInt && tp == types.ETInt
+		allExact = allExact && (tp == types.ETInt || tp == types.ETDecimal)
 	}
 
 	argTps := make([]types.EvalType, len(args))
 	argTp := types.ETReal
-	if isAllString {
+	switch {
+	case allString:
 		argTp = types.ETString
-	} else if isAllNumber {
+	case allInt:
 		argTp = types.ETInt
+	case allExact:
+		argTp = types.ETDecimal
 	}
 	for i, length := 0, len(args); i < length; i++ {
 		argTps[i] = argTp
@@ -2975,6 +2980,9 @@ func (c *fieldFunctionClass) getFunction(ctx BuildContext, args []Expression) (b
 	}
 	var sig builtinFunc
 	switch argTp {
+	case types.ETDecimal:
+		// There is no decimal FIELD signature in tipb. FieldReal would lose precision.
+		sig = &builtinFieldDecimalSig{bf}
 	case types.ETReal:
 		sig = &builtinFieldRealSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_FieldReal)
@@ -3015,6 +3023,33 @@ func (b *builtinFieldIntSig) evalInt(ctx EvalContext, row chunk.Row) (int64, boo
 			return 0, true, err
 		}
 		if !isNull && str == stri {
+			return int64(i), false, nil
+		}
+	}
+	return 0, false, nil
+}
+
+type builtinFieldDecimalSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinFieldDecimalSig) Clone() builtinFunc {
+	newSig := &builtinFieldDecimalSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinFieldDecimalSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
+	target, isNull, err := b.args[0].EvalDecimal(ctx, row)
+	if isNull || err != nil {
+		return 0, err != nil, err
+	}
+	for i := 1; i < len(b.args); i++ {
+		v, isNull, err := b.args[i].EvalDecimal(ctx, row)
+		if err != nil {
+			return 0, true, err
+		}
+		if !isNull && target.Compare(v) == 0 {
 			return int64(i), false, nil
 		}
 	}
