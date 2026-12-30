@@ -1511,6 +1511,7 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	tblInfo.Constraints = newConstraints
 	tblInfo.Name = ident.Name
 	tblInfo.AutoIncID = 0
+	tblInfo.AutoRandID = 0
 	tblInfo.ForeignKeys = nil
 	tblInfo.Lock = nil
 	tblInfo.ExchangePartitionInfo = nil
