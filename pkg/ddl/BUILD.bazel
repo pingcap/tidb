@@ -341,6 +341,7 @@ go_test(
         "reorg_util_test.go",
         "repair_table_test.go",
         "restart_test.go",
+        "rollback_symmetry_test.go",
         "rollingback_internal_test.go",
         "rollingback_test.go",
         "schema_internal_test.go",
@@ -368,6 +369,7 @@ go_test(
         "ttl_test.go",
     ],
     embed = [":ddl"],
+    embedsrcs = glob(["*.go"]),  # keep: mirror the go:embed wildcard
     flaky = True,
     shard_count = 50,
     deps = [
