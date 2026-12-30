@@ -65,11 +65,7 @@ pub(crate) fn create_materialized_view_log_job(
         &tidb_hack::go_to_lower(&schema_name),
         &base,
     ) {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema_name.clone().into(),
-            table_name.clone().into(),
-            "BASE TABLE".into(),
-        ])));
+        return Err(crate::cluster_ddl::materialized_view::err_wrong_object(&schema_name, &table_name, "BASE TABLE"));
     }
     if base.get_partition_info().is_some() {
         return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
@@ -157,11 +153,7 @@ pub(crate) fn drop_materialized_view_log_target(
         &tidb_hack::go_to_lower(&schema),
         &base,
     ) {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema.clone().into(),
-            table.clone().into(),
-            "BASE TABLE".into(),
-        ])));
+        return Err(crate::cluster_ddl::materialized_view::err_wrong_object(&schema, &table, "BASE TABLE"));
     }
     let mlog_name = tidb_model::table::materialized_view_log_table_name(&base.name).original().to_owned();
     let Some((_, mlog)) = catalog.table_info_by_name(&schema, &mlog_name) else {
@@ -175,11 +167,7 @@ pub(crate) fn drop_materialized_view_log_target(
     let mlog = mlog.read().clone();
     let log = mlog.materialized_view_log.as_ref().map(|log| log.read().clone());
     if log.as_ref().is_none_or(|log| log.base_table_id != base.id) {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema.clone().into(),
-            mlog_name.into(),
-            "MATERIALIZED VIEW LOG".into(),
-        ])));
+        return Err(crate::cluster_ddl::materialized_view::err_wrong_object(&schema, &mlog_name, "MATERIALIZED VIEW LOG"));
     }
     if log.is_some_and(|log| !log.dependent_mview_ids.is_empty()) {
         return Err(MysqlError::unknown(format!(
@@ -217,11 +205,7 @@ pub(crate) fn alter_materialized_view_log_steps(
         .ok_or_else(|| MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&schema_name, &table)))?;
     let base = base.read().clone();
     if base.is_view() || base.is_sequence() || base.temp_table_type != tidb_model::TempTableType::NONE {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema_name.clone().into(),
-            table.clone().into(),
-            "BASE TABLE".into(),
-        ])));
+        return Err(crate::cluster_ddl::materialized_view::err_wrong_object(&schema_name, &table, "BASE TABLE"));
     }
     let mlog_name = tidb_model::table::materialized_view_log_table_name(&base.name).original().to_owned();
     let (_, mlog) = catalog
@@ -229,11 +213,7 @@ pub(crate) fn alter_materialized_view_log_steps(
         .ok_or_else(|| MysqlError::from_terror(&tidb_infoschema::err_table_not_exists(&schema_name, &mlog_name)))?;
     let mlog = mlog.read().clone();
     if mlog.materialized_view_log.as_ref().is_none_or(|log| log.read().base_table_id != base.id) {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema_name.clone().into(),
-            mlog_name.into(),
-            "MATERIALIZED VIEW LOG".into(),
-        ])));
+        return Err(crate::cluster_ddl::materialized_view::err_wrong_object(&schema_name, &mlog_name, "MATERIALIZED VIEW LOG"));
     }
     let add_column_actions = stmt
         .actions
@@ -1426,11 +1406,7 @@ pub(crate) fn drop_materialized_view_target(
     };
     let table = table.read().clone_like_go();
     if table.materialized_view.is_none() {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema.clone().into(),
-            view.clone().into(),
-            "MATERIALIZED VIEW".into(),
-        ])));
+        return Err(crate::cluster_ddl::materialized_view::err_wrong_object(&schema, &view, "MATERIALIZED VIEW"));
     }
     crate::cluster_ddl::materialized_view::check_base_table_materialized_view_dependency_constraints(
         &table,
@@ -1518,11 +1494,7 @@ pub(crate) fn alter_materialized_view_steps(
     let schema = schema.read().clone();
     let table = table.read().clone_like_go();
     if table.materialized_view.is_none() {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema_name.clone().into(),
-            view.clone().into(),
-            "MATERIALIZED VIEW".into(),
-        ])));
+        return Err(crate::cluster_ddl::materialized_view::err_wrong_object(&schema_name, &view, "MATERIALIZED VIEW"));
     }
     let build_ctx = context.metabuild_context();
     let expr_ctx = tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx());

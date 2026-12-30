@@ -319,12 +319,8 @@ impl Session {
         let bound = if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
             self.current_identity()
                 .zip(self.privileges.as_ref())
-                .and_then(|((user, host), registry)| registry.user_attributes(user, host))
-                .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-                .and_then(|attributes| {
-                    attributes.get("resource_group").and_then(serde_json::Value::as_str).map(str::to_owned)
-                })
-                .filter(|group| !group.is_empty() && catalog.resource_group(group).is_some())
+                .and_then(|((user, host), registry)| registry.user_resource_group(user, host))
+                .filter(|group| catalog.resource_group(group).is_some())
         } else {
             None
         };

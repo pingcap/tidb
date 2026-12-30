@@ -34,7 +34,6 @@ mod tests_modify_column_type;
 pub use hypo_index::set_advisor_hypo_index;
 
 
-use crate::driver::DriverError;
 #[cfg(any(test, feature = "test-util"))]
 use tidb_infoschema::SessionExtendedInfoSchema;
 #[cfg(any(test, feature = "test-util"))]

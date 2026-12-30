@@ -22,6 +22,15 @@ use crate::worker::executor_mview::general_unsupported;
 use tidb_ast::AlterTableAction;
 use tidb_sqlescape::SqlArg;
 
+/// Go `ErrWrongObject`: `schema.name` is not a `kind`.
+pub(crate) fn err_wrong_object(schema: &str, name: &str, kind: &str) -> tidb_terror::MysqlError {
+    tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
+        schema.to_owned().into(),
+        name.to_owned().into(),
+        kind.to_owned().into(),
+    ]))
+}
+
 /// Go `isValidMaterializedViewLogBaseTable`.
 pub(crate) fn is_valid_materialized_view_log_base_table(schema_lower_name: &str, table: &TableInfo) -> bool {
     if tidb_metadef::is_mem_or_sys_db(schema_lower_name)
@@ -298,11 +307,7 @@ pub(crate) fn validate_materialized_view_source_state(
         || source.materialized_view_shadow.is_some()
         || source.materialized_view_log.is_some()
     {
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema_name.to_owned().into(),
-            source.name.original().to_owned().into(),
-            "BASE TABLE".into(),
-        ])));
+        return Err(err_wrong_object(schema_name, source.name.original(), "BASE TABLE"));
     }
     if source.state != SchemaState::PUBLIC {
         return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack(format!(

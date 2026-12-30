@@ -39,6 +39,14 @@ struct SplitArgs {
     regions_cnt: usize,
 }
 
+/// The table and the index a log line is about.
+fn table_index_fields(table: &TableInfo, index: &IndexInfo) -> [Field; 2] {
+    [
+        Field::string("table", table.name.lowercase()),
+        Field::string("index", index.name.lowercase()),
+    ]
+}
+
 /// Go `preSplitIndexRegions` under the step's context: a paused or cancelled
 /// job stops between two indexes with its cause.
 #[allow(clippy::too_many_arguments)]
@@ -80,10 +88,7 @@ pub(crate) fn pre_split_index_regions(
     for (idx_info, idx_arg) in all_index_infos.iter().zip(&index_args) {
         let idx_info = idx_info.read();
         let log = |level: Level, message: &str, more: &[Field]| {
-            let mut fields = vec![
-                Field::new("table", Value::Str(tbl_info.name.lowercase().to_owned())),
-                Field::new("index", Value::Str(idx_info.name.lowercase().to_owned())),
-            ];
+            let mut fields = table_index_fields(tbl_info, &idx_info).to_vec();
             fields.extend_from_slice(more);
             let logger = tidb_ddl_logutil::ddl_logger();
             match level {
@@ -314,11 +319,11 @@ fn wait_scatter_region_finish(
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                 "wait scatter region failed",
                 &[
-                    Field::new("regionID", Value::U64(region_id)),
-                    Field::new("table", Value::Str(tbl_info.name.lowercase().to_owned())),
-                    Field::new("index", Value::Str(idx_info.name.lowercase().to_owned())),
-                    Field::new("error", Value::Str(error)),
-                ],
+                    &[Field::new("regionID", Value::U64(region_id))][..],
+                    &table_index_fields(tbl_info, idx_info),
+                    &[Field::new("error", Value::Str(error))],
+                ]
+                .concat(),
             ),
         }
     }

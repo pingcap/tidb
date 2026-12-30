@@ -154,6 +154,17 @@ fn with_retry(
     new_txn: bool,
     f: &mut dyn FnMut(&dyn SessionContext) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    with_retry_while(sch, ctx, logger, new_txn, &mut |se| (true, f(se)))
+}
+
+/// [`with_retry`] whose `f` also tells whether its error may be retried.
+fn with_retry_while(
+    sch: &ImportScheduler,
+    ctx: &Context,
+    logger: &Logger,
+    new_txn: bool,
+    f: &mut dyn FnMut(&dyn SessionContext) -> (bool, Result<(), Error>),
+) -> Result<(), Error> {
     let mut backoffer = tidb_dxf_scheduler::new_retry_backoffer();
     let mut last: Option<Error> = None;
     let result = tidb_dxf_handle::run_with_retry(
@@ -162,15 +173,18 @@ fn with_retry(
         &mut backoffer,
         logger,
         |ctx| {
+            let mut retryable = true;
             let mut run = |se: &dyn SessionContext| {
-                f(se).map_err(|e| {
+                let (may_retry, result) = f(se);
+                retryable = may_retry;
+                result.map_err(|e| {
                     last = Some(e.clone());
                     storage_err(e)
                 })
             };
             let task_manager = sch.get_task_mgr_for_accessing_import_job();
             let result = if new_txn { task_manager.with_new_txn(ctx, &mut run) } else { task_manager.with_new_session(&mut run) };
-            (true, result)
+            (retryable, result)
         },
     );
     result.map_err(|e| last.take().unwrap_or_else(|| Arc::new(std::io::Error::other(e.to_string()))))
@@ -326,40 +340,21 @@ impl ImportScheduler {
         if !tidb_config_kerneltype::is_next_gen() {
             return Ok(());
         }
-        let mut backoffer = tidb_dxf_scheduler::new_retry_backoffer();
-        let mut last: Option<Error> = None;
-        let result = tidb_dxf_handle::run_with_retry(
-            ctx,
-            tidb_dxf_scheduler::retry_sql_times(),
-            &mut backoffer,
-            logger,
-            |ctx| {
-                let mut retryable = true;
-                let result = self.get_task_mgr_for_accessing_import_job().with_new_session(&mut |se| {
-                    let job = match importer_job::get_job(ctx, se.sql_executor().as_ref(), meta.job_id, "", true) {
-                        Ok(job) => job,
-                        Err(e) => {
-                            // Only if another client deleted it.
-                            let e = crate::driver(e);
-                            if tidb_exeerrors::ERR_LOAD_DATA_JOB_NOT_FOUND.equal(Some(e.as_ref() as &(dyn std::error::Error + 'static))) {
-                                retryable = false;
-                            }
-                            last = Some(e.clone());
-                            return Err(storage_err(e));
-                        }
-                    };
-                    if job.is_cancelled() {
-                        retryable = false;
-                        let e = plain(format!("import job {} cancelled by user", job.id));
-                        last = Some(e.clone());
-                        return Err(storage_err(e));
-                    }
-                    Ok(())
-                });
-                (retryable, result)
-            },
-        );
-        result.map_err(|e| last.take().unwrap_or_else(|| Arc::new(std::io::Error::other(e.to_string()))))
+        with_retry_while(self, ctx, logger, false, &mut |se| {
+            let job = match importer_job::get_job(ctx, se.sql_executor().as_ref(), meta.job_id, "", true) {
+                Ok(job) => job,
+                Err(e) => {
+                    let e = crate::driver(e);
+                    let not_found = tidb_exeerrors::ERR_LOAD_DATA_JOB_NOT_FOUND
+                        .equal(Some(e.as_ref() as &(dyn std::error::Error + 'static)));
+                    return (!not_found, Err(e));
+                }
+            };
+            if job.is_cancelled() {
+                return (false, Err(plain(format!("import job {} cancelled by user", job.id))));
+            }
+            (true, Ok(()))
+        })
     }
 
     /// Go `updatePreparedJobInfo`.

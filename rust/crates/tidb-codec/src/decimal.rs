@@ -37,6 +37,16 @@ pub fn encode_decimal(buffer: &mut Vec<u8>, decimal: &Decimal) -> Result<(), Cod
     encode_decimal_fixed(buffer, decimal, precision, scale)
 }
 
+/// A value the packed format cannot hold exactly is an error here.
+fn refuse_decimal_warning(warning: Option<DecimalError>) -> Result<(), CodecError> {
+    match warning {
+        None => Ok(()),
+        Some(DecimalError::Truncated) => Err(CodecError::DecimalTruncated),
+        Some(DecimalError::Overflow) => Err(CodecError::DecimalOverflow),
+        Some(_) => Err(CodecError::InvalidEncoding("invalid decimal payload")),
+    }
+}
+
 /// Appends TiDB/MySQL's fixed-schema decimal representation.
 ///
 /// `precision == 0` selects the decimal's natural precision and storage scale,
@@ -72,12 +82,7 @@ pub fn encode_decimal_fixed(
             buffer,
         )
         .map_err(|_| CodecError::DecimalOutOfRange)?;
-    match warning {
-        None => Ok(()),
-        Some(DecimalError::Truncated) => Err(CodecError::DecimalTruncated),
-        Some(DecimalError::Overflow) => Err(CodecError::DecimalOverflow),
-        Some(_) => Err(CodecError::InvalidEncoding("invalid decimal payload")),
-    }
+    refuse_decimal_warning(warning)
 }
 
 /// Returns the fixed decimal encoding length, including precision/scale bytes.
@@ -119,12 +124,8 @@ pub(crate) fn decode_packed_decimal(input: &[u8]) -> Result<(&[u8], MyDecimal, u
     let (value, consumed, warning) =
         MyDecimal::from_bin(payload, i32::from(precision), i32::from(scale));
     let remain = payload.get(consumed..).ok_or(CodecError::InsufficientBytes)?;
-    match warning {
-        None => Ok((remain, value, scale)),
-        Some(DecimalError::Truncated) => Err(CodecError::DecimalTruncated),
-        Some(DecimalError::Overflow) => Err(CodecError::DecimalOverflow),
-        Some(_) => Err(CodecError::InvalidEncoding("invalid decimal payload")),
-    }
+    refuse_decimal_warning(warning)?;
+    Ok((remain, value, scale))
 }
 
 /// The prologue of Go `DecodeDecimal`, which both decoders share.

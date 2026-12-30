@@ -1456,15 +1456,7 @@ fn plan_modify_column_step_with_args(
         resolved_modify_type = true;
         tidb_ddl_logutil::ddl_logger().info(
             "get type for modify column",
-            &[
-                tidb_log::Field::new("query", tidb_log::Value::Str(active.job.query.to_string())),
-                tidb_log::Field::new("oldColumnName", tidb_log::Value::Str(args.old_column_name.lowercase().to_owned())),
-                tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(old.id)),
-                tidb_log::Field::new(
-                    "type",
-                    tidb_log::Value::Str(tidb_model::job_enums::modify_type_to_string(args.modify_column_type).to_owned()),
-                ),
-            ],
+            &modify_type_fields(active, args, old.id),
         );
     }
 
@@ -2262,6 +2254,20 @@ fn do_modify_column_with_check(
     }
 }
 
+/// What the logs of a changed modify type name.
+fn modify_type_fields(
+    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    args: &tidb_model::ModifyColumnArgs,
+    old_column_id: i64,
+) -> [tidb_log::Field; 4] {
+    [
+        tidb_log::Field::string("query", active.job.query.to_string()),
+        tidb_log::Field::string("oldColumnName", args.old_column_name.lowercase()),
+        tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(old_column_id)),
+        tidb_log::Field::string("type", tidb_model::job_enums::modify_type_to_string(args.modify_column_type)),
+    ]
+}
+
 /// Go `precheckForVarcharToChar`: a passing check settles the kind again;
 /// a failing one clears the marks and reorganizes.
 #[allow(clippy::too_many_arguments)]
@@ -2297,15 +2303,7 @@ fn precheck_for_varchar_to_char(
             );
             tidb_ddl_logutil::ddl_logger().info(
                 "precheck done, change modify type",
-                &[
-                    tidb_log::Field::new("query", tidb_log::Value::Str(active.job.query.to_string())),
-                    tidb_log::Field::new("oldColumnName", tidb_log::Value::Str(args.old_column_name.lowercase().to_owned())),
-                    tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(old.id)),
-                    tidb_log::Field::new(
-                        "type",
-                        tidb_log::Value::Str(tidb_model::job_enums::modify_type_to_string(args.modify_column_type).to_owned()),
-                    ),
-                ],
+                &modify_type_fields(active, args, old.id),
             );
             Ok(with_args(
                 active,

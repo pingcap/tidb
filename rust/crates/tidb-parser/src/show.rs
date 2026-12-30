@@ -495,16 +495,22 @@ impl<'sql> Parser<'sql> {
         Ok(AdminStmt::Show(Box::new(show)))
     }
 
+    /// The optional `WHERE condition` that ends some SHOW statements.
+    fn parse_show_where(&mut self, show: &mut ShowStmt) -> PResult<()> {
+        if self.is_kw(kw::WHERE) {
+            self.advance();
+            show.r#where = Some(self.parse_expression(prec::NONE)?);
+        }
+        Ok(())
+    }
+
     fn parse_show_masking_policies(&mut self) -> PResult<AdminStmt> {
         self.expect_kw(kw::MASKING)?;
         self.expect_kw(kw::POLICIES)?;
         self.expect_kw(kw::FOR)?;
         let mut show = show_stmt(ShowStmtType::MaskingPolicies);
         show.table = Some(self.parse_table_name()?);
-        if self.is_kw(kw::WHERE) {
-            self.advance();
-            show.r#where = Some(self.parse_expression(prec::NONE)?);
-        }
+        self.parse_show_where(&mut show)?;
         Ok(AdminStmt::Show(Box::new(show)))
     }
 
@@ -706,10 +712,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("expected NEXT_ROW_ID, REGIONS, or DISTRIBUTIONS"));
         };
         self.advance();
-        if self.is_kw(kw::WHERE) {
-            self.advance();
-            show.r#where = Some(self.parse_expression(prec::NONE)?);
-        }
+        self.parse_show_where(&mut show)?;
         Ok(AdminStmt::Show(Box::new(show)))
     }
 

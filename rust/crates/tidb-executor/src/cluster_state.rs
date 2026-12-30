@@ -740,12 +740,7 @@ use tidb_charset::Collation;
             waits
                 .iter()
                 .map(|wait| {
-                    tidb_keydecoder::decode_key(&wait.key, catalog)
-                        .inspect_err(|error| {
-                            ctx.logger().warn("decode key failed", &[tidb_logutil::zap_error(error.to_string())]);
-                        })
-                        .ok()
-                        .and_then(|decoded| serde_json::to_vec(&decoded).ok())
+                    decoded_key_info(ctx, &wait.key, catalog)
                         .map(Datum::Bytes)
                         .unwrap_or(Datum::Null)
                 })
@@ -891,15 +886,7 @@ use tidb_charset::Collation;
                             let key_info = if item.key.is_empty() || !needs_key_info {
                                 Datum::Null
                             } else {
-                                tidb_keydecoder::decode_key(
-                                    &item.key,
-                                    catalog.expect("requested key metadata"),
-                                )
-                                .inspect_err(|error| {
-                                    ctx.logger().warn("decode key failed", &[tidb_logutil::zap_error(error.to_string())]);
-                                })
-                                .ok()
-                                .and_then(|decoded| serde_json::to_vec(&decoded).ok())
+                                decoded_key_info(ctx, &item.key, catalog.expect("requested key metadata"))
                                 .map(|json| {
                                     Datum::String(StringDatum::new(json, Collation::DEFAULT))
                                 })
@@ -1003,6 +990,17 @@ use tidb_charset::Collation;
     }
 }
 
+/// `KEY_INFO` of a locked key: what the key decodes to, as JSON.
+fn decoded_key_info(ctx: &crate::StmtContext, key: &[u8], catalog: &SessionExtendedInfoSchema) -> Option<Vec<u8>> {
+    match tidb_keydecoder::decode_key(key, catalog) {
+        Ok(decoded) => serde_json::to_vec(&decoded).ok(),
+        Err(error) => {
+            ctx.logger().warn("decode key failed", &[tidb_logutil::zap_error(error.to_string())]);
+            None
+        }
+    }
+}
+
 /// The columns a scan reads, upper-cased, which retrievers use to skip
 /// expensive fields; a cluster table's scan names them by id (`offset + 1`).
 fn required_columns(
@@ -1090,20 +1088,7 @@ impl tidb_kv::Client for LocalTiDbCopClient {
         }
         let dag = tidb_proto::tipb::DagRequest::decode(metadata.data.as_deref().unwrap_or_default())
             .map_err(|error| error.to_string())?;
-        let ranges: Vec<_> = metadata
-            .key_ranges
-            .as_ref()
-            .map(|ranges| {
-                ranges
-                    .first_partition_ranges()
-                    .iter()
-                    .map(|range| tidb_proto::coprocessor::KeyRange {
-                        start: range.start_key.as_bytes().to_vec().into(),
-                        end: range.end_key.as_bytes().to_vec().into(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let ranges: Vec<_> = crate::cluster_peer::cop_key_ranges(metadata);
         let ctx = tidb_sessionctx::StmtContext::for_query().with_time_zone(self.zone.clone());
         let mut builder = crate::coprocessor::PBPlanBuilder::new(&ctx, &ranges);
         // Go `buildErrorResponse`'s `OtherError`, which copr reports as

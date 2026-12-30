@@ -96,6 +96,19 @@ pub struct PeerRows {
     pub warnings: Vec<(u16, String)>,
 }
 
+/// The request's ranges as the coprocessor message carries them.
+pub(crate) fn cop_key_ranges(metadata: &tidb_kv::Request) -> Vec<tidb_proto::coprocessor::KeyRange> {
+    metadata
+        .key_ranges
+        .iter()
+        .flat_map(|ranges| ranges.first_partition_ranges())
+        .map(|range| tidb_proto::coprocessor::KeyRange {
+            start: range.start_key.as_bytes().to_vec().into(),
+            end: range.end_key.as_bytes().to_vec().into(),
+        })
+        .collect()
+}
+
 /// Go `buildTiDBMemCopTasks`: skips processes that register server info but
 /// cannot receive TiDB RPC, such as standalone BR, and the entries of cross
 /// keyspace runtimes: their address is a node of another keyspace, which runs
@@ -525,20 +538,7 @@ impl tidb_kv::Client for TiDbMemCopClient {
             tp: metadata.request_type.raw(),
             start_ts: metadata.start_ts,
             data: metadata.data.clone().unwrap_or_default(),
-            ranges: metadata
-                .key_ranges
-                .as_ref()
-                .map(|ranges| {
-                    ranges
-                        .first_partition_ranges()
-                        .iter()
-                        .map(|range| coprocessor::KeyRange {
-                            start: range.start_key.as_bytes().to_vec().into(),
-                            end: range.end_key.as_bytes().to_vec().into(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            ranges: cop_key_ranges(metadata),
             ..Default::default()
         };
         Ok(Box::new(TiDbMemCopResponse {

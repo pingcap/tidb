@@ -126,6 +126,14 @@ pub fn calculate_node_resource() -> Result<NodeResource, String> {
 }
 
 impl Domain {
+    /// Go `ddl.GetID()`: the DDL uuid the server info publishes.
+    pub(crate) fn ddl_id(&self) -> String {
+        self.server_info()
+            .map(|syncer| syncer.get_local_server_info().static_info.id.clone())
+            .or_else(|| self.ddl.owner_manager().map(|owner| owner.id().to_owned()))
+            .unwrap_or_default()
+    }
+
     /// Go `InitDistTaskLoop`: sets the process's task manager and starts the
     /// DXF framework loop.
     ///
@@ -156,12 +164,7 @@ impl Domain {
             MeteringLoop::start(&tidb_config::config_tree::config::get_global_config().metering_storage_uri)?
         } else {None};
 
-        // Go `ddl.GetID()`: the DDL uuid the server info publishes.
-        let ddl_id = self
-            .server_info()
-            .map(|syncer| syncer.get_local_server_info().static_info.id.clone())
-            .or_else(|| self.ddl.owner_manager().map(|owner| owner.id().to_owned()))
-            .unwrap_or_default();
+        let ddl_id = self.ddl_id();
         let server_id = self
             .server_info()
             .map(|syncer| tidb_util_disttask::generate_subtask_exec_id(&syncer, &ddl_id))

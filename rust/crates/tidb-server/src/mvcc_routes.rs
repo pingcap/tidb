@@ -91,6 +91,23 @@ pub(crate) fn delete_key_response(r: &crate::http_status::Request<'_>) -> Result
     handle_delete_key(schema.as_ref(), store, r.vars[0], r.vars[1], index_name, &parse_query(r.query)?)
 }
 
+/// The id of the index called `index_name`, and its columns.
+fn index_and_columns(
+    table: &tidb_model::TableInfo,
+    index_name: &str,
+) -> Result<(i64, Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>), String> {
+    let index = table
+        .find_index_by_name(&tidb_hack::go_to_lower(index_name))
+        .ok_or_else(|| format!("Index {index_name} not found! not found"))?;
+    let index = index.read();
+    let columns = index
+        .columns
+        .iter_deref()
+        .map(|column| table.columns.get(column.read().offset as usize).expect("index column offset").clone())
+        .collect();
+    Ok((index.id, columns))
+}
+
 fn handle_delete_key(
     schema: &Schema,
     store: &std::sync::Arc<dyn tidb_kv::kv_storage::Storage>,
@@ -121,21 +138,7 @@ fn handle_delete_key(
         };
         tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &record_handle)
     } else {
-        let mut idx_cols = Vec::new();
-        let mut idx = None;
-        for v in table.indices.iter_deref() {
-            let v = v.read();
-            if v.name.original().eq_ignore_ascii_case(index_name) {
-                for c in v.columns.iter_deref() {
-                    idx_cols.push(table.columns.get(c.read().offset as usize).expect("index column offset").clone());
-                }
-                idx = Some(v.id);
-                break;
-            }
-        }
-        let Some(idx) = idx else {
-            return Err(format!("Index {index_name} not found! not found"));
-        };
+        let (idx, idx_cols) = index_and_columns(&table, index_name)?;
         let idx_row = form_value2_datum_row(values, &idx_cols)?;
         kv_table
             .gen_index_key(idx, &idx_row, Some(&handle), physical_id, tidb_datatype::SessionTimeZone::utc_ref())
@@ -323,21 +326,7 @@ fn handle_mvcc_get_by_idx(
     let kv_table = kv_table(&catalog, &table)?;
     let handle = get_handle(&table, kv_table, handle, values)?;
 
-    let mut idx_cols = Vec::new();
-    let mut idx = None;
-    for v in table.indices.iter_deref() {
-        let v = v.read();
-        if v.name.original().eq_ignore_ascii_case(index_name) {
-            for c in v.columns.iter_deref() {
-                idx_cols.push(table.columns.get(c.read().offset as usize).expect("index column offset").clone());
-            }
-            idx = Some(v.id);
-            break;
-        }
-    }
-    let Some(idx) = idx else {
-        return Err(format!("Index {index_name} not found! not found"));
-    };
+    let (idx, idx_cols) = index_and_columns(&table, index_name)?;
     get_mvcc_by_idx_value(store, kv_table, idx, physical_id, values, &idx_cols, &handle)
 }
 

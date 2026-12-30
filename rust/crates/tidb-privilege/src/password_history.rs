@@ -110,5 +110,13 @@ impl PrivilegeRegistry {
             .and_then(UserRecord::export_attributes)
     }
 
+    /// The privilege cache's `ResourceGroup`: the account's
+    /// `User_attributes->$.resource_group`, when it names one.
+    pub fn user_resource_group(&self, user: &str, host: &str) -> Option<String> {
+        let attributes: serde_json::Value = serde_json::from_str(&self.user_attributes(user, host)?).ok()?;
+        let group = attributes.get("resource_group")?.as_str()?;
+        (!group.is_empty()).then(|| group.to_owned())
+    }
+
 }
 

@@ -1433,6 +1433,28 @@ pub fn find_field_name(names: &[FieldName], path: &[tidb_ast::Name]) -> Result<O
     find_field_name_in(names, path, None)
 }
 
+/// A view or a sequence (`kind`) takes no partition, index hint or sample.
+fn refuse_table_clauses(table_ref: &TableRef, name: &str, kind: &str) -> Result<(), PlanError> {
+    if !table_ref.partitions.is_empty() {
+        return Err(PlanError::from(
+            tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
+        ));
+    }
+    if let Some(index) = table_ref.hints.iter().flat_map(|hint| &hint.indexes).next() {
+        return Err(PlanError::from(
+            tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST
+                .gen_with_stack_by_args(&[index.clone().into(), name.to_owned().into()]),
+        ));
+    }
+    if table_ref.sample.is_some() {
+        return Err(PlanError::from(
+            tidb_expr::expression_errors::ERR_INVALID_TABLE_SAMPLE
+                .gen_with_stack_by_args(&[format!("Unsupported TABLESAMPLE in {kind}").into()]),
+        ));
+    }
+    Ok(())
+}
+
 /// Go `findFieldName`: [`find_field_name`] over every position of `names`,
 /// or, with `index` (which covers `names`), only the positions whose column
 /// name is the written one, in the same ascending order.
@@ -2921,24 +2943,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         table_ref: &TableRef,
         sequence_name: String,
     ) -> Result<LogicalPlan, PlanError> {
-        if !table_ref.partitions.is_empty() {
-            return Err(PlanError::from(
-                tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
-                    .gen_with_stack_by_args(&[]),
-            ));
-        }
-        if let Some(index) = table_ref.hints.iter().flat_map(|hint| &hint.indexes).next() {
-            return Err(PlanError::from(
-                tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST
-                    .gen_with_stack_by_args(&[(index.clone()).into(), sequence_name.into()]),
-            ));
-        }
-        if table_ref.sample.is_some() {
-            return Err(PlanError::from(
-                tidb_expr::expression_errors::ERR_INVALID_TABLE_SAMPLE
-                    .gen_with_stack_by_args(&["Unsupported TABLESAMPLE in sequences".into()]),
-            ));
-        }
+        refuse_table_clauses(table_ref, &sequence_name, "sequences")?;
         Ok(self.build_table_dual())
     }
 
@@ -3222,27 +3227,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             self.append_select_visit(&db_name, &view.view_name);
             // Go's preprocessor puts every table name in the resolve context.
             self.resolve_table_name(table_ref, &view.db_info, &view.table_info);
-            if !table_ref.partitions.is_empty() {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
-                        .gen_with_stack_by_args(&[]),
-                ));
-            }
-            // Go `getPossibleAccessPaths` runs before the view branch, and a
-            // view has no index: an SQL index hint naming one is an error.
-            if let Some(index) = table_ref.hints.iter().flat_map(|hint| &hint.indexes).next() {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST.gen_with_stack_by_args(
-                        &[(index.clone()).into(), (view.view_name.clone()).into()],
-                    ),
-                ));
-            }
-            if table_ref.sample.is_some() {
-                return Err(PlanError::from(
-                    tidb_expr::expression_errors::ERR_INVALID_TABLE_SAMPLE
-                        .gen_with_stack_by_args(&["Unsupported TABLESAMPLE in views".into()]),
-                ));
-            }
+            refuse_table_clauses(table_ref, &view.view_name, "views")?;
             let visible_name = table_ref.alias.as_deref().unwrap_or(&view.view_name);
             let current_offset = self.get_select_offset();
             let inherited = match (self.qb_hint_handler.as_ref(), self.qb_hint_state.as_mut()) {

@@ -76,6 +76,15 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         resolve_insert_target(self.source, self.ctx, insert)
     }
 
+    /// The catalog's table the INSERT writes.
+    fn insert_target_table(&self, target: &InsertTarget) -> Result<tidb_infoschema::table_source::SourceTable, PlanError> {
+        self.source.try_find_table(&target.database, &target.table)?.cloned().ok_or_else(|| {
+            PlanError::from(
+                tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&target.database), &target.table),
+            )
+        })
+    }
+
     /// Go `resolveGeneratedColumns`: each generated column's expression
     /// (`GeneratedExpr.Clone()`) rewritten over `mockTablePlan`, whose schema
     /// is the table's own, hidden and write-only columns included -- so a
@@ -85,15 +94,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &mut self,
         target: &InsertTarget,
     ) -> Result<Vec<Option<Expression>>, PlanError> {
-        let table = self
-            .source
-            .try_find_table(&target.database, &target.table)?
-            .ok_or_else(|| {
-                PlanError::from(
-                    tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&target.database), &target.table),
-                )
-            })?
-            .clone();
+        let table = self.insert_target_table(target)?;
         if !table.columns.iter().any(|column| column.read().is_generated()) {
             return Ok(Vec::new());
         }
@@ -182,15 +183,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         target: &InsertTarget,
     ) -> Result<InsertValues, PlanError> {
         let names_a_column = insert.set_syntax || !insert.columns.is_empty();
-        let table = self
-            .source
-            .try_find_table(&target.database, &target.table)?
-            .ok_or_else(|| {
-                PlanError::from(
-                    tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&target.database), &target.table),
-                )
-            })?
-            .clone();
+        let table = self.insert_target_table(target)?;
         let mut mock_table_plan = self.mock_table_plan.take().or_else(|| Some(self.new_mock_table_plan(target)));
         let mut values = InsertValues::default();
         values.lists.reserve_exact(insert.rows.len());

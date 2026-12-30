@@ -1510,16 +1510,7 @@ impl Session {
                 // `User_attributes->$.resource_group` (the privilege
                 // cache's `ResourceGroup`) becomes the session's group.
                 if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
-                    let group = registry
-                        .user_attributes(user, host)
-                        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-                        .and_then(|attributes| {
-                            attributes
-                                .get("resource_group")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .filter(|group| !group.is_empty());
+                    let group = registry.user_resource_group(user, host);
                     if let Some(group) = group {
                         self.vars.resource_group = group;
                     }
