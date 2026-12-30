@@ -60,16 +60,18 @@ func handleDroppingForRange(pi *tmodel.PartitionInfo, partitionNames []ast.CIStr
 		ret := make([]int, 0, len(usedPartitions))
 		// usedPartitions is in ascending order, but the dropping partitions among them
 		// do not need to be consecutive.
+		last := -1
 		for _, used := range usedPartitions {
+			if used <= last {
+				// already covered by the overlapping partition of an earlier dropping partition
+				continue
+			}
 			idx := pi.GetOverlappingDroppingPartitionIdx(used)
 			if idx == -1 {
-				// dropped without overlapping partition, skip it
-				continue
+				// dropped without overlapping partition, which means all later partitions are also dropped
+				break
 			}
-			if len(ret) > 0 && ret[len(ret)-1] == idx {
-				// already included as the overlapping partition of a dropping partition
-				continue
-			}
+			last = idx
 			if idx != used && len(partitionNames) > 0 {
 				// The overlapping partition must also match partitionNames if explicitly given
 				s := rule.PartitionProcessor{}
