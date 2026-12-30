@@ -2668,5 +2668,81 @@
         ]
       }
     ]
+  },
+  {
+    "Name": "TestAlternativeEngineRestrictedRounds",
+    "Cases": [
+      {
+        "SQL": "set @@tidb_opt_enable_alternative_logical_plans=off",
+        "Plan": null
+      },
+      {
+        "SQL": "explain format = 'brief' select sum(alt_engine_flash.b) from alt_engine_flash join alt_engine_kv on alt_engine_flash.a = alt_engine_kv.b where alt_engine_kv.a = 5 group by alt_engine_flash.c",
+        "Plan": [
+          "HashAgg 10.00 root  group by:Column#9, funcs:sum(Column#8)->Column#7",
+          "└─Projection 100.00 root  cast(test.alt_engine_flash.b, decimal(10,0) BINARY)->Column#8, test.alt_engine_flash.c->Column#9",
+          "  └─HashJoin 100.00 root  inner join, equal:[eq(test.alt_engine_kv.b, test.alt_engine_flash.a)]",
+          "    ├─Selection(Build) 1.00 root  not(isnull(test.alt_engine_kv.b))",
+          "    │ └─Point_Get 1.00 root table:alt_engine_kv handle:5",
+          "    └─TableReader(Probe) 5000.00 root  MppVersion: 2, data:ExchangeSender",
+          "      └─ExchangeSender 5000.00 mpp[tiflash]  ExchangeType: PassThrough",
+          "        └─Selection 5000.00 mpp[tiflash]  not(isnull(test.alt_engine_flash.a))",
+          "          └─TableFullScan 5000.00 mpp[tiflash] table:alt_engine_flash pushed down filter:empty, keep order:false"
+        ]
+      },
+      {
+        "SQL": "set @@tidb_opt_enable_alternative_logical_plans=on",
+        "Plan": null
+      },
+      {
+        "SQL": "explain format = 'brief' select sum(alt_engine_flash.b) from alt_engine_flash join alt_engine_kv on alt_engine_flash.a = alt_engine_kv.b where alt_engine_kv.a = 5 group by alt_engine_flash.c",
+        "Plan": [
+          "TableReader 10.00 root  MppVersion: 2, data:ExchangeSender",
+          "└─ExchangeSender 10.00 mpp[tiflash]  ExchangeType: PassThrough",
+          "  └─Projection 10.00 mpp[tiflash]  Column#7",
+          "    └─HashAgg 10.00 mpp[tiflash]  group by:test.alt_engine_flash.c, funcs:sum(Column#10)->Column#7",
+          "      └─ExchangeReceiver 10.00 mpp[tiflash]  ",
+          "        └─ExchangeSender 10.00 mpp[tiflash]  ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.alt_engine_flash.c, collate: binary]",
+          "          └─HashAgg 10.00 mpp[tiflash]  group by:Column#12, funcs:sum(Column#11)->Column#10",
+          "            └─Projection 100.00 mpp[tiflash]  cast(test.alt_engine_flash.b, decimal(10,0) BINARY)->Column#11, test.alt_engine_flash.c->Column#12",
+          "              └─Projection 100.00 mpp[tiflash]  test.alt_engine_flash.b, test.alt_engine_flash.c",
+          "                └─HashJoin 100.00 mpp[tiflash]  inner join, equal:[eq(test.alt_engine_kv.b, test.alt_engine_flash.a)]",
+          "                  ├─ExchangeReceiver(Build) 1.00 mpp[tiflash]  ",
+          "                  │ └─ExchangeSender 1.00 mpp[tiflash]  ExchangeType: Broadcast, Compression: FAST",
+          "                  │   └─Selection 1.00 mpp[tiflash]  not(isnull(test.alt_engine_kv.b))",
+          "                  │     └─TableRangeScan 1.00 mpp[tiflash] table:alt_engine_kv range:[5,5], pushed down filter:empty, keep order:false",
+          "                  └─Selection(Probe) 5000.00 mpp[tiflash]  not(isnull(test.alt_engine_flash.a))",
+          "                    └─TableFullScan 5000.00 mpp[tiflash] table:alt_engine_flash pushed down filter:empty, keep order:false"
+        ]
+      },
+      {
+        "SQL": "explain format = 'brief' select /*+ read_from_storage(tiflash[alt_engine_flash], tikv[alt_engine_kv]) */ sum(alt_engine_flash.b) from alt_engine_flash join alt_engine_kv on alt_engine_flash.a = alt_engine_kv.b where alt_engine_kv.a = 5 group by alt_engine_flash.c",
+        "Plan": [
+          "HashAgg 10.00 root  group by:Column#9, funcs:sum(Column#8)->Column#7",
+          "└─Projection 100.00 root  cast(test.alt_engine_flash.b, decimal(10,0) BINARY)->Column#8, test.alt_engine_flash.c->Column#9",
+          "  └─HashJoin 100.00 root  inner join, equal:[eq(test.alt_engine_kv.b, test.alt_engine_flash.a)]",
+          "    ├─Selection(Build) 1.00 root  not(isnull(test.alt_engine_kv.b))",
+          "    │ └─Point_Get 1.00 root table:alt_engine_kv handle:5",
+          "    └─TableReader(Probe) 5000.00 root  MppVersion: 2, data:ExchangeSender",
+          "      └─ExchangeSender 5000.00 mpp[tiflash]  ExchangeType: PassThrough",
+          "        └─Selection 5000.00 mpp[tiflash]  not(isnull(test.alt_engine_flash.a))",
+          "          └─TableFullScan 5000.00 mpp[tiflash] table:alt_engine_flash pushed down filter:empty, keep order:false"
+        ]
+      },
+      {
+        "SQL": "explain format = 'brief' select sum(alt_engine_flash.b) from alt_engine_flash join alt_engine_norep on alt_engine_flash.a = alt_engine_norep.a group by alt_engine_flash.c",
+        "Plan": [
+          "HashAgg 10.00 root  group by:Column#9, funcs:sum(Column#8)->Column#7",
+          "└─Projection 500.00 root  cast(test.alt_engine_flash.b, decimal(10,0) BINARY)->Column#8, test.alt_engine_flash.c->Column#9",
+          "  └─HashJoin 500.00 root  inner join, equal:[eq(test.alt_engine_norep.a, test.alt_engine_flash.a)]",
+          "    ├─TableReader(Build) 5.00 root  data:TableFullScan",
+          "    │ └─TableFullScan 5.00 cop[tikv] table:alt_engine_norep keep order:false",
+          "    └─TableReader(Probe) 5000.00 root  MppVersion: 2, data:ExchangeSender",
+          "      └─ExchangeSender 5000.00 mpp[tiflash]  ExchangeType: PassThrough",
+          "        └─Selection 5000.00 mpp[tiflash]  not(isnull(test.alt_engine_flash.a))",
+          "          └─TableFullScan 5000.00 mpp[tiflash] table:alt_engine_flash pushed down filter:empty, keep order:false"
+        ]
+      }
+    ]
   }
 ]
