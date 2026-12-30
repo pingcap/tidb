@@ -37,6 +37,17 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 		require.Same(t, expr, projected.Cols()[0].DefaultExpr)
 		require.NotSame(t, tbl.Cols()[0], projected.Cols()[0])
 	})
+	t.Run("primary key added after planning", func(t *testing.T) {
+		bctx := newMultiSchemaBuildCtx(newMultiSchemaPlanner(orig))
+		refreshed := orig.Clone()
+		pk := &model.IndexInfo{ID: 1, Name: ast.NewCIStr("PRIMARY"), Primary: true, State: model.StatePublic,
+			Columns: []*model.IndexColumn{{Name: refreshed.Columns[0].Name, Offset: 0}}}
+		refreshed.Indices = []*model.IndexInfo{pk}
+		AddIndexColumnFlag(refreshed, pk)
+		tbl, ok := infoschema.MockInfoSchema([]*model.TableInfo{refreshed}).TableByID(t.Context(), refreshed.ID)
+		require.True(t, ok)
+		require.Equal(t, refreshed.Columns[0].GetFlag(), bctx.columnTable(tbl).Cols()[0].GetFlag())
+	})
 	bind := func(sql string) *multiSchemaPlanner {
 		t.Helper()
 		stmt, err := parser.New().ParseOneStmt("alter table t "+sql, "", "")

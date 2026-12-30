@@ -215,6 +215,12 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) error {
 		}
 	}
 	t := p.projectedTable
+	// DropIndexColumnFlag uses the original offsets and nonempty index columns.
+	for _, idx := range t.Indices {
+		if idx.Primary && !t.HasClusteredIndex() && p.objects[mscObjKey{mscObjIndex, idx.ID}].dropped {
+			DropIndexColumnFlag(t, idx)
+		}
+	}
 	t.Columns = slices.DeleteFunc(t.Columns, func(c *model.ColumnInfo) bool {
 		entry := p.objects[mscObjKey{mscObjColumn, c.ID}]
 		c.Name = entry.finalName
@@ -390,9 +396,14 @@ func (p *multiSchemaPlanner) buildGraph() error {
 	writers := make(map[mscObjKey]*mscNode)
 	claims := make(map[mscNameSlot]*mscNode)
 	releases := make(map[mscNameSlot]*mscNode)
-	var dropForeignKeys, columnDefinitions []int
+	var dropForeignKeys, columnDefinitions, addIndexes []int
 	for _, n := range p.nodes {
 		switch n.spec.Tp {
+		case ast.AlterTableAddConstraint:
+			switch n.spec.Constraint.Tp {
+			case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex, ast.ConstraintPrimaryKey:
+				addIndexes = append(addIndexes, n.id)
+			}
 		case ast.AlterTableDropForeignKey:
 			dropForeignKeys = append(dropForeignKeys, n.id)
 		case ast.AlterTableAddColumns, ast.AlterTableModifyColumn, ast.AlterTableChangeColumn:
@@ -415,9 +426,21 @@ func (p *multiSchemaPlanner) buildGraph() error {
 		}
 	}
 	var prevCharset *mscNode
+	dropPK := releases[mscNameSlot{mscObjIndex, "primary"}]
 	for _, n := range p.nodes {
 		switch n.spec.Tp {
-		case ast.AlterTableDropIndex, ast.AlterTableDropPrimaryKey:
+		case ast.AlterTableAddConstraint:
+			if n.spec.Constraint.Tp == ast.ConstraintForeignKey {
+				// Collect and publish supporting indexes before deciding whether the FK needs its own.
+				for _, id := range addIndexes {
+					p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeOrder})
+				}
+			}
+		case ast.AlterTableModifyColumn, ast.AlterTableChangeColumn:
+			if dropPK != nil && (dropPK.spec.Tp == ast.AlterTableDropPrimaryKey || dropPK.spec.Tp == ast.AlterTableDropIndex) {
+				p.edges = append(p.edges, mscEdge{dropPK.id, n.id, mscEdgeOrder})
+			}
+		case ast.AlterTableDropColumn, ast.AlterTableDropIndex, ast.AlterTableDropPrimaryKey:
 			for _, id := range dropForeignKeys {
 				p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeOrder})
 			}
@@ -823,7 +846,8 @@ type multiSchemaPartitionedColumnTable struct {
 func (t *multiSchemaPartitionedColumnTable) Meta() *model.TableInfo { return t.meta }
 func (t *multiSchemaPartitionedColumnTable) Cols() []*table.Column  { return t.cols }
 
-// Column jobs inherit the final charset defaults but need original names for lookup and duplicate checks.
+// Column jobs inherit the final charset defaults and see earlier primary key
+// and foreign key drops, but still need the original names for lookup and duplicate checks.
 func (b *multiSchemaBuildCtx) columnTable(t table.Table) table.Table {
 	if b == nil {
 		return t
@@ -832,6 +856,12 @@ func (b *multiSchemaBuildCtx) columnTable(t table.Table) table.Table {
 	if b.columnDefaults.Chs != "" {
 		meta.Charset = b.columnDefaults.Chs
 		meta.Collate = b.columnDefaults.Col
+	}
+	meta.ForeignKeys = b.planner.projectedTable.ForeignKeys
+	if pk := meta.FindIndexByName("primary"); pk != nil && !meta.HasClusteredIndex() {
+		if entry := b.planner.objects[mscObjKey{mscObjIndex, pk.ID}]; entry != nil && entry.dropped {
+			DropIndexColumnFlag(meta, pk)
+		}
 	}
 	origCols := t.Cols()
 	cols := make([]*table.Column, len(origCols))

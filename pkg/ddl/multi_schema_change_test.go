@@ -1626,6 +1626,18 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 		tk.MustGetErrCode(sql, errno.ErrUnsupportedOnGeneratedColumn)
 		require.False(t, ran.Load(), "generated column dependencies must be checked before job execution")
 	})
+	for _, clauses := range []string{"drop foreign key fk_b, drop column b", "drop column b, drop foreign key fk_b"} {
+		t.Run(clauses, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table p(id int primary key)")
+			defer tk.MustExec("drop table p")
+			tk.MustExec("create table t(a int, b int, constraint fk_b foreign key(b) references p(id))")
+			defer tk.MustExec("drop table t")
+			tk.MustExec("alter table t " + clauses)
+			tk.MustExec("admin check table t")
+		})
+	}
 	const convert = "convert to character set utf8mb4 collate utf8mb4_bin"
 	const add = "add column c varchar(10) charset latin1"
 	for _, clauses := range []string{
@@ -1847,6 +1859,37 @@ func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
 
 func TestMultiSchemaChangeIndexDependencies(t *testing.T) {
 	store := testkit.CreateMockStore(t)
+	t.Run("foreign key supporting index", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table p(id int primary key)")
+		defer tk.MustExec("drop table p")
+		const fk = "add constraint fk foreign key(a) references p(id)"
+		for _, tc := range []struct{ key, clauses, index string }{
+			{", primary key(a) nonclustered", "drop primary key, " + fk, "fk"},
+			{"", fk + ", add primary key(a) nonclustered", "PRIMARY"},
+			{"", fk + ", add index idx(a) invisible", "idx"},
+		} {
+			tk.MustExec("create table child(a int not null" + tc.key + ")")
+			tk.MustExec("alter table child " + tc.clauses)
+			tk.MustQuery("select index_name from information_schema.statistics where table_schema='test' and table_name='child'").
+				Check(testkit.Rows(tc.index))
+			tk.MustExec("drop table child")
+		}
+	})
+	t.Run("former primary key nullable", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		for _, clauses := range []string{
+			"drop primary key, modify column a bigint default 2",
+			"modify column a bigint default 2, drop index `PRIMARY`",
+		} {
+			tk.MustExec("create table former(a int, c int not null, primary key(a) nonclustered)")
+			tk.MustExec("alter table former " + clauses)
+			tk.MustQuery("select is_nullable from information_schema.columns where table_schema='test' and table_name='former' and ordinal_position=1").Check(testkit.Rows("YES"))
+			tk.MustExec("drop table former")
+		}
+	})
 	t.Run("statement default charset", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
@@ -2442,13 +2485,9 @@ func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
 
 	tk.MustExec("create table p(a int, index ia(a))")
 	tk.MustExec("create table c(a int, foreign key (a) references p(a))")
-	tk.MustExec("drop table child")
-	tk.MustExec(createChild)
 	const fp = "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted"
 	testfailpoint.EnableCall(t, fp, func() { t.Error("unexpected DDL job submission") })
 	tk.MustGetErrCode("alter table p rename column a to x, drop index ia", errno.ErrDropIndexNeededInForeignKey)
-	tk.MustGetErrCode("alter table child drop column pid, drop foreign key fk", errno.ErrFkColumnCannotDrop)
-	tk.MustGetErrCode("alter table child drop foreign key fk, drop column pid", errno.ErrFkColumnCannotDrop)
 	testfailpoint.Disable(t, fp)
 	tk.MustExec("alter table p add index ia2(a)")
 	tk.MustExec("alter table p rename column a to x, drop index ia")

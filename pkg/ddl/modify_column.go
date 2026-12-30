@@ -1269,8 +1269,12 @@ func adjustTableInfoAfterModifyColumn(
 	// An earlier job or subjob may have published or dropped an index since submission.
 	keyFlags := mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag
 	if mysql.HasPriKeyFlag(oldCol.GetFlag()) {
-		// A concurrent ADD PRIMARY KEY may have made the column NOT NULL.
-		keyFlags |= mysql.NotNullFlag
+		// A concurrent ADD PRIMARY KEY may require NOT NULL, but a primary
+		// key dropped earlier in this batch is already write-only.
+		pk := tblInfo.GetPrimaryKey()
+		if tblInfo.PKIsHandle || (pk != nil && pk.State == model.StatePublic) {
+			keyFlags |= mysql.NotNullFlag
+		}
 	}
 	newCol.SetFlag(newCol.GetFlag()&^keyFlags | oldCol.GetFlag()&keyFlags)
 	if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {

@@ -6383,7 +6383,8 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 	if fkName.L == "" {
 		fkName = ast.NewCIStr(fmt.Sprintf("fk_%d", t.Meta().MaxForeignKeyID+1))
 	}
-	err = checkFKDupName(t.Meta(), fkName)
+	tblInfo := bctx.validationTable(t.Meta())
+	err = checkFKDupName(tblInfo, fkName)
 	if err != nil {
 		return err
 	}
@@ -6392,12 +6393,12 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		return errors.Trace(err)
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
-	err = checkAddForeignKeyValid(is, schema.Name.L, t.Meta(), fkInfo, fkCheck)
+	err = checkAddForeignKeyValid(is, schema.Name.L, tblInfo, fkInfo, fkCheck)
 	if err != nil {
 		return err
 	}
 	var localPlanner *multiSchemaPlanner
-	if model.FindIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
+	if model.FindIndexByColumnsForForeignKey(tblInfo, tblInfo.Indices, fkInfo.Cols...) == nil {
 		// A standalone foreign key and its supporting index must commit together.
 		if bctx == nil {
 			localPlanner = newMultiSchemaPlanner(t.Meta())
