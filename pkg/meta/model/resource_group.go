@@ -97,9 +97,9 @@ func (p *ResourceGroupSettings) String() string {
 	// If BurstLimit is -1, it means the resource group is unlimited.
 	switch p.BurstLimit {
 	case -2:
-		writeSettingItemToBuilder(sb, "BURSTABLE(MODERATED)", separatorFn)
+		writeSettingItemToBuilder(sb, "BURSTABLE=MODERATED", separatorFn)
 	case -1:
-		writeSettingItemToBuilder(sb, "BURSTABLE(UNLIMITED)", separatorFn)
+		writeSettingItemToBuilder(sb, "BURSTABLE=UNLIMITED", separatorFn)
 	default:
 	}
 	if p.Runaway != nil {
