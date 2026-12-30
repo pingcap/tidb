@@ -164,11 +164,19 @@ func TestWriterAllGeneratedColumnsAcrossBatches(t *testing.T) {
 			w := createTestWriter(conf, t)
 			meta := newMockTableIR("test", "generated", nil, nil, []string{"INT"})
 			meta.selectedField = ""
-			meta.columnInfos = []*ColumnInfo{{Name: "generated", DatabaseTypeName: "INT"}}
-			data := &workerTestTableData{mockTableIR: meta, newIter: func(int) *workerTestRowIter {
-				return &workerTestRowIter{
-					values: make([][]byte, count), decodeErr: errors.New("generated-only source must not be decoded"),
+			values := make([][]byte, count)
+			decodeErr := errors.New("omitted generated columns must not be decoded")
+			if format == FileFormatParquetString {
+				// Include a stored generated column so Parquet has a valid schema.
+				meta.selectedField = "`generated`"
+				meta.columnInfos = []*ColumnInfo{{Name: "generated", DatabaseTypeName: "INT"}}
+				decodeErr = nil
+				for i := range values {
+					values[i] = []byte("1")
 				}
+			}
+			data := &workerTestTableData{mockTableIR: meta, newIter: func(int) *workerTestRowIter {
+				return &workerTestRowIter{values: values, decodeErr: decodeErr}
 			}}
 			require.NoError(t, w.WriteTableData(meta, data, 0))
 			require.Equal(t, count, data.iter.index)
@@ -185,8 +193,24 @@ func TestWriterAllGeneratedColumnsAcrossBatches(t *testing.T) {
 				parquet, err := file.NewParquetReader(bytes.NewReader([]byte(output[0])))
 				require.NoError(t, err)
 				defer parquet.Close()
-				require.Zero(t, parquet.NumRows(), "preserve generated-only parquet behavior")
+				require.EqualValues(t, count, parquet.NumRows())
 			}
+		})
+	}
+	for _, rows := range []int{0, count} {
+		t.Run("parquet without selected columns/"+strconv.Itoa(rows)+" rows", func(t *testing.T) {
+			conf := defaultConfigForTest(t)
+			conf.OutputDirPath = t.TempDir()
+			conf.FileType = FileFormatParquetString
+			w := createTestWriter(conf, t)
+			meta := newMockTableIR("test", "generated", nil, nil, nil)
+			meta.selectedField = ""
+			data := &workerTestTableData{mockTableIR: meta, newIter: func(int) *workerTestRowIter {
+				return &workerTestRowIter{values: make([][]byte, rows)}
+			}}
+			require.ErrorContains(t, w.WriteTableData(meta, data, 0), "Parquet requires at least one selected column")
+			require.Zero(t, ReadGauge(w.metrics.finishedRowsGauge))
+			require.Empty(t, workerTestOutput(t, conf.OutputDirPath))
 		})
 	}
 }

@@ -23,6 +23,10 @@ import (
 )
 
 func buildParquetSchemaFromColumns(columns []*ColumnInfo) (*schema.GroupNode, []column, error) {
+	if len(columns) == 0 {
+		return nil, nil, fmt.Errorf("parquet schema requires at least one column")
+	}
+
 	fields := make([]schema.Node, 0, len(columns))
 	parsedColumns := make([]column, 0, len(columns))
 	for _, columnInfo := range columns {
