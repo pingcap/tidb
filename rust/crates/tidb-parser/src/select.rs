@@ -792,49 +792,27 @@ impl<'sql> Parser<'sql> {
     /// own doc for why that distinction matters even though both restore
     /// identically.
     fn parse_group_by_list(&mut self) -> PResult<Vec<tidb_ast::GroupByItem>> {
-        let mut items = Vec::new();
-        loop {
-            let expr = self.parse_expression(prec::NONE)?;
-            let desc = if self.is_kw(kw::ASC) {
-                self.advance();
-                Some(false)
-            } else if self.is_kw(kw::DESC) {
-                self.advance();
-                Some(true)
-            } else {
-                None
-            };
-            items.push(tidb_ast::GroupByItem { expr, desc });
-            if self.is_op(",") {
-                self.advance();
-            } else {
-                break;
-            }
+        self.parse_comma_list(|p| {
+            let expr = p.parse_expression(prec::NONE)?;
+            Ok(tidb_ast::GroupByItem { expr, desc: p.parse_order_direction() })
+        })
+    }
+
+    /// `[ASC | DESC]`: whether it was `DESC`, `None` when neither is written.
+    fn parse_order_direction(&mut self) -> Option<bool> {
+        let desc = self.is_kw(kw::DESC);
+        if !desc && !self.is_kw(kw::ASC) {
+            return None;
         }
-        Ok(items)
+        self.advance();
+        Some(desc)
     }
 
     pub(crate) fn parse_order_list(&mut self) -> PResult<Vec<OrderItem>> {
-        let mut items = Vec::new();
-        loop {
-            let expr = self.parse_expression(prec::NONE)?;
-            let desc = if self.is_kw(kw::ASC) {
-                self.advance();
-                false
-            } else if self.is_kw(kw::DESC) {
-                self.advance();
-                true
-            } else {
-                false
-            };
-            items.push(OrderItem { expr, desc });
-            if self.is_op(",") {
-                self.advance();
-            } else {
-                break;
-            }
-        }
-        Ok(items)
+        self.parse_comma_list(|p| {
+            let expr = p.parse_expression(prec::NONE)?;
+            Ok(OrderItem { expr, desc: p.parse_order_direction().unwrap_or(false) })
+        })
     }
 
     pub(crate) fn parse_limit_clause(&mut self) -> PResult<Limit> {

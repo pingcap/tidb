@@ -55,6 +55,21 @@ pub(super) fn document_path(value: &Datum) -> Result<Option<JSONPathExpression>,
     }
 }
 
+/// The arguments of a function of one document and one optional path that
+/// selects one value; `None` when either is NULL.
+fn document_and_path<'a>(
+    vals: &'a [Datum],
+    arg_types: &[Option<FieldType>],
+) -> Result<Option<(Cow<'a, BinaryJSON>, Option<JSONPathExpression>)>, EvalError> {
+    let Some(document) = document(vals, arg_types)? else {
+        return Ok(None);
+    };
+    let Some(path) = vals.get(1) else {
+        return Ok(Some((document, None)));
+    };
+    Ok(exact_document_path(path)?.map(|path| (document, Some(path))))
+}
+
 fn exact_document_path(value: &Datum) -> Result<Option<JSONPathExpression>, EvalError> {
     let Some(path) = document_path(value)? else {
         return Ok(None);
@@ -225,14 +240,10 @@ pub(super) fn json_length(
     vals: &[Datum],
     arg_types: &[Option<FieldType>],
 ) -> Result<Datum, EvalError> {
-    let Some(document) = document(vals, arg_types)? else {
+    let Some((document, path)) = document_and_path(vals, arg_types)? else {
         return Ok(Datum::Null);
     };
-    let path = vals.get(1).map(exact_document_path).transpose()?;
-    if matches!(path, Some(None)) {
-        return Ok(Datum::Null);
-    }
-    document.get_length(path.flatten().as_ref())
+    document.get_length(path.as_ref())
         .map(|count| count.map_or(Datum::Null, |count| Datum::Int(count as i64)))
         .map_err(binary_json_error)
 }
@@ -244,14 +255,10 @@ pub(super) fn json_keys(
     vals: &[Datum],
     arg_types: &[Option<FieldType>],
 ) -> Result<Datum, EvalError> {
-    let Some(document) = document(vals, arg_types)? else {
+    let Some((document, path)) = document_and_path(vals, arg_types)? else {
         return Ok(Datum::Null);
     };
-    let path = vals.get(1).map(exact_document_path).transpose()?;
-    if matches!(path, Some(None)) {
-        return Ok(Datum::Null);
-    }
-    document.get_keys(path.flatten().as_ref())
+    document.get_keys(path.as_ref())
         .map(|keys| keys.map_or(Datum::Null, Datum::Json))
         .map_err(binary_json_error)
 }

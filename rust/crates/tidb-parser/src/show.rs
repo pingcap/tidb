@@ -26,7 +26,7 @@ use tidb_ast::{
     };
 use tidb_lexer::kw;
 
-use crate::{prec, PResult, Parser};
+use crate::{prec, KwArg, PResult, Parser};
 
 /// A fresh `ShowStmt` of `tp`. Go's `showSimpleTypes` gives the four stats
 /// SHOWs the system table they read (`tableName`, set as
@@ -609,9 +609,14 @@ impl<'sql> Parser<'sql> {
 
     /// Go `"SHOW" GlobalScope "VARIABLES" ShowLikeOrWhereOpt`.
     fn parse_show_variables(&mut self) -> PResult<AdminStmt> {
-        let mut show = show_stmt(ShowStmtType::Variables);
+        self.parse_show_scoped(ShowStmtType::Variables, kw::VARIABLES)
+    }
+
+    /// `"SHOW" GlobalScope keyword ShowLikeOrWhereOpt`.
+    fn parse_show_scoped(&mut self, tp: ShowStmtType, keyword: impl KwArg) -> PResult<AdminStmt> {
+        let mut show = show_stmt(tp);
         show.global_scope = self.parse_show_global_scope();
-        self.expect_kw(kw::VARIABLES)?;
+        self.expect_kw(keyword)?;
         self.parse_show_like_or_where(&mut show)?;
         Ok(AdminStmt::Show(Box::new(show)))
     }
@@ -630,11 +635,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `"SHOW" GlobalScope "STATUS" ShowLikeOrWhereOpt`.
     fn parse_show_status(&mut self) -> PResult<AdminStmt> {
-        let mut show = show_stmt(ShowStmtType::Status);
-        show.global_scope = self.parse_show_global_scope();
-        self.expect_kw(kw::STATUS)?;
-        self.parse_show_like_or_where(&mut show)?;
-        Ok(AdminStmt::Show(Box::new(show)))
+        self.parse_show_scoped(ShowStmtType::Status, kw::STATUS)
     }
 
 

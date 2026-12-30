@@ -370,22 +370,7 @@ pub fn parse_with_config_and_connection(
     charset: &str,
     collation: &str,
 ) -> PResult<Stmt> {
-    let encodings = ParserConfig {
-        charset_client: ParserConfig::default().charset_client,
-        charset_connection: ParserConfig::default().charset_connection,
-        ..config
-    };
-    let mut parser = Parser::new_with_all_configuration(
-        sql,
-        false,
-        SqlMode::default(),
-        charset,
-        collation,
-        config.enable_window_function,
-        encodings,
-    );
-    parser.strict_double_type_check = config.enable_strict_double_type_check;
-    parse_one_with_parser(sql, &mut parser)
+    parse_with_sql_mode_config_and_connection(sql, SqlMode::default(), config, charset, collation)
 }
 
 /// Go `parser.New()`, `SetParserConfig(config)`, `SetSQLMode(sql_mode)`,

@@ -19,6 +19,8 @@
 use chrono::{DateTime, FixedOffset};
 use tidb_domain::extract::{ExtractTask, ExtractType};
 
+use crate::http_status::{respond, write_error, zip_attachment};
+
 const EXTRACT_PLAN_TASK_TYPE: &str = "plan";
 
 /// Go `handler.Type` / `Begin` / `End` / `IsDump` / `IsSkipStats` /
@@ -32,18 +34,6 @@ const IS_HISTORY_VIEW: &str = "isHistoryView";
 
 /// Go `ExtractTaskServeHandler.ServeHTTP`; `None` for another route.
 pub(crate) fn extract_task_serve_response(r: &crate::http_status::Request<'_>) -> axum::response::Response {
-    let respond = |code: u16, content_type: &str, disposition: Option<String>, body: Vec<u8>| {
-        let mut builder = axum::http::Response::builder()
-            .status(code)
-            .header("content-type", content_type)
-            .header("content-length", body.len());
-        if let Some(disposition) = disposition {
-            builder = builder.header("content-disposition", disposition);
-        }
-        builder.body(axum::body::Body::from(body)).expect("status response headers")
-    };
-    // Go `handler.WriteError`.
-    let write_error = |message: String| respond(400, "text/plain; charset=utf-8", None, message.into_bytes());
     let values = tidb_go_url::parse_query(r.query).0;
     let (task, is_dump) = match build_extract_task(&values) {
         Ok(built) => built,
@@ -63,13 +53,11 @@ pub(crate) fn extract_task_serve_response(r: &crate::http_status::Request<'_>) -
         }
     };
     if !is_dump {
-        return respond(200, "text/plain; charset=utf-8", None, name.into_bytes());
+        return respond((200, "text/plain; charset=utf-8", name));
     }
     // For dump mode, stream the file content directly.
     match stream_extract_response(&name) {
-        Ok(body) => {
-            respond(200, "application/zip", Some(format!("attachment; filename=\"{name}.zip\"")), body)
-        }
+        Ok(body) => zip_attachment(&name, body),
         Err(error) => {
             tidb_logutil::bg_logger().warn("stream extract response failed", &[tidb_logutil::zap_error(&error)]);
             write_error(error)

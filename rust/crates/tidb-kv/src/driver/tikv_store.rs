@@ -561,13 +561,18 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// The TiKV stores' client addresses, as the store's region cache reads
     /// them through PD.
     pub fn store_addresses(&self) -> Result<Vec<String>, String> {
+        self.addresses_of(tikv_client::tikv::EndpointType::TiKv)
+    }
+
+    /// The addresses of the stores of one kind that PD lists.
+    fn addresses_of(&self, endpoint_type: tikv_client::tikv::EndpointType) -> Result<Vec<String>, String> {
         let pd = self.store.pd_client();
         let stores = self
             .block_on(async move { pd.all_stores().await })
             .map_err(|error| error.to_string())?;
         Ok(stores
             .into_iter()
-            .filter(|store| store.endpoint_type == tikv_client::tikv::EndpointType::TiKv)
+            .filter(|store| store.endpoint_type == endpoint_type)
             .map(|store| store.target)
             .collect())
     }
@@ -579,14 +584,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount").is_some_and(|val| val.bool()) {
             return Ok(10);
         }
-        let pd = self.store.pd_client();
-        let stores = self
-            .block_on(async move { pd.all_stores().await })
-            .map_err(|error| error.to_string())?;
-        Ok(stores
-            .into_iter()
-            .filter(|store| store.endpoint_type == tikv_client::tikv::EndpointType::TiFlash)
-            .count() as u64)
+        Ok(self.addresses_of(tikv_client::tikv::EndpointType::TiFlash)?.len() as u64)
     }
 
     /// The store's identity in this process: transactions opened over it

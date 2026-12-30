@@ -1024,27 +1024,7 @@ fn optimize_trace_response(r: &Request<'_>) -> axum::response::Response {
 fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response::Response {
     let is_forwarded = !query_value(r.query, "forward").is_empty();
     let routes = r.server;
-    let respond = |code: u16, content_type: &str, disposition: Option<String>, body: Vec<u8>| {
-        let mut builder = axum::http::Response::builder()
-            .status(code)
-            .header("content-type", content_type)
-            .header("content-length", body.len())
-            .header("connection", "close");
-        if let Some(disposition) = disposition {
-            builder = builder.header("content-disposition", disposition);
-        }
-        builder.body(axum::body::Body::from(body)).expect("status response headers")
-    };
-    // Go `handler.WriteError`.
-    let write_error = |message: String| respond(400, "text/plain; charset=utf-8", None, message.into_bytes());
-    let zip = |body: Vec<u8>| {
-        respond(
-            200,
-            "application/zip",
-            Some(format!("attachment; filename=\"{}.zip\"", file.downloaded_filename)),
-            body,
-        )
-    };
+    let zip = |body: Vec<u8>| zip_attachment(&file.downloaded_filename, body);
     let config = tidb_config::config_tree::config::get_global_config();
     let address = config.advertise_address.clone();
     let status_port = config.status.status_port;
@@ -1088,7 +1068,7 @@ fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response:
                 ("forwarded", tidb_log::Value::Bool(is_forwarded)),
             ],
         );
-        return respond(404, "text/plain; charset=utf-8", None, Vec::new());
+        return respond((404, "text/plain; charset=utf-8", String::new()));
     };
     // Ask every other TiDB server for the file.
     let topos = match syncer.get_all_tidb_topology() {
@@ -1147,12 +1127,11 @@ fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response:
         "can't find dump file in any remote server",
         vec![("filename", tidb_log::Value::Str(file.file_name.clone()))],
     );
-    respond(
+    respond((
         404,
         "text/plain; charset=utf-8",
-        None,
-        format!("can't find dump file {} in any remote server", file.file_name).into_bytes(),
-    )
+        format!("can't find dump file {} in any remote server", file.file_name),
+    ))
 }
 
 /// Go `handler.WriteData`: `json.MarshalIndent(data, "", " ")`, which is the
@@ -1202,6 +1181,10 @@ pub(crate) fn served<T>(source: &Option<T>) -> Result<&T, String> {
 pub(crate) fn respond((code, content_type, body): (u16, &str, String)) -> axum::response::Response {
     let response = axum::http::Response::builder().status(code);
     let response = if content_type.is_empty() { response } else { response.header("content-type", content_type) };
+    with_body(response, body.into_bytes())
+}
+
+fn with_body(response: axum::http::response::Builder, body: Vec<u8>) -> axum::response::Response {
     response
         .header("content-length", body.len())
         .header("connection", "close")
@@ -1209,8 +1192,16 @@ pub(crate) fn respond((code, content_type, body): (u16, &str, String)) -> axum::
         .expect("status response headers")
 }
 
+/// The zip file `{name}.zip` to download.
+pub(crate) fn zip_attachment(name: &str, body: Vec<u8>) -> axum::response::Response {
+    let response = axum::http::Response::builder()
+        .header("content-type", "application/zip")
+        .header("content-disposition", format!("attachment; filename=\"{name}.zip\""));
+    with_body(response, body)
+}
+
 /// Go `handler.WriteError`: 400 with the error text.
-fn write_error(message: String) -> axum::response::Response {
+pub(crate) fn write_error(message: String) -> axum::response::Response {
     respond((400, "text/plain; charset=utf-8", message))
 }
 

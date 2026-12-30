@@ -1328,7 +1328,7 @@ fn upsert_create_materialized_view_log_purge_info(
 /// it calls with one log: a missing table deletes nothing.
 pub(crate) fn delete_materialized_view_log_purge_infos(txn: &JobTxn<'_>, mlog_id: i64) -> Result<(), DdlPlanError> {
     let sql = format!("DELETE FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID IN ({mlog_id})");
-    let mut result = execute_job_sql(txn, &sql, "mlog-purge-info-delete");
+    let mut result = execute_job_sql(txn, &sql, "mlog-purge-info-delete").map(|_| ());
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewLogPurgeInfoTableNotExists")
         .is_some_and(|value| value.bool())
     {
@@ -1337,9 +1337,14 @@ pub(crate) fn delete_materialized_view_log_purge_infos(txn: &JobTxn<'_>, mlog_id
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewLogPurgeInfoErr") {
         result = Err(tidb_terror::MysqlError::unknown(value.string()));
     }
+    unless_table_is_missing(result).map_err(DdlPlanError::from_mysql_error)
+}
+
+/// The outcome of deleting from a system table, whose absence deletes nothing.
+fn unless_table_is_missing(result: Result<(), tidb_terror::MysqlError>) -> Result<(), tidb_terror::MysqlError> {
     match result {
         Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => Ok(()),
-        other => other.map_err(DdlPlanError::from_mysql_error),
+        other => other,
     }
 }
 
@@ -2770,10 +2775,7 @@ pub(crate) fn delete_create_materialized_view_refresh_info(txn: &JobTxn<'_>, mvi
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteCreateMaterializedViewRefreshInfoErr") {
         result = Err(tidb_terror::MysqlError::unknown(value.string()));
     }
-    match result {
-        Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => Ok(()),
-        other => other.map_err(DdlPlanError::from_mysql_error),
-    }
+    unless_table_is_missing(result).map_err(DdlPlanError::from_mysql_error)
 }
 
 /// Go `infoschema.ErrTableNotExists.GenWithStackByArgs("mysql", table)`,
@@ -2799,10 +2801,7 @@ pub(crate) fn delete_create_materialized_view_refresh_alert(txn: &JobTxn<'_>, mv
         )
             .map(|_| ());
     }
-    match result {
-        Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => Ok(()),
-        other => other,
-    }
+    unless_table_is_missing(result)
 }
 
 /// [`delete_create_materialized_view_refresh_alert`] of the job's view, whose

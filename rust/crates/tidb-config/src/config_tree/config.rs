@@ -534,10 +534,16 @@ pub fn get_error_message_extensions() -> Vec<ErrorMessageExtension> {
 /// Go `StoreGlobalConfig`.
 pub fn store_global_config(config: impl Into<Arc<Config>>) {
     let config = config.into();
+    let _writer = GLOBAL_CONFIG_WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    publish(config);
+}
+
+/// Publishes `config` and what is read apart from it; the caller holds the
+/// writer lock.
+fn publish(config: Arc<Config>) {
     let (extensions, _) = prepare_error_message_extensions(&config.error_message_extensions, true)
         .expect("ignore-invalid preparation cannot fail");
     let tikv_config = config.get_tikv_config();
-    let _writer = GLOBAL_CONFIG_WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     CURRENT_CONFIG.store(config);
     super::errmsg::replace_prepared_extensions(&extensions);
     tikvcfg::store_global_config(tikv_config);
@@ -562,12 +568,7 @@ pub fn update_global(update: impl FnOnce(&mut Config)) {
     let _writer = GLOBAL_CONFIG_WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut config = CURRENT_CONFIG.load().clone();
     update(&mut config);
-    let (extensions, _) = prepare_error_message_extensions(&config.error_message_extensions, true)
-        .expect("ignore-invalid preparation cannot fail");
-    let tikv_config = config.get_tikv_config();
-    CURRENT_CONFIG.store(config);
-    super::errmsg::replace_prepared_extensions(&extensions);
-    tikvcfg::store_global_config(tikv_config);
+    publish(Arc::new(config));
 }
 
 /// Go `GetTxnScopeFromConfig`.

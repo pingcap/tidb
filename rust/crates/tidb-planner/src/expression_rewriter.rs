@@ -409,9 +409,14 @@ pub use tidb_planner_core_operator_logicalop::correlated_misc::{
 /// Go recurses; this walks an explicit stack.
 #[must_use]
 pub fn has_cte_consumer_in_sub_plan(plan: &LogicalPlan) -> bool {
+    any_operator(plan, |node| matches!(node, LogicalPlan::CTE(_)))
+}
+
+/// Whether `found` holds for an operator of the tree.
+fn any_operator(plan: &LogicalPlan, found: impl Fn(&LogicalPlan) -> bool) -> bool {
     let mut stack = vec![plan];
     while let Some(node) = stack.pop() {
-        if matches!(node, LogicalPlan::CTE(_)) {
+        if found(node) {
             return true;
         }
         stack.extend(node.children().iter());
@@ -425,14 +430,7 @@ pub fn has_cte_consumer_in_sub_plan(plan: &LogicalPlan) -> bool {
 /// Go recurses; this walks an explicit stack.
 #[must_use]
 pub fn has_limit(plan: &LogicalPlan) -> bool {
-    let mut stack = vec![plan];
-    while let Some(node) = stack.pop() {
-        if matches!(node, LogicalPlan::Limit(_)) {
-            return true;
-        }
-        stack.extend(node.children().iter());
-    }
-    false
+    any_operator(plan, |node| matches!(node, LogicalPlan::Limit(_)))
 }
 
 /// Go `expression.ExprNotNull(ctx, expr)` (`expression/expression.go:335`):
