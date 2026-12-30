@@ -43,39 +43,7 @@ impl CreateTableSplit {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for CreateTableSplit {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { target, option } = self;
-        if !crate::Visitable::accept(target, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(option, visitor) {
-            return false;
-        }
-        let _ = target;
-        let _ = option;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { target, option } = self;
-        if !crate::Visitable::accept_ref(target, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(option, visitor) {
-            return false;
-        }
-        let _ = target;
-        let _ = option;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct CreateTableSplit { target, option });
 // END GENERATED AST VISITOR IMPLEMENTATIONS
 
 #[cfg(test)]

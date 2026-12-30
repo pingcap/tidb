@@ -26,23 +26,5 @@ pub struct DropCheck {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for DropCheck {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name } = self;
-        let _ = name;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { name } = self;
-        let _ = name;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct DropCheck { name: _ });
 // END GENERATED AST VISITOR IMPLEMENTATIONS

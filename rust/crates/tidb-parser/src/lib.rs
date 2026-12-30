@@ -1539,12 +1539,21 @@ impl<'sql> Parser<'sql> {
     }
 
     /// `item [, item ...]`.
-    pub(crate) fn parse_comma_list<T>(&mut self, mut item: impl FnMut(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
+    pub(crate) fn parse_comma_list<T>(&mut self, item: impl FnMut(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
+        self.parse_comma_list_of(0, item)
+    }
+
+    /// [`Self::parse_comma_list`] of `len` items, 0 when the length is unknown.
+    pub(crate) fn parse_comma_list_of<T>(
+        &mut self,
+        len: usize,
+        mut item: impl FnMut(&mut Self) -> PResult<T>,
+    ) -> PResult<Vec<T>> {
         let first = item(self)?;
-        if !self.is_op(",") {
-            return Ok(vec![first]);
-        }
-        let mut items = Vec::with_capacity(4);
+        let mut items = Vec::with_capacity(match len {
+            0 if self.is_op(",") => 4,
+            len => len.max(1),
+        });
         items.push(first);
         while self.is_op(",") {
             self.advance();

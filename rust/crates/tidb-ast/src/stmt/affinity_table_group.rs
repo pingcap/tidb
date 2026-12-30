@@ -120,72 +120,9 @@ impl RepairAffinityTableGroupStmt {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for CreateAffinityTableGroupStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { if_not_exists, group_name, partitions, member_slots } = self;
-        let _ = if_not_exists;
-        let _ = group_name;
-        let _ = partitions;
-        let _ = member_slots;
-        visitor.leave(self)
-    }
+crate::visitable!(struct CreateAffinityTableGroupStmt {
+    if_not_exists: _, group_name: _, partitions: _, member_slots: _,
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { if_not_exists, group_name, partitions, member_slots } = self;
-        let _ = if_not_exists;
-        let _ = group_name;
-        let _ = partitions;
-        let _ = member_slots;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for DropAffinityTableGroupStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { if_exists, group_name } = self;
-        let _ = if_exists;
-        let _ = group_name;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { if_exists, group_name } = self;
-        let _ = if_exists;
-        let _ = group_name;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for RepairAffinityTableGroupStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { group_name, force } = self;
-        let _ = group_name;
-        let _ = force;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { group_name, force } = self;
-        let _ = group_name;
-        let _ = force;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct DropAffinityTableGroupStmt { if_exists: _, group_name: _ });
+crate::visitable!(struct RepairAffinityTableGroupStmt { group_name: _, force: _ });

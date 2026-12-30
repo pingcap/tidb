@@ -409,12 +409,11 @@ impl<'sql> Parser<'sql> {
     /// the length to expect: the rows of an INSERT's list have one width.
     pub(crate) fn parse_row_value(&mut self, width: usize) -> PResult<Vec<Expr>> {
         self.expect_op("(")?;
-        let mut row = Vec::new();
-        if !self.is_op(")") {
-            // Without a known width it grows from one slot, as most are narrow.
-            row.reserve_exact(width.max(1));
-            row = self.parse_comma_list(Self::parse_expr_or_default)?;
+        if self.is_op(")") {
+            self.advance();
+            return Ok(Vec::new());
         }
+        let row = self.parse_comma_list_of(width, Self::parse_expr_or_default)?;
         self.expect_op(")")?;
         Ok(row)
     }

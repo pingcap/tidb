@@ -71,6 +71,135 @@ pub trait Visitable: Any {
     fn accept_ref<V: VisitorRef>(&self, visitor: &mut V) -> bool;
 }
 
+/// Writes a node's two walks from what the node holds: `name: _` (`_` in a
+/// tuple) holds no node, everything else is a child, visited in the order
+/// given. Every field is named, so that a new one is not forgotten.
+///
+/// `struct` and `enum` are nodes of Go's, `leaf` one without children. A
+/// `part` is no node itself: its children are its owner's.
+macro_rules! visitable {
+    (leaf $($node:ty),+) => {
+        $($crate::visitor::visitable!(@impl node $node, leaf);)+
+    };
+    (part $node:ident $fields:tt) => {
+        $crate::visitor::visitable!(@impl part $node, struct $fields);
+    };
+    ($shape:ident $node:ident $held:tt) => {
+        $crate::visitor::visitable!(@impl node $node, $shape $held);
+    };
+    (@impl $role:ident $node:ty, $($shape:tt)+) => {
+        impl $crate::Visitable for $node {
+            fn accept<V: $crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+                $crate::visitor::visitable!(@$role self visitor {
+                    $crate::visitor::visitable!(@children accept self visitor $($shape)+);
+                })
+            }
+
+            fn accept_ref<V: $crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+                $crate::visitor::visitable!(@$role self visitor {
+                    $crate::visitor::visitable!(@children accept_ref self visitor $($shape)+);
+                })
+            }
+        }
+    };
+    (@node $self:tt $visitor:ident $children:block) => {{
+        if $visitor.enter($self) {
+            return $visitor.leave($self);
+        }
+        $children
+        $visitor.leave($self)
+    }};
+    (@part $self:tt $visitor:ident $children:block) => {{
+        $children
+        true
+    }};
+    (@children $accept:ident $self:tt $visitor:ident leaf) => {};
+    (@children $accept:ident $self:tt $visitor:ident struct $fields:tt) => {
+        let Self $fields = $self;
+        $crate::visitor::visitable!(@fields $accept $visitor $fields);
+    };
+    (@children $accept:ident $self:tt $visitor:ident enum {
+        $($variant:ident $(($($tuple:tt)*))? $({$($named:tt)*})?),* $(,)?
+    }) => {
+        match $self {$(
+            Self::$variant $(($($tuple)*))? $({$($named)*})? => {
+                $($crate::visitor::visitable!(@fields $accept $visitor ($($tuple)*));)?
+                $($crate::visitor::visitable!(@fields $accept $visitor ($($named)*));)?
+            }
+        )*}
+    };
+    (@fields $accept:ident $visitor:ident {$($fields:tt)*}) => {
+        $crate::visitor::visitable!(@fields $accept $visitor ($($fields)*));
+    };
+    (@fields $accept:ident $visitor:ident ($(..)?)) => {};
+    (@fields $accept:ident $visitor:ident ($($name:ident:)? _ $(, $($rest:tt)*)?)) => {
+        $crate::visitor::visitable!(@fields $accept $visitor ($($($rest)*)?));
+    };
+    (@fields $accept:ident $visitor:ident ($child:ident $(, $($rest:tt)*)?)) => {
+        if !$crate::Visitable::$accept($child, $visitor) {
+            return false;
+        }
+        $crate::visitor::visitable!(@fields $accept $visitor ($($($rest)*)?));
+    };
+}
+pub(crate) use visitable;
+
+impl<T: Visitable> Visitable for Box<T> {
+    fn accept<V: Visitor>(&mut self, visitor: &mut V) -> bool {
+        self.as_mut().accept(visitor)
+    }
+
+    fn accept_ref<V: VisitorRef>(&self, visitor: &mut V) -> bool {
+        self.as_ref().accept_ref(visitor)
+    }
+}
+
+macro_rules! lists_of_nodes {
+    ($([$($of:tt)*] $list:ty),+) => {$(
+        impl<$($of)*> Visitable for $list {
+            fn accept<V: Visitor>(&mut self, visitor: &mut V) -> bool {
+                self.iter_mut().all(|node| node.accept(visitor))
+            }
+
+            fn accept_ref<V: VisitorRef>(&self, visitor: &mut V) -> bool {
+                self.iter().all(|node| node.accept_ref(visitor))
+            }
+        }
+    )+};
+}
+lists_of_nodes!(
+    [T: Visitable] Option<T>,
+    [T: Visitable] Vec<T>,
+    [T: Visitable + Clone] crate::HintList<T>,
+    [] crate::SelectFieldList
+);
+
+impl<A: Visitable, B: Visitable> Visitable for (A, B) {
+    fn accept<V: Visitor>(&mut self, visitor: &mut V) -> bool {
+        self.0.accept(visitor) && self.1.accept(visitor)
+    }
+
+    fn accept_ref<V: VisitorRef>(&self, visitor: &mut V) -> bool {
+        self.0.accept_ref(visitor) && self.1.accept_ref(visitor)
+    }
+}
+
+/// What a pair holds beside a node: the name of a window, a length.
+macro_rules! no_node {
+    ($($held:ty),+) => {$(
+        impl Visitable for $held {
+            fn accept<V: Visitor>(&mut self, _: &mut V) -> bool {
+                true
+            }
+
+            fn accept_ref<V: VisitorRef>(&self, _: &mut V) -> bool {
+                true
+            }
+        }
+    )+};
+}
+no_node!(String, u64);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,18 +362,4 @@ mod tests {
     }
 }
 
-impl crate::Visitable for tidb_parser_opcode::Op {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        visitor.leave(self)
-    }
-}
+visitable!(leaf tidb_parser_opcode::Op);

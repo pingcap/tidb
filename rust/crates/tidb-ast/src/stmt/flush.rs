@@ -131,141 +131,18 @@ impl FlushStmt {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for FlushStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            no_write_to_binlog,
-            target,
-        } = self;
-        if !crate::Visitable::accept(target, visitor) {
-            return false;
-        }
-        let _ = no_write_to_binlog;
-        let _ = target;
-        visitor.leave(self)
-    }
+crate::visitable!(struct FlushStmt { no_write_to_binlog: _, target });
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            no_write_to_binlog,
-            target,
-        } = self;
-        if !crate::Visitable::accept_ref(target, visitor) {
-            return false;
-        }
-        let _ = no_write_to_binlog;
-        let _ = target;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum FlushStmtType {
+    Status,
+    Privileges,
+    Tables { tables: _, read_lock: _ },
+    TiDbPlugins(_),
+    Hosts,
+    Logs(child),
+    ClientErrorsSummary,
+    StatsDelta { objects, cluster: _ },
+});
 
-impl crate::Visitable for FlushStmtType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Status => {}
-            Self::Privileges => {}
-            Self::Tables { tables, read_lock } => {
-                let _ = tables;
-                let _ = read_lock;
-            }
-            Self::TiDbPlugins(field_0) => {
-                let _ = field_0;
-            }
-            Self::Hosts => {}
-            Self::Logs(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ClientErrorsSummary => {}
-            Self::StatsDelta { objects, cluster } => {
-                for value in objects.iter_mut() {
-                    if !crate::Visitable::accept(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = objects;
-                let _ = cluster;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Status => {}
-            Self::Privileges => {}
-            Self::Tables { tables, read_lock } => {
-                let _ = tables;
-                let _ = read_lock;
-            }
-            Self::TiDbPlugins(field_0) => {
-                let _ = field_0;
-            }
-            Self::Hosts => {}
-            Self::Logs(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
-            Self::ClientErrorsSummary => {}
-            Self::StatsDelta { objects, cluster } => {
-                for value in objects.iter() {
-                    if !crate::Visitable::accept_ref(value, visitor) {
-                        return false;
-                    }
-                }
-                let _ = objects;
-                let _ = cluster;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for FlushLogType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::Binary => {}
-            Self::Engine => {}
-            Self::Error => {}
-            Self::General => {}
-            Self::Slow => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Default => {}
-            Self::Binary => {}
-            Self::Engine => {}
-            Self::Error => {}
-            Self::General => {}
-            Self::Slow => {}
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(leaf FlushLogType);
 // END GENERATED AST VISITOR IMPLEMENTATIONS

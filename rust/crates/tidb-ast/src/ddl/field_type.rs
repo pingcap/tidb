@@ -350,89 +350,12 @@ impl ColumnType {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for ColumnTypeArg {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Text(field_0) => {
-                let _ = field_0;
-            }
-            Self::Bytes(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(enum ColumnTypeArg {
+    Text(_),
+    Bytes(_),
+});
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Text(field_0) => {
-                let _ = field_0;
-            }
-            Self::Bytes(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for ColumnType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            args,
-            unsigned,
-            zerofill,
-            binary,
-            charset,
-        } = self;
-        for value in args.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = name;
-        let _ = args;
-        let _ = unsigned;
-        let _ = zerofill;
-        let _ = binary;
-        let _ = charset;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            args,
-            unsigned,
-            zerofill,
-            binary,
-            charset,
-        } = self;
-        for value in args.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = name;
-        let _ = args;
-        let _ = unsigned;
-        let _ = zerofill;
-        let _ = binary;
-        let _ = charset;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct ColumnType {
+    name: _, args, unsigned: _, zerofill: _, binary: _, charset: _,
+});
 // END GENERATED AST VISITOR IMPLEMENTATIONS

@@ -28,25 +28,5 @@ pub struct RenameIndex {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for RenameIndex {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { from, to } = self;
-        let _ = from;
-        let _ = to;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self { from, to } = self;
-        let _ = from;
-        let _ = to;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct RenameIndex { from: _, to: _ });
 // END GENERATED AST VISITOR IMPLEMENTATIONS

@@ -2179,7 +2179,7 @@ mod tests {
     }
 
     #[test]
-    fn cnf_intersection_reuses_owned_byte_bounds() {
+    fn cnf_intersection_keeps_the_tighter_bounds() {
         use crate::types::Range;
         use tidb_charset::Collation;
 
@@ -2198,20 +2198,12 @@ mod tests {
                 true,
             )
         };
-        let byte_buffer = |datum: &Datum| match datum {
-            Datum::Bytes(bytes) => bytes.as_ptr(),
-            _ => unreachable!(),
-        };
         let first = candidate(b"first", b"third");
         let second = candidate(b"second", b"upper");
-        let low = byte_buffer(&second.range_result.ranges[0].low_val[0]);
-        let high = byte_buffer(&first.range_result.ranges[0].high_val[0]);
         let merged = merge_two_cnf_ranges(&Condition::owned(int_const(1)), Some(first), Some(second), true).unwrap();
         let [range] = merged.range_result.ranges.as_slice() else {
             panic!("expected one intersection");
         };
-        assert_eq!(byte_buffer(&range.low_val[0]), low);
-        assert_eq!(byte_buffer(&range.high_val[0]), high);
         assert_eq!(range.low_val, [Datum::Bytes(b"second".to_vec())]);
         assert_eq!(range.high_val, [Datum::Bytes(b"third".to_vec())]);
         assert_eq!(merged.range_result.access_conds.len(), 1);

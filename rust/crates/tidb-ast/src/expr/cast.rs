@@ -395,171 +395,23 @@ pub(crate) fn restore_as_cast_type(ty: &CastType, array: bool, lowercase: bool, 
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for CastStyle {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Cast => {}
-            Self::Convert => {}
-            Self::BinaryOperator => {}
-            Self::DateLiteral => {}
-            Self::TimeLiteral => {}
-            Self::TimestampLiteral => {}
-            Self::JsonSumCrc32 => {}
-        }
-        visitor.leave(self)
-    }
+crate::visitable!(leaf CastStyle);
+crate::visitable!(struct CastExpr { expr, cast_type, style, array: _ });
 
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Cast => {}
-            Self::Convert => {}
-            Self::BinaryOperator => {}
-            Self::DateLiteral => {}
-            Self::TimeLiteral => {}
-            Self::TimestampLiteral => {}
-            Self::JsonSumCrc32 => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CastExpr {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            expr,
-            cast_type,
-            style,
-            array,
-        } = self;
-        if !crate::Visitable::accept(expr.as_mut(), visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(cast_type, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept(style, visitor) {
-            return false;
-        }
-        let _ = expr;
-        let _ = cast_type;
-        let _ = style;
-        let _ = array;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            expr,
-            cast_type,
-            style,
-            array,
-        } = self;
-        if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(cast_type, visitor) {
-            return false;
-        }
-        if !crate::Visitable::accept_ref(style, visitor) {
-            return false;
-        }
-        let _ = expr;
-        let _ = cast_type;
-        let _ = style;
-        let _ = array;
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for CastType {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Signed => {}
-            Self::Unsigned => {}
-            Self::Char { len, charset } => {
-                let _ = len;
-                let _ = charset;
-            }
-            Self::Binary { len } => {
-                let _ = len;
-            }
-            Self::Decimal { flen, scale } => {
-                let _ = flen;
-                let _ = scale;
-            }
-            Self::Date => {}
-            Self::DateTime { fsp } => {
-                let _ = fsp;
-            }
-            Self::Time { fsp } => {
-                let _ = fsp;
-            }
-            Self::Year => {}
-            Self::Double => {}
-            Self::Float => {}
-            Self::Vector { dimensions } => {
-                let _ = dimensions;
-            }
-            Self::Json => {}
-            Self::Geometry(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Signed => {}
-            Self::Unsigned => {}
-            Self::Char { len, charset } => {
-                let _ = len;
-                let _ = charset;
-            }
-            Self::Binary { len } => {
-                let _ = len;
-            }
-            Self::Decimal { flen, scale } => {
-                let _ = flen;
-                let _ = scale;
-            }
-            Self::Date => {}
-            Self::DateTime { fsp } => {
-                let _ = fsp;
-            }
-            Self::Time { fsp } => {
-                let _ = fsp;
-            }
-            Self::Year => {}
-            Self::Double => {}
-            Self::Float => {}
-            Self::Vector { dimensions } => {
-                let _ = dimensions;
-            }
-            Self::Json => {}
-            Self::Geometry(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(enum CastType {
+    Signed,
+    Unsigned,
+    Char { len: _, charset: _ },
+    Binary { len: _ },
+    Decimal { flen: _, scale: _ },
+    Date,
+    DateTime { fsp: _ },
+    Time { fsp: _ },
+    Year,
+    Double,
+    Float,
+    Vector { dimensions: _ },
+    Json,
+    Geometry(_),
+});
 // END GENERATED AST VISITOR IMPLEMENTATIONS

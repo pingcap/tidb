@@ -55,59 +55,7 @@ impl AnalyzeIncrementalStmt {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for AnalyzeIncrementalStmt {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            no_write_to_binlog,
-            tables,
-            partitions,
-            target,
-            options,
-        } = self;
-        let _ = no_write_to_binlog;
-        let _ = tables;
-        let _ = partitions;
-        if !crate::Visitable::accept(target, visitor) {
-            return false;
-        }
-        let _ = target;
-        for value in options.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = options;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            no_write_to_binlog,
-            tables,
-            partitions,
-            target,
-            options,
-        } = self;
-        let _ = no_write_to_binlog;
-        let _ = tables;
-        let _ = partitions;
-        if !crate::Visitable::accept_ref(target, visitor) {
-            return false;
-        }
-        let _ = target;
-        for value in options.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = options;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct AnalyzeIncrementalStmt {
+    no_write_to_binlog: _, tables: _, partitions: _, target, options,
+});
 // END GENERATED AST VISITOR IMPLEMENTATIONS

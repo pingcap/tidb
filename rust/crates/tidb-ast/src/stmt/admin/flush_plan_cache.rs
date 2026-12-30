@@ -39,29 +39,5 @@ impl AdminPlanCacheScope {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for AdminPlanCacheScope {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Session => {}
-            Self::Instance => {}
-            Self::Global => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Session => {}
-            Self::Instance => {}
-            Self::Global => {}
-        }
-        visitor.leave(self)
-    }
-}
+crate::visitable!(leaf AdminPlanCacheScope);
 // END GENERATED AST VISITOR IMPLEMENTATIONS

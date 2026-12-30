@@ -514,6 +514,7 @@ mod space_tests {
         // Go `targetLength*4 > b.tp.GetFlen()`: a character is four bytes
         // wide, so `mysql.MaxBlobWidth` holds a quarter as many of them.
         let widest = MaxBlobWidth / 4;
+        let ctx = Packet::new(64 << 20);
         assert!(pad(&args("hi", widest, "?"), true, false, MaxBlobWidth, &ctx).unwrap() != Datum::Null);
         assert_eq!(pad(&args("hi", widest + 1, "?"), true, false, MaxBlobWidth, &ctx).unwrap(), Datum::Null);
         // A negative target length yields NULL (Go's out-of-range arm).

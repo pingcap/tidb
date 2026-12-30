@@ -32,41 +32,5 @@ pub struct AlterColumnDefault {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for AlterColumnDefault {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            default_value,
-        } = self;
-        if let Some(value) = default_value.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        let _ = name;
-        let _ = default_value;
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        let Self {
-            name,
-            default_value,
-        } = self;
-        if let Some(value) = default_value.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        let _ = name;
-        let _ = default_value;
-        visitor.leave(self)
-    }
-}
+crate::visitable!(struct AlterColumnDefault { name: _, default_value });
 // END GENERATED AST VISITOR IMPLEMENTATIONS
