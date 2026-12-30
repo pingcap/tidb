@@ -461,18 +461,6 @@ fn load_columns(table: &TableInfo, columns: &[GoShared<tidb_model::ColumnInfo>])
     }
     let mut loaded = TableCommon::loaded(table.clone(), kv_columns);
     loaded.set_all_columns_public(!loaded.has_nonpublic_columns());
-    // A public column a MODIFY COLUMN is checking carries its changing type.
-    let changing: Vec<_> = loaded
-        .columns()
-        .iter()
-        .enumerate()
-        .filter_map(|(offset, column)| {
-            column.read().changing_field_type.as_ref().map(|changing| (offset, changing.read().clone()))
-        })
-        .collect();
-    for (offset, changing) in changing {
-        loaded.set_changing_field_type(offset, changing);
-    }
     Ok(loaded)
 }
 
@@ -560,18 +548,6 @@ fn init_table_indices(kv_table: &mut TableCommon, table: &TableInfo) -> Result<(
                     .gen_with_stack_by_args(&[index.name.original().into()]),
             ));
         }
-        // Go `IndexColumn.UseChangingType`: the parts cast to their column's
-        // changing type.
-        kv_table.set_changing_index_parts(
-            index.id,
-            index
-                .columns
-                .iter_deref()
-                .enumerate()
-                .filter(|(_, part)| part.read().use_changing_type)
-                .map(|(position, _)| position)
-                .collect(),
-        );
         let clustered_primary = table.has_clustered_index() && index.primary;
         let public = index.state == SchemaState::PUBLIC;
         if clustered_primary && !public {

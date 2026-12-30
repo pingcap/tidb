@@ -50,65 +50,23 @@ impl TableCommon {
         self.columns_mut().push(column);
     }
 
-    /// Records Go `ColumnInfo.ChangingFieldType` for the public column at
-    /// `offset`.
-    pub fn set_changing_field_type(&mut self, offset: usize, field_type: FieldType) {
-        self.changing_field_types.insert(offset, field_type);
-    }
-
-    /// Records the key parts of index `index_id` that use their column's
-    /// changing type (Go `IndexColumn.UseChangingType`).
-    pub fn set_changing_index_parts(&mut self, index_id: i64, parts: Vec<usize>) {
-        if !parts.is_empty() {
-            self.changing_index_parts.insert(index_id, parts);
-        }
-    }
-
-    /// Go `model.GetIdxChangingFieldType`: the type key part `position` of
-    /// index `index_id` encodes, the column's changing type when the part
-    /// uses it.
-    #[must_use]
-    pub(crate) fn get_idx_changing_field_type(
-        &self,
-        index_id: i64,
-        position: usize,
-        offset: usize,
-    ) -> Option<FieldType> {
-        if self
-            .changing_index_parts
-            .get(&index_id)
-            .is_some_and(|parts| parts.contains(&position))
-        {
-            if let Some(changing) = self.changing_field_types.get(&offset) {
-                return Some(changing.clone());
-            }
-        }
-        self.columns.get(offset).map(|column| column.read().field_type.clone())
-    }
-
     /// Go `index.castIndexValuesToChangingTypes`: a key part using its
     /// column's changing type casts the value with strict flags. The rows
     /// reaching an index were already admitted by
     /// [`Self::check_data_for_modify_column`] under the same cast, so a
     /// failure leaves the original value available to the caller.
     pub(crate) fn cast_index_values_to_changing_types(
-        &self,
-        index_id: i64,
-        position: usize,
-        offset: usize,
+        part: &tidb_model::IndexColumn,
+        column: &tidb_model::ColumnInfo,
         value: &Datum,
     ) -> Option<Datum> {
-        if !self
-            .changing_index_parts
-            .get(&index_id)
-            .is_some_and(|parts| parts.contains(&position))
-        {
+        if !part.use_changing_type {
             return None;
         }
-        let changing = self.changing_field_types.get(&offset)?;
+        let changing = column.changing_field_type.as_ref()?.read();
         // Go `CastColumnValueWithStrictMode`: `strictCtx`.
         match value.convert_to_in_context(
-            changing,
+            &changing,
             &tidb_datatype::ConversionContext::strict(),
             SessionTimeZone::utc_ref(),
         ) {
@@ -152,10 +110,12 @@ impl TableCommon {
         row: &[Datum],
         ctx: Option<&dyn tidb_tblctx::MutateContext>,
     ) -> Result<(), KvTableError> {
-        for (offset, changing) in &self.changing_field_types {
-            let Some(data) = row.get(*offset) else {
+        for (column, data) in self.columns().iter().zip(row) {
+            let column = column.read();
+            let Some(changing) = &column.changing_field_type else {
                 continue;
             };
+            let changing = &*changing.read();
             let value = match ctx {
                 Some(ctx) => crate::column::cast_table_value_with_flags(
                     data.clone(),

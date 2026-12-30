@@ -83,7 +83,7 @@ pub use row_decoder::{ChunkDecoder, fill_row_checksum};
 use std::{borrow::Cow, collections::HashSet, sync::{Arc, LazyLock, OnceLock}};
 use smallvec::SmallVec;
 use tidb_tablecodec::table_key::{encode_row_key_with_handle, get_table_handle_key_range};
-use tidb_datatype::{new_collation_enabled, Datum, FieldType, SessionTimeZone};
+use tidb_datatype::{new_collation_enabled, Datum, SessionTimeZone};
 use tidb_expr::expression::Expression;
 
 pub use index_entries::gen_index_key;
@@ -597,12 +597,6 @@ pub struct TableCommon {
     pub(crate) indexes: std::sync::Arc<Vec<Index>>,
     /// Indexes a DDL is still adding or dropping; written by state only.
     nonpublic_indexes: std::sync::Arc<Vec<NonPublicIndex>>,
-    /// Go `ColumnInfo.ChangingFieldType` of public columns, by offset: the
-    /// type a MODIFY COLUMN that rewrites no rows is checking writes against.
-    changing_field_types: std::collections::BTreeMap<usize, FieldType>,
-    /// Go `IndexColumn.UseChangingType`, by index id: the key parts whose
-    /// values are cast to their column's changing type.
-    changing_index_parts: std::collections::BTreeMap<i64, Vec<usize>>,
     /// An ongoing partition reorganization, whose writes are mirrored.
     partition_reorg: Option<Box<PartitionDoubleWrite>>,
     /// Compiled `WHERE` predicates for partial indexes, keyed by the Go
@@ -1202,8 +1196,6 @@ impl TableCommon {
             pk_handle_offset: None,
             indexes: Arc::clone(&EMPTY_INDEXES),
             nonpublic_indexes: Arc::clone(&EMPTY_NONPUBLIC_INDEXES),
-            changing_field_types: std::collections::BTreeMap::new(),
-            changing_index_parts: std::collections::BTreeMap::new(),
             partition_reorg: None,
             partial_index_conditions: std::collections::BTreeMap::new(),
             partial_index_condition_texts: std::collections::BTreeMap::new(),

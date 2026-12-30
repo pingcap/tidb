@@ -135,16 +135,6 @@ impl TableCommon {
             .chain(self.partial_index_condition_texts.iter())
             .map(|(_, s)| size_of::<(i64, String)>() + s.capacity())
             .sum::<usize>();
-        bytes += self
-            .changing_field_types
-            .values()
-            .map(|t| size_of::<(usize, FieldType)>() + t.memory_usage().saturating_sub(120))
-            .sum::<usize>();
-        bytes += self
-            .changing_index_parts
-            .values()
-            .map(|v| size_of::<(i64, Vec<usize>)>() + vec_bytes(v))
-            .sum::<usize>();
         bytes += vec_bytes(&self.check_constraints)
             + self.check_constraints.iter().map(constraint).sum::<usize>();
         bytes += self

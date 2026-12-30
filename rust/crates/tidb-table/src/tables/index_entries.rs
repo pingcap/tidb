@@ -480,7 +480,6 @@ impl TableCommon {
         row: &'a [Datum],
     ) -> impl Iterator<Item = Cow<'a, Datum>> + 'a {
         let info = index.read();
-        let index_id = info.id;
         index
             .column_offsets
             .iter()
@@ -489,20 +488,20 @@ impl TableCommon {
                 // Go `castIndexValuesToChangingTypes` before
                 // `TruncateIndexValues`, which cuts by the part's type.
                 let value = row.get(*offset).unwrap_or(&Datum::Null);
-                let cast = self.cast_index_values_to_changing_types(index_id, position, *offset, value);
-                let length = info.columns.get(position)
-                    .map_or(UNSPECIFIED_LENGTH, |column| column.read().length);
-                if length == UNSPECIFIED_LENGTH {
+                let (Some(part), Some(column)) = (info.columns.get(position), self.columns.get(*offset)) else {
+                    return Cow::Borrowed(value);
+                };
+                let (part, column) = (part.read(), column.read());
+                let cast = Self::cast_index_values_to_changing_types(&part, &column, value);
+                if part.length == UNSPECIFIED_LENGTH {
                     return cast.map_or(Cow::Borrowed(value), Cow::Owned);
                 }
-                let Some(field_type) = self.get_idx_changing_field_type(index_id, position, *offset) else {
-                    return cast.map_or(Cow::Borrowed(value), Cow::Owned);
-                };
+                let field_type = tidb_model::get_idx_changing_field_type(&part, &column);
                 if let Some(mut cast) = cast {
-                    tidb_tablecodec::cut_datum_by_prefix_len(&mut cast, length, &field_type);
+                    tidb_tablecodec::cut_datum_by_prefix_len(&mut cast, part.length, &field_type);
                     Cow::Owned(cast)
                 } else {
-                    datum_with_prefix_len(value, length, &field_type)
+                    datum_with_prefix_len(value, part.length, &field_type)
                 }
             })
     }
@@ -735,7 +734,7 @@ impl TableCommon {
     ) -> Result<(Vec<u8>, bool), KvTableError> {
         let info = index.read();
         let mut truncated = None;
-        if !prefixes_applied || self.changing_index_parts.contains_key(&info.id) {
+        if !prefixes_applied || info.columns.iter_deref().any(|part| part.read().use_changing_type) {
             for (position, value) in values.iter().enumerate() {
                 let length = info.columns.get(position)
                     .map_or(UNSPECIFIED_LENGTH, |column| column.read().length);
@@ -785,17 +784,11 @@ impl TableCommon {
         if !self.use_new_collation {
             return false;
         }
-        let index_id = index.read().id;
-        index
-            .column_offsets
-            .iter()
-            .enumerate()
-            .any(|(position, offset)| {
-                self.get_idx_changing_field_type(index_id, position, *offset)
-                    .is_some_and(|field_type| {
-                        field_type.need_restored_data_with_collation(self.use_new_collation)
-                    })
-            })
+        let info = index.read();
+        info.columns.iter_deref().zip(&index.column_offsets).any(|(part, offset)| {
+            tidb_model::get_idx_changing_field_type(&part.read(), &self.columns[*offset].read())
+                .need_restored_data_with_collation(self.use_new_collation)
+        })
     }
 
     /// Go `tables.TryGetHandleRestoredDataWrapper`: the clustered PRIMARY
@@ -2021,9 +2014,7 @@ mod tests {
             changing_field_type: Some(GoShared::new(changing.clone())),
             ..Default::default()
         }));
-        let mut table = TableCommon::with_collation(1, vec![column], false);
-        table.set_changing_field_type(0, changing);
-        table.set_changing_index_parts(2, vec![0]);
+        let table = TableCommon::with_collation(1, vec![column], false);
         let index = Index::new(
             IndexInfo {
                 id: 2,
