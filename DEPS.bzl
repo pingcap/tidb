@@ -4106,8 +4106,13 @@ def go_deps():
         name = "com_github_pingcap_kvproto",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/pingcap/kvproto",
+<<<<<<< HEAD
         sum = "h1:2k0msD/05Yx89RAPs4WnPBxqX1yrBKXHvnmy/ju28IY=",
         version = "v0.0.0-20261110031835-14a9fc66a316",
+=======
+        sum = "h1:qZ/jn4hBKUq9N3mcnenhPldnBWb/88BuBYILU/7CWIM=",
+        version = "v0.0.0-20261222034430-337d4a9121e7",
+>>>>>>> ac246024dc7 (*: update client-go for graceful BatchCommands reconnects and bounded RPC error labels (#75851))
     )
     go_repository(
         name = "com_github_pingcap_log",
@@ -4898,8 +4903,13 @@ def go_deps():
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/client-go/v2",
+<<<<<<< HEAD
         sum = "h1:Z6fotladClmRozf4XcNk5iTOthtun42OtT6pRTsMtb0=",
         version = "v2.0.8-0.20261215085957-768d4ab29b21",
+=======
+        sum = "h1:/3X1PTdVuvVKY1CYtZnojbpIA4ZGHNBT9cBGf2CIW6c=",
+        version = "v2.0.8-0.20261230044629-bc42b92c6fb5",
+>>>>>>> ac246024dc7 (*: update client-go for graceful BatchCommands reconnects and bounded RPC error labels (#75851))
     )
     go_repository(
         name = "com_github_tikv_pd_client",
