@@ -214,8 +214,6 @@ impl SetBindingStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf BindingScope);
 
 crate::visitable!(enum BindingValue {
@@ -246,5 +244,3 @@ crate::visitable!(enum SetBindingTarget {
 });
 
 crate::visitable!(struct SetBindingStmt { status, target });
-
-// END GENERATED AST VISITOR IMPLEMENTATIONS

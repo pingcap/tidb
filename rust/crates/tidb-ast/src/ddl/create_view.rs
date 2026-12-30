@@ -93,8 +93,6 @@ impl CreateViewStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 /// `ALTER VIEW name [(cols)] AS query` — the view-definition modification.
 ///
 /// go `ast.AlterViewStmt` carries the same shape minus the CREATE-time
@@ -130,4 +128,3 @@ crate::visitable!(struct AlterViewStmt { name: _, columns: _, query });
 crate::visitable!(struct CreateViewStmt {
     or_replace: _, algorithm, definer, security, name: _, columns: _, query, check_option,
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

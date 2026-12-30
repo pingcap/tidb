@@ -393,8 +393,6 @@ pub(crate) fn restore_as_cast_type(ty: &CastType, array: bool, lowercase: bool, 
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf CastStyle);
 crate::visitable!(struct CastExpr { expr, cast_type, style, array: _ });
 
@@ -414,4 +412,3 @@ crate::visitable!(enum CastType {
     Json,
     Geometry(_),
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

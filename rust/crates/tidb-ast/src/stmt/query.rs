@@ -63,10 +63,7 @@ impl QueryStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum QueryStmt {
     Select(child),
     SetOpr(child),
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

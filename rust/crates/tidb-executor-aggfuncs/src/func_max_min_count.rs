@@ -30,7 +30,8 @@ use crate::agg_func::{
     deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, MaxMinSlidingWindowAggFunc, PartialResult,
     SlidingWindowAggFunc,
 };
-use crate::func_max_min::{MaxMin, MaxMinKind};
+use crate::agg_func::ValueKind;
+use crate::func_max_min::MaxMin;
 use crate::spill_serialize_helper::SerializeHelper;
 
 /// Go `DefPartialResult4MaxMinCountIntSize`.
@@ -147,20 +148,20 @@ pub struct MaxMinCount {
 
 impl MaxMinCount {
     /// Go `DefPartialResult4MaxMinCountXSize` of this argument kind.
-    const fn size(kind: MaxMinKind) -> i64 {
+    const fn size(kind: ValueKind) -> i64 {
         match kind {
-            MaxMinKind::Int => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_INT_SIZE,
-            MaxMinKind::Uint => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_UINT_SIZE,
-            MaxMinKind::Float32 => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_FLOAT32_SIZE,
-            MaxMinKind::Float64 => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_FLOAT64_SIZE,
-            MaxMinKind::Time => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_TIME_SIZE,
-            MaxMinKind::Decimal => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_DECIMAL_SIZE,
-            MaxMinKind::String => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_STRING_SIZE,
-            MaxMinKind::Duration => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_DURATION_SIZE,
-            MaxMinKind::JSON => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_JSON_SIZE,
-            MaxMinKind::VectorFloat32 => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_VECTOR_FLOAT32_SIZE,
-            MaxMinKind::Enum => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_ENUM_SIZE,
-            MaxMinKind::Set => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_SET_SIZE,
+            ValueKind::Int => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_INT_SIZE,
+            ValueKind::Uint => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_UINT_SIZE,
+            ValueKind::Float32 => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_FLOAT32_SIZE,
+            ValueKind::Float64 => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_FLOAT64_SIZE,
+            ValueKind::Time => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_TIME_SIZE,
+            ValueKind::Decimal => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_DECIMAL_SIZE,
+            ValueKind::String => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_STRING_SIZE,
+            ValueKind::Duration => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_DURATION_SIZE,
+            ValueKind::JSON => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_JSON_SIZE,
+            ValueKind::VectorFloat32 => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_VECTOR_FLOAT32_SIZE,
+            ValueKind::Enum => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_ENUM_SIZE,
+            ValueKind::Set => DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_SET_SIZE,
         }
     }
 

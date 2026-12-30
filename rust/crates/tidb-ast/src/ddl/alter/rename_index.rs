@@ -26,7 +26,4 @@ pub struct RenameIndex {
     pub to: String,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct RenameIndex { from: _, to: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

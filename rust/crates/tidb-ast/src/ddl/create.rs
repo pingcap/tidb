@@ -236,8 +236,6 @@ impl CreateTableStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf TemporaryKeyword);
 crate::visitable!(leaf OnDuplicateKeyHandlingType);
 crate::visitable!(struct CreateTableAsQuery { on_duplicate, query });
@@ -246,4 +244,3 @@ crate::visitable!(struct CreateTableStmt {
     temporary, on_commit_delete: _, if_not_exists: _, name: _, like_table: _, columns,
     table_constraints, table_options, partitioning, splits, ctas,
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

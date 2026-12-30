@@ -302,8 +302,6 @@ fn push_plain_string(out: &mut String, value: &str) {
     out.push('\'');
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum TrafficStmt {
     Capture { dir: _, options },
     Replay { dir: _, options },
@@ -332,4 +330,3 @@ crate::visitable!(enum StatsObject {
     Database(_),
     Global,
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

@@ -18,11 +18,11 @@
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
+use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::ExecError;
 use tidb_expr::expression::Expression;
 
-use crate::agg_func::{partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult};
+use crate::agg_func::{ValueKind, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult};
 
 /// Go `DefPartialResult4FirstValueSize`.
 pub const DEF_PARTIAL_RESULT_4_FIRST_VALUE_SIZE: i64 = 24;
@@ -31,39 +31,14 @@ pub const DEF_PARTIAL_RESULT_4_LAST_VALUE_SIZE: i64 = 24;
 /// Go `DefPartialResult4NthValueSize`.
 pub const DEF_PARTIAL_RESULT_4_NTH_VALUE_SIZE: i64 = 24;
 
-/// The value type each Go `value4X` holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ValueKind {
-    /// Go `value4Int`.
-    Int,
-    /// Go `value4Float32`.
-    Float32,
-    /// Go `value4Float64`.
-    Float64,
-    /// Go `value4Decimal`.
-    Decimal,
-    /// Go `value4Time`.
-    Time,
-    /// Go `value4Duration`.
-    Duration,
-    /// Go `value4String`.
-    String,
-    /// Go `value4JSON`.
-    JSON,
-    /// Go `value4VectorFloat32`.
-    VectorFloat32,
-}
-
-impl ValueKind {
-    /// Go `DefValue4XSize`.
-    const fn size(self) -> i64 {
-        match self {
-            Self::Int | Self::Float64 | Self::Decimal | Self::Time => 16,
-            Self::Float32 => 8,
-            Self::Duration | Self::String => 24,
-            Self::JSON => 40,
-            Self::VectorFloat32 => 32,
-        }
+/// Go `DefValue4XSize`.
+const fn value_size(kind: ValueKind) -> i64 {
+    match kind {
+        ValueKind::Int | ValueKind::Uint | ValueKind::Float64 | ValueKind::Decimal | ValueKind::Time => 16,
+        ValueKind::Float32 => 8,
+        ValueKind::Duration | ValueKind::String | ValueKind::Enum | ValueKind::Set => 24,
+        ValueKind::JSON => 40,
+        ValueKind::VectorFloat32 => 32,
     }
 }
 
@@ -88,28 +63,15 @@ pub struct ValueEvaluator {
 /// Go's "unsupported eval type" for a type no evaluator holds.
 #[must_use]
 pub fn build_value_evaluator(tp: &FieldType) -> (ValueEvaluator, i64) {
-    let mut eval_type = tp.eval_type();
-    if tp.code() == FieldTypeCode::Bit {
-        eval_type = EvalType::String;
-    }
-    let kind = match eval_type {
-        EvalType::Int => ValueKind::Int,
-        EvalType::Real => match tp.code() {
-            FieldTypeCode::Float => ValueKind::Float32,
-            FieldTypeCode::Double => ValueKind::Float64,
-            other => panic!("unsupported real type {other:?}"),
-        },
-        EvalType::Decimal => ValueKind::Decimal,
-        EvalType::Datetime | EvalType::Timestamp => ValueKind::Time,
-        EvalType::Duration => ValueKind::Duration,
-        EvalType::String => ValueKind::String,
-        EvalType::Json => ValueKind::JSON,
-        EvalType::VectorFloat32 => ValueKind::VectorFloat32,
-        #[allow(unreachable_patterns)]
-        other => panic!("unsupported eval type {other:?}"),
+    let kind = match ValueKind::of(tp) {
+        // Go switches on the evaluation type alone here.
+        Some(ValueKind::Uint) => ValueKind::Int,
+        Some(ValueKind::Enum | ValueKind::Set) => ValueKind::String,
+        Some(kind) => kind,
+        None => panic!("unsupported real type {:?}", tp.code()),
     };
     let mem = if kind == ValueKind::VectorFloat32 { ZERO_VALUE_VECTOR_MEM_USAGE } else { 0 };
-    (ValueEvaluator { kind, val: None, mem }, kind.size())
+    (ValueEvaluator { kind, val: None, mem }, value_size(kind))
 }
 
 impl ValueEvaluator {
@@ -120,13 +82,10 @@ impl ValueEvaluator {
         let original = self.mem;
         let value = expr.eval(ctx, row).map_err(ExecError::Eval)?;
         let value = (!value.is_null()).then(|| self.typed(value)).transpose()?;
-        self.mem = match (self.kind, &value) {
-            (ValueKind::String, Some(Datum::String(text))) => text.bytes().len() as i64,
-            (ValueKind::String, Some(Datum::Bytes(bytes))) => bytes.len() as i64,
-            (ValueKind::JSON, Some(Datum::Json(json))) => json.value().len() as i64,
-            (ValueKind::VectorFloat32, Some(Datum::VectorFloat32(vector))) => vector.estimated_mem_usage() as i64,
-            (ValueKind::VectorFloat32, None) => ZERO_VECTOR_FLOAT32_MEM_USAGE,
-            _ => 0,
+        self.mem = match &value {
+            Some(value) => self.kind.value_bytes(value),
+            None if self.kind == ValueKind::VectorFloat32 => ZERO_VECTOR_FLOAT32_MEM_USAGE,
+            None => 0,
         };
         self.val = value;
         Ok(self.mem - original)

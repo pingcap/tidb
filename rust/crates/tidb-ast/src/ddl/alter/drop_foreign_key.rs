@@ -25,7 +25,4 @@ pub struct DropForeignKey {
     pub name: String,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct DropForeignKey { name: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

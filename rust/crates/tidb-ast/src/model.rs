@@ -692,8 +692,6 @@ pub const fn priority_value_to_name(value: u64) -> &'static str {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct CiString { original: _, lowercase: _ });
 crate::visitable!(struct TableLockType(_));
 crate::visitable!(struct ViewAlgorithm(_));
@@ -723,7 +721,6 @@ crate::visitable!(enum ReferOptionType {
 crate::visitable!(struct RunawayActionType(_));
 crate::visitable!(struct RunawayWatchType(_));
 crate::visitable!(struct ColumnChoice(_));
-// END GENERATED AST VISITOR IMPLEMENTATIONS
 
 #[cfg(test)]
 mod tests {

@@ -27,7 +27,4 @@ pub struct RenameColumn {
     pub to: String,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct RenameColumn { from: _, to: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

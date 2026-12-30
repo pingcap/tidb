@@ -891,8 +891,6 @@ pub(crate) fn restore_partition_clause(out: &mut String, names: &[String]) {
     out.push(')');
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf SelectStatementKind);
 
 crate::visitable!(struct SelectStmt {
@@ -923,4 +921,3 @@ crate::visitable!(enum SelectField {
     Wildcard(_),
     Expr { expr, alias: _ },
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

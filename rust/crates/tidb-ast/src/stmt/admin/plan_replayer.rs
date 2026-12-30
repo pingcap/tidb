@@ -153,8 +153,6 @@ impl PlanReplayerTarget {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum PlanReplayerStmt {
     Load(_),
     Capture { remove: _, sql_digest: _, plan_digest: _ },
@@ -167,4 +165,3 @@ crate::visitable!(enum PlanReplayerTarget {
     Statements(_),
     SlowQuery { where_clause, order_by, limit },
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

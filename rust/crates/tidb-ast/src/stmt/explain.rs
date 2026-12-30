@@ -169,8 +169,6 @@ fn restore_format(out: &mut String, format: &str) {
     out.push_str("' ");
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct StatsLockTable { name: _, partitions: _ });
 crate::visitable!(struct StatsLockStmt { tables });
 
@@ -183,4 +181,3 @@ crate::visitable!(enum ExplainTarget {
 });
 
 crate::visitable!(struct ExplainStmt { analyze: _, format: _, target });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

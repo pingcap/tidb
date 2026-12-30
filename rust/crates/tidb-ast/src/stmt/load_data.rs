@@ -244,9 +244,6 @@ fn restore_load_string(out: &mut String, value: &str) {
     out.push('\'');
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
-
 crate::visitable!(enum ColumnOrUserVar {
     Column(_),
     UserVar(_),
@@ -265,4 +262,3 @@ crate::visitable!(struct LoadDataStmt {
     low_priority: _, local: _, path: _, format: _, on_duplicate, table: _, charset: _, fields,
     lines, ignore_lines: _, columns_and_user_vars, column_assignments, options,
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

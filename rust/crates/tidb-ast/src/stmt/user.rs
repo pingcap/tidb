@@ -459,8 +459,6 @@ impl AlterUserStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct UserSpec { current_user: _, user: _, host: _ });
 
 crate::visitable!(enum CreateUserAuth {
@@ -520,4 +518,3 @@ crate::visitable!(struct AlterUserStmt {
     if_exists: _, users, user_function_auth: _, user_function_dual_password, tls_options,
     resource_options, password_options, comment_or_attribute, resource_group: _,
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

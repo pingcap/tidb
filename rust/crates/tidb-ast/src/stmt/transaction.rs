@@ -78,9 +78,6 @@ impl BeginStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct BeginStmt { mode, read_only: _, as_of, causal_consistency_only: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS
 
 crate::visitable!(leaf CompletionType);

@@ -18,7 +18,4 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlterTableRemoveTtl;
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf AlterTableRemoveTtl);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

@@ -118,8 +118,6 @@ impl RepairAffinityTableGroupStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct CreateAffinityTableGroupStmt {
     if_not_exists: _, group_name: _, partitions: _, member_slots: _,
 });

@@ -26,7 +26,4 @@ impl DropPrimaryKey {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf DropPrimaryKey);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

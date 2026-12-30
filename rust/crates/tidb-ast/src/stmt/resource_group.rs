@@ -426,8 +426,6 @@ impl ResourceGroupBackgroundOption {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct CreateResourceGroupStmt { if_not_exists: _, name: _, options });
 crate::visitable!(struct AlterResourceGroupStmt { if_exists: _, name: _, options });
 crate::visitable!(struct DropResourceGroupStmt { if_exists: _, name: _ });
@@ -490,4 +488,3 @@ crate::visitable!(enum ResourceGroupBackgroundOption {
     TaskTypes(_),
     UtilizationLimit(_),
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

@@ -212,8 +212,6 @@ fn push_storage(out: &mut String, separator: &str, storage: &str) {
     out.push('\'');
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf BrieKind);
 crate::visitable!(struct BrieOption { name: _, value });
 
@@ -228,4 +226,3 @@ crate::visitable!(enum BrieOptionValue {
 
 crate::visitable!(leaf BrieOptionLevel);
 crate::visitable!(struct BrieStmt { kind, schemas: _, tables: _, storage: _, job_id: _, options });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

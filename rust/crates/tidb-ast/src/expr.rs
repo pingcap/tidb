@@ -1469,8 +1469,6 @@ pub(crate) fn restore_path_with_context<S: AsRef<str>>(path: &[S], out: &mut Str
     push_name_path(out, visible);
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf SysVarScope);
 
 crate::visitable!(enum Expr {
@@ -1529,4 +1527,3 @@ crate::visitable!(enum Expr {
 
 crate::visitable!(leaf MatchModifier);
 crate::visitable!(leaf GetFormatSelector);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

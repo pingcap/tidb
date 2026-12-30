@@ -30,8 +30,8 @@ use crate::agg_func::AggFunc;
 #[test]
 fn null_decimal_spill_preserves_go_partial_result_payload() {
     use crate::agg_func::BaseAggFunc;
-    use crate::func_first_row::{FirstRow, FirstRowKind};
-    use crate::func_max_min::{MaxMin, MaxMinKind};
+    use crate::func_first_row::FirstRow;
+    use crate::func_max_min::MaxMin;
     use crate::spill_serialize_helper::SerializeHelper;
 
     let base = BaseAggFunc {
@@ -40,11 +40,11 @@ fn null_decimal_spill_preserves_go_partial_result_payload() {
         ret_tp: FieldType::new(FieldTypeCode::NewDecimal),
     };
     let cases: [(Box<dyn AggFunc>, &[u8]); 2] = [
-        (Box::new(FirstRow { base: base.clone(), kind: FirstRowKind::Decimal }), &[1, 1]),
+        (Box::new(FirstRow { base: base.clone(), kind: crate::agg_func::ValueKind::Decimal }), &[1, 1]),
         (Box::new(MaxMin {
             base,
             is_max: true,
-            kind: MaxMinKind::Decimal,
+            kind: crate::agg_func::ValueKind::Decimal,
             collation: tidb_charset::Collation::DEFAULT,
         }), &[1]),
     ];
@@ -119,7 +119,7 @@ fn string_spill_preserves_payload_when_null_or_reset() {
 #[test]
 fn first_row_integer_spill_preserves_null_payload() {
     use crate::agg_func::BaseAggFunc;
-    use crate::func_first_row::{FirstRow, FirstRowKind};
+    use crate::func_first_row::FirstRow;
     use crate::spill_serialize_helper::SerializeHelper;
 
     let function = FirstRow {
@@ -128,7 +128,7 @@ fn first_row_integer_spill_preserves_null_payload() {
             ordinal: 0,
             ret_tp: FieldType::new(FieldTypeCode::LongLong),
         },
-        kind: FirstRowKind::Int,
+        kind: crate::agg_func::ValueKind::Int,
     };
     let fields = [FieldType::new(FieldTypeCode::Blob)];
     let mut spill = Chunk::new_chunk_with_capacity(&fields, 1);

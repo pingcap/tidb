@@ -28,7 +28,4 @@ pub struct AlterIndexVisibility {
     pub visibility: IndexVisibility,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct AlterIndexVisibility { name: _, visibility });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

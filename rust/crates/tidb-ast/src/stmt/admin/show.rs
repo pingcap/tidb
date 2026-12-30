@@ -186,8 +186,6 @@ impl AdminReloadKind {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct AdminShowNextRowIdStmt { table: _ });
 crate::visitable!(struct AdminShowDdlJobsStmt { job_number: _, where_clause });
 
@@ -206,4 +204,3 @@ crate::visitable!(enum AdminShowSlowMode {
 crate::visitable!(leaf AdminShowSlowTopScope);
 crate::visitable!(leaf AdminReloadKind);
 crate::visitable!(leaf AdminBindingControlKind);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

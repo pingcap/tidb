@@ -261,8 +261,6 @@ fn restore_optional_restrict_and_state(
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf MaskingPolicyState);
 crate::visitable!(struct MaskingPolicyRestrictOps(_));
 
@@ -278,7 +276,6 @@ crate::visitable!(enum AlterMaskingPolicyAction {
     ModifyExpression { name: _, expr },
     ModifyRestrict { name: _, restrict_ops },
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS
 
 #[cfg(test)]
 mod source_width_tests {

@@ -61,8 +61,5 @@ fn restore_users(out: &mut String, users: &[UserSpec]) {
     restore_list(out, users.iter(), ", ", |out, user| user.restore_into(out));
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct GrantRoleStmt { roles, users });
 crate::visitable!(struct RevokeRoleStmt { roles, users });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

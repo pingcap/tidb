@@ -242,8 +242,6 @@ impl DropPlacementPolicyStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf PlacementRestoreMode);
 
 crate::visitable!(struct CreatePlacementPolicyStmt {
@@ -268,4 +266,3 @@ crate::visitable!(enum PlacementOption {
     SurvivalPreferences(_),
     Policy(_),
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

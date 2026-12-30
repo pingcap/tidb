@@ -160,10 +160,7 @@ impl SetSessionStatesStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct SetStmt { variables, .. });
 crate::visitable!(struct VariableAssignment { value, .. });
 crate::visitable!(struct SetResourceGroupStmt { name: _ });
 crate::visitable!(struct SetSessionStatesStmt { session_states: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

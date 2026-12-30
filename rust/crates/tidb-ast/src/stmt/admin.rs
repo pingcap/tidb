@@ -490,8 +490,6 @@ pub enum BdrRole {
     Secondary,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum AdminStmt {
     Show(child),
     Grant(child),
@@ -575,4 +573,3 @@ crate::visitable!(enum AdminStmt {
 });
 
 crate::visitable!(leaf BdrRole);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

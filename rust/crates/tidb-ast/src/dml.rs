@@ -554,8 +554,6 @@ impl Assignment {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf tidb_mysql::Priority);
 
 crate::visitable!(struct DistributeTableStmt {
@@ -596,4 +594,3 @@ crate::visitable!(enum DeleteKind {
 });
 
 crate::visitable!(struct Assignment { col: _, value });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

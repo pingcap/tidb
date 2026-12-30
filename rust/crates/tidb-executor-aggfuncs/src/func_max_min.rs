@@ -30,7 +30,7 @@ use tidb_driver_error::ExecError;
 use tidb_mysql::consts::MaxDecimalScale;
 use tidb_serialization as util;
 
-use crate::agg_func::{append_rounded_decimal, deserialize_partial_result_common, deserialize_typed_partial_results, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, MaxMinSlidingWindowAggFunc, PartialResult, PartialResultString, SlidingWindowAggFunc};
+use crate::agg_func::{ValueKind, append_rounded_decimal, deserialize_partial_result_common, deserialize_typed_partial_results, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, MaxMinSlidingWindowAggFunc, PartialResult, PartialResultString, SlidingWindowAggFunc};
 use crate::func_sum::eval_my_decimal;
 use crate::spill_serialize_helper::SerializeHelper;
 
@@ -172,80 +172,21 @@ impl MinMaxDeque {
     }
 }
 
-/// The value type each Go `maxMin4X` holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MaxMinKind {
-    /// Go `maxMin4Int`.
-    Int,
-    /// Go `maxMin4Uint`.
-    Uint,
-    /// Go `maxMin4Float32`.
-    Float32,
-    /// Go `maxMin4Float64`.
-    Float64,
-    /// Go `maxMin4Decimal`.
-    Decimal,
-    /// Go `maxMin4String`.
-    String,
-    /// Go `maxMin4Time`.
-    Time,
-    /// Go `maxMin4Duration`.
-    Duration,
-    /// Go `maxMin4JSON`.
-    JSON,
-    /// Go `maxMin4VectorFloat32`.
-    VectorFloat32,
-    /// Go `maxMin4Enum`.
-    Enum,
-    /// Go `maxMin4Set`.
-    Set,
-}
-
-impl MaxMinKind {
-    fn is_integer(self) -> bool {
-        matches!(self, Self::Int | Self::Uint)
-    }
-
-    /// Go `DefPartialResult4MaxMinXSize`.
-    const fn size(self) -> i64 {
-        match self {
-            Self::Int => DEF_PARTIAL_RESULT_4_MAX_MIN_INT_SIZE,
-            Self::Uint => DEF_PARTIAL_RESULT_4_MAX_MIN_UINT_SIZE,
-            Self::Float32 => DEF_PARTIAL_RESULT_4_MAX_MIN_FLOAT32_SIZE,
-            Self::Float64 => DEF_PARTIAL_RESULT_4_MAX_MIN_FLOAT64_SIZE,
-            Self::Decimal => DEF_PARTIAL_RESULT_4_MAX_MIN_DECIMAL_SIZE,
-            Self::String => DEF_PARTIAL_RESULT_4_MAX_MIN_STRING_SIZE,
-            Self::Time => DEF_PARTIAL_RESULT_4_MAX_MIN_TIME_SIZE,
-            Self::Duration => DEF_PARTIAL_RESULT_4_MAX_MIN_DURATION_SIZE,
-            Self::JSON => DEF_PARTIAL_RESULT_4_MAX_MIN_JSON_SIZE,
-            Self::VectorFloat32 => DEF_PARTIAL_RESULT_4_MAX_MIN_VECTOR_FLOAT32_SIZE,
-            Self::Enum => DEF_PARTIAL_RESULT_4_MAX_MIN_ENUM_SIZE,
-            Self::Set => DEF_PARTIAL_RESULT_4_MAX_MIN_SET_SIZE,
-        }
-    }
-
-    /// The bytes Go counts for a stored variable-size value (`len(val)`,
-    /// `len(val.Value)`, `EstimatedMemUsage()`, `len(val.Name)`).
-    pub(crate) fn value_bytes(self, value: &Datum) -> i64 {
-        match (self, value) {
-            (Self::String, Datum::String(text)) => text.bytes().len() as i64,
-            (Self::String, Datum::Bytes(bytes)) => bytes.len() as i64,
-            (Self::JSON, Datum::Json(json)) => json.value().len() as i64,
-            (Self::VectorFloat32, Datum::VectorFloat32(vector)) => vector.estimated_mem_usage() as i64,
-            (Self::Enum, Datum::Enum(value, _)) => value.name().len() as i64,
-            (Self::Set, Datum::Set(value, _)) => value.name().len() as i64,
-            _ => 0,
-        }
-    }
-
-    /// Go's typed value: a `FLOAT` keeps a `float32`, an unsigned integer
-    /// its `uint64`.
-    pub(crate) fn store(self, value: Datum) -> Datum {
-        match (self, value) {
-            (Self::Float32, Datum::Real(value) | Datum::Float32(value)) => Datum::Float32(value as f32 as f64),
-            (Self::Uint, Datum::Int(value)) => Datum::UInt(value as u64),
-            (_, value) => value,
-        }
+/// Go `DefPartialResult4MaxMinXSize`.
+const fn partial_result_size(kind: ValueKind) -> i64 {
+    match kind {
+        ValueKind::Int => DEF_PARTIAL_RESULT_4_MAX_MIN_INT_SIZE,
+        ValueKind::Uint => DEF_PARTIAL_RESULT_4_MAX_MIN_UINT_SIZE,
+        ValueKind::Float32 => DEF_PARTIAL_RESULT_4_MAX_MIN_FLOAT32_SIZE,
+        ValueKind::Float64 => DEF_PARTIAL_RESULT_4_MAX_MIN_FLOAT64_SIZE,
+        ValueKind::Decimal => DEF_PARTIAL_RESULT_4_MAX_MIN_DECIMAL_SIZE,
+        ValueKind::String => DEF_PARTIAL_RESULT_4_MAX_MIN_STRING_SIZE,
+        ValueKind::Time => DEF_PARTIAL_RESULT_4_MAX_MIN_TIME_SIZE,
+        ValueKind::Duration => DEF_PARTIAL_RESULT_4_MAX_MIN_DURATION_SIZE,
+        ValueKind::JSON => DEF_PARTIAL_RESULT_4_MAX_MIN_JSON_SIZE,
+        ValueKind::VectorFloat32 => DEF_PARTIAL_RESULT_4_MAX_MIN_VECTOR_FLOAT32_SIZE,
+        ValueKind::Enum => DEF_PARTIAL_RESULT_4_MAX_MIN_ENUM_SIZE,
+        ValueKind::Set => DEF_PARTIAL_RESULT_4_MAX_MIN_SET_SIZE,
     }
 }
 
@@ -257,7 +198,7 @@ pub struct MaxMin {
     /// Go `isMax`.
     pub is_max: bool,
     /// Which Go `maxMin4X` this is.
-    pub kind: MaxMinKind,
+    pub kind: ValueKind,
     /// The argument's collation (Go `collator`, and the `CompareString`
     /// collation of `args[0].GetType()`).
     pub collation: Collation,
@@ -289,7 +230,7 @@ impl MaxMin {
     }
 
     fn keep_integer_extreme(&self, state: &mut PartialResult4MaxMinInt, value: i64) {
-        let order = if self.kind == MaxMinKind::Uint {
+        let order = if self.kind == ValueKind::Uint {
             (value as u64).cmp(&(state.val as u64))
         } else {
             value.cmp(&state.val)
@@ -312,39 +253,39 @@ impl MaxMin {
     /// `MAX_COUNT` / `MIN_COUNT` put their count before it).
     pub(crate) fn encode_value(&self, value: Option<&Datum>, buf: &mut Vec<u8>) {
         match (self.kind, value) {
-            (MaxMinKind::Int, Some(Datum::Int(value))) => util::serialize_i64(*value, buf),
-            (MaxMinKind::Int, _) => util::serialize_i64(0, buf),
-            (MaxMinKind::Uint, Some(Datum::UInt(value))) => util::serialize_u64(*value, buf),
-            (MaxMinKind::Uint, _) => util::serialize_u64(0, buf),
-            (MaxMinKind::Float32, Some(Datum::Float32(value) | Datum::Real(value))) => util::serialize_f32(*value as f32, buf),
-            (MaxMinKind::Float32, _) => util::serialize_f32(0.0, buf),
-            (MaxMinKind::Float64, Some(Datum::Real(value) | Datum::Float32(value))) => util::serialize_f64(*value, buf),
-            (MaxMinKind::Float64, _) => util::serialize_f64(0.0, buf),
-            (MaxMinKind::Decimal, Some(Datum::Decimal(value))) => util::serialize_my_decimal(
+            (ValueKind::Int, Some(Datum::Int(value))) => util::serialize_i64(*value, buf),
+            (ValueKind::Int, _) => util::serialize_i64(0, buf),
+            (ValueKind::Uint, Some(Datum::UInt(value))) => util::serialize_u64(*value, buf),
+            (ValueKind::Uint, _) => util::serialize_u64(0, buf),
+            (ValueKind::Float32, Some(Datum::Float32(value) | Datum::Real(value))) => util::serialize_f32(*value as f32, buf),
+            (ValueKind::Float32, _) => util::serialize_f32(0.0, buf),
+            (ValueKind::Float64, Some(Datum::Real(value) | Datum::Float32(value))) => util::serialize_f64(*value, buf),
+            (ValueKind::Float64, _) => util::serialize_f64(0.0, buf),
+            (ValueKind::Decimal, Some(Datum::Decimal(value))) => util::serialize_my_decimal(
                 &value.to_my_decimal(),
                 buf,
             ),
-            (MaxMinKind::Decimal, _) => util::serialize_my_decimal(&MyDecimal::default(), buf),
-            (MaxMinKind::String, Some(Datum::String(text))) => util::serialize_bytes_buffer(text.bytes(), buf),
-            (MaxMinKind::String, Some(Datum::Bytes(bytes))) => util::serialize_bytes_buffer(bytes, buf),
-            (MaxMinKind::String, _) => util::serialize_bytes_buffer(&[], buf),
-            (MaxMinKind::Time, Some(Datum::Time(value))) => util::serialize_time(*value, buf),
-            (MaxMinKind::Time, _) => util::serialize_u64(0, buf),
-            (MaxMinKind::Duration, Some(Datum::Duration(value))) => util::serialize_duration(*value, buf),
-            (MaxMinKind::Duration, _) => util::serialize_duration(Default::default(), buf),
-            (MaxMinKind::JSON, Some(Datum::Json(value))) => util::serialize_binary_json(value, buf),
-            (MaxMinKind::JSON, _) => {
+            (ValueKind::Decimal, _) => util::serialize_my_decimal(&MyDecimal::default(), buf),
+            (ValueKind::String, Some(Datum::String(text))) => util::serialize_bytes_buffer(text.bytes(), buf),
+            (ValueKind::String, Some(Datum::Bytes(bytes))) => util::serialize_bytes_buffer(bytes, buf),
+            (ValueKind::String, _) => util::serialize_bytes_buffer(&[], buf),
+            (ValueKind::Time, Some(Datum::Time(value))) => util::serialize_time(*value, buf),
+            (ValueKind::Time, _) => util::serialize_u64(0, buf),
+            (ValueKind::Duration, Some(Datum::Duration(value))) => util::serialize_duration(*value, buf),
+            (ValueKind::Duration, _) => util::serialize_duration(Default::default(), buf),
+            (ValueKind::JSON, Some(Datum::Json(value))) => util::serialize_binary_json(value, buf),
+            (ValueKind::JSON, _) => {
                 util::serialize_json_type_code(0, buf);
                 util::serialize_bytes_buffer(&[], buf);
             }
-            (MaxMinKind::Enum, Some(Datum::Enum(value, _))) => util::serialize_enum(value, buf),
-            (MaxMinKind::Enum, _) => util::serialize_enum(&Default::default(), buf),
-            (MaxMinKind::Set, Some(Datum::Set(value, _))) => util::serialize_set(value, buf),
-            (MaxMinKind::Set, _) => util::serialize_set(&Default::default(), buf),
+            (ValueKind::Enum, Some(Datum::Enum(value, _))) => util::serialize_enum(value, buf),
+            (ValueKind::Enum, _) => util::serialize_enum(&Default::default(), buf),
+            (ValueKind::Set, Some(Datum::Set(value, _))) => util::serialize_set(value, buf),
+            (ValueKind::Set, _) => util::serialize_set(&Default::default(), buf),
             // Go `serializePartialResult4MaxMinVectorFloat32` (5d6fdbe6f55):
             // the length-prefixed vector, Go's zero vector before a row.
-            (MaxMinKind::VectorFloat32, Some(Datum::VectorFloat32(value))) => util::serialize_vector_float32(value, buf),
-            (MaxMinKind::VectorFloat32, _) => util::serialize_vector_float32(&tidb_datatype::VectorFloat32::default(), buf),
+            (ValueKind::VectorFloat32, Some(Datum::VectorFloat32(value))) => util::serialize_vector_float32(value, buf),
+            (ValueKind::VectorFloat32, _) => util::serialize_vector_float32(&tidb_datatype::VectorFloat32::default(), buf),
         }
     }
 
@@ -361,12 +302,12 @@ impl MaxMin {
     /// The value half of Go's `deserializePartialResult4MaxMinX`.
     pub(crate) fn decode_value(&self, pab: &mut util::Cursor<'_>) -> Datum {
         match self.kind {
-            MaxMinKind::Int => Datum::Int(pab.read_i64()),
-            MaxMinKind::Uint => Datum::UInt(pab.read_u64()),
-            MaxMinKind::Float32 => Datum::Float32(f64::from(pab.read_f32())),
-            MaxMinKind::Float64 => Datum::Real(pab.read_f64()),
-            MaxMinKind::Decimal => Datum::Decimal(Decimal::from_my_decimal(&pab.read_my_decimal())),
-            MaxMinKind::String => {
+            ValueKind::Int => Datum::Int(pab.read_i64()),
+            ValueKind::Uint => Datum::UInt(pab.read_u64()),
+            ValueKind::Float32 => Datum::Float32(f64::from(pab.read_f32())),
+            ValueKind::Float64 => Datum::Real(pab.read_f64()),
+            ValueKind::Decimal => Datum::Decimal(Decimal::from_my_decimal(&pab.read_my_decimal())),
+            ValueKind::String => {
                 let bytes = pab.read_buffer();
                 if bytes.len() <= StringDatum::INLINE_CAPACITY {
                     Datum::String(StringDatum::from_slice(bytes, Collation::DEFAULT))
@@ -374,12 +315,12 @@ impl MaxMin {
                     Datum::new_string_datum(bytes.to_vec())
                 }
             }
-            MaxMinKind::Time => Datum::Time(pab.read_time()),
-            MaxMinKind::Duration => Datum::Duration(pab.read_duration()),
-            MaxMinKind::JSON => Datum::Json(pab.read_binary_json()),
-            MaxMinKind::Enum => Datum::Enum(pab.read_enum(), self.collation),
-            MaxMinKind::Set => Datum::Set(pab.read_set(), self.collation),
-            MaxMinKind::VectorFloat32 => Datum::VectorFloat32(pab.read_vector_float32()),
+            ValueKind::Time => Datum::Time(pab.read_time()),
+            ValueKind::Duration => Datum::Duration(pab.read_duration()),
+            ValueKind::JSON => Datum::Json(pab.read_binary_json()),
+            ValueKind::Enum => Datum::Enum(pab.read_enum(), self.collation),
+            ValueKind::Set => Datum::Set(pab.read_set(), self.collation),
+            ValueKind::VectorFloat32 => Datum::VectorFloat32(pab.read_vector_float32()),
         }
     }
 
@@ -416,7 +357,7 @@ impl MaxMin {
     fn deserialize_datum_partials(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
         deserialize_partial_result_common(src, self.base.ordinal, |helper| {
             let state = helper.read_row(|pab| self.decode(pab))?;
-            Some((Box::new(state), self.kind.size()))
+            Some((Box::new(state), partial_result_size(self.kind)))
         })
     }
 }
@@ -424,18 +365,18 @@ impl MaxMin {
 impl AggFunc for MaxMin {
     fn alloc_partial_result(&self) -> (PartialResult, i64) {
         if self.kind.is_integer() {
-            return (Box::new(PartialResult4MaxMinInt { is_null: true, val: 0 }), self.kind.size());
+            return (Box::new(PartialResult4MaxMinInt { is_null: true, val: 0 }), partial_result_size(self.kind));
         }
-        if self.kind == MaxMinKind::Decimal {
-            return (Box::new(PartialResult4MaxMinDecimal::default()), self.kind.size());
+        if self.kind == ValueKind::Decimal {
+            return (Box::new(PartialResult4MaxMinDecimal::default()), partial_result_size(self.kind));
         }
-        if self.kind == MaxMinKind::String {
+        if self.kind == ValueKind::String {
             return (
                 Box::new(PartialResult4MaxMinString { is_null: true, val: PartialResultString::new() }),
-                self.kind.size(),
+                partial_result_size(self.kind),
             );
         }
-        (Box::new(PartialResult4MaxMin::default()), self.kind.size())
+        (Box::new(PartialResult4MaxMin::default()), partial_result_size(self.kind))
     }
 
     fn reset_partial_result(&self, pr: &mut PartialResult) {
@@ -445,13 +386,13 @@ impl AggFunc for MaxMin {
                 return;
             }
         }
-        if self.kind == MaxMinKind::Decimal {
+        if self.kind == ValueKind::Decimal {
             if let Some(p) = pr.downcast_mut::<PartialResult4MaxMinDecimal>() {
                 p.is_null = true;
                 return;
             }
         }
-        if self.kind == MaxMinKind::String {
+        if self.kind == ValueKind::String {
             if let Some(p) = pr.downcast_mut::<PartialResult4MaxMinString>() {
                 p.is_null = true;
                 return;
@@ -474,7 +415,7 @@ impl AggFunc for MaxMin {
             }
             return Ok(0);
         }
-        if self.kind == MaxMinKind::Decimal {
+        if self.kind == ValueKind::Decimal {
             let p = partial::<PartialResult4MaxMinDecimal>(pr);
             for &row in rows_in_group {
                 let Some(value) = eval_my_decimal(&self.base, sctx, row)? else {
@@ -487,7 +428,7 @@ impl AggFunc for MaxMin {
             }
             return Ok(0);
         }
-        if self.kind == MaxMinKind::String {
+        if self.kind == ValueKind::String {
             let p = partial::<PartialResult4MaxMinString>(pr);
             let mut mem_delta = 0;
             for &row in rows_in_group {
@@ -539,7 +480,7 @@ impl AggFunc for MaxMin {
                 return Ok(0);
             }
         }
-        if self.kind == MaxMinKind::Decimal {
+        if self.kind == ValueKind::Decimal {
             if let Some(source) = src.downcast_ref::<PartialResult4MaxMinDecimal>() {
                 let destination = partial::<PartialResult4MaxMinDecimal>(dst);
                 if !source.is_null
@@ -550,7 +491,7 @@ impl AggFunc for MaxMin {
                 return Ok(0);
             }
         }
-        if self.kind == MaxMinKind::String {
+        if self.kind == ValueKind::String {
             if let Some(source) = src.downcast_ref::<PartialResult4MaxMinString>() {
                 if source.is_null {
                     return Ok(0);
@@ -587,7 +528,7 @@ impl AggFunc for MaxMin {
             if let Some(p) = pr.downcast_ref::<PartialResult4MaxMinInt>() {
                 if p.is_null {
                     chk.append_null(self.base.ordinal);
-                } else if self.kind == MaxMinKind::Uint {
+                } else if self.kind == ValueKind::Uint {
                     chk.append_uint64(self.base.ordinal, p.val as u64);
                 } else {
                     chk.append_int64(self.base.ordinal, p.val);
@@ -595,7 +536,7 @@ impl AggFunc for MaxMin {
                 return Ok(());
             }
         }
-        if self.kind == MaxMinKind::Decimal {
+        if self.kind == ValueKind::Decimal {
             if let Some(p) = pr.downcast_mut::<PartialResult4MaxMinDecimal>() {
                 if p.is_null {
                     chk.append_null(self.base.ordinal);
@@ -604,7 +545,7 @@ impl AggFunc for MaxMin {
                 return append_rounded_decimal(&self.base, &mut p.val, chk);
             }
         }
-        if self.kind == MaxMinKind::String {
+        if self.kind == ValueKind::String {
             if let Some(p) = pr.downcast_ref::<PartialResult4MaxMinString>() {
                 if p.is_null {
                     chk.append_null(self.base.ordinal);
@@ -640,7 +581,7 @@ impl AggFunc for MaxMin {
         if self.kind.is_integer() {
             return self.serialize_integer_partial(partial_result, chk, spill_helper);
         }
-        if self.kind == MaxMinKind::Decimal {
+        if self.kind == ValueKind::Decimal {
             if let Some(p) = partial_result.downcast_ref::<PartialResult4MaxMinDecimal>() {
                 let mut bytes = [0; 1 + MYDECIMAL_STRUCT_SIZE];
                 bytes[0] = u8::from(p.is_null);
@@ -649,7 +590,7 @@ impl AggFunc for MaxMin {
                 return;
             }
         }
-        if self.kind == MaxMinKind::String {
+        if self.kind == ValueKind::String {
             let (is_null, value) = if let Some(p) = partial_result.downcast_ref::<PartialResult4MaxMinString>() {
                 (p.is_null, p.val.as_slice())
             } else {
@@ -667,7 +608,7 @@ impl AggFunc for MaxMin {
             return;
         }
         let p = partial::<PartialResult4MaxMin>(partial_result);
-        if self.kind == MaxMinKind::JSON {
+        if self.kind == ValueKind::JSON {
             let (type_code, value) = match p.val.as_ref() {
                 Some(Datum::Json(value)) => (value.type_code(), value.value()),
                 _ => (0, &[][..]),
@@ -693,19 +634,19 @@ impl AggFunc for MaxMin {
                         val: i64::from_ne_bytes(value),
                     }
                 })?;
-                Some((Box::new(state), self.kind.size()))
+                Some((Box::new(state), partial_result_size(self.kind)))
             });
         }
-        if self.kind == MaxMinKind::Decimal {
+        if self.kind == ValueKind::Decimal {
             return deserialize_partial_result_common(src, self.base.ordinal, |helper| {
                 let state = helper.read_row(|pab| PartialResult4MaxMinDecimal {
                     is_null: pab.read_bool(),
                     val: pab.read_my_decimal(),
                 })?;
-                Some((Box::new(state), self.kind.size()))
+                Some((Box::new(state), partial_result_size(self.kind)))
             });
         }
-        if self.kind == MaxMinKind::String {
+        if self.kind == ValueKind::String {
             return deserialize_typed_partial_results(
                 src,
                 self.base.ordinal,
@@ -733,17 +674,17 @@ pub struct MaxMinSliding {
 impl MaxMinSliding {
     /// Go's sliding types exist for these kinds only.
     #[must_use]
-    pub fn slides(kind: MaxMinKind) -> bool {
+    pub fn slides(kind: ValueKind) -> bool {
         matches!(
             kind,
-            MaxMinKind::Int
-                | MaxMinKind::Uint
-                | MaxMinKind::Float32
-                | MaxMinKind::Float64
-                | MaxMinKind::Decimal
-                | MaxMinKind::String
-                | MaxMinKind::Time
-                | MaxMinKind::Duration
+            ValueKind::Int
+                | ValueKind::Uint
+                | ValueKind::Float32
+                | ValueKind::Float64
+                | ValueKind::Decimal
+                | ValueKind::String
+                | ValueKind::Time
+                | ValueKind::Duration
         )
     }
 
@@ -773,7 +714,7 @@ impl AggFunc for MaxMinSliding {
             deque: Some(MinMaxDeque::new(self.inner.is_max)),
             ..Default::default()
         };
-        (Box::new(pr), self.inner.kind.size() + DEF_MAX_MIN_DEQUE_SIZE)
+        (Box::new(pr), partial_result_size(self.inner.kind) + DEF_MAX_MIN_DEQUE_SIZE)
     }
 
     fn reset_partial_result(&self, pr: &mut PartialResult) {

@@ -1660,8 +1660,6 @@ impl TableConstraint {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct DropIndexStmt { is_hypo: _, if_exists: _, name: _, table: _, online });
 crate::visitable!(struct RenameTableStmt { pairs: _ });
 crate::visitable!(struct DropTableStmt { temporary, if_exists: _, names: _ });
@@ -1754,7 +1752,6 @@ crate::visitable!(enum TableConstraint {
     Check(child),
     ForeignKey(child),
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS
 
 #[cfg(test)]
 mod tests {

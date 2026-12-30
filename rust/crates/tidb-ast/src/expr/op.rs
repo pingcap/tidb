@@ -49,9 +49,6 @@ pub enum IsTarget {
     Unknown,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf WeightStringType);
 crate::visitable!(leaf TrimDirection);
 crate::visitable!(leaf IsTarget);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

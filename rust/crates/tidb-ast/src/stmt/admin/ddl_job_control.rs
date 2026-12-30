@@ -61,8 +61,5 @@ impl AdminDdlJobControlStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf AdminDdlJobControlKind);
 crate::visitable!(struct AdminDdlJobControlStmt { kind, job_ids: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

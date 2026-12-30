@@ -61,8 +61,5 @@ impl AdminAlterDdlJobsStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct AdminAlterDdlJobOption { name: _, value });
 crate::visitable!(struct AdminAlterDdlJobsStmt { job_number: _, options });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

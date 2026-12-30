@@ -310,8 +310,6 @@ impl ColumnType {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum ColumnTypeArg {
     Text(_),
     Bytes(_),
@@ -320,4 +318,3 @@ crate::visitable!(enum ColumnTypeArg {
 crate::visitable!(struct ColumnType {
     name: _, args, unsigned: _, zerofill: _, binary: _, charset: _,
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

@@ -129,8 +129,6 @@ impl FlushStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct FlushStmt { no_write_to_binlog: _, target });
 
 crate::visitable!(enum FlushStmtType {
@@ -145,4 +143,3 @@ crate::visitable!(enum FlushStmtType {
 });
 
 crate::visitable!(leaf FlushLogType);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

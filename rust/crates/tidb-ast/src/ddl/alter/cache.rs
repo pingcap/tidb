@@ -33,7 +33,4 @@ impl AlterTableCacheMode {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf AlterTableCacheMode);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

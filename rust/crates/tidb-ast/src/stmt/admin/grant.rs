@@ -175,8 +175,6 @@ impl GrantLevel {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct RevokeStmt { privileges, object_type, level, users });
 
 crate::visitable!(struct GrantStmt {
@@ -192,7 +190,6 @@ crate::visitable!(enum GrantLevel {
     Database(_),
     Table { database: _, table: _ },
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS
 
 /// ` ON [object type] level` of GRANT and REVOKE.
 fn restore_grant_level(out: &mut String, object_type: Option<ObjectTypeType>, level: &GrantLevel) {

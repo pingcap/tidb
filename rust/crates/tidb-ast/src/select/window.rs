@@ -271,8 +271,6 @@ impl FrameBound {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct WindowSpec { partition_by, order_by, frame });
 crate::visitable!(struct WindowDef { base: _, spec });
 
@@ -291,4 +289,3 @@ crate::visitable!(enum FrameBound {
     Following(child),
     UnboundedFollowing,
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

@@ -37,7 +37,4 @@ impl StatementScope {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf StatementScope);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

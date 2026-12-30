@@ -53,7 +53,4 @@ impl CheckConstraintDefinition {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct CheckConstraintDefinition { name: _, expression, enforced: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

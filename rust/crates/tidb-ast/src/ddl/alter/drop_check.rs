@@ -24,7 +24,4 @@ pub struct DropCheck {
     pub name: String,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct DropCheck { name: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

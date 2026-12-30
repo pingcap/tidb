@@ -65,8 +65,5 @@ impl LoadStatsStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct LoadStatsStmt { path: _ });
 crate::visitable!(struct DropStatsStmt { tables: _, global: _, partitions: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

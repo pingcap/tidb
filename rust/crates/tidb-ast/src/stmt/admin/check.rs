@@ -138,8 +138,6 @@ impl AdminRecoverIndexStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum AdminCheckStmt {
     Table { tables: _ },
     Index { table: _, index: _, handle_ranges },
@@ -149,4 +147,3 @@ crate::visitable!(struct AdminCheckHandleRange { begin: _, end: _ });
 crate::visitable!(struct AdminChecksumStmt { tables: _ });
 crate::visitable!(struct AdminRecoverIndexStmt { table: _, index: _ });
 crate::visitable!(struct CleanupTableLockStmt { tables: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

@@ -800,8 +800,6 @@ fn restore_partition_values(out: &mut String, values: &[PartitionValue]) {
     });
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum AlterPartitionAction {
     Repartition(child),
     SetAttributes { partition: _, attributes: _ },
@@ -858,4 +856,3 @@ crate::visitable!(enum PartitionValue {
     Default,
     MaxValue,
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

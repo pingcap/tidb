@@ -697,8 +697,6 @@ impl HintTable {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct IndexHint { kind, scope, indexes: _ });
 crate::visitable!(leaf IndexHintType);
 crate::visitable!(leaf IndexHintScope);
@@ -726,4 +724,3 @@ crate::visitable!(enum LeadingElement {
     Table(child),
     Group(child),
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

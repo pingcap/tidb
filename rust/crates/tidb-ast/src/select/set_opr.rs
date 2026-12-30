@@ -178,8 +178,6 @@ impl SetOp {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct SetOprStmt { with, is_in_braces: _, terms, order_by, limit });
 crate::visitable!(struct SetOprTerm { op, in_braces: _, body });
 
@@ -193,4 +191,3 @@ crate::visitable!(enum SetOp {
     Except { all: _ },
     Intersect { all: _ },
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

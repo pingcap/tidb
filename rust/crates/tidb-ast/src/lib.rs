@@ -626,8 +626,6 @@ pub enum PrepareSource {
     Var(String),
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum Stmt {
     Query(child),
     Dml(child),
@@ -642,7 +640,6 @@ crate::visitable!(enum PrepareSource {
     Sql(_),
     Var(_),
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS
 
 // Source-package unit-test ports (`pkg/parser/ast` Go tests). Sibling crates
 // register their `tests_<area>` modules the same way. Parser-driven Restore

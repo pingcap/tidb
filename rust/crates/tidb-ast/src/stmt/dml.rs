@@ -151,8 +151,6 @@ impl BatchDmlStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum DmlStmt {
     Insert(child),
     Update(child),
@@ -174,4 +172,3 @@ crate::visitable!(enum BatchDml {
 });
 
 crate::visitable!(struct BatchDmlStmt { shard_column: _, limit: _, dry_run, dml });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

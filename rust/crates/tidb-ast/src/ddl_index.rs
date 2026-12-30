@@ -14,9 +14,7 @@
 //! Source-shaped index metadata shared by TiDB's DDL statement families.
 //!
 //! Go keeps the index class, every [`IndexOptions`] field, and the online DDL
-//! modifiers as typed AST state.  This leaf deliberately introduces that full
-//! vocabulary without yet changing an existing statement envelope: the parser
-//! and executor can switch to one lossless contract atomically.
+//! modifiers as typed AST state.
 
 use crate::{AlgorithmType, IndexType, LockType, PrimaryKeyType, ReferOptionType};
 
@@ -588,8 +586,6 @@ impl ForeignKeyConstraintDefinition {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf IndexKind);
 crate::visitable!(leaf IndexVisibility);
 crate::visitable!(struct IndexOnlineDdl { algorithm, lock });
@@ -618,7 +614,6 @@ crate::visitable!(struct ReferenceDef { table: _, parts, match_type, on_delete, 
 crate::visitable!(struct ForeignKeyConstraintDefinition {
     name: _, if_not_exists: _, parts, reference,
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS
 
 #[cfg(test)]
 mod tests {

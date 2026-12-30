@@ -522,8 +522,6 @@ pub enum JoinType {
     Full,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct TableRef {
     identity: _, name: _, partitions: _, alias: _, as_of, hints, sample,
 });
@@ -543,4 +541,3 @@ crate::visitable!(enum JoinNode {
 });
 
 crate::visitable!(leaf JoinType);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

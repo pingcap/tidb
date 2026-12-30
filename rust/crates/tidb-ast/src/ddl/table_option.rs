@@ -367,8 +367,6 @@ fn push_table_option_name(out: &mut String, keyword: &str, value: &str) {
     out.push_str(&back_quote(value));
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum TableOption {
     Engine(_),
     AutoIncrement(_),
@@ -430,7 +428,6 @@ crate::visitable!(enum TableOption {
     Affinity(_),
     AffinityTableGroup(_),
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS
 
 #[cfg(test)]
 mod tests {

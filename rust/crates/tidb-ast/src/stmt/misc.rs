@@ -337,8 +337,6 @@ impl CalibrateResourceStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct TraceStmt { format: _, trace_plan: _, trace_plan_target: _, statement });
 crate::visitable!(struct ExplainForStmt { format: _, connection_id: _ });
 crate::visitable!(struct BinlogStmt { value: _ });
@@ -389,4 +387,3 @@ crate::visitable!(enum CalibrateResourceOption {
 });
 
 crate::visitable!(struct CalibrateResourceStmt { workload, options });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

@@ -27,7 +27,4 @@ pub struct AlterCheck {
     pub enforced: bool,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct AlterCheck { name: _, enforced: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

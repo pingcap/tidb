@@ -252,8 +252,6 @@ impl AlterRangeStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct CreateSequenceStmt { if_not_exists: _, name: _, options, table_options });
 crate::visitable!(struct AlterSequenceStmt { if_exists: _, name: _, options });
 crate::visitable!(struct DropSequenceStmt { if_exists: _, names: _ });
@@ -275,4 +273,3 @@ crate::visitable!(enum SequenceOption {
 
 crate::visitable!(struct AlterInstanceStmt { no_rollback_on_error: _ });
 crate::visitable!(struct AlterRangeStmt { range_name: _, placement });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

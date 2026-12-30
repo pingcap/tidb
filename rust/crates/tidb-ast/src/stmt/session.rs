@@ -305,8 +305,6 @@ impl SetPasswordStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(enum SessionStmt {
     Use(_),
     Set(child),
@@ -345,4 +343,3 @@ crate::visitable!(enum DefaultRoleSelection {
 
 crate::visitable!(struct SetDefaultRoleStmt { selection, users });
 crate::visitable!(struct SetPasswordStmt { user, password: _, retain_current_password: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

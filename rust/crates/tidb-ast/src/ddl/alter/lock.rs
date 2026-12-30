@@ -50,8 +50,5 @@ pub struct AlterTableLock {
     pub mode: LockType,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf LockType);
 crate::visitable!(struct AlterTableLock { mode });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

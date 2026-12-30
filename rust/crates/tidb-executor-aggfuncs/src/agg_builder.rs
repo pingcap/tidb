@@ -15,7 +15,7 @@
 //! Go `pkg/executor/aggfuncs/builder.go`: the `AggFunc` an aggregate
 //! descriptor runs as, chosen by its name, mode and argument eval type.
 
-use tidb_datatype::{EvalType, FieldType, FieldTypeCode};
+use tidb_datatype::{EvalType, FieldTypeCode};
 use tidb_expr::expression::Expression;
 use tidb_expression_aggregation::AggFuncDesc;
 use tidb_expression_aggregation::AggFunctionMode;
@@ -24,7 +24,8 @@ use tidb_exprctx::Columns;
 
 use crate::agg_func::{AggFunc, BaseAggFunc};
 use crate::func_bitfuncs::{BaseBitAggFunc, BitAndUint64, BitOrUint64, BitXorUint64};
-use crate::func_first_row::{FirstRow, FirstRowKind};
+use crate::agg_func::ValueKind;
+use crate::func_first_row::FirstRow;
 use crate::func_group_concat::{
     BaseGroupConcat4String, GroupConcat, GroupConcatDistinctOrder, GroupConcatOrder,
     GroupConcatOrderBase, GroupOriginalConcatDistinct, GroupPartialConcatDistinct,
@@ -33,7 +34,7 @@ use crate::func_stddevpop::{StdDevPop4Float64, StdDevPopOriginal4DistinctFloat64
 use crate::func_stddevsamp::{StddevSamp4Float64, StddevSampOriginal4DistinctFloat64, StddevSampPartial4DistinctFloat64};
 use crate::func_varpop::{BaseVarPopAggFunc, VarPop4Float64, VarPopOriginal4DistinctFloat64, VarPopPartial4DistinctFloat64};
 use crate::func_varsamp::{VarSamp4Float64, VarSampOriginal4DistinctFloat64, VarSampPartial4DistinctFloat64};
-use crate::func_max_min::{MaxMin, MaxMinKind};
+use crate::func_max_min::MaxMin;
 use crate::func_avg::{
     AvgOriginal4Decimal, AvgOriginal4DistinctDecimal, AvgOriginal4DistinctFloat64,
     AvgOriginal4Float64, AvgOriginal4Float64HighPrecision, AvgPartial4Decimal,
@@ -285,62 +286,15 @@ fn build_avg(ctx: &dyn Columns, agg_func_desc: &AggFuncDesc, ordinal: usize) -> 
 
 /// Go `buildFirstRow`.
 fn build_first_row(agg_func_desc: &AggFuncDesc, ordinal: usize) -> Option<Box<dyn AggFunc>> {
-    let base = base_agg_func(agg_func_desc, ordinal);
-    let field_type = &agg_func_desc.base.ret_type;
-    let mut eval_type = field_type.eval_type();
-    if field_type.code() == FieldTypeCode::Bit {
-        eval_type = EvalType::String;
-    }
     if agg_func_desc.mode == AggFunctionMode::Dedup {
         return None;
     }
-    let kind = match field_type.code() {
-        FieldTypeCode::Enum => FirstRowKind::Enum,
-        FieldTypeCode::Set => FirstRowKind::Set,
-        _ => match eval_type {
-            EvalType::Int => FirstRowKind::Int,
-            EvalType::Real => match field_type.code() {
-                FieldTypeCode::Float => FirstRowKind::Float32,
-                FieldTypeCode::Double => FirstRowKind::Float64,
-                _ => return None,
-            },
-            EvalType::Decimal => FirstRowKind::Decimal,
-            EvalType::Datetime | EvalType::Timestamp => FirstRowKind::Time,
-            EvalType::Duration => FirstRowKind::Duration,
-            EvalType::String => FirstRowKind::String,
-            EvalType::Json => FirstRowKind::JSON,
-            EvalType::VectorFloat32 => FirstRowKind::VectorFloat32,
-            #[allow(unreachable_patterns)]
-            _ => return None,
-        },
+    let base = base_agg_func(agg_func_desc, ordinal);
+    let kind = match ValueKind::of(&agg_func_desc.base.ret_type)? {
+        ValueKind::Uint => ValueKind::Int,
+        kind => kind,
     };
     Some(Box::new(FirstRow { base, kind }))
-}
-
-/// The type a MAX or MIN over `field_type` compares by: `buildMaxMin` and
-/// `buildMaxMinCount`'s type switch.
-fn max_min_kind(field_type: &FieldType) -> Option<MaxMinKind> {
-    let eval_type = match field_type.code() {
-        FieldTypeCode::Enum => return Some(MaxMinKind::Enum),
-        FieldTypeCode::Set => return Some(MaxMinKind::Set),
-        FieldTypeCode::Bit => EvalType::String,
-        _ => field_type.eval_type(),
-    };
-    Some(match eval_type {
-        EvalType::Int if field_type.is_unsigned() => MaxMinKind::Uint,
-        EvalType::Int => MaxMinKind::Int,
-        EvalType::Real => match field_type.code() {
-            FieldTypeCode::Float => MaxMinKind::Float32,
-            FieldTypeCode::Double => MaxMinKind::Float64,
-            _ => return None,
-        },
-        EvalType::Decimal => MaxMinKind::Decimal,
-        EvalType::String => MaxMinKind::String,
-        EvalType::Datetime | EvalType::Timestamp => MaxMinKind::Time,
-        EvalType::Duration => MaxMinKind::Duration,
-        EvalType::Json => MaxMinKind::JSON,
-        EvalType::VectorFloat32 => MaxMinKind::VectorFloat32,
-    })
 }
 
 /// Go master `buildMaxMinCount`: typed by the ARGUMENT (the result is a
@@ -360,7 +314,7 @@ fn build_max_min_count_func(agg_func_desc: &AggFuncDesc, ordinal: usize, is_max:
         .then_some(if is_max { "max_count" } else { "min_count" });
     let base = base_agg_func(agg_func_desc, ordinal);
     let field_type = base.args.first()?.static_type()?;
-    let kind = max_min_kind(field_type)?;
+    let kind = ValueKind::of(field_type)?;
     // Go `collate.GetCollator(argTp.GetCollate())`.
     let collation =
         tidb_charset::Collation::from_name(field_type.collation_name()).unwrap_or(tidb_charset::Collation::DEFAULT);
@@ -382,10 +336,10 @@ fn build_max_min_func(agg_func_desc: &AggFuncDesc, ordinal: usize, is_max: bool)
     }
     let base = base_agg_func(agg_func_desc, ordinal);
     let field_type = &agg_func_desc.base.ret_type;
-    let kind = max_min_kind(field_type)?;
+    let kind = ValueKind::of(field_type)?;
     // Go: a string compares under `args[0].GetType().GetCollate()`, an enum
     // or set under `collate.GetCollator(RetTp.GetCollate())`.
-    let collation = if kind == MaxMinKind::String {
+    let collation = if kind == ValueKind::String {
         crate::aggfuncs::expr_collation(&base.args[0])
     } else {
         tidb_charset::Collation::from_name(field_type.collation_name()).unwrap_or(tidb_charset::Collation::DEFAULT)

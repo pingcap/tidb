@@ -30,7 +30,4 @@ pub struct AlterColumnDefault {
     pub default_value: Option<Expr>,
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct AlterColumnDefault { name: _, default_value });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

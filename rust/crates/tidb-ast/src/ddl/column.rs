@@ -453,8 +453,6 @@ fn restore_column_default_expression(expression: &Expr, out: &mut String) {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct ColumnDef { qualifier: _, name: _, ty, options });
 
 crate::visitable!(enum ColumnOption {
@@ -488,4 +486,3 @@ crate::visitable!(enum InlineKeyKind {
 });
 
 crate::visitable!(struct InlineKeyOption { kind, global: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

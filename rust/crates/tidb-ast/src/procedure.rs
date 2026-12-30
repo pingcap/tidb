@@ -416,8 +416,6 @@ impl DropProcedureStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(leaf ProcedureParameterMode);
 crate::visitable!(struct ProcedureParameter { mode, name: _, ty });
 crate::visitable!(leaf ProcedureHandlerAction);
@@ -455,4 +453,3 @@ crate::visitable!(enum ProcedureStatement {
 
 crate::visitable!(struct CreateProcedureStmt { if_not_exists: _, name: _, parameters, body });
 crate::visitable!(struct DropProcedureStmt { if_exists: _, name: _ });
-// END GENERATED AST VISITOR IMPLEMENTATIONS

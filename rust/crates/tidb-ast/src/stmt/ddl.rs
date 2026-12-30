@@ -562,8 +562,6 @@ impl DdlStmt {
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct RenameUserPair { old_user, new_user });
 crate::visitable!(struct FlashbackDatabaseStmt { name: _, new_name: _ });
 crate::visitable!(struct RecoverTableStmt { job_id: _, table: _, job_num: _ });
@@ -626,7 +624,6 @@ crate::visitable!(enum DdlStmt {
     RepairTable(child),
     CleanupTableLock(child),
 });
-// END GENERATED AST VISITOR IMPLEMENTATIONS
 
 #[cfg(test)]
 mod tests {
