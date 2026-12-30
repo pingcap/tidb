@@ -29,9 +29,7 @@
 //! corpus. Those Go tests therefore carry per-test gap rows below.
 
 use tidb_goruntime::GoString;
-use tidb_password_validation::{
-    validate_password, GlobalVarAccessor, PasswordUser, PwdError,
-};
+use tidb_password_validation::{validate_password, PasswordUser, PwdError};
 use tidb_vardef::sysvar::{
     VALIDATE_PASSWORD_CHECK_USER_NAME, VALIDATE_PASSWORD_DICTIONARY, VALIDATE_PASSWORD_ENABLE,
     VALIDATE_PASSWORD_LENGTH, VALIDATE_PASSWORD_MIXED_CASE_COUNT, VALIDATE_PASSWORD_NUMBER_COUNT,
@@ -51,12 +49,8 @@ impl Vars {
         self.values.insert(name.to_owned(), value.to_owned());
         self
     }
-}
 
-impl GlobalVarAccessor for Vars {
-    type Error = std::convert::Infallible;
-
-    fn get_global_sys_var(&self, name: &str) -> Result<String, Self::Error> {
+    fn get(&self, name: &str) -> Result<String, std::convert::Infallible> {
         Ok(self.values.get(name).cloned().unwrap_or_default())
     }
 }
@@ -79,7 +73,7 @@ fn check_as_root(vars: &Vars, password: &str) -> Result<(), String> {
         username: "root".into(),
         auth_username: "".into(),
     };
-    validate_password(&GoString::from(password), Some(&user), vars)
+    validate_password(&GoString::from(password), Some(&user), &|name| vars.get(name))
         .map_err(|error| err_text(&error))
 }
 
@@ -187,6 +181,6 @@ fn validate_password_policy_matrix_over_the_shared_validator() {
         username: "".into(),
         auth_username: "".into(),
     };
-    let empty_user = validate_password(&GoString::from(""), Some(&empty_user), &zeroed);
+    let empty_user = validate_password(&GoString::from(""), Some(&empty_user), &|name| zeroed.get(name));
     assert!(empty_user.is_ok(), "empty user name skips the name check");
 }

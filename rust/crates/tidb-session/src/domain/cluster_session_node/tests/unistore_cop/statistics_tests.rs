@@ -2494,6 +2494,7 @@ fn a_reanalyze_keeps_a_dropped_index_histogram_as_go() {
 #[test]
 fn analyze_results_save_stats_meta_as_go() {
     use tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats;
+    use tidb_stats::analyze::{AnalyzeTableID, NON_PARTITION_TABLE_ID};
     use tidb_stats_handle_storage::save::{save_analyze_result_to_storage, AnalyzeResults, STATS_VERSION_2};
 
     let (stack, _users) = cop_backed_stack();
@@ -2514,8 +2515,8 @@ fn analyze_results_save_stats_meta_as_go() {
                 stats_ver = save_analyze_result_to_storage(
                     sctx,
                     &AnalyzeResults {
-                        stats: &stats,
-                        is_partition: false,
+                        table_id: AnalyzeTableID { table_id, partition_id: NON_PARTITION_TABLE_ID },
+                        stats: stats.clone(),
                         base_count,
                         base_modify_count: 0,
                         stats_ver: STATS_VERSION_2,

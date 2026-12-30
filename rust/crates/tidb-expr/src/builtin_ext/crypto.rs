@@ -445,15 +445,9 @@ pub(crate) fn sql_decode(data: &Datum, password: &Datum) -> Result<Datum, EvalEr
     )))
 }
 
-/// Go `SessionVars.GlobalVarsAccessor`.
-pub(crate) struct EvalGlobalVars<'a>(pub(crate) &'a dyn tidb_expropt::SessionVars);
-
-impl tidb_password_validation::GlobalVarAccessor for EvalGlobalVars<'_> {
-    type Error = EvalError;
-
-    fn get_global_sys_var(&self, name: &str) -> Result<String, Self::Error> {
-        self.0.get_global_sys_var(name).map_err(crate::builtin_ext::misc::opt_prop_error)
-    }
+/// Go `globalVars.GetGlobalSysVar(name)` over the session's variables.
+fn get_global_sys_var(vars: &dyn tidb_expropt::SessionVars, name: &str) -> Result<String, EvalError> {
+    vars.get_global_sys_var(name).map_err(crate::builtin_ext::misc::opt_prop_error)
 }
 
 fn password_eval_error(error: tidb_password_validation::PwdError<EvalError>) -> EvalError {
@@ -481,11 +475,10 @@ pub(crate) fn validate_password_strength(value: &Datum, ctx: &dyn Columns) -> Re
     if tidb_goruntime::GoString::from_bytes(password).to_utf8_lossy_go().chars().count() < 4 {
         return Ok(Datum::Int(0));
     }
-    let globals = EvalGlobalVars(&*vars);
-    if !password_validation_enabled(&globals)? {
+    if !password_validation_enabled(&*vars)? {
         return Ok(Datum::Int(0));
     }
-    validate_password_strength_with_user(value, &globals, user.as_ref())
+    validate_password_strength_with_user(value, &*vars, user.as_ref())
 }
 
 /// Go `builtinValidatePasswordStrengthSig.CurrentUser`: one identity per batch.
@@ -503,8 +496,8 @@ pub(crate) fn password_validation_user(
 }
 
 /// Go `variable.TiDBOptOn(globalVars.GetGlobalSysVar(ValidatePasswordEnable))`.
-pub(crate) fn password_validation_enabled(globals: &EvalGlobalVars<'_>) -> Result<bool, EvalError> {
-    let value = tidb_password_validation::GlobalVarAccessor::get_global_sys_var(globals, "validate_password.enable")?;
+pub(crate) fn password_validation_enabled(vars: &dyn tidb_expropt::SessionVars) -> Result<bool, EvalError> {
+    let value = get_global_sys_var(vars, "validate_password.enable")?;
     Ok(value.eq_ignore_ascii_case("ON") || value == "1")
 }
 
@@ -512,12 +505,13 @@ pub(crate) fn password_validation_enabled(globals: &EvalGlobalVars<'_>) -> Resul
 /// password `value` (a NULL is NULL), with no length shortcut.
 pub(crate) fn validate_password_strength_with_user(
     value: &Datum,
-    globals: &EvalGlobalVars<'_>,
+    vars: &dyn tidb_expropt::SessionVars,
     user: Option<&tidb_password_validation::PasswordUser>,
 ) -> Result<Datum, EvalError> {
     use tidb_password_validation as password_validation;
     let Some(password) = coerce_str_bytes(value)? else { return Ok(Datum::Null); };
     let password = tidb_goruntime::GoString::from_bytes(password);
+    let globals = &|name: &str| get_global_sys_var(vars, name);
     let warning =
         password_validation::validate_user_name_in_password(&password, user, globals)
             .map_err(password_eval_error)?;

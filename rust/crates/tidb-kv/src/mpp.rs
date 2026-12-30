@@ -162,10 +162,10 @@ impl<L: MppTaskLocation> MppTask<L> {
     }
 }
 
-/// MPP task lifecycle state.
+/// Go `MppTaskStates`: the lifecycle state of one task.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
-pub enum MppTaskState {
+pub enum MppTaskStates {
     /// Ready for dispatch.
     #[default]
     Ready = 0,
@@ -175,47 +175,6 @@ pub enum MppTaskState {
     Cancelled,
     /// Finished.
     Done,
-}
-
-/// One MPP task dispatch request.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MppDispatchRequest {
-    /// Encoded DAG request.
-    pub data: Vec<u8>,
-    /// TiFlash task location.
-    pub meta: MppTaskMeta,
-    /// Root-task marker.
-    pub root: bool,
-    /// Connection timeout.
-    pub timeout: u64,
-    /// Schema version.
-    pub schema_version: i64,
-    /// Start timestamp.
-    pub start_ts: u64,
-    /// Query identity.
-    pub query_id: MppQueryId,
-    /// Gather operator ID.
-    pub gather_id: u64,
-    /// Task ID.
-    pub id: i64,
-    /// MPP version.
-    pub version: MppVersion,
-    /// Coordinator address.
-    pub coordinator_address: String,
-    /// Execution-summary marker.
-    pub report_execution_summary: bool,
-    /// Current lifecycle state.
-    pub state: MppTaskState,
-    /// Resource-group name.
-    pub resource_group_name: String,
-    /// Connection ID.
-    pub connection_id: u64,
-    /// Connection alias.
-    pub connection_alias: String,
-    /// SQL digest.
-    pub sql_digest: String,
-    /// Plan digest.
-    pub plan_digest: String,
 }
 
 /// Go `kv.CancelMPPTasksParam`: the stores running a gather's tasks and the
@@ -370,42 +329,6 @@ pub trait MppClient: std::fmt::Debug + Send + Sync {
     /// Go `GetMPPStoreCount`: the number of TiFlash stores, or the error
     /// that kept it from being read.
     fn get_mpp_store_count(&self) -> Result<usize, String>;
-}
-
-/// MPP execution coordinator contract.
-pub trait MppCoordinator {
-    /// Request context type.
-    type Context;
-    /// Error type.
-    type Error;
-    /// Initial response type.
-    type Response;
-    /// Incremental result type.
-    type ResultSubset;
-
-    /// Builds and executes all tasks for a physical MPP plan.
-    fn execute(
-        &mut self,
-        context: &Self::Context,
-    ) -> Result<(Self::Response, Vec<KeyRange>), Self::Error>;
-
-    /// Returns the next result subset.
-    fn next(&mut self, context: &Self::Context) -> Result<Option<Self::ResultSubset>, Self::Error>;
-
-    /// Reports TiFlash task execution status.
-    fn report_status(
-        &mut self,
-        request: tidb_proto::MppReportTaskStatusRequest,
-    ) -> Result<(), Self::Error>;
-
-    /// Closes and releases resources.
-    fn close(&mut self) -> Result<(), Self::Error>;
-
-    /// Returns whether the coordinator is closed.
-    fn is_closed(&self) -> bool;
-
-    /// Returns the number of nodes participating in computation.
-    fn node_count(&self) -> usize;
 }
 
 /// MPP task-allocation request.

@@ -100,8 +100,7 @@ pub(super) fn eval(
         let buffer = vec_eval::argument(&function.args[0], EvalType::String, ctx, input)?;
         result.resize_int64(input.num_rows(), false);
         result.merge_nulls(&[&buffer]);
-        let globals = crypto::EvalGlobalVars(&*vars);
-        let enabled = crypto::password_validation_enabled(&globals)?;
+        let enabled = crypto::password_validation_enabled(&*vars)?;
         for row in 0..input.num_rows() {
             if result.is_null(row) {
                 continue;
@@ -114,7 +113,7 @@ pub(super) fn eval(
                         EvalType::String,
                         function.args[0].static_type(),
                     ),
-                    &globals,
+                    &*vars,
                     user.as_ref(),
                 )?
             } else {

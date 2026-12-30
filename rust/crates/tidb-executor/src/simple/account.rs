@@ -24,22 +24,12 @@ use std::sync::Arc;
 use crate::simple::account_tables::sql_str;
 
 use tidb_datatype::Datum;
-use tidb_variable::{SessionVars, VarError};
+use tidb_variable::VarError;
 
 use crate::DriverError;
 use tidb_privilege::PrivilegeTypeExt;
 use tidb_hack::GoCaseCompare;
-use tidb_password_validation::{self as password_validation, GlobalVarAccessor, PasswordUser, PwdError};
-
-struct SessionPasswordGlobals<'a>(&'a SessionVars);
-
-impl GlobalVarAccessor for SessionPasswordGlobals<'_> {
-    type Error = VarError;
-
-    fn get_global_sys_var(&self, name: &str) -> Result<String, Self::Error> {
-        self.0.get_global(name)
-    }
-}
+use tidb_password_validation::{self as password_validation, PasswordUser, PwdError};
 
 fn password_validation_error(error: PwdError<VarError>) -> DriverError {
     match error {
@@ -445,19 +435,19 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// Go `pwdValidator.ValidatePassword` when `validate_password.enable`
     /// is on; a no-op otherwise.
     fn validate_password_if_enabled(&self, password: &str) -> Result<(), DriverError> {
-        let globals = SessionPasswordGlobals(self.session_vars());
-        let enabled = globals
-            .get_global_sys_var("validate_password.enable")
+        let vars = self.session_vars();
+        let enabled = vars
+            .get_global("validate_password.enable")
             .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
         if !enabled {
             return Ok(());
         }
-        let user = self.session_vars().user.as_deref().map(|user| PasswordUser {
+        let user = vars.user.as_deref().map(|user| PasswordUser {
             auth_username: user.auth_username.as_str().into(),
             username: user.username.as_str().into(),
         });
         let password = tidb_goruntime::GoString::from(password);
-        password_validation::validate_password(&password, user.as_ref(), &globals)
+        password_validation::validate_password(&password, user.as_ref(), &|name| vars.get_global(name))
             .map_err(password_validation_error)
     }
 

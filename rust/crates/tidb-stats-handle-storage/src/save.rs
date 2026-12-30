@@ -24,19 +24,20 @@ use tidb_stats_handle_util::{exec_rows, get_start_ts, StatsSessionContext};
 use crate::cluster_stats_load::{ClusterStatsItem, ClusterTableStats};
 use crate::cluster_stats_write::{convert_bound_to_blob, save_stats_item_sql, LastAnalyzedAt};
 use tidb_model::ColumnInfo;
+use tidb_stats::analyze::AnalyzeTableID;
 use tidb_model::table_info::TableInfo;
 
 /// Go `statistics.Version2`.
 pub const STATS_VERSION_2: i64 = tidb_stats::table_statistics::VERSION2;
 
-/// Go `statistics.AnalyzeResults`, as this tier's analyzer produces it.
-pub struct AnalyzeResults<'a> {
-    /// Go `TableID.GetStatisticsID()`, `Snapshot`, `Count`, and every
-    /// histogram of `Ars` (columns, then indexes).
-    pub stats: &'a ClusterTableStats,
-    /// Go `TableID.IsPartitionTable()`: a partition keeps its FM sketches
-    /// for the global-stats merge.
-    pub is_partition: bool,
+/// Go `statistics.AnalyzeResults`; its `Err` and `Job` stay with the task
+/// that analyzed.
+pub struct AnalyzeResults {
+    /// Go `TableID`.
+    pub table_id: AnalyzeTableID,
+    /// Go `Snapshot`, `Count`, and every histogram of `Ars` (columns, then
+    /// indexes).
+    pub stats: ClusterTableStats,
     /// Go `BaseCount`.
     pub base_count: i64,
     /// Go `BaseModifyCnt`.
@@ -59,12 +60,13 @@ fn exec<C: StatsSessionContext + ?Sized>(
 /// start TS when `mysql.stats_meta` took this result's version, else 0.
 pub fn save_analyze_result_to_storage<C: StatsSessionContext + ?Sized>(
     sctx: &C,
-    results: &AnalyzeResults<'_>,
+    results: &AnalyzeResults,
     analyze_snapshot: bool,
 ) -> Result<u64, SqlExecError> {
-    let stats = results.stats;
-    let need_dump_fms = results.is_partition;
-    let table_id = stats.table_id;
+    let stats = &results.stats;
+    // A partition keeps its FM sketches for the global-stats merge.
+    let need_dump_fms = results.table_id.is_partition_table();
+    let table_id = results.table_id.get_statistics_id();
     let version = get_start_ts(sctx)?;
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/storage/saveAnalyzeResultToStorageErr")
         .is_some_and(|value| value.bool())

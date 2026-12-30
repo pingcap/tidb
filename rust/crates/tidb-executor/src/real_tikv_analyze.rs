@@ -37,7 +37,7 @@ use tidb_stats::analyze::AnalyzeOptions;
 use tidb_planner::plan_builder::analyze::{
     Analyze, AnalyzeColumnsTask, AnalyzeIndexTask, AnalyzeOptionType, AnalyzeOpts, AnalyzeResets, AnalyzeTableID,
 };
-use tidb_stats_handle_storage::save::{AnalyzeResults as AnalyzeResults_, STATS_VERSION_2};
+use tidb_stats_handle_storage::save::{AnalyzeResults, STATS_VERSION_2};
 use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
 use tidb_terror::MysqlError;
 use tidb_sqlescape::SqlArg;
@@ -654,18 +654,12 @@ struct AnalyzeTask<'a> {
     snapshot: u64,
 }
 
-/// Go `statistics.AnalyzeResults`, from a worker to the savers.
-pub(crate) struct AnalyzeResults {
-    pub(crate) table_id: AnalyzeTableID,
+/// One task's outcome, from its worker to the handler: Go
+/// `statistics.AnalyzeResults` with the `Job` and `Err` it carries.
+pub(crate) struct TaskResults {
     /// The task, whose job this is (Go `Job`).
     task: usize,
-    /// Go `Err`.
-    err: Option<ClusterAnalyzeError>,
-    stats: Option<tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats>,
-    base_count: i64,
-    base_modify_count: i64,
-    /// Go `ForMVIndexOrGlobalIndex`: an index task's results.
-    for_mv_index_or_global_index: bool,
+    results: Result<AnalyzeResults, ClusterAnalyzeError>,
 }
 
 /// What one ANALYZE statement's executor leaves for its session.
@@ -778,13 +772,13 @@ fn interrupted() -> ClusterAnalyzeError {
 /// because `results_tx` was closed or because `err_exit_rx` closed on abort),
 /// so the caller finishes the analyze job as failed.
 fn send_or_finish_analyze_result(
-    results_tx: &tidb_goruntime::chan::Sender<AnalyzeResults>,
+    results_tx: &tidb_goruntime::chan::Sender<TaskResults>,
     err_exit_rx: &tidb_goruntime::chan::Receiver<()>,
     killer: &SqlKiller,
-    result: AnalyzeResults,
+    result: TaskResults,
 ) -> Option<(usize, String)> {
     let task = result.task;
-    let failure = result.err.as_ref().map_or_else(
+    let failure = result.results.as_ref().err().map_or_else(
         || {
             killer
                 .handle_signal()
@@ -943,7 +937,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
     ) -> Result<std::collections::BTreeMap<(i64, i64), GlobalStatsInfo>, ClusterAnalyzeError> {
         let build_stats_concurrency = session.build_stats_concurrency.clamp(1, self.tasks.len());
         let (task_tx, task_rx) = tidb_goruntime::chan::bounded::<usize>(build_stats_concurrency);
-        let (results_tx, results_rx) = tidb_goruntime::chan::bounded::<AnalyzeResults>(1);
+        let (results_tx, results_rx) = tidb_goruntime::chan::bounded::<TaskResults>(1);
         // Go `errExitCh`: dropping the sender closes it.
         let (err_exit_tx, err_exit_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let err_exit_tx = Mutex::new(Some(err_exit_tx));
@@ -1023,7 +1017,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
     fn analyze_worker(
         &self,
         task_rx: &tidb_goruntime::chan::Receiver<usize>,
-        results_tx: &tidb_goruntime::chan::Sender<AnalyzeResults>,
+        results_tx: &tidb_goruntime::chan::Sender<TaskResults>,
         err_exit_rx: &tidb_goruntime::chan::Receiver<()>,
         taken: &[std::sync::atomic::AtomicBool],
     ) {
@@ -1049,19 +1043,8 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             let (result, exit) = match outcome {
                 Ok(result) => (result, false),
                 Err(panic) => {
-                    let table_id = self.tasks[task].table_id;
-                    (
-                        AnalyzeResults {
-                            table_id,
-                            task,
-                            err: Some(ClusterAnalyzeError::Other(panic.rendered_message().to_owned())),
-                            stats: None,
-                            base_count: 0,
-                            base_modify_count: 0,
-                            for_mv_index_or_global_index: false,
-                        },
-                        true,
-                    )
+                    let results = Err(ClusterAnalyzeError::Other(panic.rendered_message().to_owned()));
+                    (TaskResults { task, results }, true)
                 }
             };
             if exit {
@@ -1076,9 +1059,9 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
     /// take finishes its job here.
     fn try_send_analyze_result(
         &self,
-        results_tx: &tidb_goruntime::chan::Sender<AnalyzeResults>,
+        results_tx: &tidb_goruntime::chan::Sender<TaskResults>,
         err_exit_rx: &tidb_goruntime::chan::Receiver<()>,
-        result: AnalyzeResults,
+        result: TaskResults,
     ) {
         if let Some((task, failure)) = send_or_finish_analyze_result(results_tx, err_exit_rx, self.killer, result) {
             self.finish(task, Some(&failure));
@@ -1089,9 +1072,9 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
     /// an aborted statement no longer waits for.
     fn send_panicked_worker_result(
         &self,
-        results_tx: &tidb_goruntime::chan::Sender<AnalyzeResults>,
+        results_tx: &tidb_goruntime::chan::Sender<TaskResults>,
         err_exit_rx: &tidb_goruntime::chan::Receiver<()>,
-        result: AnalyzeResults,
+        result: TaskResults,
     ) {
         if let Some((task, failure)) = send_or_finish_analyze_result(results_tx, err_exit_rx, self.killer, result) {
             tidb_stats_handle_logutil::stats_err_verbose_logger().warn(
@@ -1108,7 +1091,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         build_stats_concurrency: usize,
         session: &AnalyzeStatement,
         global_stats_map: &mut std::collections::BTreeMap<(i64, i64), GlobalStatsInfo>,
-        results_rx: &tidb_goruntime::chan::Receiver<AnalyzeResults>,
+        results_rx: &tidb_goruntime::chan::Receiver<TaskResults>,
     ) -> Result<(), ClusterAnalyzeError> {
         // The concurrency of saving partition-level stats does not exceed the
         // number of tasks.
@@ -1146,9 +1129,9 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         save_stats_concurrency: usize,
         session: &AnalyzeStatement,
         global_stats_map: &mut std::collections::BTreeMap<(i64, i64), GlobalStatsInfo>,
-        results_rx: &tidb_goruntime::chan::Receiver<AnalyzeResults>,
+        results_rx: &tidb_goruntime::chan::Receiver<TaskResults>,
     ) -> Result<(), ClusterAnalyzeError> {
-        let (save_tx, save_rx) = tidb_goruntime::chan::bounded::<AnalyzeResults>(save_stats_concurrency);
+        let (save_tx, save_rx) = tidb_goruntime::chan::bounded::<(usize, AnalyzeResults)>(save_stats_concurrency);
         let (err_tx, err_rx) = tidb_goruntime::chan::bounded::<String>(save_stats_concurrency);
         let analyze_snapshot = session.analyze_snapshot;
         let need_global_stats = session.dynamic_partition_prune;
@@ -1158,8 +1141,8 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     let worker = crate::analyze_worker::AnalyzeSaveStatsWorker::new(save_rx.clone(), err_tx.clone(), self.killer);
                     scope.spawn(tidb_cpuprofile::labels::inherit(move || {
                         worker.run(
-                            |results: &AnalyzeResults| self.save_analyze_result_to_storage(results, analyze_snapshot),
-                            |results: &AnalyzeResults, failure| self.finish(results.task, failure),
+                            |(_, results)| self.save_analyze_result_to_storage(results, analyze_snapshot),
+                            |(task, _), failure| self.finish(*task, failure),
                         );
                     }))
                 })
@@ -1174,24 +1157,27 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     drop(save_tx);
                     return Err(ClusterAnalyzeError::Killed(error.to_sql_error()));
                 }
-                let Ok(mut results) = results_rx.recv() else {
+                let Ok(TaskResults { task, results }) = results_rx.recv() else {
                     break;
                 };
-                if let Some(error) = results.err.take() {
-                    if !crate::analyze::panic_recovery::is_analyze_worker_panic(&error.to_string()) {
-                        tidb_stats_handle_logutil::stats_err_verbose_logger().error(
-                            "receive error when saving analyze results",
-                            &[tidb_logutil::zap_error(&error)],
-                        );
+                let results = match results {
+                    Ok(results) => results,
+                    Err(error) => {
+                        if !crate::analyze::panic_recovery::is_analyze_worker_panic(&error.to_string()) {
+                            tidb_stats_handle_logutil::stats_err_verbose_logger().error(
+                                "receive error when saving analyze results",
+                                &[tidb_logutil::zap_error(&error)],
+                            );
+                        }
+                        self.finish(task, Some(&error.to_string()));
+                        err = Some(error);
+                        continue;
                     }
-                    self.finish(results.task, Some(&error.to_string()));
-                    err = Some(error);
-                    continue;
-                }
+                };
                 handle_global_stats(need_global_stats, global_stats_map, &results);
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults", &mut ());
-                if let Err(tidb_goruntime::chan::SendError(results)) = save_tx.send(results) {
-                    self.finish(results.task, Some(&interrupted().to_string()));
+                if save_tx.send((task, results)).is_err() {
+                    self.finish(task, Some(&interrupted().to_string()));
                 }
             }
             drop(save_tx);
@@ -1210,55 +1196,28 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
 
     /// Go `statsHandle.SaveAnalyzeResultToStorage`.
     fn save_analyze_result_to_storage(&self, results: &AnalyzeResults, analyze_snapshot: bool) -> Result<(), String> {
-        let Some(stats) = &results.stats else {
-            return Ok(());
-        };
-        stats_read_writer::save_analyze_result_to_storage(
-            self.stats_pool,
-            self.stats_lease,
-            &AnalyzeResults_ {
-                stats,
-                is_partition: results.table_id.is_partition_table(),
-                base_count: results.base_count,
-                base_modify_count: results.base_modify_count,
-                stats_ver: STATS_VERSION_2,
-                for_mv_index_or_global_index: results.for_mv_index_or_global_index,
-            },
-            analyze_snapshot,
-        )
-        .map(|_| ())
-        .map_err(|error| error.message)
+        stats_read_writer::save_analyze_result_to_storage(self.stats_pool, self.stats_lease, results, analyze_snapshot)
+            .map(|_| ())
+            .map_err(|error| error.message)
     }
 
     /// Go `analyzeColumnsPushDown` / `analyzeIndexPushdown` for one task.
-    fn analyze_task(&self, task: usize) -> AnalyzeResults {
+    fn analyze_task(&self, task: usize) -> TaskResults {
         let table_id = self.tasks[task].table_id;
         let progress = |count| self.handles[task].update(self.jobs, count);
         let outcome = match &self.tasks[task].kind {
             AnalyzeTaskKind::Col(col) => self.analyze_columns(&self.tasks[task], col, &progress),
             AnalyzeTaskKind::Idx(idx) => self.analyze_index(&self.tasks[task], idx, &progress).map(|stats| (stats, 0, 0)),
         };
-        let for_mv_index_or_global_index = matches!(self.tasks[task].kind, AnalyzeTaskKind::Idx(_));
-        match outcome {
-            Ok((stats, base_count, base_modify_count)) => AnalyzeResults {
-                table_id,
-                task,
-                err: None,
-                stats: Some(stats),
-                base_count,
-                base_modify_count,
-                for_mv_index_or_global_index,
-            },
-            Err(error) => AnalyzeResults {
-                table_id,
-                task,
-                err: Some(error),
-                stats: None,
-                base_count: 0,
-                base_modify_count: 0,
-                for_mv_index_or_global_index,
-            },
-        }
+        let results = outcome.map(|(stats, base_count, base_modify_count)| AnalyzeResults {
+            table_id,
+            stats,
+            base_count,
+            base_modify_count,
+            stats_ver: STATS_VERSION_2,
+            for_mv_index_or_global_index: matches!(self.tasks[task].kind, AnalyzeTaskKind::Idx(_)),
+        });
+        TaskResults { task, results }
     }
 
     /// Go `AnalyzeColumnsExec.analyzeColumnsPushDown`: samples one physical
@@ -1351,9 +1310,7 @@ fn handle_global_stats(
     if !(results.table_id.is_partition_table() && need_global_stats) {
         return;
     }
-    let Some(stats) = &results.stats else {
-        return;
-    };
+    let stats = &results.stats;
     let table_id = results.table_id.table_id;
     if !results.for_mv_index_or_global_index {
         // The columns' result, whose virtual columns have no histogram.
@@ -1362,14 +1319,14 @@ fn handle_global_stats(
             GlobalStatsInfo {
                 is_index: false,
                 hist_ids: stats.columns.iter().map(|item| item.id).collect(),
-                stats_version: STATS_VERSION_2,
+                stats_version: results.stats_ver,
             },
         );
     }
     for index in &stats.indexes {
         global_stats_map.insert(
             (table_id, index.id),
-            GlobalStatsInfo { is_index: true, hist_ids: vec![index.id], stats_version: STATS_VERSION_2 },
+            GlobalStatsInfo { is_index: true, hist_ids: vec![index.id], stats_version: results.stats_ver },
         );
     }
 }
@@ -1502,17 +1459,25 @@ mod tests {
         // simulate the handler aborting on KILL while a worker tries to send
         // its result. Go `trySendAnalyzeResult` must finish the unsent job as
         // failed instead of silently dropping it in `running` state.
-        let (results_tx, _results_rx) = tidb_goruntime::chan::bounded::<super::AnalyzeResults>(1);
+        let (results_tx, _results_rx) = tidb_goruntime::chan::bounded::<super::TaskResults>(1);
         let (err_exit_tx, err_exit_rx) = tidb_goruntime::chan::bounded::<()>(0);
         drop(err_exit_tx);
-        let dummy = |task| super::AnalyzeResults {
-            table_id: super::AnalyzeTableID { table_id: 1, partition_id: -1 },
+        let dummy = |task| super::TaskResults {
             task,
-            err: None,
-            stats: None,
-            base_count: 0,
-            base_modify_count: 0,
-            for_mv_index_or_global_index: false,
+            results: Ok(super::AnalyzeResults {
+                table_id: super::AnalyzeTableID { table_id: 1, partition_id: -1 },
+                stats: tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats {
+                    table_id: 1,
+                    snapshot: 0,
+                    row_count: 0,
+                    columns: Vec::new(),
+                    indexes: Vec::new(),
+                },
+                base_count: 0,
+                base_modify_count: 0,
+                stats_ver: super::STATS_VERSION_2,
+                for_mv_index_or_global_index: false,
+            }),
         };
         results_tx.send(dummy(0)).unwrap();
         let killer = super::SqlKiller::default();
