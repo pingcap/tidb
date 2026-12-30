@@ -1035,33 +1035,14 @@ impl LogicalPlan {
     /// [`fold::fold_owned`], so depth costs no host stack. Each operator's
     /// body writes its own stats, so after this returns `Ok` every node in
     /// the tree carries a profile.
-    ///
-    /// // boundary: `SCtx().GetSessionVars().TiDBOptJoinReorderThreshold` —
-    /// Go reads it ambiently inside `EstimateFullJoinRowCount`; this method
-    /// passes `DefTiDBOptJoinReorderThreshold` (`0`,
-    /// `vardef/tidb_vars.go`). A caller with live session variables uses
-    /// [`rewrite::recursive_derive_stats`] directly.
     pub fn recursive_derive_stats(
-        &mut self,
-        col_groups: &[Vec<Column>],
-        data_source_stats: &dyn rewrite::DataSourceStatsDeriver,
-    ) -> Result<(StatsInfo, bool), PlanError> {
-        let plan = std::mem::replace(self, Self::TableDual(Box::new(LogicalTableDual::default())));
-        let (plan, result) =
-            rewrite::recursive_derive_stats(plan, col_groups.to_vec(), 0, data_source_stats);
-        *self = plan;
-        result
-    }
-
-    /// Derives statistics with the same session context as the logical rules.
-    pub fn recursive_derive_stats_with_context(
         &mut self,
         col_groups: &[Vec<Column>],
         context: &crate::plan_context::RuleContext<'_>,
     ) -> Result<(StatsInfo, bool), PlanError> {
         let plan = std::mem::replace(self, Self::TableDual(Box::new(LogicalTableDual::default())));
         let (plan, result) =
-            rewrite::recursive_derive_stats_with_context(plan, col_groups.to_vec(), context);
+            rewrite::recursive_derive_stats(plan, col_groups.to_vec(), context);
         *self = plan;
         result
     }

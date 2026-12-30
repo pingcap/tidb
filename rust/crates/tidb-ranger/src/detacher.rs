@@ -1342,7 +1342,7 @@ fn merge_two_cnf_ranges<'a>(
     let Some(mut merged) = range_result else {
         return other;
     };
-    let Some(mut other) = other else {
+    let Some(other) = other else {
         return Some(merged);
     };
     let mut try_heuristic = false;
@@ -1357,10 +1357,7 @@ fn merge_two_cnf_ranges<'a>(
             if other_is_subset {
                 return Some(other);
             }
-            match super::types::intersect_owned_ranges(
-                &mut other.range_result.ranges,
-                &mut merged.range_result.ranges,
-            ) {
+            match super::types::intersect_ranges(&other.range_result.ranges, &merged.range_result.ranges) {
                 None => try_heuristic = true,
                 Some(intersection) => {
                     merged.range_result.ranges = intersection;

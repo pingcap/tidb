@@ -435,7 +435,7 @@ impl ConflictDetector {
             // Go `ConflictDetector.Build` derives every leaf vertex before
             // reading its cumulative cost. The logical-rule phase runs
             // before the later whole-plan physical-optimization derivation.
-            let (vertex, result) = tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
+            let (vertex, result) = tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats(
                 vertex.as_ref().clone(),
                 Vec::new(),
                 context,
@@ -776,7 +776,7 @@ impl ConflictDetector {
             )
         };
         let (plan, stats_result) =
-            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(plan, Vec::new(), context);
+            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats(plan, Vec::new(), context);
         let (stats, _) = stats_result?;
         let cumulative_cost = stats.row_count()
             + check_result.node1.cumulative_cost

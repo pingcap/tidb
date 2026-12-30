@@ -38,7 +38,7 @@ pub(crate) fn derive_paths_in(mut source: DataSource, eval_context: &dyn tidb_ex
     let allocator = tidb_planner_core_base::PlanIdAllocator::new();
     let mut context = crate::rule::rule_tests::test_context(&allocator);
     context.eval_context = eval_context;
-    plan.recursive_derive_stats_with_context(&[], &context)
+    plan.recursive_derive_stats(&[], &context)
         .expect("the source's paths are derived");
     let LogicalPlan::DataSource(source) = plan else {
         unreachable!("derivation keeps the operator")

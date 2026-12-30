@@ -267,7 +267,7 @@ pub fn optimize_logical(
     // and records `StatsDerive` after it; the physical search that follows
     // this function takes the start over.
     let begin_physical_opt = Instant::now();
-    optimized.recursive_derive_stats_with_context(&[], &rule_context)?;
+    optimized.recursive_derive_stats(&[], &rule_context)?;
     ctx.phase_durations().finish_stats_derive(begin_physical_opt);
     let logical = prepare_possible_properties_for(ctx, optimized);
     Ok(logical)
@@ -1139,7 +1139,7 @@ impl StatementCteOptimizer<'_> {
             optimized.memo_derive_stats_with_context(rule_context)?;
         } else {
             let begin_physical_opt = std::time::Instant::now();
-            optimized.recursive_derive_stats_with_context(&[], rule_context)?;
+            optimized.recursive_derive_stats(&[], rule_context)?;
             ctx.phase_durations()
                 .finish_stats_derive(begin_physical_opt);
         }

@@ -1923,10 +1923,6 @@ pub fn split_cnf(predicates: &[Expression]) -> Vec<Expression> {
 ///   the two scans that means fabricating an estimate, so they refuse until
 ///   the access-path/selectivity machinery lands. Refusing is the safe
 ///   direction.
-/// * `SessionVars.TiDBOptJoinReorderThreshold` and
-///   `SessionVars.RiskGroupNDVSkewRatio` arrive as parameters;
-///   `DefTiDBOptJoinReorderThreshold` is `0`, which is what
-///   [`LogicalPlan::recursive_derive_stats`] passes.
 /// What a `DeriveStats` walk reads off Go's `p.SCtx()`, handed to every
 /// operator's derivation and to core's [`DataSourceStatsDeriver`].
 pub struct DeriveStatsEnv<'a> {
@@ -2242,32 +2238,6 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
 /// statistics onto every node (each operator's body calls its own
 /// `set_stats`), and returns the root's `(profile, reload)` answer.
 pub fn recursive_derive_stats(
-    plan: LogicalPlan,
-    col_groups: Vec<Vec<tidb_expr::column::Column>>,
-    join_reorder_threshold: i32,
-    data_source_stats: &dyn DataSourceStatsDeriver,
-) -> (LogicalPlan, Result<(StatsInfo, bool), PlanError>) {
-    let env = DeriveStatsEnv {
-        expr_pushdown_blacklist: &Default::default(),
-        eval_context: &tidb_exprctx::NoColumns,
-        builder: &tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns),
-        estimator_options: &Default::default(),
-        join_reorder_threshold,
-        group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-        scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
-        opt_prefix_index_single_scan: true,
-        index_merge_enabled: tidb_vardef::defaults::DEF_TIDB_ENABLE_INDEX_MERGE,
-        use_plan_cache: false,
-        range_max_size: 64 * 1024 * 1024,
-        selectivity_factor: tidb_planner_core_cost::SELECTION_FACTOR,
-        range_fallback_handler: None,
-        rule_context: None,
-    };
-    derive_stats_in(plan, col_groups, env, data_source_stats, false)
-}
-
-/// Derives stats using the session settings shared by logical optimization.
-pub fn recursive_derive_stats_with_context(
     plan: LogicalPlan,
     col_groups: Vec<Vec<tidb_expr::column::Column>>,
     context: &RuleContext<'_>,

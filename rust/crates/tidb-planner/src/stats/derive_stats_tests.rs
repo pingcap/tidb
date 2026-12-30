@@ -158,7 +158,7 @@ fn attach_pseudo_collection(op: &mut DataSource) {
 }
 
 fn derive(plan: &mut LogicalPlan) -> Result<(StatsInfo, bool), tidb_planner_core_base::PlanError> {
-    plan.recursive_derive_stats(&[], &crate::stats::CoreDataSourceStats)
+    plan.recursive_derive_stats(&[], &crate::rule::rule_tests::test_context(&PlanIdAllocator::default()))
 }
 
 fn derive_with_group_ndv_skew_ratio(
@@ -168,7 +168,7 @@ fn derive_with_group_ndv_skew_ratio(
 ) -> Result<(StatsInfo, bool), tidb_planner_core_base::PlanError> {
     let mut context = crate::rule::rule_tests::test_context(allocator);
     context.group_ndv_skew_ratio = ratio;
-    plan.recursive_derive_stats_with_context(&[], &context)
+    plan.recursive_derive_stats(&[], &context)
 }
 
 /// `col(left) = col(right)` as the `ScalarFunction` an `EqualCondition`
@@ -663,7 +663,7 @@ fn pseudo_column_range_quota_changes_statistics_cover() {
         let mut context = crate::rule::rule_tests::test_context(&allocator);
         context.range_max_size = quota;
         let (stats, _) = source
-            .recursive_derive_stats_with_context(&[], &context)
+            .recursive_derive_stats(&[], &context)
             .unwrap();
         assert_eq!(stats.row_count(), expected, "quota={quota}");
     }
@@ -724,7 +724,7 @@ fn partial_dnf_index_range_preserves_logical_statistics_cover() {
         let mut context = crate::rule::rule_tests::test_context(&allocator);
         context.selectivity_factor = factor;
         let (stats, _) = plan
-            .recursive_derive_stats_with_context(&[], &context)
+            .recursive_derive_stats(&[], &context)
             .unwrap();
         assert!(
             (stats.row_count() - expected).abs() < 1e-12,
@@ -772,7 +772,7 @@ fn deriving_a_data_source_fills_each_index_path_row_count_from_its_collection() 
     attach_pseudo_collection(op);
     let context = crate::rule::rule_tests::test_context(&allocator);
     let (plan, result) =
-        tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(source, Vec::new(), &context);
+        tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats(source, Vec::new(), &context);
     result.expect("derives");
     let LogicalPlan::DataSource(op) = plan else {
         unreachable!()
@@ -846,7 +846,7 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
         let mut context = crate::rule::rule_tests::test_context(&allocator);
         context.used_stats_recorder = Some(&recorder);
         let (_, result) =
-            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(source, Vec::new(), &context);
+            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats(source, Vec::new(), &context);
         result.expect("derives");
         let physical_id = recorder.0.borrow().first().map(|record| record.0);
         assert!(
@@ -915,6 +915,6 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
     });
     let mut context = crate::rule::rule_tests::test_context(&allocator);
     context.eval_context = &estimation;
-    let (stats, _) = plan.recursive_derive_stats_with_context(&[], &context).unwrap();
+    let (stats, _) = plan.recursive_derive_stats(&[], &context).unwrap();
     assert!((stats.row_count() - 30.0).abs() < 0.0001, "{}", stats.row_count());
 }

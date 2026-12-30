@@ -3482,7 +3482,7 @@ mod tests {
         ds.table_stats = Some(StatsInfo::new(10.0, []).into());
         let mut plan = LogicalPlan::DataSource(Box::new(ds));
         let context = crate::rule::rule_tests::test_context(&allocator);
-        plan.recursive_derive_stats_with_context(&[], &context)
+        plan.recursive_derive_stats(&[], &context)
             .unwrap();
         let LogicalPlan::DataSource(source) = &mut plan else {
             unreachable!()
@@ -3496,7 +3496,7 @@ mod tests {
         let estimate = source.path_by_index_id(0).unwrap().row_estimate;
         assert!(estimate.is_some(), "derivation fills the index path's estimate");
         source.cols_requiring_full_len = Some(Vec::new());
-        plan.recursive_derive_stats_with_context(&[], &context)
+        plan.recursive_derive_stats(&[], &context)
             .unwrap();
         let LogicalPlan::DataSource(source) = &mut plan else {
             unreachable!()
@@ -3522,7 +3522,7 @@ mod tests {
             "a cloned datasource owns its derived state"
         );
         source.base.base.set_stats(None);
-        plan.recursive_derive_stats_with_context(&[], &context)
+        plan.recursive_derive_stats(&[], &context)
             .unwrap();
         let LogicalPlan::DataSource(source) = &mut plan else {
             unreachable!()
@@ -3540,7 +3540,7 @@ mod tests {
         source.base.base.set_stats(None);
         let mut context = context;
         context.opt_prefix_index_single_scan = false;
-        plan.recursive_derive_stats_with_context(&[], &context)
+        plan.recursive_derive_stats(&[], &context)
             .unwrap();
         let LogicalPlan::DataSource(source) = &plan else {
             unreachable!()

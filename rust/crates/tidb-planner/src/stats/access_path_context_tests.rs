@@ -99,7 +99,7 @@ fn logical_range_derivation_uses_current_statement_parameters() {
         let parameters = Parameters(values);
         let mut context = crate::rule::rule_tests::test_context(&allocator);
         context.eval_context = &parameters;
-        let (_, result) = recursive_derive_stats_with_context(
+        let (_, result) = recursive_derive_stats(
             LogicalPlan::DataSource(Box::new(source.clone())),
             vec![],
             &context,
@@ -201,7 +201,7 @@ fn analyzed_derivation_evaluates_parameters_like_literal_predicates() {
             .base
             .base
             .set_schema(Some(Schema::new(columns.to_vec())));
-        recursive_derive_stats_with_context(LogicalPlan::DataSource(Box::new(source)), vec![], &context)
+        recursive_derive_stats(LogicalPlan::DataSource(Box::new(source)), vec![], &context)
             .1
             .unwrap()
             .0

@@ -891,7 +891,7 @@ mod tests {
         let mut logical = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(logical_source));
         let rule_context = crate::rule::rule_tests::test_context(&allocator);
         logical
-            .recursive_derive_stats_with_context(&[], &rule_context)
+            .recursive_derive_stats(&[], &rule_context)
             .unwrap();
         let tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(derived_source) = &logical else {
             unreachable!()
@@ -1002,7 +1002,7 @@ mod tests {
         }
         let mut ordinary = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(ordinary_source));
         ordinary
-            .recursive_derive_stats_with_context(&[], &rule_context)
+            .recursive_derive_stats(&[], &rule_context)
             .unwrap();
         let sctx = tidb_sessionctx::StmtContext::for_query();
         let mut ordinary_context = DispatchContext::new(&sctx, &allocator, &coster)
@@ -1068,7 +1068,7 @@ mod tests {
         table_source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::fill_content_for_table_path(tidb_kv::store_type::StoreType::TiKv, true, Some(table_source.table_indices()[0].clone())).into()];
         let mut table = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(table_source));
         table
-            .recursive_derive_stats_with_context(&[], &rule_context)
+            .recursive_derive_stats(&[], &rule_context)
             .unwrap();
         let sctx = tidb_sessionctx::StmtContext::for_query();
         let mut table_context = DispatchContext::new(&sctx, &allocator, &coster)

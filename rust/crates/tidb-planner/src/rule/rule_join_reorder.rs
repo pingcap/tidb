@@ -786,7 +786,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         plans
             .into_iter()
             .map(|plan| {
-                let (plan, result) = tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
+                let (plan, result) = tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats(
                     plan,
                     Vec::new(),
                     self.context,
@@ -1379,7 +1379,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
     }
 
     fn derive_join(&self, plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
-        let (plan, result) = tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
+        let (plan, result) = tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats(
             plan,
             Vec::new(),
             self.context,
