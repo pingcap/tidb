@@ -78,6 +78,7 @@ func buildMemIndexReader(ctx context.Context, us *UnionScanExec, idxReader *Inde
 		outputOffset = append(outputOffset, col.Index)
 	}
 	if us.desc {
+		kvRanges = slices.Clone(kvRanges)
 		slices.Reverse(kvRanges)
 	}
 	return &memIndexReader{
@@ -293,6 +294,7 @@ func buildMemTableReader(ctx context.Context, us *UnionScanExec, kvRanges []kv.K
 	cd := NewRowDecoder(us.Ctx(), us.Schema(), us.table.Meta())
 	rd := rowcodec.NewByteDecoder(colInfo, pkColIDs, defVal, us.Ctx().GetSessionVars().Location())
 	if us.desc {
+		kvRanges = slices.Clone(kvRanges)
 		slices.Reverse(kvRanges)
 	}
 	return &memTableReader{
