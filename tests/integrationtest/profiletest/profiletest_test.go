@@ -111,7 +111,29 @@ func TestClassify(t *testing.T) {
 		{"explain error message changes", "explain select a from t;", "Error 1105 (HY000): boom\n", "Error 1105 (HY000): bang\n", catError},
 		{"error appears", "select a from t;", "a\n1\n", "Error 1105 (HY000): boom\n", catError},
 		{"error changes", "select a from t;", "Error 1105 (HY000): boom\n", "Error 1146 (42S02): gone\n", catError},
-		{"warnings only", "select a from t;", "a\n1\n" + warn, "a\n1\n", catWarnings},
+		// A statement with rows of its own: a row can hold the text of the warnings
+		// header, so what follows it cannot be taken for warnings.
+		{"warnings after rows", "select a from t;", "a\n1\n" + warn, "a\n1\n", catRows},
+		{"a value under a warnings header in a row", "select v from t;",
+			"v\nsafe\n" + warningsHeader + "Warning\t1\tA\n", "v\nsafe\n" + warningsHeader + "Warning\t1\tB\n", catRows},
+		// The warnings appended to plan output are not plan output.
+		{"explain with a changed warning", "explain select a from t;", "id\nTableReader\n" + warn,
+			"id\nTableReader\n" + warningsHeader + "Warning\t1105\tother\n", catWarnings},
+		{"explain with a changed plan and warning", "explain select a from t;", "id\nTableReader\n" + warn, "id\nIndexReader\n", catWarnings},
+		{"explain with the same warning", "explain select a from t;", "id\nTableReader\n" + warn, "id\nIndexReader\n" + warn, catPlan},
+		// Only the row of values of a variable select may differ.
+		{"variable select with a changed header", "select @@tidb_executor_concurrency;", "@@x\n5\n", "@@y\n2\n", catRows},
+		{"variable select with a changed warning", "select @@tidb_executor_concurrency, @@tidb_executor_concurrency, @@tidb_executor_concurrency;",
+			"a\tb\tc\n5\t5\t5\n" + warn, "a\tb\tc\n2\t2\t2\n" + warningsHeader + "Warning\t1105\tother\n", catRows},
+		// A cell with a line break: sorting the lines does not compare the rows.
+		{"line break in a cell", "select a, v from t;", "a\tv\n1\tA\nB\n", "a\tv\n1\tB\nA\n", catRows},
+		// A table named like a variable table, in another schema or without one.
+		{"user table named like a variable table", "select variable_name, value from test.global_variables;",
+			"variable_name\tvalue\ntidb_executor_concurrency\t5\n", "variable_name\tvalue\ntidb_executor_concurrency\t2\n", catRows},
+		{"variable table without its schema", "select variable_name, current_value from variables_info;",
+			"variable_name\tcurrent_value\ntidb_executor_concurrency\t5\n", "variable_name\tcurrent_value\ntidb_executor_concurrency\t2\n", catRows},
+		{"performance_schema variable table", "select * from performance_schema.session_variables where variable_name like 'tidb_exec%';",
+			"VARIABLE_NAME\tVARIABLE_VALUE\ntidb_executor_concurrency\t5\n", "VARIABLE_NAME\tVARIABLE_VALUE\ntidb_executor_concurrency\t2\n", catReadsVar},
 		{"warnings of a statement without rows", "insert into t values (1);", warn, "", catWarnings},
 		{"show warnings", "show warnings;", warn, warn + "Warning\t1105\tother\n", catWarnings},
 		// The query names its columns like SHOW WARNINGS does; these are its rows.
@@ -186,6 +208,11 @@ tidb_max_chunk_size = 32
 	const secret = "s3://bucket/prefix?access-key=AKIDEXAMPLE&secret-access-key=SECRETEXAMPLE"
 	_, err = loadProfile(writeFile(t, "secret.toml", "[sysvars]\ntidb_cloud_storage_uri = \""+secret+"\"\n"))
 	require.ErrorContains(t, err, "tidb_cloud_storage_uri holds credentials")
+	for _, name := range []string{"init_connect", "tidb_trace_event", "authentication_ldap_simple_bind_root_pwd"} {
+		_, err = loadProfile(writeFile(t, "secret.toml", "[sysvars]\n"+name+" = \"SET @token = 'SECRETEXAMPLE'\"\n"))
+		require.ErrorContains(t, err, name+" holds credentials")
+		require.NotContains(t, err.Error(), "SECRETEXAMPLE")
+	}
 	require.NotContains(t, err.Error(), "SECRETEXAMPLE")
 	require.NotContains(t, err.Error(), "AKIDEXAMPLE")
 

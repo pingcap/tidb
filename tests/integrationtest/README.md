@@ -175,9 +175,11 @@ like the one here; results are read from and recorded to `<dir>/r/`.
 ./run-tests.sh -T <dir> -p profiles/example.toml        # run under a profile
 ```
 
-The server, `init.sql` and the statistics files in `s/` still come from this
-directory, and with `-p` the output still goes to `profile-out/<profile-name>/`
-here. The diagnostic-mode test is not run with `-T`.
+The server and `init.sql` still come from this directory, and with `-p` the
+output still goes to `profile-out/<profile-name>/` here. `LOAD STATS 's/<file>'`
+reads the file relative to `<dir>`: when `<dir>` has no `s/`, the run links the
+statistics of this directory there and removes the link when it ends; a `<dir>/s/`
+that exists is used as it is. The diagnostic-mode test is not run with `-T`.
 
 ---
 

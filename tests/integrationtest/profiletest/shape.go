@@ -15,8 +15,6 @@
 package main
 
 import (
-	"strings"
-
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	_ "github.com/pingcap/tidb/pkg/types/parser_driver"
@@ -39,13 +37,15 @@ type shape struct {
 	// showWarnings is set for SHOW WARNINGS and SHOW ERRORS.
 	showWarnings bool
 	// listsVariables is set for SHOW VARIABLES, and for a SELECT from one of
-	// the tables that list system variables by name.
+	// the tables that list system variables by name, named with its schema.
 	listsVariables bool
 }
 
-// variableTables are the tables with one row per system variable.
-var variableTables = map[string]bool{
-	"variables_info": true, "global_variables": true, "session_variables": true,
+// variableTables are the tables with one row per system variable, by schema.
+// A table of the same name in another schema is user data.
+var variableTables = map[string]map[string]bool{
+	"information_schema": {"variables_info": true},
+	"performance_schema": {"global_variables": true, "session_variables": true},
 }
 
 func parseShape(query string) shape {
@@ -81,7 +81,9 @@ func fromVariableTable(sel *ast.SelectStmt) bool {
 		return false
 	}
 	name, ok := src.Source.(*ast.TableName)
-	return ok && variableTables[strings.ToLower(name.Name.O)]
+	// Without a schema the table depends on the current database, which is
+	// not known here: the statement is then compared like any other.
+	return ok && variableTables[name.Schema.L][name.Name.L]
 }
 
 // limitVisitor looks for a query block with a LIMIT and no ORDER BY. The

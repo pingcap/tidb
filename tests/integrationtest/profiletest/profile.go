@@ -62,7 +62,14 @@ var resultChanging = map[string]string{
 // shown in a report. They describe a deployment, not how SQL behaves, and a
 // profile must not set them.
 var secretVars = map[string]bool{
-	"tidb_cloud_storage_uri": true,
+	// These are the variables that sysvar.go marks IsSensitive.
+	"tidb_cloud_storage_uri":                   true,
+	"init_connect":                             true,
+	"tidb_config":                              true,
+	"tidb_trace_event":                         true,
+	"validate_password.dictionary":             true,
+	"authentication_ldap_sasl_bind_root_pwd":   true,
+	"authentication_ldap_simple_bind_root_pwd": true,
 }
 
 // testerOverrides lists variables that mysql-tester sets on every session, so

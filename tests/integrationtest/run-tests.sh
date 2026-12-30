@@ -42,6 +42,8 @@ profile_record=0
 collation_opt_set=0
 # Directory that holds t/ and r/. Set with -T to run tests kept outside this directory.
 test_root="."
+# The link to the statistics of this directory that a -T run puts in the test directory.
+stats_link=""
 
 set -eu
 function cleanup()
@@ -53,6 +55,9 @@ function cleanup()
     done
     if [[ -n "$diagnostic_store_path" && -d "$diagnostic_store_path" ]]; then
         rm -rf -- "$diagnostic_store_path"
+    fi
+    if [[ -n "$stats_link" && -L "$stats_link" ]]; then
+        rm -f -- "$stats_link"
     fi
 }
 trap cleanup EXIT
@@ -313,6 +318,14 @@ if [[ $diagnostic_mode = 1 && "$runs_on_port" -ne 0 ]]; then
 fi
 
 extract_stats
+
+# mysql-tester runs in the test directory, and LOAD STATS 's/<file>' reads the
+# file relative to it. Give tests kept elsewhere the statistics of this
+# directory, unless they bring an s/ of their own.
+if [[ "$test_root" != "." && ! -e "$test_root/$stats" ]]; then
+    ln -s "$PWD/$stats" "$test_root/$stats"
+    stats_link="$test_root/$stats"
+fi
 
 if [ $build -eq 1 ]; then
     if [ -z "$tidb_server" ]; then

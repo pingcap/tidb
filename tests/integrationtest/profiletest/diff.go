@@ -271,6 +271,13 @@ func classify(p *profile, s stmt, baseline, actual string, strict bool) category
 		return catRows
 	}
 	if planStmtRe.MatchString(query) {
+		// The warnings that mysql-tester appends are not plan output: a changed
+		// warning stays a review item, whether or not the plan changed.
+		if _, baseWarn := splitWarnings(sh, baseline); baseWarn != "" || strings.Contains(actual, warningsHeader) {
+			if _, actWarn := splitWarnings(sh, actual); baseWarn != actWarn {
+				return catWarnings
+			}
+		}
 		return catPlan
 	}
 	if onlyProfiledValuesDiffer(p, sh, query, baseline, actual) {
@@ -284,7 +291,7 @@ func classify(p *profile, s stmt, baseline, actual string, strict bool) category
 	if baseRows == actRows {
 		return catWarnings
 	}
-	if sortedRows(baseRows) == sortedRows(actRows) {
+	if oneLinePerRow(baseRows) && oneLinePerRow(actRows) && sortedRows(baseRows) == sortedRows(actRows) {
 		if orderByRe.MatchString(query) {
 			return catOrderTies
 		}
@@ -336,23 +343,26 @@ func onlyProfiledValuesDiffer(p *profile, sh shape, query, baseline, actual stri
 		refs := varRefRe.FindAllString(m[1], -1)
 		baseLines := strings.Split(baseline, "\n")
 		actLines := strings.Split(actual, "\n")
-		if len(baseLines) != len(actLines) {
+		if len(baseLines) != len(actLines) || len(baseLines) < 2 {
 			return false
 		}
+		// The output is the header, one row of values, and then whatever
+		// mysql-tester appended (warnings). Only the row of values may differ.
+		const valueRow = 1
 		for i := range baseLines {
-			if baseLines[i] == actLines[i] {
-				continue
-			}
-			baseCells := strings.Split(baseLines[i], "\t")
-			actCells := strings.Split(actLines[i], "\t")
-			if len(baseCells) != len(refs) || len(actCells) != len(refs) {
+			if i != valueRow && baseLines[i] != actLines[i] {
 				return false
 			}
-			for c, ref := range refs {
-				name := strings.ToLower(strings.ReplaceAll(ref[strings.LastIndexAny(ref, "@.")+1:], "`", ""))
-				if baseCells[c] != actCells[c] && !expectedToChange(p, name) {
-					return false
-				}
+		}
+		baseCells := strings.Split(baseLines[valueRow], "\t")
+		actCells := strings.Split(actLines[valueRow], "\t")
+		if len(baseCells) != len(refs) || len(actCells) != len(refs) {
+			return false
+		}
+		for c, ref := range refs {
+			name := strings.ToLower(strings.ReplaceAll(ref[strings.LastIndexAny(ref, "@.")+1:], "`", ""))
+			if baseCells[c] != actCells[c] && !expectedToChange(p, name) {
+				return false
 			}
 		}
 		return true
@@ -401,20 +411,35 @@ func errorLine(output string) string {
 	return line
 }
 
-// splitWarnings separates a statement's rows from the SHOW WARNINGS output
-// that mysql-tester appends to it.
+// splitWarnings separates a statement's output from the SHOW WARNINGS output
+// that mysql-tester appends to it. A statement that returns rows of its own is
+// never split: mysql-tester writes cell values as they are, so a row can hold
+// the text of the warnings header, and its rows cannot be told from warnings.
+// Its whole output is compared as rows.
 func splitWarnings(sh shape, output string) (rows, warnings string) {
+	if sh.ownColumns {
+		return output, ""
+	}
 	at := strings.LastIndex(output, warningsHeader)
 	if at < 0 || (at > 0 && output[at-1] != '\n') {
 		return output, ""
 	}
-	if at == 0 && sh.ownColumns {
-		// The statement returns rows, so its own header comes first. A query
-		// can name its columns like SHOW WARNINGS does, and then these are
-		// its rows, not warnings.
-		return output, ""
-	}
 	return output[:at], output[at:]
+}
+
+// oneLinePerRow reports whether every line of a result has as many cells as
+// its header line. A cell that holds a line break splits its row over lines
+// with fewer cells, and then sorting the lines says nothing about the rows.
+// A result of one column cannot be checked this way.
+func oneLinePerRow(rows string) bool {
+	lines := strings.Split(strings.TrimSuffix(rows, "\n"), "\n")
+	cells := strings.Count(lines[0], "\t")
+	for _, line := range lines[1:] {
+		if strings.Count(line, "\t") != cells {
+			return false
+		}
+	}
+	return true
 }
 
 // sortedRows keeps the header line first and sorts the rest.
