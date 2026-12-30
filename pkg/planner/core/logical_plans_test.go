@@ -1336,8 +1336,8 @@ func TestVisitInfo(t *testing.T) {
 			ans: []visitInfo{
 				{mysql.AlterPriv, "test", "t_old", "", nil, false, false, nil, false},
 				{mysql.DropPriv, "test", "t_old", "", nil, false, false, nil, false},
-				{mysql.CreatePriv, "test", "t_new", "", nil, false, false, nil, false},
-				{mysql.InsertPriv, "test", "t_new", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "test", "t_new", "", nil, false, true, nil, false},
+				{mysql.InsertPriv, "test", "t_new", "", nil, false, true, nil, false},
 			},
 		},
 		{
@@ -1345,8 +1345,8 @@ func TestVisitInfo(t *testing.T) {
 			ans: []visitInfo{
 				{mysql.AlterPriv, "test", "t_old", "", nil, false, false, nil, false},
 				{mysql.DropPriv, "test", "t_old", "", nil, false, false, nil, false},
-				{mysql.CreatePriv, "test", "t_new", "", nil, false, false, nil, false},
-				{mysql.InsertPriv, "test", "t_new", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "test", "t_new", "", nil, false, true, nil, false},
+				{mysql.InsertPriv, "test", "t_new", "", nil, false, true, nil, false},
 			},
 		},
 		{
