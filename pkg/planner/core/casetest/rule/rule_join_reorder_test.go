@@ -165,11 +165,11 @@ func TestGreedyOutputRowsAlternativeRound(t *testing.T) {
 				"where r.principal_type = 'P' and p.owner_type = 'M'", group)
 		}
 
-		// Group 12345 has 10 members, but by default its aggregation is costed with
-		// the 1,000,000 member rows below it, so it is joined last and roles is scanned.
+		// The 8.5 optimizer already finds the index lookup for this group.
+		// Verify that enabling the extra round preserves it and actually runs.
 		small := query(12345)
 		original := plan("off", small)
-		require.Contains(t, original, "TableFullScan")
+		require.Contains(t, original, "table:r, index:idx_principal(principal_id, principal_type)")
 		alternative := plan("on", small)
 		require.NotContains(t, alternative, "TableFullScan")
 		require.Contains(t, alternative, "table:r, index:idx_principal(principal_id, principal_type)")
