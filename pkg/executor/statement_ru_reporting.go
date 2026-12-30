@@ -242,6 +242,32 @@ func (report statementRUFullReport) freeze(units ruv2.StmtUnits) *statementRUFul
 		report.overflow = overflow
 	}
 
+<<<<<<< HEAD
+=======
+// freeze adds statement-level evidence to an independent copy of the operator report.
+func (report statementRUFullReport) freeze(units ruv2.StmtUnits) *statementRUFullReport {
+	hasWrite := units.WriteStatement != 0
+	hasKVWrite := units.WriteKeys != 0 || units.WriteBytes != 0
+
+	// Size the snapshot for missing pairs before copying, so adding the
+	// statement-level evidence cannot grow the cloned overflow slice.
+	count := int(report.count)
+	if report.slots[statementRUTiDB][statementRUFrontend] == 0 {
+		count++
+	}
+	if hasWrite && report.slots[statementRUTiDB][statementRUWrite] == 0 {
+		count++
+	}
+	if hasKVWrite && report.slots[statementRUTiKV][statementRUKVWrite] == 0 {
+		count++
+	}
+	if overflowCount := count - len(report.inline); overflowCount > 0 {
+		overflow := make([]statementRUReportEntry, len(report.overflow), overflowCount)
+		copy(overflow, report.overflow)
+		report.overflow = overflow
+	}
+
+>>>>>>> 664fc744de5 (executor: reduce CPU and allocations in RUv2 full reporting (#73724))
 	report.add(statementRUTiDB, statementRUFrontend, ruv2.StmtUnits{FrontendCompileBytes: units.FrontendCompileBytes})
 	if hasWrite {
 		report.add(statementRUTiDB, statementRUWrite, ruv2.StmtUnits{WriteStatement: units.WriteStatement})
@@ -266,7 +292,11 @@ type statementRUUnitCounters struct {
 
 var currentStatementRUUnitCounters atomic.Pointer[statementRUUnitCounters]
 
+<<<<<<< HEAD
 const statementRUUnitCount = 15
+=======
+const statementRUUnitCount = 11
+>>>>>>> 664fc744de5 (executor: reduce CPU and allocations in RUv2 full reporting (#73724))
 
 type statementRUUnitValue struct {
 	name  string
@@ -276,10 +306,13 @@ type statementRUUnitValue struct {
 func statementRUUnitValues(units *ruv2.StmtUnits) [statementRUUnitCount]statementRUUnitValue {
 	return [...]statementRUUnitValue{
 		{metrics.LblRUV2UnitCPUWork, units.CPUWork},
+<<<<<<< HEAD
 		{metrics.LblRUV2UnitExprHash, units.ExprHash},
 		{metrics.LblRUV2UnitExprRegexp, units.ExprRegexp},
 		{metrics.LblRUV2UnitExprJSON, units.ExprJSON},
 		{metrics.LblRUV2UnitExprLike, units.ExprLike},
+=======
+>>>>>>> 664fc744de5 (executor: reduce CPU and allocations in RUv2 full reporting (#73724))
 		{metrics.LblRUV2UnitScanBytes, units.ScanBytes},
 		{metrics.LblRUV2UnitNetBytes, units.NetBytes},
 		{metrics.LblRUV2UnitCrossAZNetBytes, units.CrossAZNetBytes},

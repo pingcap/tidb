@@ -38,6 +38,7 @@ func (report *statementRUFullReport) matrix() (units [statementRUEngineCount][st
 	return units
 }
 
+<<<<<<< HEAD
 func useStatementRUFormula(t *testing.T, tidb, tikv, tiflash string) {
 	t.Helper()
 	compiled, err := CompileFormula(tidb, tikv, tiflash, "tidbRU + tikvRU + tiflashRU")
@@ -47,6 +48,8 @@ func useStatementRUFormula(t *testing.T, tidb, tikv, tiflash string) {
 	t.Cleanup(func() { StatementRUFormulaCalculator = previous })
 }
 
+=======
+>>>>>>> 664fc744de5 (executor: reduce CPU and allocations in RUv2 full reporting (#73724))
 func requireStatementRUReportConservation(t *testing.T, finalized statementRUFinalizedSnapshot) {
 	t.Helper()
 	require.NotNil(t, finalized.report)
