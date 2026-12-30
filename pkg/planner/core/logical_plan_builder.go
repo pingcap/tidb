@@ -4877,23 +4877,21 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 		}
 	}
 
-	var discardSortInput base.LogicalPlan
+	// Resolve score aliases and positions even for a discarded ORDER BY.
+	// The score still requires LIMIT, and a missing WHERE must still fail.
+	skipSort := sel.OrderBy != nil && len(b.qbOffset) > 1 && sel.Limit == nil && b.ctx.GetSessionVars().RemoveOrderbyInSubquery
+	hasFTSScore := (skipSort || b.ctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed) && usesFTSScore(sel)
+	var order *logicalop.LogicalSort
 	if sel.OrderBy != nil {
 		// flag it if cte contain order by
 		if b.buildingCTE {
 			b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
 		}
-		// Resolve score aliases and positions even when a subquery's ORDER BY
-		// will be dropped. They still require LIMIT.
-		keepSort := len(b.qbOffset) == 1 || sel.Limit != nil || !b.ctx.GetSessionVars().RemoveOrderbyInSubquery
-		if keepSort || usesFTSScore(sel) {
-			if !keepSort {
-				discardSortInput = p
-			}
+		if !skipSort || hasFTSScore {
 			if b.ctx.GetSessionVars().SQLMode.HasOnlyFullGroupBy() {
-				p, err = b.buildSortWithCheck(ctx, p, sel.OrderBy.Items, orderMap, windowMapper, projExprs, oldLen, sel.Distinct)
+				order, err = b.buildSortWithCheck(ctx, p, sel.OrderBy.Items, orderMap, windowMapper, projExprs, oldLen, sel.Distinct)
 			} else {
-				p, err = b.buildSort(ctx, p, sel.OrderBy.Items, orderMap, windowMapper)
+				order, err = b.buildSort(ctx, p, sel.OrderBy.Items, orderMap, windowMapper)
 			}
 			if err != nil {
 				return nil, err
@@ -4901,13 +4899,13 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 		}
 	}
 
-	if b.ctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed {
-		if err := checkFTSScoreUsage(projectionInput, p, sel.Limit != nil); err != nil {
+	if hasFTSScore {
+		if err := checkFTSScoreUsage(projectionInput, p, order, sel.Limit != nil); err != nil {
 			return nil, err
 		}
 	}
-	if discardSortInput != nil {
-		p = discardSortInput
+	if order != nil && !skipSort {
+		p = order
 	}
 	if sel.Limit != nil {
 		p, err = b.buildLimit(p, sel.Limit)

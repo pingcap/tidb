@@ -87,32 +87,22 @@ func mixedFTSScoreError() error {
 }
 
 // Check after alias and position resolution, before LIMIT or pruning can
-// remove an invalid sort key. Only this block's scan can supply a total score.
-func checkFTSScoreUsage(input, plan base.LogicalPlan, hasLimit bool) error {
-	sel, ok := input.(*logicalop.LogicalSelection)
-	if !ok {
-		return nil
-	}
-	ds, ok := sel.Children()[0].(*logicalop.DataSource)
-	if !ok {
-		return nil
-	}
-	score := ds.FTSScoreColumn()
-	if score == nil {
-		return nil
-	}
-	if sort, ok := plan.(*logicalop.LogicalSort); ok {
-		for i, item := range sort.ByItems {
-			if score.EqualColumn(item.Expr) {
-				if i != 0 || !hasLimit {
-					return plannererrors.ErrWrongUsage.FastGen("FTS_SCORE() must be the first item in ORDER BY and requires LIMIT")
-				}
+// remove an invalid sort key.
+func checkFTSScoreUsage(input, plan base.LogicalPlan, order *logicalop.LogicalSort, hasLimit bool) error {
+	if order != nil {
+		// rewriteSelectOrOrderBy has bound the score as the last column of
+		// the projection input, even when only ORDER BY uses it.
+		cols := input.Schema().Columns
+		score := cols[len(cols)-1]
+		for i, item := range order.ByItems {
+			if score.EqualColumn(item.Expr) && (i != 0 || !hasLimit) {
+				return plannererrors.ErrWrongUsage.FastGen("FTS_SCORE() must be the first item in ORDER BY and requires LIMIT")
 			}
 			if expression.ContainsFullTextSearchFn(item.Expr) {
 				return mixedFTSScoreError()
 			}
 		}
-		plan = sort.Children()[0]
+		plan = order.Children()[0]
 	}
 	proj, ok := plan.(*logicalop.LogicalProjection)
 	if !ok || proj.Children()[0] != input {
