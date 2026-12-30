@@ -221,20 +221,23 @@ func TestFilterJobsBlockedByUndeterminedCommit(t *testing.T) {
 	require.Empty(t, syncer.UndeterminedCommitMDLRecords())
 }
 
-// TestMDLCheckLoopRetainUndeterminedCommit verifies that the MDL check loop does
-// not report a DDL job while a transaction with an undetermined commit result
-// retains a metadata lock on one of the job's tables, and that the loop retries
-// and reports the job after the retention expires even without a new schema
-// version.
+// TestMDLCheckLoopRetainUndeterminedCommit verifies that one completed MDL
+// check round does not report a DDL job while a transaction with an
+// undetermined commit result retains a metadata lock on one of the job's
+// tables, and that the next round reports the job after the retention expires
+// even without a new schema version.
 func TestMDLCheckLoopRetainUndeterminedCommit(t *testing.T) {
 	originalMDL := vardef.IsMDLEnabled()
 	t.Cleanup(func() { vardef.SetEnableMDL(originalMDL) })
 	vardef.SetEnableMDL(true)
 
+	now := time.Unix(1_700_000_000, 0)
 	syncer := New(nil, nil, 0, nil, nil, nil)
+	syncer.nowFn = func() time.Time { return now }
 	versionSyncer := schemaver.NewMemSyncer()
 	require.NoError(t, versionSyncer.Init(context.Background()))
 	syncer.InitRequiredFields(func() sessmgr.InfoSchemaCoordinator { return nil }, versionSyncer, nil, nil)
+	state := &mdlCheckLoopState{jobCache: make(map[int64]int64, 1000)}
 
 	const baselineJobID, retainedJobID = int64(1), int64(2)
 	syncer.mdlCheckTableInfo.mu.Lock()
@@ -242,39 +245,31 @@ func TestMDLCheckLoopRetainUndeterminedCommit(t *testing.T) {
 	syncer.mdlCheckTableInfo.jobs[baselineJobID] = &mdldef.JobMDL{Ver: 10, TableIDs: map[int64]struct{}{100: {}}}
 	syncer.mdlCheckTableInfo.mu.Unlock()
 
-	loopCtx, cancel := context.WithCancel(context.Background())
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		syncer.MDLCheckLoop(loopCtx)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-loopDone
-	})
-
-	// Baseline: without any retention record the job is reported soon.
+	// Baseline: without any retention record one completed round reports the job.
+	syncer.checkMDLOnce(state)
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer waitCancel()
 	_, err := versionSyncer.WaitVersionSynced(waitCtx, baselineJobID, 10, true)
 	require.NoError(t, err)
 
-	// Register the retention before publishing the job, so the loop cannot
-	// report the job in between.
 	syncer.RetainMDLForUndeterminedTxn(map[int64]int64{100: 9}, 500*time.Millisecond)
 	syncer.mdlCheckTableInfo.mu.Lock()
 	syncer.mdlCheckTableInfo.newestVer = 11
 	syncer.mdlCheckTableInfo.jobs[retainedJobID] = &mdldef.JobMDL{Ver: 10, TableIDs: map[int64]struct{}{100: {}}}
 	syncer.mdlCheckTableInfo.mu.Unlock()
 
-	// While the retention is alive, the job must not be reported.
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	// Drive one completed round while the retention is still alive. The job
+	// must not be reported. The wait timeout only bounds the assertion.
+	syncer.checkMDLOnce(state)
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer shortCancel()
 	_, err = versionSyncer.WaitVersionSynced(shortCtx, retainedJobID, 10, true)
 	require.Error(t, err)
 
-	// After the retention expires, the loop retries and reports the job even
-	// though no newer schema version arrives.
+	// Advance the clock past expiry and keep the schema version unchanged.
+	// The next completed round must report the job.
+	now = now.Add(500 * time.Millisecond)
+	syncer.checkMDLOnce(state)
 	waitCtx2, waitCancel2 := context.WithTimeout(context.Background(), 10*time.Second)
 	defer waitCancel2()
 	_, err = versionSyncer.WaitVersionSynced(waitCtx2, retainedJobID, 10, true)
