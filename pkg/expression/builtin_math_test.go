@@ -544,6 +544,14 @@ func TestTruncate(t *testing.T) {
 		{[]any{9223372036854775807, -7}, 9223372036850000000},
 		{[]any{uint64(18446744073709551615), -10}, uint64(18446744070000000000)},
 
+		// For issue 75925
+		{[]any{int64(math.MinInt64), -20}, int64(0)},
+		{[]any{int64(math.MinInt64), -19}, int64(0)},
+		{[]any{int64(math.MinInt64), -18}, int64(-9000000000000000000)},
+		{[]any{int64(-9223372036854775807), -1000}, int64(0)},
+		{[]any{uint64(math.MaxUint64), -20}, uint64(0)},
+		{[]any{uint64(math.MaxUint64), -19}, uint64(10000000000000000000)},
+
 		// For issue 57651
 		{[]any{math.NaN(), 400}, math.NaN()},
 		{[]any{math.NaN(), -400}, math.NaN()},
