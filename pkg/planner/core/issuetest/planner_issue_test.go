@@ -982,6 +982,29 @@ ORDER BY t1.a, t2.a, t3.a, var`
 		tk.MustQuery("SHOW WARNINGS").Check(testkit.Rows())
 	})
 
+	// issue-75672-max-min-eliminate-non-immutable-args
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		resetTestDB(t, tk)
+		tk.MustExec("create table t (id int primary key, a int)")
+		tk.MustExec("insert into t values (1, 10), (2, 10), (3, 10)")
+		tk.MustExec("create sequence s1")
+		tk.MustExec("create sequence s2")
+		// NEXTVAL must be evaluated exactly once per row
+		tk.MustQuery("select max(nextval(s1)) from t").Check(testkit.Rows("3"))
+		tk.MustQuery("select lastval(s1)").Check(testkit.Rows("3"))
+		tk.MustQuery("select max(a + nextval(s2)) from t").Check(testkit.Rows("13"))
+		tk.MustQuery("select lastval(s2)").Check(testkit.Rows("3"))
+		// the second aggregate prevents the rewrite
+		for _, agg := range []string{"max", "min"} {
+			expected := tk.MustQuery("select " + agg + "(rand(1)), count(*) from t").Rows()[0][0]
+			tk.MustQuery("select " + agg + "(rand(1)) from t").Check(testkit.Rows(expected.(string)))
+		}
+		// immutable args are still rewritten
+		tk.MustQuery("explain format = 'brief' select max(1) from t").CheckContain("Limit")
+		tk.MustQuery("explain format = 'brief' select max(id) from t").CheckContain("Limit")
+		tk.MustQuery("explain format = 'brief' select max(a + 1) from t").CheckContain("TopN")
+	})
+
 	// issue-72560-order-by-null-constant-arithmetic-uses-index-order
 	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
 		resetTestDB(t, tk)
