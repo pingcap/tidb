@@ -82,7 +82,13 @@ go_test(
         "//pkg/testkit/testdata",
         "//pkg/testkit/testmain",
         "//pkg/testkit/testsetup",
+<<<<<<< HEAD
+=======
+        "//pkg/types",
+        "//pkg/util/dbterror/plannererrors",
+>>>>>>> ebfaa0c2fdc (planner, bindinfo: check caller privileges before EXPLAIN EXPLORE (#75371))
         "//pkg/util/mock",
+        "//pkg/util/sem",
         "//pkg/util/stmtsummary",
         "@com_github_ngaut_pools//:pools",
         "@com_github_pingcap_failpoint//:failpoint",
