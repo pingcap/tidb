@@ -482,6 +482,8 @@ type blockingListTablesStore struct {
 	kv.StorageWithPD
 	pdCli         pd.Client
 	targetSnapTS  uint64
+	listErr       error
+	autoIDErr     error
 	enteredListCh chan struct{}
 	releaseListCh chan struct{}
 	enteredOnce   sync.Once
@@ -512,7 +514,22 @@ func (s *blockingSnapshot) Iter(k kv.Key, upperBound kv.Key) (kv.Iterator, error
 		close(s.store.enteredListCh)
 	})
 	<-s.store.releaseListCh
+	if s.store.listErr != nil {
+		return nil, s.store.listErr
+	}
 	return s.Snapshot.Iter(k, upperBound)
+}
+
+func (s *blockingSnapshot) Get(ctx context.Context, k kv.Key, opts ...kv.GetOption) (kv.ValueEntry, error) {
+	// ListTables checks the database before iterating. Only fail subsequent auto-ID reads.
+	select {
+	case <-s.store.enteredListCh:
+		if s.store.autoIDErr != nil {
+			return kv.ValueEntry{}, s.store.autoIDErr
+		}
+	default:
+	}
+	return s.Snapshot.Get(ctx, k, opts...)
 }
 
 func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
@@ -618,6 +635,32 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 		return job
 	}
 
+	infoCache := infoschema.NewCache(nil, 1)
+	infoCache.Insert(infoschema.MockInfoSchema(nil), 0)
+
+	for _, stage := range []string{"ListTables", "auto-ID lookup"} {
+		t.Run("cancels job on snapshot error during "+stage, func(t *testing.T) {
+			w, wrappedStore, _, delMgr, snapTS := setupRecoverSchemaEnv(t, nil)
+			snapshotErr := errors.New("snapshot expired")
+			if stage == "ListTables" {
+				wrappedStore.listErr = snapshotErr
+			} else {
+				wrappedStore.autoIDErr = snapshotErr
+			}
+			close(wrappedStore.releaseListCh)
+			job := buildJob(snapTS)
+			ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+			err := kv.RunInNewTxn(ctx, wrappedStore, false, func(txnCtx context.Context, txn kv.Transaction) error {
+				jobCtx := &jobContext{metaMut: meta.NewMutator(txn), store: wrappedStore, stepCtx: txnCtx, infoCache: infoCache}
+				_, err := w.onRecoverSchema(jobCtx, job)
+				return err
+			})
+			require.ErrorIs(t, err, snapshotErr)
+			require.Equal(t, model.JobStateCancelled, job.State)
+			require.Empty(t, delMgr.jobIDs)
+		})
+	}
+
 	t.Run("renews while ListTables is blocked", func(t *testing.T) {
 		w, wrappedStore, recPD, delMgr, snapTS := setupRecoverSchemaEnv(t, nil)
 		job := buildJob(snapTS)
@@ -633,6 +676,7 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 					metaMut:              meta.NewMutator(txn),
 					store:                wrappedStore,
 					stepCtx:              txnCtx,
+					infoCache:            infoCache,
 					schemaVersionManager: newSchemaVersionManager(wrappedStore),
 				}
 				defer jobCtx.unlockSchemaVersion(jobCtx, job.ID)
@@ -696,6 +740,7 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 					metaMut:              meta.NewMutator(txn),
 					store:                wrappedStore,
 					stepCtx:              txnCtx,
+					infoCache:            infoCache,
 					schemaVersionManager: newSchemaVersionManager(wrappedStore),
 				}
 				defer jobCtx.unlockSchemaVersion(jobCtx, job.ID)

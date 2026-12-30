@@ -329,7 +329,7 @@ var auditedActionFKPolicies = map[model.ActionType]fkAudit{
 	model.ActionRenameIndex:                     fkAuditNone,
 	model.ActionAddTablePartition:               fkAuditNone,
 	model.ActionDropTablePartition:              fkAuditNone,
-	model.ActionCreateView:                      fkAuditNone,
+	model.ActionCreateView:                      fkAuditNonSingleTableLifecycle,
 	model.ActionModifyTableCharsetAndCollate:    fkAuditSingleTableTransition,
 	model.ActionTruncateTablePartition:          fkAuditNone,
 	model.ActionDropView:                        fkAuditNone,
@@ -342,7 +342,7 @@ var auditedActionFKPolicies = map[model.ActionType]fkAudit{
 	model.ActionUpdateTiFlashReplicaStatus:      fkAuditNone,
 	model.ActionAddPrimaryKey:                   fkAuditSingleTableTransition,
 	model.ActionDropPrimaryKey:                  fkAuditSingleTableTransition,
-	model.ActionCreateSequence:                  fkAuditNone,
+	model.ActionCreateSequence:                  fkAuditNonSingleTableLifecycle,
 	model.ActionAlterSequence:                   fkAuditNone,
 	model.ActionDropSequence:                    fkAuditNone,
 	model.ActionModifyTableAutoIDCache:          fkAuditNone,
@@ -366,7 +366,7 @@ var auditedActionFKPolicies = map[model.ActionType]fkAudit{
 	model.ActionCreateTables:                    fkAuditNonSingleTableLifecycle,
 	model.ActionMultiSchemaChange:               fkAuditSubJobs,
 	model.ActionFlashbackCluster:                fkAuditNone,
-	model.ActionRecoverSchema:                   fkAuditNone,
+	model.ActionRecoverSchema:                   fkAuditNonSingleTableLifecycle,
 	model.ActionReorganizePartition:             fkAuditNone,
 	model.ActionAlterTTLInfo:                    fkAuditSingleTableTransition,
 	model.ActionAlterTTLRemove:                  fkAuditNone,
@@ -387,15 +387,15 @@ var auditedActionFKPolicies = map[model.ActionType]fkAudit{
 	model.ActionAlterMaskingPolicy:              fkAuditNone,
 	model.ActionDropMaskingPolicy:               fkAuditNone,
 	model.ActionAlterTableSetRegionSplitPolicy:  fkAuditNone,
-	model.ActionCreateMaterializedViewLog:       fkAuditNone,
-	model.ActionCreateMaterializedView:          fkAuditNone,
+	model.ActionCreateMaterializedViewLog:       fkAuditNonSingleTableLifecycle,
+	model.ActionCreateMaterializedView:          fkAuditNonSingleTableLifecycle,
 	model.ActionDropMaterializedViewLog:         fkAuditNone,
 	model.ActionDropMaterializedView:            fkAuditNone,
 	model.ActionAlterMaterializedViewRefresh:    fkAuditNone,
 	model.ActionAlterMaterializedViewLogPurge:   fkAuditNone,
 	model.ActionAlterMaterializedViewAttributes: fkAuditNone,
 	model.ActionMViewRefreshOutOfPlaceCutover:   fkAuditNone,
-	model.ActionCreateMaterializedViewShadow:    fkAuditNone,
+	model.ActionCreateMaterializedViewShadow:    fkAuditNonSingleTableLifecycle,
 	model.ActionDropMaterializedViewShadow:      fkAuditNone,
 	model.ActionAlterTableAffinityPolicy:        fkAuditNone,
 	model.ActionRecalculateStorageClassInterval: fkAuditNone,
@@ -549,15 +549,18 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 				{model.TableInfo{Partition: &model.PartitionInfo{Enable: true}}, partition, partition},
 				{model.TableInfo{TTLInfo: &model.TTLInfo{}}, ttl, nil},
 				{model.TableInfo{TempTableType: model.TempTableGlobal}, invalid, invalid},
+				{model.TableInfo{View: &model.ViewInfo{}}, invalid, invalid},
+				{model.TableInfo{Sequence: &model.SequenceInfo{}}, invalid, invalid},
+				{model.TableInfo{MaterializedView: &model.MaterializedViewInfo{}}, invalid, invalid},
+				{model.TableInfo{MaterializedViewLog: &model.MaterializedViewLogInfo{}}, invalid, invalid},
+				{model.TableInfo{MaterializedViewShadow: &model.MaterializedViewShadowInfo{}}, invalid, invalid},
 			} {
 				tbl := &tc.tbl
 				tbl.Name, tbl.Columns, tbl.Indices = parent.Name, parent.Columns, parent.Indices
 				require.ErrorIs(t, checkFKTableEligibility(tbl, true), tc.asParent)
 				require.ErrorIs(t, checkFKTableEligibility(tbl, false), tc.asChild)
 				checkLifecycle(tbl, ttl, partition, exchange)
-				if enabled {
-					require.ErrorIs(t, validateFK(is, nil, fkOpAdd{schema: "test", tbl: tbl}), tc.asParent)
-				}
+				require.ErrorIs(t, validateFK(is, nil, fkOpAdd{schema: "test", tbl: tbl}), tc.asParent)
 			}
 		}
 		// The owner must still reject these transitions with FK enforcement disabled.
@@ -611,6 +614,7 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			fkOpDropIdx{schema: "test", tbl: parent, idx: parent.Indices[0]},
 			fkOpModifyCol{schema: "test", tbl: parent, oldCol: col, newCol: col.Clone()},
 			fkOpRecover{schema: "test", info: info},
+			fkOpRecoverSchema{schema: "test", oldSchema: "test", tables: []*model.RecoverTableInfo{info}},
 			fkOpTransition{schema: "test", oldTbl: parent, newTbl: parent.Clone()},
 		} {
 			checkLookup(op, model.ActionNone)
@@ -797,6 +801,27 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 		job.State = model.JobStateRollingback
 		require.Same(t, cause, handleFKError(job, entry, err))
 		require.Equal(t, model.JobStateRollingback, job.State)
+	})
+	t.Run("SharedVersion", func(t *testing.T) {
+		is.referred = nil
+		// Both drops must fail before the worker needs a metadata transaction.
+		for _, tp := range []model.ActionType{model.ActionDropIndex, model.ActionDropColumn} {
+			job := &model.Job{
+				Type: tp, SchemaName: "test", TableID: child.ID, State: model.JobStateRunning,
+				MultiSchemaInfo: &model.MultiSchemaInfo{SkipVersion: true},
+			}
+			next := child.Clone()
+			next.Indices[0].State = model.StateWriteOnly
+			want := dbterror.ErrDropIndexNeededInForeignKey
+			if tp == model.ActionDropColumn {
+				next.Columns[0].State = model.StateWriteOnly
+				want = dbterror.ErrFkColumnCannotDrop
+			}
+			_, err := updateVersionAndTableInfo(ctx, job, next, true)
+			require.ErrorIs(t, err, want)
+			require.True(t, isFKError(err))
+			require.Equal(t, model.JobStateRunning, job.State)
+		}
 	})
 	for _, old := range []*model.TableInfo{parent, child} {
 		t.Run(old.Name.L, func(t *testing.T) {

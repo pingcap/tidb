@@ -319,6 +319,21 @@ func (g fkGraph) planDrop(
 	return ordered, nil
 }
 
+func (g fkGraph) parentForAddFK(childID int64, fk *model.FKInfo) (schemaIDAndTableInfo, error) {
+	parent, err := g.is.TableInfoByName(fk.RefSchema, fk.RefTable)
+	if isFKTableMissing(err) {
+		return schemaIDAndTableInfo{}, nil
+	}
+	if err != nil {
+		return schemaIDAndTableInfo{}, err
+	}
+	db, ok := g.is.SchemaByName(fk.RefSchema)
+	if !ok || parent.ID == childID {
+		return schemaIDAndTableInfo{}, nil
+	}
+	return schemaIDAndTableInfo{schemaID: db.ID, tblInfo: parent}, nil
+}
+
 func (g fkGraph) relatedTable(schema, table ast.CIStr) (*model.TableInfo, error) {
 	tbl, err := g.is.TableInfoByName(schema, table)
 	if err != nil && !isFKTableMissing(err) {

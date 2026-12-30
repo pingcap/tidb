@@ -951,6 +951,26 @@ func (e *executor) DropSchema(ctx sessionctx.Context, stmt *ast.DropDatabaseStmt
 }
 
 func (e *executor) RecoverSchema(ctx sessionctx.Context, recoverSchemaInfo *model.RecoverSchemaInfo) error {
+	recoverTbls := recoverSchemaInfo.RecoverTableInfos
+	if recoverSchemaInfo.LoadTablesOnExecute {
+		snap := meta.NewReader(e.store.GetSnapshot(kv.NewVersion(recoverSchemaInfo.SnapshotTS)))
+		tables, err := snap.ListTables(e.ctx, recoverSchemaInfo.DBInfo.ID)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		recoverTbls = make([]*model.RecoverTableInfo, 0, len(tables))
+		for _, tbl := range tables {
+			recoverTbls = append(recoverTbls, &model.RecoverTableInfo{TableInfo: tbl})
+		}
+	}
+	if err := validateFK(e.infoCache.GetLatest(), nil, fkOpRecoverSchema{
+		oldSchema: recoverSchemaInfo.OldSchemaName.L,
+		schema:    recoverSchemaInfo.DBInfo.Name.L,
+		tables:    recoverTbls,
+	}); err != nil {
+		return err
+	}
+
 	involvedSchemas := []model.InvolvingSchemaInfo{{
 		Database: recoverSchemaInfo.DBInfo.Name.L,
 		Table:    model.InvolvingAll,
@@ -1281,14 +1301,16 @@ func (e *executor) createTableWithInfoJob(
 		actionType = model.ActionCreateSequence
 	default:
 		actionType = model.ActionCreateTable
-		if err := validateFK(is, nil, fkOpAdd{
-			schema:  schema.Name.L,
-			tbl:     tbInfo,
-			fkCheck: ctx.GetSessionVars().ForeignKeyChecks,
-		}); err != nil {
-			return nil, err
-		}
 	}
+
+	if err := validateFK(is, nil, fkOpAdd{
+		schema:  schema.Name.L,
+		tbl:     tbInfo,
+		fkCheck: ctx.GetSessionVars().ForeignKeyChecks,
+	}); err != nil {
+		return nil, err
+	}
+
 	var involvingSchemas []model.InvolvingSchemaInfo
 	sharedInvolvingFromTableInfo := getSharedInvolvingSchemaInfo(tbInfo)
 

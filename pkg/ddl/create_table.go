@@ -101,6 +101,9 @@ func createTable(w *worker, jobCtx *jobContext, job *model.Job, r autoid.Require
 	}); err != nil {
 		return tbInfo, err
 	}
+	if err := recordFKParents(jobCtx, is, tbInfo.ID, tbInfo.ForeignKeys...); err != nil {
+		return tbInfo, err
+	}
 	// Allocate foreign key ID.
 	for _, fkInfo := range tbInfo.ForeignKeys {
 		fkInfo.ID = allocateFKIndexID(tbInfo)
@@ -357,6 +360,13 @@ func (w *worker) createTableWithForeignKeys(jobCtx *jobContext, job *model.Job, 
 	// there may be a DDL job in the `StateWriteOnly` state. Now, we handle it in the same way as the `StateDeleteOnly` state. When we believe it's
 	// impossible to upgrade from a too old version to the current version, we can remove the `StateWriteOnly` branch.
 	case model.StateDeleteOnly, model.StateWriteOnly:
+		is, err := ownerFKInfoSchema(jobCtx)
+		if err != nil {
+			return ver, err
+		}
+		if err := recordFKParents(jobCtx, is, tbInfo.ID, tbInfo.ForeignKeys...); err != nil {
+			return ver, err
+		}
 		tbInfo.State = model.StatePublic
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tbInfo, true)
 		if err != nil {
@@ -400,6 +410,9 @@ func (w *worker) onCreateTables(jobCtx *jobContext, job *model.Job) (int64, erro
 		tableInfo := tblArgs.TableInfo
 		stubJob.TableID = tableInfo.ID
 		if tableInfo.Sequence != nil {
+			if err := validateOwnerFK(jobCtx, job, fkOpAdd{schema: job.SchemaName, tbl: tableInfo}); err != nil {
+				return ver, err
+			}
 			err := createSequenceWithCheck(jobCtx.metaMut, stubJob, tableInfo)
 			if err != nil {
 				job.State = model.JobStateCancelled
@@ -508,6 +521,9 @@ func onCreateView(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 		}
 	}
 
+	if err := validateOwnerFK(jobCtx, job, fkOpAdd{schema: job.SchemaName, tbl: tbInfo}); err != nil {
+		return ver, err
+	}
 	ver, err = updateSchemaVersion(jobCtx, job)
 	if err != nil {
 		return ver, errors.Trace(err)

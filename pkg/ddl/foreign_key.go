@@ -21,11 +21,28 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	infoschemactx "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 )
+
+func recordFKParents(jobCtx *jobContext, is infoschemactx.MetaOnlyInfoSchema, childID int64, fks ...*model.FKInfo) error {
+	for _, fk := range fks {
+		if fk.Version < model.FKVersion1 {
+			continue
+		}
+		parent, err := (fkGraph{is}).parentForAddFK(childID, fk)
+		if err != nil {
+			return err
+		}
+		if parent.tblInfo != nil {
+			jobCtx.addRelatedTables(parent)
+		}
+	}
+	return nil
+}
 
 func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	schemaID := job.SchemaID
@@ -82,6 +99,9 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 	default:
 		return ver, dbterror.ErrInvalidDDLState.GenWithStack("foreign key", job.SchemaState)
 	}
+	if err := recordFKParents(jobCtx, is, tblInfo.ID, fkInfo); err != nil {
+		return ver, err
+	}
 	if job.SchemaState != model.StateNone {
 		// Other foreign keys may have been staged since this one was added.
 		if err = setForeignKeyState(tblInfo, fkInfo.Name, next); err != nil {
@@ -115,7 +135,8 @@ func precheckDropForeignKey(_ *worker, jobCtx *jobContext, job *model.Job) (bool
 	if err != nil {
 		return false, err
 	}
-	return false, checkForeignKeyExists(job, tbl, args.FkName)
+	_, err = checkForeignKeyExists(job, tbl, args.FkName)
+	return false, err
 }
 
 func onDropForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
@@ -126,17 +147,25 @@ func onDropForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	return dropForeignKey(jobCtx, job, tblInfo, args.FkName)
 }
 
-func checkForeignKeyExists(job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) error {
+func checkForeignKeyExists(job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) (*model.FKInfo, error) {
 	fkInfo := model.FindFKInfoByName(tblInfo.ForeignKeys, fkName.L)
 	if fkInfo == nil {
 		job.State = model.JobStateCancelled
-		return infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
+		return nil, infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
 	}
-	return nil
+	return fkInfo, nil
 }
 
 func dropForeignKey(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) (ver int64, err error) {
-	if err := checkForeignKeyExists(job, tblInfo, fkName); err != nil {
+	fkInfo, err := checkForeignKeyExists(job, tblInfo, fkName)
+	if err != nil {
+		return ver, err
+	}
+	is, err := ownerFKInfoSchema(jobCtx)
+	if err != nil {
+		return ver, err
+	}
+	if err := recordFKParents(jobCtx, is, tblInfo.ID, fkInfo); err != nil {
 		return ver, err
 	}
 	nfks := tblInfo.ForeignKeys[:0]

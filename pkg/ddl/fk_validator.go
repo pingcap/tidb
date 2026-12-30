@@ -152,6 +152,11 @@ type fkOpIsolate struct {
 	tbl    *model.TableInfo
 }
 
+type fkOpRecoverSchema struct {
+	oldSchema, schema string
+	tables            []*model.RecoverTableInfo
+}
+
 type fkOpRecover struct {
 	schema string
 	info   *model.RecoverTableInfo
@@ -185,15 +190,16 @@ type fkOpTransition struct {
 	newTbl *model.TableInfo
 }
 
-func (fkOpRename) isFKOp()     {}
-func (fkOpTransition) isFKOp() {}
-func (fkOpAdd) isFKOp()        {}
-func (fkOpDrop) isFKOp()       {}
-func (fkOpIsolate) isFKOp()    {}
-func (fkOpRecover) isFKOp()    {}
-func (fkOpModifyCol) isFKOp()  {}
-func (fkOpDropCol) isFKOp()    {}
-func (fkOpDropIdx) isFKOp()    {}
+func (fkOpRename) isFKOp()        {}
+func (fkOpTransition) isFKOp()    {}
+func (fkOpAdd) isFKOp()           {}
+func (fkOpDrop) isFKOp()          {}
+func (fkOpIsolate) isFKOp()       {}
+func (fkOpRecoverSchema) isFKOp() {}
+func (fkOpRecover) isFKOp()       {}
+func (fkOpModifyCol) isFKOp()     {}
+func (fkOpDropCol) isFKOp()       {}
+func (fkOpDropIdx) isFKOp()       {}
 
 func (v fkValidator) validate(op fkOp) error {
 	var err error
@@ -208,6 +214,8 @@ func (v fkValidator) validate(op fkOp) error {
 		err = v.validateDrop(op)
 	case fkOpIsolate:
 		err = v.validateLifecycle(op.schema, op.tbl, op.action)
+	case fkOpRecoverSchema:
+		err = v.validateSchemaRecovery(op)
 	case fkOpRecover:
 		err = v.validateRecovery(op.schema, op.info, op.snap)
 	case fkOpModifyCol:
@@ -279,7 +287,15 @@ func (v fkValidator) validateAdd(op fkOpAdd) error {
 
 func (v fkValidator) validateIncoming(schema string, t *model.TableInfo) error {
 	if !vardef.EnableForeignKey.Load() {
-		return nil
+		ineligible := checkFKTableEligibility(t, true)
+		if ineligible == nil {
+			return nil
+		}
+		live, err := v.hasLiveIncomingRef(schema, t.Name.L)
+		if err != nil || !live {
+			return err
+		}
+		return ineligible
 	}
 	for _, ref := range v.incomingRefs(schema, t.Name.L) {
 		child, fk, err := v.childConstraint(ref)
@@ -291,6 +307,33 @@ func (v fkValidator) validateIncoming(schema string, t *model.TableInfo) error {
 		}
 		if err := checkTableForeignKey(t, child, fk); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (v fkValidator) validateSchemaRecovery(op fkOpRecoverSchema) error {
+	// Only endpoints restored together share the same snapshot.
+	names := make(map[string]struct{}, len(op.tables))
+	for _, info := range op.tables {
+		names[info.TableInfo.Name.L] = struct{}{}
+	}
+	for _, info := range op.tables {
+		tbl := info.TableInfo
+		for _, fk := range tbl.ForeignKeys {
+			if fk.Version < model.FKVersion1 {
+				continue
+			}
+			if _, ok := names[fk.RefTable.L]; !ok || fk.RefSchema.L != op.oldSchema {
+				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("flashback database with foreign keys outside the recovered tables")
+			}
+		}
+		live, err := v.hasLiveIncomingRef(op.schema, tbl.Name.L)
+		if err != nil {
+			return err
+		}
+		if live {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("flashback database referenced by foreign keys")
 		}
 	}
 	return nil
@@ -390,7 +433,8 @@ func (v fkValidator) validateEdge(
 }
 
 func checkFKTableEligibility(tbl *model.TableInfo, asParent bool) error {
-	if tbl.TempTableType != model.TempTableNone {
+	if tbl.TempTableType != model.TempTableNone || tbl.IsView() || tbl.IsSequence() ||
+		tbl.MaterializedView != nil || tbl.MaterializedViewLog != nil || tbl.MaterializedViewShadow != nil {
 		return infoschema.ErrCannotAddForeign
 	}
 	if asParent && tbl.TTLInfo != nil {
