@@ -1174,7 +1174,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let reuse_runtime_stats =
             !matches!(stmt, tidb_ast::Stmt::Admin(admin) if matches!(**admin, tidb_ast::AdminStmt::ExplainFor(_)));
         let context = self
-            .statement_context_of(is_dml, false, stmt.is_read_only(true), reuse_runtime_stats)
+            .statement_context_of(is_dml, false, stmt.is_read_only(true), reuse_runtime_stats);
+        let context = self
+            .with_read_class(context, is_dml, crate::sessionctx::statement_class_of(stmt))
             .with_statement_priority(statement_priority(stmt))
             .with_not_fill_cache(crate::sessionctx::statement_not_fill_cache(stmt))
             .with_client_warning_counts(self.sys_error_count(), self.sys_warning_count());
@@ -1329,7 +1331,19 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         is_dml: bool,
         ignore_err: bool,
     ) -> crate::StmtContext {
-        self.statement_context_of(is_dml, ignore_err, !is_dml, true)
+        let context = self.statement_context_of(is_dml, ignore_err, !is_dml, true);
+        self.with_read_class(context, is_dml, self.statement_class())
+    }
+
+    /// Go `StmtCtx.InSelectStmt` of a context that reads for a statement of
+    /// class `class`: a SELECT or a set operation sets it. SHOW, SET, DDL and
+    /// a DO (which Rust runs as a projection query) do not, so neither
+    /// `max_execution_time` nor a coprocessor request's SELECT bit is theirs.
+    fn with_read_class(&self, context: crate::StmtContext, is_dml: bool, class: StatementClass) -> crate::StmtContext {
+        if is_dml || class == StatementClass::Select && !self.session_vars().stmt_type_is_do {
+            return context;
+        }
+        context.with_statement_class(StatementClass::Other)
     }
 
     /// Go `ResetContextOfStmt`'s arm of the internal
@@ -1918,7 +1932,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 }
                 _ => 0,
             },
-            StatementClass::LoadData | StatementClass::Other => 0,
+            StatementClass::LoadData | StatementClass::Other | StatementClass::Write => 0,
         };
     }
 }

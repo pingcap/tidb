@@ -672,7 +672,7 @@ impl CachedStmtCtx {
             strict,
             ignore_err,
             strict_sql_mode,
-            StatementClass::Other,
+            StatementClass::Write,
             memory,
             session,
         )
@@ -4512,7 +4512,7 @@ statement_context_fields! {
             always_warn_skip_plan_cache: false,
 
             recycle: RecycleTarget(None),
-            statement_class: StatementClass::Other,
+            statement_class: StatementClass::Write,
             chunk_allocator: None,
             result_write_chunk: None,
     }
@@ -4930,11 +4930,11 @@ impl StmtContext {
 
     /// Go's `Flags.IgnoreZeroInDate` for this statement.
     ///
-    /// A `SELECT` gets the literal `true` its `ResetContextOfStmt` arm
-    /// writes; every other class gets `GetTypeFlagsForInsert`'s mode rule,
-    /// which [`tidb_util::misc::get_type_flags_for_insert`] already owns.
+    /// The SELECT, SHOW, SPLIT and `default` arms of `ResetContextOfStmt`
+    /// write a literal `true`; a write gets `GetTypeFlagsForInsert`'s mode
+    /// rule, which [`tidb_util::misc::get_type_flags_for_insert`] already owns.
     fn ignore_zero_in_date(&self) -> bool {
-        if self.statement_class == StatementClass::Select {
+        if matches!(self.statement_class, StatementClass::Select | StatementClass::Other) {
             return true;
         }
         tidb_util::misc::get_type_flags_for_insert(
@@ -9034,7 +9034,7 @@ impl Columns for StmtContext {
             .with_ignore_zero_in_date_err(self.ignore_zero_in_date())
             .with_allow_negative_to_unsigned(matches!(
                 self.statement_class,
-                StatementClass::Select | StatementClass::Delete | StatementClass::Other,
+                StatementClass::Select | StatementClass::Delete | StatementClass::Other | StatementClass::Write,
             ))
     }
 

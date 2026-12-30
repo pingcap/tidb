@@ -439,7 +439,12 @@ fn coprocessor_read_policy_retains_settings_and_hint_deadline() {
         .unwrap();
     session.run("SET tikv_client_read_timeout = 731").unwrap();
     session.run("SET max_execution_time = 919").unwrap();
-    let retained = session.statement_context(false);
+    // The SET that ran last is no SELECT, and neither is a SHOW.
+    assert_eq!(session.statement_context(false).max_execution_time_ms(), 0);
+    let show = session.parse("SHOW TABLES").unwrap();
+    assert_eq!(session.statement_context_for_stmt(&show, false).max_execution_time_ms(), 0);
+    let select = session.parse("SELECT 1").unwrap();
+    let retained = session.statement_context_for_stmt(&select, false);
     assert_eq!(
         retained.coprocessor_read_policy().closest_read_threshold,
         8193
@@ -484,7 +489,7 @@ fn coprocessor_read_policy_retains_settings_and_hint_deadline() {
     assert_eq!(initial.coprocessor_read_policy(), &Default::default());
     session.stmt_hints.has_max_execution_time = true;
     session.stmt_hints.max_execution_time = 17;
-    assert_eq!(session.statement_context(false).max_execution_time_ms(), 17);
+    assert_eq!(session.statement_context_for_stmt(&select, false).max_execution_time_ms(), 17);
     assert_eq!(session.statement_context(true).max_execution_time_ms(), 0);
 }
 
