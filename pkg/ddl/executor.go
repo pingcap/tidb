@@ -3456,6 +3456,10 @@ func (e *executor) RenameColumn(ctx sessionctx.Context, ident ast.Ident, spec *a
 	if err != nil {
 		return errors.Trace(err)
 	}
+	err = checkColumnReferencedByPartialCondition(tbl.Meta(), oldCol.Name)
+	if err != nil {
+		return errors.Trace(err)
+	}
 
 	newCol := oldCol.Clone()
 	newCol.Name = newColName
@@ -7350,6 +7354,22 @@ func checkColumnReferencedByPartialCondition(t *model.TableInfo, colName ast.CIS
 		_, ic := model.FindIndexColumnByName(idx.AffectColumn, colName.L)
 		if ic != nil {
 			return dbterror.ErrModifyColumnReferencedByPartialCondition.GenWithStackByArgs(colName.O, idx.Name.O)
+		}
+		// Older versions folded constant partial predicates (such as IS [NOT] NULL on a NOT NULL
+		// column) when building AffectColumn, leaving it empty while ConditionExprString still
+		// references the column. Fall back to the condition AST so legacy metadata cannot bypass
+		// this check (for example, making the column nullable without rebuilding AffectColumn, or
+		// renaming/dropping it).
+		if idx.HasCondition() && len(idx.AffectColumn) == 0 {
+			expr, err := idx.ConditionExpr()
+			if err != nil {
+				return errors.Trace(err)
+			}
+			for _, col := range FindColumnNamesInExpr(expr) {
+				if col.Name.L == colName.L {
+					return dbterror.ErrModifyColumnReferencedByPartialCondition.GenWithStackByArgs(colName.O, idx.Name.O)
+				}
+			}
 		}
 	}
 
