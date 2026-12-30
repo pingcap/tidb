@@ -80,6 +80,10 @@ func invalidFTSWhereShapeError() error {
 	return plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD() must be a direct top-level conjunct owned by one data source")
 }
 
+func unresolvedFTSWhereError() error {
+	return plannererrors.ErrWrongUsage.FastGen("All FTS_MATCH_WORD() predicates in WHERE must be fully executable by a single full-text index.")
+}
+
 func ftsScoreExprMatchesDataSource(ds *logicalop.DataSource, expr expression.Expression) bool {
 	if ds == nil || ds.FTSQueryInfo() == nil || len(ds.FTSQueryInfo().MatchExpr) != 1 ||
 		len(ds.PossibleAccessPaths) != 1 || ds.PossibleAccessPaths[0].FTSQueryInfo == nil {
@@ -296,7 +300,7 @@ func (o *FullTextIndexResolverRejectRemaining) visit(plan base.LogicalPlan) erro
 			conditions = p.PossibleAccessPaths[0].TableFilters
 		}
 		if containsFullTextSearchFn(conditions) || p.FTSQueryInfo() == nil && containsFullTextSearchFn(p.PushedDownConds) {
-			return plannererrors.ErrWrongUsage.FastGen("Currently 'FTS_MATCH_WORD()' must be used alone. It cannot be placed inside any other function or expression as a parameter, or used multiple times. A valid example: SELECT * FROM <TABLE> WHERE FTS_MATCH_WORD(...)")
+			return unresolvedFTSWhereError()
 		}
 	case *logicalop.LogicalApply:
 		if joinContainsFullTextSearch(&p.LogicalJoin) {
@@ -313,7 +317,7 @@ func (o *FullTextIndexResolverRejectRemaining) visit(plan base.LogicalPlan) erro
 			}
 		}
 		if containsFullTextSearchFn(p.Conditions) {
-			return plannererrors.ErrWrongUsage.FastGen("Currently 'FTS_MATCH_WORD()' must be used alone. It cannot be placed inside any other function or expression as a parameter, or used multiple times. A valid example: SELECT * FROM <TABLE> WHERE FTS_MATCH_WORD(...)")
+			return unresolvedFTSWhereError()
 		}
 	case *logicalop.LogicalAggregation:
 		if containsFullTextSearchFn(p.GroupByItems) {

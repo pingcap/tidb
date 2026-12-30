@@ -59,6 +59,8 @@ func runFTSExplainCases(t *testing.T, tk *testkit.TestKit, caseName string) {
 	}
 }
 
+const unresolvedFTSWhereErr = "[planner:1221]All FTS_MATCH_WORD() predicates in WHERE must be fully executable by a single full-text index."
+
 func TestTiFlashFTSIndexWhere(t *testing.T) {
 	setupStarterFTSTest(t)
 	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess", `return(1)`))
@@ -210,6 +212,8 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		}
 		tk.MustQuery(query + both + " and false").CheckContain("TableDual")
 		tk.MustContainErrMsg(query+"not ("+a+" or "+b+")", "pure-negative")
+		// RAND() leaves the entire OR, including the second match, in a selection.
+		tk.MustGetErrMsg(query+a+" and ("+b+" or rand() < 0.5)", unresolvedFTSWhereErr)
 		// A lossy LIKE cannot be rechecked independently of the other OR branch.
 		tk.MustContainErrMsg(query+a+" and ("+b+" or b like 'abcd%wxyz')", "matching current TiFlash full-text index path")
 
@@ -638,6 +642,10 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 				require.Empty(t, path.IndexFilters)
 				require.Equal(t, path.CountAfterAccess, path.CountAfterIndex, "a fused inverted query is one access stage")
 				require.Equal(t, ds.StatsInfo().RowCount, path.CountAfterAccess, "all predicates are covered by access")
+				// Without an index binding, the same predicates cannot run as table filters.
+				unbound := logicalop.DataSource{AllConds: ds.AllConds}.Init(ds.SCtx(), 0)
+				_, _, err := (&core.FullTextIndexResolverRejectRemaining{}).Optimize(ctx, unbound)
+				require.EqualError(t, err, unresolvedFTSWhereErr)
 				checked = true
 			}
 			for _, child := range plan.Children() {
