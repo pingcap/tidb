@@ -25,7 +25,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
-	"golang.org/x/exp/maps"
 )
 
 // MViewExecutionSessionVars captures the execution-scoped session variables shared by MV build,
@@ -836,7 +835,7 @@ func init() {
 	defaultSysVars = append(defaultSysVars, classicTaskConcurrencyVars()...)
 	setHintUpdatable(defaultSysVars)
 	// Destroy the map after init.
-	maps.Clear(isHintUpdatableVerified)
+	clear(isHintUpdatableVerified)
 	for _, v := range defaultSysVars {
 		RegisterSysVar(v)
 	}

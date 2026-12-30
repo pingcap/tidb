@@ -109,6 +109,30 @@ func exhaustPhysicalPlans(lp base.LogicalPlan, prop *property.PhysicalProperty) 
 }
 
 func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (joins []base.PhysicalPlan, forced bool) {
+	return enumerateHashJoins(super, prop, false)
+}
+
+// hashJoinsAsOnlyChoice returns the hash joins of a join that merge join cannot run, when hash
+// join is disabled by the NO_HASH_JOIN hint or by tidb_opt_enable_hash_join = OFF. The hash
+// join still competes on cost with an index join, so the warning for the hint states the rule,
+// not the plan that is chosen.
+func hashJoinsAsOnlyChoice(super base.LogicalPlan, prop *property.PhysicalProperty) []base.PhysicalPlan {
+	_, p := base.GetGEAndLogicalOp[*logicalop.LogicalJoin](super)
+	if !prop.IsSortItemEmpty() || !physicalop.ShouldSkipHashJoin(p) {
+		return nil
+	}
+	hashJoins, _ := enumerateHashJoins(super, prop, true)
+	if len(hashJoins) > 0 && p.PreferJoinType&h.PreferNoHashJoin > 0 {
+		p.SCtx().GetSessionVars().StmtCtx.SetHintWarning(
+			"The NO_HASH_JOIN hint does not apply to a join that merge join cannot execute")
+	}
+	return hashJoins
+}
+
+// enumerateHashJoins enumerates the hash joins of a join. With onlyChoice set, the caller has
+// found no other implementation of the join, so the NO_HASH_JOIN hint and
+// tidb_opt_enable_hash_join = OFF do not remove them.
+func enumerateHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty, onlyChoice bool) (joins []base.PhysicalPlan, forced bool) {
 	ge, p := base.GetGEAndLogicalOp[*logicalop.LogicalJoin](super)
 	if !prop.IsSortItemEmpty() { // hash join doesn't promise any orders
 		return
@@ -199,7 +223,7 @@ func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (join
 	forced = (p.PreferJoinType&h.PreferHashJoin > 0) || forceLeftToBuild || forceRightToBuild
 	shouldSkipHashJoin := physicalop.ShouldSkipHashJoin(p)
 	// Hash join is the only implementation of a null-aware join.
-	if !forced && shouldSkipHashJoin && !p.IsNAAJ() {
+	if !forced && shouldSkipHashJoin && !p.IsNAAJ() && !onlyChoice {
 		return nil, false
 	} else if forced && shouldSkipHashJoin {
 		p.SCtx().GetSessionVars().StmtCtx.SetHintWarning(
@@ -2421,6 +2445,10 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 	if p.JoinType == base.FullOuterJoin {
 		// Non-MPP full outer join keeps the phase-1 restriction: root HashJoin v1 only.
 		hashJoins, forced := getHashJoins(super, prop)
+		if len(hashJoins) == 0 {
+			// Only the hash join can run a full outer join here.
+			hashJoins = hashJoinsAsOnlyChoice(super, prop)
+		}
 		joins = append(joins, hashJoins...)
 		if forced && len(hashJoins) > 0 {
 			return joins, true, nil
@@ -2444,6 +2472,15 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 			return mergeJoins, true, nil
 		}
 		joins = append(joins, mergeJoins...)
+		if len(hashJoins) == 0 && physicalop.MergeJoinUnsupported(p) {
+			// Merge join cannot run this join. That happens when a join key is compared
+			// with <=>, as INTERSECT and EXCEPT do, or is an ENUM or a SET. A join that
+			// has no merge join only because of the NO_MERGE_JOIN hint or the order of
+			// its children is not meant. An index join needs a usable index,
+			// which is not known here, so without the hash join the query may have no
+			// plan at all. Keep it, as for a null-aware anti join.
+			hashJoins = hashJoinsAsOnlyChoice(super, prop)
+		}
 
 		enableRatioPrune := len(hashJoins) > 0 && !hasForceIndexJoinFamilyHint(p)
 		indexJoins := tryToEnumerateIndexJoin(super, prop, enableRatioPrune)

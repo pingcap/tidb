@@ -47,6 +47,32 @@ type PhysicalMergeJoin struct {
 	Desc bool
 }
 
+// mergeJoinUnsupported reports whether merge join cannot run a join with these keys.
+func mergeJoinUnsupported(leftJoinKeys, rightJoinKeys []*expression.Column, hasNullEQ bool) bool {
+	// EnumType/SetType Unsupported: merge join conflicts with index order.
+	// ref: https://github.com/pingcap/tidb/issues/24473, https://github.com/pingcap/tidb/issues/25669
+	for _, leftKey := range leftJoinKeys {
+		if leftKey.RetType.GetType() == mysql.TypeEnum || leftKey.RetType.GetType() == mysql.TypeSet {
+			return true
+		}
+	}
+	for _, rightKey := range rightJoinKeys {
+		if rightKey.RetType.GetType() == mysql.TypeEnum || rightKey.RetType.GetType() == mysql.TypeSet {
+			return true
+		}
+	}
+	// TODO: support null equal join keys for merge join
+	return hasNullEQ
+}
+
+// MergeJoinUnsupported reports whether merge join cannot run the join, whatever the hints
+// and the properties of its children are. A full outer join is not asked here: its caller
+// knows that merge join does not run it.
+func MergeJoinUnsupported(p *logicalop.LogicalJoin) bool {
+	leftJoinKeys, rightJoinKeys, _, hasNullEQ := p.GetJoinKeys()
+	return mergeJoinUnsupported(leftJoinKeys, rightJoinKeys, hasNullEQ)
+}
+
 // GetMergeJoin convert the logical join to physical merge join based on the physical property.
 func GetMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, schema *expression.Schema, statsInfo *property.StatsInfo, leftStatsInfo *property.StatsInfo, rightStatsInfo *property.StatsInfo) []base.PhysicalPlan {
 	joins := make([]base.PhysicalPlan, 0, len(p.LeftProperties)+1)
@@ -67,21 +93,7 @@ func GetMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, sch
 		return constantCols
 	}
 
-	// EnumType/SetType Unsupported: merge join conflicts with index order.
-	// ref: https://github.com/pingcap/tidb/issues/24473, https://github.com/pingcap/tidb/issues/25669
-	for _, leftKey := range leftJoinKeys {
-		if leftKey.RetType.GetType() == mysql.TypeEnum || leftKey.RetType.GetType() == mysql.TypeSet {
-			return nil
-		}
-	}
-	for _, rightKey := range rightJoinKeys {
-		if rightKey.RetType.GetType() == mysql.TypeEnum || rightKey.RetType.GetType() == mysql.TypeSet {
-			return nil
-		}
-	}
-
-	// TODO: support null equal join keys for merge join
-	if hasNullEQ {
+	if mergeJoinUnsupported(leftJoinKeys, rightJoinKeys, hasNullEQ) {
 		return nil
 	}
 	for _, lhsChildProperty := range p.LeftProperties {

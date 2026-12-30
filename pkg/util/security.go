@@ -136,7 +136,7 @@ func WithCertAndKeyPath(certPath, keyPath string) TLSConfigOption {
 	}
 }
 
-// WithVerifyCommonName sets the Common Name the peer must provide before starting a TLS connection.
+// WithVerifyCommonName restricts the verified peer's leaf certificate to the given Common Names.
 // empty `verifyCN` is no-op.
 func WithVerifyCommonName(verifyCN []string) TLSConfigOption {
 	return func(builder *tlsConfigBuilder) {
@@ -171,6 +171,8 @@ func WithMinTLSVersion(minTLSVersion uint16) TLSConfigOption {
 }
 
 // NewTLSConfig creates a tls.Config from the given options. If no certificate is provided, it will return (nil, nil).
+// Clients verify the server name and trust the configured CA or, if omitted, the system roots.
+// Callers using tls.Client directly must set ServerName before the handshake.
 func NewTLSConfig(opts ...TLSConfigOption) (*tls.Config, error) {
 	builder := &tlsConfigBuilder{}
 	for _, opt := range opts {
@@ -189,11 +191,9 @@ func NewTLSConfig(opts ...TLSConfigOption) (*tls.Config, error) {
 		verifyFuncs []func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
 	)
 
-	/* #nosec G402 */
 	tlsCfg := &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"h2", "http/1.2"}, // specify `h2` to let Go use HTTP/2.
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.2"}, // specify `h2` to let Go use HTTP/2.
 	}
 
 	if builder.minTLSVersion != 0 {
@@ -230,7 +230,7 @@ func NewTLSConfig(opts ...TLSConfigOption) (*tls.Config, error) {
 
 	// 2. handle CA
 
-	// need this closure to access certPool
+	// Keep the configured CA restriction even if a caller later replaces RootCAs.
 	// thanks to https://cloud.google.com/sql/docs/mysql/samples/cloud-sql-mysql-databasesql-sslcerts
 	verifyCA := func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
@@ -275,7 +275,7 @@ func NewTLSConfig(opts ...TLSConfigOption) (*tls.Config, error) {
 		caContent = builder.caContent
 	}
 
-	if len(caContent) > 0 {
+	if builder.caPath != "" || len(caContent) > 0 {
 		certPool = x509.NewCertPool()
 		if !certPool.AppendCertsFromPEM(caContent) {
 			return nil, errors.New("failed to append ca certs")
@@ -291,8 +291,6 @@ func NewTLSConfig(opts ...TLSConfigOption) (*tls.Config, error) {
 	if len(builder.verifyCN) > 0 {
 		// set RequireAndVerifyClientCert so server can verify the Common Name of client
 		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
-		// set InsecureSkipVerify to false so client can verify the Common Name of server
-		tlsCfg.InsecureSkipVerify = false
 		verifyFuncs = append(verifyFuncs, verifyCommonName(builder.verifyCN))
 	}
 
@@ -315,16 +313,14 @@ func verifyCommonName(verifyCN []string) func([][]byte, [][]*x509.Certificate) e
 	}
 
 	return func(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
-		cns := make([]string, 0, len(verifiedChains))
-		for _, chains := range verifiedChains {
-			for _, chain := range chains {
-				cns = append(cns, chain.Subject.CommonName)
-				if _, match := checkCN[chain.Subject.CommonName]; match {
-					return nil
-				}
-			}
+		if len(verifiedChains) == 0 || len(verifiedChains[0]) == 0 {
+			return errors.New("no verified peer certificate")
 		}
-		return errors.Errorf("client certificate authentication failed. The Common Name from the client certificate %v was not found in the configuration cluster-verify-cn with value: %s", cns, verifyCN)
+		// Every verified chain starts with the same peer certificate.
+		if _, match := checkCN[verifiedChains[0][0].Subject.CommonName]; !match {
+			return errors.New("client certificate authentication failed: peer Common Name is not allowed")
+		}
+		return nil
 	}
 }
 

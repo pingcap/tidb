@@ -29,6 +29,8 @@ func TestLeftoverWhenUnmarshal(t *testing.T) {
 	r := &listResult{}
 	changesReused := []*SchemaChange{
 		{event: &SchemaChangeEvent{inner: &jsonSchemaChangeEvent{
+			ScheduleJobID:         42,
+			ScheduleSchemaVersion: 101,
 			TableInfo: &model.TableInfo{
 				Name:    ast.NewCIStr("old"),
 				Columns: []*model.ColumnInfo{{Name: ast.NewCIStr("c1")}},
@@ -72,9 +74,10 @@ func TestLeftoverWhenUnmarshal(t *testing.T) {
 
 	require.Equal(t, newTableInfo, changesReused[0].event.inner.TableInfo)
 	require.Equal(t, newTableInfo, changesReused[1].event.inner.TableInfo)
-	// The leftover will not be cleaned right after unmarshal. It will be cleaned be
-	// GC later. Because we use type field to determine read which field, so the
-	// leftover will not affect the result.
-	require.NotNil(t, changesReused[1].event.inner.AddedPartInfo)
 	require.Equal(t, newTableInfo, changesReused[2].event.inner.TableInfo)
+
+	// Fields omitted from the new event must not survive reuse across pages.
+	require.Zero(t, changesReused[0].event.inner.ScheduleJobID)
+	require.Zero(t, changesReused[0].event.inner.ScheduleSchemaVersion)
+	require.Nil(t, changesReused[1].event.inner.AddedPartInfo)
 }

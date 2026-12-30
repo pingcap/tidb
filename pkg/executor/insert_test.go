@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/table"
@@ -800,6 +801,21 @@ func TestInsertDuplicateToGeneratedColumns(t *testing.T) {
 		tk.MustExec("admin check table tmv;")
 	}
 
+	// A virtual column can produce -0 even when its input is stored as +0.
+	// Both update paths must preserve its sign for dependent generated columns.
+	tk.MustExec(`create table tzero (
+		id int primary key, a double,
+		v double as (-a) virtual,
+		s varchar(10) as (concat(v)) stored,
+		g double as (atan2(v, -1)) virtual,
+		key idx(g))`)
+	tk.MustExec("insert into tzero (id, a) values (1, 0), (2, 1), (3, 1)")
+	tk.MustExec("update tzero set a = 0 where id = 2")
+	tk.MustExec("insert into tzero (id, a) values (3, 0) on duplicate key update a = 0")
+	tk.MustQuery("select id, s from tzero order by id").Check(testkit.Rows("1 -0", "2 -0", "3 -0"))
+	tk.MustQuery("select id from tzero force index(idx) where g < 0 order by id").Check(testkit.Rows("1", "2", "3"))
+	tk.MustExec("admin check table tzero")
+
 	tk.MustExec(`
 		CREATE TABLE ttime (
 			id int primary key,
@@ -817,6 +833,46 @@ func TestInsertDuplicateToGeneratedColumns(t *testing.T) {
 		tk.MustExec(fmt.Sprintf("set @@tidb_enable_fast_table_check = %v", enabled))
 		tk.MustExec("admin check table ttime;")
 	}
+
+	t.Run("OnDuplicateGeneratedDefaultAndPlainInsert", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("SET time_zone = '+00:00'")
+
+		// Case 1: generated column declared after the ON UPDATE CURRENT_TIMESTAMP column.
+		tk.MustExec("SET timestamp = 1577836800")
+		tk.MustExec(`CREATE TABLE t_gen_default_after (
+			id INT PRIMARY KEY,
+			ts DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			g INT AS (YEAR(ts)) STORED
+		)`)
+		tk.MustExec("INSERT INTO t_gen_default_after(id) VALUES (1)")
+		tk.MustExec("SET timestamp = 1704067200")
+		tk.MustExec("INSERT INTO t_gen_default_after(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, ts, g FROM t_gen_default_after").Check(testkit.Rows("1 2020-01-01 00:00:00 2020"))
+		tk.MustExec("INSERT INTO t_gen_default_after(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT(g)")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, ts, g FROM t_gen_default_after").Check(testkit.Rows("1 2020-01-01 00:00:00 2020"))
+		tk.MustGetDBError("INSERT INTO t_gen_default_after(id) VALUES (1)", kv.ErrKeyExists)
+
+		// Case 2: generated column declared before the ON UPDATE CURRENT_TIMESTAMP column.
+		tk.MustExec("SET timestamp = 1577836800")
+		tk.MustExec(`CREATE TABLE t_gen_default_before (
+			id INT PRIMARY KEY,
+			g INT AS (YEAR(ts)) STORED,
+			ts DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+		)`)
+		tk.MustExec("INSERT INTO t_gen_default_before(id) VALUES (1)")
+		tk.MustExec("SET timestamp = 1704067200")
+		tk.MustExec("INSERT INTO t_gen_default_before(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, g, ts FROM t_gen_default_before").Check(testkit.Rows("1 2020 2020-01-01 00:00:00"))
+		tk.MustExec("INSERT INTO t_gen_default_before(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT(g)")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, g, ts FROM t_gen_default_before").Check(testkit.Rows("1 2020 2020-01-01 00:00:00"))
+		tk.MustGetDBError("INSERT INTO t_gen_default_before(id) VALUES (1)", kv.ErrKeyExists)
+	})
 }
 
 func TestInsertNullIntoNotNullGenerated(t *testing.T) {

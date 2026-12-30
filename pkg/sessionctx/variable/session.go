@@ -228,6 +228,10 @@ type TxnCtxNoNeedToRestore struct {
 	Isolation  string
 	LockExpire uint32
 	ForUpdate  uint32
+	// UsedSelectForShare stays set even if the session disables FOR SHARE mid-transaction.
+	UsedSelectForShare atomic.Bool
+	// Deferred checks can outlive the session settings that enabled them.
+	UsedDeferredConstraintCheck atomic.Bool
 	// TxnScope indicates the value of txn_scope
 	TxnScope string
 
@@ -940,6 +944,11 @@ type SessionVars struct {
 
 	// InRestrictedSQL indicates if the session is handling restricted SQL execution.
 	InRestrictedSQL bool
+
+	// InTraceStmt indicates if the session is executing the statement of a user
+	// under TRACE. TRACE also sets InRestrictedSQL, but the statement still has to
+	// follow the privileges of the user, see SkipMaskingPolicy.
+	InTraceStmt bool
 
 	// InExplainExplore indicates if this statement is under EXPLAIN EXPLORE.
 	InExplainExplore bool
@@ -1934,6 +1943,9 @@ type SessionVars struct {
 
 	// EnableLazyCursorFetch defines whether to enable the lazy cursor fetch.
 	EnableLazyCursorFetch bool
+
+	// EnableSelectForShare permits explicit locking reads to acquire shared row locks.
+	EnableSelectForShare bool
 
 	// SharedLockPromotion indicates whether the `select for lock` statements would be executed as the
 	// `select for update` statements which do acquire pessimsitic locks.
@@ -3092,6 +3104,26 @@ func (s *SessionVars) WithdrawAllPreparedStmt() {
 // If it is a session only variable, use the default value defined in code.
 // Returns error if there is no such variable.
 func (s *SessionVars) GetSessionOrGlobalSystemVar(ctx context.Context, name string) (string, error) {
+	return s.getSessionOrGlobalSystemVar(ctx, name, true)
+}
+
+// GetSessionOrGlobalSystemVarReadOnly gets a system variable like GetSessionOrGlobalSystemVar
+// without lazily writing missing entries into s.systems.
+//
+// Some session-scoped variables (IsNoop and legacy skipInit variables) are not preloaded into
+// s.systems on session init. Because s.systems is unsynchronized to avoid locking hot-path
+// reads (GetSystemVar/GetCharsetInfo), concurrent execution workers sharing a SessionVars must
+// use this read-only variant instead of GetSessionOrGlobalSystemVar to avoid concurrent map
+// read/write crashes.
+func (s *SessionVars) GetSessionOrGlobalSystemVarReadOnly(ctx context.Context, name string) (string, error) {
+	return s.getSessionOrGlobalSystemVar(ctx, name, false)
+}
+
+// getSessionOrGlobalSystemVar resolves a session or global system variable.
+// When populate is true, missing session-scoped variables (without a GetSession hook) are
+// lazily cached in s.systems so single-goroutine callers pin the resolved value on first read.
+// When populate is false, the resolved value is returned directly without mutating s.systems.
+func (s *SessionVars) getSessionOrGlobalSystemVar(ctx context.Context, name string, populate bool) (string, error) {
 	sv := GetSysVar(name)
 	if sv == nil {
 		return "", ErrUnknownSystemVar.GenWithStackByArgs(name)
@@ -3109,9 +3141,15 @@ func (s *SessionVars) GetSessionOrGlobalSystemVar(ctx context.Context, name stri
 		if _, ok := s.systems[sv.Name]; !ok {
 			if sv.HasGlobalScope() {
 				if val, err := s.GlobalVarsAccessor.GetGlobalSysVar(sv.Name); err == nil {
+					if !populate {
+						return val, nil
+					}
 					s.systems[sv.Name] = val
 				}
 			} else {
+				if !populate {
+					return sv.Value, nil
+				}
 				s.systems[sv.Name] = sv.Value // no global scope, use default
 			}
 		}
@@ -3392,6 +3430,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.LastTxnInfo = s.LastTxnInfo
 	if s.LastQueryInfo.StartTS != 0 {
 		sessionStates.LastQueryInfo = &s.LastQueryInfo
+		sessionStates.LastQueryInfoErrorChecked = s.LastQueryInfo.ErrMsg != ""
 	}
 	if s.LastDDLInfo.SeqNum != 0 {
 		sessionStates.LastDDLInfo = &s.LastDDLInfo
@@ -3407,6 +3446,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.LastAffectedRows = s.StmtCtx.PrevAffectedRows
 	sessionStates.LastInsertID = s.StmtCtx.PrevLastInsertID
 	sessionStates.Warnings = s.StmtCtx.GetWarnings()
+	sessionStates.WarningsChecked = len(sessionStates.Warnings) != 0
 	return
 }
 
@@ -3427,6 +3467,10 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	s.LastTxnInfo = sessionStates.LastTxnInfo
 	if sessionStates.LastQueryInfo != nil {
 		s.LastQueryInfo = *sessionStates.LastQueryInfo
+		if !sessionStates.LastQueryInfoErrorChecked {
+			// Old snapshots may carry values from a statement that read masked columns.
+			s.LastQueryInfo.ErrMsg = ""
+		}
 	}
 	if sessionStates.LastDDLInfo != nil {
 		s.LastDDLInfo = *sessionStates.LastDDLInfo
@@ -3441,7 +3485,11 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	// Decode StatementContext.
 	s.StmtCtx.PrevAffectedRows = sessionStates.LastAffectedRows
 	s.StmtCtx.PrevLastInsertID = sessionStates.LastInsertID
-	s.StmtCtx.SetWarnings(sessionStates.Warnings)
+	warnings := sessionStates.Warnings
+	if !sessionStates.WarningsChecked {
+		warnings = stmtctx.RedactLegacySessionWarnings(warnings)
+	}
+	s.StmtCtx.SetWarnings(warnings)
 	return
 }
 
@@ -4193,6 +4241,14 @@ func ToTiPBTiFlashPreAggMode(mode string) (tipb.TiFlashPreAggMode, bool) {
 	}
 }
 
+// SkipMaskingPolicy indicates whether column masking policies, including their
+// RESTRICT ON settings, do not apply to the current statement. Only internal SQL
+// is exempt. A statement under TRACE is a user statement, although it runs with
+// InRestrictedSQL.
+func (s *SessionVars) SkipMaskingPolicy() bool {
+	return s.InRestrictedSQL && !s.InTraceStmt
+}
+
 // UseLowResolutionTSO indicates whether low resolution tso could be used for execution.
 // After `tidb_low_resolution_tso` supports the global scope, this variable is expected to only affect
 // user sessions and not impact internal background sessions and tasks.
@@ -4207,11 +4263,16 @@ func (s *SessionVars) UseLowResolutionTSO() bool {
 	return !s.InRestrictedSQL && s.lowResolutionTSO && s.ConnectionID > 0
 }
 
+// UseSelectForShare reports whether this clause requests a native shared lock.
+func (s *SessionVars) UseSelectForShare(lock *ast.SelectLockInfo) bool {
+	return s.EnableSelectForShare && lock.IsForShare()
+}
+
 // PessimisticLockEligible indicates whether pessimistic lock should not be ignored for the current
 // statement execution. There are cases the `for update` clause should not take effect, like being
 // executed in an autocommit session.
-func (s *SessionVars) PessimisticLockEligible() bool {
-	if s.StmtCtx.ForShareLockEnabledByNoop {
+func (s *SessionVars) PessimisticLockEligible(lock *ast.SelectLockInfo) bool {
+	if lock.IsForShare() && s.StmtCtx.ForShareLockEnabledByNoop {
 		return false
 	}
 	// Pessimistic locks is needed for DML statements even they are executed in auto-commit mode.
