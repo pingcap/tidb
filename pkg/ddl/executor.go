@@ -2750,7 +2750,7 @@ func (e *executor) addColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 			return errors.Trace(err)
 		}
 	}
-	col, err := checkAndCreateNewColumn(ctx, ti, schema, spec, t, specNewColumn)
+	col, err := checkAndCreateNewColumn(ctx, ti, schema, spec, bctx.columnTable(t), specNewColumn)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -3816,7 +3816,7 @@ func (e *executor) dropColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context,
 	}
 	failpoint.InjectCall("afterGetSchemaAndTableByIdent", ctx)
 
-	isDropable, err := checkIsDroppableColumn(ctx, e.infoCache.GetLatest(), schema, t, spec)
+	isDropable, err := checkIsDroppableColumn(ctx, e.infoCache.GetLatest(), schema, bctx.columnTable(t), spec)
 	if err != nil {
 		return err
 	}
@@ -3967,7 +3967,7 @@ func checkModifyCharsetAndCollation(toCharset, toCollate, origCharset, origColla
 }
 
 func (e *executor) getModifiableColumnJob(
-	ctx context.Context, sctx sessionctx.Context,
+	ctx context.Context, bctx *multiSchemaBuildCtx, sctx sessionctx.Context,
 	ident ast.Ident, originalColName ast.CIStr, spec *ast.AlterTableSpec,
 ) (*JobWrapper, error) {
 	is := e.infoCache.GetLatest()
@@ -3980,7 +3980,7 @@ func (e *executor) getModifiableColumnJob(
 		return nil, errors.Trace(infoschema.ErrTableNotExists.GenWithStackByArgs(ident.Schema, ident.Name))
 	}
 
-	return GetModifiableColumnJob(ctx, sctx, is, ident, originalColName, schema, t, spec)
+	return GetModifiableColumnJob(ctx, sctx, is, ident, originalColName, schema, bctx.columnTable(t), spec)
 }
 
 func (e *executor) changeColumn(ctx context.Context, bctx *multiSchemaBuildCtx, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
@@ -3998,7 +3998,7 @@ func (e *executor) changeColumn(ctx context.Context, bctx *multiSchemaBuildCtx, 
 		return dbterror.ErrWrongTableName.GenWithStackByArgs(spec.OldColumnName.Table.O)
 	}
 
-	jobW, err := e.getModifiableColumnJob(ctx, sctx, ident, spec.OldColumnName.Name, spec)
+	jobW, err := e.getModifiableColumnJob(ctx, bctx, sctx, ident, spec.OldColumnName.Name, spec)
 	if err != nil {
 		if infoschema.ErrColumnNotExists.Equal(err) && spec.IfExists {
 			sctx.GetSessionVars().StmtCtx.AppendNote(infoschema.ErrColumnNotExists.FastGenByArgs(spec.OldColumnName.Name, ident.Name))
@@ -4153,7 +4153,7 @@ func (e *executor) modifyColumn(ctx context.Context, bctx *multiSchemaBuildCtx, 
 	}
 
 	originalColName := specNewColumn.Name.Name
-	jobW, err := e.getModifiableColumnJob(ctx, sctx, ident, originalColName, spec)
+	jobW, err := e.getModifiableColumnJob(ctx, bctx, sctx, ident, originalColName, spec)
 	if err != nil {
 		if infoschema.ErrColumnNotExists.Equal(err) && spec.IfExists {
 			sctx.GetSessionVars().StmtCtx.AppendNote(infoschema.ErrColumnNotExists.FastGenByArgs(originalColName, ident.Name))
@@ -4323,9 +4323,10 @@ func (e *executor) alterTableCharsetAndCollate(bctx *multiSchemaBuildCtx, ctx se
 		return errors.Trace(infoschema.ErrTableNotExists.GenWithStackByArgs(ident.Schema, ident.Name))
 	}
 
+	tblInfo := bctx.validationTable(tb.Meta())
 	if toCharset == "" {
 		// charset does not change.
-		toCharset = tb.Meta().Charset
+		toCharset = tblInfo.Charset
 	}
 
 	if toCollate == "" {
@@ -4335,17 +4336,21 @@ func (e *executor) alterTableCharsetAndCollate(bctx *multiSchemaBuildCtx, ctx se
 			return errors.Trace(err)
 		}
 	}
-	doNothing, err := checkAlterTableCharset(tb.Meta(), schema, toCharset, toCollate, needsOverwriteCols)
+	if bctx != nil && needsOverwriteCols {
+		if err := bctx.planner.checkIndexCharsetConversion(toCharset, toCollate); err != nil {
+			return err
+		}
+	}
+	doNothing, err := checkAlterTableCharset(tblInfo, schema, toCharset, toCollate, needsOverwriteCols)
 	if err != nil {
 		return err
 	}
 	if doNothing {
 		return nil
 	}
-	// Combined ALTER reaches its actual column states in the owner's batch.
-	if needsOverwriteCols && bctx == nil {
-		for _, col := range tb.Meta().Columns {
-			if !isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
+	if needsOverwriteCols {
+		for _, col := range tblInfo.Columns {
+			if col.ID <= 0 || !isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
 				continue
 			}
 			_, masked, err := is.MaskingPolicyByTableColumn(e.ctx, tb.Meta().ID, col.ID)

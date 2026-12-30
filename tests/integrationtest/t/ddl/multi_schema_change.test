@@ -180,8 +180,8 @@ select * from t force index(t);
 # TestMultiSchemaChangeAddDropIndexes
 drop table if exists t;
 create table t (a int, b int, c int, index t(a));
--- error 1061
 alter table t drop index t, add index t(b);
+admin check table t;
 drop table if exists t;
 create table t (a int, b int, c int, index t(a));
 -- error 1091
