@@ -46,13 +46,18 @@ text    more crates contain this message (four words or more, or 40
 std     a crate writes a function of Go's standard library again: an error text
         of `strconv`, `net/url`, `encoding/hex` and the like, or their digit
         tables, outside the crate that ports it (`STD`).
+twin    two live functions whose names say the same (`has_agg` and
+        `contains_aggregate_function`), with one return type and a parameter
+        type in common. Go's own such pairs are allowed.
 idle    the port of a Go function, by its name or by the first words of its
-        comment ("Go `X`:"), that no product code mentions. Either another
-        function does X's work on the live path, and the tests of the port say
-        nothing about it, or X's caller was never ported. `--list` names the
-        live functions that cite X. A function Go itself only tests is allowed.
+        comment ("Go `X`:"), that no program reaches: only tests call it, or
+        code that only tests call. Either another function does X's work on the
+        live path, and the tests of the port say nothing about it, or X's
+        caller was never ported. `--list` names the live functions that cite X.
+        A function Go itself only tests is allowed.
+dead    a function no program reaches that ports nothing: remove it.
 
-All but `std` and `idle` also compare the crates with the vendored client
+All but `std`, `twin`, `idle` and `dead` also compare the crates with the vendored client
 (third_party/tikv-client-rs); `words`, `list` and `type` compare the client with
 itself too. scripts/tests/test_go_copy_audit.py plants a copy for each kind.
 
@@ -80,7 +85,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "name", "text", "std", "idle")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "name", "text", "std", "twin", "idle", "dead")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -363,47 +368,237 @@ def called_in_go(tree):
     return {name.lower() for name, count in defined.items() if mentions[name] > count}
 
 
-STATEMENT = re.compile(r';|\b(?:let|if|for|while|loop|match)\b')
-CALL = re.compile(r'\b([a-z]\w*_\w+)(?:::<[^()]*>)?\(')
+TYPE_ITEM = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(struct|enum|trait|union)\s+(\w+)', re.M)
+IMPORT = re.compile(r'\buse\s+[^;]*;')
+WORD = re.compile(r'[A-Za-z_]\w*')
+# `.name`, but not the end of a range.
+CALLED_ON = re.compile(r'(?<!\.)\.\s*([a-z_]\w*)')
+# Support for tests is no product code, whichever crate holds it.
+FOR_TESTS = re.compile(r'test|mock')
+# One function or type: the crate, file and line it is in, its code lines, the type
+# and the trait it belongs to, whether other crates see it, and the names it uses;
+# `.name` for one that is only called on a value, so names no free function.
+Item = collections.namedtuple("Item", "name place crate lines owner trait public words")
 
 
-def forwards(code, start, end, mentions, defined):
-    """Whether the function is one call of a function product code also uses:
-    it holds no second implementation."""
-    body = code[code.index('{', start) + 1:end - 1]
-    return not STATEMENT.search(body) and any(
-        name in defined and mentions[name] > 1 for name in CALL.findall(body))
+def names_in(code):
+    """The names of a piece of code, as in Item.words."""
+    called = set(CALLED_ON.findall(code))
+    free = set(WORD.findall(CALLED_ON.sub(' ', code)))
+    return free | {'.' + name for name in called - free}
+
+
+def items():
+    """The functions and the types of the crates as Items, and what is reached
+    first: the items no one has to name, and crate -> the names in its constants,
+    macros and attributes."""
+    functions, types, first, loose = [], [], [], collections.defaultdict(set)
+    bodies = collections.defaultdict(list)
+    for path, _, _, start, name, _, end in functions_of(CRATES):
+        bodies[path].append((start, end, name))
+    for path, text, code in sources(CRATES):
+        crate, spans, outer = path.split(os.sep)[0], [], list(blocks(code))
+        place = lambda start: f"{path}:{text.count(chr(10), 0, start) + 1}"
+        for m in TYPE_ITEM.finditer(code):
+            opened = re.compile(r'[;{(]').search(code, m.end())
+            if m.group(1) == "trait" and opened and opened.group(0) == '{':
+                outer.append((m.start(), shape.close(code, opened.start()), m.group(2), m.group(2)))
+        for start, end, name in sorted(bodies[path]):
+            if spans and start < spans[-1][1]:
+                continue
+            spans.append((start, end))
+            owner, trait = next(((owner, trait) for a, b, owner, trait in outer if a < start < b), ("", ""))
+            item = Item(name, place(start), crate, shape.code_lines(code, start, end), owner, trait,
+                        "pub" in code[start:code.index("fn", start)], names_in(code[start:end]))
+            functions.append(item)
+            if name == "main" or "no_mangle" in text[shape.doc_start(text, start):start]:
+                first.append(item)
+        # What is left of the file: its types, then everything else.
+        rest = "".join(code[last:following] for (_, last), (following, _) in zip([(0, 0), *spans], [*spans, (len(code), 0)]))
+        for m in reversed(list(TYPE_ITEM.finditer(rest))):
+            opened = re.compile(r'[;{(]').search(rest, m.end())
+            end = len(rest) if not opened else opened.end() if opened.group(0) == ';' else \
+                shape.close(rest, opened.start()) if opened.group(0) == '{' else rest.find(';', opened.end()) + 1 or len(rest)
+            item = Item(m.group(2), path, crate, 0, "", "", True, names_in(rest[m.start():end]))
+            types.append(item)
+            if m.group(1) == "trait":
+                first.append(item)
+            rest = rest[:m.start()] + rest[end:]
+        loose[crate].update(names_in(IMPL.sub(' ', IMPORT.sub(' ', rest))))
+        for m in SERDE.finditer(text):
+            loose[crate].update(WORD.findall(m.group(0)))
+    return functions, types, first, loose
+
+
+def reached():
+    """(the functions, the places of those a program can reach). A name reaches
+    every function that has it, in its own crate or in one that it names; a
+    method also needs its type; the method of a trait from elsewhere, such as
+    `fmt`, needs only that."""
+    return reached_in(CRATES)
+
+
+@functools.lru_cache
+def reached_in(_):
+    functions, types, first, loose = items()
+    crates, renamed = collections.defaultdict(set), collections.defaultdict(set)
+    known = {item.crate.replace('-', '_'): item.crate for item in functions + types}
+    for path, _, code in sources(CRATES):
+        crate = path.split(os.sep)[0]
+        crates[crate].update(known[name] for name in known.keys() & set(WORD.findall(code)))
+        for line in IMPORT.findall(code):
+            for name, other in re.findall(r'(\w+)\s+as\s+(\w+)', line):
+                renamed[crate, other].add(name)
+    named, typed, methods = (collections.defaultdict(list) for _ in range(3))
+    for which, item in enumerate(functions):
+        named[item.name].append(which)
+        methods[item.owner].append(which)
+    for which, item in enumerate(types):
+        typed[item.name].append(which)
+    live, live_types, waiting, work = set(), set(), set(), []
+
+    file_of = lambda item: item.place.split(':')[0]
+
+    def nearest(which, place, crate, of):
+        """Those of the same file, else of the same crate, else all."""
+        return [one for one in which if file_of(of[one]) == place] or [one for one in which if of[one].crate == crate] or which
+
+    def owned(item):
+        own = nearest(typed.get(item.owner, ()), file_of(item), item.crate, types)
+        return not own or any(which in live_types for which in own)
+
+    def reach(which):
+        if which not in live:
+            if owned(functions[which]):
+                live.add(which)
+                work.append(functions[which])
+            else:
+                waiting.add(which)
+
+    def reach_type(which):
+        if which not in live_types:
+            live_types.add(which)
+            work.append(types[which])
+            for method in methods[types[which].name]:
+                if method in waiting:
+                    reach(method)
+
+    def mention(word, crate, place):
+        """A file's own item is meant before one of the same name elsewhere."""
+        word, on_value = word.lstrip('.'), word[0] == '.'
+        for name in (word, *renamed.get((crate, word), ())):
+            free = []
+            for which in named.get(name, ()):
+                item = functions[which]
+                if item.owner:
+                    reach(which)
+                elif not on_value and (item.crate == crate or item.public and item.crate in crates[crate]):
+                    free.append(which)
+            for which in [one for one in free if file_of(functions[one]) == place] or free:
+                reach(which)
+            seen = [which for which in typed.get(name, ()) if types[which].crate == crate or types[which].crate in crates[crate]]
+            for which in [one for one in seen if types[one].place == place] or seen:
+                reach_type(which)
+
+    starts = {id(item) for item in first}
+    for which, item in enumerate(types):
+        if id(item) in starts:
+            reach_type(which)
+    for which, item in enumerate(functions):
+        if id(item) in starts or item.trait and item.trait not in typed:
+            reach(which)
+    for crate, names in loose.items():
+        for word in names:
+            mention(word, crate, "")
+    while work:
+        item = work.pop()
+        for word in item.words:
+            mention(word, item.crate, file_of(item))
+    return functions, {functions[which].place for which in live}
+
+
+def unreached(tree):
+    """(kind, function, place, code lines, live functions that cite the same Go
+    function) of the functions no program reaches."""
+    go, called, (functions, live) = go_functions(tree), called_in_go(tree), reached()
+    owners, citing, idle = {item.place: item.owner for item in functions}, collections.defaultdict(list), {}
+    for path, text, code, start, name, _, _ in functions_of(CRATES):
+        place, doc = f"{path}:{text.count(chr(10), 0, start) + 1}", shape.doc_start(text, start)
+        if place in live:
+            for cited in {name.replace('_', '').lower()} | {c.group(2).lower() for c in shape.CITE.finditer(text, doc, start)}:
+                citing[cited].append(f"{place}:{name}")
+        elif place in owners:
+            idle[place] = {source.split(' (')[0].split('.')[-1].lower() for source in ports(name, owners[place], text, doc, go)}
+    for item in functions:
+        names = idle.get(item.place)
+        if names is not None and item.lines >= IDLE_LINES and not FOR_TESTS.search(f"{item.place} {item.name}") \
+                and (not names or names & called):
+            yield ("idle" if names else "dead"), f"{item.crate}::{item.name}", item.place, item.lines, \
+                [place for name in sorted(names) for place in citing[name]]
 
 
 def idle_ports(tree):
-    """(function, place, code lines, live functions that cite the same Go
-    function) of the ports no product code mentions, but for those that only
-    forward to code it does."""
-    go, mentions, inside = called_in_go(tree), collections.Counter(), {}
-    for path, text, code in sources(CRATES):
-        inside[path] = [(m.start(), shape.close(code, m.end() - 1)) for m in TRAIT_IMPL.finditer(code)]
-        body = re.sub(r'\buse\s+[^;]*;|\bfn\s+\w+', ' ', code)
-        mentions.update(re.findall(r'\b[a-z_]\w*', body))
-        for m in SERDE.finditer(text):
-            mentions.update(re.findall(r'\w+', m.group(0)))
-    ports, citing = [], collections.defaultdict(list)
-    functions = functions_of(CRATES)
-    defined = {name for _, _, _, _, name, _, _ in functions}
-    for path, text, code, start, name, _, end in functions:
-        doc = shape.doc_start(text, start)
-        claim = shape.CLAIM.match(text, doc)
-        flat, claimed = name.replace('_', '').lower(), claim.group(1).lower() if claim else None
-        lines = shape.code_lines(code, start, end)
-        place = f"{path}:{text.count(chr(10), 0, start) + 1}"
-        if mentions[name]:
-            for cited in {flat, claimed} | {c.group(2).lower() for c in shape.CITE.finditer(text, doc, start)}:
-                citing[cited].append(f"{place}:{name}")
-        elif lines >= IDLE_LINES and name != "main" and "no_mangle" not in text[doc:start] \
-                and not forwards(code, start, end, mentions, defined):
-            source = claimed if claimed in go else flat if flat in go else None
-            if source and not any(first < start < last for first, last in inside[path]):
-                ports.append((f"{path.split(os.sep)[0]}::{name}", place, lines, source))
-    return [(name, place, lines, citing[source]) for name, place, lines, source in ports]
+    """The `idle` rows, for go-idle-ports.py."""
+    return [row for kind, *row in unreached(tree) if kind == "idle"]
+
+
+# `twin`: words that say the same in a name, and words that say nothing.
+MEANS = {"contains": "has", "contain": "has", "holds": "has", "find": "load", "fetch": "load", "read": "load", "make": "build",
+         "create": "build", "aggregate": "agg", "aggregates": "agg", "expression": "expr", "expressions": "expr",
+         "statement": "stmt", "column": "col", "columns": "col", "condition": "cond", "conditions": "cond",
+         "database": "db", "schema": "db"}
+SILENT = set("any get function functions func the of a for from".split())
+# `int_as_real` is not `real_as_int`.
+DIRECTION = {"as", "to", "2", "from", "by"}
+# A setter or a constructor names what it takes, not what it does.
+BUILDER = re.compile(r'(?:with|new|set|on|try)_')
+# The types most functions have in common.
+PLAIN = set("mut ref self pub crate dyn impl str String Option Vec Arc Box usize bool u8 Result Name i64 u64 T Self "
+            "Fn FnMut FnOnce Into AsRef ToString".split())
+
+
+def meaning(name):
+    """What a name says: its words, in no order unless they give a direction."""
+    said = re.sub('^is_', '', name.strip('_').lower()).split('_')
+    words = [MEANS.get(word, word) for word in said if word and word not in SILENT]
+    words = [word[:-1] if len(word) > 4 and word.endswith('s') else word for word in words]
+    words = [word for word in words if word != "expr"] if len(set(words) - {"expr"}) > 1 else words
+    return tuple(words if DIRECTION & set(said) else sorted(set(words)))
+
+
+def signature(code, start, brace):
+    """The types a function takes and the one it answers."""
+    head = re.sub(r"'\w+", '', code[start:brace])
+    opened = end = head.find('(', head.index('fn'))
+    depth = 0
+    while end < len(head) and (depth or end == opened):
+        depth += (head[end] == '(') - (head[end] == ')')
+        end += 1
+    takes = {word for part in re.findall(r':\s*([^,]*)', head[opened + 1:end - 1]) for word in WORD.findall(part)} - PLAIN
+    answers = re.sub(r'\w+::|\s|&|\bOption\b', '', head[end:].split(' where ')[0]).replace("String", "str").replace("Name", "str")
+    return takes, answers.split(',')[0]
+
+
+def twins(tree):
+    """(name, place, name, place) of the live functions that say the same."""
+    in_go = collections.Counter(
+        meaning(re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', '_', source.split(' (')[0].split('.')[-1]))
+        for owners in go_functions(tree).values() for sources_ in owners.values() for source in sources_)
+    functions, live = reached()
+    signatures = {f"{path}:{text.count(chr(10), 0, start) + 1}": signature(code, start, brace)
+                  for path, text, code, start, _, brace, _ in functions_of(CRATES)}
+    groups = collections.defaultdict(list)
+    for item in functions:
+        if item.place in live and item.lines >= WORDS_LINES and not item.trait and not BUILDER.match(item.name):
+            groups[meaning(item.name)].append(item)
+    for said, group in groups.items():
+        if len(said) < 2 or not max(in_go[said], 1) < len(group) <= IDIOM:
+            continue
+        for one, two in itertools.combinations(group, 2):
+            (takes, answers), (others, answered) = signatures[one.place], signatures[two.place]
+            if one.name != two.name and answers == answered and (takes & others or answers and not takes and not others) \
+                    and one.name not in two.words and two.name not in one.words:
+                yield f"{one.crate}::{one.name}", one.place, f"{two.crate}::{two.name}", two.place
 
 
 HOME = re.compile(r'(_vec)/.*')
@@ -700,9 +895,14 @@ def copies(tree):
     for (name, crate), places in standard_library().items():
         found["std", f"{name} {crate}"] = len(places), " ".join(places)
 
-    for name, place, lines, live in idle_ports(tree):
-        where = f"{place} live: {' '.join(live[:3]) or 'none'}"
-        found["idle", name] = max(found.get(("idle", name), (0, "")), (lines, where))
+    for one, here, two, there in twins(tree):
+        key = pair(one, two, here, there)
+        if not any((kind, key) in found for kind in KINDS):
+            found["twin", key] = 1, f"{here} {there}"
+
+    for kind, name, place, lines, live in unreached(tree):
+        where = f"{place} live: {' '.join(live[:3]) or 'none'}" if kind == "idle" else place
+        found[kind, name] = max(found.get((kind, name), (0, "")), (lines, where))
 
     for kind, seen, allowed in (
         ("name", names, lambda name: len(packages.get(name.replace('_', '').lower(), ()))),
@@ -715,7 +915,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "text", "std", "idle"):
+        if kind not in ("type", "text", "std", "twin", "idle", "dead"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

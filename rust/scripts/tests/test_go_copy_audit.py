@@ -111,7 +111,8 @@ ROWS = "".join(f'    ("{word}", {i}),\n' for i, word in enumerate("alter create 
 
 class GoCopyAudit(unittest.TestCase):
     def found(self, rust, go=None, client=None):
-        return set(self.copies(rust, go, client))
+        """The copies; a planted function has no caller."""
+        return {(kind, key) for kind, key in self.copies(rust, go, client) if kind != "dead"}
 
     def copies(self, rust, go=None, client=None):
         with tempfile.TemporaryDirectory() as root:
@@ -270,7 +271,7 @@ class GoCopyAudit(unittest.TestCase):
         rust = {"a/src/lib.rs": "pub use one::pick_name;\n" + port.format(name="pick_name") + test}
         self.assertEqual(self.found(rust, called), {("idle", "a::pick_name")})
         # A test in the module does not hide the product code after it.
-        after = test.replace("    fn t", "    #[test]\n    fn t") + "fn run() { pick_name(1); }\n"
+        after = test.replace("    fn t", "    #[test]\n    fn t") + "fn main() { pick_name(1); }\n"
         self.assertEqual(self.found({"a/src/lib.rs": port.format(name="pick_name") + after}, called), set())
         loose = "#[test]\nfn t() { pick_name(1); }\n"
         self.assertEqual(self.found({"a/src/lib.rs": port.format(name="pick_name") + loose}, called), {("idle", "a::pick_name")})
@@ -278,17 +279,66 @@ class GoCopyAudit(unittest.TestCase):
         self.assertEqual(self.found({"a/src/lib.rs": port.format(name="choose")}, called), {("idle", "a::choose")})
         # Go only tests it too.
         self.assertEqual(self.found(rust, go), set())
-        # A caller in product code, or a trait whose caller is elsewhere.
-        rust["b/src/lib.rs"] = "fn run() { a::pick_name(1); }\n"
+        # A program that calls it, or a trait whose caller is elsewhere.
+        rust["b/src/main.rs"] = "fn main() { a::pick_name(1); }\n"
         self.assertEqual(self.found(rust, called), set())
-        rust = {"a/src/lib.rs": "impl Pick for It {\n" + port.format(name="pick_name") + "}\n"}
+        rust = {"a/src/lib.rs": "pub struct It;\nimpl Pick for It {\n" + port.format(name="pick_name") + "}\n",
+                "b/src/main.rs": "fn main() { a::run(a::It); }\n"}
         self.assertEqual(self.found(rust, called), set())
-        # One call of code the product uses is no second implementation.
-        rust = {"a/src/lib.rs": port.format(name="pick_name_in") + "fn run() { pick_name_in(1); pick_name_in(2); }\n"
-                + "/// Go `pickName`.\nfn pick_name(\n    a: i64,\n    b: i64,\n    c: i64,\n) -> i64 {\n    pick_name_in(\n        a,\n    )\n}\n"}
-        self.assertEqual(self.found(rust, called), set())
-        rust["a/src/lib.rs"] = rust["a/src/lib.rs"].replace("    pick_name_in(\n", "    let a = a + b;\n    pick_name_in(\n")
-        self.assertEqual(self.found(rust, called), {("idle", "a::pick_name")})
+
+    def test_code_no_program_reaches(self):
+        body = "(it: &It) -> u64 {{\n        {call}(it);\n        it.count()\n    }}\n"
+        function = lambda name, call: f"pub fn {name}" + body.format(call=call)
+        dead = lambda rust: {key for kind, key in self.copies(rust) if kind == "dead"}
+        lib = function("first", "open") + function("second", "third") + function("third", "close")
+        rust = {"a/src/lib.rs": lib, "b/src/main.rs": "fn main() { a::first(1); }\n"}
+        # `third` has a caller, which has none.
+        self.assertEqual(dead(rust), {"a::second", "a::third"})
+        rust["b/src/main.rs"] = "use a::second as run;\nfn main() { a::first(1); run(2); }\n"
+        self.assertEqual(dead(rust), set())
+        # Its namesake in a crate that `b` does not name.
+        rust["c/src/lib.rs"] = function("second", "open")
+        self.assertEqual(dead(rust), {"c::second"})
+        # A method is reached if its type is too.
+        rust["c/src/lib.rs"] = "pub struct Heap;\nimpl Heap {\n    " + function("second", "open") + "}\n"
+        self.assertEqual(dead(rust), {"c::second"})
+        rust["b/src/main.rs"] += "type Kept = c::Heap;\n"
+        self.assertEqual(dead(rust), set())
+        # A call on a value is no call of a free function.
+        rust["c/src/lib.rs"] = function("second", "open")
+        rust["b/src/main.rs"] = "use c::Heap;\nfn main() { a::first(1).second(); }\n"
+        self.assertEqual(dead(rust), {"a::second", "a::third", "c::second"})
+        # The namesake in the caller's own file is the one it means.
+        rust["b/src/main.rs"] = "fn main() { a::run(); }\n"
+        rust["a/src/lib.rs"] = "fn run() { second(1); }\n" + function("second", "open")
+        rust["a/src/other.rs"] = function("second", "close")
+        self.assertEqual({key for kind, key in self.copies(rust) if kind == "dead" and "other" in self.copies(rust)[kind, key][1]},
+                         {"a::second"})
+        # Support for tests has only tests to call it.
+        rust = {"c/src/lib.rs": function("mock_row", "open"), "b/src/main.rs": "fn main() {}\n"}
+        self.assertEqual(dead(rust), set())
+
+    def test_two_names_that_say_the_same(self):
+        has = "fn {}(expr: &Expr) -> bool {{\n    let mut found = false;\n    {}\n    found\n}}\n"
+        main = "fn main() { one(); a::NAMES; b::NAMES; has_agg(1); contains_aggregate_function(1); int_as_real(1); real_as_int(1); }\n"
+        rust = {"a/src/lib.rs": "pub " + has.format("has_agg", "expr.walk(&mut found);"),
+                "b/src/lib.rs": "pub " + has.format("contains_aggregate_function", "for it in expr { found |= it.agg; }"),
+                "c/src/main.rs": main}
+        twin = {("twin", "a::has_agg b::contains_aggregate_function")}
+        kinds = lambda rust, go=None: {found for found in self.found(rust, go) if found[0] == "twin"}
+        self.assertEqual(kinds(rust), twin)
+        # Go has both.
+        go = {"x/x.go": "package x\n\nfunc hasAgg() {\n}\n\nfunc containsAggregate() {\n}\n"}
+        self.assertEqual(kinds(rust, go), set())
+        # One calls the other; the other way round; another answer.
+        for one, two in ((("has_agg", "contains_aggregate_function(expr);"), None),
+                         (("int_as_real", "expr.a();"), ("real_as_int", "expr.b();"))):
+            changed = {**rust, "a/src/lib.rs": "pub " + has.format(*one)}
+            if two:
+                changed["b/src/lib.rs"] = "pub " + has.format(*two)
+            self.assertEqual(kinds(changed), set())
+        rust["b/src/lib.rs"] = rust["b/src/lib.rs"].replace("-> bool", "-> Vec<u64>")
+        self.assertEqual(kinds(rust), set())
 
     def test_different_code_is_no_copy(self):
         self.assertEqual(self.found({"a/src/lib.rs": ADD, "b/src/lib.rs": COMPARE.format(
