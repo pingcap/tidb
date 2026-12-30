@@ -110,6 +110,17 @@ func TestCount(t *testing.T) {
 			testMultiArgsAggFunc(t, mock.NewContext(), test)
 		})
 	}
+
+	for _, funcName := range []string{ast.AggFuncCount, ast.AggFuncApproxCountDistinct} {
+		test := buildMultiArgsAggTester(funcName, []byte{mysql.TypeNewDecimal, mysql.TypeString}, mysql.TypeLonglong, 2, 0, 2)
+		test.dataGens = []func(i int) types.Datum{
+			func(i int) types.Datum { return types.NewDecimalDatum(types.NewDecFromInt([]int64{1, 65540}[i])) },
+			func(i int) types.Datum { return types.NewStringDatum([]string{"\x00\x00", ""}[i]) },
+		}
+		t.Run(funcName+"_decimal_boundary", func(t *testing.T) {
+			testMultiArgsAggFunc(t, mock.NewContext(), test)
+		})
+	}
 }
 
 func TestMemCount(t *testing.T) {

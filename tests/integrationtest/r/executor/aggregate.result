@@ -2132,3 +2132,12 @@ Error 8129 (HY000): TiDB does not yet support JSON objects with the key length >
 drop table t_json_objectagg;
 set tidb_hashagg_partial_concurrency = default;
 set tidb_hashagg_final_concurrency = default;
+drop table if exists t_count_distinct_boundary;
+create table t_count_distinct_boundary(d decimal(5,0), b varbinary(2));
+insert into t_count_distinct_boundary values (1, x'0000'), (65540, x'');
+set tidb_opt_distinct_agg_push_down = 0;
+select /*+ hash_agg() */ count(distinct d, b), count(distinct b, d), count(distinct d), approx_count_distinct(d, b) from t_count_distinct_boundary;
+count(distinct d, b)	count(distinct b, d)	count(distinct d)	approx_count_distinct(d, b)
+2	2	2	2
+set tidb_opt_distinct_agg_push_down = default;
+drop table t_count_distinct_boundary;
