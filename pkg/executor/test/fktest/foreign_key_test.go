@@ -2629,3 +2629,702 @@ func TestLockKeysInInsertIgnore(t *testing.T) {
 	tk.MustQuery("SELECT * FROM t1").Check(testkit.Rows("1"))
 	tk.MustQuery("SELECT * FROM t2").Check(testkit.Rows("1"))
 }
+<<<<<<< HEAD
+=======
+
+func TestForeignKeyOnUpdateUnchangedKey(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+
+	// Case 1: Reproducer for issue #74595 - single-column PK with ON UPDATE SET NULL.
+	tk.MustExec("create table fk_sn_p (id int primary key, v int)")
+	tk.MustExec("create table fk_sn_c (id int primary key, pid int, " +
+		"foreign key (pid) references fk_sn_p(id) on update set null)")
+	tk.MustExec("insert into fk_sn_p values (1, 10), (2, 20)")
+	tk.MustExec("insert into fk_sn_c values (100, 1), (200, 2)")
+
+	// Parent key id is assigned its unchanged value (1 -> 1); ON UPDATE SET NULL must not fire.
+	res := tk.MustQuery("explain analyze update fk_sn_p set id = 1, v = 20 where id = 1")
+	explain := getExplainResult(res)
+	require.Contains(t, explain, "Foreign_Key_Cascade")
+	require.Contains(t, explain, "total:0s")
+	require.NotContains(t, explain, "foreign_keys:")
+	tk.MustQuery("select * from fk_sn_p order by id").Check(testkit.Rows("1 20", "2 20"))
+	tk.MustQuery("select * from fk_sn_c order by id").Check(testkit.Rows("100 1", "200 2"))
+
+	// When the parent key actually changes, ON UPDATE SET NULL must still fire.
+	tk.MustExec("update fk_sn_p set id = 10, v = 30 where id = 1")
+	tk.MustQuery("select * from fk_sn_p order by id").Check(testkit.Rows("2 20", "10 30"))
+	tk.MustQuery("select * from fk_sn_c order by id").Check(testkit.Rows("100 <nil>", "200 2"))
+
+	// Case 2: Multi-row UPDATE mixing unchanged and changed parent keys (SET NULL & CASCADE).
+	tk.MustExec("drop table if exists fk_c_sn, fk_c_cas, fk_p")
+	tk.MustExec("create table fk_p (id int primary key, v int)")
+	tk.MustExec("create table fk_c_sn (id int primary key, pid int, " +
+		"foreign key (pid) references fk_p(id) on update set null)")
+	tk.MustExec("create table fk_c_cas (id int primary key, pid int, " +
+		"foreign key (pid) references fk_p(id) on update cascade)")
+	tk.MustExec("insert into fk_p values (1, 10), (2, 20), (3, 30)")
+	tk.MustExec("insert into fk_c_sn values (101, 1), (102, 2), (103, 3)")
+	tk.MustExec("insert into fk_c_cas values (201, 1), (202, 2), (203, 3)")
+
+	tk.MustExec("update fk_p set id = case when id = 2 then 20 else id end, v = v + 100")
+	tk.MustQuery("select * from fk_p order by id").Check(testkit.Rows("1 110", "3 130", "20 120"))
+	tk.MustQuery("select * from fk_c_sn order by id").Check(testkit.Rows("101 1", "102 <nil>", "103 3"))
+	tk.MustQuery("select * from fk_c_cas order by id").Check(testkit.Rows("201 1", "202 20", "203 3"))
+
+	// Case 3: Composite foreign key (both unchanged, partial change, to NULL, from NULL).
+	tk.MustExec("drop table if exists fk_comp_sn, fk_comp_cas, fk_comp_p")
+	tk.MustExec("create table fk_comp_p (id int primary key, a int, b int, v int, unique index idx_ab(a, b))")
+	tk.MustExec("create table fk_comp_sn (id int primary key, a int, b int, " +
+		"foreign key (a, b) references fk_comp_p(a, b) on update set null)")
+	tk.MustExec("create table fk_comp_cas (id int primary key, a int, b int, " +
+		"foreign key (a, b) references fk_comp_p(a, b) on update cascade)")
+	tk.MustExec("insert into fk_comp_p values (1, 1, 2, 10), (2, 3, null, 20)")
+	tk.MustExec("insert into fk_comp_sn values (100, 1, 2), (101, 3, null)")
+	tk.MustExec("insert into fk_comp_cas values (200, 1, 2), (201, 3, null)")
+
+	// Both FK columns unchanged.
+	tk.MustExec("update fk_comp_p set a = 1, b = 2, v = 11 where id = 1")
+	tk.MustQuery("select * from fk_comp_sn order by id").Check(testkit.Rows("100 1 2", "101 3 <nil>"))
+	tk.MustQuery("select * from fk_comp_cas order by id").Check(testkit.Rows("200 1 2", "201 3 <nil>"))
+
+	// Old FK value contains NULL -> no cascade when updated to non-NULL.
+	tk.MustExec("update fk_comp_p set a = 3, b = 4, v = 21 where id = 2")
+	tk.MustQuery("select * from fk_comp_sn order by id").Check(testkit.Rows("100 1 2", "101 3 <nil>"))
+	tk.MustQuery("select * from fk_comp_cas order by id").Check(testkit.Rows("200 1 2", "201 3 <nil>"))
+
+	// One FK column changed -> both SET NULL and CASCADE must fire.
+	tk.MustExec("update fk_comp_p set a = 1, b = 5, v = 12 where id = 1")
+	tk.MustQuery("select * from fk_comp_sn order by id").Check(testkit.Rows("100 <nil> <nil>", "101 3 <nil>"))
+	tk.MustQuery("select * from fk_comp_cas order by id").Check(testkit.Rows("200 1 5", "201 3 <nil>"))
+
+	// One FK column changed to NULL -> CASCADE updates child column to NULL.
+	tk.MustExec("update fk_comp_p set a = 1, b = null, v = 13 where id = 1")
+	tk.MustQuery("select * from fk_comp_cas order by id").Check(testkit.Rows("200 1 <nil>", "201 3 <nil>"))
+
+	// Case 4: INSERT ... ON DUPLICATE KEY UPDATE with unchanged vs changed parent key.
+	tk.MustExec("drop table if exists fk_dup_sn, fk_dup_cas, fk_dup_p")
+	tk.MustExec("create table fk_dup_p (id int primary key, v int)")
+	tk.MustExec("create table fk_dup_sn (id int primary key, pid int, " +
+		"foreign key (pid) references fk_dup_p(id) on update set null)")
+	tk.MustExec("create table fk_dup_cas (id int primary key, pid int, " +
+		"foreign key (pid) references fk_dup_p(id) on update cascade)")
+	tk.MustExec("insert into fk_dup_p values (1, 10)")
+	tk.MustExec("insert into fk_dup_sn values (100, 1)")
+	tk.MustExec("insert into fk_dup_cas values (200, 1)")
+
+	tk.MustExec("insert into fk_dup_p values (1, 99) on duplicate key update id = 1, v = 20")
+	tk.MustQuery("select * from fk_dup_p").Check(testkit.Rows("1 20"))
+	tk.MustQuery("select * from fk_dup_sn").Check(testkit.Rows("100 1"))
+	tk.MustQuery("select * from fk_dup_cas").Check(testkit.Rows("200 1"))
+
+	tk.MustExec("insert into fk_dup_p values (1, 99) on duplicate key update id = 2, v = 30")
+	tk.MustQuery("select * from fk_dup_p").Check(testkit.Rows("2 30"))
+	tk.MustQuery("select * from fk_dup_sn").Check(testkit.Rows("100 <nil>"))
+	tk.MustQuery("select * from fk_dup_cas").Check(testkit.Rows("200 2"))
+
+	// Case 5: Case-insensitive collation (utf8mb4_general_ci) & PAD SPACE (utf8mb4_bin).
+	// Unchanged byte value ('a' -> 'a') must not trigger cascade/set-null even when child holds 'A',
+	// while byte-distinct collation-equal changes ('a' -> 'A', 'a' -> 'a ') must trigger, matching MySQL.
+	tk.MustExec("drop table if exists fk_ci_sn, fk_ci_cas, fk_ci_p")
+	tk.MustExec("create table fk_ci_p (k varchar(10) collate utf8mb4_general_ci primary key, v int)")
+	tk.MustExec("create table fk_ci_sn (id int primary key, pk varchar(10) collate utf8mb4_general_ci, " +
+		"foreign key (pk) references fk_ci_p(k) on update set null)")
+	tk.MustExec("create table fk_ci_cas (id int primary key, pk varchar(10) collate utf8mb4_general_ci, " +
+		"foreign key (pk) references fk_ci_p(k) on update cascade)")
+	tk.MustExec("insert into fk_ci_p values ('a', 1)")
+	tk.MustExec("insert into fk_ci_sn values (1, 'A')")
+	tk.MustExec("insert into fk_ci_cas values (1, 'A')")
+
+	// Byte-identical parent key ('a' -> 'a'): neither SET NULL nor CASCADE fires.
+	tk.MustExec("update fk_ci_p set k = 'a', v = 2 where k = 'a'")
+	tk.MustQuery("select * from fk_ci_p").Check(testkit.Rows("a 2"))
+	tk.MustQuery("select * from fk_ci_sn").Check(testkit.Rows("1 A"))
+	tk.MustQuery("select * from fk_ci_cas").Check(testkit.Rows("1 A"))
+
+	// Reset child cascade row to 'a', then update parent 'a' -> 'A': both must fire.
+	tk.MustExec("update fk_ci_cas set pk = 'a' where id = 1")
+	tk.MustExec("update fk_ci_p set k = 'A', v = 3 where k = 'a'")
+	tk.MustQuery("select * from fk_ci_p").Check(testkit.Rows("A 3"))
+	tk.MustQuery("select * from fk_ci_sn").Check(testkit.Rows("1 <nil>"))
+	tk.MustQuery("select * from fk_ci_cas").Check(testkit.Rows("1 A"))
+
+	// PAD SPACE collation (utf8mb4_bin): 'a' -> 'a' skips, 'a' -> 'a ' triggers.
+	tk.MustExec("drop table if exists fk_bin_sn, fk_bin_cas, fk_bin_p")
+	tk.MustExec("create table fk_bin_p (k varchar(10) collate utf8mb4_bin primary key, v int)")
+	tk.MustExec("create table fk_bin_sn (id int primary key, pk varchar(10) collate utf8mb4_bin, " +
+		"foreign key (pk) references fk_bin_p(k) on update set null)")
+	tk.MustExec("create table fk_bin_cas (id int primary key, pk varchar(10) collate utf8mb4_bin, " +
+		"foreign key (pk) references fk_bin_p(k) on update cascade)")
+	tk.MustExec("insert into fk_bin_p values ('a', 1)")
+	tk.MustExec("insert into fk_bin_sn values (1, 'a')")
+	tk.MustExec("insert into fk_bin_cas values (1, 'a')")
+
+	tk.MustExec("update fk_bin_p set k = 'a', v = 2 where k = 'a'")
+	tk.MustQuery("select id, hex(pk) from fk_bin_sn").Check(testkit.Rows("1 61"))
+	tk.MustQuery("select id, hex(pk) from fk_bin_cas").Check(testkit.Rows("1 61"))
+
+	tk.MustExec("update fk_bin_p set k = 'a ', v = 3 where k = 'a'")
+	tk.MustQuery("select id, hex(pk) from fk_bin_sn").Check(testkit.Rows("1 <nil>"))
+	tk.MustQuery("select id, hex(pk) from fk_bin_cas").Check(testkit.Rows("1 6120"))
+
+	// Case 6: Non-unique parent index - unchanged row must not pollute dedup set for subsequent changed row.
+	tk.MustExec("drop table if exists fk_nu_sn, fk_nu_p")
+	tk.MustExec("create table fk_nu_p (id int primary key, k int, v int, index(k))")
+	tk.MustExec("create table fk_nu_sn (id int primary key, pk int, " +
+		"foreign key (pk) references fk_nu_p(k) on update set null)")
+	tk.MustExec("insert into fk_nu_p values (1, 10, 1), (2, 10, 2)")
+	tk.MustExec("insert into fk_nu_sn values (100, 10)")
+
+	// Both parent rows keep k=10 -> child stays 10.
+	tk.MustExec("update fk_nu_p set k = 10, v = v + 10")
+	tk.MustQuery("select * from fk_nu_sn").Check(testkit.Rows("100 10"))
+
+	// Row 1 keeps k=10 while row 2 changes k=10 -> 20 -> row 2's change must still be processed.
+	tk.MustExec("update fk_nu_p set k = case when id = 1 then 10 else 20 end, v = v + 10")
+	tk.MustQuery("select * from fk_nu_p order by id").Check(testkit.Rows("1 10 21", "2 20 22"))
+	tk.MustQuery("select * from fk_nu_sn").Check(testkit.Rows("100 <nil>"))
+
+	// Case 7: Self-referencing foreign key with ON UPDATE SET NULL.
+	tk.MustExec("drop table if exists fk_self")
+	tk.MustExec("create table fk_self (id int primary key, pid int, v int, index(pid), " +
+		"foreign key (pid) references fk_self(id) on update set null)")
+	tk.MustExec("insert into fk_self values (1, null, 10), (2, 1, 20)")
+
+	tk.MustExec("update fk_self set id = 1, v = 100 where id = 1")
+	tk.MustQuery("select * from fk_self order by id").Check(testkit.Rows("1 <nil> 100", "2 1 20"))
+
+	tk.MustExec("update fk_self set id = 10, v = 200 where id = 1")
+	tk.MustQuery("select * from fk_self order by id").Check(testkit.Rows("2 <nil> 20", "10 <nil> 200"))
+
+	// Case 8: Stored generated column referenced by FK with ON UPDATE SET NULL.
+	tk.MustExec("drop table if exists fk_gen_c, fk_gen_p")
+	tk.MustExec("create table fk_gen_p (id int primary key, a json, " +
+		"b int generated always as (a->'$.id') stored, unique index(b))")
+	tk.MustExec("create table fk_gen_c (id int primary key, pb int, " +
+		"foreign key (pb) references fk_gen_p(b) on update set null)")
+	tk.MustExec(`insert into fk_gen_p (id, a) values (1, '{"id": 1, "x": 10}')`)
+	tk.MustExec("insert into fk_gen_c values (100, 1)")
+
+	// Generated FK column b remains 1 -> child stays 1.
+	tk.MustExec(`update fk_gen_p set a = '{"id": 1, "x": 20}' where id = 1`)
+	tk.MustQuery("select id, b from fk_gen_p").Check(testkit.Rows("1 1"))
+	tk.MustQuery("select * from fk_gen_c").Check(testkit.Rows("100 1"))
+
+	// Generated FK column b changes 1 -> 2 -> child becomes NULL.
+	tk.MustExec(`update fk_gen_p set a = '{"id": 2, "x": 20}' where id = 1`)
+	tk.MustQuery("select id, b from fk_gen_p").Check(testkit.Rows("1 2"))
+	tk.MustQuery("select * from fk_gen_c").Check(testkit.Rows("100 <nil>"))
+
+	// Case 9: Cascading chain (CASCADE -> SET NULL) with unchanged parent key inside a transaction.
+	tk.MustExec("drop table if exists fk_chain_3, fk_chain_2, fk_chain_1")
+	tk.MustExec("create table fk_chain_1 (id int primary key, v int)")
+	tk.MustExec("create table fk_chain_2 (id int primary key, " +
+		"foreign key (id) references fk_chain_1(id) on update cascade)")
+	tk.MustExec("create table fk_chain_3 (id int primary key, pid int, " +
+		"foreign key (pid) references fk_chain_2(id) on update set null)")
+	tk.MustExec("insert into fk_chain_1 values (1, 10)")
+	tk.MustExec("insert into fk_chain_2 values (1)")
+	tk.MustExec("insert into fk_chain_3 values (100, 1)")
+
+	tk.MustExec("begin")
+	res = tk.MustQuery("explain analyze update fk_chain_1 set id = 1, v = 20 where id = 1")
+	explain = getExplainResult(res)
+	require.Contains(t, explain, "Foreign_Key_Cascade")
+	require.Contains(t, explain, "total:0s")
+	require.NotContains(t, explain, "foreign_keys:")
+	tk.MustQuery("select * from fk_chain_1").Check(testkit.Rows("1 20"))
+	tk.MustQuery("select * from fk_chain_2").Check(testkit.Rows("1"))
+	tk.MustQuery("select * from fk_chain_3").Check(testkit.Rows("100 1"))
+	tk.MustExec("commit")
+	tk.MustQuery("select * from fk_chain_3").Check(testkit.Rows("100 1"))
+}
+
+func TestForeignKeyOnUpdateCurrentTimestamp(t *testing.T) {
+	newTK := func(t *testing.T) *testkit.TestKit {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("use test")
+		return tk
+	}
+	assertNoFKPlan := func(t *testing.T, tk *testkit.TestKit, sql string) {
+		t.Helper()
+		res := tk.MustQuery("EXPLAIN FORMAT='brief' " + sql)
+		var buf strings.Builder
+		for _, row := range res.Rows() {
+			for _, col := range row {
+				buf.WriteString(fmt.Sprint(col))
+				buf.WriteByte(' ')
+			}
+			buf.WriteByte('\n')
+		}
+		explain := buf.String()
+		require.NotContains(t, explain, "Foreign_Key_Check", sql)
+		require.NotContains(t, explain, "Foreign_Key_Cascade", sql)
+	}
+
+	const oldTS = "2020-01-01 00:00:00.000"
+
+	t.Run("ParentAndChildUpdateAndUpsert", func(t *testing.T) {
+		tk := newTK(t)
+		tk.MustExec(`CREATE TABLE doc (
+			id INT PRIMARY KEY,
+			body VARCHAR(20),
+			rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			UNIQUE KEY uk_rev (id, rev_ts)
+		)`)
+		tk.MustExec(`CREATE TABLE snapshot (
+			id INT PRIMARY KEY,
+			doc_id INT,
+			doc_rev_ts DATETIME(3),
+			KEY (doc_id, doc_rev_ts),
+			CONSTRAINT fk_snap FOREIGN KEY (doc_id, doc_rev_ts) REFERENCES doc (id, rev_ts)
+				ON UPDATE CASCADE ON DELETE CASCADE
+		)`)
+		tk.MustExec(`CREATE TABLE pin (
+			id INT PRIMARY KEY,
+			doc_id INT,
+			doc_rev_ts DATETIME(3),
+			KEY (doc_id, doc_rev_ts),
+			CONSTRAINT fk_pin FOREIGN KEY (doc_id, doc_rev_ts) REFERENCES doc (id, rev_ts)
+		)`)
+		tk.MustExec(`CREATE TABLE note (
+			id INT PRIMARY KEY,
+			txt VARCHAR(10),
+			doc_id INT,
+			doc_rev_ts DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			KEY (doc_id, doc_rev_ts),
+			CONSTRAINT fk_note FOREIGN KEY (doc_id, doc_rev_ts) REFERENCES doc (id, rev_ts)
+		)`)
+
+		tk.MustExec(fmt.Sprintf(
+			"INSERT INTO doc VALUES (1, 'a1', '%s'), (2, 'b1', '%s'), (3, 'c1', '%s'), (4, 'd1', '%s')",
+			oldTS, oldTS, oldTS, oldTS,
+		))
+		tk.MustExec(fmt.Sprintf(
+			"INSERT INTO snapshot VALUES (10, 1, '%s'), (20, 2, '%s'), (40, 4, '%s')",
+			oldTS, oldTS, oldTS,
+		))
+		tk.MustExec(fmt.Sprintf("INSERT INTO pin VALUES (30, 3, '%s')", oldTS))
+
+		// Single-table PointGet UPDATE cascades implicit rev_ts bump.
+		tk.MustExec("UPDATE doc SET body = 'a2' WHERE id = 1")
+		// Single-table non-PointGet UPDATE cascades implicit rev_ts bump.
+		tk.MustExec("UPDATE doc SET body = 'd2' WHERE body = 'd1'")
+		// Upsert cascades implicit rev_ts bump.
+		tk.MustExec("INSERT INTO doc (id, body) VALUES (2, 'x') ON DUPLICATE KEY UPDATE body = 'b2'")
+		// Parent NO ACTION rejects UPDATE and upsert when implicit rev_ts bump breaks child ref.
+		tk.MustGetDBError("UPDATE doc SET body = 'c2' WHERE id = 3", plannererrors.ErrRowIsReferenced2)
+		tk.MustGetDBError("INSERT INTO doc (id, body) VALUES (3, 'x') ON DUPLICATE KEY UPDATE body = 'c3'", plannererrors.ErrRowIsReferenced2)
+
+		tk.MustQuery(fmt.Sprintf("SELECT id, body, rev_ts = '%s' FROM doc ORDER BY id", oldTS)).Check(testkit.Rows(
+			"1 a2 0",
+			"2 b2 0",
+			"3 c1 1",
+			"4 d2 0",
+		))
+		tk.MustQuery(`SELECT s.id, s.doc_id, s.doc_rev_ts = d.rev_ts FROM snapshot s JOIN doc d ON d.id = s.doc_id ORDER BY s.id`).Check(testkit.Rows(
+			"10 1 1",
+			"20 2 1",
+			"40 4 1",
+		))
+		// No orphan rows in snapshot or pin.
+		tk.MustQuery(`SELECT 'snapshot', s.id FROM snapshot s
+			WHERE NOT EXISTS (SELECT 1 FROM doc d WHERE d.id = s.doc_id AND d.rev_ts = s.doc_rev_ts)
+			UNION ALL
+			SELECT 'pin', p.id FROM pin p
+			WHERE NOT EXISTS (SELECT 1 FROM doc d WHERE d.id = p.doc_id AND d.rev_ts = p.doc_rev_ts)`).Check(testkit.Rows())
+
+		// ON DELETE CASCADE still reaches snapshot 10 because rev_ts stayed in sync.
+		tk.MustExec("DELETE FROM doc WHERE id = 1")
+		tk.MustQuery("SELECT id, doc_id FROM snapshot ORDER BY id").Check(testkit.Rows("20 2", "40 4"))
+
+		// Plain INSERT into parent does not add FK triggers for ON UPDATE CURRENT_TIMESTAMP.
+		assertNoFKPlan(t, tk, "INSERT INTO doc (id, body) VALUES (99, 'new')")
+
+		// Child side: reference doc row 3 (still at oldTS) so the implicit bump is independent of wall-clock timing.
+		tk.MustExec(fmt.Sprintf("INSERT INTO note VALUES (40, 'n1', 3, '%s')", oldTS))
+		tk.MustGetDBError("UPDATE note SET txt = 'n2' WHERE id = 40", plannererrors.ErrNoReferencedRow2)
+		tk.MustGetDBError("UPDATE note SET txt = 'n2' WHERE txt = 'n1'", plannererrors.ErrNoReferencedRow2)
+		tk.MustGetDBError(fmt.Sprintf(
+			"INSERT INTO note (id, txt, doc_id, doc_rev_ts) VALUES (40, 'x', 3, '%s') ON DUPLICATE KEY UPDATE txt = 'n2'",
+			oldTS,
+		), plannererrors.ErrNoReferencedRow2)
+		tk.MustQuery(`SELECT n.id, n.txt, EXISTS (SELECT 1 FROM doc d WHERE d.id = n.doc_id AND d.rev_ts = n.doc_rev_ts) FROM note n`).Check(testkit.Rows("40 n1 1"))
+	})
+
+	t.Run("OnUpdateSetNullAndReplace", func(t *testing.T) {
+		tk := newTK(t)
+		tk.MustExec(`CREATE TABLE p (
+			id INT PRIMARY KEY,
+			body VARCHAR(20),
+			rev_ts TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			UNIQUE KEY uk_ts (rev_ts)
+		)`)
+		tk.MustExec(`CREATE TABLE c (
+			id INT PRIMARY KEY,
+			p_ts TIMESTAMP(3) NULL,
+			KEY (p_ts),
+			CONSTRAINT fk_c FOREIGN KEY (p_ts) REFERENCES p (rev_ts)
+				ON UPDATE SET NULL ON DELETE SET NULL
+		)`)
+		tk.MustExec(`CREATE TABLE p_ups (
+			id INT PRIMARY KEY,
+			body VARCHAR(20),
+			rev_ts TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			UNIQUE KEY uk_ts (rev_ts)
+		)`)
+		tk.MustExec(`CREATE TABLE c_ups (
+			id INT PRIMARY KEY,
+			p_ts TIMESTAMP(3) NULL,
+			KEY (p_ts),
+			CONSTRAINT fk_cups FOREIGN KEY (p_ts) REFERENCES p_ups (rev_ts)
+				ON UPDATE SET NULL ON DELETE SET NULL
+		)`)
+		tk.MustExec("INSERT INTO p VALUES (1, 'a1', '2020-01-01 00:00:00.000'), (3, 'c1', '2020-01-03 00:00:00.000')")
+		tk.MustExec("INSERT INTO c VALUES (10, '2020-01-01 00:00:00.000'), (30, '2020-01-03 00:00:00.000')")
+		tk.MustExec("INSERT INTO p_ups VALUES (2, 'b1', '2020-01-02 00:00:00.000')")
+		tk.MustExec("INSERT INTO c_ups VALUES (20, '2020-01-02 00:00:00.000')")
+
+		tk.MustExec("UPDATE p SET body = 'a2' WHERE id = 1")
+		tk.MustExec("INSERT INTO p_ups (id, body) VALUES (2, 'x') ON DUPLICATE KEY UPDATE body = 'b2'")
+		tk.MustExec("REPLACE INTO p (id, body, rev_ts) VALUES (3, 'c2', '2020-01-04 00:00:00.000')")
+
+		tk.MustQuery("SELECT id, p_ts FROM c ORDER BY id").Check(testkit.Rows(
+			"10 <nil>",
+			"30 <nil>",
+		))
+		tk.MustQuery("SELECT id, p_ts FROM c_ups ORDER BY id").Check(testkit.Rows(
+			"20 <nil>",
+		))
+	})
+
+	t.Run("MultiTableUpdate", func(t *testing.T) {
+		tk := newTK(t)
+		tk.MustExec(`CREATE TABLE q (
+			id INT PRIMARY KEY,
+			qty INT,
+			rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			UNIQUE KEY uk_q (id, rev_ts)
+		)`)
+		tk.MustExec(`CREATE TABLE q_snap (
+			id INT PRIMARY KEY,
+			q_id INT,
+			q_rev_ts DATETIME(3),
+			KEY (q_id, q_rev_ts),
+			CONSTRAINT fk_qsnap FOREIGN KEY (q_id, q_rev_ts) REFERENCES q (id, rev_ts) ON UPDATE CASCADE
+		)`)
+		tk.MustExec(`CREATE TABLE q_pin (
+			id INT PRIMARY KEY,
+			q_id INT,
+			q_rev_ts DATETIME(3),
+			KEY (q_id, q_rev_ts),
+			CONSTRAINT fk_qpin FOREIGN KEY (q_id, q_rev_ts) REFERENCES q (id, rev_ts)
+		)`)
+		tk.MustExec("CREATE TABLE src (id INT PRIMARY KEY, qty INT)")
+		tk.MustExec(fmt.Sprintf("INSERT INTO q VALUES (1, 10, '%s'), (2, 20, '%s')", oldTS, oldTS))
+		tk.MustExec(fmt.Sprintf("INSERT INTO q_snap VALUES (10, 1, '%s')", oldTS))
+		tk.MustExec(fmt.Sprintf("INSERT INTO q_pin VALUES (20, 2, '%s')", oldTS))
+		tk.MustExec("INSERT INTO src VALUES (1, 11), (2, 22)")
+
+		// Multi-table UPDATE modifying parent cascades rev_ts to q_snap and rejects NO ACTION on q_pin.
+		tk.MustExec("UPDATE q JOIN src ON q.id = src.id SET q.qty = src.qty WHERE q.id = 1")
+		tk.MustQuery(`SELECT s.id, s.q_rev_ts = q.rev_ts FROM q_snap s JOIN q ON q.id = s.q_id`).Check(testkit.Rows("10 1"))
+		tk.MustGetDBError("UPDATE q JOIN src ON q.id = src.id SET q.qty = src.qty WHERE q.id = 2", plannererrors.ErrRowIsReferenced2)
+
+		// Read-only joined parent must not attach FK triggers or bump rev_ts.
+		readOnlySQL := "UPDATE src JOIN q ON src.id = q.id SET src.qty = q.qty + 100 WHERE src.id = 2"
+		assertNoFKPlan(t, tk, readOnlySQL)
+		tk.MustExec(readOnlySQL)
+		tk.MustQuery("SELECT qty FROM src WHERE id = 2").Check(testkit.Rows("120"))
+		tk.MustQuery(fmt.Sprintf("SELECT rev_ts = '%s' FROM q WHERE id = 2", oldTS)).Check(testkit.Rows("1"))
+
+		// Read-only joined parent with a STORED generated column depending on rev_ts must also skip FK triggers.
+		tk.MustExec(`CREATE TABLE q_gen (
+			id INT PRIMARY KEY,
+			qty INT,
+			rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			rev_year INT AS (YEAR(rev_ts)) STORED,
+			UNIQUE KEY uk_qgen (id, rev_year)
+		)`)
+		tk.MustExec(`CREATE TABLE q_gen_pin (
+			id INT PRIMARY KEY,
+			q_id INT,
+			q_rev_year INT,
+			KEY (q_id, q_rev_year),
+			CONSTRAINT fk_qgen_pin FOREIGN KEY (q_id, q_rev_year) REFERENCES q_gen (id, rev_year)
+		)`)
+		tk.MustExec(fmt.Sprintf("INSERT INTO q_gen (id, qty, rev_ts) VALUES (1, 50, '%s')", oldTS))
+		tk.MustExec("INSERT INTO q_gen_pin VALUES (10, 1, 2020)")
+		readOnlyGenSQL := "UPDATE src JOIN q_gen ON src.id = q_gen.id SET src.qty = q_gen.qty + 1 WHERE src.id = 1"
+		assertNoFKPlan(t, tk, readOnlyGenSQL)
+		tk.MustExec(readOnlyGenSQL)
+		tk.MustQuery("SELECT qty FROM src WHERE id = 1").Check(testkit.Rows("51"))
+		tk.MustQuery(fmt.Sprintf("SELECT rev_ts = '%s' FROM q_gen WHERE id = 1", oldTS)).Check(testkit.Rows("1"))
+	})
+
+	t.Run("NoopUpdateAndExplicitAssignment", func(t *testing.T) {
+		tk := newTK(t)
+		tk.MustExec("SET time_zone = '+00:00'")
+		defer tk.MustExec("SET time_zone = DEFAULT")
+		defer tk.MustExec("SET timestamp = DEFAULT")
+		tk.MustExec(`CREATE TABLE doc (
+			id INT PRIMARY KEY,
+			body VARCHAR(20),
+			rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			UNIQUE KEY uk_rev (id, rev_ts)
+		)`)
+		tk.MustExec(`CREATE TABLE pin (
+			id INT PRIMARY KEY,
+			doc_id INT,
+			doc_rev_ts DATETIME(3),
+			KEY (doc_id, doc_rev_ts),
+			CONSTRAINT fk_pin FOREIGN KEY (doc_id, doc_rev_ts) REFERENCES doc (id, rev_ts)
+		)`)
+		tk.MustExec(`CREATE TABLE note (
+			id INT PRIMARY KEY,
+			txt VARCHAR(10),
+			doc_id INT,
+			doc_rev_ts DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			KEY (doc_id, doc_rev_ts),
+			CONSTRAINT fk_note FOREIGN KEY (doc_id, doc_rev_ts) REFERENCES doc (id, rev_ts)
+		)`)
+		tk.MustExec(`CREATE TABLE p_sn (
+			id INT PRIMARY KEY,
+			body VARCHAR(20),
+			rev_ts TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			UNIQUE KEY uk_ts (rev_ts)
+		)`)
+		tk.MustExec(`CREATE TABLE c_sn (
+			id INT PRIMARY KEY,
+			p_ts TIMESTAMP(3) NULL,
+			KEY (p_ts),
+			CONSTRAINT fk_csn FOREIGN KEY (p_ts) REFERENCES p_sn (rev_ts) ON UPDATE SET NULL
+		)`)
+		tk.MustExec(fmt.Sprintf("INSERT INTO doc VALUES (3, 'c1', '%s')", oldTS))
+		tk.MustExec(fmt.Sprintf("INSERT INTO pin VALUES (30, 3, '%s')", oldTS))
+		tk.MustExec(fmt.Sprintf("INSERT INTO note VALUES (40, 'n1', 3, '%s')", oldTS))
+		tk.MustExec(fmt.Sprintf("INSERT INTO p_sn VALUES (1, 'a1', '%s')", oldTS))
+		tk.MustExec(fmt.Sprintf("INSERT INTO c_sn VALUES (10, '%s')", oldTS))
+
+		// No-op UPDATE and upsert leave rev_ts unchanged and do not fire FK checks/cascades.
+		tk.MustExec("UPDATE doc SET body = body WHERE id = 3")
+		tk.MustQuery(fmt.Sprintf("SELECT body, rev_ts = '%s' FROM doc WHERE id = 3", oldTS)).Check(testkit.Rows("c1 1"))
+		tk.MustExec("UPDATE p_sn SET body = body WHERE id = 1")
+		tk.MustQuery(fmt.Sprintf("SELECT p_ts = '%s' FROM c_sn WHERE id = 10", oldTS)).Check(testkit.Rows("1"))
+		tk.MustExec("INSERT INTO doc (id, body) VALUES (3, 'x') ON DUPLICATE KEY UPDATE body = body")
+		tk.MustQuery(fmt.Sprintf("SELECT body, rev_ts = '%s' FROM doc WHERE id = 3", oldTS)).Check(testkit.Rows("c1 1"))
+
+		// Explicit assignment of rev_ts prevents implicit bump, so NO ACTION checks pass on parent and child.
+		tk.MustExec("UPDATE doc SET body = 'c2', rev_ts = rev_ts WHERE id = 3")
+		tk.MustQuery(fmt.Sprintf("SELECT body, rev_ts = '%s' FROM doc WHERE id = 3", oldTS)).Check(testkit.Rows("c2 1"))
+		tk.MustExec("UPDATE note SET txt = 'n2', doc_rev_ts = doc_rev_ts WHERE id = 40")
+		tk.MustQuery(fmt.Sprintf("SELECT txt, doc_rev_ts = '%s' FROM note WHERE id = 40", oldTS)).Check(testkit.Rows("n2 1"))
+
+		// Body-only UPDATE / upsert where implicit TIMESTAMP evaluates to the same value must not trigger ON UPDATE SET NULL.
+		tk.MustExec("SET timestamp = 1577836800") // 2020-01-01 00:00:00 UTC
+		tk.MustExec("UPDATE p_sn SET body = 'a2' WHERE id = 1")
+		tk.MustQuery(fmt.Sprintf("SELECT body, rev_ts = '%s' FROM p_sn WHERE id = 1", oldTS)).Check(testkit.Rows("a2 1"))
+		tk.MustQuery(fmt.Sprintf("SELECT p_ts = '%s' FROM c_sn WHERE id = 10", oldTS)).Check(testkit.Rows("1"))
+		tk.MustExec("INSERT INTO p_sn (id, body) VALUES (1, 'x') ON DUPLICATE KEY UPDATE body = 'a3'")
+		tk.MustQuery(fmt.Sprintf("SELECT body, rev_ts = '%s' FROM p_sn WHERE id = 1", oldTS)).Check(testkit.Rows("a3 1"))
+		tk.MustQuery(fmt.Sprintf("SELECT p_ts = '%s' FROM c_sn WHERE id = 10", oldTS)).Check(testkit.Rows("1"))
+
+		// Explicit assignment preserving rev_ts keeps child intact; a real timestamp bump triggers SET NULL.
+		tk.MustExec("SET timestamp = DEFAULT")
+		tk.MustExec("UPDATE p_sn SET body = 'a4', rev_ts = rev_ts WHERE id = 1")
+		tk.MustQuery(fmt.Sprintf("SELECT body, rev_ts = '%s' FROM p_sn WHERE id = 1", oldTS)).Check(testkit.Rows("a4 1"))
+		tk.MustQuery(fmt.Sprintf("SELECT p_ts = '%s' FROM c_sn WHERE id = 10", oldTS)).Check(testkit.Rows("1"))
+		tk.MustExec("UPDATE p_sn SET body = 'a5' WHERE id = 1")
+		tk.MustQuery("SELECT p_ts FROM c_sn WHERE id = 10").Check(testkit.Rows("<nil>"))
+
+		// STORED generated column YEAR(rev_ts) staying equal across timestamp bumps must not trigger ON UPDATE SET NULL.
+		tk.MustExec(`CREATE TABLE g_sn_parent (
+			id INT PRIMARY KEY,
+			body VARCHAR(20),
+			rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			rev_year INT AS (YEAR(rev_ts)) STORED,
+			UNIQUE KEY uk_gsn (id, rev_year)
+		)`)
+		tk.MustExec(`CREATE TABLE g_sn_child (
+			id INT PRIMARY KEY,
+			p_id INT NULL,
+			p_rev_year INT NULL,
+			KEY (p_id, p_rev_year),
+			CONSTRAINT fk_gsn FOREIGN KEY (p_id, p_rev_year) REFERENCES g_sn_parent (id, rev_year) ON UPDATE SET NULL
+		)`)
+		tk.MustExec(fmt.Sprintf("INSERT INTO g_sn_parent (id, body, rev_ts) VALUES (1, 'a1', '%s')", oldTS))
+		tk.MustExec("INSERT INTO g_sn_child VALUES (10, 1, 2020)")
+
+		tk.MustExec("SET timestamp = 1577923200") // 2020-01-02 00:00:00 UTC
+		tk.MustExec("UPDATE g_sn_parent SET body = 'a2' WHERE id = 1")
+		tk.MustQuery("SELECT body, rev_ts = '2020-01-02 00:00:00.000', rev_year FROM g_sn_parent WHERE id = 1").Check(testkit.Rows("a2 1 2020"))
+		tk.MustQuery("SELECT p_id, p_rev_year FROM g_sn_child WHERE id = 10").Check(testkit.Rows("1 2020"))
+
+		tk.MustExec("SET timestamp = 1578009600") // 2020-01-03 00:00:00 UTC
+		tk.MustExec("INSERT INTO g_sn_parent (id, body) VALUES (1, 'x') ON DUPLICATE KEY UPDATE body = 'a3'")
+		tk.MustQuery("SELECT body, rev_ts = '2020-01-03 00:00:00.000', rev_year FROM g_sn_parent WHERE id = 1").Check(testkit.Rows("a3 1 2020"))
+		tk.MustQuery("SELECT p_id, p_rev_year FROM g_sn_child WHERE id = 10").Check(testkit.Rows("1 2020"))
+
+		tk.MustExec("SET timestamp = DEFAULT")
+		tk.MustExec("UPDATE g_sn_parent SET body = 'a4' WHERE id = 1")
+		tk.MustQuery("SELECT rev_year > 2020 FROM g_sn_parent WHERE id = 1").Check(testkit.Rows("1"))
+		tk.MustQuery("SELECT p_id, p_rev_year FROM g_sn_child WHERE id = 10").Check(testkit.Rows("<nil> <nil>"))
+	})
+
+	t.Run("SelfReferencingFK", func(t *testing.T) {
+		tk := newTK(t)
+		tk.MustExec(`CREATE TABLE self_doc (
+			id INT PRIMARY KEY,
+			body VARCHAR(20),
+			rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			parent_id INT,
+			parent_rev_ts DATETIME(3),
+			UNIQUE KEY uk_rev (id, rev_ts),
+			KEY idx_parent (parent_id, parent_rev_ts),
+			CONSTRAINT fk_self FOREIGN KEY (parent_id, parent_rev_ts) REFERENCES self_doc (id, rev_ts) ON UPDATE CASCADE
+		)`)
+		tk.MustExec(fmt.Sprintf(
+			"INSERT INTO self_doc VALUES (1, 'r1', '%s', NULL, NULL), (2, 'c1', '%s', 1, '%s'), (3, 'g1', '%s', 2, '%s')",
+			oldTS, oldTS, oldTS, oldTS, oldTS,
+		))
+
+		tk.MustExec("UPDATE self_doc SET body = 'r2' WHERE id = 1")
+		tk.MustQuery(fmt.Sprintf("SELECT id, body, rev_ts = '%s' FROM self_doc WHERE id = 1", oldTS)).Check(testkit.Rows("1 r2 0"))
+		tk.MustQuery(`SELECT c.id, c.parent_rev_ts = p.rev_ts FROM self_doc c JOIN self_doc p ON p.id = c.parent_id ORDER BY c.id`).Check(testkit.Rows(
+			"2 1",
+			"3 1",
+		))
+		tk.MustQuery(`SELECT c.id FROM self_doc c WHERE c.parent_id IS NOT NULL AND NOT EXISTS (
+			SELECT 1 FROM self_doc p WHERE p.id = c.parent_id AND p.rev_ts = c.parent_rev_ts
+		)`).Check(testkit.Rows())
+	})
+
+	t.Run("StoredGeneratedColumnDependingOnOnUpdateNow", func(t *testing.T) {
+		tk := newTK(t)
+		tk.MustExec(`CREATE TABLE g_parent (
+			id INT PRIMARY KEY,
+			body VARCHAR(20),
+			rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			rev_year INT AS (YEAR(rev_ts)) STORED,
+			UNIQUE KEY uk_gp (id, rev_year)
+		)`)
+		tk.MustExec(`CREATE TABLE g_snap (
+			id INT PRIMARY KEY,
+			p_id INT,
+			p_rev_year INT,
+			KEY (p_id, p_rev_year),
+			CONSTRAINT fk_gsnap FOREIGN KEY (p_id, p_rev_year) REFERENCES g_parent (id, rev_year) ON UPDATE CASCADE
+		)`)
+		tk.MustExec(`CREATE TABLE g_pin (
+			id INT PRIMARY KEY,
+			p_id INT,
+			p_rev_year INT,
+			KEY (p_id, p_rev_year),
+			CONSTRAINT fk_gpin FOREIGN KEY (p_id, p_rev_year) REFERENCES g_parent (id, rev_year)
+		)`)
+		tk.MustExec(`CREATE TABLE g_note (
+			id INT PRIMARY KEY,
+			txt VARCHAR(10),
+			doc_id INT,
+			doc_rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			doc_rev_year INT AS (YEAR(doc_rev_ts)) STORED,
+			KEY (doc_id, doc_rev_year),
+			CONSTRAINT fk_gnote FOREIGN KEY (doc_id, doc_rev_year) REFERENCES g_parent (id, rev_year)
+		)`)
+
+		tk.MustExec(fmt.Sprintf(
+			"INSERT INTO g_parent (id, body, rev_ts) VALUES (1, 'a1', '%s'), (2, 'b1', '%s'), (3, 'c1', '%s')",
+			oldTS, oldTS, oldTS,
+		))
+		tk.MustExec("INSERT INTO g_snap VALUES (10, 1, 2020), (20, 2, 2020)")
+		tk.MustExec("INSERT INTO g_pin VALUES (30, 3, 2020)")
+
+		tk.MustExec("UPDATE g_parent SET body = 'a2' WHERE id = 1")
+		tk.MustExec("INSERT INTO g_parent (id, body) VALUES (2, 'x') ON DUPLICATE KEY UPDATE body = 'b2'")
+		tk.MustGetDBError("UPDATE g_parent SET body = 'c2' WHERE id = 3", plannererrors.ErrRowIsReferenced2)
+		tk.MustGetDBError("INSERT INTO g_parent (id, body) VALUES (3, 'x') ON DUPLICATE KEY UPDATE body = 'c3'", plannererrors.ErrRowIsReferenced2)
+
+		tk.MustQuery("SELECT id, rev_year > 2020 FROM g_parent ORDER BY id").Check(testkit.Rows(
+			"1 1",
+			"2 1",
+			"3 0",
+		))
+		tk.MustQuery(`SELECT s.id, s.p_rev_year = p.rev_year FROM g_snap s JOIN g_parent p ON p.id = s.p_id ORDER BY s.id`).Check(testkit.Rows(
+			"10 1",
+			"20 1",
+		))
+
+		// Child-side STORED generated column depending on ON UPDATE CURRENT_TIMESTAMP.
+		tk.MustExec(fmt.Sprintf("INSERT INTO g_note (id, txt, doc_id, doc_rev_ts) VALUES (1, 'n1', 3, '%s')", oldTS))
+		tk.MustGetDBError("UPDATE g_note SET txt = 'n2' WHERE id = 1", plannererrors.ErrNoReferencedRow2)
+
+		// Stored generated column declared BEFORE the ON UPDATE CURRENT_TIMESTAMP column.
+		tk.MustExec(`CREATE TABLE g_parent_before (
+			id INT PRIMARY KEY,
+			rev_year INT AS (YEAR(rev_ts)) STORED,
+			body VARCHAR(20),
+			rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			UNIQUE KEY uk_gpb (id, rev_year)
+		)`)
+		tk.MustExec(`CREATE TABLE g_snap_before (
+			id INT PRIMARY KEY,
+			p_id INT,
+			p_rev_year INT,
+			KEY (p_id, p_rev_year),
+			CONSTRAINT fk_gsnap_before FOREIGN KEY (p_id, p_rev_year) REFERENCES g_parent_before (id, rev_year) ON UPDATE CASCADE
+		)`)
+		tk.MustExec(`CREATE TABLE g_pin_before (
+			id INT PRIMARY KEY,
+			p_id INT,
+			p_rev_year INT,
+			KEY (p_id, p_rev_year),
+			CONSTRAINT fk_gpin_before FOREIGN KEY (p_id, p_rev_year) REFERENCES g_parent_before (id, rev_year)
+		)`)
+		tk.MustExec(`CREATE TABLE g_note_before (
+			id INT PRIMARY KEY,
+			doc_rev_year INT AS (YEAR(doc_rev_ts)) STORED,
+			txt VARCHAR(10),
+			doc_id INT,
+			doc_rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			KEY (doc_id, doc_rev_year),
+			CONSTRAINT fk_gnote_before FOREIGN KEY (doc_id, doc_rev_year) REFERENCES g_parent_before (id, rev_year)
+		)`)
+		tk.MustExec(fmt.Sprintf(
+			"INSERT INTO g_parent_before (id, body, rev_ts) VALUES (1, 'a1', '%s'), (2, 'b1', '%s'), (3, 'c1', '%s')",
+			oldTS, oldTS, oldTS,
+		))
+		tk.MustExec("INSERT INTO g_snap_before VALUES (10, 1, 2020), (20, 2, 2020)")
+		tk.MustExec("INSERT INTO g_pin_before VALUES (30, 3, 2020)")
+
+		tk.MustExec("UPDATE g_parent_before SET body = 'a2' WHERE id = 1")
+		tk.MustExec("INSERT INTO g_parent_before (id, body) VALUES (2, 'x') ON DUPLICATE KEY UPDATE body = 'b2'")
+		tk.MustGetDBError("INSERT INTO g_parent_before (id, body) VALUES (3, 'x') ON DUPLICATE KEY UPDATE body = 'c2'", plannererrors.ErrRowIsReferenced2)
+		// Plain INSERT duplicate key must still fail with 1062 rather than acting as an upsert.
+		tk.MustGetDBError("INSERT INTO g_parent_before (id, body) VALUES (3, 'dup')", kv.ErrKeyExists)
+
+		tk.MustQuery("SELECT id, rev_year > 2020 FROM g_parent_before ORDER BY id").Check(testkit.Rows(
+			"1 1",
+			"2 1",
+			"3 0",
+		))
+		tk.MustQuery(`SELECT s.id, s.p_rev_year = p.rev_year FROM g_snap_before s JOIN g_parent_before p ON p.id = s.p_id ORDER BY s.id`).Check(testkit.Rows(
+			"10 1",
+			"20 1",
+		))
+
+		tk.MustExec(fmt.Sprintf("INSERT INTO g_note_before (id, txt, doc_id, doc_rev_ts) VALUES (1, 'n1', 3, '%s')", oldTS))
+		tk.MustGetDBError("UPDATE g_note_before SET txt = 'n2' WHERE id = 1", plannererrors.ErrNoReferencedRow2)
+		tk.MustGetDBError(fmt.Sprintf(
+			"INSERT INTO g_note_before (id, txt, doc_id, doc_rev_ts) VALUES (1, 'x', 3, '%s') ON DUPLICATE KEY UPDATE txt = 'n2'",
+			oldTS,
+		), plannererrors.ErrNoReferencedRow2)
+	})
+}
+>>>>>>> 43e39b1d6e6 (planner: enforce foreign keys on ON UPDATE CURRENT_TIMESTAMP columns (#75068))
