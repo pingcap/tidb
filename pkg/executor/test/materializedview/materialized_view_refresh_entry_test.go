@@ -130,6 +130,55 @@ func TestMaterializedViewRefreshEntryValidation(t *testing.T) {
 	tk.MustExec("set autocommit=1")
 }
 
+func TestMaterializedViewSessionWriteRestrictions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table src_guard (g int not null)")
+	tk.MustExec("create materialized view log on src_guard (g)")
+	// Leave one purgeable log row and one change that has not been refreshed.
+	tk.MustExec("insert into src_guard values (1)")
+	tk.MustExec("create materialized view mv_guard (g,cnt) refresh fast as select g,count(*) from src_guard group by g")
+	ts := nextCompareTimestamp(t, tk)
+	tk.MustExec("insert into src_guard values (1)")
+	const watermarks = "select last_success_read_tso, last_purged_tso from mysql.tidb_mview_refresh_info cross join mysql.tidb_mlog_purge_info"
+	before := tk.MustQuery(watermarks).Rows()
+	compare := fmt.Sprintf("compare materialized view mv_guard as of timestamp '%s'", ts)
+
+	for _, tc := range []struct{ name, value string }{
+		{"tidb_snapshot", "'" + ts + "'"},
+		{"tidb_low_resolution_tso", "on"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caller := newMViewTestKit(t, store)
+			caller.MustExec("use test")
+			caller.MustExec(fmt.Sprintf("set @@%s = %s", tc.name, tc.value))
+			wantErr := fmt.Sprintf("can not execute write statement when '%s' is set", tc.name)
+			for _, sql := range []string{
+				"refresh materialized view mv_guard fast",
+				"refresh materialized view mv_guard complete in place",
+				"refresh materialized view mv_guard complete delta apply",
+				"refresh materialized view mv_guard complete out of place",
+				"purge materialized view log on src_guard",
+				compare + " output into table mv_guard_diff",
+			} {
+				require.EqualError(t, caller.ExecToErr(sql), wantErr, sql)
+			}
+			require.EqualError(t, caller.QueryToErr("refresh materialized view mv_guard fast with profile"), wantErr)
+			require.NotEmpty(t, caller.MustQuery("refresh materialized view mv_guard fast dry run").Rows())
+			require.Len(t, caller.MustQuery(compare).Rows(), 1)
+		})
+	}
+
+	// Check the latest state outside the caller's snapshot.
+	tk.MustQuery("select * from mv_guard").Check(testkit.Rows("1 1"))
+	tk.MustQuery("select count(*) from `$mlog$src_guard`").Check(testkit.Rows("2"))
+	tk.MustQuery(watermarks).Check(before)
+	tk.MustQuery("select count(*) from mysql.tidb_mview_refresh_hist").Check(testkit.Rows("0"))
+	tk.MustQuery("select count(*) from mysql.tidb_mlog_purge_hist").Check(testkit.Rows("0"))
+	tk.MustQuery("show tables like 'mv_guard_diff'").Check(testkit.Rows())
+}
+
 func TestMaterializedViewRefreshEntryPrivileges(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)
