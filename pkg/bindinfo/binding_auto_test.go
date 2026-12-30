@@ -185,6 +185,34 @@ func TestExplainExplorePrivileges(t *testing.T) {
 	root.MustExec("grant select (a) on test.t to explorer")
 	denied(query)
 
+	// A cross-db binding can match any database, so it requires the global privilege.
+	root.MustExec("create global binding using select /*+ use_index(t, a) */ a from *.t where b=1")
+	root.MustExec("create global binding using update /*+ use_index(t, a) */ *.t set b=2 where a=1")
+	var selectDigest, updateDigest string
+	for _, row := range root.MustQuery("show global bindings").Rows() {
+		if sql := row[0].(string); strings.HasPrefix(sql, "select") && strings.Contains(sql, "`*`") {
+			selectDigest = row[9].(string)
+		} else if strings.HasPrefix(sql, "update") {
+			updateDigest = row[9].(string)
+		}
+	}
+	root.MustExec("grant all on test.* to explorer")
+	denied("'" + selectDigest + "'")
+	root.MustExec("revoke all on test.* from explorer")
+	root.MustExec("grant select on *.* to reader")
+	tk.MustExec("set role reader")
+	denied("'" + updateDigest + "'")
+	for _, prefix := range []string{"explain explore ", "explain explore analyze "} {
+		for _, digest := range []string{selectDigest, updateDigest} {
+			rows := root.MustQuery(prefix + "'" + digest + "'").Rows()
+			require.Len(t, rows, 1)
+			require.Contains(t, rows[0][1], "`*`.`t` `a`")
+		}
+		require.Len(t, tk.MustQuery(prefix+"'"+selectDigest+"'").Rows(), 1)
+	}
+	root.MustExec("revoke select on *.* from reader")
+	tk.MustExec("set role none")
+
 	root.MustExec("grant create temporary tables on test.* to explorer")
 	tk.MustExec("create temporary table test.t (a int, b int)")
 	tk.MustQuery(query).Check(testkit.Rows())

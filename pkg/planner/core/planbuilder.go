@@ -6599,6 +6599,40 @@ func getHintedStmtThroughPlanDigest(ctx base.PlanContext, planDigest string) (st
 	return
 }
 
+// checkCrossDBBindingPrivileges checks the privileges on a cross-db binding like `select * from *.t`.
+// The wildcard stands for any database, so it requires the privileges at the global level.
+func checkCrossDBBindingPrivileges(vars *variable.SessionVars, pm privilege.Manager, stmt ast.StmtNode) error {
+	privs := []mysql.PrivilegeType{mysql.SelectPriv}
+	switch x := stmt.(type) {
+	case *ast.InsertStmt:
+		privs = append(privs, mysql.InsertPriv)
+		if x.IsReplace {
+			privs = append(privs, mysql.DeletePriv)
+		} else if len(x.OnDuplicate) > 0 {
+			privs = append(privs, mysql.UpdatePriv)
+		}
+	case *ast.UpdateStmt:
+		privs = append(privs, mysql.UpdatePriv)
+	case *ast.DeleteStmt:
+		privs = append(privs, mysql.DeletePriv)
+	}
+	var visitInfos []visitInfo
+	for _, tbl := range bindinfo.CollectTableNames(stmt) {
+		db := tbl.Schema.L
+		if db == "*" {
+			db = ""
+		}
+		for _, priv := range privs {
+			var err error
+			if vars.User != nil {
+				err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs(strings.ToUpper(priv.String()), vars.User.AuthUsername, vars.User.AuthHostname, tbl.Name.L)
+			}
+			visitInfos = appendVisitInfo(visitInfos, priv, db, tbl.Name.L, "", err)
+		}
+	}
+	return CheckPrivilege(vars.ActiveRoles, pm, visitInfos)
+}
+
 // checkExplorePrivileges builds only the logical plan in the caller's session.
 // Leaving TargetPlan unset keeps EXPLAIN ANALYZE from executing an extra plan.
 func (e *Explain) checkExplorePrivileges(stmt ast.StmtNode, db string) error {
@@ -6611,6 +6645,9 @@ func (e *Explain) checkExplorePrivileges(stmt ast.StmtNode, db string) error {
 		return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs("EXPLAIN EXPLORE")
 	}
 	vars := sctx.GetSessionVars()
+	if db == "*" {
+		return checkCrossDBBindingPrivileges(vars, pm, stmt)
+	}
 	savedDB := vars.CurrentDB
 	defer func() { vars.CurrentDB = savedDB }()
 	vars.CurrentDB = db
