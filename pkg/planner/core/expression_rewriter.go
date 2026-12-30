@@ -4299,8 +4299,16 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 		er.err = plannererrors.ErrUnknownColumn.GenWithStackByArgs(colName, "field_list")
 		return
 	}
+	val, err := buildMutableDefault(er.sctx, col, er.planCtx != nil && er.planCtx.builder.isPrepare)
+	if err != nil {
+		er.err = err
+		return
+	}
+	if val != nil {
+		er.ctxStackAppend(val, types.EmptyName)
+		return
+	}
 	isCurrentTimestamp := hasCurrentDatetimeDefault(col)
-	var val *expression.Constant
 	switch {
 	case isCurrentTimestamp && (col.GetType() == mysql.TypeDatetime || col.GetType() == mysql.TypeTimestamp):
 		t, err := expression.GetTimeValue(er.sctx, ast.CurrentTimestamp, col.GetType(), col.GetDecimal(), nil)
@@ -4330,6 +4338,40 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 		return
 	}
 	er.ctxStackAppend(val, types.EmptyName)
+}
+
+// buildMutableDefault builds the explicit DEFAULT of a column whose default value can change between
+// the executions of a prepared statement. It returns nil if the value can be evaluated right now.
+func buildMutableDefault(ctx expression.BuildContext, col *model.ColumnInfo, isPrepare bool) (*expression.Constant, error) {
+	if col.DefaultIsExpr {
+		if isPrepare {
+			// The plan is built again on EXECUTE, so don't consume a sequence value on PREPARE.
+			return &expression.Constant{RetType: col.FieldType.Clone()}, nil
+		}
+		ctx.SetSkipPlanCache(fmt.Sprintf("the default value of column '%s' is an expression", col.Name.O))
+		return nil, nil
+	}
+	defaultValue, ok := col.DefaultValue.(string)
+	if !ok || !ctx.IsUseCache() || !types.IsTypeTime(col.GetType()) {
+		return nil, nil
+	}
+	var (
+		fn  expression.Expression
+		err error
+	)
+	switch strings.ToLower(defaultValue) {
+	case ast.CurrentTimestamp:
+		fsp := &expression.Constant{Value: types.NewIntDatum(int64(col.GetDecimal())), RetType: types.NewFieldType(mysql.TypeLonglong)}
+		fn, err = expression.NewFunctionBase(ctx, ast.CurrentTimestamp, types.NewFieldType(mysql.TypeDatetime), fsp)
+	case ast.CurrentDate:
+		fn, err = expression.NewFunctionBase(ctx, ast.CurrentDate, types.NewFieldType(mysql.TypeDate))
+	default:
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &expression.Constant{RetType: fn.GetType(ctx.GetEvalCtx()).Clone(), DeferredExpr: fn}, nil
 }
 
 // hasCurrentDatetimeDefault checks if column has current_timestamp default value

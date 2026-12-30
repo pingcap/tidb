@@ -442,6 +442,50 @@ func TestPrepareCacheDeferredFunction(t *testing.T) {
 		time.Sleep(time.Millisecond * 10)
 	}
 	require.Lessf(t, planStr[0], planStr[1], "plan 1: %v, plan 2: %v", planStr[0], planStr[1])
+
+	// An explicit DEFAULT whose value is not static must be evaluated on each execution.
+	tk.MustExec("create sequence seq")
+	tk.MustExec(`create table t_default (id bigint primary key default next value for seq, v int,
+		u varchar(36) default (uuid()), ts timestamp(6) default current_timestamp(6),
+		dt datetime(6) default current_timestamp(6), d date default (current_date), c int default 42)`)
+	execute := func(stmt string, fromCache ...int) {
+		tk.MustExec("prepare s from '" + stmt + "'")
+		for i, hit := range fromCache {
+			tk.MustExec(fmt.Sprintf("set @v=%d", i+1))
+			tk.MustExec("execute s using @v")
+			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(strconv.Itoa(hit)))
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	for _, stmt := range []string{
+		"insert into t_default (id, v) values (default, ?)",
+		"insert into t_default set id = default, v = ?",
+		"replace into t_default (id, v) values (default(id), ?)",
+		"insert into t_default (id, v) values (default, ?) on duplicate key update v = values(v)",
+	} {
+		tk.MustExec("delete from t_default")
+		tk.MustExec("drop sequence seq")
+		tk.MustExec("create sequence seq")
+		execute(stmt, 0, 0, 0)
+		tk.MustQuery("select id, v from t_default order by id").Check(testkit.Rows("1 1", "2 2", "3 3"))
+	}
+	checkDistinct := func(cols ...string) {
+		for _, col := range cols {
+			tk.MustQuery(fmt.Sprintf("select count(*), count(distinct %s) from t_default", col)).Check(testkit.Rows("3 3"))
+		}
+	}
+	execute("update t_default set u = default, ts = default where id = ?", 0, 0, 0)
+	checkDistinct("u", "ts")
+	execute("update t_default set ts = default, dt = default(ts), c = default where v = ?", 0, 1, 1)
+	checkDistinct("ts", "dt")
+	tk.MustExec("delete from t_default")
+	execute("insert into t_default (id, v, ts, dt, d, c) values (100, ?, default, default, default, default) on duplicate key update v = values(v), dt = default", 0, 1, 1)
+	tk.MustQuery("select count(*), min(d = current_date), min(c) from t_default").Check(testkit.Rows("1 1 42"))
+	tk.MustQuery("select dt > ts from t_default").Check(testkit.Rows("1"))
+	tk.MustExec("delete from t_default")
+	execute("insert into t_default (v, ts, dt, d, c) values (?, default, default, default, default)", 0, 1, 1)
+	checkDistinct("ts", "dt")
+	tk.MustQuery("select count(*) from t_default where ts = dt and microsecond(ts) > 0 and d = current_date and c = 42").Check(testkit.Rows("3"))
 }
 
 func TestPrepareCacheNow(t *testing.T) {
