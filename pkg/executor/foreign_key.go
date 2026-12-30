@@ -17,6 +17,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,8 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/planner"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -970,8 +973,48 @@ func genTableRefsAST(schema, table, idx ast.CIStr) *ast.TableRefsClause {
 	return &ast.TableRefsClause{TableRefs: join}
 }
 
+// hasSameNameValues checks whether different values of the ENUM or SET column can have the same name. The value 0 is
+// named by the empty string, so this is the case if a member is also the empty string.
+func hasSameNameValues(col *model.ColumnInfo) bool {
+	switch col.GetType() {
+	case mysql.TypeEnum:
+	case mysql.TypeSet:
+		// Evaluating a SET value as a number fails with an overflow error if it contains the 64th member.
+		if len(col.GetElems()) >= 64 {
+			return false
+		}
+	default:
+		return false
+	}
+	collator := collate.GetCollator(col.GetCollate())
+	return slices.ContainsFunc(col.GetElems(), func(elem string) bool { return collator.Compare(elem, "") == 0 })
+}
+
+// getChildEnumSetNumber returns the numeric value of the child column that a cascade should look up for the ENUM or SET
+// parent value. It is the same number if it has the same name in the child column, otherwise it is found by name.
+func getChildEnumSetNumber(col *model.ColumnInfo, val types.Datum) uint64 {
+	switch val.Kind() {
+	case types.KindMysqlEnum:
+		e := val.GetMysqlEnum()
+		if childVal, err := types.ParseEnumValue(col.GetElems(), e.Value); e.Value == 0 || (err == nil && childVal.Name == e.Name) {
+			return e.Value
+		}
+		// The value is 0 if the name is not found.
+		childVal, _ := types.ParseEnumName(col.GetElems(), e.Name, col.GetCollate())
+		return childVal.Value
+	case types.KindMysqlSet:
+		s := val.GetMysqlSet()
+		if childVal, err := types.ParseSetValue(col.GetElems(), s.Value); err == nil && childVal.Name == s.Name {
+			return s.Value
+		}
+		childVal, _ := types.ParseSetName(col.GetElems(), s.Name, col.GetCollate())
+		return childVal.Value
+	}
+	return 0
+}
+
 func genWhereConditionAst(cols []*model.ColumnInfo, fkValues [][]types.Datum) ast.ExprNode {
-	if len(cols) > 1 {
+	if len(cols) > 1 || hasSameNameValues(cols[0]) {
 		return genWhereConditionAstForMultiColumn(cols, fkValues)
 	}
 	valueList := make([]ast.ExprNode, 0, len(fkValues))
@@ -986,19 +1029,34 @@ func genWhereConditionAst(cols []*model.ColumnInfo, fkValues [][]types.Datum) as
 	}
 }
 
+// genWhereConditionAstForMultiColumn generates `(a, b) in ((1, 2), ...)`. ENUM and SET columns are compared by name.
+// If different values can have the same name, it also compares the numeric values, e.g. `(a, e, e+0) in ((1, 'x', 1), ...)`.
+// The comparison by name is still needed to use the index.
 func genWhereConditionAstForMultiColumn(cols []*model.ColumnInfo, fkValues [][]types.Datum) ast.ExprNode {
-	colValues := make([]ast.ExprNode, len(cols))
-	for i := range cols {
-		col := &ast.ColumnNameExpr{Name: &ast.ColumnName{Name: cols[i].Name}}
-		colValues[i] = col
+	colValues := make([]ast.ExprNode, 0, len(cols))
+	compareNumber := make([]bool, len(cols))
+	for i, c := range cols {
+		colValues = append(colValues, &ast.ColumnNameExpr{Name: &ast.ColumnName{Name: c.Name}})
+		compareNumber[i] = hasSameNameValues(c)
+		if compareNumber[i] {
+			colValues = append(colValues, &ast.BinaryOperationExpr{
+				Op: opcode.Plus,
+				L:  &ast.ColumnNameExpr{Name: &ast.ColumnName{Name: c.Name}},
+				R:  ast.NewValueExpr(0, "", ""),
+			})
+		}
 	}
 	valueList := make([]ast.ExprNode, 0, len(fkValues))
 	for _, fkVals := range fkValues {
-		values := make([]ast.ExprNode, len(fkVals))
+		values := make([]ast.ExprNode, 0, len(colValues))
 		for i, v := range fkVals {
 			val := &driver.ValueExpr{Datum: v}
 			val.Type = cols[i].FieldType
-			values[i] = val
+			values = append(values, val)
+			if compareNumber[i] {
+				// The numeric value of ENUM and SET is a float64 in expressions.
+				values = append(values, ast.NewValueExpr(float64(getChildEnumSetNumber(cols[i], v)), "", ""))
+			}
 		}
 		row := &ast.RowExpr{Values: values}
 		valueList = append(valueList, row)
