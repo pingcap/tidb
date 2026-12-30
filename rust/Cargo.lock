@@ -5171,6 +5171,7 @@ dependencies = [
  "tidb-metrics",
  "tidb-model",
  "tidb-murmur3",
+ "tidb-mysql",
  "tidb-paging",
  "tidb-pd-client",
  "tidb-placement",

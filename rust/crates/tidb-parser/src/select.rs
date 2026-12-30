@@ -294,7 +294,7 @@ impl<'sql> Parser<'sql> {
         let mut distinct = false;
         let mut all = false;
         let mut calc_found_rows = false;
-        let mut priority = tidb_ast::StatementPriority::None;
+        let mut priority = tidb_mysql::Priority::None;
         let mut sql_small_result = false;
         let mut sql_big_result = false;
         let mut sql_buffer_result = false;
@@ -321,13 +321,13 @@ impl<'sql> Parser<'sql> {
                 all = true;
             } else if self.is_kw(kw::HIGH_PRIORITY) {
                 self.advance();
-                priority = tidb_ast::StatementPriority::High;
+                priority = tidb_mysql::Priority::High;
             } else if self.is_kw(kw::LOW_PRIORITY) {
                 self.advance();
-                priority = tidb_ast::StatementPriority::Low;
+                priority = tidb_mysql::Priority::Low;
             } else if self.is_kw(kw::DELAYED) {
                 self.advance();
-                priority = tidb_ast::StatementPriority::Delayed;
+                priority = tidb_mysql::Priority::Delayed;
             } else if self.is_kw(kw::STRAIGHT_JOIN) {
                 self.advance();
                 straight_join = true;
@@ -450,7 +450,7 @@ impl<'sql> Parser<'sql> {
             with_before_braces: false,
             with: None,
             hints: Default::default(),
-            priority: tidb_ast::StatementPriority::None,
+            priority: tidb_mysql::Priority::None,
             sql_small_result: false,
             sql_big_result: false,
             sql_buffer_result: false,
@@ -497,7 +497,7 @@ impl<'sql> Parser<'sql> {
             with_before_braces: false,
             with: None,
             hints: Default::default(),
-            priority: tidb_ast::StatementPriority::None,
+            priority: tidb_mysql::Priority::None,
             sql_small_result: false,
             sql_big_result: false,
             sql_buffer_result: false,

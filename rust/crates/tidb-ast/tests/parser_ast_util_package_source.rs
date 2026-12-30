@@ -23,7 +23,7 @@
 use tidb_ast::{
     AdminStmt, DeleteKind, DeleteStmt, DmlStmt, ExplainStmt, ExplainTarget, InsertStmt, LockKind,
     LockWait, NodeBox, QueryStmt, SelectFieldList, SelectLock, SelectStatementKind, SelectStmt,
-    SetOp, SetOprStmt, SetOprTerm, SetOprTermBody, StatementPriority, Stmt,
+    SetOp, SetOprStmt, SetOprTerm, SetOprTermBody, Stmt,
     TableRef, TraceStmt, UpdateKind, UpdateStmt,
 };
 
@@ -34,7 +34,7 @@ fn empty_select() -> SelectStmt {
         with_before_braces: false,
         with: None,
         hints: Default::default(),
-        priority: StatementPriority::None,
+        priority: tidb_mysql::Priority::None,
         sql_small_result: false,
         sql_big_result: false,
         sql_buffer_result: false,
@@ -81,7 +81,7 @@ fn empty_table() -> TableRef {
 fn insert_stmt() -> Stmt {
     Stmt::Dml(NodeBox::new(DmlStmt::Insert(Box::new(InsertStmt {
         hints: Default::default(),
-        priority: StatementPriority::None,
+        priority: tidb_mysql::Priority::None,
         ignore: false,
         table: tidb_ast::name_path(["t"]),
         partitions: Vec::new(),
@@ -103,7 +103,7 @@ fn delete_stmt() -> Stmt {
     Stmt::Dml(NodeBox::new(DmlStmt::Delete(Box::new(DeleteStmt {
         with: None,
         hints: Default::default(),
-        priority: StatementPriority::None,
+        priority: tidb_mysql::Priority::None,
         quick: false,
         ignore: false,
         kind: DeleteKind::Single(empty_table()),
@@ -118,7 +118,7 @@ fn update_stmt() -> Stmt {
     Stmt::Dml(NodeBox::new(DmlStmt::Update(Box::new(UpdateStmt {
         with: None,
         hints: Default::default(),
-        priority: StatementPriority::None,
+        priority: tidb_mysql::Priority::None,
         ignore: false,
         kind: UpdateKind::Single(empty_table()),
         assignments: Vec::new(),

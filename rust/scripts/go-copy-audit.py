@@ -43,6 +43,11 @@ mirror  a struct repeats a struct of the model or the syntax tree (`MIRRORED`):
         Go hands the model's own type around, so a private one is a copy that
         is filled in at every call. A name that Go declares too is Go's own
         type, unless it is the name of the one it repeats.
+cast    two enums model one thing: a function turns each variant of one into the
+        variant of that name of the other, and they share 60% of the variants
+        of the larger; or two functions write such a conversion of two enums.
+        Go has one type, so nothing to convert. Two enums that Go declares too
+        may be converted once.
 name    more crates define a free function of this name (two words or more)
         than Go packages do: helpers such as `datum_u64`.
 text    more crates contain this message (four words or more, or 40
@@ -102,7 +107,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "cast", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -134,6 +139,8 @@ TYPE_NAMED, TYPE_MEMBERS = (10, 0.5), (25, 0.8)
 TYPE_FIELDS = 3
 # The crates whose structs are not to be restated, and how much of one is a copy.
 MIRRORED, MIRROR_FIELDS, MIRROR_SHARE = ("tidb-model", "tidb-ast"), 3, 0.6
+# `cast`: variants turned by one function, and the share of the larger enum.
+CAST_VARIANTS, CAST_SHARE = 2, 0.6
 # What was once accepted, and was a copy every time.
 NO_REASON = re.compile(r'inside (?:its|the|their) callers?\b|\btext and bytes\b', re.I)
 # Two Go functions this alike are copies in Go.
@@ -956,6 +963,47 @@ def mirrors(types, declared):
             yield name, original, shared, place, home
 
 
+ENUM = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?enum\s+(\w+)[^;{(]*\{', re.M)
+# `One::Variant(..) => Other::Variant`, the second inside `Ok(`, `Some(` or a block.
+ARM = re.compile(r'\b(\w+)::([A-Z]\w*)\s*(?:\([^()=]*(?:\([^()=]*\)[^()=]*)*\)|\{[^{}=]*\})?\s*=>\s*(?:\{\s*)?'
+                 r'(?:(?:Ok|Some|Err)\()?(?:\w+::)*(\w+)::([A-Z]\w*)\b')
+
+
+def variants(code, opened):
+    """The variants of the enum whose body opens at `opened`."""
+    body, depth = [], 0
+    for char in code[opened + 1:shape.close(code, opened)]:
+        depth -= char in '})]'
+        if not depth and char not in '})]':
+            body.append(char if char not in '{([' else ' ')
+        depth += char in '{(['
+    return {m.group(1) for part in ''.join(body).split(',') if (m := re.search(r'([A-Z]\w*)\s*(?:=[^=]*)?$', part.strip()))}
+
+
+def casts(declared):
+    """(enum, enum, variants turned, places) of the enums written twice."""
+    enums, turned = collections.defaultdict(list), collections.defaultdict(dict)
+    for path, _, code in sources(CRATES):
+        for m in ENUM.finditer(code):
+            enums[m.group(1)].append(variants(code, m.end() - 1))
+    for path, text, code, start, _, brace, end in functions_of(CRATES):
+        owner = next((owner for first, last, owner, _ in blocks(code) if first < start < last), "") if "Self::" in code[brace:end] else ""
+        arms = collections.defaultdict(set)
+        for one, variant, two, other in ARM.findall(code, brace, end):
+            one, two = (owner if name == "Self" else name for name in (one, two))
+            if variant == other and one != two:
+                arms[tuple(sorted((one, two)))].add(variant)
+        for names, same in arms.items():
+            if len(same) >= CAST_VARIANTS and all(name in enums for name in names):
+                turned[names][f"{path}:{text.count(chr(10), 0, start) + 1}"] = len(same)
+    for (one, two), places in turned.items():
+        alike = any(len(left & right) >= max(CAST_VARIANTS, CAST_SHARE * max(len(left), len(right)))
+                    for left in enums[one] for right in enums[two])
+        in_go = one.lower() in declared and two.lower() in declared
+        if len(places) > 1 or alike and not in_go:
+            yield one, two, max(places.values()), sorted(places)
+
+
 def pair(one, two, here="", there=""):
     """The key of two copies; same-named ones of a crate add their files."""
     if one == two and here:
@@ -1076,6 +1124,10 @@ def copies(tree):
         if ("type", pair(one, two, here, there)) not in found:
             found["mirror", f"{one} {two}"] = size, f"{here} {there}"
 
+    # An enum written again, and turned into the first.
+    for one, two, size, places in casts(declared):
+        found["cast", f"{one} {two}"] = size, " ".join(places)
+
     # A piece of two functions of one crate.
     for (left, right), size in shared_runs(functions, PART_RUN, PART_NAMES).items():
         (one, here, _), (two, there, _) = functions[left], functions[right]
@@ -1126,7 +1178,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
+        if kind not in ("type", "mirror", "cast", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

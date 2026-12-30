@@ -705,8 +705,8 @@ pub fn resolve_alter_table_spec(
     alter: &AlterTableStmt,
     context: &dyn DdlSessionContext,
 ) -> Result<AlterTableStmt, MysqlError> {
-    use tidb_ast::{AlterTableAction, AlterTableAlgorithm};
-    let mut algorithm = AlterTableAlgorithm::Default;
+    use tidb_ast::{AlterTableAction, AlgorithmType};
+    let mut algorithm = AlgorithmType::Default;
     let mut valid_specs = Vec::with_capacity(alter.actions.len());
     for action in &alter.actions {
         match action {

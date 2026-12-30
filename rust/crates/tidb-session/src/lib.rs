@@ -2717,11 +2717,7 @@ impl Session {
     /// `sql`: Go's `ExecuteStmt` takes the one `ast.StmtNode` `ParseSQL`
     /// produced, so a command's text is lexed and parsed exactly once.
     pub fn run_parsed(&mut self, stmt: Stmt, sql: &str) -> Result<StmtResult, DriverError> {
-        Ok(match self.run_with_columns_parsed(stmt, sql)? {
-            StmtOutput::Rows { rows, .. } => StmtResult::Rows(rows),
-            StmtOutput::Affected(count) => StmtResult::Affected(count),
-            StmtOutput::Done(created) => StmtResult::Done(created),
-        })
+        self.run_with_columns_parsed(stmt, sql).map(StmtResult::from)
     }
 
     /// [`Session::run_with_columns`] over an already-parsed statement.

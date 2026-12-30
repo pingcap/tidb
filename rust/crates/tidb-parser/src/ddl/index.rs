@@ -14,9 +14,9 @@
 //! Shared index, index-part, and foreign-key action parser routines.
 
 use tidb_ast::{
-    AlterTableAlgorithm, AlterTableLockMode, CreateIndexStmt, ForeignKeyConstraintDefinition, FullTextParserSpec,
+    CreateIndexStmt, ForeignKeyConstraintDefinition, FullTextParserSpec,
     MatchType, ReferenceDef,
-    IndexAlgorithm, IndexConstraintDefinition, IndexConstraintKind, IndexKind, IndexLock,
+    IndexConstraintDefinition, IndexConstraintKind, IndexKind,
     IndexOnlineDdl, IndexOptions, IndexPart, IndexPreSplitRegions, IndexType, IndexVisibility,
     PrimaryKeyStorage, ReferOptionType,
 };
@@ -273,29 +273,15 @@ impl<'sql> Parser<'sql> {
         let mut online = IndexOnlineDdl::default();
         let lock_first = self.is_kw(kw::LOCK);
         if lock_first {
-            online.lock = self.parse_index_lock()?;
+            online.lock = self.parse_lock_clause()?;
         }
         if self.is_kw(kw::ALGORITHM) {
-            online.algorithm = match self.parse_algorithm_clause()? {
-                AlterTableAlgorithm::Default => None,
-                AlterTableAlgorithm::Copy => Some(IndexAlgorithm::Copy),
-                AlterTableAlgorithm::Inplace => Some(IndexAlgorithm::Inplace),
-                AlterTableAlgorithm::Instant => Some(IndexAlgorithm::Instant),
-            };
+            online.algorithm = self.parse_algorithm_clause()?;
             if !lock_first && self.is_kw(kw::LOCK) {
-                online.lock = self.parse_index_lock()?;
+                online.lock = self.parse_lock_clause()?;
             }
         }
         Ok(online)
-    }
-
-    fn parse_index_lock(&mut self) -> PResult<Option<IndexLock>> {
-        Ok(match self.parse_lock_clause()? {
-            AlterTableLockMode::Default => None,
-            AlterTableLockMode::None => Some(IndexLock::None),
-            AlterTableLockMode::Shared => Some(IndexLock::Shared),
-            AlterTableLockMode::Exclusive => Some(IndexLock::Exclusive),
-        })
     }
 
     /// Parses the index-bearing portion shared by CREATE TABLE constraints

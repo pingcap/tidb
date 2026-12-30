@@ -594,7 +594,7 @@ fn each_request_carries_the_statements_division_scale() {
 fn each_request_carries_the_statements_priority_and_cache_policy() {
     let (catalog, region, storage) = fixture("utf8mb4_bin");
     let context = StmtContext::for_query().with_txn_store(Box::new(storage.clone()))
-        .with_statement_priority(tidb_ast::StatementPriority::High)
+        .with_statement_priority(tidb_mysql::Priority::High)
         .with_not_fill_cache(true);
     run_select_on("SELECT id, s FROM t WHERE s = 'a'", &catalog, &context)
         .expect("the scan is served by the coprocessor");

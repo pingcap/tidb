@@ -190,8 +190,8 @@ pub fn statement_kind_of(stmt: &tidb_ast::Stmt) -> StatementKind {
 /// and INSERT from its own arm; every other statement leaves the zero value.
 /// A `WITH` prefix is unwrapped because Go sets the priority on the mutation
 /// the CTE belongs to.
-pub fn statement_priority_of(stmt: &tidb_ast::Stmt) -> tidb_ast::StatementPriority {
-    fn dml_priority(dml: &tidb_ast::DmlStmt) -> tidb_ast::StatementPriority {
+pub fn statement_priority_of(stmt: &tidb_ast::Stmt) -> tidb_mysql::Priority {
+    fn dml_priority(dml: &tidb_ast::DmlStmt) -> tidb_mysql::Priority {
         match dml {
             tidb_ast::DmlStmt::Insert(insert) => insert.priority,
             tidb_ast::DmlStmt::Update(update) => update.priority,
@@ -199,18 +199,18 @@ pub fn statement_priority_of(stmt: &tidb_ast::Stmt) -> tidb_ast::StatementPriori
             // Go's `*ast.LoadDataStmt` arm has a dedicated `LowPriority` word
             // rather than the shared `stmt.Priority` field.
             tidb_ast::DmlStmt::LoadData(load) if load.low_priority => {
-                tidb_ast::StatementPriority::Low
+                tidb_mysql::Priority::Low
             }
-            _ => tidb_ast::StatementPriority::None,
+            _ => tidb_mysql::Priority::None,
         }
     }
     match stmt {
         tidb_ast::Stmt::Query(query) => match &**query {
             tidb_ast::QueryStmt::Select(select) => select.priority,
-            tidb_ast::QueryStmt::SetOpr(_) => tidb_ast::StatementPriority::None,
+            tidb_ast::QueryStmt::SetOpr(_) => tidb_mysql::Priority::None,
         },
         tidb_ast::Stmt::Dml(dml) => dml_priority(dml),
-        _ => tidb_ast::StatementPriority::None,
+        _ => tidb_mysql::Priority::None,
     }
 }
 

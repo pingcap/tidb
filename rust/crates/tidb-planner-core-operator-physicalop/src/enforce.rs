@@ -92,15 +92,7 @@ impl MppTask {
             .plan()
             .ok_or_else(|| PlanError::internal("MppTask.EnforceExchanger: empty plan"))?
             .deep_clone();
-        let exchange_type = match required.mpp_partition_tp.exchange_kind() {
-            tidb_planner_property::ExchangeKind::Broadcast => {
-                crate::ExchangeType::Broadcast
-            }
-            tidb_planner_property::ExchangeKind::Hash => crate::ExchangeType::Hash,
-            tidb_planner_property::ExchangeKind::PassThrough => {
-                crate::ExchangeType::PassThrough
-            }
-        };
+        let exchange_type = required.mpp_partition_tp.to_exchange_type();
         let sender = crate::PhysicalExchangeSender {
             hash_cols: required.mpp_partition_cols.clone(),
             compression_mode: session.map_or(tidb_vardef::modes::ExchangeCompressionMode::NONE, |session| session.mpp_exchange_compression_mode()),

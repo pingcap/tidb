@@ -304,12 +304,12 @@ fn force_priority_overrides_the_statement_priority_like_go() {
     );
     assert_eq!(
         session.statement_context_for_stmt(&stmt, false).statement_priority(),
-        tidb_ast::StatementPriority::Low
+        tidb_mysql::Priority::Low
     );
     tidb_vardef::FORCE_PRIORITY.store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         session.statement_context_for_stmt(&stmt, false).statement_priority(),
-        tidb_ast::StatementPriority::High
+        tidb_mysql::Priority::High
     );
 }
 
@@ -322,12 +322,12 @@ fn statement_priority_and_no_cache_reach_the_statement_context() {
         &parse("select high_priority sql_no_cache id from t"),
         false,
     );
-    assert_eq!(ctx.statement_priority(), tidb_ast::StatementPriority::High);
+    assert_eq!(ctx.statement_priority(), tidb_mysql::Priority::High);
     assert!(ctx.not_fill_cache());
 
     let ctx =
         session.statement_context_for_stmt(&parse("update low_priority t set id = 1"), true);
-    assert_eq!(ctx.statement_priority(), tidb_ast::StatementPriority::Low);
+    assert_eq!(ctx.statement_priority(), tidb_mysql::Priority::Low);
     assert!(
         !ctx.not_fill_cache(),
         "NotFillCache is a SELECT-only modifier"
@@ -338,10 +338,10 @@ fn statement_priority_and_no_cache_reach_the_statement_context() {
         &parse("load data low_priority infile '/a.csv' into table t"),
         true,
     );
-    assert_eq!(ctx.statement_priority(), tidb_ast::StatementPriority::Low);
+    assert_eq!(ctx.statement_priority(), tidb_mysql::Priority::Low);
 
     let ctx = session.statement_context_for_stmt(&parse("select id from t"), false);
-    assert_eq!(ctx.statement_priority(), tidb_ast::StatementPriority::None);
+    assert_eq!(ctx.statement_priority(), tidb_mysql::Priority::None);
     assert!(!ctx.not_fill_cache());
 }
 

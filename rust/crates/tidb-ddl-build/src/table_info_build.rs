@@ -236,17 +236,8 @@ pub fn set_create_table_split_policies(
     location: &tidb_datatype::SessionTimeZone,
 ) -> Result<(), MysqlError> {
     for split in &create.splits {
-        let target = match &split.target {
-            tidb_ast::SplitTarget::Table => crate::split_region::SplitPolicyTarget::Table,
-            tidb_ast::SplitTarget::PrimaryKey => {
-                crate::split_region::SplitPolicyTarget::PrimaryKey
-            }
-            tidb_ast::SplitTarget::Index(name) => {
-                crate::split_region::SplitPolicyTarget::Index(name)
-            }
-        };
         let (index_name, policy) =
-            crate::split_region::normalize_split_policy(target, &split.option, tb_info, location)?;
+            crate::split_region::normalize_split_policy(&split.target, &split.option, tb_info, location)?;
         set_region_split_policy(tb_info, &index_name, policy);
     }
     Ok(())

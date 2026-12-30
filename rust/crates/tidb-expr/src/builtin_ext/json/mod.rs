@@ -48,7 +48,7 @@ use document::{json_extract, json_keys, json_length, json_pretty, json_type};
 use merge::{json_merge, json_merge_patch};
 use modify::{
     json_array_append, json_array_insert, json_modify, json_modify_with_document,
-    json_modify_with_paths, json_remove, JsonModifyMode,
+    json_modify_with_paths, json_remove,
 };
 use predicate::{json_contains, json_contains_path, json_member_of, json_overlaps};
 use report::{is_not_null, json_valid_string};
@@ -197,16 +197,16 @@ pub(crate) fn dispatch_typed_with_paths(
         ("JSON_ARRAY", 0..) => Some(json_array(vals, arg_types)),
         ("JSON_OBJECT", 0..) => Some(json_object(vals, arg_types)),
         ("JSON_SET", 3..) => Some(match cached_paths {
-            Some(paths) => json_modify_with_paths(vals, arg_types, JsonModifyMode::Set, paths),
-            None => json_modify(vals, arg_types, JsonModifyMode::Set),
+            Some(paths) => json_modify_with_paths(vals, arg_types, tidb_datatype::JSONModifyType::Set, paths),
+            None => json_modify(vals, arg_types, tidb_datatype::JSONModifyType::Set),
         }),
         ("JSON_INSERT", 3..) => Some(match cached_paths {
-            Some(paths) => json_modify_with_paths(vals, arg_types, JsonModifyMode::Insert, paths),
-            None => json_modify(vals, arg_types, JsonModifyMode::Insert),
+            Some(paths) => json_modify_with_paths(vals, arg_types, tidb_datatype::JSONModifyType::Insert, paths),
+            None => json_modify(vals, arg_types, tidb_datatype::JSONModifyType::Insert),
         }),
         ("JSON_REPLACE", 3..) => Some(match cached_paths {
-            Some(paths) => json_modify_with_paths(vals, arg_types, JsonModifyMode::Replace, paths),
-            None => json_modify(vals, arg_types, JsonModifyMode::Replace),
+            Some(paths) => json_modify_with_paths(vals, arg_types, tidb_datatype::JSONModifyType::Replace, paths),
+            None => json_modify(vals, arg_types, tidb_datatype::JSONModifyType::Replace),
         }),
         ("JSON_REMOVE", 2..) => Some(json_remove(vals, arg_types)),
         ("JSON_ARRAY_APPEND", 3..) => Some(json_array_append(vals, arg_types)),
@@ -249,9 +249,9 @@ pub(crate) fn eval_pb(
         ScalarFuncSig::JsonMemberOfSig => json_member_of(vals, arg_types),
         ScalarFuncSig::JsonSetSig | ScalarFuncSig::JsonInsertSig | ScalarFuncSig::JsonReplaceSig => {
             let mode = match sig {
-                ScalarFuncSig::JsonSetSig => JsonModifyMode::Set,
-                ScalarFuncSig::JsonInsertSig => JsonModifyMode::Insert,
-                _ => JsonModifyMode::Replace,
+                ScalarFuncSig::JsonSetSig => tidb_datatype::JSONModifyType::Set,
+                ScalarFuncSig::JsonInsertSig => tidb_datatype::JSONModifyType::Insert,
+                _ => tidb_datatype::JSONModifyType::Replace,
             };
             if let Some(cache) = paths_cache {
                 let Some(document) = json_document(&vals[0], arg_types[0].as_ref())? else {

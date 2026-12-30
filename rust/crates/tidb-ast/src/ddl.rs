@@ -26,7 +26,7 @@ pub use alter::drop_check::DropCheck;
 pub use alter::drop_foreign_key::DropForeignKey;
 pub use alter::drop_primary_key::DropPrimaryKey;
 pub use alter::index_visibility::AlterIndexVisibility;
-pub use alter::lock::{AlterTableLock, AlterTableLockMode};
+pub use alter::lock::{AlterTableLock, LockType};
 pub use alter::rename_column::RenameColumn;
 pub use alter::rename_index::RenameIndex;
 pub use alter::ttl::AlterTableRemoveTtl;
@@ -297,8 +297,8 @@ pub use partition::{
 #[path = "ddl_index.rs"]
 mod index;
 pub use index::{
-    ForeignKeyConstraintDefinition, MatchType, ReferenceDef, IndexAlgorithm,
-    IndexConstraintDefinition, IndexConstraintKind, IndexKind, IndexLock, IndexOnlineDdl,
+    ForeignKeyConstraintDefinition, MatchType, ReferenceDef,
+    IndexConstraintDefinition, IndexConstraintKind, IndexKind, IndexOnlineDdl,
     IndexOptions, IndexPreSplitRegions, IndexVisibility,
 };
 
@@ -825,10 +825,11 @@ pub struct StatsOptionsSpec {
     pub options: Option<String>,
 }
 
-/// Online DDL algorithm selected by `ALTER TABLE ... ALGORITHM`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlterTableAlgorithm {
+/// Go `AlgorithmType`: the algorithm of a DDL operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AlgorithmType {
     /// Let TiDB select the algorithm.
+    #[default]
     Default,
     /// Copy the table.
     Copy,
@@ -838,8 +839,9 @@ pub enum AlterTableAlgorithm {
     Instant,
 }
 
-impl AlterTableAlgorithm {
-    fn sql(self) -> &'static str {
+impl AlgorithmType {
+    /// Go `AlgorithmType.String`.
+    pub fn sql(self) -> &'static str {
         match self {
             Self::Default => "DEFAULT",
             Self::Copy => "COPY",
@@ -1319,7 +1321,7 @@ pub enum AlterTableAction {
     /// node and visitor boundary.
     SetStatsOptions(StatsOptionsSpec),
     /// `ALGORITHM [=] {DEFAULT|COPY|INPLACE|INSTANT}`.
-    Algorithm(AlterTableAlgorithm),
+    Algorithm(AlgorithmType),
     /// `READ ONLY` when true and `READ WRITE` when false.
     ReadOnly(bool),
     /// Bare `FORCE`; FORCE auto-ID options remain typed table options.
@@ -1706,7 +1708,7 @@ crate::visitable!(struct SplitRegionStmt {
 
 crate::visitable!(struct AttributesSpec { attributes: _ });
 crate::visitable!(struct StatsOptionsSpec { options: _ });
-crate::visitable!(leaf AlterTableAlgorithm);
+crate::visitable!(leaf AlgorithmType);
 
 crate::visitable!(enum AlterTableAction {
     RemoveTtl(child),
@@ -1771,7 +1773,7 @@ crate::visitable!(enum TableConstraint {
 #[cfg(test)]
 mod tests {
     use super::DropIndexStmt;
-    use crate::{IndexAlgorithm, IndexLock, IndexOnlineDdl};
+    use crate::{AlgorithmType, IndexOnlineDdl, LockType};
 
     fn restore(statement: DropIndexStmt) -> String {
         let mut sql = String::new();
@@ -1788,8 +1790,8 @@ mod tests {
                 name: "idx`name".to_owned(),
                 table: crate::name_path(["app", "orders"]),
                 online: IndexOnlineDdl {
-                    algorithm: Some(IndexAlgorithm::Inplace),
-                    lock: Some(IndexLock::Exclusive),
+                    algorithm: AlgorithmType::Inplace,
+                    lock: LockType::Exclusive,
                 },
             }),
             "DROP INDEX IF EXISTS `idx``name` ON `app`.`orders` ALGORITHM = INPLACE LOCK = EXCLUSIVE"
@@ -1801,8 +1803,8 @@ mod tests {
                 name: "idx".to_owned(),
                 table: crate::name_path(["t"]),
                 online: IndexOnlineDdl {
-                    algorithm: None,
-                    lock: Some(IndexLock::Shared),
+                    algorithm: AlgorithmType::Default,
+                    lock: LockType::Shared,
                 },
             }),
             "DROP INDEX `idx` ON `t` LOCK = SHARED"

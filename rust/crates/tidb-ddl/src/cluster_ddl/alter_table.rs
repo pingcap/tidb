@@ -662,13 +662,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         target: &tidb_ast::SplitTarget,
         option: &tidb_ast::SplitOption,
     ) -> ExecutorResult {
-        use tidb_ddl_build::split_region::SplitPolicyTarget;
         let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
-        let target = match target {
-            tidb_ast::SplitTarget::Table => SplitPolicyTarget::Table,
-            tidb_ast::SplitTarget::PrimaryKey => SplitPolicyTarget::PrimaryKey,
-            tidb_ast::SplitTarget::Index(name) => SplitPolicyTarget::Index(name),
-        };
         let (job, index_name, policy) = {
             let table = table.read();
             let (index_name, policy) = tidb_ddl_build::split_region::normalize_split_policy(

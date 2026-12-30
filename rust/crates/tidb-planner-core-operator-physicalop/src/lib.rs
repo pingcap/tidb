@@ -2439,18 +2439,7 @@ pub fn build_physical_join_schema(
     )
 }
 
-/// Go `tipb.ExchangeType`: the data exchange shape an MPP fragment's
-/// sender uses to hand rows to the next tier.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ExchangeType {
-    /// Go `ExchangeType_PassThrough`: every row goes to one target task.
-    #[default]
-    PassThrough,
-    /// Go `ExchangeType_Broadcast`: every row goes to every target task.
-    Broadcast,
-    /// Go `ExchangeType_Hash`: rows are partitioned by [`Self::get_hash_cols`].
-    Hash,
-}
+pub use tidb_planner_property::ExchangeType;
 
 /// Go `physicalop.PhysicalExchangeSender`
 /// (`pkg/planner/core/operator/physicalop/physical_exchange_sender.go`):

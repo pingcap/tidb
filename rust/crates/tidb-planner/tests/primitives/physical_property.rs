@@ -18,28 +18,28 @@
 //! `pkg/planner/core/casetest/plan_test.go:398`; these vectors isolate the
 //! partition and match-result contracts from plan/protobuf construction.
 
-use tidb_planner_property::{ExchangeKind, MppPartitionType, PhysicalPropMatchResult};
+use tidb_planner_property::{ExchangeType, MppPartitionType, PhysicalPropMatchResult};
 
 #[test]
 fn partition_types_preserve_source_exchange_mapping() {
     let cases = [
-        (MppPartitionType::Any, 0, ExchangeKind::PassThrough),
-        (MppPartitionType::Broadcast, 1, ExchangeKind::Broadcast),
-        (MppPartitionType::Hash, 2, ExchangeKind::Hash),
+        (MppPartitionType::Any, 0, ExchangeType::PassThrough),
+        (MppPartitionType::Broadcast, 1, ExchangeType::Broadcast),
+        (MppPartitionType::Hash, 2, ExchangeType::Hash),
         (
             MppPartitionType::SinglePartition,
             3,
-            ExchangeKind::PassThrough,
+            ExchangeType::PassThrough,
         ),
     ];
     for (partition, raw, exchange) in cases {
         assert_eq!(MppPartitionType::from_raw(raw), partition);
         assert_eq!(partition.raw(), raw);
-        assert_eq!(partition.exchange_kind(), exchange);
+        assert_eq!(partition.to_exchange_type(), exchange);
     }
     assert_eq!(
-        MppPartitionType::from_raw(99).exchange_kind(),
-        ExchangeKind::PassThrough
+        MppPartitionType::from_raw(99).to_exchange_type(),
+        ExchangeType::PassThrough
     );
 }
 

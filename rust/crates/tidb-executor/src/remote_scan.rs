@@ -45,7 +45,7 @@ pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
         rc_check_ts: ctx.rc_check_ts(),
         not_fill_cache: ctx.not_fill_cache(),
         dist_sql_concurrency: ctx.dist_sql_scan_concurrency(),
-        priority: get_kv_priority(ctx.statement_priority()),
+        priority: ctx.statement_priority(),
         paging: PagingConfig {
             enabled: session.enable_paging,
             min_size: session.min_paging_size,
@@ -103,16 +103,4 @@ pub(crate) fn tiflash_fine_grained_shuffle_batch_size(ctx: &crate::StmtContext) 
         .unwrap_or(tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64)
 }
 
-/// Go `RequestBuilder.getKVPriority`: the AST priority enum projected onto
-/// the `mysql.PriorityEnum` the DistSQL context carries. `Delayed` maps to
-/// `NoPriority` only later, at the KV boundary, so the DistSQL context keeps
-/// the spelling the statement used.
-pub const fn get_kv_priority(priority: tidb_ast::StatementPriority) -> tidb_mysql::Priority {
-    match priority {
-        tidb_ast::StatementPriority::None => tidb_mysql::Priority::None,
-        tidb_ast::StatementPriority::Low => tidb_mysql::Priority::Low,
-        tidb_ast::StatementPriority::High => tidb_mysql::Priority::High,
-        tidb_ast::StatementPriority::Delayed => tidb_mysql::Priority::Delayed,
-    }
-}
 

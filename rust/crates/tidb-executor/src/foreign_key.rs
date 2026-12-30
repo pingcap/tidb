@@ -1104,7 +1104,7 @@ pub(crate) fn gen_cascade_delete_ast(
     tidb_ast::DeleteStmt {
         with: None,
         hints: Default::default(),
-        priority: tidb_ast::StatementPriority::default(),
+        priority: tidb_mysql::Priority::default(),
         quick: false,
         ignore: false,
         kind: tidb_ast::DeleteKind::Single(gen_table_refs_ast(schema, table, idx)),
@@ -1149,7 +1149,7 @@ pub(crate) fn gen_cascade_update_ast(
     tidb_ast::UpdateStmt {
         with: None,
         hints: Default::default(),
-        priority: tidb_ast::StatementPriority::default(),
+        priority: tidb_mysql::Priority::default(),
         ignore: false,
         kind: tidb_ast::UpdateKind::Single(gen_table_refs_ast(schema, table, idx)),
         assignments,

@@ -346,7 +346,7 @@ impl LoadDataWorker {
         let table = self.controller.table.name();
         let insert = tidb_ast::InsertStmt {
             hints: Default::default(),
-            priority: tidb_ast::StatementPriority::None,
+            priority: tidb_mysql::Priority::None,
             ignore: self.on_duplicate == LoadDataOnDuplicate::Ignore,
             table: tidb_ast::name_path([self.database.as_str(), table.as_str()]),
             partitions: Vec::new(),

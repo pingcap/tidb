@@ -913,7 +913,7 @@ impl ReusableStmtCells {
             warnings: Arc::default(),
             used_stats_info: Arc::default(),
             statement_priority: Arc::new(std::sync::atomic::AtomicU8::new(priority_code(
-                tidb_ast::StatementPriority::None,
+                tidb_mysql::Priority::None,
             ))),
             stmt_safe_ts: Arc::default(),
             current_insert_values: Arc::default(),
@@ -3200,7 +3200,7 @@ impl StmtContextData {
                 .clear();
         });
         reset_arc(&mut self.statement_priority, |p| {
-            *p.get_mut() = priority_code(tidb_ast::StatementPriority::None);
+            *p.get_mut() = priority_code(tidb_mysql::Priority::None);
         });
         // The statement's pointer goes first, so the cell is unshared.
         self.statement_clock = None;
@@ -7339,7 +7339,7 @@ impl StmtContext {
     #[must_use]
     pub fn with_statement_priority(
         mut self,
-        statement_priority: tidb_ast::StatementPriority,
+        statement_priority: tidb_mysql::Priority,
     ) -> Self {
         let code = priority_code(statement_priority);
         // The pooled cell, set in place unless another context shares it.
@@ -7383,13 +7383,8 @@ impl StmtContext {
 
     /// Go `StmtCtx.Priority` for this statement.
     #[must_use]
-    pub fn statement_priority(&self) -> tidb_ast::StatementPriority {
-        match self.statement_priority.load(Ordering::Relaxed) {
-            1 => tidb_ast::StatementPriority::Low,
-            2 => tidb_ast::StatementPriority::High,
-            3 => tidb_ast::StatementPriority::Delayed,
-            _ => tidb_ast::StatementPriority::None,
-        }
+    pub fn statement_priority(&self) -> tidb_mysql::Priority {
+        tidb_mysql::Priority::from_enum(i32::from(self.statement_priority.load(Ordering::Relaxed)))
     }
 
     /// Go `AdviseOptimizeWithPlan`'s `if sessVars.StmtCtx.Priority ==
@@ -7397,8 +7392,8 @@ impl StmtContext {
     /// a statement optimized to read at `math.MaxUint64`.
     pub fn set_priority_high_if_no_priority(&self) {
         let _ = self.statement_priority.compare_exchange(
-            priority_code(tidb_ast::StatementPriority::None),
-            priority_code(tidb_ast::StatementPriority::High),
+            priority_code(tidb_mysql::Priority::None),
+            priority_code(tidb_mysql::Priority::High),
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
@@ -7407,9 +7402,9 @@ impl StmtContext {
     /// Go `buildExecutor`'s `if stmtCtx.Priority == mysql.NoPriority &&
     /// a.LowerPriority { stmtCtx.Priority = kv.PriorityLow }`.
     pub fn set_priority_low_if_no_priority(&self, lower_priority: impl FnOnce() -> bool) {
-        if self.statement_priority() == tidb_ast::StatementPriority::None && lower_priority() {
+        if self.statement_priority() == tidb_mysql::Priority::None && lower_priority() {
             self.statement_priority
-                .store(priority_code(tidb_ast::StatementPriority::Low), Ordering::Relaxed);
+                .store(priority_code(tidb_mysql::Priority::Low), Ordering::Relaxed);
         }
     }
 
@@ -10040,13 +10035,8 @@ pub const fn scanner_sql_mode(mode: tidb_mysql::SqlMode) -> tidb_lexer::SqlMode 
 }
 
 /// `StmtCtx.Priority`'s stored code.
-const fn priority_code(priority: tidb_ast::StatementPriority) -> u8 {
-    match priority {
-        tidb_ast::StatementPriority::None => 0,
-        tidb_ast::StatementPriority::Low => 1,
-        tidb_ast::StatementPriority::High => 2,
-        tidb_ast::StatementPriority::Delayed => 3,
-    }
+const fn priority_code(priority: tidb_mysql::Priority) -> u8 {
+    priority.as_enum() as u8
 }
 
 /// Sets `slot` to `next`, keeping the handle it holds when `next` is that

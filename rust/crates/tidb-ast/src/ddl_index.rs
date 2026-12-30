@@ -18,7 +18,7 @@
 //! vocabulary without yet changing an existing statement envelope: the parser
 //! and executor can switch to one lossless contract atomically.
 
-use crate::{IndexType, PrimaryKeyStorage, ReferOptionType};
+use crate::{AlgorithmType, IndexType, LockType, PrimaryKeyStorage, ReferOptionType};
 
 use super::{
     back_quote, double_quotes, push_index_parts,  Expr, IndexPart,
@@ -83,60 +83,15 @@ impl IndexVisibility {
     }
 }
 
-/// The non-default online DDL algorithm from Go's `AlgorithmType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexAlgorithm {
-    /// `ALGORITHM = COPY`.
-    Copy,
-    /// `ALGORITHM = INPLACE`.
-    Inplace,
-    /// `ALGORITHM = INSTANT`.
-    Instant,
-}
-
-impl IndexAlgorithm {
-    /// Returns the canonical SQL spelling for this online DDL algorithm.
-    pub fn sql(self) -> &'static str {
-        match self {
-            Self::Copy => "COPY",
-            Self::Inplace => "INPLACE",
-            Self::Instant => "INSTANT",
-        }
-    }
-}
-
-/// The non-default online DDL lock from Go's `LockType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexLock {
-    /// `LOCK = NONE`.
-    None,
-    /// `LOCK = SHARED`.
-    Shared,
-    /// `LOCK = EXCLUSIVE`.
-    Exclusive,
-}
-
-impl IndexLock {
-    /// Returns the canonical SQL spelling for this online DDL lock mode.
-    pub fn sql(self) -> &'static str {
-        match self {
-            Self::None => "NONE",
-            Self::Shared => "SHARED",
-            Self::Exclusive => "EXCLUSIVE",
-        }
-    }
-}
-
 /// Online DDL modifiers shared by standalone `CREATE INDEX` and `DROP INDEX`.
 ///
-/// Go keeps `DEFAULT` internally but its AST restore omits it.  Absence makes
-/// that canonical form structural, while retaining all observable alternatives.
+/// Go `IndexLockAndAlgorithm`, whose restore leaves `DEFAULT` out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexOnlineDdl {
-    /// Optional non-default algorithm.
-    pub algorithm: Option<IndexAlgorithm>,
-    /// Optional non-default lock mode.
-    pub lock: Option<IndexLock>,
+    /// Go `AlgorithmTp`.
+    pub algorithm: AlgorithmType,
+    /// Go `LockTp`.
+    pub lock: LockType,
 }
 
 impl IndexOnlineDdl {
@@ -151,17 +106,17 @@ impl IndexOnlineDdl {
     /// separator and reports whether it wrote any bytes.
     pub(crate) fn restore_into(&self, out: &mut String) -> bool {
         let mut wrote = false;
-        if let Some(algorithm) = self.algorithm {
+        if self.algorithm != AlgorithmType::Default {
             out.push_str("ALGORITHM = ");
-            out.push_str(algorithm.sql());
+            out.push_str(self.algorithm.sql());
             wrote = true;
         }
-        if let Some(lock) = self.lock {
+        if self.lock != LockType::Default {
             if wrote {
                 out.push(' ');
             }
             out.push_str("LOCK = ");
-            out.push_str(lock.sql());
+            out.push_str(self.lock.sql());
             wrote = true;
         }
         wrote
@@ -623,8 +578,6 @@ impl ForeignKeyConstraintDefinition {
 
 crate::visitable!(leaf IndexKind);
 crate::visitable!(leaf IndexVisibility);
-crate::visitable!(leaf IndexAlgorithm);
-crate::visitable!(leaf IndexLock);
 crate::visitable!(struct IndexOnlineDdl { algorithm, lock });
 
 crate::visitable!(enum IndexPreSplitRegions {
@@ -727,8 +680,8 @@ mod tests {
     #[test]
     fn index_online_ddl_restores_algorithm_before_lock() {
         let online = IndexOnlineDdl {
-            algorithm: Some(IndexAlgorithm::Inplace),
-            lock: Some(IndexLock::Exclusive),
+            algorithm: AlgorithmType::Inplace,
+            lock: LockType::Exclusive,
         };
         assert_eq!(online.restore(), "ALGORITHM = INPLACE LOCK = EXCLUSIVE");
 
@@ -849,8 +802,8 @@ mod tests {
             parts: vec![column("a")],
             options: IndexOptions::default(),
             online: IndexOnlineDdl {
-                algorithm: Some(IndexAlgorithm::Inplace),
-                lock: Some(IndexLock::Exclusive),
+                algorithm: AlgorithmType::Inplace,
+                lock: LockType::Exclusive,
             },
         });
 

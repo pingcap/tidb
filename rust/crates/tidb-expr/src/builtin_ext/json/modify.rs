@@ -227,25 +227,6 @@ pub(super) fn json_array_insert(
     Ok(Datum::Json(document))
 }
 
-/// The three `JSON_{SET,INSERT,REPLACE}` modifiers share Go's `jsonModify`
-/// and `BinaryJSON.Modify`.
-#[derive(Clone, Copy)]
-pub(super) enum JsonModifyMode {
-    Set,
-    Insert,
-    Replace,
-}
-
-impl JsonModifyMode {
-    fn modify_type(self) -> JSONModifyType {
-        match self {
-            JsonModifyMode::Set => JSONModifyType::Set,
-            JsonModifyMode::Insert => JSONModifyType::Insert,
-            JsonModifyMode::Replace => JSONModifyType::Replace,
-        }
-    }
-}
-
 /// `jsonModify`'s path loop: every path is parsed before any value is
 /// evaluated, and a NULL path makes the result NULL. Callers cache the list
 /// when every path is a context-only constant.
@@ -270,7 +251,7 @@ pub(crate) fn parse_json_modify_paths(
 pub(super) fn json_modify_with_paths(
     vals: &[Datum],
     arg_types: &[Option<FieldType>],
-    mode: JsonModifyMode,
+    mode: JSONModifyType,
     paths: &[JSONPathExpression],
 ) -> Result<Datum, EvalError> {
     let Some(document) = json_document(&vals[0], arg_types[0].as_ref())? else {
@@ -286,7 +267,7 @@ pub(super) fn json_modify_with_document(
     document: BinaryJSON,
     vals: &[Datum],
     arg_types: &[Option<FieldType>],
-    mode: JsonModifyMode,
+    mode: JSONModifyType,
     paths: &[JSONPathExpression],
 ) -> Result<Datum, EvalError> {
     if vals.len() < 3 || vals.len().is_multiple_of(2) {
@@ -302,7 +283,7 @@ pub(super) fn json_modify_with_document(
         return Err(EvalError::Json(JsonError::InvalidPathMultipleSelection));
     }
     document
-        .modify(paths, &values, mode.modify_type())
+        .modify(paths, &values, mode)
         .map(Datum::Json)
         .map_err(binary_json_error)
 }
@@ -311,7 +292,7 @@ pub(super) fn json_modify_with_document(
 pub(super) fn json_modify(
     vals: &[Datum],
     arg_types: &[Option<FieldType>],
-    mode: JsonModifyMode,
+    mode: JSONModifyType,
 ) -> Result<Datum, EvalError> {
     if vals.len() < 3 || vals.len().is_multiple_of(2) {
         return Err(EvalError::Unsupported("JSON modification arity"));

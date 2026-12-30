@@ -17,10 +17,11 @@
 //! Go's `HandParser.parseAlterTableOptions` owns this option and always
 //! restores it with spaces around the equals sign.
 
-/// Requested ALTER TABLE metadata-lock level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlterTableLockMode {
+/// Go `LockType`: the lock level a DDL statement asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LockType {
     /// Let TiDB choose the default lock level.
+    #[default]
     Default,
     /// Permit concurrent reads and writes where supported.
     None,
@@ -30,8 +31,8 @@ pub enum AlterTableLockMode {
     Exclusive,
 }
 
-impl AlterTableLockMode {
-    /// Go AST's canonical keyword spelling.
+impl LockType {
+    /// Go `LockType.String`.
     pub fn sql(self) -> &'static str {
         match self {
             Self::Default => "DEFAULT",
@@ -46,11 +47,11 @@ impl AlterTableLockMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlterTableLock {
     /// Requested lock level.
-    pub mode: AlterTableLockMode,
+    pub mode: LockType,
 }
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-crate::visitable!(leaf AlterTableLockMode);
+crate::visitable!(leaf LockType);
 crate::visitable!(struct AlterTableLock { mode });
 // END GENERATED AST VISITOR IMPLEMENTATIONS

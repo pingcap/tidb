@@ -27,7 +27,7 @@ pub use window::*;
 
 use crate::util::{back_quote, double_quotes, restore_list};
 use crate::{
-    Expr, LoadDataFields, LoadDataLines, NodeText, QueryStmt, RestoreContext, StatementPriority,
+    Expr, LoadDataFields, LoadDataLines, NodeText, QueryStmt, RestoreContext,
 };
 
 /// The source spelling of a [`SelectStmt`].
@@ -128,7 +128,7 @@ pub struct SelectStmt {
     /// scope boundary). Empty if no hint comment was written.
     pub hints: crate::HintList,
     /// Optional MySQL statement priority.
-    pub priority: StatementPriority,
+    pub priority: tidb_mysql::Priority,
     /// `SQL_SMALL_RESULT`.
     pub sql_small_result: bool,
     /// `SQL_BIG_RESULT`.
@@ -299,7 +299,7 @@ impl SelectStmt {
     /// A SELECT from its first word to its WINDOW clause.
     fn restore_select_body(&self, out: &mut String, context: &RestoreContext) {
         out.push_str("SELECT ");
-        self.priority.restore_into(out);
+        crate::dml::restore_priority(self.priority, out);
         if self.sql_small_result {
             out.push_str("SQL_SMALL_RESULT ");
         }

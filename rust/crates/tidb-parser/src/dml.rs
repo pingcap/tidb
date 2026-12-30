@@ -18,7 +18,7 @@
 use tidb_ast::{
     Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, ColumnOrUserVar, DeleteKind, DeleteStmt,
     DistributeTableStmt, Expr, ImportIntoStmt, ImportSource, InsertStmt,
-    StatementPriority, UpdateKind, UpdateStmt,
+    UpdateKind, UpdateStmt,
 };
 
 use crate::{prec, PResult, Parser};
@@ -601,18 +601,18 @@ impl<'sql> Parser<'sql> {
         self.parse_select_list()
     }
 
-    pub(crate) fn parse_statement_priority(&mut self) -> StatementPriority {
+    pub(crate) fn parse_statement_priority(&mut self) -> tidb_mysql::Priority {
         if self.is_kw(kw::LOW_PRIORITY) {
             self.advance();
-            StatementPriority::Low
+            tidb_mysql::Priority::Low
         } else if self.is_kw(kw::HIGH_PRIORITY) {
             self.advance();
-            StatementPriority::High
+            tidb_mysql::Priority::High
         } else if self.is_kw(kw::DELAYED) {
             self.advance();
-            StatementPriority::Delayed
+            tidb_mysql::Priority::Delayed
         } else {
-            StatementPriority::None
+            tidb_mysql::Priority::None
         }
     }
 

@@ -206,7 +206,7 @@ fn alter_table_statement_options_transcreate_the_complete_go_action_family() {
     };
     assert_eq!(
         only_alter_action(&alter),
-        AlterTableAction::Algorithm(tidb_ast::AlterTableAlgorithm::Inplace)
+        AlterTableAction::Algorithm(tidb_ast::AlgorithmType::Inplace)
     );
 }
 

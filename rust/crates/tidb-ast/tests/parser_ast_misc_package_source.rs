@@ -385,7 +385,7 @@ impl CreateIndexStub {
             table: tidb_ast::NamePath::new(),
             parts: Vec::new(),
             options: Default::default(),
-            online: tidb_ast::IndexOnlineDdl { algorithm: None, lock: None },
+            online: tidb_ast::IndexOnlineDdl { algorithm: tidb_ast::AlgorithmType::Default, lock: tidb_ast::LockType::Default },
         }
     }
 }

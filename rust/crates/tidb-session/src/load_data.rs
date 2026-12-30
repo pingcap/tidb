@@ -137,7 +137,7 @@ impl crate::Session {
             .with_statement_class(tidb_sessionctx::StatementClass::LoadData);
         // Go `LoadDataWorker.checkAndInsertOneBatch`: LOW_PRIORITY lowers both
         // the reads and the commit of the transaction it writes in.
-        if ctx.statement_priority() == tidb_ast::StatementPriority::Low {
+        if ctx.statement_priority() == tidb_mysql::Priority::Low {
             self.statement_kv_context.update(|context| context.txn_priority = Some(tidb_kv::Priority::Low));
         }
         let result = self.with_staged_catalog(|catalog| worker.next(builder.as_deref(), catalog, &ctx));

@@ -425,14 +425,12 @@ fn session_stmt_vars(vars: &tidb_variable::SessionVars) -> tidb_sessionctx::Stmt
 
 /// Go `ResetContextOfStmt`'s `sc.Priority`: the statement's own priority,
 /// unless the instance forces one (`vardef.ForcePriority`).
-pub fn statement_priority(stmt: &tidb_ast::Stmt) -> tidb_ast::StatementPriority {
+pub fn statement_priority(stmt: &tidb_ast::Stmt) -> tidb_mysql::Priority {
     match tidb_mysql::Priority::from_enum(
         tidb_vardef::FORCE_PRIORITY.load(std::sync::atomic::Ordering::SeqCst),
     ) {
         tidb_mysql::Priority::None => crate::sessionctx::statement_priority_of(stmt),
-        tidb_mysql::Priority::Low => tidb_ast::StatementPriority::Low,
-        tidb_mysql::Priority::High => tidb_ast::StatementPriority::High,
-        tidb_mysql::Priority::Delayed => tidb_ast::StatementPriority::Delayed,
+        forced => forced,
     }
 }
 

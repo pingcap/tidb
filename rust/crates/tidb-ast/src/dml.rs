@@ -20,21 +20,6 @@ use crate::{
     SelectField, TableRef, WithClause,
 };
 
-/// MySQL statement priority shared by SELECT, INSERT/REPLACE, UPDATE, and
-/// DELETE. Go stores this as `mysql.PriorityEnum`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StatementPriority {
-    /// No explicit priority.
-    #[default]
-    None,
-    /// `LOW_PRIORITY`.
-    Low,
-    /// `HIGH_PRIORITY`.
-    High,
-    /// `DELAYED`.
-    Delayed,
-}
-
 /// TiDB physical table distribution request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DistributeTableStmt {
@@ -71,14 +56,11 @@ impl DistributeTableStmt {
     }
 }
 
-impl StatementPriority {
-    pub(crate) fn restore_into(self, out: &mut String) {
-        out.push_str(match self {
-            Self::None => "",
-            Self::Low => "LOW_PRIORITY ",
-            Self::High => "HIGH_PRIORITY ",
-            Self::Delayed => "DELAYED ",
-        });
+/// Writes a statement's priority modifier with the space after it.
+pub(crate) fn restore_priority(priority: tidb_mysql::Priority, out: &mut String) {
+    if priority != tidb_mysql::Priority::None {
+        out.push_str(priority.restore());
+        out.push(' ');
     }
 }
 
@@ -88,7 +70,7 @@ pub struct InsertStmt {
     /// Optimizer hints immediately after `INSERT` or `REPLACE`.
     pub hints: crate::HintList,
     /// Optional MySQL priority modifier.
-    pub priority: StatementPriority,
+    pub priority: tidb_mysql::Priority,
     /// Whether `IGNORE` was specified: a row that conflicts with an existing
     /// `PRIMARY KEY` value is silently skipped (the existing row is kept
     /// unchanged) rather than raising a duplicate-key error.
@@ -159,7 +141,7 @@ impl InsertStmt {
             out.push_str("INSERT ");
         }
         restore_dml_hints(out, &self.hints, context);
-        self.priority.restore_into(out);
+        restore_priority(self.priority, out);
         if self.ignore {
             out.push_str("IGNORE ");
         }
@@ -312,7 +294,7 @@ pub struct UpdateStmt {
     /// Optimizer hints immediately after `UPDATE`.
     pub hints: crate::HintList,
     /// Optional MySQL priority modifier.
-    pub priority: StatementPriority,
+    pub priority: tidb_mysql::Priority,
     /// Whether `UPDATE IGNORE` was written — a row whose update would raise
     /// an error (e.g. a duplicate-key or data-conversion error) is skipped
     /// (with a warning in real MySQL) rather than aborting the statement.
@@ -367,7 +349,7 @@ impl UpdateStmt {
         };
         out.push_str("UPDATE ");
         restore_dml_hints(out, &self.hints, context);
-        self.priority.restore_into(out);
+        restore_priority(self.priority, out);
         if self.ignore {
             out.push_str("IGNORE ");
         }
@@ -395,7 +377,7 @@ pub struct DeleteStmt {
     /// Optimizer hints immediately after `DELETE`.
     pub hints: crate::HintList,
     /// Optional MySQL priority modifier.
-    pub priority: StatementPriority,
+    pub priority: tidb_mysql::Priority,
     /// Whether `QUICK` was written.
     pub quick: bool,
     /// Whether `DELETE IGNORE` was written — an error that would abort a
@@ -453,7 +435,7 @@ impl DeleteStmt {
         };
         out.push_str("DELETE ");
         restore_dml_hints(out, &self.hints, context);
-        self.priority.restore_into(out);
+        restore_priority(self.priority, out);
         if self.quick {
             out.push_str("QUICK ");
         }
@@ -574,7 +556,7 @@ impl Assignment {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-crate::visitable!(leaf StatementPriority);
+crate::visitable!(leaf tidb_mysql::Priority);
 
 crate::visitable!(struct DistributeTableStmt {
     table: _, partitions: _, rule: _, engine: _, timeout: _,
