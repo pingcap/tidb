@@ -28,6 +28,9 @@ type Trace struct {
 	ResolveCtx *resolve.Context
 	Format     string
 
+	// PreparedDeleteDB is nil for ordinary TRACE, distinct from PREPARE with no default database.
+	PreparedDeleteDB *string
+
 	// OptimizerTrace indicates `trace plan target = 'xxx' <statement>` case
 	OptimizerTrace       bool
 	OptimizerTraceTarget string
