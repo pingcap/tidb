@@ -838,7 +838,12 @@ pub(crate) mod hot_scatter_tests {
         });
         let store = Store {
             pd_http: Some(
-                tidb_kv::driver::tikv_store::block_on_pd(tikv_client::pd_http::new_client("test", &[address], Vec::new())).unwrap(),
+                tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
+                    "test",
+                    &[format!("http://{address}")],
+                    Vec::new(),
+                )
+                .unwrap(),
             ),
             pd_addrs: Vec::new(),
             regions: Vec::new(),
