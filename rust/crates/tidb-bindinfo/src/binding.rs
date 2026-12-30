@@ -631,9 +631,7 @@ pub trait BindingMatchContext {
     /// taking a handle on the shared cache: `Some(true)` for an empty cache
     /// or Go's nil handle, `None` when [`Self::global_binding_cache`] must
     /// decide. A statement with no bindings to match stops here.
-    fn global_bindings_empty(&self) -> Option<bool> {
-        None
-    }
+    fn global_bindings_empty(&self) -> Option<bool>;
     /// The global bindings read from `mysql.bind_info`.
     ///
     /// # Errors

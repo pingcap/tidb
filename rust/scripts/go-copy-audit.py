@@ -114,8 +114,12 @@ dead    a function no program reaches that ports nothing: remove it. One that
 unmade  an enum has variants that the product code only matches and never makes:
         the rule that made them moved elsewhere, and the arms answer nothing. Not
         a variant that Go declares as a constant. The size is the number of them.
+spare   a trait's method has a body that every implementation, of the tests too,
+        replaces: an answer no one gets ("not supported", none, zero). Without it
+        the compiler asks the next implementation for its own. The size is the
+        number of such methods.
 
-All but `std`, `twin`, `idle`, `dead` and `unmade` also compare the vendored client
+All but `std`, `twin`, `idle`, `dead`, `unmade` and `spare` also compare the vendored client
 (third_party/tikv-client-rs) with the crates and with itself; its Go is client-go
 and the PD client, read from the module cache at the versions of go.mod.
 scripts/tests/test_go_copy_audit.py plants a copy for each kind.
@@ -145,7 +149,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -822,6 +826,66 @@ def unreached(tree):
     for name, place in idle_traits():
         if not FOR_TESTS.search(f"{place} {name}".lower()):
             yield "dead", f"{place.split(os.sep)[0]}::{name}", place, 1, []
+
+
+METHOD = re.compile(r'\bfn\s+(\w+)')
+
+
+def methods(code, start):
+    """(method, offset, whether it has a body) of the block that opens at `start`."""
+    end, at = shape.close(code, start), start + 1
+    while m := METHOD.search(code, at, end):
+        depth, at = 0, m.end()
+        while depth or code[at] not in '{;':
+            depth += (code[at] in '([') - (code[at] in ')]')
+            at += 1
+        yield m.group(1), m.start(), code[at] == '{'
+        at = shape.close(code, at) if code[at] == '{' else at
+
+
+def implemented(header):
+    """The trait of `impl<..> path::Trait<..> for Type {`, or None."""
+    at = re.search(r'\s+for\b(?!\s*<)', header).start()
+    if header[at - 1] == '>':
+        depth = 0
+        while True:
+            at -= 1
+            depth += (header[at] == '>' and header[at - 1] != '-') - (header[at] == '<')
+            if not depth:
+                break
+    name = re.search(r'(\w+)\s*$', header[:at])
+    return name and name.group(1)
+
+
+def spare():
+    """(trait, places) of the default bodies that every implementation replaces."""
+    given, alias = collections.defaultdict(list), {}
+    for root in (CRATES, CLIENT, os.path.join(os.path.dirname(CRATES), "difftests")):
+        for folder, folders, names in os.walk(root):
+            folders[:] = [name for name in folders if name != "target"]
+            for name in names:
+                if name.endswith(".rs"):
+                    text = shape.read(os.path.join(folder, name))
+                    if " for " not in text and " as " not in text:
+                        continue
+                    code = shape.blank(text, shape.RUST_TOKEN)
+                    alias.update((other, trait) for line in IMPORT.findall(code) for trait, other in re.findall(r'(\w+)\s+as\s+([A-Z]\w*)', line))
+                    for m in TRAIT_IMPL.finditer(code):
+                        given[implemented(m.group(0))].append({method for method, _, _ in methods(code, m.end() - 1)})
+    for other, trait in alias.items():
+        given[trait] += given[other]
+    declared = collections.defaultdict(list)
+    for path, text, code in itertools.chain(sources(CRATES), sources(CLIENT)):
+        for m in TRAIT.finditer(code):
+            declared[m.group(1)].append((path, code, m.end() - 1))
+    for trait, places in declared.items():
+        # Two traits of one name: which one a type implements is not told.
+        if len(places) > 1 or not given[trait]:
+            continue
+        path, code, start = places[0]
+        replaced = set.intersection(*given[trait])
+        if own := [f"{path}:{code.count(chr(10), 0, at) + 1}:{method}" for method, at, body in methods(code, start) if body and method in replaced]:
+            yield f"{path.split(os.sep)[0]}::{trait}", own
 
 
 def go_constants(tree):
@@ -1627,6 +1691,9 @@ def copies(tree):
             size, where = found.get(("unmade", name), (0, ""))
             found["unmade", name] = size + len(places), " ".join([*where.split(), *places])
 
+    for name, places in spare():
+        found["spare", name] = len(places), " ".join(places)
+
     for kind, seen, allowed in (
         ("name", names, lambda name: len(packages.get(name.replace('_', '').lower(), ()))),
         ("text", texts, lambda text: len(go_texts.get(text, ()))),
@@ -1644,7 +1711,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade"):
+        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

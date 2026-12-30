@@ -857,10 +857,10 @@ pub trait MemTablePredicateExtractor: std::fmt::Debug + Send + Sync {
 
     /// Go `MemTableRowLimitHintSetter.SetRowLimitHint`, for an extractor that
     /// implements it.
-    fn set_row_limit_hint(&mut self, _limit: u64) {}
+    fn set_row_limit_hint(&mut self, limit: u64);
 
     /// Go `MemTableDescHintSetter.SetDesc`, for an extractor that implements it.
-    fn set_desc(&mut self, _desc: bool) {}
+    fn set_desc(&mut self, desc: bool);
 
     /// A boxed copy, for the plan's clone.
     fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor>;

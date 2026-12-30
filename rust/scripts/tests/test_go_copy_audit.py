@@ -442,6 +442,22 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         go = {"x/x.go": "package x\n\nconst (\n\tRefusalGone = iota\n\tLate\n)\n"}
         self.assertEqual(unmade("Refusal::Busy // or Refusal::Late", say, go), {})
 
+    def test_a_default_body_every_implementation_replaces(self):
+        trait = "pub trait Store {\n    fn get(&self, key: [u8; 4]) -> u64;\n    fn wait(&self) -> u64 {\n        0\n    }\n}\n"
+        full = "impl Store for {} {{\n    fn get(&self, key: [u8; 4]) -> u64 {{ self.0 }}\n    fn wait(&self) -> u64 {{ self.1 }}\n}}\n"
+        short = "impl a::Store for {} {{\n    fn get(&self, key: [u8; 4]) -> u64 {{ self.0 }}\n}}\n"
+        spare = lambda rust: {key: size for (kind, key), (size, _) in self.copies(rust).items() if kind == "spare"}
+        self.assertEqual(spare({"a/src/lib.rs": trait + full.format("Live")}), {"a::Store": 1})
+        # One takes it, here in a test's own file.
+        self.assertEqual(spare({"a/src/lib.rs": trait + full.format("Live"), "b/tests/all.rs": short.format("Fake")}), {})
+        renamed = "use a::Store as Holder;\n" + short.format("Fake").replace("a::Store", "Holder")
+        self.assertEqual(spare({"a/src/lib.rs": trait + full.format("Live"), "b/tests/all.rs": renamed}), {})
+        bounds = "impl<V: Of<u8>> a::Store<V> for Fake<V> {\n    fn get(&self, key: [u8; 4]) -> u64 { self.0 }\n}\n"
+        self.assertEqual(spare({"a/src/lib.rs": trait + full.format("Live") + bounds}), {})
+        # A method without a body, and a trait nothing implements.
+        self.assertEqual(spare({"a/src/lib.rs": trait.replace(" {\n        0\n    }", ";") + full.format("Live")}), {})
+        self.assertEqual(spare({"a/src/lib.rs": trait}), {})
+
     def test_files_about_generated_columns_are_product_code(self):
         rust = {"a/src/generated_column.rs": COMPARE.format(name="compare", trim="trim", decode="decode", weigh="weigh", order="Ordering"),
                 "a/src/lib.rs": "mod generated_column;\n"}

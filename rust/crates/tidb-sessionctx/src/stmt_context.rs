@@ -367,14 +367,12 @@ pub trait TxnPlanAdvisor: Send + Sync + std::fmt::Debug {
 
     /// Go `AdviseWarmup`, which `AdviseOptimizeWithPlanAndThenWarmUp` runs
     /// after the advice: the transaction requests its timestamp now.
-    fn advise_warmup(&self) {}
+    fn advise_warmup(&self);
 
     /// Go `ActivateTxn`'s `prepareTxn` -> `sctx.PrepareTSFuture`: a
     /// transaction not yet prepared requests its timestamp, its future
     /// pipelined as `pipelined` answers (asked only then).
-    fn prepare_txn_pipelined(&self, pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>) {
-        let _ = pipelined;
-    }
+    fn prepare_txn_pipelined(&self, pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>);
 }
 
 /// Go `ExecStmt.getMaxExecutionTime`'s DML exemptions, decided from the

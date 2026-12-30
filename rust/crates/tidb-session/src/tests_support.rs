@@ -23,9 +23,6 @@ pub(crate) fn cell_text(value: &Datum) -> String {
     value.text().unwrap_or_else(|| panic!("cannot render {value:?} as a result cell"))
 }
 
-/// The MySQL error code a refused statement answers with, which is what Go's
-/// tests check (`MustGetErrCode`): the typed Rust error behind it differs
-/// between the in-process tier and a session on the store.
 /// Go `require.True(t, ErrX.Equal(err))` with `require.EqualError`: the
 /// statement failed with Go's `proto`, raised with `args`.
 #[track_caller]
@@ -42,6 +39,9 @@ pub(crate) fn assert_go_error<T: std::fmt::Debug>(
     );
 }
 
+/// The MySQL error code a refused statement answers with, which is what Go's
+/// tests check (`MustGetErrCode`): the typed Rust error behind it differs
+/// between the in-process tier and a session on the store.
 pub(crate) fn err_code<T: std::fmt::Debug>(result: Result<T, DriverError>) -> u16 {
     result.unwrap_err().to_mysql_error().code
 }
@@ -497,5 +497,26 @@ impl Session {
     ) -> Result<StmtOutput, DriverError> {
         let prepared = self.prepare_stmt(sql)?;
         self.execute_prepared_stmt(&prepared, values)
+    }
+}
+
+/// A fixed latest schema for the MDL check of a session without a domain.
+pub(crate) struct FixedLatestInfoSchema(pub(crate) Arc<tidb_infoschema::SessionExtendedInfoSchema>);
+
+impl crate::LatestInfoSchema for FixedLatestInfoSchema {
+    fn latest(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        Arc::clone(&self.0)
+    }
+    fn schema_meta_version(&self) -> i64 {
+        self.0.schema_meta_version()
+    }
+    fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
+        self.0.version_of_image(image)
+    }
+    fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
+        read(self.0.latest_index_schema());
+    }
+    fn table_from_meta(&self, _: &tidb_model::TableInfo, _: i64) -> Result<tidb_table::tables::TableCommon, String> {
+        unreachable!("no index changed")
     }
 }

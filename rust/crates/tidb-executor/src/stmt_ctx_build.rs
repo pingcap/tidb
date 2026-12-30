@@ -2046,9 +2046,7 @@ pub type StatementChunkPool = (
 pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `TxnCtx.RedactDiagnostics` of the open transaction, `None` outside
     /// one.
-    fn txn_redact_diagnostics(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
-        None
-    }
+    fn txn_redact_diagnostics(&self) -> Option<Arc<std::sync::atomic::AtomicBool>>;
     /// The session-lifetime handles every statement context shares
     /// ([`tidb_sessionctx::StmtSessionHandles`]), rebuilt by
     /// [`build_statement_session_handles`] only when one of them changed.
@@ -2072,43 +2070,27 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle>;
     /// Go `SessionVars.chunkPool`'s validity for the running statement, set
     /// at the statement's `SetAlloc` and cleared by its planning.
-    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-        None
-    }
+    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>>;
     /// Where the session keeps the running statement's chunk pool, which
     /// its writer and `handleNoDelayExecutor` draw from.
-    fn statement_chunk_pool_slot(&self) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<StatementChunkPool>>>> {
-        None
-    }
+    fn statement_chunk_pool_slot(&self) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<StatementChunkPool>>>>;
     /// Go `SessionVars.SetAlloc`'s pool for the statement starting now:
     /// `NewReuseHookAllocator(NewSyncAllocator(alloc), SetUseChunkAlloc)`
     /// over the connection's chunk allocator, or none for a session without
     /// one. Go builds it per statement; a session may keep one and re-arm
     /// its hook instead.
-    fn statement_chunk_pool_allocator(&self) -> Option<Arc<dyn tidb_chunk::alloc::Allocator>> {
-        None
-    }
+    fn statement_chunk_pool_allocator(&self) -> Option<Arc<dyn tidb_chunk::alloc::Allocator>>;
     /// The slot the session's writer takes a result's write chunk from when
     /// an executor took it from the allocator (Go `ExplainExec`).
     fn result_write_chunk_slot(
         &self,
-    ) -> Option<std::sync::Arc<tidb_hack::go_plain::GoPlain<Option<tidb_chunk::chunk::Chunk>>>> {
-        None
-    }
+    ) -> Option<std::sync::Arc<tidb_hack::go_plain::GoPlain<Option<tidb_chunk::chunk::Chunk>>>>;
     /// Go `SessionVars.ResourceGroupName`.
     fn active_resource_group(&self) -> &str;
     /// Go `SessionVars.IsIsolation`: the open transaction's level, else a
     /// waiting `SET TRANSACTION ISOLATION LEVEL` level, else
     /// `transaction_isolation`.
-    fn is_isolation(&self, isolation: &str) -> bool {
-        let vars = self.session_vars();
-        match vars.txn_isolation_level_one_shot_in_use() {
-            Some(level) => level.eq_ignore_ascii_case(isolation),
-            None => vars
-                .system_value("transaction_isolation")
-                .is_ok_and(|level| level.eq_ignore_ascii_case(isolation)),
-        }
-    }
+    fn is_isolation(&self, isolation: &str) -> bool;
     /// Go `domain.GetDomain(ctx).InfoSchema()`: the domain's latest image.
     fn domain_info_schema(&self) -> std::sync::Arc<tidb_goruntime::sync::Mutex<crate::SessionExtendedInfoSchema>>;
     /// Lends the index view of [`Self::domain_info_schema`], without copying
@@ -2116,9 +2098,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn read_domain_latest_index_schema(
         &self,
         read: &mut dyn FnMut(Option<&Arc<tidb_infoschema::table_source::LatestIndexSchema>>),
-    ) {
-        read(self.domain_info_schema().lock().ok().as_ref().map(|catalog| catalog.latest_index_schema()));
-    }
+    );
     /// Go `tikv.Storage`'s region cache and PD client.
     fn region_store(&self) -> std::sync::Arc<dyn tidb_kv::region_map::RegionStore>;
     /// The server's published pushdown and optimizer-rule blacklists.
@@ -2212,7 +2192,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_result_authority_ref(&self) -> &std::cell::RefCell<Option<ResultMaterializationAuthority>>;
     /// Go `ProcessInfo.StmtCtx`: publishes a new statement's memory tracker
     /// to the process list.
-    fn publish_statement_context(&self, _tracker: &Arc<tidb_memory::Tracker>) {}
+    fn publish_statement_context(&self, tracker: &Arc<tidb_memory::Tracker>);
     /// The session's last statement sequence snapshot
     /// ([`Self::sequence_snapshot`] reuses it over the same catalog image).
     fn sequence_snapshot_cache_ref(&self) -> &std::cell::RefCell<Option<Arc<tidb_infoschema::SequenceSnapshot>>>;
@@ -2293,9 +2273,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn kv_vars(&self) -> tidb_kv::KvVars;
     /// Go `SessionVars.RUV2Metrics` of the running statement, which its
     /// executors record into; `None` outside a recorded statement.
-    fn statement_ruv2_metrics(&self) -> Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
-        None
-    }
+    fn statement_ruv2_metrics(&self) -> Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>;
     /// Go `StmtCtx.ExecDetails` of the running statement, `None` outside a
     /// recorded one.
     fn statement_exec_details(&self) -> Option<Arc<tidb_execdetails::exec_details::SyncExecDetails>>;
@@ -2331,16 +2309,12 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn ddl_owner_info(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>>;
     /// Go `session.PrepareTSFuture`'s session half for the statement about
     /// to run; `None` for a session with no transaction of its own.
-    fn session_txn_future(&self) -> Option<Arc<dyn tidb_sessionctx::SessionTxnFuture>> {
-        None
-    }
+    fn session_txn_future(&self) -> Option<Arc<dyn tidb_sessionctx::SessionTxnFuture>>;
     /// Go `kv.Storage.GetMinSafeTS` of the session's store, which the
     /// statement's `GetStmtMinSafeTime` reads; `None` without a store.
     fn min_safe_ts_provider(&self) -> Option<tidb_sessionctx::MinSafeTsProvider>;
     /// See [`tidb_sessionctx::StmtSessionHandles::schema_read_only_activation`].
-    fn schema_read_only_activation(&self) -> Option<tidb_sessionctx::SchemaReadOnlyActivation> {
-        None
-    }
+    fn schema_read_only_activation(&self) -> Option<tidb_sessionctx::SchemaReadOnlyActivation>;
     /// The statement's privilege checks, built over one reading of the
     /// session's account ([`tidb_sessionctx::StatementPrivilegeChecks`]).
     fn statement_privilege_checks(&self) -> Arc<tidb_sessionctx::StatementPrivilegeChecks>;
@@ -2358,30 +2332,22 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn mdl_related_table_recorder(&self) -> Option<crate::MdlRelatedTableRecorder>;
     /// Go `StmtCtx.RelatedTableIDs`, which the planner fills with every
     /// table, view and sequence it resolves. `None` records nothing.
-    fn related_table_ids_recorder(&self) -> Option<crate::MdlRelatedTableRecorder> {
-        None
-    }
+    fn related_table_ids_recorder(&self) -> Option<crate::MdlRelatedTableRecorder>;
     /// Go `StatementContext.GetStaleTSO` as `getStmtTimestamp` reads it before
     /// `@@timestamp`: the statement's stale-read TSO, in seconds, once an
     /// `AS OF` expression installed its provider.
-    fn stale_tso_timestamp(&self) -> Option<f64> {
-        None
-    }
+    fn stale_tso_timestamp(&self) -> Option<f64>;
     /// Go `TableLockReadContext`: the table locks this session holds
     /// (`StmtContext::locked_tables`); `None` with table locks disabled.
     fn locked_tables(&self) -> Option<crate::LockedTables>;
 
     /// Go `sessionctx.Context`'s `TableLockContext`: the session's lock set
     /// the DDL executor changes. `None` outside a session.
-    fn table_lock_context(&self) -> Option<tidb_sessionctx::SessionTableLocks> {
-        None
-    }
+    fn table_lock_context(&self) -> Option<tidb_sessionctx::SessionTableLocks>;
     /// Go `sctx.Value(plannercore.PointPlanKey)`: the
     /// [`crate::driver::PointPlanVal`] a multi-statement query's prefetch
     /// handed the running statement, if any.
-    fn point_plan_val(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        None
-    }
+    fn point_plan_val(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>>;
     /// The connection's persistent resource group. A statement hint does not
     /// modify this value.
     fn current_resource_group(&self) -> &str;

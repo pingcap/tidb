@@ -84,10 +84,8 @@ pub trait KeyInfoCatalog {
     fn resolve_physical_table_for_key(
         &self,
         physical_id: i64,
-        _index_id: Option<i64>,
-    ) -> Option<KeyInfoTableLookup> {
-        self.resolve_physical_table(physical_id)
-    }
+        index_id: Option<i64>,
+    ) -> Option<KeyInfoTableLookup>;
 }
 
 /// Go `keydecoder.HandleType`.

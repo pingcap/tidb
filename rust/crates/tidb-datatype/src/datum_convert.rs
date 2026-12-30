@@ -2136,13 +2136,14 @@ mod tests {
         let decimal = FieldType::new(FieldTypeCode::NewDecimal)
             .with_flen(3)
             .with_decimal(1);
-        for (flags, code) in [
-            (crate::STRICT_FLAGS, 1292),
-            // The text's truncation is handled, so the overflow is returned.
-            (crate::STRICT_FLAGS.with_truncate_as_warning(true), 1690),
-            (crate::STRICT_FLAGS.with_ignore_truncate_err(true), 1690),
+        // Go `convertToMysqlDecimal` handles no truncation itself: it returns
+        // `FromString`'s ErrTruncated, which the overflow does not replace.
+        for flags in [
+            crate::STRICT_FLAGS,
+            crate::STRICT_FLAGS.with_truncate_as_warning(true),
+            crate::STRICT_FLAGS.with_ignore_truncate_err(true),
         ] {
-            assert_eq!(source.convert_silently(&decimal, flags).unwrap().code(), code);
+            assert_eq!(source.convert_silently(&decimal, flags).unwrap().code(), 1265);
         }
         let unsigned = FieldType::new(FieldTypeCode::NewDecimal)
             .with_flen(10)

@@ -553,9 +553,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
 
     /// Go `ShowExec.fetchShowImportJobs`: the import jobs this user may
     /// see, or the one `job_id` names.
-    fn fetch_show_import_jobs(&mut self, _job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
-        Ok(Vec::new())
-    }
+    fn fetch_show_import_jobs(&mut self, job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError>;
 
     /// Go master `ShowExec.fetchAll`'s materialized view arms (SHOW
     /// MATERIALIZED VIEWS / VIEW LOGS / CREATE MATERIALIZED VIEW (LOG) /
@@ -563,15 +561,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     fn fetch_show_materialized_view(
         &mut self,
         contents: &ShowContents,
-        _extractor: crate::show::Extractor<'_>,
-    ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        Err(DriverError::unsupported(format!("SHOW {:?} on this tier", contents.tp)))
-    }
+        extractor: crate::show::Extractor<'_>,
+    ) -> Result<Vec<Vec<Datum>>, DriverError>;
 
     /// Go `ShowExec.fetchShowImportGroups`.
-    fn fetch_show_import_groups(&mut self, _group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
-        Ok(Vec::new())
-    }
+    fn fetch_show_import_groups(&mut self, group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError>;
 
     /// Go `ShowExec.fetchAll`: the rows of one planned SHOW, by its type.
     fn fetch_all(&mut self, leaf: &tidb_planner_core_operator_physicalop::PhysicalShow) -> Result<Vec<Vec<Datum>>, DriverError> {

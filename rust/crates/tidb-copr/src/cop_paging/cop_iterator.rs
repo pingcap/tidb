@@ -53,9 +53,7 @@ pub trait CopTaskSource: tidb_kv::Response {
     /// end after draining): `next` without a wait on the network.
     fn try_next_ready(
         &mut self,
-    ) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>> {
-        None
-    }
+    ) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>>;
     /// Go `len(copIterator.tasks)`.
     fn task_count(&self) -> usize;
     /// Whether any task still has a response to deliver.

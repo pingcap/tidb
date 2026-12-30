@@ -4711,9 +4711,7 @@ pub(crate) trait PlanOnce: Plan {
 
     /// [`Self::execute_once`] on the caller's goroutine (Part F of the
     /// go-shaped hot path plan); the default waits for the async run.
-    fn execute_once_blocking(self) -> Result<Self::Result> {
-        crate::go::block_on(self.execute_once())
-    }
+    fn execute_once_blocking(self) -> Result<Self::Result>;
 }
 
 impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> PlanOnce

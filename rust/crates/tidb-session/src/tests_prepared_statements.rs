@@ -1260,19 +1260,6 @@ fn resolve_sequence_records_sequence_table_id_for_mdl() {
 #[test]
 fn latest_index_schema_snapshot_reads_latest_domain_schema_not_pinned_txn_catalog() {
     use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
-    struct FixedLatest(std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>);
-    impl crate::LatestInfoSchema for FixedLatest {
-        fn latest(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
-            std::sync::Arc::clone(&self.0)
-        }
-        fn table_from_meta(
-            &self,
-            _: &tidb_model::TableInfo,
-            _: i64,
-        ) -> Result<tidb_table::tables::TableCommon, String> {
-            Err("unused in test".to_owned())
-        }
-    }
     // The pinned image is taken before the table exists, so the two images
     // share no table metadata a later DDL could change for both.
     let mut tk = crate::testkit::TestKit::new();
@@ -1281,7 +1268,7 @@ fn latest_index_schema_snapshot_reads_latest_domain_schema_not_pinned_txn_catalo
     let latest = std::sync::Arc::new(tk.session().catalog.inner().lock().unwrap().clone());
     let table_id = latest.table_info_by_name("test", "t_rc_idx").expect("table t_rc_idx").1.read().id;
     *tk.session().catalog.inner().lock().unwrap() = pinned;
-    tk.session().set_latest_info_schema(std::sync::Arc::new(FixedLatest(latest)));
+    tk.session().set_latest_info_schema(std::sync::Arc::new(crate::tests_support::FixedLatestInfoSchema(latest)));
     let latest_indexes = tk.session().latest_index_schema_snapshot().expect("latest index schema");
     let indices = latest_indexes.indexes_for_table(table_id).unwrap_or_default();
     assert!(

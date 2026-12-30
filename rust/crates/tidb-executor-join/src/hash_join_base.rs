@@ -410,9 +410,7 @@ pub(crate) trait BuildSideRows {
     }
 
     /// Go `hashJoinCtx.finished`: the join needs no more rows.
-    fn finished(&self) -> bool {
-        false
-    }
+    fn finished(&self) -> bool;
 
     /// Go `ChunkAllocPool.Alloc`.
     fn alloc(&mut self, build_side_exec: &dyn Executor) -> Result<Chunk, Self::Error>;

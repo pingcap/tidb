@@ -95,9 +95,7 @@ pub trait CommitHooks {
     /// Go `GetSkippedMDLTableIDs` with `HasReadOnlySkippedMDL`'s markers
     /// (fd418040e3b): the tables this connection's live transaction skipped
     /// MDL on, each with whether a read-only access skipped it.
-    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
-        Vec::new()
-    }
+    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)>;
     /// Names the tables of a write-conflict error from the transaction's
     /// infoschema.
     fn rewrite_write_conflict(&self, error: MysqlError) -> MysqlError;

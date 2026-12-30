@@ -1622,18 +1622,12 @@ pub trait LatestInfoSchema: Send + Sync {
     fn latest(&self) -> Arc<SessionExtendedInfoSchema>;
 
     /// The latest schema's version.
-    fn schema_meta_version(&self) -> i64 {
-        self.latest().schema_meta_version()
-    }
+    fn schema_meta_version(&self) -> i64;
 
     /// The latest schema's version while its names resolve as in `image`.
-    fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
-        self.latest().version_of_image(image)
-    }
+    fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64>;
     /// Lends the index view of [`Self::latest`].
-    fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
-        read(self.latest().latest_index_schema());
-    }
+    fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>));
     /// Go `table.TableFromMeta(autoid.NewAllocatorsFromTblInfo(.., dbID, info), info)`.
     ///
     /// # Errors

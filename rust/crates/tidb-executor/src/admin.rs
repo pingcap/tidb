@@ -238,10 +238,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         kind: tidb_ast::AdminDdlJobControlKind,
         job_ids: &[i64],
-    ) -> Result<Vec<Option<String>>, DriverError> {
-        let _ = kind;
-        Ok(ddl_jobs_not_found(job_ids))
-    }
+    ) -> Result<Vec<Option<String>>, DriverError>;
 
     /// Go `CommandDDLJobsExec` (`pkg/executor/operate_ddl_jobs.go`): one
     /// `(JOB_ID, RESULT)` row per requested id, `successful` or the id's

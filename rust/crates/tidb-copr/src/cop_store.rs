@@ -101,9 +101,7 @@ pub trait NativeCopStore: Send + Sync + 'static {
 
     /// Go `RegionCache.OnBucketVersionNotMatch(ctx, version, keys)`: the
     /// region's buckets are those TiKV reports, unless newer ones are cached.
-    fn on_bucket_version_not_match(&self, region: (u64, u64, u64), version: u64, keys: Vec<Vec<u8>>) {
-        let _ = (region, version, keys);
-    }
+    fn on_bucket_version_not_match(&self, region: (u64, u64, u64), version: u64, keys: Vec<Vec<u8>>);
 
     /// Go `RegionCache.InvalidateCachedRegion(region)`.
     fn invalidate_region(&self, region: (u64, u64, u64));

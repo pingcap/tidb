@@ -61,14 +61,11 @@ pub trait DdlExec {
     /// error when running this DDL, it may be caused by schema changed,
     /// otherwise, ErrTableNotExists can be returned before putting this DDL
     /// job to the job queue" -- then `toErr` answers `ErrInfoSchemaChanged`
-    /// when the statement's schema (`stmt_schema_ver`) is outdated. A
-    /// connection without a schema validator answers the error as it is.
-    fn ddl_to_err(&mut self, error: MysqlError, _start_ts: StartTsFuture, _stmt_schema_ver: i64) -> MysqlError {
-        error
-    }
+    /// when the statement's schema (`stmt_schema_ver`) is outdated.
+    fn ddl_to_err(&mut self, error: MysqlError, start_ts: StartTsFuture, stmt_schema_ver: i64) -> MysqlError;
 
     /// Go `DDLExec.Next`'s deferred `StmtCtx.IsDDLJobInQueue.Store(false)`.
-    fn clear_ddl_job_in_queue(&mut self) {}
+    fn clear_ddl_job_in_queue(&mut self);
     /// Go `executor.ModifySchemaSetTiFlashReplica` calling its per-table method.
     fn run_set_tiflash_replica(
         &mut self,

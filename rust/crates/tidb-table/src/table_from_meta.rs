@@ -49,9 +49,7 @@ pub trait TableAutoIds: std::fmt::Debug + Send + Sync {
     fn allocator_for(&self, db_id: i64, table: &TableInfo) -> TableAutoId;
 
     /// Hidden handles use RowIDAllocType, distinct when SepAutoInc applies.
-    fn row_allocator_for(&self, db_id: i64, table: &TableInfo) -> TableAutoId {
-        self.allocator_for(db_id, table)
-    }
+    fn row_allocator_for(&self, db_id: i64, table: &TableInfo) -> TableAutoId;
 
     /// The live, distinct AUTO_RANDOM allocator for `table`.
     fn random_allocator_for(&self, db_id: i64, table: &TableInfo) -> TableAutoId;

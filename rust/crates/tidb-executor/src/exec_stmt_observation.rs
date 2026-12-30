@@ -492,9 +492,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// Go `StmtCtx.ResourceGroupName`.
     fn observed_resource_group(&self) -> String;
     /// Borrowed variant of [`Self::observed_resource_group`] to avoid per-statement allocation.
-    fn observed_resource_group_str(&self) -> std::borrow::Cow<'_, str> {
-        std::borrow::Cow::Owned(self.observed_resource_group())
-    }
+    fn observed_resource_group_str(&self) -> std::borrow::Cow<'_, str>;
     /// The start timestamp of the transaction the statement ended, if it
     /// ended one.
     fn statement_ended_txn_start_ts(&self) -> Option<u64>;
@@ -526,9 +524,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// The user the statement summary records.
     fn summary_user(&self) -> String;
     /// Borrowed variant of [`Self::summary_user`] to avoid per-statement allocation.
-    fn summary_user_str(&self) -> std::borrow::Cow<'_, str> {
-        std::borrow::Cow::Owned(self.summary_user())
-    }
+    fn summary_user_str(&self) -> std::borrow::Cow<'_, str>;
     /// The statement's published plan (Go `StmtCtx`'s plan fields).
     fn process_plan_info_cell(&self) -> &Arc<Mutex<crate::ProcessPlanInfo>>;
 

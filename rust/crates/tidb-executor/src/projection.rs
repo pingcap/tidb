@@ -46,11 +46,7 @@ pub trait ProjectionContext: Columns + Send + Sync {
         req: &mut Chunk,
     ) -> Option<Result<(), ExecError>>
     where
-        Self: Sized,
-    {
-        let _ = (exec, req);
-        None
-    }
+        Self: Sized,;
 }
 
 impl ProjectionContext for tidb_exprctx::NoColumns {

@@ -845,10 +845,7 @@ pub trait ReplicaRouting: PdClient {
         &self,
         region: &RegionVerId,
         id: StoreId,
-    ) -> Result<(Option<StoreLiveness>, bool)> {
-        self.get_store_by_id(id).await?;
-        Ok((self.store_liveness(id), self.store_epoch_is_stale(region, id)))
-    }
+    ) -> Result<(Option<StoreLiveness>, bool)>;
     fn estimated_store_wait(&self, id: StoreId) -> Option<Duration>;
     async fn select_mixed_replica(
         &self,

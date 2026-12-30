@@ -3712,30 +3712,22 @@ fn mdl_name_ids_follow_the_catalog() {
 /// moved, the name is looked up there.
 #[test]
 fn the_mdl_schema_check_looks_up_only_a_moved_schema() {
-    struct Latest(std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>);
-    impl crate::LatestInfoSchema for Latest {
-        fn latest(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
-            std::sync::Arc::clone(&self.0)
-        }
-        fn table_from_meta(&self, _: &tidb_model::TableInfo, _: i64) -> Result<tidb_table::tables::TableCommon, String> {
-            unreachable!("no index changed")
-        }
-    }
+    use crate::tests_support::FixedLatestInfoSchema;
     let mut session = Session::new();
     session.run("create table mdl_same_t (a int)").unwrap();
     let mut own = session.lock_catalog().unwrap().clone();
     let id = own.related_table_id_for_mdl("test", "mdl_same_t").unwrap().unwrap();
     // An ID no table has: an answer that carries it was not looked up.
     let unresolved = i64::MAX;
-    let check = |own: &mut tidb_infoschema::SessionExtendedInfoSchema, latest: &Latest| {
+    let check = |own: &mut tidb_infoschema::SessionExtendedInfoSchema, latest: &FixedLatestInfoSchema| {
         crate::dispatch::update_schema_if_necessary(own, latest, "test", "mdl_same_t", unresolved, false).unwrap()
     };
-    let latest = Latest(std::sync::Arc::new(own.clone()));
+    let latest = FixedLatestInfoSchema(std::sync::Arc::new(own.clone()));
     let version = latest.0.schema_meta_version();
     assert_eq!(check(&mut own, &latest), (unresolved, version, false));
 
     session.run("create table mdl_other_t (a int)").unwrap();
-    let latest = Latest(std::sync::Arc::new(session.lock_catalog().unwrap().clone()));
+    let latest = FixedLatestInfoSchema(std::sync::Arc::new(session.lock_catalog().unwrap().clone()));
     let version = latest.0.schema_meta_version();
     assert_eq!(check(&mut own, &latest), (id, version, false));
 }

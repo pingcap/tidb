@@ -172,6 +172,15 @@ fn a_table_blocks_ddl_before_its_latest_definition_is_read() {
             self.note();
             Arc::clone(&self.schema)
         }
+        fn schema_meta_version(&self) -> i64 {
+            self.latest().schema_meta_version()
+        }
+        fn read_latest_index_schema(
+            &self,
+            read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>),
+        ) {
+            read(self.latest().latest_index_schema());
+        }
         fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
             self.note();
             self.schema.version_of_image(image)

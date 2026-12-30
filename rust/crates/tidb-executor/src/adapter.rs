@@ -721,9 +721,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// (`handlePendingSQLKillerSignal`): a pending `MaxExecTimeExceeded` is
     /// honored even when the execution did not see it yet, and any signal
     /// after the connection check a long statement makes.
-    fn pending_sql_killer_error(&self) -> Option<tidb_terror::MysqlError> {
-        None
-    }
+    fn pending_sql_killer_error(&self) -> Option<tidb_terror::MysqlError>;
     /// Go `finishStmt`: the statement's commit outside a transaction
     /// (`autoCommitAfterStmt`), or a transaction the session left.
     ///

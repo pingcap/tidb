@@ -498,7 +498,7 @@ pub trait DelRangeExecWrapper {
 
     /// Go `kv.WithInternalSourceType(ctx, source)` of the ctx the job's
     /// `ConsumeDeleteRange` calls get.
-    fn set_internal_source_type(&mut self, _source: String) {}
+    fn set_internal_source_type(&mut self, source: String);
 
     /// Go `PrepareParamsList`.
     fn prepare_params_list(&mut self, size: usize);
