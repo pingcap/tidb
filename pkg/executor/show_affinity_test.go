@@ -122,7 +122,14 @@ func TestShowAffinity(t *testing.T) {
 	if len(rows) > 0 {
 		require.Equal(t, "t1", rows[0][1]) // row[1] is table_name
 	}
-
+	// Filter by table name using CONCAT expression
+	result = tk.MustQuery("show affinity like concat('t', '1')")
+	rows = result.Rows()
+	require.Equal(t, 1, len(rows), "CONCAT LIKE should match table t1")
+	require.Equal(t, "t1", rows[0][1])
+	// Database name should not match the table-name filter
+	result = tk.MustQuery("show affinity like concat('te', 'st')")
+	require.Equal(t, 0, len(result.Rows()), "database name should not match")
 	result = tk.MustQuery("show affinity like 'affinity_test'")
 	rows = result.Rows()
 	require.Equal(t, 1, len(rows), "should match exactly one table")
