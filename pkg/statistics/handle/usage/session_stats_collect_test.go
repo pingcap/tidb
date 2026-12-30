@@ -549,7 +549,7 @@ func TestDumpStatsDeltaNextToBlockedDump(t *testing.T) {
 	tk.MustQuery("select table_id, modify_count from mysql.stats_meta where table_id in (?, ?) order by table_id", t1ID, t2ID).
 		Check(testkit.Rows(fmt.Sprintf("%d 2", t1ID), fmt.Sprintf("%d 1", t2ID)))
 
-	// One sweep has taken the change of t1, but cannot merge it yet. The other one ends before that.
+	// One sweep has taken the change of t1, but cannot merge it yet. The other one must not end before that.
 	list := usage.NewSessionStatsList()
 	list.NewSessionStatsItem().Update(t1ID, 1, 1)
 	unlock := list.LockTableDeltaForTest()
@@ -561,7 +561,7 @@ func TestDumpStatsDeltaNextToBlockedDump(t *testing.T) {
 		}()
 	}
 	time.Sleep(100 * time.Millisecond)
-	require.Len(t, ended, 1)
+	require.Empty(t, ended)
 	unlock()
 	<-ended
 	<-ended

@@ -576,9 +576,11 @@ func (sl *SessionStatsList) SweepSessionStatsList() {
 			prev = curr
 		}
 	}
-	prev.Unlock()
+	// Merge before the last unlock. Then a later sweep, which follows this one through the list,
+	// cannot end before these changes are in tableDelta, and its dump cannot miss them.
 	sl.tableDelta.Merge(deltaMap.GetDeltaAndReset())
 	sl.statsUsage.Merge(colMap.GetUsageAndReset())
+	prev.Unlock()
 }
 
 // takeDeltaForDump takes the deltas of tableIDs out of tableDelta, or of all tables if tableIDs is empty.
