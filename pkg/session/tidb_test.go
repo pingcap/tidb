@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
@@ -537,4 +538,59 @@ func TestSchemaCacheSizeVar(t *testing.T) {
 	require.Equal(t, size, uint64(vardef.DefTiDBSchemaCacheSize))
 	require.Equal(t, isNull, false)
 	require.NoError(t, txn.Rollback())
+}
+
+// TestRetainMDLForUndeterminedCommit verifies that when a commit fails with an
+// undetermined result, the transaction's table-level metadata locks are handed
+// over to the info schema syncer before the transaction context is cleaned up,
+// so a delayed async-commit/1PC prewrite cannot slip past the MDL barrier of a
+// DDL job on the same tables.
+func TestRetainMDLForUndeterminedCommit(t *testing.T) {
+	originalMDL := vardef.IsMDLEnabled()
+	t.Cleanup(func() { vardef.SetEnableMDL(originalMDL) })
+	vardef.SetEnableMDL(true)
+	// The package TestMain zeroes the async commit safe window; the retention
+	// follows that window, so give it a non-zero value for this test.
+	originalSafeWindow := config.GetGlobalConfig().TiKVClient.AsyncCommit.SafeWindow
+	originalClockDrift := config.GetGlobalConfig().TiKVClient.AsyncCommit.AllowedClockDrift
+	t.Cleanup(func() {
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.TiKVClient.AsyncCommit.SafeWindow = originalSafeWindow
+			conf.TiKVClient.AsyncCommit.AllowedClockDrift = originalClockDrift
+		})
+	})
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVClient.AsyncCommit.SafeWindow = 2 * time.Second
+		conf.TiKVClient.AsyncCommit.AllowedClockDrift = 500 * time.Millisecond
+	})
+
+	store, dom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+	defer dom.Close()
+
+	se := CreateSessionAndSetID(t, store)
+	defer se.Close()
+
+	MustExec(t, se, "create table test.t (a int)")
+	tblID := dom.MustGetTableID(t, "test", "t")
+	verAfterCreate := dom.InfoSchema().SchemaMetaVersion()
+
+	// A normal commit does not retain any MDL.
+	MustExec(t, se, "begin")
+	MustExec(t, se, "insert into test.t values (1)")
+	MustExec(t, se, "commit")
+	require.Empty(t, dom.UndeterminedCommitMDLRecords())
+
+	// When the commit result is undetermined, the transaction's MDL is retained
+	// by the syncer even though TxnCtx is cleaned up afterwards.
+	MustExec(t, se, "begin")
+	MustExec(t, se, "insert into test.t values (2)")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitResult", `return("undeterminedResult")`)
+	_, err := se.Execute(context.Background(), "commit")
+	require.Error(t, err)
+	require.True(t, terror.ErrResultUndetermined.Equal(err), "%v", err)
+
+	records := dom.UndeterminedCommitMDLRecords()
+	require.Len(t, records, 1)
+	require.Equal(t, map[int64]int64{tblID: verAfterCreate}, records[0])
 }

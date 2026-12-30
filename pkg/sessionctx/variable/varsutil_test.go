@@ -926,6 +926,26 @@ func TestRemoveLockDDLJobsForInternalSession(t *testing.T) {
 	})
 }
 
+// TestSnapshotRelatedTableForMDL verifies the MDL snapshot used to hand a
+// transaction's metadata locks over to the info schema syncer when the commit
+// result is undetermined: the snapshot must be an independent copy that
+// survives TxnCtx.Cleanup.
+func TestSnapshotRelatedTableForMDL(t *testing.T) {
+	sv := NewSessionVars(nil)
+	require.Nil(t, sv.TxnCtx.SnapshotRelatedTableForMDL())
+
+	sv.GetRelatedTableForMDL().Store(int64(100), int64(10))
+	sv.GetRelatedTableForMDL().Store(int64(200), int64(20))
+	snapshot := sv.TxnCtx.SnapshotRelatedTableForMDL()
+	require.Equal(t, map[int64]int64{100: 10, 200: 20}, snapshot)
+
+	// Later updates and Cleanup must not affect the snapshot already taken.
+	sv.GetRelatedTableForMDL().Store(int64(100), int64(11))
+	sv.TxnCtx.Cleanup()
+	require.Equal(t, map[int64]int64{100: 10, 200: 20}, snapshot)
+	require.Nil(t, sv.TxnCtx.SnapshotRelatedTableForMDL())
+}
+
 func TestSchemaDeltaCheckTableIDs(t *testing.T) {
 	sv := NewSessionVars(nil)
 	require.Nil(t, sv.GetSkippedMDLTableIDs())

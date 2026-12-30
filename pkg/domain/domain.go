@@ -471,6 +471,18 @@ func (do *Domain) GetSchemaValidator() validatorapi.Validator {
 	return do.isSyncer.GetSchemaValidator()
 }
 
+// RetainMDLForUndeterminedTxn hands the table-level metadata locks (table ID ->
+// held schema version) of a transaction whose commit result is undetermined
+// over to the info schema syncer. The syncer keeps blocking the MDL
+// synchronization of DDL jobs on those tables for the async commit safe window,
+// so a delayed async-commit/1PC prewrite cannot commit with an old schema after
+// the DDL job has moved on. The retention follows the same safe window
+// convention as delayForAsyncCommit in DDL.
+func (do *Domain) RetainMDLForUndeterminedTxn(tableVers map[int64]int64) {
+	cfg := config.GetGlobalConfig().TiKVClient.AsyncCommit
+	do.isSyncer.RetainMDLForUndeterminedTxn(tableVers, cfg.SafeWindow+cfg.AllowedClockDrift)
+}
+
 // LogSlowQuery keeps topN recent slow queries in domain.
 func (do *Domain) LogSlowQuery(query *SlowQueryInfo) {
 	do.slowQuery.mu.RLock()

@@ -56,3 +56,9 @@ func (do *Domain) MustGetPartitionAt(t *testing.T, dbName, tableName string, idx
 func (do *Domain) FetchAllSchemasWithTables(m meta.Reader) ([]*model.DBInfo, error) {
 	return do.isSyncer.FetchAllSchemasWithTables(m)
 }
+
+// UndeterminedCommitMDLRecords returns the table-level metadata locks retained
+// for transactions whose commit result is undetermined. Only used in unit tests.
+func (do *Domain) UndeterminedCommitMDLRecords() []map[int64]int64 {
+	return do.isSyncer.UndeterminedCommitMDLRecords()
+}

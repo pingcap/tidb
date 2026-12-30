@@ -77,6 +77,11 @@ type Syncer struct {
 	loader            *Loader
 	logger            *zap.Logger
 	crossKS           bool
+	// undeterminedCommitMDL retains the table-level metadata locks of
+	// transactions whose commit result is undetermined, so that a delayed
+	// async-commit/1PC prewrite cannot commit after a DDL job passes the MDL
+	// barrier while those transactions were still using an older schema.
+	undeterminedCommitMDL undeterminedCommitMDLRecords
 
 	// below fields are set when running background routines
 	isCoordinatorGetter func() sessmgr.InfoSchemaCoordinator
@@ -214,6 +219,101 @@ func (s *Syncer) skipMDLCheck(tableIDs map[int64]struct{}, is infoschema.InfoSch
 	return true
 }
 
+// undeterminedCommitMDLRecord holds the table-level metadata locks (table ID ->
+// held schema version) of one transaction whose commit result is undetermined.
+type undeterminedCommitMDLRecord struct {
+	tableVers map[int64]int64
+	expiresAt time.Time
+}
+
+// undeterminedCommitMDLRecords is a mutex-protected short-term list of
+// undeterminedCommitMDLRecord. Records are expected to live only for the async
+// commit safe window (a few seconds), so a plain slice is enough.
+type undeterminedCommitMDLRecords struct {
+	mu      sync.Mutex
+	records []undeterminedCommitMDLRecord
+}
+
+// RetainMDLForUndeterminedTxn records the table-level metadata locks held by a
+// transaction whose commit result is undetermined. The MDL check loop keeps
+// blocking DDL jobs on those tables until the retention expires, covering the
+// window in which a delayed async-commit/1PC prewrite can still commit with the
+// old schema. The retention follows the same safe window convention as
+// delayForAsyncCommit in DDL.
+func (s *Syncer) RetainMDLForUndeterminedTxn(tableVers map[int64]int64, retention time.Duration) {
+	if len(tableVers) == 0 || retention <= 0 {
+		return
+	}
+	s.undeterminedCommitMDL.mu.Lock()
+	s.undeterminedCommitMDL.records = append(s.undeterminedCommitMDL.records, undeterminedCommitMDLRecord{
+		tableVers: tableVers,
+		expiresAt: time.Now().Add(retention),
+	})
+	s.undeterminedCommitMDL.mu.Unlock()
+}
+
+// UndeterminedCommitMDLRecords returns a snapshot of the retained records as
+// table ID -> held schema version maps. It is exported for testing.
+func (s *Syncer) UndeterminedCommitMDLRecords() []map[int64]int64 {
+	s.undeterminedCommitMDL.mu.Lock()
+	defer s.undeterminedCommitMDL.mu.Unlock()
+	records := make([]map[int64]int64, 0, len(s.undeterminedCommitMDL.records))
+	for _, r := range s.undeterminedCommitMDL.records {
+		records = append(records, maps.Clone(r.tableVers))
+	}
+	return records
+}
+
+// pruneUndeterminedCommitMDL drops expired retention records. It runs on every
+// MDL check tick so records are reclaimed even when there is no DDL job.
+func (s *Syncer) pruneUndeterminedCommitMDL(now time.Time) {
+	s.undeterminedCommitMDL.mu.Lock()
+	defer s.undeterminedCommitMDL.mu.Unlock()
+	records := s.undeterminedCommitMDL.records
+	if len(records) == 0 {
+		return
+	}
+	kept := records[:0]
+	for _, r := range records {
+		if now.Before(r.expiresAt) {
+			kept = append(kept, r)
+		}
+	}
+	// Clear the tail so the expired maps are not retained by the backing array.
+	for i := len(kept); i < len(records); i++ {
+		records[i] = undeterminedCommitMDLRecord{}
+	}
+	s.undeterminedCommitMDL.records = kept
+}
+
+// filterJobsBlockedByUndeterminedCommit removes from jobs the DDL jobs that are
+// still blocked by the retained metadata locks of transactions whose commit
+// result is undetermined. A job is blocked only while the retention is alive,
+// one of its tables is held, and the held schema version is older than the
+// job's version. When several transactions hold the same table, each record's
+// version and expiry is evaluated on its own.
+func (s *Syncer) filterJobsBlockedByUndeterminedCommit(jobs map[int64]*mdldef.JobMDL, now time.Time) {
+	s.undeterminedCommitMDL.mu.Lock()
+	defer s.undeterminedCommitMDL.mu.Unlock()
+	for _, record := range s.undeterminedCommitMDL.records {
+		if !now.Before(record.expiresAt) {
+			continue
+		}
+		for tblID, heldVer := range record.tableVers {
+			for jobID, jobMDL := range jobs {
+				if _, ok := jobMDL.TableIDs[tblID]; ok && heldVer < jobMDL.Ver {
+					delete(jobs, jobID)
+					s.logger.Debug("DDL job blocked by retained MDL of a transaction with undetermined commit result",
+						zap.Int64("jobID", jobID),
+						zap.Int64("table ID", tblID),
+						zap.Int64("held version", heldVer),
+						zap.Int64("job version", jobMDL.Ver))
+				}
+			}
+		}
+	}
+}
+
 // MDLCheckLoop is a loop that checks the MDL locks periodically.
 func (s *Syncer) MDLCheckLoop(ctx context.Context) {
 	ticker := time.Tick(mdlCheckLookDuration)
@@ -233,6 +333,10 @@ func (s *Syncer) MDLCheckLoop(ctx context.Context) {
 		if !vardef.IsMDLEnabled() {
 			continue
 		}
+
+		// Reclaim expired records even when there is no DDL job to check.
+		now := time.Now()
+		s.pruneUndeterminedCommitMDL(now)
 
 		s.mdlCheckTableInfo.mu.Lock()
 		maxVer := s.mdlCheckTableInfo.newestVer
@@ -263,9 +367,17 @@ func (s *Syncer) MDLCheckLoop(ctx context.Context) {
 			coordinator.CheckOldRunningTxn(jobs)
 		}
 
+		// Transactions whose commit result is undetermined may have handed their
+		// metadata locks over to the syncer before their sessions went away.
+		// Keep blocking the affected jobs until the retention expires.
+		s.filterJobsBlockedByUndeterminedCommit(jobs, now)
+
 		// if there are sessions using older schema version to access tables
 		// involved in a DDL job, CheckOldRunningTxn will remove it from 'jobs',
 		// so the remaining items are the jobs that can proceed to the next step.
+		// Jobs filtered out above also keep haveJobToCheck set, so the loop
+		// retries reporting them after the retention expires even if no new
+		// schema version arrives.
 		if len(jobs) == checkingJobCnt {
 			haveJobToCheck = false
 		}
