@@ -228,6 +228,10 @@ type TxnCtxNoNeedToRestore struct {
 	Isolation  string
 	LockExpire uint32
 	ForUpdate  uint32
+	// UsedSelectForShare stays set even if the session disables FOR SHARE mid-transaction.
+	UsedSelectForShare atomic.Bool
+	// Deferred checks can outlive the session settings that enabled them.
+	UsedDeferredConstraintCheck atomic.Bool
 	// TxnScope indicates the value of txn_scope
 	TxnScope string
 
@@ -1929,6 +1933,9 @@ type SessionVars struct {
 	// EnableLazyCursorFetch defines whether to enable the lazy cursor fetch.
 	EnableLazyCursorFetch bool
 
+	// EnableSelectForShare permits explicit locking reads to acquire shared row locks.
+	EnableSelectForShare bool
+
 	// SharedLockPromotion indicates whether the `select for lock` statements would be executed as the
 	// `select for update` statements which do acquire pessimsitic locks.
 	SharedLockPromotion bool
@@ -3136,6 +3143,24 @@ func (s *SessionVars) GetSessionStatesSystemVar(name string) (string, bool, erro
 	return "", false, nil
 }
 
+// SaveSnapshotState returns a function that restores tidb_snapshot and any
+// pending tx_read_ts after a temporary snapshot override.
+func (s *SessionVars) SaveSnapshotState() func() {
+	snapshot, ok := s.systems[vardef.TiDBSnapshot]
+	ts, is := s.SnapshotTS, s.SnapshotInfoschema
+	// Setting a non-empty tidb_snapshot replaces TxnReadTS, leaving the original used flag intact.
+	txnReadTS := s.TxnReadTS
+	return func() {
+		if ok {
+			s.systems[vardef.TiDBSnapshot] = snapshot
+		} else {
+			delete(s.systems, vardef.TiDBSnapshot)
+		}
+		s.SnapshotTS, s.SnapshotInfoschema = ts, is
+		s.TxnReadTS = txnReadTS
+	}
+}
+
 // getSnapshotTSState preserves the effective timestamp, which can differ from
 // the cached string after changing time_zone or setting tx_read_ts.
 func getSnapshotTSState(s *SessionVars) (string, bool, error) {
@@ -4182,11 +4207,16 @@ func (s *SessionVars) UseLowResolutionTSO() bool {
 	return !s.InRestrictedSQL && s.lowResolutionTSO && s.ConnectionID > 0
 }
 
+// UseSelectForShare reports whether this clause requests a native shared lock.
+func (s *SessionVars) UseSelectForShare(lock *ast.SelectLockInfo) bool {
+	return s.EnableSelectForShare && lock.IsForShare()
+}
+
 // PessimisticLockEligible indicates whether pessimistic lock should not be ignored for the current
 // statement execution. There are cases the `for update` clause should not take effect, like being
 // executed in an autocommit session.
-func (s *SessionVars) PessimisticLockEligible() bool {
-	if s.StmtCtx.ForShareLockEnabledByNoop {
+func (s *SessionVars) PessimisticLockEligible(lock *ast.SelectLockInfo) bool {
+	if lock.IsForShare() && s.StmtCtx.ForShareLockEnabledByNoop {
 		return false
 	}
 	// Pessimistic locks is needed for DML statements even they are executed in auto-commit mode.

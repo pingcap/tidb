@@ -113,10 +113,7 @@ func runningUnderGoTest() bool {
 // tasks will capture base count / modify_count from mysql.stats_meta. Without this, a stale
 // pre-analyze delta can be applied later and double count rows or modifications.
 func flushStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, plan *core.Analyze) error {
-	return flushStatsDelta(ctx, sctx, collectStatsDeltaFlushObjectsForAnalyze(plan))
-}
-
-func flushStatsDelta(ctx context.Context, sctx sessionctx.Context, flushObjects []*ast.StatsObject) error {
+	flushObjects := collectStatsDeltaFlushObjectsForAnalyze(plan)
 	if len(flushObjects) == 0 {
 		return nil
 	}
@@ -130,7 +127,8 @@ func flushStatsDelta(ctx context.Context, sctx sessionctx.Context, flushObjects 
 		FlushObjects: flushObjects,
 	}
 	// HACK: test binaries have no real RPC peer to broadcast to; dump locally instead.
-	if runningUnderGoTest() {
+	// A cross keyspace session has no local deltas to dump, so it always broadcasts.
+	if runningUnderGoTest() && !sctx.GetPlanCtx().IsCrossKS() {
 		canBroadcast, err := canBroadcastAnalyzeStatsDeltaForTest(ctx)
 		if err != nil {
 			return err
@@ -771,6 +769,10 @@ func (e *AnalyzeExec) handleResultsErrorWithConcurrency(
 	for panicCnt < buildStatsConcurrency {
 		if err := e.Ctx().GetSessionVars().SQLKiller.HandleSignal(); err != nil {
 			close(saveResultsCh)
+			// Save workers must observe the kill before the session resets SQLKiller.
+			// For cross-keyspace ANALYZE, they also need the statement's session pool
+			// to mark the remaining jobs as failed.
+			wg.Wait()
 			return err
 		}
 		results, ok := <-resultsCh
