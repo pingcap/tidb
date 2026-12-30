@@ -705,6 +705,26 @@ func GetResourceGroupArgs(job *Job) (*ResourceGroupArgs, error) {
 	return getOrDecodeArgs[*ResourceGroupArgs](&ResourceGroupArgs{}, job)
 }
 
+// AffinityTableGroupArgs is the arguments for affinity table group jobs.
+type AffinityTableGroupArgs struct {
+	// GroupInfo only carries the ID and the name for ActionDropAffinityTableGroup.
+	GroupInfo *AffinityTableGroupInfo `json:"group_info,omitempty"`
+}
+
+func (a *AffinityTableGroupArgs) getArgsV1(*Job) []any {
+	return []any{a.GroupInfo}
+}
+
+func (a *AffinityTableGroupArgs) decodeV1(job *Job) error {
+	a.GroupInfo = &AffinityTableGroupInfo{}
+	return errors.Trace(job.decodeArgs(a.GroupInfo))
+}
+
+// GetAffinityTableGroupArgs gets the affinity table group args.
+func GetAffinityTableGroupArgs(job *Job) (*AffinityTableGroupArgs, error) {
+	return getOrDecodeArgs[*AffinityTableGroupArgs](&AffinityTableGroupArgs{}, job)
+}
+
 // RebaseAutoIDArgs is the arguments for ActionRebaseAutoID DDL.
 // It is also for ActionRebaseAutoRandomBase.
 type RebaseAutoIDArgs struct {
@@ -1835,7 +1855,7 @@ func (a *ModifyIndexArgs) getFinishedArgsV1(job *Job) []any {
 		for i, arg := range a.IndexArgs {
 			indexIDs[i] = arg.IndexID
 			ifExists[i] = arg.IfExist
-			isGlobals[i] = arg.Global
+			isGlobals[i] = arg.IsGlobal
 		}
 		return []any{indexIDs, ifExists, a.PartitionIDs, isGlobals}
 	}
@@ -1874,6 +1894,11 @@ func GetModifyIndexArgs(job *Job) (*ModifyIndexArgs, error) {
 func GetDropIndexArgs(job *Job) (*ModifyIndexArgs, error) {
 	if job.Version == JobVersion2 {
 		return getOrDecodeArgsV2[*ModifyIndexArgs](job)
+	}
+	// V1 persists the decoded arguments after each step. A rolling back ADD INDEX
+	// must retain the partition IDs for delete-range cleanup.
+	if job.IsRollingback() {
+		return GetFinishedModifyIndexArgs(job)
 	}
 
 	// For add index jobs(ActionAddIndex, etc.) in v1, it can store both drop index arguments and add index arguments.

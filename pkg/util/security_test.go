@@ -46,6 +46,12 @@ func TestInvalidTLS(t *testing.T) {
 	_, err := util.NewTLS(caPath, "", "", "localhost", nil)
 	require.Regexp(t, "could not read ca certificate:.*", err.Error())
 
+	t.Run("explicit CA file must contain a certificate", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(caPath, nil, 0600))
+		_, err := util.NewTLSConfig(util.WithCAPath(caPath))
+		require.ErrorContains(t, err, "failed to append ca certs")
+	})
+
 	err = os.WriteFile(caPath, []byte("invalid ca content"), 0644)
 	require.NoError(t, err)
 	_, err = util.NewTLS(caPath, "", "", "localhost", nil)
@@ -219,11 +225,30 @@ func TestCA(t *testing.T) {
 	}()
 	url := fmt.Sprintf("https://127.0.0.1:%d", port)
 
+	handshake := func(t *testing.T, cfg *tls.Config) error {
+		t.Helper()
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", fmt.Sprintf("127.0.0.1:%d", port), cfg)
+		if conn != nil {
+			require.NoError(t, conn.Close())
+		}
+		return err
+	}
+
 	// test only CA
 	clientTLS1, err := util.NewTLSConfig(
 		util.WithCAContent(caData),
 	)
 	require.NoError(t, err)
+	t.Run("wrong server name", func(t *testing.T) {
+		cfg := clientTLS1.Clone()
+		cfg.ServerName = "other.example.test"
+		require.ErrorAs(t, handshake(t, cfg), new(x509.HostnameError))
+	})
+	t.Run("CA common name cannot identify the server", func(t *testing.T) {
+		cfg, err := util.NewTLSConfig(util.WithCAContent(caData), util.WithVerifyCommonName([]string{"test CA"}))
+		require.NoError(t, err)
+		require.ErrorContains(t, handshake(t, cfg), "certificate authentication failed")
+	})
 	resp, err := util.ClientWithTLS(clientTLS1).Get(url)
 	require.NoError(t, err)
 	body, err := io.ReadAll(resp.Body)
@@ -236,6 +261,11 @@ func TestCA(t *testing.T) {
 		util.WithCertAndKeyContent(clientCert, clientKey),
 	)
 	require.NoError(t, err)
+	t.Run("client credentials do not establish server trust", func(t *testing.T) {
+		// Platform trust stores can report different reasons for rejecting this test certificate.
+		var verificationErr *tls.CertificateVerificationError
+		require.ErrorAs(t, handshake(t, clientTLS2.Clone()), &verificationErr)
+	})
 	// inject CA to imitate our generated CA is a trusted CA
 	clientTLS2.RootCAs = clientTLS1.RootCAs
 	resp, err = util.ClientWithTLS(clientTLS2).Get(url)
@@ -317,6 +347,7 @@ func generateCerts(t *testing.T, commonNames []string) (caCert []byte, certs [][
 		SerialNumber: big.NewInt(2019),
 		Subject: pkix.Name{
 			Organization: []string{"test"},
+			CommonName:   "test CA",
 		},
 		NotBefore:             time.Now(),
 		NotAfter:              time.Now().AddDate(10, 0, 0),

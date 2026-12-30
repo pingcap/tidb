@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
@@ -77,6 +78,7 @@ func TestCompareMaterializedView(t *testing.T) {
 	t.Run("PrivilegeSkeleton", testCompareMaterializedViewPrivilegeSkeleton)
 	t.Run("PrivilegeCheckBeforeSnapshotResolution", testCompareMaterializedViewPrivilegeCheckBeforeSnapshotResolution)
 	t.Run("SummaryAndOutput", testCompareMaterializedViewSummaryAndOutput)
+	t.Run("SnapshotRestored", testCompareMaterializedViewSnapshotRestored)
 	t.Run("StaleReadOnlyTransaction", testCompareMaterializedViewStaleReadOnlyTransaction)
 	t.Run("UsesSnapshotMetadataAfterOutOfPlaceCutover", testCompareMaterializedViewUsesSnapshotMetadataAfterOutOfPlaceCutover)
 	t.Run("OutputWriterBatchesByTxnSize", testCompareMaterializedViewOutputWriterBatchesByTxnSize)
@@ -92,11 +94,13 @@ func nextCompareTimestamp(t *testing.T, tk *testkit.TestKit) string {
 	t.Helper()
 
 	mustSetMockGCSafePoint(t, tk, time.Date(2006, 1, 2, 15, 4, 5, 0, time.UTC))
-	// AS OF timestamps have no TSO logical component; move past the last commit millisecond.
-	time.Sleep(10 * time.Millisecond)
-	ts := fmt.Sprint(tk.MustQuery("select now(6)").Rows()[0][0])
-	time.Sleep(10 * time.Millisecond)
-	return ts
+	// AS OF has no TSO logical component. Pick the next millisecond after the
+	// store's current version, even when the local clock trails the store.
+	version, err := tk.Session().GetStore().CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	ts := oracle.GetTimeFromTS(version.Ver).Add(time.Millisecond)
+	require.Eventually(t, func() bool { return time.Now().After(ts) }, 5*time.Second, 10*time.Millisecond)
+	return ts.In(tk.Session().GetSessionVars().Location()).Format("2006-01-02 15:04:05.000000")
 }
 
 func testCompareMaterializedViewPrivilegeSkeleton(t *testing.T) {
@@ -225,6 +229,37 @@ func testCompareMaterializedViewSummaryAndOutput(t *testing.T) {
 			"2 20 1 mview_vacuum",
 			"3 30 1 mview_excessive",
 		))
+}
+
+func testCompareMaterializedViewSnapshotRestored(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_compare_restore (a int not null)")
+	tk.MustExec("insert into t_compare_restore values (1)")
+	tk.MustExec("create materialized view log on t_compare_restore (a)")
+	tk.MustExec("create materialized view mv_compare_restore (a, cnt) as select a, count(*) from t_compare_restore group by a")
+	ts := nextCompareTimestamp(t, tk)
+
+	compareSQL := fmt.Sprintf("compare materialized view mv_compare_restore as of timestamp '%s'", ts)
+	tk.MustQuery(compareSQL).Rows()
+
+	// SET updates the cached snapshot before checking the GC safe point.
+	mustSetMockGCSafePoint(t, tk, time.Now().Add(time.Hour))
+	require.ErrorContains(t, tk.QueryToErr(compareSQL), "snapshot is older than GC safe point")
+
+	// Hold each session until the end so we check distinct borrowers.
+	pool := dom.SysSessionPool()
+	for range 16 {
+		resource, err := pool.Get()
+		require.NoError(t, err)
+		t.Cleanup(func() { pool.Put(resource) })
+		vars := resource.(sessionctx.Context).GetSessionVars()
+		snapshot, _ := vars.GetSystemVar(vardef.TiDBSnapshot)
+		require.Empty(t, snapshot)
+		require.Zero(t, vars.SnapshotTS)
+		require.Nil(t, vars.SnapshotInfoschema)
+	}
 }
 
 func testCompareMaterializedViewStaleReadOnlyTransaction(t *testing.T) {

@@ -290,10 +290,25 @@ func TestDPJoinReorder(tt *testing.T) {
 			tk.MustQuery("EXPLAIN FORMAT='plan_tree' " + sql).Check(testkit.Rows(output[i].Plan...))
 
 			dpResult := testdata.ConvertRowsToStrings(tk.MustQuery(sql).Rows())
+			// Both algorithms share the final tree construction, so also check the expected rows.
+			require.Equalf(t, output[i].Result, dpResult, "unexpected result for case[%d]: %s", i, sql)
 			require.Equalf(t, greedyResults[i], dpResult,
 				"DP result differs from greedy baseline for case[%d]: %s", i, sql)
 		}
 	})
+}
+
+func TestIssue69986(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_opt_enable_advanced_join_reorder = 1")
+	tk.MustExec("create table t0(c0 int)")
+	tk.MustExec("create table t1(c0 int)")
+	tk.MustExec("create view v0 as select 1 as c0 from t0, t1")
+	for _, threshold := range []string{"0", "10"} {
+		tk.MustExec("set tidb_opt_join_reorder_threshold = " + threshold)
+		tk.MustQuery("select t0.c0 from v0, t1 left join t0 on t1.c0 = t0.c0").Check(testkit.Rows())
+	}
 }
 
 func TestOrderAwareJoinReorderPushSelection(tt *testing.T) {

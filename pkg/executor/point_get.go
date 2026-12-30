@@ -138,6 +138,7 @@ type PointGetExecutor struct {
 	snapshot         kv.Snapshot
 	done             bool
 	lock             bool
+	inShareMode      bool
 	lockWaitTime     int64
 	rowDecoder       *rowcodec.ChunkDecoder
 
@@ -212,10 +213,12 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	e.done = false
 	if e.tblInfo.TempTableType == model.TempTableNone {
 		e.lock = p.Lock
-		e.lockWaitTime = p.LockWaitTime
+		e.inShareMode = p.InShareMode
+		e.lockWaitTime = physicalop.ResolveLockWaitTime(p.LockWaitTime, e.Ctx().GetSessionVars().LockWaitTimeout)
 	} else {
 		// Temporary table should not do any lock operations
 		e.lock = false
+		e.inShareMode = false
 		e.lockWaitTime = 0
 	}
 	e.rowDecoder = decoder
@@ -700,7 +703,7 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 			return nil, err
 		}
 
-		lockCtx, err := newLockCtx(e.Ctx(), lockWaitTime, 1, false)
+		lockCtx, err := newSelectLockCtx(e.Ctx(), lockWaitTime, 1, e.inShareMode)
 		if err != nil {
 			return nil, err
 		}
@@ -710,9 +713,10 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		lockCtx.IterateValuesNotLocked(func(k, v []byte) {
-			seVars.TxnCtx.SetPessimisticLockCache(k, v)
-		})
+		// An RC miss has no lock to keep the cached absence valid in the next statement.
+		if v, ok := lockCtx.Values[string(key)]; ok && !v.AlreadyLocked && (!lockOnlyIfExists || v.Exists) {
+			seVars.TxnCtx.SetPessimisticLockCache(key, v.Value)
+		}
 		if len(e.handleVal) > 0 {
 			seVars.TxnCtx.SetPessimisticLockCache(e.idxKey, e.handleVal)
 		}

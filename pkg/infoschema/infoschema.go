@@ -111,6 +111,10 @@ type infoSchemaMisc struct {
 	resourceGroupMutex sync.RWMutex
 	resourceGroupMap   map[string]*model.ResourceGroupInfo
 
+	// affinityTableGroupMap stores all affinity table groups by lower-case name.
+	// It is only written while building the schema.
+	affinityTableGroupMap map[string]*model.AffinityTableGroupInfo
+
 	// temporaryTables stores the temporary table ids
 	temporaryTableIDs map[int64]struct{}
 }
@@ -225,6 +229,8 @@ func newInfoSchema(r autoid.Requirement, factory func() (pools.Resource, error))
 			policyMap:        map[string]*model.PolicyInfo{},
 			resourceGroupMap: map[string]*model.ResourceGroupInfo{},
 			ruleBundleMap:    map[int64]*placement.Bundle{},
+
+			affinityTableGroupMap: map[string]*model.AffinityTableGroupInfo{},
 		},
 		schemaMap:                   map[string]*schemaTables{},
 		schemaID2Name:               map[int64]string{},
@@ -730,6 +736,19 @@ func (is *infoSchemaMisc) AllPlacementBundles() []*placement.Bundle {
 		bundles = append(bundles, bundle)
 	}
 	return bundles
+}
+
+// AffinityTableGroupByName is used to find the affinity table group. The group
+// may be in a non-public state.
+func (is *infoSchemaMisc) AffinityTableGroupByName(name ast.CIStr) (*model.AffinityTableGroupInfo, bool) {
+	group, ok := is.affinityTableGroupMap[name.L]
+	return group, ok
+}
+
+// AllAffinityTableGroups returns all affinity table groups, including those in
+// a non-public state.
+func (is *infoSchemaMisc) AllAffinityTableGroups() []*model.AffinityTableGroupInfo {
+	return slices.Collect(maps.Values(is.affinityTableGroupMap))
 }
 
 func (is *infoSchemaMisc) setResourceGroup(resourceGroup *model.ResourceGroupInfo) {

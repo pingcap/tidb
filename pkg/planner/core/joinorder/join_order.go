@@ -23,7 +23,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cockroachdb/errors"
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -965,13 +965,9 @@ func buildBushyTreeFromDP(ctx base.PlanContext, detector *ConflictDetector, leav
 	return makeBushyTree(ctx, detector, forest, vertexHints, false)
 }
 
-// makeJoinWithDetector is for the final bushy-tree stitching stage.
-//
-// We keep it separate from checkConnectionAndMakeJoin() because that helper is
-// designed for search-time candidate enumeration, where nil means "skip this
-// candidate". Here we are no longer searching: we must connect the remaining
-// groups deterministically, preferring real edges and otherwise creating an
-// explicit cartesian edge through ConflictDetector.
+// makeJoinWithDetector joins two fragments during final bushy-tree construction.
+// It returns (nil, nil) if no edge connects them and the detector cannot add
+// a cartesian edge. The caller must abandon this candidate in that case.
 func makeJoinWithDetector(detector *ConflictDetector, left, right *Node, vertexHints map[int]*JoinMethodHint) (*Node, error) {
 	checkResult, err := detector.CheckConnection(left, right)
 	if err != nil {
@@ -980,7 +976,7 @@ func makeJoinWithDetector(detector *ConflictDetector, left, right *Node, vertexH
 	if !checkResult.Connected() {
 		checkResult = detector.TryCreateCartesianCheckResult(left, right)
 		if checkResult == nil {
-			return nil, errors.New("failed to construct bushy tree: no valid join edge found")
+			return nil, nil
 		}
 	}
 
@@ -988,21 +984,11 @@ func makeJoinWithDetector(detector *ConflictDetector, left, right *Node, vertexH
 }
 
 // makeBushyTree connects the remaining nodes into a bushy tree.
-//
-// `fastPath` controls how each pairwise merge is performed:
-//   - true: build a pure cartesian join directly with newCartesianJoin(),
-//     without consulting the ConflictDetector. In this mode, only Node.p is
-//     valid; the other fields are not initialized. This should be used only
-//     in the final step of bushy-tree construction.
-//   - false: use makeJoinWithDetector(), which prefers a real edge selected
-//     through the ConflictDetector and falls back to an explicit cartesian
-//     edge only if no real edge exists. This path returns a fully initialized
-//     *Node.
-//
-// NOTE: The `true` branch currently serves only the greedy algorithm's final
-// stitching step, where the caller reads only root.p. It does not populate
-// metadata such as usedEdges. If future callers need bitSet/cumCost/usedEdges,
-// this branch must be extended to build a fully initialized Node.
+// With fastPath enabled, it builds cartesian joins directly and only Node.p
+// is valid. Otherwise it uses the detector and preserves the node metadata.
+// If a pair cannot be legally joined, it returns (nil, nil) so the caller
+// can try another candidate or fall back to the original join order.
+// Errors from checking or building a join are propagated.
 func makeBushyTree(ctx base.PlanContext, detector *ConflictDetector, cartesianNodes []*Node, vertexHints map[int]*JoinMethodHint, fastPath bool) (*Node, error) {
 	var iterNodes []*Node
 	var err error
@@ -1022,6 +1008,9 @@ func makeBushyTree(ctx base.PlanContext, detector *ConflictDetector, cartesianNo
 			}
 			if err != nil {
 				return nil, err
+			}
+			if newJoin == nil {
+				return nil, nil
 			}
 			iterNodes = append(iterNodes, newJoin)
 		}
