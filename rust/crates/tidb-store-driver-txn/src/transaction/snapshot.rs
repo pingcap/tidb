@@ -431,8 +431,12 @@ fn point_get_at<S: PdClient>(
     snapshot.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
     if let Some(name) = resource_group_name {
         snapshot.set_resource_group_name(name);
+        // Match TikvTxn::set_resource_group_name: forget the statement's
+        // interceptor but keep the caller's context and deadline.
+        calls.set(call);
+    } else {
+        calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, options.rpc_interceptor.clone()));
     }
-    calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, options.rpc_interceptor.clone()));
     apply_statement_kv_context(&snapshot, options.kv_context.as_ref());
     let before = stats.rpc_count(tikv_client::CmdType::Get);
     let span = tidb_tracing::current_span();
@@ -771,6 +775,14 @@ mod store_snapshot_tests {
         assert_eq!(new.value.as_deref(), Some(&b"v1"[..]));
         assert!(via_txn.lock().unwrap().is_empty());
         assert!(direct.lock().unwrap().is_empty());
+
+        // A caller's own interceptor is independent of the statement option.
+        let caller = Arc::new(Mutex::new(Vec::new()));
+        let ctx = tidb_kv::rpc::with_rpc_interceptor(&call(), options(&caller).rpc_interceptor);
+        let read = direct_get(&store, u64::MAX, &options(&direct), Some("rg_opener"), b"k", &ctx).unwrap();
+        assert_eq!(read, old);
+        assert_eq!(caller.lock().unwrap().len(), 1);
+        assert!(direct.lock().unwrap().is_empty());
     }
 
     /// A max-TS read of `k` that meets a secondary lock of an abandoned
@@ -864,13 +876,15 @@ mod store_snapshot_tests {
             tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         cancel.cancel();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let error = direct_get(&store, u64::MAX, &options(&seen), None, b"k", &cancelled)
-            .unwrap_err()
-            .to_string();
         let old_error = read_through_a_transaction_with_call(&store, &options(&seen), &cancelled)
             .unwrap_err()
             .to_string();
-        assert_eq!(error, old_error);
+        for group in [None, Some("rg_opener")] {
+            let error = direct_get(&store, u64::MAX, &options(&seen), group, b"k", &cancelled)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, old_error);
+        }
         assert!(seen.lock().unwrap().is_empty());
     }
 
