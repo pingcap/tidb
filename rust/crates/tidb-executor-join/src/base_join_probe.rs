@@ -28,7 +28,7 @@
 //! ## What is reused rather than restated
 //!
 //! * [`crate::join_row_table`]: row layout, null map, key bytes, chain links
-//!   ([`RowLayoutMeta`], [`crate::join_row_table::get_next_row_address`]).
+//!   ([`JoinTableMeta`], [`crate::join_row_table::get_next_row_address`]).
 //! * [`crate::hash_table_v2`]: sub-tables, bucket lookup, row iteration
 //!   ([`HashTableV2`], [`RowIter`], [`crate::hash_table_v2::row_address_of`]).
 //! * [`crate::join_table_meta`]: [`KeyMode`] -- Go declares `keyMode` twice,
@@ -71,9 +71,9 @@ use tidb_sqlkiller::SqlKiller;
 
 use crate::hash_table_v2::{BuildRowLocation, HashTableV2, RowIter};
 use crate::join_row_table::{
-    RowLayoutMeta, SIZE_OF_ELEMENT_SIZE, SIZE_OF_NEXT_PTR,
-};
-use crate::join_table_meta::KeyMode;
+    SIZE_OF_ELEMENT_SIZE, SIZE_OF_NEXT_PTR,
+    };
+use crate::join_table_meta::{JoinTableMeta, KeyMode};
 use crate::row_table_builder::generate_partition_index;
 use crate::tagged_ptr::TagPtrHelper;
 
@@ -443,12 +443,8 @@ pub struct ProbeContext<'a> {
     pub spill: Option<&'a crate::hash_join_spill_helper::HashJoinSpillHelper>,
     /// Go `hashTableContext.hashTable`.
     pub hash_table: &'a HashTableV2,
-    /// Go `hashTableMeta`, row-layout half.
-    pub meta: &'a RowLayoutMeta,
-    /// Go `hashTableMeta.columnCountNeededForOtherCondition`.
-    pub column_count_needed_for_other_condition: usize,
-    /// Go `hashTableMeta.totalColumnNumber`.
-    pub total_column_number: usize,
+    /// Go `hashTableMeta`.
+    pub meta: &'a JoinTableMeta,
     /// Tag helper shared by every sub-table.
     pub tag_helper: TagPtrHelper,
     /// Go `partitionNumber`.
@@ -1297,8 +1293,8 @@ impl BaseJoinProbe {
 
     /// Go `joinTableMeta.advanceToRowData`: skip a row's header so that
     /// `build_row_offset` points at the first stored column.
-    fn advance_to_row_data(meta: &RowLayoutMeta, info: &mut MatchedRowInfo, row: &[u8]) {
-        info.build_row_offset = meta.row_data_offset(row);
+    fn advance_to_row_data(meta: &JoinTableMeta, info: &mut MatchedRowInfo, row: &[u8]) {
+        info.build_row_offset = meta.advance_to_row_data(row);
     }
 
     /// Go `appendBuildRowToChunk`: pick which used-column list and which
@@ -1388,7 +1384,7 @@ impl BaseJoinProbe {
         // for the other-condition scratch chunk.
         let mut columns_to_append = meta.row_columns_order.len();
         if for_other_condition {
-            columns_to_append = ctx.column_count_needed_for_other_condition;
+            columns_to_append = ctx.meta.column_count_needed_for_other_condition;
         }
 
         let last_column = meta.row_columns_order.len().min(columns_to_append);
@@ -1511,7 +1507,7 @@ impl BaseJoinProbe {
         } else if ctx.has_other_condition() {
             (
                 &ctx.r_used_in_other_condition,
-                ctx.total_column_number,
+                ctx.meta.total_column_number,
                 true,
             )
         } else {
@@ -1621,7 +1617,7 @@ impl BaseJoinProbe {
             if self.right_as_build_side {
                 (&ctx.l_used, 0, 0)
             } else {
-                (&ctx.r_used, ctx.l_used.len(), ctx.total_column_number)
+                (&ctx.r_used, ctx.l_used.len(), ctx.meta.total_column_number)
             };
 
         for (index, &col_index) in probe_used_columns.iter().enumerate() {
@@ -1667,7 +1663,7 @@ impl BaseJoinProbe {
 
         if has_remain_cols {
             self.next_cached_build_row_index = 0;
-            let column_count = ctx.column_count_needed_for_other_condition;
+            let column_count = ctx.meta.column_count_needed_for_other_condition;
             for index in 0..self.selected.len() {
                 if self.selected[index] {
                     let info = self.row_index_infos[index];
@@ -1707,7 +1703,7 @@ pub fn is_key_matched(
     key_mode: KeyMode,
     serialized_key: &[u8],
     row: &[u8],
-    meta: &RowLayoutMeta,
+    meta: &JoinTableMeta,
 ) -> bool {
     debug_assert_eq!(
         key_mode, meta.key_mode,
@@ -1732,7 +1728,7 @@ pub fn is_key_matched(
 pub fn is_key_matched_mode<const INTEGER_KEY: bool, const VARIABLE_KEY: bool>(
     serialized_key: &[u8],
     row: &[u8],
-    meta: &RowLayoutMeta,
+    meta: &JoinTableMeta,
 ) -> bool {
     let start = SIZE_OF_NEXT_PTR + meta.null_map_length;
     if INTEGER_KEY {
@@ -1745,7 +1741,7 @@ pub fn is_key_matched_mode<const INTEGER_KEY: bool, const VARIABLE_KEY: bool>(
         let data = start + SIZE_OF_ELEMENT_SIZE;
         serialized_key == &row[data..data + length]
     } else {
-        serialized_key == &row[start..start + meta.join_keys_length]
+        serialized_key == &row[start..start + meta.join_keys_length as usize]
     }
 }
 

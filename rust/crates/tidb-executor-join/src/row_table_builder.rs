@@ -58,8 +58,9 @@ use tidb_memory::Tracker;
 use tidb_sqlkiller::SqlKiller;
 
 use crate::base_join_probe::check_sql_killer;
+use crate::join_table_meta::JoinTableMeta;
 use crate::join_row_table::{
-    RowLayoutMeta, RowTableSegment, FAKE_ADDR_PLACE_HOLDER, FAKE_ADDR_PLACE_HOLDER_LEN,
+    RowTableSegment, FAKE_ADDR_PLACE_HOLDER, FAKE_ADDR_PLACE_HOLDER_LEN,
     SIZE_OF_ELEMENT_SIZE,
 };
 
@@ -141,7 +142,7 @@ pub type BuildFilter = Arc<crate::base_join_probe::JoinFilter<'static>>;
 /// Everything outside the builder that one `processOneChunk` call reads.
 pub struct BuildContext<'a> {
     /// Row layout the emitted bytes must follow.
-    pub meta: &'a RowLayoutMeta,
+    pub meta: &'a JoinTableMeta,
     /// Partition geometry for this join.
     pub partition: PartitionInfo,
     /// Serializer for join keys.
@@ -163,7 +164,7 @@ impl<'a> BuildContext<'a> {
     /// Creates a context with an empty memory tracker and no filter.
     #[must_use]
     pub fn new(
-        meta: &'a RowLayoutMeta,
+        meta: &'a JoinTableMeta,
         partition: PartitionInfo,
         key_serializer: &'a JoinKeyColumns,
     ) -> Self {
@@ -362,7 +363,7 @@ impl RowTableBuilder {
     }
 
     /// `checkMaxElementSize`.
-    fn check_max_element_size(&self, chunk: &Chunk, meta: &RowLayoutMeta) -> Option<usize> {
+    fn check_max_element_size(&self, chunk: &Chunk, meta: &JoinTableMeta) -> Option<usize> {
         self.build_key_index
             .iter()
             .chain(meta.row_columns_order.iter())
@@ -554,7 +555,7 @@ impl RowTableBuilder {
     /// `calculateSerializedKeyAndKeyLength`.
     fn calculate_serialized_key_and_key_length(
         &self,
-        meta: &RowLayoutMeta,
+        meta: &JoinTableMeta,
         has_valid_key: bool,
         logical_row_index: usize,
     ) -> i64 {
@@ -576,7 +577,7 @@ impl RowTableBuilder {
     /// `fillSerializedKeyAndKeyLengthIfNeeded`.
     fn fill_serialized_key_and_key_length_if_needed(
         &self,
-        meta: &RowLayoutMeta,
+        meta: &JoinTableMeta,
         has_valid_key: bool,
         logical_row_index: usize,
         segment: &mut RowTableSegment,
@@ -744,7 +745,7 @@ fn fill_next_row_ptr(segment: &mut RowTableSegment) -> usize {
 /// `fillNullMap`: writes one bit per stored column, MSB first inside a byte.
 /// `cells` holds the stored columns in `meta.row_columns_order`.
 fn fill_null_map(
-    meta: &RowLayoutMeta,
+    meta: &JoinTableMeta,
     cells: &[RawCells<'_>],
     physical_row: usize,
     segment: &mut RowTableSegment,
@@ -770,7 +771,7 @@ fn fill_null_map(
 /// `fillRowData`: fixed columns raw, variable columns length-prefixed.
 /// `cells` holds the stored columns in `meta.row_columns_order`.
 fn fill_row_data(
-    meta: &RowLayoutMeta,
+    meta: &JoinTableMeta,
     cells: &[RawCells<'_>],
     physical_row: usize,
     segment: &mut RowTableSegment,
@@ -793,7 +794,7 @@ fn fill_row_data(
 
 /// `calculateRowDataLength`.
 fn calculate_row_data_length(
-    meta: &RowLayoutMeta,
+    meta: &JoinTableMeta,
     cells: &[RawCells<'_>],
     physical_row: usize,
 ) -> i64 {

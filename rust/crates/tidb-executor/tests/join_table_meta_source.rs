@@ -14,21 +14,36 @@
 
 //! Source-backed tests for hash-join row metadata decisions.
 
-use tidb_executor_join::join_table_meta::{ColumnType, JoinTableMeta, KeyMode};
+use tidb_charset::Collation;
 use tidb_codec::SerializeMode;
+use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_executor_join::join_table_meta::{new_table_meta, KeyMode};
 
-fn meta(
-    keys: &[usize],
-    build: &[ColumnType],
-    build_keys: &[ColumnType],
-    probe_keys: &[ColumnType],
-    other: Option<&[usize]>,
-    output: Option<&[usize]>,
-    used_flag: bool,
-) -> JoinTableMeta {
-    JoinTableMeta::new(
-        keys, build, build_keys, probe_keys, other, output, used_flag,
-    )
+macro_rules! types {
+    ($($name:ident: $field:expr,)*) => {
+        $(fn $name() -> FieldType { $field })*
+    };
+}
+
+// Go's `types.NewFieldType` locals of `join_table_meta_test.go`.
+types! {
+    null_tp: FieldType::new(FieldTypeCode::Null),
+    tiny_tp: FieldType::new(FieldTypeCode::Tiny),
+    int_tp: FieldType::new(FieldTypeCode::LongLong),
+    uint_tp: int_tp().with_flags(FieldTypeFlags::UNSIGNED),
+    year_tp: FieldType::new(FieldTypeCode::Year),
+    duration_tp: FieldType::new(FieldTypeCode::Duration),
+    date_tp: FieldType::new(FieldTypeCode::Datetime),
+    float_tp: FieldType::new(FieldTypeCode::Float),
+    double_tp: FieldType::new(FieldTypeCode::Double),
+    binary_string_tp: FieldType::new(FieldTypeCode::Blob).with_collation(Collation::Binary),
+    string_tp: FieldType::new(FieldTypeCode::VarString).with_collation(Collation::Utf8Mb4GeneralCi),
+    decimal_tp: FieldType::new(FieldTypeCode::NewDecimal),
+    enum_with_int_flag: enum_tp().with_flags(FieldTypeFlags::ENUM_SET_AS_INT),
+    enum_tp: FieldType::new(FieldTypeCode::Enum),
+    set_tp: FieldType::new(FieldTypeCode::Set),
+    json_tp: FieldType::new(FieldTypeCode::Json),
+    bit_tp: FieldType::new(FieldTypeCode::Bit),
 }
 
 #[test]
@@ -37,127 +52,127 @@ fn test_join_table_meta_key_mode_source() {
     let cases = [
         (
             vec![0],
-            vec![ColumnType::Null],
-            vec![ColumnType::Null],
-            vec![ColumnType::BinaryString],
+            vec![null_tp()],
+            vec![null_tp()],
+            vec![binary_string_tp()],
             KeyMode::VariableSerializedKey,
         ),
         (
             vec![0],
-            vec![ColumnType::Int],
-            vec![ColumnType::Int],
-            vec![ColumnType::Int],
+            vec![int_tp()],
+            vec![int_tp()],
+            vec![int_tp()],
             KeyMode::OneInt64,
         ),
         (
             vec![0],
-            vec![ColumnType::Year],
-            vec![ColumnType::Year],
-            vec![ColumnType::Year],
+            vec![year_tp()],
+            vec![year_tp()],
+            vec![year_tp()],
             KeyMode::OneInt64,
         ),
         (
             vec![0],
-            vec![ColumnType::Duration],
-            vec![ColumnType::Duration],
-            vec![ColumnType::Duration],
+            vec![duration_tp()],
+            vec![duration_tp()],
+            vec![duration_tp()],
             KeyMode::OneInt64,
         ),
         (
             vec![0],
-            vec![ColumnType::Bit],
-            vec![ColumnType::Bit],
-            vec![ColumnType::Bit],
+            vec![bit_tp()],
+            vec![bit_tp()],
+            vec![bit_tp()],
             KeyMode::OneInt64,
         ),
         (
             vec![0],
-            vec![ColumnType::DateTime],
-            vec![ColumnType::DateTime],
-            vec![ColumnType::DateTime],
+            vec![date_tp()],
+            vec![date_tp()],
+            vec![date_tp()],
             KeyMode::OneInt64,
         ),
         (
             vec![0],
-            vec![ColumnType::EnumInt],
-            vec![ColumnType::EnumInt],
-            vec![ColumnType::EnumInt],
+            vec![enum_with_int_flag()],
+            vec![enum_with_int_flag()],
+            vec![enum_with_int_flag()],
             KeyMode::OneInt64,
         ),
         (
             vec![0],
-            vec![ColumnType::Int],
-            vec![ColumnType::Int],
-            vec![ColumnType::UnsignedInt],
+            vec![int_tp()],
+            vec![int_tp()],
+            vec![uint_tp()],
             KeyMode::FixedSerializedKey,
         ),
         (
             vec![0],
-            vec![ColumnType::UnsignedInt],
-            vec![ColumnType::UnsignedInt],
-            vec![ColumnType::Int],
+            vec![uint_tp()],
+            vec![uint_tp()],
+            vec![int_tp()],
             KeyMode::FixedSerializedKey,
         ),
         (
             vec![0],
-            vec![ColumnType::Float],
-            vec![ColumnType::Float],
-            vec![ColumnType::Float],
+            vec![float_tp()],
+            vec![float_tp()],
+            vec![float_tp()],
             KeyMode::FixedSerializedKey,
         ),
         (
             vec![0, 1],
-            vec![ColumnType::DateTime, ColumnType::Int],
-            vec![ColumnType::DateTime, ColumnType::Int],
-            vec![ColumnType::DateTime, ColumnType::Int],
+            vec![date_tp(), int_tp()],
+            vec![date_tp(), int_tp()],
+            vec![date_tp(), int_tp()],
             KeyMode::FixedSerializedKey,
         ),
         (
             vec![0],
-            vec![ColumnType::Decimal],
-            vec![ColumnType::Decimal],
-            vec![ColumnType::Decimal],
+            vec![decimal_tp()],
+            vec![decimal_tp()],
+            vec![decimal_tp()],
             KeyMode::VariableSerializedKey,
         ),
         (
             vec![0],
-            vec![ColumnType::String],
-            vec![ColumnType::String],
-            vec![ColumnType::String],
+            vec![string_tp()],
+            vec![string_tp()],
+            vec![string_tp()],
             KeyMode::VariableSerializedKey,
         ),
         (
             vec![0],
-            vec![ColumnType::Enum],
-            vec![ColumnType::Enum],
-            vec![ColumnType::Enum],
+            vec![enum_tp()],
+            vec![enum_tp()],
+            vec![enum_tp()],
             KeyMode::VariableSerializedKey,
         ),
         (
             vec![0],
-            vec![ColumnType::Set],
-            vec![ColumnType::Set],
-            vec![ColumnType::Set],
+            vec![set_tp()],
+            vec![set_tp()],
+            vec![set_tp()],
             KeyMode::VariableSerializedKey,
         ),
         (
             vec![0],
-            vec![ColumnType::Json],
-            vec![ColumnType::Json],
-            vec![ColumnType::Json],
+            vec![json_tp()],
+            vec![json_tp()],
+            vec![json_tp()],
             KeyMode::VariableSerializedKey,
         ),
         (
             vec![0, 1],
-            vec![ColumnType::Int, ColumnType::String],
-            vec![ColumnType::Int, ColumnType::String],
-            vec![ColumnType::Int, ColumnType::String],
+            vec![int_tp(), string_tp()],
+            vec![int_tp(), string_tp()],
+            vec![int_tp(), string_tp()],
             KeyMode::VariableSerializedKey,
         ),
     ];
     for (keys, build, build_keys, probe_keys, expected) in cases {
         assert_eq!(
-            meta(
+            new_table_meta(
                 &keys,
                 &build,
                 &build_keys,
@@ -176,33 +191,36 @@ fn test_join_table_meta_key_mode_source() {
 fn test_join_table_meta_key_inlined_and_fixed_source() {
     // Source: pkg/executor/join/join_table_meta_test.go:89-159 (TestJoinTableMetaKeyInlinedAndFixed).
     let cases = [
-        (ColumnType::Null, false, false, -1),
-        (ColumnType::Int, true, true, 8),
-        (ColumnType::UnsignedInt, true, true, 8),
-        (ColumnType::Year, true, true, 8),
-        (ColumnType::Duration, true, true, 8),
-        (ColumnType::BinaryString, true, false, -1),
-        (ColumnType::Bit, false, true, 8),
-        (ColumnType::DateTime, false, true, 8),
-        (ColumnType::EnumInt, false, true, 8),
-        (ColumnType::Float, false, true, 8),
-        (ColumnType::Decimal, false, false, -1),
-        (ColumnType::Enum, false, false, -1),
-        (ColumnType::Set, false, false, -1),
-        (ColumnType::String, false, false, -1),
-        (ColumnType::Json, false, false, -1),
+        (null_tp(), false, false, -1),
+        (tiny_tp(), true, true, 8),
+        (int_tp(), true, true, 8),
+        (uint_tp(), true, true, 8),
+        (year_tp(), true, true, 8),
+        (duration_tp(), true, true, 8),
+        (binary_string_tp(), true, false, -1),
+        (bit_tp(), false, true, 8),
+        (date_tp(), false, true, 8),
+        (enum_with_int_flag(), false, true, 8),
+        (float_tp(), false, true, 8),
+        (double_tp(), false, true, 8),
+        (decimal_tp(), false, false, -1),
+        (enum_tp(), false, false, -1),
+        (set_tp(), false, false, -1),
+        (string_tp(), false, false, -1),
+        (json_tp(), false, false, -1),
     ];
-    for (kind, inlined, fixed, length) in cases {
-        let result = meta(&[0], &[kind], &[kind], &[kind], None, Some(&[]), false);
+    for (field, inlined, fixed, length) in cases {
+        let field = [field];
+        let result = new_table_meta(&[0], &field, &field, &field, None, Some(&[]), false);
         assert_eq!(result.is_join_keys_inlined, inlined);
         assert_eq!(result.is_join_keys_fixed_length, fixed);
         assert_eq!(result.join_keys_length, length);
     }
-    let mixed = meta(
+    let mixed = new_table_meta(
         &[0],
-        &[ColumnType::Int],
-        &[ColumnType::Int],
-        &[ColumnType::UnsignedInt],
+        &[int_tp()],
+        &[int_tp()],
+        &[uint_tp()],
         None,
         Some(&[]),
         false,
@@ -214,11 +232,11 @@ fn test_join_table_meta_key_inlined_and_fixed_source() {
 #[test]
 fn test_read_null_map_thread_safe_source() {
     // Source: pkg/executor/join/join_table_meta_test.go:161-173 (TestReadNullMapThreadSafe).
-    let with_flag = meta(
+    let with_flag = new_table_meta(
         &[0],
-        &[ColumnType::Int],
-        &[ColumnType::Int],
-        &[ColumnType::Int],
+        &[int_tp()],
+        &[int_tp()],
+        &[int_tp()],
         None,
         Some(&[]),
         true,
@@ -226,11 +244,11 @@ fn test_read_null_map_thread_safe_source() {
     for index in 0..100 {
         assert_eq!(with_flag.is_read_null_map_thread_safe(index), index >= 31);
     }
-    let without_flag = meta(
+    let without_flag = new_table_meta(
         &[0],
-        &[ColumnType::Int],
-        &[ColumnType::Int],
-        &[ColumnType::Int],
+        &[int_tp()],
+        &[int_tp()],
+        &[int_tp()],
         None,
         Some(&[]),
         false,
@@ -245,41 +263,41 @@ fn test_join_table_meta_serialized_mode_source() {
     // Source: pkg/executor/join/join_table_meta_test.go:175-225 (TestJoinTableMetaSerializedMode).
     let cases = [
         (
-            vec![ColumnType::Decimal, ColumnType::Int],
-            vec![ColumnType::Decimal, ColumnType::Int],
+            vec![decimal_tp(), int_tp()],
+            vec![decimal_tp(), int_tp()],
             vec![SerializeMode::Normal, SerializeMode::Normal],
         ),
         (
-            vec![ColumnType::UnsignedInt, ColumnType::Int],
-            vec![ColumnType::Int, ColumnType::Int],
+            vec![uint_tp(), int_tp()],
+            vec![int_tp(), int_tp()],
             vec![SerializeMode::NeedSignFlag, SerializeMode::Normal],
         ),
         (
-            vec![ColumnType::Int],
-            vec![ColumnType::UnsignedInt],
+            vec![int_tp()],
+            vec![uint_tp()],
             vec![SerializeMode::NeedSignFlag],
         ),
         (
-            vec![ColumnType::Int, ColumnType::BinaryString],
-            vec![ColumnType::Int, ColumnType::BinaryString],
+            vec![int_tp(), binary_string_tp()],
+            vec![int_tp(), binary_string_tp()],
             vec![SerializeMode::Normal, SerializeMode::KeepVarColumnLength],
         ),
         (
-            vec![ColumnType::BinaryString],
-            vec![ColumnType::BinaryString],
+            vec![binary_string_tp()],
+            vec![binary_string_tp()],
             vec![SerializeMode::KeepVarColumnLength],
         ),
         (
-            vec![ColumnType::String, ColumnType::BinaryString],
-            vec![ColumnType::String, ColumnType::BinaryString],
+            vec![string_tp(), binary_string_tp()],
+            vec![string_tp(), binary_string_tp()],
             vec![
                 SerializeMode::KeepVarColumnLength,
                 SerializeMode::KeepVarColumnLength,
             ],
         ),
         (
-            vec![ColumnType::String, ColumnType::Decimal],
-            vec![ColumnType::String, ColumnType::Decimal],
+            vec![string_tp(), decimal_tp()],
+            vec![string_tp(), decimal_tp()],
             vec![
                 SerializeMode::KeepVarColumnLength,
                 SerializeMode::KeepVarColumnLength,
@@ -287,28 +305,28 @@ fn test_join_table_meta_serialized_mode_source() {
         ),
         (
             vec![
-                ColumnType::Set,
-                ColumnType::Json,
-                ColumnType::Decimal,
-                ColumnType::Enum,
+                set_tp(),
+                json_tp(),
+                decimal_tp(),
+                enum_tp(),
             ],
             vec![
-                ColumnType::Set,
-                ColumnType::Json,
-                ColumnType::Decimal,
-                ColumnType::Enum,
+                set_tp(),
+                json_tp(),
+                decimal_tp(),
+                enum_tp(),
             ],
             vec![SerializeMode::KeepVarColumnLength; 4],
         ),
         (
-            vec![ColumnType::EnumInt, ColumnType::Enum],
-            vec![ColumnType::EnumInt, ColumnType::Enum],
+            vec![enum_with_int_flag(), enum_tp()],
+            vec![enum_with_int_flag(), enum_tp()],
             vec![SerializeMode::Normal, SerializeMode::Normal],
         ),
     ];
     for (build_keys, probe_keys, expected) in cases {
         let keys: Vec<usize> = (0..build_keys.len()).collect();
-        let result = meta(
+        let result = new_table_meta(
             &keys,
             &build_keys,
             &build_keys,
@@ -319,11 +337,11 @@ fn test_join_table_meta_serialized_mode_source() {
         );
         assert_eq!(result.serialize_modes, expected);
     }
-    let mixed = meta(
+    let mixed = new_table_meta(
         &[0, 1],
-        &[ColumnType::Int, ColumnType::BinaryString],
-        &[ColumnType::Int, ColumnType::BinaryString],
-        &[ColumnType::UnsignedInt, ColumnType::BinaryString],
+        &[int_tp(), binary_string_tp()],
+        &[int_tp(), binary_string_tp()],
+        &[uint_tp(), binary_string_tp()],
         None,
         Some(&[]),
         false,
@@ -337,11 +355,11 @@ fn test_join_table_meta_serialized_mode_source() {
 #[test]
 fn test_join_table_meta_row_columns_order_source() {
     // Source: pkg/executor/join/join_table_meta_test.go:227-272 (TestJoinTableMetaRowColumnsOrder).
-    let result = meta(
+    let result = new_table_meta(
         &[2],
-        &[ColumnType::Int, ColumnType::Int, ColumnType::Int],
-        &[ColumnType::Int],
-        &[ColumnType::Int],
+        &[int_tp(), int_tp(), int_tp()],
+        &[int_tp()],
+        &[int_tp()],
         None,
         Some(&[0, 1, 2]),
         false,
@@ -350,11 +368,11 @@ fn test_join_table_meta_row_columns_order_source() {
     // setupColumnOrder tests len(columnsUsedByOtherCondition), not nil.
     // An allocated empty list must not advance late reconstruction past keys.
     for other in [None, Some(&[][..])] {
-        let result = meta(
+        let result = new_table_meta(
             &[2],
-            &[ColumnType::Int; 3],
-            &[ColumnType::Int],
-            &[ColumnType::Int],
+            &vec![int_tp(); 3],
+            &[int_tp()],
+            &[int_tp()],
             other,
             Some(&[0, 1, 2]),
             false,
@@ -363,33 +381,33 @@ fn test_join_table_meta_row_columns_order_source() {
         assert_eq!(result.column_count_needed_for_other_condition, 0);
     }
 
-    let result = meta(
+    let result = new_table_meta(
         &[0],
         &[
-            ColumnType::String,
-            ColumnType::String,
-            ColumnType::DateTime,
-            ColumnType::Decimal,
+            string_tp(),
+            string_tp(),
+            date_tp(),
+            decimal_tp(),
         ],
-        &[ColumnType::String],
-        &[ColumnType::String],
+        &[string_tp()],
+        &[string_tp()],
         Some(&[3, 2]),
         Some(&[]),
         false,
     );
     assert_eq!(result.row_columns_order, [3, 2]);
 
-    let result = meta(
+    let result = new_table_meta(
         &[0],
         &[
-            ColumnType::String,
-            ColumnType::String,
-            ColumnType::DateTime,
-            ColumnType::Decimal,
-            ColumnType::Int,
+            string_tp(),
+            string_tp(),
+            date_tp(),
+            decimal_tp(),
+            int_tp(),
         ],
-        &[ColumnType::String],
-        &[ColumnType::String],
+        &[string_tp()],
+        &[string_tp()],
         None,
         Some(&[4, 1, 0, 2, 3]),
         false,
@@ -401,35 +419,35 @@ fn test_join_table_meta_row_columns_order_source() {
 fn test_join_table_meta_null_map_length_source() {
     // Source: pkg/executor/join/join_table_meta_test.go:274-327 (TestJoinTableMetaNullMapLength).
     let cases = [
-        (vec![ColumnType::Int], false, Some(&[][..]), 1),
-        (vec![ColumnType::Int; 9], false, None, 2),
-        (vec![ColumnType::String], false, Some(&[][..]), 0),
-        (vec![ColumnType::Int], true, None, 4),
+        (vec![int_tp()], false, Some(&[][..]), 1),
+        (vec![int_tp(); 9], false, None, 2),
+        (vec![string_tp()], false, Some(&[][..]), 0),
+        (vec![int_tp()], true, None, 4),
         (
-            vec![ColumnType::String, ColumnType::Int],
+            vec![string_tp(), int_tp()],
             true,
             Some(&[1][..]),
             4,
         ),
         (
-            vec![ColumnType::String, ColumnType::Int],
+            vec![string_tp(), int_tp()],
             true,
             Some(&[0][..]),
             4,
         ),
         (
-            vec![ColumnType::String, ColumnType::String],
+            vec![string_tp(), string_tp()],
             true,
             Some(&[][..]),
             4,
         ),
     ];
     for (build, used_flag, output, expected) in cases {
-        let result = meta(
+        let result = new_table_meta(
             &[0],
             &build,
-            &[build[0]],
-            &[build[0]],
+            &build[..1],
+            &build[..1],
             None,
             output,
             used_flag,

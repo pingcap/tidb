@@ -33,8 +33,8 @@ use tidb_executor_join::base_join_probe::{
     MatchedRowInfo, OffsetAndLength, ProbeContext, ProbeError, RowBytesMap, BATCH_BUILD_ROW_SIZE,
 };
 use tidb_executor_join::hash_table_v2::HashTableV2;
-use tidb_executor_join::join_row_table::{RowLayoutMeta, RowTable, RowTableSegment, SIZE_OF_NEXT_PTR};
-use tidb_executor_join::join_table_meta::KeyMode;
+use tidb_executor_join::join_row_table::{RowTable, RowTableSegment, SIZE_OF_NEXT_PTR};
+use tidb_executor_join::join_table_meta::{new_table_meta, JoinTableMeta, KeyMode};
 use tidb_executor_join::row_table_builder::{fnv64, BuildContext, PartitionInfo, RowTableBuilder};
 use tidb_executor_join::tagged_ptr::TagPtrHelper;
 use tidb_planner_core_base::JoinType;
@@ -48,23 +48,18 @@ fn int_fields(width: usize) -> Vec<FieldType> {
 }
 
 /// A row layout with one inlined fixed-width integer key and no null map.
-fn one_int_key_layout() -> RowLayoutMeta {
-    RowLayoutMeta {
+fn one_int_key_layout() -> JoinTableMeta {
+    let key = [FieldType::new(FieldTypeCode::LongLong)];
+    JoinTableMeta {
         null_map_length: 0,
-        col_offset_in_null_map: 0,
-        row_columns_order: vec![0],
-        columns_size: vec![Some(8)],
-        is_join_keys_inlined: true,
-        is_join_keys_fixed_length: true,
-        join_keys_length: 8,
-        fake_key_byte: vec![0_u8; 8],
-        key_mode: KeyMode::OneInt64,
+        row_data_offset: Some(SIZE_OF_NEXT_PTR),
+        ..new_table_meta(&[0], &key, &key, &key, None, Some(&[0]), false)
     }
 }
 
 /// Builds a single-partition row table over `keys`, plus the tag width every
 /// segment agrees on.
-fn build_side(keys: &[i64], layout: &RowLayoutMeta) -> (RowTable, u8) {
+fn build_side(keys: &[i64], layout: &JoinTableMeta) -> (RowTable, u8) {
     let partition = PartitionInfo::new(1);
     let mut builder = RowTableBuilder::new(
         vec![0],
@@ -100,7 +95,7 @@ fn build_side(keys: &[i64], layout: &RowLayoutMeta) -> (RowTable, u8) {
 
 struct Fixture {
     hash_table: HashTableV2,
-    layout: RowLayoutMeta,
+    layout: JoinTableMeta,
     tag_helper: TagPtrHelper,
 }
 
@@ -127,8 +122,6 @@ fn context<'a>(fixture: &'a Fixture, right_as_build_side: bool) -> ProbeContext<
         spill: None,
         hash_table: &fixture.hash_table,
         meta: &fixture.layout,
-        column_count_needed_for_other_condition: 0,
-        total_column_number: 1,
         tag_helper: fixture.tag_helper,
         partition_number: 1,
         partition_mask_offset: 64,
@@ -167,18 +160,8 @@ fn row_with_key(mode: KeyMode, key: &[u8]) -> Vec<u8> {
     row
 }
 
-fn layout_for(mode: KeyMode, key_length: usize) -> RowLayoutMeta {
-    RowLayoutMeta {
-        null_map_length: 0,
-        col_offset_in_null_map: 0,
-        row_columns_order: Vec::new(),
-        columns_size: Vec::new(),
-        is_join_keys_inlined: true,
-        is_join_keys_fixed_length: mode != KeyMode::VariableSerializedKey,
-        join_keys_length: key_length,
-        fake_key_byte: Vec::new(),
-        key_mode: mode,
-    }
+fn layout_for(mode: KeyMode, key_length: usize) -> JoinTableMeta {
+    JoinTableMeta { key_mode: mode, join_keys_length: key_length as isize, ..one_int_key_layout() }
 }
 
 #[test]

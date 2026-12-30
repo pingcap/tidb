@@ -46,8 +46,8 @@ use tidb_executor_join::hash_table_v2::{
     get_hash_table_memory_usage, next_power_of_two, row_address_of, HashTableV2, SubTable,
     MINIMAL_HASH_TABLE_LEN, TAGGED_POINTER_LEN,
 };
-use tidb_executor_join::join_row_table::{get_next_row_address, RowLayoutMeta, RowTable, RowTableSegment};
-use tidb_executor_join::join_table_meta::{ColumnType, JoinTableMeta};
+use tidb_executor_join::join_row_table::{get_next_row_address, RowTable, RowTableSegment};
+use tidb_executor_join::join_table_meta::new_table_meta;
 use tidb_executor_join::row_table_builder::{BuildContext, PartitionInfo, RowTableBuilder};
 use tidb_executor_join::tagged_ptr::TagPtrHelper;
 
@@ -102,8 +102,8 @@ fn create_mock_row_table(
 /// in one partition, converted through the row-table builder.
 fn create_row_table(rows: usize) -> (RowTable, u8) {
     let build_key_index = vec![0_usize];
-    let build_types = [ColumnType::Int];
-    let meta = JoinTableMeta::new(
+    let build_types = [FieldType::new(FieldTypeCode::LongLong)];
+    let layout = new_table_meta(
         &build_key_index,
         &build_types,
         &build_types,
@@ -112,8 +112,6 @@ fn create_row_table(rows: usize) -> (RowTable, u8) {
         Some(&[]),
         false,
     );
-    // The single integer key is inlined, so it is the one saved column.
-    let layout = RowLayoutMeta::from_join_table_meta(&meta, vec![Some(8)]);
     let partition = PartitionInfo::new(1);
     // The key column is not null, so the builder keeps every row.
     let mut builder = RowTableBuilder::new(

@@ -32,11 +32,13 @@
 //!   target.
 
 use tidb_executor_join::join_row_table::{
-    initialize_bit_masks, RowLayoutMeta, RowTable, RowTableSegment, BIT_MASK_IN_UINT32,
+    initialize_bit_masks, RowTable, RowTableSegment, BIT_MASK_IN_UINT32,
     FAKE_ADDR_PLACE_HOLDER_LEN, SIZE_OF_ELEMENT_SIZE, SIZE_OF_NEXT_PTR, SIZE_OF_UINTPTR,
     SIZE_OF_UNSAFE_POINTER, USED_FLAG_MASK,
 };
-use tidb_executor_join::join_table_meta::KeyMode;
+use tidb_charset::Collation;
+use tidb_datatype::{FieldType, FieldTypeCode};
+use tidb_executor_join::join_table_meta::{new_table_meta, KeyMode};
 use tidb_executor_join::tagged_ptr::TagPtrHelper;
 
 #[test]
@@ -148,17 +150,13 @@ fn next_row_pointer_round_trips_through_the_row_prefix() {
 fn row_layout_reads_null_map_and_key_bytes() {
     // Source: pkg/executor/join/join_table_meta.go:69-107 (row readers) over
     // the layout `pkg/executor/join/join_row_table.go:79-105` documents.
-    let meta = RowLayoutMeta {
-        null_map_length: 4,
-        col_offset_in_null_map: 1,
-        row_columns_order: vec![0, 1],
-        columns_size: vec![Some(8), None],
-        is_join_keys_inlined: false,
-        is_join_keys_fixed_length: false,
-        join_keys_length: 0,
-        fake_key_byte: Vec::new(),
-        key_mode: KeyMode::VariableSerializedKey,
-    };
+    let blob = FieldType::new(FieldTypeCode::Blob).with_collation(Collation::Utf8Mb4GeneralCi);
+    let build_types = [FieldType::new(FieldTypeCode::LongLong), blob];
+    let key_types = &build_types[1..];
+    let meta = new_table_meta(&[1], &build_types, key_types, key_types, None, None, true);
+    assert_eq!((meta.key_mode, meta.null_map_length), (KeyMode::VariableSerializedKey, 4));
+    assert_eq!(meta.row_columns_order, [0, 1]);
+    assert_eq!(meta.columns_size, [Some(8), None]);
     let mut row = vec![0_u8; SIZE_OF_NEXT_PTR];
     // Null map: used flag set (bit 0) and build column 1 null (bit 2).
     row.extend_from_slice(&[0b1010_0000, 0, 0, 0]);
@@ -170,15 +168,8 @@ fn row_layout_reads_null_map_and_key_bytes() {
 
     assert_eq!(meta.get_serialized_key_length(&row), 3);
     assert_eq!(meta.get_key_bytes(&row), b"key");
-    assert!(meta.is_used_flag_set(&row));
+    assert!(meta.is_current_row_used(&row));
     assert!(!meta.is_column_null(&row, 0));
     assert!(meta.is_column_null(&row, 1));
-    let columns = meta.read_row_columns(&row);
-    assert_eq!(columns.len(), 2);
-    assert_eq!(columns[0].column_index, 0);
-    assert!(!columns[0].is_null);
-    assert_eq!(columns[0].bytes, 7_i64.to_le_bytes());
-    assert_eq!(columns[1].column_index, 1);
-    assert!(columns[1].is_null);
-    assert_eq!(columns[1].bytes, b"ab");
+    assert_eq!(&row[meta.advance_to_row_data(&row)..][..8], 7_i64.to_le_bytes());
 }
