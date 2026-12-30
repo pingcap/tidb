@@ -3944,6 +3944,17 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 			return nil, err
 		}
 		b.ctx.GetSessionVars().StmtCtx.AppendNote(err)
+<<<<<<< HEAD
+=======
+	// TODO: replace this case when ADMIN REPAIR AFFINITY TABLE GROUP is implemented as a synchronous admin command.
+	case *ast.RepairAffinityTableGroupStmt:
+		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("ADMIN REPAIR AFFINITY TABLE GROUP")
+	case *ast.AlterRangeStmt:
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or PLACEMENT_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"PLACEMENT_ADMIN"}, false, err)
+	case *ast.DropStatsStmt:
+		b.requireInsertAndSelectPriv(raw.Tables)
+>>>>>>> 620225d6a1f (planner: check PLACEMENT_ADMIN privilege for ALTER RANGE (#75543))
 	}
 	return p, nil
 }
