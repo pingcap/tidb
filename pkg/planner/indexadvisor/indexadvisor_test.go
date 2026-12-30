@@ -234,6 +234,11 @@ func TestIndexAdvisorExistingIndex(t *testing.T) {
 	check(nil, t, tk, "", "select * from t where a=1; select * from t where a=1 and b=1")
 	check(nil, t, tk, "test.t.c",
 		"select * from t where a=1; select * from t where a=1 and b=1; select * from t where c=1")
+
+	// An existing index on a column prefix doesn't replace the index on the full column.
+	tk.MustExec(`create table t1 (a varchar(64), b text, index a_prefix(a(1)), index b_prefix(b(1)))`)
+	check(nil, t, tk, "test.t1.a", "select a from t1 where a='x'")
+	check(nil, t, tk, "", "select b from t1 where b='x'")
 }
 
 func TestIndexAdvisorTPCC(t *testing.T) {
