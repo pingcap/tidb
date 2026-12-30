@@ -20,7 +20,9 @@ use super::config::{
     DEFAULT_GROUP_CLEANUP_INTERVAL, DEFAULT_GROUP_STATE_UPDATE_INTERVAL, DEFAULT_RU_VERSION,
     DEFAULT_TARGET_PERIOD,
 };
-use super::context::{CancelFunc, Context, ContextError};
+use crate::async_util::Cancellation;
+use crate::context::Context;
+use gostd::context::CtxError;
 use super::group_controller::{new_group_cost_controller, GroupCostController};
 use super::limiter::NotifyMsg;
 use super::model::{
@@ -218,7 +220,7 @@ pub struct ResourceGroupsController {
     pub(crate) ru_config: ArcSwap<RUConfig>,
     pub(crate) keyspace_id: u32,
 
-    loop_ctx: Mutex<Option<(Context, CancelFunc)>>,
+    loop_cancel: Mutex<Option<Cancellation>>,
 
 
     /// Signals that a resource group is low on tokens.
@@ -372,7 +374,7 @@ impl ResourceGroupsController {
             groups_generation: std::sync::atomic::AtomicU64::new(1),
             ru_config: ArcSwap::new(ru_config),
             keyspace_id,
-            loop_ctx: Mutex::new(None),
+            loop_cancel: Mutex::new(None),
             low_token_notify_chan,
             token_response_chan,
             token_bucket_update_chan,
@@ -436,8 +438,9 @@ impl ResourceGroupsController {
         let Some(receivers) = lock(&self.receivers).take() else {
             return;
         };
-        let (loop_ctx, cancel) = Context::with_cancel(&Context::background());
-        *lock(&self.loop_ctx) = Some((loop_ctx.clone(), cancel));
+        let cancel = Cancellation::default();
+        let loop_ctx = Context::background().with_cancellation(cancel.clone());
+        *lock(&self.loop_cancel) = Some(cancel);
         let this = self.clone();
         let handle = crate::go::spawn_background(async move { this.main_loop(loop_ctx, receivers).await });
         if let Ok(mut wg) = self.wg.try_lock() {
@@ -744,9 +747,7 @@ impl ResourceGroupsController {
 
     /// Stops the controller's main loop and waits for it to exit.
     pub async fn stop(&self) -> crate::Result<()> {
-        let cancel = lock(&self.loop_ctx)
-            .as_ref()
-            .map(|(_, cancel)| cancel.clone());
+        let cancel = lock(&self.loop_cancel).clone();
         let Some(cancel) = cancel else {
             return Err(crate::Error::StringError(
                 "resource groups controller does not start".to_owned(),
@@ -1161,7 +1162,7 @@ impl ResourceGroupsController {
             );
             let result = tokio::select! {
                 result = provider.acquire_token_buckets(req) => result,
-                _ = ctx.done() => Err(crate::Error::from(ctx.err().unwrap_or(ContextError::Canceled))),
+                _ = ctx.done() => Err(ctx.err().unwrap_or(crate::Error::ContextCanceled)),
             };
             let latency = now.elapsed();
             let metrics = super::metrics::global_metrics();
@@ -1218,7 +1219,7 @@ impl ResourceGroupsController {
         let gc = self
             .try_get_resource_group_controller(resource_group_name, true)
             .await?;
-        gc.on_request_wait_impl(&Context::current(), info).await
+        gc.on_request_wait_impl(&Context::from_scopes(), info).await
     }
 
     /// Consumes tokens after receiving a response.
@@ -1248,7 +1249,7 @@ impl ResourceGroupsController {
             log::warn!(name:% = resource_group_name; "[resource group controller] resource group name does not exist");
             return Ok((Consumption::default(), Duration::ZERO));
         };
-        gc.on_response_wait_impl(&Context::current(), req, resp)
+        gc.on_response_wait_impl(&Context::from_scopes(), req, resp)
             .await
     }
 
@@ -1491,11 +1492,14 @@ fn is_context_canceled(error: &(dyn StdError + 'static)) -> bool {
     matches!(
         error.downcast_ref::<crate::Error>(),
         Some(crate::Error::ContextCanceled)
-    ) || error.downcast_ref::<ContextError>() == Some(&ContextError::Canceled)
+    ) || error.downcast_ref::<CtxError>() == Some(&CtxError::Canceled)
 }
 
 fn is_context_deadline_exceeded(error: &(dyn StdError + 'static)) -> bool {
-    error.downcast_ref::<ContextError>() == Some(&ContextError::DeadlineExceeded)
+    matches!(
+        error.downcast_ref::<crate::Error>(),
+        Some(crate::Error::ContextDeadlineExceeded)
+    ) || error.downcast_ref::<CtxError>() == Some(&CtxError::DeadlineExceeded)
 }
 
 /// Go `status.Code`: the gRPC code of the first status in the chain, or
@@ -1520,7 +1524,7 @@ pub(crate) fn normalize_get_resource_group_error(error: crate::Error) -> crate::
         return crate::Error::ContextCanceled;
     }
     if chain_any(&error, is_context_deadline_exceeded) {
-        return ContextError::DeadlineExceeded.into();
+        return crate::Error::ContextDeadlineExceeded;
     }
     error
 }

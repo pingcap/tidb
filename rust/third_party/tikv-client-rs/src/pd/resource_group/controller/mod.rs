@@ -19,13 +19,12 @@
 //!
 //! - **Go `context.Context` parameters** of `NewResourceGroupController`,
 //!   `Start`, `OnRequestWait`, `OnResponseWait`, `IsBackgroundRequest` and of
-//!   the `ResourceGroupProvider` methods are not taken. A caller cancels by
-//!   dropping the future (a pending token reservation is returned to its
-//!   limiter, as Go's context cancellation does) and stops the main loop
-//!   with `stop`. Consequently a caller deadline never bounds a token
-//!   reservation: `LTBMaxWaitDuration` always does. The exported limiter API
-//!   (`Limiter::reserve`, `wait_reservations`) keeps its [`Context`]
-//!   parameter, whose deadline and cancellation behave as in Go.
+//!   the `ResourceGroupProvider` methods are not taken. `on_request_wait` and
+//!   `on_response_wait` read the scopes their request runs in
+//!   ([`crate::context::Context::from_scopes`]): its deadline bounds a token
+//!   reservation and its cancellation ends the wait, as in Go. Dropping the
+//!   future returns a pending reservation to its limiter, and `stop` ends
+//!   the main loop.
 //! - **`OnRequestWait` / `OnResponseWait` error results** carry no wait
 //!   duration: Go returns the time already waited next to the error, which
 //!   every client-go caller discards.
@@ -49,7 +48,6 @@
 //!   `UnmarshalText` directly because no TOML decoder is a dependency.
 
 mod config;
-mod context;
 mod global_controller;
 mod group_controller;
 mod limiter;
@@ -64,7 +62,6 @@ pub use self::config::{
     Config, LocalBucketConfig, RUConfig, RUVersion, RUVersionPolicy, RequestUnitConfig,
     TokenRPCParams, DEFAULT_RU_VERSION, RU_VERSION_V1, RU_VERSION_V2,
 };
-pub use self::context::{CancelFunc, Context, ContextError};
 pub use self::global_controller::{
     enable_single_group_by_keyspace, new_resource_group_controller,
     new_resource_group_not_exist_err, with_degraded_mode_wait_duration, with_degraded_ru_settings,

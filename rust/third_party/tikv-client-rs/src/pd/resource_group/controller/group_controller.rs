@@ -22,7 +22,7 @@ use super::config::{
     DEFAULT_TARGET_PERIOD, EXTENDED_REPORTING_PERIOD_FACTOR, MOVING_AVG_FACTOR, NOTIFY_FRACTION,
     TOKEN_RESERVE_FRACTION,
 };
-use super::context::Context;
+use crate::context::Context;
 use super::global_controller::{
     enable_controller_trace_log, log_controller_trace, SelectType, BIG_REQUEST_THRESHOLD,
     NEED_TOKENS_AMPLIFICATION, TRICKLE_RESERVE_DURATION,
@@ -810,8 +810,8 @@ impl GroupCostController {
             tokio::select! {
                 _ = ctx.done() => {
                     *wait_duration += wait_start.elapsed();
-                    let error = ctx.err().unwrap_or(super::context::ContextError::Canceled);
-                    return (d, Err(error.into()));
+                    let error = ctx.err().unwrap_or(crate::Error::ContextCanceled);
+                    return (d, Err(error));
                 }
                 _ = reconfigured_ch.cancelled() => {}
                 _ = crate::go::transport::sleep(self.main_cfg.wait_retry_interval) => {}

@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use prometheus::Counter;
 use tokio::sync::mpsc;
 
-use super::context::{Context, ContextError};
+use crate::context::Context;
+use gostd::context::CtxError;
 use super::global_controller::log_controller_trace;
 use super::util::{duration_nanos, format_go_duration};
 use crate::async_util::Cancellation;
@@ -225,7 +226,7 @@ impl Limiter {
         now: Instant,
         n: f64,
     ) -> Reservation {
-        if let Some(error) = ctx.err() {
+        if let Some(error) = ctx.ctx_err() {
             return Reservation {
                 err: Some(error),
                 ..Reservation::default()
@@ -495,7 +496,7 @@ pub struct Reservation {
     /// The fill rate at reservation time; it can change later.
     pub(crate) fill_rate: FillRate,
     pub(crate) remaining_tokens: f64,
-    pub(crate) err: Option<ContextError>,
+    pub(crate) err: Option<CtxError>,
 }
 
 impl Reservation {
@@ -659,8 +660,8 @@ pub async fn wait_reservations(
             // The context was cancelled before we could proceed. Cancelling
             // the reservations may let other events proceed sooner.
             guard.cancel();
-            let error = ctx.err().unwrap_or(ContextError::Canceled);
-            (Duration::ZERO, Err(error.into()))
+            let error = ctx.err().unwrap_or(crate::Error::ContextCanceled);
+            (Duration::ZERO, Err(error))
         }
     }
 }

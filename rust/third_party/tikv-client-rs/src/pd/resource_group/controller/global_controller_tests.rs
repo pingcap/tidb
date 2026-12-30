@@ -12,7 +12,8 @@ use serial_test::serial;
 use tokio::sync::mpsc;
 
 use super::config::{default_config, default_ru_config, BaseConfig, Config, RUVersionPolicy};
-use super::context::{Context, ContextError};
+use crate::context::Context;
+use gostd::context::CtxError;
 use super::global_controller::{
     new_resource_group_controller, with_degraded_ru_settings, ResourceControlCreateOption,
     ResourceGroupRuntimeState, ResourceGroupsController, DEFAULT_RESOURCE_GROUP_NAME,
@@ -386,7 +387,7 @@ async fn source_go_resource_group_controller_global_controller_test_TestGetResou
     mock_provider.on_get_resource_group_once("test-group", || {
         Err(wrap_get_resource_group_err(
             "test-group",
-            Arc::new(ContextError::Canceled),
+            Arc::new(CtxError::Canceled),
         ))
     });
 
@@ -412,25 +413,24 @@ async fn source_go_resource_group_controller_global_controller_test_TestGetResou
     )
     .await;
 
-    mock_provider.on_get_resource_group_once("test-group", || {
-        Err(wrap_get_resource_group_err(
-            "test-group",
-            Arc::new(ContextError::DeadlineExceeded),
-        ))
-    });
+    // Go's sentinel, and the client's own form of it.
+    let causes: [Arc<dyn std::error::Error + Send + Sync>; 2] = [
+        Arc::new(CtxError::DeadlineExceeded),
+        Arc::new(crate::Error::ContextDeadlineExceeded),
+    ];
+    for (calls, cause) in (1..).zip(causes) {
+        mock_provider.on_get_resource_group_once("test-group", move || {
+            Err(wrap_get_resource_group_err("test-group", cause.clone()))
+        });
 
-    let error = controller
-        .try_get_resource_group_controller("test-group", false)
-        .await
-        .err()
-        .unwrap();
-    assert!(matches!(
-        &error,
-        crate::Error::GrpcAPI(status)
-            if status.code() == tonic::Code::DeadlineExceeded
-                && status.message() == "context deadline exceeded"
-    ));
-    assert_eq!(mock_provider.get_resource_group_calls(), 1);
+        let error = controller
+            .try_get_resource_group_controller("test-group", false)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, crate::Error::ContextDeadlineExceeded), "{error:?}");
+        assert_eq!(mock_provider.get_resource_group_calls(), calls);
+    }
 }
 
 #[tokio::test]
