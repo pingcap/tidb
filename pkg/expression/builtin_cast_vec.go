@@ -1782,10 +1782,10 @@ func (b *builtinCastStringAsTimeSig) vecEvalTime(ctx EvalContext, input *chunk.C
 		if result.IsNull(i) {
 			continue
 		}
-		tm, err := types.ParseTime(tc, buf.GetString(i), b.tp.GetType(), fsp)
+		tm, err := types.ParseTimeWithString(tc, types.HackedStr(buf.GetString(i)), b.tp.GetType(), fsp)
 		if err != nil {
 			if errors.Is(err, strconv.ErrSyntax) || errors.Is(err, strconv.ErrRange) {
-				err = types.ErrIncorrectDatetimeValue.GenWithStackByArgs(buf.GetString(i))
+				err = types.ErrIncorrectDatetimeValue.GenWithStackByArgs(strings.Clone(buf.GetString(i)))
 			}
 			if err = handleInvalidTimeError(ctx, err); err != nil {
 				return err

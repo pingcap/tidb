@@ -977,7 +977,7 @@ func parseDatetime(ctx Context, str String, fsp int, isFloat bool) (Time, error)
 	rawStr := str.String()
 	seps, fracStr, hasTZ, tzSign, tzHour, tzSep, tzMinute, truncatedOrIncorrect := splitDateTime(rawStr)
 	if truncatedOrIncorrect {
-		ctx.AppendWarning(ErrTruncatedWrongVal.FastGenByArgs("datetime", str))
+		ctx.AppendWarning(ErrTruncatedWrongVal.FastGenByArgs("datetime", strings.Clone(str.String())))
 	}
 	/*
 		if we have timezone parsed, there are the following cases to be considered, however some of them are wrongly parsed, and we should consider absorb them back to seps.
@@ -1053,19 +1053,19 @@ func parseDatetime(ctx Context, str String, fsp int, isFloat bool) (Time, error)
 	}
 	switch len(seps) {
 	case 0:
-		return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, str))
+		return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, strings.Clone(str.String())))
 	case 1:
 		l := len(seps[0])
 		// Values specified as numbers
 		if isFloat {
 			numOfTime, err := StrToInt(ctx, seps[0], false)
 			if err != nil {
-				return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, str))
+				return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, strings.Clone(str.String())))
 			}
 
 			dateTime, err := ParseDatetimeFromNum(ctx, numOfTime)
 			if err != nil {
-				return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, str))
+				return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, strings.Clone(str.String())))
 			}
 
 			year, month, day, hour, minute, second =
@@ -1109,7 +1109,7 @@ func parseDatetime(ctx Context, str String, fsp int, isFloat bool) (Time, error)
 			_, err = fmt.Sscanf(seps[0], "%2d%2d%2d", &year, &month, &day)
 			year = adjustYear(year)
 		default:
-			return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(TimeStr, str))
+			return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(TimeStr, strings.Clone(str.String())))
 		}
 		if l == 5 || l == 6 || l == 8 {
 			// YYMMDD or YYYYMMDD
@@ -1140,11 +1140,11 @@ func parseDatetime(ctx Context, str String, fsp int, isFloat bool) (Time, error)
 			truncatedOrIncorrect = err != nil
 		}
 		if truncatedOrIncorrect {
-			ctx.AppendWarning(ErrTruncatedWrongVal.FastGenByArgs("datetime", str))
+			ctx.AppendWarning(ErrTruncatedWrongVal.FastGenByArgs("datetime", strings.Clone(str.String())))
 			err = nil
 		}
 	case 2:
-		return ZeroDatetime, errors.Trace(ErrWrongValue.FastGenByArgs(DateTimeStr, str))
+		return ZeroDatetime, errors.Trace(ErrWrongValue.FastGenByArgs(DateTimeStr, strings.Clone(str.String())))
 	case 3:
 		// YYYY-MM-DD
 		err = scanTimeArgs(seps, &year, &month, &day)
@@ -1163,13 +1163,13 @@ func parseDatetime(ctx Context, str String, fsp int, isFloat bool) (Time, error)
 		// For case like `2020-05-28 23:59:59 00:00:00`, the seps should be > 6, the reluctant parts should be truncated.
 		seps = seps[:6]
 		// YYYY-MM-DD HH-MM-SS
-		ctx.AppendWarning(ErrTruncatedWrongVal.FastGenByArgs("datetime", str))
+		ctx.AppendWarning(ErrTruncatedWrongVal.FastGenByArgs("datetime", strings.Clone(str.String())))
 		err = scanTimeArgs(seps, &year, &month, &day, &hour, &minute, &second)
 		hhmmss = true
 	}
 	if err != nil {
 		if err == io.EOF {
-			return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, str))
+			return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, strings.Clone(str.String())))
 		}
 		return ZeroDatetime, errors.Trace(err)
 	}
@@ -1197,7 +1197,7 @@ func parseDatetime(ctx Context, str String, fsp int, isFloat bool) (Time, error)
 
 	tmp, ok := FromDateChecked(year, month, day, hour, minute, second, microsecond)
 	if !ok {
-		return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, str))
+		return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, strings.Clone(str.String())))
 	}
 	if overflow {
 		// Convert to Go time and add 1 second, to handle input like 2017-01-05 08:40:59.575601
@@ -1210,7 +1210,7 @@ func parseDatetime(ctx Context, str String, fsp int, isFloat bool) (Time, error)
 	if hasTZ {
 		// without hhmmss, timezone is also meaningless
 		if !hhmmss {
-			return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStack(DateTimeStr, str))
+			return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStack(DateTimeStr, strings.Clone(str.String())))
 		}
 		if len(tzHour) != 0 {
 			deltaHour = int((tzHour[0]-'0')*10 + (tzHour[1] - '0'))
@@ -1220,7 +1220,7 @@ func parseDatetime(ctx Context, str String, fsp int, isFloat bool) (Time, error)
 		}
 		// allowed delta range is [-14:00, 14:00], and we will intentionally reject -00:00
 		if deltaHour > 14 || deltaMinute > 59 || (deltaHour == 14 && deltaMinute != 0) || (tzSign == "-" && deltaHour == 0 && deltaMinute == 0) {
-			return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, str))
+			return ZeroDatetime, errors.Trace(ErrWrongValue.GenWithStackByArgs(DateTimeStr, strings.Clone(str.String())))
 		}
 		// by default, if the temporal string literal does not contain timezone information, it will be in the timezone
 		// specified by the time_zone system variable. However, if the timezone is specified in the string literal, we
@@ -1742,7 +1742,7 @@ func matchDuration(str string, fsp int) (Duration, bool, error) {
 	}
 
 	if len(str) == 0 {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	negative, rest := isNegativeDuration(str)
@@ -1759,13 +1759,13 @@ func matchDuration(str string, fsp int) (Duration, bool, error) {
 	} else if hms, remain, err := matchHHMMSSCompact(rest); err == nil {
 		rest, hhmmss = remain, hms
 	} else {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	rest = parser.Space0(rest)
 	overflow, frac, rest, err := matchFrac(rest, fsp)
 	if err != nil || (len(rest) > 0 && charsLen >= 12) {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	if overflow {
@@ -1774,7 +1774,7 @@ func matchDuration(str string, fsp int) (Duration, bool, error) {
 	}
 
 	if !checkHHMMSS(hhmmss) {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	if hhmmss[0] > TimeMaxHour {
@@ -1784,7 +1784,7 @@ func matchDuration(str string, fsp int) (Duration, bool, error) {
 		} else {
 			t = MaxTime
 		}
-		return Duration{t, fsp}, false, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return Duration{t, fsp}, false, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	d := gotime.Duration(hhmmss[0]*3600+hhmmss[1]*60+hhmmss[2])*gotime.Second + gotime.Duration(frac)*gotime.Microsecond //nolint:durationcheck
@@ -1793,7 +1793,7 @@ func matchDuration(str string, fsp int) (Duration, bool, error) {
 	}
 	d, err = TruncateOverflowMySQLTime(d)
 	if err == nil && len(rest) > 0 {
-		return Duration{d, fsp}, false, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return Duration{d, fsp}, false, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 	return Duration{d, fsp}, false, errors.Trace(err)
 }
@@ -1844,17 +1844,17 @@ func ParseDuration(ctx Context, str string, fsp int) (Duration, bool, error) {
 		return d, isNull, nil
 	}
 	if !canFallbackToDateTime(rest) {
-		return d, isNull, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return d, isNull, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	datetime, err := ParseDatetime(ctx, rest)
 	if err != nil {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	d, err = datetime.ConvertToDuration()
 	if err != nil {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	d, err = d.RoundFrac(fsp, ctx.Location())
