@@ -755,6 +755,52 @@ SELECT * FROM cte`,
 			errorMsg:    "ORDER BY / LIMIT in recursive query block",
 		},
 		{
+			name: "Recursive CTE with set operation LIMIT - should fail",
+			sql: `
+WITH RECURSIVE cte AS (
+  SELECT a FROM t WHERE a = 1
+  UNION ALL
+  (SELECT cte.a + 1 AS a FROM cte WHERE cte.a < 3 UNION ALL SELECT cte.a + 10 FROM cte WHERE cte.a < 3 LIMIT 1)
+)
+SELECT * FROM cte`,
+			expectError: true,
+			errorMsg:    "ORDER BY / LIMIT in recursive query block",
+		},
+		{
+			name: "Recursive CTE with set operation ORDER BY - should fail",
+			sql: `
+WITH RECURSIVE cte AS (
+  SELECT a FROM t WHERE a = 1
+  UNION ALL
+  (SELECT cte.a + 1 AS a FROM cte WHERE cte.a < 3 UNION ALL SELECT cte.a + 10 FROM cte WHERE cte.a < 3 ORDER BY 1)
+)
+SELECT * FROM cte`,
+			expectError: true,
+			errorMsg:    "ORDER BY / LIMIT in recursive query block",
+		},
+		{
+			name: "Recursive CTE with set operation without ORDER BY/LIMIT - should work",
+			sql: `
+WITH RECURSIVE cte AS (
+  SELECT a FROM t WHERE a = 1
+  UNION ALL
+  (SELECT cte.a + 1 AS a FROM cte WHERE cte.a < 3 UNION ALL SELECT cte.a + 10 FROM cte WHERE cte.a < 3)
+)
+SELECT * FROM cte`,
+			expectError: false,
+		},
+		{
+			name: "Recursive CTE with set operation LIMIT in the seed part - should work",
+			sql: `
+WITH RECURSIVE cte AS (
+  (SELECT 1 AS a UNION ALL SELECT 2 ORDER BY 1 LIMIT 1)
+  UNION ALL
+  SELECT cte.a + 1 FROM cte WHERE cte.a < 3
+)
+SELECT * FROM cte`,
+			expectError: false,
+		},
+		{
 			name: "Recursive CTE with comma LATERAL and ORDER BY/LIMIT - should work",
 			sql: `
 WITH RECURSIVE hierarchy AS (
