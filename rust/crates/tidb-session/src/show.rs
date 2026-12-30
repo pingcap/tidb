@@ -259,12 +259,6 @@ impl tidb_executor::admin::AdminExec for Session {
         }
     }
 
-    fn all_ddl_jobs(
-        &mut self,
-    ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), DriverError> {
-        Session::all_ddl_jobs(self)
-    }
-
     fn set_compile_failed(&mut self) {
         Session::set_compile_failed(self);
     }

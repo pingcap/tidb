@@ -73,9 +73,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// Go `SQLBindExec.reloadBindings`: `BindingHandle().
     /// LoadFromStorageToCache(true, false)`.
     fn reload_bindings(&mut self) -> Result<(), DriverError>;
-    /// Go `DDLJobRetriever.initial`: the running jobs, then the meta
-    /// history newest first, read on a fresh system-session transaction.
-    fn all_ddl_jobs(&mut self) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), DriverError>;
     /// Resolves a written table path against the current database.
     fn split_table_path(
         &self,
@@ -340,12 +337,16 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 usize::try_from(offset.saturating_add(*count)).unwrap_or(usize::MAX)
             }
         };
-        let (running, history) = self.all_ddl_jobs()?;
+        let (running, history) = crate::ddl_jobs::ddl_jobs_with_filter(
+            self.ddl_job_history_store(),
+            &tidb_ddl::ddl_history::DdlJobsFilter::default(),
+            Some(history_limit),
+        )?;
         // Deduplicated by job id, running jobs first.
         let mut seen = std::collections::BTreeSet::new();
         let jobs = running
             .iter()
-            .chain(history.iter().take(history_limit))
+            .chain(&history)
             .filter(|job| seen.insert(job.id))
             .collect::<Vec<_>>();
         let text = |value: &str| Datum::Bytes(value.as_bytes().to_vec());
@@ -422,7 +423,11 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let plan_id = leaf.base.base.id();
             // Go `ShowDDLJobsExec.Next`: every running job, then at most
             // `job_number` history jobs.
-            let (running, history) = self.all_ddl_jobs()?;
+            let (running, history) = crate::ddl_jobs::ddl_jobs_with_filter(
+                self.ddl_job_history_store(),
+                &tidb_ddl::ddl_history::DdlJobsFilter::default(),
+                Some(job_number),
+            )?;
             // Go `ShowDDLJobsExec.Open`: names resolve through the
             // statement's InfoSchema (`DDLJobRetriever.is = e.is`), times
             // through the session's zone (`TZLoc`).
@@ -430,7 +435,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let rows = self.with_catalog_mut(|catalog| {
                 Ok(running
                     .iter()
-                    .chain(history.iter().take(job_number))
+                    .chain(&history)
                     .flat_map(|job| crate::ddl_jobs::ddl_job_rows(job, true, catalog, &tz))
                     .collect::<Vec<_>>())
             })?;

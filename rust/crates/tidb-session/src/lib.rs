@@ -1545,7 +1545,6 @@ pub mod testkit;
 pub mod bootstrap;
 mod classify;
 pub mod session_errors;
-mod ddl_jobs;
 pub mod ddl_service;
 pub mod domain_services;
 pub mod stored_state_service;

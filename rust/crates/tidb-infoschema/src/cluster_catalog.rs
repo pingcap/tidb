@@ -223,7 +223,7 @@ fn meta_reader<S: MetaSnapshot + ?Sized>(snapshot: &mut S) -> MetaReader<'_, S> 
 
 /// A meta reader's error: the snapshot's own when a read failed, else the
 /// decode failure the reader reported.
-fn reader_error<S: MetaSnapshot + ?Sized>(
+pub fn reader_error<S: MetaSnapshot + ?Sized>(
     reader: &MetaReader<'_, S>,
     error: tidb_meta::MetaError,
 ) -> ClusterCatalogError {

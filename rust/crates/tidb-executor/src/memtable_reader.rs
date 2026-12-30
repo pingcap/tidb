@@ -289,19 +289,6 @@ impl ViewerState {
         Ok((read.rows, read.warnings, read.stats))
     }
 
-    /// Go `DDLJobRetriever.initial`: the running jobs, then the meta history
-    /// newest first, read from the session's store as `filter` narrows them.
-    fn ddl_jobs_with_filter(
-        &self,
-        filter: &tidb_ddl::ddl_history::DdlJobsFilter,
-    ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), DriverError> {
-        self.ddl_job_history_store
-            .as_ref()
-            .ok_or_else(|| DriverError::unsupported("this session has no store to read DDL jobs from"))?
-            .ddl_jobs_with_filter(filter)
-            .map_err(|message| DriverError::unsupported(message))
-    }
-
     /// Go `stmtSummaryRetriever`: the statement summary tables for this
     /// viewer, or every user's rows for an `internal` reader.
     pub fn statement_summary_rows(
@@ -444,7 +431,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 ),
                 _ => tidb_ddl::ddl_history::DdlJobsFilter::default(),
             };
-            let (running, history) = self.viewer.ddl_jobs_with_filter(&filter)?;
+            let (running, history) = crate::ddl_jobs::ddl_jobs_with_filter(self.viewer.ddl_job_history_store.as_ref(), &filter, None)?;
             let jobs = running.into_iter().chain(history).collect::<Vec<_>>();
             return Ok(crate::infoschema_reader::ddl_jobs_rows(
                 &jobs,

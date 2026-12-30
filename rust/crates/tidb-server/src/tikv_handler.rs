@@ -151,25 +151,21 @@ impl FlashReplicaDeprecated {
             .ddl_job_history_store
             .get()
             .ok_or_else(|| "the DDL job history is unavailable".to_owned())?;
-        // Go `ddl.IterAllDDLJobs`: the running jobs, then the history.
-        let (running, history) = history.all_ddl_jobs()?;
-        for jobs in [running, history] {
+        history.iter_all_ddl_jobs(&mut |jobs| {
             match tidb_ddl::cluster_ddl::get_drop_or_truncate_table_info_from_jobs_by_store(
-                &jobs,
+                jobs,
                 gc_safe_point,
                 &get_table,
                 &mut handle_job_and_table_info,
                 &[],
             ) {
-                Ok(true) => break,
-                Ok(false) => {}
                 // The err indicate that current ddl job and remain DDL jobs
                 // was been deleted by GC, just ignore the error and return
                 // directly.
-                Err(error) if error.equal(&tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD) => break,
-                Err(error) => return Err(error.to_string()),
+                Err(error) if error.equal(&tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD) => Ok(true),
+                finish => finish.map_err(|error| error.to_string()),
             }
-        }
+        })?;
         Ok(replica_infos)
     }
 

@@ -2774,8 +2774,15 @@ mod schema_route_tests {
     struct RecordingHistory(tidb_goruntime::sync::Mutex<Vec<(i64, i32)>>);
 
     impl tidb_ddl::ddl_history::DdlJobHistoryStore for RecordingHistory {
-        fn all_ddl_jobs(&self) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String> {
+        fn ddl_jobs_with_filter(
+            &self,
+            _: &tidb_ddl::ddl_history::DdlJobsFilter,
+            _: Option<usize>,
+        ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String> {
             Ok((Vec::new(), Vec::new()))
+        }
+        fn iter_all_ddl_jobs(&self, _: &mut dyn FnMut(&[tidb_model::Job]) -> Result<bool, String>) -> Result<(), String> {
+            Ok(())
         }
         fn scan_history_ddl_jobs(&self, start_job_id: i64, limit: i32) -> Result<Vec<tidb_model::Job>, String> {
             self.0.lock().unwrap().push((start_job_id, limit));

@@ -17,9 +17,30 @@
 //! rows `ADMIN SHOW DDL JOBS` and `information_schema.DDL_JOBS` share.
 
 use tidb_datatype::{Datum, Time, TimeType};
+use tidb_driver_error::DriverError;
 use tidb_model::{ActionType, Job, JobState, SchemaState};
 
 use crate::SessionExtendedInfoSchema;
+
+/// Go `DDLJobRetriever.initial`: the running jobs, then the newest
+/// `max_num_jobs` of the meta history, or all, as `filter` narrows them.
+///
+/// They are read in a fresh transaction of a system session, so they are the
+/// latest ones whatever the statement reads at: the shared catalog, not this
+/// statement's transaction or `tidb_snapshot` image.
+///
+/// # Errors
+/// The session has no store, or its read failed.
+pub fn ddl_jobs_with_filter(
+    store: Option<&std::sync::Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>,
+    filter: &tidb_ddl::ddl_history::DdlJobsFilter,
+    max_num_jobs: Option<usize>,
+) -> Result<(Vec<Job>, Vec<Job>), DriverError> {
+    store
+        .ok_or_else(|| DriverError::unsupported("this session has no store to read DDL jobs from"))?
+        .ddl_jobs_with_filter(filter, max_num_jobs)
+        .map_err(DriverError::unsupported)
+}
 
 /// Go `ts2Time` over a TSO: its physical milliseconds in the session's zone
 /// (`DDLJobRetriever.TZLoc`).

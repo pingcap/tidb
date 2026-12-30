@@ -3512,6 +3512,39 @@ fn admin_show_ddl_jobs_keeps_its_warnings() {
     }
 }
 
+/// Go reads the DDL history newest first, a few jobs at a time, and only as far
+/// as the statement needs (`GetLastNHistoryDDLJobs`, `IterHistoryDDLJobs`): an
+/// entry none of them reaches, here the oldest, may be unreadable.
+#[test]
+fn the_ddl_history_is_read_only_as_far_as_needed() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = sql_kit::session(&stack, 2287);
+    for i in 0..tidb_ddl::ddl_history::DEF_NUM_HISTORY_JOBS {
+        sql_kit::exec_all(&mut tk, &[&format!("create table filler{i} (a int)")]);
+    }
+    sql_kit::exec_all(
+        &mut tk,
+        &[
+            "insert into mysql.tidb values ('tikv_gc_safe_point', '20060102-15:04:05 -0700', '') on duplicate key update variable_value = '20060102-15:04:05 -0700'",
+            "create table gone (a int)",
+            "drop table gone",
+            "create database gone_db",
+            "drop database gone_db",
+        ],
+    );
+    let mut transaction = stack.opener.begin().unwrap();
+    let oldest = tidb_kv::transaction::BufferMutation::set(tidb_meta::key::ddl_job_history_kv_key(0), b"no job".to_vec());
+    transaction.stage_mutations(vec![oldest.unwrap()]).unwrap();
+    transaction.commit(&tidb_gocontext::Context::background()).unwrap();
+
+    // The whole history holds the entry.
+    sql_kit::error(&mut tk, "select count(*) from information_schema.ddl_jobs");
+    assert_eq!(sql_kit::q(&mut tk, "admin show ddl jobs").len(), 10);
+    assert_eq!(sql_kit::q(&mut tk, "admin show ddl jobs 1").len(), 1);
+    assert_eq!(sql_kit::q(&mut tk, "admin show ddl job queries limit 2").len(), 2);
+    sql_kit::exec_all(&mut tk, &["flashback table gone", "flashback database gone_db"]);
+}
+
 /// Go `finishDDLJob` files every finished job in the meta `DDLJobHistory`
 /// hash, and `information_schema.DDL_JOBS` / `ADMIN SHOW DDL JOBS` read it
 /// (running jobs first): on the production node each direct DDL leaves one
@@ -7024,8 +7057,15 @@ fn related_table_ids_include_tables_planned_before_activation_like_go() {
 fn admin_show_ddl_reports_the_owner_and_running_jobs_like_go() {
     struct TwoJobs;
     impl tidb_ddl::ddl_history::DdlJobHistoryStore for TwoJobs {
-        fn all_ddl_jobs(&self) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String> {
+        fn ddl_jobs_with_filter(
+            &self,
+            _: &tidb_ddl::ddl_history::DdlJobsFilter,
+            _: Option<usize>,
+        ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String> {
             Ok((Vec::new(), Vec::new()))
+        }
+        fn iter_all_ddl_jobs(&self, _: &mut dyn FnMut(&[tidb_model::Job]) -> Result<bool, String>) -> Result<(), String> {
+            Ok(())
         }
         fn scan_history_ddl_jobs(&self, _: i64, _: i32) -> Result<Vec<tidb_model::Job>, String> {
             Ok(Vec::new())
