@@ -55,14 +55,20 @@ type DistributeTableExec struct {
 
 // Open implements the Executor Open interface.
 func (e *DistributeTableExec) Open(context.Context) error {
+	// A partition may be listed more than once, but it must be scheduled only once.
+	// Clone the names because they are shared with the statement, which may be executed again.
+	e.partitionNames = slices.Clone(e.partitionNames)
+	slices.SortStableFunc(e.partitionNames, func(i, j ast.CIStr) int {
+		return cmp.Compare(i.L, j.L)
+	})
+	e.partitionNames = slices.CompactFunc(e.partitionNames, func(i, j ast.CIStr) bool {
+		return i.L == j.L
+	})
 	ranges, err := e.getKeyRanges()
 	if err != nil {
 		return err
 	}
 	e.keyRanges = ranges
-	slices.SortFunc(e.partitionNames, func(i, j ast.CIStr) int {
-		return cmp.Compare(i.L, j.L)
-	})
 	return nil
 }
 

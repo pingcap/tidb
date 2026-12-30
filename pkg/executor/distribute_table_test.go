@@ -210,18 +210,24 @@ func TestDistributeTable(t *testing.T) {
 	// test for unordered partitions
 	tk.MustQuery(fmt.Sprintf("distribute table %s partition (p2,p1) rule='leader-scatter' engine='tikv'", table)).Check(testkit.Rows("3"))
 
+	// test for duplicate partitions, each partition is scheduled only once
+	tk.MustQuery(fmt.Sprintf("distribute table %s partition (p1,P1,p2) rule='leader-scatter' engine='tikv'", table)).Check(testkit.Rows("4"))
+	tk.MustExec(fmt.Sprintf("prepare stmt from \"distribute table %s partition (p2,p1,p2) rule='leader-scatter' engine='tikv'\"", table))
+	tk.MustQuery("execute stmt").Check(testkit.Rows("5"))
+	tk.MustQuery("execute stmt").Check(testkit.Rows("6"))
+
 	// test for timeout
 	partition = "partition(p0)"
 	config["alias"] = aliasPrefix + strings.Join([]string{database, table, partition}, ".")
 	config["timeout"] = "30m"
 	mockCreateSchedulerWithInput(table, config, []string{"p0"})
-	tk.MustQuery(fmt.Sprintf("distribute table %s partition(p0) rule='leader-scatter' engine='tikv' timeout='30m'", table)).Check(testkit.Rows("4"))
+	tk.MustQuery(fmt.Sprintf("distribute table %s partition(p0) rule='leader-scatter' engine='tikv' timeout='30m'", table)).Check(testkit.Rows("7"))
 
 	partition = "partition(p0,p2)"
 	config["alias"] = aliasPrefix + strings.Join([]string{database, table, partition}, ".")
 	config["timeout"] = "30m"
 	mockCreateSchedulerWithInput(table, config, []string{"p0", "p2"})
-	tk.MustQuery(fmt.Sprintf("distribute table %s partition(p0,p2) rule='leader-scatter' engine='tikv' timeout='30m'", table)).Check(testkit.Rows("5"))
+	tk.MustQuery(fmt.Sprintf("distribute table %s partition(p0,p2) rule='leader-scatter' engine='tikv' timeout='30m'", table)).Check(testkit.Rows("8"))
 
 	// test for incorrect arguments
 	tk.MustGetErrMsg(fmt.Sprintf("distribute table %s rule='leader-scatter' engine='tiflash'", table),
