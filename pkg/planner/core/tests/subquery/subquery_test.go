@@ -171,13 +171,18 @@ func TestInSubqueryRewrite(t *testing.T) {
 			"select r.k from rand_rhs r join rand_filter f on f.p = r.id where rand(9) > 0.5",
 			"select r.k from (rand_rhs r join rand_filter f on f.p = r.id and rand(9) > f.p-r.id+0.5) join rand_filter g on g.p = r.id",
 			"select d.k from (select id, k, rand(9) as v from rand_rhs) d join rand_filter f on f.p = d.id and d.v > 0.5",
+			// Only the right child of the Apply references d.v.
+			"select d.k from (select id, k, rand(9) as v from rand_rhs) d join lateral (select p from rand_filter where p=d.id and d.v>0.5) f on true",
+			"select d.k from (select id, k, rand(9) as v from rand_rhs) d where exists (select 1 from rand_filter where p=d.id and d.v>0.5)",
 			"select r.k from rand_filter f left join rand_rhs r on f.p = r.id and rand(9) > 0.5",
 			"select r.k from rand_filter f left join rand_rhs r on f.p = r.id and rand(9) > 0.5 where f.p >= 1",
 			"select k from (select r.k, rand(9) as v from rand_rhs r join rand_filter f on f.p = r.id) d where v > 0.5",
 		} {
 			query := "select id from rand_outer where k in (" + rhs + ")"
 			tk.MustQuery(query).Check(testkit.Rows())
-			tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
+			plan := tk.MustQuery("explain format='brief' " + query)
+			plan.CheckContain("semi join")
+			plan.CheckNotContain("group by:test.rand_outer.id")
 		}
 
 		// Grouping the integer key on the RHS already keeps the predicate below DISTINCT.

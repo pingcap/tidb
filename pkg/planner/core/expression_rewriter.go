@@ -1392,7 +1392,23 @@ func inSubqueryPredicatesAreImmutable(p base.LogicalPlan, used []*expression.Col
 		}
 		return inSubqueryPredicatesAreImmutable(x.Children()[0], inputs)
 	case *logicalop.LogicalApply:
-		return inSubqueryPredicatesAreImmutable(&x.LogicalJoin, used)
+		if !inSubqueryJoinIsImmutable(&x.LogicalJoin) {
+			return false
+		}
+		left, right := x.ExtractUsedCols(used)
+		// CorCols may not be populated until pruning. Inspect right-side
+		// references without rebinding their data during this check.
+		outer := x.Children()[0].Schema()
+		if full, _ := findJoinFullSchema(x.Children()[0]); full != nil {
+			outer = full
+		}
+		for _, col := range coreusage.ExtractCorrelatedCols4LogicalPlan(x.Children()[1]) {
+			if outer.Contains(&col.Column) {
+				left = append(left, &col.Column)
+			}
+		}
+		return inSubqueryPredicatesAreImmutable(x.Children()[0], left) &&
+			inSubqueryPredicatesAreImmutable(x.Children()[1], right)
 	case *logicalop.LogicalJoin:
 		if !inSubqueryJoinIsImmutable(x) {
 			return false
