@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/extworkload"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -41,6 +42,7 @@ import (
 	disttaskutil "github.com/pingcap/tidb/pkg/util/disttask"
 	"github.com/pingcap/tidb/pkg/util/gcutil"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	semv1 "github.com/pingcap/tidb/pkg/util/sem"
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/tikv/client-go/v2/oracle/oracles"
@@ -171,6 +173,12 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 			return err
 		}
 		if v.IsGlobal {
+			// Check the evaluated URI before storage validation can open a server file.
+			if name == vardef.TiDBCloudStorageURI {
+				if err := e.checkCloudStorageURIPrivilege(valStr); err != nil {
+					return err
+				}
+			}
 			err = sessionVars.GlobalVarsAccessor.SetGlobalSysVar(ctx, name, valStr)
 			if err != nil {
 				return err
@@ -285,6 +293,22 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 	// Clients are often noisy in setting session variables such as
 	// autocommit, timezone, etc
 	logutil.BgLogger().Debug("set session var", zap.Uint64("conn", sessionVars.ConnectionID), zap.String("name", name), zap.String("val", valStr))
+	return nil
+}
+
+func (e *SetExecutor) checkCloudStorageURIPrivilege(uri string) error {
+	u, err := objstore.ParseRawURL(uri)
+	if err != nil || !objstore.UsesCredentialsFile(u) {
+		// Leave malformed URIs to the normal storage validator.
+		return nil
+	}
+	if semv1.IsEnabled() {
+		return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("SET GLOBAL tidb_cloud_storage_uri with credentials-file")
+	}
+	pm := privilege.GetPrivilegeManager(e.Ctx())
+	if pm != nil && !pm.RequestVerification(e.Ctx().GetSessionVars().ActiveRoles, "", "", "", mysql.FilePriv) {
+		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE")
+	}
 	return nil
 }
 
