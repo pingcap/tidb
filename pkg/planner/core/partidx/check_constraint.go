@@ -220,7 +220,9 @@ func checkIsNullRejected(sctx planctx.PlanContext, targetCol *expression.Column,
 			return false
 		}
 		col, ok := filter.GetArgs()[0].(*expression.Column)
-		if !ok {
+		// A NULL in the list of IN does not reject the row when another element matches, e.g. `1 IN (NULL, 1)` is true.
+		// So only the left operand of IN can be used.
+		if !ok && filter.FuncName.L != ast.In {
 			col, ok = filter.GetArgs()[1].(*expression.Column)
 		}
 		if ok && col.Equal(sctx.GetExprCtx().GetEvalCtx(), targetCol) {

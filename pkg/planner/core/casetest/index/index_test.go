@@ -503,6 +503,21 @@ func TestPartialIndexWithPlanCache(t *testing.T) {
 			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
 		}
 
+		// Issue 75607: a column in the list of IN is not null-rejected, so the plan using idx1 can not be cached.
+		tk.MustExec("prepare stmt from 'select a, b from t use index(idx1) where b = ? and a <=> nullif(?, 0) and ? in (a, 1)'")
+		tk.MustExec("set @b = 20, @x = 2, @p = 1")
+		tk.MustQuery("execute stmt using @b, @x, @p").Check(testkit.Rows("2 20"))
+		tk.MustExec("set @b = 30, @x = 0")
+		tk.MustQuery("execute stmt using @b, @x, @p").Check(testkit.Rows("<nil> 30"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+		// The left operand of IN is null-rejected, so the plan is still cacheable.
+		tk.MustExec("prepare stmt from 'select a, b from t use index(idx1) where a in (?, ?)'")
+		tk.MustExec("set @x = 1, @p = 2")
+		tk.MustQuery("execute stmt using @x, @p").Sort().Check(testkit.Rows("1 10", "2 20"))
+		tk.MustExec("set @x = 2, @p = 3")
+		tk.MustQuery("execute stmt using @x, @p").Check(testkit.Rows("2 20"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+
 		tk.MustExec("drop table if exists pi_pc_outer, pi_pc_inner")
 		tk.MustExec("create table pi_pc_outer(a int, b int)")
 		tk.MustExec("create table pi_pc_inner(a int, b int, index idx_a(a) where a is not null)")
