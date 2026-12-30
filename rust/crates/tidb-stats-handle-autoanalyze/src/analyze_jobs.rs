@@ -18,7 +18,7 @@
 //! `dataForAnalyzeStatusHelper` read.
 
 use tidb_logutil::zap_error;
-use tidb_stats::analyze_jobs::{ANALYZE_FAILED, ANALYZE_FINISHED, ANALYZE_PENDING, ANALYZE_RUNNING};
+use tidb_stats::analyze_jobs::{AnalyzeJob, JobType, ANALYZE_FAILED, ANALYZE_FINISHED, ANALYZE_PENDING, ANALYZE_RUNNING};
 
 /// Pinned Go `BatchUpdateAnalyzeJobSQL`'s failure reason.
 pub const CORRUPTED_ANALYZE_JOB_FAILURE: &str =
@@ -44,23 +44,23 @@ pub trait AnalyzeStatusProvider: Send + Sync {
 /// Go's `textMaxLength` for `job_info` and `fail_reason`.
 const TEXT_MAX_LENGTH: usize = 65535;
 
-/// Go `time.Now().UTC().Format(types.TimeFormat)`.
-fn utc_now_text() -> String {
-    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
+/// Go `time.UTC().Format(types.TimeFormat)`.
+fn time_format(time: chrono::DateTime<chrono::Utc>) -> String {
+    time.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// Go `statsAnalyze`'s analyze-job lifecycle: each statement on the
+/// Go `analyzeJobRecorder`: each statement on the
 /// statistics handle's session pool (`util.CallWithSCtx(sa.statsHandle.SPool(),
 /// ...)`), in its own autocommit transaction, recording the running instance
 /// and process.
-pub struct StatsAnalyzeJobs<C: ?Sized + 'static> {
+pub struct AnalyzeJobRecorder<C: ?Sized + 'static> {
     pool: Option<std::sync::Arc<dyn tidb_syssession::Pool<C>>>,
     instance: String,
     process_id: u64,
 }
 
-impl<C: ?Sized + 'static> StatsAnalyzeJobs<C> {
-    /// The lifecycle over `pool` (absent once the node's domain closed) for
+impl<C: ?Sized + 'static> AnalyzeJobRecorder<C> {
+    /// The recorder over `pool` (absent once the node's domain closed) for
     /// the statement of `process_id` on `instance`.
     #[must_use]
     pub fn new(
@@ -72,7 +72,7 @@ impl<C: ?Sized + 'static> StatsAnalyzeJobs<C> {
     }
 }
 
-impl<C> StatsAnalyzeJobs<C>
+impl<C> AnalyzeJobRecorder<C>
 where
     C: tidb_stats_handle_util::StatsSessionContext + ?Sized + 'static,
 {
@@ -127,24 +127,23 @@ fn log_update_analyze_job_failed(logger: &tidb_logutil::Logger, update: String, 
     );
 }
 
-impl<C> tidb_stats_handle_types::analyze_jobs::AnalyzeJobLifecycle for StatsAnalyzeJobs<C>
+impl<C> tidb_stats_handle_types::analyze_jobs::AnalyzeJobRecorder for AnalyzeJobRecorder<C>
 where
     C: tidb_stats_handle_util::StatsSessionContext + ?Sized + 'static,
 {
     /// Go `InsertAnalyzeJob` / `insertAnalyzeJob`.
-    fn insert(&self, spec: &tidb_stats_handle_types::analyze_jobs::AnalyzeJobSpec) -> Option<u64> {
-        let mut job_id = None;
-        let result = self.call_with_sctx(|sctx| {
+    fn insert_analyze_job(&self, job: &mut AnalyzeJob) -> Result<(), String> {
+        self.call_with_sctx(|sctx| {
             use tidb_sqlescape::SqlArg;
-            let job_info = spec.job_info.as_bytes();
+            let job_info = job.job_info.as_bytes();
             let job_info = &job_info[..job_info.len().min(TEXT_MAX_LENGTH)];
             tidb_stats_handle_util::exec_rows(
                 sctx,
                 "INSERT INTO mysql.analyze_jobs (table_schema, table_name, partition_name, job_info, state, instance, process_id) VALUES (%?, %?, %?, %?, %?, %?, %?)",
                 &[
-                    SqlArg::from(spec.schema.as_str()),
-                    SqlArg::from(spec.table.as_str()),
-                    SqlArg::from(spec.partition.as_str()),
+                    SqlArg::from(job.db_name.as_str()),
+                    SqlArg::from(job.table_name.as_str()),
+                    SqlArg::from(job.partition_name.as_str()),
                     SqlArg::string(job_info),
                     SqlArg::from(ANALYZE_PENDING),
                     SqlArg::from(self.instance.as_str()),
@@ -152,34 +151,26 @@ where
                 ],
             )?;
             let (rows, _) = tidb_stats_handle_util::exec_rows(sctx, "SELECT LAST_INSERT_ID()", &[])?;
-            job_id = Some(rows.first().and_then(|row| row.first()).map_or(0, tidb_datatype::Datum::get_uint64));
+            job.id = Some(rows.first().and_then(|row| row.first()).map_or(0, tidb_datatype::Datum::get_uint64));
             Ok(())
+        })?;
+        debug_analyze_job_operation("InsertAnalyzeJob", || {
+            let job_info = &job.job_info.as_bytes()[..job.job_info.len().min(TEXT_MAX_LENGTH)];
+            vec![
+                tidb_log::Field::string("table_schema", &job.db_name),
+                tidb_log::Field::string("table_name", &job.table_name),
+                tidb_log::Field::string("partition_name", &job.partition_name),
+                tidb_log::Field::string("job_info", String::from_utf8_lossy(job_info)),
+                tidb_log::Field::new("job_id", tidb_log::Value::U64(job.id.unwrap_or_default())),
+            ]
         });
-        match result {
-            Ok(()) => {
-                debug_analyze_job_operation("InsertAnalyzeJob", || {
-                    vec![
-                        tidb_log::Field::string("table_schema", &spec.schema),
-                        tidb_log::Field::string("table_name", &spec.table),
-                        tidb_log::Field::string("partition_name", &spec.partition),
-                        tidb_log::Field::string("job_info", String::from_utf8_lossy(&spec.job_info.as_bytes()[..spec.job_info.len().min(TEXT_MAX_LENGTH)])),
-                        tidb_log::Field::new("job_id", tidb_log::Value::U64(job_id.unwrap_or_default())),
-                    ]
-                });
-                job_id
-            }
-            Err(error) => {
-                // Go `AddNewAnalyzeJob`.
-                tidb_stats_handle_logutil::stats_err_verbose_logger()
-                    .error("failed to insert analyze job", &[zap_error(error)]);
-                None
-            }
-        }
+        Ok(())
     }
 
     /// Go `StartAnalyzeJob` / `startAnalyzeJob`.
-    fn start(&self, job_id: u64) {
-        let start_time = utc_now_text();
+    fn start_analyze_job(&self, job: &AnalyzeJob) {
+        let Some(job_id) = job.id else { return };
+        let start_time = time_format(job.start());
         let result = self.call_with_sctx(|sctx| {
             use tidb_sqlescape::SqlArg;
             tidb_stats_handle_util::exec_rows(
@@ -201,42 +192,42 @@ where
         });
     }
 
-    /// Go `UpdateAnalyzeJobProgress` / `updateAnalyzeJobProgress`,
-    /// `processed_rows` being the delta.
-    fn update_progress(&self, job_id: u64, processed_rows: i64) {
+    /// Go `UpdateAnalyzeJobProgress` / `updateAnalyzeJobProgress`.
+    fn update_analyze_job_progress(&self, job: &AnalyzeJob, row_count: i64) {
+        let Some(job_id) = job.id else { return };
+        let delta = job.progress.update(row_count);
+        if delta == 0 {
+            return;
+        }
         let result = self.call_with_sctx(|sctx| {
             use tidb_sqlescape::SqlArg;
             tidb_stats_handle_util::exec_rows(
                 sctx,
                 "UPDATE mysql.analyze_jobs SET processed_rows = processed_rows + %? WHERE id = %?",
-                &[SqlArg::Signed(processed_rows), SqlArg::Unsigned(job_id)],
+                &[SqlArg::Signed(delta), SqlArg::Unsigned(job_id)],
             )?;
             Ok(())
         });
         if let Err(error) = result {
             log_update_analyze_job_failed(
                 &tidb_stats_handle_logutil::stats_logger(),
-                format!("process {processed_rows} rows"),
+                format!("process {delta} rows"),
                 error,
             );
         }
         debug_analyze_job_operation("UpdateAnalyzeJobProgress", || {
             vec![
-                tidb_log::Field::new("increase processed_rows", tidb_log::Value::I64(processed_rows)),
+                tidb_log::Field::new("increase processed_rows", tidb_log::Value::I64(delta)),
                 tidb_log::Field::new("job id", tidb_log::Value::U64(job_id)),
             ]
         });
     }
 
     /// Go `FinishAnalyzeJob` / `finishAnalyzeJob`.
-    fn finish(
-        &self,
-        job_id: u64,
-        processed_rows: i64,
-        failure: Option<&str>,
-        kind: tidb_stats_handle_types::analyze_jobs::AnalyzeJobKind,
-    ) {
-        let end_time = utc_now_text();
+    fn finish_analyze_job(&self, job: &AnalyzeJob, failure: Option<&str>, analyze_type: JobType) {
+        let Some(job_id) = job.id else { return };
+        let end_time = time_format(job.end());
+        let processed_rows = job.progress.get_delta_count();
         let result = self.call_with_sctx(|sctx| {
             use tidb_sqlescape::SqlArg;
             let fail_reason = failure.map(|reason| {
@@ -250,7 +241,7 @@ where
             };
             // process_id is NULL once the job ended, so that `KILL` cannot hit another process.
             let mut args = vec![SqlArg::from(end_time.as_str()), SqlArg::from(state), fail_reason, SqlArg::Unsigned(job_id)];
-            let sql = if kind == tidb_stats_handle_types::analyze_jobs::AnalyzeJobKind::Table {
+            let sql = if analyze_type == JobType::TableAnalysisJob {
                 args.insert(0, SqlArg::Signed(processed_rows));
                 "UPDATE mysql.analyze_jobs SET processed_rows = processed_rows + %?, end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = %?, process_id = NULL WHERE id = %?"
             } else {
@@ -267,7 +258,7 @@ where
         debug_analyze_job_operation("FinishAnalyzeJob", || {
             let mut fields =
                 vec![tidb_log::Field::string("end_time", &end_time), tidb_log::Field::new("job id", tidb_log::Value::U64(job_id))];
-            if kind == tidb_stats_handle_types::analyze_jobs::AnalyzeJobKind::Table {
+            if analyze_type == JobType::TableAnalysisJob {
                 fields.push(tidb_log::Field::new("increase processed_rows", tidb_log::Value::I64(processed_rows)));
             }
             if let Some(failure) = failure {

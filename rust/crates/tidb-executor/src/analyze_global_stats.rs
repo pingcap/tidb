@@ -33,7 +33,7 @@ use tidb_planner::plan_builder::analyze::Analyze;
 use tidb_stats::analyze::HistogramOptions;
 
 use crate::analyze::AnalyzeStatement;
-use crate::real_tikv_analyze::{AnalyzeJobKind, AnalyzeJobLifecycle, AnalyzeJobSpec, ClusterAnalyzeError};
+use crate::real_tikv_analyze::{add_new_analyze_job, AnalyzeJob, AnalyzeJobRecorder, ClusterAnalyzeError, JobType};
 
 /// Go `(*AnalyzeExec).handleGlobalStats`: one merge job per key of the
 /// `globalStatsMap`, keyed `(tableID, indexID)` with `-1` for the columns. A
@@ -42,7 +42,7 @@ use crate::real_tikv_analyze::{AnalyzeJobKind, AnalyzeJobLifecycle, AnalyzeJobSp
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_global_stats(
     stats_pool: &dyn StatsSessionPool,
-    jobs: &dyn AnalyzeJobLifecycle,
+    jobs: &dyn AnalyzeJobRecorder,
     plan: &Analyze,
     vars: &AnalyzeStatement,
     global_stats_map: &BTreeMap<(i64, i64), GlobalStatsInfo>,
@@ -65,11 +65,9 @@ pub(crate) fn handle_global_stats(
             continue;
         };
         let table = tbl_info.read().clone();
-        let job = new_analyze_handle_global_stats_job(&table, &analyze_info.db_name, index_id);
-        let id = jobs.insert(&job);
-        if let Some(id) = id {
-            jobs.start(id);
-        }
+        let mut job = new_analyze_handle_global_stats_job(&table, &analyze_info.db_name, index_id);
+        add_new_analyze_job(jobs, &mut job);
+        jobs.start_analyze_job(&job);
         let global_opts = plan
             .options_map
             .get(&table_id)
@@ -95,15 +93,13 @@ pub(crate) fn handle_global_stats(
                 }
             }
         }
-        if let Some(id) = id {
-            let failure = merged.as_ref().err().map(ToString::to_string);
-            jobs.finish(id, 0, failure.as_deref(), AnalyzeJobKind::GlobalStatsMerge);
-        }
+        let failure = merged.as_ref().err().map(ToString::to_string);
+        jobs.finish_analyze_job(&job, failure.as_deref(), JobType::GlobalStatsMergeJob);
     }
 }
 
 /// Go `newAnalyzeHandleGlobalStatsJob`.
-fn new_analyze_handle_global_stats_job(table: &TableInfo, db_name: &str, index_id: i64) -> AnalyzeJobSpec {
+fn new_analyze_handle_global_stats_job(table: &TableInfo, db_name: &str, index_id: i64) -> AnalyzeJob {
     let table_name = table.name.original();
     let job_info = if index_id == -1 {
         format!("merge global stats for {db_name}.{table_name} columns")
@@ -118,12 +114,7 @@ fn new_analyze_handle_global_stats_job(table: &TableInfo, db_name: &str, index_i
             .unwrap_or_default();
         format!("merge global stats for {db_name}.{table_name}'s index {idx_name}")
     };
-    AnalyzeJobSpec {
-        schema: db_name.to_owned(),
-        table: table_name.to_owned(),
-        partition: String::new(),
-        job_info,
-    }
+    AnalyzeJob::new(db_name, table_name, "", job_info)
 }
 
 /// Go `MergePartitionStats2GlobalStatsByTableID` then

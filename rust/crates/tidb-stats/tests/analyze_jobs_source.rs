@@ -35,8 +35,8 @@ fn source_status_labels_and_job_kinds_match_go() {
 
 #[test]
 fn source_job_kinds_follow_go_iota_sequence() {
-    assert_eq!(tidb_stats::analyze_jobs::JobType::TableAnalysis as isize, 1);
-    assert_eq!(JobType::GlobalStatsMerge as isize, 2);
+    assert_eq!(tidb_stats::analyze_jobs::JobType::TableAnalysisJob as isize, 1);
+    assert_eq!(JobType::GlobalStatsMergeJob as isize, 2);
 }
 
 #[test]
@@ -82,15 +82,11 @@ fn source_progress_dumps_and_resets_after_threshold_and_interval() {
 }
 
 #[test]
-fn source_job_defaults_match_go_zero_values() {
+fn a_job_keeps_the_times_its_worker_sets() {
     let job = tidb_stats::analyze_jobs::AnalyzeJob::default();
-    assert_eq!(job.start_time, tidb_stats::go_zero_time());
-    assert_eq!(job.end_time, tidb_stats::go_zero_time());
-    assert_eq!(job.id, None);
-    assert!(job.db_name.is_empty());
-    assert!(job.table_name.is_empty());
-    assert!(job.partition_name.is_empty());
-    assert!(job.job_info.is_empty());
-    assert!(job.sample_rate_reason.is_empty());
-    assert_eq!(job.progress.get_delta_count(), 0);
+    assert_eq!(job.start_and_end_time(), [tidb_stats::go_zero_time(); 2]);
+    let start = job.start();
+    assert_eq!(job.progress.get_last_dump_time(), start);
+    let end = job.end();
+    assert_eq!(job.start_and_end_time(), [start, end]);
 }

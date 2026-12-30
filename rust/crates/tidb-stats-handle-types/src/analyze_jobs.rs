@@ -12,47 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `types.StatsAnalyze`'s analyze-job methods (`InsertAnalyzeJob`,
-//! `StartAnalyzeJob`, `UpdateAnalyzeJobProgress`, `FinishAnalyzeJob`) over
-//! the job Go's `statistics.AnalyzeJob` names, and `statistics.JobType`.
+//! Go `types.AnalyzeJobRecorder`.
 
-/// One row Go publishes in `mysql.analyze_jobs` before dispatching the
-/// corresponding physical analyze task (Go `statistics.AnalyzeJob`'s
-/// identity).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AnalyzeJobSpec {
-    /// Go `DBName`, stored in `table_schema`.
-    pub schema: String,
-    /// Go `TableName`, stored in `table_name`.
-    pub table: String,
-    /// Go `PartitionName`, empty for a nonpartition/global job.
-    pub partition: String,
-    /// Go `JobInfo`.
-    pub job_info: String,
-}
+use tidb_stats::analyze_jobs::{AnalyzeJob, JobType};
 
-/// Go `statistics.JobType`: whether finishing a job also flushes its
-/// residual processed-row count.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AnalyzeJobKind {
-    /// Go `TableAnalysisJob`: a table, partition, or independent-index
-    /// analysis.
-    Table,
-    /// Go `GlobalStatsMergeJob`: a partition-to-global statistics merge.
-    GlobalStatsMerge,
-}
-
-/// Go `types.StatsAnalyze`'s analyze-job methods. Persistence errors are
-/// logged by implementations and never change the result of `ANALYZE`.
-pub trait AnalyzeJobLifecycle: Send + Sync {
-    /// Go `InsertAnalyzeJob`: the job's generated ID when bookkeeping
-    /// succeeds.
-    fn insert(&self, spec: &AnalyzeJobSpec) -> Option<u64>;
+/// Go `types.AnalyzeJobRecorder`: writes the analyze jobs of one statement to
+/// `mysql.analyze_jobs`. All but the insertion skip a job without an ID, log
+/// their errors, and never change the result of `ANALYZE`.
+pub trait AnalyzeJobRecorder: Send + Sync {
+    /// Go `InsertAnalyzeJob`: gives the job its ID.
+    ///
+    /// # Errors
+    ///
+    /// When the row cannot be written.
+    fn insert_analyze_job(&self, job: &mut AnalyzeJob) -> Result<(), String>;
     /// Go `StartAnalyzeJob`.
-    fn start(&self, job_id: u64);
-    /// Go `UpdateAnalyzeJobProgress`, with the processed-row delta its
-    /// `job.Progress.Update` gives.
-    fn update_progress(&self, job_id: u64, processed_rows: i64);
-    /// Go `FinishAnalyzeJob`, flushing residual table-job progress.
-    fn finish(&self, job_id: u64, processed_rows: i64, failure: Option<&str>, kind: AnalyzeJobKind);
+    fn start_analyze_job(&self, job: &AnalyzeJob);
+    /// Go `UpdateAnalyzeJobProgress`: writes the processed rows once enough
+    /// came together.
+    fn update_analyze_job_progress(&self, job: &AnalyzeJob, row_count: i64);
+    /// Go `FinishAnalyzeJob`, flushing a table job's remaining progress.
+    fn finish_analyze_job(&self, job: &AnalyzeJob, fail_reason: Option<&str>, analyze_type: JobType);
 }

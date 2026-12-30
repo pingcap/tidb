@@ -45,43 +45,42 @@ pub use crate::analyze::sample_rate_reason;
 use tidb_pdhelper::ApproximateTableCountProvider;
 
 
-use tidb_stats::analyze_jobs::AnalyzeProgress;
-pub use tidb_stats_handle_types::analyze_jobs::{AnalyzeJobKind, AnalyzeJobLifecycle, AnalyzeJobSpec};
+pub use tidb_stats::analyze_jobs::{AnalyzeJob, JobType};
+pub use tidb_stats_handle_types::analyze_jobs::AnalyzeJobRecorder;
 
-pub(crate) struct AnalyzeJobHandle {
-    id: Option<u64>,
-    progress: AnalyzeProgress,
+/// Go `AddNewAnalyzeJob`. The recorder knows the server's address and the
+/// connection.
+pub(crate) fn add_new_analyze_job(jobs: &dyn AnalyzeJobRecorder, job: &mut AnalyzeJob) {
+    if let Err(error) = jobs.insert_analyze_job(job) {
+        tidb_stats_handle_logutil::stats_err_verbose_logger()
+            .error("failed to insert analyze job", &[tidb_logutil::zap_error(error)]);
+    }
 }
 
-impl AnalyzeJobHandle {
-    pub(crate) fn pending(jobs: &dyn AnalyzeJobLifecycle, spec: &AnalyzeJobSpec) -> Self {
-        Self {
-            id: jobs.insert(spec),
-            progress: AnalyzeProgress::default(),
+/// Go `finishJobWithLog`.
+fn finish_job_with_log(jobs: &dyn AnalyzeJobRecorder, job: &AnalyzeJob, analyze_err: Option<&str>) {
+    jobs.finish_analyze_job(job, analyze_err, JobType::TableAnalysisJob);
+    let [start, end] = job.start_and_end_time();
+    let time = |key, time: chrono::DateTime<chrono::Utc>| {
+        tidb_log::Field::string(key, tidb_log::format_time(&time.with_timezone(&chrono::Local).fixed_offset()))
+    };
+    let cost = end.signed_duration_since(start).num_nanoseconds();
+    let mut fields = vec![
+        tidb_log::Field::string("partition", &job.partition_name),
+        tidb_log::Field::string("job info", &job.job_info),
+        time("start time", start),
+        time("end time", end),
+        // Go's `Sub` saturates.
+        tidb_log::Field::string("cost", tidb_goruntime::go_duration::format_go_duration(cost.unwrap_or(i64::MAX))),
+    ];
+    let table = format!("analyze table `{}`.`{}` has", job.db_name, job.table_name);
+    let logger = tidb_stats_handle_logutil::stats_logger();
+    match analyze_err {
+        Some(error) => {
+            fields.push(tidb_logutil::zap_error(error));
+            logger.warn(&format!("{table} failed"), &fields);
         }
-    }
-
-    pub(crate) fn start(&self, jobs: &dyn AnalyzeJobLifecycle) {
-        self.progress.set_last_dump_time(chrono::Utc::now());
-        if let Some(id) = self.id {
-            jobs.start(id);
-        }
-    }
-
-    fn update(&self, jobs: &dyn AnalyzeJobLifecycle, row_count: i64) {
-        let delta = self.progress.update(row_count);
-        if delta == 0 {
-            return;
-        }
-        if let Some(id) = self.id {
-            jobs.update_progress(id, delta);
-        }
-    }
-
-    pub(crate) fn finish(&self, jobs: &dyn AnalyzeJobLifecycle, failure: Option<&str>, kind: AnalyzeJobKind) {
-        if let Some(id) = self.id {
-            jobs.finish(id, self.progress.get_delta_count(), failure, kind);
-        }
+        None => logger.info(&format!("{table} finished"), &fields),
     }
 }
 
@@ -214,12 +213,7 @@ fn build_analyze_sampling_pushdown<'a>(
     statement.ndv_rate = (rate < 1.0 || raised).then_some(rate);
     let selected_columns =
         (!task.all_columns).then(|| task.cols_info.iter().map(|column| column.read().id).collect::<HashSet<_>>());
-    let job = AnalyzeJobSpec {
-        schema: info.db_name.clone(),
-        table: info.table_name.clone(),
-        partition: info.partition_name.clone(),
-        job_info: prepare_analyze_columns_job_info(task, &statement),
-    };
+    let job = AnalyzeJob::new(&info.db_name, &info.table_name, &info.partition_name, prepare_analyze_columns_job_info(task, &statement));
     Ok(AnalyzeTask {
         kind: AnalyzeTaskKind::Col(task),
         table_id: info.table_id,
@@ -348,12 +342,7 @@ fn build_analyze_index_pushdown<'a>(
     AnalyzeTask {
         kind: AnalyzeTaskKind::Idx(task),
         table_id: info.table_id,
-        job: AnalyzeJobSpec {
-            schema: info.db_name.clone(),
-            table: info.table_name.clone(),
-            partition: info.partition_name.clone(),
-            job_info: format!("{auto_analyze}analyze index {}", task.index_info.read().name.original()),
-        },
+        job: AnalyzeJob::new(&info.db_name, &info.table_name, &info.partition_name, format!("{auto_analyze}analyze index {}", task.index_info.read().name.original())),
         statement,
         selected_columns: None,
         base_count: 0,
@@ -640,7 +629,7 @@ enum AnalyzeTaskKind<'a> {
 struct AnalyzeTask<'a> {
     kind: AnalyzeTaskKind<'a>,
     table_id: AnalyzeTableID,
-    job: AnalyzeJobSpec,
+    job: AnalyzeJob,
     /// The session's analyze variables with this task's table and options.
     statement: AnalyzeStatement,
     /// Go `colsInfo` when not every column is analyzed.
@@ -703,7 +692,7 @@ fn filter_and_collect_tasks<'a>(
                 if table_id.is_partition_table() {
                     skipped_tables.push(format!(
                         "{}.{table_name} partition ({})",
-                        task.statement.schema, task.job.partition
+                        task.statement.schema, task.job.partition_name
                     ));
                 } else {
                     skipped_tables.push(format!("{}.{table_name}", task.statement.schema));
@@ -803,13 +792,12 @@ fn send_or_finish_analyze_result(
 struct AnalyzeExec<'a, S: StoreClient> {
     opener: &'a TikvStorage<S>,
     stats_pool: &'a dyn StatsSessionPool,
-    jobs: &'a dyn AnalyzeJobLifecycle,
+    jobs: &'a dyn AnalyzeJobRecorder,
     killer: &'a SqlKiller,
     resource_group: &'a str,
     timeout: Duration,
     stats_lease: Duration,
     tasks: Vec<AnalyzeTask<'a>>,
-    handles: Vec<AnalyzeJobHandle>,
 }
 
 /// Go `AnalyzeExec.Next` over the plan's tasks, after `buildAnalyze`: the
@@ -829,7 +817,7 @@ pub fn analyze_exec_next<S: StoreClient>(
     timeout: Duration,
     stats_lease: Duration,
     killer: &SqlKiller,
-    jobs: &dyn AnalyzeJobLifecycle,
+    jobs: &dyn AnalyzeJobRecorder,
     stats_pool: &dyn StatsSessionPool,
 ) -> Result<AnalyzeExecReport, ClusterAnalyzeError> {
     let mut report = AnalyzeExecReport::default();
@@ -851,7 +839,7 @@ pub fn analyze_exec_next<S: StoreClient>(
         &mut report.build_diagnostics,
     )?;
     // Filter the locked tables.
-    let (tasks, need_analyze_table_cnt, skipped_tables) = filter_and_collect_tasks(tasks, stats_pool)?;
+    let (mut tasks, need_analyze_table_cnt, skipped_tables) = filter_and_collect_tasks(tasks, stats_pool)?;
     warn_locked_table_msg(&mut report.exec_warnings, need_analyze_table_cnt, &skipped_tables);
     warn_unused_ndv_rate(&mut report.exec_warnings, &tasks, plan.sampled_ndv_threshold);
     if tasks.is_empty() {
@@ -864,8 +852,9 @@ pub fn analyze_exec_next<S: StoreClient>(
             table_and_partition_ids.push(task.table_id.partition_id);
         }
     }
-    // Go `AddNewAnalyzeJob`, once the workers wait for the tasks.
-    let handles = tasks.iter().map(|task| AnalyzeJobHandle::pending(jobs, &task.job)).collect();
+    for task in &mut tasks {
+        add_new_analyze_job(jobs, &mut task.job);
+    }
     let exec = AnalyzeExec {
         opener,
         stats_pool,
@@ -875,7 +864,6 @@ pub fn analyze_exec_next<S: StoreClient>(
         timeout,
         stats_lease,
         tasks,
-        handles,
     };
     let global_stats_map = exec.run(vars)?;
     // Go: "If we enabled dynamic prune mode, then we need to generate global
@@ -908,25 +896,7 @@ pub fn analyze_exec_next<S: StoreClient>(
 
 impl<S: StoreClient> AnalyzeExec<'_, S> {
     fn finish(&self, task: usize, failure: Option<&str>) {
-        let job = &self.tasks[task].job;
-        match failure {
-            Some(error) => tidb_stats_handle_logutil::stats_logger().warn(
-                &format!("analyze table `{}`.`{}` has failed", job.schema, job.table),
-                &[
-                    tidb_log::Field::new("partition", tidb_log::Value::Str(job.partition.clone())),
-                    tidb_log::Field::new("job info", tidb_log::Value::Str(job.job_info.clone())),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_owned())),
-                ],
-            ),
-            None => tidb_stats_handle_logutil::stats_logger().info(
-                &format!("analyze table `{}`.`{}` has finished", job.schema, job.table),
-                &[
-                    tidb_log::Field::new("partition", tidb_log::Value::Str(job.partition.clone())),
-                    tidb_log::Field::new("job info", tidb_log::Value::Str(job.job_info.clone())),
-                ],
-            ),
-        }
-        self.handles[task].finish(self.jobs, failure, AnalyzeJobKind::Table);
+        finish_job_with_log(self.jobs, &self.tasks[task].job, failure);
     }
 
     /// The task loop, the workers and the result handler of Go's `Next`;
@@ -1037,7 +1007,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             };
             let outcome = crate::analyze::panic_recovery::recover_analyze_worker_panic(log, || {
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleAnalyzeWorkerPanic");
-                self.handles[task].start(self.jobs);
+                self.jobs.start_analyze_job(&self.tasks[task].job);
                 self.analyze_task(task)
             });
             let (result, exit) = match outcome {
@@ -1204,7 +1174,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
     /// Go `analyzeColumnsPushDown` / `analyzeIndexPushdown` for one task.
     fn analyze_task(&self, task: usize) -> TaskResults {
         let table_id = self.tasks[task].table_id;
-        let progress = |count| self.handles[task].update(self.jobs, count);
+        let progress = |count| self.jobs.update_analyze_job_progress(&self.tasks[task].job, count);
         let outcome = match &self.tasks[task].kind {
             AnalyzeTaskKind::Col(col) => self.analyze_columns(&self.tasks[task], col, &progress),
             AnalyzeTaskKind::Idx(idx) => self.analyze_index(&self.tasks[task], idx, &progress).map(|stats| (stats, 0, 0)),

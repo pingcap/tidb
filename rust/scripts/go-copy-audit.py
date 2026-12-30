@@ -811,18 +811,12 @@ def unreached(tree):
             told.add((item.crate, item.owner))
             yield ("idle" if names else "dead"), f"{item.crate}::{item.name}", item.place, item.lines, \
                 [place for name in sorted(names) for place in citing[name]]
-    # A type of Go's is judged by its functions, as is one with a function told
-    # above, and one that other unreached code names is part of that code.
-    declared = go_types(tree)
-    named = collections.defaultdict(set)
-    for item in (*(item for item in functions if item.place not in live), *types):
-        for word in item.words:
-            named[word.lstrip('.:')].add(item.owner or item.name)
+    # A type with a function told above goes with it.
     for item in types:
-        if item.name.lower() not in declared and (item.crate, item.name) not in told and not named[item.name] - {item.name} and not FOR_TESTS.search(f"{item.place} {item.name}".lower()):
+        if (item.crate, item.name) not in told and not FOR_TESTS.search(f"{item.place} {item.name}".lower()):
             yield "dead", f"{item.crate}::{item.name}", item.place, 1, []
     for name, place in idle_traits():
-        if name.lower() not in declared and not FOR_TESTS.search(f"{place} {name}".lower()):
+        if not FOR_TESTS.search(f"{place} {name}".lower()):
             yield "dead", f"{place.split(os.sep)[0]}::{name}", place, 1, []
 
 

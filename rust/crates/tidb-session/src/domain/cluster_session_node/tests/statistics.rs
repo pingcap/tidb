@@ -26,7 +26,7 @@ impl ClusterAnalyze for UndeterminedAnalyze {
         _: &str,
         _: &dyn tidb_pdhelper::ApproximateTableCountProvider,
         _: &tidb_sqlkiller::SqlKiller,
-        _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
+        _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
         _: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
@@ -48,7 +48,7 @@ impl ClusterAnalyze for PanickingAnalyze {
         _: &str,
         _: &dyn tidb_pdhelper::ApproximateTableCountProvider,
         _: &tidb_sqlkiller::SqlKiller,
-        _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
+        _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
         _: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {

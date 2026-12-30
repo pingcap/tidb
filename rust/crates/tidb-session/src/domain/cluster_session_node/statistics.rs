@@ -472,7 +472,7 @@ impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
         vars: &AnalyzeStatement,
     ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_driver_error::DriverError> {
         // Go `statsHandle`'s `StatsAnalyze` analyze-job methods.
-        let jobs = tidb_stats_handle_autoanalyze::analyze_jobs::StatsAnalyzeJobs::new(
+        let jobs = tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeJobRecorder::new(
             self.session_pool.clone().map(|pool| {
                 pool as Arc<dyn tidb_syssession::Pool<dyn tidb_domain_core::sys_session::DomainSysSession>>
             }),

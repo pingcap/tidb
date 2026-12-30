@@ -1122,7 +1122,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for ObservedSystemAnaly
         resource_group: &str,
         approximate_counts: &dyn tidb_pdhelper::ApproximateTableCountProvider,
         killer: &tidb_sqlkiller::SqlKiller,
-        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
+        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
@@ -1185,7 +1185,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyz
         resource_group: &str,
         approximate_counts: &dyn tidb_pdhelper::ApproximateTableCountProvider,
         killer: &tidb_sqlkiller::SqlKiller,
-        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
+        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
@@ -3911,7 +3911,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUp
         resource_group: &str,
         approximate_counts: &dyn tidb_pdhelper::ApproximateTableCountProvider,
         killer: &tidb_sqlkiller::SqlKiller,
-        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
+        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
