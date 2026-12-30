@@ -600,12 +600,6 @@ impl Interval {
         self.missed = missed;
     }
 
-    #[cfg(test)]
-    /// Restarts the schedule a period from now.
-    pub(crate) fn reset(&mut self) {
-        self.next = tokio::time::Instant::now() + self.period;
-    }
-
     /// Waits for the next tick and returns when it was due.
     pub(crate) async fn tick(&mut self) -> tokio::time::Instant {
         if self.next > tokio::time::Instant::now() {

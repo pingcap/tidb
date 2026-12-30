@@ -595,24 +595,6 @@ fn exit_process(code: i32) {
     EXITS.lock().unwrap().push(code);
 }
 
-/// The exit codes a unit test's process would have exited with so far.
-#[cfg(test)]
-pub(crate) fn exits_for_test() -> Vec<i32> {
-    EXITS.lock().unwrap().clone()
-}
-
-#[cfg(test)]
-/// The text of a caught panic's payload (Go's `recover()` value).
-pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "<non-string panic payload>".to_owned()
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod test_capture {
     use std::sync::{Mutex, Once};

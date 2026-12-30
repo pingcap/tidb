@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::pd::{PdClient, PdRpcClient};
+use crate::request::{EncodeKeyspace, KeyMode};
 use crate::BoundRange;
 use crate::GetOption;
 use crate::Key;
@@ -56,11 +57,11 @@ pub struct Snapshot<PdC: PdClient = PdRpcClient> {
 /// configured scanner batch whenever its local buffer becomes empty.
 pub struct SnapshotIterator<'a, PdC: PdClient = PdRpcClient> {
     snapshot: &'a mut Snapshot<PdC>,
-    range: BoundRange,
+    /// The physical range still to read; `None` once it is exhausted.
+    range: Option<BoundRange>,
     reverse: bool,
     batch_size: u32,
     pub(super) buffered: VecDeque<KvPair>,
-    exhausted: bool,
     valid: bool,
 }
 
@@ -68,11 +69,10 @@ impl<'a, PdC: PdClient> SnapshotIterator<'a, PdC> {
     fn new(snapshot: &'a mut Snapshot<PdC>, range: BoundRange, reverse: bool) -> Self {
         Self {
             batch_size: snapshot.transaction.snapshot_scan_batch_size(),
+            range: Some(range.encode_keyspace(snapshot.transaction.get_snapshot().keyspace(), KeyMode::Txn)),
             snapshot,
-            range,
             reverse,
             buffered: VecDeque::new(),
-            exhausted: false,
             valid: true,
         }
     }
@@ -86,18 +86,17 @@ impl<'a, PdC: PdClient> SnapshotIterator<'a, PdC> {
         if !self.buffered.is_empty() {
             return Ok(());
         }
-        if self.exhausted {
+        let Some(range) = self.range.clone() else {
             self.valid = false;
             return Ok(());
-        }
+        };
         let batch = self
             .snapshot
             .transaction
-            .scan_iterator_batch(self.range.clone(), self.batch_size, self.reverse)
+            .scan_iterator_batch(range, self.batch_size, self.reverse)
             .await?;
         let pairs = batch.pairs;
         self.range = batch.next_range;
-        self.exhausted = batch.exhausted;
         if pairs.is_empty() {
             self.valid = false;
             return Ok(());
@@ -120,7 +119,7 @@ impl<'a, PdC: PdClient> SnapshotIterator<'a, PdC> {
     /// End the scan early. Dropping the iterator has the same effect.
     pub fn close(&mut self) {
         self.buffered.clear();
-        self.exhausted = true;
+        self.range = None;
         self.valid = false;
     }
 }

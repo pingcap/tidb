@@ -524,23 +524,6 @@ pub struct RequestStats {
 }
 
 impl RequestStats {
-    #[cfg(test)]
-    pub fn new(
-        cmd: &'static str,
-        duration: &'static crate::metrics::ShardedHistogramVec,
-        counter: &'static crate::metrics::ShardedCounterVec,
-        failed_duration: &'static crate::metrics::ShardedHistogramVec,
-        failed_counter: &'static IntCounterVec,
-    ) -> Self {
-        Self::new_with_start(
-            cmd,
-            Instant::now(),
-            duration,
-            counter,
-            failed_duration,
-            failed_counter,
-        )
-    }
 
     pub fn new_with_start(
         cmd: &'static str,
@@ -562,11 +545,6 @@ impl RequestStats {
             failed_duration,
             failed_counter,
         }
-    }
-
-    #[cfg(test)]
-    pub fn done<R>(&self, r: Result<R>) -> Result<R> {
-        self.done_with_elapsed(r, self.start.elapsed())
     }
 
     pub fn done_with_elapsed<R>(&self, r: Result<R>, elapsed: Duration) -> Result<R> {

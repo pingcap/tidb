@@ -537,11 +537,6 @@ impl ClientSpan {
         }
     }
 
-    #[cfg(test)]
-    /// Run `future` with this span as its ctx span.
-    pub(crate) fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
-        CLIENT_SPAN_SCOPE.scope(ClientSpanScope::Ctx(self.context()), future)
-    }
 }
 
 impl Drop for ClientSpan {
@@ -1300,87 +1295,6 @@ where
         None => futures::future::Either::Right(future),
     }
 }
-
-#[cfg(test)]
-#[pin_project::pin_project(project = InheritedShardProj)]
-pub(crate) enum InheritedShardFuture<F: Future> {
-    Direct(#[pin] F),
-    TraceOnly(#[pin] crate::go::TaskLocalFuture<TraceContext, F>),
-    Full(#[pin] std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>>),
-}
-
-#[cfg(test)]
-impl<F: Future> Future for InheritedShardFuture<F> {
-    type Output = F::Output;
-
-    #[inline]
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        match self.project() {
-            InheritedShardProj::Direct(fut) => fut.poll(cx),
-            InheritedShardProj::TraceOnly(fut) => fut.poll(cx),
-            InheritedShardProj::Full(fut) => fut.poll(cx),
-        }
-    }
-}
-
-#[cfg(test)]
-/// Scope a spawned shard future to the caller's active trace context,
-/// background RPC cancellation, and client span scope without nested `Either`
-/// copies or an extra `Box::pin` heap allocation on the common path.
-pub(crate) fn inherit_shard_context<F>(future: F) -> InheritedShardFuture<F>
-where
-F: Future + Send + 'static,
-{
-let trace_ctx = current_active_trace_context();
-let bg_cancel = crate::async_util::background_rpc_cancellation();
-let client_span = CLIENT_SPAN_SCOPE
-    .try_with(|scope| match scope {
-        ClientSpanScope::Bo(slot) => ClientSpanScope::Bo(slot.copied()),
-        ClientSpanScope::Ctx(context) => ClientSpanScope::Ctx(context.clone()),
-    })
-    .ok();
-match (trace_ctx, bg_cancel, client_span) {
-    (None, None, None) => InheritedShardFuture::Direct(future),
-    (Some(ctx), None, None) => {
-        InheritedShardFuture::TraceOnly(ACTIVE_TRACE_CONTEXT.scope(ctx, future))
-    }
-    (trace_ctx, bg_cancel, client_span) => {
-        let scoped: std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>> =
-            match (trace_ctx, bg_cancel, client_span) {
-                (Some(ctx), Some(owner), Some(span)) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
-                    ctx,
-                    crate::async_util::with_background_rpc_context(
-                        owner,
-                        CLIENT_SPAN_SCOPE.scope(span, future),
-                    ),
-                )),
-                (Some(ctx), Some(owner), None) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
-                    ctx,
-                    crate::async_util::with_background_rpc_context(owner, future),
-                )),
-                (Some(ctx), None, Some(span)) => Box::pin(
-                    ACTIVE_TRACE_CONTEXT.scope(ctx, CLIENT_SPAN_SCOPE.scope(span, future)),
-                ),
-                (None, Some(owner), Some(span)) => Box::pin(
-                    crate::async_util::with_background_rpc_context(
-                        owner,
-                        CLIENT_SPAN_SCOPE.scope(span, future),
-                    ),
-                ),
-                (None, Some(owner), None) => {
-                    Box::pin(crate::async_util::with_background_rpc_context(owner, future))
-                }
-                (None, None, Some(span)) => Box::pin(CLIENT_SPAN_SCOPE.scope(span, future)),
-                (None, None, None) | (Some(_), None, None) => unreachable!(),
-            };
-        InheritedShardFuture::Full(scoped)
-    }
-}
-}
-
 
 /// Look at the active trace context without cloning it.
 pub fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {

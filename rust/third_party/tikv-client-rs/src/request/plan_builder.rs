@@ -230,21 +230,15 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self.plan.request.set_request_source(request_source.into());
     }
 
-    /// client-go `tikvrpc.Request.InputRequestSource`: a read's source, which
-    /// the sender sends with the replica that serves it put before it.
-    pub(crate) fn input_request_source(mut self, request_source: impl Into<String>) -> Self {
-        self.set_input_request_source(request_source);
-        self
-    }
-
     /// The source the request was built with is its
-    /// [`Self::input_request_source`].
+    /// [`Self::set_input_request_source`].
     pub(crate) fn source_is_input(mut self) -> Self {
         self.plan.read_source.input = true;
         self
     }
 
-    /// In place [`Self::input_request_source`].
+    /// client-go `tikvrpc.Request.InputRequestSource`: a read's source, which
+    /// the sender sends with the replica that serves it put before it.
     pub(crate) fn set_input_request_source(&mut self, request_source: impl Into<String>) {
         self.set_request_source(request_source);
         self.plan.read_source.input = true;
@@ -333,17 +327,9 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self
     }
 
-    /// Configure a source snapshot's deadlines: `timeout` (`SetKVReadTimeout`)
-    /// for the first round of a Get or BatchGet, `retry_timeout` for the
-    /// rounds after it.
-    pub(crate) fn snapshot_read_timeout(mut self, timeout: Option<Duration>,
-        retry_timeout: Duration) -> Self {
-        self.set_snapshot_read_timeout(timeout, retry_timeout);
-        self
-    }
-
-    /// In place [`Self::snapshot_read_timeout`]: a builder configured in place is not
-    /// moved (its plan is about a kilobyte) at every step.
+    /// A source snapshot's deadlines: `timeout` (`SetKVReadTimeout`) for the
+    /// first round of a Get or BatchGet, `retry_timeout` for the rounds after
+    /// it.
     pub(crate) fn set_snapshot_read_timeout(&mut self, timeout: Option<Duration>,
         retry_timeout: Duration) {
         let timeout = timeout.unwrap_or(retry_timeout);
@@ -844,27 +830,13 @@ where
         self
     }
 
-    /// Apply client-go's latest-version autocommit point-get lock rule.
-    pub(crate) fn max_timestamp_point_get(mut self, enabled: bool) -> Self {
-        self.set_max_timestamp_point_get(enabled);
-        self
-    }
-
-    /// In place [`Self::max_timestamp_point_get`]: a builder configured in place is not
-    /// moved (its plan is about a kilobyte) at every step.
+    /// client-go's latest-version autocommit point-get lock rule.
     pub(crate) fn set_max_timestamp_point_get(&mut self, enabled: bool) {
         self.plan.max_timestamp_point_get = enabled;
     }
 
-    /// Point Get uses client-go's explicit `resolveLite=true` behavior even
-    /// when the lock advertises a transaction size above the global threshold.
-    pub(crate) fn force_lite_lock_resolution(mut self) -> Self {
-        self.set_force_lite_lock_resolution();
-        self
-    }
-
-    /// In place [`Self::force_lite_lock_resolution`]: a builder configured in place is not
-    /// moved (its plan is about a kilobyte) at every step.
+    /// A Get resolves with client-go's explicit `resolveLite=true` even when
+    /// the lock advertises a transaction size above the global threshold.
     pub(crate) fn set_force_lite_lock_resolution(&mut self) {
         self.plan.env_mut().resolve_locks_context.force_lite = true;
     }
@@ -1285,13 +1257,13 @@ mod tests {
     fn source_snapshot_read_timeout_sets_transport_and_tikv_deadlines() {
         let (first, later) = (Duration::from_millis(17), Duration::from_secs(30));
         let build = |timeout| {
-            PlanBuilder::new(
+            let mut builder = PlanBuilder::new(
                 Arc::new(MockPdClient::default()),
                 Keyspace::Disable,
                 kvrpcpb::GetRequest::default(),
-            )
-            .snapshot_read_timeout(timeout, later)
-            .plan
+            );
+            builder.set_snapshot_read_timeout(timeout, later);
+            builder.plan
         };
         let deadlines = |plan: &Dispatch<kvrpcpb::GetRequest>| {
             let context = plan.request.context.as_ref().unwrap();
@@ -1416,7 +1388,7 @@ mod tests {
     #[test]
     fn source_lock_resolution_options_are_scoped_to_the_plan_context_clone() {
         let shared = ResolveLocksContext::default();
-        let builder = PlanBuilder::new(
+        let mut builder = PlanBuilder::new(
             Arc::new(MockPdClient::default()),
             Keyspace::Disable,
             kvrpcpb::GetRequest::default(),
@@ -1427,8 +1399,8 @@ mod tests {
             Keyspace::Disable,
             shared.clone(),
             None,
-        )
-        .force_lite_lock_resolution();
+        );
+        builder.set_force_lite_lock_resolution();
 
         assert!(
             builder

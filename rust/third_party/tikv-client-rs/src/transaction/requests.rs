@@ -596,22 +596,6 @@ impl HasRegionError for ScannerBatchResponse {
     }
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) struct CollectScannerPairs;
-
-#[cfg(test)]
-impl Merge<ScannerBatchResponse> for CollectScannerPairs {
-    type Out = Vec<kvrpcpb::KvPair>;
-
-    fn merge(&self, input: Vec<Result<ScannerBatchResponse>>) -> Result<Self::Out> {
-        input
-            .into_iter()
-            .flat_map_ok(|response| response.pairs)
-            .collect()
-    }
-}
-
 /// One source scanner refill together with the exact region shard selected by
 /// the retry owner. The shard drives continuation across empty regions.
 pub(crate) struct ScannerRegionBatch {

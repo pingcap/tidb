@@ -736,31 +736,6 @@ impl BatchPendingResponses {
     }
 
     #[cfg(test)]
-    /// Marks every group entry sent after the outbound stream accepts its
-    /// protobuf envelope.
-    pub(crate) fn mark_sent(&self, ids: &[u64], now: gostd::time::Instant) {
-        for shard in self.shards.iter() {
-            if shard.count.load(Ordering::Acquire) == 0 {
-                continue;
-            }
-            let entries = shard.entries.lock().unwrap();
-            for id in ids {
-                if let Some(entry) = entries.get(id) {
-                    entry.telemetry.mark_sent(now);
-                }
-            }
-        }
-        if self.has_unassigned.load(Ordering::Acquire) {
-            let entries = self.unassigned.lock().unwrap();
-            for id in ids {
-                if let Some(entry) = entries.get(id) {
-                    entry.telemetry.mark_sent(now);
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
     fn take_any(&self, id: u64) -> Option<BatchPendingResponse> {
         {
             let mut entries = self.unassigned.lock().unwrap();

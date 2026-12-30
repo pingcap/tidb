@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use prometheus::core::Collector;
-use prometheus::{Counter, CounterVec, Histogram};
+use prometheus::{Counter, Histogram};
 use tokio::sync::mpsc;
 
 use super::config::{default_ru_config, RUConfig};
@@ -287,15 +286,6 @@ pub(crate) fn counter_value(counter: &Counter) -> f64 {
 
 pub(crate) fn histogram_sample_count(histogram: &Histogram) -> u64 {
     histogram.get_sample_count()
-}
-
-/// Go `collectorMetricCount`.
-pub(crate) fn collector_metric_count(collector: &CounterVec) -> usize {
-    collector
-        .collect()
-        .iter()
-        .map(|family| family.get_metric().len())
-        .sum()
 }
 
 /// Go `testutil.Eventually` / `require.Eventually`.
