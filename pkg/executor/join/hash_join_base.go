@@ -65,6 +65,11 @@ type probeSideTupleFetcherBase struct {
 	requiredRows       int64
 	joinResultChannel  chan *hashjoinWorkerResult
 	buildSuccess       bool
+	// CancelProbeOnBuildSkip lets the fetcher interrupt the first read of the probe side
+	// as soon as the build side is known to make probing pointless, an empty build side
+	// of an inner join for one. It is set by the executor builder, and only when every
+	// executor of the probe side can be interrupted without affecting anything outside it.
+	CancelProbeOnBuildSkip bool
 }
 
 func (fetcher *probeSideTupleFetcherBase) initializeForProbeBase(concurrency uint, joinResultChannel chan *hashjoinWorkerResult) {
@@ -159,18 +164,73 @@ func (fetcher *probeSideTupleFetcherBase) getProbeSideResource(shouldLimitProbeF
 // fetchProbeSideChunks get chunks from fetches chunks from the big table in a background goroutine
 // and sends the chunks to multiple channels which will be read by multiple join workers.
 func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Context, maxChunkSize int, isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, canSkipIfBuildEmpty, needScanAfterProbeDone, shouldLimitProbeFetchSize bool, hashJoinCtx *hashJoinCtxBase) {
+	// The first probe chunk is read while the build runs, so that an empty probe side is
+	// noticed early. That read can take as long as the whole probe side does, when a
+	// filter or a join below rejects nearly every row, and its result is thrown away if
+	// the build side turns out to rule out any output. So the build is watched meanwhile,
+	// and the read is interrupted once the probe is known to be skipped.
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+	type buildWaitResult struct {
+		skipProbe, buildSuccess bool
+	}
+	var (
+		buildWaitCh    chan buildWaitResult
+		probeCancelled atomic.Bool
+	)
+	if fetcher.CancelProbeOnBuildSkip {
+		buildWaitCh = make(chan buildWaitResult, 1)
+		go func() {
+			var res buildWaitResult
+			defer func() {
+				if r := recover(); r != nil {
+					hashJoinCtx.joinResultCh <- &hashjoinWorkerResult{err: util.GetRecoverError(r)}
+					res = buildWaitResult{skipProbe: true}
+				}
+				buildWaitCh <- res
+			}()
+			res.skipProbe, res.buildSuccess = wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx)
+			if res.skipProbe {
+				probeCancelled.Store(true)
+				cancelProbe()
+			}
+		}()
+	}
+	// waitBuild returns the outcome of the build. With a watcher it has to be called on
+	// every way out of the first iteration: the watcher may still send to joinResultCh,
+	// which is closed once this goroutine and the join workers are done.
+	waitBuild := func() (skipProbe bool) {
+		if buildWaitCh == nil {
+			skipProbe, fetcher.buildSuccess = wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx)
+			return skipProbe
+		}
+		res := <-buildWaitCh
+		fetcher.buildSuccess = res.buildSuccess
+		return res.skipProbe
+	}
 	hasWaitedForBuild := false
 	for {
 		probeSideResource := fetcher.getProbeSideResource(shouldLimitProbeFetchSize, maxChunkSize, hashJoinCtx)
 		if probeSideResource == nil {
+			if !hasWaitedForBuild && buildWaitCh != nil {
+				waitBuild()
+			}
 			return
 		}
 		probeSideResult := probeSideResource.chk
-		err := exec.Next(ctx, fetcher.ProbeSideExec, probeSideResult)
+		err := exec.Next(probeCtx, fetcher.ProbeSideExec, probeSideResult)
 		failpoint.Inject("ConsumeRandomPanic", nil)
+		if err != nil && !hasWaitedForBuild && probeCancelled.Load() {
+			// The read was interrupted on purpose, and whatever it returned is not needed.
+			waitBuild()
+			return
+		}
 		if err != nil {
 			hashJoinCtx.joinResultCh <- &hashjoinWorkerResult{
 				err: err,
+			}
+			if !hasWaitedForBuild && buildWaitCh != nil {
+				waitBuild()
 			}
 			return
 		}
@@ -179,6 +239,9 @@ func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Conte
 		if err != nil {
 			hashJoinCtx.joinResultCh <- &hashjoinWorkerResult{
 				err: err,
+			}
+			if !hasWaitedForBuild && buildWaitCh != nil {
+				waitBuild()
 			}
 			return
 		}
@@ -189,9 +252,7 @@ func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Conte
 					probeSideResult.Reset()
 				}
 			})
-			skipProbe, buildSuccess := wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx)
-			fetcher.buildSuccess = buildSuccess
-			if skipProbe {
+			if waitBuild() {
 				// there is no need to probe, so just return
 				return
 			}

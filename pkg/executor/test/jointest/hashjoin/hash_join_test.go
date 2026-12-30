@@ -20,6 +20,7 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor/join"
@@ -1165,4 +1166,44 @@ func TestNullAwareLeftOuterSemiJoin(t *testing.T) {
 	}
 	require.True(t, spilled)
 	tk.MustQuery(tuple).Check(want)
+}
+
+// TestHashJoinEmptyBuildInterruptsProbe checks that an inner or semi hash join whose build
+// side is empty does not wait for the first chunk of its probe side. The probe side here
+// spends a millisecond on every row and rejects all of them, so that first chunk only
+// arrives once the whole table has been read.
+func TestHashJoinEmptyBuildInterruptsProbe(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table slow_probe(a int, b int)")
+	tk.MustExec("create table small_build(a int, c int)")
+	tk.MustExec("insert into small_build values (1, 1), (2, 2)")
+	tk.MustExec("set @@cte_max_recursion_depth = 100000")
+	tk.MustExec("insert into slow_probe with recursive c(n) as (select 1 union all select n + 1 from c where n < 3000) select n, n from c")
+	tk.MustExec("analyze table slow_probe, small_build")
+
+	const probe = "(select /*+ no_merge() */ a from slow_probe where sleep(0.001) = 1) x"
+	for _, version := range []string{"legacy", "optimized"} {
+		tk.MustExec("set @@tidb_hash_join_version = '" + version + "'")
+		for _, q := range []string{
+			"select /*+ hash_join_build(small_build) */ 1 from " + probe + " join small_build on x.a = small_build.a where small_build.c = 99 limit 1",
+			"select /*+ hash_join_build(small_build) */ count(*) from " + probe + " join small_build on x.a = small_build.a where small_build.c = 99",
+			"select /*+ hash_join(x) */ count(*) from " + probe + " where x.a in (select a from small_build where c = 99)",
+		} {
+			plan := tk.MustQuery("explain " + q).String()
+			require.Containsf(t, plan, "HashJoin", "%s", plan)
+			start := time.Now()
+			rows := tk.MustQuery(q).Rows()
+			// Reading the whole probe side takes over three seconds.
+			require.Lessf(t, time.Since(start), 1500*time.Millisecond, "version %s, %s", version, q)
+			if strings.Contains(q, "count(*)") {
+				require.Equal(t, "0", rows[0][0])
+			} else {
+				require.Empty(t, rows)
+			}
+		}
+		// A build side with rows still gets every probe row.
+		tk.MustQuery("select /*+ hash_join_build(small_build) */ count(*) from (select /*+ no_merge() */ a from slow_probe where a <= 40 and sleep(0.001) = 0) x join small_build on x.a = small_build.a").Check(testkit.Rows("2"))
+	}
 }
