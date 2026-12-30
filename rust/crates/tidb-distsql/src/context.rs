@@ -14,7 +14,7 @@
 
 //! Source-shaped request and DistSQL context fields.
 
-use crate::{ExecutionState, ReplicaRead, Warning, WarningCollector};
+use crate::{ReplicaRead, WarningCollector};
 use tidb_kv::ReplicaReadType;
 
 /// TiDB's default `tidb_distsql_scan_concurrency` used by the Go test helper.
@@ -31,20 +31,14 @@ pub struct SessionContext {
     pub alias: String,
 }
 
-/// Request-level subset of Go's `distsql.DistSQLContext`.
-///
-/// Strings and scalar settings are owned by this value, while the warning
-/// collector is intentionally shared when the enclosing context detaches.
-/// Fields that require a Go session, TiKV client, protobuf request, or runtime
-/// statistics collector are not represented until their real consumer exists.
+/// Go `distsqlctx.DistSQLContext`: what a statement gives every request. A
+/// reader owns its copy, so Go's `Detach` has nothing to do here.
 #[derive(Clone, Debug)]
 pub struct DistSQLContext {
     /// Shared statement warning handler.
     pub warning_handler: WarningCollector,
     /// Whether this request is running in restricted SQL mode.
     pub in_restricted_sql: bool,
-    /// Original SQL text copied into request metadata.
-    pub original_sql: String,
     /// Whether DAG results may use the native chunk-memory RPC encoding.
     ///
     /// Host layout compatibility remains a separate runtime gate; enabling
@@ -78,10 +72,6 @@ pub struct DistSQLContext {
     pub explicit_request_source_type: String,
     /// Batch size for store requests.
     pub store_batch_size: u64,
-    /// Whether unhinted store batching may merge child data into the main response.
-    pub allow_batch_task_data_merge: bool,
-    /// Whether batched store tasks should execute serially.
-    pub execute_batch_tasks_serially: bool,
     /// Resource group name.
     pub resource_group_name: String,
     /// Load-based replica-read threshold in nanoseconds.
@@ -104,7 +94,6 @@ impl Default for DistSQLContext {
         Self {
             warning_handler: WarningCollector::default(),
             in_restricted_sql: false,
-            original_sql: String::new(),
             enable_chunk_rpc: false,
             session: SessionContext::default(),
             replica_read: ReplicaReadType::default(),
@@ -120,8 +109,6 @@ impl Default for DistSQLContext {
             request_source_type: std::borrow::Cow::Borrowed(""),
             explicit_request_source_type: String::new(),
             store_batch_size: 0,
-            allow_batch_task_data_merge: false,
-            execute_batch_tasks_serially: false,
             resource_group_name: "default".to_owned(),
             load_based_replica_read_threshold_ns: 0,
             tikv_client_read_timeout_ms: 0,
@@ -225,52 +212,5 @@ mod tests {
              tidb_max_bytes_before_tiflash_external_group_by=0 tidb_max_bytes_before_tiflash_external_sort=3 \
              tiflash_mem_quota_query_per_node=444 tiflash_query_spill_ratio=0 tiflash_use_hash_join_v2=true"
         );
-    }
-}
-
-/// DistSQL context containing the request fields and detached execution state.
-#[derive(Debug, Default)]
-pub struct DistSqlContext {
-    /// Read-only request fields consumed by a future request builder.
-    pub request: DistSQLContext,
-    /// Shared/deep-copied state needed while executing the request.
-    pub execution: ExecutionState,
-}
-
-impl DistSqlContext {
-    /// Creates a context with default request and execution settings.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Appends a regular warning to the shared warning handler.
-    pub fn append_warning(&self, message: impl Into<String>) {
-        self.request.warning_handler.append_warning(message);
-    }
-
-    /// Appends an informational note to the shared warning handler.
-    pub fn append_note(&self, message: impl Into<String>) {
-        self.request.warning_handler.append_note(message);
-    }
-
-    /// Returns a snapshot of warnings collected by this context.
-    #[must_use]
-    pub fn warnings(&self) -> Vec<Warning> {
-        self.request.warning_handler.warnings()
-    }
-
-    /// Detaches this context from the session while preserving Go's identity
-    /// and ownership rules.
-    ///
-    /// The warning handler, kill handle, cancellation handle, and KV killer
-    /// handle remain shared. Owned strings, CPU samples, and KV scalar fields
-    /// are copied. A present max-keys accumulator is fresh and zeroed, exactly
-    /// like Go's `new(atomic.Uint64)` in `DistSQLContext.Detach`.
-    pub fn detach(&self) -> Self {
-        Self {
-            request: self.request.clone(),
-            execution: self.execution.detach(),
-        }
     }
 }

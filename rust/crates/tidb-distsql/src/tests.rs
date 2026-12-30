@@ -16,106 +16,19 @@ use std::sync::{atomic::AtomicU64, Arc};
 
 use super::*;
 use tidb_kv::{KeyRange, PartitionedKeyRanges, GLOBAL_REPLICA_SCOPE};
-use tidb_context::WarningLevel;
+use tidb_kv::CancelHandle;
 use tidb_placement::DC_LABEL_KEY;
 
-#[test]
-fn test_context_detach_preserves_handles_and_copies_owned_state() {
-    let killer = Arc::new(KillHandle::default());
-    let cancel = Arc::new(CancelHandle::default());
-    let mut execution = ExecutionState::with_handles(Arc::clone(&killer), Arc::clone(&cancel));
-    execution.cpu_usage = CpuUsage::from_samples(vec![3, 5, 8]);
-    execution.kv_vars.backoff_lock_fast = 11;
-    execution.kv_vars.backoff_weight = 13;
-    execution.max_keys_read_counter = Some(Arc::new(AtomicU64::new(7)));
-
-    let warning_handler = WarningCollector::new();
-    let context = DistSqlContext {
-        request: DistSQLContext {
-            warning_handler: warning_handler.clone(),
-            original_sql: "select 1".to_owned(),
-            enable_chunk_rpc: true,
-            session: SessionContext {
-                connection_id: 42,
-                alias: "reader".to_owned(),
-            },
-            replica_read: ReplicaReadType::Follower,
-            priority: Priority::High,
-            paging: tidb_kv::Paging {
-                enabled: true,
-                min_size: 4,
-                max_size: 64,
-                size_bytes: 4096,
-            },
-            max_execution_time_ms: 250,
-            max_keys_read: 100,
-            ..DistSQLContext::default()
-        },
-        execution,
-    };
-    context.append_warning("source warning");
-
-    let mut detached = context.detach();
-    assert!(detached.execution.detached);
-    assert!(context
-        .request
-        .warning_handler
-        .shares_handler_with(&detached.request.warning_handler));
-    assert!(Arc::ptr_eq(
-        &context.execution.killer,
-        &detached.execution.killer
-    ));
-    assert!(Arc::ptr_eq(
-        &context.execution.cancel,
-        &detached.execution.cancel
-    ));
-    assert!(Arc::ptr_eq(
-        &detached.execution.kv_vars.killed,
-        &context.execution.kv_vars.killed,
-    ));
-
-    assert_eq!(context.execution.cpu_usage.samples(), &[3, 5, 8]);
-    detached.execution.cpu_usage.push_sample(13);
-    assert_eq!(context.execution.cpu_usage.samples(), &[3, 5, 8]);
-    assert_eq!(detached.execution.kv_vars.backoff_lock_fast, 11);
-    assert_eq!(detached.execution.kv_vars.backoff_weight, 13);
-    assert_eq!(context.execution.max_keys_read_count(), Some(7));
-    assert_eq!(detached.execution.max_keys_read_count(), Some(0));
-    assert!(!std::ptr::eq(
-        context
-            .execution
-            .max_keys_read_counter
-            .as_ref()
-            .expect("source counter"),
-        detached
-            .execution
-            .max_keys_read_counter
-            .as_ref()
-            .expect("detached counter")
-    ));
-
-    detached.request.original_sql = "select 2".to_owned();
-    assert_eq!(context.request.original_sql, "select 1");
-    assert!(context.request.enable_chunk_rpc);
-    assert!(detached.request.enable_chunk_rpc);
-    detached.request.session.alias = "background".to_owned();
-    assert_eq!(context.request.session.alias, "reader");
-
-    detached.append_note("detached note");
-    assert_eq!(warning_handler.len(), 2);
-    assert_eq!(context.warnings()[1].level, WarningLevel::Note);
-}
-
 /// The request `RequestBuilder` builds from `context` alone.
-fn request_from_context(context: &DistSqlContext) -> tidb_kv::KvRequestMetadata {
-    RequestBuilder::from_context(context).build().unwrap()
+fn request_from_context(context: &DistSQLContext) -> tidb_kv::KvRequestMetadata {
+    RequestBuilder::new().set_from_session_vars(context, None).build().unwrap()
 }
 
 #[test]
 fn test_query_cop_store_limiter_projects_into_the_request() {
     let limiter = tidb_kv::new_query_cop_store_limiter(3).expect("positive limit");
-    let mut context = DistSqlContext::new();
-    context.request.query_cop_store_limiter = Some(Arc::clone(&limiter));
+    let mut context = DistSQLContext::default();
+    context.query_cop_store_limiter = Some(Arc::clone(&limiter));
 
     let request = request_from_context(&context);
     let request_limiter = request
@@ -124,30 +37,6 @@ fn test_query_cop_store_limiter_projects_into_the_request() {
         .expect("KV request carries query limiter");
     assert_eq!(request_limiter.capacity(), 3);
     assert!(Arc::ptr_eq(request_limiter, &limiter));
-}
-
-#[test]
-fn test_context_detach_preserves_source_routing_values() {
-    assert!(!ReplicaReadType::Leader.is_follower_read());
-    assert!(ReplicaReadType::PreferLeader.is_follower_read());
-    assert!(ReplicaReadType::Closest.is_closest_read());
-    assert!(!ReplicaReadType::ClosestAdaptive.is_closest_read());
-    assert_eq!(ReplicaReadType::Learner.raw(), 5);
-    assert_eq!(Priority::None as u8, 0);
-    assert_eq!(Priority::Low as u8, 1);
-    assert_eq!(Priority::High as u8, 2);
-    assert_eq!(Priority::Delayed as u8, 3);
-}
-
-#[test]
-fn test_context_detach_shared_kill_and_cancel_state_remains_observable() {
-    let context = DistSqlContext::new();
-    let detached = context.detach();
-
-    assert!(context.execution.killer.request_kill(4));
-    assert_eq!(detached.execution.killer.signal(), 4);
-    detached.execution.cancel.cancel();
-    assert!(context.execution.cancel.is_cancelled());
 }
 
 /// The scope's context sees a cancel made before it was taken.
@@ -180,30 +69,29 @@ fn test_cancel_handle_cancel_after_context_acquisition() {
 
 #[test]
 fn test_request_builder_maps_session_settings_without_transport() {
-    let mut context = DistSqlContext::new();
-    context.request.dist_sql_concurrency = 15;
-    context.request.in_restricted_sql = true;
-    context.request.original_sql = "select * from t".to_owned();
-    context.request.replica_read = ReplicaReadType::Follower;
-    context.request.task_id = 19;
-    context.request.priority = Priority::Low;
-    context.request.paging = tidb_kv::Paging {
+    let mut context = DistSQLContext::default();
+    context.dist_sql_concurrency = 15;
+    context.in_restricted_sql = true;
+    context.replica_read = ReplicaReadType::Follower;
+    context.task_id = 19;
+    context.priority = Priority::Low;
+    context.paging = tidb_kv::Paging {
         enabled: false,
         min_size: 128,
         max_size: 50_000,
         size_bytes: 4 * 1024 * 1024,
     };
-    context.request.request_source_type = "internal".into();
-    context.request.explicit_request_source_type = "client".to_owned();
-    context.request.store_batch_size = 32;
-    context.request.resource_group_name = "olap".to_owned();
-    context.request.load_based_replica_read_threshold_ns = 7;
-    context.request.tikv_client_read_timeout_ms = 100;
-    context.request.max_execution_time_ms = 250;
-    context.request.max_keys_read = 1_000;
-    context.execution.max_keys_read_counter = Some(Arc::new(AtomicU64::new(3)));
+    context.request_source_type = "internal".into();
+    context.explicit_request_source_type = "client".to_owned();
+    context.store_batch_size = 32;
+    context.resource_group_name = "olap".to_owned();
+    context.load_based_replica_read_threshold_ns = 7;
+    context.tikv_client_read_timeout_ms = 100;
+    context.max_execution_time_ms = 250;
+    context.max_keys_read = 1_000;
+    let counter = Arc::new(AtomicU64::new(3));
 
-    let metadata = request_from_context(&context);
+    let metadata = RequestBuilder::new().set_from_session_vars(&context, Some(Arc::clone(&counter))).build().unwrap();
     assert_eq!(metadata.concurrency, 15);
     assert_eq!(metadata.isolation_level, IsolationLevel::Snapshot);
     assert_eq!(metadata.priority, tidb_kv::Priority::Low);
@@ -220,7 +108,7 @@ fn test_request_builder_maps_session_settings_without_transport() {
     assert_eq!(metadata.tikv_client_read_timeout_ms, 100);
     assert_eq!(metadata.max_execution_time_ms, 250);
     assert_eq!(metadata.max_keys_read, 1_000);
-    assert!(metadata.max_keys_read_counter.is_some());
+    assert!(Arc::ptr_eq(metadata.max_keys_read_counter.as_ref().unwrap(), &counter));
 }
 
 #[test]
@@ -231,42 +119,35 @@ fn test_request_builder_preserves_go_priority_and_isolation_precedence() {
         (Priority::Low, tidb_kv::Priority::Low),
         (Priority::High, tidb_kv::Priority::High),
     ] {
-        let mut context = DistSqlContext::new();
-        context.request.priority = priority;
+        let mut context = DistSQLContext::default();
+        context.priority = priority;
         let metadata = request_from_context(&context);
         assert_eq!(metadata.priority, expected);
     }
 
-    let mut context = DistSqlContext::new();
-    context.request.replica_read = ReplicaReadType::Follower;
-    context.request.rc_check_ts = true;
+    let mut context = DistSQLContext::default();
+    context.replica_read = ReplicaReadType::Follower;
+    context.rc_check_ts = true;
     let metadata = request_from_context(&context);
     assert_eq!(metadata.isolation_level, IsolationLevel::RcCheckTs);
     assert_eq!(metadata.replica_read, ReplicaReadType::Leader);
 
-    context.request.weak_consistency = true;
-    context.request.replica_read = ReplicaReadType::Follower;
+    context.weak_consistency = true;
+    context.replica_read = ReplicaReadType::Follower;
     let metadata = request_from_context(&context);
     assert_eq!(metadata.isolation_level, IsolationLevel::ReadCommitted);
     assert_eq!(metadata.replica_read, ReplicaReadType::Follower);
 }
 
 #[test]
-fn test_request_builder_clamps_explicit_concurrency_and_shares_counter() {
-    let mut context = DistSqlContext::new();
-    context.request.dist_sql_concurrency = 15;
-    context.execution.max_keys_read_counter = Some(Arc::new(AtomicU64::new(2)));
+fn test_request_builder_clamps_explicit_concurrency() {
+    let mut context = DistSQLContext::default();
+    context.dist_sql_concurrency = 15;
 
     let mut builder = RequestBuilder::new();
-    builder.set_concurrency(50).set_from_context(&context);
+    builder.set_concurrency(50).set_from_session_vars(&context, None);
     let metadata = builder.build().unwrap();
     assert_eq!(metadata.concurrency, 15);
-
-    let second = request_from_context(&context);
-    assert!(Arc::ptr_eq(
-        metadata.max_keys_read_counter.as_ref().unwrap(),
-        second.max_keys_read_counter.as_ref().unwrap()
-    ));
 }
 
 #[test]
@@ -296,9 +177,9 @@ fn test_kv_request_build_initializes_defaults_and_is_one_use() {
         Err(KvRequestBuildError::AlreadyBuilt)
     ));
 
-    let mut context = DistSqlContext::new();
-    context.request.resource_group_name = "test".to_owned();
-    let request = KvRequestBuilder::from_context(&context)
+    let mut context = DistSQLContext::default();
+    context.resource_group_name = "test".to_owned();
+    let request = KvRequestBuilder::new().set_from_session_vars(&context, None)
         .build()
         .expect("context build");
     assert_eq!(request.resource_group_name, "test");
@@ -345,46 +226,3 @@ fn test_kv_request_reuses_shared_range_envelope_and_hints() {
     assert_eq!(request_ranges.row_count_hints(), &[vec![3]]);
 }
 
-#[test]
-fn test_context_uses_native_variable_defaults() {
-    let state = ExecutionState::new();
-    assert_eq!(state.kv_vars.backoff_lock_fast, 10);
-    assert_eq!(state.kv_vars.backoff_weight, 2);
-}
-
-#[test]
-fn test_context_detach_keeps_all_native_variables_and_rebinds_kill_signal() {
-    struct Handler;
-    impl tikv_client::kv::KillSignalHandler for Handler {
-        fn handle_signal(&self) -> tikv_client::Result<()> {
-            Ok(())
-        }
-    }
-    let mut state = ExecutionState::new();
-    let callback: Arc<dyn tikv_client::kv::KillSignalHandler> = Arc::new(Handler);
-    state.kv_vars.disable_txn_file = true;
-    state.kv_vars.txn_file_min_mutation_size = 4096;
-    state.kv_vars.kill_signal_handler = Some(callback.clone());
-    // Go's detach rebinds Killed even if the source Variables had another signal.
-    state.kv_vars.killed = Arc::new(std::sync::atomic::AtomicU32::new(42));
-    let mut detached = state.detach();
-    let native: &tikv_client::kv::Variables = &detached.kv_vars;
-    assert!(native.disable_txn_file);
-    assert_eq!(native.txn_file_min_mutation_size, 4096);
-    assert!(Arc::ptr_eq(
-        native.kill_signal_handler.as_ref().unwrap(),
-        &callback
-    ));
-    assert_eq!(native.killed.load(std::sync::atomic::Ordering::Acquire), 0);
-    assert!(state.killer.request_kill(7));
-    assert_eq!(native.killed.load(std::sync::atomic::Ordering::Acquire), 7);
-    assert_eq!(
-        state
-            .kv_vars
-            .killed
-            .load(std::sync::atomic::Ordering::Acquire),
-        42
-    );
-    detached.kv_vars.txn_file_min_mutation_size = 8192;
-    assert_eq!(state.kv_vars.txn_file_min_mutation_size, 4096);
-}

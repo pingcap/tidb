@@ -10,42 +10,40 @@
 
 use std::sync::Arc;
 
-use tidb_distsql::ExecutionState;
+use tidb_kv::CancelHandle;
 use tidb_kv::KvRequestMetadata;
 use tidb_kv::TransportBinding;
 use tidb_kv::TransportRequest;
 
 #[test]
-fn detached_execution_fans_out_to_the_bound_request_authority() {
-    let execution = ExecutionState::new();
-    let detached = execution.detach();
-    let request = TransportRequest::new(KvRequestMetadata::default(), Arc::clone(&detached.cancel));
+fn an_execution_fans_out_to_the_bound_request_authority() {
+    let execution = Arc::new(CancelHandle::default());
+    let request = TransportRequest::new(KvRequestMetadata::default(), Arc::clone(&execution));
     let bound = request.bind(TransportBinding::new()).unwrap();
 
     assert!(Arc::ptr_eq(
         request.execution_cancellation(),
-        &execution.cancel
+        &execution
     ));
     assert!(Arc::ptr_eq(
         bound.execution_cancellation(),
-        &execution.cancel
+        &execution
     ));
     assert!(!Arc::ptr_eq(
         bound.request_cancellation().unwrap(),
-        &execution.cancel
+        &execution
     ));
     assert!(!bound.request_cancellation().unwrap().is_cancelled());
-    execution.cancel.cancel();
-    assert!(detached.cancel.is_cancelled());
+    execution.cancel();
     assert!(bound.request_cancellation().unwrap().is_cancelled());
 }
 
 #[test]
 fn already_cancelled_execution_stays_cancelled_across_request_binding() {
-    let execution = ExecutionState::new();
-    execution.cancel.cancel();
+    let execution = Arc::new(CancelHandle::default());
+    execution.cancel();
     let request =
-        TransportRequest::new(KvRequestMetadata::default(), Arc::clone(&execution.cancel));
+        TransportRequest::new(KvRequestMetadata::default(), Arc::clone(&execution));
 
     assert!(request
         .bind(TransportBinding::new())
@@ -57,9 +55,9 @@ fn already_cancelled_execution_stays_cancelled_across_request_binding() {
 
 #[test]
 fn closing_one_bound_request_does_not_cancel_its_execution_or_sibling() {
-    let execution = ExecutionState::new();
+    let execution = Arc::new(CancelHandle::default());
     let request =
-        TransportRequest::new(KvRequestMetadata::default(), Arc::clone(&execution.cancel));
+        TransportRequest::new(KvRequestMetadata::default(), Arc::clone(&execution));
     let first = request.bind(TransportBinding::new()).unwrap();
     let second = request.bind(TransportBinding::new()).unwrap();
 
@@ -67,7 +65,7 @@ fn closing_one_bound_request_does_not_cancel_its_execution_or_sibling() {
 
     assert!(first.request_cancellation().unwrap().is_cancelled());
     assert!(!second.request_cancellation().unwrap().is_cancelled());
-    assert!(!execution.cancel.is_cancelled());
+    assert!(!execution.is_cancelled());
 }
 
 #[test]

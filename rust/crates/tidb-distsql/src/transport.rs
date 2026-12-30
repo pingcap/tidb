@@ -99,7 +99,8 @@ mod tests {
 
     use super::*;
     use tidb_kv::TransportBinding;
-    use crate::{CancelHandle, KvRequestBuilder, RequestType};
+    use crate::{KvRequestBuilder, RequestType};
+    use tidb_kv::CancelHandle;
 
     #[test]
     fn transport_request_starts_unbound_and_rejects_send() {

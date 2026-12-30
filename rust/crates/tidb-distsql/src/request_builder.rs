@@ -32,7 +32,7 @@ use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
 use tidb_kv::{Handle, Key, ResourceGroupTagBuilder};
 
-use crate::{DistSQLContext, DistSqlContext, IsolationLevel, KvRequestMetadata, PartitionIdAndRanges, ReplicaReadType, RequestEnvelope, RequestSource, RequestType, StoreLabel, StoreType, TransportRequest, DEFAULT_DIST_SQL_CONCURRENCY};
+use crate::{DistSQLContext, IsolationLevel, KvRequestMetadata, PartitionIdAndRanges, ReplicaReadType, RequestEnvelope, RequestSource, RequestType, StoreLabel, StoreType, TransportRequest, DEFAULT_DIST_SQL_CONCURRENCY};
 use tidb_kv::KeyRange;
 use tidb_kv::PartitionedKeyRanges;
 use tidb_kv::Priority;
@@ -100,14 +100,6 @@ impl RequestBuilder {
             error: None,
             used: false,
         }
-    }
-
-    /// Creates a builder with session metadata projected once.
-    #[must_use]
-    pub fn from_context(context: &DistSqlContext) -> Self {
-        let mut builder = Self::new();
-        builder.set_from_context(context);
-        builder
     }
 
     /// Sets the raw request type.
@@ -339,11 +331,6 @@ impl RequestBuilder {
         self
     }
 
-    /// Go `SetFromSessionVars` over a context with its execution state.
-    pub fn set_from_context(&mut self, context: &DistSqlContext) -> &mut Self {
-        self.set_from_session_vars(&context.request, context.execution.max_keys_read_counter.clone())
-    }
-
     /// Go `SetFromSessionVars(dctx)`: what the statement gives every request,
     /// with the counter its keys read are summed in
     /// (`dctx.MaxKeysReadCounter`). A concurrency `SetDAGRequest` chose is
@@ -386,8 +373,6 @@ impl RequestBuilder {
             explicit_source_type: dctx.explicit_request_source_type.clone(),
         };
         request.store_batch_size = dctx.store_batch_size as isize;
-        request.allow_batch_task_data_merge = dctx.allow_batch_task_data_merge;
-        request.execute_batch_tasks_serially = dctx.execute_batch_tasks_serially;
         request.resource_group_name.clone_from(&dctx.resource_group_name);
         request.store_busy_threshold_ns = dctx.load_based_replica_read_threshold_ns;
         request.runaway_checker.clone_from(&dctx.runaway_checker);
@@ -634,7 +619,7 @@ impl RequestBuilder {
     /// consumer without fabricating a client or RPC.
     pub fn build_transport_request(
         &mut self,
-        execution_cancellation: std::sync::Arc<crate::CancelHandle>,
+        execution_cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     ) -> Result<TransportRequest, KvRequestBuildError> {
         self.build()
             .map(|metadata| TransportRequest::new(metadata, execution_cancellation))
@@ -1085,7 +1070,7 @@ mod tests {
         builder.set_dag_request(RequestEnvelope::new(Vec::new()), data);
 
         let request = builder
-            .build_transport_request(Arc::new(crate::CancelHandle::default()))
+            .build_transport_request(Arc::new(tidb_kv::CancelHandle::default()))
             .unwrap();
         let data = request.metadata().data.as_deref().unwrap();
         assert_eq!(data.as_ptr(), address);

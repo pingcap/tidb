@@ -14,14 +14,14 @@
 
 //! Direct DistSQL consumer obligations for `pkg/util/tiflash`.
 
-use tidb_distsql::{DistSqlContext, RequestBuilder};
+use tidb_distsql::{DistSQLContext, RequestBuilder};
 use tidb_tiflash::ReplicaRead;
 
 #[test]
 fn existing_request_projection_consumes_the_canonical_policy() {
-    let mut context = DistSqlContext::default();
-    context.request.tiflash_replica_read = ReplicaRead::ClosestReplicas;
+    let mut context = DistSQLContext::default();
+    context.tiflash_replica_read = ReplicaRead::ClosestReplicas;
 
-    let request = RequestBuilder::from_context(&context).build().unwrap();
+    let request = RequestBuilder::new().set_from_session_vars(&context, None).build().unwrap();
     assert_eq!(request.tiflash_replica_read, ReplicaRead::ClosestReplicas);
 }

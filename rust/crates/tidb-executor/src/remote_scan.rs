@@ -60,11 +60,8 @@ pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
         max_keys_read: ctx.keys_read().max(),
         query_cop_store_limiter: ctx.query_cop_store_limiter(),
         runaway_checker: ctx.runaway_checker(),
-        original_sql: String::new(),
         enable_chunk_rpc: false,
         task_id: 0,
-        allow_batch_task_data_merge: false,
-        execute_batch_tasks_serially: false,
     }
 }
 
