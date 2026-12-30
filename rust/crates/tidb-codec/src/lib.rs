@@ -66,7 +66,7 @@ pub use package::{
     append_hash_group_key_in_timezone, convert_by_collation, convert_by_collation_string,
     cut_column_id, decode_as_date_time, decode_as_float32, decode_one_to_chunk, decode_one_typed, ChunkValueDecoder,
     decode_one_typed_in_timezone, encode_hash_datum, encode_mysql_time,
-    hash_group_key, hash_group_key_in_timezone, serialize_keys, set_raw_values,
+    hash_group_key, hash_group_key_in_timezone, set_raw_values,
     SerializeMode,
 };
 pub(crate) use package::{value_size_of_signed_int, value_size_of_unsigned_int};

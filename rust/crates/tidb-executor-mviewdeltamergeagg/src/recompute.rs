@@ -277,26 +277,18 @@ pub(crate) fn encode_chunk_key_rows(
     if used_rows.is_empty() {
         return Ok(key_buf);
     }
+    let mut nulls = Vec::new();
+    let mut serialized = tidb_codec::SerializedJoinKeys::default();
     for (key_pos, &key_col_idx) in key_col_idxes.iter().enumerate() {
-        let col = chk.column(key_col_idx as usize);
-        let rows: Vec<Vec<Datum>> = used_rows
-            .iter()
-            .map(|&row| {
-                let mut datum = Datum::Null;
-                col.datum_with_buffer(row, &key_types[key_pos], &mut datum);
-                vec![datum]
-            })
-            .collect();
-        let (serialized, _) = tidb_codec::serialize_keys(
-            &rows,
-            &[0],
-            std::slice::from_ref(&key_types[key_pos]),
-            &[tidb_codec::SerializeMode::KeepVarColumnLength],
-            None,
-        )
+        tidb_codec::JoinKeyColumns {
+            indices: vec![key_col_idx as usize],
+            types: vec![key_types[key_pos].clone()],
+            modes: vec![tidb_codec::SerializeMode::KeepVarColumnLength],
+        }
+        .serialize(chk, used_rows, None, &mut nulls, &mut serialized)
         .map_err(|e| err(format!("{e:?}")))?;
         for (logical_pos, &physical_row) in used_rows.iter().enumerate() {
-            key_buf[logical_pos].push(u8::from(!col.is_null(physical_row)));
+            key_buf[logical_pos].push(u8::from(!nulls[physical_row]));
             key_buf[logical_pos].extend_from_slice(&serialized[logical_pos]);
         }
     }

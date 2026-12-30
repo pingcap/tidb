@@ -22,7 +22,7 @@
 //! This is not full SQL/spill coverage of the upstream join package.
 
 use tidb_chunk::chunk::Chunk;
-use tidb_codec::{JoinKeyColumns, SerializeMode};
+use tidb_codec::{encode_hash_datum, CodecError, JoinKeyColumns, SerializeMode, INT_FLAG, UINT_FLAG};
 
 use tidb_datatype::{FieldType, FieldTypeCode};
 
@@ -46,6 +46,9 @@ use tidb_executor_internal_exec::Executor;
 use tidb_executor_internal_exec::ExecutorMeta;
 use tidb_driver_error::ExecError;
 use tidb_vardef::OomAction;
+
+#[path = "../../tidb-codec/src/tests/reference_keys.rs"]
+mod reference_keys;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -3405,7 +3408,7 @@ use tidb_charset::Collation;
                 .map(|row| input.get_row(row).get_datum_row(&fields))
                 .collect();
             let (expected, _) =
-                tidb_codec::serialize_keys(&rows, indices, &columns.types, &columns.modes, None)
+                reference_keys::serialize_keys(&rows, indices, &columns.types, &columns.modes, None)
                     .unwrap();
             let mut keys = tidb_codec::SerializedJoinKeys::default();
             let mut nulls = Vec::new();
@@ -3426,7 +3429,7 @@ use tidb_charset::Collation;
                 let mut framed = columns.clone();
                 framed.modes.fill(mode);
                 let (reference, _) =
-                    tidb_codec::serialize_keys(&rows, indices, &framed.types, &framed.modes, None)
+                    reference_keys::serialize_keys(&rows, indices, &framed.types, &framed.modes, None)
                         .unwrap();
                 let mut framed_keys = tidb_codec::SerializedJoinKeys::default();
                 framed
