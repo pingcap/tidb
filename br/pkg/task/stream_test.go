@@ -546,6 +546,138 @@ func TestGetLogRangeWithLogBackupDir(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, startLogBackupTS, logInfo.logMinTS)
 	})
+
+	t.Run("log truncate dry-run preserves blocklist files", func(t *testing.T) {
+		ctx := context.Background()
+		testDir := t.TempDir()
+		storage, err := objstore.NewLocalStorage(testDir)
+		require.NoError(t, err)
+
+		writeMetaGroup := func(
+			metaPath, logPath string,
+			payload []byte,
+			minTS, maxTS uint64,
+		) {
+			require.NoError(t, storage.WriteFile(ctx, logPath, payload))
+			meta := &backuppb.Metadata{
+				MetaVersion: backuppb.MetaVersion_V2,
+				MinTs:       minTS,
+				MaxTs:       maxTS,
+				ResolvedTs:  maxTS,
+				FileGroups: []*backuppb.DataFileGroup{
+					{
+						Path:          logPath,
+						Length:        uint64(len(payload)),
+						MinTs:         minTS,
+						MaxTs:         maxTS,
+						MinResolvedTs: maxTS,
+						DataFilesInfo: []*backuppb.DataFileInfo{
+							{
+								Cf:                    consts.WriteCF,
+								Type:                  backuppb.FileType_Put,
+								MinTs:                 minTS,
+								MaxTs:                 maxTS,
+								ResolvedTs:            maxTS,
+								MinBeginTsInDefaultCf: minTS,
+								NumberOfEntries:       1,
+								Length:                uint64(len(payload)),
+							},
+						},
+					},
+				},
+			}
+			raw, marshalErr := proto.Marshal(meta)
+			require.NoError(t, marshalErr)
+			require.NoError(t, storage.WriteFile(ctx, metaPath, raw))
+		}
+
+		metaDir := "v1/backupmeta/"
+		expiredLog := "v1/log/expired.log"
+		expiredMeta := metaDir +
+			"0000000000000096-0000000000000064-" +
+			"0000000000000064-0000000000000096.meta"
+		activeLog := "v1/log/active.log"
+		activeMeta := metaDir +
+			"000000000000012C-00000000000000FA-" +
+			"00000000000000FA-000000000000012C.meta"
+		writeMetaGroup(expiredMeta, expiredLog, []byte("expired"), 100, 150)
+		writeMetaGroup(activeMeta, activeLog, []byte("active"), 250, 300)
+
+		// Valid checksummed LogRestoreTableIDsBlocklistFile payloads for
+		// RestoreCommitTs=100 (expired) and RestoreCommitTs=300 (active).
+		blocklistDir := "v1/log_restore_tables_blocklists/"
+		expiredBlocklist := blocklistDir +
+			"R0000000000000064_S0000000000000032.meta"
+		expiredBlocklistBytes := []byte{
+			0x08, 0x64, 0x1a, 0x01, 0x65, 0x22, 0x20,
+			0x88, 0x94, 0x71, 0x0c, 0xc9, 0x68, 0x5f, 0x96,
+			0xb8, 0x59, 0x78, 0xe0, 0x22, 0xa0, 0x34, 0xef,
+			0x51, 0x72, 0xd9, 0xd7, 0xb3, 0x39, 0xcf, 0x3f,
+			0x72, 0xcd, 0xfe, 0x78, 0x2a, 0x43, 0x4b, 0x4e,
+			0x2a, 0x01, 0x0a, 0x30, 0x50, 0x38, 0x32,
+		}
+		activeBlocklist := blocklistDir +
+			"R000000000000012C_S00000000000000FA.meta"
+		activeBlocklistBytes := []byte{
+			0x08, 0xac, 0x02, 0x1a, 0x02, 0xc9, 0x01, 0x22, 0x20,
+			0x10, 0x80, 0xdd, 0x90, 0x2d, 0x13, 0x13, 0x72,
+			0x6d, 0xdd, 0x82, 0x5c, 0x18, 0xec, 0x6c, 0x15,
+			0x66, 0xe6, 0x9b, 0x9d, 0x51, 0x05, 0xe0, 0xe8,
+			0x99, 0x83, 0xbd, 0xe2, 0xc8, 0x36, 0x97, 0x9c,
+			0x2a, 0x01, 0x14, 0x30, 0x98, 0x02, 0x38, 0xfa, 0x01,
+		}
+		err = storage.WriteFile(ctx, expiredBlocklist, expiredBlocklistBytes)
+		require.NoError(t, err)
+		err = storage.WriteFile(ctx, activeBlocklist, activeBlocklistBytes)
+		require.NoError(t, err)
+
+		assertExists := func(path string, expected bool) {
+			exists, existErr := storage.FileExists(ctx, path)
+			require.NoError(t, existErr)
+			require.Equal(t, expected, exists, "path=%s", path)
+		}
+
+		runTruncate := func(dryRun bool) {
+			truncCfg := &StreamConfig{
+				Config: Config{
+					Storage:                   testDir,
+					MetadataDownloadBatchSize: 4,
+				},
+				Until:      200,
+				DryRun:     dryRun,
+				SkipPrompt: true,
+			}
+			err := RunStreamTruncate(ctx, nil, StreamTruncate, truncCfg)
+			require.NoError(t, err)
+		}
+
+		runTruncate(true)
+
+		safePointFile := stream.TruncateSafePointFileName
+		sp, err := stream.GetTSFromFile(ctx, storage, safePointFile)
+		require.NoError(t, err)
+		require.Zero(t, sp)
+		assertExists(truncateLockPath, false)
+		assertExists(expiredLog, true)
+		assertExists(expiredMeta, true)
+		assertExists(expiredBlocklist, true)
+		assertExists(activeLog, true)
+		assertExists(activeMeta, true)
+		assertExists(activeBlocklist, true)
+
+		runTruncate(false)
+
+		sp, err = stream.GetTSFromFile(ctx, storage, safePointFile)
+		require.NoError(t, err)
+		require.Equal(t, uint64(200), sp)
+		assertExists(truncateLockPath, false)
+		assertExists(expiredLog, false)
+		assertExists(expiredMeta, false)
+		assertExists(expiredBlocklist, false)
+		assertExists(activeLog, true)
+		assertExists(activeMeta, true)
+		assertExists(activeBlocklist, true)
+	})
 }
 
 func TestGetFullBackupTSReadsRepoMetadataStorage(t *testing.T) {
