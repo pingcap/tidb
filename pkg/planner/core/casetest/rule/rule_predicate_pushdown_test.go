@@ -129,6 +129,39 @@ func TestLikeColumnPropagation(t *testing.T) {
 }
 
 func TestIssue73283(t *testing.T) {
+	t.Run("anti_join_key_representation", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table o (k decimal(4,2) not null)")
+		tk.MustExec("insert into o values (1)")
+		for _, tp := range []string{"decimal(4,2)", "decimal(4,1)", "decimal(5,2)"} {
+			tk.MustExec("create table i (k " + tp + " not null)")
+			tk.MustExec("insert into i values (1)")
+			tk.MustQuery("select o.k from o where length(cast(o.k as binary)) = 4 " +
+				"and not exists (select 1 from i where i.k = o.k)").Check(testkit.Rows())
+			tk.MustExec("drop table i")
+		}
+		tk.MustExec("drop table o")
+
+		// Equality ignores the trailing space, but CONCAT preserves it.
+		tk.MustExec("create table o (s varchar(10) collate utf8mb4_bin not null)")
+		tk.MustExec("create table i like o")
+		tk.MustExec("insert into o values ('a')")
+		tk.MustExec("insert into i values ('a ')")
+		const antiJoin = " and not exists (select 1 from i where i.s = o.s)"
+		query := "select o.s from o where concat(o.s, 'x') = 'ax'" + antiJoin
+		tk.MustQuery(query).Check(testkit.Rows())
+		tk.MustQuery("explain format='brief' " + query).CheckNotContain("concat(test.i.s")
+		// Direct comparisons and IN lists still restrict the inner scan.
+		for _, tc := range []struct{ pred, inner string }{
+			{"o.s < 'z'", "lt(test.i.s,"},
+			{"o.s in ('a', 'b')", "in(test.i.s,"},
+		} {
+			query = "select o.s from o where " + tc.pred + antiJoin
+			tk.MustQuery(query).Check(testkit.Rows())
+			tk.MustQuery("explain format='brief' " + query).CheckContain(tc.inner)
+		}
+	})
 	t.Run("nested_in_non_null_keys", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)

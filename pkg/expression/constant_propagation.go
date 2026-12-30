@@ -135,6 +135,45 @@ func validEqualCond(ctx EvalContext, cond Expression) (*Column, *Constant) {
 	return nil, nil
 }
 
+// canSubstituteJoinKey checks the immediate consumer of a column. Equal join
+// keys can have different representations: 1.0 and 1.00 have different lengths,
+// and PAD SPACE equality ignores trailing spaces that CONCAT preserves.
+func canSubstituteJoinKey(src, tgt *Column, sf *ScalarFunction, idx int) bool {
+	switch src.RetType.EvalType() {
+	case types.ETDecimal:
+		if src.RetType.GetFlen() == tgt.RetType.GetFlen() && src.RetType.GetDecimal() == tgt.RetType.GetDecimal() {
+			return true
+		}
+	case types.ETString:
+		collation := src.RetType.GetCollate()
+		if collation == tgt.RetType.GetCollate() && (collation == charset.CollationBin || collation == charset.CollationUTF8MB40900Bin) {
+			return true
+		}
+	default:
+		return true
+	}
+
+	// Direct comparisons and IN lists use value equality. A nested cast or
+	// function is checked at its own argument before it can be substituted.
+	args := sf.GetArgs()
+	switch sf.FuncName.L {
+	case ast.EQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE, ast.NullEQ:
+		_, ok := args[1-idx].(*Constant)
+		return ok
+	case ast.In:
+		if idx != 0 {
+			return false
+		}
+		for _, arg := range args[1:] {
+			if _, ok := arg.(*Constant); !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // tryToReplaceCond aims to replace all occurrences of column 'src' and try to replace it with 'tgt' in 'cond'
 // It returns
 //
@@ -193,7 +232,7 @@ func tryToReplaceCond(ctx BuildContext, src *Column, tgt *Column, cond Expressio
 	for idx, expr := range sf.GetArgs() {
 		if src.EqualColumn(expr) {
 			_, coll := cond.CharsetAndCollation()
-			if tgt.GetType(ctx.GetEvalCtx()).GetCollate() != coll {
+			if tgt.GetType(ctx.GetEvalCtx()).GetCollate() != coll || !canSubstituteJoinKey(src, tgt, sf, idx) {
 				continue
 			}
 			replaced = true
