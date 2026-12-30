@@ -49,3 +49,184 @@ CREATE TABLE j (id int PRIMARY KEY) ENGINE=TokuDB;
 SHOW WARNINGS;
 Level	Code	Message
 DROP TABLE j;
+CREATE TABLE k (id INT PRIMARY KEY, c VARCHAR(100) COMPRESSED NOT NULL);
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1064	You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 65 near "NOT NULL)"The COMPRESSED column option is parsed but ignored. 
+SHOW CREATE TABLE k;
+Table	Create Table
+k	CREATE TABLE `k` (
+  `id` int NOT NULL,
+  `c` varchar(100) /*M!100301 COMPRESSED*/ NOT NULL,
+  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+ALTER TABLE k ADD COLUMN d TEXT COMPRESSED;
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1064	You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 42 near ""The COMPRESSED column option is parsed but ignored. 
+SHOW CREATE TABLE k;
+Table	Create Table
+k	CREATE TABLE `k` (
+  `id` int NOT NULL,
+  `c` varchar(100) /*M!100301 COMPRESSED*/ NOT NULL,
+  `d` text /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+ALTER TABLE k MODIFY COLUMN c VARCHAR(200) COMPRESSED NOT NULL;
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1064	You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 57 near "NOT NULL"The COMPRESSED column option is parsed but ignored. 
+SHOW CREATE TABLE k;
+Table	Create Table
+k	CREATE TABLE `k` (
+  `id` int NOT NULL,
+  `c` varchar(200) /*M!100301 COMPRESSED*/ NOT NULL,
+  `d` text /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+ALTER TABLE k CHANGE COLUMN d e TEXT COMPRESSED;
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1064	You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 47 near ""The COMPRESSED column option is parsed but ignored. 
+SHOW CREATE TABLE k;
+Table	Create Table
+k	CREATE TABLE `k` (
+  `id` int NOT NULL,
+  `c` varchar(200) /*M!100301 COMPRESSED*/ NOT NULL,
+  `e` text /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+ALTER TABLE k MODIFY COLUMN id BIGINT COMPRESSED;
+Error 1063 (42000): Incorrect column specifier for column 'id'
+ALTER TABLE k CHANGE COLUMN e f CHAR(10) COMPRESSED;
+Error 1063 (42000): Incorrect column specifier for column 'f'
+ALTER TABLE k ADD COLUMN f INT NOT NULL COMPRESSED;
+Error 1063 (42000): Incorrect column specifier for column 'f'
+DROP TABLE k;
+CREATE TABLE k (a CHAR(10) COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a NCHAR(10) COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a BINARY(10) COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a ENUM('a') COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a SET('a') COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a TINYINT COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a INT COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a BIGINT UNSIGNED COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a BOOLEAN COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a SERIAL COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a DECIMAL(10,2) COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a FLOAT COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a DOUBLE COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a BIT(8) COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a DATE COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a TIME COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a DATETIME COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a TIMESTAMP COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a YEAR COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a VECTOR(3) COMPRESSED);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (a CHAR(10) COMPRESSED CHARACTER SET latin1);
+Error 1063 (42000): Incorrect column specifier for column 'a'
+CREATE TABLE k (
+a VARCHAR(10) COMPRESSED, b NVARCHAR(10) COMPRESSED, c VARBINARY(10) COMPRESSED,
+d TINYBLOB COMPRESSED, e BLOB COMPRESSED, f MEDIUMBLOB COMPRESSED, g LONGBLOB COMPRESSED,
+h TINYTEXT COMPRESSED, i TEXT COMPRESSED, j MEDIUMTEXT COMPRESSED, k LONGTEXT COMPRESSED,
+l LONG COMPRESSED, m LONG VARCHAR COMPRESSED, n LONG VARBINARY COMPRESSED, o JSON COMPRESSED);
+DROP TABLE k;
+CREATE TABLE k (a TEXT COMPRESSED CHARACTER SET latin1, b VARCHAR(10) COMPRESSED=zlib CHARACTER SET latin1 NOT NULL);
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1064	You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 43 near "CHARACTER SET latin1, b VARCHAR(10) COMPRESSED=zlib CHARACTER SET latin1 NOT NULL)"The COMPRESSED column option is parsed but ignored. 
+Warning	1064	You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 95 near "CHARACTER SET latin1 NOT NULL)"The COMPRESSED column option is parsed but ignored. 
+ALTER TABLE k ADD COLUMN c TEXT COMPRESSED=zlib CHARACTER SET ascii;
+SHOW CREATE TABLE k;
+Table	Create Table
+k	CREATE TABLE `k` (
+  `a` text /*M!100301 COMPRESSED*/ CHARACTER SET latin1 COLLATE latin1_bin DEFAULT NULL,
+  `b` varchar(10) /*M!100301 COMPRESSED*/ CHARACTER SET latin1 COLLATE latin1_bin NOT NULL,
+  `c` text /*M!100301 COMPRESSED*/ CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+ALTER TABLE k ADD COLUMN d TEXT COMPRESSED=lz4;
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 46 near ""Unknown compression method: lz4 
+ALTER TABLE k ADD COLUMN d TEXT COMPRESSED COMPRESSED;
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near ""Multiple COMPRESSED column options. 
+ALTER TABLE k ADD COLUMN d BLOB COMPRESSED CHARACTER SET latin1;
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 63 near ""The column type doesn't allow a character set after COMPRESSED. 
+DROP TABLE k;
+CREATE TABLE k (
+id INT PRIMARY KEY,
+a VARCHAR(100) COMPRESSED NOT NULL DEFAULT 'x' COMMENT 'c',
+b TEXT COMPRESSED CHARACTER SET latin1,
+c BLOB COMPRESSED,
+d JSON COMPRESSED,
+e VARCHAR(100) COMPRESSED GENERATED ALWAYS AS (CONCAT(a, 'y')) VIRTUAL,
+f TEXT,
+g INT);
+SHOW CREATE TABLE k;
+Table	Create Table
+k	CREATE TABLE `k` (
+  `id` int NOT NULL,
+  `a` varchar(100) /*M!100301 COMPRESSED*/ NOT NULL DEFAULT 'x' COMMENT 'c',
+  `b` text /*M!100301 COMPRESSED*/ CHARACTER SET latin1 COLLATE latin1_bin DEFAULT NULL,
+  `c` blob /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  `d` json /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  `e` varchar(100) /*M!100301 COMPRESSED*/ GENERATED ALWAYS AS (concat(`a`, _utf8mb4'y')) VIRTUAL,
+  `f` text DEFAULT NULL,
+  `g` int DEFAULT NULL,
+  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+CREATE TABLE l LIKE k;
+SHOW CREATE TABLE l;
+Table	Create Table
+l	CREATE TABLE `l` (
+  `id` int NOT NULL,
+  `a` varchar(100) /*M!100301 COMPRESSED*/ NOT NULL DEFAULT 'x' COMMENT 'c',
+  `b` text /*M!100301 COMPRESSED*/ CHARACTER SET latin1 COLLATE latin1_bin DEFAULT NULL,
+  `c` blob /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  `d` json /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  `e` varchar(100) /*M!100301 COMPRESSED*/ GENERATED ALWAYS AS (concat(`a`, _utf8mb4'y')) VIRTUAL,
+  `f` text DEFAULT NULL,
+  `g` int DEFAULT NULL,
+  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+DROP TABLE l;
+INSERT INTO k (id, a, b, g) VALUES (1, 'a', 'b', 3);
+ALTER TABLE k MODIFY COLUMN f TEXT COMPRESSED;
+ALTER TABLE k MODIFY COLUMN g TEXT COMPRESSED;
+ALTER TABLE k RENAME COLUMN c TO c2;
+ALTER TABLE k MODIFY COLUMN b TEXT CHARACTER SET latin1;
+SHOW CREATE TABLE k;
+Table	Create Table
+k	CREATE TABLE `k` (
+  `id` int NOT NULL,
+  `a` varchar(100) /*M!100301 COMPRESSED*/ NOT NULL DEFAULT 'x' COMMENT 'c',
+  `b` text CHARACTER SET latin1 COLLATE latin1_bin DEFAULT NULL,
+  `c2` blob /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  `d` json /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  `e` varchar(100) /*M!100301 COMPRESSED*/ GENERATED ALWAYS AS (concat(`a`, _utf8mb4'y')) VIRTUAL,
+  `f` text /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  `g` text /*M!100301 COMPRESSED*/ DEFAULT NULL,
+  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+SELECT id, a, b, e, g FROM k;
+id	a	b	e	g
+1	a	b	ay	3
+DROP TABLE k;

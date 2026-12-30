@@ -132,4 +132,20 @@ func TestColumnInfoSRID(t *testing.T) {
 		require.Equal(t, tc.hasSRID, newCol.HasSRID)
 		require.Equal(t, tc.srid, newCol.SRID)
 	}
+
+	// The MariaDB COMPRESSED attribute is also omitted if it isn't set.
+	for _, compressed := range []bool{false, true} {
+		col := &ColumnInfo{ID: 1, FieldType: *types.NewFieldType(mysql.TypeBlob), Compressed: compressed}
+		require.Equal(t, compressed, col.Clone().Compressed)
+		bytes, err := json.Marshal(col)
+		require.NoError(t, err)
+		if compressed {
+			require.Contains(t, string(bytes), `"compressed":true`)
+		} else {
+			require.NotContains(t, string(bytes), "compressed")
+		}
+		var newCol ColumnInfo
+		require.NoError(t, json.Unmarshal(bytes, &newCol))
+		require.Equal(t, compressed, newCol.Compressed)
+	}
 }
