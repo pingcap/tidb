@@ -56,26 +56,29 @@ impl ColumnTypeArg {
         }
     }
 
-    /// Appends the source bytes of this argument to a lossless restore sink.
+    /// Appends an ENUM or SET member's text, U+FFFD for what is not UTF-8.
+    pub(crate) fn restore_text(out: &mut String, member: &Self) {
+        out.push_str(&double_quotes(&member.as_text_lossy()));
+    }
+
+    /// Go `RestoreCtx.WriteString` of an ENUM or SET member's own bytes.
     pub(crate) fn restore_bytes(&self, out: &mut Vec<u8>) {
-        match self {
-            Self::Text(value) => push_escaped_bytes(value.as_bytes(), out),
-            Self::Bytes(value) => push_escaped_bytes(value, out),
+        let bytes = match self {
+            Self::Text(value) => value.as_bytes(),
+            Self::Bytes(value) => value,
+        };
+        for byte in bytes {
+            if *byte == b'\'' {
+                out.push(b'\'');
+            }
+            out.push(*byte);
         }
     }
 }
 
-/// Escapes only the quote/backslash bytes that would terminate an ENUM/SET
-/// string member. All other bytes, including invalid UTF-8, are preserved.
-fn push_escaped_bytes(value: &[u8], out: &mut Vec<u8>) {
-    for byte in value {
-        match byte {
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\'' => out.extend_from_slice(b"''"),
-            byte => out.push(*byte),
-        }
-    }
-}
+/// How a restore writes an ENUM or SET member, the only text of a statement
+/// that may not be UTF-8.
+pub(crate) type RestoreMember<'a> = dyn FnMut(&mut String, &ColumnTypeArg) + 'a;
 
 /// A column's declared type: its name (restored uppercase, e.g. `INT`,
 /// `VARCHAR`, `DECIMAL`) and parenthesized arguments (precision/scale or
@@ -217,14 +220,14 @@ impl ColumnType {
     }
 
     /// Restores the canonical Go `FieldType` spelling for a column owner.
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    pub(crate) fn restore_into(&self, out: &mut String, member: &mut RestoreMember<'_>) {
         out.push_str(&self.name);
         if !self.args.is_empty() || matches!(self.name.as_str(), "ENUM" | "SET") {
             out.push('(');
             if self.name == "ENUM" || self.name == "SET" {
                 restore_list(out, self.args.iter(), ",", |out, value| {
                     out.push('\'');
-                    out.push_str(&double_quotes(&value.as_text_lossy()));
+                    member(out, value);
                     out.push('\'');
                 });
             } else {
@@ -303,47 +306,6 @@ impl ColumnType {
             out.push('(');
             out.push_str(&length);
             out.push(')');
-        }
-    }
-
-    /// Appends this field type to a byte-preserving restore sink.
-    pub(crate) fn restore_into_bytes(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.name.as_bytes());
-        if !self.args.is_empty() || matches!(self.name.as_str(), "ENUM" | "SET") {
-            out.push(b'(');
-            if self.name == "ENUM" || self.name == "SET" {
-                for (index, value) in self.args.iter().enumerate() {
-                    if index > 0 {
-                        out.push(b',');
-                    }
-                    out.push(b'\'');
-                    value.restore_bytes(out);
-                    out.push(b'\'');
-                }
-            } else {
-                for (index, value) in self.args.iter().enumerate() {
-                    if index > 0 {
-                        out.push(b',');
-                    }
-                    out.extend_from_slice(value.as_text_lossy().as_bytes());
-                }
-            }
-            out.push(b')');
-        }
-        if self.unsigned {
-            out.extend_from_slice(b" UNSIGNED");
-        }
-        if self.zerofill {
-            out.extend_from_slice(b" ZEROFILL");
-        }
-        if self.binary {
-            out.extend_from_slice(b" BINARY");
-        }
-        if !matches!(self.name.as_str(), "ENUM" | "SET") {
-            if let Some(charset) = &self.charset {
-                out.extend_from_slice(b" CHARACTER SET ");
-                out.extend_from_slice(charset.as_bytes());
-            }
         }
     }
 }

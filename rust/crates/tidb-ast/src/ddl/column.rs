@@ -16,7 +16,8 @@
 
 use crate::util::restore_list;
 use crate::util::{back_quote, double_quotes, escape_string_literal};
-use crate::{Expr, PrimaryKeyStorage, RestoreContext, RestoreFlags};
+use crate::{Expr, PrimaryKeyStorage, RestoreContext};
+use super::field_type::{ColumnTypeArg, RestoreMember};
 
 use super::{CheckConstraintDefinition, ColumnType, ReferenceDef};
 
@@ -42,15 +43,11 @@ impl ColumnDef {
     /// single leading space, in the order they were parsed (matching the Go
     /// AST, which has no canonical option order of its own).
     fn restore_into(&self, out: &mut String) {
-        self.restore_into_with_name_path(out, &self.qualifier, &RestoreContext::default());
+        self.restore_into_with_context(out, &RestoreContext::default());
     }
 
     pub(super) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
-        if context.flags() == RestoreFlags::DEFAULT {
-            self.restore_into(out);
-            return;
-        }
-        self.restore_into_with_name_path(out, &self.qualifier, context);
+        self.restore_with_members(out, context, &mut ColumnTypeArg::restore_text);
     }
 
     /// Restores this column definition (`\`name\` TYPE ... [OPTION ...]`),
@@ -70,46 +67,20 @@ impl ColumnDef {
         out
     }
 
-    /// Restores a column definition whose source name had a qualifier path,
-    /// as accepted by Go's qualified CREATE/ALTER column productions.
-    pub(crate) fn restore_into_with_name_path(
+    /// Go `ColumnDef.Restore`, with `member` writing the type's ENUM or SET
+    /// members.
+    pub(super) fn restore_with_members(
         &self,
         out: &mut String,
-        qualifier: &[crate::Name],
         context: &RestoreContext,
+        member: &mut RestoreMember<'_>,
     ) {
-        restore_list(out, qualifier .iter() .map(crate::Name::as_str) .chain(std::iter::once(self.name.as_str())), ".", |out, part| out.push_str(&back_quote(part)));
+        restore_list(out, self.qualifier.iter() .map(crate::Name::as_str) .chain(std::iter::once(self.name.as_str())), ".", |out, part| out.push_str(&back_quote(part)));
         out.push(' ');
-        self.ty.restore_into(out);
+        self.ty.restore_into(out, member);
         for opt in &self.options {
             out.push(' ');
             opt.restore_into_with_context(out, context);
-        }
-    }
-
-    /// Restores this column into a byte-preserving sink. The normal option
-    /// payloads are UTF-8 strings today; the declared type owns the only
-    /// parser path that can contain arbitrary member bytes.
-    pub(crate) fn restore_into_bytes(&self, out: &mut Vec<u8>, context: &RestoreContext) {
-        for (index, part) in self
-            .qualifier
-            .iter()
-            .map(crate::Name::as_str)
-            .chain(std::iter::once(self.name.as_str()))
-            .enumerate()
-        {
-            if index > 0 {
-                out.push(b'.');
-            }
-            out.extend_from_slice(back_quote(part).as_bytes());
-        }
-        out.push(b' ');
-        self.ty.restore_into_bytes(out);
-        for opt in &self.options {
-            out.push(b' ');
-            let mut text = String::new();
-            opt.restore_into_with_context(&mut text, context);
-            out.extend_from_slice(text.as_bytes());
         }
     }
 }

@@ -508,3 +508,18 @@ fn enum_gbk_binary_members_restore_raw_bytes() {
         b"CREATE TABLE `t` (`a` ENUM('a','\x91')) DEFAULT CHARACTER SET = GBK"
     );
 }
+
+/// Go has one `CreateTableStmt.Restore`: the bytes of a statement that is
+/// UTF-8 are its text.
+#[test]
+fn restore_bytes_writes_what_restore_writes() {
+    for (sql, restored) in [
+        (r"create table t(a enum('x\\y', 'it''s'))", r"CREATE TABLE `t` (`a` ENUM('x\y','it''s'))"),
+        ("create table t(a set('p')) as select 1", "CREATE TABLE `t` (`a` SET('p')) AS SELECT 1"),
+        ("create temporary table a.b like c.d", "CREATE TEMPORARY TABLE `a`.`b` LIKE `c`.`d`"),
+    ] {
+        let statement = parse(sql).expect("parse");
+        assert_eq!(statement.restore(), restored);
+        assert_eq!(String::from_utf8(statement.restore_bytes()).unwrap(), restored);
+    }
+}

@@ -19,10 +19,10 @@
 //! SPLIT, CTAS, and the global-temporary `ON COMMIT` tail. The element grammar
 //! and shared payloads deliberately remain in their owning leaves.
 
-use crate::util::back_quote;
 use crate::{QueryStmt, RestoreContext};
 
-use super::{ColumnDef, CreateTableSplit, TableConstraint, TableOption, TablePartitioning};
+use super::field_type::RestoreMember;
+use super::{ColumnDef, ColumnTypeArg, CreateTableSplit, TableConstraint, TableOption, TablePartitioning};
 
 /// The temporary-table modifier of a `CREATE TABLE` declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +129,12 @@ pub struct CreateTableStmt {
 
 impl CreateTableStmt {
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
+        self.restore_with_members(out, context, &mut ColumnTypeArg::restore_text);
+    }
+
+    /// Go `CreateTableStmt.Restore`, with `member` writing the ENUM and SET
+    /// members.
+    fn restore_with_members(&self, out: &mut String, context: &RestoreContext, member: &mut RestoreMember<'_>) {
         out.push_str(match self.temporary {
             CreateTableTemporary::None => "CREATE TABLE ",
             CreateTableTemporary::Local => "CREATE TEMPORARY TABLE ",
@@ -158,7 +164,7 @@ impl CreateTableStmt {
                     out.push(',');
                 }
                 first = false;
-                c.restore_into_with_context(out, context);
+                c.restore_with_members(out, context, member);
             }
             // Table-level constraints restore in WRITTEN order (like table
             // options below) — confirmed via `godump restore` on several
@@ -221,106 +227,16 @@ impl CreateTableStmt {
         }
     }
 
-    /// Restores a CREATE TABLE statement without requiring arbitrary ENUM/SET
-    /// members to be valid UTF-8. Ordinary statements continue to use the
-    /// existing String sink; this path is selected by the parser differential
-    /// ring when it needs the Go AST's raw byte contract.
+    /// The statement's bytes, its ENUM and SET members as they were written
+    /// even where they are not UTF-8.
     pub(crate) fn restore_into_bytes(&self, out: &mut Vec<u8>, context: &RestoreContext) {
-        out.extend_from_slice(match self.temporary {
-            CreateTableTemporary::None => b"CREATE TABLE ".as_slice(),
-            CreateTableTemporary::Local => b"CREATE TEMPORARY TABLE ".as_slice(),
-            CreateTableTemporary::Global => b"CREATE GLOBAL TEMPORARY TABLE ".as_slice(),
+        let mut text = String::new();
+        self.restore_with_members(&mut text, context, &mut |text, member| {
+            out.extend_from_slice(text.as_bytes());
+            text.clear();
+            member.restore_bytes(out);
         });
-        if self.if_not_exists {
-            out.extend_from_slice(b"IF NOT EXISTS ");
-        }
-        push_name_path_bytes(out, &self.name);
-        if let Some(source) = &self.like_table {
-            out.extend_from_slice(b" LIKE ");
-            push_name_path_bytes(out, source);
-            if self.temporary == CreateTableTemporary::Global {
-                out.extend_from_slice(if self.on_commit_delete {
-                    b" ON COMMIT DELETE ROWS"
-                } else {
-                    b" ON COMMIT PRESERVE ROWS"
-                });
-            }
-            return;
-        }
-        if !self.columns.is_empty() || !self.table_constraints.is_empty() {
-            out.extend_from_slice(b" (");
-            let mut first = true;
-            for column in &self.columns {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                column.restore_into_bytes(out, context);
-            }
-            for constraint in &self.table_constraints {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                let mut text = String::new();
-                match constraint {
-                    TableConstraint::Index(value) => {
-                        value.restore_into_with_context(&mut text, context)
-                    }
-                    TableConstraint::Check(value) => {
-                        value.restore_into_with_context(&mut text, context)
-                    }
-                    TableConstraint::ForeignKey(value) => {
-                        value.restore_into_with_context(&mut text, context)
-                    }
-                }
-                out.extend_from_slice(text.as_bytes());
-            }
-            out.push(b')');
-        }
-        for option in &self.table_options {
-            out.push(b' ');
-            let mut text = String::new();
-            option.restore_into_with_context(&mut text, context);
-            out.extend_from_slice(text.as_bytes());
-        }
-        if let Some(partitioning) = &self.partitioning {
-            let mut text = String::new();
-            partitioning.restore_into_with_context(&mut text, context);
-            out.extend_from_slice(text.as_bytes());
-        }
-        for split in &self.splits {
-            out.push(b' ');
-            let mut text = String::new();
-            split.restore_into(&mut text);
-            out.extend_from_slice(text.as_bytes());
-        }
-        if let Some(ctas) = &self.ctas {
-            out.extend_from_slice(match ctas.on_duplicate {
-                OnDuplicateKeyHandlingType::Error => b" AS".as_slice(),
-                OnDuplicateKeyHandlingType::Ignore => b" IGNORE AS".as_slice(),
-                OnDuplicateKeyHandlingType::Replace => b" REPLACE AS".as_slice(),
-            });
-            let mut text = String::new();
-            ctas.query.restore_into(&mut text);
-            out.extend_from_slice(text.as_bytes());
-        }
-        if self.temporary == CreateTableTemporary::Global {
-            out.extend_from_slice(if self.on_commit_delete {
-                b" ON COMMIT DELETE ROWS"
-            } else {
-                b" ON COMMIT PRESERVE ROWS"
-            });
-        }
-    }
-}
-
-fn push_name_path_bytes(out: &mut Vec<u8>, path: &[crate::Name]) {
-    for (index, part) in path.iter().enumerate() {
-        if index > 0 {
-            out.push(b'.');
-        }
-        out.extend_from_slice(back_quote(part).as_bytes());
+        out.extend_from_slice(text.as_bytes());
     }
 }
 
