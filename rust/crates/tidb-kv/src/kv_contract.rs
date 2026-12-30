@@ -62,47 +62,6 @@ pub fn set_txn_total_size_limit(limit: u64) {
     TXN_TOTAL_SIZE_LIMIT.store(limit, AtomicOrdering::Relaxed);
 }
 
-/// Storage engine selected for a request.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct StoreType(u8);
-
-#[allow(non_upper_case_globals)]
-impl StoreType {
-    /// TiKV.
-    pub const TiKv: Self = Self(0);
-    /// TiFlash.
-    pub const TiFlash: Self = Self(1);
-    /// TiDB memory data.
-    pub const TiDb: Self = Self(2);
-    /// Unknown engine.
-    pub const Unspecified: Self = Self(255);
-
-    /// Preserves every raw Go `uint8` value.
-    #[must_use]
-    pub const fn from_raw(value: u8) -> Self {
-        Self(value)
-    }
-
-    /// Returns the source integer representation.
-    #[must_use]
-    pub const fn raw(self) -> u8 {
-        self.0
-    }
-
-    /// The same engine as the runtime statistics' [`crate::store_type::StoreType`]
-    /// (Go has one `kv.StoreType`); a raw value Go does not name is
-    /// `Unspecified`.
-    #[must_use]
-    pub const fn runtime_store_type(self) -> crate::store_type::StoreType {
-        match self.0 {
-            0 => crate::store_type::StoreType::TiKv,
-            1 => crate::store_type::StoreType::TiFlash,
-            2 => crate::store_type::StoreType::TiDb,
-            _ => crate::store_type::StoreType::Unspecified,
-        }
-    }
-}
-
 /// Request type values carried by `Request.Tp`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RequestType(i64);
@@ -132,19 +91,6 @@ impl RequestType {
     #[must_use]
     pub const fn raw(self) -> i64 {
         self.0
-    }
-}
-
-impl StoreType {
-    /// Returns the Go source name.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::TiKv => "tikv",
-            Self::TiFlash => "tiflash",
-            Self::TiDb => "tidb",
-            _ => "unspecified",
-        }
     }
 }
 
@@ -671,7 +617,7 @@ pub struct Request {
     /// Replica-read policy.
     pub replica_read: ReplicaReadType,
     /// Target store engine.
-    pub store_type: StoreType,
+    pub store_type: crate::store_type::StoreType,
     /// Coprocessor cache eligibility.
     pub cacheable: bool,
     /// Schema version.

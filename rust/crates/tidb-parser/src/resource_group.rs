@@ -16,9 +16,9 @@
 use tidb_ast::{
     AlterResourceGroupStmt, CreateResourceGroupStmt, DropResourceGroupStmt,
     ResourceGroupBackgroundOption, ResourceGroupBurstable, ResourceGroupOption,
-    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayAction,
+    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayActionOption,
     ResourceGroupRunawayOption, ResourceGroupRunawayRule, ResourceGroupRunawayWatch,
-    RunawayWatchType,
+    RunawayActionType, RunawayWatchType,
 };
 use tidb_lexer::kw;
 
@@ -219,22 +219,22 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Go `ResourceGroupRunawayActionOption`.
-    pub(crate) fn parse_runaway_action(&mut self) -> PResult<ResourceGroupRunawayAction> {
-        let action = match self.peek().keyword {
-            kw::DRYRUN => ResourceGroupRunawayAction::DryRun,
-            kw::COOLDOWN => ResourceGroupRunawayAction::Cooldown,
-            kw::KILL => ResourceGroupRunawayAction::Kill,
-            kw::SWITCH_GROUP => {
-                self.advance();
-                self.expect_op("(")?;
-                let name = self.parse_resource_group_name()?;
-                self.expect_op(")")?;
-                return Ok(ResourceGroupRunawayAction::SwitchGroup(name));
-            }
+    pub(crate) fn parse_runaway_action(&mut self) -> PResult<ResourceGroupRunawayActionOption> {
+        let r#type = match self.peek().keyword {
+            kw::DRYRUN => RunawayActionType::DRY_RUN,
+            kw::COOLDOWN => RunawayActionType::COOLDOWN,
+            kw::KILL => RunawayActionType::KILL,
+            kw::SWITCH_GROUP => RunawayActionType::SWITCH_GROUP,
             _ => return Err(self.err_here("expected a runaway action")),
         };
         self.advance();
-        Ok(action)
+        let mut switch_group_name = String::new();
+        if r#type == RunawayActionType::SWITCH_GROUP {
+            self.expect_op("(")?;
+            switch_group_name = self.parse_resource_group_name()?;
+            self.expect_op(")")?;
+        }
+        Ok(ResourceGroupRunawayActionOption { r#type, switch_group_name })
     }
 
     /// Go `ResourceGroupRunawayWatchOption`.

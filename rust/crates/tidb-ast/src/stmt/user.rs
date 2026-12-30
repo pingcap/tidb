@@ -303,28 +303,27 @@ pub enum AlterUserTlsOption {
 }
 
 impl AlterUserTlsOption {
-    pub(crate) fn restore_into(&self, out: &mut String) {
+    /// Go `AuthTokenOrTLSOptionType.String`.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
         match self {
-            Self::None => out.push_str("NONE"),
-            Self::Ssl => out.push_str("SSL"),
-            Self::X509 => out.push_str("X509"),
-            Self::Cipher(value)
-            | Self::Issuer(value)
-            | Self::Subject(value)
-            | Self::San(value)
-            | Self::TokenIssuer(value) => {
-                out.push_str(match self {
-                    Self::Cipher(_) => "CIPHER",
-                    Self::Issuer(_) => "ISSUER",
-                    Self::Subject(_) => "SUBJECT",
-                    Self::San(_) => "SAN",
-                    Self::TokenIssuer(_) => "TOKEN_ISSUER",
-                    Self::None | Self::Ssl | Self::X509 => unreachable!(),
-                });
-                out.push_str(" '");
-                out.push_str(&double_quotes(value));
-                out.push('\'');
-            }
+            Self::None => "NONE",
+            Self::Ssl => "SSL",
+            Self::X509 => "X509",
+            Self::Cipher(_) => "CIPHER",
+            Self::Issuer(_) => "ISSUER",
+            Self::Subject(_) => "SUBJECT",
+            Self::San(_) => "SAN",
+            Self::TokenIssuer(_) => "TOKEN_ISSUER",
+        }
+    }
+
+    pub(crate) fn restore_into(&self, out: &mut String) {
+        out.push_str(self.name());
+        if let Self::Cipher(value) | Self::Issuer(value) | Self::Subject(value) | Self::San(value) | Self::TokenIssuer(value) = self {
+            out.push_str(" '");
+            out.push_str(&double_quotes(value));
+            out.push('\'');
         }
     }
 }

@@ -328,10 +328,7 @@ pub fn tls_policy_of(
     for option in options {
         if !seen.insert(std::mem::discriminant(option)) {
             let kind = match option {
-                T::Cipher(_) => "CIPHER",
-                T::Issuer(_) => "ISSUER",
-                T::Subject(_) => "SUBJECT",
-                T::San(_) => "SAN",
+                T::Cipher(_) | T::Issuer(_) | T::Subject(_) | T::San(_) => option.name(),
                 _ => "",
             };
             return Err(invalid(format!("Duplicate require {kind} clause")));

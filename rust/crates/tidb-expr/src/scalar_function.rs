@@ -1343,26 +1343,23 @@ impl ScalarFunction {
 /// Go typed GETVAR evaluation reads the live value through its already selected
 /// signature. Integer signatures read the carrier; decimal/real/string signatures
 /// apply their source conversions independently of declared display width.
-fn uservar_as_kind(kind: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn uservar_as_kind(kind: EvalType, unsigned: bool, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError> {
     use tidb_ast::CastType;
     if value.is_null() {
         return Ok(Datum::Null);
     }
     // Go builtinGetIntVarSig returns Datum.GetInt64 verbatim; unsignedness
     // belongs to the compiled result type, independently of the runtime kind.
-    if kind == "int" {
-        return Ok(Datum::Int(value.get_int64()));
-    }
-    if kind == "uint" {
-        return Ok(Datum::UInt(value.get_int64() as u64));
+    if kind == EvalType::Int {
+        let value = value.get_int64();
+        return Ok(if unsigned { Datum::UInt(value as u64) } else { Datum::Int(value) });
     }
     let target = match (kind, &value) {
-        ("real", Datum::Real(_)) => return Ok(value),
-        ("decimal", Datum::Decimal(_)) => return Ok(value),
-        ("time", Datum::Time(_)) => return Ok(value),
-        ("string", Datum::String(_) | Datum::Bytes(_)) => return Ok(value),
-        ("real", _) => CastType::Double,
-        ("decimal", _) => {
+        (EvalType::Real, Datum::Real(_)) => return Ok(value),
+        (EvalType::Decimal, Datum::Decimal(_)) => return Ok(value),
+        (EvalType::Datetime, Datum::Time(_)) => return Ok(value),
+        (EvalType::Real, _) => CastType::Double,
+        (EvalType::Decimal, _) => {
             // Go GetDecimalVar uses Datum.ToDecimal, without CAST's width/scale rounding.
             let warnings = crate::constant::ConversionWarnings(ctx);
             let zone = ctx.time_zone();
@@ -1379,12 +1376,12 @@ fn uservar_as_kind(kind: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum,
             }
             return Ok(Datum::Decimal(decimal));
         }
-        ("time", _) => return crate::cast::cast_arg_as_datetime(&value, None, ctx),
-        ("string", _) => CastType::Char {
+        (EvalType::Datetime, _) => return crate::cast::cast_arg_as_datetime(&value, None, ctx),
+        (_, Datum::String(_) | Datum::Bytes(_)) => return Ok(value),
+        _ => CastType::Char {
             len: None,
             charset: None,
         },
-        _ => return Err(EvalError::Unsupported("unknown user-variable kind")),
     };
     // No session resolver is threaded here on purpose: every target above is
     // numeric or string, so no arm reads the date modes or raises a warning.

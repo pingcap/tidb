@@ -22,7 +22,7 @@
 use tidb_ast::{
     AlterResourceGroupStmt, CreateResourceGroupStmt, DropResourceGroupStmt,
     ResourceGroupBackgroundOption, ResourceGroupBurstable, ResourceGroupOption,
-    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayAction, RunawayActionType,
+    ResourceGroupPriority, ResourceGroupRate, 
     ResourceGroupRunawayOption, ResourceGroupRunawayRule,
 };
 use tidb_config_configtypes::parse_duration;
@@ -139,14 +139,8 @@ fn set_direct_resource_group_runaway_option(
             settings.request_unit = *units;
         }
         ResourceGroupRunawayOption::Action(action) => {
-            let (action, switch_group) = match action {
-                ResourceGroupRunawayAction::DryRun => (RunawayActionType::DRY_RUN, String::new()),
-                ResourceGroupRunawayAction::Cooldown => (RunawayActionType::COOLDOWN, String::new()),
-                ResourceGroupRunawayAction::Kill => (RunawayActionType::KILL, String::new()),
-                ResourceGroupRunawayAction::SwitchGroup(name) => (RunawayActionType::SWITCH_GROUP, name.clone()),
-            };
-            settings.action = action;
-            settings.switch_group_name = switch_group;
+            settings.action = action.r#type;
+            settings.switch_group_name = action.switch_group_name.clone();
         }
         ResourceGroupRunawayOption::Watch(watch) => {
             settings.watch_type = watch.watch_type.into();

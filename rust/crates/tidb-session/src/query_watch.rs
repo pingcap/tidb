@@ -94,14 +94,14 @@ impl Session {
                 record.resource_group_name = tidb_mysql::to_lowercase(name);
             }
             tidb_ast::QueryWatchOption::Action(action) => {
-                (record.action, record.switch_group_name) = match action {
-                    tidb_ast::ResourceGroupRunawayAction::DryRun => (rmpb::RunawayAction::DryRun, String::new()),
-                    tidb_ast::ResourceGroupRunawayAction::Cooldown => (rmpb::RunawayAction::CoolDown, String::new()),
-                    tidb_ast::ResourceGroupRunawayAction::Kill => (rmpb::RunawayAction::Kill, String::new()),
-                    tidb_ast::ResourceGroupRunawayAction::SwitchGroup(name) => {
-                        (rmpb::RunawayAction::SwitchGroup, name.clone())
-                    }
+                record.action = match action.r#type {
+                    tidb_ast::RunawayActionType::DRY_RUN => rmpb::RunawayAction::DryRun,
+                    tidb_ast::RunawayActionType::COOLDOWN => rmpb::RunawayAction::CoolDown,
+                    tidb_ast::RunawayActionType::KILL => rmpb::RunawayAction::Kill,
+                    tidb_ast::RunawayActionType::SWITCH_GROUP => rmpb::RunawayAction::SwitchGroup,
+                    _ => rmpb::RunawayAction::NoneAction,
                 };
+                record.switch_group_name = action.switch_group_name.clone();
             }
             tidb_ast::QueryWatchOption::Text(text) => {
                 let strval = self

@@ -555,15 +555,7 @@ pub fn user_var_value(
     value: Datum,
     ctx: &dyn Columns,
 ) -> Result<Datum, EvalError> {
-    let kind = match var_type.eval_type() {
-        EvalType::Int if var_type.is_unsigned() => "uint",
-        EvalType::Int => "int",
-        EvalType::Real => "real",
-        EvalType::Decimal => "decimal",
-        EvalType::Datetime => "time",
-        _ => "string",
-    };
-    uservar_as_kind(kind, value, ctx)
+    uservar_as_kind(var_type.eval_type(), var_type.is_unsigned(), value, ctx)
 }
 
 /// Go `b.args[0].EvalString(ctx, row)` of `builtinGetVar*Sig` and

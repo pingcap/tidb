@@ -98,8 +98,6 @@ fn package_root_data_and_option_contracts_are_distinct_and_complete() {
     assert_eq!(RequestType::Select.raw(), REQ_TYPE_SELECT);
     assert_eq!(RequestType::Index.raw(), REQ_TYPE_INDEX);
     assert_eq!(RequestType::from_raw(9_001).raw(), 9_001);
-    assert_eq!(StoreType::from_raw(17).name(), "unspecified");
-    assert_eq!(StoreType::from_raw(17).raw(), 17);
     assert_eq!(IsolationLevel::from_raw(-7).raw(), -7);
     assert_eq!(Priority::from_raw(99).raw(), 99);
     assert!(ReplicaReadType::from_raw(255).is_follower_read());

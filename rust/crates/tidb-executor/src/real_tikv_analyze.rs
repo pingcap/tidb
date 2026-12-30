@@ -514,7 +514,7 @@ pub fn save_analyze_options(
         sql.push(',');
         write_option(&mut sql, &mut args, raw, AnalyzeOptionType::NumTopN);
         sql.push_str(",%?,%?,");
-        args.push(SqlArg::from(opts.col_choice.as_str()));
+        args.push(SqlArg::from(opts.col_choice.sql()));
         args.push(SqlArg::from(col_ids[idx].as_str()));
         write_option(&mut sql, &mut args, raw, AnalyzeOptionType::NdvRate);
         sql.push(')');

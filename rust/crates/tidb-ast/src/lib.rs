@@ -372,7 +372,7 @@ pub use resource_group::{
     AddQueryWatchStmt, AlterResourceGroupStmt, CreateResourceGroupStmt, DropQueryWatchStmt,
     DropResourceGroupStmt, QueryWatchOption, QueryWatchRemoveTarget, QueryWatchTextOption,
     ResourceGroupBackgroundOption, ResourceGroupBurstable, ResourceGroupOption,
-    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayAction,
+    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayActionOption,
     ResourceGroupRunawayOption, ResourceGroupRunawayRule, ResourceGroupRunawayWatch,
 };
 pub use select::*;

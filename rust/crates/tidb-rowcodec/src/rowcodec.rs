@@ -1026,17 +1026,9 @@ fn checksum_datum_type_error(
     field_type: FieldTypeCode,
     expected: &'static str,
 ) -> RowPackageError {
-    let field_type = match field_type {
-        FieldTypeCode::Timestamp => "timestamp",
-        FieldTypeCode::Datetime => "datetime",
-        FieldTypeCode::Date => "date",
-        FieldTypeCode::NewDate => "newdate",
-        FieldTypeCode::NewDecimal => "decimal",
-        _ => "unknown",
-    };
     RowPackageError::ChecksumDatumType {
         datum: datum.string(),
-        field_type,
+        field_type: tidb_datatype::type_str(field_type),
         expected,
     }
 }

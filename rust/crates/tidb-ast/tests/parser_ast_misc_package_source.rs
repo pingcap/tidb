@@ -20,7 +20,7 @@ use tidb_ast::{
     Expr, FlushStmt, FlushStmtType, GrantLevel,
     GrantStmt, Hint, HintKind, HintTable, JoinNode, KillStmt, KillTarget,
     LeadingElement, NodeBox, PlanReplayerStmt, PlanReplayerTarget,
-    QueryWatchOption, QueryWatchTextOption, ResourceGroupRunawayAction, RunawayWatchType,
+    QueryWatchOption, QueryWatchTextOption, ResourceGroupRunawayActionOption, RunawayWatchType,
     SelectStatementKind, SelectStmt, ServerControlStmt, SessionStmt, SetPasswordStmt, SetStmt,
     Stmt, TableRef, VariableAssignment,
     TrafficCaptureOption, TrafficReplayOption, TrafficStmt, TransactionMode, UserSpec,
@@ -1345,7 +1345,7 @@ fn add_query_watch_stmt_restore() {
 
     let cases: [Stmt; 4] = [
         watch(vec![
-            QueryWatchOption::Action(ResourceGroupRunawayAction::Kill),
+            QueryWatchOption::Action(ResourceGroupRunawayActionOption { r#type: tidb_ast::RunawayActionType::KILL, switch_group_name: String::new() }),
             QueryWatchOption::Text(QueryWatchTextOption {
                 watch_type: RunawayWatchType::EXACT,
                 pattern: pattern("select * from test.t2"),
@@ -1362,7 +1362,7 @@ fn add_query_watch_stmt_restore() {
         ]),
         watch(vec![
             QueryWatchOption::ResourceGroup("rg1".to_string()),
-            QueryWatchOption::Action(ResourceGroupRunawayAction::Cooldown),
+            QueryWatchOption::Action(ResourceGroupRunawayActionOption { r#type: tidb_ast::RunawayActionType::COOLDOWN, switch_group_name: String::new() }),
             QueryWatchOption::Text(QueryWatchTextOption {
                 watch_type: RunawayWatchType::PLAN,
                 pattern: pattern(
@@ -1372,9 +1372,7 @@ fn add_query_watch_stmt_restore() {
             }),
         ]),
         watch(vec![
-            QueryWatchOption::Action(ResourceGroupRunawayAction::SwitchGroup(
-                "rg1".to_string(),
-            )),
+            QueryWatchOption::Action(ResourceGroupRunawayActionOption { r#type: tidb_ast::RunawayActionType::SWITCH_GROUP, switch_group_name: "rg1".to_string() }),
             QueryWatchOption::Text(QueryWatchTextOption {
                 watch_type: RunawayWatchType::EXACT,
                 pattern: pattern("select * from test.t1"),

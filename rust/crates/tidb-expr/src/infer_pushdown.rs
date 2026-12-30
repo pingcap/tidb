@@ -850,12 +850,7 @@ fn can_expr_push_down_reported(
     let signature = function.pb_code();
     if !scalar_function_can_be_pushed(expr, function, signature, store, blacklist) {
         if let Some(report) = report {
-            let storage = match store {
-                StoreType::TiKv => "tikv",
-                StoreType::TiFlash => "tiflash",
-                StoreType::TiDb => "tidb",
-                _ => "storage layer",
-            };
+            let storage = if store == StoreType::Unspecified { "storage layer" } else { store.name() };
             report(format!(
                 "Scalar function '{}'(signature: {}, return type: {}) is not supported to push down to {storage} now.",
                 function.func_name.lowercase(),

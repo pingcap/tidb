@@ -102,7 +102,7 @@ pub enum ResourceGroupRunawayOption {
     /// A threshold that identifies runaway queries.
     Rule(ResourceGroupRunawayRule),
     /// The action taken after a threshold matches.
-    Action(ResourceGroupRunawayAction),
+    Action(ResourceGroupRunawayActionOption),
     /// The query-watch matching mode and lifetime.
     Watch(ResourceGroupRunawayWatch),
 }
@@ -118,17 +118,13 @@ pub enum ResourceGroupRunawayRule {
     RequestUnit(i64),
 }
 
-/// The action applied to a runaway query.
+/// Go `ResourceGroupRunawayActionOption`: the action applied to a runaway query.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResourceGroupRunawayAction {
-    /// Record the runaway query without terminating it.
-    DryRun,
-    /// Throttle the runaway query.
-    Cooldown,
-    /// Terminate the runaway query.
-    Kill,
-    /// Move the query into another resource group.
-    SwitchGroup(String),
+pub struct ResourceGroupRunawayActionOption {
+    /// The action.
+    pub r#type: crate::RunawayActionType,
+    /// The group `SWITCH_GROUP(..)` moves the query into; empty for any other action.
+    pub switch_group_name: String,
 }
 
 /// A `WATCH` option. `None` is Go's empty duration sentinel and restores as
@@ -174,7 +170,7 @@ pub enum QueryWatchOption {
     /// Resource-group expression, such as a user variable.
     ResourceGroupExpr(Expr),
     /// Action to apply when the watch matches.
-    Action(ResourceGroupRunawayAction),
+    Action(ResourceGroupRunawayActionOption),
     /// SQL text or digest matching rule.
     Text(QueryWatchTextOption),
 }
@@ -316,18 +312,14 @@ impl ResourceGroupRunawayRule {
     }
 }
 
-impl ResourceGroupRunawayAction {
+impl ResourceGroupRunawayActionOption {
     fn restore_into(&self, out: &mut String) {
         out.push_str("ACTION = ");
-        match self {
-            Self::DryRun => out.push_str("DRYRUN"),
-            Self::Cooldown => out.push_str("COOLDOWN"),
-            Self::Kill => out.push_str("KILL"),
-            Self::SwitchGroup(name) => {
-                out.push_str("SWITCH_GROUP(");
-                out.push_str(&back_quote(name));
-                out.push(')');
-            }
+        out.push_str(self.r#type.sql());
+        if self.r#type == crate::RunawayActionType::SWITCH_GROUP {
+            out.push('(');
+            out.push_str(&back_quote(&self.switch_group_name));
+            out.push(')');
         }
     }
 }
@@ -458,12 +450,7 @@ crate::visitable!(enum ResourceGroupRunawayRule {
     RequestUnit(_),
 });
 
-crate::visitable!(enum ResourceGroupRunawayAction {
-    DryRun,
-    Cooldown,
-    Kill,
-    SwitchGroup(_),
-});
+crate::visitable!(struct ResourceGroupRunawayActionOption { r#type, switch_group_name: _ });
 
 crate::visitable!(struct ResourceGroupRunawayWatch { watch_type, duration: _ });
 crate::visitable!(struct AddQueryWatchStmt { options });
