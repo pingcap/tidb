@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand"
 	"slices"
 	"testing"
 	"time"
@@ -35,7 +36,6 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/rand"
 )
 
 func TestSplitDataFiles(t *testing.T) {
@@ -351,6 +351,9 @@ func TestMergeOverlappingFilesInternal(t *testing.T) {
 }
 
 func TestOnefileWriterManyRows(t *testing.T) {
+	seed := time.Now().Unix()
+	rng := rand.New(rand.NewSource(seed))
+	t.Logf("seed: %d", seed)
 	changePropDist(t, simplesst.DefaultPropSizeDist, 2)
 	// 1. write into one file with sorted order.
 	// 2. merge one file.
@@ -370,15 +373,15 @@ func TestOnefileWriterManyRows(t *testing.T) {
 	expectedTotalSize := 0
 	kvs := make([]common.KvPair, kvCnt)
 	for i := range kvCnt {
-		randLen := rand.Intn(10) + 1
+		randLen := rng.Intn(10) + 1
 		kvs[i].Key = make([]byte, randLen)
-		_, err := rand.Read(kvs[i].Key)
+		_, err := rng.Read(kvs[i].Key)
 		expectedTotalSize += randLen
 
 		require.NoError(t, err)
-		randLen = rand.Intn(10) + 1
+		randLen = rng.Intn(10) + 1
 		kvs[i].Val = make([]byte, randLen)
-		_, err = rand.Read(kvs[i].Val)
+		_, err = rng.Read(kvs[i].Val)
 		require.NoError(t, err)
 		expectedTotalSize += randLen
 	}
@@ -418,7 +421,7 @@ func TestOnefileWriterManyRows(t *testing.T) {
 		int64(10*size.MB),
 	))
 
-	bufSize := rand.Intn(100) + 1
+	bufSize := rng.Intn(100) + 1
 	kvAndStat2 := resSummary.MultipleFilesStats[0].Filenames[0]
 	kvReader, err := simplesst.NewKVReader(ctx, kvAndStat2[0], memStore, 0, bufSize)
 	require.NoError(t, err)
