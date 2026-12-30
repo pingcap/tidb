@@ -74,10 +74,8 @@ struct Shared {
     table_plan_ids: Arc<[isize]>,
     /// Go `e.table`'s metadata.
     table_info: tidb_model::GoShared<tidb_model::TableInfo>,
-    /// Go `primaryKeyIndex`, as the key codec reads it.
-    primary_key_index: Option<tidb_tablecodec::IndexInfo>,
-    /// The table as the key codec reads it.
-    codec_table_info: tidb_tablecodec::TableInfo,
+    /// Go `primaryKeyIndex`.
+    primary_key_index: Option<tidb_model::GoShared<tidb_model::IndexInfo>>,
     /// Go `handleCols`.
     handle_cols: Vec<Column>,
     /// Go `handleIdx`: the handle columns' offsets in a table row.
@@ -410,8 +408,8 @@ impl IndexLookUpExecutor {
             .ok_or_else(|| internal("the index lookup's table is absent from the catalog"))?;
         let mut table_meta = table.meta();
         let stored_index = table_meta.read().find_index_by_id(scan.index_id);
-        let (table, index) = match stored_index {
-            Some(index) => (table, index),
+        let index = match stored_index {
+            Some(index) => index,
             // Go builds over the plan's own `ts.Table` and `is.Index`: under
             // EXPLAIN, `GetHypoIndexTableInfo`'s table and one of the
             // session's hypothetical indexes (c09f6278deb).
@@ -425,20 +423,10 @@ impl IndexLookUpExecutor {
                     .into_iter()
                     .find(|index| index.id == scan.index_id)
                     .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
-                let index = tidb_model::GoShared::new(index);
-                let table = match hypo_info {
-                    Some(info) => {
-                        let common = tidb_table::table_from_meta::table_from_meta(
-                            &info,
-                            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
-                        )
-                        .map_err(|error| ExecError::Internal(error.message.into()))?;
-                        table_meta = tidb_model::GoShared::new(info);
-                        std::sync::Arc::new(common)
-                    }
-                    None => table,
-                };
-                (table, index)
+                if let Some(info) = hypo_info {
+                    table_meta = tidb_model::GoShared::new(info);
+                }
+                tidb_model::GoShared::new(index)
             }
         };
         let table_info = table_meta.read();
@@ -448,20 +436,15 @@ impl IndexLookUpExecutor {
         let dummy = table_info.temp_table_type != tidb_model::TempTableType::NONE;
         // Go `ExtraHandleCol` / `CommonHandleCols`, resolved against the
         // table side's schema.
-        // Go `tables.FindPrimaryIndex(tbl.Meta())`, as the key codec reads
-        // it: only a clustered common handle has one, and only its handle
-        // decoding reads the codec's table view, so the others skip it.
-        let (handle_cols, primary_key_index, codec_table_info): (Vec<Column>, _, _) = match &v.extra_handle_col {
-            Some(column) => (vec![column.clone()], None, tidb_tablecodec::TableInfo::default()),
-            None if table.common_handle_offsets().is_empty() => {
-                (v.common_handle_cols.clone(), None, tidb_tablecodec::TableInfo::default())
-            }
-            None => {
-                let codec = table.codec_table_info();
-                let primary = codec.indices.iter().find(|index| index.primary).cloned();
-                (v.common_handle_cols.clone(), primary, codec)
-            }
+        let handle_cols: Vec<Column> = match &v.extra_handle_col {
+            Some(column) => vec![column.clone()],
+            None => v.common_handle_cols.clone(),
         };
+        // Go `tables.FindPrimaryIndex(tbl.Meta())`: only a clustered common
+        // handle has one.
+        let primary_key_index = (v.extra_handle_col.is_none() && table_info.is_common_handle)
+            .then(|| table_info.indices.iter_deref().find(|index| index.read().primary))
+            .flatten();
         let handle_idx = handle_cols
             .iter()
             .map(|column| usize::try_from(column.index).map_err(|_| internal("an unresolved handle column")))
@@ -487,7 +470,6 @@ impl IndexLookUpExecutor {
             table_plan_ids,
             index: index.clone(),
             check_index_value: None,
-            codec_table_info,
             table_info: table_meta.clone(),
             primary_key_index,
             handle_cols,
@@ -1780,7 +1762,7 @@ fn get_handle(
             datums.push(row.get_datum(idx, &rtp));
         }
         if let Some(pk) = &shared.primary_key_index {
-            tidb_tablecodec::truncate_index_values(&shared.codec_table_info, pk, &mut datums)
+            tidb_tablecodec::truncate_index_values(&shared.table_info.read(), &pk.read(), &mut datums)
                 .map_err(|error| ExecError::Internal(error.to_string().into()))?;
         }
         let zone = tidb_exprctx::Columns::time_zone(&shared.ctx);

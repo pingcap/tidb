@@ -36,8 +36,7 @@ use tidb_tablecodec::{
     datum_with_prefix_len, decode_handle_in_index_value, TempIndexValueElem,
     encode_truncated_index_key, generate_index_value, render_index_values_from_columns,
     skip_index_key_columns,
-    index_kv_is_unique, IndexColumn as CodecIndexColumn, IndexInfo as CodecIndexInfo,
-    IndexValueHandle, TableColumn as CodecTableColumn, TableInfo as CodecTableInfo,
+    index_kv_is_unique, IndexValueHandle,
 };
 use tidb_kv::{AssertionOp, CommonHandle, Key};
 
@@ -150,22 +149,12 @@ fn key_of_index_values<'a>(
         }
         Ok(handle)
     }).transpose()?;
-    // The key parts are projected already; the rest of the metadata only
-    // controls the prefix and the handle suffix.
-    let index_info = CodecIndexInfo {
-        id: info.id,
-        columns: Vec::new(),
-        unique: info.unique,
-        global: info.global,
-        global_index_version: info.global_index_version,
-        primary: info.primary,
-    };
     let table_id = if info.global { global_index_table_id(info.id) } else { physical_id };
     encode_truncated_index_key(
         encoder,
         Some(zone),
         has_clustered_index,
-        &index_info,
+        info,
         table_id,
         values,
         handle.as_ref(),
@@ -782,56 +771,6 @@ impl TableCommon {
         )
     }
 
-    /// The `tidb-tablecodec` projection of this table's metadata, which is
-    /// what [`tidb_tablecodec::generate_index_value`] reads to decide an entry's FORMAT.
-    ///
-    /// Only the clustered PRIMARY KEY appears in `indices`: that list is read
-    /// for exactly one purpose, `common_pk_restored_column_ids`, and the index
-    /// being written is passed separately. This tier's own index list never
-    /// holds a clustered primary key (`ddl::table_constraints` skips it, since
-    /// its encoding IS the row key), so the entry has to be synthesised here.
-    pub fn codec_table_info(&self) -> CodecTableInfo {
-        let common_handle = !self.common_handle_offsets().is_empty();
-        CodecTableInfo {
-            // The write row's columns, Go `TableCommon.Columns`: every
-            // column at its offset, which every index's key parts address.
-            columns: self
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(offset, column)| self.codec_column_info(offset, column))
-                .collect(),
-            indices: if common_handle {
-                vec![CodecIndexInfo {
-                    id: 0,
-                    columns: self
-                        .common_handle_offsets()
-                        .iter()
-                        .enumerate()
-                        .map(|(position, offset)| CodecIndexColumn {
-                            offset: *offset,
-                            length: self
-                                .common_handle_prefix_lengths()
-                                .get(position)
-                                .copied()
-                                .unwrap_or(UNSPECIFIED_LENGTH),
-                            use_changing_type: false,
-                        })
-                        .collect(),
-                    unique: true,
-                    global: false,
-                    global_index_version: 0,
-                    primary: true,
-                }]
-            } else {
-                Vec::new()
-            },
-            pk_is_handle: self.pk_handle_offset().is_some(),
-            is_common_handle: common_handle,
-            common_handle_version: self.common_handle_version() as u8,
-        }
-    }
-
     /// Go `tables.GenIndexValueFromIndex`: the indexed columns' values of
     /// one index KV, rendered as text, time values in `time.Local`.
     ///
@@ -839,45 +778,6 @@ impl TableCommon {
     /// The key or the value does not decode as an entry of `index`.
     pub fn gen_index_value_from_index(&self, index: &Index, key: &[u8], value: &[u8]) -> Result<Vec<Vec<u8>>, KvTableError> {
         gen_index_value_from_index(self.use_new_collation, key, value, &self.read_meta(), &index.read())
-    }
-
-    /// The `tidb-tablecodec` view of one of this table's indexes.
-    pub(crate) fn codec_index_info(&self, index: &Index) -> CodecIndexInfo {
-        let info = index.read();
-        let changing_parts = self.changing_index_parts.get(&info.id);
-        CodecIndexInfo {
-            id: info.id,
-            columns: index
-                .column_offsets
-                .iter()
-                .enumerate()
-                .map(|(position, offset)| CodecIndexColumn {
-                    offset: *offset,
-                    length: info
-                        .columns
-                        .get(position)
-                        .map_or(UNSPECIFIED_LENGTH, |column| column.read().length),
-                    use_changing_type: changing_parts.is_some_and(|parts| parts.contains(&position)),
-                })
-                .collect(),
-            unique: info.unique,
-            global: info.global,
-            global_index_version: info.global_index_version,
-            primary: info.primary,
-        }
-    }
-
-    fn codec_column_info(&self, offset: usize, column: &crate::column::Column) -> CodecTableColumn {
-        let column = column.read();
-        CodecTableColumn {
-            id: column.id,
-            offset,
-            primary_key: column
-                .field_type
-                .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
-            field_type: column.field_type.clone(),
-            changing_field_type: self.changing_field_types.get(&offset).cloned(),
-        }
     }
 
     /// Go `tables.NeedRestoredData`: whether ANY of `index`'s key parts stores
@@ -1025,42 +925,19 @@ impl TableCommon {
         } else {
             self.try_get_handle_restored_data_wrapper(index, row)
         };
-        let index_columns = if need_restored_data || !handle_restored_data.is_empty() {
-            self.codec_index_info(index).columns
-        } else {
-            Vec::new()
-        };
-        let global = index.read().global;
+        let index = index.read();
         generate_index_value(
             self.use_new_collation,
             Some(zone),
-            common_handle_version == 1,
-            global,
-            &index_columns,
+            &self.read_meta(),
+            &index,
             need_restored_data,
             distinct,
             untouched,
             values,
             handle,
-            if global { physical_id } else { 0 },
+            if index.global { physical_id } else { 0 },
             &handle_restored_data,
-            |offset| {
-                self.columns
-                    .get(offset)
-                    .map(|column| Cow::Owned(self.codec_column_info(offset, column)))
-            },
-            || {
-                self.common_handle_offsets()
-                    .iter()
-                    .filter_map(|offset| {
-                        let column = self.columns.get(*offset)?.read();
-                        column
-                            .field_type
-                            .need_restored_data_with_collation(self.use_new_collation)
-                            .then_some(column.id)
-                    })
-                    .collect()
-            },
         )
         .map_err(|e| KvTableError::Encode(format!("{e:?}")))
     }

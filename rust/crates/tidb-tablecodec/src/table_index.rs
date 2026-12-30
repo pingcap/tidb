@@ -20,9 +20,10 @@ use std::fmt;
 
 use crate::table_key::ID_LEN;
 use tidb_datatype::{
-    is_bin_collation, Datum, FieldType, FieldTypeCode, SessionTimeZone, StringDatum, UNSPECIFIED_LENGTH,
+    is_bin_collation, Datum, FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone, StringDatum, UNSPECIFIED_LENGTH,
 };
 use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
+use tidb_model::{get_idx_changing_field_type, IndexColumn, IndexInfo, TableInfo};
 
 use crate::table_row::{decode_column_value, TableRowError};
 use crate::table_key::{append_index_key_prefix, encode_index_seek_key};
@@ -93,72 +94,6 @@ pub const INDEX_VERSION_FLAG: u8 = 125;
 pub const RESTORE_DATA_FLAG: u8 = ROW_CODEC_VERSION;
 /// Low bits retaining the original index ID.
 pub const INDEX_ID_MASK: i64 = 0x0000_ffff_ffff_ffff;
-
-/// Source column metadata used by tablecodec.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TableColumn {
-    /// Stable column ID.
-    pub id: i64,
-    /// Position in the table's column array.
-    pub offset: usize,
-    /// SQL type metadata.
-    pub field_type: FieldType,
-    /// Whether this is a primary-key column.
-    pub primary_key: bool,
-    /// Concurrent DDL field type used while modifying the column.
-    pub changing_field_type: Option<FieldType>,
-}
-
-/// Source index-column metadata.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IndexColumn {
-    /// Position in the table's column array.
-    pub offset: usize,
-    /// Prefix length, or [`UNSPECIFIED_LENGTH`].
-    pub length: i64,
-    /// Whether this index column uses the concurrent DDL changing type.
-    pub use_changing_type: bool,
-}
-
-/// Source index metadata required by tablecodec.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IndexInfo {
-    /// Stable index ID.
-    pub id: i64,
-    /// Indexed columns in key order.
-    pub columns: Vec<IndexColumn>,
-    /// Whether the index enforces uniqueness.
-    pub unique: bool,
-    /// Whether partition ID is carried for a global index.
-    pub global: bool,
-    /// Global-index key format version.
-    pub global_index_version: u8,
-    /// Whether this index is the table primary key.
-    pub primary: bool,
-}
-
-/// Source table metadata required by tablecodec.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TableInfo {
-    /// Table columns in offset order.
-    pub columns: Vec<TableColumn>,
-    /// Table indexes.
-    pub indices: Vec<IndexInfo>,
-    /// Whether an integer primary key is the row handle.
-    pub pk_is_handle: bool,
-    /// Whether the primary key is a common handle.
-    pub is_common_handle: bool,
-    /// Common-handle index-value version.
-    pub common_handle_version: u8,
-}
-
-impl TableInfo {
-    /// Mirrors `TableInfo.HasClusteredIndex`.
-    pub const fn has_clustered_index(&self) -> bool {
-        self.pk_is_handle || self.is_common_handle
-    }
-
-}
 
 /// Renders an index entry using column metadata in index key order.
 /// Binary strings and BIT values escape non-printable bytes as uppercase hex.
@@ -643,7 +578,7 @@ pub fn index_kv_is_unique(value: &[u8]) -> bool {
 pub fn truncate_index_value(
     value: &mut Datum,
     index_column: &IndexColumn,
-    table_column: &TableColumn,
+    table_column: &tidb_model::ColumnInfo,
 ) -> Result<(), TableIndexError> {
     cut_datum_by_prefix_len(value, index_column.length, &table_column.field_type);
     Ok(())
@@ -773,12 +708,35 @@ pub fn truncate_index_values(
     index: &IndexInfo,
     values: &mut [Datum],
 ) -> Result<(), TableIndexError> {
-    for (position, value) in values.iter_mut().enumerate() {
-        let index_column = &index.columns[position];
-        let table_column = &table.columns[index_column.offset];
-        truncate_index_value(value, index_column, table_column)?;
+    for (value, index_column) in values.iter_mut().zip(index.columns.iter_deref()) {
+        let index_column = index_column.read();
+        truncate_index_value(value, &index_column, &column_of(table, &index_column)?.read())?;
     }
     Ok(())
+}
+
+/// The table's column that `index_column` indexes.
+fn column_of(table: &TableInfo, index_column: &IndexColumn) -> Result<tidb_model::GoShared<tidb_model::ColumnInfo>, TableIndexError> {
+    usize::try_from(index_column.offset)
+        .ok()
+        .and_then(|offset| table.columns.get(offset))
+        .ok_or(TableIndexError::Metadata("invalid index column offset"))
+}
+
+/// Go `TryGetCommonPkColumnRestoredIds`: the IDs of the primary key's columns
+/// that need restored data, of a table with a common handle.
+fn try_get_common_pk_column_restored_ids(use_new_collation: bool, table: &TableInfo) -> Result<Vec<i64>, TableIndexError> {
+    let mut ids = Vec::new();
+    if let Some(primary) = table.indices.iter_deref().find(|index| index.read().primary) {
+        for index_column in primary.read().columns.iter_deref() {
+            let column = column_of(table, &index_column.read())?;
+            let column = column.read();
+            if column.field_type.need_restored_data_with_collation(use_new_collation) {
+                ids.push(column.id);
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// Generates a complete index key and whether its values are distinct.
@@ -869,15 +827,12 @@ impl<'a> From<&'a Handle> for IndexValueHandle<'a> {
 
 /// Generates the selected legacy, extensible V0, or common-handle V1 index
 /// value.
-///
-/// Table metadata is asked for only when data is restored.
 #[allow(clippy::too_many_arguments)]
-pub fn generate_index_value<'a>(
+pub fn generate_index_value(
     use_new_collation: bool,
     timezone: Option<&SessionTimeZone>,
-    common_handle_v1: bool,
-    global: bool,
-    index_columns: &[IndexColumn],
+    table: &TableInfo,
+    index: &IndexInfo,
     need_restored_data: bool,
     distinct: bool,
     untouched: bool,
@@ -885,15 +840,13 @@ pub fn generate_index_value<'a>(
     handle: IndexValueHandle<'_>,
     partition_id: i64,
     handle_restored_data: &[Datum],
-    column_at: impl Fn(usize) -> Option<Cow<'a, TableColumn>>,
-    common_pk_ids: impl FnOnce() -> Vec<i64>,
 ) -> Result<Vec<u8>, TableIndexError> {
-    if common_handle_v1 {
+    if table.is_common_handle && table.common_handle_version == 1 {
         generate_index_value_v1(
             use_new_collation,
             timezone,
-            global,
-            index_columns,
+            table,
+            index,
             need_restored_data,
             distinct,
             untouched,
@@ -901,43 +854,39 @@ pub fn generate_index_value<'a>(
             handle,
             partition_id,
             handle_restored_data,
-            column_at,
-            common_pk_ids,
         )
     } else {
         generate_index_value_v0(
             timezone,
-            global,
-            index_columns,
+            table,
+            index,
             need_restored_data,
             distinct,
             untouched,
             indexed_values,
             handle,
             partition_id,
-            column_at,
         )
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn generate_index_value_v0<'a>(
+fn generate_index_value_v0(
     timezone: Option<&SessionTimeZone>,
-    global: bool,
-    index_columns: &[IndexColumn],
+    table: &TableInfo,
+    index: &IndexInfo,
     need_restored_data: bool,
     distinct: bool,
     untouched: bool,
     indexed_values: &[impl Borrow<Datum>],
     handle: IndexValueHandle<'_>,
     partition_id: i64,
-    column_at: impl Fn(usize) -> Option<Cow<'a, TableColumn>>,
 ) -> Result<Vec<u8>, TableIndexError> {
     let int_handle = match handle {
         IndexValueHandle::Int(value) if distinct => Some(value),
         _ => None,
     };
-    if !global && !need_restored_data {
+    if !index.global && !need_restored_data {
         if !distinct {
             let marker = if untouched {
                 UNCOMMITTED_INDEX_KV_FLAG
@@ -960,7 +909,7 @@ fn generate_index_value_v0<'a>(
         _ => None,
     };
     let common_len = common_handle.map_or(0, |bytes| COMMON_HANDLE_HEADER_LEN + bytes.len());
-    let partition_len = usize::from(global) * PARTITION_ID_SEGMENT_LEN;
+    let partition_len = usize::from(index.global) * PARTITION_ID_SEGMENT_LEN;
     let int_len = usize::from(int_handle.is_some()) * ID_LEN;
     let capacity = (1 + common_len + partition_len + int_len).max(10) + usize::from(untouched);
     let mut value = Vec::with_capacity(capacity);
@@ -969,18 +918,15 @@ fn generate_index_value_v0<'a>(
     if let Some(bytes) = common_handle {
         encode_common_handle(&mut value, bytes);
     }
-    if global {
+    if index.global {
         encode_partition_id(&mut value, partition_id);
     }
     if need_restored_data {
-        let ids = index_columns
-            .iter()
-            .map(|column| {
-                column_at(column.offset)
-                    .map(|column| column.id)
-                    .ok_or(TableIndexError::Metadata("invalid index column offset"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let ids = index
+            .columns
+            .iter_deref()
+            .map(|column| Ok(column_of(table, &column.read())?.read().id))
+            .collect::<Result<Vec<_>, TableIndexError>>()?;
         encode_row(
             timezone,
             &ids,
@@ -1008,11 +954,11 @@ fn generate_index_value_v0<'a>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)] // seldom run: kept out of its hot caller
-fn generate_index_value_v1<'a>(
+fn generate_index_value_v1(
     use_new_collation: bool,
     timezone: Option<&SessionTimeZone>,
-    global: bool,
-    index_columns: &[IndexColumn],
+    table: &TableInfo,
+    index: &IndexInfo,
     need_restored_data: bool,
     distinct: bool,
     untouched: bool,
@@ -1020,8 +966,6 @@ fn generate_index_value_v1<'a>(
     handle: IndexValueHandle<'_>,
     partition_id: i64,
     handle_restored_data: &[Datum],
-    column_at: impl Fn(usize) -> Option<Cow<'a, TableColumn>>,
-    common_pk_ids: impl FnOnce() -> Vec<i64>,
 ) -> Result<Vec<u8>, TableIndexError> {
     let int_bytes;
     let encoded_handle = if distinct {
@@ -1036,32 +980,26 @@ fn generate_index_value_v1<'a>(
         None
     };
     let handle_len = encoded_handle.map_or(0, |bytes| COMMON_HANDLE_HEADER_LEN + bytes.len());
-    let partition_len = usize::from(global) * PARTITION_ID_SEGMENT_LEN;
+    let partition_len = usize::from(index.global) * PARTITION_ID_SEGMENT_LEN;
     let mut value = Vec::with_capacity(3 + handle_len + partition_len + usize::from(untouched));
     value.extend_from_slice(&[0, INDEX_VERSION_FLAG, 1]);
     if let Some(bytes) = encoded_handle {
         encode_common_handle(&mut value, bytes);
     }
-    if global {
+    if index.global {
         encode_partition_id(&mut value, partition_id);
     }
     if need_restored_data || !handle_restored_data.is_empty() {
         let mut ids = Vec::new();
         let mut data = Vec::new();
-        for (position, index_column) in index_columns.iter().enumerate() {
-            let column = column_at(index_column.offset)
-                .ok_or(TableIndexError::Metadata("invalid index column offset"))?;
-            if column.primary_key {
+        for (position, index_column) in index.columns.iter_deref().enumerate() {
+            let index_column = index_column.read();
+            let column = column_of(table, &index_column)?;
+            let column = column.read();
+            if column.field_type.has_flag(FieldTypeFlags::PRI_KEY) {
                 continue;
             }
-            let field_type = if index_column.use_changing_type {
-                column
-                    .changing_field_type
-                    .as_ref()
-                    .unwrap_or(&column.field_type)
-            } else {
-                &column.field_type
-            };
+            let field_type = get_idx_changing_field_type(&index_column, &column);
             if field_type.need_restored_data_with_collation(use_new_collation) {
                 ids.push(column.id);
                 let indexed = indexed_values
@@ -1080,7 +1018,7 @@ fn generate_index_value_v1<'a>(
             }
         }
         if !handle_restored_data.is_empty() {
-            ids.extend(common_pk_ids());
+            ids.extend(try_get_common_pk_column_restored_ids(use_new_collation, table)?);
             data.extend(handle_restored_data.iter().map(Cow::Borrowed));
         }
         encode_row(timezone, &ids, &data, &RowChecksumPolicy::None, &mut value)?;
@@ -1090,24 +1028,6 @@ fn generate_index_value_v1<'a>(
         value.push(UNCOMMITTED_INDEX_KV_FLAG);
     }
     Ok(value)
-}
-
-/// Returns common-primary-key column IDs requiring restored data.
-pub fn common_pk_restored_column_ids(use_new_collation: bool, table: &TableInfo) -> Vec<i64> {
-    table
-        .indices
-        .iter()
-        .find(|index| index.primary)
-        .into_iter()
-        .flat_map(|index| &index.columns)
-        .filter_map(|index_column| table.columns.get(index_column.offset))
-        .filter(|column| {
-            column
-                .field_type
-                .need_restored_data_with_collation(use_new_collation)
-        })
-        .map(|column| column.id)
-        .collect()
 }
 
 fn append_index_key_handle<'a>(
@@ -1693,32 +1613,30 @@ mod source_tests {
     use crate::table_key::is_untouched_index_kv;
     use tidb_charset::Collation;
 
-    fn long_column(id: i64, offset: usize) -> TableColumn {
-        TableColumn {
+    fn long_column(id: i64, offset: i64) -> tidb_model::ColumnInfo {
+        tidb_model::ColumnInfo {
             id,
             offset,
-            field_type: FieldType::new(FieldTypeCode::LongLong),
-            primary_key: true,
-            changing_field_type: None,
+            field_type: FieldType::new(FieldTypeCode::LongLong).with_flags(FieldTypeFlags::PRI_KEY),
+            ..Default::default()
         }
     }
 
-    fn varchar_column(id: i64, offset: usize) -> TableColumn {
-        TableColumn {
+    fn varchar_column(id: i64, offset: i64) -> tidb_model::ColumnInfo {
+        tidb_model::ColumnInfo {
             id,
             offset,
             field_type: FieldType::new(FieldTypeCode::Varchar)
                 .with_collation(Collation::Utf8Mb4Bin),
-            primary_key: false,
-            changing_field_type: None,
+            ..Default::default()
         }
     }
 
-    fn index_column(offset: usize) -> IndexColumn {
+    fn index_column(offset: i64) -> IndexColumn {
         IndexColumn {
             offset,
             length: UNSPECIFIED_LENGTH,
-            use_changing_type: false,
+            ..Default::default()
         }
     }
 
@@ -1740,9 +1658,8 @@ mod source_tests {
         generate_index_value(
             use_new_collation,
             timezone,
-            table.is_common_handle && table.common_handle_version == 1,
-            index.global,
-            &index.columns,
+            table,
+            index,
             need_restored_data,
             distinct,
             untouched,
@@ -1750,8 +1667,6 @@ mod source_tests {
             IndexValueHandle::from(handle),
             partition_id,
             handle_restored_data,
-            |offset| table.columns.get(offset).map(Cow::Borrowed),
-            || common_pk_restored_column_ids(use_new_collation, table),
         )
     }
 
@@ -1767,18 +1682,20 @@ mod source_tests {
                 long_column(2, 1),
                 varchar_column(3, 2),
                 varchar_column(4, 3),
-            ],
+            ].into(),
             indices: vec![IndexInfo {
                 id: 1,
-                columns: vec![index_column(0), index_column(1)],
+                columns: vec![index_column(0), index_column(1)].into(),
                 unique: true,
                 global: false,
                 global_index_version: 0,
                 primary: true,
-            }],
+                ..Default::default()
+            }].into(),
             pk_is_handle: false,
             is_common_handle: true,
             common_handle_version: 1,
+            ..Default::default()
         };
         let zone = SessionTimeZone::utc();
         let encoded_handle = Encoder::new(true)
@@ -1789,11 +1706,12 @@ mod source_tests {
         for (index_id, unique, offset, column_id) in [(10, true, 2, 3), (11, false, 3, 4)] {
             let index = IndexInfo {
                 id: index_id,
-                columns: vec![index_column(offset)],
+                columns: vec![index_column(offset)].into(),
                 unique,
                 global: false,
                 global_index_version: 0,
                 primary: false,
+                ..Default::default()
             };
             let mut indexed_values = vec![Datum::new_collation_string_datum(
                 b"abc".to_vec(),
@@ -1829,19 +1747,19 @@ mod source_tests {
                     id: column_id,
                     is_pk_handle: false,
                     virtual_generated: false,
-                    field_type: table.columns[offset].field_type.clone(),
+                    field_type: table.columns.get(offset as usize).unwrap().read().field_type.clone(),
                 },
                 ColumnInfo {
                     id: 1,
                     is_pk_handle: false,
                     virtual_generated: false,
-                    field_type: table.columns[0].field_type.clone(),
+                    field_type: table.columns.get(0).unwrap().read().field_type.clone(),
                 },
                 ColumnInfo {
                     id: 2,
                     is_pk_handle: false,
                     virtual_generated: false,
-                    field_type: table.columns[1].field_type.clone(),
+                    field_type: table.columns.get(1).unwrap().read().field_type.clone(),
                 },
             ];
 
@@ -1873,27 +1791,28 @@ mod source_tests {
         // entries, including the untouched value form used by pessimistic
         // updates.
         let mut primary = varchar_column(1, 0);
-        primary.primary_key = true;
-        let value_column = |id, offset| TableColumn {
+        primary.field_type = primary.field_type.with_flags(FieldTypeFlags::PRI_KEY);
+        let value_column = |id, offset| tidb_model::ColumnInfo {
             id,
             offset,
             field_type: FieldType::new(FieldTypeCode::LongLong),
-            primary_key: false,
-            changing_field_type: None,
+            ..Default::default()
         };
         let table = TableInfo {
-            columns: vec![primary, value_column(2, 1), value_column(3, 2)],
+            columns: vec![primary, value_column(2, 1), value_column(3, 2)].into(),
             indices: vec![IndexInfo {
                 id: 1,
-                columns: vec![index_column(0)],
+                columns: vec![index_column(0)].into(),
                 unique: true,
                 global: false,
                 global_index_version: 0,
                 primary: true,
-            }],
+                ..Default::default()
+            }].into(),
             pk_is_handle: false,
             is_common_handle: true,
             common_handle_version: 1,
+            ..Default::default()
         };
         let zone = SessionTimeZone::utc();
         let encoded_handle = Encoder::new(true)
@@ -1910,11 +1829,12 @@ mod source_tests {
         for (index_id, unique, offset, column_id) in [(10, true, 1, 2), (11, false, 2, 3)] {
             let index = IndexInfo {
                 id: index_id,
-                columns: vec![index_column(offset)],
+                columns: vec![index_column(offset)].into(),
                 unique,
                 global: false,
                 global_index_version: 0,
                 primary: false,
+                ..Default::default()
             };
             let mut indexed_values = vec![Datum::Int(1)];
             let (key, distinct) = generate_index_key(
@@ -1946,13 +1866,13 @@ mod source_tests {
                     id: column_id,
                     is_pk_handle: false,
                     virtual_generated: false,
-                    field_type: table.columns[offset].field_type.clone(),
+                    field_type: table.columns.get(offset as usize).unwrap().read().field_type.clone(),
                 },
                 ColumnInfo {
                     id: 1,
                     is_pk_handle: false,
                     virtual_generated: false,
-                    field_type: table.columns[0].field_type.clone(),
+                    field_type: table.columns.get(0).unwrap().read().field_type.clone(),
                 },
             ];
 
@@ -1988,38 +1908,39 @@ mod source_tests {
         // pkg/table/tables/index_test.go::TestGenIndexValueFromIndex. A
         // unique secondary-index KV generated for b=23 must render only the
         // indexed column and must not leak the integer row handle.
-        let value_column = |id, offset, primary_key| TableColumn {
+        let value_column = |id, offset, primary_key| tidb_model::ColumnInfo {
             id,
             offset,
-            field_type: FieldType::new(FieldTypeCode::LongLong),
-            primary_key,
-            changing_field_type: None,
+            field_type: FieldType::new(FieldTypeCode::LongLong)
+                .with_flags(if primary_key { FieldTypeFlags::PRI_KEY } else { 0 }),
+            ..Default::default()
         };
         let index = IndexInfo {
             id: 10,
-            columns: vec![index_column(1)],
+            columns: vec![index_column(1)].into(),
             unique: true,
             global: false,
             global_index_version: 0,
             primary: false,
+            ..Default::default()
         };
         let table = TableInfo {
             columns: vec![
                 value_column(1, 0, true),
                 value_column(2, 1, false),
-                TableColumn {
+                tidb_model::ColumnInfo {
                     id: 3,
                     offset: 2,
                     field_type: FieldType::new(FieldTypeCode::Blob)
                         .with_collation(Collation::Utf8Mb4Bin),
-                    primary_key: false,
-                    changing_field_type: None,
+                    ..Default::default()
                 },
-            ],
-            indices: vec![index.clone()],
+            ].into(),
+            indices: vec![index.clone()].into(),
             pk_is_handle: true,
             is_common_handle: false,
             common_handle_version: 0,
+            ..Default::default()
         };
         let handle: Handle = IntHandle::new(1).into();
         let mut indexed_values = vec![Datum::Int(23)];
@@ -2068,26 +1989,29 @@ mod source_tests {
         // (issue #47115). Restored-data padding must preserve a count of 128,
         // while the two-column common handle remains recoverable.
         let table = TableInfo {
-            columns: vec![long_column(1, 0), long_column(2, 1), varchar_column(3, 2)],
+            columns: vec![long_column(1, 0), long_column(2, 1), varchar_column(3, 2)].into(),
             indices: vec![IndexInfo {
                 id: 1,
-                columns: vec![index_column(0), index_column(1)],
+                columns: vec![index_column(0), index_column(1)].into(),
                 unique: true,
                 global: false,
                 global_index_version: 0,
                 primary: true,
-            }],
+                ..Default::default()
+            }].into(),
             pk_is_handle: false,
             is_common_handle: true,
             common_handle_version: 1,
+            ..Default::default()
         };
         let index = IndexInfo {
             id: 10,
-            columns: vec![index_column(2)],
+            columns: vec![index_column(2)].into(),
             unique: false,
             global: false,
             global_index_version: 0,
             primary: false,
+            ..Default::default()
         };
         let zone = SessionTimeZone::utc();
         let encoded_handle = Encoder::new(true)
@@ -2130,19 +2054,19 @@ mod source_tests {
                 id: 3,
                 is_pk_handle: false,
                 virtual_generated: false,
-                field_type: table.columns[2].field_type.clone(),
+                field_type: table.columns.get(2).unwrap().read().field_type.clone(),
             },
             ColumnInfo {
                 id: 1,
                 is_pk_handle: false,
                 virtual_generated: false,
-                field_type: table.columns[0].field_type.clone(),
+                field_type: table.columns.get(0).unwrap().read().field_type.clone(),
             },
             ColumnInfo {
                 id: 2,
                 is_pk_handle: false,
                 virtual_generated: false,
-                field_type: table.columns[1].field_type.clone(),
+                field_type: table.columns.get(1).unwrap().read().field_type.clone(),
             },
         ];
 
@@ -2180,26 +2104,29 @@ mod source_tests {
                 long_column(2, 1),
                 varchar_column(3, 2),
                 long_column(4, 3),
-            ],
+            ].into(),
             indices: vec![IndexInfo {
                 id: 1,
-                columns: vec![index_column(0)],
+                columns: vec![index_column(0)].into(),
                 unique: true,
                 global: false,
                 global_index_version: 0,
                 primary: true,
-            }],
+                ..Default::default()
+            }].into(),
             pk_is_handle: false,
             is_common_handle: true,
             common_handle_version: 1,
+            ..Default::default()
         };
         let index = IndexInfo {
             id: 10,
-            columns: vec![index_column(2)],
+            columns: vec![index_column(2)].into(),
             unique: false,
             global: false,
             global_index_version: 0,
             primary: false,
+            ..Default::default()
         };
         let encoded_handle = Encoder::new(true)
             .encode_key_in_timezone(SessionTimeZone::utc_ref(), &[Datum::Int(42)])
@@ -2239,13 +2166,13 @@ mod source_tests {
                 id: 3,
                 is_pk_handle: false,
                 virtual_generated: false,
-                field_type: table.columns[2].field_type.clone(),
+                field_type: table.columns.get(2).unwrap().read().field_type.clone(),
             },
             ColumnInfo {
                 id: 1,
                 is_pk_handle: false,
                 virtual_generated: false,
-                field_type: table.columns[0].field_type.clone(),
+                field_type: table.columns.get(0).unwrap().read().field_type.clone(),
             },
         ];
 

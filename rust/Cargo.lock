@@ -16830,6 +16830,7 @@ dependencies = [
  "tidb-kv",
  "tidb-logutil",
  "tidb-memory",
+ "tidb-model",
  "tidb-proto",
  "tidb-rowcodec",
  "tidb-spill-storage",

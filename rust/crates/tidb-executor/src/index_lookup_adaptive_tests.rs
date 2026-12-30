@@ -135,7 +135,6 @@ fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch
         table_plan_ids: Arc::default(),
         table_info: tidb_model::GoShared::new(tidb_model::TableInfo::default()),
         primary_key_index: None,
-        codec_table_info: tidb_tablecodec::TableInfo::default(),
         handle_cols: vec![handle_column()],
         handle_idx: Vec::new(),
         partition_table_mode: false,

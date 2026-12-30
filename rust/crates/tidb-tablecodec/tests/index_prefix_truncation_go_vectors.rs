@@ -27,8 +27,8 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
 use tidb_tablecodec::{
     clone_datum_by_prefix_len, cut_datum_by_prefix_len, reach_prefix_len, truncate_index_value,
-    IndexColumn, TableColumn,
 };
+use tidb_model::{ColumnInfo, IndexColumn};
 
 const FIXTURE: &str = include_str!(
     "../../../difftests/transaction-tests/fixtures/index_prefix_truncation.tsv"
@@ -57,19 +57,18 @@ fn case_bytes(name: &str) -> Vec<u8> {
 
 /// The generator's charset tags. Go reads `tblCol.GetCharset()`, so the column
 /// carries the charset spelling and not only a collation.
-fn column_for(tag: &str) -> TableColumn {
+fn column_for(tag: &str) -> ColumnInfo {
     let field_type = match tag {
         "utf8mb4" => FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4Bin),
         "bin" => FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Binary),
         "ascii" => FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::AsciiBin),
         other => panic!("unknown charset tag {other}"),
     };
-    TableColumn {
+    ColumnInfo {
         id: 1,
         offset: 0,
         field_type,
-        primary_key: false,
-        changing_field_type: None,
+        ..Default::default()
     }
 }
 
@@ -111,7 +110,7 @@ fn truncate_index_value_go_vectors() {
         let index_column = IndexColumn {
             offset: 0,
             length,
-            use_changing_type: false,
+            ..Default::default()
         };
         truncate_index_value(&mut value, &index_column, &column_for(charset_tag)).unwrap();
 

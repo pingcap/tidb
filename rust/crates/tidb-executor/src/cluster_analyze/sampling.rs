@@ -156,22 +156,7 @@ impl SamplingSchema {
         for (key_position, position) in self.handle_positions.iter().copied().enumerate() {
             let column = self.columns[position].read();
             let mut value = row[position].clone();
-            tidb_tablecodec::truncate_index_value(
-                &mut value,
-                &tidb_tablecodec::IndexColumn {
-                    offset: position,
-                    length: self.primary_lengths[key_position],
-                    use_changing_type: false,
-                },
-                &tidb_tablecodec::TableColumn {
-                    id: column.id,
-                    offset: position,
-                    field_type: column.field_type.clone(),
-                    primary_key: true,
-                    changing_field_type: None,
-                },
-            )
-            .map_err(|e| Error::Encode(e.to_string()))?;
+            tidb_tablecodec::cut_datum_by_prefix_len(&mut value, self.primary_lengths[key_position], &column.field_type);
             if let Some(collation) = crate::analyze::AnalyzedColumn::sampling_collation(
                 &column.field_type,
                 "primary key",

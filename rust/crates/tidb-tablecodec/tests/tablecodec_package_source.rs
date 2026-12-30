@@ -49,11 +49,12 @@ use tidb_tablecodec::table_key::decode_meta_key;
 use tidb_tablecodec::table_key::decode_index_id;
 use tidb_tablecodec::table_key::cut_row_key_prefix;
 use tidb_tablecodec::table_key::cut_index_prefix;
-use tidb_tablecodec::{cut_index_key, cut_index_key_by_ids, cut_table_row, decode_column_value, decode_handle_in_index_value, decode_index_handle, decode_index_kv, decode_table_row_into_map, decode_table_row_to_map, decode_temp_index_value, encode_handle_in_unique_index_value, encode_old_table_row, encode_table_row, encode_value, filter_overwritten_temp_index_values, generate_index_key, generate_index_value, get_table_index_key_range, index_key_to_temp_index_key, index_kv_is_unique, is_record_key, is_table_key, split_index_value, temp_index_key_to_index_key, temp_index_value_is_untouched, truncate_index_value, unflatten_datum, unflatten_datums, verify_table_ids_for_ranges, HandleStatus, IndexColumn, IndexInfo, TableColumn, TableInfo, TableKeyRange, TempIndexValue, TempIndexValueElem, COMMON_HANDLE_FLAG, INDEX_ID_MASK, INDEX_VERSION_FLAG, PARTITION_ID_FLAG};
+use tidb_tablecodec::{cut_index_key, cut_index_key_by_ids, cut_table_row, decode_column_value, decode_handle_in_index_value, decode_index_handle, decode_index_kv, decode_table_row_into_map, decode_table_row_to_map, decode_temp_index_value, encode_handle_in_unique_index_value, encode_old_table_row, encode_table_row, encode_value, filter_overwritten_temp_index_values, generate_index_key, generate_index_value, get_table_index_key_range, index_key_to_temp_index_key, index_kv_is_unique, is_record_key, is_table_key, split_index_value, temp_index_key_to_index_key, temp_index_value_is_untouched, truncate_index_value, unflatten_datum, unflatten_datums, verify_table_ids_for_ranges, HandleStatus, TableKeyRange, TempIndexValue, TempIndexValueElem, COMMON_HANDLE_FLAG, INDEX_ID_MASK, INDEX_VERSION_FLAG, PARTITION_ID_FLAG};
 use tidb_tablecodec::table_key::is_index_key;
 use tidb_tablecodec::table_key::is_temp_index_key;
 use tidb_tablecodec::table_key::is_untouched_index_kv;
 use tidb_tablecodec::table_key::UNCOMMITTED_INDEX_KV_FLAG;
+use tidb_model::{IndexColumn, IndexInfo, TableInfo};
 use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
 
 fn int_handle(value: i64) -> Handle {
@@ -72,13 +73,12 @@ fn field(code: FieldTypeCode) -> FieldType {
     FieldType::new(code)
 }
 
-fn table_column(id: i64, offset: usize, code: FieldTypeCode) -> TableColumn {
-    TableColumn {
+fn table_column(id: i64, offset: i64, code: FieldTypeCode) -> tidb_model::ColumnInfo {
+    tidb_model::ColumnInfo {
         id,
         offset,
         field_type: field(code),
-        primary_key: false,
-        changing_field_type: None,
+        ..Default::default()
     }
 }
 
@@ -101,9 +101,8 @@ fn index_value(
     generate_index_value(
         use_new_collation,
         timezone,
-        table.is_common_handle && table.common_handle_version == 1,
-        index.global,
-        &index.columns,
+        table,
+        index,
         need_restored_data,
         distinct,
         untouched,
@@ -111,8 +110,6 @@ fn index_value(
         tidb_tablecodec::IndexValueHandle::from(handle),
         partition_id,
         handle_restored_data,
-        |offset| table.columns.get(offset).map(std::borrow::Cow::Borrowed),
-        || tidb_tablecodec::common_pk_restored_column_ids(use_new_collation, table),
     )
 }
 
@@ -954,23 +951,25 @@ fn global_index_metadata(version: u8) -> (TableInfo, IndexInfo) {
         columns: vec![
             table_column(1, 0, FieldTypeCode::Long),
             table_column(2, 1, FieldTypeCode::Long),
-        ],
+        ].into(),
         pk_is_handle: false,
         is_common_handle: false,
         common_handle_version: 0,
-        indices: Vec::new(),
+        indices: Vec::new().into(),
+        ..Default::default()
     };
     let index = IndexInfo {
         id: 1,
         columns: vec![IndexColumn {
             offset: 1,
             length: UNSPECIFIED_LENGTH,
-            use_changing_type: false,
-        }],
+            ..Default::default()
+        }].into(),
         unique: true,
         global: true,
         global_index_version: version,
         primary: false,
+        ..Default::default()
     };
     (table, index)
 }
@@ -1111,21 +1110,20 @@ fn verify_table_id_for_ranges() {
 /// Source support: prefix truncation from `TruncateIndexValue`.
 #[test]
 fn truncate_index_values_preserve_byte_and_character_domains() {
-    let binary_column = TableColumn {
+    let binary_column = tidb_model::ColumnInfo {
         id: 1,
         offset: 0,
         field_type: field(FieldTypeCode::Varchar).with_collation(Collation::Binary),
-        primary_key: false,
-        changing_field_type: None,
+        ..Default::default()
     };
-    let utf8_column = TableColumn {
+    let utf8_column = tidb_model::ColumnInfo {
         field_type: field(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4Bin),
         ..binary_column.clone()
     };
     let index_column = IndexColumn {
         offset: 0,
         length: 2,
-        use_changing_type: false,
+        ..Default::default()
     };
     let mut binary = Datum::new_bytes_datum("你好".as_bytes());
     truncate_index_value(&mut binary, &index_column, &binary_column).unwrap();
@@ -1148,7 +1146,7 @@ fn truncate_index_values_preserve_byte_and_character_domains() {
     assert!(matches!(invalid, Datum::String(_)));
     let no_truncation = IndexColumn {
         length: 8,
-        ..index_column
+        ..index_column.clone()
     };
     let mut preserved = Datum::new_bytes_datum(invalid_utf8.clone());
     truncate_index_value(&mut preserved, &no_truncation, &utf8_column).unwrap();
@@ -1159,7 +1157,7 @@ fn truncate_index_values_preserve_byte_and_character_domains() {
     // though the typed charset cache can resolve or fall back to binary.
     let one_rune = IndexColumn {
         length: 1,
-        ..index_column
+        ..index_column.clone()
     };
     let input = "éx".as_bytes();
     let mut exact_binary = Datum::new_bytes_datum(input);
@@ -1167,7 +1165,7 @@ fn truncate_index_values_preserve_byte_and_character_domains() {
     assert_eq!(exact_binary.as_raw_bytes().unwrap(), &[0xc3]);
 
     for charset_name in ["BINARY", "unknown_charset"] {
-        let column = TableColumn {
+        let column = tidb_model::ColumnInfo {
             field_type: binary_column
                 .field_type
                 .clone()
@@ -1186,29 +1184,30 @@ fn restored_values_use_exact_collation_spelling() {
     for collation_name in ["UTF8MB4_BIN", "unknown_collation"] {
         let field_type = field(FieldTypeCode::Varchar).with_collation_name(collation_name);
         let table = TableInfo {
-            columns: vec![TableColumn {
+            columns: vec![tidb_model::ColumnInfo {
                 id: 7,
                 offset: 0,
                 field_type: field_type.clone(),
-                primary_key: false,
-                changing_field_type: None,
-            }],
-            indices: Vec::new(),
+                ..Default::default()
+            }].into(),
+            indices: Vec::new().into(),
             pk_is_handle: false,
             is_common_handle: true,
             common_handle_version: 1,
+            ..Default::default()
         };
         let index = IndexInfo {
             id: 9,
             columns: vec![IndexColumn {
                 offset: 0,
                 length: UNSPECIFIED_LENGTH,
-                use_changing_type: false,
-            }],
+                ..Default::default()
+            }].into(),
             unique: false,
             global: false,
             global_index_version: 0,
             primary: false,
+            ..Default::default()
         };
         let handle = common_handle(encode_key(&[Datum::Int(1)]).unwrap());
         let source = vec![0xff, 0xfe, b' '];
@@ -1358,31 +1357,34 @@ fn clustered_v1_uniqueness_requires_common_handle() {
 #[test]
 fn clustered_v1_uses_changing_index_field_type() {
     let table = TableInfo {
-        columns: vec![TableColumn {
+        columns: vec![tidb_model::ColumnInfo {
             id: 7,
             offset: 0,
             field_type: field(FieldTypeCode::LongLong),
-            primary_key: false,
-            changing_field_type: Some(
+            changing_field_type: Some(tidb_model::GoShared::new(
                 field(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4GeneralCi),
-            ),
-        }],
-        indices: Vec::new(),
+            )),
+            ..Default::default()
+        }].into(),
+        indices: Vec::new().into(),
         pk_is_handle: false,
         is_common_handle: true,
         common_handle_version: 1,
+        ..Default::default()
     };
-    let mut index = IndexInfo {
+    let index = IndexInfo {
         id: 9,
         columns: vec![IndexColumn {
             offset: 0,
             length: UNSPECIFIED_LENGTH,
             use_changing_type: true,
-        }],
+            ..Default::default()
+        }].into(),
         unique: false,
         global: false,
         global_index_version: 0,
         primary: false,
+        ..Default::default()
     };
     let handle = common_handle(encode_key(&[Datum::Int(1)]).unwrap());
     let value = index_value(
@@ -1418,7 +1420,7 @@ fn clustered_v1_uses_changing_index_field_type() {
         b"value"
     );
 
-    index.columns[0].use_changing_type = false;
+    index.columns.get(0).unwrap().write().use_changing_type = false;
     let value = index_value(
         true,
         Some(&UTC),
@@ -1812,11 +1814,12 @@ fn non_unique_int_index_key_matches_go_gen_index_key() {
     for &(table_id, index_id, k, handle, expected) in cases {
         let index = IndexInfo {
             id: index_id,
-            columns: vec![],
+            columns: vec![].into(),
             unique: false,
             global: false,
             global_index_version: 0,
             primary: false,
+            ..Default::default()
         };
         let (key, distinct) = tidb_tablecodec::encode_truncated_index_key(
             Encoder::new(true),

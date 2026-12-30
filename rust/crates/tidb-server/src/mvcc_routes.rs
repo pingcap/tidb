@@ -127,7 +127,7 @@ fn handle_delete_key(
     let catalog = schema();
     let table = table.read();
     let kv_table = kv_table(&catalog, &table)?;
-    let handle = get_handle(&table, kv_table, Some(&*handle_str).filter(|handle| !handle.is_empty()), values)?;
+    let handle = get_handle(&table, Some(&*handle_str).filter(|handle| !handle.is_empty()), values)?;
 
     let encoded_key = if index_name.is_empty() {
         let record_handle = match &handle {
@@ -228,7 +228,6 @@ pub(crate) fn get_table(
 /// table's primary key from the query's column values.
 fn get_handle(
     table: &tidb_model::TableInfo,
-    kv_table: &tidb_table::tables::TableCommon,
     handle: Option<&str>,
     values: &Values,
 ) -> Result<tidb_table::tables::TableHandle, String> {
@@ -251,8 +250,7 @@ fn get_handle(
         .map(|idx_col| cols.get(idx_col.read().offset as usize).expect("primary key column offset"))
         .collect();
     let mut pk_dts = form_value2_datum_row(values, &pk_cols)?;
-    let codec = kv_table.codec_table_info();
-    tidb_tablecodec::truncate_index_values(&codec, &codec.indices[0], &mut pk_dts).map_err(|error| error.to_string())?;
+    tidb_tablecodec::truncate_index_values(&table, &pk_idx.read(), &mut pk_dts).map_err(|error| error.to_string())?;
     let handle_bytes = tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
         .encode_key(&pk_dts)
         .map_err(|error| error.to_string())?;
@@ -324,7 +322,7 @@ fn handle_mvcc_get_by_idx(
     let catalog = schema();
     let table = table.read();
     let kv_table = kv_table(&catalog, &table)?;
-    let handle = get_handle(&table, kv_table, handle, values)?;
+    let handle = get_handle(&table, handle, values)?;
 
     let (idx, idx_cols) = index_and_columns(&table, index_name)?;
     get_mvcc_by_idx_value(store, kv_table, idx, physical_id, values, &idx_cols, &handle)
@@ -384,9 +382,8 @@ fn handle_mvcc_get_by_key(
     values: &Values,
 ) -> Result<String, String> {
     let (table, physical_id) = get_table(schema, db_name, table_name)?;
-    let catalog = schema();
     let table = table.read();
-    let handle = get_handle(&table, kv_table(&catalog, &table)?, handle, values)?;
+    let handle = get_handle(&table, handle, values)?;
 
     let record_handle = match &handle {
         tidb_table::tables::TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
