@@ -1079,7 +1079,11 @@ func TestUpdateServerLabelTriggersTopologySync(t *testing.T) {
 	})
 
 	syncer := NewSyncer("label-topology-sync", func() uint64 { return 1 }, client, nil)
-	defer syncer.RevokeSession()
+	defer func() {
+		if syncer.session != nil {
+			_ = syncer.session.Close()
+		}
+	}()
 
 	require.NoError(t, syncer.NewSessionAndStoreServerInfo(ctx))
 	require.NoError(t, syncer.NewTopologySessionAndStoreServerInfo(ctx))
@@ -1131,7 +1135,11 @@ func TestUpdateServerLabelTriggersTopologySync(t *testing.T) {
 
 	// Without TopologySyncLoop or topologySession, repeated label updates must not block or panic.
 	syncerNoLoop := NewSyncer("no-topo-loop", func() uint64 { return 2 }, client, nil)
-	defer syncerNoLoop.RevokeSession()
+	defer func() {
+		if syncerNoLoop.session != nil {
+			_ = syncerNoLoop.session.Close()
+		}
+	}()
 	require.NoError(t, syncerNoLoop.NewSessionAndStoreServerInfo(ctx))
 	require.NoError(t, syncerNoLoop.UpdateServerLabel(ctx, map[string]string{"k": "v1"}))
 	require.NoError(t, syncerNoLoop.UpdateServerLabel(ctx, map[string]string{"k": "v2"}))
