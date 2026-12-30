@@ -1420,3 +1420,36 @@ func TestInject(t *testing.T) {
 	got := e.GetResource()
 	require.Equal(t, r, got)
 }
+
+func TestTaskExecutorInitAndCancelErrors(t *testing.T) {
+	t.Run("step executor Init canceled does not fail subtask", func(t *testing.T) {
+		e := newTaskExecutorRunEnv(t)
+		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
+		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
+			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
+		e.taskExecExt.EXPECT().GetStepExecutor(gomock.Any()).Return(e.stepExecutor, nil)
+		e.stepExecutor.EXPECT().Init(gomock.Any()).DoAndReturn(func(context.Context) error {
+			e.taskExecutor.Cancel()
+			return context.Canceled
+		})
+		e.taskExecutor.Run()
+		require.True(t, e.ctrl.Satisfied())
+	})
+
+	t.Run("subtask returning ErrCancelSubtask directly marks canceled without failing", func(t *testing.T) {
+		e := newTaskExecutorRunEnv(t)
+		e.mockForCheckBalanceSubtask()
+		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
+		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
+			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
+		e.taskExecExt.EXPECT().GetStepExecutor(gomock.Any()).Return(e.stepExecutor, nil)
+		e.stepExecutor.EXPECT().Init(gomock.Any()).Return(nil)
+		e.taskTable.EXPECT().StartSubtask(gomock.Any(), e.pendingSubtask1.ID, "id").Return(nil)
+		e.stepExecutor.EXPECT().RunSubtask(gomock.Any(), gomock.Any()).Return(errors.Annotate(ErrCancelSubtask, "wrapped"))
+		e.taskTable.EXPECT().UpdateSubtaskStateAndError(gomock.Any(), "id", e.pendingSubtask1.ID, proto.SubtaskStateCanceled, nil).Return(nil)
+		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.succeedTask1, nil)
+		e.stepExecutor.EXPECT().Cleanup(gomock.Any()).Return(nil)
+		e.taskExecutor.Run()
+		require.True(t, e.ctrl.Satisfied())
+	})
+}

@@ -486,7 +486,7 @@ func (s *BaseScheduler) getSubtaskErrorsIfAnyFailedOrCanceled(task *proto.Task, 
 		s.logger.Warn("collect subtask error failed", zap.Error(err))
 		return nil, err
 	}
-	return subTaskErrs, nil
+	return storage.PrioritizeSubtaskErrors(subTaskErrs), nil
 }
 
 func shouldPauseOnKVDiskFull(task *proto.Task, cntByStates map[proto.SubtaskState]int64, subTaskErrs []error) bool {

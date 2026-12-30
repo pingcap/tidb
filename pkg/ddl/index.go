@@ -2295,11 +2295,29 @@ func isRetryableError(err error, retryUnknown bool) bool {
 	if common.IsRetryableError(err) {
 		return true
 	}
-	originErr := errors.Cause(err)
-	if pderr.ErrClientCreateTSOStream.Equal(originErr) || pderr.ErrClientTSOStreamClosed.Equal(originErr) {
+	if goerrors.Is(err, pderr.ErrClientCreateTSOStream) || goerrors.Is(err, pderr.ErrClientTSOStreamClosed) {
 		return true
 	}
-	if tErr, ok := originErr.(*terror.Error); ok {
+	var tErr *terror.Error
+	if originErr := errors.Cause(err); originErr != nil {
+		if causeTErr, ok := originErr.(*terror.Error); ok {
+			tErr = causeTErr
+		}
+	}
+	if tErr == nil {
+		var outer *terror.Error
+		if goerrors.As(err, &outer) {
+			if causeTErr, ok := errors.Cause(outer).(*terror.Error); ok {
+				tErr = causeTErr
+			}
+		}
+	}
+	if tErr != nil {
+		// Classify the underlying typed error before ToSQLError maps unregistered
+		// error classes (such as ingestor/PD errors) to mysql.ErrUnknown.
+		if common.IsRetryableError(tErr) {
+			return true
+		}
 		sqlErr := terror.ToSQLError(tErr)
 		_, ok := dbterror.ReorgRetryableErrCodes[sqlErr.Code]
 		return ok

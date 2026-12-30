@@ -68,6 +68,66 @@ func TestPipelineAsyncMultiOperatorsWithoutError(t *testing.T) {
 	}
 }
 
+type mockCloseOperator struct {
+	name     string
+	closeErr error
+	closed   bool
+}
+
+func (*mockCloseOperator) Open() error {
+	return nil
+}
+
+func (o *mockCloseOperator) Close() error {
+	o.closed = true
+	return o.closeErr
+}
+
+func (o *mockCloseOperator) String() string {
+	return o.name
+}
+
+func TestAsyncPipelineClosePreservesRootCauseError(t *testing.T) {
+	dupKeyErr := errors.New("Duplicate entry '1' for key 'idx'")
+	secondErr := errors.New("secondary real error")
+
+	t.Run("downstream root cause wins over upstream context.Canceled", func(t *testing.T) {
+		upstream := &mockCloseOperator{name: "source", closeErr: context.Canceled}
+		downstream := &mockCloseOperator{name: "writer", closeErr: dupKeyErr}
+		pipe := NewAsyncPipeline(upstream, downstream)
+		require.NoError(t, pipe.Execute())
+
+		err := pipe.Close()
+		require.ErrorIs(t, err, dupKeyErr)
+		require.True(t, upstream.closed)
+		require.True(t, downstream.closed)
+	})
+
+	t.Run("first non-cancel error wins over wrapped cancel and later errors", func(t *testing.T) {
+		op1 := &mockCloseOperator{name: "op1", closeErr: errors.Trace(context.Canceled)}
+		op2 := &mockCloseOperator{name: "op2", closeErr: dupKeyErr}
+		op3 := &mockCloseOperator{name: "op3", closeErr: secondErr}
+		pipe := NewAsyncPipeline(op1, op2, op3)
+		require.NoError(t, pipe.Execute())
+
+		err := pipe.Close()
+		require.ErrorIs(t, err, dupKeyErr)
+		require.True(t, op1.closed)
+		require.True(t, op2.closed)
+		require.True(t, op3.closed)
+	})
+
+	t.Run("returns context.Canceled when all operator errors are cancellations", func(t *testing.T) {
+		op1 := &mockCloseOperator{name: "op1", closeErr: context.Canceled}
+		op2 := &mockCloseOperator{name: "op2", closeErr: errors.Trace(context.Canceled)}
+		pipe := NewAsyncPipeline(op1, op2)
+		require.NoError(t, pipe.Execute())
+
+		err := pipe.Close()
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
 type strCnt struct {
 	str stringTask
 	cnt int

@@ -15,6 +15,8 @@
 package operator
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 )
@@ -50,15 +52,27 @@ func (p *AsyncPipeline) IsStarted() bool {
 
 // Close waits all tasks done.
 func (p *AsyncPipeline) Close() error {
-	var firstErr error
+	var firstErr, firstCancelErr error
 	for _, op := range p.ops {
 		err := op.Close()
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, context.Canceled) {
+			if firstCancelErr == nil {
+				firstCancelErr = err
+			}
+			continue
+		}
 		if firstErr == nil {
 			firstErr = err
 		}
 	}
 	p.started.Store(false)
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	return firstCancelErr
 }
 
 // NewAsyncPipeline creates a new AsyncPipeline.

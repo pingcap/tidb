@@ -601,6 +601,56 @@ func TestSchedulerAutoPauseOnKVDiskFull(t *testing.T) {
 	require.True(t, ctrl.Satisfied())
 }
 
+func TestSchedulerOnRunningPrioritizesRealSubtaskError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	taskMgr := mock.NewMockTaskManager(ctrl)
+
+	dupKeyErr := kv.ErrKeyExists.FastGenByArgs("1", "idx")
+	task := proto.Task{
+		TaskBase: proto.TaskBase{
+			ID:    10,
+			State: proto.TaskStateRunning,
+			Step:  proto.StepOne,
+		},
+	}
+	sch := createScheduler(&task, true, taskMgr, ctrl)
+	taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), task.ID, task.Step).Return(map[proto.SubtaskState]int64{
+		proto.SubtaskStateCanceled: 1,
+		proto.SubtaskStateFailed:   2,
+	}, nil)
+	taskMgr.EXPECT().GetSubtaskErrors(gomock.Any(), task.ID).Return([]error{nil, context.Canceled, dupKeyErr}, nil)
+	taskMgr.EXPECT().RevertTask(gomock.Any(), task.ID, proto.TaskStateRunning, dupKeyErr).Return(nil)
+
+	require.NoError(t, sch.onRunning())
+	require.Equal(t, proto.TaskStateReverting, sch.GetTask().State)
+	require.ErrorIs(t, sch.GetTask().Error, kv.ErrKeyExists)
+	require.True(t, ctrl.Satisfied())
+
+	nilOnlyTask := proto.Task{
+		TaskBase: proto.TaskBase{
+			ID:    11,
+			State: proto.TaskStateRunning,
+			Step:  proto.StepOne,
+		},
+	}
+	nilOnlySch := createScheduler(&nilOnlyTask, true, taskMgr, ctrl)
+	taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), nilOnlyTask.ID, nilOnlyTask.Step).Return(map[proto.SubtaskState]int64{
+		proto.SubtaskStateCanceled: 1,
+	}, nil)
+	taskMgr.EXPECT().GetSubtaskErrors(gomock.Any(), nilOnlyTask.ID).Return([]error{nil}, nil)
+	taskMgr.EXPECT().RevertTask(gomock.Any(), nilOnlyTask.ID, proto.TaskStateRunning, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ int64, _ proto.TaskState, err error) error {
+			require.ErrorContains(t, err, "without error")
+			return nil
+		})
+
+	require.NoError(t, nilOnlySch.onRunning())
+	require.Equal(t, proto.TaskStateReverting, nilOnlySch.GetTask().State)
+	require.ErrorContains(t, nilOnlySch.GetTask().Error, "without error")
+	require.True(t, ctrl.Satisfied())
+}
+
 func TestSchedulerNotAllocateSlots(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

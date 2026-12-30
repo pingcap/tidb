@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	goerrors "errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -944,7 +945,9 @@ func executeAndClosePipeline(ctx *workerpool.Context, pipe *operator.AsyncPipeli
 	cancel()
 	wg.Wait() // wait for adjustWorkerCntAndMaxWriteSpeed to exit
 	if opErr := ctx.OperatorErr(); opErr != nil {
-		return opErr
+		if !goerrors.Is(opErr, context.Canceled) || err == nil || goerrors.Is(err, context.Canceled) {
+			return opErr
+		}
 	}
 	return err
 }

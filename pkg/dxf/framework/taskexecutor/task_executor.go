@@ -436,7 +436,9 @@ func (e *BaseTaskExecutor) createStepExecutor() error {
 	execute.SetFrameworkInfo(stepExecutor, task, resource, e.taskTable.UpdateSubtaskCheckpoint, e.taskTable.GetSubtaskCheckpoint)
 
 	if err := stepExecutor.Init(e.ctx); err != nil {
-		if e.IsRetryableError(err) {
+		if e.ctx.Err() != nil {
+			e.logger.Info("meet context canceled when init step executor", zap.Error(err))
+		} else if e.IsRetryableError(err) {
 			dxfmetric.ExecuteEventCounter.WithLabelValues(fmt.Sprint(task.ID), dxfmetric.EventRetry).Inc()
 			e.logger.Info("meet retryable err when init step executor", zap.Error(err))
 		} else {
@@ -823,12 +825,15 @@ func (e *BaseTaskExecutor) finishSubtask(ctx context.Context, subtask *proto.Sub
 // 3. When meet other errors, don't change subtasks' state.
 func (e *BaseTaskExecutor) markSubTaskCanceledOrFailed(ctx context.Context, subtask *proto.Subtask, stErr error) error {
 	if ctx.Err() != nil {
-		if context.Cause(ctx) == ErrCancelSubtask {
+		if goerrors.Is(context.Cause(ctx), ErrCancelSubtask) {
 			e.logger.Warn("subtask canceled")
 			return e.updateSubtaskStateAndErrorImpl(e.ctx, subtask.ExecID, subtask.ID, proto.SubtaskStateCanceled, nil)
 		}
 
 		e.logger.Info("meet context canceled for gracefully shutdown")
+	} else if goerrors.Is(stErr, ErrCancelSubtask) {
+		e.logger.Warn("subtask canceled")
+		return e.updateSubtaskStateAndErrorImpl(e.ctx, subtask.ExecID, subtask.ID, proto.SubtaskStateCanceled, nil)
 	} else if e.IsRetryableError(stErr) {
 		dxfmetric.ExecuteEventCounter.WithLabelValues(fmt.Sprint(subtask.TaskID), dxfmetric.EventRetry).Inc()
 		e.logger.Warn("meet retryable error", zap.Error(stErr))
