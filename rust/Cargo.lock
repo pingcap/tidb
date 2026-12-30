@@ -8464,7 +8464,6 @@ dependencies = [
  "tidb-session",
  "tidb-session-cursor",
  "tidb-sessionctx",
- "tidb-sessionexpr",
  "tidb-sessionstates",
  "tidb-sessmgr",
  "tidb-set",
@@ -9487,7 +9486,6 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-zoneinfo",
  "tidb-goruntime",
- "tidb-hack",
  "tidb-infoschema-context",
  "tidb-intest",
  "tidb-jemalloc",
@@ -14728,19 +14726,15 @@ dependencies = [
 name = "tidb-sessionexpr"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "tidb-ast",
  "tidb-cgroup",
  "tidb-config-kerneltype",
- "tidb-context",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
- "tidb-errctx",
  "tidb-exprctx",
  "tidb-expropt",
- "tidb-exprstatic",
  "tidb-failpoint",
  "tidb-goruntime",
  "tidb-infoschema-context",
@@ -14752,7 +14746,6 @@ dependencies = [
  "tidb-memory",
  "tidb-mysql",
  "tidb-parser",
- "tidb-parser-types",
  "tidb-plancodec",
  "tidb-printer",
  "tidb-redact",
@@ -14763,13 +14756,9 @@ dependencies = [
  "tidb-sqlexec",
  "tidb-sqlkiller",
  "tidb-terror",
- "tidb-timeutil",
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-util",
- "tidb-vardef",
- "tidb-variable",
- "tikv-client",
 ]
 
 [[package]]

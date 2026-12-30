@@ -65,7 +65,6 @@ tidb-stats-asyncload = { path = "../tidb-stats-asyncload" }
 tidb-stats-util = { path = "../tidb-stats-util" }
 tidb-stats-handle-globalstats = { path = "../tidb-stats-handle-globalstats" }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
-tidb-sessionexpr = { path = "../tidb-sessionexpr" }
 tidb-executor-aggfuncs = { path = "../tidb-executor-aggfuncs" }
 tidb-executor-internal-applycache = { path = "../tidb-executor-internal-applycache" }
 tidb-executor-internal-vecgroupchecker = { path = "../tidb-executor-internal-vecgroupchecker" }

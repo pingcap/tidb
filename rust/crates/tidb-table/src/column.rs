@@ -470,7 +470,6 @@ fn cast_contextual_value(
     force_ignore: bool,
     flags: tidb_datatype::ConversionFlags,
 ) -> Result<Datum, CastError> {
-    use tidb_context::WarnHandler as _;
     let warnings = tidb_context::StaticWarnHandler::default();
     let zone = ctx.session_zone();
     let context = tidb_datatype::ConversionContext::new(
@@ -485,7 +484,7 @@ fn cast_contextual_value(
     };
     // Conversion stages may emit several warnings before the final error.
     // Preserve their order and let the caller complete their text.
-    for warning in warnings.truncate_warnings(0) {
+    for warning in warnings.into_warnings() {
         let reported =
             completion.complete_warning(warning.err.to_sql_error(), warning_source, field, column, row);
         ctx.append_sql_warn(tidb_context::SqlWarn::of_error(tidb_context::WarningLevel::Warning, &reported));

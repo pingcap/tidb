@@ -921,7 +921,7 @@ pub fn format_process_rows(
             let txn_start = if row.cur_txn_start_ts == 0 {
                 String::new()
             } else {
-                let time = tidb_sessionexpr::get_time_from_ts(row.cur_txn_start_ts)
+                let time = chrono::DateTime::<chrono::Utc>::from(tikv_client::oracle::get_time_from_ts(row.cur_txn_start_ts))
                     .with_timezone(zone);
                 format!(
                     "{}({})",

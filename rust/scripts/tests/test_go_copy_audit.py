@@ -474,6 +474,23 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         rust = {"c/src/lib.rs": function("mock_row", "open"), "b/src/main.rs": "fn main() {}\n"}
         self.assertEqual(dead(rust), set())
 
+    def test_code_behind_the_name_of_live_code(self):
+        # What a `use` line says about where each of its names is.
+        self.assertEqual(sorted(audit.imported_from("use a::{one::Heap, two::{Pile, Row as R}, three::add};")),
+                         [("Heap", "one"), ("Pile", "two"), ("Row", "two"), ("add", "three")])
+        dead = lambda rust: {(key, os.path.basename(where.split(":")[0])) for (kind, key), (_, where) in self.copies(rust).items() if kind == "dead"}
+        heap = "pub struct Heap {\n    pages: u64,\n}\n"
+        rust = {"a/src/one.rs": heap, "a/src/two.rs": heap.replace("pages", "slots"),
+                "b/src/main.rs": "use a::two::Heap;\nfn main() { let heap: Option<Heap> = None; }\n"}
+        self.assertEqual(dead(rust), {("a::Heap", "one.rs")})
+        function = "pub fn second(it: &It) -> u64 {{\n    {}(it);\n    it.count()\n}}\n"
+        rust = {"a/src/one.rs": function.format("open"), "a/src/two.rs": function.format("close"),
+                "b/src/main.rs": "use a::{one::second, Heap};\nfn main() { second(1); }\n"}
+        self.assertEqual(dead(rust), {("a::second", "two.rs")})
+        # A name from the crate's root says nothing about the module.
+        rust["b/src/main.rs"] = "use a::second;\nfn main() { second(1); }\n"
+        self.assertEqual(dead(rust), set())
+
     def test_two_names_that_say_the_same(self):
         has = "fn {}(expr: &Expr) -> bool {{\n    let mut found = false;\n    {}\n    found\n}}\n"
         main = "fn main() { one(); a::NAMES; b::NAMES; has_agg(1); contains_aggregate_function(1); int_as_real(1); real_as_int(1); }\n"

@@ -191,6 +191,7 @@ dead	tidb-ast::try_restore_bytes	4	a shorthand of tests over live code
 dead	tidb-bindinfo::from_storage_rows	5	a shorthand of tests over live code
 dead	tidb-bindinfo::no_db_digests	5	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
 dead	tidb-br::default	5	called through its trait
+dead	tidb-br::fmt	9	the server type of a version string, which neither Go's server nor this one parses
 dead	tidb-charset::fmt	7	called through its trait
 dead	tidb-charset::lookup_encoding	16	test support
 dead	tidb-chunk::column_handle	5	test support
@@ -212,10 +213,8 @@ dead	tidb-ddl::UnusedStore	1
 dead	tidb-ddl::new_index_backfiller	8	a shorthand of tests over live code
 dead	tidb-ddl::open_meta	6	called through its trait
 dead	tidb-ddl::set_poll_tiflash_interval	6	test support
-dead	tidb-distsql::max_keys_read_count	5	test support
 dead	tidb-distsql::next_chunk_with_required_rows	6	a shorthand of tests over live code
 dead	tidb-distsql::push_response	6	test support
-dead	tidb-distsql::request_kill	5	test support
 dead	tidb-distsql::set_connection	5	test support
 dead	tidb-distsql::set_data	4	test support
 dead	tidb-distsql::set_request_type	4	test support
@@ -544,7 +543,7 @@ fill	tidb-server::SimpleServerInfo@show_upgrade	5
 fill	tidb-session::AccountState@account_state	5
 fill	tidb-session::ViewerState@viewer_state	20
 fill	tidb-sessionctx::LogicalPlanBuildState@save_logical_plan_build_ctx	5
-fill	tidb-sessionctx::SnapshotReadOptions@snapshot_read_options	9
+fill	tidb-sessionctx::SnapshotReadOptions@snapshot_read_options	10	what Go's setOptionForSnapshot reads of the statement, each with its own getter
 fill	tidb-stats-handle-storage::ClusterStatsItem@loaded_columns	6
 fill	tidb-stats-handle-storage::ClusterStatsItem@loaded_indexes	6
 fill	tidb-stats-handle-util::StatsSessionVarsSnapshot@update_sctx_vars_for_stats	7
@@ -719,12 +718,6 @@ idle	tidb-expr::push_down_exprs_with_extra_info	11	a shorthand of tests over liv
 idle	tidb-expr::sort_by_item_to_pb	7	a shorthand of tests over live code
 idle	tidb-expropt::get_session_context	10	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
 idle	tidb-exprstatic::ctx_with_handle_truncate_err_level	15	Go name for an expression context; statements use with_truncate_level
-idle	tidb-exprstatic::current_time_func_from_string_val	23	a library port: only its tests and unported callers use it
-idle	tidb-exprstatic::load_session_vars_internal	41	a library port: only its tests and unported callers use it
-idle	tidb-exprstatic::load_system_vars	7	only the BR and Lightning commands call it
-idle	tidb-exprstatic::make_eval_context_static	20	a library port: only its tests and unported callers use it
-idle	tidb-exprstatic::make_expr_context_static	21	a library port: only its tests and unported callers use it
-idle	tidb-exprstatic::new_session_vars_with_system_variables	29	a library port: only its tests and unported callers use it
 idle	tidb-exprstatic::with_block_encryption_mode	4	a library port: only its tests and unported callers use it
 idle	tidb-exprstatic::with_charset	7	a library port: only its tests and unported callers use it
 idle	tidb-exprstatic::with_column_id_allocator	5	a library port: only its tests and unported callers use it
@@ -794,6 +787,8 @@ idle	tidb-kv::next_until	10	a thin wrapper over the shared implementation, or a 
 idle	tidb-kv::ranges_in	19	Go's server does not reach it either
 idle	tidb-kv::union_get	31	its feature is not ported (the drift register)
 idle	tidb-kv::with_return_commit_ts	5	Go's server does not reach it either
+idle	tidb-lightning-backend-kv::encode	5	the Lightning command's encoder; its Go capture tests the BaseKVEncoder that IMPORT INTO runs on
+idle	tidb-lightning-backend-kv::encode_row	38	the Lightning command's encoder; its Go capture tests the BaseKVEncoder that IMPORT INTO runs on
 idle	tidb-lightning-backend::unsafe_close_engine	4	only the BR and Lightning commands call it
 idle	tidb-lightning-backend::unsafe_close_engine_with_uuid	10	Go's server does not reach it either
 idle	tidb-lightning-common::same_disk	5	only the BR and Lightning commands call it
@@ -1181,7 +1176,7 @@ name	gen_brief_plan	2	one calls the other and turns its error or session into th
 name	gen_key_exists_err	4	one calls the other and turns its error or session into this layer's type
 name	get_cloud_storage_uri	2	one calls the other and turns its error or session into this layer's type
 name	get_rpc_interceptor_from_ctx	2	one calls the other and turns its error or session into this layer's type
-name	get_time_from_ts	4	read: same name, different job
+name	get_time_from_ts	3	read: same name, different job
 name	get_ts_with_retry	2	read: same name, different job
 name	global_system_variable_initial_value	2	read: same name, different job
 name	go_detached	2	read: same name, different job
@@ -1400,72 +1395,43 @@ near	tikv-client-rs::flush_shards tikv-client-rs::raw_key_shards	80
 near	tikv-client-rs::get_key_ttl_secs tikv-client-rs::put_with_ttl	50
 near	tikv-client-rs::prewrite tikv-client-rs::prewrite_one_pc	76
 near	tikv-client-rs::raw_key_shards tikv-client-rs::shards	76
-owner	aggfunc	2
-owner	aggkind	2
 owner	analyzeexec	2
-owner	analyzeresults	2
-owner	bucketprefix	2
-owner	checksumstats	2
 owner	collationinfo	2
-owner	cpuusage	2
-owner	cpuusages	2
-owner	createtableconfig	2
 owner	diskusage	2
-owner	distsqlcontext	2
 owner	errgroup	2
 owner	errorcontext	2
 owner	executioncontext	2
-owner	exprcontext	4
-owner	fieldname	2
 owner	fileinfo	2
 owner	filemeta	2
-owner	globalvaraccessor	2
-owner	handlecols	2
-owner	ignorewarn	2
 owner	importclient	2
 owner	indexpartspecification	2
 owner	infocache	3
 owner	infoschema	4
 owner	insertvalues	2
-owner	isolationread	2
 owner	logfile	2
 owner	memstorage	2
-owner	mergesortstepexecutor	2
 owner	metawriter	2
-owner	mppcoordinator	2
-owner	mppdispatchrequest	2
-owner	partitioninfo	2
 owner	pdclient	3
 owner	processcputimeupdater	2
-owner	projectionoutput	2
 owner	requestbuilder	2
-owner	resourcegroupinfo	2
 owner	resourcepool	3
-owner	runtimestate	2
 owner	scanworker	2
 owner	selectresult	2
-owner	sessioncontext	10
-owner	sessionmanager	3
+owner	sessioncontext	9
+owner	sessionmanager	2
 owner	sessionpool	7
 owner	sessionvars	3
 owner	sourcetable	3
 owner	spilldiskaction	2
 owner	spillstatus	4
-owner	staginghandle	2
 owner	statementscope	2
 owner	statslocktable	2
 owner	stmtresult	2
-owner	sysvar	2
 owner	tableentry	2
-owner	tablenamew	2
 owner	tablesource	2
-owner	taskqueue	3
-owner	tiflashreplicamanager	2
 owner	traceinfo	2
 owner	txnmode	2
 owner	userinfo	2
-owner	warnappender	2
-owner	windowframe	2
 part	tidb-datatype::convert_to_decimal_target tidb-datatype::convert_to_reported	53	the refusals of an unconvertible value beside different conversions
 part	tidb-datatype::convert_to_duration_target tidb-datatype::convert_to_reported	53	the refusals of an unconvertible value beside different conversions
 part	tidb-datatype::convert_to_reported tidb-datatype::convert_to_vector_float32	53	the refusals of an unconvertible value beside different conversions
@@ -1548,7 +1514,6 @@ port	tidb-executor::spawn_worker tidb-variable::renew_coprocessor_worker_scope	6
 port	tidb-executor::table_user_exists tidb-privilege::table_user_exists	10
 port	tidb-expr::push_down_exprs tidb-planner-core-operator-physicalop::split_pushable_filters	9
 port	tidb-expr::quote_str tidb-go-zoneinfo::go_time_quote	5
-port	tidb-exprstatic::charset_info tidb-variable::charset_info	6
 port	tidb-gcworker::resolve_locks tidb-kv::absorb	4
 port	tidb-go-net::split_host_port tidb-go-url::split_host_port	15
 port	tidb-infoschema-issyncer::cached_version tidb-infoschema::get_by_version	7
@@ -1763,7 +1728,6 @@ text	this session has no store to read DDL jobs from	2	read: the same text for d
 text	tidb_constraint_check_in_place_pessimistic	2	read: the same text for different jobs
 text	tidb_enable_prepared_plan_cache_memory_monitor	2	read: the same text for different jobs
 text	tidb_prepared_plan_cache_memory_guard_ratio	2	read: the same text for different jobs
-text	timestamp out of range	2	read: the same text for different jobs
 text	tls: failed to find any PEM data in certificate input	2	read: the same text for different jobs
 text	tls: private key does not match public key	2	read: the same text for different jobs
 text	trying to update GC safe point to a too large value that exceeds the txn safe point, current value	2	read: the same text for different jobs
@@ -1869,7 +1833,6 @@ type	tidb-executor-join::MergeJoinBuild tidb-executor-join::MergeJoinExec	12
 type	tidb-executor-mviewdeltamergeagg::MergeWriterStats tidb-executor::DeltaApplyWriterStats	5	read: different types with alike fields
 type	tidb-executor-windows::WindowPlan tidb-planner-core-operator-logicalop::LogicalWindow	4	read: different types with alike fields
 type	tidb-executor-windows::WindowPlan tidb-planner-core-operator-physicalop::PhysicalWindow	4	read: different types with alike fields
-type	tidb-executor::AnalyzeResults tidb-stats-handle-storage::AnalyzeResults	4	read: different types with alike fields
 type	tidb-executor::IndexLookUpRunTimeStats tidb-executor::IndexLookUpRunTimeStatsSnapshot	9
 type	tidb-executor::IndexMergeRuntimeStat tidb-executor::IndexMergeRuntimeStatSnapshot	6	read: different types with alike fields
 type	tidb-go-http::ClientBuilder tidb-go-http::Inner	4
@@ -1976,7 +1939,6 @@ words	tidb-dxf-importinto::serialize tidb-model::serialize_shared_int_bool_map	4
 words	tidb-dxf-importinto::serialize tidb-stats-handle-autoanalyze-priorityqueue::serialize_partition_index_ids	4	two fields over one helper
 words	tidb-dxf-storage::get_local_time tidb-dxf-testutil::local_time	6	two row types
 words	tidb-dxf-testutil::local_time tidb-meta-masking::get_utc_time	6	two zones
-words	tidb-dxf-testutil::reduce_check_interval_for_test tidb-session::shorten_waits_for_test	8	one overrides intervals and restores them for one test, the other shortens untouched defaults for every mock store
 words	tidb-execdetails::merge_scan_detail tikv-client-rs::merge	14	the client is a library of its own
 words	tidb-executor-aggfuncs::append_final@func_avg.rs tidb-executor-aggfuncs::append_final@func_sum.rs	9	two aggregates, as Go
 words	tidb-executor-aggfuncs::decode tidb-executor-aggfuncs::decode_value	23	partial results of different functions

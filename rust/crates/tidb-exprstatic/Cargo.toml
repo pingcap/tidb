@@ -22,7 +22,6 @@ tidb-terror = { path = "../tidb-terror" }
 tidb-context = { path = "../tidb-context" }
 tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-timeutil = { path = "../tidb-timeutil" }
-tidb-hack = { path = "../tidb-hack" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-parser = { path = "../tidb-parser" }

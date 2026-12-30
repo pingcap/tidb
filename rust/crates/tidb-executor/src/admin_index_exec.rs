@@ -116,7 +116,7 @@ fn kv_error(error: tidb_table::tables::KvTableError) -> ExecError {
 }
 
 /// Go `handleCols.BuildHandle(sc, row)`.
-fn row_handle(
+fn build_handle(
     handle_cols: &HandleCols,
     zone: &tidb_datatype::SessionTimeZone,
     row: tidb_chunk::row::Row<'_>,
@@ -423,7 +423,7 @@ impl RecoverIndexExec {
                 }
                 let chunk_row = chunk.get_row(i);
                 let values: Vec<Datum> = types.iter().enumerate().map(|(col, tp)| chunk_row.get_datum(col, tp)).collect();
-                let handle = row_handle(&self.handle_cols, &zone, chunk_row)?;
+                let handle = build_handle(&self.handle_cols, &zone, chunk_row)?;
                 // The full-width row: each fetched column at its offset.
                 let mut row = vec![Datum::Null; width];
                 for (column, value) in self.columns.iter().zip(values) {
@@ -724,7 +724,7 @@ impl CleanupIndexExec {
                     Some(Datum::Int(partition_id)) if self.index.read().global => *partition_id,
                     _ => self.physical_id,
                 };
-                let handle = row_handle(&self.handle_cols, &zone, row)?;
+                let handle = build_handle(&self.handle_cols, &zone, row)?;
                 let idx_vals: Vec<Datum> = values[..idx_col_len].to_vec();
                 let at = *self.idx_values_at.entry((physical_id, handle.clone())).or_insert_with(|| {
                     self.idx_values.push((handle.clone(), physical_id, Vec::new()));

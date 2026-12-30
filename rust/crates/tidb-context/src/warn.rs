@@ -330,6 +330,13 @@ impl StaticWarnHandler {
         self.warnings.lock().unwrap().clear();
     }
 
+    /// The warnings of a handler nothing else reads any more, taken without its
+    /// lock.
+    #[must_use]
+    pub fn into_warnings(self) -> Vec<SqlWarn> {
+        self.warnings.into_inner().unwrap()
+    }
+
     fn append_with_level(&self, level: &'static str, err: WarnErr) {
         let mut warnings = self.warnings.lock().unwrap();
         if warnings.len() < u16::MAX as usize {

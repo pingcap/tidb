@@ -334,7 +334,6 @@ pub fn get_default_value(
             // statement's warning and the default is kept. A TIME goes through
             // `ConvertTo`, whose own error is the statement's.
             let duration = field_type.code() == tidb_datatype::FieldTypeCode::Duration;
-            use tidb_context::WarnHandler as _;
             let warnings = tidb_context::StaticWarnHandler::default();
             let context = tidb_datatype::ConversionContext::new(
                 flags,
@@ -348,7 +347,7 @@ pub fn get_default_value(
                 return Err(if duration { MysqlError::from_terror(&error) } else { invalid() });
             }
             if let Some(ctx) = ctx {
-                for warning in warnings.truncate_warnings(0) {
+                for warning in warnings.into_warnings() {
                     ctx.append_warning(warning.err);
                 }
             }
