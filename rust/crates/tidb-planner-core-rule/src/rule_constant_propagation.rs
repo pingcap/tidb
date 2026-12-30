@@ -18,7 +18,7 @@ use tidb_expr::expression::Expression;
 
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan, LogicalSelection};
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_base::PlanError;
 
 enum Task {
@@ -35,13 +35,13 @@ fn candidate_predicates(plan: &LogicalPlan) -> Vec<Expression> {
     };
     let children = join.base.children();
     match join.join_type {
-        LogicalJoinType::LeftOuter => children
+        JoinType::LeftOuter => children
             .first()
             .map_or_else(Vec::new, LogicalPlan::pull_up_constant_predicates),
-        LogicalJoinType::RightOuter => children
+        JoinType::RightOuter => children
             .get(1)
             .map_or_else(Vec::new, LogicalPlan::pull_up_constant_predicates),
-        LogicalJoinType::Inner => {
+        JoinType::Inner => {
             let mut predicates = children
                 .first()
                 .map_or_else(Vec::new, LogicalPlan::pull_up_constant_predicates);
@@ -50,11 +50,11 @@ fn candidate_predicates(plan: &LogicalPlan) -> Vec<Expression> {
             }
             predicates
         }
-        LogicalJoinType::Semi
-        | LogicalJoinType::AntiSemi
-        | LogicalJoinType::LeftOuterSemi
-        | LogicalJoinType::AntiLeftOuterSemi
-        | LogicalJoinType::FullOuter => Vec::new(),
+        JoinType::Semi
+        | JoinType::AntiSemi
+        | JoinType::LeftOuterSemi
+        | JoinType::AntiLeftOuterSemi
+        | JoinType::FullOuter => Vec::new(),
     }
 }
 

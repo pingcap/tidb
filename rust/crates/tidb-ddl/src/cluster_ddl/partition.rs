@@ -24,7 +24,7 @@
 //! An ADD on a HASH or KEY table is a reorganization in Go
 //! (`hashPartitionManagement`): `reorganize_partition.rs`.
 
-use super::add_index::{waiting_step, action_step, get_ddl_reorg_handle, reorg_step, AddIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{action_step, run_reorg_job, AddIndexReorg, ReorgOutcome, ReorgRun};
 use super::table::{finish_table_job, job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::*;
@@ -504,52 +504,17 @@ fn clean_global_index_entries_from_dropped_partitions(
         return Ok(None);
     }
     let outcome = outcome.filter(|outcome| outcome.job_id == active.job.id);
-    let request =
-        |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
-            index_ids: index_ids.clone(),
-            physical_ids: old_ids.to_vec(),
-            clean_up_global_index: true,
-            ..AddIndexReorg::of_job(&active.job, stage, old_info.clone_like_go())
-        };
-    match outcome.map(|outcome| &outcome.result) {
+    let run = run_reorg_job(snapshot, active, outcome, |active, stage| AddIndexReorg {
+        index_ids,
+        physical_ids: old_ids.to_vec(),
+        clean_up_global_index: true,
+        ..AddIndexReorg::of_job(&active.job, stage, old_info.clone_like_go())
+    })?;
+    match run {
+        ReorgRun::Step(step) => Ok(Some(step)),
+        ReorgRun::Skipped | ReorgRun::Done => Ok(None),
         // The job retries with the error counted.
-        Some(ReorgResult::Failed { error, .. } | ReorgResult::StepError(error)) => Err(error.clone()),
-        // Go `getReorgInfoFromPartitions`: the first visit persists the
-        // snapshot.
-        None if active.job.snapshot_version == 0 => {
-            let reorg = request(active, ReorgStageRequest::Init);
-            Ok(Some(reorg_step(&active.job, reorg)))
-        }
-        Some(ReorgResult::Initialized(version)) => {
-            active.job.snapshot_version = *version;
-            Ok(Some(waiting_step(&active.job)))
-        }
-        None | Some(ReorgResult::Interrupted) => {
-            let handle = get_ddl_reorg_handle(snapshot, active)?;
-            // Go `runReorgJob`: a job submitted without reorg settings runs
-            // under the default ones.
-            active.job.reorg_meta.get_or_insert_with(|| {
-                let mut meta = tidb_model::DDLReorgMeta::new(0, tidb_model::TimeZoneLocation::new("UTC", 0), "");
-                meta.use_new_collate = None;
-                GoShared::new(meta)
-            });
-            let reorg = request(active, ReorgStageRequest::Run(handle));
-            Ok(Some(reorg_step(&active.job, reorg)))
-        }
-        // `ErrWaitReorgTimeout`: the job keeps its state.
-        Some(ReorgResult::Progress(rows)) => {
-            active.job.row_count = *rows;
-            Ok(Some(waiting_step(&active.job)))
-        }
-        Some(ReorgResult::Skipped) => Ok(None),
-        // Go `runReorgJob` records the entries cleaned.
-        Some(ReorgResult::Done(rows)) => {
-            active.job.row_count = *rows;
-            Ok(None)
-        }
-        Some(ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_)) => Err(DdlPlanError::Encode(
-            "a global-index cleanup got a check's outcome".to_owned(),
-        )),
+        ReorgRun::Failed(error) => Err(error.clone()),
     }
 }
 

@@ -27,7 +27,7 @@ use crate::base_join_probe::{
     JoinOtherCondition, ProbeContext, ProbeError, ProbeFilter, ProbeV2,
 };
 use crate::hash_table_v2::RowIter;
-use crate::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 
 // Go baseSemiJoin.maxMatchedRowNum: round-robin visits bound each probe row's
 // contribution, not the total number of candidates it may eventually examine.
@@ -64,7 +64,7 @@ impl<'a> BaseSemiJoin<'a> {
     ) -> Self {
         let outer_semi = matches!(
             join_type,
-            JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
         );
         assert!(
             !outer_semi || right_build,
@@ -81,7 +81,7 @@ impl<'a> BaseSemiJoin<'a> {
             outer_semi,
             anti: matches!(
                 join_type,
-                JoinType::AntiSemiJoin | JoinType::AntiLeftOuterSemiJoin
+                JoinType::AntiSemi | JoinType::AntiLeftOuterSemi
             ),
             matched: Vec::new(),
             null_rows: Vec::new(),
@@ -554,7 +554,7 @@ macro_rules! semi_probe {
     };
 }
 
-semi_probe!(SemiJoinProbe, SemiJoin);
-semi_probe!(AntiSemiJoinProbe, AntiSemiJoin);
-semi_probe!(LeftOuterSemiJoinProbe, LeftOuterSemiJoin);
-semi_probe!(AntiLeftOuterSemiJoinProbe, AntiLeftOuterSemiJoin);
+semi_probe!(SemiJoinProbe, Semi);
+semi_probe!(AntiSemiJoinProbe, AntiSemi);
+semi_probe!(LeftOuterSemiJoinProbe, LeftOuterSemi);
+semi_probe!(AntiLeftOuterSemiJoinProbe, AntiLeftOuterSemi);

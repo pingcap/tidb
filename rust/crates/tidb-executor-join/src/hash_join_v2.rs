@@ -61,7 +61,7 @@ use crate::hash_table_v2::{
 use crate::inner_join_probe::InnerJoinProbe;
 use crate::join_row_table::{RowLayoutMeta, RowTable, RowTableSegment};
 use crate::join_table_meta::{ColumnType, JoinTableMeta};
-use crate::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 use crate::outer_join_probe::OuterJoinProbe;
 use crate::row_table_builder::{BuildContext, BuildFilter, PartitionInfo, RowTableBuildError, RowTableBuilder};
 use crate::tagged_ptr::TagPtrHelper;
@@ -421,7 +421,7 @@ impl HashJoinCtxV2 {
         match self.join_type {
             JoinType::Inner => true,
             JoinType::LeftOuter => !self.right_as_build_side,
-            JoinType::RightOuter | JoinType::SemiJoin => self.right_as_build_side,
+            JoinType::RightOuter | JoinType::Semi => self.right_as_build_side,
             _ => false,
         }
     }
@@ -1477,10 +1477,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Shared<C> {
         match plan.join_type {
             JoinType::Inner => probe!(InnerJoinProbe),
             JoinType::LeftOuter | JoinType::RightOuter => probe!(OuterJoinProbe, plan.join_type),
-            JoinType::SemiJoin => probe!(SemiJoinProbe),
-            JoinType::AntiSemiJoin => probe!(AntiSemiJoinProbe),
-            JoinType::LeftOuterSemiJoin => probe!(LeftOuterSemiJoinProbe),
-            JoinType::AntiLeftOuterSemiJoin => probe!(AntiLeftOuterSemiJoinProbe),
+            JoinType::Semi => probe!(SemiJoinProbe),
+            JoinType::AntiSemi => probe!(AntiSemiJoinProbe),
+            JoinType::LeftOuterSemi => probe!(LeftOuterSemiJoinProbe),
+            JoinType::AntiLeftOuterSemi => probe!(AntiLeftOuterSemiJoinProbe),
             JoinType::FullOuter => unreachable!("unsupported join type"),
         }
     }
@@ -1657,7 +1657,7 @@ impl<C> HashJoinV2Exec<C> {
         if plan.concurrency == 0 || plan.build_key_indices.is_empty() {
             return Err(ExecError::internal("V2 requires workers and equality keys"));
         }
-        if matches!(plan.join_type, JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin)
+        if matches!(plan.join_type, JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi)
             && !plan.right_as_build_side
         {
             return Err(ExecError::internal("Go outer-semi V2 requires a right build child"));
@@ -1715,8 +1715,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Exec<C> {
         ctx.has_build_filter = !plan.build_filter.is_empty();
         ctx.has_other_condition = !plan.other_condition.is_empty();
         ctx.need_scan_row_table_after_probe_done = match plan.join_type {
-            JoinType::Inner | JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => false,
-            JoinType::LeftOuter | JoinType::SemiJoin | JoinType::AntiSemiJoin => !plan.right_as_build_side,
+            JoinType::Inner | JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => false,
+            JoinType::LeftOuter | JoinType::Semi | JoinType::AntiSemi => !plan.right_as_build_side,
             JoinType::RightOuter => plan.right_as_build_side,
             JoinType::FullOuter => return Err(ExecError::internal("a version 2 hash join is no full outer join")),
         };

@@ -298,7 +298,7 @@ fn test_join_state_and_type_contracts() {
 
     let mut plan = join("hash", 4);
     if let PhysicalPlan::HashJoin(join) = &mut plan {
-        join.join_type = LogicalJoinType::FullOuter;
+        join.join_type = JoinType::FullOuter;
     }
     let coll = RuntimeStatsColl::new(None);
     record_join_rows(&coll, 4);

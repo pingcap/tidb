@@ -53,7 +53,8 @@ use crate::hash_join_base::{
     ProbeSideTupleFetcherBase, ProbeWorkerChannels, ProbeWorkerOutput,
 };
 use crate::hash_table_v1::{HashContext, HashRowContainer, RowContainerForProbe};
-use crate::joiner::{iterator_error, JoinType, Joiner, NAAJType, OuterRowStatusFlag};
+use crate::joiner::{iterator_error, Joiner, NAAJType, OuterRowStatusFlag};
+use tidb_planner_core_base::JoinType;
 use crate::hash_join_stats::HashJoinRuntimeStats;
 
 /// Go `IsChildCloseCalledForTest`: a hash join has closed its children.
@@ -291,7 +292,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
         );
         let max_chunk_size = self.meta.max_chunk_size();
         let fetcher_side = Arc::clone(&build_side);
-        let can_skip_if_build_empty = matches!(hash_join_ctx.join_type, JoinType::Inner | JoinType::SemiJoin);
+        let can_skip_if_build_empty = matches!(hash_join_ctx.join_type, JoinType::Inner | JoinType::Semi);
         let is_outer_join = hash_join_ctx.is_outer_join;
         let fetcher_base = base.clone();
         run_with_recover(
@@ -982,10 +983,10 @@ impl<C: Columns> ProbeWorkerV1<C> {
             return Ok(false);
         }
         match self.hash_join_ctx.join_type {
-            JoinType::AntiSemiJoin => {
+            JoinType::AntiSemi => {
                 self.join_naasj_match_probe_side_row2_chunk(row_idx, probe_side_row, h_ctx, row_container)
             }
-            JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => {
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => {
                 self.join_na_outer_semi_match_probe_side_row2_chunk(row_idx, probe_side_row, h_ctx, row_container)
             }
             _ => Ok(false),

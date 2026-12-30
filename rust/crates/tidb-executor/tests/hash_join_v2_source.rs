@@ -40,7 +40,7 @@ use tidb_executor_join::hash_table_v2::{get_hash_table_length_by_row_len, get_ha
 use tidb_executor_join::join_row_table::{RowLayoutMeta, RowTableSegment};
 use tidb_executor_join::join_table_meta::{ColumnType, JoinTableMeta, KeyMode};
 use tidb_executor_join::row_table_builder::{get_partition_mask_offset, BuildContext, PartitionInfo};
-use tidb_executor_join::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_executor::StatementMemory;
 use tidb_executor_internal_exec::Executor;
 use tidb_executor_internal_exec::ExecutorMeta;
@@ -475,16 +475,16 @@ fn native_hash_join_recursive_restore_source() {
             JoinType::Inner,
             JoinType::LeftOuter,
             JoinType::RightOuter,
-            JoinType::SemiJoin,
-            JoinType::AntiSemiJoin,
-            JoinType::LeftOuterSemiJoin,
-            JoinType::AntiLeftOuterSemiJoin,
+            JoinType::Semi,
+            JoinType::AntiSemi,
+            JoinType::LeftOuterSemi,
+            JoinType::AntiLeftOuterSemi,
         ] {
             for right_build in [false, true] {
                 for residual in [false, true] {
                     let outer_semi = matches!(
                         kind,
-                        JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
+                        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
                     );
                     if outer_semi && !right_build {
                         continue;
@@ -1226,11 +1226,11 @@ fn probe_can_be_skipped_only_when_an_empty_build_side_produces_no_rows() {
     assert!(skip(JoinType::RightOuter, true));
     assert!(!skip(JoinType::RightOuter, false));
     // Semi: skippable when the existence side is the build side.
-    assert!(skip(JoinType::SemiJoin, true));
-    assert!(!skip(JoinType::SemiJoin, false));
+    assert!(skip(JoinType::Semi, true));
+    assert!(!skip(JoinType::Semi, false));
     // Anti semi still emits every probe row, so it can never be skipped.
-    assert!(!skip(JoinType::AntiSemiJoin, true));
-    assert!(!skip(JoinType::AntiSemiJoin, false));
+    assert!(!skip(JoinType::AntiSemi, true));
+    assert!(!skip(JoinType::AntiSemi, false));
 }
 
 #[test]
@@ -1243,7 +1243,7 @@ fn probe_fetch_size_is_limited_only_for_the_outer_side_of_an_outer_join() {
     assert!(limit(JoinType::RightOuter, false));
     assert!(!limit(JoinType::RightOuter, true));
     assert!(!limit(JoinType::Inner, true));
-    assert!(!limit(JoinType::SemiJoin, true));
+    assert!(!limit(JoinType::Semi, true));
 }
 
 // ---------------------------------------------------------------------------
@@ -1763,7 +1763,7 @@ fn left_build_anti_semi_scans_unmatched_nullable_build_rows() {
     // must emit it from the post-probe row-table scan.
     let layout = type_null_key_layout();
     let ctx = {
-        let mut ctx = HashJoinCtxV2::new(1, JoinType::AntiSemiJoin, false);
+        let mut ctx = HashJoinCtxV2::new(1, JoinType::AntiSemi, false);
         ctx.need_scan_row_table_after_probe_done = true;
         ctx
     };
@@ -2002,14 +2002,14 @@ fn a_build_worker_has_a_nullable_key_when_any_key_column_is_nullable() {
 #[test]
 fn semi_family_chunk_residual_matrix_source() {
     for kind in [
-        JoinType::SemiJoin,
-        JoinType::AntiSemiJoin,
-        JoinType::LeftOuterSemiJoin,
-        JoinType::AntiLeftOuterSemiJoin,
+        JoinType::Semi,
+        JoinType::AntiSemi,
+        JoinType::LeftOuterSemi,
+        JoinType::AntiLeftOuterSemi,
     ] {
         let outer = matches!(
             kind,
-            JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
         );
         for right_build in [true, false] {
             if outer && !right_build {
@@ -2108,11 +2108,11 @@ fn check_semi_family(
     let right = make_input(&right_values);
     let outer = matches!(
         kind,
-        JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
     );
     let anti = matches!(
         kind,
-        JoinType::AntiSemiJoin | JoinType::AntiLeftOuterSemiJoin
+        JoinType::AntiSemi | JoinType::AntiLeftOuterSemi
     );
     let used = if empty_output { vec![] } else { vec![0, 1] };
     let build_used = if right_build { vec![] } else { used.clone() };
@@ -2184,7 +2184,7 @@ fn check_semi_family(
         });
         let filter = (filtered && right_build).then_some(&*filter);
         match kind {
-            JoinType::SemiJoin => Box::new(SemiJoinProbe::new(
+            JoinType::Semi => Box::new(SemiJoinProbe::new(
                 ctx,
                 worker,
                 vec![0],
@@ -2194,7 +2194,7 @@ fn check_semi_family(
                 filter,
                 condition,
             )),
-            JoinType::AntiSemiJoin => Box::new(AntiSemiJoinProbe::new(
+            JoinType::AntiSemi => Box::new(AntiSemiJoinProbe::new(
                 ctx,
                 worker,
                 vec![0],
@@ -2204,7 +2204,7 @@ fn check_semi_family(
                 filter,
                 condition,
             )),
-            JoinType::LeftOuterSemiJoin => Box::new(LeftOuterSemiJoinProbe::new(
+            JoinType::LeftOuterSemi => Box::new(LeftOuterSemiJoinProbe::new(
                 ctx,
                 worker,
                 vec![0],
@@ -2214,7 +2214,7 @@ fn check_semi_family(
                 filter,
                 condition,
             )),
-            JoinType::AntiLeftOuterSemiJoin => Box::new(AntiLeftOuterSemiJoinProbe::new(
+            JoinType::AntiLeftOuterSemi => Box::new(AntiLeftOuterSemiJoinProbe::new(
                 ctx,
                 worker,
                 vec![0],
@@ -2360,15 +2360,15 @@ fn native_hash_join_executor_lifecycle_source() {
             JoinType::Inner,
             JoinType::LeftOuter,
             JoinType::RightOuter,
-            JoinType::SemiJoin,
-            JoinType::AntiSemiJoin,
-            JoinType::LeftOuterSemiJoin,
-            JoinType::AntiLeftOuterSemiJoin,
+            JoinType::Semi,
+            JoinType::AntiSemi,
+            JoinType::LeftOuterSemi,
+            JoinType::AntiLeftOuterSemi,
         ] {
             for right_build in [false, true] {
                 let outer_semi = matches!(
                     kind,
-                    JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
+                    JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
                 );
                 if outer_semi && !right_build {
                     continue;
@@ -2598,12 +2598,12 @@ fn native_hash_join_executor_lifecycle_source() {
                             }
                             match kind {
                                 JoinType::LeftOuter if !matched => expected.push(vec![left, None]),
-                                JoinType::SemiJoin if matched => expected.push(vec![left]),
-                                JoinType::AntiSemiJoin if !matched => expected.push(vec![left]),
-                                JoinType::LeftOuterSemiJoin => {
+                                JoinType::Semi if matched => expected.push(vec![left]),
+                                JoinType::AntiSemi if !matched => expected.push(vec![left]),
+                                JoinType::LeftOuterSemi => {
                                     expected.push(vec![left, Some(i64::from(matched))])
                                 }
-                                JoinType::AntiLeftOuterSemiJoin => {
+                                JoinType::AntiLeftOuterSemi => {
                                     expected.push(vec![left, Some(i64::from(!matched))])
                                 }
                                 _ => {}

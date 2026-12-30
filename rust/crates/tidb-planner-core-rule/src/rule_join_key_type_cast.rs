@@ -21,7 +21,7 @@
 //! This makes the physical index-join ranger see the original integer key
 //! without changing the result for strings such as `"1.5"`.
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan, LogicalSelection};
@@ -128,13 +128,13 @@ fn rewrite_join(ctx: &RuleContext<'_>, plan: &mut LogicalPlan) -> Result<bool, P
     }
 
     let preserved_child = match join.join_type {
-        LogicalJoinType::LeftOuter
-        | LogicalJoinType::AntiSemi
-        | LogicalJoinType::LeftOuterSemi
-        | LogicalJoinType::AntiLeftOuterSemi => Some(0),
-        LogicalJoinType::RightOuter => Some(1),
+        JoinType::LeftOuter
+        | JoinType::AntiSemi
+        | JoinType::LeftOuterSemi
+        | JoinType::AntiLeftOuterSemi => Some(0),
+        JoinType::RightOuter => Some(1),
         // Go master's switch has no full outer join arm: no preserved side.
-        LogicalJoinType::Inner | LogicalJoinType::Semi | LogicalJoinType::FullOuter => None,
+        JoinType::Inner | JoinType::Semi | JoinType::FullOuter => None,
     };
     let query_block_offset = join.base.base.query_block_offset();
     let (left, right) = join.base.children_mut().split_at_mut(1);

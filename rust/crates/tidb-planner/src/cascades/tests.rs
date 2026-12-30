@@ -31,7 +31,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expression_aggregation::ByItems;
 use tidb_planner_cascades_base::new_hash_equaler;
-use tidb_planner_core_base::{LogicalJoinType, PlanError, PlanIdAllocator};
+use tidb_planner_core_base::{JoinType, PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_logicalop::{
     BaseLogicalPlan, DataSource, LogicalJoin, LogicalLimit, LogicalPlan, LogicalProjection, LogicalSort,
 };
@@ -59,7 +59,7 @@ fn data_source(id: i32, unique_id: i64, alias: Option<&str>) -> LogicalPlan {
 fn join(id: i32, children: Vec<LogicalPlan>) -> LogicalPlan {
     let mut base = BaseLogicalPlan::with_id(id, LogicalJoin::TYPE, 0);
     base.set_children(children);
-    LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)))
+    LogicalPlan::Join(Box::new(LogicalJoin::new(base, JoinType::Inner)))
 }
 
 fn sort(by_items: usize) -> LogicalPlan {

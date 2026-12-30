@@ -143,7 +143,7 @@ mod tests {
     }
 
     use super::*;
-    use tidb_planner_core_base::LogicalJoinType;
+    use tidb_planner_core_base::JoinType;
     use crate::aggregation::LogicalAggregation;
     use crate::apply::LogicalApply;
     use crate::data_source::{DataSource};
@@ -286,7 +286,7 @@ mod tests {
     fn inner_join_extract_fd_feeds_equivalent_partition_keys() {
         let left = data_source(&[1, 2], 0);
         let right = data_source(&[10, 11], 0);
-        let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+        let mut join = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Inner);
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1, 2, 10, 11])));
         join.equal_conditions.push(tidb_expr::new_function_base(
@@ -308,7 +308,7 @@ mod tests {
     fn semi_join_keeps_only_go_source_facts() {
         let left = data_source(&[1, 2], 0);
         let right = data_source(&[10, 11], 0);
-        let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Semi);
+        let mut join = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Semi);
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1, 2])));
         join.equal_conditions.push(scalar(
@@ -648,7 +648,7 @@ mod tests {
     fn outer_join_keeps_inner_key_and_builds_the_combined_key() {
         let left = data_source(&[1, 2], 0);
         let right = data_source(&[10, 11], 0);
-        let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::LeftOuter);
+        let mut join = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::LeftOuter);
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1, 2, 10, 11])));
 
@@ -662,7 +662,7 @@ mod tests {
     fn outer_join_rule_331_uses_original_equality_pairs() {
         let left = keyless_data_source(&[1, 2]);
         let right = keyless_data_source(&[10, 11]);
-        let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::LeftOuter);
+        let mut join = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::LeftOuter);
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1, 2, 10, 11])));
         join.equal_conditions.push(scalar(
@@ -688,7 +688,7 @@ mod tests {
         let mut right_schema = right.schema().expect("schema").clone();
         right_schema.columns[0].correlated_col_unique_id = 1;
         right.base_mut().base.set_schema(Some(right_schema));
-        let mut apply = LogicalApply::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
+        let mut apply = LogicalApply::new(BaseLogicalPlan::default(), JoinType::Inner);
         apply.join.base.set_children(vec![left, right]);
         apply
             .join
@@ -707,7 +707,7 @@ mod tests {
         let mut right_schema = right.schema().expect("schema").clone();
         right_schema.columns[0].correlated_col_unique_id = 1;
         right.base_mut().base.set_schema(Some(right_schema));
-        let mut apply = LogicalApply::new(BaseLogicalPlan::default(), LogicalJoinType::LeftOuter);
+        let mut apply = LogicalApply::new(BaseLogicalPlan::default(), JoinType::LeftOuter);
         apply.join.base.set_children(vec![left, right]);
         apply
             .join
@@ -726,7 +726,7 @@ mod tests {
     /// value for the statement.
     #[test]
     fn outer_semi_apply_is_constant_only_without_conditions() {
-        for join_type in [LogicalJoinType::LeftOuterSemi, LogicalJoinType::AntiLeftOuterSemi] {
+        for join_type in [JoinType::LeftOuterSemi, JoinType::AntiLeftOuterSemi] {
             let fd = |condition: Option<ScalarFunction>| {
                 let mut apply = LogicalApply::new(BaseLogicalPlan::default(), join_type);
                 apply.join.base.set_children(vec![data_source(&[1, 2], 0), data_source(&[10, 11], 0)]);

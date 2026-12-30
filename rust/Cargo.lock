@@ -8929,6 +8929,7 @@ dependencies = [
  "tidb-mysql",
  "tidb-plancodec",
  "tidb-planner",
+ "tidb-planner-core-base",
  "tidb-planner-core-operator-physicalop",
  "tidb-printer",
  "tidb-ranger",

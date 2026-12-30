@@ -228,6 +228,27 @@ class GoCopyAudit(unittest.TestCase):
         two = "fn rank(it: &It) -> usize {\n    let all = [\n" + "".join(f"        {kind},\n" for kind in kinds) + "    ];\n    all.position(it)\n}\n"
         self.assertEqual(self.words(one, two), {})
 
+    def test_the_words_of_the_enums_own_name_do_not_count(self):
+        kinds = "Inner Outer Semi Anti".split()
+        enum = lambda name, kinds: f"enum {name} {{\n" + "".join(f"    {kind},\n" for kind in kinds) + "}\n"
+        one, two = enum("LogicalJoinType", kinds), enum("JoinType", [f"{kind}Join" for kind in kinds])
+        self.assertIn(("enum", "JoinType LogicalJoinType"), self.found({"a/src/lib.rs": one, "b/src/lib.rs": two}))
+        # Other words do.
+        two = enum("Phase", [f"{kind}Join" for kind in kinds])
+        self.assertNotIn("enum", {kind for kind, _ in self.found({"a/src/lib.rs": one, "b/src/lib.rs": two})})
+
+    def test_an_enum_every_caller_answers_by_hand(self):
+        cases = "Queued Planned Running Paused Draining Finished Failed Lost".split()
+        enum = "enum Outcome {\n" + "".join(f"    {case},\n" for case in cases) + "}\n"
+        answer = lambda name, step: f"fn {name}(it: &Outcome, job: &mut Job) {{\n    match it {{\n" + "".join(
+            f"        Outcome::{case} => job.{step}{i}(),\n" for i, case in enumerate(cases)) + "    }\n}\n"
+        callers = [answer(name, step) for name, step in (("add_index", "index"), ("modify", "column"), ("reorganize", "part"))]
+        self.assertIn(("match", "a::Outcome"), self.found({"a/src/lib.rs": enum + "".join(callers)}))
+        self.assertNotIn(("match", "a::Outcome"), self.found({"a/src/lib.rs": enum + "".join(callers[:2])}))
+        # The enum's own methods answer for it.
+        own = enum + "impl Outcome {\n" + "".join(callers) + "}\n"
+        self.assertNotIn(("match", "a::Outcome"), self.found({"a/src/lib.rs": own}))
+
     def test_a_list_kept_twice(self):
         table = TABLE.format(visible="", name="WORDS", rows=ROWS)
         arms = "fn code_of(word: &str) -> u32 {\n    match word {\n" + "".join(

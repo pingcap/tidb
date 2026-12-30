@@ -16,7 +16,8 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_exprctx::Columns;
 use tidb_vardef::defaults::DEF_MAX_CHUNK_SIZE;
 
-use tidb_executor_join::joiner::{new_joiner, JoinType, JoinerChunkSizes, NAAJType};
+use tidb_executor_join::joiner::{new_joiner, JoinerChunkSizes, NAAJType};
+use tidb_planner_core_base::JoinType;
 
 #[derive(Clone)]
 struct TestCtx;

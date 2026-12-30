@@ -44,7 +44,7 @@ use tidb_exprctx::Columns;
 use tidb_sessionctx::StmtContext;
 use tidb_expression_aggregation::AggFuncDesc;
 use tidb_infoschema::table_source::TableSource;
-use tidb_planner_core_base::{LogicalJoinType, PlanError};
+use tidb_planner_core_base::{JoinType, PlanError};
 use tidb_planner_core_operator_logicalop::cte::CteClass;
 use tidb_expr::GroupingMode;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
@@ -192,7 +192,7 @@ pub(crate) fn masking_scalar_join(plan: &LogicalPlan) -> Option<&LogicalJoin> {
     };
     matches!(
         join.join_type,
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
     )
     .then_some(join)
 }
@@ -225,8 +225,8 @@ fn masking_nullable_child(plan: &LogicalPlan, child_idx: usize) -> bool {
         LogicalPlan::Apply(apply) => apply.join.join_type,
         _ => return false,
     };
-    (tp == LogicalJoinType::LeftOuter && child_idx == 1)
-        || (tp == LogicalJoinType::RightOuter && child_idx == 0)
+    (tp == JoinType::LeftOuter && child_idx == 1)
+        || (tp == JoinType::RightOuter && child_idx == 0)
 }
 
 /// Go `maskingCTEKey`: a CTE definition, by its shared class, and an output

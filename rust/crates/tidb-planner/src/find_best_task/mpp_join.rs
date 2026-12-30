@@ -17,7 +17,7 @@
 use crate::stmt_ctx::PlannerStmtCtx as _;
 use tidb_hint::join_hint_flags;
 use tidb_planner_core_operator_physicalop::enforce::MppWarningSink;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::{LogicalJoin, LogicalPlan};
 use tidb_planner_core_operator_physicalop::{new_physical_hash_join, PhysicalHashJoin, PhysicalPlan, PlanBox};
 use tidb_planner_property::{
@@ -183,7 +183,7 @@ fn calc_hash_exchange_size_by_child(
 /// Go `preferMppBCJ`: if we can use mpp broadcast join, that's our first
 /// choice.
 pub(super) fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &DispatchContext<'_>) -> bool {
-    if op.join_type == LogicalJoinType::FullOuter {
+    if op.join_type == JoinType::FullOuter {
         return false;
     }
     if op.equal_conditions.is_empty() && !op.is_naaj() {
@@ -198,8 +198,8 @@ pub(super) fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &Dispatc
     // Go `onlyCheckChild1` / `onlyCheckChild0`: the one child an outer or
     // semi join may broadcast.
     let only_check_child = match op.join_type {
-        LogicalJoinType::LeftOuter | LogicalJoinType::Semi | LogicalJoinType::AntiSemi => Some(right),
-        LogicalJoinType::RightOuter => Some(left),
+        JoinType::LeftOuter | JoinType::Semi | JoinType::AntiSemi => Some(right),
+        JoinType::RightOuter => Some(left),
         _ => None,
     };
 
@@ -313,19 +313,19 @@ pub(super) fn try_to_get_mpp_hash_join(
     }
     if !matches!(
         op.join_type,
-        LogicalJoinType::Inner
-            | LogicalJoinType::LeftOuter
-            | LogicalJoinType::RightOuter
-            | LogicalJoinType::FullOuter
-            | LogicalJoinType::Semi
-            | LogicalJoinType::AntiSemi
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi
+        JoinType::Inner
+            | JoinType::LeftOuter
+            | JoinType::RightOuter
+            | JoinType::FullOuter
+            | JoinType::Semi
+            | JoinType::AntiSemi
+            | JoinType::LeftOuterSemi
+            | JoinType::AntiLeftOuterSemi
     ) {
         raise(ctx, &format!("MPP mode may be blocked because join type `{join_type_name}` is not supported now."));
         return Vec::new();
     }
-    if op.join_type == LogicalJoinType::FullOuter && use_bcj {
+    if op.join_type == JoinType::FullOuter && use_bcj {
         raise(ctx, "MPP mode may be blocked because `full outer join` is only supported by shuffle join now.");
         return Vec::new();
     }
@@ -346,13 +346,13 @@ pub(super) fn try_to_get_mpp_hash_join(
         }
     }
     if !op.left_conditions.is_empty()
-        && !matches!(op.join_type, LogicalJoinType::LeftOuter | LogicalJoinType::FullOuter)
+        && !matches!(op.join_type, JoinType::LeftOuter | JoinType::FullOuter)
     {
         raise(ctx, "MPP mode may be blocked because left conditions are only supported for `left outer join` and `full outer join` now.");
         return Vec::new();
     }
     if !op.right_conditions.is_empty()
-        && !matches!(op.join_type, LogicalJoinType::RightOuter | LogicalJoinType::FullOuter)
+        && !matches!(op.join_type, JoinType::RightOuter | JoinType::FullOuter)
     {
         raise(ctx, "MPP mode may be blocked because right conditions are only supported for `right outer join` and `full outer join` now.");
         return Vec::new();
@@ -382,12 +382,12 @@ pub(super) fn try_to_get_mpp_hash_join(
     let mut fixed_build_side = false;
     let is_semi = matches!(
         op.join_type,
-        LogicalJoinType::Semi
-            | LogicalJoinType::AntiSemi
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi
+        JoinType::Semi
+            | JoinType::AntiSemi
+            | JoinType::LeftOuterSemi
+            | JoinType::AntiLeftOuterSemi
     );
-    if op.join_type == LogicalJoinType::Inner {
+    if op.join_type == JoinType::Inner {
         if count0 > count1 {
             preferred_build_index = 1;
         }
@@ -395,7 +395,7 @@ pub(super) fn try_to_get_mpp_hash_join(
         if !use_bcj
             && !op.is_naaj()
             && !op.equal_conditions.is_empty()
-            && matches!(op.join_type, LogicalJoinType::Semi | LogicalJoinType::AntiSemi)
+            && matches!(op.join_type, JoinType::Semi | JoinType::AntiSemi)
         {
             // TiFlash builds either side of a non-null-aware, non-cross
             // semi/anti-semi join.
@@ -409,13 +409,13 @@ pub(super) fn try_to_get_mpp_hash_join(
             fixed_build_side = true;
         }
     }
-    if matches!(op.join_type, LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter | LogicalJoinType::FullOuter) {
+    if matches!(op.join_type, JoinType::LeftOuter | JoinType::RightOuter | JoinType::FullOuter) {
         tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_MPP_OUTER_JOIN_FIXED_BUILD_SIDE);
         if use_bcj || op.is_naaj() || op.equal_conditions.is_empty() || ctx.session.mpp_join.outer_join_fixed_build_side {
             if !ctx.session.mpp_join.outer_join_fixed_build_side {
                 fixed_build_side = true;
             }
-            if op.join_type == LogicalJoinType::LeftOuter {
+            if op.join_type == JoinType::LeftOuter {
                 preferred_build_index = 1;
             }
         } else if count0 > count1 {
@@ -481,17 +481,17 @@ pub(super) fn try_to_get_mpp_hash_join(
         if prop.mpp_partition_tp == MppPartitionType::Hash {
             // Go: both sides of a full outer join are NULL-padded at random,
             // so neither side's keys can serve a required hash partitioning.
-            if op.join_type == LogicalJoinType::FullOuter {
+            if op.join_type == JoinType::FullOuter {
                 return Vec::new();
             }
             let matches = match op.join_type {
-                LogicalJoinType::Inner => prop
+                JoinType::Inner => prop
                     .is_subset_of(&left_keys)
                     .filter(|matches| !matches.is_empty())
                     .or_else(|| prop.is_subset_of(&right_keys)),
                 // Only the right keys survive a right outer join; the left
                 // ones are NULL-padded at random.
-                LogicalJoinType::RightOuter => prop.is_subset_of(&right_keys),
+                JoinType::RightOuter => prop.is_subset_of(&right_keys),
                 _ => prop.is_subset_of(&left_keys),
             };
             let Some(matches) = matches.filter(|matches| !matches.is_empty()) else {

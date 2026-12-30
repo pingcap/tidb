@@ -29,7 +29,7 @@
 
 use tidb_model::job_enums::modify_type;
 
-use super::add_index::{waiting_step, action_step, do_reorg_work_for_create_index, get_partition_ids, reorg_step, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, ReorgWork, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{waiting_step, action_step, do_reorg_work_for_create_index, get_partition_ids, reorg_step, run_reorg_job, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, ReorgRun, ReorgWork, ReorgOutcome, ReorgStageRequest};
 use super::table::{job_args, revertible_point_with_table, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -3369,46 +3369,22 @@ fn do_reorg_work_for_modify_column(
     let outcome = outcome.filter(|outcome| {
         outcome.job_id == active.job.id && outcome.column.as_ref() == Some(&spec)
     });
-    if let Some(outcome) = outcome {
-        merge_reorg_warnings(&active.job, &outcome.warnings);
-    }
-    let request =
-        |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
-            physical_ids: add_index::physical_ids(&target.info),
-            column: Some(spec.clone()),
-            ..AddIndexReorg::of_job(&active.job, stage, target.info.clone_like_go())
-        };
-    Ok(match outcome.map(|outcome| &outcome.result) {
-        Some(ReorgResult::StepError(error)) => return Err(error.clone()),
-        None if active.job.snapshot_version == 0 => ReorgWork::Step(reorg_step(
-            &active.job,
-            request(active, ReorgStageRequest::Init),
-        )),
-        Some(ReorgResult::Initialized(version)) => {
-            active.job.snapshot_version = *version;
-            ReorgWork::Step(waiting_step(&active.job))
-        }
-        None | Some(ReorgResult::Interrupted) => {
-            let handle = add_index::get_ddl_reorg_handle(snapshot, active)?;
+    let run = run_reorg_job(snapshot, active, outcome, |active, stage| {
+        if matches!(stage, ReorgStageRequest::Run(_)) {
             // Go: a failpoint to pause here and verify other components
             // (`curl -X PUT -d "pause" .../mockDelayInModifyColumnTypeWithData`).
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDelayInModifyColumnTypeWithData", |_| {});
-            ReorgWork::Step(reorg_step(
-                &active.job,
-                request(active, ReorgStageRequest::Run(handle)),
-            ))
         }
-        Some(ReorgResult::Progress(rows)) => {
-            active.job.row_count = *rows;
-            ReorgWork::Step(waiting_step(&active.job))
+        AddIndexReorg {
+            physical_ids: add_index::physical_ids(&target.info),
+            column: Some(spec.clone()),
+            ..AddIndexReorg::of_job(&active.job, stage, target.info.clone_like_go())
         }
-        Some(ReorgResult::Skipped) => ReorgWork::Done,
-        Some(ReorgResult::Done(rows)) => {
-            active.job.row_count = *rows;
-            ReorgWork::Done
-        }
-        Some(ReorgResult::Failed { error, rows }) => {
-            active.job.row_count = *rows;
+    })?;
+    Ok(match run {
+        ReorgRun::Step(step) => ReorgWork::Step(step),
+        ReorgRun::Skipped | ReorgRun::Done => ReorgWork::Done,
+        ReorgRun::Failed(error) => {
             if crate::real_tikv_ddl::is_txn_retryable_job_error(error)
                 || error.equal(&tidb_dbterror::ERR_NOT_OWNER)
                 || is_retryable_modify_column_reorg_job_error(error, active.job.error_count)
@@ -3424,11 +3400,6 @@ fn do_reorg_work_for_modify_column(
             );
             ReorgWork::Failed(error.clone())
         }
-        Some(ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_)) => {
-            return Err(DdlPlanError::Encode(
-                "a column rewrite got a column check's outcome".to_owned(),
-            ))
-        }
     })
 }
 
@@ -3437,38 +3408,6 @@ fn do_reorg_work_for_modify_column(
 fn is_retryable_modify_column_reorg_job_error(error: &DdlPlanError, job_error_count: i64) -> bool {
     job_error_count.wrapping_add(1) < tidb_vardef::ddl_error_count_limit()
         && crate::index::is_retryable_error(error, false)
-}
-
-/// Go `reorgCtx.mergeWarnings` into `job.ReorgMeta.Warnings` /
-/// `WarningsCount`, keyed by the warning's error id.
-fn merge_reorg_warnings(job: &Job, warnings: &[(u16, String, i64)]) {
-    if warnings.is_empty() {
-        return;
-    }
-    let Some(meta) = &job.reorg_meta else {
-        return;
-    };
-    let mut meta = meta.write();
-    let warnings_map = meta
-        .warnings
-        .get_or_insert_with(|| GoShared::new(Default::default()))
-        .clone();
-    let counts = meta
-        .warnings_count
-        .get_or_insert_with(|| GoShared::new(Default::default()))
-        .clone();
-    let (mut warnings_map, mut counts) = (warnings_map.write(), counts.write());
-    for (code, message, count) in warnings {
-        let key: tidb_goruntime::GoString = format!("types:{code}").into();
-        *counts.entry(key.clone()).or_insert(0) += count;
-        warnings_map.entry(key).or_insert_with(|| {
-            Some(GoShared::new(
-                tidb_dbterror::CLASS_TYPES
-                    .new_std(*code)
-                    .generate(message.clone()),
-            ))
-        });
-    }
 }
 
 /// Go `rollingbackModifyColumn`.

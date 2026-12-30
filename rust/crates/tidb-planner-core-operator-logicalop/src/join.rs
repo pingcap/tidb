@@ -52,7 +52,7 @@ use tidb_expr::expression::{is_null_rejected, CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{column_refs, extract_columns, extract_cor_columns};
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_util::join_hint_flags::REWRITE_SEMI_JOIN;
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 use tidb_expr::scalar_funcs_2_exprs;
@@ -73,7 +73,7 @@ pub struct LogicalJoin {
     /// The shared logical base.
     pub base: BaseLogicalPlan,
     /// Go `base.JoinType`.
-    pub join_type: LogicalJoinType,
+    pub join_type: JoinType,
     /// Go `Reordered`.
     pub reordered: bool,
     /// Go `StraightJoin`.
@@ -140,7 +140,7 @@ impl Default for LogicalJoin {
     fn default() -> Self {
         Self {
             base: BaseLogicalPlan::default(),
-            join_type: LogicalJoinType::Inner,
+            join_type: JoinType::Inner,
             reordered: false,
             straight_join: false,
             prefer_join_type: 0,
@@ -353,7 +353,7 @@ impl LogicalJoin {
 
     /// Go `LogicalJoin.Init(ctx, offset)` (`logical_join.go:119`).
     #[must_use]
-    pub fn new(base: BaseLogicalPlan, join_type: LogicalJoinType) -> Self {
+    pub fn new(base: BaseLogicalPlan, join_type: JoinType) -> Self {
         Self {
             base,
             join_type,
@@ -585,7 +585,7 @@ impl LogicalJoin {
     ) -> (Vec<Expression>, Vec<Expression>) {
         let is_outer_semi = matches!(
             self.join_type,
-            LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
         );
         let mut left_cond = Vec::new();
         let mut right_cond = Vec::new();
@@ -649,7 +649,7 @@ impl LogicalJoin {
     ) -> OnConditionSplit {
         let mut split = self.split_on_condition(conditions, left_schema, right_schema, derive_left, derive_right, opts);
         match self.join_type {
-            LogicalJoinType::RightOuter => self.left_conditions.append(&mut split.join),
+            JoinType::RightOuter => self.left_conditions.append(&mut split.join),
             _ => self.right_conditions.append(&mut split.join),
         }
         split
@@ -764,9 +764,9 @@ impl LogicalJoin {
     /// later.
     pub fn push_down_const_expr(&self, expr: &Expression, split: &mut OnConditionSplit, filter_cond: bool) {
         match self.join_type {
-            LogicalJoinType::LeftOuter
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi => {
+            JoinType::LeftOuter
+            | JoinType::LeftOuterSemi
+            | JoinType::AntiLeftOuterSemi => {
                 if filter_cond {
                     split.left.push(expr.clone());
                     split.join.push(expr.clone());
@@ -774,7 +774,7 @@ impl LogicalJoin {
                     split.right.push(expr.clone());
                 }
             }
-            LogicalJoinType::RightOuter => {
+            JoinType::RightOuter => {
                 if filter_cond {
                     split.right.push(expr.clone());
                     split.join.push(expr.clone());
@@ -782,11 +782,11 @@ impl LogicalJoin {
                     split.left.push(expr.clone());
                 }
             }
-            LogicalJoinType::FullOuter | LogicalJoinType::Semi | LogicalJoinType::Inner => {
+            JoinType::FullOuter | JoinType::Semi | JoinType::Inner => {
                 split.left.push(expr.clone());
                 split.right.push(expr.clone());
             }
-            LogicalJoinType::AntiSemi => {
+            JoinType::AntiSemi => {
                 if filter_cond {
                     split.left.push(expr.clone());
                 }
@@ -814,23 +814,23 @@ impl LogicalJoin {
     ) {
         if !matches!(
             join.join_type,
-            LogicalJoinType::LeftOuter
-                | LogicalJoinType::RightOuter
-                | LogicalJoinType::FullOuter
-                | LogicalJoinType::Inner
+            JoinType::LeftOuter
+                | JoinType::RightOuter
+                | JoinType::FullOuter
+                | JoinType::Inner
         ) {
             return;
         }
-        if join.join_type == LogicalJoinType::FullOuter {
+        if join.join_type == JoinType::FullOuter {
             join.join_type = Self::simplify_full_outer_join(predicates, left_schema, right_schema, builder);
             return;
         }
-        if join.join_type == LogicalJoinType::Inner {
+        if join.join_type == JoinType::Inner {
             return;
         }
         let (inner_schema, outer_schema) = match join.join_type {
-            LogicalJoinType::LeftOuter => (right_schema, left_schema),
-            LogicalJoinType::RightOuter => (left_schema, right_schema),
+            JoinType::LeftOuter => (right_schema, left_schema),
+            JoinType::RightOuter => (left_schema, right_schema),
             _ => return,
         };
         let inner_ids: Vec<i64> = inner_schema
@@ -845,7 +845,7 @@ impl LogicalJoin {
             // Go `util.IsNullRejected` normalizes every NOT down first.
             let normalized = push_down_not(predicate, builder);
             if is_null_rejected(builder.fold_context(), &inner_ids, &normalized) {
-                join.join_type = LogicalJoinType::Inner;
+                join.join_type = JoinType::Inner;
                 return;
             }
         }
@@ -907,7 +907,7 @@ impl LogicalJoin {
         // hide a join key.
         if matches!(
             self.join_type,
-            LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter | LogicalJoinType::FullOuter
+            JoinType::LeftOuter | JoinType::RightOuter | JoinType::FullOuter
         ) {
             let other = std::mem::take(&mut self.other_conditions);
             self.other_conditions = super::plan_context::apply_predicate_simplification(ctx, other, false, None);
@@ -915,9 +915,9 @@ impl LogicalJoin {
         Self::simplify_outer_join(self, &predicates, left_schema, right_schema, opts.builder);
         let mut result = JoinPredicatePushDown::default();
         match self.join_type {
-            LogicalJoinType::LeftOuter
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi => {
+            JoinType::LeftOuter
+            | JoinType::LeftOuterSemi
+            | JoinType::AntiLeftOuterSemi => {
                 let predicates =
                     self.outer_join_prop_const(ctx, predicates, left_schema, right_schema, opts, |join, expr| {
                         valid(join, expr, false, false, true)
@@ -937,7 +937,7 @@ impl LogicalJoin {
                 result.ret.extend(split.other);
                 result.ret.extend(split.right);
             }
-            LogicalJoinType::RightOuter => {
+            JoinType::RightOuter => {
                 let predicates = simplify(predicates, true, None);
                 let predicates =
                     self.outer_join_prop_const(ctx, predicates, left_schema, right_schema, opts, |join, expr| {
@@ -957,12 +957,12 @@ impl LogicalJoin {
             }
             // Both children are preserved sides: the filters stay above the
             // join, and a one-side ON condition is no child selection.
-            LogicalJoinType::FullOuter => {
+            JoinType::FullOuter => {
                 let predicates = propagate_constant(ctx, extract_filters_from_dn_fs(predicates), None);
                 reject_dual(&predicates)?;
                 result.ret = predicates;
             }
-            LogicalJoinType::Semi | LogicalJoinType::Inner => {
+            JoinType::Semi | JoinType::Inner => {
                 let mut temp_cond = Vec::with_capacity(
                     self.left_conditions.len()
                         + self.right_conditions.len()
@@ -989,7 +989,7 @@ impl LogicalJoin {
                 result.left_cond = split.left;
                 result.right_cond = split.right;
             }
-            LogicalJoinType::AntiSemi => {
+            JoinType::AntiSemi => {
                 let predicates =
                     self.outer_join_prop_const(ctx, predicates, left_schema, right_schema, opts, |join, expr| {
                         valid(join, expr, false, false, true)
@@ -1022,7 +1022,7 @@ impl LogicalJoin {
         left_schema: &Schema,
         right_schema: &Schema,
         builder: &dyn tidb_expr::expr_util::builder::FunctionBuilder,
-    ) -> LogicalJoinType {
+    ) -> JoinType {
         let ids = |schema: &Schema| schema.columns.iter().map(|column| column.unique_id).collect::<Vec<i64>>();
         let (left_ids, right_ids) = (ids(left_schema), ids(right_schema));
         let (mut left_null_rejected, mut right_null_rejected) = (false, false);
@@ -1036,16 +1036,16 @@ impl LogicalJoin {
                 right_null_rejected = true;
             }
             if left_null_rejected && right_null_rejected {
-                return LogicalJoinType::Inner;
+                return JoinType::Inner;
             }
         }
         if left_null_rejected {
-            return LogicalJoinType::LeftOuter;
+            return JoinType::LeftOuter;
         }
         if right_null_rejected {
-            return LogicalJoinType::RightOuter;
+            return JoinType::RightOuter;
         }
-        LogicalJoinType::FullOuter
+        JoinType::FullOuter
     }
 
     /// Go `LogicalJoin.outerJoinPropConst(predicates, vaildExprFunc)`:
@@ -1071,12 +1071,12 @@ impl LogicalJoin {
         join_conds.append(&mut self.right_conditions);
         join_conds.append(&mut self.other_conditions);
         let (outer_schema, inner_schema) = match self.join_type {
-            LogicalJoinType::RightOuter => (right_schema, left_schema),
+            JoinType::RightOuter => (right_schema, left_schema),
             _ => (left_schema, right_schema),
         };
         let null_sensitive = matches!(
             self.join_type,
-            LogicalJoinType::AntiLeftOuterSemi | LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiSemi
+            JoinType::AntiLeftOuterSemi | JoinType::LeftOuterSemi | JoinType::AntiSemi
         );
         tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ALWAYS_KEEP_JOIN_KEY);
         let outcome = tidb_expr::constant_propagation::prop_const_for_outer_join(
@@ -1183,17 +1183,17 @@ impl LogicalJoin {
     pub fn build_key_info(&self, self_schema: &mut Schema, child_schema: &[std::sync::Arc<Schema>]) {
         schema_producer::propagate_child_keys(self_schema, child_schema);
         match self.join_type {
-            LogicalJoinType::Semi
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiSemi
-            | LogicalJoinType::AntiLeftOuterSemi => {
+            JoinType::Semi
+            | JoinType::LeftOuterSemi
+            | JoinType::AntiSemi
+            | JoinType::AntiLeftOuterSemi => {
                 if let Some(left) = child_schema.first() {
                     self_schema.pk_or_uk = left.pk_or_uk.clone();
                 }
             }
             // Go master: a full outer join keeps only the base propagation.
-            LogicalJoinType::FullOuter => {}
-            LogicalJoinType::Inner | LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter => {
+            JoinType::FullOuter => {}
+            JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter => {
                 if self.equal_conditions.is_empty() {
                     return;
                 }
@@ -1218,10 +1218,10 @@ impl LogicalJoin {
                 }
                 let left_ok = covers_a_key(&left_cols, &left.pk_or_uk);
                 let right_ok = covers_a_key(&right_cols, &right.pk_or_uk);
-                if left_ok && self.join_type != LogicalJoinType::LeftOuter {
+                if left_ok && self.join_type != JoinType::LeftOuter {
                     self_schema.pk_or_uk.extend(right.pk_or_uk.iter().cloned());
                 }
-                if right_ok && self.join_type != LogicalJoinType::RightOuter {
+                if right_ok && self.join_type != JoinType::RightOuter {
                     self_schema.pk_or_uk.extend(left.pk_or_uk.iter().cloned());
                 }
             }
@@ -1241,12 +1241,12 @@ impl LogicalJoin {
         self.left_properties = left.orders.clone();
         self.right_properties = right.orders.clone();
         let mut orders = Vec::new();
-        if !matches!(self.join_type, LogicalJoinType::RightOuter | LogicalJoinType::FullOuter) {
+        if !matches!(self.join_type, JoinType::RightOuter | JoinType::FullOuter) {
             orders.extend(left.orders.iter().cloned());
         }
         if !matches!(
             self.join_type,
-            LogicalJoinType::LeftOuter | LogicalJoinType::LeftOuterSemi | LogicalJoinType::FullOuter
+            JoinType::LeftOuter | JoinType::LeftOuterSemi | JoinType::FullOuter
         ) {
             orders.extend(right.orders.iter().cloned());
         }
@@ -1298,7 +1298,7 @@ impl LogicalJoin {
         //   (MergeJoin 71637785.35 = the left's row count). The conversion
         //   rule stamps `preserved_side_unscaled` for this branch.
         let mut stats = match self.join_type {
-            LogicalJoinType::AntiSemi if self.preserved_side_unscaled => {
+            JoinType::AntiSemi if self.preserved_side_unscaled => {
                 // The cached estimate is the LEFT-OUTER one: the full-join
                 // count floored at the preserved side, NDVs capped at it.
                 let count = equal_cond_out_cnt.max(left.row_count());
@@ -1310,13 +1310,13 @@ impl LogicalJoin {
                         .map(|(id, ndv)| (*id, ndv.min(count))),
                 )
             }
-            LogicalJoinType::Semi | LogicalJoinType::AntiSemi => StatsInfo::new(
+            JoinType::Semi | JoinType::AntiSemi => StatsInfo::new(
                 left.row_count() * SELECTION_FACTOR,
                 left.col_ndvs()
                     .iter()
                     .map(|(id, ndv)| (*id, ndv * SELECTION_FACTOR)),
             ),
-            LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => {
                 let mut ndvs: Vec<(i64, f64)> = left
                     .col_ndvs()
                     .iter()
@@ -1328,15 +1328,15 @@ impl LogicalJoin {
                 }
                 StatsInfo::new(left.row_count(), ndvs)
             }
-            LogicalJoinType::Inner
-            | LogicalJoinType::LeftOuter
-            | LogicalJoinType::RightOuter
-            | LogicalJoinType::FullOuter => {
+            JoinType::Inner
+            | JoinType::LeftOuter
+            | JoinType::RightOuter
+            | JoinType::FullOuter => {
                 let mut count = equal_cond_out_cnt;
                 match self.join_type {
-                    LogicalJoinType::LeftOuter => count = count.max(left.row_count()),
-                    LogicalJoinType::RightOuter => count = count.max(right.row_count()),
-                    LogicalJoinType::FullOuter => count = count.max(left.row_count()).max(right.row_count()),
+                    JoinType::LeftOuter => count = count.max(left.row_count()),
+                    JoinType::RightOuter => count = count.max(right.row_count()),
+                    JoinType::FullOuter => count = count.max(left.row_count()).max(right.row_count()),
                     _ => {}
                 }
                 let ndvs = left
@@ -1355,10 +1355,10 @@ impl LogicalJoin {
     /// Go `LogicalJoin.getGroupNDVs`: only the outer side's groups are kept.
     fn get_group_ndvs<'s>(&self, child_stats: &'s [StatsInfo]) -> &'s [tidb_planner_property::stats_info::GroupNdv] {
         match self.join_type {
-            LogicalJoinType::LeftOuter | LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
+            JoinType::LeftOuter | JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => {
                 child_stats[0].group_ndvs()
             }
-            LogicalJoinType::RightOuter => child_stats[1].group_ndvs(),
+            JoinType::RightOuter => child_stats[1].group_ndvs(),
             _ => &[],
         }
     }
@@ -1376,7 +1376,7 @@ impl LogicalJoin {
         self_schema: &'a Schema,
         output_names: &'a [FieldName],
     ) -> Option<(&'a Column, Option<&'a FieldName>)> {
-        if self.join_type != LogicalJoinType::Inner {
+        if self.join_type != JoinType::Inner {
             return None;
         }
         let index = *self.redundant_cols_to_output_idx.get(&col.unique_id)?;
@@ -1391,7 +1391,7 @@ impl LogicalJoin {
     pub fn semi_join_rewrite(self, context: &super::plan_context::RuleContext<'_>) -> LogicalPlan {
         let mut join = self;
         let prefer_rewrite = join.prefer_join_type & REWRITE_SEMI_JOIN != 0;
-        if !matches!(join.join_type, LogicalJoinType::Semi | LogicalJoinType::LeftOuterSemi)
+        if !matches!(join.join_type, JoinType::Semi | JoinType::LeftOuterSemi)
             || !(prefer_rewrite || context.enable_semi_join_rewrite)
         {
             return LogicalPlan::Join(Box::new(join));
@@ -1405,7 +1405,7 @@ impl LogicalJoin {
         // The hint bit is consumed here even when a later applicability
         // check refuses the rewrite.
         join.prefer_join_type &= !REWRITE_SEMI_JOIN;
-        if join.join_type == LogicalJoinType::LeftOuterSemi {
+        if join.join_type == JoinType::LeftOuterSemi {
             warn("SEMI_JOIN_REWRITE() is inapplicable for LeftOuterSemiJoin.");
             return LogicalPlan::Join(Box::new(join));
         }
@@ -1462,7 +1462,7 @@ impl LogicalJoin {
         let query_block_offset = join.base.base.query_block_offset();
         let mut inner_join = LogicalJoin::new(
             BaseLogicalPlan::new(context.allocator, LogicalJoin::TYPE, query_block_offset),
-            LogicalJoinType::Inner,
+            JoinType::Inner,
         );
         inner_join.hint_info = join.hint_info;
         inner_join.internal_hint_info = join.internal_hint_info;
@@ -1661,9 +1661,9 @@ impl LogicalJoin {
     /// Go `LogicalJoin.ExtractFD` (`logical_join.go`).
     pub(crate) fn extract_fd(&self, ctx: &mut FdExtractionContext<'_>) -> FdSet {
         match self.join_type {
-            LogicalJoinType::Inner => self.extract_fd_for_inner_join(Vec::new(), ctx),
-            LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter => self.extract_fd_for_outer_join(Vec::new(), ctx),
-            LogicalJoinType::Semi => self.extract_fd_for_semi_join(Vec::new(), ctx),
+            JoinType::Inner => self.extract_fd_for_inner_join(Vec::new(), ctx),
+            JoinType::LeftOuter | JoinType::RightOuter => self.extract_fd_for_outer_join(Vec::new(), ctx),
+            JoinType::Semi => self.extract_fd_for_semi_join(Vec::new(), ctx),
             _ => FdSet::new(),
         }
     }
@@ -1733,7 +1733,7 @@ impl LogicalJoin {
         let mut outer_conditions = &self.left_conditions;
         let mut outer_cols = schema_columns(children[0].schema());
         let mut inner_cols = schema_columns(children[1].schema());
-        if self.join_type == LogicalJoinType::RightOuter {
+        if self.join_type == JoinType::RightOuter {
             std::mem::swap(&mut outer_fd, &mut inner_fd);
             std::mem::swap(&mut inner_conditions, &mut outer_conditions);
             std::mem::swap(&mut outer_cols, &mut inner_cols);

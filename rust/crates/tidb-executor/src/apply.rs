@@ -34,7 +34,7 @@ mod tests {
     use tidb_executor_internal_exec::{Executor, ExecutorMeta, RowCount};
     use tidb_expr::schema::Schema;
     use tidb_variable::mem_quota::StatementMemory;
-    use tidb_executor_join::joiner::JoinType;
+    use tidb_planner_core_base::JoinType;
     use tidb_datatype::FieldTypeCode;
     use tidb_expr::column::Column;
     use tidb_expr::expression::Expression;

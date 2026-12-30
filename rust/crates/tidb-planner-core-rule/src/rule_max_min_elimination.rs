@@ -25,7 +25,7 @@ use tidb_expr::simple_expr::extract_columns;
 use tidb_planner_core_operator_logicalop::aggregation::{AGG_FUNC_MAX, AGG_FUNC_MIN};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::{build_logical_join_schema, BaseLogicalPlan, LogicalAggregation, LogicalJoin, LogicalLimit, LogicalPlan, LogicalSelection, LogicalSort};
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_base::PlanError;
 
 fn check_column_can_use_index(
@@ -273,9 +273,9 @@ fn compose_by_inner_join(
     for aggregation in aggregations {
         let right = LogicalPlan::Aggregation(Box::new(aggregation));
         let base = BaseLogicalPlan::new(ctx.allocator, LogicalJoin::TYPE, query_block_offset);
-        let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
+        let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, JoinType::Inner)));
         join.set_children(vec![plan, right]);
-        let schema = build_logical_join_schema(LogicalJoinType::Inner, &join);
+        let schema = build_logical_join_schema(JoinType::Inner, &join);
         join.base_mut().base.set_schema(schema);
         plan = join;
     }

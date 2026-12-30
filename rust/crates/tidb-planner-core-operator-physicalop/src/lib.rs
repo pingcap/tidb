@@ -97,7 +97,7 @@ use tidb_expr::expression::{Column, CorrelatedColumn};
 use tidb_expr::schema::Schema;
 
 use tidb_planner_costusage::CostVer2;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_property::{
     SortItem, MppPartitionType, PhysicalProperty, TaskType,
 };
@@ -789,7 +789,7 @@ pub struct PhysicalIndexJoin {
     /// The shared physical base and its two ordinary children.
     pub base: BasePhysicalPlan,
     /// Go `BasePhysicalJoin.JoinType`.
-    pub join_type: LogicalJoinType,
+    pub join_type: JoinType,
     /// Go `BasePhysicalJoin.InnerChildIdx`.
     pub inner_child_idx: usize,
     /// The table selected by the inner data source while answering the
@@ -847,7 +847,7 @@ impl Default for PhysicalIndexJoin {
     fn default() -> Self {
         Self {
             base: BasePhysicalPlan::default(),
-            join_type: LogicalJoinType::Inner,
+            join_type: JoinType::Inner,
             inner_child_idx: 1,
             inner_access_table_id: None,
             inner_access_index_id: None,
@@ -2379,7 +2379,7 @@ pub struct PhysicalApply {
 /// `None` answers a child without a schema, where Go would nil-deref.
 #[must_use]
 pub fn build_physical_join_schema(
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     join: &PhysicalPlan,
 ) -> Option<Schema> {
     let children = join.children();
@@ -4409,7 +4409,7 @@ impl PhysicalPlan {
     /// the operators that implement `PhysicalJoin`. Go deliberately excludes
     /// `PhysicalApply` from that interface, and so does this.
     #[must_use]
-    pub fn get_join_type(&self) -> Option<LogicalJoinType> {
+    pub fn get_join_type(&self) -> Option<JoinType> {
         match self {
             Self::HashJoin(join) => Some(join.join_type),
             Self::MergeJoin(join) => Some(join.join_type),

@@ -36,7 +36,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_base::PlanIdAllocator;
 
 use tidb_planner_core_operator_logicalop::aggregation::{LogicalAggregation, AGG_FUNC_COUNT, AGG_FUNC_FIRST_ROW};
@@ -791,7 +791,7 @@ fn predicate_push_down_splits_an_inner_join_condition_by_side() {
     let right = data_source(&allocator, &[3, 4]);
     let mut join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2, 3, 4]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     );
     join.other_conditions = vec![eq_cols(1, 3)];
     let mut join = LogicalPlan::Join(Box::new(join));
@@ -852,7 +852,7 @@ fn predicate_push_down_drops_not_is_null_for_a_not_null_child_column() {
     let right = data_source(&allocator, &[2]);
     let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     )));
     join.set_children(vec![left, right]);
     let is_null = tidb_expr::new_function_base(
@@ -888,7 +888,7 @@ fn predicate_push_down_propagates_a_constant_across_an_inner_join_key() {
     let right = data_source(&allocator, &[2]);
     let mut join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     );
     join.other_conditions = vec![eq_cols(1, 2)];
     let mut join = LogicalPlan::Join(Box::new(join));
@@ -936,7 +936,7 @@ fn predicate_push_down_derives_an_inner_filter_for_a_left_outer_join() {
     let right = data_source(&allocator, &[2]);
     let mut join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     );
     join.other_conditions = vec![eq_cols(1, 2)];
     let mut join = LogicalPlan::Join(Box::new(join));
@@ -978,7 +978,7 @@ fn predicate_push_down_turns_a_null_rejected_left_outer_join_into_an_inner_join(
     let right = data_source(&allocator, &[2]);
     let mut join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     );
     join.other_conditions = vec![eq_cols(1, 2)];
     let mut join = LogicalPlan::Join(Box::new(join));
@@ -992,7 +992,7 @@ fn predicate_push_down_turns_a_null_rejected_left_outer_join_into_an_inner_join(
     };
     assert_eq!(
         join.join_type,
-        LogicalJoinType::Inner,
+        JoinType::Inner,
         "a null-rejecting predicate on the inner side makes the outer join inner"
     );
     out.dismantle();
@@ -1012,7 +1012,7 @@ fn constant_propagation_pulls_a_projected_child_predicate_above_an_inner_join() 
     let right = data_source(&allocator, &[20]);
     let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[10, 20]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     )));
     join.set_children(vec![projection, right]);
 
@@ -1040,12 +1040,12 @@ fn constant_propagation_keeps_go_preorder_for_nested_joins() {
     );
     let mut inner = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     )));
     inner.set_children(vec![selected, data_source(&allocator, &[2])]);
     let mut outer = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2, 3]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     )));
     outer.set_children(vec![inner, data_source(&allocator, &[3])]);
 
@@ -1066,7 +1066,7 @@ fn predicate_push_down_does_not_synthesize_a_transitive_join_key() {
 
     let mut lower_join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     );
     lower_join.other_conditions = vec![eq_cols(1, 2)];
     let mut lower_join = LogicalPlan::Join(Box::new(lower_join));
@@ -1077,7 +1077,7 @@ fn predicate_push_down_does_not_synthesize_a_transitive_join_key() {
 
     let mut upper_join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2, 3]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     );
     upper_join.other_conditions = vec![eq_cols(1, 3)];
     let mut root = LogicalPlan::Join(Box::new(upper_join));
@@ -1642,7 +1642,7 @@ fn column_pruning_splits_a_join_used_set_by_side() {
     let right = data_source(&allocator, &[3, 4]);
     let mut join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2, 3, 4]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     );
     join.other_conditions = vec![eq_cols(2, 4)];
     let mut join = LogicalPlan::Join(Box::new(join));
@@ -1792,7 +1792,7 @@ fn topn_push_down_leaves_a_join_alone() {
     let right = data_source(&allocator, &[2]);
     let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     )));
     join.set_children(vec![left, right]);
     let mut topn = LogicalPlan::TopN(Box::new(LogicalTopN::new(
@@ -1837,7 +1837,7 @@ fn topn_push_down_enters_a_left_join_whose_inner_side_is_unique() {
     let right = LogicalPlan::DataSource(Box::new(right));
     let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     )));
     join.set_children(vec![left, right]);
     let join_ref = match &mut join {
@@ -1895,7 +1895,7 @@ fn topn_push_down_keeps_the_limit_above_a_left_join_with_a_wide_inner_side() {
     let right = data_source(&allocator, &[2]);
     let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
+        JoinType::LeftOuter,
     )));
     join.set_children(vec![left, right]);
     let join_ref = match &mut join {
@@ -1946,7 +1946,7 @@ fn topn_push_down_over_an_inner_join_takes_the_base_body() {
     let right = LogicalPlan::DataSource(Box::new(right));
     let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     )));
     join.set_children(vec![left, right]);
     let mut topn = LogicalPlan::TopN(Box::new(LogicalTopN::new(

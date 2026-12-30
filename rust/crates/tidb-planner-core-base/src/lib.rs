@@ -574,7 +574,7 @@ impl std::error::Error for PlanError {}
 /// Go `base.JoinType` (`plan_base.go`): the join kinds a logical join and
 /// its physical alternatives carry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LogicalJoinType {
+pub enum JoinType {
     /// `InnerJoin`.
     Inner,
     /// `LeftOuterJoin`.
@@ -593,7 +593,7 @@ pub enum LogicalJoinType {
     FullOuter,
 }
 
-impl LogicalJoinType {
+impl JoinType {
     /// Go `IsOuterJoin`.
     #[must_use]
     pub const fn is_outer_join(self) -> bool {

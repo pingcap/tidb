@@ -42,7 +42,7 @@ use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::column_refs;
 
 use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_cardinality::join::estimate_full_join_row_count;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_property::stats_info::StatsInfo;
@@ -73,7 +73,7 @@ fn child_schemas(node: &LogicalPlan) -> smallvec::SmallVec<[std::sync::Arc<Schem
 /// Go `BuildLogicalJoinSchema(joinType, join)` (`logical_join.go:2243`): the
 /// schema a join exposes, from its children's.
 #[must_use]
-pub fn build_logical_join_schema(join_type: LogicalJoinType, join: &LogicalPlan) -> Option<Schema> {
+pub fn build_logical_join_schema(join_type: JoinType, join: &LogicalPlan) -> Option<Schema> {
     let children = join.children();
     merge_join_schema(join_type, children[0].schema(), || children[1].schema(), || join.schema())
 }
@@ -89,15 +89,15 @@ pub fn build_logical_join_schema(join_type: LogicalJoinType, join: &LogicalPlan)
 /// Go dereferences the left schema everywhere except in the inner merge,
 /// whose `MergeSchema` takes nil: `None` is two children without a schema.
 pub fn merge_join_schema<'a>(
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     left: Option<&Schema>,
     right: impl FnOnce() -> Option<&'a Schema>,
     own: impl FnOnce() -> Option<&'a Schema>,
 ) -> Option<Schema> {
     let left_schema = || left.expect("the join's left child has a schema");
     match join_type {
-        LogicalJoinType::Semi | LogicalJoinType::AntiSemi => return Some(left_schema().clone()),
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
+        JoinType::Semi | JoinType::AntiSemi => return Some(left_schema().clone()),
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => {
             let mut schema = left_schema().clone();
             let marker = own().and_then(|own| own.columns.last()).expect("the join has its marker column");
             schema.append([marker.clone()]);
@@ -108,9 +108,9 @@ pub fn merge_join_schema<'a>(
     let mut schema = tidb_expr::schema::merge_schema(left, right())?;
     let total = schema.len();
     let nullable = match join_type {
-        LogicalJoinType::LeftOuter => left_schema().len()..total,
-        LogicalJoinType::RightOuter => 0..left_schema().len(),
-        LogicalJoinType::FullOuter => 0..total,
+        JoinType::LeftOuter => left_schema().len()..total,
+        JoinType::RightOuter => 0..left_schema().len(),
+        JoinType::FullOuter => 0..total,
         _ => return Some(schema),
     };
     tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, nullable.start, nullable.end);
@@ -342,7 +342,7 @@ fn update_join_equal_conditions(
     // Keep LeftOuterSemiJoin LogicalApply on its existing path: Apply
     // evaluates each outer row directly and moves any NA keys back into other
     // conditions anyway.
-    if is_apply && join.join_type == LogicalJoinType::LeftOuterSemi {
+    if is_apply && join.join_type == JoinType::LeftOuterSemi {
         return Ok(());
     }
     // If regular EqualConditions (e.g. a correlation predicate) already
@@ -350,7 +350,7 @@ fn update_join_equal_conditions(
     // mixing normal and NA keys.
     let can_use_na_keys = matches!(
         join.join_type,
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiSemi | LogicalJoinType::AntiLeftOuterSemi
+        JoinType::LeftOuterSemi | JoinType::AntiSemi | JoinType::AntiLeftOuterSemi
     );
     if !can_use_na_keys || !join.equal_conditions.is_empty() || !ctx.enable_null_aware_anti_join {
         return Ok(());
@@ -1288,7 +1288,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 let join_type = match &node {
                     LogicalPlan::Join(op) => op.join_type,
                     LogicalPlan::Apply(op) => op.join.join_type,
-                    _ => LogicalJoinType::Inner,
+                    _ => JoinType::Inner,
                 };
                 let mut schema = merge_join_schema(
                     join_type,
@@ -1302,7 +1302,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                     return (node, ());
                 }
                 let mut parent_used_cols = parent_used_cols;
-                if matches!(join_type, LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi) {
+                if matches!(join_type, JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi) {
                     if let Some(last) = schema.columns.last().cloned() {
                         parent_used_cols.push(last);
                     }
@@ -1454,14 +1454,14 @@ impl PushDownTopN<'_> {
         child_count: usize,
     ) -> Descend<Option<Box<LogicalTopN>>, ()> {
         let outer_idx = match op.join_type {
-            LogicalJoinType::LeftOuter
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi => Some(0usize),
-            LogicalJoinType::RightOuter => Some(1usize),
-            LogicalJoinType::Inner
-            | LogicalJoinType::Semi
-            | LogicalJoinType::AntiSemi
-            | LogicalJoinType::FullOuter => None,
+            JoinType::LeftOuter
+            | JoinType::LeftOuterSemi
+            | JoinType::AntiLeftOuterSemi => Some(0usize),
+            JoinType::RightOuter => Some(1usize),
+            JoinType::Inner
+            | JoinType::Semi
+            | JoinType::AntiSemi
+            | JoinType::FullOuter => None,
         };
         let Some(outer_idx) = outer_idx else {
             self.stash.push(match topn {

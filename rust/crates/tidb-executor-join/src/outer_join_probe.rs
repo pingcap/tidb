@@ -25,7 +25,7 @@ use crate::base_join_probe::{
 };
 use crate::hash_table_v2::{row_address_of, RowIter};
 use crate::join_table_meta::KeyMode;
-use crate::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 use crate::row_table_builder::generate_partition_index;
 
 /// Go outerJoinProbe: batched matched rows, persistent unmatched state,

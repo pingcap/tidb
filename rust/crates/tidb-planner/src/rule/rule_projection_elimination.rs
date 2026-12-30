@@ -485,14 +485,14 @@ mod tests {
 mod apply_schema_tests {
     
 
-    use tidb_planner_core_base::LogicalJoinType;
+    use tidb_planner_core_base::JoinType;
     use tidb_planner_core_operator_logicalop::join::LogicalJoin;
     use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
 
     use tidb_planner_core_operator_logicalop::build_logical_join_schema;
 
-    fn childless_join(join_type: LogicalJoinType) -> LogicalPlan {
+    fn childless_join(join_type: JoinType) -> LogicalPlan {
         LogicalPlan::Join(Box::new(LogicalJoin::new(
             BaseLogicalPlan::with_id(1, "Join", 0),
             join_type,
@@ -501,10 +501,10 @@ mod apply_schema_tests {
 
     #[test]
     fn a_childless_apply_join_panics_when_rebuilding_its_schema_like_go() {
-        let plan = childless_join(LogicalJoinType::LeftOuter);
+        let plan = childless_join(JoinType::LeftOuter);
         // Go `BuildLogicalJoinSchema` indexes `join.Children()[0]`.
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            build_logical_join_schema(LogicalJoinType::LeftOuter, &plan)
+            build_logical_join_schema(JoinType::LeftOuter, &plan)
         }))
         .is_err());
     }
@@ -522,8 +522,8 @@ mod apply_schema_tests {
                 row_count: 0,
             })),
         ]);
-        let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
+        let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(base, JoinType::Inner)));
         // Go indexes both children, then `MergeSchema(nil, nil)` returns nil.
-        assert!(build_logical_join_schema(LogicalJoinType::Inner, &plan).is_none());
+        assert!(build_logical_join_schema(JoinType::Inner, &plan).is_none());
     }
 }

@@ -151,12 +151,12 @@ fn node_at<'p>(mut plan: &'p mut PhysicalPlan, path: &[usize]) -> &'p mut Physic
 
 /// Go `PhysicalHashJoin.CanTiFlashUseHashJoinV2`.
 fn can_tiflash_use_hash_join_v2(join: &PhysicalHashJoin, session: bool) -> bool {
-    use tidb_planner_core_base::LogicalJoinType;
+    use tidb_planner_core_base::JoinType;
     if !session {
         return false;
     }
     match join.join_type {
-        LogicalJoinType::Inner => {
+        JoinType::Inner => {
             join.na_equal_conditions.is_empty()
                 && !join.left_join_keys.is_empty()
                 && !join.is_null_eq.iter().any(|null_eq| *null_eq)

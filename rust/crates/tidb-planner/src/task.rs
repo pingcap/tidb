@@ -27,7 +27,7 @@ use tidb_expression_aggregation::{names, AggFunctionMode};
 use tidb_hack::shared::Shared;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
-use tidb_planner_core_base::{ColumnIdAllocator, LogicalJoinType, PlanError, PlanIdAllocator};
+use tidb_planner_core_base::{ColumnIdAllocator, JoinType, PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_physicalop::enforce::{push_down_reporter, MppWarningSink};
 use tidb_planner_core_operator_physicalop::expand::PhysicalExpand;
 use tidb_planner_core_operator_physicalop::final_mode_agg::{
@@ -683,9 +683,9 @@ fn attach2_task_for_mpp_4_physical_hash_join(
     // AnyType instead" (Go master #70562).
     let (join_type, inner_child_idx) = (p.join_type, p.inner_child_idx);
     let (partition_type, hash_cols) = match join_type {
-        LogicalJoinType::FullOuter => (MppPartitionType::Any, Vec::new()),
-        LogicalJoinType::Inner if inner_child_idx == 0 => (right.get_partition_type(), right.get_hash_cols().to_vec()),
-        LogicalJoinType::RightOuter => (right.get_partition_type(), right.get_hash_cols().to_vec()),
+        JoinType::FullOuter => (MppPartitionType::Any, Vec::new()),
+        JoinType::Inner if inner_child_idx == 0 => (right.get_partition_type(), right.get_hash_cols().to_vec()),
+        JoinType::RightOuter => (right.get_partition_type(), right.get_hash_cols().to_vec()),
         _ => (left.get_partition_type(), left.get_hash_cols().to_vec()),
     };
     let (Some(left_plan), Some(right_plan)) = (left.plan.take(), right.plan.take()) else {

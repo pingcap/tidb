@@ -31,12 +31,12 @@ use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleCon
 use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
 use tidb_planner_core_base::{PlanError};
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_joinorder::JoinMethodHint;
 
 #[derive(Clone, Debug)]
 struct JoinTypeWithExtMsg {
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     outer_bind_conditions: Vec<Expression>,
 }
 
@@ -114,7 +114,7 @@ fn optimize_recursive(
                     .info
                     .join_types
                     .iter()
-                    .all(|join_type| join_type.join_type == LogicalJoinType::Inner);
+                    .all(|join_type| join_type.join_type == JoinType::Inner);
                 if all_inner {
                     // Only all-inner-join groups ask the threshold: others
                     // are always greedy.
@@ -282,11 +282,11 @@ fn extract_join_group_impl(context: &RuleContext<'_>, plan: &mut LogicalPlan) ->
     }
     let is_outer = matches!(
         join.join_type,
-        LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter
+        JoinType::LeftOuter | JoinType::RightOuter
     );
     if (join.prefer_join_type != 0 && !context.advanced_join_hint)
         || join.straight_join
-        || !(is_outer || join.join_type == LogicalJoinType::Inner)
+        || !(is_outer || join.join_type == JoinType::Inner)
         || (is_outer && join.equal_conditions.is_empty())
         // The order of joins with a NULL-safe equality would have to consider
         // the transitivity of NULL.
@@ -349,7 +349,7 @@ fn extract_join_group_impl(context: &RuleContext<'_>, plan: &mut LogicalPlan) ->
     let left_preserved = current_leading
         .as_ref()
         .is_some_and(|hint| tidb_planner_core_joinorder::is_derived_table_in_leading_hint(left, hint));
-    let mut left_result = if join_snapshot.join_type != LogicalJoinType::RightOuter
+    let mut left_result = if join_snapshot.join_type != JoinType::RightOuter
         && !left_has_hint
         && !left_preserved
     {
@@ -357,7 +357,7 @@ fn extract_join_group_impl(context: &RuleContext<'_>, plan: &mut LogicalPlan) ->
     } else {
         single_group(left.clone())
     };
-    if join_snapshot.join_type == LogicalJoinType::LeftOuter
+    if join_snapshot.join_type == JoinType::LeftOuter
         && tidb_planner_core_joinorder::outer_join_side_filters_touch_multiple_leaves(
             &join_snapshot,
             &left_result.group,
@@ -371,7 +371,7 @@ fn extract_join_group_impl(context: &RuleContext<'_>, plan: &mut LogicalPlan) ->
     let right_preserved = current_leading
         .as_ref()
         .is_some_and(|hint| tidb_planner_core_joinorder::is_derived_table_in_leading_hint(right, hint));
-    let mut right_result = if join_snapshot.join_type != LogicalJoinType::LeftOuter
+    let mut right_result = if join_snapshot.join_type != JoinType::LeftOuter
         && !right_has_hint
         && !right_preserved
     {
@@ -379,7 +379,7 @@ fn extract_join_group_impl(context: &RuleContext<'_>, plan: &mut LogicalPlan) ->
     } else {
         single_group(right.clone())
     };
-    if join_snapshot.join_type == LogicalJoinType::RightOuter
+    if join_snapshot.join_type == JoinType::RightOuter
         && tidb_planner_core_joinorder::outer_join_side_filters_touch_multiple_leaves(
             &join_snapshot,
             &right_result.group,
@@ -445,10 +445,10 @@ fn extract_join_group_impl(context: &RuleContext<'_>, plan: &mut LogicalPlan) ->
     for schema in [
         left_result.info.null_extended_columns.as_ref(),
         right_result.info.null_extended_columns.as_ref(),
-        (join_snapshot.join_type == LogicalJoinType::LeftOuter)
+        (join_snapshot.join_type == JoinType::LeftOuter)
             .then(|| right.schema())
             .flatten(),
-        (join_snapshot.join_type == LogicalJoinType::RightOuter)
+        (join_snapshot.join_type == JoinType::RightOuter)
             .then(|| left.schema())
             .flatten(),
     ]
@@ -1072,7 +1072,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
             other_conditions,
             Vec::new(),
             Vec::new(),
-            LogicalJoinType::Inner,
+            JoinType::Inner,
         )
     }
 
@@ -1219,7 +1219,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
     ) -> (LogicalPlan, LogicalPlan, Vec<usize>, JoinTypeWithExtMsg) {
         let mut used = Vec::new();
         let mut selected_join_type = JoinTypeWithExtMsg {
-            join_type: LogicalJoinType::Inner,
+            join_type: JoinType::Inner,
             outer_bind_conditions: Vec::new(),
         };
         let mut actual_left = left.clone();
@@ -1250,10 +1250,10 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                     .get(index)
                     .cloned()
                     .unwrap_or(JoinTypeWithExtMsg {
-                        join_type: LogicalJoinType::Inner,
+                        join_type: JoinType::Inner,
                         outer_bind_conditions: Vec::new(),
                     });
-            if swapped && selected_join_type.join_type != LogicalJoinType::Inner {
+            if swapped && selected_join_type.join_type != JoinType::Inner {
                 actual_left = right.clone();
                 actual_right = left.clone();
             } else {
@@ -1310,7 +1310,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         let mut remaining = input_conditions;
         let (mut left_conditions, mut right_conditions, mut other_conditions) =
             filter_out_conditions(&mut remaining, &left_schema, &right_schema, &merged);
-        if join_type.join_type != LogicalJoinType::Inner {
+        if join_type.join_type != JoinType::Inner {
             remaining.append(&mut other_conditions);
             remaining.append(&mut left_conditions);
             remaining.append(&mut right_conditions);
@@ -1342,7 +1342,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         other_conditions: Vec<Expression>,
         left_conditions: Vec<Expression>,
         right_conditions: Vec<Expression>,
-        join_type: LogicalJoinType,
+        join_type: JoinType,
     ) -> Result<LogicalPlan, PlanError> {
         let mut join = tidb_planner_core_joinorder::new_cartesian_join(self.context, join_type, left, right)?;
         tidb_planner_core_joinorder::set_new_join_with_hint(
@@ -1354,7 +1354,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         join.other_conditions = other_conditions;
         join.left_conditions = left_conditions;
         join.right_conditions = right_conditions;
-        if join_type == LogicalJoinType::Inner {
+        if join_type == JoinType::Inner {
             for (side, conditions) in [
                 (0, std::mem::take(&mut join.left_conditions)),
                 (1, std::mem::take(&mut join.right_conditions)),
@@ -1418,7 +1418,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                 };
                 let mut join = tidb_planner_core_joinorder::new_cartesian_join(
                     self.context,
-                    LogicalJoinType::Inner,
+                    JoinType::Inner,
                     left,
                     right,
                 )?;
@@ -1561,7 +1561,7 @@ mod tests {
         equality: Option<(i64, i64)>,
     ) -> LogicalPlan {
         let mut join =
-            tidb_planner_core_joinorder::new_cartesian_join(context, LogicalJoinType::Inner, left, right)
+            tidb_planner_core_joinorder::new_cartesian_join(context, JoinType::Inner, left, right)
                 .unwrap();
         if let Some((left, right)) = equality {
             join.equal_conditions.push(tidb_expr::new_function_base(

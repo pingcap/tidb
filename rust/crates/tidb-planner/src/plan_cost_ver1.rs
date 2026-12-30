@@ -19,7 +19,7 @@
 //! `getPlanCostVer14<Operator>`.
 
 use tidb_kv::store_type::StoreType;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_cost::{DISTINCT_FACTOR, SELECTION_FACTOR, SMALL_SCAN_THRESHOLD};
 use tidb_planner_core_operator_physicalop::{
     BatchPointGetPlan, PhysicalApply, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
@@ -496,7 +496,7 @@ impl Ver2Coster {
         };
         let children_cost = self.child_ver1(left, task_type) + self.child_ver1(right, task_type);
         let (l_cnt, r_cnt) = (self.get_cardinality(left), self.get_cardinality(right));
-        let (outer_cnt, inner_cnt, inner_keys, inner) = if join.join_type == LogicalJoinType::RightOuter {
+        let (outer_cnt, inner_cnt, inner_keys, inner) = if join.join_type == JoinType::RightOuter {
             (r_cnt, l_cnt, &join.left_join_keys, left)
         } else {
             (l_cnt, r_cnt, &join.right_join_keys, right)
@@ -577,7 +577,7 @@ impl Ver2Coster {
         cpu_cost += probe_cost + (concurrency + 1.0) * f.concurrency;
         // A full outer join always scans the hash table for the
         // build rows no probe row matched.
-        if join.use_outer_to_build || join.join_type == LogicalJoinType::FullOuter {
+        if join.use_outer_to_build || join.join_type == JoinType::FullOuter {
             if spill {
                 cpu_cost += build_cnt * f.cpu;
             } else {

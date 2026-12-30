@@ -558,7 +558,7 @@ fn admit_index_join_inner_child_pattern(
         }
         LogicalPlan::Selection(_) | LogicalPlan::Projection(_) => multi_pattern,
         LogicalPlan::Join(join) => {
-            multi_pattern && join.join_type == tidb_planner_core_base::LogicalJoinType::Inner
+            multi_pattern && join.join_type == tidb_planner_core_base::JoinType::Inner
         }
         LogicalPlan::Aggregation(agg) => {
             if !multi_pattern {
@@ -2679,7 +2679,7 @@ mod tests {
         base.base.set_schema_shared(outer.schema_shared().cloned());
         base.base.set_stats(Some(StatsInfo::new(apply_rows, [(1, outer_ndv)])));
         base.set_children(vec![outer, dual(&allocator, 10.0)]);
-        let mut apply = tidb_planner_core_operator_logicalop::LogicalApply::new(base, tidb_planner_core_base::LogicalJoinType::Inner);
+        let mut apply = tidb_planner_core_operator_logicalop::LogicalApply::new(base, tidb_planner_core_base::JoinType::Inner);
         apply.is_lateral = true;
         apply.cor_cols = vec![tidb_expr::column::CorrelatedColumn::new(column)];
         let prop = PhysicalProperty {
@@ -4469,7 +4469,7 @@ mod tests {
     /// Sort, Limit, TopN, Window, a non-inner Join) always refused.
     #[test]
     fn admit_index_join_inner_child_pattern_matches_go() {
-        use tidb_planner_core_base::LogicalJoinType;
+        use tidb_planner_core_base::JoinType;
         use tidb_planner_core_operator_logicalop::{
             DataSource, LogicalAggregation, LogicalJoin, LogicalSort, LogicalUnionScan,
             data_source::PREFER_TIFLASH,
@@ -4532,7 +4532,7 @@ mod tests {
         let mut inner_join_base = BaseLogicalPlan::new(&allocator, LogicalJoin::TYPE, 0);
         inner_join_base.set_children(vec![plain_ds.clone(), plain_ds.clone()]);
         let inner_join =
-            LogicalPlan::Join(Box::new(LogicalJoin::new(inner_join_base, LogicalJoinType::Inner)));
+            LogicalPlan::Join(Box::new(LogicalJoin::new(inner_join_base, JoinType::Inner)));
         assert!(!admit_index_join_inner_child_pattern(
             &inner_join,
             &prop,
@@ -4548,7 +4548,7 @@ mod tests {
         outer_join_base.set_children(vec![plain_ds.clone(), plain_ds.clone()]);
         let outer_join = LogicalPlan::Join(Box::new(LogicalJoin::new(
             outer_join_base,
-            LogicalJoinType::LeftOuter,
+            JoinType::LeftOuter,
         )));
         assert!(
             !admit_index_join_inner_child_pattern(&outer_join, &prop, true),

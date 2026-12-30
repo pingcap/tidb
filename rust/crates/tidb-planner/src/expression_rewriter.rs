@@ -133,7 +133,7 @@ use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::{column_refs, compose_cnf_condition, compose_dnf_condition};
 use tidb_exprctx::Columns;
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::aggregation::{build_distinct_for_schema, LogicalAggregation};
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::join::{can_deduplicate_join_key, expose_outer_handle, LogicalJoin};
@@ -665,7 +665,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         no_decorrelate: bool,
     ) -> Result<(LogicalPlan, Vec<Column>), RewriteError> {
         attach_subquery_to_join_right(join_plan, |right| {
-            self.build_apply_with_join_type(right, np, LogicalJoinType::LeftOuter, no_decorrelate)
+            self.build_apply_with_join_type(right, np, JoinType::LeftOuter, no_decorrelate)
         })
     }
 
@@ -702,7 +702,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         &self,
         outer: LogicalPlan,
         mut inner: LogicalPlan,
-        tp: LogicalJoinType,
+        tp: JoinType,
         mark_no_decorrelate: bool,
     ) -> Result<LogicalPlan, RewriteError> {
         // Go `buildApplyWithJoinType` turns these rules on only when it really
@@ -714,7 +714,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 | flags::BUILD_KEY_INFO
                 | flags::DECORRELATE
                 | flags::CONSTANT_PROPAGATION;
-            if tp == LogicalJoinType::LeftOuter {
+            if tp == JoinType::LeftOuter {
                 turned_on |= flags::ELIMINATE_OUTER_JOIN;
             }
             self.env.opt_flags.set(self.env.opt_flags.get() | turned_on);
@@ -724,7 +724,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let outer_len = outer_schema.len();
         let mut schema = merge_schema(Some(&outer_schema), Some(inner_schema))
             .ok_or(RewriteError::MissingSchema)?;
-        if tp == LogicalJoinType::LeftOuter {
+        if tp == JoinType::LeftOuter {
             // Go `util.ResetNotNullFlag(ap.Schema(), outerLen, ap.Schema().Len())`.
             for col in &mut schema.columns[outer_len..] {
                 if let Some(ty) = col.ret_type.as_deref_mut() {
@@ -790,10 +790,10 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             .collect();
 
         let join_type = match (as_scalar, not) {
-            (false, false) => LogicalJoinType::Semi,
-            (false, true) => LogicalJoinType::AntiSemi,
-            (true, false) => LogicalJoinType::LeftOuterSemi,
-            (true, true) => LogicalJoinType::AntiLeftOuterSemi,
+            (false, false) => JoinType::Semi,
+            (false, true) => JoinType::AntiSemi,
+            (true, false) => JoinType::LeftOuterSemi,
+            (true, true) => JoinType::AntiLeftOuterSemi,
         };
         let base = self.env.base(LogicalJoin::TYPE);
         let mut join = LogicalJoin::new(base, join_type);
@@ -804,7 +804,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         }
         if !force_rewrite
             && !self.env.flags.enable_semi_join_rewrite
-            && join_type == LogicalJoinType::Semi
+            && join_type == JoinType::Semi
         {
             if let Some(signals) = self.env.alternative_logical_plan_signals() {
                 signals.semi_join_rewrite.store(true, std::sync::atomic::Ordering::Release);
@@ -1239,7 +1239,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let join = self.build_apply_with_join_type(
             outer,
             plan4_agg,
-            LogicalJoinType::Inner,
+            JoinType::Inner,
             mark_no_decorrelate,
         )?;
         let join_schema = join.schema().ok_or(RewriteError::MissingSchema)?.clone();
@@ -1713,7 +1713,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         names.resize(schema.len(), FieldName::default());
 
         let base = self.env.base(LogicalJoin::TYPE);
-        let mut join = LogicalJoin::new(base, LogicalJoinType::Inner);
+        let mut join = LogicalJoin::new(base, JoinType::Inner);
         {
             let builder = self.env.builder();
             let opts = SubstituteOptions::new(&builder);
@@ -1861,7 +1861,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         }
         let np_schema = np.schema().ok_or(RewriteError::MissingSchema)?.clone();
         let mut plan =
-            self.build_apply_with_join_type(outer, np, LogicalJoinType::LeftOuter, no_decorrelate)?;
+            self.build_apply_with_join_type(outer, np, JoinType::LeftOuter, no_decorrelate)?;
         if np_schema.len() > 1 {
             let row = self.row_of_schema(&np_schema)?;
             self.ctx_stack_append(row, FieldName::default());
@@ -1982,7 +1982,7 @@ fn attach_subquery_to_join_right(
     // already applied to the join schema must be preserved. The appended
     // columns belong to the inner side for LEFT/FULL joins, so clear their
     // NotNull flag as well."
-    let nullable = matches!(join.join_type, LogicalJoinType::LeftOuter | LogicalJoinType::FullOuter);
+    let nullable = matches!(join.join_type, JoinType::LeftOuter | JoinType::FullOuter);
     let mut schema = join.base.base.schema().ok_or(RewriteError::MissingSchema)?.clone();
     let orig_len = schema.len();
     schema.columns.extend(hidden.iter().cloned());
@@ -1998,7 +1998,7 @@ fn attach_subquery_to_join_right(
     if let Some(full_schema) = join.full_schema.as_mut().filter(|schema| schema.len() == join.full_names.len()) {
         // "The FullSchema of a RIGHT JOIN is ordered as (right, left), so the
         // new right-side columns go after the existing right-side columns."
-        let insert_pos = if join.join_type == LogicalJoinType::RightOuter {
+        let insert_pos = if join.join_type == JoinType::RightOuter {
             full_schema.len() - left_full_len
         } else {
             full_schema.len()
@@ -2126,7 +2126,7 @@ fn can_probe_in_filter_inner(plan: &LogicalPlan) -> bool {
         LogicalPlan::Selection(selection) => selection.conditions.iter().all(stable),
         // The equal conditions are already column equalities.
         LogicalPlan::Join(join) => {
-            join.join_type == LogicalJoinType::Inner
+            join.join_type == JoinType::Inner
                 && join
                     .left_conditions
                     .iter()

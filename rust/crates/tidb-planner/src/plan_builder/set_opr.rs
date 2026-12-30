@@ -85,7 +85,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 
 use tidb_mysql::consts::MaxIntWidth;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;
@@ -428,7 +428,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &mut self,
         left_origin_plan: LogicalPlan,
         right_plan: LogicalPlan,
-        join_type: LogicalJoinType,
+        join_type: JoinType,
     ) -> Result<LogicalPlan, PlanError> {
         let length = schema_len(&left_origin_plan);
         let left_plan = self.build_distinct(left_origin_plan, length);
@@ -515,7 +515,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             left_plan = self.build_semi_join_for_set_operator(
                 left_plan,
                 right_plan,
-                LogicalJoinType::Semi,
+                JoinType::Semi,
             )?;
         }
         Ok((left_plan, after_set_operator))
@@ -578,7 +578,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     let left_plan = self.build_semi_join_for_set_operator(
                         left_plan,
                         right_plan,
-                        LogicalJoinType::AntiSemi,
+                        JoinType::AntiSemi,
                     )?;
                     union_plans = vec![left_plan];
                     tmp_after_set_opts = vec![None];

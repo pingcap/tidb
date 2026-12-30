@@ -24,7 +24,7 @@ use tidb_expr::expression::{Expression, SharedConditions};
 use tidb_planner_cardinality::derive_stats::{
     estimate_cols_ndv_with_matched_len_and_skew_ratio, ScaleByExpectCnt, StatsInfoScale,
 };
-use tidb_planner_core_base::{LogicalJoinType, PlanError};
+use tidb_planner_core_base::{JoinType, PlanError};
 use tidb_planner_core_operator_logicalop::data_source::index_covers_condition;
 use tidb_planner_core_operator_logicalop::{DataSource, LogicalApply, LogicalJoin, LogicalPlan};
 use tidb_planner_core_operator_physicalop::enforce::get_expr_ctx;
@@ -171,7 +171,7 @@ fn exhaust_physical_plans_4_logical_join(
     }
 
     // Neither a full outer join nor a null-aware join has a merge join.
-    let full_outer = p.join_type == LogicalJoinType::FullOuter;
+    let full_outer = p.join_type == JoinType::FullOuter;
     if (full_outer || p.is_naaj()) && p.prefer_any(&[join_hint_flags::MERGE_JOIN]) {
         let tables = p
             .hint_info
@@ -254,7 +254,7 @@ fn get_hash_joins(p: &LogicalJoin, prop: &PhysicalProperty, ctx: &DispatchContex
     }
     // (inner child, build the outer side)
     let shapes: &[(usize, bool)] = match p.join_type {
-        LogicalJoinType::Semi | LogicalJoinType::AntiSemi => {
+        JoinType::Semi | JoinType::AntiSemi => {
             let (left_join_keys, _, is_null_eq, _) = p.get_join_keys();
             if ctx.session.use_hash_join_v2 && can_use_hash_join_v2(p.join_type, &left_join_keys, &is_null_eq, p.is_naaj()) {
                 &[(1, false), (1, true)]
@@ -271,7 +271,7 @@ fn get_hash_joins(p: &LogicalJoin, prop: &PhysicalProperty, ctx: &DispatchContex
                 &[(1, false)]
             }
         }
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => {
             if force_left_to_build || force_right_to_build {
                 exhaust_ctx.set_hint_warning(&format!(
                     "HASH_JOIN_BUILD and HASH_JOIN_PROBE hints are not supported for {} \
@@ -283,9 +283,9 @@ fn get_hash_joins(p: &LogicalJoin, prop: &PhysicalProperty, ctx: &DispatchContex
             }
             &[(1, false)]
         }
-        LogicalJoinType::LeftOuter => &[(1, false), (1, true)],
-        LogicalJoinType::RightOuter => &[(0, true), (0, false)],
-        LogicalJoinType::Inner | LogicalJoinType::FullOuter => &[(1, false), (0, false)],
+        JoinType::LeftOuter => &[(1, false), (1, true)],
+        JoinType::RightOuter => &[(0, true), (0, false)],
+        JoinType::Inner | JoinType::FullOuter => &[(1, false), (0, false)],
     };
     let mut joins = Vec::with_capacity(shapes.len());
     for &(inner_idx, use_outer_to_build) in shapes {
@@ -550,14 +550,14 @@ fn try_to_enumerate_index_join(
 ) -> Vec<PhysicalPlan> {
     // supportLeftOuter and supportRightOuter indicates whether this type of join supports the left side or right side to be the outer side.
     let outer_sides: &[usize] = match p.join_type {
-        LogicalJoinType::Semi
-        | LogicalJoinType::AntiSemi
-        | LogicalJoinType::LeftOuterSemi
-        | LogicalJoinType::AntiLeftOuterSemi
-        | LogicalJoinType::LeftOuter => &[0],
-        LogicalJoinType::RightOuter => &[1],
-        LogicalJoinType::Inner => &[0, 1],
-        LogicalJoinType::FullOuter => &[],
+        JoinType::Semi
+        | JoinType::AntiSemi
+        | JoinType::LeftOuterSemi
+        | JoinType::AntiLeftOuterSemi
+        | JoinType::LeftOuter => &[0],
+        JoinType::RightOuter => &[1],
+        JoinType::Inner => &[0, 1],
+        JoinType::FullOuter => &[],
     };
     let mut candidates = Vec::with_capacity(4 * outer_sides.len());
     for &outer_idx in outer_sides {

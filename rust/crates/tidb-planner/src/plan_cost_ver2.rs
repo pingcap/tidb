@@ -23,7 +23,7 @@ use tidb_expr::expression::Expression;
 use tidb_expression_aggregation::ByItems;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_cardinality::row_size::{get_avg_row_size_data_in_disk_by_rows, RowSizeColumn};
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::{
     BatchPointGetPlan, ExchangeType, PhysicalApply, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexJoin,
     PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalMergeJoin,
@@ -1216,7 +1216,7 @@ impl Ver2Coster {
             hash_build_cost_ver2(option, build_rows, build_row_size, build_keys.len() as f64, cpu_factor, mem_factor);
         let probe_filter_cost = filter_cost_ver2(option, probe_rows, num_functions(probe_filters), cpu_factor);
         let probe_hash_cost = hash_probe_cost_ver2(option, probe_rows, probe_keys.len() as f64, cpu_factor);
-        let scan_build_side_cost = if p.join_type == LogicalJoinType::FullOuter {
+        let scan_build_side_cost = if p.join_type == JoinType::FullOuter {
             // Probe tail still needs to scan build-side rows to emit unmatched rows.
             new_cost_ver2(option, cpu_factor, build_rows * cpu_factor.value(), || {
                 format!("scanBuildUnmatched({}*{cpu_factor})", V(build_rows))

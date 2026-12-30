@@ -1010,7 +1010,7 @@ fn test_build_complete_diff_source_layout() {
     let ctx = mview_test_context().with_full_outer_join(true);
     let (plan, _) = optimize_for_test_in(&ctx, &is, &res.diff_source_select);
     let hash_join = find_hash_join_plan(&plan).expect("hash join");
-    assert_eq!(hash_join.join_type, tidb_planner_core_base::LogicalJoinType::FullOuter);
+    assert_eq!(hash_join.join_type, tidb_planner_core_base::JoinType::FullOuter);
     // Go `RightIsBuildSide`.
     let right_is_build_side =
         if hash_join.use_outer_to_build { hash_join.inner_child_idx == 0 } else { hash_join.inner_child_idx != 0 };

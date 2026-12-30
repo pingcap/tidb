@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use tidb_ast::{Hint, HintKind, HintTable, LeadingElement};
 use tidb_hint::{generate_qb_name, remove_duplicated_hints, NodeType};
 
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::store_type::StoreType;
 
@@ -645,7 +645,7 @@ fn extract_ordered_physical_join_group<'a>(
     // The only join types join reorder supports.
     if !matches!(
         plan.get_join_type(),
-        Some(LogicalJoinType::Inner | LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter)
+        Some(JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter)
     ) {
         return Vec::new();
     }

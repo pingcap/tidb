@@ -15,7 +15,8 @@
 use super::{ExecError, MergeJoinBuild, MergeJoinExec, MergeJoinTable};
 use crate::hash_join_v1::tests::HashJoin;
 use crate::test_kit::{as_multiset, eq_on, in_eq_residual, run, schema_of, NoColumns, RowSource, CHUNK};
-use crate::joiner::{new_joiner, JoinType, JoinerChunkSizes};
+use crate::joiner::{new_joiner, JoinerChunkSizes};
+use tidb_planner_core_base::JoinType;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_datatype::Datum;
@@ -55,8 +56,8 @@ impl Merge {
 
     fn children(self, children: [Box<dyn Executor>; 2], width: usize) -> MergeJoinExec<NoColumns> {
         let output_width = match self.join_type {
-            JoinType::SemiJoin | JoinType::AntiSemiJoin => width,
-            JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => width + 1,
+            JoinType::Semi | JoinType::AntiSemi => width,
+            JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => width + 1,
             _ => 2 * width,
         };
         let key = |child: usize, offset: usize| {
@@ -92,7 +93,7 @@ impl Merge {
             joiner,
             is_outer_join: !matches!(
                 self.join_type,
-                JoinType::Inner | JoinType::SemiJoin | JoinType::AntiSemiJoin
+                JoinType::Inner | JoinType::Semi | JoinType::AntiSemi
             ),
             desc: self.desc,
             inner_table,
@@ -489,11 +490,11 @@ fn merge_close_unbinds_its_spill_action() {
 fn merge_join_executes_the_marker_kinds() {
     for (join_type, expected) in [
         (
-            JoinType::LeftOuterSemiJoin,
+            JoinType::LeftOuterSemi,
             vec![vec![1, -1, -1], vec![2, 3, 1], vec![3, 9, 0], vec![4, 4, 0]],
         ),
         (
-            JoinType::AntiLeftOuterSemiJoin,
+            JoinType::AntiLeftOuterSemi,
             vec![vec![1, -1, -1], vec![2, 3, 0], vec![3, 9, 1], vec![4, 4, 1]],
         ),
     ] {

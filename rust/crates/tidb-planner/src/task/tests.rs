@@ -1068,7 +1068,7 @@ mod attach_tests {
         let apply = PhysicalPlan::Apply(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalApply {
             hash_join: tidb_planner_core_operator_physicalop::PhysicalHashJoin {
                 base: op_with_stats("Apply", 5.0),
-                join_type: tidb_planner_core_base::LogicalJoinType::LeftOuter,
+                join_type: tidb_planner_core_base::JoinType::LeftOuter,
                 inner_child_idx: 1,
                 store_tp: Default::default(),
                 mpp_shuffle_join: false,

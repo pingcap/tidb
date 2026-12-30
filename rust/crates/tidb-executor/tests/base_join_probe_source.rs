@@ -37,7 +37,7 @@ use tidb_executor_join::join_row_table::{RowLayoutMeta, RowTable, RowTableSegmen
 use tidb_executor_join::join_table_meta::KeyMode;
 use tidb_executor_join::row_table_builder::{fnv64, BuildContext, PartitionInfo, RowTableBuilder};
 use tidb_executor_join::tagged_ptr::TagPtrHelper;
-use tidb_executor_join::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -736,7 +736,7 @@ fn new_join_probe_records_the_join_type_and_nullable_key_flag() {
 fn new_join_probe_rejects_a_semi_join_that_uses_build_columns() {
     let fixture = fixture(&[1]);
     let ctx = context(&fixture, true);
-    let _ = new_join_probe(&ctx, 0, JoinType::SemiJoin, vec![0], &[false], true);
+    let _ = new_join_probe(&ctx, 0, JoinType::Semi, vec![0], &[false], true);
 }
 
 #[test]
@@ -748,7 +748,7 @@ fn new_join_probe_rejects_a_left_outer_semi_join_built_on_the_left() {
     let _ = new_join_probe(
         &ctx,
         0,
-        JoinType::LeftOuterSemiJoin,
+        JoinType::LeftOuterSemi,
         vec![0],
         &[false],
         false,

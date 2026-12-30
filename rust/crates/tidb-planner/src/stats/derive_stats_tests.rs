@@ -29,7 +29,7 @@ use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 
 use tidb_planner_core_cost::SELECTION_FACTOR;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_property::stats_info::StatsInfo;
 
@@ -277,7 +277,7 @@ fn a_join_reproduces_gos_equal_cond_out_cnt() {
     let right = stated_source(&allocator, &[11], 200.0, &[(11, 20.0)]);
     let mut join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 11]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     );
     join.equal_conditions = vec![eq_condition(1, 11).into()];
     let mut join = LogicalPlan::Join(Box::new(join));
@@ -302,7 +302,7 @@ fn an_anti_semi_converted_from_an_outer_join_keeps_the_outer_joins_estimate() {
     let right = stated_source(&allocator, &[11], 200.0, &[(11, 20.0)]);
     let mut join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1]))),
-        LogicalJoinType::AntiSemi,
+        JoinType::AntiSemi,
     );
     join.preserved_side_unscaled = true;
     join.equal_conditions = vec![eq_condition(1, 11).into()];
@@ -338,7 +338,7 @@ fn a_join_uses_the_session_group_ndv_skew_ratio() {
         );
         let mut join = LogicalJoin::new(
             base(&allocator, "Join", Some(schema_of(&[1, 2, 11, 12]))),
-            LogicalJoinType::Inner,
+            JoinType::Inner,
         );
         join.equal_conditions = vec![eq_condition(1, 11).into(), eq_condition(2, 12).into()];
         let mut plan = LogicalPlan::Join(Box::new(join));
@@ -422,7 +422,7 @@ fn a_cartesian_join_multiplies_the_children() {
     let right = stated_source(&allocator, &[11], 40.0, &[(11, 4.0)]);
     let join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 11]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     );
     let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
@@ -442,7 +442,7 @@ fn a_lateral_apply_estimates_explicit_keys_like_a_full_join() {
     let right = stated_source(&allocator, &[11], 200.0, &[(11, 20.0)]);
     let mut apply = LogicalApply::new(
         base(&allocator, "Apply", Some(schema_of(&[1, 11]))),
-        LogicalJoinType::Inner,
+        JoinType::Inner,
     );
     apply.is_lateral = true;
     apply.join.equal_conditions = vec![eq_condition(1, 11).into()];
@@ -463,7 +463,7 @@ fn a_semi_join_takes_the_left_count_under_the_selection_factor() {
     let right = stated_source(&allocator, &[11], 999.0, &[(11, 999.0)]);
     let mut join = LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1]))),
-        LogicalJoinType::Semi,
+        JoinType::Semi,
     );
     join.equal_conditions = vec![eq_condition(1, 11).into()];
     let mut join = LogicalPlan::Join(Box::new(join));

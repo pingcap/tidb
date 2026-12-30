@@ -181,7 +181,7 @@ fn mlog_is_empty(plan: &PhysicalPlan) -> bool {
             // join (a log side folded to a dual can make the planner pick an
             // index or merge join).
             _ if plan.get_join_type().is_some() => {
-                if plan.get_join_type() != Some(tidb_planner_core_base::LogicalJoinType::LeftOuter) || children.len() != 2 {
+                if plan.get_join_type() != Some(tidb_planner_core_base::JoinType::LeftOuter) || children.len() != 2 {
                     return false;
                 }
                 plan = &children[0];

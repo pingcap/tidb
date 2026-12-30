@@ -1793,6 +1793,108 @@ pub(super) enum ReorgWork {
     Failed(DdlPlanError),
 }
 
+/// What [`run_reorg_job`] came to.
+pub(super) enum ReorgRun<'a> {
+    /// The step to take: a reorganization request, or the job recorded as it
+    /// is while the reorganization goes on.
+    Step(PersistedDdlActionStep),
+    /// There was nothing to reorganize.
+    Skipped,
+    /// It finished.
+    Done,
+    /// It failed; each caller answers the error its own way.
+    Failed(&'a DdlPlanError),
+}
+
+/// Go `getReorgInfo` and `runReorgJob`: the next part of the reorganization
+/// the owner runs between the job's steps, by what its last part came to. The
+/// first visit asks for the snapshot and the reorg handle, the later ones for
+/// a run from the handle; the job takes over the count and the warnings.
+pub(super) fn run_reorg_job<'a>(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    outcome: Option<&'a ReorgOutcome>,
+    request: impl FnOnce(&tidb_ddl_systable::ddl_job_table::ActiveDdlJob, ReorgStageRequest) -> AddIndexReorg,
+) -> Result<ReorgRun<'a>, DdlPlanError> {
+    if let Some(outcome) = outcome {
+        merge_warnings_into_job(&active.job, &outcome.warnings);
+    }
+    let stage = match outcome.map(|outcome| (&outcome.result, outcome.row_count)) {
+        None if active.job.snapshot_version == 0 => ReorgStageRequest::Init,
+        None | Some((ReorgResult::Interrupted, _)) => {
+            let handle = get_ddl_reorg_handle(txn, active)?;
+            // A job submitted without reorg settings runs under the default
+            // ones.
+            active.job.reorg_meta.get_or_insert_with(|| {
+                let mut meta = tidb_model::DDLReorgMeta::new(0, tidb_model::TimeZoneLocation::new("UTC", 0), "");
+                meta.use_new_collate = None;
+                GoShared::new(meta)
+            });
+            ReorgStageRequest::Run(handle)
+        }
+        Some((ReorgResult::Initialized(version), started)) => {
+            active.job.snapshot_version = *version;
+            active.job.row_count = started;
+            return Ok(ReorgRun::Step(waiting_step(&active.job)));
+        }
+        // `ErrWaitReorgTimeout`: the job keeps its state.
+        Some((ReorgResult::Progress(rows), _)) => {
+            active.job.row_count = *rows;
+            return Ok(ReorgRun::Step(waiting_step(&active.job)));
+        }
+        Some((ReorgResult::Skipped, started)) => {
+            active.job.row_count = started;
+            return Ok(ReorgRun::Skipped);
+        }
+        Some((ReorgResult::Done(rows), _)) => {
+            active.job.row_count = *rows;
+            return Ok(ReorgRun::Done);
+        }
+        Some((ReorgResult::Failed { error, rows }, _)) => {
+            active.job.row_count = *rows;
+            return Ok(ReorgRun::Failed(error));
+        }
+        Some((ReorgResult::StepError(error), _)) => return Err(error.clone()),
+        Some((ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_), _)) => {
+            return Err(DdlPlanError::Encode("a reorganization got another kind of work's outcome".to_owned()))
+        }
+    };
+    let reorg = request(active, stage);
+    Ok(ReorgRun::Step(reorg_step(&active.job, reorg)))
+}
+
+/// Go `reorgCtx.mergeWarnings` into `job.ReorgMeta.Warnings` /
+/// `WarningsCount`, keyed by the warning's error id.
+fn merge_warnings_into_job(job: &Job, warnings: &[(u16, String, i64)]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let Some(meta) = &job.reorg_meta else {
+        return;
+    };
+    let mut meta = meta.write();
+    let warnings_map = meta
+        .warnings
+        .get_or_insert_with(|| GoShared::new(Default::default()))
+        .clone();
+    let counts = meta
+        .warnings_count
+        .get_or_insert_with(|| GoShared::new(Default::default()))
+        .clone();
+    let (mut warnings_map, mut counts) = (warnings_map.write(), counts.write());
+    for (code, message, count) in warnings {
+        let key: tidb_goruntime::GoString = format!("types:{code}").into();
+        *counts.entry(key.clone()).or_insert(0) += count;
+        warnings_map.entry(key).or_insert_with(|| {
+            Some(GoShared::new(
+                tidb_dbterror::CLASS_TYPES
+                    .new_std(*code)
+                    .generate(message.clone()),
+            ))
+        });
+    }
+}
+
 /// Go `doReorgWorkForCreateIndex` over `indexes` of `info`: the
 /// transactional backfill, and for a merge reorganization the
 /// running -> ready-to-merge -> merging -> inapplicable backfill states,
@@ -1829,7 +1931,7 @@ pub(super) fn do_reorg_work_for_create_index(
         return Ok(ReorgWork::Step(action_step(write)));
     }
     let request =
-        |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
+        |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage| AddIndexReorg {
             index_ids: indexes.iter().map(|index| index.read().id).collect(),
             merging,
             physical_ids: if merging { merge_physical_ids(info, indexes) } else { physical_ids(info) },
@@ -1853,44 +1955,23 @@ pub(super) fn do_reorg_work_for_create_index(
             &backfill_state_fields(&active.job, info, &indexes[0], Some(ingest_mode)),
         );
     }
-    let finished = match outcome.map(|outcome| &outcome.result) {
-        // Go `getReorgInfo`: the first visit persists the txn.
-        None if active.job.snapshot_version == 0 => {
-            let reorg = request(active, ReorgStageRequest::Init);
-            return Ok(ReorgWork::Step(reorg_step(&active.job, reorg)));
-        }
-        Some(ReorgResult::Initialized(version)) => {
-            active.job.snapshot_version = *version;
-            let write = job_only_write(active.job.id, Vec::new());
-            return Ok(ReorgWork::Step(action_step(write)));
-        }
-        None | Some(ReorgResult::Interrupted) => {
-            let handle = get_ddl_reorg_handle(txn, active)?;
-            let reorg = request(active, ReorgStageRequest::Run(handle));
-            return Ok(ReorgWork::Step(reorg_step(&active.job, reorg)));
-        }
-        Some(ReorgResult::Progress(rows)) => {
-            // Go `onCreateIndex` on `ErrWaitReorgTimeout`: the job keeps
-            // its state and records the count so far.
-            active.job.row_count = *rows;
-            if backfill_state == tidb_model::BackfillState::RUNNING {
+    if let Some(ReorgResult::AutoPaused { task_id, error }) = outcome.map(|outcome| &outcome.result) {
+        crate::index::auto_pause_add_index_job_on_kv_disk_full(
+            &mut active.job,
+            *task_id,
+            error.as_ref().map(|error| error.as_ref() as &(dyn std::error::Error + 'static)),
+        );
+        return Ok(ReorgWork::Step(waiting_step(&active.job)));
+    }
+    match run_reorg_job(txn, active, outcome, request)? {
+        ReorgRun::Step(step) => {
+            let timed_out = matches!(outcome.map(|outcome| &outcome.result), Some(ReorgResult::Progress(_)));
+            if timed_out && backfill_state == tidb_model::BackfillState::RUNNING {
                 after_run_ingest_reorg_job(&active.job, reorg_type, false);
             }
-            return Ok(ReorgWork::Step(action_step(job_only_write(
-                active.job.id,
-                Vec::new(),
-            ))));
+            return Ok(ReorgWork::Step(step));
         }
-        Some(ReorgResult::AutoPaused{task_id,error}) => {
-            crate::index::auto_pause_add_index_job_on_kv_disk_full(&mut active.job,*task_id,error.as_ref().map(|e|e.as_ref() as &(dyn std::error::Error+'static)));
-            return Ok(ReorgWork::Step(action_step(job_only_write(active.job.id,Vec::new()))));
-        }
-        Some(ReorgResult::Checked(_) | ReorgResult::Built(_)) => {
-            return Err(DdlPlanError::Encode(
-                "an index reorganization got a column check's outcome".to_owned(),
-            ))
-        }
-        Some(ReorgResult::Skipped) => {
+        ReorgRun::Skipped => {
             // Go `doReorgWorkForCreateIndex`: the merging state skips an
             // empty temporary index, the running state an empty table; the
             // txn backfill's skip has no failpoint.
@@ -1908,21 +1989,13 @@ pub(super) fn do_reorg_work_for_create_index(
             } else if reorg_type.need_merge_process() {
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip", &mut ());
             }
-            active.job.row_count
         }
-        Some(ReorgResult::Done(rows)) => {
-            // Go `runReorgJobAndHandleErr`, done.
+        // Go `runReorgJobAndHandleErr`, done.
+        ReorgRun::Done => {
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterRunReorgJobAndHandleErr", &mut ());
-            *rows
         }
-        Some(ReorgResult::Failed { error, rows }) => {
-            // Go `runReorgJob` records the count first.
-            active.job.row_count = *rows;
-            return run_reorg_job_error(active, error.clone());
-        }
-        Some(ReorgResult::StepError(error)) => return Err(error.clone()),
-    };
-    active.job.row_count = finished;
+        ReorgRun::Failed(error) => return run_reorg_job_error(active, error.clone()),
+    }
     if active.job.reorg_meta.as_ref().is_some_and(|m|m.read().is_dist_reorg) { active.job.clear_resume_reason(); }
     if reorg_type.need_merge_process() {
         if backfill_state == tidb_model::BackfillState::RUNNING {

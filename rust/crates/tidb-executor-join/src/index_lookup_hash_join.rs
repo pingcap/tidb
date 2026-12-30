@@ -51,7 +51,8 @@ use crate::index_lookup_join::{
     TrackerCharge,
 };
 use crate::join_stats::IndexLookUpJoinRuntimeStats;
-use crate::joiner::{JoinType, Joiner, NAAJType, OuterRowStatusFlag};
+use crate::joiner::{Joiner, NAAJType, OuterRowStatusFlag};
+use tidb_planner_core_base::JoinType;
 
 /// Go `numResChkHold`: join chunks one ordered worker holds.
 const NUM_RES_CHK_HOLD: usize = 4;
@@ -135,7 +136,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
         !self.keep_outer_order
             && matches!(
                 self.joiner.join_type(),
-                JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter | JoinType::AntiSemiJoin
+                JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter | JoinType::AntiSemi
             )
     }
 
@@ -509,7 +510,7 @@ impl<C: Columns> IndexHashJoinInnerWorker<C> {
         }
         let is_semi_join = matches!(
             self.joiner.join_type(),
-            JoinType::SemiJoin | JoinType::AntiSemiJoin | JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
+            JoinType::Semi | JoinType::AntiSemi | JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
         );
         for ptr in lookup_map.get(Self::hash_of(inner_hash, inner_row)?) {
             let equal = equal_chunk_row(

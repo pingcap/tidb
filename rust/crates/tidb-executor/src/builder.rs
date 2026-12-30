@@ -40,7 +40,6 @@ use tidb_executor_join::hash_join_v1::{HashJoinCtxV1, HashJoinKeys, HashJoinV1Bu
 use tidb_executor_join::index_lookup_hash_join::IndexNestedLoopHashJoin;
 use tidb_executor_join::index_lookup_join::{HashKeys, IndexLookUpJoin, IndexLookUpJoinBuild, InnerCtx, OuterCtx};
 use tidb_executor_join::joiner::new_joiner;
-use tidb_executor_join::joiner::JoinType as JoinerType;
 use tidb_executor_join::joiner::JoinerChunkSizes;
 use tidb_executor_join::merge_join::{MergeJoinBuild, MergeJoinExec, MergeJoinTable};
 use tidb_table::tables::RowDecodeContext;
@@ -71,7 +70,7 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_hack::GoCaseCompare;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::BatchPointGetPlan;
 use tidb_planner_core_operator_physicalop::PhysicalIndexScan;
 use tidb_planner_core_operator_physicalop::PhysicalMemTable;
@@ -716,7 +715,7 @@ impl<'a> ExecutorBuilder<'a> {
         let left_exec = self.build(left_plan)?;
         let right_exec = self.build(right_plan)?;
         let (left_types, right_types) = (left_exec.ret_field_types(), right_exec.ret_field_types());
-        let inner_is_left = join.join_type == LogicalJoinType::RightOuter;
+        let inner_is_left = join.join_type == JoinType::RightOuter;
         let default_values = if join.default_values.is_empty() {
             let inner_types = if inner_is_left { left_types } else { right_types };
             vec![tidb_datatype::Datum::Null; inner_types.len()]
@@ -727,7 +726,7 @@ impl<'a> ExecutorBuilder<'a> {
         let other_conditions = join_other_conditions(&join.other_conditions, left_exec.schema(), right_exec.schema())?;
         let joiner = new_joiner(
             ctx.clone(),
-            joiner_type(join.join_type),
+            join.join_type,
             inner_is_left,
             &default_values,
             other_conditions,
@@ -1228,7 +1227,7 @@ impl<'a> ExecutorBuilder<'a> {
         let worker_conditions = conditions.clone();
         let joiner = new_joiner(
             ctx.clone(),
-            joiner_type(apply.hash_join.join_type),
+            apply.hash_join.join_type,
             apply.hash_join.inner_child_idx == 0,
             &default_values,
             conditions,
@@ -1294,7 +1293,7 @@ impl<'a> ExecutorBuilder<'a> {
                     );
                     let worker_joiner = new_joiner(
                         worker_ctx.clone(),
-                        joiner_type(apply.hash_join.join_type),
+                        apply.hash_join.join_type,
                         apply.hash_join.inner_child_idx == 0,
                         &default_values,
                         worker_conditions,
@@ -1322,7 +1321,7 @@ impl<'a> ExecutorBuilder<'a> {
                         outer,
                         outer_filter,
                         workers,
-                        apply.hash_join.join_type != LogicalJoinType::Inner,
+                        apply.hash_join.join_type != JoinType::Inner,
                         apply.keep_order,
                         apply.can_use_cache,
                         worker_ctx.clone(),
@@ -1340,7 +1339,7 @@ impl<'a> ExecutorBuilder<'a> {
             inner_filter,
             apply.outer_schema.clone(),
             joiner,
-            apply.hash_join.join_type != LogicalJoinType::Inner,
+            apply.hash_join.join_type != JoinType::Inner,
             apply.can_use_cache,
             ctx.clone(),
         );
@@ -1475,7 +1474,7 @@ impl<'a> ExecutorBuilder<'a> {
         let children_used = join_children_used_cols(plan, join.join_type, &left_schema, &right_schema)?;
         let joiner = new_joiner(
             ctx.clone(),
-            joiner_type(join.join_type),
+            join.join_type,
             inner_is_left,
             &default_values,
             other_conditions,
@@ -3140,19 +3139,6 @@ pub(crate) fn embedded_table_scan(plan: &PhysicalPlan) -> Option<&PhysicalTableS
     }
 }
 
-fn joiner_type(join_type: LogicalJoinType) -> JoinerType {
-    match join_type {
-        LogicalJoinType::Inner => JoinerType::Inner,
-        LogicalJoinType::LeftOuter => JoinerType::LeftOuter,
-        LogicalJoinType::RightOuter => JoinerType::RightOuter,
-        LogicalJoinType::Semi => JoinerType::SemiJoin,
-        LogicalJoinType::AntiSemi => JoinerType::AntiSemiJoin,
-        LogicalJoinType::LeftOuterSemi => JoinerType::LeftOuterSemiJoin,
-        LogicalJoinType::AntiLeftOuterSemi => JoinerType::AntiLeftOuterSemiJoin,
-        LogicalJoinType::FullOuter => JoinerType::FullOuter,
-    }
-}
-
 /// Go `errors.Annotate(exeerrors.ErrBuildExecutor, message)`.
 fn build_executor_error(message: &'static str) -> DriverError {
     DriverError::Mysql(
@@ -3183,7 +3169,7 @@ fn join_other_conditions(
 /// Each child's columns a physical join outputs ([`mark_children_used_cols`]).
 fn join_children_used_cols(
     plan: &PhysicalPlan,
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     left_schema: &Schema,
     right_schema: &Schema,
 ) -> Result<(Vec<usize>, Vec<usize>), DriverError> {
@@ -3235,13 +3221,13 @@ fn join_output_offsets(
 /// child schema and `join_output_offsets` cannot place it.
 fn physical_join_output_offsets(
     plan: &PhysicalPlan,
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     left_schema: &Schema,
     right_schema: &Schema,
 ) -> Result<Vec<usize>, DriverError> {
     let schema = plan_schema(plan)?;
     match join_type {
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => {
             let mut offsets = schema.columns[..schema.len().saturating_sub(1)]
                 .iter()
                 .map(|output| {
@@ -4089,12 +4075,12 @@ impl IndexJoinInnerStats {
 /// which Go's joiner, appending the left columns before the right, cannot
 /// produce.
 fn mark_children_used_cols(
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     output_offsets: &[usize],
     left_width: usize,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let offsets = match join_type {
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi => {
             &output_offsets[..output_offsets.len().saturating_sub(1)]
         }
         _ => output_offsets,
@@ -4141,7 +4127,7 @@ fn build_hash_join_from_child_execs(
     right: Box<dyn Executor>,
     ctx: &crate::StmtContext,
 ) -> Result<HashJoinV1Exec<crate::StmtContext>, DriverError> {
-    let is_full_outer_join = join.join_type == LogicalJoinType::FullOuter;
+    let is_full_outer_join = join.join_type == JoinType::FullOuter;
     if is_full_outer_join && join.use_outer_to_build {
         return Err(build_executor_error("full outer join only supports UseOuterToBuild=false"));
     }
@@ -4193,7 +4179,7 @@ fn build_hash_join_from_child_execs(
     // probe rows.
     let outer_joiner = |outer_is_left: bool, conditions: Vec<Expression>| {
         let (join_type, inner_types) =
-            if outer_is_left { (JoinerType::LeftOuter, &rhs_types) } else { (JoinerType::RightOuter, &lhs_types) };
+            if outer_is_left { (JoinType::LeftOuter, &rhs_types) } else { (JoinType::RightOuter, &lhs_types) };
         joiner(join_type, !outer_is_left, &vec![tidb_datatype::Datum::Null; inner_types.len()], conditions, false)
     };
     let joiners = (0..join.concurrency)
@@ -4204,7 +4190,7 @@ fn build_hash_join_from_child_execs(
                     full_join_build_joiner: Some(outer_joiner(left_is_build_side, other_conditions.clone())),
                 }
             } else {
-                let join_type = joiner_type(join.join_type);
+                let join_type = join.join_type;
                 let conditions = other_conditions.clone();
                 ProbeJoiners {
                     joiner: joiner(join_type, inner_is_left, &default_values, conditions, is_null_aware),
@@ -4234,7 +4220,7 @@ fn build_hash_join_from_child_execs(
             memory: ctx.statement_memory(),
             vectorized: ctx.enable_vectorized_expression(),
             concurrency: join.concurrency,
-            join_type: joiner_type(join.join_type),
+            join_type: join.join_type,
             is_null_eq: join.is_null_eq.clone(),
             is_null_aware,
             use_outer_to_build: join.use_outer_to_build,
@@ -4362,7 +4348,7 @@ fn build_hash_join_v2_from_child_execs(
         physical_join_output_offsets(plan, join.join_type, left.schema(), right.schema())?;
     let outer_semi = matches!(
         join.join_type,
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
     );
     let child_output_count = offsets.len() - usize::from(outer_semi);
     // Keep each side's requested order, as Go markChildrenUsedCols does.
@@ -4394,7 +4380,7 @@ fn build_hash_join_v2_from_child_execs(
         meta(ctx, plan, native_schema),
         HashJoinV2Plan {
             concurrency: join.concurrency,
-            join_type: joiner_type(join.join_type),
+            join_type: join.join_type,
             right_as_build_side,
             build_key_indices,
             probe_key_indices,

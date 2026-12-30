@@ -40,7 +40,7 @@ fn physical_apply_is_not_physical_join() {
     let join = PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashJoin::default()));
     assert_eq!(
         join.get_join_type(),
-        Some(tidb_planner_core_base::LogicalJoinType::Inner)
+        Some(tidb_planner_core_base::JoinType::Inner)
     );
 }
 

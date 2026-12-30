@@ -25,7 +25,7 @@
 //! physical nodes; their target is flattened directly.
 
 use tidb_kv::store_type::StoreType;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_physicalop::{FkTriggerNode, PhysicalPlan};
 
@@ -385,7 +385,7 @@ impl<'a> FlatPhysicalPlan<'a> {
                 }
                 PhysicalPlan::MergeJoin(join) => {
                     if label.len() == 2 {
-                        if join.join_type == LogicalJoinType::RightOuter {
+                        if join.join_type == JoinType::RightOuter {
                             label[0] = BuildSide;
                             label[1] = ProbeSide;
                         } else {

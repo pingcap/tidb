@@ -50,13 +50,18 @@ cast    two enums model one thing: a function turns each variant of one into the
         may be converted once.
 enum    two enums, of two crates, of one, or of the client, share three variants
         or more and 60% of those of the larger, whether or not anything turns
-        one into the other: Go has one set of constants. A `struct Kind(u8)` with
+        one into the other: Go has one set of constants. The words of the enum's
+        own name do not count (`SemiJoin` of `JoinType` is `Semi`). A `struct Kind(u8)` with
         its values as constants is an enum here. Two that Go declares
         too are Go's own.
 rows    two functions pair the same texts with the same names (`"buckets" =>
         Buckets`, `Buckets => "BUCKETS"`, `("buckets", Buckets)`): three rows or
         more, and half of those of the smaller. One table, written twice; it
         belongs to the type it names. A table and its inverse are no copies.
+match   three functions or more, none of them a method of the enum, each name 80%
+        of the variants of one enum of eight or more: every caller answers each
+        case by hand, where Go has one function that does and a few results.
+        The size is the number of functions.
 name    more crates define a free function of this name (two words or more)
         than Go packages do: helpers such as `datum_u64`.
 text    more crates contain this message (four words or more, or 40
@@ -119,7 +124,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "cast", "enum", "rows", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "cast", "enum", "rows", "match", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -155,6 +160,8 @@ MIRRORED, MIRROR_FIELDS, MIRROR_SHARE = ("tidb-model", "tidb-ast"), 3, 0.6
 CAST_VARIANTS, CAST_SHARE = 2, 0.6
 # `enum`: the variants shared, and their share of the larger enum's.
 ENUM_VARIANTS, ENUM_SHARE = 3, 0.6
+# `match`: the variants of the enum, the part a function names, and the functions.
+MATCH_VARIANTS, MATCH_SHARE, MATCHES = 8, 0.8, 3
 # `rows`: the rows shared, their share of the smaller table's, and the functions
 # that may hold one row before it says nothing.
 ROWS, ROWS_SHARE, ROW_COMMON = 3, 0.5, 25
@@ -1092,6 +1099,12 @@ def constants(code):
         yield wrappers[name], name, plain(names)
 
 
+def bare(name, named):
+    """The variants without the words of the enum's own name: `SemiJoin` of `JoinType` is `Semi`."""
+    own = "|".join(word.lower() for word in re.findall(r'[A-Z][a-z0-9]{2,}', name))
+    return {re.sub(rf'^(?:{own})+|(?:{own})+$', '', each) or each for each in named} if own else named
+
+
 def alike_enums(declared):
     """(enum, enum, variants shared, place, place) of the enums that model one thing."""
     enums = []
@@ -1099,9 +1112,9 @@ def alike_enums(declared):
         for path, text, code in sources(root):
             for start, name, same in constants(code):
                 if len(same) >= ENUM_VARIANTS:
-                    enums.append((name, f"{path}:{text.count(chr(10), 0, start) + 1}", same))
-    for (one, here, left), (two, there, right) in itertools.combinations(enums, 2):
-        shared = len(left & right)
+                    enums.append((name, f"{path}:{text.count(chr(10), 0, start) + 1}", same, bare(name, same)))
+    for (one, here, left, plain), (two, there, right, simple) in itertools.combinations(enums, 2):
+        shared = max(len(left & right), len(plain & simple))
         if shared >= max(ENUM_VARIANTS, ENUM_SHARE * max(len(left), len(right))) and not (
                 one.lower() in declared and two.lower() in declared and one != two):
             yield one, two, shared, here, there
@@ -1150,6 +1163,30 @@ def pair(one, two, here="", there=""):
     if one == two and here:
         one, two = (f"{name}@{os.path.basename(place.split(':')[0])}" for name, place in ((one, here), (two, there)))
     return " ".join(sorted((one, two)))
+
+
+def matched_everywhere():
+    """(enum, functions, places) of the enums whose cases each caller answers by hand."""
+    for root in (CRATES, CLIENT):
+        enums, hits = collections.defaultdict(list), collections.defaultdict(list)
+        for path, text, code in sources(root):
+            crate = path.split(os.sep)[0]
+            for m in ENUM.finditer(code):
+                if len(named := variants(code, m.end() - 1)) >= MATCH_VARIANTS:
+                    enums[crate].append((m.group(1), f"{path}:{text.count(chr(10), 0, m.start(1)) + 1}", named))
+        impls = {}
+        for path, text, code, start, name, brace, end in functions_of(root):
+            crate = path.split(os.sep)[0]
+            if path not in impls:
+                impls[path] = list(blocks(code))
+            owner = next((owner for first, last, owner, _ in impls[path] if first < start < last), "")
+            said = set(re.findall(r'\b[A-Z]\w*', code[brace:end]))
+            for enum, declared, named in enums[crate]:
+                if owner != enum and enum in said and len(named & said) >= MATCH_SHARE * len(named):
+                    hits[f"{crate}::{enum}", declared].append(f"{path}:{text.count(chr(10), 0, start) + 1}")
+        for (enum, declared), places in hits.items():
+            if len(places) >= MATCHES:
+                yield enum, len(places), " ".join([declared, *places])
 
 
 def copies(tree):
@@ -1273,6 +1310,8 @@ def copies(tree):
         keys = pair(one, two), pair(one, two, here, there)
         if not any((kind, key) in found for kind in KINDS for key in keys):
             found["rows", keys[1]] = size, f"{here} {there}"
+    for enum, size, places in matched_everywhere():
+        found["match", enum] = size, places
 
     # A piece of two functions of one crate.
     for (left, right), size in shared_runs(functions, PART_RUN, PART_NAMES).items():
@@ -1323,7 +1362,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "cast", "enum", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
+        if kind not in ("type", "mirror", "cast", "enum", "match", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

@@ -850,10 +850,10 @@ impl LogicalPlan {
             | Self::Aggregation(_) => child(0),
             Self::MaxOneRow(_) => true,
             Self::Join(join) => match join.join_type {
-                tidb_planner_core_base::LogicalJoinType::Semi
-                | tidb_planner_core_base::LogicalJoinType::AntiSemi
-                | tidb_planner_core_base::LogicalJoinType::LeftOuterSemi
-                | tidb_planner_core_base::LogicalJoinType::AntiLeftOuterSemi => child(0),
+                tidb_planner_core_base::JoinType::Semi
+                | tidb_planner_core_base::JoinType::AntiSemi
+                | tidb_planner_core_base::JoinType::LeftOuterSemi
+                | tidb_planner_core_base::JoinType::AntiLeftOuterSemi => child(0),
                 _ => child(0) && child(1),
             },
             _ => false,
@@ -1137,9 +1137,9 @@ impl LogicalPlan {
                 if left_keys.len() > 1
                     && matches!(
                         op.join_type,
-                        tidb_planner_core_base::LogicalJoinType::Inner
-                            | tidb_planner_core_base::LogicalJoinType::LeftOuter
-                            | tidb_planner_core_base::LogicalJoinType::RightOuter
+                        tidb_planner_core_base::JoinType::Inner
+                            | tidb_planner_core_base::JoinType::LeftOuter
+                            | tidb_planner_core_base::JoinType::RightOuter
                     )
                 {
                     left_keys.sort_by_key(|column| column.unique_id);
@@ -1151,12 +1151,12 @@ impl LogicalPlan {
                 // (`p.Children()[0].Schema()` / `p.Children()[1].Schema()`);
                 // only the schema itself may be absent.
                 let outer_schema = match op.join_type {
-                    tidb_planner_core_base::LogicalJoinType::LeftOuter
-                    | tidb_planner_core_base::LogicalJoinType::LeftOuterSemi
-                    | tidb_planner_core_base::LogicalJoinType::AntiLeftOuterSemi => {
+                    tidb_planner_core_base::JoinType::LeftOuter
+                    | tidb_planner_core_base::JoinType::LeftOuterSemi
+                    | tidb_planner_core_base::JoinType::AntiLeftOuterSemi => {
                         self.children()[0].schema()
                     }
-                    tidb_planner_core_base::LogicalJoinType::RightOuter => {
+                    tidb_planner_core_base::JoinType::RightOuter => {
                         self.children()[1].schema()
                     }
                     _ => None,

@@ -292,11 +292,11 @@ fn check_cartesian_product(plan: &LogicalPlan) -> Result<(), PlanError> {
 
 /// Go `existsCartesianProduct`.
 fn exists_cartesian_product(plan: &LogicalPlan) -> bool {
-    use tidb_planner_core_base::LogicalJoinType;
+    use tidb_planner_core_base::JoinType;
     match plan {
         LogicalPlan::Join(join) if join.equal_conditions.is_empty() => matches!(
             join.join_type,
-            LogicalJoinType::Inner | LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter
+            JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter
         ),
         _ => plan.children().iter().any(exists_cartesian_product),
     }

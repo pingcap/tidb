@@ -40,8 +40,6 @@
 //! * `tidb_chunk`: the real `chunk.Chunk`/`chunk.Column`, including
 //!   `AppendCellFromRawData`, `AppendCellNTimes`, the `Reserve` pre-sizing
 //!   deltas, and `CopySelectedRows*`.
-//! * `crate::joiner::JoinType`: Go `plannerbase.JoinType`. The
-//!   per-join-type match/miss semantics live there and are not re-derived.
 //!
 //! ## Worker ownership
 //!
@@ -63,7 +61,7 @@
 
 use std::collections::HashMap;
 
-use crate::joiner::JoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_util::{copy_selected_rows, copy_selected_rows_with_row_id_func};
 use tidb_chunk::column::Column;
@@ -1852,19 +1850,19 @@ pub fn new_join_probe(
     right_as_build_side: bool,
 ) -> BaseJoinProbe {
     match join_type {
-        JoinType::SemiJoin => assert!(ctx.r_used.is_empty(), "len(base.rUsed) != 0 for semi join"),
-        JoinType::AntiSemiJoin => assert!(
+        JoinType::Semi => assert!(ctx.r_used.is_empty(), "len(base.rUsed) != 0 for semi join"),
+        JoinType::AntiSemi => assert!(
             ctx.r_used.is_empty(),
             "len(base.rUsed) != 0 for anti semi join"
         ),
-        JoinType::LeftOuterSemiJoin => {
+        JoinType::LeftOuterSemi => {
             assert!(
                 ctx.r_used.is_empty(),
                 "len(base.rUsed) != 0 for left outer semi join"
             );
             assert!(right_as_build_side, "unsupported join type");
         }
-        JoinType::AntiLeftOuterSemiJoin => {
+        JoinType::AntiLeftOuterSemi => {
             assert!(
                 ctx.r_used.is_empty(),
                 "len(base.rUsed) != 0 for left outer anti semi join"

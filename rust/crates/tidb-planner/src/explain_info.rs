@@ -38,7 +38,7 @@ use tidb_expression_aggregation::{AggFuncDesc, ByItems};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_core_access::AccessObject;
-use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType};
 use tidb_planner_core_operator_physicalop::runtime_filter::RuntimeFilter;
 use tidb_planner_core_operator_physicalop::{
@@ -381,12 +381,12 @@ impl OperatorExplainer<'_> {
     /// Go `explainJoinLeftSide`.
     fn explain_join_left_side(
         &self,
-        join_type: LogicalJoinType,
+        join_type: JoinType,
         left_side: Option<&PhysicalPlan>,
         normalized: bool,
         out: &mut String,
     ) {
-        if let Some(left_side) = left_side.filter(|_| join_type != LogicalJoinType::Inner) {
+        if let Some(left_side) = left_side.filter(|_| join_type != JoinType::Inner) {
             out.push_str(", left side:");
             self.push_explain_id(left_side, normalized, out);
         }
@@ -1146,7 +1146,7 @@ mod tests {
         let index_join = PhysicalPlan::IndexJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexJoin {
             base: index_base,
             inner_child_idx: 1,
-            join_type: tidb_planner_core_base::LogicalJoinType::Inner,
+            join_type: tidb_planner_core_base::JoinType::Inner,
             ..Default::default()
         }));
 
@@ -1183,7 +1183,7 @@ mod tests {
     #[test]
     fn merge_join_lists_keys_and_unbracketed_conditions_like_go() {
         let mut merge = tidb_planner_core_operator_physicalop::PhysicalMergeJoin::default();
-        merge.join_type = tidb_planner_core_base::LogicalJoinType::Inner;
+        merge.join_type = tidb_planner_core_base::JoinType::Inner;
         merge.left_join_keys = vec![column(1), column(2)];
         merge.right_join_keys = vec![column(3), column(4)];
         // Go sorts the rendered conditions; `eq` precedes `gt` here.
@@ -1209,7 +1209,7 @@ mod tests {
         };
 
         let mut outer = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        outer.join_type = tidb_planner_core_base::LogicalJoinType::LeftOuterSemi;
+        outer.join_type = tidb_planner_core_base::JoinType::LeftOuterSemi;
         outer.equal_conditions = vec![equal("eq", 1, 2)];
         outer.base.set_children(vec![child()]);
         let info = explain_info(
@@ -1225,7 +1225,7 @@ mod tests {
 
         // Go's `explainJoinLeftSide` writes nothing for an INNER join.
         let mut inner = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        inner.join_type = tidb_planner_core_base::LogicalJoinType::Inner;
+        inner.join_type = tidb_planner_core_base::JoinType::Inner;
         inner.equal_conditions = vec![equal("eq", 1, 2)];
         inner.base.set_children(vec![child()]);
         let info = explain_info(
@@ -1241,7 +1241,7 @@ mod tests {
     #[test]
     fn hash_join_without_equality_explains_as_cartesian() {
         let mut join = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        join.join_type = tidb_planner_core_base::LogicalJoinType::Inner;
+        join.join_type = tidb_planner_core_base::JoinType::Inner;
         assert_eq!(
             explain_info(
                 &PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(join)),
@@ -1254,7 +1254,7 @@ mod tests {
     #[test]
     fn a_null_safe_join_key_explains_as_nulleq() {
         let mut join = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        join.join_type = tidb_planner_core_base::LogicalJoinType::Semi;
+        join.join_type = tidb_planner_core_base::JoinType::Semi;
         join.equal_conditions = vec![equal("nulleq", 1, 3), equal("eq", 2, 4)];
         join.base.set_children(vec![PhysicalPlan::HashJoin(
             tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin::default()),
