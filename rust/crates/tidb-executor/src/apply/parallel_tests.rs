@@ -24,11 +24,11 @@ use tidb_expr::column::{Column, CorrelatedColumn};
 
 // One-chunk outer fixture; production no longer composes serial lanes.
 struct WorkerOuter {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     feed: Arc<Mutex<(Option<Chunk>, bool)>>,
 }
 impl WorkerOuter {
-    fn new(meta: ExecutorMeta, feed: Arc<Mutex<(Option<Chunk>, bool)>>) -> Self {
+    fn new(meta: BaseExecutorV2, feed: Arc<Mutex<(Option<Chunk>, bool)>>) -> Self {
         Self { meta, feed }
     }
 }
@@ -47,7 +47,7 @@ impl Executor for WorkerOuter {
         lock(&self.feed).0 = None;
         Ok(())
     }
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -77,7 +77,7 @@ impl Gate {
     }
 }
 struct Inner {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     correlation: CorrelatedColumn,
     emitted: usize,
     rows: usize,
@@ -124,7 +124,7 @@ impl Executor for Inner {
         self.closes.fetch_add(1, SeqCst);
         Ok(())
     }
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
     fn init_cap(&self) -> usize {
@@ -148,7 +148,7 @@ fn fixture(
     let ty = FieldType::new(FieldTypeCode::LongLong);
     let column = Column::new(1, ty.clone());
     let schema = Schema::new(vec![column.clone()]);
-    let outer_meta = ExecutorMeta::new(schema.clone(), 1, 1, 4);
+    let outer_meta = BaseExecutorV2::new(schema.clone(), 1, 1, 4);
     let mut input = outer_meta.new_chunk();
     for n in [1, 2, 3, 4] {
         input.append_datum(0, &Datum::Int(n));
@@ -160,7 +160,7 @@ fn fixture(
     let context = StmtContext::for_query()
         .with_vars(|vars| vars.apply_cache_capacity = 4096)
         .with_coprocessor_worker_scope();
-    let output_meta = ExecutorMeta::new(
+    let output_meta = BaseExecutorV2::new(
         Schema::new(vec![column.clone(), Column::new(2, ty.clone())]),
         2,
         1,
@@ -172,7 +172,7 @@ fn fixture(
     for _ in 0..4 {
         let correlation = CorrelatedColumn::new(column.clone());
         let inner = Inner {
-            meta: ExecutorMeta::new(schema.clone(), 3, 1, 1),
+            meta: BaseExecutorV2::new(schema.clone(), 3, 1, 1),
             correlation: correlation.clone(),
             emitted: 0,
             rows: inner_rows,
@@ -293,7 +293,7 @@ fn native_parallel_apply_early_close_joins_full_output_queues_and_reopens() {
         let feed = Arc::new(Mutex::new((Some(input), false)));
         let schema = executor.outer_exec.as_ref().unwrap().schema().clone();
         executor.outer_exec = Some(Box::new(WorkerOuter::new(
-            ExecutorMeta::new(schema.clone(), 1, 1, 4),
+            BaseExecutorV2::new(schema.clone(), 1, 1, 4),
             feed,
         )));
         executor.open().unwrap();

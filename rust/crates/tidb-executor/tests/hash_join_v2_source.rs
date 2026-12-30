@@ -43,7 +43,7 @@ use tidb_executor_join::row_table_builder::{get_partition_mask_offset, BuildCont
 use tidb_planner_core_base::JoinType;
 use tidb_executor::StatementMemory;
 use tidb_executor_internal_exec::Executor;
-use tidb_executor_internal_exec::ExecutorMeta;
+use tidb_executor_internal_exec::BaseExecutorV2;
 use tidb_driver_error::ExecError;
 use tidb_vardef::OomAction;
 
@@ -64,7 +64,7 @@ struct ProbeSourceObservations {
 }
 
 struct BuildSource {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     chunks: std::collections::VecDeque<Chunk>,
     owner: std::thread::ThreadId,
     allocations: std::cell::Cell<usize>,
@@ -97,7 +97,7 @@ impl BuildSource {
             FieldType::new(FieldTypeCode::LongLong),
         )]);
         Self {
-            meta: ExecutorMeta::new(schema, 1, 32, 1024),
+            meta: BaseExecutorV2::new(schema, 1, 32, 1024),
             chunks: chunks.into(),
             owner: std::thread::current().id(),
             allocations: std::cell::Cell::new(0),
@@ -188,7 +188,7 @@ impl Executor for BuildSource {
         }
         Ok(())
     }
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
     fn new_chunk(&self) -> Chunk {
@@ -506,7 +506,7 @@ fn native_hash_join_recursive_restore_source() {
                             })
                             .collect();
                         let mut source = BuildSource::new(chunks);
-                        source.meta = ExecutorMeta::new(
+                        source.meta = BaseExecutorV2::new(
                             Schema::new(
                                 fields
                                     .iter()
@@ -529,7 +529,7 @@ fn native_hash_join_recursive_restore_source() {
                     };
                     let make = |memory: StatementMemory| {
                         HashJoinV2Exec::new(
-                            ExecutorMeta::new(
+                            BaseExecutorV2::new(
                                 Schema::new(
                                     (0..width)
                                         .map(|index| Column::new(index, int.clone()))
@@ -1660,7 +1660,7 @@ fn one_int_join(
     let int = FieldType::new(FieldTypeCode::LongLong);
     let columns = (0..2).map(|index| tidb_expr::column::Column::new(index, int.clone())).collect();
     HashJoinV2Exec::new(
-        ExecutorMeta::new(tidb_expr::schema::Schema::new(columns), 9, 3, 3),
+        BaseExecutorV2::new(tidb_expr::schema::Schema::new(columns), 9, 3, 3),
         HashJoinV2Plan {
             concurrency,
             join_type,
@@ -2412,7 +2412,7 @@ fn native_hash_join_executor_lifecycle_source() {
                         JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter
                     );
                     let width = if semi && !outer_semi { 1 } else { 2 };
-                    let meta = ExecutorMeta::new(
+                    let meta = BaseExecutorV2::new(
                         Schema::new(
                             (0..width)
                                 .map(|index| Column::new(index, int.clone()))
@@ -3438,7 +3438,7 @@ use tidb_charset::Collation;
                 use tidb_executor_join::hash_join_v2::{HashJoinV2Exec, HashJoinV2Plan};
                 let source = || {
                     let mut source = BuildSource::new(vec![input.clone()]);
-                    source.meta = ExecutorMeta::new(
+                    source.meta = BaseExecutorV2::new(
                         tidb_expr::schema::Schema::new(
                             fields
                                 .iter()
@@ -3471,7 +3471,7 @@ use tidb_charset::Collation;
                     other_condition: vec![],
                     vectorized: true,
                 };
-                let output_meta = ExecutorMeta::new(
+                let output_meta = BaseExecutorV2::new(
                     tidb_expr::schema::Schema::new(
                         (0..2)
                             .map(|index| tidb_expr::column::Column::new(index, fields[id].clone()))

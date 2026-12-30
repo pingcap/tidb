@@ -20,7 +20,7 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_driver_error::ExecError;
 use tidb_executor_aggfuncs::agg_func::AggFunc;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
@@ -50,7 +50,7 @@ pub struct WindowPlan {
 /// Go `BuildOrdered`: the executor for a window plan whose child already
 /// provides the required partition/order property.
 pub fn build_ordered<C: Columns + Send + 'static>(
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     ctx: C,
     v: WindowPlan,
     child_exec: Box<dyn Executor>,
@@ -78,7 +78,7 @@ pub struct WindowTrackers {
 
 /// Go `executorBuilder.buildWindow`.
 pub fn build<C: Columns + Send + 'static>(
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     ctx: C,
     v: WindowPlan,
     child_exec: Box<dyn Executor>,
@@ -98,7 +98,7 @@ enum Built<C: Columns> {
 }
 
 fn build_window<C: Columns + Send + 'static>(
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     ctx: C,
     v: WindowPlan,
     child_exec: Box<dyn Executor>,

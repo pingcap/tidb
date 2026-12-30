@@ -28,7 +28,7 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::{PhysicalIndexLookUpReader, PhysicalPlan, PushedDownLimit};
@@ -104,7 +104,7 @@ struct Shared {
     mem_tracker: Arc<tidb_memory::Tracker>,
     /// The table reader a task builds: its shape, which `TryNewCacheChunk`
     /// allocates by.
-    table_reader_meta: ExecutorMeta,
+    table_reader_meta: BaseExecutorV2,
     /// Go `e.stats` (`initRuntimeStats`), when the statement collects them.
     stats: Option<crate::index_lookup_stats::IndexLookUpStatsHandle>,
     /// Go `index`.
@@ -267,7 +267,7 @@ impl LookupTaskSender {
 
 /// Go `IndexLookUpExecutor`.
 pub struct IndexLookUpExecutor {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     shared: Arc<Shared>,
     /// Go `idxPlans`.
     index_plans: Vec<PhysicalPlan>,
@@ -386,7 +386,7 @@ impl IndexLookUpExecutor {
     /// # Errors
     /// A reader without its scans, or a store without a client.
     pub(crate) fn build_no_range_index_look_up_reader(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         v: &PhysicalIndexLookUpReader,
@@ -480,7 +480,7 @@ impl IndexLookUpExecutor {
             index_scan_plan_id: index_plans[0].id() as isize,
             mem_tracker: ctx.statement_memory().operator_tracker(meta.id()),
             // Go `BuildNewBaseExecutorV2(..., e.Schema(), e.getTableRootPlanID())`.
-            table_reader_meta: ExecutorMeta::new(
+            table_reader_meta: BaseExecutorV2::new(
                 meta.schema().clone(),
                 table_plans.last().map_or(meta.id(), |plan| i64::from(plan.id())),
                 meta.init_cap(),
@@ -1069,7 +1069,7 @@ fn calculate_batch_size(est_rows: usize, init_batch_size: usize, max_batch_size:
 /// Go `indexWorker`.
 struct IndexWorker {
     shared: Arc<Shared>,
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     statement: tidb_distsql::remote_scan::PushdownStatementContext,
     dag: tidb_proto::tipb::DagRequest,
     kv_ranges: Vec<Vec<tidb_kv::KeyRange>>,
@@ -1234,7 +1234,7 @@ impl IndexWorker {
     }
 
     /// The executor shape of one index result's rows.
-    fn index_meta(&self) -> ExecutorMeta {
+    fn index_meta(&self) -> BaseExecutorV2 {
         let columns = self
             .index_types
             .iter()
@@ -1245,7 +1245,7 @@ impl IndexWorker {
                 column
             })
             .collect();
-        ExecutorMeta::new(Schema::new(columns), self.meta.id(), self.meta.max_chunk_size(), self.meta.max_chunk_size())
+        BaseExecutorV2::new(Schema::new(columns), self.meta.id(), self.meta.max_chunk_size(), self.meta.max_chunk_size())
     }
 
     /// Go `buildIndexSelectResultForRange`.
@@ -2096,12 +2096,12 @@ fn with_reporter(
 
 /// One index select result as an executor, which the merge reads.
 struct SelectResultExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     result: tidb_distsql::select_response::SelectResponseIter,
 }
 
 impl SelectResultExec {
-    fn new(meta: ExecutorMeta, result: tidb_distsql::select_response::SelectResponseIter) -> Self {
+    fn new(meta: BaseExecutorV2, result: tidb_distsql::select_response::SelectResponseIter) -> Self {
         Self { meta, result }
     }
 }
@@ -2129,7 +2129,7 @@ impl Executor for SelectResultExec {
             .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -2226,7 +2226,7 @@ impl Executor for IndexLookUpExecutor {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

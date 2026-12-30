@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `pkg/executor/internal/exec`: the [`Executor`] trait and the [`ExecutorMeta`]
+//! `pkg/executor/internal/exec`: the [`Executor`] trait and the [`BaseExecutorV2`]
 //! shared base state.
 
 // Every test binary runs on jemalloc, as the server binary does.
@@ -55,10 +55,10 @@ pub trait Executor: Send {
     /// Go `Close`: release resources.
     fn close(&mut self) -> Result<(), ExecError>;
 
-    /// Go's embedded `BaseExecutor`: the schema, result types and chunk
+    /// Go's embedded `BaseExecutorV2`: the schema, result types and chunk
     /// sizes the methods below answer with. A wrapper with no Go executor of
     /// its own hands out the one of the executor it wraps.
-    fn base(&self) -> &ExecutorMeta;
+    fn base(&self) -> &BaseExecutorV2;
 
     /// Go `Schema`: the operator's output schema.
     fn schema(&self) -> &Schema {
@@ -215,15 +215,12 @@ impl RowCount {
     }
 }
 
-/// Go `exec.executorMeta`: the schema/id/children/result-type base state shared
-/// by every operator (Go embeds it via `BaseExecutorV2`).
-///
-/// The chunk-sizing fields (`init_cap`, `max_chunk_size`) and the
-/// `AllocPool` come from Go's `executorChunkAllocator`; runtime stats attach
-/// at the physical-builder boundary, while killer and RU-tracking helpers
-/// remain deferred.
+/// Go `exec.BaseExecutorV2`: the base state every operator embeds, its
+/// `executorMeta` (schema, result types, id) and `executorChunkAllocator`
+/// (chunk sizes, `AllocPool`). Runtime stats attach where the physical
+/// builder wraps the operator; the killer is checked there too.
 #[derive(Clone)]
-pub struct ExecutorMeta {
+pub struct BaseExecutorV2 {
     schema: Arc<Schema>,
     /// Shared with the plan whose schema it was derived from (no copy per
     /// execution of a cached plan).
@@ -237,9 +234,9 @@ pub struct ExecutorMeta {
     alloc_pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
 }
 
-impl std::fmt::Debug for ExecutorMeta {
+impl std::fmt::Debug for BaseExecutorV2 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExecutorMeta")
+        f.debug_struct("BaseExecutorV2")
             .field("schema", &self.schema)
             .field("ret_field_types", &self.ret_field_types)
             .field("id", &self.id)
@@ -250,7 +247,7 @@ impl std::fmt::Debug for ExecutorMeta {
     }
 }
 
-impl ExecutorMeta {
+impl BaseExecutorV2 {
     /// Go `newExecutorMeta` (+ the chunk-allocator sizing): derives the result
     /// field types from the schema's columns.
     ///
@@ -275,7 +272,7 @@ impl ExecutorMeta {
                 )
             })
             .collect();
-        ExecutorMeta {
+        BaseExecutorV2 {
             schema,
             ret_field_types,
             id,
@@ -296,7 +293,7 @@ impl ExecutorMeta {
         max_chunk_size: usize,
     ) -> Self {
         debug_assert_eq!(schema.columns.len(), ret_field_types.len());
-        ExecutorMeta { schema, ret_field_types, id, init_cap, max_chunk_size, alloc_pool: None }
+        BaseExecutorV2 { schema, ret_field_types, id, init_cap, max_chunk_size, alloc_pool: None }
     }
 
     /// Go `newExecutorChunkAllocator`'s `AllocPool: vars.GetChunkAllocator()`.
@@ -412,7 +409,7 @@ mod chunk_allocator_failpoint_tests {
     /// executor's chunk sizing.
     #[test]
     fn chunk_size_failpoints_override_the_executor_sizes() {
-        let meta = ExecutorMeta::new(Schema::default(), 1, 32, 1024);
+        let meta = BaseExecutorV2::new(Schema::default(), 1, 32, 1024);
         assert_eq!((meta.init_cap(), meta.max_chunk_size()), (32, 1024));
         let _init_cap = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/exec/initCap", "return(2)");
         let _max_chunk_size =

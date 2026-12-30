@@ -31,7 +31,7 @@ mod tests {
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{Datum, FieldType};
     use tidb_driver_error::ExecError;
-    use tidb_executor_internal_exec::{Executor, ExecutorMeta, RowCount};
+    use tidb_executor_internal_exec::{Executor, BaseExecutorV2, RowCount};
     use tidb_expr::schema::Schema;
     use tidb_variable::mem_quota::StatementMemory;
     use tidb_planner_core_base::JoinType;
@@ -57,7 +57,7 @@ mod tests {
     }
 
     struct Rows {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         rows: Vec<Vec<Datum>>,
         cursor: usize,
         selection: Option<Vec<usize>>,
@@ -70,7 +70,7 @@ mod tests {
             let width = rows.first().map_or(1, Vec::len);
             assert!(rows.iter().all(|row| row.len() == width));
             Self {
-                meta: ExecutorMeta::new(schema_of(width), 0, 8, 8),
+                meta: BaseExecutorV2::new(schema_of(width), 0, 8, 8),
                 rows,
                 cursor: 0,
                 selection: None,
@@ -117,7 +117,7 @@ mod tests {
             Ok(())
         }
 
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -145,7 +145,7 @@ mod tests {
         inner.fail_open = true;
         let closes = inner.closes.clone();
         let mut apply = NestedLoopApplyExec::new(
-            ExecutorMeta::new(schema_of(2), 1, 2, 8),
+            BaseExecutorV2::new(schema_of(2), 1, 2, 8),
             Box::new(Rows::ints(vec![1])),
             Box::new(inner),
             vec![],
@@ -224,7 +224,7 @@ mod tests {
                 inner.selection = outer.selection.clone();
             }
             let mut apply = NestedLoopApplyExec::new(
-                ExecutorMeta::new(schema_of(2), 1, 2, 8),
+                BaseExecutorV2::new(schema_of(2), 1, 2, 8),
                 Box::new(outer),
                 Box::new(inner),
                 vec![child_filter.clone()],
@@ -307,7 +307,7 @@ mod tests {
                 },
             );
             let mut apply = NestedLoopApplyExec::new(
-                ExecutorMeta::new(schema_of(2), 1, 2, 8),
+                BaseExecutorV2::new(schema_of(2), 1, 2, 8),
                 Box::new(Rows::ints(vec![7])),
                 Box::new(Rows::ints((1..=6).collect())),
                 vec![],
@@ -354,7 +354,7 @@ mod tests {
             },
         );
         NestedLoopApplyExec::new(
-            ExecutorMeta::new(schema_of(2), 1, 2, 2),
+            BaseExecutorV2::new(schema_of(2), 1, 2, 2),
             Box::new(Rows::ints(vec![1, 1, 1])),
             Box::new(Rows::ints((1..=6).collect())),
             vec![],

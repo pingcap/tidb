@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_executor::expand::ExpandExec;
 use tidb_executor::projection::ProjectionExec;
 use tidb_executor::table_dual::TableDualExec;
@@ -33,10 +33,10 @@ fn constant(value: Datum) -> Expression {
 
 #[test]
 fn cached_child_chunk_is_evaluated_once_per_expand_level() {
-    let dual = TableDualExec::new(ExecutorMeta::new(Schema::new(vec![]), 1, 1, 1024), 1);
+    let dual = TableDualExec::new(BaseExecutorV2::new(Schema::new(vec![]), 1, 1, 1024), 1);
     let input_column = Column::new(10, long());
     let child = ProjectionExec::new(
-        ExecutorMeta::new(Schema::new(vec![input_column.clone()]), 2, 1, 1024),
+        BaseExecutorV2::new(Schema::new(vec![input_column.clone()]), 2, 1, 1024),
         vec![constant(Datum::Int(7))],
         Box::new(dual),
         NoColumns,
@@ -46,7 +46,7 @@ fn cached_child_chunk_is_evaluated_once_per_expand_level() {
     direct.index = 0;
     let output_schema = Schema::new(vec![Column::new(20, long())]);
     let mut expand = ExpandExec::new(
-        ExecutorMeta::new(output_schema, 3, 1, 1024),
+        BaseExecutorV2::new(output_schema, 3, 1, 1024),
         vec![
             vec![Expression::Column(direct)],
             vec![constant(Datum::Null)],

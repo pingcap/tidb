@@ -14,7 +14,7 @@
 
 //! Serial Go ExpandExec: evaluate every grouping level over one cached chunk.
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use crate::StatementMemory;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use tidb_memory::Tracker;
 
 /// Projects a cached input batch once per grouping level before advancing.
 pub struct ExpandExec<C: Columns> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     levels: Vec<EvaluatorSuite>,
     child: Box<dyn Executor>,
     ctx: C,
@@ -40,7 +40,7 @@ pub struct ExpandExec<C: Columns> {
 impl<C: Columns> ExpandExec<C> {
     /// Builds the level evaluators without swapping columns out of their input.
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         levels: Vec<Vec<Expression>>,
         child: Box<dyn Executor>,
         ctx: C,
@@ -113,7 +113,7 @@ impl<C: Columns + Send> Executor for ExpandExec<C> {
         self.tracker.replace_bytes_used(0)?;
         self.child.close()
     }
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -137,11 +137,11 @@ mod tests {
         for rows in [0, 1] {
             let ctx = crate::StmtContext::for_query();
             let child = crate::table_dual::TableDualExec::new(
-                ExecutorMeta::new(Schema::new(vec![]), 1, 2, 2),
+                BaseExecutorV2::new(Schema::new(vec![]), 1, 2, 2),
                 rows,
             );
             let mut expand = ExpandExec::new(
-                ExecutorMeta::new(Schema::new(vec![]), 2, 2, 2),
+                BaseExecutorV2::new(Schema::new(vec![]), 2, 2, 2),
                 vec![vec![], vec![]],
                 Box::new(child),
                 ctx.clone(),
@@ -164,11 +164,11 @@ mod tests {
         let schema = Schema::new(vec![Column::new(1, ty.clone())]);
         let ctx = crate::StmtContext::for_query().with_mem_quota(1, crate::OomAction::Cancel);
         let source = Batches {
-            meta: ExecutorMeta::new(schema.clone(), 1, 2, 2),
+            meta: BaseExecutorV2::new(schema.clone(), 1, 2, 2),
             batch: 0,
         };
         let mut expand = ExpandExec::new(
-            ExecutorMeta::new(schema, 2, 2, 2),
+            BaseExecutorV2::new(schema, 2, 2, 2),
             vec![vec![Expression::Constant(Constant::new(Datum::Null, ty))]],
             Box::new(source),
             ctx.clone(),
@@ -185,7 +185,7 @@ mod tests {
     }
 
     struct Batches {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         batch: i64,
     }
     impl Executor for Batches {
@@ -205,7 +205,7 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
         fn init_cap(&self) -> usize {
@@ -223,12 +223,12 @@ mod tests {
         column.index = 0;
         let schema = Schema::new(vec![column.clone()]);
         let source = Batches {
-            meta: ExecutorMeta::new(schema.clone(), 1, 2, 2),
+            meta: BaseExecutorV2::new(schema.clone(), 1, 2, 2),
             batch: 0,
         };
         let ctx = crate::StmtContext::for_query();
         let mut expand = ExpandExec::new(
-            ExecutorMeta::new(schema, 2, 2, 2),
+            BaseExecutorV2::new(schema, 2, 2, 2),
             vec![
                 vec![Expression::Constant(Constant::new(Datum::Null, ty.clone()))],
                 vec![Expression::Column(column)],

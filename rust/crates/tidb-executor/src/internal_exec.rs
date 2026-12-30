@@ -17,7 +17,7 @@
 //! trace region. It needs the statement context, so it lives beside the
 //! executors and not in `tidb-executor-internal-exec`.
 
-use tidb_executor_internal_exec::ExecutorMeta;
+use tidb_executor_internal_exec::BaseExecutorV2;
 use std::sync::Arc;
 use std::time::Duration;
 use tidb_goruntime::time::Instant;
@@ -271,7 +271,7 @@ impl Executor for SqlKillerCheckExec {
         result
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         self.child.base()
     }
 

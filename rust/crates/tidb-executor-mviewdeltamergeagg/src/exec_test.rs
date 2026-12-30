@@ -21,7 +21,7 @@ use std::time::Duration;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, MyDecimal};
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -32,7 +32,7 @@ use crate::merge::error_text;
 
 /// Go `mockSource`: hands out its chunks, then nothing.
 struct MockSource {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     chunks: Vec<Chunk>,
     idx: usize,
 }
@@ -40,7 +40,7 @@ struct MockSource {
 /// Go `newMockSource`.
 fn new_mock_source(fts: &[FieldType], chks: Vec<Chunk>) -> Box<dyn Executor> {
     let cols = fts.iter().enumerate().map(|(i, ft)| tidb_expr::column::Column::new(i as i64 + 1, ft.clone())).collect();
-    Box::new(MockSource { meta: ExecutorMeta::new(Schema::new(cols), 0, 32, 1024), chunks: chks, idx: 0 })
+    Box::new(MockSource { meta: BaseExecutorV2::new(Schema::new(cols), 0, 32, 1024), chunks: chks, idx: 0 })
 }
 
 impl Executor for MockSource {
@@ -63,7 +63,7 @@ impl Executor for MockSource {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -940,14 +940,14 @@ use crate::recompute::{
 /// An executor over fixed rows of int64 cells (`None` = NULL), one batch
 /// per `Next` call after `Open`; Go's mock recompute executors' shape.
 struct RowsExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     rows: Vec<Vec<Option<i64>>>,
     idx: usize,
 }
 
 fn rows_exec(col_cnt: usize, rows: Vec<Vec<Option<i64>>>) -> RowsExec {
     let cols = (0..col_cnt).map(|i| tidb_expr::column::Column::new(i as i64 + 1, ft(FieldTypeCode::LongLong))).collect();
-    RowsExec { meta: ExecutorMeta::new(Schema::new(cols), 0, 32, 1024), rows, idx: 0 }
+    RowsExec { meta: BaseExecutorV2::new(Schema::new(cols), 0, 32, 1024), rows, idx: 0 }
 }
 
 impl Executor for RowsExec {
@@ -974,7 +974,7 @@ impl Executor for RowsExec {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -1013,7 +1013,7 @@ impl Executor for MockSingleRowRecomputeExec {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         self.inner.base()
     }
 }
@@ -1051,7 +1051,7 @@ impl MinMaxBatchExecBuilder for MockBatchRecomputeBuilder {
         let mut exec = rows_exec(2, rows);
         if !self.ret_tp.is_empty() {
             let cols = self.ret_tp.iter().enumerate().map(|(i, tp)| tidb_expr::column::Column::new(i as i64 + 1, tp.clone())).collect();
-            exec.meta = ExecutorMeta::new(Schema::new(cols), 0, 32, 1024);
+            exec.meta = BaseExecutorV2::new(Schema::new(cols), 0, 32, 1024);
         }
         Ok(Box::new(exec))
     }

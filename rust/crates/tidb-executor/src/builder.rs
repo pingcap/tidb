@@ -30,7 +30,7 @@ use tidb_executor_join::index_lookup::LookupProbeBound;
 use crate::apply::NestedLoopApplyExec;
 use tidb_executor_internal_exec::index_usage_reporter::CopIndexUsageExec;
 use tidb_executor_internal_exec::Executor;
-use tidb_executor_internal_exec::ExecutorMeta;
+use tidb_executor_internal_exec::BaseExecutorV2;
 use tidb_executor_join::hash_join_v2::HashJoinV2Exec;
 use tidb_executor_join::hash_join_v2::HashJoinV2Plan;
 use crate::index_merge_reader::IndexMergeReaderExecutor;
@@ -629,7 +629,7 @@ impl<'a> ExecutorBuilder<'a> {
         let max_chunk_size = ctx.executor_chunk_sizes().1;
         let init_cap = limit.count.min(max_chunk_size as u64) as usize;
         let executor = LimitExec::new(
-            ExecutorMeta::new_shared(
+            BaseExecutorV2::new_shared(
                 schema,
                 i64::from(plan.base().base.id()),
                 init_cap,
@@ -920,7 +920,7 @@ impl<'a> ExecutorBuilder<'a> {
     ) -> Result<Box<dyn Executor>, DriverError> {
         let ctx = self.ctx;
         Ok(Box::new(TableDualExec::new(
-            ExecutorMeta::new(
+            BaseExecutorV2::new(
                 plan.base()
                     .base
                     .schema()
@@ -1355,7 +1355,7 @@ impl<'a> ExecutorBuilder<'a> {
         let child = self.build(only_child(plan)?)?;
         // Go `buildMaxOneRow`: `SetInitCap(2)`, `SetMaxChunkSize(2)` over
         // `newBaseExecutor`, whose `AllocPool` is the session's.
-        let executor_meta = ExecutorMeta::new(plan_schema_owned(plan)?, i64::from(plan.base().base.id()), 2, 2)
+        let executor_meta = BaseExecutorV2::new(plan_schema_owned(plan)?, i64::from(plan.base().base.id()), 2, 2)
             .with_alloc_pool(ctx.get_chunk_allocator());
         Ok(Box::new(crate::max_one_row::MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
     }
@@ -1973,7 +1973,7 @@ impl<'a> ExecutorBuilder<'a> {
             .transpose()?;
         let reader_meta = meta(ctx, plan, schema.clone());
         Ok(crate::index_merge_reader::FinalTableReader {
-            meta: ExecutorMeta::new_shared(
+            meta: BaseExecutorV2::new_shared(
                 schema,
                 i64::from(table_plan.id()),
                 reader_meta.init_cap(),
@@ -2472,7 +2472,7 @@ fn inline_projection_offsets(output: &Schema, child: &Schema) -> Option<Vec<usiz
     .then_some(offsets)
 }
 
-pub(crate) fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: impl Into<Arc<Schema>>) -> ExecutorMeta {
+pub(crate) fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: impl Into<Arc<Schema>>) -> BaseExecutorV2 {
     let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
     let schema = schema.into();
     let id = i64::from(plan.base().base.id());
@@ -2483,8 +2483,8 @@ pub(crate) fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: impl I
         .filter(|own| Arc::ptr_eq(own, &schema))
         .and_then(|_| base.ret_types());
     match kept {
-        Some(types) => ExecutorMeta::new_with_types(schema, Arc::clone(types), id, init_cap, max_chunk_size),
-        None => ExecutorMeta::new_shared(schema, id, init_cap, max_chunk_size),
+        Some(types) => BaseExecutorV2::new_with_types(schema, Arc::clone(types), id, init_cap, max_chunk_size),
+        None => BaseExecutorV2::new_shared(schema, id, init_cap, max_chunk_size),
     }
     .with_alloc_pool(ctx.get_chunk_allocator())
 }
@@ -3663,7 +3663,7 @@ impl DataReaderBuilder {
         Ok(self.report_index_usage(Box::new(e)))
     }
 
-    fn reader_meta(&self, plan: &PhysicalPlan) -> Result<ExecutorMeta, crate::ExecError> {
+    fn reader_meta(&self, plan: &PhysicalPlan) -> Result<BaseExecutorV2, crate::ExecError> {
         let schema = plan_schema(plan).map_err(|error| crate::ExecError::internal(error.to_string()))?;
         Ok(meta(&self.ctx, plan, schema))
     }
@@ -4014,7 +4014,7 @@ impl Executor for MeteredIndexJoinInner {
         result
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         self.inner.base()
     }
 }

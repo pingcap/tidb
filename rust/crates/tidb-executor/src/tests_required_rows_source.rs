@@ -37,7 +37,7 @@ use tidb_expr::schema::Schema;
 
 use tidb_exprctx::NoColumns;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use crate::limit::LimitExec;
 use tidb_variable::mem_quota::StatementMemory;
@@ -67,8 +67,8 @@ fn source_schema() -> Schema {
     Schema::new(vec![first, second])
 }
 
-fn source_meta(init_cap: usize) -> ExecutorMeta {
-    ExecutorMeta::new(source_schema(), 1, init_cap, MAX_CHUNK_SIZE)
+fn source_meta(init_cap: usize) -> BaseExecutorV2 {
+    BaseExecutorV2::new(source_schema(), 1, init_cap, MAX_CHUNK_SIZE)
 }
 
 fn by_items_over(column_offsets: &[usize]) -> Vec<ByItems> {
@@ -104,7 +104,7 @@ enum RowGenerator {
 
 /// Go `requiredRowsDataSource` (pkg/executor/executor_required_rows_test.go:53-130).
 struct RequiredRowsDataSource {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     total_rows: usize,
     count: usize,
     expected_rows_ret: Option<Vec<usize>>,
@@ -194,7 +194,7 @@ impl Executor for RequiredRowsDataSource {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

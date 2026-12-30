@@ -31,7 +31,7 @@ use tidb_driver_error::panic_recovery::{recover_and_log, recover_worker_panic};
 use tidb_driver_error::ExecError;
 use tidb_execdetails::runtime_stats::{ExecutorRuntimeStatsSource, HashStateRuntimeStats, JoinedRowsRuntimeStats};
 use tidb_execdetails::RuntimeStats;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
@@ -1548,7 +1548,7 @@ type SharedBuildState = Arc<OnceLock<BuildState>>;
 
 /// Go `HashJoinV2Exec`.
 pub struct HashJoinV2Exec<C> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     plan: Arc<HashJoinV2Plan>,
     /// Go `Children`, left then right; lent to the goroutines that read them.
     children: [Option<Box<dyn Executor>>; 2],
@@ -1572,7 +1572,7 @@ pub struct HashJoinV2Exec<C> {
 impl<C> HashJoinV2Exec<C> {
     /// Go `buildHashJoinV2FromChildExecs`' `&HashJoinV2Exec{…}`.
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         plan: HashJoinV2Plan,
         left: Box<dyn Executor>,
         right: Box<dyn Executor>,
@@ -2219,7 +2219,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for HashJoinV2Exec<C> 
         self.close_owned()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

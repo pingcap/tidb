@@ -275,7 +275,7 @@ impl Drop for RecordSet {
 
 #[cfg(test)]
 mod tests {
-    use tidb_executor_internal_exec::ExecutorMeta;
+    use tidb_executor_internal_exec::BaseExecutorV2;
     use super::*;
 
     fn opened_record_set() -> RecordSet {
@@ -318,7 +318,7 @@ mod tests {
             fn open(&mut self) -> Result<(), crate::ExecError> { self.0.open() }
             fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> { self.0.next(req) }
             fn close(&mut self) -> Result<(), crate::ExecError> { self.0.close() }
-            fn base(&self) -> &ExecutorMeta {
+            fn base(&self) -> &BaseExecutorV2 {
                 self.0.base()
             }
         }

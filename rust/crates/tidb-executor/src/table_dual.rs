@@ -16,13 +16,13 @@
 //! of rows carrying no real column data -- the source for a `FROM`-less
 //! `SELECT`.
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 
 /// Go `TableDualExec`: yields `num_dual_rows` (0 or 1) rows, then EOF.
 pub struct TableDualExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `numDualRows` (0 or 1).
     num_dual_rows: usize,
     /// Go `numReturned`.
@@ -32,7 +32,7 @@ pub struct TableDualExec {
 impl TableDualExec {
     /// Builds a table-dual source that will emit `num_dual_rows` rows.
     #[must_use]
-    pub fn new(meta: ExecutorMeta, num_dual_rows: usize) -> Self {
+    pub fn new(meta: BaseExecutorV2, num_dual_rows: usize) -> Self {
         TableDualExec {
             meta,
             num_dual_rows,
@@ -72,7 +72,7 @@ impl Executor for TableDualExec {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

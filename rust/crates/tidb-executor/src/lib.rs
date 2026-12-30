@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The wired execution engine from `pkg/executor`: the [`Executor`] trait, the
-//! shared [`ExecutorMeta`] base state, and concrete operators.
+//! shared [`BaseExecutorV2`] base state, and concrete operators.
 //!
 //! This crate is the execution *spine* -- the pull-based `Open`/`Next(chunk)`/
 //! `Close` driver that ties parsed plans to results, a native-boundary split of
@@ -151,7 +151,7 @@ pub mod driver;
 pub mod explain;
 mod batch_checker;
 pub(crate) mod foreign_key;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 #[cfg(test)]
 mod tests_generated_column_ddl;
 use tidb_distsql::split_ranges_across_int64_boundary;

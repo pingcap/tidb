@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_distsql::select_response::SelectResponseIter;
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_model::{ColumnInfo, GoShared, IndexInfo, TableInfo};
 use tidb_proto::tipb;
 
@@ -31,7 +31,7 @@ use crate::range_group_merge::SelectResult as _;
 
 /// Go `CheckIndexRangeExec`.
 pub(crate) struct CheckIndexRangeExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     ctx: crate::StmtContext,
     /// Go `dctx.Client`.
     client: Arc<dyn tidb_kv::Client>,
@@ -54,7 +54,7 @@ pub(crate) struct CheckIndexRangeExec {
 impl CheckIndexRangeExec {
     /// Go `executorBuilder.buildCheckIndexRange`.
     pub(crate) fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         ctx: crate::StmtContext,
         client: Arc<dyn tidb_kv::Client>,
         table: TableInfo,
@@ -205,7 +205,7 @@ impl Executor for CheckIndexRangeExec {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

@@ -29,7 +29,7 @@ use tidb_expression_aggregation::ByItems;
 use tidb_goruntime::go_heap;
 use crate::ExecError;
 use crate::Executor;
-use crate::ExecutorMeta;
+use crate::BaseExecutorV2;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
 use tidb_exprctx::Columns;
@@ -92,7 +92,7 @@ impl SelectResult for tidb_distsql::select_response::SelectResponseIter {
 
 /// Go `distsql.sortedSelectResults` over already-built group readers.
 pub struct SortedSelectResults<C: Columns, R: SelectResult = Box<dyn Executor>> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     by_items: Vec<ByItems>,
     children: Vec<R>,
     ctx: C,
@@ -111,7 +111,7 @@ where
     /// Builds the merge. `by_items` must be direct columns of the children's
     /// (shared) output schema, as Go's `buildKeyColumns` requires.
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         by_items: Vec<ByItems>,
         children: Vec<R>,
         ctx: C,
@@ -268,7 +268,7 @@ where
         first_error.map_or(Ok(()), Err)
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

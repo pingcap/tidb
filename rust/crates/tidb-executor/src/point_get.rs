@@ -36,7 +36,7 @@ use crate::adapter::exec_stmt::build;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::schema::Schema;
 use tidb_table::tables::{TableCommon, TableHandle};
 
@@ -129,7 +129,7 @@ fn append_point_row(
 
 /// Go `PointGetExecutor`.
 pub struct PointGetExecutor {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `tblInfo` with its columns and indexes.
     table: std::sync::Arc<TableCommon>,
     /// The snapshot this reader reads (Go's `txn` / `snapshot`); `None`
@@ -259,7 +259,7 @@ impl PointGetExecutor {
     /// Go `buildPointGet` over a handle plan.
     #[must_use]
     pub(crate) fn new_by_handle(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         table: std::sync::Arc<TableCommon>,
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handle: TableHandle,
@@ -272,7 +272,7 @@ impl PointGetExecutor {
     /// Go `buildPointGet` over a unique-index plan.
     #[must_use]
     pub(crate) fn new_by_unique_index(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         table: std::sync::Arc<TableCommon>,
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
@@ -285,7 +285,7 @@ impl PointGetExecutor {
 
     #[allow(clippy::too_many_arguments)]
     fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         table: std::sync::Arc<TableCommon>,
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handle: Option<TableHandle>,
@@ -547,7 +547,7 @@ impl Executor for PointGetExecutor {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 
@@ -1236,7 +1236,7 @@ pub(crate) fn point_get_executor(
             panic!("point get replica option fail");
         }
     }
-    let executor_meta = ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), 1, 1)
+    let executor_meta = BaseExecutorV2::new_shared(schema, i64::from(plan.base().base.id()), 1, 1)
         .with_alloc_pool(ctx.get_chunk_allocator());
     if let Some(index_id) = point.index_id {
         let index_values =

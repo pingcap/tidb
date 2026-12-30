@@ -14,7 +14,7 @@
 
 //! Go `pkg/executor/internal/exec/indexusage.go`.
 
-use crate::ExecutorMeta;
+use crate::BaseExecutorV2;
 use std::sync::Arc;
 
 use tikv_client::CmdType;
@@ -336,7 +336,7 @@ impl Executor for PointIndexUsageExec {
         result
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         self.child.base()
     }
 }
@@ -414,7 +414,7 @@ impl Executor for CopIndexUsageExec {
         self.child.close()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         self.child.base()
     }
 
@@ -431,7 +431,7 @@ mod tests {
     use super::*;
 
     struct CountedScanExecutor {
-        meta: crate::ExecutorMeta,
+        meta: crate::BaseExecutorV2,
     }
 
     impl Executor for CountedScanExecutor {
@@ -447,7 +447,7 @@ mod tests {
             Ok(())
         }
 
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
 
@@ -520,7 +520,7 @@ mod tests {
     fn cop_executor_reports_its_scan_plans_statement_counts_on_close() {
         let (global, session, statement) = collectors();
         let scan = CountedScanExecutor {
-            meta: crate::ExecutorMeta::new(Schema::default(), 0, 1, 1),
+            meta: crate::BaseExecutorV2::new(Schema::default(), 0, 1, 1),
         };
         let mut reporter = CopIndexUsageExec::new(
             Box::new(scan),

@@ -35,7 +35,7 @@ use tidb_driver_error::ExecError;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
 use tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController;
 use tidb_executor_internal_exec::fast_bytes_map::FastBytesMap;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
@@ -101,7 +101,7 @@ impl InnerCtx {
 /// What [`IndexLookUpJoin::new`] takes from the physical join.
 pub struct IndexLookUpJoinBuild<C: Columns> {
     /// The join's executor metadata.
-    pub meta: ExecutorMeta,
+    pub meta: BaseExecutorV2,
     /// The outer child.
     pub outer: Box<dyn Executor>,
     /// Go `OuterCtx`.
@@ -132,7 +132,7 @@ pub struct IndexLookUpJoinBuild<C: Columns> {
 
 /// The pieces both index lookup joins build from an [`IndexLookUpJoinBuild`].
 pub(crate) struct IndexLookUpJoinParts<C: Columns> {
-    pub(crate) meta: ExecutorMeta,
+    pub(crate) meta: BaseExecutorV2,
     pub(crate) outer: Box<dyn Executor>,
     pub(crate) shared: Arc<IndexTaskShared<C>>,
     pub(crate) joiner: Box<dyn Joiner>,
@@ -276,7 +276,7 @@ type InnerTask = (OuterResult, TrackerCharge, Sender<Result<LookUpJoinTask, Exec
 
 /// Go `IndexLookUpJoin`.
 pub struct IndexLookUpJoin<C: Columns + Clone + Send + Sync + 'static> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `Children(0)`, lent to the outer worker while it runs.
     outer_child: Option<Box<dyn Executor>>,
     outer_worker: Option<GoHandle<Box<dyn Executor>>>,
@@ -1242,7 +1242,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         Some(self)
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

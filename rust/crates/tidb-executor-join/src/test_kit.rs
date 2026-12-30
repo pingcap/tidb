@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -52,7 +52,7 @@ fn column(index: usize, field_type: FieldType) -> Column {
 /// A source that hands out prebuilt rows in `max_chunk_size` batches, so
 /// the probe side really is pulled incrementally rather than in one go.
 pub(crate) struct RowSource {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     rows: Vec<Vec<Datum>>,
     cursor: usize,
     read_rows: Arc<AtomicUsize>,
@@ -69,7 +69,7 @@ impl RowSource {
     }
 
     pub(crate) fn with_types(rows: Vec<Vec<Datum>>, types: &[FieldType], read_rows: Arc<AtomicUsize>) -> Self {
-        Self { meta: ExecutorMeta::new(schema_with_types(types), 0, CHUNK, CHUNK), rows, cursor: 0, read_rows }
+        Self { meta: BaseExecutorV2::new(schema_with_types(types), 0, CHUNK, CHUNK), rows, cursor: 0, read_rows }
     }
 }
 
@@ -93,7 +93,7 @@ impl Executor for RowSource {
     fn close(&mut self) -> Result<(), ExecError> {
         Ok(())
     }
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

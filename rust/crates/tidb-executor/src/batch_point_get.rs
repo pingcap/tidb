@@ -31,7 +31,7 @@ use crate::point_get::{point_handles, point_lock, PointRead, point_range_values,
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_table::tables::{TableCommon, TableHandle};
 
 use crate::access_path::PointLock;
@@ -39,7 +39,7 @@ use crate::point_get::{is_common_handle_read, match_partition_names, PointOutput
 
 /// Go `BatchPointGetExec`.
 pub struct BatchPointGetExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `tblInfo` with its columns and indexes.
     table: std::sync::Arc<TableCommon>,
     /// The snapshot this reader reads (Go's `txn` / `snapshot`).
@@ -76,7 +76,7 @@ impl BatchPointGetExec {
     /// Go `buildBatchPointGet` over a handle plan.
     #[must_use]
     pub fn new_by_handles(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         table: std::sync::Arc<TableCommon>,
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handles: Vec<TableHandle>,
@@ -89,7 +89,7 @@ impl BatchPointGetExec {
     /// Go `buildBatchPointGet` over a unique-index plan.
     #[must_use]
     pub(crate) fn new_by_unique_index(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         table: std::sync::Arc<TableCommon>,
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
@@ -101,7 +101,7 @@ impl BatchPointGetExec {
     }
 
     fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         table: std::sync::Arc<TableCommon>,
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handles: Vec<TableHandle>,
@@ -418,7 +418,7 @@ impl Executor for BatchPointGetExec {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -568,7 +568,7 @@ pub(crate) fn batch_point_get_executor(
     // Go buildBatchPointGet sizes both capacities to the retained access keys.
     let capacity = batch.ranges.len();
     let executor_meta =
-        ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), capacity, capacity)
+        BaseExecutorV2::new_shared(schema, i64::from(plan.base().base.id()), capacity, capacity)
             .with_alloc_pool(ctx.get_chunk_allocator());
     if let Some(index_id) = batch.index_id {
         let index_values = unique_index_point_values(

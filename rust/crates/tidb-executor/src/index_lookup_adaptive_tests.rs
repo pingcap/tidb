@@ -25,7 +25,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::adaptive_limit_controller::{AdaptiveLimitConfig, AdaptiveLimitController};
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::PushedDownLimit;
@@ -51,7 +51,7 @@ impl tidb_kv::Client for NoClient {
 /// when `error` is set): one chunk of every row regardless of the rows
 /// required, then the end, or the error.
 struct OversizedChunkSelectResult {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     rows: Vec<i64>,
     returned: bool,
     error: Option<&'static str>,
@@ -84,7 +84,7 @@ impl Executor for OversizedChunkSelectResult {
     fn close(&mut self) -> Result<(), ExecError> {
         Ok(())
     }
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -95,8 +95,8 @@ fn handle_column() -> Column {
     column
 }
 
-fn int_meta() -> ExecutorMeta {
-    ExecutorMeta::new(Schema::new(vec![handle_column()]), 1, 32, 32)
+fn int_meta() -> BaseExecutorV2 {
+    BaseExecutorV2::new(Schema::new(vec![handle_column()]), 1, 32, 32)
 }
 
 fn new_controller(window: u64) -> Arc<AdaptiveLimitController> {

@@ -142,7 +142,7 @@ fn assert_point_chunks(
             .collect(),
     );
     let mut source = tidb_executor::batch_point_get::BatchPointGetExec::new_by_handles(
-        tidb_executor_internal_exec::ExecutorMeta::new(schema, 0, 8, 8),
+        tidb_executor_internal_exec::BaseExecutorV2::new(schema, 0, 8, 8),
         std::sync::Arc::new(table.clone()),
         std::sync::Arc::from(storage.clone_box()),
         rows.iter().map(|(handle, _, _)| handle.clone()).collect(),

@@ -28,7 +28,7 @@ use tidb_datatype::{Datum, FieldType};
 use tidb_chunk::list::RowPtr;
 use tidb_cteutil::CteStorage;
 use tidb_executor_join::hash_table_v1::{hash_key_error, ConcurrentMapHashTable, HashContext};
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use crate::StmtContext;
 
@@ -38,14 +38,14 @@ pub(crate) type SharedCteProducer = Arc<Mutex<CteProducer>>;
 /// Go `CTETableReaderExec`: scan the current recursive delta, restarting from
 /// chunk zero whenever the producer advances the iteration marker.
 pub(crate) struct CteTableReaderExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     iter_in: SharedCteStorage,
     chunk_index: usize,
     current_iteration: usize,
 }
 
 impl CteTableReaderExec {
-    pub(crate) fn new(meta: ExecutorMeta, iter_in: SharedCteStorage) -> Self {
+    pub(crate) fn new(meta: BaseExecutorV2, iter_in: SharedCteStorage) -> Self {
         Self {
             meta,
             iter_in,
@@ -113,7 +113,7 @@ impl Executor for CteTableReaderExec {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -565,7 +565,7 @@ impl CteProducer {
 
 /// Go `CTEExec`: one reader cursor over the producer's shared complete result.
 pub(crate) struct CteExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     producer: SharedCteProducer,
     chunk_index: usize,
     cursor: u64,
@@ -578,7 +578,7 @@ pub(crate) struct CteExec {
 impl CteExec {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         producer: SharedCteProducer,
         has_limit: bool,
         limit_begin: u64,
@@ -706,7 +706,7 @@ impl Executor for CteExec {
         self.producer.lock().unwrap().close()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -718,7 +718,7 @@ mod tests {
     use tidb_executor_internal_exec::RowCount;
 
     struct CteInput {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         panic_on_next: bool,
         calls: RowCount,
     }
@@ -737,7 +737,7 @@ mod tests {
             req.set_num_virtual_rows(usize::from(self.calls.get() == 1));
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -748,7 +748,7 @@ mod tests {
     fn cte_input_panic_is_cached_and_does_not_poison_shared_producer() {
         for recursive_panic in [false, true] {
             let context = StmtContext::for_query();
-            let meta = ExecutorMeta::new(Schema::new(vec![]), 1, 32, 1024);
+            let meta = BaseExecutorV2::new(Schema::new(vec![]), 1, 32, 1024);
             let storage = || {
                 let mut storage = CteStorage::new(vec![], 1024, context.statement_memory());
                 storage.open_and_ref().unwrap();

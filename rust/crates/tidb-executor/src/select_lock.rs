@@ -16,7 +16,7 @@
 //! rows and, once its child is drained, locks them (`doLockKeys`). The session
 //! owns the replay after a lock failure.
 
-use tidb_executor_internal_exec::ExecutorMeta;
+use tidb_executor_internal_exec::BaseExecutorV2;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -210,7 +210,7 @@ impl Executor for SelectLockExec {
         self.child.close()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         self.child.base()
     }
 }
@@ -222,7 +222,7 @@ mod tests {
     use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
     use tidb_kv::Key;
     use super::*;
-    use crate::{ExecutorMeta, LimitExec};
+    use crate::{BaseExecutorV2, LimitExec};
 
     /// Go master `TestNewLockCtxPropagatesSharedLockUpgrade` (94eb995357f).
     /// Go `StatementContext.GetLockWaitStartTime` is atomic: a UNION's
@@ -259,7 +259,7 @@ mod tests {
     use tidb_expr::column::Column;
 
     struct Source {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         emitted: bool,
     }
 
@@ -281,7 +281,7 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -292,7 +292,7 @@ mod tests {
             FieldType::new(FieldTypeCode::LongLong),
         )]);
         Box::new(Source {
-            meta: ExecutorMeta::new(schema, 1, 4, 4),
+            meta: BaseExecutorV2::new(schema, 1, 4, 4),
             emitted: false,
         })
     }
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn collects_only_limit_output_and_locks_at_eof() {
         let child = source();
-        let meta = ExecutorMeta::new(child.schema().clone(), 2, 4, 4);
+        let meta = BaseExecutorV2::new(child.schema().clone(), 2, 4, 4);
         let child = Box::new(LimitExec::new(meta, 1, 2, child));
         let selected = Locked::default();
         let mut exec = SelectLockExec::new(child, vec![Box::new(key)], LockWaitTime::default(), selected.locker());

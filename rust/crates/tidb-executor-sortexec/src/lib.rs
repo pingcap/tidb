@@ -43,7 +43,7 @@ use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::compare::ColumnCompareFunc;
@@ -212,7 +212,7 @@ pub fn compare_rows<C: Columns>(
 
 /// Go `SortExec`: one or more sorted runs, merged.
 pub struct SortExec<C: Columns> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Shared immutable sort keys (by-items, compiled comparators, eval ctx,
     /// statement memory, output field types, spill storage) for parallel workers.
     keys: Arc<SortKeys<C>>,
@@ -277,7 +277,7 @@ where
     /// omitting it.
     #[must_use]
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         by_items: Vec<ByItems>,
         child: Box<dyn Executor>,
         ctx: C,
@@ -654,7 +654,7 @@ where
         self.child.close()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -684,7 +684,7 @@ mod tests {
     /// A test-only source that emits one prebuilt chunk, then EOF (same
     /// helper pattern as the limit/selection tests).
     struct OneChunkSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         data: Option<Chunk>,
     }
 
@@ -704,7 +704,7 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -715,7 +715,7 @@ mod tests {
     /// spill fires after the only chunk is in, leaving one full run and one
     /// empty one, and a merge over that is not a merge at all.
     struct ManyChunkSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         rows: Vec<Vec<Option<i64>>>,
         emitted: usize,
         chunk_size: usize,
@@ -743,7 +743,7 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -757,13 +757,13 @@ mod tests {
     ) -> SortExec<NoColumns> {
         let n_cols = rows.first().map_or(1, Vec::len);
         let source = ManyChunkSource {
-            meta: ExecutorMeta::new(schema_of(n_cols), 0, 4, chunk_size),
+            meta: BaseExecutorV2::new(schema_of(n_cols), 0, 4, chunk_size),
             rows: rows.to_vec(),
             emitted: 0,
             chunk_size,
         };
         SortExec::new(
-            ExecutorMeta::new(schema_of(n_cols), 1, 4, 1024),
+            BaseExecutorV2::new(schema_of(n_cols), 1, 4, 1024),
             by,
             Box::new(source),
             NoColumns,
@@ -815,11 +815,11 @@ mod tests {
             }
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(schema_of(n_cols), 0, 4, 1024),
+            meta: BaseExecutorV2::new(schema_of(n_cols), 0, 4, 1024),
             data: Some(data),
         };
         SortExec::new(
-            ExecutorMeta::new(schema_of(n_cols), 1, 4, 1024),
+            BaseExecutorV2::new(schema_of(n_cols), 1, 4, 1024),
             by,
             Box::new(source),
             NoColumns,
@@ -846,11 +846,11 @@ mod tests {
             }
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(schema_of(n_cols), 0, 4, 1024),
+            meta: BaseExecutorV2::new(schema_of(n_cols), 0, 4, 1024),
             data: Some(data),
         };
         SortExec::new(
-            ExecutorMeta::new(schema_of(n_cols), 1, 4, 1024),
+            BaseExecutorV2::new(schema_of(n_cols), 1, 4, 1024),
             by,
             Box::new(source),
             NoColumns,
@@ -1526,13 +1526,13 @@ mod tests {
         let memory = StatementMemory::new(1 << 16, OomAction::Cancel, 42)
             .with_spill_storage(test_storage(&dir));
         let source = ManyChunkSource {
-            meta: ExecutorMeta::new(schema_of(2), 0, 4, 256),
+            meta: BaseExecutorV2::new(schema_of(2), 0, 4, 256),
             rows,
             emitted: 0,
             chunk_size: 256,
         };
         let mut exec = SortExec::new(
-            ExecutorMeta::new(schema_of(1), 1, 4, 256),
+            BaseExecutorV2::new(schema_of(1), 1, 4, 256),
             vec![ByItems {
                 expr: col_expr(1),
                 desc: false,

@@ -36,7 +36,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
 
@@ -164,7 +164,7 @@ impl FinishFlag {
 /// Go `shuffleReceiver` (`shuffle.go:350`): the leaf executor a worker's child
 /// tree reads, fed by the partition splitter through [`InboxHandle`].
 pub struct ShuffleReceiver {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     finish: FinishFlag,
     executed: bool,
     inbox: InboxHandle,
@@ -186,7 +186,7 @@ impl ShuffleReceiver {
     /// the *source's* schema, since the receiver only relays that source's
     /// rows.
     #[must_use]
-    pub fn new(meta: ExecutorMeta, inbox: InboxHandle, finish: FinishFlag) -> Self {
+    pub fn new(meta: BaseExecutorV2, inbox: InboxHandle, finish: FinishFlag) -> Self {
         ShuffleReceiver {
             meta,
             finish,
@@ -238,7 +238,7 @@ impl Executor for ShuffleReceiver {
         Ok(())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -248,7 +248,7 @@ impl Executor for ShuffleReceiver {
 /// Open/Next/Close operate through the shared receiver pointer.
 pub(crate) struct SharedShuffleReceiver {
     receiver: Arc<Mutex<ShuffleReceiver>>,
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
 }
 
 impl SharedShuffleReceiver {
@@ -272,7 +272,7 @@ impl Executor for SharedShuffleReceiver {
     fn close(&mut self) -> Result<(), ExecError> {
         self.receiver.lock().unwrap().close()
     }
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -514,7 +514,7 @@ impl<C: Columns> PartitionSplitter<C> for PartitionRangeSplitter {
 /// Go `ShuffleExec` (`shuffle.go:88`): runs `concurrency` copies of a child
 /// executor, each over one partition of the data sources.
 pub struct ShuffleExec<C: Columns> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     concurrency: usize,
     workers: Vec<ShuffleWorker>,
 
@@ -546,7 +546,7 @@ impl<C: Columns> ShuffleExec<C> {
     /// out of range rather than report them, so they are asserted here.
     #[must_use]
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         ctx: C,
         workers: Vec<ShuffleWorker>,
         splitters: Vec<Box<dyn PartitionSplitter<C>>>,
@@ -896,7 +896,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for ShuffleExec<C> {
         }
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -945,7 +945,7 @@ mod tests {
 
     /// A source replaying prebuilt batches, then EOF. `open` rewinds it.
     struct ReplaySource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         batches: Vec<Vec<i64>>,
         next_batch: usize,
         fail_at: Option<usize>,
@@ -957,7 +957,7 @@ mod tests {
     impl ReplaySource {
         fn new(batches: Vec<Vec<i64>>) -> Self {
             ReplaySource {
-                meta: ExecutorMeta::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
+                meta: BaseExecutorV2::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
                 batches,
                 next_batch: 0,
                 fail_at: None,
@@ -1000,7 +1000,7 @@ mod tests {
             Ok(())
         }
 
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -1009,7 +1009,7 @@ mod tests {
     /// tree that exercises the multi-source `receivers[dataSourceIndex]`
     /// indexing without pulling a real operator in.
     struct ConcatExec {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         children: Vec<Box<dyn Executor>>,
         at: usize,
         close_err: Arc<AtomicBool>,
@@ -1046,7 +1046,7 @@ mod tests {
             Ok(())
         }
 
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -1080,14 +1080,14 @@ mod tests {
                     .iter()
                     .map(|inbox| {
                         Box::new(ShuffleReceiver::new(
-                            ExecutorMeta::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
+                            BaseExecutorV2::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
                             inbox.clone(),
                             finish.clone(),
                         )) as Box<dyn Executor>
                     })
                     .collect();
                 let child = ConcatExec {
-                    meta: ExecutorMeta::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
+                    meta: BaseExecutorV2::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
                     children,
                     at: 0,
                     close_err: close_err.clone(),
@@ -1267,7 +1267,7 @@ use tidb_charset::Collation;
         first_inbox.push(chunk_of(&[11]));
         first_inbox.close();
         let first = Arc::new(Mutex::new(ShuffleReceiver::new(
-            ExecutorMeta::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
+            BaseExecutorV2::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
             first_inbox,
             FinishFlag::new(),
         )));
@@ -1278,7 +1278,7 @@ use tidb_charset::Collation;
         second_inbox.push(chunk_of(&[22]));
         second_inbox.close();
         let second = Arc::new(Mutex::new(ShuffleReceiver::new(
-            ExecutorMeta::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
+            BaseExecutorV2::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
             second_inbox,
             FinishFlag::new(),
         )));
@@ -1312,7 +1312,7 @@ use tidb_charset::Collation;
         inbox.push(chunk_of(&[1, 2]));
         inbox.close();
         let mut receiver = ShuffleReceiver::new(
-            ExecutorMeta::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
+            BaseExecutorV2::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
             inbox,
             FinishFlag::new(),
         );
@@ -1334,7 +1334,7 @@ use tidb_charset::Collation;
         inbox.push(chunk_of(&[]));
         inbox.close();
         let mut receiver = ShuffleReceiver::new(
-            ExecutorMeta::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
+            BaseExecutorV2::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
             inbox,
             FinishFlag::new(),
         );
@@ -1354,7 +1354,7 @@ use tidb_charset::Collation;
         let finish = FinishFlag::new();
         finish.set();
         let mut receiver = ShuffleReceiver::new(
-            ExecutorMeta::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
+            BaseExecutorV2::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
             inbox,
             finish,
         );
@@ -1368,7 +1368,7 @@ use tidb_charset::Collation;
     fn receiver_waits_for_an_open_mailbox_and_wakes_on_finish() {
         let finish = FinishFlag::new();
         let mut receiver = ShuffleReceiver::new(
-            ExecutorMeta::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
+            BaseExecutorV2::new(one_col_schema(), 0, MAX_CHUNK, MAX_CHUNK),
             InboxHandle::new(),
             finish.clone(),
         );
@@ -1407,7 +1407,7 @@ use tidb_charset::Collation;
         let sources: Vec<Box<dyn Executor>> = vec![Box::new(ReplaySource::new(batches))];
         (
             ShuffleExec::new(
-                ExecutorMeta::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
+                BaseExecutorV2::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
                 NoColumns,
                 workers,
                 splitters,
@@ -1424,7 +1424,7 @@ use tidb_charset::Collation;
         let source = ReplaySource::new(vec![vec![42; MAX_CHUNK]; 100]);
         let calls = source.next_calls.clone();
         let mut exec = ShuffleExec::new(
-            ExecutorMeta::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
+            BaseExecutorV2::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
             NoColumns,
             build_workers(1, 1, &finish),
             vec![Box::new(PartitionHashSplitter::new(
@@ -1457,7 +1457,7 @@ use tidb_charset::Collation;
                 source.panic_at = Some(0);
             }
             let mut exec = ShuffleExec::new(
-                ExecutorMeta::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
+                BaseExecutorV2::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
                 NoColumns,
                 workers,
                 vec![Box::new(PartitionHashSplitter::new(
@@ -1487,7 +1487,7 @@ use tidb_charset::Collation;
         for failed_thread in 0..5 {
             let finish = FinishFlag::new();
             let mut exec = ShuffleExec::new(
-                ExecutorMeta::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
+                BaseExecutorV2::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
                 NoColumns,
                 build_workers(3, 2, &finish),
                 (0..2)
@@ -1674,7 +1674,7 @@ use tidb_charset::Collation;
             Box::new(ReplaySource::new(vec![vec![3, 4]])),
         ];
         let mut exec = ShuffleExec::new(
-            ExecutorMeta::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
+            BaseExecutorV2::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
             NoColumns,
             workers,
             splitters,
@@ -1700,7 +1700,7 @@ use tidb_charset::Collation;
             PartitionHashSplitter::new(2, vec![column_expr(0)]),
         )];
         let mut exec = ShuffleExec::new(
-            ExecutorMeta::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
+            BaseExecutorV2::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
             NoColumns,
             workers,
             splitters,
@@ -1727,7 +1727,7 @@ use tidb_charset::Collation;
             PartitionHashSplitter::new(1, vec![column_expr(0)]),
         )];
         let mut exec = ShuffleExec::new(
-            ExecutorMeta::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
+            BaseExecutorV2::new(one_col_schema(), 1, MAX_CHUNK, MAX_CHUNK),
             NoColumns,
             workers,
             splitters,

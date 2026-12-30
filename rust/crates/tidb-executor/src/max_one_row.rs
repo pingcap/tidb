@@ -15,19 +15,19 @@
 //! Go `pkg/executor/select.go`: zero input rows produce a NULL row;
 //! more than one input row produces `ErrSubqueryMoreThan1Row`.
 
-use crate::{ExecError, Executor, ExecutorMeta};
+use crate::{ExecError, Executor, BaseExecutorV2};
 use tidb_chunk::chunk::Chunk;
 
 /// The scalar-subquery cardinality operator.
 pub struct MaxOneRowExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     child: Box<dyn Executor>,
     evaluated: bool,
 }
 
 impl MaxOneRowExec {
     /// Construct fresh cardinality state for one execution.
-    pub fn new(meta: ExecutorMeta, child: Box<dyn Executor>) -> Self {
+    pub fn new(meta: BaseExecutorV2, child: Box<dyn Executor>) -> Self {
         Self {
             meta,
             child,
@@ -79,7 +79,7 @@ impl Executor for MaxOneRowExec {
     fn close(&mut self) -> Result<(), ExecError> {
         self.child.close()
     }
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

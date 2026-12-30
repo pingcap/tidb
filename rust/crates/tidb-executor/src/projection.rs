@@ -19,7 +19,7 @@
 //! input-fetcher thread pulls the child ahead of the parent and `numWorkers`
 //! worker threads evaluate, circulating bounded input/output chunks.
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::select_biased;
@@ -131,7 +131,7 @@ fn read_projection<T>(ch: &Receiver<T>, finish_ch: &Receiver<()>) -> Option<T> {
 
 /// One execution of a physical projection, with its own evaluator and buffer.
 pub struct ProjectionExec<C: Columns> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     evaluator_suite: EvaluatorSuite,
     program: Arc<EvaluatorProgram>,
     /// `None` while the parallel path's fetcher owns it
@@ -157,7 +157,7 @@ impl<C: Columns> ProjectionExec<C> {
     /// Builds a projection of `exprs` over `child`, evaluated with `ctx`.
     #[must_use]
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         exprs: Vec<Expression>,
         child: Box<dyn Executor>,
         ctx: C,
@@ -169,7 +169,7 @@ impl<C: Columns> ProjectionExec<C> {
     /// column swapping.
     #[must_use]
     pub fn with_column_evaluator(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         exprs: Vec<Expression>,
         child: Box<dyn Executor>,
         ctx: C,
@@ -687,7 +687,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
         self.child().close()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -721,7 +721,7 @@ mod tests {
     /// One chunk holding one long string, then the end: a child whose chunk
     /// grows, so the projection's consumption of it is positive.
     struct GrowingChild {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         emitted: bool,
     }
 
@@ -739,7 +739,7 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -753,11 +753,11 @@ mod tests {
         let memory = tidb_variable::mem_quota::StatementMemory::new(1, tidb_vardef::OomAction::Cancel, 9);
         let ctx = crate::StmtContext::for_query();
         let child = GrowingChild {
-            meta: ExecutorMeta::new(Schema::new(vec![Column::new(0, FieldType::new(FieldTypeCode::VarString))]), 0, 1, 1024),
+            meta: BaseExecutorV2::new(Schema::new(vec![Column::new(0, FieldType::new(FieldTypeCode::VarString))]), 0, 1, 1024),
             emitted: false,
         };
         let mut executor = ProjectionExec::new(
-            ExecutorMeta::new(Schema::new(vec![Column::new(1, long())]), 2, 1, 1024),
+            BaseExecutorV2::new(Schema::new(vec![Column::new(1, long())]), 2, 1, 1024),
             vec![parameter(0)],
             Box::new(child),
             ctx.with_prepared_params(vec![Datum::Int(1)].into()),
@@ -783,16 +783,16 @@ mod tests {
         ] {
             let ctx = crate::StmtContext::for_query()
                 .with_prepared_params(vec![condition, Datum::Int(value)].into());
-            let dual = TableDualExec::new(ExecutorMeta::new(Schema::new(vec![]), 0, 1, 1024), 1);
+            let dual = TableDualExec::new(BaseExecutorV2::new(Schema::new(vec![]), 0, 1, 1024), 1);
             let selection = crate::selection::SelectionExec::new(
-                ExecutorMeta::new(Schema::new(vec![]), 1, 1, 1024),
+                BaseExecutorV2::new(Schema::new(vec![]), 1, 1, 1024),
                 vec![predicate.clone()],
                 Box::new(dual),
                 ctx.clone(),
                 ctx.statement_memory(),
             );
             let mut executor = ProjectionExec::new(
-                ExecutorMeta::new(Schema::new(vec![Column::new(1, long())]), 2, 1, 1024),
+                BaseExecutorV2::new(Schema::new(vec![Column::new(1, long())]), 2, 1, 1024),
                 vec![projection.clone()],
                 Box::new(selection),
                 ctx,
@@ -959,7 +959,7 @@ mod tests {
     #[test]
     fn select_one_plus_one_executes() {
         // Source: TableDual with an empty schema, one virtual row.
-        let dual = TableDualExec::new(ExecutorMeta::new(Schema::new(vec![]), 0, 1, 1024), 1);
+        let dual = TableDualExec::new(BaseExecutorV2::new(Schema::new(vec![]), 0, 1, 1024), 1);
 
         // Projection output schema: a single Long column.
         let out_col = Column::new(1, long());
@@ -971,7 +971,7 @@ mod tests {
             vec![int_const(1), int_const(1)],
         ).unwrap();
         let mut proj = ProjectionExec::new(
-            ExecutorMeta::new(proj_schema, 1, 1, 1024),
+            BaseExecutorV2::new(proj_schema, 1, 1, 1024),
             vec![plus],
             Box::new(dual),
             NoColumns,
@@ -992,7 +992,7 @@ mod tests {
     /// Rows `(i, 2i)` for `i` in `0..total`, `chunk_rows` per chunk, noting
     /// the required rows of every `next` call.
     struct NumberSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         next: i64,
         total: i64,
         chunk_rows: usize,
@@ -1010,7 +1010,7 @@ mod tests {
             let mut second = Column::new(2, long());
             second.index = 1;
             let source = Box::new(NumberSource {
-                meta: ExecutorMeta::new(Schema::new(vec![first, second]), 7, chunk_rows, 1024),
+                meta: BaseExecutorV2::new(Schema::new(vec![first, second]), 7, chunk_rows, 1024),
                 next: 0,
                 total,
                 chunk_rows,
@@ -1039,7 +1039,7 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -1068,7 +1068,7 @@ mod tests {
             ],
         ).unwrap();
         let mut projection = ProjectionExec::new(
-            ExecutorMeta::new(
+            BaseExecutorV2::new(
                 Schema::new(vec![Column::new(3, long()), Column::new(4, long())]),
                 8,
                 chunk_rows,
@@ -1260,7 +1260,7 @@ mod tests {
             self.record_retirement();
             Err(ExecError::internal("child close error"))
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             self.inner.base()
         }
     }
@@ -1283,7 +1283,7 @@ mod tests {
             fail_fetch: first_result == FirstResult::ChildError,
         };
         let mut projection = ProjectionExec::new(
-            ExecutorMeta::new(Schema::new(vec![Column::new(3, long())]), 8, 1, 1024),
+            BaseExecutorV2::new(Schema::new(vec![Column::new(3, long())]), 8, 1, 1024),
             vec![parameter(0)],
             Box::new(source),
             GatedProjectionContext {
@@ -1387,13 +1387,13 @@ mod tests {
             fn close(&mut self) -> Result<(), ExecError> {
                 self.0.close()
             }
-            fn base(&self) -> &ExecutorMeta {
+            fn base(&self) -> &BaseExecutorV2 {
                 self.0.base()
             }
         }
         let (source, _) = NumberSource::new(3, 1);
         let mut projection = ProjectionExec::new(
-            ExecutorMeta::new(Schema::new(vec![Column::new(3, long())]), 8, 1, 1024),
+            BaseExecutorV2::new(Schema::new(vec![Column::new(3, long())]), 8, 1, 1024),
             vec![int_const(7)],
             Box::new(FailingSource(source)),
             NoColumns,
@@ -1417,9 +1417,9 @@ mod tests {
 
     #[test]
     fn empty_projection_preserves_virtual_row_count() {
-        let dual = TableDualExec::new(ExecutorMeta::new(Schema::new(vec![]), 0, 1, 1024), 1);
+        let dual = TableDualExec::new(BaseExecutorV2::new(Schema::new(vec![]), 0, 1, 1024), 1);
         let mut projection = ProjectionExec::new(
-            ExecutorMeta::new(Schema::new(vec![]), 1, 3, 1024),
+            BaseExecutorV2::new(Schema::new(vec![]), 1, 3, 1024),
             Vec::new(),
             Box::new(dual),
             NoColumns,

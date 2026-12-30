@@ -17,7 +17,7 @@
 //! worker. Only outerList, innerList and the shared ApplyCache charge memory.
 
 use super::native::{bind_outer_row, ApplyRuntimeSink, ApplyRuntimeSnapshot, InnerRows};
-use crate::{ExecError, Executor, ExecutorMeta, StatementMemory, StmtContext};
+use crate::{ExecError, Executor, BaseExecutorV2, StatementMemory, StmtContext};
 use tidb_goruntime::goroutine::GiveBack;
 use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
 use tidb_goruntime::select_biased;
@@ -334,7 +334,7 @@ impl ApplyWorker {
 
 /// Go `ParallelNestedLoopApplyExec`'s shared worker state and channels.
 struct Workers {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     context: StmtContext,
     memory: StatementMemory,
     outer: bool,
@@ -586,7 +586,7 @@ impl Workers {
 
 /// Go `ParallelNestedLoopApplyExec`.
 pub(crate) struct ParallelNestedLoopApplyExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// `None` while the outer worker owns it: Go's `outerWorker` is the only
     /// caller of `outerExec` until `Close` has waited for the workers.
     outer_exec: Option<Box<dyn Executor>>,
@@ -617,7 +617,7 @@ pub(crate) struct ParallelNestedLoopApplyExec {
 impl ParallelNestedLoopApplyExec {
     /// Go `executorBuilder.buildApply`.
     pub(crate) fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         outer_exec: Box<dyn Executor>,
         outer_filter: Vec<Expression>,
         workers: Vec<ApplyWorker>,
@@ -880,7 +880,7 @@ impl Executor for ParallelNestedLoopApplyExec {
             Ok(())
         }
     }
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

@@ -118,7 +118,7 @@ use tidb_kv::mem_buffer::MemBufferSnapshot;
 
 use crate::bad_null::get_zero_value;
 use tidb_table::column::cast_value;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_executor_join::joiner::eval_bool;
 use tidb_table::tables::TableHandle;
@@ -188,7 +188,7 @@ impl CompareExec {
 /// from distsql request."
 pub struct UnionScanExec<C: Columns> {
     /// Go embedded `exec.BaseExecutor`.
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `Children(0)`, the snapshot side.
     child: Box<dyn Executor>,
     /// Go `memBufSnap` (:42). A deleted key's entry is an empty value, which
@@ -240,7 +240,7 @@ pub type BuildAddedRows =
 /// What `UnionScanExec` is built from (Go `executorBuilder.buildUnionScanFromReader`).
 pub struct UnionScanSpec<C: Columns> {
     /// Go `exec.NewBaseExecutor(sctx, v.Schema(), v.ID(), reader)`.
-    pub meta: ExecutorMeta,
+    pub meta: BaseExecutorV2,
     /// Go `Children(0)`.
     pub child: Box<dyn Executor>,
     /// Go `us.memBufSnap`.
@@ -524,7 +524,7 @@ impl<C: Columns + Send> Executor for UnionScanExec<C> {
         self.child.close()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -544,11 +544,11 @@ mod tests {
     }
 
     /// A two-column `(handle, payload)` schema, which is all these tests need.
-    fn meta() -> ExecutorMeta {
+    fn meta() -> BaseExecutorV2 {
         let mut schema = Schema::default();
         schema.columns.push(Column::new(1, long()));
         schema.columns.push(Column::new(2, long()));
-        ExecutorMeta::new(schema, 1, 4, 32)
+        BaseExecutorV2::new(schema, 1, 4, 32)
     }
 
     fn row(handle: i64, payload: i64) -> Vec<Datum> {
@@ -558,7 +558,7 @@ mod tests {
     /// A child that hands out one prebuilt BATCH per `next` call, then empty
     /// chunks -- the shape `getSnapshotRow`'s refill loop (:253) reacts to.
     struct BatchSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         batches: Vec<Vec<Vec<Datum>>>,
         cursor: usize,
         closed: bool,
@@ -596,7 +596,7 @@ mod tests {
             Ok(())
         }
 
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -817,7 +817,7 @@ mod tests {
             column.id = id;
             schema.columns.push(column);
         }
-        let meta = ExecutorMeta::new(schema, 1, 4, 32);
+        let meta = BaseExecutorV2::new(schema, 1, 4, 32);
         let mut exec = UnionScanExec::new(UnionScanSpec {
             meta: meta.clone(),
             child: Box::new(BatchSource::new(Vec::new())),

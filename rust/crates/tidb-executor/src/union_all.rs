@@ -24,7 +24,7 @@ use tidb_goruntime::goroutine::GiveBack;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::select_biased;
 
-use crate::{ExecError, Executor, ExecutorMeta};
+use crate::{ExecError, Executor, BaseExecutorV2};
 use tidb_chunk::chunk::Chunk;
 
 /// Go `UnionExec`: pulls all its children's output. Its `resultPuller`
@@ -33,7 +33,7 @@ use tidb_chunk::chunk::Chunk;
 /// of different children interleave, and a child never sees the parent's
 /// chunk.
 pub struct UnionExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// A child is `None` while a puller holds it: Go's `resultPuller` takes
     /// a child ID from `childIDChan` and is then the only one to call that
     /// child, until `Close` has waited for every puller.
@@ -68,7 +68,7 @@ struct UnionWorkerResult {
 
 impl UnionExec {
     /// Go `buildUnionAll`: `Concurrency` is `UnionConcurrency()`.
-    pub fn new(meta: ExecutorMeta, children: Vec<Box<dyn Executor>>, concurrency: usize) -> Self {
+    pub fn new(meta: BaseExecutorV2, children: Vec<Box<dyn Executor>>, concurrency: usize) -> Self {
         Self {
             meta,
             children: children.into_iter().map(Some).collect(),
@@ -311,7 +311,7 @@ impl Executor for UnionExec {
         first_err.map_or(Ok(()), Err)
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

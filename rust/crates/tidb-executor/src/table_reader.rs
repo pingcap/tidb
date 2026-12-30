@@ -29,7 +29,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_distsql::select_response::SelectResponseIter;
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalTableReader};
 use tidb_proto::tipb;
@@ -235,7 +235,7 @@ fn physical_table_kv_ranges(
 /// Go `TableReaderExecutor` over the `kv.TiKV` store, or over the
 /// `kv.TiFlash` store for a reader that is not an MPP gather.
 pub struct TableReaderExecutor {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     ctx: crate::StmtContext,
     /// Go `storeType`.
     store_type: tidb_kv::store_type::StoreType,
@@ -348,7 +348,7 @@ fn scanned_table(plan: &PhysicalPlan) -> Option<tidb_model::GoShared<tidb_model:
 /// `TableReaderExecutor` a table task reads its handles through.
 pub(crate) struct TableReaderForHandles<'a> {
     /// The reader's shape: the lookup's schema under its table plans' root.
-    pub meta: ExecutorMeta,
+    pub meta: BaseExecutorV2,
     pub ctx: &'a crate::StmtContext,
     pub client: Arc<dyn tidb_kv::Client>,
     /// Go `tblPlans`' root.
@@ -489,7 +489,7 @@ impl TableReaderExecutor {
     /// # Errors
     /// A reader without its scans, or a store without a client.
     pub(crate) fn build_no_range_table_reader(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         v: &PhysicalTableReader,
@@ -523,7 +523,7 @@ impl TableReaderExecutor {
     /// # Errors
     /// A plan without exactly one table scan, or a store without a client.
     pub(crate) fn over_plan(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         table_plan: &PhysicalPlan,
@@ -540,7 +540,7 @@ impl TableReaderExecutor {
     /// # Errors
     /// A plan without exactly one table scan, or a store without a client.
     pub(crate) fn over_plan_with_client(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         table_plan: &PhysicalPlan,
@@ -555,7 +555,7 @@ impl TableReaderExecutor {
     /// plan already derived from it.
     #[allow(clippy::too_many_arguments)]
     fn over_plan_with_memo(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         table_plan: &PhysicalPlan,
@@ -1131,7 +1131,7 @@ impl Executor for TableReaderExecutor {
         first_error
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

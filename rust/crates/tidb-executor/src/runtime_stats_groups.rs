@@ -12,7 +12,7 @@
 //! The executor stats Go hands `RuntimeStatsColl.RegisterStats` from an
 //! executor's `Close`, as groups of the plan's `RootRuntimeStats`.
 
-use tidb_executor_internal_exec::ExecutorMeta;
+use tidb_executor_internal_exec::BaseExecutorV2;
 use tidb_execdetails::RuntimeStats;
 use tidb_executor_internal_exec::Executor;
 
@@ -252,7 +252,7 @@ impl<F: StatsOnClose> Executor for RegisterStatsOnClose<F> {
         self.child.kept_for_reuse()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         self.child.base()
     }
 

@@ -24,7 +24,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
 use tidb_driver_error::ExecError;
 use tidb_executor_aggfuncs::agg_func::{AggFunc, PartialResult};
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
 use tidb_expr::column::Column;
 use tidb_exprctx::Columns;
@@ -86,7 +86,7 @@ pub(crate) struct DataInfo {
 
 /// Go `PipelinedWindowExec`: the executor for window functions.
 pub struct PipelinedWindowExec<C: Columns> {
-    pub(crate) meta: ExecutorMeta,
+    pub(crate) meta: BaseExecutorV2,
     pub(crate) ctx: C,
     pub(crate) child: Box<dyn Executor>,
     pub(crate) num_window_funcs: usize,
@@ -571,7 +571,7 @@ impl<C: Columns + Send + 'static> Executor for PipelinedWindowExec<C> {
         self.child.close()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -593,7 +593,7 @@ impl<C: Columns + Send + 'static> Executor for OrderedWindowExec<C> {
         self.0.close()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         self.0.base()
     }
 }

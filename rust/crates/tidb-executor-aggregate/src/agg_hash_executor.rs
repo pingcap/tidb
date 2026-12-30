@@ -41,7 +41,7 @@ use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
 use tidb_datatype::FieldType;
 use tidb_driver_error::ExecError;
 use tidb_executor_aggfuncs::agg_func::{new_agg_partial_result_mapper, AggFunc, AggPartialResultMapper, GroupPartialResults};
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 use tidb_goruntime::GoString;
@@ -376,7 +376,7 @@ impl<C: Columns + Send + Sync + 'static> FinalStage<C> {
 
 /// Go `HashAggExec`.
 pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// `None` while the parallel path's fetcher owns it
     /// ([`ParallelExec::child_back`]).
     child: Option<Box<dyn Executor>>,
@@ -433,7 +433,7 @@ pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
 impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     /// Go `buildHashAggFromChildExec`'s executor.
     #[must_use]
-    pub fn new(meta: ExecutorMeta, child: Box<dyn Executor>, ctx: C, memory: StatementMemory, build: HashAggExecBuild) -> Self {
+    pub fn new(meta: BaseExecutorV2, child: Box<dyn Executor>, ctx: C, memory: StatementMemory, build: HashAggExecBuild) -> Self {
         let child_field_types = child.ret_field_types().to_vec();
         // Go leaves `childResult` and `tmpChkForSpill` nil until
         // `initForUnparallelExec` takes them from the pool; a parallel
@@ -1110,7 +1110,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
         result
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
@@ -1123,7 +1123,7 @@ mod finalization_error_tests {
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_driver_error::ExecError;
     use tidb_executor_aggfuncs::agg_func::{AggFunc, AggFuncUpdateContext, PartialResult};
-    use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+    use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
     use tidb_expr::expression::Expression;
     use tidb_expr::schema::Schema;
     use tidb_exprctx::NoColumns;
@@ -1167,7 +1167,7 @@ mod finalization_error_tests {
 
     /// One chunk of `key` values, then the end.
     struct Rows {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         rows: Option<Vec<i64>>,
     }
 
@@ -1185,12 +1185,12 @@ mod finalization_error_tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
 
-    fn meta(fields: &[FieldType]) -> ExecutorMeta {
+    fn meta(fields: &[FieldType]) -> BaseExecutorV2 {
         let schema = Schema::new(
             fields
                 .iter()
@@ -1198,7 +1198,7 @@ mod finalization_error_tests {
                 .map(|(index, field)| tidb_expr::column::Column::new(index as i64, field.clone()))
                 .collect(),
         );
-        ExecutorMeta::new(schema, 0, 32, 32)
+        BaseExecutorV2::new(schema, 0, 32, 32)
     }
 
     /// Go `Tracker.Consume` panics with the kill a quota's cancel action
@@ -1398,7 +1398,7 @@ mod finalization_error_tests {
     /// Go `generateData`'s shape: `row_num` rows over `ndv` random keys,
     /// each with a random value, in chunks of `chunk_size`.
     struct KeyValueRows {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         rows: Vec<(i64, i64)>,
         emitted: usize,
     }
@@ -1420,7 +1420,7 @@ mod finalization_error_tests {
                     .collect(),
             );
             Self {
-                meta: ExecutorMeta::new(schema, 0, chunk_size, chunk_size),
+                meta: BaseExecutorV2::new(schema, 0, chunk_size, chunk_size),
                 rows,
                 emitted: 0,
             }
@@ -1453,7 +1453,7 @@ mod finalization_error_tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }

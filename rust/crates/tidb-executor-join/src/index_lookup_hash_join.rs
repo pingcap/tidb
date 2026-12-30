@@ -38,7 +38,7 @@ use tidb_chunk::row::Row;
 use tidb_codec::{equal_chunk_row, hash_chunk_row, Fnv64};
 use tidb_driver_error::ExecError;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_exprctx::Columns;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::goroutine::GoHandle;
@@ -72,7 +72,7 @@ struct IndexHashJoinTask {
 
 /// Go `IndexNestedLoopHashJoin`.
 pub struct IndexNestedLoopHashJoin<C: Columns + Clone + Send + Sync + 'static> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     outer_child: Option<Box<dyn Executor>>,
     outer_worker: Option<GoHandle<Box<dyn Executor>>>,
     /// Each inner worker hands back its joiner's `joinRowCounter` (Go's
@@ -737,7 +737,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexNestedLoopHas
         self.outer_child.as_mut().map_or(Ok(()), |child| child.close())
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

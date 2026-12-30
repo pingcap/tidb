@@ -28,7 +28,7 @@
 
 use std::sync::Arc;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
@@ -42,7 +42,7 @@ use crate::StatementMemory;
 
 /// Go `SelectionExec`: filters its child's rows by a conjunction of predicates.
 pub struct SelectionExec<C: Columns> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     filters: Vec<Expression>,
     fast_filters: Vec<Option<FastSelectionFilter>>,
     batched: bool,
@@ -78,7 +78,7 @@ impl<C: Columns> SelectionExec<C> {
     /// `filters`, evaluated with `ctx`.
     #[must_use]
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         filters: Vec<Expression>,
         child: Box<dyn Executor>,
         ctx: C,
@@ -391,7 +391,7 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
         self.child.close()
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 
@@ -483,7 +483,7 @@ mod tests {
 
     /// A test-only source that emits one prebuilt chunk, then EOF.
     struct OneChunkSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         data: Option<Chunk>,
     }
 
@@ -503,7 +503,7 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -535,7 +535,7 @@ mod tests {
             fn close(&mut self) -> Result<(), ExecError> {
                 self.inner.close()
             }
-            fn base(&self) -> &ExecutorMeta {
+            fn base(&self) -> &BaseExecutorV2 {
                 self.inner.base()
             }
         }
@@ -554,13 +554,13 @@ mod tests {
         let count = || nexts.load(std::sync::atomic::Ordering::SeqCst);
         let source = Counting {
             inner: OneChunkSource {
-                meta: ExecutorMeta::new(one_long_col_schema(), 0, 1, 8),
+                meta: BaseExecutorV2::new(one_long_col_schema(), 0, 1, 8),
                 data: Some(data),
             },
             nexts: std::sync::Arc::clone(&nexts),
         };
         let mut selection = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 1, 8),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 1, 8),
             vec![not_null],
             Box::new(source),
             NoColumns,
@@ -616,11 +616,11 @@ mod tests {
                     data.append_int64(0, 1);
                 }
                 let source = OneChunkSource {
-                    meta: ExecutorMeta::new(one_long_col_schema(), 0, 1, 8),
+                    meta: BaseExecutorV2::new(one_long_col_schema(), 0, 1, 8),
                     data: Some(data),
                 };
                 let mut selection = SelectionExec::new(
-                    ExecutorMeta::new(one_long_col_schema(), 1, 1, 8),
+                    BaseExecutorV2::new(one_long_col_schema(), 1, 1, 8),
                     vec![filter],
                     Box::new(source),
                     UserVariables::default(),
@@ -671,12 +671,12 @@ mod tests {
                 let mut data = Chunk::new_chunk_with_capacity(&[long()], 1);
                 data.append_int64(0, 1);
                 let source = OneChunkSource {
-                    meta: ExecutorMeta::new(one_long_col_schema(), 0, 1, 8),
+                    meta: BaseExecutorV2::new(one_long_col_schema(), 0, 1, 8),
                     data: Some(data),
                 };
                 let ctx = crate::StmtContext::for_query();
                 let mut selection = SelectionExec::new(
-                    ExecutorMeta::new(one_long_col_schema(), 1, 1, 8),
+                    BaseExecutorV2::new(one_long_col_schema(), 1, 1, 8),
                     vec![filter],
                     Box::new(source),
                     ctx.clone(),
@@ -715,7 +715,7 @@ mod tests {
             data.append_int64(0, v);
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 3, 1024),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 3, 1024),
             data: Some(data),
         };
 
@@ -733,7 +733,7 @@ mod tests {
         ).unwrap();
 
         let mut sel = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 3, 1024),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 3, 1024),
             vec![filter],
             Box::new(source),
             NoColumns,
@@ -759,7 +759,7 @@ mod tests {
         data.append_int64(0, 5);
         data.append_null(0); // col0 IS NULL -> gt is NULL -> rejected
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 2, 1024),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 2, 1024),
             data: Some(data),
         };
         let mut col = Column::new(1, long());
@@ -775,7 +775,7 @@ mod tests {
             ],
         ).unwrap();
         let mut sel = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 2, 1024),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 2, 1024),
             vec![filter],
             Box::new(source),
             NoColumns,
@@ -794,7 +794,7 @@ mod tests {
             data.append_int64(0, value);
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 8, 8),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 8, 8),
             data: Some(data),
         };
         let mut column = Column::new(1, long());
@@ -809,7 +809,7 @@ mod tests {
             ],
         ).unwrap();
         let mut selection = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 3, 3),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 3, 3),
             vec![filter],
             Box::new(source),
             NoColumns,
@@ -845,7 +845,7 @@ mod tests {
             data.append_int64(0, value);
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 0, 64),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 0, 64),
             data: Some(data),
         };
         let mut column = Column::new(1, long());
@@ -861,7 +861,7 @@ mod tests {
         ).unwrap();
         let memory = StatementMemory::new(200, OomAction::Cancel, 71);
         let mut selection = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 0, 64),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 0, 64),
             vec![filter],
             Box::new(source),
             NoColumns,
@@ -885,7 +885,7 @@ mod tests {
             data.append_int64(0, value);
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 3, 3),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 3, 3),
             data: Some(data),
         };
         let mut column = Column::new(1, long());
@@ -899,7 +899,7 @@ mod tests {
             vec![variable_name, Expression::Column(column)],
         ).unwrap();
         let mut selection = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 3, 3),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 3, 3),
             vec![filter],
             Box::new(source),
             UserVariables::default(),
@@ -919,7 +919,7 @@ mod tests {
     }
 
     struct TransferChunkSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         data: Option<Chunk>,
     }
 
@@ -937,7 +937,7 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn base(&self) -> &ExecutorMeta {
+        fn base(&self) -> &BaseExecutorV2 {
             &self.meta
         }
     }
@@ -978,11 +978,11 @@ mod tests {
                 data.append_int64(0, 30);
                 data.set_sel(Some(sel_vec.clone()));
                 let source = TransferChunkSource {
-                    meta: ExecutorMeta::new(one_long_col_schema(), 0, 3, 1024),
+                    meta: BaseExecutorV2::new(one_long_col_schema(), 0, 3, 1024),
                     data: Some(data),
                 };
                 let mut exec = SelectionExec::new(
-                    ExecutorMeta::new(one_long_col_schema(), 1, batch_cap, batch_cap),
+                    BaseExecutorV2::new(one_long_col_schema(), 1, batch_cap, batch_cap),
                     vec![make_filter(threshold)],
                     Box::new(source),
                     NoColumns,
@@ -1015,7 +1015,7 @@ mod tests {
     #[test]
     fn selection_exec_reuses_mask_capacity_across_chunks() {
         struct MultiChunkSource {
-            meta: ExecutorMeta,
+            meta: BaseExecutorV2,
             chunks: std::collections::VecDeque<Chunk>,
         }
         impl Executor for MultiChunkSource {
@@ -1032,7 +1032,7 @@ mod tests {
             fn close(&mut self) -> Result<(), ExecError> {
                 Ok(())
             }
-            fn base(&self) -> &ExecutorMeta {
+            fn base(&self) -> &BaseExecutorV2 {
                 &self.meta
             }
         }
@@ -1046,7 +1046,7 @@ mod tests {
             chunks.push_back(chunk);
         }
         let source = MultiChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 8, 8),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 8, 8),
             chunks,
         };
         let mut col = Column::new(1, long());
@@ -1062,7 +1062,7 @@ mod tests {
         )
         .unwrap();
         let mut exec = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 8, 8),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 8, 8),
             vec![filter],
             Box::new(source),
             NoColumns,

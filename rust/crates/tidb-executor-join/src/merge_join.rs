@@ -23,7 +23,7 @@ use tidb_chunk::row::Row;
 use tidb_chunk::row_container::{Iterator4RowContainer, RowContainer};
 use tidb_driver_error::ExecError;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
 use tidb_expr::builtin_compare::CompareFunc;
 use tidb_expr::expression::Expression;
@@ -36,7 +36,7 @@ use crate::joiner::{iterator_error, Joiner, NAAJType};
 /// Go `MergeJoinExec`: joins two children that both deliver the join keys'
 /// order, holding one group of equal inner keys at a time.
 pub struct MergeJoinExec<C: Columns> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `Children`: left, then right.
     children: [Box<dyn Executor>; 2],
     ctx: C,
@@ -59,7 +59,7 @@ pub struct MergeJoinExec<C: Columns> {
 /// What [`MergeJoinExec::new`] takes from the physical join.
 pub struct MergeJoinBuild<C: Columns> {
     /// The join's executor metadata.
-    pub meta: ExecutorMeta,
+    pub meta: BaseExecutorV2,
     /// The left child, then the right one.
     pub children: [Box<dyn Executor>; 2],
     /// Go `CompareFuncs`, one per pair of join keys.
@@ -557,7 +557,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for MergeJoinExec<C> {
         closed
     }
 
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }

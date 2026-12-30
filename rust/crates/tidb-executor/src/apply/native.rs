@@ -18,7 +18,7 @@ use tidb_executor_internal_applycache::ApplyCache;
 use tidb_executor_join::joiner::{Joiner, NAAJType};
 use crate::ExecError;
 use crate::Executor;
-use crate::ExecutorMeta;
+use crate::BaseExecutorV2;
 use crate::StatementMemory;
 use crate::StmtContext;
 use std::sync::Arc;
@@ -94,7 +94,7 @@ pub(super) fn bind_outer_row(
 
 /// The serial source executor. It owns only execution-local bindings and rows.
 pub struct NestedLoopApplyExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     outer: Box<dyn Executor>,
     inner: Box<dyn Executor>,
     outer_filter: Vec<Expression>,
@@ -130,7 +130,7 @@ pub struct NestedLoopApplyExec {
 impl NestedLoopApplyExec {
     /// Go `executorBuilder.buildApply`'s `NestedLoopApplyExec`.
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         outer: Box<dyn Executor>,
         inner: Box<dyn Executor>,
         outer_filter: Vec<Expression>,
@@ -404,7 +404,7 @@ impl Executor for NestedLoopApplyExec {
         self.tracker.replace_bytes_used(0)?;
         self.outer.close()
     }
-    fn base(&self) -> &ExecutorMeta {
+    fn base(&self) -> &BaseExecutorV2 {
         &self.meta
     }
 }
