@@ -293,6 +293,12 @@ func TestPasswordHistoryNativeEntriesWithHashingDefaultPlugin(t *testing.T) {
 	prevDefault := tk.MustQuery("SELECT @@global.default_authentication_plugin").Rows()[0][0]
 	defer tk.MustExec(fmt.Sprintf("SET GLOBAL default_authentication_plugin = '%s'", prevDefault))
 
+	// The round count is part of the stored format, and the two hashing
+	// plugins use different counts.
+	hashPrefix := map[string]string{
+		mysql.AuthCachingSha2Password: "$A$00A$",
+		mysql.AuthTiDBSM3Password:     "$A$005$",
+	}
 	for _, plugin := range []string{mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password} {
 		tk.MustExec("SET GLOBAL default_authentication_plugin = 'mysql_native_password'")
 		tk.MustExec("DROP USER IF EXISTS dphist")
@@ -312,7 +318,8 @@ func TestPasswordHistoryNativeEntriesWithHashingDefaultPlugin(t *testing.T) {
 		tk.MustExec("SET PASSWORD FOR dphist = 'p4'")
 		// The entries added now are in the hashing plugin's format; both
 		// formats are checked from here on.
-		tk.MustQuery("SELECT COUNT(*) FROM mysql.password_history WHERE User = 'dphist' AND Password LIKE '$A$005$%'").Check(testkit.Rows("2"))
+		tk.MustQuery("SELECT COUNT(*) FROM mysql.password_history WHERE User = 'dphist' AND Password LIKE ?",
+			hashPrefix[plugin]+"%").Check(testkit.Rows("2"))
 		tk.MustGetErrCode("ALTER USER dphist IDENTIFIED BY 'p3'", errno.ErrExistsInHistoryPassword)
 		tk.MustGetErrCode("SET PASSWORD FOR dphist = 'p1'", errno.ErrExistsInHistoryPassword)
 
