@@ -1327,3 +1327,32 @@ Limit	root		offset:0, count:10
       ├─IndexRangeScan(Build)	cop[tikv]	table:t, index:idx2(d, e, c)	range:[10,10], keep order:true, desc, stats:pseudo
       └─Selection(Probe)	cop[tikv]		eq(planner__core__indexmerge_path.t.a, 5)
         └─TableRowIDScan	cop[tikv]	table:t	keep order:false, stats:pseudo
+drop table if exists t75007, t75007c;
+create table t75007 (a int, b int, c int, e varchar(20), key ia(a, c), key ib(b, c));
+insert into t75007 values (1,5,3,'1'),(7,2,1,'2'),(1,2,2,'0'),(4,4,4,'3');
+explain format='plan_tree' select /*+ use_index_merge(t75007, ia, ib) */ * from t75007 where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+id	task	access object	operator info
+Selection	root		lower(left(planner__core__indexmerge_path.t75007.e, 9))
+└─Projection	root		planner__core__indexmerge_path.t75007.a, planner__core__indexmerge_path.t75007.b, planner__core__indexmerge_path.t75007.c, planner__core__indexmerge_path.t75007.e
+  └─IndexMerge	root		type: union
+    ├─IndexRangeScan(Build)	cop[tikv]	table:t75007, index:ia(a, c)	range:[1,1], keep order:true, stats:pseudo
+    ├─IndexRangeScan(Build)	cop[tikv]	table:t75007, index:ib(b, c)	range:[2,2], keep order:true, stats:pseudo
+    └─TableRowIDScan(Probe)	cop[tikv]	table:t75007	keep order:false, stats:pseudo
+select /*+ use_index_merge(t75007, ia, ib) */ * from t75007 where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+a	b	c	e
+7	2	1	2
+1	5	3	1
+create table t75007c (id varchar(10) primary key clustered, a int, b int, c int, e varchar(20), key ia(a, c), key ib(b, c));
+insert into t75007c values ('p',1,5,3,'1'),('q',7,2,1,'2'),('r',1,2,2,'0'),('s',4,4,4,'3');
+explain format='plan_tree' select /*+ use_index_merge(t75007c, ia, ib) */ a, b, c, e from t75007c where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+id	task	access object	operator info
+Selection	root		lower(left(planner__core__indexmerge_path.t75007c.e, 9))
+└─Projection	root		planner__core__indexmerge_path.t75007c.a, planner__core__indexmerge_path.t75007c.b, planner__core__indexmerge_path.t75007c.c, planner__core__indexmerge_path.t75007c.e
+  └─IndexMerge	root		type: union
+    ├─IndexRangeScan(Build)	cop[tikv]	table:t75007c, index:ia(a, c)	range:[1,1], keep order:true, stats:pseudo
+    ├─IndexRangeScan(Build)	cop[tikv]	table:t75007c, index:ib(b, c)	range:[2,2], keep order:true, stats:pseudo
+    └─TableRowIDScan(Probe)	cop[tikv]	table:t75007c	keep order:false, stats:pseudo
+select /*+ use_index_merge(t75007c, ia, ib) */ a, b, c, e from t75007c where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+a	b	c	e
+7	2	1	2
+1	5	3	1
