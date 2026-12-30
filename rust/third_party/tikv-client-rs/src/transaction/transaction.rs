@@ -8317,11 +8317,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 flush_generation: Some(generation),
             });
         Box::pin(
-            plan.source_retry_owner(source_retry_owner.clone())
-                .retry_write(
-                    self.options.retry_options.region_backoff.clone(),
-                    source_retry_owner,
-                )
+            self.retry_write(plan, source_retry_owner)
                 .concurrency(self.settings.pipelined.flush_concurrency.max(1))
                 .merge(CollectError)
                 .extract_error()
@@ -9830,6 +9826,29 @@ impl<PdC: PdClient> Committer<PdC> {
             .then(|| Timestamp::from_version(self.min_commit_ts.get())))
     }
 
+    /// Sends `plan` to its regions; its region retries and lock waits share
+    /// the Backoffer `owner`.
+    fn retry_write<P>(
+        &self,
+        plan: PlanBuilder<PdC, crate::request::plan::ResolveLock<P, PdC>, NoTarget>,
+        owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> PlanBuilder<
+        PdC,
+        crate::request::plan::RetryableMultiRegion<
+            crate::request::plan::ResolveLock<P, PdC>,
+            PdC,
+            crate::request::plan::WriteBackoff,
+        >,
+        crate::request::Targetted,
+    >
+    where
+        P: Plan + crate::request::Shardable,
+        P::Result: crate::transaction::HasLocks + crate::store::HasKeyErrors + crate::store::HasRegionError,
+    {
+        plan.source_retry_owner(owner.clone())
+            .retry_write(self.options.retry_options.region_backoff.clone(), owner)
+    }
+
     /// [`Self::prewrite_send`] run on the caller's goroutine (Part F).
     #[inline(never)]
     fn prewrite_send_blocking(
@@ -9859,9 +9878,8 @@ impl<PdC: PdClient> Committer<PdC> {
                 session: self.settings.session_id,
                 flush_generation: None,
             });
-        let responses = plan
-            .source_retry_owner(source_retry_owner.clone())
-            .retry_write(self.options.retry_options.region_backoff.clone(), source_retry_owner)
+        let responses = self
+            .retry_write(plan, source_retry_owner)
             .merge(CollectError)
             .extract_error()
             .plan()
@@ -9994,13 +10012,12 @@ impl<PdC: PdClient> Committer<PdC> {
         rpc_interceptor: RpcInterceptorChain,
         source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
     ) -> Result<Vec<Result<TxnResponse>>> {
-        self.resolve_lock(self.plan(
+        let plan = self.resolve_lock(self.plan(
             Some(rpc_interceptor),
             self.settings.resource_context.as_ref(),
             TxnRequest::from(req),
-        ))
-        .source_retry_owner(source_retry_owner.clone())
-        .retry_write(self.options.retry_options.region_backoff.clone(), source_retry_owner)
+        ));
+        self.retry_write(plan, source_retry_owner)
         .extract_error()
         .plan()
         .execute_once_blocking()
@@ -10307,15 +10324,14 @@ impl<PdC: PdClient> Committer<PdC> {
         } as i32;
         self.settings
             .apply_request_context(&mut req, MAX_WRITE_EXECUTION_TIME);
+        let plan = self.resolve_lock(self.batch_plan(
+            self.rpc_interceptor.clone(),
+            self.settings.resource_context.as_ref(),
+            TxnRequest::from(req),
+            TxnRequest::keys,
+        ));
         let committed = self
-            .resolve_lock(self.batch_plan(
-                self.rpc_interceptor.clone(),
-                self.settings.resource_context.as_ref(),
-                TxnRequest::from(req),
-                TxnRequest::keys,
-            ))
-            .source_retry_owner(source_retry_owner.clone())
-            .retry_write(self.options.retry_options.region_backoff.clone(), source_retry_owner)
+            .retry_write(plan, source_retry_owner)
             .extract_error()
             .plan()
             .execute_once_blocking();
@@ -10335,17 +10351,13 @@ impl<PdC: PdClient> Committer<PdC> {
     ) -> Result<()> {
         self.settings
             .apply_cleanup_request_context(&mut request, MAX_WRITE_EXECUTION_TIME);
-        let plan = self
-            .resolve_lock(self.batch_plan(
-                self.rpc_interceptor.clone(),
-                self.settings.resource_context.as_ref(),
-                request,
-                |request| request.keys.clone(),
-            ))
-            .source_retry_owner(source_retry_owner.clone())
-            .retry_write(self.options.retry_options.region_backoff.clone(), source_retry_owner)
-            .extract_error()
-            .plan();
+        let plan = self.resolve_lock(self.batch_plan(
+            self.rpc_interceptor.clone(),
+            self.settings.resource_context.as_ref(),
+            request,
+            |request| request.keys.clone(),
+        ));
+        let plan = self.retry_write(plan, source_retry_owner).extract_error().plan();
         crate::go::block_on(Box::pin(plan.execute_once())).map(drop)
     }
 
@@ -10437,11 +10449,8 @@ impl<PdC: PdClient> Committer<PdC> {
                     self.options.retry_options.lock_backoff.clone(),
                     self.keyspace,
                     self.lock_resolver_context.clone(),
-                )
-                .source_retry_owner(source_retry_owner.clone())
-                .retry_write(self.options.retry_options.region_backoff.clone(), source_retry_owner)
-                .extract_error()
-                .plan();
+                );
+                let plan = self.retry_write(plan, source_retry_owner).extract_error().plan();
                 crate::go::block_on(Box::pin(plan.execute_once()))?;
             }
             // Optimistic, or pessimistic after prewrite: BatchRollback clears
@@ -13697,7 +13706,7 @@ mod tests {
         );
         assert!(transaction
             .get_mem_buffer()
-            .get_flags_readonly(b"check")
+            .get_flags(b"check")
             .unwrap()
             .has_prewrite_only());
     }

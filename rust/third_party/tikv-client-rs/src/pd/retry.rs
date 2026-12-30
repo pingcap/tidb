@@ -1032,10 +1032,14 @@ impl RetryClient<Cluster> {
 
     /// Installs keyspace-aware timestamp routing before API-v2 publication.
     pub async fn set_keyspace(&self, meta: &keyspacepb::KeyspaceMeta) -> Result<()> {
+        self.refresh(0, Some(meta)).await
+    }
+
+    async fn refresh(&self, interval_sec: u64, meta: Option<&keyspacepb::KeyspaceMeta>) -> Result<()> {
         tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => Err(Error::ContextCanceled),
-            result = refresh_cluster(&self.cluster, &self.connection, &self.reconnect, self.timeout, 0, Some(meta), true) => result,
+            result = refresh_cluster(&self.cluster, &self.connection, &self.reconnect, self.timeout, interval_sec, meta, true) => result,
         }
     }
 
@@ -1901,20 +1905,7 @@ impl Reconnect for RetryClient<Cluster> {
     }
 
     async fn reconnect(&self, interval_sec: u64) -> Result<()> {
-        let reconnect = refresh_cluster(
-            &self.cluster,
-            &self.connection,
-            &self.reconnect,
-            self.timeout,
-            interval_sec,
-            None,
-            true,
-        );
-        tokio::select! {
-            biased;
-            _ = self.cancellation.cancelled() => Err(Error::ContextCanceled),
-            result = reconnect => result,
-        }
+        self.refresh(interval_sec, None).await
     }
 }
 

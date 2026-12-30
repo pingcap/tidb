@@ -121,7 +121,7 @@ async fn source_go_integration_tests_shared_lock_test_TestSharedLockBlockExclusi
             .unwrap();
         assert!(second
             .get_mem_buffer_readonly()
-            .get_flags_readonly(&key)
+            .get_flags(&key)
             .unwrap()
             .has_locked_in_share_mode());
         source_shared_lock_primary(

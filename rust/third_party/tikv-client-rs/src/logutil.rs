@@ -149,13 +149,7 @@ where
     M: Message + Name,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let full_name = M::full_name();
-        let descriptor = PROTOBUF_DESCRIPTORS
-            .get_message_by_name(&full_name)
-            .unwrap_or_else(|| panic!("protobuf descriptor missing for {full_name}"));
-        let message = DynamicMessage::decode(descriptor, self.message.encode_to_vec().as_slice())
-            .unwrap_or_else(|error| panic!("cannot reflect {full_name}: {error}"));
-        format_message(formatter, &message)
+        format_message(formatter, &reflect(self.message))
     }
 }
 

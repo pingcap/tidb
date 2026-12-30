@@ -211,31 +211,24 @@ has_str_error!(kvrpcpb::GetLockWaitInfoResponse);
 
 impl HasKeyErrors for kvrpcpb::ScanResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        self.error
-            .take()
-            .map(|error| vec![(*error).into()])
-            .or_else(|| {
-                extract_errors(
-                    self.pairs
-                        .iter_mut()
-                        .map(|pair| pair.error.take().map(|error| *error)),
-                )
-            })
+        response_or_pair_errors(&mut self.error, &mut self.pairs)
     }
+}
+
+/// The response's own error, or those of its pairs.
+fn response_or_pair_errors(
+    error: &mut Option<Box<kvrpcpb::KeyError>>,
+    pairs: &mut [kvrpcpb::KvPair],
+) -> Option<Vec<Error>> {
+    error
+        .take()
+        .map(|error| vec![(*error).into()])
+        .or_else(|| extract_errors(pairs.iter_mut().map(|pair| pair.error.take().map(|error| *error))))
 }
 
 impl HasKeyErrors for kvrpcpb::BatchGetResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        self.error
-            .take()
-            .map(|error| vec![(*error).into()])
-            .or_else(|| {
-                extract_errors(
-                    self.pairs
-                        .iter_mut()
-                        .map(|pair| pair.error.take().map(|error| *error)),
-                )
-            })
+        response_or_pair_errors(&mut self.error, &mut self.pairs)
     }
 }
 
@@ -299,16 +292,7 @@ impl HasKeyErrors for kvrpcpb::FlushResponse {
 
 impl HasKeyErrors for kvrpcpb::BufferBatchGetResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        self.error
-            .take()
-            .map(|error| vec![(*error).into()])
-            .or_else(|| {
-                extract_errors(
-                    self.pairs
-                        .iter_mut()
-                        .map(|pair| pair.error.take().map(|error| *error)),
-                )
-            })
+        response_or_pair_errors(&mut self.error, &mut self.pairs)
     }
 }
 

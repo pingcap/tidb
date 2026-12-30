@@ -357,13 +357,7 @@ impl PdOracle {
     }
 
     async fn fetch_timestamp(&self) -> OracleResult<u64> {
-        let started = Instant::now();
-        let (physical, logical) = self.state.source.get_timestamp().await?;
-        let elapsed = started.elapsed();
-        if elapsed > SLOW_TIMESTAMP_FETCH {
-            log::warn!("cost time":% = crate::logutil::go_duration(elapsed); "get timestamp too slow");
-        }
-        Ok(super::compose_ts(physical, logical))
+        timed_fetch("get timestamp too slow", self.state.source.get_timestamp()).await
     }
 
     async fn current_timestamp_for_validation(&self, option: OracleOption) -> OracleResult<u64> {
@@ -871,14 +865,22 @@ impl Oracle for PdOracle {
     }
 
     async fn get_all_tso_keyspace_group_min_timestamp(&self) -> OracleResult<u64> {
-        let started = Instant::now();
-        let (physical, logical) = self.state.source.get_min_timestamp().await?;
-        let elapsed = started.elapsed();
-        if elapsed > SLOW_TIMESTAMP_FETCH {
-            log::warn!("cost time":% = crate::logutil::go_duration(elapsed); "get minimum timestamp too slow");
-        }
-        Ok(super::compose_ts(physical, logical))
+        timed_fetch("get minimum timestamp too slow", self.state.source.get_min_timestamp()).await
     }
+}
+
+/// The timestamp `fetch` answers; a slow one is logged as `slow`.
+async fn timed_fetch(
+    slow: &str,
+    fetch: impl std::future::Future<Output = OracleResult<(i64, i64)>>,
+) -> OracleResult<u64> {
+    let started = Instant::now();
+    let (physical, logical) = fetch.await?;
+    let elapsed = started.elapsed();
+    if elapsed > SLOW_TIMESTAMP_FETCH {
+        log::warn!("cost time":% = crate::logutil::go_duration(elapsed); "{slow}");
+    }
+    Ok(super::compose_ts(physical, logical))
 }
 
 struct LowResolutionFuture(Result<u64, PdOracleError>);

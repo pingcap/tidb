@@ -393,7 +393,7 @@ impl BufferState {
         }
         .map_err(buffer_error)?;
         let native_flags = buffer
-            .get_flags_readonly(key.as_bytes())
+            .get_flags(key.as_bytes())
             .unwrap_or_default();
         if !native_flags.has_assertion_flags() {
             use tidb_kv::AssertionOp;
@@ -968,7 +968,7 @@ impl MutationBuffer {
     /// Go `MemBuffer.GetFlags`: the flags staged with `key`, if any.
     #[must_use]
     pub fn get_flags(&self, key: &[u8]) -> Option<tikv_client::kv::KeyFlags> {
-        self.read_state().memdb.read(|db| db.get_flags_readonly(key).ok())
+        self.read_state().memdb.read(|db| db.get_flags(key).ok())
     }
 
     /// The binding, read in place (no count taken): what every accessor
@@ -2367,7 +2367,7 @@ mod tests {
         assert_eq!(buffer.get(&key(b"b")), Some(None));
         assert!(native
             .memdb()
-            .get_flags_readonly(b"a")
+            .get_flags(b"a")
             .unwrap()
             .has_presume_key_not_exists());
         buffer.restore(checkpoint);
@@ -2387,7 +2387,7 @@ mod tests {
         buffer.bind_native(42, native.adopt());
         buffer.set(key(b"locked"), b"value".to_vec()).unwrap();
         let native = native.memdb();
-        let flags = native.get_flags_readonly(b"locked").unwrap();
+        let flags = native.get_flags(b"locked").unwrap();
         assert!(flags.has_locked());
         assert!(flags.has_assert_unknown());
         assert_eq!(native.get_readonly(b"locked").unwrap(), b"value");

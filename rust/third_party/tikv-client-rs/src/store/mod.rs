@@ -189,6 +189,16 @@ impl RegionStore {
         self
     }
 
+    /// Addresses `request` to this store's peer of the region, as the replica
+    /// selector chose to read it.
+    pub fn route(&self, request: &mut impl Request) -> Result<()> {
+        request.set_region_from_store(self)?;
+        request.set_replica_read(self.is_replica_read());
+        request.set_stale_read(self.stale_read);
+        request.set_busy_threshold_ms(self.busy_threshold_ms);
+        Ok(())
+    }
+
     pub(crate) fn with_busy_threshold(mut self, busy_threshold_ms: u32) -> Self {
         self.busy_threshold_ms = busy_threshold_ms;
         self

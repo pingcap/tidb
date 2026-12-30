@@ -71,15 +71,20 @@ impl ArtTree {
     /// Go `ART.Get`.
     pub(crate) fn get(&self, key: &[u8]) -> Result<&[u8], StaticError> {
         assert!(!self.vlog_invalid, "vlog is reset");
-        let addr = self.traverse(key);
-        if addr.is_null() {
+        Ok(self.allocator.vlog_allocator.value(self.value_addr(self.traverse(key))?))
+    }
+
+    /// Where the value log holds the newest value of `leaf`; a key without a
+    /// leaf, or with flags only, does not exist.
+    pub(super) fn value_addr(&self, leaf: ArenaAddress) -> Result<ArenaAddress, StaticError> {
+        if leaf.is_null() {
             return Err(StaticError::NotExist);
         }
-        let vlog_addr = leaf::vlog_addr(self.allocator.node_data(addr));
-        if vlog_addr.is_null() {
+        let value = leaf::vlog_addr(self.allocator.node_data(leaf));
+        if value.is_null() {
             return Err(StaticError::NotExist);
         }
-        Ok(self.allocator.vlog_allocator.value(vlog_addr))
+        Ok(value)
     }
 
     /// Go `ART.GetFlags`.
@@ -563,15 +568,7 @@ impl ArtTree {
         key: &[u8],
         mut predicate: impl FnMut(&[u8]) -> bool,
     ) -> Result<Option<&[u8]>, StaticError> {
-        let addr = self.search(key);
-        if addr.is_null() {
-            return Err(StaticError::NotExist);
-        }
-        let vlog_addr = leaf::vlog_addr(self.allocator.node_data(addr));
-        if vlog_addr.is_null() {
-            // A flags only key, act as value not exists
-            return Err(StaticError::NotExist);
-        }
+        let vlog_addr = self.value_addr(self.search(key))?;
         let vlog = &self.allocator.vlog_allocator;
         let result = vlog.select_value_history(vlog_addr, |addr| predicate(vlog.value(addr)));
         if result.is_null() {

@@ -496,6 +496,10 @@ impl BatchRequestStageMetrics {
     }
 }
 
+fn nanos_between(start: Instant, end: Instant) -> u64 {
+    u64::try_from(end.duration_since(start).as_nanos()).unwrap_or(u64::MAX).max(1)
+}
+
 struct BatchRequestSendState {
     batch_size: usize,
     send_started_at: Instant,
@@ -505,12 +509,14 @@ struct BatchRequestSendState {
 
 impl BatchRequestSendState {
     fn mark_sent(&self, now: Instant) {
-        let elapsed = u64::try_from(now.duration_since(self.send_started_at).as_nanos())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let _ = self.sent_after_start_ns.compare_exchange(
+        self.stamp(&self.sent_after_start_ns, now);
+    }
+
+    /// Records in `slot` how long after the send's start `now` is, once.
+    fn stamp(&self, slot: &AtomicU64, now: Instant) {
+        let _ = slot.compare_exchange(
             0,
-            elapsed,
+            nanos_between(self.send_started_at, now),
             Ordering::AcqRel,
             Ordering::Acquire,
         );
@@ -522,6 +528,13 @@ struct BatchRequestPublishedState {
     request_id: u64,
     forwarded_host: String,
     progress: Arc<BatchStreamProgress>,
+}
+
+/// Nanoseconds after a request's arrival; 0 for what has not happened.
+struct BatchRequestTimes {
+    sent_ns: u64,
+    first_response_ns: u64,
+    received_ns: u64,
 }
 
 /// Shared timing state follows a command from collector arrival through its
@@ -637,15 +650,7 @@ impl BatchRequestTelemetry {
             .ok();
         if let Some(published) = self.published.get() {
             let state = &published.send_state;
-            let elapsed = u64::try_from(now.duration_since(state.send_started_at).as_nanos())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            let _ = state.first_response_after_start_ns.compare_exchange(
-                0,
-                elapsed,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            state.stamp(&state.first_response_after_start_ns, now);
         }
     }
 
@@ -667,6 +672,31 @@ impl BatchRequestTelemetry {
         out
     }
 
+    /// When the batch was sent and answered, for a request put in it at
+    /// `batched_ns`. An answer seen before its send was recorded bounds the
+    /// send.
+    fn times(&self, batched_ns: u64) -> BatchRequestTimes {
+        let received_ns = self.received_after_arrival_ns.load(Ordering::Acquire);
+        let (mut sent_ns, first_response_ns) = self.published.get().map_or((0, 0), |published| {
+            let state = &published.send_state;
+            let start_ns = nanos_between(self.arrived_at, state.send_started_at);
+            let after_arrival = |slot: &AtomicU64| match slot.load(Ordering::Acquire) {
+                0 => 0,
+                after_start => start_ns.saturating_add(after_start),
+            };
+            (after_arrival(&state.sent_after_start_ns), after_arrival(&state.first_response_after_start_ns))
+        });
+        let boundary_ns = if received_ns != 0 { received_ns } else { first_response_ns };
+        if boundary_ns != 0 {
+            if sent_ns == 0 {
+                sent_ns = batched_ns.saturating_add(1);
+            } else if sent_ns > boundary_ns {
+                sent_ns = boundary_ns.saturating_sub(1).max(1);
+            }
+        }
+        BatchRequestTimes { sent_ns, first_response_ns, received_ns }
+    }
+
     fn for_each_observation(
         &self,
         terminal: BatchRequestOutcome,
@@ -684,46 +714,7 @@ impl BatchRequestTelemetry {
             return;
         }
 
-        let received_ns = self.received_after_arrival_ns.load(Ordering::Acquire);
-        let (batch_size, mut sent_ns, first_response_ns) = self
-            .published
-            .get()
-            .map(|published| {
-                let state = &published.send_state;
-                let start_ns = u64::try_from(
-                    state
-                        .send_started_at
-                        .duration_since(self.arrived_at)
-                        .as_nanos(),
-                )
-                .unwrap_or(u64::MAX)
-                .max(1);
-                let sent = state.sent_after_start_ns.load(Ordering::Acquire);
-                let first = state.first_response_after_start_ns.load(Ordering::Acquire);
-                (
-                    state.batch_size,
-                    (sent != 0)
-                        .then(|| sent.saturating_add(start_ns))
-                        .unwrap_or(0),
-                    (first != 0)
-                        .then(|| first.saturating_add(start_ns))
-                        .unwrap_or(0),
-                )
-            })
-            .unwrap_or((0, 0, 0));
-        let _ = batch_size; // retained in state for source progress diagnostics.
-        let boundary_ns = if received_ns != 0 {
-            received_ns
-        } else {
-            first_response_ns
-        };
-        if boundary_ns != 0 {
-            if sent_ns == 0 {
-                sent_ns = batched_ns.saturating_add(1);
-            } else if sent_ns > boundary_ns {
-                sent_ns = boundary_ns.saturating_sub(1).max(1);
-            }
-        }
+        let BatchRequestTimes { sent_ns, first_response_ns, received_ns } = self.times(batched_ns);
 
         emit(BatchRequestObservation {
             stage: BatchRequestStage::BatchWait,
@@ -805,44 +796,9 @@ impl BatchRequestTelemetry {
             out.push('}');
             return;
         }
-        let received_ns = self.received_after_arrival_ns.load(Ordering::Acquire);
+        let BatchRequestTimes { sent_ns, first_response_ns, received_ns } = self.times(batched_ns);
         let published = self.published.get();
-        let (batch_size, mut sent_ns, first_response_ns) = published
-            .map(|published| {
-                let state = &published.send_state;
-                let start_ns = u64::try_from(
-                    state
-                        .send_started_at
-                        .duration_since(self.arrived_at)
-                        .as_nanos(),
-                )
-                .unwrap_or(u64::MAX)
-                .max(1);
-                let sent = state.sent_after_start_ns.load(Ordering::Acquire);
-                let first = state.first_response_after_start_ns.load(Ordering::Acquire);
-                (
-                    state.batch_size,
-                    (sent != 0)
-                        .then(|| start_ns.saturating_add(sent))
-                        .unwrap_or(0),
-                    (first != 0)
-                        .then(|| start_ns.saturating_add(first))
-                        .unwrap_or(0),
-                )
-            })
-            .unwrap_or((0, 0, 0));
-        let boundary_ns = if received_ns != 0 {
-            received_ns
-        } else {
-            first_response_ns
-        };
-        if boundary_ns != 0 {
-            if sent_ns == 0 {
-                sent_ns = batched_ns.saturating_add(1);
-            } else if sent_ns > boundary_ns {
-                sent_ns = boundary_ns.saturating_sub(1).max(1);
-            }
-        }
+        let batch_size = published.map_or(0, |published| published.send_state.batch_size);
         let received_by_tikv = published.is_some_and(|published| {
             published.request_id != 0
                 && published.request_id <= published.progress.max_response_id()

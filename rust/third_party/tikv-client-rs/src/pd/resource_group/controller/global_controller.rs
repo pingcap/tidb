@@ -1339,19 +1339,6 @@ impl ResourceGroupsController {
         default.map(|answer| answer.unwrap_or(false))
     }
 
-    /// The meta setting of the given resource group.
-    /// Synchronous fast path returning cached group metadata without entering async machinery.
-    pub fn get_cached_resource_group(
-        &self,
-        resource_group_name: &str,
-    ) -> Option<Arc<ResourceGroup>> {
-        let gc = self.load_group_controller(resource_group_name)?;
-        if gc.tombstone.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(gc.get_meta())
-    }
-
     pub async fn get_resource_group(
         &self,
         resource_group_name: &str,
@@ -1410,7 +1397,7 @@ impl ResourceGroupsController {
         self.in_degraded_mode.load(Ordering::SeqCst)
     }
 
-    /// The active (not tombstoned) resource group. Used by tests.
+    /// The active (not tombstoned) resource group.
     pub fn get_active_resource_group(
         &self,
         resource_group_name: &str,

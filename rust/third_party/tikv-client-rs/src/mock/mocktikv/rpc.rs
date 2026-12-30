@@ -1903,107 +1903,65 @@ fn failpoint_bool(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The region error the failpoints ask for: a full disk
+/// (`rpcAllowedOnAlmostFull`) unless the request may write to one, or the one
+/// `result` names.
+fn injected_region_error(context: Option<&kvrpcpb::Context>, result: Option<&str>) -> Option<Box<errorpb::Error>> {
+    let mut error = errorpb::Error::default();
+    if failpoint_string("rpcAllowedOnAlmostFull").as_deref() == Some("true")
+        && context.map_or(0, |context| context.disk_full_opt) != kvrpcpb::DiskFullOpt::AllowedOnAlmostFull as i32
+    {
+        error.disk_full =
+            Some(errorpb::DiskFull { store_id: vec![1, 10], reason: "disk almost full".to_owned() });
+        return Some(Box::new(error));
+    }
+    match result {
+        Some("notLeader") => error.not_leader = Some(errorpb::NotLeader::default()),
+        Some("undeterminedResult") => error.undetermined_result = Some(errorpb::UndeterminedResult::default()),
+        _ => return None,
+    }
+    Some(Box::new(error))
+}
+
 fn prewrite_failpoint_response(
     request: &kvrpcpb::PrewriteRequest,
 ) -> Option<kvrpcpb::PrewriteResponse> {
-    if failpoint_string("rpcAllowedOnAlmostFull").as_deref() == Some("true")
-        && request
-            .context
-            .as_ref()
-            .map_or(0, |context| context.disk_full_opt)
-            != kvrpcpb::DiskFullOpt::AllowedOnAlmostFull as i32
-    {
-        return Some(kvrpcpb::PrewriteResponse {
-            region_error: Some(Box::new(errorpb::Error {
-                disk_full: Some(errorpb::DiskFull {
-                    store_id: vec![1, 10],
-                    reason: "disk almost full".to_owned(),
-                }),
-                ..Default::default()
-            })),
-            ..Default::default()
-        });
+    let result = failpoint_string("rpcPrewriteResult");
+    let region_error = injected_region_error(request.context.as_ref(), result.as_deref());
+    if region_error.is_some() {
+        return Some(kvrpcpb::PrewriteResponse { region_error, ..Default::default() });
     }
-    match failpoint_string("rpcPrewriteResult").as_deref() {
-        Some("notLeader") => Some(kvrpcpb::PrewriteResponse {
-            region_error: Some(Box::new(errorpb::Error {
-                not_leader: Some(errorpb::NotLeader::default()),
+    (result.as_deref() == Some("writeConflict")).then(|| kvrpcpb::PrewriteResponse {
+        errors: vec![kvrpcpb::KeyError {
+            conflict: Some(kvrpcpb::WriteConflict {
+                start_ts: request.start_version,
+                key: request.mutations.first().map_or_else(Vec::new, |mutation| mutation.key.clone()),
                 ..Default::default()
-            })),
+            }),
             ..Default::default()
-        }),
-        Some("undeterminedResult") => Some(kvrpcpb::PrewriteResponse {
-            region_error: Some(Box::new(errorpb::Error {
-                undetermined_result: Some(errorpb::UndeterminedResult::default()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }),
-        Some("writeConflict") => Some(kvrpcpb::PrewriteResponse {
-            errors: vec![kvrpcpb::KeyError {
-                conflict: Some(kvrpcpb::WriteConflict {
-                    start_ts: request.start_version,
-                    key: request
-                        .mutations
-                        .first()
-                        .map_or_else(Vec::new, |mutation| mutation.key.clone()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }),
-        _ => None,
-    }
+        }],
+        ..Default::default()
+    })
 }
 
 fn commit_failpoint_response(
     request: &kvrpcpb::CommitRequest,
 ) -> Result<Option<kvrpcpb::CommitResponse>> {
-    if failpoint_string("rpcAllowedOnAlmostFull").as_deref() == Some("true")
-        && request
-            .context
-            .as_ref()
-            .map_or(0, |context| context.disk_full_opt)
-            != kvrpcpb::DiskFullOpt::AllowedOnAlmostFull as i32
-    {
-        return Ok(Some(kvrpcpb::CommitResponse {
-            region_error: Some(Box::new(errorpb::Error {
-                disk_full: Some(errorpb::DiskFull {
-                    store_id: vec![1, 10],
-                    reason: "disk almost full".to_owned(),
-                }),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }));
+    let result = failpoint_string("rpcCommitResult");
+    let region_error = injected_region_error(request.context.as_ref(), result.as_deref());
+    if region_error.is_some() {
+        return Ok(Some(kvrpcpb::CommitResponse { region_error, ..Default::default() }));
     }
-    Ok(match failpoint_string("rpcCommitResult").as_deref() {
-        Some("timeout") => {
-            return Err(Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                "injected commit response timeout",
-            )))
-        }
-        Some("notLeader") => Some(kvrpcpb::CommitResponse {
-            region_error: Some(Box::new(errorpb::Error {
-                not_leader: Some(errorpb::NotLeader::default()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }),
-        Some("keyError") => Some(kvrpcpb::CommitResponse {
+    match result.as_deref() {
+        Some("timeout") => Err(Error::GrpcAPI(tonic::Status::deadline_exceeded(
+            "injected commit response timeout",
+        ))),
+        Some("keyError") => Ok(Some(kvrpcpb::CommitResponse {
             error: Some(Box::new(kvrpcpb::KeyError::default())),
             ..Default::default()
-        }),
-        Some("undeterminedResult") => Some(kvrpcpb::CommitResponse {
-            region_error: Some(Box::new(errorpb::Error {
-                undetermined_result: Some(errorpb::UndeterminedResult::default()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }),
-        _ => None,
-    })
+        })),
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]

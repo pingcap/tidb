@@ -3445,13 +3445,12 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     }
 
     pub(crate) async fn mark_region_reload_on_access(&self, ver_id: &RegionVerId) -> bool {
-        self.write_regions()
-            .ver_id_to_region
-            .get_mut(ver_id)
-            .is_some_and(|region| {
-                region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
-                true
-            })
+        self.update_cached_region(ver_id, |region| region.set_sync_flags(NEED_RELOAD_ON_ACCESS))
+    }
+
+    /// Whether the region is cached, after `update` changed it.
+    fn update_cached_region(&self, ver_id: &RegionVerId, update: impl FnOnce(&mut CachedRegion)) -> bool {
+        self.write_regions().ver_id_to_region.get_mut(ver_id).map(update).is_some()
     }
 
     pub(crate) async fn set_region_proxy_store(
@@ -3459,23 +3458,11 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         ver_id: &RegionVerId,
         proxy_store_id: Option<StoreId>,
     ) -> bool {
-        self.write_regions()
-            .ver_id_to_region
-            .get_mut(ver_id)
-            .is_some_and(|region| {
-                region.proxy_store_id = proxy_store_id;
-                true
-            })
+        self.update_cached_region(ver_id, |region| region.proxy_store_id = proxy_store_id)
     }
 
     pub(crate) async fn mark_region_delayed_reload(&self, ver_id: &RegionVerId) -> bool {
-        self.write_regions()
-            .ver_id_to_region
-            .get_mut(ver_id)
-            .is_some_and(|region| {
-                region.set_sync_flags(NEED_DELAYED_RELOAD_PENDING);
-                true
-            })
+        self.update_cached_region(ver_id, |region| region.set_sync_flags(NEED_DELAYED_RELOAD_PENDING))
     }
 
     pub async fn invalidate_store_cache(&self, store_id: StoreId) -> Option<Store> {

@@ -36,6 +36,7 @@ pub use self::plan::RetryableMultiRegion;
 pub use self::plan::RpcCancellable;
 pub(crate) use self::plan_builder::NoTarget;
 pub use self::plan_builder::PlanBuilder;
+pub(crate) use self::plan_builder::Targetted;
 pub use self::plan_builder::SingleKey;
 pub(crate) use self::shard::key_batches;
 pub use self::shard::Batchable;

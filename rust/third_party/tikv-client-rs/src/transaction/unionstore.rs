@@ -490,18 +490,7 @@ impl MemDb {
             Err(StaticError::NotExist) => self
                 .flushing()
                 .ok_or(StaticError::NotExist)?
-                .get_flags_readonly(key),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn get_flags_readonly(&self, key: &[u8]) -> Result<KeyFlags, StaticError> {
-        match self.art.flags(key) {
-            Ok(flags) => Ok(flags),
-            Err(StaticError::NotExist) => self
-                .flushing()
-                .ok_or(StaticError::NotExist)?
-                .get_flags_readonly(key),
+                .get_flags(key),
             Err(error) => Err(error),
         }
     }

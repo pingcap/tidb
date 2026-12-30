@@ -423,7 +423,7 @@ impl Buffer {
 
     fn memdb_flags(&self, key: &Key) -> KeyFlags {
         self.memdb
-            .get_flags_readonly(&self.logical_key(key))
+            .get_flags(&self.logical_key(key))
             .unwrap_or_default()
     }
 
@@ -618,7 +618,7 @@ impl Buffer {
         let logical_key = self.logical_key(key);
         let preserve_constraint = self
             .memdb
-            .get_flags_readonly(&logical_key)
+            .get_flags(&logical_key)
             .is_ok_and(KeyFlags::has_need_constraint_check_in_prewrite);
         let mut operations = vec![
             FlagsOp::DelKeyLocked,
@@ -651,7 +651,7 @@ impl Buffer {
             .is_ok_and(|value| value.is_empty())
             && self
                 .memdb
-                .get_flags_readonly(&logical_key)
+                .get_flags(&logical_key)
                 .is_ok_and(|flags| !flags.has_presume_key_not_exists());
         let result = if was_plain_tombstone {
             self.memdb.set(&logical_key, &value)
@@ -732,7 +732,7 @@ impl Buffer {
         options: MutationOptions,
     ) -> Result<()> {
         let logical_key = self.logical_key(key);
-        if self.memdb.get_flags_readonly(&logical_key).is_err() {
+        if self.memdb.get_flags(&logical_key).is_err() {
             return Err(crate::Error::StringError(
                 "mutation options require an existing buffered mutation".to_owned(),
             ));

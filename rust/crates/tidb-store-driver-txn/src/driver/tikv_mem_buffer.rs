@@ -399,7 +399,7 @@ impl MemBufferBackend for TikvMemBufferBackend<'_> {
         // Missing keys report not-found like Go `MemBuffer.GetFlags`, not the
         // zero flags.
         self.memdb
-            .get_flags_readonly(key.as_bytes())
+            .get_flags(key.as_bytes())
             .map(to_driver_flags)
             .map_err(map_read_error)
     }

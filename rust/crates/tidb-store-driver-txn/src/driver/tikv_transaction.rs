@@ -353,7 +353,7 @@ impl<PdC: PdClient> TikvTxn<PdC> {
         keys.into_iter()
             .filter(|key| {
                 memdb
-                    .get_flags_readonly(key)
+                    .get_flags(key)
                     .is_ok_and(|flags| flags.has_locked() || flags.has_locked_in_share_mode())
             })
             .collect()

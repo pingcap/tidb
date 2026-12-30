@@ -3,7 +3,6 @@
 //! client-go `internal/unionstore/art/art_snapshot.go`.
 
 use super::iterator::ArtIterator;
-use super::node::leaf;
 use super::SharedTree;
 use crate::error::StaticError;
 use crate::transaction::arena::{ArenaAddress, MemdbCheckpoint, NULL_ADDRESS};
@@ -25,15 +24,7 @@ impl ArtSnapshot {
     /// Go `Snapshot.Get`.
     pub(crate) fn get(&self, key: &[u8]) -> Result<Vec<u8>, StaticError> {
         let tree = super::read(&self.tree);
-        let addr = tree.traverse(key);
-        if addr.is_null() {
-            return Err(StaticError::NotExist);
-        }
-        let vlog_addr = leaf::vlog_addr(tree.allocator.node_data(addr));
-        if vlog_addr.is_null() {
-            // A flags only key, act as value not exists
-            return Err(StaticError::NotExist);
-        }
+        let vlog_addr = tree.value_addr(tree.traverse(key))?;
         tree.allocator
             .vlog_allocator
             .snapshot_value(vlog_addr, &self.cp)
