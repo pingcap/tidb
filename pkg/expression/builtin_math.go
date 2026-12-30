@@ -2264,16 +2264,14 @@ func (b *builtinTruncateUintSig) evalInt(ctx EvalContext, row chunk.Row) (int64,
 	if isNull || err != nil {
 		return 0, isNull, err
 	}
-	if mysql.HasUnsignedFlag(b.args[1].GetType(ctx).GetFlag()) {
-		return x, false, nil
-	}
-	uintx := uint64(x)
 
 	d, isNull, err := b.args[1].EvalInt(ctx, row)
 	if isNull || err != nil {
 		return 0, isNull, err
 	}
-	if d >= 0 {
+
+	// Unsigned values above MaxInt64 appear negative in d.
+	if d >= 0 || mysql.HasUnsignedFlag(b.args[1].GetType(ctx).GetFlag()) {
 		return x, false, nil
 	}
 	// -MinInt = MinInt, special case
@@ -2281,5 +2279,5 @@ func (b *builtinTruncateUintSig) evalInt(ctx EvalContext, row chunk.Row) (int64,
 		return 0, false, nil
 	}
 	shift := uint64(math.Pow10(int(-d)))
-	return int64(uintx / shift * shift), false, nil
+	return int64(uint64(x) / shift * shift), false, nil
 }

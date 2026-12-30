@@ -30,3 +30,9 @@ insert into t1 values (null);
 select truncate(1,c1), truncate(1,c1) is not NULL from t1;
 truncate(1,c1)	truncate(1,c1) is not NULL
 NULL	0
+select truncate(cast(123 as unsigned), null) as direct_null,
+truncate(cast(123 as unsigned), (select null where 0)) as empty_subquery,
+truncate(cast(123 as unsigned), (select null where 1)) as null_subquery,
+truncate(cast(123 as unsigned), 18446744073709551615) as max_unsigned;
+direct_null	empty_subquery	null_subquery	max_unsigned
+NULL	NULL	NULL	123
