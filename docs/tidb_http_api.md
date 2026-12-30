@@ -909,6 +909,8 @@ methods return HTTP 405.
     does not exist. Returns HTTP 409 if the whole cluster has at most one account
     that is not locked (this check applies even when the account being deleted
     is itself locked), or if another delete request holds the delete lock.
+    Concurrent delete requests are serialized with an internal lock on
+    `mysql.tidb`, independent of SQL `GET_LOCK()` advisory locks.
 
     ```shell
     curl --cacert ca.pem --cert client.pem --key client-key.pem \
@@ -926,6 +928,8 @@ curl -X POST "http://{TiDBIP}:10080/tidb-pool/activate" \
 ```
 
 `keyspace_name` is required. Starter obtains the metric `keyspace_id` from the initialized storage codec, so the activation request does not need to supply it. Activation fields such as `metadata`, `export_id`, `max_idle_seconds`, `run_auto_analyze`, and `tidb_enable_ddl` are also supported.
+
+If cluster TLS and `security.cluster-verify-cn` are configured, the status port requires a client certificate whose Common Name is listed in `cluster-verify-cn`, both before and after activation.
 
 ## Test-only APIs (enableTestAPI failpoint)
 
@@ -955,6 +959,22 @@ Index key:
 curl -X POST "http://{TiDBIP}:10080/test/delete/indexkey/{db}/{table}/{index}?handle={intHandle}&{idxCol}={idxVal}[&{idxCol2}={idxVal2}...]"
 # For clustered common handle tables:
 curl -X POST "http://{TiDBIP}:10080/test/delete/indexkey/{db}/{table}/{index}?{idxCol}={idxVal}[&{idxCol2}={idxVal2}...]"
+```
+
+### Change the DDL hook
+
+Use `ctc_hook` to slow down the state changes of column type change jobs, and `default_hook` to restore the default behavior.
+
+```shell
+curl -X POST -d "ddl_hook={hook}" http://{TiDBIP}:10080/test/ddl/hook
+```
+
+### Trigger a TTL job
+
+Trigger a TTL job for a table immediately instead of waiting for its schedule.
+
+```shell
+curl -X POST http://{TiDBIP}:10080/test/ttl/trigger/{db}/{table}
 ```
 
 ## APIs unique to TiDB X

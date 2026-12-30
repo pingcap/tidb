@@ -83,6 +83,9 @@ type Range struct {
 	Collators   []collate.Collator
 	LowExclude  bool
 	HighExclude bool
+	// Integer handle ranges encode unbounded ends as finite values. Keep their origin for diagnostics.
+	lowUnbounded  bool
+	highUnbounded bool
 }
 
 // Width returns the width of this range.
@@ -96,10 +99,12 @@ func (ran *Range) Clone() *Range {
 		return nil
 	}
 	newRange := &Range{
-		LowVal:      make([]types.Datum, 0, len(ran.LowVal)),
-		HighVal:     make([]types.Datum, 0, len(ran.HighVal)),
-		LowExclude:  ran.LowExclude,
-		HighExclude: ran.HighExclude,
+		LowVal:        make([]types.Datum, 0, len(ran.LowVal)),
+		HighVal:       make([]types.Datum, 0, len(ran.HighVal)),
+		LowExclude:    ran.LowExclude,
+		HighExclude:   ran.HighExclude,
+		lowUnbounded:  ran.lowUnbounded,
+		highUnbounded: ran.highUnbounded,
 	}
 	for i, length := 0, len(ran.LowVal); i < length; i++ {
 		newRange.LowVal = append(newRange.LowVal, ran.LowVal[i])
@@ -203,47 +208,76 @@ func HasFullRange(ranges []*Range, unsignedIntHandle bool) bool {
 	return false
 }
 
-func dealWithRedact(input string, redact string) string {
-	if input == "-inf" || input == "+inf" {
-		return input
+// Redact formats the ranges with the given redaction mode.
+func (rs Ranges) Redact(redact string) string {
+	var buf strings.Builder
+	buf.WriteByte('[')
+	for i, ran := range rs {
+		if i > 0 {
+			buf.WriteByte(' ')
+		}
+		ran.writeRedacted(&buf, redact)
 	}
-	if redact == errors.RedactLogDisable {
-		return input
-	} else if redact == errors.RedactLogEnable {
-		return "?"
-	}
-	return fmt.Sprintf("‹%s›", input)
+	buf.WriteByte(']')
+	return buf.String()
 }
 
 // String implements the Stringer interface.
-// don't use it in the product.
+// Don't use it in the product.
 func (ran *Range) String() string {
-	return ran.string(errors.RedactLogDisable)
+	return ran.Redact(errors.RedactLogDisable)
 }
 
-// Redact is to print the range with redacting sensitive data.
+// Redact formats the range with the given redaction mode.
 func (ran *Range) Redact(redact string) string {
-	return ran.string(redact)
+	var buf strings.Builder
+	ran.writeRedacted(&buf, redact)
+	return buf.String()
 }
 
-// String implements the Stringer interface.
-func (ran *Range) string(redact string) string {
-	lowStrs := make([]string, 0, len(ran.LowVal))
-	for _, d := range ran.LowVal {
-		lowStrs = append(lowStrs, dealWithRedact(formatDatum(d, true), redact))
+func (ran *Range) writeRedacted(buf *strings.Builder, redact string) {
+	if ran == nil {
+		buf.WriteString("<nil>")
+		return
 	}
-	highStrs := make([]string, 0, len(ran.LowVal))
-	for _, d := range ran.HighVal {
-		highStrs = append(highStrs, dealWithRedact(formatDatum(d, false), redact))
-	}
-	l, r := "[", "]"
+	l, r := byte('['), byte(']')
 	if ran.LowExclude {
-		l = "("
+		l = '('
 	}
 	if ran.HighExclude {
-		r = ")"
+		r = ')'
 	}
-	return l + strings.Join(lowStrs, " ") + "," + strings.Join(highStrs, " ") + r
+	buf.WriteByte(l)
+	writeRangeBound(buf, ran.LowVal, true, ran.lowUnbounded, redact)
+	buf.WriteByte(',')
+	writeRangeBound(buf, ran.HighVal, false, ran.highUnbounded, redact)
+	buf.WriteByte(r)
+}
+
+func writeRangeBound(buf *strings.Builder, bound []types.Datum, isLeftSide, unbounded bool, redact string) {
+	if unbounded && redact != errors.RedactLogDisable {
+		if isLeftSide {
+			buf.WriteString("-inf")
+		} else {
+			buf.WriteString("+inf")
+		}
+		return
+	}
+	for i, d := range bound {
+		if i > 0 {
+			buf.WriteByte(' ')
+		}
+		switch {
+		case redact == errors.RedactLogDisable || d.Kind() == types.KindMinNotNull || d.Kind() == types.KindMaxValue:
+			buf.WriteString(formatDatum(d, isLeftSide, true))
+		case redact == errors.RedactLogEnable:
+			buf.WriteByte('?')
+		default:
+			buf.WriteString("‹")
+			buf.WriteString(formatDatum(d, isLeftSide, false))
+			buf.WriteString("›")
+		}
+	}
 }
 
 // Encode encodes the range to its encoded value.
@@ -347,7 +381,7 @@ func isBoundaryValue(d types.Datum, unsignedIntHandle, isLeftSide bool) bool {
 	}
 }
 
-func formatDatum(d types.Datum, isLeftSide bool) string {
+func formatDatum(d types.Datum, isLeftSide, formatIntExtrema bool) string {
 	switch d.Kind() {
 	case types.KindNull:
 		return "NULL"
@@ -357,20 +391,16 @@ func formatDatum(d types.Datum, isLeftSide bool) string {
 		return "+inf"
 	case types.KindInt64:
 		v := d.GetInt64()
-		switch v {
-		case math.MinInt64:
-			if isLeftSide {
-				return "-inf"
-			}
-		case math.MaxInt64:
-			if !isLeftSide {
-				return "+inf"
-			}
+		if formatIntExtrema && isLeftSide && v == math.MinInt64 {
+			return "-inf"
+		}
+		if formatIntExtrema && !isLeftSide && v == math.MaxInt64 {
+			return "+inf"
 		}
 		return strconv.FormatInt(v, 10)
 	case types.KindUint64:
 		v := d.GetUint64()
-		if v == math.MaxUint64 && !isLeftSide {
+		if formatIntExtrema && v == math.MaxUint64 && !isLeftSide {
 			return "+inf"
 		}
 		return strconv.FormatUint(v, 10)
@@ -603,9 +633,11 @@ func (ran *Range) IntersectRange(tc types.Context, otherRange *Range) (*Range, e
 	if lowVsLow == -1 || (lowVsLow == 0 && otherRangeMoreGranual) {
 		result.LowVal = otherRange.LowVal
 		result.LowExclude = otherRange.LowExclude
+		result.lowUnbounded = otherRange.lowUnbounded && (lowVsLow != 0 || ran.lowUnbounded)
 	} else {
 		result.LowVal = ran.LowVal
 		result.LowExclude = ran.LowExclude
+		result.lowUnbounded = ran.lowUnbounded && (lowVsLow != 0 || otherRange.lowUnbounded)
 	}
 
 	highVsHigh, err := compareLexicographically(tc, ran.HighVal, otherRange.HighVal,
@@ -616,9 +648,11 @@ func (ran *Range) IntersectRange(tc types.Context, otherRange *Range) (*Range, e
 	if highVsHigh == 1 || (highVsHigh == 0 && otherRangeMoreGranual) {
 		result.HighVal = otherRange.HighVal
 		result.HighExclude = otherRange.HighExclude
+		result.highUnbounded = otherRange.highUnbounded && (highVsHigh != 0 || ran.highUnbounded)
 	} else {
 		result.HighVal = ran.HighVal
 		result.HighExclude = ran.HighExclude
+		result.highUnbounded = ran.highUnbounded && (highVsHigh != 0 || otherRange.highUnbounded)
 	}
 	return result, nil
 }

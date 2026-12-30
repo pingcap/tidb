@@ -220,6 +220,39 @@ func (p *Insert) buildOnDuplicateUpdateColumns() map[string]struct{} {
 	for _, assign := range p.OnDuplicate {
 		m[assign.ColName.L] = struct{}{}
 	}
+	if len(m) > 0 {
+		// Mark columns with ON UPDATE CURRENT_TIMESTAMP (OnUpdateNowFlag),
+		// which updateRecord implicitly updates when ON DUPLICATE KEY UPDATE modifies the row.
+		var onUpdateNowCols map[string]struct{}
+		for _, col := range p.Table.WritableCols() {
+			if mysql.HasOnUpdateNowFlag(col.GetFlag()) {
+				if onUpdateNowCols == nil {
+					onUpdateNowCols = make(map[string]struct{})
+				}
+				m[col.Name.L] = struct{}{}
+				onUpdateNowCols[col.Name.L] = struct{}{}
+			}
+		}
+		// Mark STORED generated columns transitively affected by those ON UPDATE CURRENT_TIMESTAMP updates.
+		// Propagate through intermediate generated columns via onUpdateNowCols, since WritableCols() is in
+		// column order and a generated column can only reference earlier generated columns.
+		if len(onUpdateNowCols) > 0 {
+			for _, col := range p.Table.WritableCols() {
+				if !col.IsGenerated() {
+					continue
+				}
+				for depCol := range col.Dependences {
+					if _, ok := onUpdateNowCols[depCol]; ok {
+						onUpdateNowCols[col.Name.L] = struct{}{}
+						if col.GeneratedStored {
+							m[col.Name.L] = struct{}{}
+						}
+						break
+					}
+				}
+			}
+		}
+	}
 	return m
 }
 
@@ -375,7 +408,14 @@ func GetUpdateColumnsInfo(tblID2Table map[int64]table.Table, tblColPosInfos TblC
 func (updt *Update) buildTbl2UpdateColumns() map[int64]map[string]struct{} {
 	colsInfo := GetUpdateColumnsInfo(updt.TblID2Table, updt.TblColPosInfos, len(updt.SelectPlan.Schema().Columns))
 	tblID2UpdateColumns := make(map[int64]map[string]struct{})
-	for _, assign := range updt.OrderedList {
+	// OrderedList[:VirtualAssignmentsOffset] holds only explicit SET assignments,
+	// excluding generated-column assignments appended by buildUpdateLists so read-only
+	// joined tables in multi-table UPDATE are not mistakenly treated as updated.
+	explicitAssigns := updt.OrderedList
+	if updt.VirtualAssignmentsOffset > 0 && updt.VirtualAssignmentsOffset <= len(updt.OrderedList) {
+		explicitAssigns = updt.OrderedList[:updt.VirtualAssignmentsOffset]
+	}
+	for _, assign := range explicitAssigns {
 		col := colsInfo[assign.Col.Index]
 		for _, content := range updt.TblColPosInfos {
 			if assign.Col.Index >= content.Start && assign.Col.Index < content.End {
@@ -392,13 +432,24 @@ func (updt *Update) buildTbl2UpdateColumns() map[int64]map[string]struct{} {
 		if len(updateCols) == 0 {
 			continue
 		}
+		// Mark columns with ON UPDATE CURRENT_TIMESTAMP (OnUpdateNowFlag)
+		// for tables that actually have updated columns.
 		for _, col := range tbl.WritableCols() {
-			if !col.IsGenerated() || !col.GeneratedStored {
+			if mysql.HasOnUpdateNowFlag(col.GetFlag()) {
+				updateCols[col.Name.L] = struct{}{}
+			}
+		}
+		// Mark generated columns transitively affected by the updated columns
+		// (including STORED generated columns depending on explicit assignments
+		// or ON UPDATE CURRENT_TIMESTAMP columns).
+		for _, col := range tbl.WritableCols() {
+			if !col.IsGenerated() {
 				continue
 			}
 			for depCol := range col.Dependences {
 				if _, ok := updateCols[depCol]; ok {
-					tblID2UpdateColumns[tid][col.Name.L] = struct{}{}
+					updateCols[col.Name.L] = struct{}{}
+					break
 				}
 			}
 		}

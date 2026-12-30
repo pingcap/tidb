@@ -751,6 +751,11 @@ error = '''
 Failed to read auto-random value from storage engine
 '''
 
+["autoid:8060"]
+error = '''
+Invalid auto_increment settings: auto_increment_increment: %d, auto_increment_offset: %d, both of them must be in range [1..65535]
+'''
+
 ["ddl:0"]
 error = '''
 TiFlash mode will take effect after at least one TiFlash replica is set for the table
