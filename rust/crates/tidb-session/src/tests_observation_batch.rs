@@ -190,6 +190,10 @@ fn observation_batch_persistent_sql_reads_memory_and_disk_and_flushes() {
     persistent::global_stmt_summary()
         .unwrap()
         .rotate(chrono::Utc::now());
+    // Go persists the rotated window in a goroutine of its own.
+    while !std::fs::read_to_string(&path).is_ok_and(|disk| disk.ends_with('\n') && disk.contains(digest.as_str())) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     session.run(sql).unwrap();
     let (_, history) = tests_support::query_text(&mut session, &format!("SELECT DIGEST FROM information_schema.STATEMENTS_SUMMARY_HISTORY WHERE DIGEST='{digest}'"));
     let cumulative_error = session
