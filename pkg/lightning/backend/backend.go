@@ -110,6 +110,8 @@ type LocalEngineConfig struct {
 	CompactThreshold int64
 	// compact routine concurrency
 	CompactConcurrency int
+	// SkipMergeOnLowDisk allows direct ingestion when disk space for a merged SST cannot be reserved.
+	SkipMergeOnLowDisk bool
 
 	// blocksize
 	BlockSize int

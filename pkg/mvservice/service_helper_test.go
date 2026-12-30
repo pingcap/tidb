@@ -175,7 +175,7 @@ func TestRegisterMVServiceBootstrapAndDDLHandler(t *testing.T) {
 			BaseTableIDs: []int64{1},
 		},
 	})
-	require.NoError(t, gotHandler(context.Background(), nil, dropMVTableEvent))
+	require.NoError(t, gotHandler(context.Background(), newRecordingSessionContext(), dropMVTableEvent))
 	require.Equal(t, int32(6), called.Load())
 }
 
@@ -254,7 +254,7 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 			types.NewIntDatum(0),
 			types.NewIntDatum(323456789),
 		}).ToRow(),
-		// Invalid row with NULL NEXT_REFRESH_UNIX_SECONDS should be ignored.
+		// Read-only loads skip NULL schedules.
 		chunk.MutRowFromDatums([]types.Datum{
 			types.NewDatum(nil),
 			types.NewIntDatum(103),
@@ -263,7 +263,7 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 	}
 	pool := recordingSessionPool{se: se}
 
-	got, err := (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool)
+	got, err := (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool, true)
 	require.NoError(t, err)
 	require.Equal(t, []string{testSQLFetchMVRefresh}, se.executedRestrictedSQL)
 	require.Len(t, got, 2)
@@ -287,152 +287,21 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 	require.Equal(t, mvsUnixMilli(oracle.ExtractPhysical(223456789)), m102.lastSuccessTime)
 	require.Empty(t, m102.persistedAlertLevel)
 	require.False(t, m102.persistedAlertSnapshotMatches)
-}
 
-func TestMVServiceRefreshAlertRestoresMissingPersistedState(t *testing.T) {
-	for _, alertLevel := range []string{mvRefreshAlertLevelWarning, mvRefreshAlertLevelOverdue} {
-		for _, missingState := range []string{"alert", "snapshot_time", "current_snapshot_time"} {
-			t.Run(alertLevel+"/"+missingState, func(t *testing.T) {
-				clock := installMockTimeForTest(t)
-				now := mvsNow()
-				lastSuccessTime := now.Add(-90 * time.Second)
-				if alertLevel == mvRefreshAlertLevelOverdue {
-					lastSuccessTime = now.Add(-400 * time.Second)
-				}
-				lastSuccessReadTSO := oracle.GoTimeToTS(lastSuccessTime)
-				nextRefresh := now.Add(24 * time.Hour)
-				withMockInfoSchema(t, &meta.TableInfo{
-					ID:   101,
-					Name: pmodel.NewCIStr("mv"),
-					MaterializedView: &meta.MaterializedViewInfo{
-						AlertWarningSec: 60,
-						AlertOverdueSec: 300,
-					},
-				})
-
-				se := newRecordingSessionContext()
-				setPersistedAlert := func(level any, snapshotTime time.Time) {
-					var snapshot any
-					if !snapshotTime.IsZero() {
-						snapshot = types.NewTime(types.FromGoTime(snapshotTime), mysql.TypeDatetime, types.MaxFsp)
-					}
-					se.restrictedRows[testSQLFetchMVRefresh] = []chunk.Row{
-						chunk.MutRowFromValues(nextRefresh.Unix(), int64(101), lastSuccessReadTSO, level, snapshot).ToRow(),
-					}
-				}
-				setPersistedAlert(alertLevel, lastSuccessTime)
-				svc := NewMVService(context.Background(), recordingSessionPool{se: se}, &serviceHelper{}, DefaultMVServiceConfig())
-				defer svc.closeTaskExecutors()
-				setRefreshAlertCleanupOwnerForTest(svc, 10)
-
-				expectedUpsert := func(at time.Time) string {
-					return buildUpsertMVRefreshAlertSQL(at, []refreshAlertTask{{
-						mviewID:         101,
-						schemaName:      "test",
-						mviewName:       "mv",
-						lastSuccessTime: lastSuccessTime,
-						alertLevel:      alertLevel,
-					}})
-				}
-				svc.maybeLogRefreshAlertTasks(now)
-				require.Contains(t, se.executedRestrictedSQL, expectedUpsert(now))
-
-				switch missingState {
-				case "alert":
-					// Both schedule changes complete between scans. The alert is cleared,
-					// but the successful snapshot and even the next schedule can be unchanged.
-					setPersistedAlert(nil, time.Time{})
-				case "snapshot_time":
-					setPersistedAlert(alertLevel, time.Time{})
-				case "current_snapshot_time":
-					setPersistedAlert(alertLevel, lastSuccessTime.Add(-time.Minute))
-				}
-				clock.Advance(mvRefreshAlertScanInterval)
-				se.executedRestrictedSQL = nil
-				svc.maybeLogRefreshAlertTasks(mvsNow())
-				require.Contains(t, se.executedRestrictedSQL, expectedUpsert(mvsNow()))
-
-				// Once restored, an unchanged alert should not be written again.
-				setPersistedAlert(alertLevel, lastSuccessTime)
-				clock.Advance(mvRefreshAlertScanInterval)
-				se.executedRestrictedSQL = nil
-				svc.maybeLogRefreshAlertTasks(mvsNow())
-				require.Equal(t, []string{
-					testSQLFetchMVRefresh,
-					buildClearDisabledMVRefreshAlertLevelSQL(),
-					buildCleanupStaleMVRefreshAlertSQL(),
-				}, se.executedRestrictedSQL)
-			})
-		}
+	// The scheduler only needs active schedules and no persisted alert columns.
+	const scheduleSQL = `SELECT NEXT_REFRESH_UNIX_SECONDS, MVIEW_ID, LAST_SUCCESS_READ_TSO FROM mysql.tidb_mview_refresh_info WHERE NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
+	se.executedRestrictedSQL = nil
+	se.restrictedRows[scheduleSQL] = []chunk.Row{
+		chunk.MutRowFromValues(nextRefreshSec1, int64(101), uint64(123456789)).ToRow(),
+		chunk.MutRowFromValues(nil, int64(103), nil).ToRow(),
 	}
-
-	t.Run("delayed_checker_overwrites_newer_snapshot", func(t *testing.T) {
-		clock := installMockTimeForTest(t)
-		now := mvsNow()
-		oldSnapshotTime := now.Add(-400 * time.Second)
-		newSnapshotTime := now.Add(-90 * time.Second)
-		withMockInfoSchema(t, &meta.TableInfo{
-			ID:   101,
-			Name: pmodel.NewCIStr("mv"),
-			MaterializedView: &meta.MaterializedViewInfo{
-				AlertWarningSec: 60,
-				AlertOverdueSec: 300,
-			},
-		})
-		se := newRecordingSessionContext()
-		setPersistedState := func(readTime time.Time, level any, snapshotTime time.Time) {
-			se.restrictedRows[testSQLFetchMVRefresh] = []chunk.Row{
-				chunk.MutRowFromValues(now.Add(24*time.Hour).Unix(), int64(101), oracle.GoTimeToTS(readTime), level,
-					types.NewTime(types.FromGoTime(snapshotTime), mysql.TypeDatetime, types.MaxFsp)).ToRow(),
-			}
-		}
-		newChecker := func(id string) *MVService {
-			svc := NewMVService(context.Background(), recordingSessionPool{se: se}, &serviceHelper{}, DefaultMVServiceConfig())
-			t.Cleanup(svc.closeTaskExecutors)
-			setThreeNodeRefreshAlertOwnersForTest(svc, id)
-			return svc
-		}
-		checkerA, checkerB := newChecker("nodeA"), newChecker("nodeB")
-
-		// Pause A after it reads the old snapshot and computes an overdue alert.
-		setPersistedState(oldSnapshotTime, nil, oldSnapshotTime)
-		require.NoError(t, checkerA.refreshAllMVRefreshAlertTasks())
-		oldStates, _, _ := checkerA.collectRefreshAlertStates(now)
-		require.Len(t, oldStates, 1)
-		require.Equal(t, mvRefreshAlertLevelOverdue, oldStates[0].alertLevel)
-
-		// A refresh completes, and B persists a warning for the newer snapshot first.
-		setPersistedState(newSnapshotTime, nil, oldSnapshotTime)
-		checkerB.maybeLogRefreshAlertTasks(now)
-		require.Contains(t, se.executedRestrictedSQL, buildUpsertMVRefreshAlertSQL(now, []refreshAlertTask{{
-			mviewID: 101, schemaName: "test", mviewName: "mv",
-			lastSuccessTime: newSnapshotTime, alertLevel: mvRefreshAlertLevelWarning,
-		}}))
-
-		// A's delayed write overwrites B's row, then A stops being a checker owner.
-		require.True(t, checkerA.syncRefreshAlertStates(now, oldStates))
-		setPersistedState(newSnapshotTime, mvRefreshAlertLevelOverdue, oldSnapshotTime)
-		setThreeNodeRefreshAlertOwnersForTest(checkerA, "nodeC")
-		require.False(t, checkerA.isRefreshAlertCheckerOwner())
-
-		// When B's snapshot also becomes overdue, its level matches the stored level,
-		// but it must still correct the stale snapshot time without relying on A.
-		clock.Advance(240 * time.Second)
-		se.executedRestrictedSQL = nil
-		checkerB.maybeLogRefreshAlertTasks(mvsNow())
-		require.Contains(t, se.executedRestrictedSQL, buildUpsertMVRefreshAlertSQL(mvsNow(), []refreshAlertTask{{
-			mviewID: 101, schemaName: "test", mviewName: "mv",
-			lastSuccessTime: newSnapshotTime, alertLevel: mvRefreshAlertLevelOverdue,
-		}}))
-
-		setPersistedState(newSnapshotTime, mvRefreshAlertLevelOverdue, newSnapshotTime)
-		clock.Advance(mvRefreshAlertScanInterval)
-		se.executedRestrictedSQL = nil
-		checkerB.maybeLogRefreshAlertTasks(mvsNow())
-		for _, sql := range se.executedRestrictedSQL {
-			require.NotContains(t, sql, "INSERT INTO mysql.tidb_mview_refresh_alert")
-		}
-	})
+	got, err = (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{scheduleSQL}, se.executedRestrictedSQL)
+	require.Len(t, got, 1)
+	require.NotNil(t, got[101])
+	require.Equal(t, expect101, got[101].nextRefresh)
+	require.Equal(t, m101.lastSuccessReadTSO, got[101].lastSuccessReadTSO)
 }
 
 func TestServerHelperRefreshMVDeletedWhenMetaNotFound(t *testing.T) {
@@ -892,6 +761,19 @@ func TestPurgeMVLogSkipWhenAutoPurge(t *testing.T) {
 			require.Equal(t, "mv_base", se.executedRestrictedArg[0][1])
 		})
 	}
+}
+
+func TestWithLockedMVScheduleRollbackAfterCancellation(t *testing.T) {
+	se := newRecordingSessionContext()
+	se.restrictedRows[testSQLLockMVNextTime] = []chunk.Row{chunk.MutRowFromValues(int64(1)).ToRow()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, _, err := withLockedMVSchedule(ctx, se, 101, testSQLLockMVNextTime, func(chunk.Row) (time.Time, error) {
+		cancel()
+		return time.Time{}, ctx.Err()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []string{"BEGIN PESSIMISTIC", "ROLLBACK"}, se.executedSQL)
 }
 
 func TestServerHelperTryBackoffRefreshManualCancel(t *testing.T) {
@@ -1563,10 +1445,12 @@ func TestServerHelperPurgeMVHistoryBeforeTSOTreatsNullStatusAsDeletable(t *testi
 }
 
 func TestServerHelperPurgeMVHistoryBeforeTSOReconcilesStaleRunningHistRows(t *testing.T) {
-	currentTSO := oracle.ComposeTS(int64(36*time.Hour/time.Millisecond), 0)
-	expectedCutoffTime := oracle.GetTimeFromTS(oracle.ComposeTS(int64(12*time.Hour/time.Millisecond), 0))
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	currentTSO := oracle.GoTimeToTS(time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC))
+	expectedCutoffTime := time.Date(2026, time.January, 1, 8, 0, 0, 0, loc)
 
 	se := newRecordingSessionContext()
+	se.GetSessionVars().TimeZone = loc
 	se.restrictedAffectedRows[testSQLMarkStaleMVRefreshHistOrphaned] = []uint64{2}
 	se.restrictedAffectedRows[testSQLMarkStaleMVLogPurgeHistOrphaned] = []uint64{1}
 	se.restrictedAffectedRows[testSQLDeleteMVRefreshHistBeforeTSO] = []uint64{0}

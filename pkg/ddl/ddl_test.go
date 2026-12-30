@@ -955,6 +955,16 @@ func TestCheckGeneratedColumnExprsAllowsRepair(t *testing.T) {
 	}
 }
 
+func TestGeometryGeneratedColumnWithoutPlanner(t *testing.T) {
+	originalBuilder := expression.BuildSimpleExpr
+	t.Cleanup(func() { expression.BuildSimpleExpr = originalBuilder })
+	expression.BuildSimpleExpr = nil
+	stmt, err := parser.New().ParseOneStmt("create table t (g geometry, j json as (cast(1 as json)) virtual)", "", "")
+	require.NoError(t, err)
+	_, err = BuildTableInfoFromAST(metabuild.NewNonStrictContext(), stmt.(*ast.CreateTableStmt))
+	require.NoError(t, err)
+}
+
 func TestFieldCase(t *testing.T) {
 	var fields = []string{"field", "Field"}
 	colObjects := make([]*model.ColumnInfo, len(fields))

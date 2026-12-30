@@ -31,6 +31,7 @@ import (
 	core_metrics "github.com/pingcap/tidb/pkg/planner/core/metrics"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
+	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -122,6 +123,8 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 	// step 3: add metadata lock and check each table's schema version
 	schemaNotMatch := false
 	metadataLockFailed := false
+	// The previous execution's snapshotVersion may alias RelateVersion.
+	stmt.snapshotVersion = nil
 	// Clear the statement-owned map before rebuilding it to handle table ID swaps
 	// and avoid allocating a new map for every execution.
 	relateVersion := stmt.RelateVersion
@@ -177,7 +180,8 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 			p.readOnlyDefaultDB = stmt.StmtDB
 		})
 		if err != nil {
-			if !schemaChanged || infoschema.ErrSchemaInReadOnlyMode.Equal(err) || plannererrors.ErrNotSupportedYet.Equal(err) {
+			if !schemaChanged || infoschema.ErrSchemaInReadOnlyMode.Equal(err) ||
+				plannererrors.ErrNotSupportedYet.Equal(err) || expression.ErrFunctionsNoopImpl.Equal(err) {
 				return err
 			}
 			return plannererrors.ErrSchemaChanged.GenWithStack("Schema change caused error: %s", err.Error())
@@ -191,6 +195,11 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		// with zero allocations and no AST walk.
 		if err := revalidateSQLCalcFoundRows(sctx, stmtAst.Stmt); err != nil {
 			return err
+		}
+		if !isNonPrepared && stmt.hasForShare {
+			if err := checkForShareMode(vars); err != nil {
+				return err
+			}
 		}
 	}
 	// A privilege revocation or SET ROLE does not change the schema version.
@@ -220,12 +229,11 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		}
 	}
 
-	stmt.snapshotVersion = nil
 	cacheEnabled := vars.EnablePreparedPlanCache
 	if isNonPrepared {
 		cacheEnabled = vars.EnableNonPreparedPlanCache
 	}
-	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.ForUpdateRead && IsReadOnly(stmtAst.Stmt, vars) {
+	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.isForUpdateRead(vars) && IsReadOnly(stmtAst.Stmt, vars) {
 		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
 	}
 
@@ -243,7 +251,7 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 	// step 6: initialize the tableInfo2UnionScan, which indicates which tables are dirty.
 	for _, tbl := range stmt.tbls {
 		tblInfo := tbl.Meta()
-		if tableHasDirtyContent(sctx.GetPlanCtx(), tblInfo) {
+		if plannerutil.TableHasDirtyContent(sctx.GetPlanCtx(), tblInfo) {
 			if vars.StmtCtx.TblInfo2UnionScan == nil {
 				vars.StmtCtx.TblInfo2UnionScan = make(map[*model.TableInfo]bool)
 			}
@@ -257,10 +265,14 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 // planCacheSnapshotVersions records the table revisions in the transaction's
 // original schema, before the session's MDL table overrides are applied.
 func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt) map[int64]uint64 {
+	hasOverrides := false
 	for {
 		extended, ok := is.(*infoschema.SessionExtendedInfoSchema)
 		if !ok {
 			break
+		}
+		if extended.MdlTables != nil || extended.LocalTemporaryTables != nil {
+			hasOverrides = true
 		}
 		is = extended.InfoSchema
 	}
@@ -278,11 +290,19 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 		return nil
 	}
 
-	versions := make(map[int64]uint64, len(stmt.tbls))
-	for i, tbl := range stmt.tbls {
+	for _, tbl := range stmt.tbls {
 		if tbl.Meta().IsView() || !tbl.Type().IsNormalTable() {
 			return nil
 		}
+	}
+	if !hasOverrides {
+		// Preprocessing already resolved every table by name in the transaction's
+		// original schema. Both parts of the cache key can read the same map.
+		return stmt.RelateVersion
+	}
+
+	versions := make(map[int64]uint64, len(stmt.tbls))
+	for i, tbl := range stmt.tbls {
 		snapshotTable, err := is.TableByName(ctx, stmt.dbName[i], tbl.Meta().Name)
 		if err != nil || snapshotTable.Meta().ID != tbl.Meta().ID {
 			return nil
@@ -429,7 +449,7 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 	base.Plan, bool, error) {
 	sessVars := sctx.GetSessionVars()
 	stmtCtx := sessVars.StmtCtx
-	if err := checkPreparedPriv(ctx, sctx, stmt, is); err != nil {
+	if err := CheckPreparedPriv(ctx, sctx, stmt, is); err != nil {
 		return nil, false, err
 	}
 	if cached, ok := sessVars.PlanCacheValue.(*PlanCacheValue); ok {
@@ -530,16 +550,16 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	return p, names, err
 }
 
-// checkPreparedPriv checks the privilege of the prepared statement
-func checkPreparedPriv(ctx context.Context, sctx sessionctx.Context, stmt *PlanCacheStmt, is infoschema.InfoSchema) error {
+// CheckPreparedPriv checks the privilege of the prepared statement.
+func CheckPreparedPriv(ctx context.Context, sctx sessionctx.Context, stmt *PlanCacheStmt, is infoschema.InfoSchema) error {
+	visitInfos := effectiveVisitInfos(sctx.GetSessionVars(), stmt.VisitInfos, stmt.PromotedVisitInfos)
 	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
-		visitInfo := VisitInfo4PrivCheck(ctx, is, stmt.PreparedAst.Stmt, stmt.VisitInfos)
+		visitInfo := VisitInfo4PrivCheck(ctx, is, stmt.PreparedAst.Stmt, visitInfos)
 		if err := CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo); err != nil {
 			return err
 		}
 	}
-	err := CheckTableLock(sctx, is, stmt.VisitInfos)
-	return err
+	return CheckTableLock(sctx, is, visitInfos)
 }
 
 // IsSafeToReusePointGetExecutor checks whether this is a PointGet Plan and safe to reuse its executor.

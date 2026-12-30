@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand"
 	"net/http"
 	_ "net/http/pprof"
 	"path/filepath"
@@ -36,28 +37,27 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/rand"
 	"golang.org/x/sync/errgroup"
 )
 
 func TestGeneralProperties(t *testing.T) {
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 
 	ctx := context.Background()
 	memStore := objstore.NewMemStorage()
 
-	kvNum := rand.Intn(1000) + 100
+	kvNum := rng.Intn(1000) + 100
 	keys := make([][]byte, kvNum)
 	values := make([][]byte, kvNum)
 	for i := range keys {
-		keyLen := rand.Intn(100) + 1
-		valueLen := rand.Intn(100) + 1
+		keyLen := rng.Intn(100) + 1
+		valueLen := rng.Intn(100) + 1
 		keys[i] = make([]byte, keyLen+2)
 		values[i] = make([]byte, valueLen+2)
-		rand.Read(keys[i][:keyLen])
-		rand.Read(values[i][:valueLen])
+		rng.Read(keys[i][:keyLen])
+		rng.Read(values[i][:valueLen])
 		keys[i][keyLen] = byte(i / 255)
 		keys[i][keyLen+1] = byte(i % 255)
 		values[i][valueLen] = byte(i / 255)

@@ -587,6 +587,24 @@ func (sf *ScalarFunction) Clone() Expression {
 	return c
 }
 
+// CloneWithArgs reuses the original signature for equivalent arguments, e.g. after
+// resolving column indices. Callers must preserve argument types and semantics
+// because builtins may cache state derived from their arguments.
+func (sf *ScalarFunction) CloneWithArgs(args []Expression) Expression {
+	c := &ScalarFunction{
+		FuncName: sf.FuncName,
+		RetType:  sf.RetType,
+		Function: sf.Function.CloneWithArgs(args),
+		source:   sf.source,
+	}
+	// An implicit assumption: ScalarFunc.RetType == ScalarFunc.builtinFunc.RetType
+	c.SetCharsetAndCollation(sf.CharsetAndCollation())
+	c.SetCoercibility(sf.Coercibility())
+	c.SetRepertoire(sf.Repertoire())
+	c.SetExplicitCharset(sf.IsExplicitCharset())
+	return c
+}
+
 // GetType implements Expression interface.
 func (sf *ScalarFunction) GetType(_ EvalContext) *types.FieldType {
 	return sf.GetStaticType()

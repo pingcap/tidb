@@ -118,12 +118,12 @@ func evalOneVec(ctx EvalContext, expr Expression, input *chunk.Chunk, output *ch
 			i64s := result.Int64s()
 			buf := chunk.NewColumn(ft, input.NumRows())
 			buf.ReserveBytes(input.NumRows())
-			byteSize := (ft.GetFlen() + 7) >> 3
+			bitWidth := ft.GetFlen()
 			for i := range i64s {
 				if result.IsNull(i) {
 					buf.AppendNull()
 				} else {
-					buf.AppendBytes(types.NewBinaryLiteralFromUint(uint64(i64s[i]), byteSize))
+					buf.AppendBytes(types.EncodeBitValue(uint64(i64s[i]), bitWidth))
 				}
 			}
 			// TODO: recycle all old Columns returned here.
@@ -286,8 +286,7 @@ func executeToInt(ctx EvalContext, expr Expression, fieldType *types.FieldType, 
 		return nil
 	}
 	if fieldType.GetType() == mysql.TypeBit {
-		byteSize := (fieldType.GetFlen() + 7) >> 3
-		output.AppendBytes(colID, types.NewBinaryLiteralFromUint(uint64(res), byteSize))
+		output.AppendBytes(colID, types.EncodeBitValue(uint64(res), fieldType.GetFlen()))
 		return nil
 	}
 	if fieldType.GetType() == mysql.TypeEnum {

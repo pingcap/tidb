@@ -319,13 +319,6 @@ type PhysicalCTESink struct {
 	Tasks       []*kv.MPPTask
 
 	CompressionMode vardef.ExchangeCompressionMode
-
-	// CteSinkNum is required by tipb.CTESink and is filled after fragment split.
-	// See mppTaskGenerator.fillLocalCTECounts.
-	CteSinkNum uint32
-	// CteSourceNum is required by tipb.CTESink and is filled after fragment split.
-	// See mppTaskGenerator.fillLocalCTECounts.
-	CteSourceNum uint32
 }
 
 // Init only assigns type and context.
@@ -371,8 +364,6 @@ func (p *PhysicalCTESink) Clone(newCtx base.PlanContext) (base.PhysicalPlan, err
 	np.BasePhysicalPlan = *base
 	np.IDForStorage = p.IDForStorage
 	np.CompressionMode = p.CompressionMode
-	np.CteSinkNum = p.CteSinkNum
-	np.CteSourceNum = p.CteSourceNum
 	return np, nil
 }
 
@@ -381,7 +372,7 @@ func (p *PhysicalCTESink) MemoryUsage() (sum int64) {
 	if p == nil {
 		return
 	}
-	sum = p.BasePhysicalPlan.MemoryUsage() + size.SizeOfInt + size.SizeOfInt32*2 +
+	sum = p.BasePhysicalPlan.MemoryUsage() + size.SizeOfInt +
 		size.SizeOfSlice*2 + int64(cap(p.TargetTasks)+cap(p.Tasks))*size.SizeOfPointer
 	return
 }
@@ -402,12 +393,11 @@ func (p *PhysicalCTESink) ToPB(ctx *base.BuildPBContext, storeType kv.StoreType)
 		fieldTypes = append(fieldTypes, pbType)
 	}
 
+	// The coordinator fills CteSinkNum and CteSourceNum per task before dispatch.
 	cteSink := &tipb.CTESink{
-		CteId:        uint32(p.IDForStorage),
-		CteSourceNum: p.CteSourceNum,
-		CteSinkNum:   p.CteSinkNum,
-		Child:        childPb,
-		FieldTypes:   fieldTypes,
+		CteId:      uint32(p.IDForStorage),
+		Child:      childPb,
+		FieldTypes: fieldTypes,
 	}
 	executorID := p.ExplainID().String()
 	return &tipb.Executor{
@@ -424,13 +414,6 @@ type PhysicalCTESource struct {
 
 	// IDForStorage is the CTE storage id (logicalop.CTEClass.IDForStorage).
 	IDForStorage int
-
-	// CteSinkNum is required by tipb.CTESource and is filled after fragment split.
-	// See mppTaskGenerator.fillLocalCTECounts.
-	CteSinkNum uint32
-	// CteSourceNum is required by tipb.CTESource and is filled after fragment split.
-	// See mppTaskGenerator.fillLocalCTECounts.
-	CteSourceNum uint32
 }
 
 // Init only assigns type, context and schema.
@@ -451,8 +434,6 @@ func (p *PhysicalCTESource) Clone(newCtx base.PlanContext) (base.PhysicalPlan, e
 	}
 	np.PhysicalSchemaProducer = *base
 	np.IDForStorage = p.IDForStorage
-	np.CteSinkNum = p.CteSinkNum
-	np.CteSourceNum = p.CteSourceNum
 	return np, nil
 }
 
@@ -461,7 +442,7 @@ func (p *PhysicalCTESource) MemoryUsage() (sum int64) {
 	if p == nil {
 		return
 	}
-	sum = p.PhysicalSchemaProducer.MemoryUsage() + size.SizeOfInt + size.SizeOfInt32*2
+	sum = p.PhysicalSchemaProducer.MemoryUsage() + size.SizeOfInt
 	return
 }
 
@@ -475,11 +456,10 @@ func (p *PhysicalCTESource) ToPB(_ *base.BuildPBContext, storeType kv.StoreType)
 		}
 		fieldTypes = append(fieldTypes, pbType)
 	}
+	// The coordinator fills CteSinkNum and CteSourceNum per task before dispatch.
 	cteSource := &tipb.CTESource{
-		CteId:        uint32(p.IDForStorage),
-		CteSourceNum: p.CteSourceNum,
-		CteSinkNum:   p.CteSinkNum,
-		FieldTypes:   fieldTypes,
+		CteId:      uint32(p.IDForStorage),
+		FieldTypes: fieldTypes,
 	}
 	executorID := p.ExplainID().String()
 	return &tipb.Executor{

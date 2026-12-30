@@ -18,18 +18,18 @@ import (
 	"context"
 	goerrors "errors"
 	"io"
+	"math/rand"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/rand"
 )
 
 func TestConcurrentRead(t *testing.T) {
 	seed := time.Now().Unix()
 	t.Logf("seed: %d", seed)
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 
 	memStore := objstore.NewMemStorage()
 	data := make([]byte, 256)
@@ -47,9 +47,9 @@ func TestConcurrentRead(t *testing.T) {
 	require.NoError(t, err)
 
 	fileSize := 256
-	offset := rand.Intn(fileSize)
-	concurrency := rand.Intn(4) + 1
-	readBufferSize := rand.Intn(100) + 1
+	offset := rng.Intn(fileSize)
+	concurrency := rng.Intn(4) + 1
+	readBufferSize := rng.Intn(100) + 1
 
 	bufs := make([][]byte, concurrency)
 	for i := range bufs {

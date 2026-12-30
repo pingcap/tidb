@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"go.uber.org/zap"
 )
@@ -82,116 +83,159 @@ func expectedDeleteRangeCnt(ctx delRangeCntCtx, job *model.Job) (int, error) {
 		// A cancelled cutover can still retire an unused replacement log.
 		return 0, nil
 	}
-	switch job.Type {
-	case model.ActionDropSchema:
-		args, err := model.GetFinishedDropSchemaArgs(job)
-		if err != nil {
-			return 0, errors.Trace(err)
-		}
-		return len(args.AllDroppedTableIDs), nil
-	case model.ActionDropTable, model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
-		args, err := model.GetFinishedDropTableArgs(job)
-		if err != nil {
-			return 0, errors.Trace(err)
-		}
-		return len(args.OldPartitionIDs) + 1, nil
-	case model.ActionCreateMaterializedView:
-		if job.IsRollbackDone() && job.TableID != 0 {
+	spec, ok := lookupActionSpec(job.Type)
+	if !ok || spec.gc == nil || spec.gc.expectedDelRangeCnt == nil {
+		return 0, nil
+	}
+	return spec.gc.expectedDelRangeCnt(ctx, job)
+}
+
+func expectedDropSchemaDelRangeCnt(_ delRangeCntCtx, job *model.Job) (int, error) {
+	args, err := model.GetFinishedDropSchemaArgs(job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	return len(args.AllDroppedTableIDs), nil
+}
+
+func expectedDropTableDelRangeCnt(_ delRangeCntCtx, job *model.Job) (int, error) {
+	args, err := model.GetFinishedDropTableArgs(job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	return len(args.OldPartitionIDs) + 1, nil
+}
+
+func expectedCreateMaterializedViewDelRangeCnt(_ delRangeCntCtx, job *model.Job) (int, error) {
+	if job.IsRollbackDone() && job.TableID != 0 {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func expectedMViewCutoverDelRangeCnt(_ delRangeCntCtx, job *model.Job) (int, error) {
+	args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	if args == nil {
+		return 0, errors.Errorf("missing finished args for %s job %d", job.Type, job.ID)
+	}
+	if job.IsCancelled() {
+		if args.NewMLogID != 0 {
 			return 1, nil
 		}
 		return 0, nil
-	case model.ActionMViewRefreshOutOfPlaceCutover:
-		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
-		if err != nil {
-			return 0, errors.Trace(err)
-		}
-		if job.IsCancelled() {
-			if args.NewMLogID != 0 {
-				return 1, nil
-			}
-			return 0, nil
-		}
-		if args.OldMLogID != 0 {
-			return 2, nil
-		}
-		return 1, nil
-	case model.ActionTruncateTable, model.ActionTruncateTablePartition:
-		args, err := model.GetFinishedTruncateTableArgs(job)
-		if err != nil {
-			return 0, errors.Trace(err)
-		}
-		if job.Type == model.ActionTruncateTable {
-			return len(args.OldPartitionIDs) + 1, nil
-		}
-		return len(args.OldPartitionIDs), nil
-	case model.ActionDropTablePartition, model.ActionReorganizePartition,
-		model.ActionRemovePartitioning, model.ActionAlterTablePartitioning:
-		args, err := model.GetFinishedTablePartitionArgs(job)
-		if err != nil {
-			return 0, errors.Trace(err)
-		}
-		return len(args.OldPhysicalTblIDs) + len(args.OldGlobalIndexes), nil
-	case model.ActionAddIndex, model.ActionAddPrimaryKey:
-		args, err := model.GetFinishedModifyIndexArgs(job)
-		if err != nil {
-			_, err := model.GetModifyIndexArgs(job)
-			if err == nil {
-				// There are nothing need to be added to delete-range table.
-				return 0, nil
-			}
-			return 0, errors.Trace(err)
-		}
-
-		ret := 0
-		for _, arg := range args.IndexArgs {
-			num := max(len(args.PartitionIDs), 1) // Add temporary index to del-range table.
-			if arg.IsGlobal {
-				num = 1 // Global index only has one del-range.
-			}
-			if job.State == model.JobStateRollbackDone {
-				num *= 2 // Add origin index to del-range table.
-			}
-			ret += num
-		}
-		return ret, nil
-	case model.ActionDropIndex, model.ActionDropPrimaryKey:
-		args, err := model.GetFinishedModifyIndexArgs(job)
-		if err != nil {
-			return 0, errors.Trace(err)
-		}
-		// If it's a columnar index, it needn't to store key ranges to gc_delete_range.
-		if args.IndexArgs[0].IsColumnar {
-			return 0, nil
-		}
-		return max(len(args.PartitionIDs), 1), nil
-	case model.ActionDropColumn:
-		args, err := model.GetTableColumnArgs(job)
-		if err != nil {
-			return 0, errors.Trace(err)
-		}
-
-		physicalCnt := max(len(args.PartitionIDs), 1)
-		return physicalCnt * len(args.IndexIDs), nil
-	case model.ActionModifyColumn:
-		args, err := model.GetFinishedModifyColumnArgs(job)
-		if err != nil {
-			return 0, errors.Trace(err)
-		}
-		physicalCnt := max(len(args.PartitionIDs), 1)
-		return physicalCnt * ctx.deduplicateIdxCnt(args.IndexIDs), nil
-	case model.ActionMultiSchemaChange:
-		totalExpectedCnt := 0
-		for i, sub := range job.MultiSchemaInfo.SubJobs {
-			p := sub.ToProxyJob(job, i)
-			cnt, err := expectedDeleteRangeCnt(ctx, &p)
-			if err != nil {
-				return 0, err
-			}
-			totalExpectedCnt += cnt
-		}
-		return totalExpectedCnt, nil
 	}
-	return 0, nil
+	if args.OldMLogID != 0 {
+		return 2, nil
+	}
+	return 1, nil
+}
+
+func expectedTruncateTableDelRangeCnt(_ delRangeCntCtx, job *model.Job) (int, error) {
+	args, err := model.GetFinishedTruncateTableArgs(job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	return len(args.OldPartitionIDs) + 1, nil
+}
+
+func expectedTruncateTablePartitionDelRangeCnt(_ delRangeCntCtx, job *model.Job) (int, error) {
+	args, err := model.GetFinishedTruncateTableArgs(job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	return len(args.OldPartitionIDs), nil
+}
+
+func expectedTablePartitionDelRangeCnt(_ delRangeCntCtx, job *model.Job) (int, error) {
+	args, err := model.GetFinishedTablePartitionArgs(job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	return len(args.OldPhysicalTblIDs) + len(args.OldGlobalIndexes), nil
+}
+
+func expectedAddIndexDelRangeCnt(_ delRangeCntCtx, job *model.Job) (int, error) {
+	args, err := model.GetFinishedModifyIndexArgs(job)
+	if err != nil {
+		_, err := model.GetModifyIndexArgs(job)
+		if err == nil {
+			// There are nothing need to be added to delete-range table.
+			return 0, nil
+		}
+		return 0, errors.Trace(err)
+	}
+
+	ret := 0
+	for _, arg := range args.IndexArgs {
+		num := max(len(args.PartitionIDs), 1) // Add temporary index to del-range table.
+		if arg.IsGlobal {
+			num = 1 // Global index only has one del-range.
+		}
+		if job.State == model.JobStateRollbackDone {
+			num *= 2 // Add origin index to del-range table.
+		}
+		ret += num
+	}
+	return ret, nil
+}
+
+func expectedDropIndexDelRangeCnt(_ delRangeCntCtx, job *model.Job) (int, error) {
+	args, err := model.GetFinishedModifyIndexArgs(job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	if args == nil || len(args.IndexArgs) == 0 || args.IndexArgs[0] == nil {
+		return 0, errors.Errorf("missing finished index args for %s job %d", job.Type, job.ID)
+	}
+	// If it's a columnar index, it needn't to store key ranges to gc_delete_range.
+	if args.IndexArgs[0].IsColumnar {
+		return 0, nil
+	}
+	return max(len(args.PartitionIDs), 1), nil
+}
+
+func expectedDropColumnDelRangeCnt(_ delRangeCntCtx, job *model.Job) (int, error) {
+	args, err := model.GetTableColumnArgs(job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+
+	physicalCnt := max(len(args.PartitionIDs), 1)
+	return physicalCnt * len(args.IndexIDs), nil
+}
+
+func expectedModifyColumnDelRangeCnt(ctx delRangeCntCtx, job *model.Job) (int, error) {
+	args, err := model.GetFinishedModifyColumnArgs(job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	physicalCnt := max(len(args.PartitionIDs), 1)
+	return physicalCnt * ctx.deduplicateIdxCnt(args.IndexIDs), nil
+}
+
+func expectedMultiSchemaDelRangeCnt(ctx delRangeCntCtx, job *model.Job) (int, error) {
+	if job.MultiSchemaInfo == nil {
+		return 0, nil
+	}
+	totalExpectedCnt := 0
+	for i, sub := range job.MultiSchemaInfo.SubJobs {
+		if sub == nil || sub.Type == model.ActionMultiSchemaChange {
+			continue
+		}
+		p := sub.ToProxyJob(job, i)
+		if !p.IsCancelled() && p.Warning != nil && dbterror.ErrCantDropFieldOrKey.Equal(p.Warning) {
+			continue
+		}
+		cnt, err := expectedDeleteRangeCnt(ctx, &p)
+		if err != nil {
+			return 0, err
+		}
+		totalExpectedCnt += cnt
+	}
+	return totalExpectedCnt, nil
 }
 
 type delRangeCntCtx struct {

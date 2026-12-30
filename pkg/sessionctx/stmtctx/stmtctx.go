@@ -266,7 +266,7 @@ type StatementContext struct {
 	// this cache is set on `StatementContext` because it has to be updated after each statement.
 	distSQLCtxCache struct {
 		init sync.Once
-		dctx *distsqlctx.DistSQLContext
+		dctx atomic.Pointer[distsqlctx.DistSQLContext]
 	}
 
 	// rangerCtxCache is used to persist all variables and tools needed by the `ranger`
@@ -315,7 +315,6 @@ type StatementContext struct {
 	contextutil.RangeFallbackHandler
 
 	IgnoreExplainIDSuffix bool
-	MultiSchemaInfo       *model.MultiSchemaInfo
 	// If the select statement was like 'select * from t as of timestamp ...' or in a stale read transaction
 	// or is affected by the tidb_read_staleness session variable, then the statement will be makred as isStaleness
 	// in stmtCtx
@@ -503,6 +502,8 @@ type StatementContext struct {
 	UseDynamicPruneMode bool
 	// ColRefFromPlan mark the column ref used by assignment in update statement.
 	ColRefFromUpdatePlan intset.FastIntSet
+	// SkipAlternativeLogicalPlans prevents re-evaluating unsafe expressions during plan rebuilds.
+	SkipAlternativeLogicalPlans bool
 	// AlternativeLogicalPlanDecorrelatedApply indicates whether the current logical
 	// optimization round decorrelated at least one Apply into Join.
 	AlternativeLogicalPlanDecorrelatedApply bool
@@ -513,9 +514,8 @@ type StatementContext struct {
 	// logical build round produced an order-aware join reorder candidate that is
 	// worth exploring in a dedicated alternative round.
 	AlternativeLogicalPlanOrderAwareJoinReorder bool
-	// AlternativeLogicalPlanPreferCorrelate indicates whether the current logical
-	// build round encountered a non-correlated IN subquery eligible for the
-	// correlate-to-Apply alternative.
+	// AlternativeLogicalPlanPreferCorrelate indicates whether an IN or NOT IN
+	// subquery can benefit from the correlate round.
 	AlternativeLogicalPlanPreferCorrelate bool
 	// AlternativeLogicalPlanSemiJoinRewrite indicates whether the current logical
 	// build found a semi join that can try an additional SEMI_JOIN_REWRITE round.
@@ -613,6 +613,10 @@ type StatementContext struct {
 	// tidb_enable_noop_functions is ON or WARN.
 	IgnoreCalcFoundRows bool
 
+	// HasNativeSelectForShare indicates whether the current statement contains a `for share`
+	// clause executing under native `tidb_enable_select_for_share` mode.
+	HasNativeSelectForShare bool
+
 	// OperatorNum is used to record the number of operators in the current logical plan.
 	OperatorNum uint64
 }
@@ -668,24 +672,39 @@ func (sc *StatementContext) Reset() bool {
 		}
 		defer sc.StaleTSOProvider.Unlock()
 	}
-	*sc = StatementContext{
-		ctxID:               contextutil.GenContextID(),
-		CTEStorageMap:       sc.CTEStorageMap,
-		LockTableIDs:        sc.LockTableIDs,
-		TableStats:          sc.TableStats,
-		RelatedTableIDs:     sc.RelatedTableIDs,
-		TblInfo2UnionScan:   sc.TblInfo2UnionScan,
-		WarnHandler:         sc.WarnHandler,
-		ExtraWarnHandler:    sc.ExtraWarnHandler,
-		IndexUsageCollector: sc.IndexUsageCollector,
-		mu:                  sc.mu,
-		stmtCache:           sc.stmtCache,
-		StaleTSOProvider:    sc.StaleTSOProvider,
-	}
-	sc.mu = sc.mu.reset()
+	// Save reused fields in locals, assign a pure zero StatementContext{}, and
+	// write them back instead of `*sc = StatementContext{Field: sc.Field, ...}`.
+	// Because *sc is a pointer dereference and a non-zero literal aliases sc.*,
+	// Go cannot lower the literal in place and instead allocates a ~2.2 KB
+	// stack temporary, zeroes it, populates the fields, and wbMove/copies it
+	// back (bloating Reset's frame to ~2.5 KB). Pure `*sc = StatementContext{}`
+	// hits the compiler's zero-assignment path (runtime.wbZero + REP STOSQ
+	// directly on *sc), shrinking Reset's frame to ~344 B and avoiding the copy.
+	cteStorageMap := sc.CTEStorageMap
+	lockTableIDs := sc.LockTableIDs
+	tableStats := sc.TableStats
+	relatedTableIDs := sc.RelatedTableIDs
+	tblInfo2UnionScan := sc.TblInfo2UnionScan
+	warnHandler := sc.WarnHandler
+	extraWarnHandler := sc.ExtraWarnHandler
+	indexUsageCollector := sc.IndexUsageCollector
+	mu := sc.mu
+	stmtCache := sc.stmtCache
+	staleTSOProvider := sc.StaleTSOProvider
+	*sc = StatementContext{}
+	sc.ctxID = contextutil.GenContextID()
+	sc.CTEStorageMap = cteStorageMap
+	sc.LockTableIDs = lockTableIDs
+	sc.TableStats = tableStats
+	sc.RelatedTableIDs = relatedTableIDs
+	sc.TblInfo2UnionScan = tblInfo2UnionScan
+	sc.WarnHandler = warnHandler
+	sc.ExtraWarnHandler = extraWarnHandler
+	sc.IndexUsageCollector = indexUsageCollector
+	sc.mu = mu.reset()
 	sc.affectedRows.Store(0)
-	sc.stmtCache = sc.stmtCache.reset()
-	sc.StaleTSOProvider = sc.StaleTSOProvider.reset()
+	sc.stmtCache = stmtCache.reset()
+	sc.StaleTSOProvider = staleTSOProvider.reset()
 	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, time.UTC, sc.EvalWarnAppender())
 	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc.EvalWarnAppender())
 	sc.PlanCacheTracker = contextutil.NewPlanCacheTracker(sc)
@@ -764,6 +783,7 @@ const (
 // ResetAlternativeLogicalPlanSignals clears the statement-local signals used by the
 // alternative logical plan feature.
 func (sc *StatementContext) ResetAlternativeLogicalPlanSignals() {
+	sc.SkipAlternativeLogicalPlans = false
 	sc.AlternativeLogicalPlanDecorrelatedApply = false
 	sc.AlternativeLogicalPlanSameOrderIndexJoin = false
 	sc.AlternativeLogicalPlanOrderAwareJoinReorder = false
@@ -796,9 +816,7 @@ func (sc *StatementContext) MarkAlternativeLogicalPlanOrderAwareJoinReorder() {
 	sc.AlternativeLogicalPlanOrderAwareJoinReorder = true
 }
 
-// MarkAlternativeLogicalPlanPreferCorrelate records that the current logical
-// build round encountered a non-correlated IN subquery that is eligible for
-// the correlate-to-Apply alternative.
+// MarkAlternativeLogicalPlanPreferCorrelate requests the correlate round for this statement.
 func (sc *StatementContext) MarkAlternativeLogicalPlanPreferCorrelate() {
 	sc.AlternativeLogicalPlanPreferCorrelate = true
 }
@@ -1350,6 +1368,7 @@ func (sc *StatementContext) ResetForRetry() {
 
 	// `TaskID` is reset, we'll need to reset distSQLCtx
 	sc.distSQLCtxCache.init = sync.Once{}
+	sc.distSQLCtxCache.dctx.Store(nil)
 }
 
 // GetExecDetails gets the execution details for the statement.
@@ -1533,10 +1552,16 @@ func (sc *StatementContext) TypeCtxOrDefault() types.Context {
 // the `create` function.
 func (sc *StatementContext) GetOrInitDistSQLFromCache(create func() *distsqlctx.DistSQLContext) *distsqlctx.DistSQLContext {
 	sc.distSQLCtxCache.init.Do(func() {
-		sc.distSQLCtxCache.dctx = create()
+		sc.distSQLCtxCache.dctx.Store(create())
 	})
 
-	return sc.distSQLCtxCache.dctx
+	return sc.distSQLCtxCache.dctx.Load()
+}
+
+// HasCachedDistSQLCtx reports whether this attempt has initialized DistSQL
+// without triggering initialization itself.
+func (sc *StatementContext) HasCachedDistSQLCtx() bool {
+	return sc.distSQLCtxCache.dctx.Load() != nil
 }
 
 // GetOrInitRangerCtxFromCache returns the `RangerContext` inside cache. If it didn't exist, return a new one created by

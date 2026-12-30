@@ -410,6 +410,18 @@ func useDefaultEncoding(chk *chunk.Chunk, sc *stmtctx.StatementContext,
 				datums = append(datums, chk.GetRow(i).GetDatum(j, ft))
 			}
 		}
+		// A partial DECIMAL SUM can have more integer digits than its result type.
+		// Preserve them in transit, as TiKV does, until final aggregation and casting.
+		for j := range datums {
+			d := &datums[j]
+			if d.Kind() == types.KindMysqlDecimal {
+				precision, frac := d.GetMysqlDecimal().PrecisionAndFrac()
+				if precision-frac > d.Length()-d.Frac() {
+					d.SetLength(precision)
+					d.SetFrac(frac)
+				}
+			}
+		}
 		buf, err = codec.EncodeValue(sc.TimeZone(), buf[:0], datums...)
 		err = errCtx.HandleError(err)
 		if err != nil {

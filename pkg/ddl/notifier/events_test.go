@@ -85,6 +85,14 @@ func TestMVAlterEventConstructors(t *testing.T) {
 	require.Equal(t, model.ActionAlterMaterializedViewRefresh, alterMVRefresh.GetType())
 	require.Same(t, mvTbl, alterMVRefresh.GetAlterMaterializedViewRefreshInfo())
 	require.Same(t, oldMVTbl, alterMVRefresh.inner.OldTableInfo)
+	alterMVRefresh.SetMViewScheduleVersion(42, 101)
+	data, err := alterMVRefresh.MarshalJSON()
+	require.NoError(t, err)
+	var event SchemaChangeEvent
+	require.NoError(t, event.UnmarshalJSON(data))
+	jobID, ver := event.GetMViewScheduleVersion()
+	require.Equal(t, int64(42), jobID)
+	require.Equal(t, int64(101), ver)
 
 	alterMVAttrs := NewAlterMaterializedViewAttributesEvent(mvTbl, oldMVTbl)
 	require.Equal(t, model.ActionAlterMaterializedViewAttributes, alterMVAttrs.GetType())
@@ -139,12 +147,21 @@ func TestDropSchemaEventMiniTableInfo(t *testing.T) {
 		},
 	}, miniTable)
 
-	event := NewDropSchemaEvent(
-		&model.DBInfo{ID: 1, Name: ast.NewCIStr("test")},
-		[]*MiniTableInfoForSchemaEvent{miniTable},
-	)
-	miniDBInfo := event.GetDropSchemaInfo()
+	tables := []*MiniTableInfoForSchemaEvent{
+		miniTable,
+		NewMiniTableInfoForSchemaEvent(&model.TableInfo{ID: 102, MaterializedView: &model.MaterializedViewInfo{}}),
+		NewMiniTableInfoForSchemaEvent(&model.TableInfo{ID: 103, MaterializedViewLog: &model.MaterializedViewLogInfo{}}),
+	}
+	event := NewDropSchemaEvent(&model.DBInfo{ID: 1, Name: ast.NewCIStr("test")}, tables)
+	data, err := event.MarshalJSON()
+	require.NoError(t, err)
+	var decoded SchemaChangeEvent
+	require.NoError(t, decoded.UnmarshalJSON(data))
+	miniDBInfo := decoded.GetDropSchemaInfo()
 	require.Equal(t, int64(1), miniDBInfo.ID)
 	require.Equal(t, ast.NewCIStr("test"), miniDBInfo.Name)
-	require.Equal(t, []*MiniTableInfoForSchemaEvent{miniTable}, miniDBInfo.Tables)
+	require.Equal(t, tables, miniDBInfo.Tables)
+	require.False(t, miniDBInfo.Tables[0].IsMVOrMLog)
+	require.True(t, miniDBInfo.Tables[1].IsMVOrMLog)
+	require.True(t, miniDBInfo.Tables[2].IsMVOrMLog)
 }

@@ -40,6 +40,7 @@ var statementRUEngineNames = [...]string{"tidb", "tikv", "tiflash"}
 // Operator work follows its execution engine. A TiDB Reader additionally owns
 // remote scan evidence, which is attributed to the corresponding storage engine.
 type statementRUComputeUnits struct {
+	ruv2.ExprUnits
 	cpuWork         float64
 	hashStateRows   float64
 	operatorNum     float64
@@ -108,6 +109,21 @@ type statementRUFullReport struct {
 	count    uint8
 	inline   [4]statementRUReportEntry
 	overflow []statementRUReportEntry
+}
+
+var statementRUReportPool = &sync.Pool{New: func() any { return new(statementRUFullReport) }}
+
+func (report *statementRUFullReport) release() {
+	report.reset()
+	statementRUReportPool.Put(report)
+}
+
+func (report *statementRUFullReport) reset() {
+	// Entries are numeric and add overwrites each new slot in full. The
+	// engine/operator domain bounds how much overflow storage we retain.
+	clear(report.slots[:])
+	report.count = 0
+	report.overflow = report.overflow[:0]
 }
 
 func (report *statementRUFullReport) at(i uint8) *statementRUReportEntry {
@@ -198,17 +214,20 @@ func (calculator statementRUCalculator) engineUnits() StatementUnits {
 	units := calculator.units
 	return StatementUnits{
 		TiDB: ruv2.StmtUnits{
-			CPUWork: tidb.cpuWork, HashStateRows: tidb.hashStateRows, OperatorNum: tidb.operatorNum,
+			ExprUnits: tidb.ExprUnits,
+			CPUWork:   tidb.cpuWork, HashStateRows: tidb.hashStateRows, OperatorNum: tidb.operatorNum,
 			JoinOutputRows:       units.JoinOutputRows - tiflash.joinOutputRows,
 			FrontendCompileBytes: units.FrontendCompileBytes, WriteStatement: units.WriteStatement,
 		},
 		TiKV: ruv2.StmtUnits{
-			CPUWork: tikv.cpuWork, HashStateRows: tikv.hashStateRows, OperatorNum: tikv.operatorNum,
+			ExprUnits: tikv.ExprUnits,
+			CPUWork:   tikv.cpuWork, HashStateRows: tikv.hashStateRows, OperatorNum: tikv.operatorNum,
 			ScanBytes: units.ScanBytes - tiflash.scanBytes, NetBytes: units.NetBytes - tiflash.netBytes,
 			WriteKeys: units.WriteKeys, WriteBytes: units.WriteBytes,
 		},
 		TiFlash: ruv2.StmtUnits{
-			CPUWork: tiflash.cpuWork, HashStateRows: tiflash.hashStateRows, OperatorNum: tiflash.operatorNum,
+			ExprUnits: tiflash.ExprUnits,
+			CPUWork:   tiflash.cpuWork, HashStateRows: tiflash.hashStateRows, OperatorNum: tiflash.operatorNum,
 			JoinOutputRows: tiflash.joinOutputRows, ScanBytes: tiflash.scanBytes,
 			NetBytes: tiflash.netBytes, CrossAZNetBytes: tiflash.crossAZNetBytes,
 		},
@@ -236,16 +255,23 @@ func (report statementRUFullReport) freeze(units ruv2.StmtUnits) *statementRUFul
 		overflow := make([]statementRUReportEntry, len(report.overflow), overflowCount)
 		copy(overflow, report.overflow)
 		report.overflow = overflow
+	} else {
+		// Even an empty slice can alias a previous use's overflow storage.
+		report.overflow = nil
 	}
 
+	report.addStatementUnits(units)
+	return &report
+}
+
+func (report *statementRUFullReport) addStatementUnits(units ruv2.StmtUnits) {
 	report.add(statementRUTiDB, statementRUFrontend, ruv2.StmtUnits{FrontendCompileBytes: units.FrontendCompileBytes})
-	if hasWrite {
+	if units.WriteStatement != 0 {
 		report.add(statementRUTiDB, statementRUWrite, ruv2.StmtUnits{WriteStatement: units.WriteStatement})
 	}
-	if hasKVWrite {
+	if units.WriteKeys != 0 || units.WriteBytes != 0 {
 		report.add(statementRUTiKV, statementRUKVWrite, ruv2.StmtUnits{WriteKeys: units.WriteKeys, WriteBytes: units.WriteBytes})
 	}
-	return &report
 }
 
 type statementRUUnitCounter struct {
@@ -262,7 +288,7 @@ type statementRUUnitCounters struct {
 
 var currentStatementRUUnitCounters atomic.Pointer[statementRUUnitCounters]
 
-const statementRUUnitCount = 11
+const statementRUUnitCount = 15
 
 type statementRUUnitValue struct {
 	name  string
@@ -272,6 +298,10 @@ type statementRUUnitValue struct {
 func statementRUUnitValues(units *ruv2.StmtUnits) [statementRUUnitCount]statementRUUnitValue {
 	return [...]statementRUUnitValue{
 		{metrics.LblRUV2UnitCPUWork, units.CPUWork},
+		{metrics.LblRUV2UnitExprHash, units.ExprHash},
+		{metrics.LblRUV2UnitExprRegexp, units.ExprRegexp},
+		{metrics.LblRUV2UnitExprJSON, units.ExprJSON},
+		{metrics.LblRUV2UnitExprLike, units.ExprLike},
 		{metrics.LblRUV2UnitScanBytes, units.ScanBytes},
 		{metrics.LblRUV2UnitNetBytes, units.NetBytes},
 		{metrics.LblRUV2UnitCrossAZNetBytes, units.CrossAZNetBytes},

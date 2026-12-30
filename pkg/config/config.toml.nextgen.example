@@ -498,6 +498,8 @@ write-byte = 1.0
 
 # Statement RU formulas are loaded at startup and default to zero. In Cloud,
 # the control plane can supply the formulas used for RU calculation.
+# Engine and total formulas can use expr_like, expr_json, expr_regexp and expr_hash.
+# For example, "cpu_work + 4 * expr_hash" adds four units per hash invocation.
 [ru-v2.ru_formula]
 total_ru = "0"
 tidb_ru = "0"
