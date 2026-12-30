@@ -143,6 +143,7 @@ go_test(
         "//lightning/pkg/progress",
         "//pkg/config/kerneltype",
         "//pkg/ddl",
+        "//pkg/dumpformat/parsedef",
         "//pkg/errno",
         "//pkg/ingestor/ingestctrl",
         "//pkg/keyspace",

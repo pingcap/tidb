@@ -20,9 +20,18 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/lightning/pkg/checkpoints"
+	"github.com/pingcap/tidb/lightning/pkg/errormanager"
+	"github.com/pingcap/tidb/pkg/dumpformat/parsedef"
+	"github.com/pingcap/tidb/pkg/ingestor/ingestctrl"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
+	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/duplicate"
+	"github.com/pingcap/tidb/pkg/lightning/mydump"
+	"github.com/pingcap/tidb/pkg/lightning/worker"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/dbutil/dbutiltest"
@@ -179,5 +188,117 @@ func TestSimplifyTable(t *testing.T) {
 			}
 			require.Equal(t, tc.expColPerm, actualColPerm)
 		}
+	}
+}
+
+// Observe recycling directly because the parser pool may leave recycled data intact.
+type recycleCheckParser struct {
+	mydump.Parser
+	onRecycle func(parsedef.Row)
+}
+
+func (p recycleCheckParser) RecycleRow(row parsedef.Row) {
+	p.onRecycle(row)
+	p.Parser.RecycleRow(row)
+}
+
+func (s *tableRestoreSuite) TestSplitCSVChunks() {
+	for _, tc := range []struct {
+		name     string
+		strategy config.DuplicateResolutionAlgorithm
+		first    string
+		wantIDs  []int64
+	}{
+		{"replace", config.ReplaceOnDup, "1\n2\n", []int64{1, 2, 4, 5}},
+		{"error", config.ErrorOnDup, "1\n2\n", []int64{1, 2, 4, 5}},
+		{"duplicate", config.ReplaceOnDup, "1\n3\n", []int64{1, 4, 5}},
+		{"type error", config.NoneOnDup, "1\nbad\n", []int64{1, 4, 5}},
+	} {
+		s.T().Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fixture := s.tableRestoreSuiteBase
+			info := *fixture.tableInfo
+			info.Core = mockTiflashTableInfo(t, "CREATE TABLE t (a INT PRIMARY KEY)", 1)
+			info.Desired = info.Core
+			fixture.tableInfo = &info
+			fixture.setupTest(t)
+			cfg, tr := fixture.cfg, fixture.tr
+			cfg.Mydumper.StrictFormat = true
+			cfg.Mydumper.CSV.Header = false
+			cfg.Mydumper.CSV.LinesTerminatedBy = "\n"
+			cfg.TiDB.SQLMode = mysql.ModeStrictAllTables
+			cfg.App.RegionConcurrency = 1
+			cfg.Conflict.Strategy = tc.strategy
+			cfg.Conflict.PrecheckConflictBeforeImport = tc.strategy != config.NoneOnDup
+			cfg.Conflict.Threshold = 1
+			cfg.Conflict.MaxRecordRows = 1
+			if !cfg.Conflict.PrecheckConflictBeforeImport {
+				cfg.App.MaxError.Type.Store(1)
+			}
+			rc := &Controller{
+				cfg: cfg, store: fixture.store, ioWorkers: worker.NewPool(ctx, 1, "io"),
+				pauser: DeliverPauser, encBuilder: ingestctrl.NewEncodingBuilder(ctx), errorMgr: errormanager.New(nil, cfg, tr.logger),
+			}
+			data := tc.first + "3\n4\n"
+			file := mydump.SourceFileMeta{Path: "split.csv", Type: mydump.SourceTypeCSV, FileSize: int64(len(data))}
+			require.NoError(t, rc.store.WriteFile(ctx, file.Path, []byte(data)))
+			split := int64(len(tc.first))
+			// The estimated row count reserves three IDs for two rows. Reading
+			// past the split would assign ID 4 to a different row in each chunk.
+			chunks := []*checkpoints.ChunkCheckpoint{
+				{Key: checkpoints.ChunkCheckpointKey{Path: file.Path}, FileMeta: file, Chunk: mydump.Chunk{EndOffset: split, RowIDMax: 3}},
+				{Key: checkpoints.ChunkCheckpointKey{Path: file.Path, Offset: split}, FileMeta: file, Chunk: mydump.Chunk{Offset: split, EndOffset: file.FileSize, PrevRowIDMax: 3, RowIDMax: 5}},
+			}
+			if cfg.Conflict.PrecheckConflictBeforeImport {
+				ignored, err := extsort.OpenDiskSorter(t.TempDir(), nil)
+				require.NoError(t, err)
+				defer ignored.Close()
+				cp := &checkpoints.TableCheckpoint{Engines: map[int32]*checkpoints.EngineCheckpoint{0: {Chunks: chunks}}}
+				d := dupDetector{tr: tr, rc: rc, cp: cp, logger: tr.logger}
+				require.NoError(t, d.run(ctx, t.TempDir(), ignored))
+				require.NoError(t, ignored.Sort(ctx))
+				if tc.name != "duplicate" {
+					it, err := ignored.NewIterator(ctx)
+					require.NoError(t, err)
+					defer it.Close()
+					require.False(t, it.First())
+					require.NoError(t, it.Error())
+				}
+				tr.dupIgnoreRows = ignored
+			}
+			var ids []int64
+			for i, chunk := range chunks {
+				cr, err := newChunkProcessor(ctx, i, cfg, chunk, rc.ioWorkers, rc.store, info.Core)
+				require.NoError(t, err)
+				defer cr.close()
+				if tc.name == "duplicate" && i == 0 {
+					require.Positive(t, rc.errorMgr.ConflictRecordsRemain())
+					cr.parser = recycleCheckParser{cr.parser, func(row parsedef.Row) {
+						if row.RowID == 2 {
+							require.Zero(t, rc.errorMgr.ConflictErrorsRemain())
+						}
+					}}
+				}
+				enc, err := rc.encBuilder.NewEncoder(ctx, &encode.EncodingConfig{
+					Table: tr.encTable, Logger: tr.logger,
+					SessionOptions: encode.SessionOptions{SQLMode: cfg.TiDB.SQLMode},
+				})
+				require.NoError(t, err)
+				defer enc.Close()
+				packets := make(chan []deliveredKVs, 5)
+				_, _, err = cr.encodeLoop(ctx, packets, tr, tr.logger, enc, nil, rc)
+				require.NoError(t, err)
+				pos, _ := cr.parser.Pos()
+				require.Equal(t, chunk.Chunk.EndOffset, pos)
+				for packet := range packets {
+					for _, row := range packet {
+						if row.kvs != nil {
+							ids = append(ids, row.rowID)
+						}
+					}
+				}
+			}
+			require.Equal(t, tc.wantIDs, ids)
+		})
 	}
 }
