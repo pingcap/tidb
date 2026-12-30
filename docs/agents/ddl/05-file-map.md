@@ -22,6 +22,7 @@ This is a pragmatic map from common DDL areas to `pkg/ddl/` files. It’s intent
 | Modify column | `pkg/ddl/modify_column.go` |
 | Foreign key relations, index coverage and DROP order | `pkg/ddl/fk_graph.go` |
 | Foreign key definitions, edge and lifecycle checks | `pkg/ddl/fk_validator.go` checks table transitions and recovery. |
+| Transactional foreign key rewrites and child schema read-only checks | `pkg/ddl/fk_mutator.go` |
 | Partition DDL | `pkg/ddl/partition.go` |
 | Multi-schema change (`ALTER TABLE ...` multi spec) | `pkg/ddl/multi_schema_change.go` |
 | Placement policies | `pkg/ddl/placement_policy.go`, `pkg/ddl/placement/*` |

@@ -1055,7 +1055,8 @@ func (w *worker) runOneJobStep(
 				}
 				return runStepResult{ver: ver, err: w.countForError(jobCtx, job, err)}
 			}
-			job.CheckSchemaReadOnly = false
+			// Rewrites can discover children created after submission.
+			job.CheckSchemaReadOnly = mayUpdateForeignKeyChildren(job)
 		}
 		if jobCtx.shouldPollDDLJob() {
 			failpoint.InjectCall("beforePollDDLJob")

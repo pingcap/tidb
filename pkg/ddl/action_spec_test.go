@@ -404,9 +404,24 @@ var auditedActionFKPolicies = map[model.ActionType]fkAudit{
 func TestActionFKPolicies(t *testing.T) {
 	for i, spec := range getActionSpecs() {
 		action := model.ActionType(i)
-		_, declared := auditedActionFKPolicies[action]
+		policy, declared := auditedActionFKPolicies[action]
 		require.Equalf(t, spec.runStep != nil, declared, "FK policy for %s (%d)", action, i)
+		if declared && action != model.ActionMultiSchemaChange {
+			rewrite := mayUpdateForeignKeyChildren(&model.Job{Type: action})
+			want := policy == fkAuditRenameSync || action == model.ActionModifyColumn
+			require.Equalf(t, want, rewrite,
+				"FK child rewrite for %s (%d)", action, i)
+		}
 	}
+	job := &model.Job{
+		Type: model.ActionMultiSchemaChange,
+		MultiSchemaInfo: &model.MultiSchemaInfo{
+			SubJobs: []*model.SubJob{{Type: model.ActionAddIndex}},
+		},
+	}
+	require.False(t, mayUpdateForeignKeyChildren(job))
+	job.MultiSchemaInfo.SubJobs = append(job.MultiSchemaInfo.SubJobs, &model.SubJob{Type: model.ActionModifyColumn})
+	require.True(t, mayUpdateForeignKeyChildren(job))
 }
 
 type fkLookupFailure struct {
@@ -467,6 +482,18 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 		require.Error(t, setForeignKeyState(tbl, name("missing"), model.StateNone))
 		require.Equal(t, model.StatePublic, target.State)
 		require.Equal(t, model.StatePublic, other.State)
+	})
+	t.Run("MissingRenameSchema", func(t *testing.T) {
+		job := &model.Job{Type: model.ActionRenameTable, State: model.JobStateRunning}
+		mut, err := newFKMutator(ctx, job)
+		require.NoError(t, err)
+		mut.addRenamed(db.Name, parent.Name, 999, parent)
+		err = mut.rewriteAfterRename()
+		require.True(t, isFKError(err))
+		require.ErrorIs(t, err, infoschema.ErrDatabaseNotExists)
+		require.Equal(t, model.JobStateRunning, job.State)
+		require.ErrorIs(t, handleFKError(job, model.StateNone, err), infoschema.ErrDatabaseNotExists)
+		require.Equal(t, model.JobStateCancelled, job.State)
 	})
 	t.Run("Same index loses coverage", func(t *testing.T) {
 		for _, tp := range []byte{mysql.TypeVarchar, mysql.TypeBlob} {
@@ -576,6 +603,7 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			}
 		}
 		for _, op := range []fkOp{
+			fkOpRename{{"test", "old"}: {schemaID: db.ID, tblInfo: parent}},
 			fkOpAdd{schema: "test", tbl: parent},
 			fkOpDrop{targets: []ast.Ident{{Schema: name("test"), Name: parent.Name}}, action: model.ActionDropTable, fkCheck: true},
 			fkOpIsolate{schema: "test", tbl: parent, action: model.ActionAlterTTLInfo},
@@ -653,9 +681,16 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			require.Equal(t, model.JobStateRunning, job.State)
 			require.True(t, resolveStepOutcome(job, runStepResult{err: err}).discardWrites)
 		}
+		// Both allocated versions are empty. Only the missing transaction child should fail.
+		mut, err := newFKMutator(ctx, job)
+		require.NoError(t, err)
+		checkRetry(mut.rewrite(fkTable{"test", "p"}, func(*model.FKInfo) bool { return true }))
+
 		// The newest empty version must not hide an earlier unapplied diff.
 		require.NoError(t, m.SetSchemaDiff(&model.SchemaDiff{Version: v, Type: model.ActionRenameTable}))
 		_, err = ownerFKInfoSchema(ctx)
+		checkRetry(err)
+		_, err = newFKMutator(ctx, job)
 		checkRetry(err)
 		job.Type = model.ActionDropTable
 		op := fkOpDrop{action: job.Type, fkCheck: true, targets: []ast.Ident{{Schema: db.Name, Name: parent.Name}}}
@@ -664,6 +699,31 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 
 		cache.Insert(infoschema.MockInfoSchemaWithSchemaVer([]*model.TableInfo{parent}, v), 0)
 		require.NoError(t, validateOwnerFK(ctx, job, op))
+	})
+	t.Run("AffectedChildren", func(t *testing.T) {
+		other := *ref
+		other.ChildSchema = name("other")
+		graph := fkGraph{is: &recoverTableForeignKeyInfoSchema{
+			referred: []*model.ReferredFKInfo{ref, &other, ref},
+		}}
+		targets := []ast.Ident{{Schema: name("test"), Name: parent.Name}}
+		children := graph.affectedChildren(targets, "a")
+		first := model.InvolvingSchemaInfo{
+			Database: "test",
+			Table:    "c",
+		}
+		second := first
+		second.Database = "other"
+		require.Equal(t, []model.InvolvingSchemaInfo{first, second}, children)
+		shared := second
+		shared.Mode = model.SharedInvolving
+		policy := model.InvolvingSchemaInfo{Policy: "p"}
+		group := model.InvolvingSchemaInfo{ResourceGroup: "g"}
+		affinity1 := model.InvolvingSchemaInfo{AffinityTableGroup: "g1"}
+		affinity2 := model.InvolvingSchemaInfo{AffinityTableGroup: "g2"}
+		dst := []model.InvolvingSchemaInfo{shared, policy, shared}
+		got := appendInvolvingSchemaInfo(dst, append(children, group, shared, first, affinity1, affinity2, affinity1)...)
+		require.Equal(t, []model.InvolvingSchemaInfo{second, policy, first, group, affinity1, affinity2}, got)
 	})
 	check := func(t *testing.T, old, next *model.TableInfo, want error) {
 		t.Helper()
@@ -678,6 +738,13 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 		require.Equal(t, want != nil, isFKError(err))
 		require.Equal(t, model.JobStateRunning, job.State)
 	}
+	t.Run("OriginalName", func(t *testing.T) {
+		next := parent.Clone()
+		next.Name = name("renamed")
+		next.Indices = nil
+		check(t, parent, next, dbterror.ErrDropIndexNeededInForeignKey)
+		require.Equal(t, parent.Name.L, is.table)
+	})
 	t.Run("FailureState", func(t *testing.T) {
 		is.referred = nil
 		next := child.Clone()

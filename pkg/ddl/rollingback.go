@@ -188,7 +188,7 @@ func rollingbackModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, err
 		return ver, nil
 	case model.ModifyTypeReorg, model.ModifyTypeIndexReorg:
 		// reorg-type rolling back
-		if args.ChangingColumn == nil {
+		if args.ChangingColumn == nil && !hasModifyFlag(tblInfo.Columns[oldCol.Offset]) {
 			// The job hasn't been handled and we cancel it directly.
 			job.State = model.JobStateCancelled
 			return ver, dbterror.ErrCancelledDDLJob

@@ -128,6 +128,8 @@ type fkOp interface {
 	isFKOp()
 }
 
+type fkOpRename map[fkTable]schemaIDAndTableInfo
+
 type fkOpAdd struct {
 	schema        string
 	tbl           *model.TableInfo
@@ -183,6 +185,7 @@ type fkOpTransition struct {
 	newTbl *model.TableInfo
 }
 
+func (fkOpRename) isFKOp()     {}
 func (fkOpTransition) isFKOp() {}
 func (fkOpAdd) isFKOp()        {}
 func (fkOpDrop) isFKOp()       {}
@@ -195,6 +198,8 @@ func (fkOpDropIdx) isFKOp()    {}
 func (v fkValidator) validate(op fkOp) error {
 	var err error
 	switch op := op.(type) {
+	case fkOpRename:
+		err = v.validateRename(op)
 	case fkOpTransition:
 		err = v.validateTableTransition(op)
 	case fkOpAdd:
@@ -222,6 +227,24 @@ func (v fkValidator) validate(op fkOp) error {
 		return err
 	}
 	return fkError{err: err}
+}
+
+func (v fkValidator) validateRename(renamed fkOpRename) error {
+	for _, info := range renamed {
+		db, ok := v.is.SchemaByID(info.schemaID)
+		if !ok {
+			return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(info.schemaID)
+		}
+		dest := fkTable{db.Name.L, info.tblInfo.Name.L}
+		// With enforcement disabled the incoming references stay at the old name.
+		if prev, moved := renamed[dest]; moved && (vardef.EnableForeignKey.Load() || prev.tblInfo.ID == info.tblInfo.ID) {
+			continue
+		}
+		if err := v.validateIncoming(dest.schema, info.tblInfo); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (v fkValidator) validateAdd(op fkOpAdd) error {

@@ -21,7 +21,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/infoschema"
-	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -235,107 +234,19 @@ func setForeignKeyState(t *model.TableInfo, name ast.CIStr, state model.SchemaSt
 	return nil
 }
 
-func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, originalCol, newCol *model.ColumnInfo) error {
-	if newCol.GetType() == originalCol.GetType() && newCol.GetFlen() == originalCol.GetFlen() && newCol.GetDecimal() == originalCol.GetDecimal() {
-		return nil
-	}
-	// WARN: is maybe nil.
-	if is == nil {
-		return nil
-	}
-	for _, fkInfo := range tbInfo.ForeignKeys {
-		for i, col := range fkInfo.Cols {
-			if col.L == originalCol.Name.L {
-				referTable, err := is.TableByName(context.Background(), fkInfo.RefSchema, fkInfo.RefTable)
-				if err != nil {
-					return err
-				}
-				referCol := model.FindColumnInfo(referTable.Meta().Columns, fkInfo.RefCols[i].L)
-				if referCol == nil {
-					return infoschema.ErrColumnNotExists.GenWithStackByArgs(fkInfo.RefCols[i].L, referTable.Meta().Name.L)
-				}
-				if newCol.GetType() != referCol.GetType() {
-					return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(newCol.Name, fkInfo.RefCols[i], fkInfo.Name)
-				}
-				if !isAcceptableForeignKeyColumnChange(newCol, originalCol, referCol) {
-					return dbterror.ErrForeignKeyColumnCannotChange.GenWithStackByArgs(originalCol.Name, fkInfo.Name)
-				}
+func mayUpdateForeignKeyChildren(job *model.Job) bool {
+	switch job.Type {
+	case model.ActionRenameTable, model.ActionRenameTables, model.ActionModifyColumn:
+		return true
+	case model.ActionMultiSchemaChange:
+		if job.MultiSchemaInfo == nil {
+			return false
+		}
+		for _, sub := range job.MultiSchemaInfo.SubJobs {
+			if sub.Type == model.ActionModifyColumn {
+				return true
 			}
 		}
 	}
-	referredFKs := is.GetTableReferredForeignKeys(dbName, tbInfo.Name.L)
-	for _, referredFK := range referredFKs {
-		for i, col := range referredFK.Cols {
-			if col.L == originalCol.Name.L {
-				if !is.TableExists(referredFK.ChildSchema, referredFK.ChildTable) {
-					continue
-				}
-				childTblInfo, err := is.TableByName(context.Background(), referredFK.ChildSchema, referredFK.ChildTable)
-				if err != nil {
-					return err
-				}
-				fk := model.FindFKInfoByName(childTblInfo.Meta().ForeignKeys, referredFK.ChildFKName.L)
-				childCol := model.FindColumnInfo(childTblInfo.Meta().Columns, fk.Cols[i].L)
-				if childCol == nil {
-					continue
-				}
-				if newCol.GetType() != childCol.GetType() {
-					return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(childCol.Name, originalCol.Name, referredFK.ChildFKName)
-				}
-				if !isAcceptableForeignKeyColumnChange(newCol, originalCol, childCol) {
-					return dbterror.ErrForeignKeyColumnCannotChangeChild.GenWithStackByArgs(originalCol.Name, referredFK.ChildFKName, referredFK.ChildSchema.L+"."+referredFK.ChildTable.L)
-				}
-			}
-		}
-	}
-
-	return nil
-}
-
-type foreignKeyHelper struct {
-	loaded map[schemaAndTable]schemaIDAndTableInfo
-}
-
-type schemaAndTable struct {
-	schema string
-	table  string
-}
-
-func newForeignKeyHelper() foreignKeyHelper {
-	return foreignKeyHelper{loaded: make(map[schemaAndTable]schemaIDAndTableInfo)}
-}
-
-func (h *foreignKeyHelper) addLoadedTable(schemaName, tableName string, schemaID int64, tblInfo *model.TableInfo) {
-	k := schemaAndTable{schema: schemaName, table: tableName}
-	h.loaded[k] = schemaIDAndTableInfo{schemaID: schemaID, tblInfo: tblInfo}
-}
-
-func (h *foreignKeyHelper) getLoadedTables() []schemaIDAndTableInfo {
-	tableList := make([]schemaIDAndTableInfo, 0, len(h.loaded))
-	for _, info := range h.loaded {
-		tableList = append(tableList, info)
-	}
-	return tableList
-}
-
-func (h *foreignKeyHelper) getTableFromStorage(is infoschema.InfoSchema, t *meta.Mutator, schema, table ast.CIStr) (result schemaIDAndTableInfo, _ error) {
-	k := schemaAndTable{schema: schema.L, table: table.L}
-	if info, ok := h.loaded[k]; ok {
-		return info, nil
-	}
-	db, ok := is.SchemaByName(schema)
-	if !ok {
-		return result, errors.Trace(infoschema.ErrDatabaseNotExists.GenWithStackByArgs(schema))
-	}
-	tb, err := is.TableByName(context.Background(), schema, table)
-	if err != nil {
-		return result, errors.Trace(err)
-	}
-	tbInfo, err := getTableInfo(t, tb.Meta().ID, db.ID)
-	if err != nil {
-		return result, errors.Trace(err)
-	}
-	result.schemaID, result.tblInfo = db.ID, tbInfo
-	h.loaded[k] = result
-	return result, nil
+	return false
 }

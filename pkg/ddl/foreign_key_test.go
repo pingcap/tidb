@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/table"
@@ -477,6 +478,43 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		t.Helper()
 		return getClonedTableInfoFromDomain(t, "test", table, dom)
 	}
+	t.Run("ConcurrentCrossDatabaseRename", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		other := testkit.NewTestKit(t, store)
+		for _, db := range []string{"repro_r0", "repro_r1", "repro_r2"} {
+			tk.MustExec("create database " + db)
+			t.Cleanup(func() { tk.MustExec("drop database " + db) })
+		}
+		tk.MustExec("create table repro_r0.p(id int primary key)")
+		tk.MustExec("create table repro_r0.c(pid int, constraint fk foreign key(pid) references repro_r0.p(id))")
+		tk.MustExec("insert into repro_r0.p values (1)")
+		tk.MustExec("insert into repro_r0.c values (1)")
+
+		start := make(chan struct{})
+		done := make(chan error, 2)
+		rename := func(session *testkit.TestKit, from, to string) {
+			<-start
+			_, err := session.Exec("rename table " + from + " to " + to)
+			if err == nil {
+				_, err = session.Exec("rename table " + to + " to " + from)
+			}
+			done <- err
+		}
+		go rename(tk, "repro_r0.p", "repro_r1.p")
+		go rename(other, "repro_r0.c", "repro_r2.c")
+		close(start)
+		first, second := <-done, <-done
+		require.NoError(t, first)
+		require.NoError(t, second)
+
+		create := tk.MustQuery("show create table repro_r0.c").Rows()[0][1]
+		require.Contains(t, create, "CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)")
+		tk.MustQuery("select unique_constraint_schema, referenced_table_name from information_schema.referential_constraints " +
+			"where constraint_schema = 'repro_r0' and table_name = 'c' and constraint_name = 'fk'").Check(testkit.Rows("repro_r0 p"))
+		tk.MustGetErrCode("insert into repro_r0.c values (2)", mysql.ErrNoReferencedRow2)
+		tk.MustGetErrCode("delete from repro_r0.p where id = 1", mysql.ErrRowIsReferenced2)
+	})
+
 	const beforeStep = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
 	checkRetry := func(t *testing.T, target, evict string, run func()) {
 		t.Helper()
@@ -497,6 +535,116 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		run()
 		require.True(t, retried.Load())
 	}
+	t.Run("ModifyColumnLookupRetry", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(a varchar(10) primary key)")
+		tk.MustExec("create table c(a varchar(10), foreign key(a) references p(a))")
+		checkRetry(t, "c", "p", func() { tk.MustExec("alter table c modify column a varchar(20)") })
+		tk.MustQuery("select character_maximum_length from information_schema.columns " +
+			"where table_schema='test' and table_name='c' and column_name='a'").Check(testkit.Rows("20"))
+	})
+
+	t.Run("ModifyColumnReorgRollback", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(d decimal(10,2), key(d))")
+		tk.MustExec("create table c(d decimal(10,2), key(d), " +
+			"constraint fk foreign key(d) references p(d))")
+		tk.MustExec("set global tidb_enable_foreign_key=0")
+		defer tk.MustExec("set global tidb_enable_foreign_key=1")
+
+		control := testkit.NewTestKit(t, store)
+		var jobID atomic.Int64
+		var restored atomic.Bool
+		testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+			if job.Type == model.ActionModifyColumn &&
+				job.SchemaState == model.StateWriteReorganization &&
+				jobID.CompareAndSwap(0, job.ID) {
+				control.MustExec("set global tidb_enable_foreign_key=1")
+			}
+		})
+		const afterRollback = "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint"
+		testfailpoint.EnableCall(t, afterRollback, func(job *model.Job) {
+			if job.ID == jobID.Load() && job.SchemaState == model.StateWriteReorganization &&
+				job.State == model.JobStateCancelling {
+				restored.Store(true)
+			}
+		})
+		tk.MustGetDBError("alter table c modify column d decimal(12,3)",
+			dbterror.ErrForeignKeyColumnCannotChange)
+		require.True(t, restored.Load())
+		historyJob, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, err)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateRollbackDone, historyJob.State)
+
+		tbl := tableInfo(t, "c")
+		require.Len(t, tbl.Columns, 1)
+		col := tbl.Columns[0]
+		require.Equal(t, "d", col.Name.L)
+		require.Equal(t, mysql.TypeNewDecimal, col.GetType())
+		require.Equal(t, 10, col.GetFlen())
+		require.Equal(t, 2, col.GetDecimal())
+		require.Len(t, tbl.Indices, 1)
+		require.Equal(t, "d", tbl.Indices[0].Name.L)
+	})
+
+	for _, mode := range []string{"fallback=true", "fallback=false", "MSC"} {
+		t.Run("Precheck rollback/"+mode, func(t *testing.T) {
+			fallback := mode == "fallback=true"
+			tk := newSession(t)
+			tk.MustExec("create table p(id int,key(id))")
+			tk.MustExec("create table c(pid int, v varchar(10) collate utf8mb4_bin, key(pid),key(v),foreign key(pid) references p(id))")
+			value := "x"
+			if fallback {
+				value = "x "
+			}
+			tk.MustExec("insert into c values(null,?)", value)
+			var sawFlag, injected, precheck, indexReorg atomic.Bool
+			var id atomic.Int64
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", func(tp model.ModifyColumnType) {
+				if tp == model.ModifyTypePrecheck {
+					precheck.Store(true)
+				}
+				if tp == model.ModifyTypeIndexReorg {
+					indexReorg.Store(true)
+				}
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeValidateTableFKTransition", func(job *model.Job, tbl *model.TableInfo) {
+				if job.Type != model.ActionModifyColumn || job.SchemaState != model.StateNone || job.IsRollingback() {
+					return
+				}
+				old, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetTable(job.SchemaID, tbl.ID)
+				if err != nil || !mysql.HasPreventNullInsertFlag(old.Columns[1].GetFlag()) {
+					return
+				}
+				sawFlag.Store(true)
+				// Simulate loss of the FK index at publication, after the precheck step committed.
+				if mysql.HasPreventNullInsertFlag(tbl.Columns[1].GetFlag()) == fallback {
+					return
+				}
+				id.Store(job.ID)
+				injected.Store(true)
+				tbl.Indices[0].State = model.StateDeleteOnly
+			})
+			sql := "alter table c modify column v char(10) collate utf8mb4_bin not null"
+			if mode == "MSC" {
+				sql += ", add column extra int"
+			}
+			tk.MustGetErrCode(sql, 1553)
+			require.True(t, precheck.Load())
+			require.True(t, sawFlag.Load())
+			require.True(t, injected.Load())
+			require.Equal(t, !fallback, indexReorg.Load())
+			history, err := ddl.GetHistoryJobByID(tk.Session(), id.Load())
+			require.NoError(t, err)
+			require.Equal(t, model.JobStateRollbackDone, history.State)
+			tbl, ok := dom.InfoSchema().TableInfoByID(history.TableID)
+			require.True(t, ok)
+			require.False(t, mysql.HasPreventNullInsertFlag(tbl.Columns[1].GetFlag()))
+			require.Nil(t, tbl.Columns[1].ChangingFieldType)
+			tk.MustExec("insert into c (v) values(null)")
+		})
+	}
 	createSetNullPair := func(tk *testkit.TestKit) {
 		tk.MustExec("create table p(id int primary key)")
 		tk.MustExec("create table c(id int, pid int, key(pid), constraint fk foreign key(pid) references p(id) on delete set null)")
@@ -515,6 +663,32 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		}
 		tk.MustQuery("select id from p").Check(testkit.Rows())
 	})
+	t.Run("ModifyColumnStateNoneRollback", func(t *testing.T) {
+		tk := newSession(t)
+		createSetNullPair(tk)
+		tk.MustExec("set global tidb_enable_foreign_key=0")
+		defer tk.MustExec("set global tidb_enable_foreign_key=1")
+
+		control := testkit.NewTestKit(t, store)
+		var steps atomic.Int32
+		var sawFlag atomic.Bool
+		testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+			if job.Type != model.ActionModifyColumn || job.SchemaState != model.StateNone ||
+				steps.Add(1) != 2 {
+				return
+			}
+			tbl, err := dom.InfoSchema().TableByName(
+				context.Background(), ast.NewCIStr("test"), ast.NewCIStr("c"))
+			if err == nil {
+				sawFlag.Store(mysql.HasPreventNullInsertFlag(tbl.Meta().Columns[1].GetFlag()))
+			}
+			control.MustExec("set global tidb_enable_foreign_key=1")
+		})
+		tk.MustGetErrCode("alter table c modify column pid int not null", 1830)
+		require.True(t, sawFlag.Load())
+		tk.MustExec("insert into c values (1, null)")
+	})
+
 	t.Run("AddTTLWithForeignKeyDisabled", func(t *testing.T) {
 		tk := newSession(t)
 		tk.MustExec("create table p(id int primary key, t timestamp)")
@@ -555,6 +729,16 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		}
 	})
 
+	t.Run("ForeignKeyRenameCase", func(t *testing.T) {
+		tk := newSession(t)
+		createPair(tk)
+		tk.MustGetErrCode("rename table p to P", 1050)
+		tk.MustExec("rename table p to tmp, tmp to P")
+		tk.MustQuery("select referenced_table_name from information_schema.key_column_usage " +
+			"where table_schema='test' and table_name='c' and referenced_table_name is not null").
+			Check(testkit.Rows("P"))
+	})
+
 	t.Run("ForeignKeyDropOrderBoundaries", func(t *testing.T) {
 		tk := newSession(t)
 		tk.MustExec("create database fk_other")
@@ -587,6 +771,77 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		tk.MustQuery(targets).Check(testkit.Rows())
 	})
 
+	t.Run("ForeignKeyDropConcurrentRename", func(t *testing.T) {
+		tk := newSession(t)
+		other := testkit.NewTestKit(t, store)
+		other.MustExec("use test")
+		for _, sql := range []string{"drop table p,c", "drop table if exists p,c"} {
+			for _, recreate := range []bool{false, true} {
+				createPair(tk)
+				var called atomic.Bool
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterPlanForeignKeyDrop", func() {
+					called.Store(true)
+					other.MustExec("rename table c to c2")
+					if recreate {
+						other.MustExec("create table c(id int primary key)")
+					}
+				})
+				err := tk.ExecToErr(sql)
+				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterPlanForeignKeyDrop")
+				require.True(t, called.Load())
+				require.Error(t, err, "%s recreate=%v", sql, recreate)
+				tk.MustQuery("select * from p").Check(testkit.Rows("1"))
+				tk.MustQuery("select * from c2").Check(testkit.Rows("1 1"))
+				require.Error(t, tk.ExecToErr("insert into c2 values (2,999)"))
+				tk.MustExec("drop table if exists c2,c,p")
+			}
+		}
+	})
+
+	t.Run("Cross-schema cascade", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create database moved")
+		defer tk.MustExec("drop database moved")
+		const parent = "create table p(id int primary key)"
+		tk.MustExec(parent)
+		tk.MustExec("create table c(id int primary key,pid int,foreign key(pid) references p(id) on delete cascade)")
+		tk.MustExec("insert into p values(1)")
+		tk.MustExec("insert into c values(1,1),(2,1)")
+		tk.MustExec("rename table p to moved.p")
+		fk := tableInfo(t, "c").ForeignKeys[0]
+		require.Equal(t, "moved", fk.RefSchema.L)
+		require.Equal(t, "p", fk.RefTable.L)
+		tk.MustGetErrCode("insert into c values(3,99)", 1452)
+		// Reusing the old name must not redirect the cascade.
+		tk.MustExec(parent)
+		tk.MustExec("insert into p values(1)")
+		tk.MustExec("delete from p where id=1")
+		tk.MustQuery("select * from c order by id").Check(testkit.Rows("1 1", "2 1"))
+		tk.MustExec("delete from moved.p where id=1")
+		tk.MustQuery("select * from c").Check(testkit.Rows())
+		tk.MustExec("drop table c")
+		tk.MustExec("create table c(id int primary key,pid int,foreign key(pid) references c(id))")
+		tk.MustExec("insert into c values(1,null),(2,1)")
+		tk.MustExec("alter table c rename to moved.c")
+		require.Equal(t, "moved", getClonedTableInfoFromDomain(t, "moved", "c", dom).ForeignKeys[0].RefSchema.L)
+		tk.MustGetErrCode("delete from moved.c where id=1", 1451)
+		tk.MustGetErrCode("insert into moved.c values(3,99)", 1452)
+	})
+	t.Run("Reorg rename", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(id int primary key,code char(10),unique(code))")
+		tk.MustExec("create table c(id int primary key,pcode char(10),foreign key(pcode) references p(code))")
+		tk.MustExec("insert into p values(1,'abc')")
+		tk.MustExec("insert into c values(10,'abc')")
+		tk.MustExec("alter table p change code code_v2 char(20)")
+		require.Equal(t, "code_v2", tableInfo(t, "c").ForeignKeys[0].RefCols[0].L)
+		tk.MustExec("alter table c change pcode pcode_v2 char(20)")
+		fk := tableInfo(t, "c").ForeignKeys[0]
+		require.Equal(t, "pcode_v2", fk.Cols[0].L)
+		require.Equal(t, "code_v2", fk.RefCols[0].L)
+		tk.MustGetErrCode("insert into c values(11,'missing')", 1452)
+		tk.MustGetErrCode("delete from p where id=1", 1451)
+	})
 	t.Run("Supporting primary key and exchange", func(t *testing.T) {
 		tk := newSession(t)
 		tk.MustExec("create table p(id int primary key)")
@@ -687,9 +942,53 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		require.Equal(t, "unsafe_idx", indices[0].Name.L)
 	})
 	tk := newSession(t)
+	t.Run("Column compatibility", func(t *testing.T) {
+		tk.MustExec("create table p_sign(a int primary key,s varchar(10) collate utf8mb4_bin,key(s))")
+		tk.MustExec("create table c_sign(a int,s varchar(10) collate utf8mb4_bin,foreign key(a) references p_sign(a),foreign key(s) references p_sign(s))")
+		for _, table := range []string{"c_sign", "p_sign"} {
+			modify := "alter table " + table + " modify column "
+			tk.MustGetDBError(modify+"a int unsigned", dbterror.ErrFKIncompatibleColumns)
+			tk.MustGetDBError(modify+"s varchar(10) collate utf8mb4_general_ci", dbterror.ErrFKIncompatibleColumns)
+		}
+		tk.MustExec("create table self_fk(a varchar(10) charset utf8 primary key,b varchar(10) charset utf8,key(b),foreign key(b) references self_fk(a))")
+		tk.MustExec("alter table self_fk convert to character set utf8mb4 collate utf8mb4_bin")
+		tk.MustGetErrCode("alter table self_fk modify b int", 3780)
+	})
+	t.Run("Prefix widening", func(t *testing.T) {
+		tk.MustExec("create table prefix_p(a tinytext,key(a(255)))")
+		tk.MustExec("create table prefix_c(a tinytext,key(a(255)),foreign key(a) references prefix_p(a))")
+		for _, table := range []string{"prefix_p", "prefix_c"} {
+			tk.MustGetErrCode("alter table "+table+" modify a text", 3780)
+			tk.MustExec("insert into " + table + " values('x')")
+		}
+		tk.MustGetErrCode("insert into prefix_c values('y')", 1452)
+	})
+	t.Run("Swap", func(t *testing.T) {
+		tk.MustExec("create table swap_p(a int unique,b int unique)")
+		tk.MustExec("create table swap_c(x int,y int, foreign key(x) references swap_p(a),foreign key(y) references swap_p(b))")
+		tk.MustExec("rename table swap_p to tmp, swap_c to swap_p, tmp to swap_c")
+		tk.MustExec("alter table swap_c change a aa int, change b bb int")
+		tk.MustQuery("select column_name,referenced_table_name,referenced_column_name from information_schema.key_column_usage where table_schema='test' and table_name='swap_p' and referenced_table_name is not null order by column_name").Check(testkit.Rows("x swap_c aa", "y swap_c bb"))
+		tk.MustExec("insert into swap_c values(1,2)")
+		tk.MustExec("insert into swap_p values(1,2)")
+		tk.MustGetErrCode("insert into swap_p values(1,3)", 1452)
+	})
+	t.Run("SetNull", func(t *testing.T) {
+		tk.MustExec("create table nullable(id int primary key,pid int,foreign key(pid) references nullable(id) on delete set null)")
+		var steps atomic.Int32
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionModifyColumn {
+				steps.Add(1)
+			}
+		})
+		require.ErrorIs(t, tk.ExecToErr("alter table nullable modify pid int not null"), infoschema.ErrForeignKeyColumnNotNull)
+		require.Zero(t, steps.Load())
+		tk.MustExec("alter table nullable modify pid int default 1")
+		require.Positive(t, steps.Load())
+	})
 	tk.MustExec("create table retry_fk(id int, key(id), a int, key i(a))")
 	tk.MustExec("create table retry_child(pid int,foreign key(pid) references retry_fk(id))")
-	for _, sql := range []string{"rename index i to j", "alter index j invisible", "alter column a set default 2", "shard_row_id_bits=2"} {
+	for _, sql := range []string{"rename index i to j", "alter index j invisible", "alter column a set default 2", "shard_row_id_bits=2", "modify a int default 3"} {
 		t.Run(sql, func(t *testing.T) {
 			checkRetry(t, "retry_fk", "retry_child", func() { tk.MustExec("alter table retry_fk " + sql) })
 		})

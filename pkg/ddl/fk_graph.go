@@ -15,6 +15,8 @@
 package ddl
 
 import (
+	"slices"
+
 	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemactx "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -127,12 +129,115 @@ func (g fkGraph) liveTableEdges(schema, name string, outgoing []*model.FKInfo) (
 	return edges, nil
 }
 
+// A rename chain can return to the same lookup key with different casing.
+// Compare with the stored name because the SQL source spelling may differ.
+func (g fkGraph) renameChangesReference(old fkTable, id int64, schema, name ast.CIStr) bool {
+	if old.schema != schema.L || old.table != name.L {
+		return true
+	}
+	original, ok := g.is.TableInfoByID(id)
+	return !ok || original.Name.O != name.O
+}
+
 // fkEdge describes one local endpoint. A self-reference has both roles.
 type fkEdge struct {
 	cols     []ast.CIStr
 	name     ast.CIStr
 	child    *model.ReferredFKInfo
 	outgoing *model.FKInfo
+}
+
+// Include implicit child writes in the submitted job's scheduling and read-only checks.
+func involveFKChildren(is infoschemactx.MetaOnlyInfoSchema, jobW *JobWrapper) {
+	g := fkGraph{is}
+	job := jobW.Job
+	var children []model.InvolvingSchemaInfo
+	addColumnChildren := func(raw model.JobArgs) {
+		args, ok := raw.(*model.ModifyColumnArgs)
+		if !ok || args.Column == nil || args.OldColumnName.L == args.Column.Name.L {
+			return
+		}
+		parent := ast.Ident{Schema: ast.NewCIStr(job.SchemaName), Name: ast.NewCIStr(job.TableName)}
+		children = append(children, g.affectedChildren([]ast.Ident{parent}, args.OldColumnName.L)...)
+	}
+
+	switch job.Type {
+	case model.ActionRenameTable:
+		args, ok := jobW.JobArgs.(*model.RenameTableArgs)
+		if !ok {
+			return
+		}
+		old := fkTable{args.OldSchemaName.L, job.TableName}
+		if g.renameChangesReference(old, job.TableID, ast.NewCIStr(job.SchemaName), args.NewTableName) {
+			parent := ast.Ident{Schema: args.OldSchemaName, Name: ast.NewCIStr(job.TableName)}
+			children = g.affectedChildren([]ast.Ident{parent}, "")
+		}
+	case model.ActionRenameTables:
+		args, ok := jobW.JobArgs.(*model.RenameTablesArgs)
+		if !ok {
+			return
+		}
+		// Compare each table's first source with its final destination to skip round trips.
+		final := make(map[int64]*model.RenameTableArgs)
+		for _, r := range args.RenameTableInfos {
+			final[r.TableID] = r
+		}
+		targets := make([]ast.Ident, 0, len(final))
+		for _, r := range args.RenameTableInfos {
+			dest, ok := final[r.TableID]
+			if !ok {
+				continue
+			}
+			delete(final, r.TableID)
+			old := fkTable{r.OldSchemaName.L, r.OldTableName.L}
+			db, found := g.is.SchemaByID(dest.NewSchemaID)
+			if !found || g.renameChangesReference(old, r.TableID, db.Name, dest.NewTableName) {
+				targets = append(targets, ast.Ident{Schema: r.OldSchemaName, Name: r.OldTableName})
+			}
+		}
+		children = g.affectedChildren(targets, "")
+	case model.ActionModifyColumn:
+		addColumnChildren(jobW.JobArgs)
+	case model.ActionMultiSchemaChange:
+		if job.MultiSchemaInfo == nil {
+			return
+		}
+		for _, sub := range job.MultiSchemaInfo.SubJobs {
+			if sub.Type == model.ActionModifyColumn {
+				addColumnChildren(sub.JobArgs)
+			}
+		}
+	}
+	if len(children) > 0 {
+		job.InvolvingSchemaInfo = appendInvolvingSchemaInfo(job.GetInvolvingSchemaInfo(), children...)
+	}
+}
+
+func (g fkGraph) affectedChildren(targets []ast.Ident, renamedCol string) []model.InvolvingSchemaInfo {
+	if !vardef.EnableForeignKey.Load() {
+		return nil
+	}
+	seen := make(map[fkTable]struct{})
+	var result []model.InvolvingSchemaInfo
+	for _, target := range targets {
+		for _, ref := range g.incomingRefs(target.Schema.L, target.Name.L) {
+			if renamedCol != "" && !slices.ContainsFunc(ref.Cols, func(c ast.CIStr) bool {
+				return c.L == renamedCol
+			}) {
+				continue
+			}
+			child := fkTable{ref.ChildSchema.L, ref.ChildTable.L}
+			if _, ok := seen[child]; ok {
+				continue
+			}
+			seen[child] = struct{}{}
+			result = append(result, model.InvolvingSchemaInfo{
+				Database: ref.ChildSchema.L,
+				Table:    ref.ChildTable.L,
+			})
+		}
+	}
+	return result
 }
 
 // References inside the target set, including self-references, do not block the drop.
