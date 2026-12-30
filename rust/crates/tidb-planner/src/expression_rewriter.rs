@@ -87,12 +87,6 @@
 //!   `CTEClass.IsInApply` on a `*CTEClass` SHARED between the producer and every
 //!   consumer. The logical tree deliberately holds no shared handle on a child
 //!   edge, so there is nothing here to write through; the call site is marked.
-//! * `hint.TableHintInfo` / `SetPreferredJoinTypeAndOrder`
-//!   (`logical_plan_builder.go:5714`, `5844`). Join and aggregation hint
-//!   preference is a `hint.TableHintInfo` field copy; the hint info struct is
-//!   not transcreated. [`RewriterHints`] carries the three fields the ported
-//!   bodies actually read (`PreferAggType`, `PreferAggToCop`,
-//!   `PreferJoinType`'s rewrite bit) so the semantics survive.
 //! * `expression.CheckAndDeriveCollationFromExprs` and
 //!   `collate.CompatibleCollate` (`expression/collation.go`). The compare-subquery
 //!   collation check is an input to this module's decisions rather than its
@@ -256,33 +250,6 @@ impl Default for RewriterSessionFlags {
     }
 }
 
-/// The slice of `hint.TableHintInfo` the ported bodies read; see the module
-/// header's boundary note.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RewriterHints {
-    /// Go `TableHintInfo.PreferAggType`, copied onto every aggregation this
-    /// module builds.
-    pub prefer_agg_type: u32,
-    /// Go `TableHintInfo.PreferAggToCop`.
-    pub prefer_agg_to_cop: bool,
-    /// Go `PlanHints.PreferLimitToCop`, read by `buildLimit`.
-    pub prefer_limit_to_cop: bool,
-}
-
-
-impl RewriterHints {
-    /// Adapts Go `PlanHints` to the fields the builder and rewriter consume.
-    #[must_use]
-    pub const fn from_plan_hints(hints: &tidb_hint::PlanHints) -> Self {
-        Self {
-            prefer_agg_type: hints.prefer_agg_type,
-            prefer_agg_to_cop: hints.prefer_agg_to_cop,
-            prefer_limit_to_cop: hints.prefer_limit_to_cop,
-        }
-    }
-
-}
-
 /// Everything the rewriter needs from its surroundings: the expression
 /// builder's context, the two id counters, and the session state.
 pub struct RewriterEnv<'a, C: Columns> {
@@ -296,15 +263,13 @@ pub struct RewriterEnv<'a, C: Columns> {
     pub select_offset: i32,
     /// Go `SessionVars`, narrowed.
     pub flags: RewriterSessionFlags,
-    /// Go `b.TableHints()`, narrowed.
-    pub hints: RewriterHints,
-    /// Go `b.TableHints()`'s join half. Go stamps the subquery-created joins
+    /// Go `b.TableHints()`. Go stamps the subquery-created joins
     /// with `SetPreferredJoinTypeAndOrder(b.TableHints())` — the apply built
     /// by `buildSemiApply` (`logical_plan_builder.go:5760`) and the rewritten
     /// join+agg inside it — so a `TIDB_INLJ(t)` hint on the outer table names
     /// the probe side of an `IN`-subquery join even though the join was never
     /// written in the FROM clause.
-    pub join_hints: std::sync::Arc<tidb_planner_util::misc::JoinHints>,
+    pub table_hints: std::sync::Arc<tidb_planner_util::misc::TableHints>,
     /// Go `b.optFlag`, for the bits these builders set
     /// ([`crate::plan_builder::PlanBuilder::rewriter_opt_flags`]).
     pub opt_flags: &'a std::cell::Cell<u64>,
@@ -686,8 +651,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             cte.contain_recursive_forbidden_operator.set(true);
         }
         let mut agg = build_distinct_for_schema(self.env.plan_ids, child, output, names, keys);
-        agg.prefer_agg_type = self.env.hints.prefer_agg_type;
-        agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
+        agg.prefer_agg_type = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_type;
+        agg.prefer_agg_to_cop = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_to_cop;
         LogicalPlan::Aggregation(Box::new(agg))
     }
 
@@ -779,7 +744,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         // Go `ap.LogicalJoin.SetPreferredJoinTypeAndOrder(b.TableHints())`.
         crate::plan_builder::from::set_preferred_join_type_and_order(
             &mut apply.join,
-            &self.env.join_hints,
+            &self.env.table_hints,
             (outer.output_names(), outer.query_block_offset()),
             (inner.output_names(), inner.query_block_offset()),
             self.env.ctx,
@@ -863,7 +828,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             let right_names = inner.output_names().to_vec();
             crate::plan_builder::from::set_preferred_join_type_and_order(
                 &mut join,
-                &self.env.join_hints,
+                &self.env.table_hints,
                 (&left_names, outer.query_block_offset()),
                 (&right_names, inner.query_block_offset()),
                 self.env.ctx,
@@ -1159,8 +1124,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
 
         let base = self.env.base(LogicalAggregation::TYPE);
         let mut agg = LogicalAggregation::new(base, vec![func_max_or_min], Vec::new());
-        agg.prefer_agg_type = self.env.hints.prefer_agg_type;
-        agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
+        agg.prefer_agg_type = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_type;
+        agg.prefer_agg_to_cop = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_to_cop;
         let cond = self.new_function_internal(
             cmp_func,
             tiny(),
@@ -1406,8 +1371,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let count_col = self.env.new_plan_column(count_func.ret_type().clone());
         let base = self.env.base(LogicalAggregation::TYPE);
         let mut agg = LogicalAggregation::new(base, vec![max_func, count_func], Vec::new());
-        agg.prefer_agg_type = self.env.hints.prefer_agg_type;
-        agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
+        agg.prefer_agg_type = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_type;
+        agg.prefer_agg_to_cop = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_to_cop;
         let mut plan = LogicalPlan::Aggregation(Box::new(agg));
         plan.set_children(vec![np]);
         set_own_schema(
@@ -1792,7 +1757,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             let right_names = np.output_names().to_vec();
             crate::plan_builder::from::set_preferred_join_type_and_order(
                 &mut join,
-                &self.env.join_hints,
+                &self.env.table_hints,
                 (&left_names, outer.query_block_offset()),
                 (&right_names, np.query_block_offset()),
                 self.env.ctx,
@@ -1988,7 +1953,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         }
         let base = BaseLogicalPlan::new(self.env.plan_ids, LogicalLimit::TYPE, offset);
         let mut limit = LogicalLimit::new(base, 0, 1);
-        limit.prefer_limit_to_cop = self.env.hints.prefer_limit_to_cop;
+        limit.prefer_limit_to_cop = self.env.table_hints.plan_hints.read().unwrap().prefer_limit_to_cop;
         limit.base.set_children(vec![child]);
         LogicalPlan::Limit(Box::new(limit))
     }

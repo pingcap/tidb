@@ -85,9 +85,9 @@ pub struct LogicalJoin {
     /// Go `InternalPreferJoinOrder`.
     pub internal_prefer_join_order: bool,
     /// Go `HintInfo`.
-    pub hint_info: Option<Arc<tidb_planner_util::misc::JoinHints>>,
+    pub hint_info: Option<Arc<tidb_planner_util::misc::TableHints>>,
     /// Go `InternalHintInfo`.
-    pub internal_hint_info: Option<Arc<tidb_planner_util::misc::JoinHints>>,
+    pub internal_hint_info: Option<Arc<tidb_planner_util::misc::TableHints>>,
     /// Go `LeftPreferJoinType`.
     pub left_prefer_join_type: u32,
     /// Go `RightPreferJoinType`.

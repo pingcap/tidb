@@ -173,10 +173,11 @@ fn exhaust_physical_plans_4_logical_join(
     // Neither a full outer join nor a null-aware join has a merge join.
     let full_outer = p.join_type == LogicalJoinType::FullOuter;
     if (full_outer || p.is_naaj()) && p.prefer_any(&[join_hint_flags::MERGE_JOIN]) {
-        let tables = p.hint_info.as_ref().and_then(|hints| {
-            hints.canonical.as_ref().map(|canonical| canonical.read().unwrap().sort_merge_join.clone())
-        });
-        let tables = tables.unwrap_or_default();
+        let tables = p
+            .hint_info
+            .as_ref()
+            .map(|hints| hints.plan_hints.read().unwrap().sort_merge_join.clone())
+            .unwrap_or_default();
         exhaust_ctx.set_hint_warning(&format!(
             "Optimizer Hint {} or {} is inapplicable",
             tidb_hint::restore_2_join_hint("merge_join", &tables),

@@ -20,6 +20,7 @@ use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::FieldName;
 use tidb_expr::column::Column;
+use tidb_hint::HintedTable;
 
 /// Go `GetMaxSortPrefix`: each leading sort column's offset in `all_cols`,
 /// up to the first one that is not there.
@@ -29,28 +30,12 @@ pub fn get_max_sort_prefix(sort_cols: &[Column], all_cols: &[Column]) -> Vec<usi
     sort_cols.iter().map_while(offset).collect()
 }
 
-/// Go `hint.HintedTable` identity used by join hints.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct HintedTable {
-    /// Go `HintedTable.DBName.L`, empty when the plan's names carry none.
-    pub db_name: String,
-    /// Go `HintedTable.TblName.L`.
-    pub table_name: String,
-    /// Go `HintedTable.SelectOffset`: the plan's own query block, or its
-    /// parent's when the block is a named derived table.
-    pub select_offset: i32,
-}
-
-/// Go `hint.PlanHints`' join half for the current query block.
-#[derive(Clone, Debug, Default)]
-pub struct JoinHints {
-    /// Table alias (lowercase, `db.table` when the hint is qualified and
-    /// `table` otherwise) to the [`tidb_hint::join_hint_flags`] bits hinted for it.
-    pub tables: BTreeMap<String, u32>,
-    /// Go `PlanHints.LeadingList`, retaining the nested AST order.
-    pub leading: Option<Vec<tidb_ast::LeadingElement>>,
-    /// Go `PlanHints` itself, which the preference checks consult.
-    pub canonical: Option<Arc<RwLock<tidb_hint::PlanHints>>>,
+/// Go `b.TableHints()`: the current query block's `hint.PlanHints`, with the
+/// session state Go reads through the plan's context when it matches them.
+#[derive(Debug, Default)]
+pub struct TableHints {
+    /// Go `hint.PlanHints`; a matched hint is marked in place.
+    pub plan_hints: RwLock<tidb_hint::PlanHints>,
     /// The query block these hints were read for.
     pub select_offset: i32,
     /// Go `SessionVars.CurrentDB`, which `ExtractTableAlias` gives an alias
@@ -63,65 +48,20 @@ pub struct JoinHints {
     pub block_as_names: Arc<RwLock<BTreeMap<i32, String>>>,
 }
 
-impl JoinHints {
-    /// Adapts the canonical Go `PlanHints` join fields to the preference bits
-    /// consumed by `LogicalJoin`.
+impl TableHints {
+    /// Go `ExtractTableAlias(p, parentOffset)`, over the output names and the
+    /// query block of `p`.
     #[must_use]
-    pub fn from_plan_hints(
-        canonical: Arc<RwLock<tidb_hint::PlanHints>>,
-        select_offset: i32,
-        current_db: &str,
-        advanced_join_hint: bool,
-        block_as_names: Arc<RwLock<BTreeMap<i32, String>>>,
-    ) -> Self {
-        let plan = canonical.read().unwrap();
-        let mut hints = Self::default();
-        for (tables, flag) in [
-            (&plan.index_join.inlj_tables, tidb_hint::join_hint_flags::INLJ),
-            (&plan.index_join.inlhj_tables, tidb_hint::join_hint_flags::INLHJ),
-            (&plan.index_join.inlmj_tables, tidb_hint::join_hint_flags::INLMJ),
-            (&plan.hash_join, tidb_hint::join_hint_flags::HASH_JOIN),
-            (&plan.hash_join_build, tidb_hint::join_hint_flags::HJ_BUILD),
-            (&plan.hash_join_probe, tidb_hint::join_hint_flags::HJ_PROBE),
-            (&plan.no_hash_join, tidb_hint::join_hint_flags::NO_HASH_JOIN),
-            (&plan.sort_merge_join, tidb_hint::join_hint_flags::MERGE_JOIN),
-            (&plan.no_merge_join, tidb_hint::join_hint_flags::NO_MERGE_JOIN),
-            (
-                &plan.no_index_join.inlj_tables,
-                tidb_hint::join_hint_flags::NO_INDEX_JOIN,
-            ),
-            (
-                &plan.no_index_join.inlhj_tables,
-                tidb_hint::join_hint_flags::NO_INDEX_HASH_JOIN,
-            ),
-            (
-                &plan.no_index_join.inlmj_tables,
-                tidb_hint::join_hint_flags::NO_INDEX_MERGE_JOIN,
-            ),
-            (&plan.broadcast_join, tidb_hint::join_hint_flags::BC_JOIN),
-            (&plan.shuffle_join, tidb_hint::join_hint_flags::SHUFFLE_JOIN),
-        ] {
-            for table in tables
-                .iter()
-                .filter(|table| table.select_offset == select_offset)
-            {
-                hints.hint_table(&table.database_name, &table.table_name, flag);
-            }
-        }
-        hints.leading = plan.leading_list.clone();
-        drop(plan);
-        hints.canonical = Some(canonical);
-        hints.select_offset = select_offset;
-        hints.current_db = tidb_ast::lower_name(current_db);
-        hints.advanced_join_hint = advanced_join_hint;
-        hints.block_as_names = block_as_names;
-        hints
+    pub fn extract_table_alias(&self, names: &[FieldName], plan_offset: i32) -> Option<HintedTable> {
+        let mut alias = extract_table_alias(names, &self.current_db)?;
+        alias.select_offset = self.alias_select_offset(plan_offset);
+        Some(alias)
     }
 
     /// Go `ExtractTableAlias`'s query-block choice: "For sub-queries like
     /// `(select * from t) t1`, t1 should belong to its surrounding select
     /// block."
-    pub fn alias_select_offset(&self, plan_offset: i32) -> i32 {
+    fn alias_select_offset(&self, plan_offset: i32) -> i32 {
         if plan_offset != self.select_offset
             && plan_offset >= 0
             && self
@@ -136,86 +76,41 @@ impl JoinHints {
         }
     }
 
-    /// Go `ExtractTableAlias`'s database fallback: an alias whose names carry
-    /// no database takes the session's current one.
-    pub fn alias_database<'a>(&'a self, alias: &'a HintedTable) -> &'a str {
-        if alias.db_name.is_empty() {
-            &self.current_db
-        } else {
-            &alias.db_name
-        }
-    }
-
-    /// Go `PlanHints.IfPreferXxx(alias)` for whichever bit `flag` is: the
-    /// alias carries the hint, matched qualified-first then bare.
+    /// Go `PlanHints.IfPreferXxx(alias)` for whichever bit `flag` is.
     #[must_use]
     pub fn prefers(&self, alias: Option<&HintedTable>, flag: u32) -> bool {
-        let Some(alias) = alias else { return false };
-        if let Some(canonical) = &self.canonical {
-            // Go `ExtractTableAlias`: "if dbName.L == "" { dbName =
-            // CurrentDB }", the database the hint's own table defaulted to.
-            let table = tidb_hint::HintedTable {
-                database_name: self.alias_database(alias).to_owned(),
-                table_name: alias.table_name.clone(),
-                select_offset: alias.select_offset,
-                ..tidb_hint::HintedTable::default()
-            };
-            let tables = [Some(&table)];
-            let mut canonical = canonical.write().unwrap();
-            return match flag {
-                tidb_hint::join_hint_flags::INLJ => canonical.if_prefer_inlj(&tables),
-                tidb_hint::join_hint_flags::INLHJ => canonical.if_prefer_inlhj(&tables),
-                tidb_hint::join_hint_flags::INLMJ => canonical.if_prefer_inlmj(&tables),
-                tidb_hint::join_hint_flags::HJ_BUILD => canonical.if_prefer_hj_build(&tables),
-                tidb_hint::join_hint_flags::HJ_PROBE => canonical.if_prefer_hj_probe(&tables),
-                tidb_hint::join_hint_flags::HASH_JOIN => canonical.if_prefer_hash_join(&tables),
-                tidb_hint::join_hint_flags::NO_HASH_JOIN => canonical.if_prefer_no_hash_join(&tables),
-                tidb_hint::join_hint_flags::MERGE_JOIN => canonical.if_prefer_merge_join(&tables),
-                tidb_hint::join_hint_flags::NO_MERGE_JOIN => canonical.if_prefer_no_merge_join(&tables),
-                tidb_hint::join_hint_flags::NO_INDEX_JOIN => canonical.if_prefer_no_index_join(&tables),
-                tidb_hint::join_hint_flags::NO_INDEX_HASH_JOIN => canonical.if_prefer_no_index_hash_join(&tables),
-                tidb_hint::join_hint_flags::NO_INDEX_MERGE_JOIN => {
-                    canonical.if_prefer_no_index_merge_join(&tables)
-                }
-                tidb_hint::join_hint_flags::BC_JOIN => canonical.if_prefer_broadcast_join(&tables),
-                tidb_hint::join_hint_flags::SHUFFLE_JOIN => canonical.if_prefer_shuffle_join(&tables),
-                _ => false,
-            };
+        use tidb_hint::join_hint_flags as f;
+        let tables = [alias];
+        let mut hints = self.plan_hints.write().unwrap();
+        match flag {
+            f::INLJ => hints.if_prefer_inlj(&tables),
+            f::INLHJ => hints.if_prefer_inlhj(&tables),
+            f::INLMJ => hints.if_prefer_inlmj(&tables),
+            f::HJ_BUILD => hints.if_prefer_hj_build(&tables),
+            f::HJ_PROBE => hints.if_prefer_hj_probe(&tables),
+            f::HASH_JOIN => hints.if_prefer_hash_join(&tables),
+            f::NO_HASH_JOIN => hints.if_prefer_no_hash_join(&tables),
+            f::MERGE_JOIN => hints.if_prefer_merge_join(&tables),
+            f::NO_MERGE_JOIN => hints.if_prefer_no_merge_join(&tables),
+            f::NO_INDEX_JOIN => hints.if_prefer_no_index_join(&tables),
+            f::NO_INDEX_HASH_JOIN => hints.if_prefer_no_index_hash_join(&tables),
+            f::NO_INDEX_MERGE_JOIN => hints.if_prefer_no_index_merge_join(&tables),
+            f::BC_JOIN => hints.if_prefer_broadcast_join(&tables),
+            f::SHUFFLE_JOIN => hints.if_prefer_shuffle_join(&tables),
+            _ => false,
         }
-        let qualified = format!("{}.{}", alias.db_name, alias.table_name);
-        let bits = self
-            .tables
-            .get(&qualified)
-            .or_else(|| self.tables.get(&alias.table_name))
-            .copied()
-            .unwrap_or(0);
-        bits & flag != 0
-    }
-
-    /// Records `flags` for an (optionally qualified) table alias.
-    pub fn hint_table(&mut self, db_name: &str, table_name: &str, flags: u32) {
-        let key = if db_name.is_empty() {
-            tidb_mysql::to_lowercase(table_name)
-        } else {
-            format!(
-                "{}.{}",
-                tidb_mysql::to_lowercase(db_name),
-                tidb_mysql::to_lowercase(table_name)
-            )
-        };
-        *self.tables.entry(key).or_insert(0) |= flags;
     }
 }
 
 /// Go `util.ExtractTableAlias(p, parentOffset)`
-/// (`pkg/planner/util/misc.go:244`), minus the query-block comparison this
-/// crate has no offsets for (see this module's boundaries).
+/// (`pkg/planner/util/misc.go:263`), without its query block; see
+/// [`TableHints::extract_table_alias`].
 ///
 /// The rejection rules are Go's exactly: a plan whose output names disagree on
 /// the table (or carry a database with no table) has no single alias, so no
 /// hint can name it.
 #[must_use]
-pub fn extract_table_alias(names: &[FieldName]) -> Option<HintedTable> {
+pub fn extract_table_alias(names: &[FieldName], current_db: &str) -> Option<HintedTable> {
     if names.is_empty() {
         return None;
     }
@@ -238,10 +133,11 @@ pub fn extract_table_alias(names: &[FieldName]) -> Option<HintedTable> {
             return None;
         }
     }
+    let database = &first.names.database.lower;
     Some(HintedTable {
-        db_name: first.names.database.lower.to_string(),
+        database_name: if database.is_empty() { current_db.to_owned() } else { database.to_string() },
         table_name: first.names.table.lower.to_string(),
-        select_offset: 0,
+        ..HintedTable::default()
     })
 }
 

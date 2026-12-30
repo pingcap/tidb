@@ -226,7 +226,7 @@ use tidb_exprctx::EvalError;
 use tidb_planner_core_base::ColumnIdAllocator;
 use crate::expression_rewriter::{
     ClauseCode, ExprRewriterPlanCtx, ExpressionRewriter,
-    RewriteError, RewriterEnv, RewriterHints, RewriterSessionFlags,
+    RewriteError, RewriterEnv, RewriterSessionFlags,
     SubQueryCtx,
 };
 use tidb_planner_core_operator_logicalop::data_source::{
@@ -417,9 +417,7 @@ fn reports_hints<T>(built: &Result<T, PlanError>) -> bool {
 }
 
 struct QueryBlockHintFrame {
-    hints: RewriterHints,
-    join_hints: std::sync::Arc<tidb_planner_util::misc::JoinHints>,
-    plan_hints: Option<std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_hint::PlanHints>>>,
+    table_hints: std::sync::Arc<tidb_planner_util::misc::TableHints>,
     in_straight_join: bool,
 }
 
@@ -697,13 +695,8 @@ pub struct PlanBuilder<'a, S: TableSource> {
 
     /// Go `SessionVars`, narrowed exactly as the rewriter narrows it.
     pub flags: RewriterSessionFlags,
-    /// Go `b.TableHints()`, narrowed; see this module's boundaries.
-    pub hints: RewriterHints,
-    /// Go `b.TableHints()`'s JOIN half, which `buildJoin` reads through
-    /// `SetPreferredJoinTypeAndOrder`; see [`tidb_planner_util::misc::JoinHints`].
-    pub join_hints: std::sync::Arc<tidb_planner_util::misc::JoinHints>,
-    /// Canonical Go `PlanHints` for the current query block.
-    plan_hints: Option<std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_hint::PlanHints>>>,
+    /// Go `b.TableHints()`: the current query block's hints.
+    pub table_hints: std::sync::Arc<tidb_planner_util::misc::TableHints>,
 
     /// Go `ignoreTruncateErrForViewPredicateFolding`: set while a view body
     /// is built, so folding its constant predicates ignores truncation.
@@ -1911,9 +1904,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
                 enable_semi_join_rewrite: ctx.enable_semi_join_rewrite(),
                 disable_subquery_preprocessing: false,
             },
-            hints: RewriterHints::default(),
-            join_hints: std::sync::Arc::new(tidb_planner_util::misc::JoinHints::default()),
-            plan_hints: None,
+            table_hints: std::sync::Arc::new(tidb_planner_util::misc::TableHints::default()),
             ignore_truncate_err_for_view_predicate_folding: false,
             can_expand_ast: false,
             is_create_view: false,
@@ -2197,43 +2188,33 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
         self.sub_query_hint_flags |= subquery_hint_flags;
         // Go resolves conflicting aggregation hints only when the aggregate
         // is physicalized (`LogicalAggregation.ResetHintIfConflicted`).
-        let current_hints = RewriterHints::from_plan_hints(&parsed_plan_hints);
-        let current_plan_hints = std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(parsed_plan_hints));
-        let current_join_hints = std::sync::Arc::new(tidb_planner_util::misc::JoinHints::from_plan_hints(
-            std::sync::Arc::clone(&current_plan_hints),
+        let straight_join_order = parsed_plan_hints.straight_join_order;
+        let current_table_hints = std::sync::Arc::new(tidb_planner_util::misc::TableHints {
+            plan_hints: tidb_goruntime::sync::RwLock::new(parsed_plan_hints),
             select_offset,
-            self.source.current_database(),
-            self.ctx.enable_advanced_join_hint(),
-            std::sync::Arc::clone(&self.select_block_as_names),
-        ));
+            current_db: tidb_ast::lower_name(self.source.current_database()),
+            advanced_join_hint: self.ctx.enable_advanced_join_hint(),
+            block_as_names: std::sync::Arc::clone(&self.select_block_as_names),
+        });
 
         let frame = QueryBlockHintFrame {
-            hints: std::mem::replace(&mut self.hints, current_hints),
-            join_hints: std::mem::replace(&mut self.join_hints, current_join_hints),
-            plan_hints: self.plan_hints.replace(current_plan_hints),
+            table_hints: std::mem::replace(&mut self.table_hints, current_table_hints),
             in_straight_join: self.in_straight_join,
         };
-        if self
-            .plan_hints
-            .as_ref()
-            .is_some_and(|hints| hints.read().unwrap().straight_join_order)
-            || select.straight_join
-        {
+        if straight_join_order || select.straight_join {
             self.in_straight_join = true;
         }
         frame
     }
 
     fn pop_query_block_hints(&mut self, frame: QueryBlockHintFrame, report: bool) {
-        if let Some(plan) = self.plan_hints.as_ref().filter(|_| report) {
-            let plan = plan.read().unwrap();
+        if report {
+            let plan = self.table_hints.plan_hints.read().unwrap();
             for warning in tidb_hint::collect_unmatched_hint_warnings(&plan) {
                 self.ctx.append_warning(1815, &warning);
             }
         }
-        self.hints = frame.hints;
-        self.join_hints = frame.join_hints;
-        self.plan_hints = frame.plan_hints;
+        self.table_hints = frame.table_hints;
         self.in_straight_join = frame.in_straight_join;
     }
 
@@ -2252,8 +2233,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             column_ids: self.column_ids,
             select_offset: self.get_select_offset(),
             flags: self.flags,
-            hints: self.hints,
-            join_hints: std::sync::Arc::clone(&self.join_hints),
+            table_hints: std::sync::Arc::clone(&self.table_hints),
             opt_flags: &self.rewriter_opt_flags,
             building_cte: if self.building_cte { self.outer_ctes.last() } else { None },
         }
@@ -3382,10 +3362,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             is_for_update_read: self.is_for_update_read,
             dml_reads_non_public_columns,
             ast_index_hints: table_ref.hints.clone(),
-            index_hints: self
-                .plan_hints
-                .as_ref()
-                .map_or_else(Vec::new, |hints| hints.read().unwrap().index_hint_list.clone()),
+            index_hints: self.table_hints.plan_hints.read().unwrap().index_hint_list.clone(),
             ..DataSource::default()
         };
         // Go `getPossibleAccessPaths` (`:5042`): the ENUMERATION runs here,
@@ -3439,13 +3416,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             }
         }
         let ctx = self.ctx;
-        let plan_hints = self.plan_hints.clone();
-        let mut plan_hints = plan_hints.as_ref().map(|hints| hints.write().unwrap());
+        let table_hints = self.table_hints.clone();
+        let mut plan_hints = table_hints.plan_hints.write().unwrap();
         let mut paths = crate::access_path::apply_table_index_hints(
             table,
             &public_paths,
             &table_ref.hints,
-            plan_hints.as_deref_mut(),
+            Some(&mut *plan_hints),
             &data_source.db_name,
             table.is_partitioned() && self.partition_processor_enabled,
             self.ctx.index_lookup_push_down_session(),
@@ -3455,7 +3432,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         )?;
         // Go `buildDataSource`: an index merge hint naming an index the
         // hinted paths no longer hold is dropped with a warning.
-        for hint in plan_hints.iter_mut().flat_map(|hints| &mut hints.index_merge_hint_list) {
+        for hint in &mut plan_hints.index_merge_hint_list {
             if !hint.matches(&data_source.db_name, &visible_table) {
                 continue;
             }
@@ -3574,9 +3551,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// name no path has is reported and dropped unless partition pruning may
     /// rebuild the paths with it.
     fn bind_skip_scan_hints(&self, data_source: &mut DataSource, partitioned: bool) {
-        let Some(plan_hints) = &self.plan_hints else {
-            return;
-        };
+        let plan_hints = &self.table_hints.plan_hints;
         {
             let hints = plan_hints.read().unwrap();
             if hints.skip_scan.is_empty() && hints.no_skip_scan.is_empty() {
@@ -3640,9 +3615,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
     /// Go `setTiFlashLMFilterColumns(ds, b.TableHints())`.
     fn set_tiflash_lm_filter_columns(&self, data_source: &mut DataSource) {
-        let Some(plan_hints) = &self.plan_hints else {
-            return;
-        };
+        let plan_hints = &self.table_hints.plan_hints;
         if plan_hints.read().unwrap().tiflash_lm_filters.is_empty() {
             return;
         }
@@ -3685,9 +3658,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
     /// Go `setPreferredStoreType(ds, b.TableHints())`.
     fn set_preferred_store_type(&self, data_source: &mut DataSource) {
-        let Some(plan_hints) = &self.plan_hints else {
-            return;
-        };
+        let plan_hints = &self.table_hints.plan_hints;
         // No READ_FROM_STORAGE hint: nothing below can match.
         {
             let hints = plan_hints.read().unwrap();
@@ -4549,7 +4520,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         }
         let mut logical_limit = LogicalLimit::new(self.base(LogicalLimit::TYPE), offset, count);
         // Go: `if hint := b.TableHints(); hint != nil { li.PreferLimitToCop = ... }`.
-        logical_limit.prefer_limit_to_cop = self.hints.prefer_limit_to_cop;
+        logical_limit.prefer_limit_to_cop = self.table_hints.plan_hints.read().unwrap().prefer_limit_to_cop;
         logical_limit.base.set_children(vec![plan]);
         Ok(LogicalPlan::Limit(Box::new(logical_limit)))
     }
@@ -4784,11 +4755,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             }
         }
 
-        if self
-            .plan_hints
-            .as_ref()
-            .is_some_and(|hints| hints.read().unwrap().cte_merge)
-        {
+        if self.table_hints.plan_hints.read().unwrap().cte_merge {
             if self.building_cte {
                 if self.is_cte {
                     if let Some(cte) = self.outer_ctes.last_mut() {

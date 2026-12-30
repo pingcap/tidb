@@ -55,7 +55,7 @@ struct JoinGroupResult {
     has_outer_join: bool,
     /// `None` is Go's nil `HintInfo`: a join whose LEADING hint was already
     /// found inapplicable and cleared.
-    join_order_hints: Vec<Option<Arc<tidb_planner_util::misc::JoinHints>>>,
+    join_order_hints: Vec<Option<Arc<tidb_planner_util::misc::TableHints>>>,
     info: BasicJoinGroupInfo,
     column_expressions: BTreeMap<i64, Expression>,
 }
@@ -661,8 +661,8 @@ fn restore_schema_if_changed(
 /// Go `CheckAndGenerateLeadingHint`: the one LEADING hint of a join group, and
 /// whether it has different ones.
 fn check_and_generate_leading_hint(
-    hints: &[Option<Arc<tidb_planner_util::misc::JoinHints>>],
-) -> (Option<Arc<tidb_planner_util::misc::JoinHints>>, bool) {
+    hints: &[Option<Arc<tidb_planner_util::misc::TableHints>>],
+) -> (Option<Arc<tidb_planner_util::misc::TableHints>>, bool) {
     let has_diff_leading_hint = hints
         .windows(2)
         .any(|pair| pair[0].as_ref().map(Arc::as_ptr) != pair[1].as_ref().map(Arc::as_ptr));
@@ -692,10 +692,11 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
     fn generate_leading_join_group(
         &mut self,
         plans: Vec<LogicalPlan>,
-        hints: &tidb_planner_util::misc::JoinHints,
+        hints: &tidb_planner_util::misc::TableHints,
         has_outer_join: bool,
     ) -> Result<Option<Vec<LogicalPlan>>, PlanError> {
-        let Some(elements) = hints.leading.as_deref() else {
+        let plan_hints = hints.plan_hints.read().unwrap();
+        let Some(elements) = plan_hints.leading_list.as_deref() else {
             return Ok(None);
         };
         let original = plans.clone();
@@ -716,7 +717,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         &mut self,
         elements: &[tidb_ast::LeadingElement],
         mut available: Vec<LogicalPlan>,
-        hints: &tidb_planner_util::misc::JoinHints,
+        hints: &tidb_planner_util::misc::TableHints,
         has_outer_join: bool,
     ) -> Result<(Option<LogicalPlan>, Vec<LogicalPlan>, bool), PlanError> {
         if elements.is_empty() {
@@ -1646,12 +1647,12 @@ mod tests {
 
     #[test]
     fn conflicting_leading_hints_use_shared_owner_identity() {
-        let first = Arc::new(tidb_planner_util::misc::JoinHints::default());
+        let first = Arc::new(tidb_planner_util::misc::TableHints::default());
         let same = Arc::clone(&first);
         assert!(check_and_generate_leading_hint(&[Some(first.clone()), Some(same)])
             .0
             .is_some());
-        let different = Arc::new(tidb_planner_util::misc::JoinHints::default());
+        let different = Arc::new(tidb_planner_util::misc::TableHints::default());
         let (hint, conflicting) = check_and_generate_leading_hint(&[Some(first), Some(different)]);
         assert!(hint.is_none());
         assert!(conflicting);

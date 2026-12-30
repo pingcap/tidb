@@ -74,7 +74,7 @@ struct Edge {
 struct JoinGroup {
     root: Rc<LogicalPlan>,
     vertexes: Vec<Rc<LogicalPlan>>,
-    leading_hints: Vec<std::sync::Arc<tidb_planner_util::misc::JoinHints>>,
+    leading_hints: Vec<std::sync::Arc<tidb_planner_util::misc::TableHints>>,
     has_user_leading_hint: bool,
     vertex_hints: BTreeMap<i32, JoinMethodHint>,
     all_inner_join: bool,
@@ -88,7 +88,7 @@ pub struct JoinMethodHint {
     /// Go `preferredJoinMethod`.
     pub prefer_join_method: u32,
     /// Go `joinMethodHintInfo`.
-    pub hint_info: std::sync::Arc<tidb_planner_util::misc::JoinHints>,
+    pub hint_info: std::sync::Arc<tidb_planner_util::misc::TableHints>,
 }
 
 impl JoinGroup {
@@ -244,9 +244,10 @@ fn extract_join_group(context: &RuleContext<'_>, plan: Rc<LogicalPlan>) -> JoinG
 /// that the LEADING hint names, so the join group keeps it whole.
 pub fn is_derived_table_in_leading_hint(
     plan: &LogicalPlan,
-    hint: &tidb_planner_util::misc::JoinHints,
+    hint: &tidb_planner_util::misc::TableHints,
 ) -> bool {
-    let Some(elements) = hint.leading.as_deref() else {
+    let plan_hints = hint.plan_hints.read().unwrap();
+    let Some(elements) = plan_hints.leading_list.as_deref() else {
         return false;
     };
     // "Only blockOffset values in [2, len(queryBlockNames)-1] can represent
@@ -287,7 +288,7 @@ pub fn is_derived_table_in_leading_hint(
 pub fn find_plan_by_ast_hint<T>(
     plans: &[T],
     table: &tidb_ast::HintTable,
-    hint: &tidb_planner_util::misc::JoinHints,
+    hint: &tidb_planner_util::misc::TableHints,
     plan_of: impl Fn(&T) -> Option<&LogicalPlan>,
 ) -> Option<usize> {
     let hint_database = table.db_name.as_deref().unwrap_or("");
@@ -295,20 +296,15 @@ pub fn find_plan_by_ast_hint<T>(
         let Some(plan) = plan_of(item) else {
             continue;
         };
-        let Some(alias) = tidb_planner_util::misc::extract_table_alias(plan.output_names())
+        let Some(alias) = tidb_planner_util::misc::extract_table_alias(plan.output_names(), &hint.current_db)
         else {
             continue;
         };
         // Go `ExtractTableAlias(plan, plan.QueryBlockOffset())`: the plan's
         // own block, and the current database for a name without one.
-        let alias_database = if alias.db_name.is_empty() {
-            hint.current_db.as_str()
-        } else {
-            alias.db_name.as_str()
-        };
         let database_matches = hint_database.is_empty()
             || hint_database == "*"
-            || tidb_mysql::lowercase_equal(hint_database, alias_database);
+            || tidb_mysql::lowercase_equal(hint_database, &alias.database_name);
         let table_matches = tidb_mysql::lowercase_equal(&table.name, &alias.table_name);
         let query_block_matches = table.qb_name.as_deref().is_none_or(|query_block| {
             extract_select_offset(query_block)
@@ -1579,7 +1575,7 @@ fn build_leading_tree_from_elements(
     elements: &[tidb_ast::LeadingElement],
     nodes: &mut Vec<Node>,
     group: &JoinGroup,
-    hint: &tidb_planner_util::misc::JoinHints,
+    hint: &tidb_planner_util::misc::TableHints,
 ) -> Result<Option<Node>, PlanError> {
     if elements.is_empty() {
         return Ok(None);
@@ -1641,7 +1637,8 @@ fn build_join_by_leading_hint(
         }
         return Ok((None, nodes.to_vec()));
     }
-    let Some(elements) = first.leading.as_deref() else {
+    let plan_hints = first.plan_hints.read().unwrap();
+    let Some(elements) = plan_hints.leading_list.as_deref() else {
         return Ok((None, nodes.to_vec()));
     };
     let mut remaining = nodes.to_vec();
@@ -2230,9 +2227,9 @@ pub fn find_ordered_leading_choice(
         if !schema_contains_all_ordering_columns(schema, &unique_ids) {
             continue;
         }
-        let leading_table = tidb_planner_util::misc::extract_table_alias(vertex.output_names())
+        let leading_table = tidb_planner_util::misc::extract_table_alias(vertex.output_names(), "")
             .map(|alias| tidb_ast::HintTable {
-                db_name: (!alias.db_name.is_empty()).then_some(alias.db_name),
+                db_name: (!alias.database_name.is_empty()).then_some(alias.database_name),
                 name: alias.table_name,
                 qb_name: (vertex.query_block_offset() > 0)
                     .then(|| format!("sel_{}", vertex.query_block_offset())),
@@ -2269,11 +2266,9 @@ pub fn try_annotate_ordered_leading(
         return false;
     }
     anchor.internal_prefer_join_order = true;
-    anchor.internal_hint_info = Some(std::sync::Arc::new(tidb_planner_util::misc::JoinHints {
-        tables: BTreeMap::new(),
-        leading: Some(vec![tidb_ast::LeadingElement::Table(table)]),
-        ..tidb_planner_util::misc::JoinHints::default()
-    }));
+    let hints = tidb_planner_util::misc::TableHints::default();
+    hints.plan_hints.write().unwrap().leading_list = Some(vec![tidb_ast::LeadingElement::Table(table)]);
+    anchor.internal_hint_info = Some(std::sync::Arc::new(hints));
     true
 }
 

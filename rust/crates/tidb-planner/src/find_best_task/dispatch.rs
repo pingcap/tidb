@@ -2141,27 +2141,26 @@ fn record_index_join_hint_warnings(
     if !prop.is_sort_item_empty() && !in_enforce {
         return None;
     }
-    let canonical = join
+    let index_join = join
         .hint_info
         .as_ref()
-        .and_then(|hints| hints.canonical.as_ref())
-        .map(|canonical| canonical.read().unwrap().index_join.clone())
+        .map(|hints| hints.plan_hints.read().unwrap().index_join.clone())
         .unwrap_or_default();
     let mut message = if join.prefer_any(&[hint::LEFT_AS_INLJ_INNER, hint::RIGHT_AS_INLJ_INNER]) {
         format!(
             "Optimizer Hint {} or {} is inapplicable",
-            tidb_hint::restore_2_join_hint("inl_join", &canonical.inlj_tables),
-            tidb_hint::restore_2_join_hint("tidb_inlj", &canonical.inlj_tables),
+            tidb_hint::restore_2_join_hint("inl_join", &index_join.inlj_tables),
+            tidb_hint::restore_2_join_hint("tidb_inlj", &index_join.inlj_tables),
         )
     } else if join.prefer_any(&[hint::LEFT_AS_INLHJ_INNER, hint::RIGHT_AS_INLHJ_INNER]) {
         format!(
             "Optimizer Hint {} is inapplicable",
-            tidb_hint::restore_2_join_hint("inl_hash_join", &canonical.inlhj_tables),
+            tidb_hint::restore_2_join_hint("inl_hash_join", &index_join.inlhj_tables),
         )
     } else {
         format!(
             "Optimizer Hint {} is inapplicable",
-            tidb_hint::restore_2_join_hint("inl_merge_join", &canonical.inlmj_tables),
+            tidb_hint::restore_2_join_hint("inl_merge_join", &index_join.inlmj_tables),
         )
     };
     // "Append inapplicable reason."

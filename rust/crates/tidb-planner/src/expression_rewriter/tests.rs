@@ -77,8 +77,7 @@ impl Fixture {
             column_ids: &self.column_ids,
             select_offset: 0,
             flags,
-            hints: RewriterHints::default(),
-            join_hints: std::sync::Arc::new(tidb_planner_util::misc::JoinHints::default()),
+            table_hints: std::sync::Arc::new(tidb_planner_util::misc::TableHints::default()),
             opt_flags: &self.opt_flags,
             building_cte: None,
         })

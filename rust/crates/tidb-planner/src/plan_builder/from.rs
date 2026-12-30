@@ -57,7 +57,7 @@
 //!
 //! # Boundaries, by exact Go symbol
 //!
-//! * `hint.PlanHints` / `hint.tidb_planner_util::misc::HintedTable`'s query-block matching is retained
+//! * `hint.PlanHints` / `hint.HintedTable`'s query-block matching is retained
 //!   for the SELECT builder's preorder offsets and `sel_N` names. View-path
 //!   hint resolution remains owned by `BuildDataSourceFromView`, as in Go.
 //! * `coreusage.ExtractCorColumnsBySchema4LogicalPlan`. Present, as
@@ -150,21 +150,15 @@ pub use tidb_model::column::EXTRA_PHYS_TBL_ID_NAME;
 /// children have moved by then, so the names arrive as parameters.
 pub fn set_preferred_join_type_and_order(
     join: &mut LogicalJoin,
-    hints: &Arc<tidb_planner_util::misc::JoinHints>,
+    hints: &Arc<tidb_planner_util::misc::TableHints>,
     (left_names, left_offset): (&[FieldName], i32),
     (right_names, right_offset): (&[FieldName], i32),
     ctx: &dyn tidb_exprctx::Columns,
 ) {
     use tidb_hint::join_hint_flags as f;
 
-    let lhs = tidb_planner_util::misc::extract_table_alias(left_names).map(|alias| tidb_planner_util::misc::HintedTable {
-        select_offset: hints.alias_select_offset(left_offset),
-        ..alias
-    });
-    let rhs = tidb_planner_util::misc::extract_table_alias(right_names).map(|alias| tidb_planner_util::misc::HintedTable {
-        select_offset: hints.alias_select_offset(right_offset),
-        ..alias
-    });
+    let lhs = hints.extract_table_alias(left_names, left_offset);
+    let rhs = hints.extract_table_alias(right_names, right_offset);
     // Every arm is Go's: the symmetric hints set the same bit on the join and
     // on the side that named it; the index-join hints set the bit naming the
     // OTHER side as inner.
@@ -206,10 +200,7 @@ pub fn set_preferred_join_type_and_order(
             join.right_prefer_join_type |= hinted;
         }
     }
-    let straight_join_order = hints
-        .canonical
-        .as_ref()
-        .is_some_and(|canonical| canonical.read().unwrap().straight_join_order);
+    let straight_join_order = hints.plan_hints.read().unwrap().straight_join_order;
     let has_conflict = if !hints.advanced_join_hint || straight_join_order {
         tidb_hint::contain_different_join_types(join.prefer_join_type)
     } else {
@@ -229,24 +220,10 @@ pub fn set_preferred_join_type_and_order(
     // unlisted aliases float freely. ParsePlanHints empties the tables when
     // several LEADING hints or STRAIGHT_JOIN void them, so no join is marked
     // although the first hint's LeadingList stays.
-    if let Some(canonical) = &hints.canonical {
-        let aliases = [lhs.as_ref(), rhs.as_ref()]
-            .into_iter()
-            .flatten()
-            .map(|alias| tidb_hint::HintedTable {
-                database_name: hints.alias_database(alias).to_owned(),
-                table_name: alias.table_name.clone(),
-                select_offset: alias.select_offset,
-                ..tidb_hint::HintedTable::default()
-            })
-            .collect::<Vec<_>>();
-        let candidates = aliases.iter().map(Some).collect::<Vec<_>>();
-        let mut canonical = canonical.write().unwrap();
-        join.prefer_join_order = tidb_hint::PlanHints::match_table_name(
-            &candidates,
-            &mut canonical.leading_join_order,
-        );
-    }
+    join.prefer_join_order = tidb_hint::PlanHints::match_table_name(
+        &[lhs.as_ref(), rhs.as_ref()],
+        &mut hints.plan_hints.write().unwrap().leading_join_order,
+    );
     if join.prefer_join_type != 0 || join.prefer_join_order {
         join.hint_info = Some(Arc::clone(hints));
     }
@@ -840,13 +817,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
         // `:900` "Set preferred join algorithm if some join hints is specified
         // by user."
-        let join_hints = self.join_hints.clone();
+        let table_hints = self.table_hints.clone();
         let child_offset =
             |index: usize, plan: &LogicalJoin| plan.base.children()[index].query_block_offset();
         let (left_offset, right_offset) = (child_offset(0, &join_plan), child_offset(1, &join_plan));
         set_preferred_join_type_and_order(
             &mut join_plan,
-            &join_hints,
+            &table_hints,
             (&left_names, left_offset),
             (&right_names, right_offset),
             self.ctx,
@@ -1073,12 +1050,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             PlanError::internal("handleHelper does not hold both join children's maps")
         })?;
 
-        let join_hints = self.join_hints.clone();
+        let table_hints = self.table_hints.clone();
         let left_offset = apply.join.base.children()[0].query_block_offset();
         let right_offset = apply.join.base.children()[1].query_block_offset();
         set_preferred_join_type_and_order(
             &mut apply.join,
-            &join_hints,
+            &table_hints,
             (&left_names, left_offset),
             (&right_names, right_offset),
             self.ctx,
