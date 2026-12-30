@@ -65,6 +65,7 @@ go_test(
         "//pkg/util/execdetails",
         "//pkg/util/memory",
         "//pkg/util/mock",
+        "//pkg/util/sqlkiller",
         "@com_github_pingcap_failpoint//:failpoint",
         "@com_github_stretchr_testify//require",
     ],

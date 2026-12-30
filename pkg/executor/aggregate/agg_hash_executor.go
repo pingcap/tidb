@@ -206,13 +206,13 @@ func (e *HashAggExec) Close() error {
 			close(e.finalOutputCh)
 		}
 		close(e.finishCh)
+		channel.Clear(e.finalOutputCh)
 		for _, ch := range e.partialOutputChs {
 			channel.Clear(ch)
 		}
 		for _, ch := range e.partialInputChs {
 			channel.Clear(ch)
 		}
-		channel.Clear(e.finalOutputCh)
 		e.executed.Store(false)
 		if e.memTracker != nil {
 			if e.memTracker.BytesConsumed() < 0 {
@@ -460,6 +460,15 @@ func (e *HashAggExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	return e.parallelExec(ctx, req)
 }
 
+func (e *HashAggExec) checkFinishChClosed() bool {
+	select {
+	case <-e.finishCh:
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGroup) {
 	var (
 		input *HashAggInput
@@ -470,19 +479,20 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 
 	defer func() {
 		if r := recover(); r != nil {
-			recoveryHashAgg(e.finalOutputCh, r)
+			e.spillHelper.setError()
+			recoveryHashAgg(e.finalOutputCh, e.finishCh, r)
 		}
 
 		// Wait for the finish of all partial workers
 		e.inflightChunkSync.Wait()
 
-		if !e.spillHelper.isNoSpill() && !e.spillHelper.checkError() {
+		if !e.spillHelper.isNoSpill() && !e.spillHelper.checkError() && !e.checkFinishChClosed() {
 			// Spill the remaining data
-			e.spill()
-
-			for i := range e.partialWorkers {
-				e.spillHelper.addListInDisks(e.partialWorkers[i].spilledChunksIO)
-				e.partialWorkers[i].spilledChunksIO = e.partialWorkers[i].spilledChunksIO[:0]
+			if err := e.spill(); err == nil {
+				for i := range e.partialWorkers {
+					e.spillHelper.addListInDisks(e.partialWorkers[i].spilledChunksIO)
+					e.partialWorkers[i].spilledChunksIO = e.partialWorkers[i].spilledChunksIO[:0]
+				}
 			}
 		}
 
@@ -491,8 +501,11 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 		for i := range e.partialWorkers {
 			if len(e.partialWorkers[i].spilledChunksIO) > 0 {
 				for _, disk := range e.partialWorkers[i].spilledChunksIO {
-					disk.Close()
+					if disk != nil {
+						disk.Close()
+					}
 				}
+				e.partialWorkers[i].spilledChunksIO = e.partialWorkers[i].spilledChunksIO[:0]
 			}
 		}
 
@@ -516,7 +529,8 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 		mSize := chk.MemoryUsage()
 		err = exec.Next(ctx, e.Children(0), chk)
 		if err != nil {
-			e.finalOutputCh <- &AfFinalResult{err: err}
+			e.spillHelper.setError()
+			sendResultToFinalOutputCh(e.finalOutputCh, e.finishCh, &AfFinalResult{err: err})
 			e.memTracker.Consume(-mSize)
 			return
 		}
@@ -532,7 +546,6 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 		input.giveBackCh <- chk
 
 		if hasError := e.spillIfNeed(); hasError {
-			e.memTracker.Consume(-mSize)
 			return
 		}
 	}
@@ -549,28 +562,34 @@ func (e *HashAggExec) spillIfNeed() bool {
 
 	// Wait for the finish of all partial workers
 	e.inflightChunkSync.Wait()
-	e.spill()
-	return false
+	return e.spill() != nil
 }
 
-func (e *HashAggExec) spill() {
+func (e *HashAggExec) spill() error {
 	e.spillHelper.setInSpilling()
 	defer e.spillHelper.setSpillTriggered()
 
 	spillWaiter := &sync.WaitGroup{}
 	spillWaiter.Add(len(e.partialWorkers))
+	errCh := make(chan error, len(e.partialWorkers))
 
 	for i := range e.partialWorkers {
 		go func(worker *HashAggPartialWorker) {
 			defer spillWaiter.Done()
-			err := worker.spillDataToDisk()
-			if err != nil {
-				worker.processError(err)
+			if err := worker.spillDataToDisk(); err != nil {
+				errCh <- err
 			}
 		}(&e.partialWorkers[i])
 	}
 
 	spillWaiter.Wait()
+	close(errCh)
+	for err := range errCh {
+		e.spillHelper.setError()
+		sendResultToFinalOutputCh(e.finalOutputCh, e.finishCh, &AfFinalResult{err: err})
+		return err
+	}
+	return nil
 }
 
 func (e *HashAggExec) waitPartialWorkerAndCloseOutputChs(waitGroup *sync.WaitGroup) {

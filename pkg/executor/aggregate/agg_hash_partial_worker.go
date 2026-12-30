@@ -25,9 +25,12 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/aggfuncs"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/twmb/murmur3"
+	"go.uber.org/zap"
 )
 
 // SpillChunkSizeThreshold describes the threshold that a chunk needs to be spilled.
@@ -174,7 +177,8 @@ func intestBeforePartialWorkerRun() {
 
 func (w *HashAggPartialWorker) finalizeWorkerProcess(needShuffle bool, finalConcurrency int, hasError bool) {
 	// Consume all chunks to avoid hang of fetcher
-	for range w.inputCh {
+	for chk := range w.inputCh {
+		w.memTracker.Consume(-chk.MemoryUsage())
 		w.inflightChunkSync.Done()
 	}
 
@@ -182,7 +186,7 @@ func (w *HashAggPartialWorker) finalizeWorkerProcess(needShuffle bool, finalConc
 		return
 	}
 
-	if hasError {
+	if hasError || w.spillHelper.checkError() {
 		return
 	}
 
@@ -198,7 +202,9 @@ func (w *HashAggPartialWorker) run(ctx sessionctx.Context, waitGroup *sync.WaitG
 
 	defer func() {
 		if r := recover(); r != nil {
-			recoveryHashAgg(w.globalOutputCh, r)
+			hasError = true
+			w.spillHelper.setError()
+			recoveryHashAgg(w.globalOutputCh, w.finishCh, r)
 		}
 
 		w.finalizeWorkerProcess(needShuffle, finalConcurrency, hasError)
@@ -317,14 +323,18 @@ func (w *HashAggPartialWorker) spillDataToDisk() error {
 	return err
 }
 
-func (w *HashAggPartialWorker) spillDataToDiskImpl() error {
+func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 	if len(w.partialResultsMap) == 0 {
 		return nil
 	}
 
 	defer func() {
 		if r := recover(); r != nil {
-			recoveryHashAgg(w.globalOutputCh, r)
+			err = util.GetRecoverError(r)
+			logutil.BgLogger().Warn("parallel hash aggregation panicked during spill", zap.Error(err), zap.Stack("stack"))
+		}
+		if w.tmpChkForSpill != nil {
+			w.tmpChkForSpill.Reset()
 		}
 		for i := range w.partitionedKeysBuf {
 			clear(w.partitionedKeysBuf[i])
@@ -392,8 +402,8 @@ func (w *HashAggPartialWorker) spillRemainingDataToDisk(partitionNum int) error 
 }
 
 func (w *HashAggPartialWorker) processError(err error) {
-	w.globalOutputCh <- &AfFinalResult{err: err}
 	w.spillHelper.setError()
+	sendResultToFinalOutputCh(w.globalOutputCh, w.finishCh, &AfFinalResult{err: err})
 }
 
 // CheckChunkSpill checks if this spill chunk need to be spilled
