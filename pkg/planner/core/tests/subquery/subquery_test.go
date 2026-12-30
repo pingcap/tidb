@@ -185,6 +185,14 @@ func TestInSubqueryRewrite(t *testing.T) {
 			plan.CheckNotContain("group by:test.rand_outer.id")
 		}
 
+		// Both outer rows match the same inner row. RELEASE_LOCK must run
+		// only once, without copies of the predicate on either join input.
+		lockQuery := "select id from rand_outer where k in (select r.k from rand_rhs r join rand_filter f " +
+			"on f.p = r.id and release_lock(concat('in-reuse-', r.id+f.p)) = 1)"
+		tk.MustQuery("explain format='brief' " + lockQuery).CheckContain("semi join")
+		tk.MustQuery("select get_lock('in-reuse-2', 1)").Check(testkit.Rows("1"))
+		tk.MustQuery(lockQuery).Sort().Check(testkit.Rows("1", "2"))
+
 		// Grouping the integer key on the RHS already keeps the predicate below DISTINCT.
 		query := "select id from rand_outer where id in (select r.id from rand_rhs r join rand_filter f on f.p = r.id where rand(9) > 0.5)"
 		tk.MustQuery(query).Check(testkit.Rows())

@@ -213,6 +213,19 @@ func TestIssue73283(t *testing.T) {
 			tk.MustExec("drop table o")
 		}
 	})
+	t.Run("anti_join_enum_zero", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("set names binary")
+		tk.MustExec("create table o (k enum('', 'a') character set binary not null)")
+		tk.MustExec("create table i like o")
+		tk.MustExec("insert into o values ('')")
+		tk.MustExec("insert ignore into i values ('invalid')")
+		tk.MustQuery("select o.k = i.k, cast(o.k as signed), cast(i.k as signed) from o, i").Check(testkit.Rows("1 1 0"))
+		query := "select count(*) from o where not exists (select 1 from i where i.k = o.k and cast(o.k as signed) = 1)"
+		tk.MustQuery(query).Check(testkit.Rows("0"))
+		tk.MustQuery("explain format='brief' " + query).CheckNotContain("cast(test.i.k")
+	})
 	t.Run("anti_join_json_type", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 		tk.MustExec("use test")

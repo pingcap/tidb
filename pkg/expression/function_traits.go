@@ -296,10 +296,15 @@ func IsFunctionSafeToReuse(name string) bool {
 	if _, ok := unFoldableFunctions[name]; ok {
 		return false
 	}
-	// These stateful functions are not covered by the categories above.
+	return !isSessionStateFunction(name)
+}
+
+// These functions read or modify session state and can return different
+// values even for identical arguments within a statement.
+func isSessionStateFunction(name string) bool {
 	switch name {
 	case ast.LastInsertId, ast.GetLock, ast.ReleaseLock, ast.ReleaseAllLocks, ast.IsFreeLock, ast.IsUsedLock:
-		return false
+		return true
 	}
-	return true
+	return false
 }

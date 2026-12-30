@@ -15,6 +15,8 @@
 package expression
 
 import (
+	"slices"
+
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
@@ -148,7 +150,9 @@ func canSubstituteJoinKey(src, tgt *Column, sf *ScalarFunction, idx int) bool {
 	case types.ETString:
 		// ENUM and SET compare by label, but numeric contexts expose the
 		// element position or bit mask, which depends on declaration order.
-		if src.RetType.Hybrid() && !src.RetType.Equal(tgt.RetType) {
+		// An empty label can also compare equal to the zero value even
+		// with identical definitions, while its numeric value is nonzero.
+		if src.RetType.Hybrid() && (!src.RetType.Equal(tgt.RetType) || slices.Contains(src.RetType.GetElems(), "")) {
 			return false
 		}
 		collation := src.RetType.GetCollate()
@@ -206,7 +210,7 @@ func tryToReplaceCond(ctx BuildContext, src *Column, tgt *Column, cond Expressio
 	}
 	replaced := false
 	var args []Expression
-	if _, ok := unFoldableFunctions[sf.FuncName.L]; ok {
+	if _, ok := unFoldableFunctions[sf.FuncName.L]; ok || isSessionStateFunction(sf.FuncName.L) {
 		return false, true, cond
 	}
 	if _, ok := inequalFunctions[sf.FuncName.L]; ok {
