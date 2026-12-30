@@ -371,7 +371,9 @@ func (e *memtableRetriever) setDataForVariablesInfo(ctx sessionctx.Context) erro
 		if infoschema.SysVarHiddenForSem(ctx, sv.Name) {
 			continue
 		}
-		currentVal, err := ctx.GetSessionVars().GetSessionOrGlobalSystemVar(context.Background(), sv.Name)
+		// This memtable may be scanned concurrently with other operators (e.g. HashJoin/UNION)
+		// sharing the same SessionVars, so avoid lazily mutating SessionVars.systems.
+		currentVal, err := ctx.GetSessionVars().GetSessionOrGlobalSystemVarReadOnly(context.Background(), sv.Name)
 		if err != nil {
 			currentVal = ""
 		}

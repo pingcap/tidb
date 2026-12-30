@@ -1639,6 +1639,9 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 
 	if tableInfo.PlacementPolicyRef != nil {
 		fmt.Fprintf(buf, " /*T![placement] PLACEMENT POLICY=%s */", stringutil.Escape(tableInfo.PlacementPolicyRef.Name.String(), sqlMode))
+	} else if tableInfo.IsAffinityTableGroupMember() {
+		// A member table must not inherit the placement policy of the database when replayed.
+		buf.WriteString(" /*T![placement] PLACEMENT POLICY=DEFAULT */")
 	}
 
 	if tableInfo.TableCacheStatusType == model.TableCacheStatusEnable {
@@ -1702,7 +1705,9 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		}
 	}
 
-	if tableInfo.Affinity != nil {
+	if tableInfo.IsAffinityTableGroupMember() {
+		fmt.Fprintf(buf, " /*T![%s] AFFINITY TABLE GROUP=%s */", tidb.FeatureIDAffinityTableGroup, stringutil.Escape(tableInfo.Affinity.GroupName, sqlMode))
+	} else if tableInfo.Affinity != nil {
 		fmt.Fprintf(buf, " /*T![%s] AFFINITY='%s' */", tidb.FeatureIDAffinity, tableInfo.Affinity.Level)
 	}
 

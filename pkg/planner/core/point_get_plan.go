@@ -133,7 +133,8 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				p = nil
 			}
 		}()
-		needPromotedForShareLockPriv := x.LockInfo.IsForShare() && isForSharePromoted(ctx.GetSessionVars())
+		needSelectLockPriv := x.LockInfo != nil && x.LockInfo.LockType != ast.SelectLockNone &&
+			(!x.LockInfo.IsForShare() || isForSharePromoted(ctx.GetSessionVars()))
 		// Try to convert the `SELECT a, b, c FROM t WHERE (a, b, c) in ((1, 2, 4), (1, 3, 5))` to
 		// `PhysicalUnionAll` which children are `PointGet` if exists an unique key (a, b, c) in table `t`
 		if fp := tryWhereIn2BatchPointGet(ctx, x, node.GetResolveContext()); fp != nil {
@@ -142,7 +143,7 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				return nil
 			}
 			setVisitInfo4Test(visitInfos)
-			if needPromotedForShareLockPriv {
+			if needSelectLockPriv {
 				visitInfos = append(visitInfos, visitInfo{
 					db:        fp.DBName,
 					table:     fp.TblInfo.Name.L,
@@ -165,7 +166,7 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				return nil
 			}
 			setVisitInfo4Test(visitInfos)
-			if needPromotedForShareLockPriv {
+			if needSelectLockPriv {
 				visitInfos = append(visitInfos, visitInfo{
 					db:        fp.DBName,
 					table:     fp.TblInfo.Name.L,
@@ -1717,7 +1718,7 @@ func buildMaskingExprsForPointGet(
 		return nil, nil
 	}
 	sv := sctx.GetSessionVars()
-	if sv != nil && sv.InRestrictedSQL {
+	if sv != nil && sv.SkipMaskingPolicy() {
 		return nil, nil
 	}
 	if !infoschema.MaskingPoliciesLoaded(is) {

@@ -801,6 +801,21 @@ func TestInsertDuplicateToGeneratedColumns(t *testing.T) {
 		tk.MustExec("admin check table tmv;")
 	}
 
+	// A virtual column can produce -0 even when its input is stored as +0.
+	// Both update paths must preserve its sign for dependent generated columns.
+	tk.MustExec(`create table tzero (
+		id int primary key, a double,
+		v double as (-a) virtual,
+		s varchar(10) as (concat(v)) stored,
+		g double as (atan2(v, -1)) virtual,
+		key idx(g))`)
+	tk.MustExec("insert into tzero (id, a) values (1, 0), (2, 1), (3, 1)")
+	tk.MustExec("update tzero set a = 0 where id = 2")
+	tk.MustExec("insert into tzero (id, a) values (3, 0) on duplicate key update a = 0")
+	tk.MustQuery("select id, s from tzero order by id").Check(testkit.Rows("1 -0", "2 -0", "3 -0"))
+	tk.MustQuery("select id from tzero force index(idx) where g < 0 order by id").Check(testkit.Rows("1", "2", "3"))
+	tk.MustExec("admin check table tzero")
+
 	tk.MustExec(`
 		CREATE TABLE ttime (
 			id int primary key,
