@@ -532,31 +532,30 @@ func checkKillQuery(ctx context.Context, t *testing.T, observer *sql.DB, target,
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	query := "SELECT SLEEP(30)"
+	var release func()
 	if wantWarning != "" {
-		// A rejected KILL must let the original statement finish normally.
-		query = "SELECT SLEEP(3)"
+		query, release = holdTargetQuery(ctx, t, observer, id)
 	}
 	done := make(chan error, 1)
-	var interrupted int
+	var result int
 	go func() {
-		done <- target.QueryRowContext(ctx, query).Scan(&interrupted)
+		done <- target.QueryRowContext(ctx, query).Scan(&result)
 	}()
 	isRunning := func() bool {
 		var running int
-		err := observer.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.processlist WHERE ID = ? AND INFO LIKE 'SELECT SLEEP(%'", id).Scan(&running)
+		err := observer.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.processlist WHERE ID = ? AND INFO = ?", id, query).Scan(&running)
 		return err == nil && running == 1
 	}
-	require.Eventually(t, isRunning, 5*time.Second, 50*time.Millisecond, "SLEEP did not start on connection %d", id)
+	require.Eventually(t, isRunning, 5*time.Second, 50*time.Millisecond, "query did not start on connection %d", id)
 
 	_, err := issuer.ExecContext(ctx, fmt.Sprintf("KILL QUERY %d", id))
 	require.NoError(t, err)
-	wantInterrupted := 1
 	if wantWarning == "" {
 		requireNoKillWarnings(ctx, t, issuer)
 	} else {
 		requireKillWarning(ctx, t, issuer, wantWarning)
-		require.True(t, isRunning(), "SLEEP on connection %d ended before KILL rejection was observed", id)
-		wantInterrupted = 0
+		require.True(t, isRunning(), "query on connection %d ended before the lock was released", id)
+		release()
 	}
 	err = <-done
 	if wantWarning == "" && err != nil {
@@ -566,11 +565,37 @@ func checkKillQuery(ctx context.Context, t *testing.T, observer *sql.DB, target,
 		require.EqualValues(t, 1317, mysqlErr.Number, "ER_QUERY_INTERRUPTED")
 	} else {
 		require.NoError(t, err)
-		require.Equal(t, wantInterrupted, interrupted)
+		require.Equal(t, 1, result)
 	}
 	var after uint64
 	require.NoError(t, target.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&after))
 	require.Equal(t, id, after)
+}
+
+func holdTargetQuery(ctx context.Context, t *testing.T, db *sql.DB, targetID uint64) (string, func()) {
+	t.Helper()
+	lockName := fmt.Sprintf("globalkilltest_rejected_query_%d", targetID)
+	acquireSQL := fmt.Sprintf("SELECT GET_LOCK('%s', 60)", lockName)
+	releaseSQL := fmt.Sprintf("SELECT RELEASE_LOCK('%s')", lockName)
+	holder, err := db.Conn(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		defer holder.Close()
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
+		defer cancel()
+		_, _ = holder.ExecContext(cleanupCtx, releaseSQL)
+	})
+	var acquired int
+	require.NoError(t, holder.QueryRowContext(ctx, acquireSQL).Scan(&acquired))
+	require.Equal(t, 1, acquired)
+
+	// The target waits for the holder to release the lock, then acquires and releases it.
+	query := fmt.Sprintf("SELECT IF(GET_LOCK('%s', 60) = 1, RELEASE_LOCK('%s'), 0)", lockName, lockName)
+	return query, func() {
+		var released int
+		require.NoError(t, holder.QueryRowContext(ctx, releaseSQL).Scan(&released))
+		require.Equal(t, 1, released)
+	}
 }
 
 func checkRejectedKillConnection(ctx context.Context, t *testing.T, target, issuer *sql.Conn, id uint64, wantWarning string) {

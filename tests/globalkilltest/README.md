@@ -87,7 +87,7 @@ cd tests/globalkilltest
 
 * The KILL QUERY tests wait for the statement to appear in the target's process list before issuing KILL. Both cases verify that the target keeps the same connection ID.
   * An accepted KILL interrupts `SELECT SLEEP(30)`. The target returns 1 if SLEEP handles the interruption, or error 1317 if execution is interrupted earlier. The issuer receives no warnings.
-  * A rejected KILL leaves `SELECT SLEEP(3)` to finish normally and return 0. The issuer receives the expected rejection warning.
+  * For a rejected KILL, the target waits for a named lock held by the test. The test checks the rejection warning, releases the lock, and verifies that the target acquires and releases it successfully.
 
 
 ## Usage
