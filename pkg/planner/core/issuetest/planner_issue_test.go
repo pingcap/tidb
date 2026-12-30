@@ -443,6 +443,8 @@ func TestIssue73346(t *testing.T) {
 		from p join (select 0 k union all select 1 union all select 2 union all select 3 union all select 4 union all select 5) d`)
 	h := dom.StatsHandle()
 	analyze := func(table string) {
+		// Wait for secondary commits before collecting stats for the sparse and dense prefixes.
+		tk.Session().GetCommitWaitGroup().Wait()
 		require.NoError(t, h.DumpStatsDeltaToKV(true))
 		tk.MustExec("analyze table " + table)
 		require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))

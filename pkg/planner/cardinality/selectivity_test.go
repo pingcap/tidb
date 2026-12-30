@@ -1869,6 +1869,8 @@ func prepareAntiJoinLimitTables(t *testing.T, tk *testkit.TestKit, dom *domain.D
 	tk.MustExec(`insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 20000)
 		select x, case when x > 19800 then 'pending' when x % 5 = 0 then 'cancelled' else 'done' end from c`)
 	tk.MustExec("insert into s (t_id) select id from t where state = 'cancelled'")
+	// Wait for secondary commits so ANALYZE sees both tables at their intended sizes.
+	tk.Session().GetCommitWaitGroup().Wait()
 	tk.MustExec("analyze table t, s")
 	require.NoError(t, dom.StatsHandle().Update(context.Background(), dom.InfoSchema()))
 }

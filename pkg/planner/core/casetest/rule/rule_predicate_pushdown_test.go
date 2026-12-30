@@ -424,6 +424,8 @@ func TestOrderedIndexMergeLimitCost(t *testing.T) {
 			values = append(values, fmt.Sprintf("(%d,%d,%d,%d,%d)", i, i%10, i%11, i, i%2))
 		}
 		tk.MustExec("insert into t values " + strings.Join(values, ","))
+		// Wait for secondary commits so ANALYZE sees all 256 rows before comparing plan costs.
+		tk.Session().GetCommitWaitGroup().Wait()
 		tk.MustExec("analyze table t")
 		// The old estimate favors an ordered union even though its k < 255 branch
 		// must be exhausted before the first lookup. Let both paths compete.
