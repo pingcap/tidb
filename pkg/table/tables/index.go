@@ -389,9 +389,21 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 				// It is unnecessary to write the untouched temp index key-values.
 				continue
 			}
+			var oldTempVal []byte
+			if distinct && hasTempKey {
+				// Skipping the duplicate check must not erase another handle's pending delete.
+				oldTempKey := key
+				if len(tempKey) > 0 {
+					oldTempKey = tempKey
+				}
+				oldTempVal, err = getKeyInTxn(ctx, txn, oldTempKey)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if keyIsTempIdxKey {
 				tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: distinct}
-				val = tempVal.Encode(nil)
+				val = tempVal.Encode(oldTempVal)
 				// during some step of add-index, such as in write-reorg state, this
 				// key is THE temp index key.
 				err = txn.GetMemBuffer().Set(key, val)
@@ -411,7 +423,7 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			}
 			if len(tempKey) > 0 {
 				tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: distinct}
-				val = tempVal.Encode(nil)
+				val = tempVal.Encode(oldTempVal)
 				err = txn.GetMemBuffer().Set(tempKey, val)
 				if err != nil {
 					return nil, err
@@ -432,7 +444,6 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 		}
 
 		var value []byte
-		var tempIdxVal tablecodec.TempIndexValue
 		if allowOverwriteOfOldGlobalIndex {
 			// In DeleteReorganization, overwrite Global Index keys pointing to
 			// old dropped/truncated partitions.
@@ -479,21 +490,15 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			// Otherwise, it may cause the temp index value to be overwritten, leading to data inconsistency.
 			var dupHandle kv.Handle
 			if keyIsTempIdxKey {
-				dupHandle, value, err = FetchDuplicatedHandleForTempIndexKey(ctx, key, txn)
+				dupHandle, value, err = FetchDuplicatedHandleForTempIndexKey(ctx, key, txn, keyVer)
 			} else if len(tempKey) > 0 {
-				dupHandle, value, err = FetchDuplicatedHandleForTempIndexKey(ctx, tempKey, txn)
+				dupHandle, value, err = FetchDuplicatedHandleForTempIndexKey(ctx, tempKey, txn, keyVer)
 			}
 			if err != nil {
 				return nil, err
 			}
 			if dupHandle != nil {
 				return dupHandle, kv.ErrKeyExists
-			}
-			if len(value) > 0 {
-				tempIdxVal, err = tablecodec.DecodeTempIndexValue(value)
-				if err != nil {
-					return nil, err
-				}
 			}
 		} else if opt.DupKeyCheck() == table.DupKeyCheckLazy {
 			value, err = txn.GetMemBuffer().GetLocal(ctx, key)
@@ -504,8 +509,8 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			return nil, err
 		}
 
-		// The index key value is not found or deleted.
-		if err != nil || len(value) == 0 || (!tempIdxVal.IsEmpty() && tempIdxVal.Current().Delete) {
+		// The key is absent, or the temp-key check found no current owner. Keep any old temp history.
+		if err != nil || len(value) == 0 || hasTempKey {
 			val := idxVal
 			lazyCheck := opt.DupKeyCheck() == table.DupKeyCheckLazy && err != nil
 			if hasTempKey {
@@ -722,13 +727,13 @@ func (c *index) Exist(ec errctx.Context, loc *time.Location, txn kv.Transaction,
 
 		// If index current is in creating status and using ingest mode, we need first
 		// check key exist status in temp index.
-		key, tempKey, _ := GenTempIdxKeyByState(c.idxInfo, key)
+		key, tempKey, keyVer := GenTempIdxKeyByState(c.idxInfo, key)
 		if len(tempKey) > 0 {
 			key = tempKey
 		}
 
 		if distinct {
-			dupHandle, err := FetchDuplicatedHandle(context.Background(), key, txn)
+			dupHandle, err := FetchDuplicatedHandle(context.Background(), key, txn, keyVer)
 			if err != nil {
 				return false, nil, err
 			}
@@ -762,9 +767,9 @@ func (c *index) Exist(ec errctx.Context, loc *time.Location, txn kv.Transaction,
 
 // FetchDuplicatedHandle is used to find the duplicated row's handle for a given unique index key.
 func FetchDuplicatedHandle(ctx context.Context, key kv.Key,
-	txn kv.Transaction) (dupHandle kv.Handle, err error) {
+	txn kv.Transaction, readerTempKeyVer byte) (dupHandle kv.Handle, err error) {
 	if tablecodec.IsTempIndexKey(key) {
-		dupHandle, _, err := FetchDuplicatedHandleForTempIndexKey(ctx, key, txn)
+		dupHandle, _, err := FetchDuplicatedHandleForTempIndexKey(ctx, key, txn, readerTempKeyVer)
 		return dupHandle, err
 	}
 	// The index key is not from temp index.
@@ -778,47 +783,64 @@ func FetchDuplicatedHandle(ctx context.Context, key kv.Key,
 // FetchDuplicatedHandleForTempIndexKey is used to find the duplicated row's handle for a given unique index key.
 // It is used when the index key is from temp index.
 // The function will check the temp index key first, if not found, it will check the origin index key.
+// readerTempKeyVer is derived from the caller's index state by GenTempIdxKeyByState.
 func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
-	txn kv.Transaction) (dupHandle kv.Handle, oldVal []byte, err error) {
+	txn kv.Transaction, readerTempKeyVer byte) (dupHandle kv.Handle, oldVal []byte, err error) {
 	tempRawVal, err := getKeyInTxn(ctx, txn, tempKey)
 	if err != nil {
 		return nil, tempRawVal, err
 	}
 	if tempRawVal == nil {
-		originKey := tempKey.Clone()
-		tablecodec.TempIndexKey2IndexKey(originKey)
-		originVal, err := getKeyInTxn(ctx, txn, originKey)
-		if err != nil || originVal == nil {
-			return nil, nil, err
-		}
-		originHandle, err := tablecodec.DecodeHandleInIndexValue(originVal)
-		if err != nil {
-			return nil, nil, err
-		}
-		return originHandle, nil, err
+		dupHandle, err = fetchOriginDuplicatedHandle(ctx, tempKey, txn)
+		return dupHandle, nil, err
 	}
 	tempVal, err := tablecodec.DecodeTempIndexValue(tempRawVal)
 	if err != nil {
 		return nil, tempRawVal, err
 	}
 	curElem := tempVal.Current()
-	if curElem.Delete {
-		originKey := tempKey.Clone()
-		tablecodec.TempIndexKey2IndexKey(originKey)
-		originVal, err := getKeyInTxn(ctx, txn, originKey)
-		if err != nil || originVal == nil {
+	normalKeyIsCurrent := curElem.KeyVer == tablecodec.TempIndexKeyTypeMerge ||
+		(curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete && readerTempKeyVer == tablecodec.TempIndexKeyTypeMerge)
+	if curElem.Delete || normalKeyIsCurrent {
+		originHandle, err := fetchOriginDuplicatedHandle(ctx, tempKey, txn)
+		if err != nil || originHandle == nil {
 			return nil, tempRawVal, err
 		}
-		originHandle, err := tablecodec.DecodeHandleInIndexValue(originVal)
-		if err != nil {
-			return nil, tempRawVal, err
+		if !curElem.Delete {
+			// Temporary INSERTs can survive merge, while Inapplicable writers change only the normal key.
+			return originHandle, tempRawVal, nil
 		}
 		if originHandle.Equal(curElem.Handle) {
-			// The key has been deleted. This is not a duplicated key.
+			if normalKeyIsCurrent {
+				// Merge-state deletes remove the normal key. A double-writing
+				// reader can also trust pre-reorg deletes because a rollback from
+				// Running never advances to ReadyToMerge or Merging.
+				return originHandle, tempRawVal, nil
+			}
+			// Running deletes, including rollback d markers, can leave a stale normal key.
 			return nil, tempRawVal, nil
 		}
-		// The inequality means multiple modifications happened in the same key.
-		// We use the handle in origin index value to check if the row exists.
+		// A newer delete for another handle does not supersede this owner's history.
+		// Its row may still exist after moving to a different indexed value.
+		for i := len(tempVal) - 2; i >= 0; i-- {
+			elem := tempVal[i]
+			handle := elem.Handle
+			if !elem.Delete {
+				handle, err = tablecodec.DecodeHandleInIndexValue(elem.Value)
+				if err != nil {
+					return nil, tempRawVal, err
+				}
+			}
+			if !originHandle.Equal(handle) {
+				continue
+			}
+			if elem.Delete && elem.KeyVer != tablecodec.TempIndexKeyTypeMerge &&
+				(elem.KeyVer != tablecodec.TempIndexKeyTypeDelete || readerTempKeyVer != tablecodec.TempIndexKeyTypeMerge) {
+				return nil, tempRawVal, nil
+			}
+			break
+		}
+		// A different-handle delete can also leave a stale normal key for a missing row.
 		tableID := tablecodec.DecodeTableID(tempKey)
 		recPrefix := tablecodec.GenTableRecordPrefix(tableID)
 		rowKey := tablecodec.EncodeRecordKey(recPrefix, originHandle)
@@ -832,6 +854,16 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 	// The value in temp index is not the delete marker.
 	h, err := tablecodec.DecodeHandleInIndexValue(curElem.Value)
 	return h, tempRawVal, err
+}
+
+func fetchOriginDuplicatedHandle(ctx context.Context, tempKey kv.Key, txn kv.Transaction) (kv.Handle, error) {
+	originKey := tempKey.Clone()
+	tablecodec.TempIndexKey2IndexKey(originKey)
+	originVal, err := getKeyInTxn(ctx, txn, originKey)
+	if err != nil || originVal == nil {
+		return nil, err
+	}
+	return tablecodec.DecodeHandleInIndexValue(originVal)
 }
 
 // getKeyInTxn gets the value of the key in the transaction, and ignore the ErrNotExist error.
