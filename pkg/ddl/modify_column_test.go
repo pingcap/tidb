@@ -800,6 +800,25 @@ func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
 		require.Equal(t, mysql.TypeString, col.GetType())
 		assertNotNullPreserved(t, "c")
 	})
+
+	t.Run("TimestampBackfill", func(t *testing.T) {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (c datetime null, key kc (c))")
+		// Commit a batch of NULLs before the out-of-range timestamp aborts the next batch.
+		tk.MustExec("set tidb_ddl_reorg_batch_size = 32")
+		tk.MustExec("insert into t values " + strings.Repeat("(null),", 32) + "('1960-01-01 00:00:00')")
+		const alter = "alter table t modify column c timestamp not null"
+		tk.MustGetErrCode(alter, mysql.ErrTruncatedWrongValue)
+		tk.MustQuery("select count(*) from t ignore index (kc) where c is null").Check(testkit.Rows("32"))
+		tk.MustQuery("select count(*) from t force index (kc) where c is null").Check(testkit.Rows("32"))
+		tk.MustExec("admin check table t")
+
+		tk.MustExec("delete from t where c is not null")
+		tk.MustExec("set @start = current_timestamp")
+		tk.MustExec(alter)
+		tk.MustQuery("select count(*) from t where c between @start and current_timestamp").Check(testkit.Rows("32"))
+		tk.MustExec("admin check table t")
+	})
 }
 
 func TestModifyColumnIndexReorgAllowsNull(t *testing.T) {
