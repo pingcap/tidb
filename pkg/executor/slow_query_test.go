@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime/pprof"
 	"slices"
 	"strings"
@@ -747,6 +748,36 @@ select 7;`
 			}
 			require.Equal(t, []string{"select 4;", "select 5;"}, queries)
 		})
+	}
+}
+
+func TestSlowQueryCloseFilesOnCancel(t *testing.T) {
+	const fdDir = "/proc/self/fd"
+	if _, err := os.ReadDir(fdDir); err != nil {
+		t.Skip("cannot list the open files on this platform")
+	}
+	fileName := filepath.Join(t.TempDir(), "tidb-slow-cancel.log")
+	prepareLogs(t, []string{`# Time: 2020-02-16T18:00:01.000000+08:00
+select 1;
+# Time: 2020-02-16T18:00:05.000000+08:00
+select 2;`}, []string{fileName})
+
+	sctx := mock.NewContext()
+	sctx.GetSessionVars().SlowQueryFile = fileName
+	retriever, err := newSlowQueryRetriever()
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, retriever.initialize(ctx, sctx), context.Canceled)
+	require.NoError(t, retriever.close())
+
+	fds, err := os.ReadDir(fdDir)
+	require.NoError(t, err)
+	for _, fd := range fds {
+		// The descriptor may have been closed after the listing.
+		if target, err := os.Readlink(filepath.Join(fdDir, fd.Name())); err == nil {
+			require.NotEqual(t, fileName, target)
+		}
 	}
 }
 

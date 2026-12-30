@@ -1433,6 +1433,10 @@ func (e *slowQueryRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Co
 	for _, file := range files {
 		err := walkFn(filepath.Join(logDir, file.Name()), file)
 		if err != nil {
+			// The caller doesn't get the opened files, so close them here.
+			for _, f := range logFiles {
+				terror.Log(f.file.Close())
+			}
 			return nil, err
 		}
 	}
