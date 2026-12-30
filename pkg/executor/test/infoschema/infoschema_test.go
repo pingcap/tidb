@@ -773,6 +773,26 @@ func TestShowColumnsWithSubQueryView(t *testing.T) {
 	tk.MustQuery("select COLUMN_NAME from information_schema.columns where table_name = 'temp_view';").Check(testkit.Rows("id", "name", "some_date"))
 }
 
+// https://github.com/pingcap/tidb/issues/74968
+func TestInformationSchemaViewColumnsCharsetAndCollation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop view if exists v_charset")
+	tk.MustExec("drop table if exists base_t_charset")
+	tk.MustExec("create table base_t_charset(s varchar(20) charset utf8mb4 collate utf8mb4_bin, b varbinary(20), n int)")
+	tk.MustExec("create view v_charset as select s, b, n from base_t_charset")
+
+	tk.MustQuery(`SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_SET_NAME, COLLATION_NAME
+		FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'v_charset'
+		ORDER BY ORDINAL_POSITION`).Check(testkit.Rows(
+		"s varchar varchar(20) utf8mb4 utf8mb4_bin",
+		"b varbinary varbinary(20) <nil> <nil>",
+		"n int int(11) <nil> <nil>",
+	))
+}
+
 // https://github.com/pingcap/tidb/issues/52350
 func TestReferencedTableSchemaWithForeignKey(t *testing.T) {
 	store := testkit.CreateMockStore(t)

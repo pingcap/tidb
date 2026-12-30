@@ -1303,6 +1303,15 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 		}
 		columnType := ft.InfoSchemaStr()
 		columnDesc := table.NewColDesc(table.ToColumn(col))
+		if tbl.IsView() && ft != &(col.FieldType) {
+			if types.IsString(ft.GetType()) && ft.GetCharset() != "" && ft.GetCharset() != charset.CharsetBin {
+				columnDesc.Charset = ft.GetCharset()
+				columnDesc.Collation = ft.GetCollate()
+			} else {
+				columnDesc.Charset = nil
+				columnDesc.Collation = nil
+			}
+		}
 		var columnDefault any
 		if columnDesc.DefaultValue != nil {
 			columnDefault = fmt.Sprintf("%v", columnDesc.DefaultValue)
