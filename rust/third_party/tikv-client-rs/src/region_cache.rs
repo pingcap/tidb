@@ -6200,11 +6200,11 @@ pub(crate) mod test {
             cache.add_region(RegionWithLeader::new(replacement, None)).await;
         }
         let meta: Key = codec.encode_key(b"mPDJrnl/A/pb/x").into();
-        assert_eq!(cache.try_locate_key(&meta).await.map(|region| region.id()), Some(10), "the meta key stays in the meta region");
+        assert_eq!(cache.try_locate_key(&meta).map(|region| region.id()), Some(10), "the meta key stays in the meta region");
         let table: Key = codec.encode_key(b"t\x80\0\0\0\0\0\x22\xa1_r").into();
-        assert_eq!(cache.try_locate_key(&table).await.map(|region| region.id()), Some(12));
+        assert_eq!(cache.try_locate_key(&table).map(|region| region.id()), Some(12));
         let next: Key = next_keyspace.into();
-        assert_eq!(cache.try_locate_key(&next).await.map(|region| region.id()), None, "the next keyspace is not covered");
+        assert_eq!(cache.try_locate_key(&next).map(|region| region.id()), None, "the next keyspace is not covered");
     }
 
     #[tokio::test]

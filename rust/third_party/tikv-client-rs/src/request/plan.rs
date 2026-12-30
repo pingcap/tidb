@@ -7892,7 +7892,7 @@ mod test {
             assert!(cache.add_region(replacement).await);
         }
         let lookup = |physical: Vec<u8>| {
-            cache.get_cached_region_by_key(&physical.into()).map(|hit| hit.id())
+            cache.try_locate_key(&physical.into()).map(|hit| hit.id())
         };
         assert_eq!(lookup(left.clone()), Some(11));
         assert_eq!(lookup(right.clone()), Some(12));

@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use crate::trace::{inherit_shard_context, BoSpanSlot};
+use crate::trace::{inherit_client_spans, inherit_trace_context, BoSpanSlot};
 use std::cell::Cell;
 use std::sync::Mutex;
 
@@ -127,14 +127,17 @@ async fn shard_inherits_only_explicitly_propagated_slots() {
         ACTIVE_TRACE_CONTEXT.sync_scope(TraceContext::new().with_value::<(), _>(42u32), || {
             RPC_SEND_ASYNC.sync_scope(true, || {
                 BACKGROUND_RPC_CANCELLATION.sync_scope(Cancellation::default(), || {
-                    inherit_shard_context(async {
+                    let shard = async {
                         assert_eq!(
                             crate::trace::current_trace_context().value::<(), u32>(),
                             Some(&42)
                         );
                         assert!(BACKGROUND_RPC_CANCELLATION.try_with(|_| ()).is_ok());
                         assert!(RPC_SEND_ASYNC.try_with(|_| ()).is_err());
-                    })
+                    };
+                    inherit_trace_context(crate::async_util::inherit_background_rpc_context(
+                        inherit_client_spans(Box::pin(shard)),
+                    ))
                 })
             })
         });
