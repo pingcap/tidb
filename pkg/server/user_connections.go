@@ -101,6 +101,12 @@ func (cc *clientConn) getUserConnectionCount(user *auth.UserIdentity) int {
 
 // checkUserConnectionCount checks whether the count of connections exceeds the limits.
 func (cc *clientConn) checkUserConnectionCount(host string) error {
+	return cc.checkUserConnectionLimit(host, true)
+}
+
+// checkUserConnectionLimit is checkUserConnectionCount, but it logs the refusal only if
+// logRefusal is set.
+func (cc *clientConn) checkUserConnectionLimit(host string, logRefusal bool) error {
 	authUser, err := cc.ctx.MatchIdentity(context.Background(), cc.user, host)
 	if err != nil {
 		return err
@@ -118,6 +124,9 @@ func (cc *clientConn) checkUserConnectionCount(host string) error {
 	}
 
 	conns := cc.getUserConnectionCount(authUser)
+	if conns >= int(limit) && !logRefusal {
+		return servererr.ErrTooManyUserConnections.GenWithStackByArgs(authUser.LoginString())
+	}
 	if conns >= int(limit) {
 		logutil.BgLogger().Error(("the maximum allowed connections exceeded"),
 			zap.String("user", authUser.LoginString()),
