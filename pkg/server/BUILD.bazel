@@ -188,6 +188,7 @@ go_test(
         "//pkg/planner/core/operator/physicalop",
         "//pkg/planner/core/resolve",
         "//pkg/planner/extstore",
+        "//pkg/plugin",
         "//pkg/resourcegroup",
         "//pkg/server/err",
         "//pkg/server/internal",
