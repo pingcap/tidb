@@ -1790,7 +1790,8 @@ fn set_data_from_character_sets() -> Vec<Vec<Datum>> {
         .collect()
 }
 
-fn engines_rows() -> Vec<Vec<Datum>> {
+/// Go `memtableRetriever.setDataFromEngines`.
+pub(crate) fn engines_rows() -> Vec<Vec<Datum>> {
     // go `setDataForEngines`: the single InnoDB engine row this tier serves.
     vec![vec![
         text("InnoDB"),

@@ -158,8 +158,8 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     // Go `reorgInfo.UpdateConfigFromSysTbl`: the job's reorg meta takes the
     // running job's alterable config.
     let update_pool = Arc::clone(&sess_pool);
-    let update_config = move || match super::add_index_reorg::latest_job(update_pool.as_ref(), job.id) {
-        Ok(Some(latest)) if latest.state == tidb_model::JobState::RUNNING && latest.is_alterable() => {
+    let update_config = move || {
+        if let Some(latest) = super::add_index_reorg::latest_alterable_job(update_pool.as_ref(), job.id) {
             if let (Some(meta), Some(latest_meta)) = (job.reorg_meta.as_ref(), latest.reorg_meta.as_ref()) {
                 let defaults = crate::index::reorg_defaults();
                 let latest_meta = latest_meta.read();
@@ -169,14 +169,6 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
                 meta.set_max_write_speed(latest_meta.get_max_write_speed());
             }
         }
-        Ok(_) => {}
-        Err(error) => tidb_ddl_logutil::ddl_logger().warn(
-            "failed to get latest job from system table",
-            &[
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-            ],
-        ),
     };
     let bc = BackendCtxBuilder::new(ctx.clone(), opener.store().clone(), job.clone())
         .with_checkpoint_manager_param(sess_pool, handle.physical_id)

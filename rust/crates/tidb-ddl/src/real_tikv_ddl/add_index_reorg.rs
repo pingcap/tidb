@@ -950,6 +950,27 @@ pub(crate) fn latest_job(
     }
 }
 
+/// The read of Go `reorgInfo.UpdateConfigFromSysTbl`: the job as its table has
+/// it now, if it runs and `ADMIN ALTER DDL JOBS` may have changed it.
+pub(super) fn latest_alterable_job(
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    job_id: i64,
+) -> Option<tidb_model::Job> {
+    let job = latest_job(sess_pool, job_id).and_then(|job| {
+        job.ok_or_else(|| ClusterDdlError::backfill(&tidb_ddl_systable::SystemTableManagerError::NotFound))
+    });
+    match job {
+        Ok(job) => Some(job).filter(|job| job.state == JobState::RUNNING && job.is_alterable()),
+        Err(error) => {
+            tidb_ddl_logutil::ddl_logger().warn(
+                "failed to get latest job from system table",
+                &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)), zap_error(error)],
+            );
+            None
+        }
+    }
+}
+
 /// Go `runReorgJob` from the persisted handle: every physical table from
 /// the handle's on, each in batches of `batch_size` rows (or temporary
 /// entries, for each index in turn while merging).
@@ -1102,31 +1123,9 @@ fn update_config_from_sys_tbl(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &AddIndexReorg,
 ) -> Option<(usize, usize)> {
-    latest_job(sess_pool, reorg.job_id)
-    .map(|job| {
-        // Go `writePhysicalTableRecord`'s config tick.
-        if let Some(job) = &job {
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkReorgWorkerCnt", &mut job.clone());
-        }
-        job.filter(|job| job.state == JobState::RUNNING && job.is_alterable())
-            .map(|job| {
-                (
-                    crate::cluster_ddl::add_index::job_concurrency(&job),
-                    crate::cluster_ddl::add_index::job_batch_size(&job),
-                )
-            })
-    })
-    .inspect_err(|error| {
-        tidb_ddl_logutil::ddl_logger().warn(
-            "failed to get latest job from system table",
-            &[
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id)),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-            ],
-        );
-    })
-    .ok()
-    .flatten()
+    let job = latest_alterable_job(sess_pool, reorg.job_id)?;
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkReorgWorkerCnt", &mut job.clone());
+    Some((crate::cluster_ddl::add_index::job_concurrency(&job), crate::cluster_ddl::add_index::job_batch_size(&job)))
 }
 
 /// Go's local `reorgFn` (`addTableIndex`, `updatePhysicalTableRow`,

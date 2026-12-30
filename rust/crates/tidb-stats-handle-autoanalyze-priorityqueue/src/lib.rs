@@ -2118,23 +2118,37 @@ fn check_table_ready_for_analyze(table: &TableInfo) -> Option<ValidationResult> 
     Some(ValidationResult::invalid(state.access_error_message(table.name.original()), true))
 }
 
+/// The table's schema and metadata, as every job's `ValidateAndPrepare` in Go
+/// first looks them up; else why the job is invalid.
+fn table_ready_for_analyze<C: AnalysisJobContext + ?Sized>(
+    context: &C,
+    table_id: i64,
+) -> Result<(String, Arc<TableInfo>), ValidationResult> {
+    match context.lookup_table(table_id) {
+        TableLookup::TableMissing => Err(ValidationResult::invalid("table does not exist", false)),
+        TableLookup::SchemaMissing => Err(ValidationResult::invalid("schema does not exist", false)),
+        TableLookup::Found { schema_name, table } => {
+            check_table_ready_for_analyze(&table).map_or(Ok((schema_name, table)), Err)
+        }
+    }
+}
+
+/// The partitioning of a partition's or a partitioned table's job.
+fn partition_info(table: &TableInfo) -> Result<tidb_model::GoShared<tidb_model::PartitionInfo>, ValidationResult> {
+    table
+        .get_partition_info()
+        .ok_or_else(|| ValidationResult::invalid("table is not a partitioned table", false))
+}
+
 impl NonPartitionedTableAnalysisJob {
     fn validate_and_prepare<C: AnalysisJobContext + ?Sized>(
         &mut self,
         context: &C,
     ) -> ValidationResult {
-        let (schema_name, table) = match context.lookup_table(self.table_id) {
-            TableLookup::TableMissing => {
-                return ValidationResult::invalid("table does not exist", false);
-            }
-            TableLookup::SchemaMissing => {
-                return ValidationResult::invalid("schema does not exist", false);
-            }
-            TableLookup::Found { schema_name, table } => (schema_name, table),
+        let (schema_name, table) = match table_ready_for_analyze(context, self.table_id) {
+            Ok(found) => found,
+            Err(result) => return result,
         };
-        if let Some(result) = check_table_ready_for_analyze(&table) {
-            return result;
-        }
         self.schema_name = schema_name;
         self.table_name = table.name.original().to_owned();
         self.index_names = current_index_names(&table, &self.index_ids);
@@ -2191,20 +2205,13 @@ impl StaticPartitionedTableAnalysisJob {
         &mut self,
         context: &C,
     ) -> ValidationResult {
-        let (schema_name, table) = match context.lookup_table(self.global_table_id) {
-            TableLookup::TableMissing => {
-                return ValidationResult::invalid("table does not exist", false);
-            }
-            TableLookup::SchemaMissing => {
-                return ValidationResult::invalid("schema does not exist", false);
-            }
-            TableLookup::Found { schema_name, table } => (schema_name, table),
+        let (schema_name, table) = match table_ready_for_analyze(context, self.global_table_id) {
+            Ok(found) => found,
+            Err(result) => return result,
         };
-        if let Some(result) = check_table_ready_for_analyze(&table) {
-            return result;
-        }
-        let Some(partition) = table.get_partition_info() else {
-            return ValidationResult::invalid("table is not a partitioned table", false);
+        let partition = match partition_info(&table) {
+            Ok(partition) => partition,
+            Err(result) => return result,
         };
         let partition_name = partition
             .read()
@@ -2285,20 +2292,13 @@ impl DynamicPartitionedTableAnalysisJob {
         &mut self,
         context: &C,
     ) -> ValidationResult {
-        let (schema_name, table) = match context.lookup_table(self.global_table_id) {
-            TableLookup::TableMissing => {
-                return ValidationResult::invalid("table does not exist", false);
-            }
-            TableLookup::SchemaMissing => {
-                return ValidationResult::invalid("schema does not exist", false);
-            }
-            TableLookup::Found { schema_name, table } => (schema_name, table),
+        let (schema_name, table) = match table_ready_for_analyze(context, self.global_table_id) {
+            Ok(found) => found,
+            Err(result) => return result,
         };
-        if let Some(result) = check_table_ready_for_analyze(&table) {
-            return result;
-        }
-        let Some(partition) = table.get_partition_info() else {
-            return ValidationResult::invalid("table is not a partitioned table", false);
+        let partition = match partition_info(&table) {
+            Ok(partition) => partition,
+            Err(result) => return result,
         };
         let definitions = partition.read().definitions.snapshot();
         let partition_names_by_id = definitions

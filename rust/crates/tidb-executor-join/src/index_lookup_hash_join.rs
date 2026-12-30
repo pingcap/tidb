@@ -530,11 +530,13 @@ impl<C: Columns> IndexHashJoinInnerWorker<C> {
         Ok(())
     }
 
-    /// Hands a full join chunk to the main thread and takes a fresh one.
-    fn send(&self, chk: Chunk, result_ch: &Sender<HashJoinResult>) -> Result<Chunk, ExecError> {
+    /// Hands a full join chunk to the main thread and takes a fresh one, with
+    /// `handed` between the two.
+    fn send(&self, chk: Chunk, result_ch: &Sender<HashJoinResult>, handed: fn()) -> Result<Chunk, ExecError> {
         result_ch
             .send(Ok((chk, self.resource_tx.clone())))
             .map_err(|_| ExecError::internal("the index hash join stopped"))?;
+        handed();
         self.get_new_join_chunk()
             .ok_or_else(|| ExecError::internal("indexHashJoinInnerWorker.doJoinUnordered failed"))
     }
@@ -572,13 +574,9 @@ impl<C: Columns> IndexHashJoinInnerWorker<C> {
                     }
                     if chk.is_full() {
                         // Go `joinMatchedInnerRow2Chunk`.
-                        result_ch
-                            .send(Ok((chk, self.resource_tx.clone())))
-                            .map_err(|_| ExecError::internal("the index hash join stopped"))?;
-                        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/join/joinMatchedInnerRow2Chunk", &mut ());
-                        chk = self
-                            .get_new_join_chunk()
-                            .ok_or_else(|| ExecError::internal("indexHashJoinInnerWorker.doJoinUnordered failed"))?;
+                        chk = self.send(chk, &result_ch, || {
+                            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/join/joinMatchedInnerRow2Chunk", &mut ());
+                        })?;
                     }
                 }
             }
@@ -592,7 +590,7 @@ impl<C: Columns> IndexHashJoinInnerWorker<C> {
                 self.joiner
                     .on_miss_match(flag == OuterRowStatusFlag::HasNull, outer.rows.get_row(ptr), &mut chk);
                 if chk.is_full() {
-                    chk = self.send(chk, &result_ch)?;
+                    chk = self.send(chk, &result_ch, || {})?;
                 }
             }
         }
@@ -649,7 +647,7 @@ impl<C: Columns> IndexHashJoinInnerWorker<C> {
                 has_matched |= matched;
                 has_null |= is_null;
                 if chk.is_full() {
-                    chk = self.send(chk, result_ch)?;
+                    chk = self.send(chk, result_ch, || {})?;
                 }
             }
             if !has_matched {
@@ -661,7 +659,7 @@ impl<C: Columns> IndexHashJoinInnerWorker<C> {
         }
         // Go: a non-empty last chunk is a result, an empty one goes back.
         if chk.num_rows() > 0 {
-            chk = self.send(chk, result_ch)?;
+            chk = self.send(chk, result_ch, || {})?;
         }
         Ok(chk)
     }

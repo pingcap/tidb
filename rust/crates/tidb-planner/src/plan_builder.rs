@@ -94,6 +94,71 @@
 use tidb_model::TableInfoHolder;
 pub mod aggregation;
 pub mod analyze;
+/// Go `checkLockClauseTables`' lookup of one `OF` target among the tables
+/// `refs` of the FROM clause (`lockSelectCtx`): an alias, then an
+/// unaliased name, then an aliased table's own name. The last is whether
+/// it matched that compatible way.
+fn lock_target<'t>(refs: &[&'t TableRef], target: &[tidb_ast::Name], current_db: &str) -> Option<(&'t TableRef, bool)> {
+    let matches = |name: Option<&tidb_ast::Name>, wanted: &str| name.is_some_and(|name| tidb_hack::go_to_lower(name) == wanted);
+    let refs = || refs.iter().copied();
+    match target {
+        [name] => {
+            let name = tidb_hack::go_to_lower(name);
+            refs()
+                .rfind(|table| matches(table.alias.as_ref(), &name))
+                .or_else(|| refs().find(|table| table.alias.is_none() && matches(table.name.last(), &name)))
+                .map(|table| (table, false))
+                .or_else(|| refs().find(|table| matches(table.name.last(), &name)).map(|table| (table, true)))
+        }
+        [schema, name] => {
+            let (schema, name) = (tidb_hack::go_to_lower(schema), tidb_hack::go_to_lower(name));
+            let refs = || {
+                refs().filter(|table| match table.name.as_slice() {
+                    [database, _] => tidb_hack::go_to_lower(database) == schema,
+                    _ => tidb_hack::go_to_lower(current_db) == schema,
+                })
+            };
+            refs()
+                .rfind(|table| matches(table.alias.as_ref().or(table.name.last()), &name))
+                .map(|table| (table, false))
+                .or_else(|| refs().find(|table| matches(table.name.last(), &name)).map(|table| (table, true)))
+        }
+        _ => None,
+    }
+}
+
+/// Go `checkLockClauseTables`' binding of the `OF` targets to the tables
+/// `refs` of the FROM clause, with a warning for each aliased table that is
+/// named by its base name.
+///
+/// # Errors
+/// A target names no table of the FROM clause.
+pub(crate) fn lock_targets<'t>(
+    lock: &tidb_ast::SelectLock,
+    refs: &[&'t TableRef],
+    current_db: &str,
+) -> Result<(Vec<&'t TableRef>, Vec<String>), PlanError> {
+    let mut targets = Vec::with_capacity(lock.of.len());
+    let (mut warned, mut warnings) = (BTreeSet::new(), Vec::new());
+    for target in &lock.of {
+        let Some((table, compatible)) = lock_target(refs, target, current_db) else {
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_UNKNOWN_TABLE
+                    .gen_with_stack_by_args(&[target.join(".").into(), "locking clause".into()]),
+            ));
+        };
+        if let (true, Some(alias)) = (compatible, &table.alias) {
+            if warned.insert((tidb_hack::go_to_lower(&target.join(".")), tidb_hack::go_to_lower(alias))) {
+                warnings.push(format!(
+                    "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{alias}' in OF to make the lock target explicit.",
+                ));
+            }
+        }
+        targets.push(table);
+    }
+    Ok((targets, warnings))
+}
+
 #[cfg(test)]
 mod aggregation_tests;
 pub mod catalog;
@@ -3026,39 +3091,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         Some(id)
     }
 
-    /// Go `checkLockClauseTables`' lookup of one `OF` target among the tables
-    /// `refs` of the FROM clause (`lockSelectCtx`): an alias, then an
-    /// unaliased name, then an aliased table's own name. The last is whether
-    /// it matched that compatible way.
-    fn lock_target<'t>(&self, refs: &[&'t TableRef], target: &[tidb_ast::Name]) -> Option<(&'t TableRef, bool)> {
-        let matches = |name: Option<&tidb_ast::Name>, wanted: &str| name.is_some_and(|name| tidb_hack::go_to_lower(name) == wanted);
-        let refs = || refs.iter().copied();
-        match target {
-            [name] => {
-                let name = tidb_hack::go_to_lower(name);
-                refs()
-                    .rfind(|table| matches(table.alias.as_ref(), &name))
-                    .or_else(|| refs().find(|table| table.alias.is_none() && matches(table.name.last(), &name)))
-                    .map(|table| (table, false))
-                    .or_else(|| refs().find(|table| matches(table.name.last(), &name)).map(|table| (table, true)))
-            }
-            [schema, name] => {
-                let (schema, name) = (tidb_hack::go_to_lower(schema), tidb_hack::go_to_lower(name));
-                let refs = || {
-                    refs().filter(|table| match table.name.as_slice() {
-                        [database, _] => tidb_hack::go_to_lower(database) == schema,
-                        _ => tidb_hack::go_to_lower(self.source.current_database()) == schema,
-                    })
-                };
-                refs()
-                    .rfind(|table| matches(table.alias.as_ref().or(table.name.last()), &name))
-                    .map(|table| (table, false))
-                    .or_else(|| refs().find(|table| matches(table.name.last(), &name)).map(|table| (table, true)))
-            }
-            _ => None,
-        }
-    }
-
     /// Go `checkLockClauseTables`: binds each `OF` target to the table of the
     /// FROM clause it names, and refuses a materialized view, its log or its
     /// shadow table among the lock targets -- the bound ones, else every table
@@ -3071,23 +3103,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         for node in select.from.iter().flat_map(|from| std::iter::once(&from.left).chain(from.right.as_ref())) {
             update::collect_tables(node, &mut refs);
         }
-        let mut targets = Vec::with_capacity(lock.of.len());
-        let mut warned = BTreeSet::new();
-        for target in &lock.of {
-            let Some((table, compatible)) = self.lock_target(&refs, target) else {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_UNKNOWN_TABLE
-                        .gen_with_stack_by_args(&[target.join(".").into(), "locking clause".into()]),
-                ));
-            };
-            if let (true, Some(alias)) = (compatible, &table.alias) {
-                if warned.insert((tidb_hack::go_to_lower(&target.join(".")), tidb_hack::go_to_lower(alias))) {
-                    self.ctx.append_warning(1105, &format!(
-                        "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{alias}' in OF to make the lock target explicit.",
-                    ));
-                }
-            }
-            targets.push(table);
+        let (targets, warnings) = lock_targets(lock, &refs, self.source.current_database())?;
+        for warning in &warnings {
+            self.ctx.append_warning(1105, warning);
         }
         // Whether `table` is resolved: a CTE reference is not.
         let check_mview_lock_target = |table: &TableRef, name: &tidb_ast::NamePath| {

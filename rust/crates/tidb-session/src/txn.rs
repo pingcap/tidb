@@ -702,9 +702,7 @@ impl Session {
     pub(crate) fn as_of_value_to_ts(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
         // 2013-01-01 00:00:00 UTC in milliseconds, Go's `minTSO` bound.
         const MIN_PHYSICAL_MS: i64 = 1_356_998_400_000;
-        let as_of_error = |cause: &str| {
-            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
-        };
+        use crate::dispatch::as_of_error;
         let ctx = self.statement_context(false);
         let value = self.eval_ast_expr_with_plan_ctx(expr, &ctx);
         let converted = value.map(|value| {

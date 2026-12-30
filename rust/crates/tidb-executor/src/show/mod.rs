@@ -219,14 +219,7 @@ pub fn fetch_show_charset(ctx: &dyn SessionContext) -> Vec<Vec<Datum>> {
 /// plan's selection applies LIKE / WHERE.
 #[must_use]
 pub fn fetch_show_engines() -> Vec<Vec<Datum>> {
-    vec![vec![
-        Datum::Bytes(b"InnoDB".to_vec()),
-        Datum::Bytes(b"DEFAULT".to_vec()),
-        Datum::Bytes(b"Supports transactions, row-level locking, and foreign keys".to_vec()),
-        Datum::Bytes(b"YES".to_vec()),
-        Datum::Bytes(b"YES".to_vec()),
-        Datum::Bytes(b"YES".to_vec()),
-    ]]
+    crate::infoschema_reader::engines_rows()
 }
 
 /// Go `ShowExec.fetchShowCollation`: one `Collation | Charset | Id | Default

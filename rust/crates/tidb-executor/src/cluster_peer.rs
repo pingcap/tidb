@@ -154,9 +154,6 @@ impl ClusterPeerClient {
         ctx: &StmtContext,
         zone: &SessionTimeZone,
     ) -> Result<(), String> {
-        if id.server_id == 0 {
-            return Err("Unexpected ZERO ServerID. Please file a bug to the TiDB Team".into());
-        }
         let mut dag = dag_context(ctx, zone);
         dag.executors.push(tipb::Executor {
             tp: Some(tipb::ExecType::TypeKill as i32),

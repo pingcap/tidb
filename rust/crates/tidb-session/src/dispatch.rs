@@ -747,6 +747,21 @@ fn has_new_column_id(old: &tidb_model::TableInfo, new: &tidb_model::TableInfo) -
     })
 }
 
+/// Go `validateStatementReadOnlyInStaleness`'s `errMsg`.
+fn only_read_only_in_staleness() -> DriverError {
+    DriverError::unsupported("only support read-only statement during read-only staleness transactions")
+}
+
+/// Go `plannererrors.ErrAsOf.FastGenWithCause`.
+pub(crate) fn as_of_error(cause: &str) -> DriverError {
+    DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
+}
+
+/// Go `staleReadProcessor`'s refusals of a stale read in a transaction, and
+/// of one after `SET TRANSACTION READ ONLY AS OF`.
+const AS_OF_IN_TXN: &str = "as of timestamp can't be set in transaction.";
+const AS_OF_OVER_TXN_READ_TS: &str = "can't use select as of while already set transaction as of";
+
 /// Go `staleReadProcessor.OnSelectTable`'s refusal of a statement naming two
 /// different instants.
 fn different_as_of_time() -> DriverError {
@@ -1655,11 +1670,7 @@ impl Session {
             }
             self.vars.use_txn_read_ts();
             self.cleanup_txn_read_ts();
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[
-                    "can't use select as of while already set transaction as of".into(),
-                ]),
-            ));
+            return Err(as_of_error(AS_OF_OVER_TXN_READ_TS));
         }
         let output = self.run_statement_as_of(ts, stripped, true);
         Some(output).transpose()
@@ -1974,11 +1985,7 @@ impl Session {
             }
         }
         if scan.has_as_of && in_txn {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[
-                    "as of timestamp can't be set in transaction.".into(),
-                ]),
-            ));
+            return Err(as_of_error(AS_OF_IN_TXN));
         }
         self.statement_handles.preprocessed = true;
         if scan.has_as_of {
@@ -3002,9 +3009,7 @@ impl Session {
         if self.staleness_requires_read_only()
             && !prepared.is_some_and(|stmt| stmt.is_read_only(true))
         {
-            return Err(DriverError::unsupported(
-                "only support read-only statement during read-only staleness transactions",
-            ));
+            return Err(only_read_only_in_staleness());
         }
         Ok(())
     }
@@ -3083,9 +3088,7 @@ impl Session {
             if let Stmt::Admin(admin) = stmt {
                 if let tidb_ast::AdminStmt::CompareMaterializedView(compare) = admin.as_ref() {
                     if compare.output_table.is_some() {
-                        return Err(DriverError::unsupported(
-                            "only support read-only statement during read-only staleness transactions",
-                        ));
+                        return Err(only_read_only_in_staleness());
                     }
                     return Ok(());
                 }
@@ -3111,9 +3114,7 @@ impl Session {
                     _,
                 ) | tidb_ast::AdminStmt::Trace(_)));
             if read_only_checked && !stmt.is_read_only(true) {
-                return Err(DriverError::unsupported(
-                    "only support read-only statement during read-only staleness transactions",
-                ));
+                return Err(only_read_only_in_staleness());
             }
         }
         Ok(())
@@ -3303,9 +3304,6 @@ impl Session {
         DriverError,
     > {
         use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
-        let as_of_error = |cause: &str| {
-            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
-        };
         if !reads_as_select(statement) || preprocessed.table_names.is_empty() {
             return Ok((None, None));
         }
@@ -3313,7 +3311,7 @@ impl Session {
         // transaction a protocol PREPARE plans under leaves clear.
         if self.server_status_in_trans() {
             if preprocessed.has_as_of {
-                return Err(as_of_error("as of timestamp can't be set in transaction."));
+                return Err(as_of_error(AS_OF_IN_TXN));
             }
             return Ok((None, None));
         }
@@ -3327,7 +3325,7 @@ impl Session {
         // Go `evaluateFromStmtTSOrSysVariable`.
         let txn_read_ts = self.vars.use_txn_read_ts();
         if txn_read_ts > 0 && stmt_ts > 0 {
-            return Err(as_of_error("can't use select as of while already set transaction as of"));
+            return Err(as_of_error(AS_OF_OVER_TXN_READ_TS));
         }
         let (ts, evaluator) = if stmt_ts > 0 {
             (stmt_ts, Some(SnapshotTsEvaluator::AsOf))
@@ -3396,11 +3394,8 @@ impl Session {
         evaluator: tidb_planner::plan_cache_utils::SnapshotTsEvaluator,
     ) -> Result<u64, DriverError> {
         use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
-        let as_of_error = |cause: &str| {
-            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
-        };
         if self.server_status_in_trans() {
-            return Err(as_of_error("as of timestamp can't be set in transaction."));
+            return Err(as_of_error(AS_OF_IN_TXN));
         }
         let stmt_ts = match evaluator {
             SnapshotTsEvaluator::AsOf => unreachable!("the statement's own AS OF is evaluated with it"),
@@ -3409,7 +3404,7 @@ impl Session {
         };
         // Go `evaluateFromStmtTSOrSysVariable`.
         if self.vars.use_txn_read_ts() > 0 {
-            return Err(as_of_error("can't use select as of while already set transaction as of"));
+            return Err(as_of_error(AS_OF_OVER_TXN_READ_TS));
         }
         Ok(stmt_ts)
     }

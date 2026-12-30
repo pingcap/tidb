@@ -477,32 +477,7 @@ fn fast_point_lock_of_warnings(
         return Some(Vec::new());
     };
     let table_ref = get_single_table_name_and_alias(&select.from)?;
-    let (database, name) = split_table_path(&table_ref.name, current_db).ok()?;
-    let mut warned = std::collections::BTreeSet::new();
-    let mut warnings = Vec::new();
-    for target in &lock.of {
-        let (target_database, target_table) = match target.as_slice() {
-            [table] => (None, table),
-            [target_database, table] => (Some(target_database), table),
-            _ => return None,
-        };
-        if target_database.is_some_and(|target| !target.go_lower_eq(database)) {
-            return None;
-        }
-        match table_ref.alias.as_deref() {
-            Some(alias) if alias.go_lower_eq(target_table) => {}
-            Some(alias) if name.go_lower_eq(target_table) => {
-                if warned.insert(target.clone()) {
-                    warnings.push(format!(
-                        "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{alias}' in OF to make the lock target explicit."
-                    ));
-                }
-            }
-            None if name.go_lower_eq(target_table) => {}
-            _ => return None,
-        }
-    }
-    Some(warnings)
+    crate::plan_builder::lock_targets(lock, &[table_ref], current_db).ok().map(|(_, warnings)| warnings)
 }
 
 /// Go `getLockWaitTime`: the lock a point plan takes for a locking clause,
