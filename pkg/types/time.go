@@ -2047,6 +2047,18 @@ func ParseTimeFromFloatString(ctx Context, str string, tp byte, fsp int) (Time, 
 						if err = t.Check(ctx); err != nil {
 							return NewTime(ZeroCoreTime, tp, DefaultFsp), errors.Trace(err)
 						}
+						if !ctx.Flags().IgnoreZeroDateErr() {
+							// Numeric conversion of a zero date fails under NO_ZERO_DATE
+							// even when the fractional part is nonzero.
+							switch tp {
+							case mysql.TypeTimestamp:
+								return NewTime(ZeroCoreTime, tp, DefaultFsp), ErrWrongValue.GenWithStackByArgs(TimestampStr, str)
+							case mysql.TypeDate:
+								return NewTime(ZeroCoreTime, tp, DefaultFsp), ErrWrongValue.GenWithStackByArgs(DateStr, str)
+							default:
+								return NewTime(ZeroCoreTime, tp, DefaultFsp), ErrWrongValue.GenWithStackByArgs(DateTimeStr, str)
+							}
+						}
 						return t, nil
 					}
 				}

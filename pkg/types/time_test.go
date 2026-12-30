@@ -839,6 +839,14 @@ func TestParseTimeFromFloatStringZeroDateFraction(t *testing.T) {
 		_, err := types.ParseTimeFromFloatString(typeCtx, input, mysql.TypeTimestamp, 6)
 		require.Error(t, err, input)
 	}
+
+	// Without IGNORE, NO_ZERO_DATE rejects numeric zero-date fractions for
+	// DATETIME too.
+	strictCtx := types.NewContext(types.StrictFlags.WithIgnoreZeroInDate(true), time.UTC, contextutil.IgnoreWarn)
+	for _, input := range []string{"0.09", "0.10"} {
+		_, err := types.ParseTimeFromFloatString(strictCtx, input, mysql.TypeDatetime, 6)
+		require.Error(t, err, input)
+	}
 }
 
 func TestParseFrac(t *testing.T) {
