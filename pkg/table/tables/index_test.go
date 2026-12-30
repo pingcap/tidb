@@ -730,9 +730,15 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 		dupHandle, err := runningIdx.Create(ctx, txn, value, kv.IntHandle(3), nil)
 		require.ErrorIs(t, err, kv.ErrKeyExists)
 		require.Equal(t, h2, dupHandle)
-		dupHandle, err = mergingIdx.Create(ctx, txn, value, kv.IntHandle(3), nil)
-		require.ErrorIs(t, err, kv.ErrKeyExists)
-		require.Equal(t, h2, dupHandle)
+
+		// A legacy merge can leave the same history after the normal key is freed.
+		indexKey, _, err := mergingIdx.GenIndexKey(mockCtx.ErrCtx(), time.UTC, value, h2, nil)
+		require.NoError(t, err)
+		_, tempKey, ver := tables.GenTempIdxKeyByState(mergingIdx.Meta(), indexKey)
+		dupHandle, _, err = tables.FetchDuplicatedHandleForTempIndexKey(context.Background(), tempKey, txn, ver)
+		require.NoError(t, err)
+		require.Nil(t, dupHandle)
+
 		require.NoError(t, runningIdx.Delete(ctx, txn, value, h2))
 		_, err = runningIdx.Create(ctx, txn, value, kv.IntHandle(3), nil)
 		require.NoError(t, err)
@@ -1252,7 +1258,7 @@ func TestGlobalUniqueIndexDeleteGuardPartitionID(t *testing.T) {
 			idxInfo.ID = 1
 			idxInfo.GlobalIndexVersion = globalVer
 			idxInfo.State = model.StateWriteReorganization
-			idxInfo.BackfillState = model.BackfillStateReadyToMerge
+			idxInfo.BackfillState = model.BackfillStateRunning
 
 			mockCtx := mock.NewContext()
 			store := testkit.CreateMockStore(t)
@@ -1270,7 +1276,19 @@ func TestGlobalUniqueIndexDeleteGuardPartitionID(t *testing.T) {
 			originVal, err := idxP1.GenIndexValue(mockCtx.ErrCtx(), time.UTC, true, false, vals, h, nil, nil)
 			require.NoError(t, err)
 
+			// A temporary delete in p0 must not hide p1's pending insert with the same inner handle.
+			pendingTxn, err := store.Begin()
+			require.NoError(t, err)
+			_, err = idxP1.Create(mockCtx.GetTableCtx(), pendingTxn, vals, h, nil)
+			require.NoError(t, err)
+			require.NoError(t, idxP0.Delete(mockCtx.GetTableCtx(), pendingTxn, vals, h))
+			dupHandle, err := idxP0.Create(mockCtx.GetTableCtx(), pendingTxn, vals, h, nil)
+			require.ErrorIs(t, err, kv.ErrKeyExists)
+			require.Equal(t, kv.NewPartitionHandle(p1ID, h), dupHandle)
+			require.NoError(t, pendingTxn.Rollback())
+
 			// Seed p1's backfilled entry into the normal index.
+			idxInfo.BackfillState = model.BackfillStateReadyToMerge
 			seedTxn, err := store.Begin()
 			require.NoError(t, err)
 			require.NoError(t, seedTxn.Set(originKey, originVal))
