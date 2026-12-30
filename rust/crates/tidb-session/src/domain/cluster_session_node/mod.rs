@@ -3250,6 +3250,21 @@ struct ClusterDdlService {
     domain: Weak<Domain>,
 }
 
+impl ClusterDdlService {
+    /// The system session `AlterDDLJobExec` and `CommandDDLJobsExec` change jobs
+    /// on, under Go's `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
+    fn ddl_job_session(&self) -> Result<tidb_ddl_session::DdlSession, tidb_driver_error::DriverError> {
+        let domain = self.domain.upgrade().ok_or_else(|| {
+            tidb_driver_error::DriverError::unsupported("the node's domain is closed")
+        })?;
+        let mut session = domain
+            .open_system_session()
+            .map_err(tidb_driver_error::DriverError::from)?;
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
+        Ok(crate::ddl_session_pool::ddl_session(session))
+    }
+}
+
 impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
     fn set_tiflash_replica(
         &self,
@@ -3351,16 +3366,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
         &self,
         plan: &tidb_planner::common_plans::AlterDdlJob,
     ) -> Result<(), tidb_driver_error::DriverError> {
-        let domain = self.domain.upgrade().ok_or_else(|| {
-            tidb_driver_error::DriverError::unsupported("the node's domain is closed")
-        })?;
-        let mut session = domain
-            .open_system_session()
-            .map_err(tidb_driver_error::DriverError::from)?;
-        // Go `AlterDDLJobExec.Open` releases its system session under
-        // `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
-        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
-        let sess = crate::ddl_session_pool::ddl_session(session);
+        let sess = self.ddl_job_session()?;
         tidb_executor::operate_ddl_jobs::process_alter_ddl_job_config(
             &sess,
             plan.job_id,
@@ -3375,16 +3381,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
         job_ids: &[i64],
     ) -> Result<Vec<Option<String>>, tidb_driver_error::DriverError> {
         use tidb_ddl::job_control;
-        let domain = self.domain.upgrade().ok_or_else(|| {
-            tidb_driver_error::DriverError::unsupported("the node's domain is closed")
-        })?;
-        let mut session = domain
-            .open_system_session()
-            .map_err(tidb_driver_error::DriverError::from)?;
-        // Go `CommandDDLJobsExec`'s system session runs under
-        // `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
-        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
-        let sess = crate::ddl_session_pool::ddl_session(session);
+        let sess = self.ddl_job_session()?;
         let process: job_control::JobCommand = match kind {
             tidb_ast::AdminDdlJobControlKind::Cancel => job_control::cancel_running_job,
             tidb_ast::AdminDdlJobControlKind::Pause => tidb_ddl_util::pause_running_job,

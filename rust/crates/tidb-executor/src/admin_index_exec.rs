@@ -708,16 +708,7 @@ impl CleanupIndexExec {
         let dag = self.build_idx_dag_pb()?;
         // Go `buildIndexScan`: the full index range, from after the last key.
         let index_id = if self.index.read().global { self.table.read_meta().id } else { self.physical_id };
-        let mut key_ranges: Vec<tidb_kv::KeyRange> = tidb_distsql::index_ranges_to_kv_ranges(
-            Some(&tidb_exprctx::Columns::time_zone(&self.admin.ctx)),
-            &[index_id],
-            self.index.read().id,
-            &tidb_ranger::points::full_range(),
-        )
-        .map_err(|error| ExecError::Internal(format!("{error:?}").into()))?
-        .into_iter()
-        .flatten()
-        .collect();
+        let mut key_ranges: Vec<tidb_kv::KeyRange> = crate::check_index_range::full_index_key_ranges(&tidb_exprctx::Columns::time_zone(&self.admin.ctx), index_id, self.index.read().id)?;
         if let Some(first) = key_ranges.first_mut() {
             first.start_key = Key::from_bytes(self.last_idx_key.clone()).prefix_next();
         }

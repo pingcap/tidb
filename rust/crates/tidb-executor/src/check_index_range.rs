@@ -102,6 +102,24 @@ impl CheckIndexRangeExec {
     }
 }
 
+/// The key ranges of every entry of one physical index.
+pub(crate) fn full_index_key_ranges(
+    zone: &tidb_datatype::SessionTimeZone,
+    physical_id: i64,
+    index_id: i64,
+) -> Result<Vec<tidb_kv::KeyRange>, ExecError> {
+    Ok(tidb_distsql::index_ranges_to_kv_ranges(
+        Some(zone),
+        &[physical_id],
+        index_id,
+        &tidb_ranger::points::full_range(),
+    )
+    .map_err(|error| ExecError::Internal(format!("{error:?}").into()))?
+    .into_iter()
+    .flatten()
+    .collect())
+}
+
 impl Executor for CheckIndexRangeExec {
     /// Go `Open`.
     fn open(&mut self) -> Result<(), ExecError> {
@@ -131,16 +149,7 @@ impl Executor for CheckIndexRangeExec {
         self.src_chunk = Some(self.meta.new_chunk());
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
         let dag = self.build_dag_pb(&statement)?;
-        let key_ranges = tidb_distsql::index_ranges_to_kv_ranges(
-            Some(&statement.time_zone),
-            &[self.table.id],
-            self.index.id,
-            &tidb_ranger::points::full_range(),
-        )
-        .map_err(|error| ExecError::Internal(format!("{error:?}").into()))?
-        .into_iter()
-        .flatten()
-        .collect();
+        let key_ranges = crate::check_index_range::full_index_key_ranges(&statement.time_zone, self.table.id, self.index.id)?;
         let result = crate::cop_reader::open_table_read(
             self.client.as_ref(),
             &statement,

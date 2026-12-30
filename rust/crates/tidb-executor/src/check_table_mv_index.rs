@@ -958,16 +958,7 @@ impl MvIndexChecker<'_> {
         let mut dag = self.build_mv_index_scan_dag_pb(index_phy_id, &scan.idx_cols)?;
         let index_hash = pass.and_then(|pass| pass.hashes.as_ref()).map(|(_, index_hash)| index_hash);
         let col_field_types = apply_mv_scan_pushdown(&mut dag, &scan.idx_fields, &[], index_hash);
-        let key_ranges = tidb_distsql::index_ranges_to_kv_ranges(
-            Some(&self.statement.time_zone),
-            &[index_phy_id],
-            idx_info.id,
-            &tidb_ranger::points::full_range(),
-        )
-        .map_err(internal_error)?
-        .into_iter()
-        .flatten()
-        .collect();
+        let key_ranges = crate::check_index_range::full_index_key_ranges(&self.statement.time_zone, index_phy_id, idx_info.id)?;
         let result = self.select(scan, dag, key_ranges, &col_field_types)?;
         let side = MvIndexSide {
             checker: self,

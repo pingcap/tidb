@@ -1669,19 +1669,21 @@ pub fn open_pool_session(
     Ok(Arc::new(ClusterStatsSessionContext::new(session)))
 }
 
+/// The system session a plan replayer or extract worker dumps on, under Go's
+/// `kv.WithInternalSourceType(ctx, kv.InternalTxnStatsForegroundPriority)`.
+fn dump_session(domain: &std::sync::Weak<Domain>) -> Result<crate::Session, String> {
+    let domain = domain.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
+    let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
+    session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
+    Ok(session)
+}
+
 /// Go `BootstrapSession`'s `SetupPlanReplayerHandle` + `StartPlanReplayerHandle`
 /// and `SetupDumpFileGCChecker` + `DumpFileGcCheckerLoop`: the dump workers
 /// run `DumpPlanReplayerInfo` on the domain's system sessions.
 pub fn start_plan_replayer_handle(domain: &Arc<Domain>) {
     let sessions = Arc::downgrade(domain);
-    domain.start_plan_replayer_handle(Arc::new(crate::plan_replayer::PlanReplayerWorkerDumper::new(move || {
-        let domain = sessions.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
-        let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
-        // Go's `kv.WithInternalSourceType(ctx,
-        // kv.InternalTxnStatsForegroundPriority)` around the dump.
-        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
-        Ok(session)
-    })));
+    domain.start_plan_replayer_handle(Arc::new(crate::plan_replayer::PlanReplayerWorkerDumper::new(move || dump_session(&sessions))));
 }
 
 /// Go `BootstrapSession`'s `executor.LoadExprPushdownBlacklist` and
@@ -1698,14 +1700,7 @@ pub fn load_pushdown_blacklists(domain: &Arc<Domain>) -> Result<(), String> {
 /// worker runs on system sessions.
 pub fn setup_extract_handle(domain: &Arc<Domain>) {
     let sessions = Arc::downgrade(domain);
-    domain.setup_extract_handle(Box::new(crate::plan_replayer::ExtractWorkerSession::new(move || {
-        let domain = sessions.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
-        let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
-        // Go's `kv.WithInternalSourceType(ctx,
-        // kv.InternalTxnStatsForegroundPriority)` around the dump.
-        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
-        Ok(session)
-    })));
+    domain.setup_extract_handle(Box::new(crate::plan_replayer::ExtractWorkerSession::new(move || dump_session(&sessions))));
 }
 
 /// The schema image of `snapshot`: the info cache's `load_with_ts` over its
