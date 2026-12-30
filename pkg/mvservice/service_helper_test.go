@@ -1445,10 +1445,12 @@ func TestServerHelperPurgeMVHistoryBeforeTSOTreatsNullStatusAsDeletable(t *testi
 }
 
 func TestServerHelperPurgeMVHistoryBeforeTSOReconcilesStaleRunningHistRows(t *testing.T) {
-	currentTSO := oracle.ComposeTS(int64(36*time.Hour/time.Millisecond), 0)
-	expectedCutoffTime := oracle.GetTimeFromTS(oracle.ComposeTS(int64(12*time.Hour/time.Millisecond), 0))
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	currentTSO := oracle.GoTimeToTS(time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC))
+	expectedCutoffTime := time.Date(2026, time.January, 1, 8, 0, 0, 0, loc)
 
 	se := newRecordingSessionContext()
+	se.GetSessionVars().TimeZone = loc
 	se.restrictedAffectedRows[testSQLMarkStaleMVRefreshHistOrphaned] = []uint64{2}
 	se.restrictedAffectedRows[testSQLMarkStaleMVLogPurgeHistOrphaned] = []uint64{1}
 	se.restrictedAffectedRows[testSQLDeleteMVRefreshHistBeforeTSO] = []uint64{0}

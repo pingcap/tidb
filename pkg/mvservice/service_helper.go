@@ -1367,10 +1367,6 @@ func (*serviceHelper) PurgeMVHistoryBeforeTSO(
 		}
 		return cutoffTSO
 	}
-	calcHeartbeatCutoffTime := func(timeout time.Duration) time.Time {
-		cutoffPhysical := max(oracle.ExtractPhysical(currentTSO)-int64(timeout/time.Millisecond), 0)
-		return oracle.GetTimeFromTS(oracle.ComposeTS(cutoffPhysical, 0))
-	}
 
 	se, err := sysSessionPool.Get()
 	if err != nil {
@@ -1381,8 +1377,12 @@ func (*serviceHelper) PurgeMVHistoryBeforeTSO(
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnMViewMaintenance)
 	sctx := se.(sessionctx.Context)
 
+	// History timestamps are DATETIME values in the session time zone.
+	// Restricted SQL formats time.Time arguments without a zone offset.
+	heartbeatCutoff := oracle.GetTimeFromTS(calcCutoffTSO(mvHistoryHeartbeatTimeout)).In(sctx.GetSessionVars().Location())
+
 	var purgeErrs []error
-	if err := reconcileMVHistoryRunningRowsInBatches(ctx, sctx, markRefreshHistoryRunningRowsOrphanedSQL, calcHeartbeatCutoffTime(mvHistoryHeartbeatTimeout)); err != nil {
+	if err := reconcileMVHistoryRunningRowsInBatches(ctx, sctx, markRefreshHistoryRunningRowsOrphanedSQL, heartbeatCutoff); err != nil {
 		purgeErrs = append(purgeErrs, fmt.Errorf("reconcile stale mview refresh history running rows failed: %w", err))
 	}
 	if err := purgeMVHistoryByCutoffTSOInBatches(ctx, sctx, deleteRefreshHistoryByCutoffTSOSQL, calcCutoffTSO(mviewRefreshRetention)); err != nil {
@@ -1391,7 +1391,7 @@ func (*serviceHelper) PurgeMVHistoryBeforeTSO(
 	if err := purgeMVHistoryByCountLimitInBatches(ctx, sctx, countRefreshHistorySQL, buildDeleteRefreshHistoryByCountLimitSQL, defaultMVHistoryGCMaxRecords); err != nil {
 		purgeErrs = append(purgeErrs, fmt.Errorf("purge mview refresh history by count limit failed: %w", err))
 	}
-	if err := reconcileMVHistoryRunningRowsInBatches(ctx, sctx, markLogPurgeHistoryRunningRowsOrphanedSQL, calcHeartbeatCutoffTime(mvHistoryHeartbeatTimeout)); err != nil {
+	if err := reconcileMVHistoryRunningRowsInBatches(ctx, sctx, markLogPurgeHistoryRunningRowsOrphanedSQL, heartbeatCutoff); err != nil {
 		purgeErrs = append(purgeErrs, fmt.Errorf("reconcile stale mlog purge history running rows failed: %w", err))
 	}
 	if err := purgeMVHistoryByCutoffTSOInBatches(ctx, sctx, deleteLogPurgeHistoryByCutoffTSOSQL, calcCutoffTSO(mlogPurgeRetention)); err != nil {
