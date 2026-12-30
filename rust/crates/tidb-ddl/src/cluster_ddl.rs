@@ -623,7 +623,7 @@ impl MdlInfoUpdate {
 /// The names and post-exchange physical IDs Go uses to swap the standalone
 /// table and partition label rules in PD; shared with the in-process tier.
 use tidb_ddl_build::label_rules::ExchangePartitionLabelSwap;
-use tidb_ddl_build::label_rules::{self, LabelRuleTable, LabelRuleWrite};
+use tidb_ddl_build::label_rules::{self, LabelRuleWrite};
 
 /// Go's wrapping of a failed label-rule write.
 const LABEL_RULES_NOTIFY_ERROR: &str = "failed to notify PD the label rules";

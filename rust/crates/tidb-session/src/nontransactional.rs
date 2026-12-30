@@ -24,7 +24,7 @@
 
 use std::any::Any;
 
-use tidb_ast::{Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, BinaryOp, DeleteKind, Expr, Join, JoinNode, QueryStmt, TableRef, UpdateKind, Visitable, Visitor};
+use tidb_ast::{Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, BinaryOp, ColumnName, DeleteKind, Expr, Join, JoinNode, QueryStmt, TableRef, UpdateKind, Visitable, Visitor};
 use tidb_parser_format::RestoreFlags;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::DriverError;
@@ -66,48 +66,6 @@ impl Job {
             self.job_size,
             tidb_redact::string_cow(redact, self.sql.as_str())
         )
-    }
-}
-
-/// Go `*ast.ColumnName`: `[schema.][table.]name` as Go splits it.
-#[derive(Clone, Debug, Default)]
-struct ColumnName {
-    schema: String,
-    table: String,
-    name: String,
-}
-
-impl ColumnName {
-    fn from_path(path: &[tidb_ast::Name]) -> Self {
-        match path {
-            [name] => Self {
-                name: name.to_string(),
-                ..Self::default()
-            },
-            [table, name] => Self {
-                table: table.to_string(),
-                name: name.to_string(),
-                ..Self::default()
-            },
-            [schema, table, name, ..] => Self {
-                schema: schema.to_string(),
-                table: table.to_string(),
-                name: name.to_string(),
-            },
-            [] => Self::default(),
-        }
-    }
-
-    fn to_path(&self) -> tidb_ast::NamePath {
-        [&self.schema, &self.table, &self.name]
-            .into_iter()
-            .skip_while(|part| part.is_empty())
-            .map(String::as_str)
-            .collect()
-    }
-
-    fn expr(&self) -> Expr {
-        Expr::Column(self.to_path())
     }
 }
 
@@ -665,18 +623,18 @@ impl Session {
         let table_schema = lower(&table_name.schema);
         for assignment in assignments {
             let column = ColumnName::from_path(&assignment.col);
-            let column_schema = lower(&column.schema);
+            let column_schema = column.schema.lowercase();
             let same_db = column_schema == table_schema
                 || (column_schema.is_empty() && table_schema == self.current_database());
             if !same_db {
                 continue;
             }
-            let same_table = lower(&column.table) == aliased_table_name
+            let same_table = column.table.lowercase() == aliased_table_name
                 || (is_update && table_sources.len() == 1);
             if !same_table {
                 continue;
             }
-            if lower(&column.name) == lower(&shard_column_info.name) {
+            if column.name.lowercase() == lower(&shard_column_info.name) {
                 return Err(plain_error(
                     "Non-transactional DML, shard column cannot be updated",
                 ));
@@ -744,7 +702,7 @@ impl Session {
             let (indexed, info) = match &stmt.shard_column {
                 None => select_shard_column_automatically(stmt, &table, left_most)?,
                 Some(path) => {
-                    let name = lower(&ColumnName::from_path(path).name);
+                    let name = ColumnName::from_path(path).name.lowercase().to_owned();
                     select_shard_column_by_given_name(&name, &table)?
                 }
             };
@@ -759,14 +717,14 @@ impl Session {
                     (indexed, info, left_most.clone())
                 }
                 Some(column)
-                    if !column.schema.is_empty()
-                        && !column.table.is_empty()
-                        && !column.name.is_empty() =>
+                    if !column.schema.original().is_empty()
+                        && !column.table.original().is_empty()
+                        && !column.name.original().is_empty() =>
                 {
                     let (db, table, name) = (
-                        lower(&column.schema),
-                        lower(&column.table),
-                        lower(&column.name),
+                        column.schema.lowercase(),
+                        column.table.lowercase(),
+                        column.name.lowercase(),
                     );
                     // The specified table must be in the join.
                     let chosen = table_sources.iter().find(|source| {
@@ -782,7 +740,7 @@ impl Session {
                             "Non-transactional DML, shard column {db}.{table}.{name} is not in the tables involved in the join"
                         )));
                     };
-                    let kv = self.non_transactional_table(&column.schema, &chosen.name)?;
+                    let kv = self.non_transactional_table(column.schema.original(), &chosen.name)?;
                     let (indexed, info) = select_shard_column_by_given_name(&name, &kv)?;
                     (indexed, info, chosen)
                 }
@@ -802,7 +760,7 @@ impl Session {
                 .name;
             return Err(plain_error(format!(
                 "Non-transactional DML, shard column {} is not indexed",
-                lower(&name)
+                name.lowercase()
             )));
         }
         Ok((shard_column_info, selected))
@@ -847,10 +805,10 @@ impl Session {
         let shard_column_type = match table
             .columns()
             .iter()
-            .find(|column| lower(column.read().name.original()) == lower(&shard_column.name))
+            .find(|column| lower(column.read().name.original()) == shard_column.name.lowercase())
         {
             Some(column) => column.read().field_type.clone(),
-            None if lower(&shard_column.name) == EXTRA_HANDLE_NAME => {
+            None if shard_column.name.lowercase() == EXTRA_HANDLE_NAME => {
                 FieldType::new(FieldTypeCode::LongLong)
             }
             None => {
@@ -1243,9 +1201,9 @@ fn select_shard_column_automatically(
     };
     stmt.shard_column = Some(
         ColumnName {
-            schema: table_name.schema.clone(),
-            table: output_table_name,
-            name: shard_column_name,
+            schema: table_name.schema.as_str().into(),
+            table: output_table_name.as_str().into(),
+            name: shard_column_name.as_str().into(),
         }
         .to_path(),
     );
@@ -1262,7 +1220,7 @@ fn do_one_job(
     shard_column_type: &FieldType,
     original_condition: Option<&Expr>,
 ) -> Option<String> {
-    let column = || Box::new(shard_column.expr());
+    let column = || Box::new(Expr::Column(shard_column.to_path()));
     let value = |datum: &Datum| value_expr(datum, shard_column_type);
     let restored = (|| {
         let condition = if job.start.is_null() {

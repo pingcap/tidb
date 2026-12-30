@@ -992,7 +992,7 @@ pub(super) fn on_drop_table_or_view(
             let old_rule_ids = label_rules::label_rule_ids_of_tables(
                 txn.keyspace(),
                 &active.job.schema_name.to_string(),
-                &[LabelRuleTable::from_table_info(&info)],
+                std::slice::from_ref(&info),
             );
             args.write().old_partition_ids = old_partition_ids.clone();
             let mut extra_infos = materialized_view::update_materialized_view_base_info_on_drop(txn, &active.job, &info)?;

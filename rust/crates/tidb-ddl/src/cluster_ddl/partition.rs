@@ -29,6 +29,7 @@ use super::table::{finish_table_job, job_args, update_version_and_table_info, up
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
+use tidb_ddl_build::partition::get_ids;
 use tidb_ddl_build::ddl_executor::{build_added_partition_info, PartitionSpec, PartitionSpecType};
 use tidb_ddl_build::partition_interval::{
     generate_part_defs_from_interval, get_partition_interval_from_table, IntervalStatement,
@@ -675,7 +676,7 @@ pub(super) fn apply_add_partition_placement_and_label_rules(
         .as_ref()
         .map(|partition| partition.read().adding_definitions.snapshot())
         .unwrap_or_default();
-    let mut ids = LabelRuleTable::from_table_info(info).ids();
+    let mut ids = get_ids([info]);
     ids.extend(get_partition_ids_from_definitions(&adding));
     let bundles = alter_table_partition_bundles(txn, info, adding)?;
     let mut label_rules = LabelRuleSteps::new(txn.keyspace());
@@ -693,7 +694,7 @@ fn apply_drop_partition_label_and_placement_rules(
     let schema = job.schema_name.to_string();
     let mut label_rules = LabelRuleSteps::new(txn.keyspace());
     label_rules.drop_label_rules(&schema, info, part_names)?;
-    label_rules.alter_table_label_rule(&schema, info, &LabelRuleTable::from_table_info(info).ids())?;
+    label_rules.alter_table_label_rule(&schema, info, &get_ids([info]))?;
     let dropping = info
         .partition
         .as_ref()
@@ -923,7 +924,7 @@ pub(super) fn rollback_like_drop_partition(
     label_rules
         .drop_label_rules(&schema, &info, &part_names)
         .and_then(|()| {
-            label_rules.alter_table_label_rule(&schema, &info, &LabelRuleTable::from_table_info(&info).ids())
+            label_rules.alter_table_label_rule(&schema, &info, &get_ids([&info]))
         })
         .map_err(|error| cancel_ddl_job(active, error))?;
     // ALTER TABLE ... PARTITION BY: the new table id goes too, and a table

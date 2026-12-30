@@ -886,11 +886,10 @@ fn recover_table(
             info.old_table_name.clone(),
         )
     };
-    let label_table = LabelRuleTable::from_table_info(&table.read());
     let old_rules = label_rules::get_old_label_rules(
         &label_rules.codec,
         label_rules.manager(),
-        &label_table,
+        &table.read(),
         &old_schema_name,
         &old_table_name,
     )
@@ -918,7 +917,7 @@ fn recover_table(
             label_rules::update_label_rules(
                 &label_rules.codec,
                 &active.job.schema_name.to_string(),
-                &label_table,
+                &table_info,
                 &old_rules,
                 old_rules.old_rule_ids(),
                 table_info.id,

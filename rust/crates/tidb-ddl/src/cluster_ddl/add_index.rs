@@ -893,20 +893,7 @@ pub(crate) fn job_concurrency(job: &Job) -> usize {
         .max(1) as usize
 }
 
-/// Go `getPartitionIDs`.
-pub(crate) fn get_partition_ids(table: &TableInfo) -> Vec<i64> {
-    table
-        .get_partition_info()
-        .map(|info| {
-            info.read()
-                .definitions
-                .snapshot()
-                .iter()
-                .map(|definition| definition.id)
-                .collect()
-        })
-        .unwrap_or_default()
-}
+pub(crate) use tidb_ddl_build::partition::get_partition_ids;
 
 /// The physical tables a non-global index's entries live under.
 pub(crate) fn physical_ids(table: &TableInfo) -> Vec<i64> {

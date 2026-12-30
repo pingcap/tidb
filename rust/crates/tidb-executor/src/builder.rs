@@ -5156,21 +5156,6 @@ fn build_union_scan_from_reader(
         .cloned()
         .collect::<Vec<_>>();
     let conditions_with_vir_col = resolve_expressions(&conditions_with_vir_col, &schema)?;
-    let columns = schema
-        .columns
-        .iter()
-        .zip(&types)
-        .map(|(column, field_type)| crate::union_scan::UnionScanColumn {
-            id: column.id,
-            name: column
-                .orig_name
-                .rsplit('.')
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
-            field_type: field_type.clone(),
-        })
-        .collect();
     // Go `us.virtualColumnIndex = x.virtualColumnIndex` (or
     // `buildVirtualColumnIndex(us.Schema(), us.columns)`): the mem reader
     // decodes the stored columns, and the union scan evaluates the virtual
@@ -5239,7 +5224,6 @@ fn build_union_scan_from_reader(
             mem_buf_snap: buffer.mem_buffer,
             build_added_rows,
             conditions_with_vir_col,
-            columns,
             table_record_id: reader.table_id,
             virtual_column_index,
             cache_table,

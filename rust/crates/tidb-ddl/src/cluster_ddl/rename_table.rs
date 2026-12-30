@@ -410,7 +410,7 @@ fn check_and_rename_tables(
     let old_rules = label_rules::get_old_label_rules(
         &label_rules.codec,
         label_rules.manager(),
-        &LabelRuleTable::from_table_info(info),
+        info,
         args.old_schema_name.lowercase(),
         info.name.lowercase(),
     )
@@ -443,7 +443,7 @@ fn check_and_rename_tables(
             label_rules::update_label_rules(
                 &label_rules.codec,
                 new_database.name.lowercase(),
-                &LabelRuleTable::from_table_info(info),
+                info,
                 &old_rules,
                 old_rules.old_rule_ids(),
                 info.id,

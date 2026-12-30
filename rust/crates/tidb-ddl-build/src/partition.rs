@@ -1219,6 +1219,21 @@ pub fn check_partition_keys_constraint(
     Ok(check_unique_key_include_part_key(&part_cols, index_columns))
 }
 
+/// Go `getPartitionIDs`.
+#[must_use]
+pub fn get_partition_ids(table: &TableInfo) -> Vec<i64> {
+    table
+        .get_partition_info()
+        .map(|info| info.read().definitions.map_visible(|definition| definition.id))
+        .unwrap_or_default()
+}
+
+/// Go `getIDs`: each table's ID, then its partitions'.
+#[must_use]
+pub fn get_ids<'a>(tables: impl IntoIterator<Item = &'a TableInfo>) -> Vec<i64> {
+    tables.into_iter().flat_map(|table| std::iter::once(table.id).chain(get_partition_ids(table))).collect()
+}
+
 /// Go `PartitionedTable.GetPartitionColumnNames`: the lower-case names of the
 /// columns the table is partitioned by.
 ///

@@ -15,66 +15,14 @@
 use tidb_goruntime::go_hex::decode_string;
 use std::collections::HashMap;
 
-
 use serde_json::{Map, Number, Value};
 use tidb_tablecodec::table_key::{decode_index_key, decode_key_head, decode_record_key, KeyHead};
 use tidb_rowcodec::ColumnInfo;
-use tidb_datatype::{Datum, FieldType, SessionTimeZone};
+use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_hack::GoToLower;
 use tidb_tablecodec::{decode_column_value, decode_index_kv, HandleStatus};
 
 use tidb_table::tables::TableCommon;
-
-#[derive(Clone, Debug)]
-struct DecodeColumn {
-    id: i64,
-    name: String,
-    field_type: FieldType,
-    is_pk_handle: bool,
-}
-
-#[derive(Clone, Debug)]
-struct DecodeIndex {
-    id: i64,
-    columns: Vec<usize>,
-}
-
-#[derive(Clone, Debug)]
-struct DecodeTable {
-    logical_id: i64,
-    partitioned: bool,
-    columns: Vec<DecodeColumn>,
-    common_handle_offsets: Vec<usize>,
-    indexes: Vec<DecodeIndex>,
-    use_new_collation: bool,
-}
-
-impl DecodeTable {
-    fn of(table: &TableCommon) -> Self {
-        Self {
-            logical_id: table.table_id(),
-            partitioned: table.partition().is_some(),
-            columns: table
-                .columns()
-                .iter()
-                .enumerate()
-                .map(|(offset, column)| DecodeColumn {
-                    id: column.read().id,
-                    name: column.read().name.original().go_to_lower(),
-                    field_type: column.read().field_type.clone(),
-                    is_pk_handle: table.is_clustered_handle_column(offset),
-                })
-                .collect(),
-            common_handle_offsets: table.common_handle_offsets().to_vec(),
-            indexes: table
-                .indexes()
-                .iter()
-                .map(|index| DecodeIndex { id: index.read().id, columns: index.column_offsets.clone() })
-                .collect(),
-            use_new_collation: table.use_new_collation(),
-        }
-    }
-}
 
 /// Why a key does not decode: the warning Go's `decodeKeyFromString` appends.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,14 +92,14 @@ impl TidbDecodeKeySnapshot {
     }
 
     /// Go `findTableByTblOrPartID`: the table a key's physical ID names.
-    fn decode_table(&self, physical_table_id: i64) -> Option<DecodeTable> {
+    fn find_table_by_tbl_or_part_id(&self, physical_table_id: i64) -> Option<std::sync::Arc<TableCommon>> {
         if let Some(table) = self.table_by_id(physical_table_id) {
-            return Some(DecodeTable::of(table));
+            return Some(std::sync::Arc::clone(table));
         }
         let reader = self.lazy.as_ref()?;
         let logical_id = reader.table_id_by_partition_id(physical_table_id).unwrap_or(physical_table_id);
         match reader.table_by_id(logical_id, Some(false))?.table.as_ref() {
-            crate::TableEntry::Kv(table) => Some(DecodeTable::of(table)),
+            crate::TableEntry::Kv(table) => Some(std::sync::Arc::clone(table)),
             _ => None,
         }
     }
@@ -172,8 +120,8 @@ impl TidbDecodeKeySnapshot {
         if physical_table_id <= 0 {
             return Err(invalid_key(&key).into());
         }
-        let table = self.decode_table(physical_table_id);
-        let table = table.as_ref();
+        let table = self.find_table_by_tbl_or_part_id(physical_table_id);
+        let table = table.as_deref();
         let output = if tidb_tablecodec::is_record_key(&key) {
             decode_record(&key, physical_table_id, table, zone)?
         } else if tidb_tablecodec::table_key::is_index_key(&key) {
@@ -190,7 +138,7 @@ impl TidbDecodeKeySnapshot {
 fn decode_record(
     key: &[u8],
     physical_table_id: i64,
-    table: Option<&DecodeTable>,
+    table: Option<&TableCommon>,
     zone: &SessionTimeZone,
 ) -> Result<Map<String, Value>, DecodeKeyError> {
     let (_, handle) = decode_record_key(key).map_err(|error| DecodeKeyError {
@@ -202,9 +150,13 @@ fn decode_record(
         let table_id = add_table_ids(&mut output, physical_table_id, table);
         output.insert("table_id".to_owned(), Value::String(table_id.to_string()));
         let handle_name = table
-            .and_then(|table| table.columns.iter().find(|column| column.is_pk_handle))
-            .map_or("_tidb_rowid", |column| column.name.as_str());
-        output.insert(handle_name.to_owned(), Value::Number(Number::from(value)));
+            .and_then(|table| {
+                let (_, column) =
+                    table.columns().iter().enumerate().find(|(offset, _)| table.is_clustered_handle_column(*offset))?;
+                Some(column.read().name.lowercase().to_owned())
+            })
+            .unwrap_or_else(|| "_tidb_rowid".to_owned());
+        output.insert(handle_name, Value::Number(Number::from(value)));
         return Ok(output);
     }
 
@@ -216,7 +168,7 @@ fn decode_record(
         );
         return Ok(output);
     };
-    if table.common_handle_offsets.is_empty() {
+    if table.common_handle_offsets().is_empty() {
         return Err(format!(
             "primary key not found when decoding record key: {}",
             tidb_goruntime::go_hex::encode_uppercase_to_string(key)
@@ -226,24 +178,25 @@ fn decode_record(
     let encoded = handle
         .encoded_columns()
         .map_err(|error| error.to_string())?;
-    if encoded.len() != table.common_handle_offsets.len() {
+    if encoded.len() != table.common_handle_offsets().len() {
         return Err("primary key length not match handle columns number in key".to_owned().into());
     }
     let mut values = Map::new();
-    for (encoded, offset) in encoded.iter().zip(&table.common_handle_offsets) {
-        let column = table.columns.get(*offset).ok_or_else(|| {
+    for (encoded, offset) in encoded.iter().zip(table.common_handle_offsets()) {
+        let column = table.columns().get(*offset).ok_or_else(|| {
             format!(
                 "column not found when decoding record key: {}",
                 tidb_goruntime::go_hex::encode_uppercase_to_string(key)
             )
         })?;
+        let column = column.read();
         // Go `DecodeHandleToDatumMap`: the handle holds only the sort key.
-        if column.field_type.need_restored_data_with_collation(table.use_new_collation) {
+        if column.field_type.need_restored_data_with_collation(table.use_new_collation()) {
             continue;
         }
         let datum = decode_column_value(encoded, &column.field_type, Some(zone))
             .map_err(|error| error.to_string())?;
-        values.insert(column.name.clone(), datum_json(&datum)?);
+        values.insert(column.name.lowercase().to_owned(), datum_json(&datum)?);
     }
     let table_id = add_table_ids(&mut output, physical_table_id, Some(table));
     output.insert("handle".to_owned(), Value::Object(values));
@@ -254,7 +207,7 @@ fn decode_record(
 fn decode_index(
     key: &[u8],
     physical_table_id: i64,
-    table: Option<&DecodeTable>,
+    table: Option<&TableCommon>,
     zone: &SessionTimeZone,
 ) -> Result<Map<String, Value>, String> {
     let index_id = match decode_key_head(key) {
@@ -264,9 +217,9 @@ fn decode_index(
     let mut output = Map::new();
     if let Some(table) = table {
         let index = table
-            .indexes
+            .indexes()
             .iter()
-            .find(|index| index.id == index_id)
+            .find(|index| index.read().id == index_id)
             .ok_or_else(|| {
                 format!(
                     "index not found when decoding index key: {}",
@@ -274,16 +227,17 @@ fn decode_index(
                 )
             })?;
         let columns = index
-            .columns
+            .column_offsets
             .iter()
             .map(|offset| {
                 let column = table
-                    .columns
+                    .columns()
                     .get(*offset)
-                    .ok_or("invalid index column offset")?;
+                    .ok_or("invalid index column offset")?
+                    .read();
                 Ok(ColumnInfo {
                     id: column.id,
-                    is_pk_handle: column.is_pk_handle,
+                    is_pk_handle: table.is_clustered_handle_column(*offset),
                     virtual_generated: false,
                     field_type: column.field_type.clone(),
                 })
@@ -291,7 +245,7 @@ fn decode_index(
             .collect::<Result<Vec<_>, &str>>()
             .map_err(str::to_owned)?;
         let encoded = decode_index_kv(
-            table.use_new_collation,
+            table.use_new_collation(),
             key,
             &[0],
             columns.len(),
@@ -300,11 +254,11 @@ fn decode_index(
         )
         .map_err(|error| error.to_string())?;
         let mut values = Map::new();
-        for ((encoded, offset), column) in encoded.iter().zip(&index.columns).zip(&columns) {
+        for ((encoded, offset), column) in encoded.iter().zip(&index.column_offsets).zip(&columns) {
             let datum = decode_column_value(encoded, &column.field_type, Some(zone))
                 .map_err(|error| error.to_string())?;
-            let name = &table.columns[*offset].name;
-            values.insert(name.clone(), datum_json(&datum)?);
+            let name = table.columns()[*offset].read().name.lowercase().to_owned();
+            values.insert(name, datum_json(&datum)?);
         }
         let table_id = add_table_ids(&mut output, physical_table_id, Some(table));
         output.insert("index_id".to_owned(), Value::Number(Number::from(index_id)));
@@ -324,7 +278,7 @@ fn decode_index(
     Ok(output)
 }
 
-fn decode_table(physical_table_id: i64, table: Option<&DecodeTable>) -> Map<String, Value> {
+fn decode_table(physical_table_id: i64, table: Option<&TableCommon>) -> Map<String, Value> {
     let mut output = Map::new();
     let table_id = add_table_ids(&mut output, physical_table_id, table);
     output.insert("table_id".to_owned(), Value::Number(Number::from(table_id)));
@@ -334,18 +288,18 @@ fn decode_table(physical_table_id: i64, table: Option<&DecodeTable>) -> Map<Stri
 fn add_table_ids(
     output: &mut Map<String, Value>,
     physical_table_id: i64,
-    table: Option<&DecodeTable>,
+    table: Option<&TableCommon>,
 ) -> i64 {
     let Some(table) = table else {
         return physical_table_id;
     };
-    if table.partitioned {
+    if table.partition().is_some() {
         output.insert(
             "partition_id".to_owned(),
             Value::Number(Number::from(physical_table_id)),
         );
     }
-    table.logical_id
+    table.table_id()
 }
 
 fn datum_json(datum: &Datum) -> Result<Value, String> {

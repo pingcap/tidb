@@ -866,10 +866,7 @@ pub(super) fn on_drop_schema(
     match db_info.state {
         SchemaState::PUBLIC => {
             // public -> write only
-            let tables = job_schema_tables(txn, active.job.schema_id)?
-                .iter()
-                .map(LabelRuleTable::from_table_info)
-                .collect::<Vec<_>>();
+            let tables = job_schema_tables(txn, active.job.schema_id)?;
             let rule_ids = label_rules::label_rule_ids_of_tables(txn.keyspace(), &active.job.schema_name.to_string(), &tables);
             let mut label_rules = LabelRuleSteps::new(txn.keyspace());
             let mut rule_ids = existing_label_rule_ids(label_rules.manager(), &rule_ids)
@@ -969,11 +966,7 @@ fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBIn
         sub_job_id += 1;
     }
 
-    // Go `appendPhysicalTableIDs`: each table's ID, then its partitions'.
-    let dropped_ids: Vec<i64> = tables
-        .iter()
-        .flat_map(|table| std::iter::once(table.id).chain(add_index::get_partition_ids(table)))
-        .collect();
+    let dropped_ids = tidb_ddl_build::partition::get_ids(&tables);
     active.job.fill_finished_args(Some(GoShared::new(tidb_model::DropSchemaArgs {
         all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec(dropped_ids)),
         has_affinity_tables: GoField::new(Some(has_affinity_tables)),

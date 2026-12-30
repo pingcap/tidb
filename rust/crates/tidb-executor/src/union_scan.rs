@@ -185,19 +185,6 @@ impl CompareExec {
     }
 }
 
-/// Go `*model.ColumnInfo` as `UnionScanExec.columns` (:46) uses it: the column
-/// id that identifies `ExtraPhysTblID`, and the type/flags/name that the
-/// virtual-column cast at :167-174 needs.
-#[derive(Clone, Debug)]
-pub struct UnionScanColumn {
-    /// Go `ColumnInfo.ID`, compared against `model.ExtraPhysTblID` at :103.
-    pub id: i64,
-    /// Go `ColumnInfo.Name.O`, only used to name a cast failure.
-    pub name: String,
-    /// Go `ColumnInfo.FieldType`, carrying the flags read at :172.
-    pub field_type: FieldType,
-}
-
 /// Go `UnionScanExec` (:38): "merges the rows from dirty table and the rows
 /// from distsql request."
 pub struct UnionScanExec<C: Columns> {
@@ -216,8 +203,6 @@ pub struct UnionScanExec<C: Columns> {
     /// Go `conditions` (:44) is handed to the mem readers instead and is never
     /// read by this file; it belongs to the cursor above.
     conditions_with_vir_col: Vec<Expression>,
-    /// Go `columns` (:46).
-    columns: Vec<UnionScanColumn>,
     /// Go `table` (:47), narrowed to the physical id its `RecordPrefix()`
     /// encodes.
     table_record_id: i64,
@@ -266,8 +251,6 @@ pub struct UnionScanSpec<C: Columns> {
     pub build_added_rows: BuildAddedRows,
     /// Go `us.conditionsWithVirCol`.
     pub conditions_with_vir_col: Vec<Expression>,
-    /// Go `us.columns`.
-    pub columns: Vec<UnionScanColumn>,
     /// The physical id behind Go `us.table.RecordPrefix()`.
     pub table_record_id: i64,
     /// Go `us.virtualColumnIndex`.
@@ -294,7 +277,6 @@ impl<C: Columns> UnionScanExec<C> {
             added_rows_iter: Box::new(DefaultRowsIter::default()),
             build_added_rows: spec.build_added_rows,
             conditions_with_vir_col: spec.conditions_with_vir_col,
-            columns: spec.columns,
             table_record_id: spec.table_record_id,
             virtual_column_index: spec.virtual_column_index,
             cache_table: spec.cache_table,
@@ -441,20 +423,20 @@ impl<C: Columns> UnionScanExec<C> {
                 ExecError::internal("union scan: virtual column has no generating expression")
             })?;
             let datum = virtual_expr.eval(&self.ctx, mutable_row.to_row())?;
-            let info = self.columns.get(index).ok_or_else(|| {
-                ExecError::internal("union scan: virtual column index outside column list")
-            })?;
+            // Go `us.columns[idx]`'s type and name.
+            let field_type = &self.meta.ret_field_types()[index];
+            let name = column.orig_name.rsplit('.').next().unwrap_or_default();
             // :167. Go passes `returnErr=false, forceIgnoreTruncate=true`.
             let mut cast_datum =
-                cast_value(datum, &info.field_type, &info.name, &self.stmt, true)
+                cast_value(datum, field_type, name, &self.stmt, true)
                     .map_err(|error| ExecError::Mysql(error.to_mysql_error()))?;
             // :172-174. A NOT NULL (or PreventNullInsert) column that cast to
             // NULL takes its type's zero value instead.
-            let flags = info.field_type.flags();
+            let flags = field_type.flags();
             let not_null = flags & FieldTypeFlags::NOT_NULL != 0
                 || flags & FieldTypeFlags::PREVENT_NULL_INSERT != 0;
             if not_null && matches!(cast_datum, Datum::Null) {
-                cast_datum = get_zero_value(&info.field_type);
+                cast_datum = get_zero_value(field_type);
             }
             // :175.
             mutable_row.set_datum(index, &cast_datum);
@@ -477,7 +459,7 @@ impl<C: Columns + Send> UnionScanExec<C> {
         // :101-107. LAST matching column wins, because Go walks backwards and
         // breaks.
         self.phys_tbl_id_idx = -1;
-        for (index, column) in self.columns.iter().enumerate().rev() {
+        for (index, column) in self.meta.schema().columns.iter().enumerate().rev() {
             if column.id == tidb_model::column::EXTRA_PHYS_TBL_ID {
                 self.phys_tbl_id_idx = i64::try_from(index).map_err(|_| {
                     ExecError::internal("union scan: physical table id column index overflow")
@@ -709,18 +691,6 @@ mod tests {
                 mem_buf_snap: dirty_keys(TABLE_ID, &self.dirty),
                 build_added_rows: added_rows(self.added),
                 conditions_with_vir_col: Vec::new(),
-                columns: vec![
-                    UnionScanColumn {
-                        id: 1,
-                        name: "h".to_owned(),
-                        field_type: long(),
-                    },
-                    UnionScanColumn {
-                        id: 2,
-                        name: "v".to_owned(),
-                        field_type: long(),
-                    },
-                ],
                 table_record_id: TABLE_ID,
                 virtual_column_index: Vec::new(),
                 cache_table: self.cache_table,
@@ -872,30 +842,19 @@ mod tests {
     /// `ExtraPhysTblID` column wins.
     #[test]
     fn open_finds_the_last_extra_phys_tbl_id_column() {
-        let meta = meta();
+        let mut schema = Schema::default();
+        for (unique_id, id) in [(1, tidb_model::column::EXTRA_PHYS_TBL_ID), (2, 2), (3, tidb_model::column::EXTRA_PHYS_TBL_ID)] {
+            let mut column = Column::new(unique_id, long());
+            column.id = id;
+            schema.columns.push(column);
+        }
+        let meta = ExecutorMeta::new(schema, 1, 4, 32);
         let mut exec = UnionScanExec::new(UnionScanSpec {
             meta: meta.clone(),
             child: Box::new(BatchSource::new(Vec::new())),
             mem_buf_snap: dirty_keys(1, &[]),
             build_added_rows: added_rows(Vec::new()),
             conditions_with_vir_col: Vec::new(),
-            columns: vec![
-                UnionScanColumn {
-                    id: tidb_model::column::EXTRA_PHYS_TBL_ID,
-                    name: "_tidb_tid".to_owned(),
-                    field_type: long(),
-                },
-                UnionScanColumn {
-                    id: 2,
-                    name: "v".to_owned(),
-                    field_type: long(),
-                },
-                UnionScanColumn {
-                    id: tidb_model::column::EXTRA_PHYS_TBL_ID,
-                    name: "_tidb_tid".to_owned(),
-                    field_type: long(),
-                },
-            ],
             table_record_id: 1,
             virtual_column_index: Vec::new(),
             cache_table: false,

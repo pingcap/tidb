@@ -542,7 +542,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 &self.store.store_keyspace(),
                 attributes,
                 schema.read().name.lowercase(),
-                &LabelRuleTable::from_table_info(&table),
+                &table,
             )
             .map_err(invalid_attributes_spec)?;
             (self.table_job(ActionType::ACTION_ALTER_TABLE_ATTRIBUTES, &schema, &table), rule)

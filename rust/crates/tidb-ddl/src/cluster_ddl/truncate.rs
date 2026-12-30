@@ -198,13 +198,12 @@ pub(super) fn on_truncate_table(
     // Go `getOldLabelRules` and `updateLabelRules`: the rules named for the
     // table and its partitions re-range over the new ids.
     let mut label_rules = LabelRuleSteps::new(txn.keyspace());
-    let label_table = LabelRuleTable::from_table_info(&info);
     let old_rules = label_rules::get_old_label_rules(
         &label_rules.codec,
         label_rules.manager(),
-        &label_table,
+        &info,
         &schema.go_to_lower(),
-        &label_table.name,
+        info.name.lowercase(),
     )
     .map_err(|error| {
         cancel_ddl_job(active, pd_step_error(Some("failed to get old label rules from PD"), error))
@@ -214,7 +213,7 @@ pub(super) fn on_truncate_table(
             label_rules::update_label_rules(
                 &label_rules.codec,
                 &schema.go_to_lower(),
-                &label_table,
+                &info,
                 &old_rules,
                 &[],
                 new_table_id,
