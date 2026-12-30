@@ -4371,7 +4371,11 @@ func buildMutableDefault(ctx expression.BuildContext, col *model.ColumnInfo, isP
 	if err != nil {
 		return nil, err
 	}
-	return &expression.Constant{RetType: fn.GetType(ctx.GetEvalCtx()).Clone(), DeferredExpr: fn}, nil
+	// The function can have another type than the column, like CURRENT_DATE for a DATETIME column.
+	// It is wrapped in a deferred constant, otherwise the cast would be folded to a static value.
+	deferredFn := &expression.Constant{RetType: fn.GetType(ctx.GetEvalCtx()).Clone(), DeferredExpr: fn}
+	cast := expression.BuildCastFunction(ctx, deferredFn, col.FieldType.Clone())
+	return &expression.Constant{RetType: col.FieldType.Clone(), DeferredExpr: cast}, nil
 }
 
 // hasCurrentDatetimeDefault checks if column has current_timestamp default value

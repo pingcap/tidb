@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/session"
@@ -486,6 +487,21 @@ func TestPrepareCacheDeferredFunction(t *testing.T) {
 	execute("insert into t_default (v, ts, dt, d, c) values (?, default, default, default, default)", 0, 1, 1)
 	checkDistinct("ts", "dt")
 	tk.MustQuery("select count(*) from t_default where ts = dt and microsecond(ts) > 0 and d = current_date and c = 42").Check(testkit.Rows("3"))
+
+	// The value has the type of the column, not the type of the function.
+	tk.MustExec("create table t_default_type (id int primary key, dt datetime default (current_date), ts timestamp default current_timestamp)")
+	tk.MustExec("insert into t_default_type (id) values (1)")
+	tk.MustExec("prepare s from 'select length(cast(default(dt) as signed)), default(dt), default(ts) from t_default_type where id = ?'")
+	tk.MustExec("set @v=1")
+	for _, hit := range []string{"0", "1"} {
+		rs, err := tk.Exec("execute s using @v")
+		require.NoError(t, err)
+		require.Equal(t, mysql.TypeDatetime, rs.Fields()[1].Column.GetType())
+		require.Equal(t, mysql.TypeTimestamp, rs.Fields()[2].Column.GetType())
+		rows := tk.ResultSetToResult(rs, "execute s").Rows()
+		require.Equal(t, "14", rows[0][0])
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(hit))
+	}
 }
 
 func TestPrepareCacheNow(t *testing.T) {
