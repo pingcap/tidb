@@ -325,6 +325,7 @@ func TestMapABIMemoryConstants(t *testing.T) {
 		actual   SwissMapWrap
 		expected int
 	}{
+<<<<<<< HEAD
 		{"MapStringToAny", ToSwissMap(map[string]any{"key": 1}), DefBucketMemoryUsageForMapStringToAny},
 		{"SetString", ToSwissMap(map[string]struct{}{"key": {}}), DefBucketMemoryUsageForSetString},
 		{"SetFloat64", ToSwissMap(map[float64]struct{}{1: {}}), DefBucketMemoryUsageForSetFloat64},
@@ -337,6 +338,18 @@ func TestMapABIMemoryConstants(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Zero(t, tc.actual.Data.dirLen)
 			require.NotNil(t, tc.actual.Data.dirPtr)
+=======
+		{"MapStringToAny", ToSwissMap(make(map[string]any)), DefBucketMemoryUsageForMapStringToAny},
+		{"SetString", ToSwissMap(make(map[string]struct{})), DefBucketMemoryUsageForSetString},
+		{"SetFloat64", ToSwissMap(make(map[float64]struct{})), DefBucketMemoryUsageForSetFloat64},
+		{"SetInt64", ToSwissMap(make(map[int64]struct{})), DefBucketMemoryUsageForSetInt64},
+		// The decimal set stores a pointer, whose target does not affect group size.
+		{"MapStringToDecimal", ToSwissMap(make(map[string]*int)), DefBucketMemoryUsageForMapStringToDecimal},
+		{"MapStringToString", ToSwissMap(make(map[string]string)), DefBucketMemoryUsageForMapStringToString},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+>>>>>>> 69d1aac23d4 (util: prepare map ABI support for Go 1.27 (#72081))
 			t.Logf("groupSize=%d memoryConstant=%d", tc.actual.Type.GroupSize, tc.expected)
 			metadata := reflect.ValueOf(*tc.actual.Type)
 			for _, name := range []string{"SlotSize", "KeysOff", "KeyStride", "ElemsOff", "ElemStride", "ElemOff", "Flags"} {
