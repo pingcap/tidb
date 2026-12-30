@@ -3051,7 +3051,7 @@ mod tests {
             matches!(error, Error::TransactionAbortedByGc(_)),
             "{error:?}"
         );
-        assert_eq!(stats.rpc_count(crate::SnapshotRpcCommand::Get), 1);
+        assert_eq!(stats.rpc_count(crate::CmdType::Get), 1);
         transaction.rollback().await.unwrap();
     }
 

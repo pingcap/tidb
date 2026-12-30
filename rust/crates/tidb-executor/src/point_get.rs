@@ -21,7 +21,7 @@
 use tidb_hack::collect::CollectResults;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use std::sync::Arc;
-use tidb_executor_internal_exec::index_usage_reporter::PointCommand;
+use tikv_client::CmdType;
 use tidb_executor_internal_exec::index_usage_reporter::PointIndexUsageExec;
 use tidb_table::tables::RowDecodeContext;
 use crate::table_dual::TableDualExec;
@@ -1287,7 +1287,7 @@ pub(crate) fn point_get_executor(
             catalog,
             ctx,
             Some(index_id),
-            PointCommand::Get,
+            CmdType::Get,
             snapshot_stats,
         ));
     }
@@ -1315,7 +1315,7 @@ pub(crate) fn point_get_executor(
         catalog,
         ctx,
         None,
-        PointCommand::Get,
+        CmdType::Get,
         snapshot_stats,
     ))
 }
@@ -1343,16 +1343,15 @@ pub(crate) fn wrap_point_index_usage(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     index_id: Option<i64>,
-    command: PointCommand,
+    command: CmdType,
     snapshot_stats: Option<tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats>,
 ) -> Box<dyn Executor> {
     // Go `buildIndexUsageReporter(p, false)` for a PointGet loads nothing,
     // so its read counts against `math.MaxInt32` rows; a BatchPointGet's
     // `LoadTableStats` loads the logical table's, whatever partitions it reads.
-    let stats = match command {
-        PointCommand::Get => None,
-        PointCommand::BatchGet => crate::access_cost::load_table_stats(ctx, catalog, table.table_id()),
-    };
+    let stats = (command == CmdType::BatchGet)
+        .then(|| crate::access_cost::load_table_stats(ctx, catalog, table.table_id()))
+        .flatten();
     let store = crate::statement_store(ctx);
     Box::new(PointIndexUsageExec::new(
         child,

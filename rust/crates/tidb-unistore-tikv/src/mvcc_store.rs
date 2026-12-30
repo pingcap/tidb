@@ -57,6 +57,8 @@
 //! `reqCtx.buf` (Go's per-request lock-buffer reuse) is an allocation
 //! detail with no observable content.
 
+use tidb_proto::deadlock::{DeadlockResponse, WaitForEntry};
+use tidb_proto::kvrpcpb::{MvccInfo, MvccLock, MvccValue, MvccWrite};
 use tidb_unistore_dbreader::KvPair;
 use tidb_unistore_dbreader::ScanReq;
 use tidb_unistore_kverrors::KvError;
@@ -874,15 +876,16 @@ impl MvccStore {
             {
                 // Go `convertErrToResp` + `WakeUpForDeadlock`.
                 self.lock_waiter_manager.wake_up_for_deadlock(
-                    &tidb_unistore_lockwaiter::DeadlockResponse {
-                        entry: tidb_unistore_lockwaiter::WaitForEntry {
+                    &DeadlockResponse {
+                        entry: Some(WaitForEntry {
                             txn: start_ts,
                             wait_for_txn: lock_ts,
                             key_hash,
-                            ..tidb_unistore_lockwaiter::WaitForEntry::default()
-                        },
+                            ..WaitForEntry::default()
+                        }),
                         deadlock_key_hash: deadlock.deadlock_key_hash,
                         wait_chain: deadlock.wait_chain,
+                        ..DeadlockResponse::default()
                     },
                 );
             }
@@ -1127,15 +1130,16 @@ impl MvccStore {
         if !buf.is_empty() {
             let lock = decode_lock(&buf);
             info.lock = Some(MvccLock {
-                op: i32::from(lock.hdr.op),
+                r#type: i32::from(lock.hdr.op),
                 start_ts: lock.hdr.start_ts,
                 primary: lock.primary.clone(),
                 short_value: lock.value.clone(),
+                ..MvccLock::default()
             });
         }
         for (value, meta) in self.engine().versioned_values(key) {
             info.writes.push(MvccWrite {
-                op: if value.is_empty() {
+                r#type: if value.is_empty() {
                     KvrpcOp::Del as i32
                 } else {
                     KvrpcOp::Put as i32
@@ -1143,12 +1147,18 @@ impl MvccStore {
                 start_ts: meta.start_ts(),
                 commit_ts: meta.commit_ts(),
                 short_value: value.to_vec(),
+                ..MvccWrite::default()
             });
         }
         self.get_extra_mvcc_info(key, &mut info);
         // Go `slices.SortFunc(... cmp.Compare(j.CommitTs, i.CommitTs))`.
         info.writes
             .sort_by_key(|write| std::cmp::Reverse(write.commit_ts));
+        info.values = info
+            .writes
+            .iter()
+            .map(|write| MvccValue { start_ts: write.start_ts, value: write.short_value.clone() })
+            .collect();
         info
     }
 
@@ -1168,10 +1178,10 @@ impl MvccStore {
             }
             let rollback_ts = tidb_unistore_mvcc::decode_key_ts(entry_key);
             info.writes.push(MvccWrite {
-                op: KvrpcOp::Rollback as i32,
+                r#type: KvrpcOp::Rollback as i32,
                 start_ts: rollback_ts,
                 commit_ts: rollback_ts,
-                short_value: Vec::new(),
+                ..MvccWrite::default()
             });
         }
     }
@@ -1421,46 +1431,6 @@ fn append_scanned_lock(locks: &mut Vec<KvrpcLockInfo>, key: &[u8], value: &[u8],
     if lock.hdr.start_ts <= max_ts {
         locks.push(lock.to_lock_info(key.to_vec()));
     }
-}
-
-/// Go `kvrpcpb.MvccWrite`, native: the trimmed `tidb-proto` carries no
-/// debug-RPC messages (a curation boundary, named), and nothing in this
-/// port puts these on a wire — the debug service is not ported. The fields
-/// are Go's, by name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MvccWrite {
-    /// `Type`, the `kvrpcpb.Op` value: `Put`, `Del`, or `Rollback`.
-    pub op: i32,
-    /// `StartTs`.
-    pub start_ts: u64,
-    /// `CommitTs` — for a rollback record, Go repeats the start ts.
-    pub commit_ts: u64,
-    /// `ShortValue`.
-    pub short_value: Vec<u8>,
-}
-
-/// Go `kvrpcpb.MvccLock`, native, on the same boundary as [`MvccWrite`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MvccLock {
-    /// `Type`, the lock's `Op`.
-    pub op: i32,
-    /// `StartTs`.
-    pub start_ts: u64,
-    /// `Primary`.
-    pub primary: Vec<u8>,
-    /// `ShortValue`.
-    pub short_value: Vec<u8>,
-}
-
-/// Go `kvrpcpb.MvccInfo`, native. Go also fills a parallel `Values` list
-/// carrying each write's `(StartTs, ShortValue)`; that is a projection of
-/// [`Self::writes`] and is derived on demand rather than stored twice.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MvccInfo {
-    /// `Lock`, when one stands.
-    pub lock: Option<MvccLock>,
-    /// `Writes`, sorted by DESCENDING commit ts — Go's final sort.
-    pub writes: Vec<MvccWrite>,
 }
 
 /// The span `req` scans: an open end takes the region's (Go's `reqCtx`
@@ -5505,12 +5475,12 @@ mod tests {
         assert_eq!(res2.writes[2].short_value, new_val);
         assert_eq!(res2.writes[1].start_ts, start_ts3);
         assert_eq!(res2.writes[1].commit_ts, start_ts3);
-        assert_eq!(res2.writes[1].op, KvrpcOp::Rollback as i32);
+        assert_eq!(res2.writes[1].r#type, KvrpcOp::Rollback as i32);
         assert_eq!(res2.writes[1].short_value, b"");
         assert_eq!(res2.writes[0].start_ts, start_ts4);
         assert_eq!(res2.writes[0].commit_ts, commit_ts4);
         // An empty committed value reads as a delete.
-        assert_eq!(res2.writes[0].op, KvrpcOp::Del as i32);
+        assert_eq!(res2.writes[0].r#type, KvrpcOp::Del as i32);
         assert_eq!(res2.writes[0].short_value, b"");
 
         // A start ts nothing wrote answers nothing.

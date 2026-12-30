@@ -49,6 +49,9 @@ pub use tikv_client_kvproto::errorpb;
 /// native client.
 pub use tikv_client_kvproto::diagnosticspb;
 
+/// The deadlock service's messages, Go `kvproto/pkg/deadlock`.
+pub use tikv_client_kvproto::deadlock;
+
 /// Complete KV request contract shared with the native client.
 pub mod kvrpcpb {
     pub use tikv_client_kvproto::deadlock::WaitForEntry;

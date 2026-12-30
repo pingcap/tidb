@@ -106,7 +106,7 @@ pub enum KvError {
         /// `DeadlockKeyHash`.
         deadlock_key_hash: u64,
         /// `WaitChain`.
-        wait_chain: Vec<tidb_unistore_lockwaiter::WaitForEntry>,
+        wait_chain: Vec<tidb_proto::deadlock::WaitForEntry>,
     },
     /// Go's literal `errors.New("lock type not match")`.
     LockTypeNotMatch,

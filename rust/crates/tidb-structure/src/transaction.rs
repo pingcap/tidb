@@ -15,34 +15,15 @@
 //! The KV transaction Go `pkg/structure` reads and writes through (Go's
 //! `kv.Retriever` / `kv.RetrieverMutator` handles of `NewStructure`).
 
+use tidb_kv::{Key, KvIterator};
+
 use crate::StructureError;
-
-/// Streaming raw iterator used by Go's `structure.ReverseHashIterator`.
-///
-/// `next` is fallible and must not be folded into iterator construction: Go
-/// can return an error after filtering or decoding an earlier history entry.
-pub trait RawKvIterator {
-    /// The transaction's error.
-    type Error;
-
-    /// Whether the iterator currently points at an entry.
-    fn valid(&self) -> bool;
-
-    /// Encoded key at the current iterator position.
-    fn key(&self) -> &[u8];
-
-    /// Value at the current iterator position.
-    fn value(&self) -> &[u8];
-
-    /// Advances to the next entry.
-    fn next(&mut self) -> Result<(), Self::Error>;
-}
 
 /// Callback shape for one raw half-open range entry.
 pub type RawRangeVisitor<'a, E> = dyn FnMut(&[u8], &[u8]) -> Result<(), E> + 'a;
 
 struct OwnedRawKvIterator<E> {
-    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    entries: Vec<(Key, Vec<u8>)>,
     position: usize,
     fail_next_at: Option<(usize, E)>,
 }
@@ -55,26 +36,25 @@ pub fn owned_reverse_iterator<E: Clone + 'static>(
     mut entries: Vec<(Vec<u8>, Vec<u8>)>,
     upper_inclusive: Option<&[u8]>,
     fail_next_at: Option<(usize, E)>,
-) -> Box<dyn RawKvIterator<Error = E>> {
+) -> Box<dyn KvIterator<Error = E>> {
     if let Some(upper) = upper_inclusive {
         entries.retain(|(key, _)| key.as_slice() <= upper);
     }
-    entries.reverse();
     Box::new(OwnedRawKvIterator {
-        entries,
+        entries: entries.into_iter().rev().map(|(key, value)| (Key::from_bytes(key), value)).collect(),
         position: 0,
         fail_next_at,
     })
 }
 
-impl<E: Clone> RawKvIterator for OwnedRawKvIterator<E> {
+impl<E: Clone> KvIterator for OwnedRawKvIterator<E> {
     type Error = E;
 
     fn valid(&self) -> bool {
         self.position < self.entries.len()
     }
 
-    fn key(&self) -> &[u8] {
+    fn key(&self) -> &Key {
         &self.entries[self.position].0
     }
 
@@ -91,6 +71,8 @@ impl<E: Clone> RawKvIterator for OwnedRawKvIterator<E> {
         self.position += 1;
         Ok(())
     }
+
+    fn close(&mut self) {}
 }
 
 /// The raw transactional capabilities Go's `structure.TxStructure` uses.
@@ -128,7 +110,7 @@ pub trait RawTransaction {
         &mut self,
         prefix: &[u8],
         upper_inclusive: Option<&[u8]>,
-    ) -> Result<Box<dyn RawKvIterator<Error = Self::Error>>, Self::Error> {
+    ) -> Result<Box<dyn KvIterator<Error = Self::Error>>, Self::Error> {
         Ok(owned_reverse_iterator(
             self.scan_prefix(prefix)?,
             upper_inclusive,
@@ -143,7 +125,7 @@ pub trait RawTransaction {
         &mut self,
         prefix: &[u8],
         lower_inclusive: Option<&[u8]>,
-    ) -> Result<Box<dyn RawKvIterator<Error = Self::Error>>, Self::Error> {
+    ) -> Result<Box<dyn KvIterator<Error = Self::Error>>, Self::Error> {
         let Some(lower) = lower_inclusive.filter(|lower| *lower > prefix) else {
             return self.reverse_scan_prefix(prefix, None);
         };
@@ -194,7 +176,7 @@ impl<T: RawTransaction + ?Sized> RawTransaction for &mut T {
         &mut self,
         prefix: &[u8],
         upper_inclusive: Option<&[u8]>,
-    ) -> Result<Box<dyn RawKvIterator<Error = Self::Error>>, Self::Error> {
+    ) -> Result<Box<dyn KvIterator<Error = Self::Error>>, Self::Error> {
         (**self).reverse_scan_prefix(prefix, upper_inclusive)
     }
 
@@ -202,7 +184,7 @@ impl<T: RawTransaction + ?Sized> RawTransaction for &mut T {
         &mut self,
         prefix: &[u8],
         lower_inclusive: Option<&[u8]>,
-    ) -> Result<Box<dyn RawKvIterator<Error = Self::Error>>, Self::Error> {
+    ) -> Result<Box<dyn KvIterator<Error = Self::Error>>, Self::Error> {
         (**self).reverse_scan_prefix_with_lower_bound(prefix, lower_inclusive)
     }
 

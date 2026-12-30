@@ -423,11 +423,9 @@ pub use crate::transaction::SnapshotIterator;
 #[doc(inline)]
 pub use crate::transaction::SnapshotPoolTaskDetails;
 #[doc(inline)]
-pub use crate::transaction::SnapshotRequestType;
 #[doc(inline)]
-pub use crate::transaction::SnapshotResourceGroupTagger;
 #[doc(inline)]
-pub use crate::transaction::SnapshotRpcCommand;
+pub use crate::transaction::CmdType;
 #[doc(inline)]
 pub use crate::transaction::SnapshotRuntimeStats;
 #[doc(inline)]
@@ -448,7 +446,7 @@ pub use crate::transaction::{set_blocking_bridge, BlockingBridge};
 pub use crate::transaction::Transaction;
 #[doc(inline)]
 pub use crate::transaction::TransactionOptions;
-pub use crate::transaction::TransactionResourceGroupTagger;
+pub use crate::store::ResourceGroupTagger;
 pub use crate::transaction::COMMIT_MAX_BACKOFF;
 pub use crate::transaction::MANAGED_LOCK_TTL;
 pub use crate::transaction::MAX_PIPELINED_TXN_TTL;

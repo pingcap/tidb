@@ -257,7 +257,7 @@ fn read_item_from_storage<C: tidb_stats_handle_util::StatsSessionContext + ?Size
             histogram.null_count,
             histogram.tot_col_size,
             histogram.correlation,
-            read::Priority::High,
+            tidb_kv::Priority::High,
         )?;
         (cms, topn) =
             read::cm_sketch_and_top_n_from_storage_with_high_priority(sctx, table_id, is_index, id, stats_ver)?;

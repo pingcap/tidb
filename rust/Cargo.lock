@@ -17899,6 +17899,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
+ "tidb-proto",
 ]
 
 [[package]]

@@ -19,7 +19,7 @@
 
 use tidb_hack::collect::CollectResults;
 use std::sync::Arc;
-use tidb_executor_internal_exec::index_usage_reporter::PointCommand;
+use tikv_client::CmdType;
 use crate::table_dual::TableDualExec;
 use tidb_hack::GoCaseCompare;
 use tidb_planner_core_operator_physicalop::BatchPointGetPlan;
@@ -619,7 +619,7 @@ pub(crate) fn batch_point_get_executor(
             catalog,
             ctx,
             Some(index_id),
-            PointCommand::BatchGet,
+            CmdType::BatchGet,
             snapshot_stats,
         ));
     }
@@ -669,7 +669,7 @@ pub(crate) fn batch_point_get_executor(
         catalog,
         ctx,
         None,
-        PointCommand::BatchGet,
+        CmdType::BatchGet,
         snapshot_stats,
     ))
 }

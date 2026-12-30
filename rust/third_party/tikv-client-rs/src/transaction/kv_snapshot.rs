@@ -15,14 +15,15 @@ use crate::proto::kvrpcpb;
 use crate::proto::pdpb::Timestamp;
 use crate::request::{EncodeKeyspace, KeyMode, Keyspace, TruncateKeyspace};
 use crate::resource_control::{ResourceControlContextProvider, ResourceGroup, ResourceGroupControllerHandle};
+use crate::store::ResourceGroupTagger;
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::{snapshot_cache_entry_size, SNAPSHOT_CACHE_SIZE_LIMIT};
 use crate::transaction::transaction::{
     snapshot_read_trace_context_of, snapshot_runtime_interceptor, PointGet,
 };
 use crate::transaction::{
-    Priority, ReadLockContext, RequestSource, ResolveLocksContext, SnapshotResourceGroupTagger,
-    SnapshotRuntimeStats, SnapshotVisibilityValidator, TransactionResourceGroupTagger,
+    Priority, ReadLockContext, RequestSource, ResolveLocksContext,
+    SnapshotRuntimeStats, SnapshotVisibilityValidator,
 };
 use crate::{Key, Result, Value, ValueEntry};
 
@@ -100,8 +101,7 @@ struct KvSnapshotMu {
     isolation_level: kvrpcpb::IsolationLevel,
     task_id: u64,
     resource_group_tag: Option<Vec<u8>>,
-    resource_group_tagger: Option<SnapshotResourceGroupTagger>,
-    transaction_resource_group_tagger: Option<TransactionResourceGroupTagger>,
+    resource_group_tagger: Option<ResourceGroupTagger>,
     read_timeout: Option<Duration>,
     read_replica_scope: std::borrow::Cow<'static, str>,
     read_lock_context: ReadLockContext,
@@ -301,7 +301,6 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 task_id: 0,
                 resource_group_tag: None,
                 resource_group_tagger: None,
-                transaction_resource_group_tagger: None,
                 read_timeout: None,
                 read_replica_scope: std::borrow::Cow::Borrowed(""),
                 read_lock_context: ReadLockContext::default(),
@@ -375,7 +374,6 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 task_id: 0,
                 resource_group_tag: None,
                 resource_group_tagger: None,
-                transaction_resource_group_tagger: None,
                 read_timeout: None,
                 read_replica_scope: std::borrow::Cow::Borrowed(""),
                 read_lock_context,
@@ -477,7 +475,6 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                         mu.task_id,
                         mu.resource_group_tag.as_ref(),
                         mu.resource_group_tagger.as_ref(),
-                        mu.transaction_resource_group_tagger.as_ref(),
                         mu.read_timeout,
                         self.read_timestamp_validator(&mu),
                         mu.visibility_validator.clone(),
@@ -596,7 +593,6 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             );
             let cache_key = (mu.timestamp.version() != u64::MAX).then(|| key.clone());
             let has_user_callbacks = mu.resource_group_tagger.is_some()
-                || mu.transaction_resource_group_tagger.is_some()
                 || (mu.replica_read_config.read_type.is_follower_read()
                     && mu.replica_read_adjuster.is_some());
             if !has_user_callbacks && crate::trace::current_client_span_context().is_none() {
@@ -623,7 +619,6 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                         mu.isolation_level,
                         mu.task_id,
                         mu.resource_group_tag.as_ref(),
-                        None,
                         None,
                         mu.read_timeout,
                         self.read_timestamp_validator(&mu),
@@ -985,7 +980,6 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             task_id: mu.task_id,
             resource_group_tag: mu.resource_group_tag.clone(),
             resource_group_tagger: mu.resource_group_tagger.clone(),
-            transaction_resource_group_tagger: mu.transaction_resource_group_tagger.clone(),
             read_timeout: mu.read_timeout,
             read_timestamp_validator: self.read_timestamp_validator(mu).cloned(),
             visibility_validator: mu.visibility_validator.clone(),
@@ -1254,21 +1248,9 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         mu.caller_context = Some(context);
     }
 
-    /// See [`crate::Transaction::set_resource_group_tagger`]: the tagger a
-    /// transaction's requests share, which a snapshot read applies after its
-    /// own tag and tagger.
-    pub fn set_resource_group_tagger(
-        &self,
-        resource_group_tagger: Option<TransactionResourceGroupTagger>,
-    ) {
-        self.write_mu().transaction_resource_group_tagger = resource_group_tagger;
-    }
-
-    /// See [`crate::Transaction::set_snapshot_resource_group_tagger`].
-    pub fn set_snapshot_resource_group_tagger(
-        &self,
-        resource_group_tagger: Option<SnapshotResourceGroupTagger>,
-    ) {
+    /// client-go `KVSnapshot.SetResourceGroupTagger`: tags each request that
+    /// has no static tag.
+    pub fn set_resource_group_tagger(&self, resource_group_tagger: Option<ResourceGroupTagger>) {
         self.write_mu().resource_group_tagger = resource_group_tagger;
     }
 
@@ -1647,9 +1629,9 @@ mod tests {
             )
         }));
         let snap_tag_cb = Arc::clone(&snap_for_adj);
-        snap_for_adj.set_snapshot_resource_group_tagger(Some(Arc::new(move |_req| {
+        snap_for_adj.set_resource_group_tagger(Some(Arc::new(move |request| {
             snap_tag_cb.set_not_fill_cache(true);
-            vec![7]
+            request.set_resource_group_tag(vec![7]);
         })));
         let _ = snap_for_adj.get(b"k1".to_vec()).await.unwrap();
 

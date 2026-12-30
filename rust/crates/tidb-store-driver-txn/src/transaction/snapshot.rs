@@ -264,8 +264,8 @@ impl<S: PdClient> TikvSnapshot<S> {
     pub fn snapshot_point_rpc_counts(&self) -> (u64, u64) {
         let stats = self.active_stats();
         (
-            stats.rpc_count(tikv_client::SnapshotRpcCommand::Get),
-            stats.rpc_count(tikv_client::SnapshotRpcCommand::BatchGet),
+            stats.rpc_count(tikv_client::CmdType::Get),
+            stats.rpc_count(tikv_client::CmdType::BatchGet),
         )
     }
 
@@ -421,13 +421,13 @@ pub(crate) fn max_ts_point_get<S: PdClient>(
     }
     calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, options.rpc_interceptor.clone()));
     apply_statement_kv_context(&snapshot, options.kv_context.as_ref());
-    let before = stats.rpc_count(tikv_client::SnapshotRpcCommand::Get);
+    let before = stats.rpc_count(tikv_client::CmdType::Get);
     let span = tidb_tracing::current_span();
     let value = tikv_client::transaction::in_runtime_unless_goroutine(store.runtime(), || {
         tidb_kv::rpc::trace::with_span_ctx_blocking(span, || snapshot.get_blocking(key.to_vec(), &[]))
     })
     .map_err(TikvTxn::<S>::client_read_error)?;
-    let rpc_count = stats.rpc_count(tikv_client::SnapshotRpcCommand::Get).saturating_sub(before);
+    let rpc_count = stats.rpc_count(tikv_client::CmdType::Get).saturating_sub(before);
     // The snapshot served this one read; it is freed after the response,
     // as Go's collector frees it.
     tidb_goruntime::deferred_drop::defer_drop(snapshot);

@@ -48,7 +48,7 @@ use tidb_partialjson::{extract_top_level_members, JsonToken};
 
 use crate::error::{MetaError, Result};
 use crate::{key, value};
-use tidb_structure::transaction::{owned_reverse_iterator, RawKvIterator, RawRangeVisitor, RawTransaction};
+use tidb_structure::transaction::{owned_reverse_iterator, RawRangeVisitor, RawTransaction};
 use tidb_structure::{HashPair, TxStructure};
 use tidb_tablecodec::table_key::{encode_meta_key, encode_meta_key_prefix, META_PREFIX};
 
@@ -483,7 +483,7 @@ impl RawTransaction for MemoryTransaction {
         &mut self,
         prefix: &[u8],
         upper_inclusive: Option<&[u8]>,
-    ) -> Result<Box<dyn RawKvIterator<Error = MetaError>>> {
+    ) -> Result<Box<dyn tidb_kv::KvIterator<Error = MetaError>>> {
         if let Some(message) = &self.iteration_error {
             return Err(MetaError::Storage(message.clone()));
         }
@@ -563,7 +563,7 @@ pub trait LastJobIterator<J> {
 
 /// Reverse DDL-history iterator returned by Go's three iterator constructors.
 pub struct HistoryDdlJobIterator<J> {
-    iterator: Box<dyn RawKvIterator<Error = MetaError>>,
+    iterator: Box<dyn tidb_kv::KvIterator<Error = MetaError>>,
     schema_names: BTreeSet<String>,
     table_names: BTreeSet<String>,
     marker: std::marker::PhantomData<J>,

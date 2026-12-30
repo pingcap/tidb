@@ -1000,9 +1000,9 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
     txn.snapshot_get(b"stats-a", &call).unwrap();
     txn.snapshot_batch_get(&[b"stats-b".to_vec(), b"stats-c".to_vec()], &call)
         .unwrap();
-    assert_eq!(stats.rpc_count(tikv_client::SnapshotRpcCommand::Get), 1);
+    assert_eq!(stats.rpc_count(tikv_client::CmdType::Get), 1);
     assert_eq!(
-        stats.rpc_count(tikv_client::SnapshotRpcCommand::BatchGet),
+        stats.rpc_count(tikv_client::CmdType::BatchGet),
         1
     );
     let text = stats.to_string();
@@ -1014,7 +1014,7 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
     assert_eq!(txn.snapshot_point_rpc_counts(), (0, 0));
     txn.snapshot_get(b"stats-d", &call).unwrap();
     assert_eq!(txn.snapshot_point_rpc_counts(), (1, 0));
-    assert_eq!(stats.rpc_count(tikv_client::SnapshotRpcCommand::Get), 1);
+    assert_eq!(stats.rpc_count(tikv_client::CmdType::Get), 1);
     txn.rollback().unwrap();
 }
 
@@ -1034,7 +1034,7 @@ fn a_statements_own_statistics_leave_the_read_rules_in_force() {
         runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(stats))),
         ..Default::default()
     };
-    let gets = || [0, 1, 2].map(|i: usize| stats[i].rpc_count(tikv_client::SnapshotRpcCommand::Get));
+    let gets = || [0, 1, 2].map(|i: usize| stats[i].rpc_count(tikv_client::CmdType::Get));
     let read = |txn: &mut tidb_store_driver_txn::transaction::TikvTxn<StorePdClient>, key: &[u8]| {
         txn.snapshot_get(key, &call).unwrap();
         resource_group(sent.lock().unwrap().gets.last().unwrap().context.as_ref())

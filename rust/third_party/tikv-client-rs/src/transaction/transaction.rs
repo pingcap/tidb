@@ -55,7 +55,7 @@ use crate::resource_control::{
 use crate::retry::{
     RetryBackoffer, BO_COMMIT_TS_LAG, BO_REGION_MISS, BO_TXN_LOCK,
 };
-use crate::store::Request as StoreRequest;
+use crate::store::{Request as StoreRequest, ResourceGroupTagger};
 use crate::tikv::MAX_WRITE_EXECUTION_TIME;
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::{
@@ -452,10 +452,10 @@ fn pessimistic_key_exists_error(key: &Key, keyspace: Keyspace) -> Error {
     .into()
 }
 
-fn apply_transaction_resource_group_tagger<R: StoreRequest>(
+fn apply_resource_group_tagger<R: StoreRequest>(
     request: &mut R,
     has_static_tag: bool,
-    resource_group_tagger: Option<&TransactionResourceGroupTagger>,
+    resource_group_tagger: Option<&ResourceGroupTagger>,
 ) {
     if !has_static_tag {
         if let Some(tagger) = resource_group_tagger {
@@ -862,7 +862,7 @@ struct CommitSettingsFields {
     prewrite_lock_policy: PrewriteEncounterLockPolicy,
     request_source: RequestSource,
     resource_group_tag: Option<Vec<u8>>,
-    resource_group_tagger: Option<TransactionResourceGroupTagger>,
+    resource_group_tagger: Option<ResourceGroupTagger>,
     resource_context: Option<ResourceControlContextProvider>,
     commit_admission: Option<CommitAdmission>,
     pipelined: PipelinedTxnOptions,
@@ -930,7 +930,7 @@ impl CommitSettingsFields {
 
     fn apply_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
         self.apply_request_context(request, timeout);
-        apply_transaction_resource_group_tagger(
+        apply_resource_group_tagger(
             request,
             self.resource_group_tag.is_some(),
             self.resource_group_tagger.as_ref(),
@@ -951,7 +951,7 @@ impl CommitSettingsFields {
     #[cfg(test)]
     fn apply_cleanup_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
         self.apply_cleanup_request_context(request, timeout);
-        apply_transaction_resource_group_tagger(
+        apply_resource_group_tagger(
             request,
             self.resource_group_tag.is_some(),
             self.resource_group_tagger.as_ref(),
@@ -1162,31 +1162,11 @@ pub(super) fn snapshot_runtime_interceptor(
     Some(chain)
 }
 
-/// The snapshot read operation for which a resource-group tag is being built.
-///
-/// This is the Rust counterpart of the request type visible to client-go's
-/// `tikvrpc.ResourceGroupTagger`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SnapshotRequestType {
-    Get,
-    BatchGet,
-    BufferBatchGet,
-    Scan,
-}
-
 pub(crate) struct SnapshotScannerBatch {
     pub(crate) pairs: Vec<KvPair>,
     pub(crate) next_range: BoundRange,
     pub(crate) exhausted: bool,
 }
-
-/// Builds a TiKV resource-group tag for a snapshot read when no static tag is
-/// configured. The operation kind identifies the source request being sent.
-pub type SnapshotResourceGroupTagger = Arc<dyn Fn(SnapshotRequestType) -> Vec<u8> + Send + Sync>;
-
-/// Transaction write-request tagger corresponding to client-go's
-/// `tikvrpc.ResourceGroupTagger`.
-pub type TransactionResourceGroupTagger = crate::store::ResourceGroupTagger;
 
 /// client-go `KVSnapshot.Get`/`BatchGet`/`newScanner`'s ctx for a read at
 /// `version`: the statement ctx ([`statement_trace_context_of`]) carrying
@@ -1717,8 +1697,7 @@ pub(crate) struct PointGet<PdC: PdClient> {
     pub(crate) isolation_level: kvrpcpb::IsolationLevel,
     pub(crate) task_id: u64,
     pub(crate) resource_group_tag: Option<Vec<u8>>,
-    pub(crate) resource_group_tagger: Option<SnapshotResourceGroupTagger>,
-    pub(crate) transaction_resource_group_tagger: Option<TransactionResourceGroupTagger>,
+    pub(crate) resource_group_tagger: Option<ResourceGroupTagger>,
     pub(crate) read_timeout: Option<Duration>,
     pub(crate) read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
     pub(crate) visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
@@ -1789,8 +1768,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         isolation_level: kvrpcpb::IsolationLevel,
         task_id: u64,
         resource_group_tag: Option<&Vec<u8>>,
-        resource_group_tagger: Option<&SnapshotResourceGroupTagger>,
-        transaction_resource_group_tagger: Option<&TransactionResourceGroupTagger>,
+        resource_group_tagger: Option<&ResourceGroupTagger>,
         read_timeout: Option<Duration>,
         read_timestamp_validator: Option<&Arc<dyn ReadTimestampValidator>>,
         visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
@@ -1808,9 +1786,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         let resource_group_tag = apply_snapshot_resource_group_tag(
             &mut request,
             resource_group_tag,
-            transaction_resource_group_tagger,
             resource_group_tagger,
-            SnapshotRequestType::Get,
         );
         let stale_read = replica_read_config.stale_read;
         let txn_scope = if read_timestamp_validator.is_some() {
@@ -1897,8 +1873,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         isolation_level: kvrpcpb::IsolationLevel,
         task_id: u64,
         resource_group_tag: Option<&Vec<u8>>,
-        resource_group_tagger: Option<&SnapshotResourceGroupTagger>,
-        transaction_resource_group_tagger: Option<&TransactionResourceGroupTagger>,
+        resource_group_tagger: Option<&ResourceGroupTagger>,
         read_timeout: Option<Duration>,
         read_timestamp_validator: Option<&Arc<dyn ReadTimestampValidator>>,
         visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
@@ -1918,9 +1893,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         let resource_group_tag = apply_snapshot_resource_group_tag(
             &mut request,
             resource_group_tag,
-            transaction_resource_group_tagger,
             resource_group_tagger,
-            SnapshotRequestType::Get,
         );
         let stale_read = replica_read_config.stale_read;
         let txn_scope = if read_timestamp_validator.is_some() {
@@ -1979,9 +1952,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         let resource_group_tag = apply_snapshot_resource_group_tag(
             &mut request,
             self.resource_group_tag.as_ref(),
-            self.transaction_resource_group_tagger.as_ref(),
             self.resource_group_tagger.as_ref(),
-            SnapshotRequestType::Get,
         );
         let stale_read = self.replica_read_config.stale_read;
         // Configured in place: each by-value builder step moves the plan.
@@ -2078,7 +2049,6 @@ impl<PdC: PdClient> SnapshotScan<PdC> {
         let task_id = get.task_id;
         let resource_group_tag = get.resource_group_tag;
         let resource_group_tagger = get.resource_group_tagger;
-        let transaction_resource_group_tagger = get.transaction_resource_group_tagger;
         let read_timestamp_validator = get.read_timestamp_validator;
         let snapshot_visibility_validator = get.visibility_validator;
         let replica_read_config = self.replica_read_config;
@@ -2108,9 +2078,7 @@ impl<PdC: PdClient> SnapshotScan<PdC> {
             let scan_resource_group_tag = apply_snapshot_resource_group_tag(
                 &mut request,
                 resource_group_tag.as_ref(),
-                transaction_resource_group_tagger.as_ref(),
                 resource_group_tagger.as_ref(),
-                SnapshotRequestType::Scan,
             );
             let plan = plan_with_keyspace_name(
                 rpc.clone(),
@@ -2198,9 +2166,7 @@ impl<PdC: PdClient> SnapshotScan<PdC> {
                 let get_resource_group_tag = apply_snapshot_resource_group_tag(
                     &mut request,
                     resource_group_tag.as_ref(),
-                    transaction_resource_group_tagger.as_ref(),
                     resource_group_tagger.as_ref(),
-                    SnapshotRequestType::Get,
                 );
                 let get_plan = plan_with_keyspace_name(
                     rpc.clone(),
@@ -2340,9 +2306,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
         let resource_group_tag = apply_snapshot_resource_group_tag(
             &mut request,
             settings.resource_group_tag.as_ref(),
-            settings.transaction_resource_group_tagger.as_ref(),
             settings.resource_group_tagger.as_ref(),
-            SnapshotRequestType::BatchGet,
         );
         let plan = plan_with_keyspace_name(
             settings.rpc,
@@ -2421,9 +2385,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
         let resource_group_tag = apply_snapshot_resource_group_tag(
             &mut request,
             settings.resource_group_tag.as_ref(),
-            settings.transaction_resource_group_tagger.as_ref(),
             settings.resource_group_tagger.as_ref(),
-            SnapshotRequestType::BatchGet,
         );
         let plan = plan_with_keyspace_name(
             settings.rpc,
@@ -2483,18 +2445,10 @@ impl<PdC: PdClient> BatchGet<PdC> {
 fn apply_snapshot_resource_group_tag<R: StoreRequest>(
     request: &mut R,
     static_tag: Option<&Vec<u8>>,
-    transaction_tagger: Option<&TransactionResourceGroupTagger>,
-    snapshot_tagger: Option<&SnapshotResourceGroupTagger>,
-    request_type: SnapshotRequestType,
+    resource_group_tagger: Option<&ResourceGroupTagger>,
 ) -> Option<Vec<u8>> {
-    if let Some(static_tag) = static_tag {
-        return Some(static_tag.clone());
-    }
-    if let Some(transaction_tagger) = transaction_tagger {
-        transaction_tagger(request);
-        return None;
-    }
-    snapshot_tagger.map(|tagger| tagger(request_type))
+    apply_resource_group_tagger(request, static_tag.is_some(), resource_group_tagger);
+    static_tag.cloned()
 }
 
 #[derive(Clone)]
@@ -3134,31 +3088,16 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.snapshot.set_resource_group_tag(resource_group_tag);
     }
 
-    /// Set the snapshot-only resource-group tagger.
-    pub fn set_snapshot_resource_group_tagger(
-        &mut self,
-        resource_group_tagger: Option<SnapshotResourceGroupTagger>,
-    ) {
-        self.snapshot.set_snapshot_resource_group_tagger(resource_group_tagger);
-    }
-
     /// Set client-go's request-aware resource-group tagger for both reads and
     /// writes. A static tag configured with [`Self::set_resource_group_tag`]
     /// takes precedence.
     pub fn set_resource_group_tagger(
         &mut self,
-        resource_group_tagger: Option<TransactionResourceGroupTagger>,
+        resource_group_tagger: Option<ResourceGroupTagger>,
     ) {
         self.snapshot.set_resource_group_tagger(resource_group_tagger.clone());
         self.commit_settings.resource_group_tagger = resource_group_tagger;
         self.configure_pipelined_memdb();
-    }
-
-    pub fn set_transaction_resource_group_tagger(
-        &mut self,
-        resource_group_tagger: Option<TransactionResourceGroupTagger>,
-    ) {
-        self.commit_settings.resource_group_tagger = resource_group_tagger;
     }
 
     #[cfg(test)]
@@ -3369,9 +3308,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         let remote_isolation_level = remote.settings.isolation_level;
         let remote_task_id = remote.settings.task_id;
         let remote_resource_group_tag = remote.settings.resource_group_tag.clone();
-        let remote_resource_group_tagger = remote.settings.resource_group_tagger.clone();
-        let remote_transaction_resource_group_tagger =
-            remote.settings.transaction_resource_group_tagger.clone();
+        let remote_resource_group_tagger =
+            remote.settings.resource_group_tagger.clone();
         let remote_snapshot_read_timeout = remote.settings.read_timeout;
         let remote_read_timestamp_validator = remote.settings.read_timestamp_validator.clone();
         let remote_snapshot_visibility_validator = remote.settings.visibility_validator.clone();
@@ -3399,9 +3337,8 @@ impl<PdC: PdClient> Transaction<PdC> {
                 let ru_details = remote_ru_details.clone();
                 let retry_options = remote_retry_options.clone();
                 let resource_group_tag = remote_resource_group_tag.clone();
-                let resource_group_tagger = remote_resource_group_tagger.clone();
-                let transaction_resource_group_tagger =
-                    remote_transaction_resource_group_tagger.clone();
+                let resource_group_tagger =
+                    remote_resource_group_tagger.clone();
                 let read_timestamp_validator = remote_read_timestamp_validator.clone();
                 let snapshot_visibility_validator = remote_snapshot_visibility_validator.clone();
                 let read_replica_scope = remote_read_replica_scope.clone();
@@ -3427,9 +3364,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     let resource_group_tag = apply_snapshot_resource_group_tag(
                         &mut request,
                         resource_group_tag.as_ref(),
-                        transaction_resource_group_tagger.as_ref(),
                         resource_group_tagger.as_ref(),
-                        SnapshotRequestType::BufferBatchGet,
                     );
                     let plan = plan_with_keyspace_name(
                         rpc,
@@ -4050,7 +3985,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         let task_id = batch.settings.task_id;
         let resource_group_tag = batch.settings.resource_group_tag.clone();
         let resource_group_tagger = batch.settings.resource_group_tagger.clone();
-        let transaction_resource_group_tagger = batch.settings.transaction_resource_group_tagger.clone();
         let snapshot_read_timeout = batch.settings.read_timeout;
         let read_timestamp_validator = batch.settings.read_timestamp_validator.clone();
         let snapshot_visibility_validator = batch.settings.visibility_validator.clone();
@@ -4067,9 +4001,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let resource_group_tag = apply_snapshot_resource_group_tag(
             &mut request,
             resource_group_tag.as_ref(),
-            transaction_resource_group_tagger.as_ref(),
             resource_group_tagger.as_ref(),
-            SnapshotRequestType::BufferBatchGet,
         );
         let plan = plan_with_keyspace_name(
             rpc,
@@ -6368,7 +6300,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         let task_id = scan.get.task_id;
         let resource_group_tag = scan.get.resource_group_tag.clone();
         let resource_group_tagger = scan.get.resource_group_tagger.clone();
-        let transaction_resource_group_tagger = scan.get.transaction_resource_group_tagger.clone();
         let read_timestamp_validator = scan.get.read_timestamp_validator.clone();
         let snapshot_visibility_validator = scan.get.visibility_validator.clone();
         let replica_read_config = scan.replica_read_config.clone();
@@ -6397,9 +6328,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             let scan_resource_group_tag = apply_snapshot_resource_group_tag(
                 &mut request,
                 resource_group_tag.as_ref(),
-                transaction_resource_group_tagger.as_ref(),
                 resource_group_tagger.as_ref(),
-                SnapshotRequestType::Scan,
             );
             let plan = plan_with_keyspace_name(
                 rpc.clone(),
@@ -6478,9 +6407,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 let get_resource_group_tag = apply_snapshot_resource_group_tag(
                     &mut request,
                     resource_group_tag.as_ref(),
-                    transaction_resource_group_tagger.as_ref(),
                     resource_group_tagger.as_ref(),
-                    SnapshotRequestType::Get,
                 );
                 let get_plan = plan_with_keyspace_name(
                     rpc.clone(),
@@ -10060,7 +9987,7 @@ impl<PdC: PdClient> Committer<PdC> {
                         .collect()
                 },
                 move |request| {
-                    apply_transaction_resource_group_tagger(
+                    apply_resource_group_tagger(
                         request,
                         has_static_resource_group_tag,
                         resource_group_tagger.as_ref(),
@@ -11660,7 +11587,7 @@ impl<PdC: PdClient> Committer<PdC> {
             plan = plan.decorate_shard_request(
                 TxnRequest::keys,
                 move |request| {
-                    apply_transaction_resource_group_tagger(
+                    apply_resource_group_tagger(
                         request,
                         has_static_resource_group_tag,
                         resource_group_tagger.as_ref(),
@@ -12193,7 +12120,7 @@ impl<PdC: PdClient> Committer<PdC> {
             plan = plan.decorate_shard_request(
                 TxnRequest::keys,
                 move |request| {
-                    apply_transaction_resource_group_tagger(
+                    apply_resource_group_tagger(
                         request,
                         has_static_resource_group_tag,
                         resource_group_tagger.as_ref(),
@@ -12267,7 +12194,7 @@ impl<PdC: PdClient> Committer<PdC> {
             plan = plan.decorate_shard_request(
                 |request| request.keys.clone(),
                 move |request| {
-                    apply_transaction_resource_group_tagger(
+                    apply_resource_group_tagger(
                         request,
                         has_static_resource_group_tag,
                         resource_group_tagger.as_ref(),
@@ -16064,7 +15991,7 @@ mod tests {
     }
     use crate::ReplicaReadSelectorOption;
     use crate::ReplicaReadType;
-    use crate::SnapshotRequestType;
+    use crate::CmdType;
     use crate::TimestampExt;
     use crate::Transaction;
     use crate::TransactionOptions;
@@ -18183,11 +18110,11 @@ mod tests {
             .unwrap()
             .for_each(drop);
 
-        assert_eq!(stats.rpc_count(crate::SnapshotRpcCommand::Get), 1);
-        assert_eq!(stats.rpc_count(crate::SnapshotRpcCommand::BatchGet), 1);
-        assert_eq!(stats.rpc_count(crate::SnapshotRpcCommand::Scan), 0);
+        assert_eq!(stats.rpc_count(crate::CmdType::Get), 1);
+        assert_eq!(stats.rpc_count(crate::CmdType::BatchGet), 1);
+        assert_eq!(stats.rpc_count(crate::CmdType::Scan), 0);
         assert_eq!(
-            stats.rpc_count(crate::SnapshotRpcCommand::BufferBatchGet),
+            stats.rpc_count(crate::CmdType::BufferBatchGet),
             0
         );
         assert_eq!(stats.time_detail().wait_time, Duration::from_nanos(1));
@@ -18215,7 +18142,7 @@ mod tests {
 
         transaction.set_snapshot_runtime_stats(None);
         transaction.get("later".to_owned()).await.unwrap();
-        assert_eq!(stats.rpc_count(crate::SnapshotRpcCommand::Get), 1);
+        assert_eq!(stats.rpc_count(crate::CmdType::Get), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -18938,14 +18865,10 @@ mod tests {
         );
         let tagged_kinds = Arc::new(Mutex::new(Vec::new()));
         let captured_kinds = Arc::clone(&tagged_kinds);
-        transaction.set_snapshot_resource_group_tagger(Some(Arc::new(move |request_type| {
-            captured_kinds.lock().unwrap().push(request_type);
-            match request_type {
-                SnapshotRequestType::Get => b"tag-get".to_vec(),
-                SnapshotRequestType::BatchGet => b"tag-batch-get".to_vec(),
-                SnapshotRequestType::BufferBatchGet => b"tag-buffer-batch-get".to_vec(),
-                SnapshotRequestType::Scan => b"tag-scan".to_vec(),
-            }
+        transaction.set_resource_group_tagger(Some(Arc::new(move |request| {
+            let kind = crate::transaction::snapshot_stats::cmd_type(&*request).unwrap();
+            captured_kinds.lock().unwrap().push(kind);
+            request.set_resource_group_tag(format!("tag-{kind}").into_bytes());
         })));
 
         transaction.get("get".to_owned()).await.unwrap();
@@ -18972,26 +18895,26 @@ mod tests {
         assert_eq!(
             *tagged_kinds.lock().unwrap(),
             vec![
-                SnapshotRequestType::Get,
-                SnapshotRequestType::BatchGet,
-                SnapshotRequestType::BufferBatchGet,
-                SnapshotRequestType::Scan,
+                CmdType::Get,
+                CmdType::BatchGet,
+                CmdType::BufferBatchGet,
+                CmdType::Scan,
             ]
         );
         assert_eq!(
             *tagged_requests.lock().unwrap(),
             vec![
-                b"tag-get".to_vec(),
-                b"tag-batch-get".to_vec(),
-                b"tag-buffer-batch-get".to_vec(),
-                b"tag-scan".to_vec(),
+                b"tag-Get".to_vec(),
+                b"tag-BatchGet".to_vec(),
+                b"tag-BufferBatchGet".to_vec(),
+                b"tag-Scan".to_vec(),
                 b"static".to_vec(),
             ]
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn source_transaction_resource_group_tagger_covers_reads_writes_and_static_precedence() {
+    async fn source_resource_group_tagger_covers_reads_writes_and_static_precedence() {
         let observed_tags = Arc::new(Mutex::new(Vec::new()));
         let captured_tags = observed_tags.clone();
         let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
@@ -19045,7 +18968,7 @@ mod tests {
 
         let tagger_calls = Arc::new(AtomicUsize::new(0));
         let captured_tagger_calls = tagger_calls.clone();
-        let tagger: super::TransactionResourceGroupTagger = Arc::new(move |request| {
+        let tagger: super::ResourceGroupTagger = Arc::new(move |request| {
             captured_tagger_calls.fetch_add(1, Ordering::SeqCst);
             request.set_resource_group_tag(b"dynamic".to_vec());
         });
@@ -19097,10 +19020,10 @@ mod tests {
     }
 
     #[test]
-    fn source_transaction_resource_group_tagger_recomputes_after_reshard() {
+    fn source_resource_group_tagger_recomputes_after_reshard() {
         let calls = Arc::new(AtomicUsize::new(0));
         let captured_calls = Arc::clone(&calls);
-        let tagger: super::TransactionResourceGroupTagger = Arc::new(move |request| {
+        let tagger: super::ResourceGroupTagger = Arc::new(move |request| {
             captured_calls.fetch_add(1, Ordering::SeqCst);
             let request = request
                 .as_any_mut()
@@ -19118,7 +19041,7 @@ mod tests {
             ..Default::default()
         };
 
-        super::apply_transaction_resource_group_tagger(&mut request, false, Some(&tagger));
+        super::apply_resource_group_tagger(&mut request, false, Some(&tagger));
         assert_eq!(
             request.context.as_ref().unwrap().resource_group_tag,
             vec![1]
@@ -19128,7 +19051,7 @@ mod tests {
         // request before replacing its mutations. The new physical batch must
         // not inherit the old batch's dynamic tag.
         request.mutations = vec![source_test_mutation(vec![20], kvrpcpb::Op::Put)];
-        super::apply_transaction_resource_group_tagger(&mut request, false, Some(&tagger));
+        super::apply_resource_group_tagger(&mut request, false, Some(&tagger));
         assert_eq!(
             request.context.as_ref().unwrap().resource_group_tag,
             vec![20]
@@ -19136,7 +19059,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         request.context.as_mut().unwrap().resource_group_tag = b"static".to_vec();
-        super::apply_transaction_resource_group_tagger(&mut request, true, Some(&tagger));
+        super::apply_resource_group_tagger(&mut request, true, Some(&tagger));
         assert_eq!(
             request.context.as_ref().unwrap().resource_group_tag,
             b"static"
@@ -20028,7 +19951,7 @@ mod tests {
 
         assert_eq!(txn.get("read".to_owned()).await.unwrap(), None);
         assert_eq!(get_attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(stats.rpc_count(crate::SnapshotRpcCommand::Get), 2);
+        assert_eq!(stats.rpc_count(crate::CmdType::Get), 2);
         assert!(stats.resolve_lock_duration() >= Duration::from_millis(2));
     }
 

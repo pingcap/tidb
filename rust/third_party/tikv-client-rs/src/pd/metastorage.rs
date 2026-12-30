@@ -3,14 +3,13 @@
 //! PD client's `clients/metastorage` package: the meta storage client
 //! interface, its watch response, and service address discovery.
 
-use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::errs;
-use super::opt::{with_prefix, MetaStorageOption};
+use super::opt::MetaStorageOption;
 use crate::proto::meta_storagepb;
 use crate::Result;
 
@@ -45,37 +44,23 @@ pub trait Client: Send + Sync {
     ) -> Result<meta_storagepb::PutResponse>;
 }
 
-/// A cause carried by its text, for wrapping a transport error.
-#[derive(Debug)]
-struct Cause(String);
-
-impl fmt::Display for Cause {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Cause {}
-
-fn wrap_by_cause(definition: errs::Definition, cause: String) -> crate::Error {
-    let cause: errs::SharedError = Arc::new(Cause(cause));
-    crate::Error::Pd(
-        definition
-            .wrap(Some(cause))
-            .expect("a present cause always wraps")
-            .gen_with_stack_by_cause(),
-    )
+fn wrap_by_cause(definition: errs::Definition, cause: crate::Error) -> crate::Error {
+    definition
+        .wrap(Some(Arc::new(cause)))
+        .expect("a cause is given")
+        .gen_with_stack_by_cause()
+        .into()
 }
 
 /// Go `DiscoveryMSAddrs`: the sorted addresses of every member registered
-/// under `service_key`.
-pub async fn discovery_ms_addrs(service_key: &str, client: &dyn Client) -> Result<Vec<String>> {
-    let resp = client
-        .get(service_key.as_bytes(), &[with_prefix()])
+/// under `service_key`, whose prefix read is `get`.
+pub(crate) async fn discovery_ms_addrs(
+    service_key: &str,
+    get: impl std::future::Future<Output = Result<meta_storagepb::GetResponse>>,
+) -> Result<Vec<String>> {
+    let resp = get
         .await
-        .map_err(|error| {
-            wrap_by_cause(errs::ERR_CLIENT_GET_META_STORAGE_CLIENT, error.to_string())
-        })?;
+        .map_err(|error| wrap_by_cause(errs::ERR_CLIENT_GET_META_STORAGE_CLIENT, error))?;
     if let Some(error) = resp
         .header
         .as_ref()
@@ -83,78 +68,38 @@ pub async fn discovery_ms_addrs(service_key: &str, client: &dyn Client) -> Resul
     {
         return Err(wrap_by_cause(
             errs::ERR_CLIENT_GET_PROTO_CLIENT,
-            error.message.clone(),
+            crate::Error::StringError(error.message.clone()),
         ));
     }
     let mut sorted_addrs = Vec::with_capacity(resp.kvs.len());
     for kv in &resp.kvs {
-        let mut entry = ServiceRegistryEntry::default();
-        if let Err(error) = entry.deserialize(&kv.value) {
-            log::warn!(
-                "service-key":% = service_key,
+        match ServiceRegistryEntry::deserialize(&kv.value) {
+            Ok(entry) => sorted_addrs.push(entry.service_addr),
+            Err(error) => log::warn!(
+                "service-key" = service_key,
                 key:% = String::from_utf8_lossy(&kv.key),
                 error:% = error;
                 "try to deserialize service registry entry failed"
-            );
-            continue;
+            ),
         }
-        sorted_addrs.push(entry.service_addr);
     }
     sorted_addrs.sort();
     Ok(sorted_addrs)
 }
 
 /// The registry entry of a service.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ServiceRegistryEntry {
-    /// Assigned only by a startup parameter; otherwise the service hostname.
-    pub name: String,
-    pub service_addr: String,
-    pub version: String,
-    pub git_hash: String,
-    pub deploy_path: String,
-    pub start_timestamp: i64,
-}
-
-#[derive(serde_derive::Deserialize)]
-struct ServiceRegistryEntryWire {
-    name: Option<String>,
-    #[serde(rename = "service-addr")]
-    service_addr: Option<String>,
-    version: Option<String>,
-    #[serde(rename = "git-hash")]
-    git_hash: Option<String>,
-    #[serde(rename = "deploy-path")]
-    deploy_path: Option<String>,
-    #[serde(rename = "start-timestamp")]
-    start_timestamp: Option<i64>,
+#[derive(Clone, Debug, Default, PartialEq, serde_derive::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct ServiceRegistryEntry {
+    #[serde(deserialize_with = "gostd::json_fields::null_as_default")]
+    pub(crate) service_addr: String,
 }
 
 impl ServiceRegistryEntry {
-    /// Go `Deserialize`: JSON fields present in `data` overwrite this entry.
-    pub fn deserialize(&mut self, data: &[u8]) -> std::result::Result<(), serde_json::Error> {
-        let wire: ServiceRegistryEntryWire = serde_json::from_slice(data).map_err(|error| {
+    /// Go `Deserialize`.
+    fn deserialize(data: &[u8]) -> std::result::Result<Self, serde_json::Error> {
+        serde_json::from_slice(data).inspect_err(|error| {
             log::warn!(error:% = error; "json unmarshal the service registry entry failed");
-            error
-        })?;
-        if let Some(name) = wire.name {
-            self.name = name;
-        }
-        if let Some(service_addr) = wire.service_addr {
-            self.service_addr = service_addr;
-        }
-        if let Some(version) = wire.version {
-            self.version = version;
-        }
-        if let Some(git_hash) = wire.git_hash {
-            self.git_hash = git_hash;
-        }
-        if let Some(deploy_path) = wire.deploy_path {
-            self.deploy_path = deploy_path;
-        }
-        if let Some(start_timestamp) = wire.start_timestamp {
-            self.start_timestamp = start_timestamp;
-        }
-        Ok(())
+        })
     }
 }

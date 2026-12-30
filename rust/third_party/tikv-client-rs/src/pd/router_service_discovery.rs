@@ -13,7 +13,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use crate::go::transport::Channel;
 
-use super::errs;
+use super::metastorage;
 use crate::async_util::Cancellation;
 use crate::proto::meta_storagepb;
 use crate::{Error, Result};
@@ -204,7 +204,11 @@ impl RouterServiceDiscovery {
 
     /// Go `updateMember`.
     async fn update_member(&self) -> Result<()> {
-        let sorted_addrs = match self.discovery_ms_addrs().await {
+        let sorted_addrs = match metastorage::discovery_ms_addrs(
+            &self.default_discovery_key,
+            (self.meta_get)(self.default_discovery_key.clone().into_bytes()),
+        )
+        .await {
             Ok(addrs) => addrs,
             Err(error) => {
                 // Go stops on a meta storage client error instead of retrying;
@@ -222,48 +226,6 @@ impl RouterServiceDiscovery {
         self.update_urls(sorted_addrs.clone());
         self.update_nodes(&sorted_addrs).await;
         Ok(())
-    }
-
-    /// Go `metastorage.DiscoveryMSAddrs`.
-    async fn discovery_ms_addrs(&self) -> Result<Vec<String>> {
-        let response = (self.meta_get)(self.default_discovery_key.clone().into_bytes())
-            .await
-            .map_err(|error| {
-                Error::from(
-                    errs::ERR_CLIENT_GET_META_STORAGE_CLIENT
-                        .wrap(Some(Arc::new(error)))
-                        .expect("a cause is given")
-                        .gen_with_stack_by_cause(),
-                )
-            })?;
-        if let Some(error) = response
-            .header
-            .as_ref()
-            .and_then(|header| header.error.as_ref())
-        {
-            return Err(errs::ERR_CLIENT_GET_PROTO_CLIENT
-                .wrap(Some(Arc::new(Error::StringError(error.message.clone()))))
-                .expect("a cause is given")
-                .gen_with_stack_by_cause()
-                .into());
-        }
-        let mut sorted_addrs = Vec::with_capacity(response.kvs.len());
-        for kv in response.kvs {
-            match serde_json::from_slice::<ServiceRegistryEntry>(&kv.value) {
-                Ok(entry) => sorted_addrs.push(entry.service_addr),
-                Err(error) => {
-                    log::warn!(error:% = error; "json unmarshal the service registry entry failed");
-                    log::warn!(
-                        "service-key" = self.default_discovery_key.as_str(),
-                        key:% = String::from_utf8_lossy(&kv.key),
-                        error:% = error;
-                        "try to deserialize service registry entry failed"
-                    );
-                }
-            }
-        }
-        sorted_addrs.sort();
-        Ok(sorted_addrs)
     }
 
     /// Go `updateURLs`.
@@ -473,13 +435,6 @@ impl super::router::ServiceDiscovery for RouterServiceDiscovery {
     ) {
         RouterServiceDiscovery::add_members_changed_callback(self, callback);
     }
-}
-
-/// Go `metastorage.ServiceRegistryEntry`.
-#[derive(serde_derive::Deserialize)]
-struct ServiceRegistryEntry {
-    #[serde(rename = "service-addr", default)]
-    service_addr: String,
 }
 
 #[cfg(test)]

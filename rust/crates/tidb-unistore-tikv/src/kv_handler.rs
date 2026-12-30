@@ -50,7 +50,7 @@ use tidb_unistore_cophandler::mpp_task::{MppRpcClient, MppTaskHandler};
 use tidb_proto::KvrpcKeyError;
 
 use crate::mvcc_store::{
-    CheckTxnStatusReq, MvccInfo, MvccStore, PessimisticLockReq, PrewriteReq, ReadContext,
+    CheckTxnStatusReq, MvccStore, PessimisticLockReq, PrewriteReq, ReadContext,
 };
 use tidb_unistore_dbreader::ScanReq;
 use tidb_unistore_kverrors::KvError;
@@ -143,17 +143,7 @@ pub fn convert_to_key_error(err: &KvError) -> KvrpcKeyError {
                 lock_key: lock_key.clone(),
                 lock_ts: *lock_ts,
                 deadlock_key_hash: *deadlock_key_hash,
-                wait_chain: wait_chain
-                    .iter()
-                    .map(|entry| kvrpcpb::WaitForEntry {
-                        txn: entry.txn,
-                        wait_for_txn: entry.wait_for_txn,
-                        key_hash: entry.key_hash,
-                        key: entry.key.clone(),
-                        resource_group_tag: entry.resource_group_tag.clone(),
-                        ..kvrpcpb::WaitForEntry::default()
-                    })
-                    .collect(),
+                wait_chain: wait_chain.clone(),
                 ..kvrpcpb::Deadlock::default()
             }),
             ..KvrpcKeyError::default()
@@ -1149,7 +1139,7 @@ impl KvHandler {
     ) -> kvrpcpb::MvccGetByKeyResponse {
         let _req_ctx = region_checked!(self, req, kvrpcpb::MvccGetByKeyResponse);
         kvrpcpb::MvccGetByKeyResponse {
-            info: Some(mvcc_info_to_proto(self.store.mvcc_get_by_key(&req.key))),
+            info: Some(self.store.mvcc_get_by_key(&req.key)),
             ..kvrpcpb::MvccGetByKeyResponse::default()
         }
     }
@@ -1166,7 +1156,7 @@ impl KvHandler {
             .mvcc_get_by_start_ts(req_ctx.raw_start(), req_ctx.raw_end(), req.start_ts)
         {
             Some((info, key)) => kvrpcpb::MvccGetByStartTsResponse {
-                info: Some(mvcc_info_to_proto(info)),
+                info: Some(info),
                 key,
                 ..kvrpcpb::MvccGetByStartTsResponse::default()
             },
@@ -1435,40 +1425,6 @@ impl KvHandler {
     /// Go `Server.KvImport`: empty (Go's TODO).
     pub fn kv_import(&self, _req: &kvrpcpb::ImportRequest) -> kvrpcpb::ImportResponse {
         kvrpcpb::ImportResponse::default()
-    }
-}
-
-/// Go `MvccGetByKey`'s proto: the writes in the store's order and the
-/// parallel `Values` list of each write's start ts and short value.
-fn mvcc_info_to_proto(info: MvccInfo) -> kvrpcpb::MvccInfo {
-    let writes: Vec<kvrpcpb::MvccWrite> = info
-        .writes
-        .into_iter()
-        .map(|write| kvrpcpb::MvccWrite {
-            r#type: write.op,
-            start_ts: write.start_ts,
-            commit_ts: write.commit_ts,
-            short_value: write.short_value,
-            ..kvrpcpb::MvccWrite::default()
-        })
-        .collect();
-    let values = writes
-        .iter()
-        .map(|write| kvrpcpb::MvccValue {
-            start_ts: write.start_ts,
-            value: write.short_value.clone(),
-        })
-        .collect();
-    kvrpcpb::MvccInfo {
-        lock: info.lock.map(|lock| kvrpcpb::MvccLock {
-            r#type: lock.op,
-            start_ts: lock.start_ts,
-            primary: lock.primary,
-            short_value: lock.short_value,
-            ..kvrpcpb::MvccLock::default()
-        }),
-        writes,
-        values,
     }
 }
 

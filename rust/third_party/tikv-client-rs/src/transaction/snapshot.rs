@@ -302,10 +302,10 @@ impl<PdC: PdClient> Snapshot<PdC> {
     /// matching client-go `KVSnapshot.SetResourceGroupTagger`.
     pub fn set_resource_group_tagger(
         &mut self,
-        resource_group_tagger: Option<crate::SnapshotResourceGroupTagger>,
+        resource_group_tagger: Option<crate::ResourceGroupTagger>,
     ) {
         self.transaction
-            .set_snapshot_resource_group_tagger(resource_group_tagger);
+            .set_resource_group_tagger(resource_group_tagger);
     }
 
     /// Set the transaction and replica-read scope used by subsequent Get and

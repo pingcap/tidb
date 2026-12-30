@@ -347,7 +347,7 @@ impl StatementTagger for SqlDigestTagger {
 pub struct StatementTaggers {
     tagger: std::sync::Arc<dyn StatementTagger>,
     /// Go `KVTxn.SetResourceGroupTagger` / `KVSnapshot.SetResourceGroupTagger`.
-    request: tikv_client::TransactionResourceGroupTagger,
+    request: tikv_client::ResourceGroupTagger,
     /// Go `lockCtx.ResourceGroupTagger`.
     lock: tikv_client::kv::ResourceGroupTagger,
 }
@@ -382,7 +382,7 @@ impl StatementTaggers {
 
     /// The tagger as a transaction's or snapshot's requests take it.
     #[must_use]
-    pub fn for_requests(&self) -> tikv_client::TransactionResourceGroupTagger {
+    pub fn for_requests(&self) -> tikv_client::ResourceGroupTagger {
         std::sync::Arc::clone(&self.request)
     }
 

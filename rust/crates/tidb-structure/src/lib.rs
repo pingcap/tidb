@@ -45,7 +45,8 @@ use tidb_codec::{
 };
 
 pub use crate::error::StructureError;
-use crate::transaction::{RawKvIterator, RawRangeVisitor, RawTransaction};
+use crate::transaction::{RawRangeVisitor, RawTransaction};
+use tidb_kv::KvIterator;
 
 /// Go `structure.StringMeta`.
 pub const STRING_META: u8 = b'S';
@@ -742,7 +743,7 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
 /// Mirroring Go, construction does not decode the first entry: `key()` is
 /// empty until the first `next()`.
 pub struct ReverseHashIterator<E> {
-    iterator: Box<dyn RawKvIterator<Error = E>>,
+    iterator: Box<dyn KvIterator<Error = E>>,
     prefix: Vec<u8>,
     field: Vec<u8>,
 }

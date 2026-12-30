@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use tidb_kv::Priority;
 use tidb_datatype::DatumRow as _;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_model::TableInfo;
@@ -48,24 +49,12 @@ pub fn stats_meta_count_and_modify_count<C: StatsSessionContext + ?Sized>(
     Ok((row.get_int64(0), row.get_int64(1), false))
 }
 
-/// Go `kv.PriorityNormal` / `kv.PriorityHigh` as `statsSelectPrefix` uses
-/// them.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Priority {
-    /// `kv.PriorityNormal`.
-    Normal,
-    /// `kv.PriorityLow`.
-    Low,
-    /// `kv.PriorityHigh`.
-    High,
-}
-
 /// Go `statsSelectPrefix`.
 fn stats_select_prefix(priority: Priority) -> &'static str {
     match priority {
         Priority::High => "select high_priority ",
         Priority::Low => "select low_priority ",
-        Priority::Normal => "select ",
+        _ => "select ",
     }
 }
 
