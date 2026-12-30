@@ -705,6 +705,26 @@ func GetResourceGroupArgs(job *Job) (*ResourceGroupArgs, error) {
 	return getOrDecodeArgs[*ResourceGroupArgs](&ResourceGroupArgs{}, job)
 }
 
+// AffinityTableGroupArgs is the arguments for affinity table group jobs.
+type AffinityTableGroupArgs struct {
+	// GroupInfo only carries the ID and the name for ActionDropAffinityTableGroup.
+	GroupInfo *AffinityTableGroupInfo `json:"group_info,omitempty"`
+}
+
+func (a *AffinityTableGroupArgs) getArgsV1(*Job) []any {
+	return []any{a.GroupInfo}
+}
+
+func (a *AffinityTableGroupArgs) decodeV1(job *Job) error {
+	a.GroupInfo = &AffinityTableGroupInfo{}
+	return errors.Trace(job.decodeArgs(a.GroupInfo))
+}
+
+// GetAffinityTableGroupArgs gets the affinity table group args.
+func GetAffinityTableGroupArgs(job *Job) (*AffinityTableGroupArgs, error) {
+	return getOrDecodeArgs[*AffinityTableGroupArgs](&AffinityTableGroupArgs{}, job)
+}
+
 // RebaseAutoIDArgs is the arguments for ActionRebaseAutoID DDL.
 // It is also for ActionRebaseAutoRandomBase.
 type RebaseAutoIDArgs struct {

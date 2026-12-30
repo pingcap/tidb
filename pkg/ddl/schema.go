@@ -520,7 +520,7 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 				return err
 			}
 			miniTables = append(miniTables, notifier.NewMiniTableInfoForSchemaEvent(tblInfo))
-			if tblInfo.Affinity != nil {
+			if tblInfo.Affinity != nil && !tblInfo.IsAffinityTableGroupMember() {
 				hasAffinityTables = true
 			}
 			if tblInfo.MaterializedView != nil {

@@ -65,6 +65,14 @@ func (m *mockPDClient) GetAffinityGroupsByPrefix(ctx context.Context, prefix str
 	return args.Get(0).(map[string]*pdhttp.AffinityGroupState), args.Error(1)
 }
 
+func (m *mockPDClient) GetRegionLabelRulesByIDs(ctx context.Context, ids []string) ([]*pdhttp.LabelRule, error) {
+	args := m.Called(ctx, ids)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*pdhttp.LabelRule), args.Error(1)
+}
+
 func (m *mockPDClient) BatchDeleteAffinityGroups(ctx context.Context, ids []string, force bool) error {
 	return m.Called(ctx, ids, force).Error(0)
 }
@@ -570,6 +578,51 @@ func TestGetAffinityGroupsByPrefixMockManager(t *testing.T) {
 	require.Len(t, gotAgain, 2)
 	require.Equal(t, 1, gotAgain["g1"].RangeCount)
 	require.Contains(t, gotAgain, "g2")
+}
+
+func TestGetGroupRanges(t *testing.T) {
+	prevManager := manager
+	t.Cleanup(func() { manager = prevManager })
+	ctx := context.Background()
+	manager = nil
+	_, err := GetGroupRanges(ctx, []string{"g"})
+	require.ErrorContains(t, err, "not initialized")
+
+	client := &mockPDClient{}
+	manager = NewPDManager(client)
+	hexRange := map[string]any{"start_key": "61", "end_key": "62"}
+	rule := func(id string, data any) *pdhttp.LabelRule {
+		return &pdhttp.LabelRule{ID: "affinity_group/" + id, Data: data}
+	}
+	ids := []string{"ok", "absent", "empty", "bad_type", "bad_hex", "no_end"}
+	ruleIDs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		ruleIDs = append(ruleIDs, "affinity_group/"+id)
+	}
+	// Transient errors are retried.
+	client.On("GetRegionLabelRulesByIDs", mock.Anything, ruleIDs).Return(nil, pdStatusErr(http.StatusServiceUnavailable)).Once()
+	client.On("GetRegionLabelRulesByIDs", mock.Anything, ruleIDs).Return([]*pdhttp.LabelRule{
+		rule("ok", []any{hexRange}),
+		rule("empty", []any{}),
+		rule("bad_type", "x"),
+		rule("bad_hex", []any{map[string]any{"start_key": "zz", "end_key": "62"}}),
+		rule("no_end", []any{hexRange, map[string]any{"start_key": "61"}}),
+	}, nil).Once()
+	got, err := GetGroupRanges(ctx, ids)
+	require.NoError(t, err)
+	require.Equal(t, map[string][]pdhttp.AffinityGroupKeyRange{
+		"ok":       {{StartKey: []byte("a"), EndKey: []byte("b")}},
+		"empty":    {},
+		"bad_type": nil, "bad_hex": nil, "no_end": nil,
+	}, got)
+
+	// A rejected request is not retried.
+	client.On("GetRegionLabelRulesByIDs", mock.Anything, []string{"affinity_group/g"}).Return(nil, pdStatusErr(http.StatusBadRequest)).Once()
+	_, err = GetGroupRanges(ctx, []string{"g"})
+	require.Error(t, err)
+	require.False(t, IsRetryableGroupError(err))
+	require.False(t, IsRetryableGroupError(errors.Annotate(ErrAPINotSupported, "x")))
+	client.AssertExpectations(t)
 }
 
 func TestStrictGetAffinityGroupsReportUnsupported(t *testing.T) {

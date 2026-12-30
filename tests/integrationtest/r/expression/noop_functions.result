@@ -68,9 +68,9 @@ SELECT FOUND_ROWS();
 FOUND_ROWS()
 3
 SELECT * FROM t1 LOCK IN SHARE MODE;
-Error 1235 (42000): function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+Error 1235 (42000): FOR SHARE (LOCK IN SHARE MODE) is disabled; on TiDB Classic, set tidb_enable_select_for_share=ON in a pessimistic READ COMMITTED or REPEATABLE READ transaction (tidb_enable_noop_functions alone does not lock rows)
 SELECT * FROM t1 WHERE a=1 LOCK IN SHARE MODE;
-Error 1235 (42000): function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+Error 1235 (42000): FOR SHARE (LOCK IN SHARE MODE) is disabled; on TiDB Classic, set tidb_enable_select_for_share=ON in a pessimistic READ COMMITTED or REPEATABLE READ transaction (tidb_enable_noop_functions alone does not lock rows)
 SELECT * FROM t1 GROUP BY a DESC;
 Error 1235 (42000): function GROUP BY expr ASC|DESC has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
 SELECT * FROM t1 GROUP BY a ASC;

@@ -113,7 +113,6 @@ go_test(
         "@com_github_pingcap_kvproto//pkg/brpb",
         "@com_github_pingcap_log//:log",
         "@com_github_stretchr_testify//require",
-        "@org_golang_x_exp//maps",
         "@org_uber_go_multierr//:multierr",
         "@org_uber_go_zap//:zap",
     ],

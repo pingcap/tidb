@@ -138,6 +138,7 @@ func TestFullTextParserSQLNames(t *testing.T) {
 	}{
 		{FullTextParserTypeStandardV1, "STANDARD"},
 		{FullTextParserTypeMultilingualV1, "MULTILINGUAL"},
+		{FullTextParserTypeJapaneseV1, "JAPANESE"},
 		{FullTextParserTypeNgramV1, "NGRAM"},
 		{FullTextParserTypeExactV1, "EXACT"},
 		{FullTextParserTypePathHierarchyV1, "PATH_HIERARCHY"},

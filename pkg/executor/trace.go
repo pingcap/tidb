@@ -28,7 +28,9 @@ import (
 	"github.com/opentracing/basictracer-go"
 	"github.com/opentracing/opentracing-go"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -63,6 +65,9 @@ type TraceExec struct {
 
 	builder *executorBuilder
 	format  string
+
+	// TRACE can be drained after ExecuteInternal has restored the session flags.
+	internal bool
 
 	// optimizerTrace indicates 'trace plan statement'
 	optimizerTrace       bool
@@ -115,7 +120,7 @@ func (e *TraceExec) nextRowJSON(ctx context.Context, se sqlexec.SQLExecutor, req
 	span := tracer.StartSpan("trace")
 	ctx = opentracing.ContextWithSpan(ctx, span)
 
-	e.executeChild(ctx, se)
+	childErrCode := e.executeChild(ctx, se)
 	span.Finish()
 
 	traces, err := store.Traces(appdash.TracesOpts{})
@@ -131,6 +136,11 @@ func (e *TraceExec) nextRowJSON(ctx context.Context, se sqlexec.SQLExecutor, req
 		}
 		trace := traces[0]
 		dfsTree(trace, "", false, req)
+		if childErrCode == errno.ErrAccessDeniedToMaskedColumn {
+			req.AppendString(0, fmt.Sprintf("execute with error(%d): RESTRICT ON", childErrCode))
+			req.AppendString(1, time.Now().Format("15:04:05.000000"))
+			req.AppendString(2, "0s")
+		}
 		e.exhausted = true
 		return nil
 	}
@@ -152,20 +162,22 @@ func (e *TraceExec) nextRowJSON(ctx context.Context, se sqlexec.SQLExecutor, req
 	return nil
 }
 
-func (e *TraceExec) executeChild(ctx context.Context, se sqlexec.SQLExecutor) {
-	// For audit log plugin to log the statement correctly.
-	// Should be logged as 'explain ...', instead of the executed SQL.
+func (e *TraceExec) executeChild(ctx context.Context, se sqlexec.SQLExecutor) uint16 {
+	// The outer TRACE statement owns the audit entry.
 	vars := e.Ctx().GetSessionVars()
-	origin := vars.InRestrictedSQL
+	origin, originInTraceStmt := vars.InRestrictedSQL, vars.InTraceStmt
 	vars.InRestrictedSQL = true
+	// The traced statement belongs to the user unless TRACE itself is internal.
+	vars.InTraceStmt = !e.internal
 	defer func() {
 		vars.InRestrictedSQL = origin
+		vars.InTraceStmt = originInTraceStmt
 	}()
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnTrace)
 	rs, err := se.ExecuteStmt(ctx, e.stmtNode)
+	var errCode uint16
 	if err != nil {
-		var errCode uint16
-		if te, ok := err.(*terror.Error); ok {
+		if te, ok := errors.Cause(err).(*terror.Error); ok {
 			errCode = terror.ToSQLError(te).Code
 		}
 		logutil.Eventf(ctx, "execute with error(%d): %s", errCode, err.Error())
@@ -177,6 +189,7 @@ func (e *TraceExec) executeChild(ctx context.Context, se sqlexec.SQLExecutor) {
 		}
 	}
 	logutil.Eventf(ctx, "execute done, modify row: %d", e.Ctx().GetSessionVars().StmtCtx.AffectedRows())
+	return errCode
 }
 
 func drainRecordSet(ctx context.Context, sctx sessionctx.Context, rs sqlexec.RecordSet) {
@@ -196,6 +209,7 @@ func drainRecordSet(ctx context.Context, sctx sessionctx.Context, rs sqlexec.Rec
 			}
 			return
 		}
+		failpoint.InjectCall("observeTraceChildRows", req)
 		rowCount += req.NumRows()
 		req.Reset()
 	}
